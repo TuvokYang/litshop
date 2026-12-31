@@ -495,7 +495,7 @@ mod graph_control_tests{
         let p=projection();let sel=NativeSelectionStamp{root:PathBuf::from("fixture"),project:"project".into(),generation:2,main:true,task:None};
         let unknown="5911e905-f35a-413f-afcb-e266093007fb".to_string();
         let mut r=GraphProposalRecord{
-            id:"record".into(),project_id:"project".into(),project_generation:2,coordinator_id:"conversation".into(),coordinator_epoch:"epoch-1".into(),source_turn:1,coordinator_binding_id:"coord".into(),coordinator_binding_revision:3,
+            id:"record".into(),project_id:"project".into(),project_generation:2,coordinator_id:"conversation".into(),coordinator_epoch:"epoch-1".into(),source_turn:1,coordinator_binding_id:"coord".into(),coordinator_binding_revision:3,native_origin:None,xml_origin:None,
             request:PromptGraphEditRequest{base_revision:1,edits:vec![PromptGraphEdit::IncludeTask{task_id:unknown.clone()}],pin_task_ids:vec![unknown.clone()]},
             draft_digest:"a".repeat(64),pin_requests:vec![GraphPinRequest{task_id:unknown.clone(),expected_task_revision:4}],sequence:8,revision:8,created_ms:1,updated_ms:1,state:GraphProposalState::Pending,
         };

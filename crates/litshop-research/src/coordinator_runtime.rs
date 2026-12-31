@@ -2,14 +2,15 @@
 //! and *borrowed* sole StudyStore; no independent journal or provider loop.
 //! A trusted local host reviews this proposal before launch, polls the actor
 //! mailbox while tools execute, and independently reviews child dispatch.
-//! Current scope deliberately supports native ACP only (or plain direct
-//! answer). No filesystem, shell, MCP, network, or implicit child launch.
+//! Native and explicitly reviewed XML workflow share one validated handler.
+//! No filesystem, shell, MCP, network, or implicit child launch.
 use super::*;
 use crate::study_project::{StudyAgentBinding,StudyAgentRole,RoleCandidatePool};
 use litshop_plugins::{
     acp::{AcpNativeTools,AcpSessionSetup,NativeInvocation,OwnedTurnGuard,native_research_denied},
     acp_sessions::{SessionManager,SessionPhase,SessionStatus},
-    agent_profiles::{AgentProfile,AgentRegistry},
+    agent_profiles::{AgentProfile,AgentRegistry,ResearchTransport},
+    agent_loop::{LoopPermit,ToolResult},
     todo_wire::{self,TodoInvocation},
 };
 use serde_json::json;
@@ -29,6 +30,9 @@ const PROPOSE_GRAPH:&str="propose_prompt_graph";
 pub struct MainWorkflowSelection{
     pub metadata:bool,pub checklist:bool,pub delegate:bool,pub result_proposal:bool,
 }
+/// Keep existing native default for both/native profiles; an explicit
+/// reviewed XML profile is the only opt-in for this distinct main workflow.
+fn coordinator_xml_transport(transport:&ResearchTransport)->bool{*transport==ResearchTransport::Xml}
 impl MainWorkflowSelection{
     pub fn none()->Self{Self{metadata:false,checklist:false,delegate:false,result_proposal:false}}
     fn enabled(self)->bool{self.metadata||self.checklist||self.delegate||self.result_proposal}
@@ -78,6 +82,9 @@ impl MainWorkflowSelection{
         }
         if self.result_proposal{out.push(crate::research_result_tools::proposal_definition());}
         out
+    }
+    fn definitions_for(self,xml:bool)->Vec<Value>{
+        self.definitions().into_iter().filter(|d|!xml||!matches!(d["name"].as_str(),Some(LIST_RECLAIMS|DECIDE_RECLAIM|crate::research_result_tools::PROPOSE_TOOL))).collect()
     }
 }
 #[derive(Deserialize)]
@@ -131,14 +138,43 @@ fn parse(selection:MainWorkflowSelection,name:&str,args:&Value)->Result<Operatio
     })})();result.map_err(|_|native_research_denied())
 }
 fn valid_text(s:&str,max:usize)->bool{!s.is_empty()&&s.trim()==s&&s.chars().count()<=max&&!s.chars().any(char::is_control)}
+enum ControlInvocation{
+    Native(NativeInvocation),
+    Xml{permit:LoopPermit,call_sha256:String},
+}
+impl ControlInvocation{
+    fn claimed_xml(permit:LoopPermit,call:&litshop_plugins::research_xml::XmlToolCall)->Result<Self>{
+        permit.verify_claimed_tool(call)?;
+        let bytes=serde_json::to_vec(&json!({"name":call.name,"id":call.id,"arguments":call.arguments}))?;
+        Ok(Self::Xml{permit,call_sha256:format!("{:x}",Sha256::digest(bytes))})
+    }
+    fn turn(&self)->u64{match self{Self::Native(i)=>i.turn(),Self::Xml{permit,..}=>permit.token().turn()}}
+    fn session_epoch(&self)->&str{match self{Self::Native(i)=>i.session_epoch(),Self::Xml{permit,..}=>&permit.token().key().session_epoch}}
+    fn matches_status(&self,status:&SessionStatus)->bool{
+        match self{
+            Self::Native(i)=>status.phase==SessionPhase::Running&&status.active_turn==Some(i.turn()),
+            Self::Xml{permit,..}=>status.phase==SessionPhase::Ready&&status.completed_turn==Some(permit.token().turn())&&permit.guard_current(),
+        }
+    }
+    fn source(&self,actor:&CoordinatorActor)->CoordinatorControl{
+        let (native,xml)=match self{
+            Self::Native(i)=>(Some(CoordinatorNativeReceipt{logical_id:i.logical_id().into(),permit_sequence:i.permit_sequence(),
+                call_sha256:format!("{:x}",Sha256::digest(i.call_id().as_bytes()))}),None),
+            Self::Xml{permit,call_sha256}=>{
+                let token=permit.token();(None,Some(CoordinatorXmlReceipt{logical_id:token.key().logical_id.clone(),permit_sequence:token.sequence(),call_sha256:call_sha256.clone()}))
+            }
+        };
+        CoordinatorControl{actor:actor.clone(),turn:self.turn(),request_id:new_id(),native,xml}
+    }
+}
 struct Request{
-    operation:Operation,invocation:NativeInvocation,guard:OwnedTurnGuard,reply:mpsc::SyncSender<Result<Value>>,
+    operation:Operation,invocation:ControlInvocation,guard:OwnedTurnGuard,reply:mpsc::SyncSender<Result<Value>>,
 }
 /// Host-reviewed launch descriptor. Cannot be deserialized or cloned.
 pub struct MainSessionReview{
     project:StudyProject,snapshot:ProjectSnapshot,binding:StudyAgentBinding,
     registry:PathBuf,profile:AgentProfile,review:MainCoordinatorReview,selection:MainWorkflowSelection,prompt:String,
-    expires:Instant,extensions:crate::study_extensions::FrozenExtensions,
+    expires:Instant,extensions:crate::study_extensions::FrozenExtensions,xml:bool,
 }
 impl MainSessionReview{
     pub fn conversation_id(&self)->&str{self.review.conversation_id()}
@@ -148,7 +184,8 @@ impl MainSessionReview{
     pub fn project_id(&self)->&str{&self.snapshot.id}
     pub fn project_generation(&self)->u64{self.snapshot.generation}
     pub fn prompt(&self)->&str{&self.prompt}
-    pub fn tools(&self)->Vec<Value>{self.selection.definitions()}
+    pub fn tools(&self)->Vec<Value>{self.selection.definitions_for(self.xml)}
+    pub fn uses_xml(&self)->bool{self.xml}
     /// Non-authoritative ownership metadata derived from the exact reviewed
     /// selection; no change to Main workflow authorization or dispatch.
     pub fn tool_registrations(&self)->Result<Vec<crate::tool_registry::RegisteredTool>>{
@@ -170,9 +207,11 @@ impl MainSessionReview{
         let binding=binding.filter(|r|r.role==StudyAgentRole::Coordinator).context("Coordinator binding unavailable")?.clone();
         let profile=registry.profiles.iter().find(|p|p.id==binding.profile_id&&p.enabled&&binding.role.allows_profile(p)).context("Exact Coordinator profile unavailable")?.clone();
         ensure!(profile.cwd.is_none(),"Coordinator uses isolated provider working directory");
+        let xml=coordinator_xml_transport(&profile.research_transport);
         if selection.enabled(){
-            ensure!(profile.allows_research(true,false,false),"Native project workflow not enabled for this profile");
+            ensure!(profile.allows_research(true,xml,false),"Selected project workflow transport not enabled for this profile");
         }
+        ensure!(!xml||!selection.result_proposal,"Result proposal workflow is not implemented for XML Coordinator");
         if selection.result_proposal{ensure!(profile.allows_research(true,false,false)&&profile.tool_ceiling().contains(crate::research_result_tools::PROPOSE_TOOL),"Result proposal outside profile ceiling");}
         if selection.delegate{ensure!(profile.tool_ceiling().contains(todo_wire::DELEGATE),"Delegation outside profile ceiling");}
         // A specific main workflow is separately reviewed by the owner; it
@@ -183,7 +222,8 @@ impl MainSessionReview{
         let main_id=store.coordinator_progress()?.as_ref().map(|c|uuid::Uuid::parse_str(&c.conversation_id)).transpose()?;
         let extensions=crate::study_extensions::Policy::for_launch(registry_path,project,uuid::Uuid::parse_str(&snapshot.id)?,main_id)?;
         if selection.enabled(){
-            prompt.push('\n');prompt.push_str(&crate::lazy_transport::tool_directory(&selection.definitions())?);
+            if xml{prompt.push('\n');prompt.push_str(litshop_plugins::research_xml::XML_TOOL_PROMPT);}
+            prompt.push('\n');prompt.push_str(&crate::lazy_transport::tool_directory(&selection.definitions_for(xml))?);
             prompt.push_str(&extensions.text);
         }
         if selection.delegate {
@@ -197,7 +237,7 @@ impl MainSessionReview{
         let hash=format!("{:x}",Sha256::digest(prompt.as_bytes()));
         let review=store.prepare_main_coordinator(project,snapshot,&binding,profile.review()?,hash)?;
         let result=Self{project:project.clone(),snapshot:snapshot.clone(),binding,registry:registry_path.to_owned(),profile,review,selection,prompt,
-            extensions,expires:Instant::now()+Duration::from_secs(120)};
+            extensions,xml,expires:Instant::now()+Duration::from_secs(120)};
         result.tool_registrations()?;Ok(result)
     }
 }
@@ -211,6 +251,8 @@ pub struct MainCoordinatorSession{
     connection_failure:Option<litshop_plugins::acp::AcpConnectFailure>,
     candidate_pool:Option<RoleCandidatePool>,
     reclaim_enabled:bool,
+    xml_surface:Option<Arc<crate::lazy_transport::LazyTransport>>,
+    selection:MainWorkflowSelection,
 }
 impl MainCoordinatorSession{
     /// Trusted host only; the owner separately reviewed the exact launch.
@@ -219,18 +261,18 @@ impl MainCoordinatorSession{
         ensure!(approved&&Instant::now()<review.expires,"Coordinator review denied or expired");
         // Do not reserve over an ordinary or old actor still in this manager.
         ensure!(sessions.status(review.conversation_id()).is_none(),"Previous main actor must be fully reaped and forgotten");
-        let MainSessionReview{project,snapshot,binding,registry,profile,review,selection,prompt,extensions,..}=review;
+        let MainSessionReview{project,snapshot,binding,registry,profile,review,selection,prompt,extensions,xml,..}=review;
         let live=Arc::new(AtomicBool::new(true));
         let (send,receiver)=mpsc::sync_channel::<Request>(MAX_QUEUE);
-        let native=if selection.enabled(){
+        let defs=selection.definitions_for(xml);
+        let surface=if selection.enabled(){Some(crate::lazy_transport::LazyTransport::new(uuid::Uuid::parse_str(&snapshot.id)?,Some(uuid::Uuid::parse_str(review.conversation_id())?),&defs,Some(extensions))?)}else{None};
+        let native=if let Some(surface)=surface.as_ref().filter(|_|!xml){
             let alive=live.clone();
-            let defs=selection.definitions();
-            let surface=crate::lazy_transport::LazyTransport::new(uuid::Uuid::parse_str(&snapshot.id)?,Some(uuid::Uuid::parse_str(review.conversation_id())?),&defs,Some(extensions))?;
             Some(surface.native(AcpNativeTools::new_invocation_guarded(defs,move|name,args,guard,invocation|{
                 let op=parse(selection,name,args)?;
                 if !alive.load(Ordering::Acquire)||!guard(){return Err(native_research_denied());}
                 let (tx,rx)=mpsc::sync_channel(1);
-                send.try_send(Request{operation:op,invocation,guard:guard.clone(),reply:tx}).map_err(|_|native_research_denied())?;
+                send.try_send(Request{operation:op,invocation:ControlInvocation::Native(invocation),guard:guard.clone(),reply:tx}).map_err(|_|native_research_denied())?;
                 loop {
                     match rx.recv_timeout(Duration::from_millis(50)){
                         Ok(result)=>return result,
@@ -240,16 +282,22 @@ impl MainCoordinatorSession{
                 }
             })?)?)
         }else{None};
+        let xml_surface=if xml{surface}else{None};
         let p=project.clone();let snap=snapshot.clone();let role=binding.clone();let saved=profile.clone();let reg=registry.clone();let alive=live.clone();
         let authority:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||alive.load(Ordering::Acquire)&&p.is_agent_binding_current(&snap.id,snap.generation,&role)
                 &&AgentRegistry::load(&reg).is_ok_and(|r|r.profiles.iter().any(|v|v==&saved)));
         let setup_authority=authority.clone();
-        let setup=AcpSessionSetup::new(native,Some(prompt))?.for_project(&snapshot.id,snapshot.generation)?
+        let mut setup=AcpSessionSetup::new(native,Some(prompt))?.for_project(&snapshot.id,snapshot.generation)?
             .with_session_authority_guard(move||setup_authority());
+        if let Some(surface)=&xml_surface{
+            let names=surface.xml_names();
+            ensure!(names.len()==selection.definitions_for(true).len()+1,"Reviewed XML Coordinator catalogue unavailable");
+            setup=setup.with_xml_loop(&names,false)?.with_xml_lazy(surface.clone())?.with_xml_main_coordinator(review.conversation_id())?;
+        }
         let (id,launch)=AgentRegistry::with_reviewed_profiles(&registry,std::slice::from_ref(&profile),||{
             store.reserve_main_coordinator(&project,review,true,&||live.load(Ordering::Acquire))
         })?;
-        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None,reclaim_enabled:selection.delegate};
+        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None,reclaim_enabled:selection.delegate&&!xml,xml_surface,selection};
         let choices=this.profile.config_choices.iter().map(|c|c.acp()).collect();
         if let Err(e)=sessions.open_new_with_setup(id,launch,choices,setup,true,|_|None){
             this.live.store(false,Ordering::Release);this.closing=true;
@@ -272,10 +320,20 @@ impl MainCoordinatorSession{
     pub fn finished(&self)->bool{self.finished}
     pub(crate) fn closing(&self)->bool{self.closing}
     pub(crate) fn connection_failure(&self)->Option<litshop_plugins::acp::AcpConnectFailure>{self.connection_failure}
-    /// Current native actor proof for terminal-task reclaim. A durable
-    /// RecordedActive row alone is not proof the process is alive.
+    /// Group run authority and terminal-task reclaim are distinct owner
+    /// capabilities. XML graph/delegation does not silently enable reclaim.
+    pub(crate) fn live_delegation_actor(&self,sessions:&SessionManager)->Result<CoordinatorActor>{
+        ensure!(self.selection.delegate,"Coordinator delegation workflow not reviewed");
+        self.live_main_actor(sessions)
+    }
     pub(crate) fn live_reclaim_actor(&self,sessions:&SessionManager)->Result<CoordinatorActor>{
-        ensure!(self.reclaim_enabled&&!self.closing&&!self.finished&&self.current(),"Coordinator reclaim workflow not reviewed or no longer live");
+        ensure!(self.reclaim_enabled,"Coordinator reclaim workflow not reviewed");
+        self.live_main_actor(sessions)
+    }
+    /// Exact live actor proof. A durable RecordedActive row alone cannot
+    /// establish that the selected provider process is still available.
+    fn live_main_actor(&self,sessions:&SessionManager)->Result<CoordinatorActor>{
+        ensure!(!self.closing&&!self.finished&&self.current(),"Coordinator workflow no longer live");
         let actor=self.actor.as_ref().context("Coordinator actor not admitted")?;
         let status=sessions.project_main_status(&self.id,&self.snapshot.id,self.snapshot.generation)
             .context("Exact live Coordinator ACP unavailable")?;
@@ -329,8 +387,9 @@ impl MainCoordinatorSession{
                 Err(e)=>{self.close(sessions)?;return Err(e)}
             }
         }
+        if self.xml_surface.is_some(){return self.poll_xml(store,sessions,&status);}
         let req=match self.receiver.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return Ok(false),Err(mpsc::TryRecvError::Disconnected)=>return Ok(false)};
-        let result=self.execute(store,&status,&req,&sessions.result_guard());
+        let result=self.execute(store,&status,&req.operation,&req.invocation,&req.guard,&sessions.result_guard());
         #[cfg(test)]
         if std::env::var_os("LITSHOP_COORDINATOR_FIXTURE_ROOT").is_some()&&matches!(&req.operation,Operation::GraphInspect(_)|Operation::GraphPropose(_)){
             if let Err(error)=&result{eprintln!("controlled graph fixture host diagnostic: {error:#}");}
@@ -341,22 +400,69 @@ impl MainCoordinatorSession{
         if store.healthy().is_err(){self.close(sessions)?;return store.healthy().map(|_|false)}
         Ok(changed)
     }
-    fn execute(&mut self,store:&mut StudyStore,status:&SessionStatus,req:&Request,result_guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<Value>{
+    fn poll_xml(&mut self,store:&mut StudyStore,sessions:&mut SessionManager,status:&SessionStatus)->Result<bool>{
+        if status.phase!=SessionPhase::Ready||self.actor.is_none(){return Ok(false)}
+        let Some(turn)=status.completed_turn else{return Ok(false)};
+        let Some(call)=sessions.xml_pending_call(&self.id,turn) else{
+            // A guarded/withheld argument is intentionally not returned by
+            // xml_pending_call. Resolve only this exact pending review as
+            // denied; do not wait indefinitely or inspect the raw frame.
+            if sessions.logical_terminal(&self.id).is_none()&&sessions.xml_withhold(&self.id,turn).is_ok(){return Ok(true)}
+            return Ok(false)
+        };
+        let surface=self.xml_surface.clone().context("XML Coordinator catalogue unavailable")?;
+        // Only SessionManager can claim the exact pending XML frame. The
+        // returned permit is bound to this physical turn and cannot replay.
+        let execution=match sessions.xml_authorize_tool(&self.id,&call){
+            Ok(execution)=>execution,
+            Err(_)=>{self.close(sessions)?;return Ok(true)}
+        };
+        let permit=execution.guard();
+        let live=permit.clone();
+        let guard:OwnedTurnGuard=Arc::new(move||live.guard_current());
+        let invocation=match ControlInvocation::claimed_xml(permit,&call){
+            Ok(invocation)=>invocation,
+            Err(_)=>{drop(execution);self.close(sessions)?;return Ok(true)}
+        };
+        let result_guard=sessions.result_guard();
+        let result=surface.xml_call(&call.name,&call.arguments,||guard(),||{
+            let operation=parse(self.selection,&call.name,&call.arguments)?;
+            self.execute(store,status,&operation,&invocation,&guard,&result_guard)
+        });
+        let tool_result=match result{
+            Ok(value)=>ToolResult::Returned(value),
+            Err(e) if litshop_plugins::acp::is_definite_precommit_denial(&e)=>ToolResult::Denied,
+            Err(_)=>ToolResult::Uncertain,
+        };
+        let uncertain=matches!(&tool_result,ToolResult::Uncertain);
+        match execution.finish(tool_result){
+            Ok(Some(wire))=>{
+                // A committed effect must not be sent twice if disclosure or
+                // the continuation admission is revoked after execution.
+                if !self.current()||sessions.send_xml_continuation(&self.id,turn,&wire,"Reviewed Coordinator tool result".into(),true).is_err(){
+                    self.close(sessions)?;
+                }
+            },
+            Ok(None)=>{},
+            Err(_) => {self.close(sessions)?;}
+        }
+        if uncertain{self.close(sessions)?;}
+        if store.healthy().is_err(){self.close(sessions)?;return store.healthy().map(|_|false)}
+        Ok(true)
+    }
+    fn execute(&mut self,store:&mut StudyStore,status:&SessionStatus,operation:&Operation,invocation:&ControlInvocation,turn_guard:&OwnedTurnGuard,result_guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<Value>{
         let actor=self.actor.as_ref().context("Main Coordinator not activated")?;
-        if status.phase!=SessionPhase::Running||status.session_epoch!=actor.session_epoch||req.invocation.session_epoch()!=actor.session_epoch
-            ||status.active_turn!=Some(req.invocation.turn())||!self.current()||!(req.guard)(){return Err(native_research_denied());}
+        if !invocation.matches_status(status)||status.session_epoch!=actor.session_epoch||invocation.session_epoch()!=actor.session_epoch
+            ||!self.current()||!turn_guard(){return Err(native_research_denied());}
         let main=store.coordinator_progress()?.context("No exact Coordinator")?;
         if main.actor.as_ref()!=Some(actor)||main.phase!=CoordinatorPhase::RecordedActive{return Err(native_research_denied())}
         let registry=AgentRegistry::load(&self.registry)?;
-        let source=||CoordinatorControl{actor:actor.clone(),turn:req.invocation.turn(),request_id:new_id(),native:Some(CoordinatorNativeReceipt{
-            logical_id:req.invocation.logical_id().into(),permit_sequence:req.invocation.permit_sequence(),
-            call_sha256:format!("{:x}",Sha256::digest(req.invocation.call_id().as_bytes())),
-        })};
-        let guard=||self.live.load(Ordering::Acquire)&&(req.guard)();
+        let source=||invocation.source(actor);
+        let guard=||self.live.load(Ordering::Acquire)&&turn_guard();
         let expected=|v:u64|if v==main.revision{Ok(())}else{Err(native_research_denied())};
         // No prompts, absolute roots, arbitrary evidence or live profile
         // credentials are returned to the model.
-        if matches!(&req.operation,Operation::Read){
+        if matches!(operation,Operation::Read){
             let snap=store.snapshot()?;
             let tasks=snap.tasks.iter().take(32).map(|t|json!({"id":t.id,"title":t.title,"status":t.status,"revision":t.revision})).collect::<Vec<_>>();
             let routes=self.project.role_routing()?;
@@ -366,7 +472,7 @@ impl MainCoordinatorSession{
             return Ok(json!({"main_revision":main.revision,"schedule_revision":snap.revision,"graph_revision":graph_revision,"title":main.title.as_ref().map(|t|&t.value),"summary":main.summary.as_ref().map(|t|&t.value),
                 "items":main.checklist.values().collect::<Vec<_>>(),"tasks":tasks,"task_count":snap.tasks.len(),"candidates":roles,"data_is_untrusted":true}))
         }
-        if let Operation::ReclaimList(i)=&req.operation{
+        if let Operation::ReclaimList(i)=operation{
             let (requests,next_after)=store.pending_reclaims_for_actor(&self.project,&self.snapshot,actor,i.after,i.limit,result_guard,&guard)
                 .map_err(|_|native_research_denied())?;
             return Ok(json!({"main_revision":main.revision,"requests":requests,"next_after":next_after,"data_is_untrusted":true}))
@@ -374,7 +480,7 @@ impl MainCoordinatorSession{
         let routes=self.project.role_routing()?;
         let mut profiles=vec![self.profile.clone()];
         let mut candidate=None;
-        if let Operation::Delegate(TodoInvocation::Delegate{expected_schedule,candidate_id,..})=&req.operation{
+        if let Operation::Delegate(TodoInvocation::Delegate{expected_schedule,candidate_id,..})=operation{
             if store.snapshot()?.revision!=*expected_schedule{return Err(native_research_denied())}
             let ticket=self.candidate_pool.as_ref().filter(|pool|pool.revision()==routes.revision)
                 .and_then(|pool|pool.resolve(candidate_id)).ok_or_else(native_research_denied)?;
@@ -384,7 +490,7 @@ impl MainCoordinatorSession{
             profiles.push(p.clone());candidate=Some((b,p));
         }
         AgentRegistry::with_reviewed_profiles(&self.registry,&profiles,||{
-            let result=match &req.operation{
+            let result=match operation{
                 Operation::Title(i)=>{expected(i.expected_main_revision)?;if main.title.is_some(){return Err(native_research_denied())}
                     store.commit_main_metadata(&self.project,&self.snapshot,main.revision,source(),true,i.title.clone(),&guard)?;json!({"recorded":true})},
                 Operation::Summary(i)=>{expected(i.expected_main_revision)?;store.commit_main_metadata(&self.project,&self.snapshot,main.revision,source(),false,i.summary.clone(),&guard)?;json!({"recorded":true})},
@@ -408,7 +514,7 @@ impl MainCoordinatorSession{
                     // the admitted provider turn alive for a valid proposal.
                     let graph=crate::prompt_framework::PromptGraphRegistry::inspect_revision(&self.project,&self.snapshot,i.revision,result_guard)
                         .map_err(|_|native_research_denied())?;
-                    ensure!(guard(),"Graph inspection revoked");
+                    if !guard(){return Err(native_research_denied())}
                     json!({"graph":graph,"data_is_untrusted":true})
                 },
                 Operation::GraphPropose(i)=>{
@@ -428,8 +534,13 @@ impl MainCoordinatorSession{
                         },
                         GraphAutoOutcome::Unresolved|GraphAutoOutcome::Applied(GraphProposalApplyOutcome::Rejected)=>{
                             reply["status"]=json!("review_or_commit_unresolved");reply["committed"]=Value::Null;
+                            reply["resolution"]=json!("Inspect current graph revision and owner proposal state; do not blindly repeat.");
                         },
                     }
+                    // Report the actually recorded current proposal revision,
+                    // never the superseded proposal-create revision as a
+                    // decision receipt.
+                    reply["proposal_revision"]=json!(store.graph_proposal_revision(&proposal.id).ok().flatten());
                     reply
                 },
                 Operation::ProposeResult(proposal)=>{
@@ -462,6 +573,231 @@ pub(crate) mod tests{
     use super::*;
     use litshop_plugins::agent_profiles::{ResearchAccess,ResearchTransport};
     use std::thread;
+    #[test]
+    fn coordinator_transport_and_graph_input_never_derive_actor_from_model(){
+        assert!(!coordinator_xml_transport(&ResearchTransport::Native));
+        assert!(!coordinator_xml_transport(&ResearchTransport::Both));
+        assert!(coordinator_xml_transport(&ResearchTransport::Xml));
+        let selection=MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:true};
+        assert_eq!(selection.definitions_for(false),selection.definitions());
+        let xml=selection.definitions_for(true);
+        let names=xml.iter().filter_map(|d|d["name"].as_str()).collect::<BTreeSet<_>>();
+        assert!(names.contains(PROPOSE_GRAPH)&&names.contains(INSPECT_GRAPH)&&names.contains(todo_wire::DELEGATE));
+        assert!(!names.contains(LIST_RECLAIMS)&&!names.contains(DECIDE_RECLAIM)&&!names.contains(crate::research_result_tools::PROPOSE_TOOL));
+        assert!(names.iter().all(|name|litshop_plugins::research_xml::is_xml_research_tool(name)));
+        let serialized=serde_json::to_string(&xml).unwrap();
+        assert!(!serialized.contains("scope_revision")&&!serialized.contains("allowed_binding_ids")&&!serialized.contains("permit_sequence"));
+        let id=new_id();
+        let exact=json!({"expected_main_revision":1,"request":{"base_revision":0,"edits":[{"operation":"include_task","task_id":id}],"pin_task_ids":[id]}});
+        assert!(matches!(parse(selection,PROPOSE_GRAPH,&exact),Ok(Operation::GraphPropose(_))));
+        for key in ["actor","native_origin","xml_origin","permit_sequence","scope_revision","coordinator_epoch"]{
+            let mut forged=exact.clone();forged[key]=json!("model-authored");
+            let denial=parse(selection,PROPOSE_GRAPH,&forged).err().expect("forged effect origin");
+            assert!(litshop_plugins::acp::is_definite_precommit_denial(&denial));
+        }
+        let mut forged=exact.clone();forged["request"]["edits"][0]["binding_id"]=json!(new_id());
+        assert!(parse(selection,PROPOSE_GRAPH,&forged).is_err());
+        let override_args=json!({"expected_main_revision":1,"request":{"base_revision":1,"edits":[{"operation":"set_role_prompt_override","task_id":id,"text":"Exact role prose only"}],"pin_task_ids":[id]}});
+        assert!(matches!(parse(selection,PROPOSE_GRAPH,&override_args),Ok(Operation::GraphPropose(_))));
+    }
+    pub(crate) const XML_GRAPH_PEER:&str=r#"
+import json,sys,xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
+session='synthetic-xml-coordinator'
+stage=''
+counter=0
+tasks={}
+candidates={}
+graph_revision=0
+main_revision=0
+schedule_revision=0
+def emit(v): print(json.dumps(v,ensure_ascii=False),flush=True)
+def tool(name,args,next_stage):
+    global stage,counter
+    stage=next_stage;counter+=1
+    return '<tool_call name="'+name+'" id="x-'+str(counter)+'"><arguments>'+escape(json.dumps(args,separators=(',',':')),{"\"":"&quot;","'":"&apos;"})+'</arguments></tool_call>'
+def delegate(role,title,deps,next_stage):
+    return tool('delegate_study_task',{'expected_schedule_revision':schedule_revision,'title':title,'prompt':'Synthetic research graph task','dependencies':deps,'candidate_id':candidates[role]},next_stage)
+def propose(edits,pins,base,expected,next_stage):
+    return tool('propose_prompt_graph',{'expected_main_revision':expected,'request':{'base_revision':base,'edits':edits,'pin_task_ids':pins}},next_stage)
+for line in sys.stdin:
+    v=json.loads(line);m=v.get('method');p=v.get('params',{});i=v.get('id')
+    if m=='initialize':
+        r={'protocolVersion':1,'agentCapabilities':{'sessionCapabilities':{'systemPrompt':{}}},'authMethods':[]}
+    elif m=='session/new':
+        assert not p.get('mcpServers')
+        assert 'litshop.researchTools' not in p.get('_meta',{})
+        prompt=p['systemPrompt']['content'][0]['text']
+        assert 'XML research tool mode' in prompt and 'propose_prompt_graph' in prompt
+        assert 'list_task_reclaims' not in prompt and 'prepare_research_result' not in prompt
+        r={'sessionId':session}
+    elif m=='session/prompt':
+        text=p['prompt'][-1]['text']
+        if text=='Inspect missing':
+            reply=tool('load',{'name':'inspect_prompt_graph'},'missing-load')
+        elif text=='Build XML graph':
+            reply=tool('load',{'name':'read_coordinator_progress'},'load-read')
+        elif text in ('XML outside','XML revoked','XML stale','XML stale base'):
+            reply=tool('read_coordinator_progress',{},text)
+        elif text.startswith('<tool_result '):
+            frame=ET.fromstring(text);name=frame.attrib['name'];data=json.loads(frame.find('untrusted_json').text)
+            if stage=='missing-load':
+                assert name=='load';reply=tool('inspect_prompt_graph',{'revision':1},'missing-inspect')
+            elif stage=='load-read':
+                reply=tool('read_coordinator_progress',{},'read')
+            elif stage=='read':
+                assert data['tasks']==[] and data['graph_revision']==0
+                candidates={x['role']:x['candidate_id'] for x in data['candidates']}
+                schedule_revision=data['schedule_revision']
+                reply=tool('load',{'name':'delegate_study_task'},'load-delegate')
+            elif stage=='load-delegate':
+                reply=delegate('executor','XML source',[],'delegate-source')
+            elif stage=='delegate-source':
+                assert data['status']=='pending' and not data['dispatched']
+                tasks['source']=data['task_id'];schedule_revision=data['schedule_revision']
+                reply=delegate('verifier','XML receiver',[tasks['source']],'delegate-target')
+            elif stage=='delegate-target':
+                tasks['target']=data['task_id'];schedule_revision=data['schedule_revision']
+                reply=delegate('reviewer','XML excluded',[],'delegate-outside')
+            elif stage=='delegate-outside':
+                tasks['outside']=data['task_id'];main_revision=data['main_revision']
+                reply=tool('load',{'name':'propose_prompt_graph'},'load-propose')
+            elif stage=='load-propose':
+                src=tasks['source'];dst=tasks['target']
+                reply=propose([{'operation':'include_task','task_id':src},{'operation':'include_task','task_id':dst},
+                    {'operation':'declare_output','task_id':src,'port_id':'result_ready','kind':'result'},
+                    {'operation':'declare_input','task_id':dst,'slot_id':'result_data','kind':'result'},
+                    {'operation':'link','source_task':src,'output_port':'result_ready','target_task':dst,'input_slot':'result_data'},
+                    {'operation':'set_role_prompt_override','task_id':src,'text':'XML_ROLE_TEMPLATE_REPLACEMENT Analyze actual assigned evidence.'},
+                    {'operation':'set_task_rules','task_id':src,'rules':['XML_GRAPH_SCOPED_RULE Report exact original sources.']}],
+                    [src,dst],0,main_revision,'proposed')
+            elif stage=='proposed':
+                assert data['status']=='applied' and data['committed'] is True and data['graph_revision']==1 and len(data['pinned_tasks'])==2,data
+                reply=tool('load',{'name':'inspect_prompt_graph'},'load-post-inspect')
+            elif stage=='load-post-inspect':
+                reply=tool('inspect_prompt_graph',{'revision':1},'inspected')
+            elif stage=='inspected':
+                graph=data['graph'];assert graph['revision']==1 and len(graph['links'])==1 and len(graph['tasks'])==2
+                src=next(x for x in graph['tasks'] if x['task_id']==tasks['source'])
+                assert src['role_overridden'] is True and src['coordinator_rule_count']==1
+                reply='XML graph applied';stage=''
+            elif stage=='XML outside':
+                assert data['graph_revision']==1
+                reply=propose([{'operation':'include_task','task_id':tasks['outside']}],[tasks['outside']],1,data['main_revision'],'outside-proposed')
+            elif stage=='XML revoked':
+                reply=propose([{'operation':'set_task_rules','task_id':tasks['source'],'rules':['Revoked scope must not commit.']},
+                    {'operation':'set_role_prompt_override','task_id':tasks['source'],'text':'REVOKED_ROLE Must not replace approved role.'}],[tasks['source']],1,data['main_revision'],'revoked-proposed')
+            elif stage=='XML stale':
+                reply=propose([{'operation':'set_task_rules','task_id':tasks['source'],'rules':['Stale proposal must not commit.']}],[tasks['source']],1,data['main_revision']-1,'stale-proposed')
+            elif stage=='XML stale base':
+                reply=propose([{'operation':'set_task_rules','task_id':tasks['source'],'rules':['Stale base must not commit.']}],[tasks['source']],0,data['main_revision'],'stale-base-proposed')
+            elif stage in ('outside-proposed','revoked-proposed'):
+                assert data['status']=='pending_owner_review' and data['committed'] is False,data
+                reply='XML graph pending';stage=''
+            else: raise ValueError('unexpected XML result stage')
+        else: raise ValueError('unexpected user prompt')
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':session,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':reply}}}})
+        r={'stopReason':'end_turn'}
+    elif m=='session/close':r={}
+    else:raise ValueError(m)
+    if i is not None:emit({'jsonrpc':'2.0','id':i,'result':r})
+"#;
+    #[test]
+    #[ignore="actual controlled local Python XML ACP peer; run with isolated XDG_CONFIG_HOME"]
+    fn actual_xml_coordinator_graph_claimed_permits_scope_and_revocation()->Result<()>{
+        use litshop_plugins::agent_loop::TerminalReason;
+        use crate::prompt_framework::PromptGraphRegistry;
+        let temp=tempfile::tempdir()?;let root=temp.path();
+        let library=root.join("library");drop(litshop_core::Library::open(&library)?);
+        let project=StudyProject::create(&root.join("studies"),&library,"XML Coordinator fixture","")?;
+        let schedule=project.root().join("schedule");fs::create_dir(&schedule)?;
+        let mut store=StudyStore::create(&schedule,"XML Coordinator fixture","")?;
+        let script=root.join("xml-peer.py");fs::write(&script,XML_GRAPH_PEER)?;
+        let python=PathBuf::from("/usr/bin/python3").canonicalize()?;
+        let mut main=AgentProfile::new("Controlled XML Coordinator".into(),python.clone())?;
+        main.args=vec![script.to_str().unwrap().into()];main.timeout_seconds=10;
+        main.research_access=ResearchAccess::ReadWrite;main.research_transport=ResearchTransport::Xml;
+        main.research_tools=Some(BTreeSet::from([todo_wire::DELEGATE.to_owned()]));
+        let config=root.join("registry.json");let mut registry=AgentRegistry::load(&config)?;
+        registry.insert(main.clone())?;
+        let initial=project.snapshot()?;
+        let mut snapshot=project.declare_agent(initial.generation,StudyAgentRole::Coordinator,"XML Coordinator",&main.id,&main.name)?;
+        for role in [StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Reviewer]{
+            let child=AgentProfile::new(format!("Synthetic XML {role:?} never launched"),python.clone())?;
+            registry.insert(child.clone())?;
+            snapshot=project.declare_agent(snapshot.generation,role,&format!("{role:?}"),&child.id,&child.name)?;
+        }
+        registry.save(&config)?;
+        let binding=snapshot.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
+        let allow=GraphControlSelection{coordinator_binding_id:binding.id.clone(),
+            child_binding_ids:snapshot.agent_bindings.iter().filter(|b|matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Verifier)).map(|b|b.id.clone()).collect(),
+            topology:true,task_rules:true,role_template:true,max_pins:4};
+        let review=store.review_graph_control_scope(&project,&snapshot,None,Some(allow))?;
+        let scope=store.apply_graph_control_scope(&project,review,true,&||true)?;
+        let selection=MainWorkflowSelection{metadata:true,checklist:false,delegate:true,result_proposal:false};
+        let review=MainSessionReview::prepare(&store,&project,&snapshot,&config,&binding.id,selection)?;
+        assert!(review.uses_xml());
+        let offered=review.tools();assert!(offered.iter().any(|t|t["name"]==PROPOSE_GRAPH));
+        assert!(!offered.iter().any(|t|matches!(t["name"].as_str(),Some(LIST_RECLAIMS|DECIDE_RECLAIM|crate::research_result_tools::PROPOSE_TOOL))));
+        assert!(MainSessionReview::prepare(&store,&project,&snapshot,&config,&binding.id,MainWorkflowSelection{result_proposal:true,..selection}).is_err());
+        let mut sessions=SessionManager::new();
+        let mut actor=MainCoordinatorSession::start(&mut store,&mut sessions,review,true)?;
+        until(&mut actor,&mut store,&mut sessions,|a,_|a.actor.is_some())?;
+        assert!(actor.live_reclaim_actor(&sessions).is_err(),"XML reclaim must not be advertised");
+        actor.send(&sessions,"Inspect missing".into(),true)?;
+        until(&mut actor,&mut store,&mut sessions,|a,s|s.logical_terminal(a.id()).is_some_and(|r|r.reason==TerminalReason::Denied))?;
+        let old=litshop_plugins::research_xml::XmlToolCall{name:INSPECT_GRAPH.into(),id:"x-2".into(),arguments:json!({"revision":1})};
+        assert!(sessions.xml_authorize_tool(actor.id(),&old).is_err(),"Consumed old XML permit cannot be claimed again");
+        assert_eq!(PromptGraphRegistry::latest_revision(&project,&snapshot)?,0);
+        let send=|actor:&mut MainCoordinatorSession,store:&mut StudyStore,sessions:&mut SessionManager,text:&str,expected:&str|->Result<()>{
+            let initial=actor.send(sessions,text.into(),true)?;
+            until(actor,store,sessions,|a,s|s.logical_terminal(a.id()).is_some_and(|r|r.final_turn.is_some_and(|t|t>=initial)&&r.reason==TerminalReason::Completed))?;
+            assert_eq!(sessions.last_turn(actor.id()).unwrap().result.text,expected);Ok(())
+        };
+        send(&mut actor,&mut store,&mut sessions,"Build XML graph","XML graph applied")?;
+        assert_eq!(PromptGraphRegistry::latest_revision(&project,&snapshot)?,1);
+        let tasks=store.snapshot()?.tasks;assert_eq!(tasks.len(),3);
+        assert!(tasks.iter().all(|t|t.status==TaskStatus::Pending&&t.active_run.is_none()));
+        let source=tasks.iter().find(|t|t.title=="XML source").unwrap();
+        let target=tasks.iter().find(|t|t.title=="XML receiver").unwrap();
+        let outside=tasks.iter().find(|t|t.title=="XML excluded").unwrap();
+        assert_eq!(store.task_graph_pin(&source.id)?.unwrap().graph.revision,1);
+        assert_eq!(store.task_graph_pin(&target.id)?.unwrap().graph.revision,1);
+        assert!(store.task_graph_pin(&outside.id)?.is_none());
+        let guard=sessions.result_guard();
+        let proposals=store.graph_proposals(&project,&snapshot,0,16,&guard,&||true)?;
+        assert_eq!(proposals.len(),1);
+        assert!(proposals[0].native_origin.is_none()&&proposals[0].xml_origin.is_some());
+        assert!(matches!(&proposals[0].state,GraphProposalState::Applied{scope_revision:Some(revision),pins_complete:true,..} if *revision==scope.revision));
+        let main=store.coordinator_progress()?.unwrap();assert_eq!(main.delegations.len(),3);
+        assert!(main.delegations.values().all(|d|d.origin.xml.is_some()&&d.origin.native.is_none()));
+        send(&mut actor,&mut store,&mut sessions,"XML outside","XML graph pending")?;
+        for text in ["XML stale","XML stale base"]{
+            let turn=actor.send(&sessions,text.into(),true)?;
+            until(&mut actor,&mut store,&mut sessions,|a,s|s.logical_terminal(a.id()).is_some_and(|r|r.final_turn.is_some_and(|t|t>=turn)&&r.reason==TerminalReason::Denied))?;
+        }
+        let revoke=store.review_graph_control_scope(&project,&snapshot,Some(scope.revision),None)?;
+        store.apply_graph_control_scope(&project,revoke,true,&||true)?;
+        send(&mut actor,&mut store,&mut sessions,"XML revoked","XML graph pending")?;
+        assert_eq!(PromptGraphRegistry::latest_revision(&project,&snapshot)?,1);
+        let proposals=store.graph_proposals(&project,&snapshot,0,16,&guard,&||true)?;
+        assert_eq!(proposals.len(),3);
+        assert!(proposals[1..].iter().all(|p|p.state==GraphProposalState::Pending&&p.xml_origin.is_some()));
+        assert!(store.task_graph_pin(&outside.id)?.is_none());
+        let frozen=PromptGraphRegistry::load_task(&project,&snapshot,&store,1,&source.id,&guard)?;
+        assert_eq!(frozen.contract().role_prompt_override.as_deref(),Some("XML_ROLE_TEMPLATE_REPLACEMENT Analyze actual assigned evidence."));
+        assert_eq!(frozen.contract().coordinator_rules,vec!["XML_GRAPH_SCOPED_RULE Report exact original sources.".to_owned()]);
+        assert!(frozen.contract().rules.task.is_empty()); // owner rule layer untouched
+        let fragment=frozen.prompt_fragment()?;
+        assert!(fragment.contains("XML_ROLE_TEMPLATE_REPLACEMENT")&&fragment.contains("XML_GRAPH_SCOPED_RULE")&&!fragment.contains("REVOKED_ROLE"));
+        actor.close(&sessions)?;until(&mut actor,&mut store,&mut sessions,|a,_|a.finished())?;
+        assert!(sessions.status(actor.id()).is_none());
+        drop(actor);drop(store);let store=StudyStore::open(&schedule)?;
+        assert_eq!(store.graph_proposals(&project,&snapshot,0,16,&guard,&||true)?.len(),3);
+        assert!(!store.graph_control_scope_active(&project,&snapshot)?);
+        Ok(())
+    }
+
     pub(crate) const PEER:&str=r#"
 import json,sys,os
 session='synthetic-main-coordinator'

@@ -25,6 +25,12 @@ pub struct CoordinatorActor {
 pub struct CoordinatorNativeReceipt {
     pub logical_id:String,pub permit_sequence:u64,pub call_sha256:String,
 }
+/// Exact claimed XML effect receipt from SessionManager's logical loop.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatorXmlReceipt{
+    pub logical_id:String,pub permit_sequence:u64,pub call_sha256:String,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinatorControl {
@@ -32,6 +38,8 @@ pub struct CoordinatorControl {
     pub actor:CoordinatorActor,pub turn:u64,pub request_id:String,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub native:Option<CoordinatorNativeReceipt>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub xml:Option<CoordinatorXmlReceipt>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +87,7 @@ pub(super) struct CoordinatorProjection {
     pub(super) main:Option<CoordinatorProgress>,
     epochs:BTreeSet<String>, requests:BTreeSet<(String,String)>,
     native_requests:BTreeSet<(String,String,u64,u64,String)>,
+    xml_requests:BTreeSet<(String,String,u64,u64,String)>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
@@ -106,11 +115,18 @@ impl CoordinatorProjection {
         let m=self.exact(expected)?;
         ensure!(m.phase==CoordinatorPhase::RecordedActive&&m.actor.as_ref()==Some(&source.actor)
             &&source.turn>0&&valid_id(&source.request_id),"Stale Coordinator actor or control");
+        ensure!(!(source.native.is_some()&&source.xml.is_some()),"Coordinator control cannot combine two transport receipts");
         if let Some(n)=&source.native{
             ensure!(valid_id(&n.logical_id)&&n.permit_sequence>0&&n.call_sha256.len()==64&&n.call_sha256.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
                 "Invalid accepted native Coordinator receipt");
             ensure!(self.native_requests.insert((source.actor.session_epoch.clone(),n.logical_id.clone(),source.turn,n.permit_sequence,n.call_sha256.clone())),
                 "Accepted native Coordinator receipt already used");
+        }
+        if let Some(x)=&source.xml{
+            ensure!(valid_id(&x.logical_id)&&x.permit_sequence>0&&x.call_sha256.len()==64&&x.call_sha256.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
+                "Invalid claimed XML Coordinator receipt");
+            ensure!(self.xml_requests.insert((source.actor.session_epoch.clone(),x.logical_id.clone(),source.turn,x.permit_sequence,x.call_sha256.clone())),
+                "Claimed XML Coordinator receipt already used");
         }
         ensure!(self.requests.insert((source.actor.session_epoch.clone(),source.request_id.clone())),
             "Coordinator control receipt already used");
@@ -417,6 +433,32 @@ mod tests{
     fn agent(project:&str)->AttemptAgentReceipt{AttemptAgentReceipt{prompt_graph:None, profile_id:"coordinator".into(),profile_revision:1,profile_name:"Synthetic coordinator".into(),
         executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:Some(AttemptRoleReceipt{project_id:project.into(),project_generation:1,binding_id:new_id(),binding_revision:1,role:StudyAgentRole::Coordinator,name:"Coordinator".into()})}}
     #[test]
+    fn xml_coordinator_receipt_is_distinct_single_use_and_replayed_as_history()->Result<()>{
+        // Real SQLite reducer only. An actual claimed permit is produced in
+        // the controlled XML ACP transport fixture, not by this reducer test.
+        let temp=tempfile::tempdir()?;let project=new_id();let chat=new_id();let a=agent(&project);
+        let mut store=StudyStore::create(temp.path(),"Study","")?;
+        store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Reserve{project:project.clone(),conversation:chat.clone(),expected:None,agent:a.clone(),auxiliary_fingerprint:None}}])?;
+        let actor=CoordinatorActor{project_id:project,project_generation:1,conversation_id:chat,session_epoch:new_id(),agent:a};
+        let main=store.coordinator_progress()?.unwrap();
+        store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Activate{expected:main.revision,actor:actor.clone()}}])?;
+        let receipt=CoordinatorXmlReceipt{logical_id:new_id(),permit_sequence:2,call_sha256:"a".repeat(64)};
+        let source=CoordinatorControl{actor,turn:1,request_id:new_id(),native:None,xml:Some(receipt.clone())};
+        let main=store.coordinator_progress()?.unwrap();
+        store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Title{expected:main.revision,source:source.clone(),value:"XML Coordinator".into()}}])?;
+        let mut stale=source.clone();stale.request_id=new_id();
+        let main=store.coordinator_progress()?.unwrap();
+        assert!(store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Summary{expected:main.revision,source:stale,value:"Replay".into()}}]).is_err());
+        let mut mixed=source.clone();mixed.request_id=new_id();mixed.xml.as_mut().unwrap().permit_sequence=3;
+        mixed.native=Some(CoordinatorNativeReceipt{logical_id:new_id(),permit_sequence:3,call_sha256:"b".repeat(64)});
+        assert!(store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Summary{expected:main.revision,source:mixed,value:"Mixed proof".into()}}]).is_err());
+        assert!(store.coordinator_progress()?.unwrap().summary.is_none());
+        drop(store);
+        let replayed=StudyStore::open(temp.path())?.coordinator_progress()?.unwrap();
+        let origin=replayed.title.unwrap().source;
+        assert_eq!(origin.xml,Some(receipt));assert!(origin.native.is_none());Ok(())
+    }
+    #[test]
     fn main_reservation_unique_and_recovered_with_no_dummy_child()->Result<()>{
         let d=tempfile::tempdir()?;let project=new_id();let chat=new_id();let a=agent(&project);
         let mut store=StudyStore::create(d.path(),"Study","")?;
@@ -438,7 +480,7 @@ mod tests{
         let actor=CoordinatorActor{project_id:project,project_generation:1,conversation_id:chat,session_epoch:new_id(),agent:a};
         let m=s.coordinator_progress()?.unwrap();
         s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Activate{expected:m.revision,actor:actor.clone()}}])?;
-        let source=||CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None};
+        let source=||CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None,xml:None};
         let item=new_id();let m=s.coordinator_progress()?.unwrap();
         s.append(vec![Action::Coordinator{operation:CoordinatorEvent::TodoAdd{expected:m.revision,source:source(),id:item.clone(),title:"检测".into()}}])?;
         let first_revision=s.coordinator_progress()?.unwrap().checklist[&item].revision;
@@ -464,7 +506,7 @@ mod tests{
         s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Reserve{project:project.clone(),conversation:chat.clone(),expected:None,agent:a.clone(),auxiliary_fingerprint:None}}])?;
         let actor=CoordinatorActor{project_id:project,project_generation:1,conversation_id:chat,session_epoch:new_id(),agent:a};
         let m=s.coordinator_progress()?.unwrap();s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Activate{expected:m.revision,actor:actor.clone()}}])?;
-        let source=||CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None};
+        let source=||CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None,xml:None};
         let m=s.coordinator_progress()?.unwrap();
         assert!(s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Title{expected:m.revision,source:source(),value:"研".repeat(17)}}]).is_err());
         let control=source();

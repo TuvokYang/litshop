@@ -21,6 +21,7 @@ pub mod study_scheduler;
 pub mod task_manual_session;
 pub mod native_research_owner;
 pub mod delegated_run_policy;
+mod delegated_read_scope;
 pub mod literature_verifier_port;
 pub mod resident_associations;
 pub mod reviewed_doi_source;
