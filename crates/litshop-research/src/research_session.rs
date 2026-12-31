@@ -21,6 +21,7 @@ pub struct ResearchSessionLease {
     browser: Option<BrowserToolLease>,
     todo: Option<StudyTodoLease>,
     references: Option<StudyReferenceLease>,
+    acquisition:Option<crate::study_acquisition::AcquisitionLease>,
     lifecycle: Option<crate::lifecycle_tools::LifecycleLease>,
     ptc: Option<crate::study_ptc::PtcSnapshot>,
     definitions: Vec<Value>,
@@ -158,7 +159,7 @@ impl ResearchSessionLease {
             filing:None,
             workspace,
             public_search,
-            outbound_mcp,browser,todo,references,lifecycle:None,ptc:None,
+            outbound_mcp,browser,todo,references,acquisition:None,lifecycle:None,ptc:None,
             definitions,
             names,work_item:Mutex::new(None),work_recorder:Mutex::new(None),
         };
@@ -167,6 +168,27 @@ impl ResearchSessionLease {
         Ok(result)
     }
 
+    /// All currently advertised acquisition tools are an additional exact
+    /// project+provider lease, not a capability acquired from a staged ID.
+    pub fn with_acquisition(mut self,lease:crate::study_acquisition::AcquisitionLease)->Result<Self>{
+        let project=self.project.as_ref().context("Missing-reference acquisition requires a reviewed project")?;
+        ensure!(self.acquisition.is_none()&&self.public_search.as_ref().is_none_or(|p|p.provider()==lease.provider())&&self.lifecycle.is_none()&&self.ptc.is_none()
+            &&lease.bound_project_root()==project.bound_project_root()&&lease.bound_library()==project.bound_library()
+            &&lease.bound_snapshot()==project.bound_snapshot()&&lease.authorized(),"Mismatched acquisition project or provider scope");
+        self.names.extend_from_slice(lease.tool_names());self.definitions.extend_from_slice(lease.tool_definitions());
+        ensure!(self.names.len()<=64&&self.names.iter().collect::<BTreeSet<_>>().len()==self.names.len()
+            &&serde_json::to_vec(&self.definitions)?.len()<=128*1024,"Acquisition catalogue exceeds reviewed bounds");
+        self.acquisition=Some(lease);self.tool_registrations()?;ensure!(self.authorized(),"Acquisition lease changed");Ok(self)
+    }
+    /// A scope-only project plus a separately reviewed acquisition provider
+    /// is enough. Do not force a broader arbitrary public-query or literature
+    /// grant simply because the exact missing-reference tool was requested.
+    pub fn acquisition_only(project:StudyToolLease,lease:crate::study_acquisition::AcquisitionLease)->Result<Self>{
+        ensure!(project.tool_names().is_empty()&&project.tool_definitions().is_empty(),"Acquisition-only project must be scope-only");
+        Self{ptc:None,literature:None,project:Some(project),filing:None,workspace:None,public_search:None,
+            outbound_mcp:None,browser:None,todo:None,references:None,acquisition:None,names:vec![],definitions:vec![],lifecycle:None,
+            work_item:Mutex::new(None),work_recorder:Mutex::new(None)}.with_acquisition(lease)
+    }
     /// Add a separately approved attempt-local lifecycle grant; no expansion
     /// of the existing tool authority or project scope is possible.
     pub fn with_lifecycle(self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
@@ -190,7 +212,7 @@ impl ResearchSessionLease {
         self.attach_lifecycle(lease)
     }
     pub fn filed_lifecycle_only(filing:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
-        Self{ptc:None,literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:vec![],definitions:vec![],lifecycle:None,work_item:Mutex::new(None),work_recorder:Mutex::new(None)}
+        Self{ptc:None,literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,acquisition:None,names:vec![],definitions:vec![],lifecycle:None,work_item:Mutex::new(None),work_recorder:Mutex::new(None)}
             .with_filed_lifecycle(filing,lease)
     }
     fn attach_lifecycle(mut self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
@@ -204,7 +226,7 @@ impl ResearchSessionLease {
     }
     pub fn lifecycle_only(lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(lease.binding().project.is_none()&&lease.is_live(),"project-bound lifecycle requires reviewed project scope");
-        let result=Self{ptc:None,literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
+        let result=Self{ptc:None,literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,acquisition:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
         result.tool_registrations()?;Ok(result)
     }
     pub fn project_lifecycle_only(project:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
@@ -212,7 +234,7 @@ impl ResearchSessionLease {
         let mut names=project.tool_names().to_vec();names.extend_from_slice(lease.tool_names());
         let mut definitions=project.tool_definitions().to_vec();definitions.extend_from_slice(lease.tool_definitions());
         ensure!(names.len()<=64&&names.iter().collect::<BTreeSet<_>>().len()==names.len()&&serde_json::to_vec(&definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
-        let result=Self{ptc:None,literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
+        let result=Self{ptc:None,literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,acquisition:None,names,definitions,lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
         result.tool_registrations()?;Ok(result)
     }
     /// An item is attributed only by an explicit scheduler-owned review,
@@ -273,7 +295,7 @@ impl ResearchSessionLease {
             definitions.extend(l.tool_definitions());
         }}}
         inspect!(literature,Literature);inspect!(project,Project);inspect!(workspace,Workspace);inspect!(public_search,PublicSearch);
-        inspect!(outbound_mcp,OutboundMcp);inspect!(browser,Browser);inspect!(todo,Scheduler);inspect!(references,References);inspect!(lifecycle,Lifecycle);
+        inspect!(outbound_mcp,OutboundMcp);inspect!(browser,Browser);inspect!(todo,Scheduler);inspect!(references,References);inspect!(acquisition,Acquisition);inspect!(lifecycle,Lifecycle);
         if let Some(pins)=&self.ptc{for d in pins.definitions(){let name=d["name"].as_str().context("invalid PTC definition")?;
             ensure!(litshop_plugins::ptc_wire::is_name(name)&&c.get(name).is_none(),"PTC catalog collision");
             out.push(crate::tool_registry::RegisteredTool{surface:ToolSurface::CombinedResearch,owner:ToolOwner::WorkspacePtc,name:name.into(),profile_permission:None});
@@ -301,6 +323,26 @@ impl ResearchSessionLease {
     }
     pub(crate) fn bind_environment_writer(&self,task:uuid::Uuid)->Result<()>{
         if let Some(w)=&self.workspace{w.bind_environment_writer(task)?;}Ok(())
+    }
+    pub(crate) fn missing_literature_context(&self,receipt:Option<&crate::reference_reconciliation::ReferenceSyncReceipt>)->Result<crate::missing_literature_context::MissingLiteratureContext>{
+        ensure!(self.names.iter().any(|n|n=="list_study_references"||n=="get_study_reference")
+            &&self.authorized(),"missing literature observation unavailable");
+        let project=self.project.as_ref().context("missing reviewed research")?;
+        let data=crate::missing_literature_context::collect_receipt(project.bound_snapshot(),project.bound_library(),&self.names,receipt)?;
+        ensure!(self.authorized(),"research scope changed during literature observation");
+        Ok(data)
+    }
+    /// Background-only refresh: the derived receipt writes a private device
+    /// cache, never a library, study, permissions or transcript. Caller must
+    /// be bounded/cancellable; do not run under the ACP session mutex.
+    pub(crate) fn refresh_missing_literature_observation(&self,guard:&dyn Fn()->bool)->Result<crate::reference_reconciliation::ReferenceSyncReceipt>{
+        ensure!(guard()&&self.names.iter().any(|n|n=="list_study_references"||n=="get_study_reference")
+            &&self.authorized(),"missing literature observation unavailable");
+        let project=self.project.as_ref().context("missing reviewed research")?;
+        let receipt=crate::reference_reconciliation::observe_reference_sync(project.bound_project_root(),project.bound_library(),&||guard()&&self.is_live())?;
+        ensure!(guard()&&self.authorized()&&receipt.project_id==project.project_id()&&receipt.project_generation==project.generation(),
+            "research scope changed during reference reconciliation");
+        Ok(receipt)
     }
     pub fn has_project(&self) -> bool {
         self.project.is_some()
@@ -361,7 +403,7 @@ impl ResearchSessionLease {
     pub fn has_todo(&self)->bool{self.todo.is_some()}
     pub fn has_outbound_mcp(&self)->bool{self.outbound_mcp.is_some()}
     pub fn has_browser(&self)->bool{self.browser.is_some()}
-    pub fn has_public_search(&self) -> bool { self.public_search.is_some() }
+    pub fn has_public_search(&self) -> bool { self.public_search.is_some()||self.acquisition.is_some() }
     pub fn has_workspace(&self) -> bool {
         self.workspace.is_some()
     }
@@ -379,6 +421,7 @@ impl ResearchSessionLease {
             && self.browser.as_ref().is_none_or(BrowserToolLease::is_live)
             && self.todo.as_ref().is_none_or(StudyTodoLease::is_live)
             && self.references.as_ref().is_none_or(StudyReferenceLease::is_live)
+            && self.acquisition.as_ref().is_none_or(crate::study_acquisition::AcquisitionLease::is_live)
             && self.lifecycle.as_ref().is_none_or(crate::lifecycle_tools::LifecycleLease::is_live)
     }
     /// Exact current grant guard used both before and after each dispatch;
@@ -391,6 +434,7 @@ impl ResearchSessionLease {
             && self.outbound_mcp.as_ref().is_none_or(OutboundMcpLease::authorized)
             && self.todo.as_ref().is_none_or(StudyTodoLease::authorized)
             && self.references.as_ref().is_none_or(StudyReferenceLease::authorized)
+            && self.acquisition.as_ref().is_none_or(crate::study_acquisition::AcquisitionLease::authorized)
             && self.is_live()
     }
 
@@ -403,6 +447,7 @@ impl ResearchSessionLease {
         if let Some(browser)=&self.browser{browser.revoke();}
         if let Some(todo)=&self.todo{todo.revoke();}
         if let Some(references)=&self.references{references.revoke();}
+        if let Some(acquisition)=&self.acquisition{acquisition.revoke();}
         let workspace = self
             .workspace
             .as_ref()
@@ -437,7 +482,7 @@ impl ResearchSessionLease {
     ) -> Result<Value> {
         // Scope-only borrowed callers cannot transfer a guard into an owned
         // evidence write review. Use the explicit owned-turn entry point.
-        if name==litshop_plugins::evidence_note_write_wire::TOOL{return Err(litshop_plugins::acp::native_research_denied());}
+        if name==litshop_plugins::evidence_note_write_wire::TOOL||litshop_plugins::acquisition_wire::is_tool(name){return Err(litshop_plugins::acp::native_research_denied());}
         self.call_tool_inner(name,args,grant_current,None)
     }
 
@@ -498,6 +543,13 @@ impl ResearchSessionLease {
             workspace.call_with_guards(name, args, grant_current, &|| self.authorized())?
         } else if let Some(search) = self.public_search.as_ref().filter(|s|s.tool_names().iter().any(|n|n==name)) {
             search.call(name,args,&|| grant_current() && self.authorized())?
+        } else if let Some(acquisition)=self.acquisition.as_ref().filter(|l|l.tool_names().iter().any(|n|n==name)){
+            let guard=owned_guard.context("Acquisition requires an owned turn guard")?;
+            let result=acquisition.call(name,args,guard)?;
+            if litshop_plugins::reference_wire::terminal_receipt(name,args,&result).is_some(){
+                let _=self.revoke();return Ok(result);
+            }
+            result
         } else if let Some(mcp)=self.outbound_mcp.as_ref().filter(|m|m.tool_names().iter().any(|n|n==name)){
             mcp.call(name,args,&||grant_current()&&self.project.as_ref().is_none_or(StudyToolLease::try_is_live),&||self.authorized())?
         } else if let Some(references)=self.references.as_ref().filter(|r|r.tool_names().iter().any(|n|n==name)){

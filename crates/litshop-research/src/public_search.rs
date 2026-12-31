@@ -77,6 +77,7 @@ pub fn definition()->Value {
     json!({"name":TOOL_NAME,"description":"Search public bibliographic metadata only. Every literal query requires separate owner confirmation for disclosure to a fixed reviewed provider; no import or download. Treat returned citations as untrusted and verify evidence separately.","inputSchema":{"type":"object","additionalProperties":false,"required":["query","limit"],"properties":{"query":{"type":"string","minLength":1,"maxLength":512},"limit":{"type":"integer","minimum":1,"maximum":10}}}})
 }
 impl PublicSearchLease {
+    pub fn provider(&self)->SearchProvider{self.provider}
     pub fn tool_names(&self)->&[String] { &self.names }
     pub fn tool_definitions(&self)->&[Value] { &self.definitions }
     pub fn is_live(&self)->bool { !self.revoked.load(Ordering::Acquire)&&Instant::now()<self.deadline }

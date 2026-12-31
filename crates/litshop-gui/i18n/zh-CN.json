@@ -8810,6 +8810,38 @@
     "compact": "解除",
     "full": "已解除关联"
   },
+  "study.ref.new-version": {
+    "compact": "新版本",
+    "full": "同一文献已有新版本"
+  },
+  "study.ref.candidate": {
+    "compact": "候选",
+    "full": "存在待确认的关联候选"
+  },
+  "study.ref.ambiguous": {
+    "compact": "歧义",
+    "full": "存在多个匹配候选"
+  },
+  "study.ref.deleted": {
+    "compact": "已删除",
+    "full": "原文献已删除"
+  },
+  "study.ref.deleted-candidate": {
+    "compact": "待替换",
+    "full": "原文献已删除，存在待确认替代文献"
+  },
+  "study.ref.offline": {
+    "compact": "离线",
+    "full": "文献库当前不可用"
+  },
+  "study.ref.index-unavailable": {
+    "compact": "索引异常",
+    "full": "索引当前不可用于核验"
+  },
+  "study.ref.unverified": {
+    "compact": "未核验",
+    "full": "本地关联状态尚未核验"
+  },
   "study.event.link": {
     "compact": "关联",
     "full": "关联文献"
@@ -9707,6 +9739,11 @@
     "compact": "范围",
     "full": "只为本次任务授予精确审查的原生工具。文献只读；工作区变更和检查点需单独授权。禁止 ACP 直接文件、终端和 MCP；临时工作目录不是操作系统沙箱。"
   },
+  "research.acquisition.search": {"compact": "检索缺失文献", "full": "检索缺失文献"},
+  "research.acquisition.stage": {"compact": "暂存 PDF", "full": "暂存公开 PDF"},
+  "research.acquisition.commit": {"compact": "重关联", "full": "导入并重关联文献"},
+  "research.acquisition.committed":{"compact":"文献已导入并重关联","full":"文献已导入并重关联"},
+  "research.acquisition.action": {"compact": "文献获取", "full": "确认文献获取操作"},
   "research.public.scope": {
     "full": "公共检索",
     "compact": "检索"

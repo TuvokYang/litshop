@@ -41,6 +41,7 @@ pub const WORKSPACE_READ_TOOLS: &[&str] = &[
 pub const WORKSPACE_WRITE_TOOLS: &[&str] = &[
     "create_workspace_directory", "write_workspace_file", "delete_workspace_file", "restore_workspace_file",
 ];
+pub const ACQUISITION_TOOLS: &[&str] = crate::acquisition_wire::TOOLS;
 pub const PUBLIC_NETWORK_TOOLS: &[&str] = &["search_public_literature"];
 pub const OUTBOUND_MCP_TOOLS: &[&str] = &["call_reviewed_mcp_tool","read_reviewed_mcp_resource"];
 pub const BROWSER_READ_TOOLS:&[&str]=&["list_selected_browser_page","read_selected_browser_page","find_selected_browser_identifiers","list_selected_browser_links"];
@@ -57,8 +58,8 @@ pub fn permission_class(name:&str)->Option<PermissionClass>{
     use PermissionClass::*;
     if LEGACY_READ_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||EVIDENCE_READ_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)||WORKSPACE_READ_TOOLS.contains(&name){Some(ScopedRead)}
     else if RECOVERABLE_DELETE_TOOLS.contains(&name)||matches!(name,"delete_workspace_file"|"invalidate_study_task"){Some(Delete)}
-    else if LEGACY_WRITE_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||EVIDENCE_WRITE_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name){Some(Edit)}
-    else if PUBLIC_NETWORK_TOOLS.contains(&name)||OUTBOUND_MCP_TOOLS.contains(&name)||BROWSER_TOOLS.contains(&name){Some(External)}
+    else if name==crate::acquisition_wire::COMMIT||LEGACY_WRITE_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||EVIDENCE_WRITE_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name){Some(Edit)}
+    else if ACQUISITION_TOOLS.contains(&name)||PUBLIC_NETWORK_TOOLS.contains(&name)||OUTBOUND_MCP_TOOLS.contains(&name)||BROWSER_TOOLS.contains(&name){Some(External)}
     else{None}
 }
 /// Preserve old serialized lifecycle names as valid compatibility data but
