@@ -45,7 +45,7 @@ impl Snapshot {
             None => Observation::Issue(Issue::Unavailable),
             Some(s) if s.pending != 0 => Observation::Pending,
             Some(s) if s.complete && s.source_coverage_complete => Observation::Healthy,
-            Some(_) => match lib.index_expected_coverage_gaps() {
+            Some(_) => match lib.index_actionable_coverage_gaps() {
                 Err(_) => Observation::Issue(Issue::Unavailable),
                 Ok(gaps) if gaps.is_empty() => Observation::Issue(Issue::Projection),
                 Ok(gaps) => {
@@ -92,6 +92,31 @@ impl Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn real_library_media_is_not_missing_text_and_invalid_text_warns_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(temp.path().join("library")).unwrap();
+        let unit = lib.create("mixed media").unwrap();
+        let mut observer = Observer::default();
+        let observe = |lib: &Library, observer: &mut Observer| {
+            let shot = Snapshot::read(lib);
+            observer.observe(shot.root, shot.observation)
+        };
+        let media = temp.path().join("clip.mp4");
+        std::fs::write(&media, b"metadata-only fixture").unwrap();
+        lib.add_attachment(&unit, &media).unwrap();
+        lib.refresh_projection(false).unwrap();
+        assert!(lib.index_status().unwrap().source_coverage_complete);
+        assert_eq!(observe(&lib, &mut observer), None);
+
+        let invalid = temp.path().join("invalid.txt");
+        std::fs::write(&invalid, [0xff, 0xff, 0xff]).unwrap();
+        lib.add_attachment(&unit, &invalid).unwrap();
+        lib.refresh_projection(false).unwrap();
+        assert!(!lib.index_status().unwrap().source_coverage_complete);
+        assert_eq!(observe(&lib, &mut observer), Some(Issue::Gaps([0, 0, 1, 0, 0])));
+        assert_eq!(observe(&lib, &mut observer), None);
+    }
     #[test]
     fn pending_does_not_spam_or_mask_a_recurrence_after_real_recovery() {
         let mut observer = Observer::default();

@@ -3719,11 +3719,11 @@ impl Library {
         }
         Ok(result)
     }
-    /// Sparse read for notification observers. Counts only expected text sources
-    /// without complete receipts; audio/video, unknown formats and healthy rows
-    /// are not walked. Does not read files, enqueue work, or modify the index.
-    pub fn index_expected_coverage_gaps(&self) -> Result<Vec<(SourceCoverageState, u64)>> {
-        source_coverage::expected_gap_counts(&self.db)
+    /// Sparse read for notification observers. Reports missing expected text and
+    /// any observed original-file corruption, including for metadata-only media.
+    /// Healthy rows and attachment files are not walked or enqueued for retry.
+    pub fn index_actionable_coverage_gaps(&self) -> Result<Vec<(SourceCoverageState, u64)>> {
+        source_coverage::actionable_gap_counts(&self.db)
     }
     pub fn index_source_coverage_summary(&self) -> Result<SourceCoverageSummary> {
         source_coverage::summary(&self.db)
