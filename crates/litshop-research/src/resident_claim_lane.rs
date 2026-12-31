@@ -8,7 +8,8 @@ fn claim_approval_actor(s:&RunnerState,d:&NativeResidentDriver)->Result<Research
     let resident=a.resident.as_ref().context("Not resident")?;
     let status=s.sessions.status(&d.pump.run).context("No resident session")?;
     ensure!(a.current(&s.store,&d.pump.run)&&matches!(status.phase,SessionPhase::Ready|SessionPhase::Running),"Resident claim actor unavailable");
-    Ok(ResearchValidationActor{project_id:d.pump.snapshot.id.clone(),project_generation:d.pump.snapshot.generation,task_id:d.pump.task.clone(),attempt_id:d.pump.run.clone(),session_epoch:status.session_epoch,coordinator_epoch:resident.coordinator_epoch.clone()})
+    let actor=ResearchValidationActor{project_id:d.pump.snapshot.id.clone(),project_generation:d.pump.snapshot.generation,task_id:d.pump.task.clone(),attempt_id:d.pump.run.clone(),session_epoch:status.session_epoch,coordinator_epoch:resident.coordinator_epoch.clone()};
+    ensure!(actor==d.claim_actor,"Resident claim actor changed after driver review");Ok(actor)
 }
 
 pub(super) enum ClaimLane{

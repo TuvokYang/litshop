@@ -74,6 +74,7 @@ impl NativeResearchOwnerRuntime{
         if self.notices.len()==128{self.notices.pop_front();}
         self.notices.push_back(notice);
     }
+    pub(crate) fn reclaim_task_id(&self)->Option<&str>{self.manual.reclaim_task_id()}
     pub(crate) fn reclaim_available(&self)->bool{self.coordinator.as_ref().is_some_and(|c|c.live_reclaim_actor(&self.coordinator_sessions).is_ok())&&self.manual.reclaim_available()}
     pub(crate) fn manual_live(&self)->bool{self.manual.live()}
     pub(crate) fn coordinator_live(&self)->bool{self.coordinator.is_some()||self.coordinator_sessions.owned_worker_count()!=0}

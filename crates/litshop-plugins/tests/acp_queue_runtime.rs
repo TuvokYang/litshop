@@ -252,19 +252,21 @@ fn close(m:&mut SessionManager,id:&str){
  m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup(),true,|_|None).unwrap();
  wait(&m,&id,|s|s.phase==SessionPhase::Ready);let old_epoch=m.status(&id).unwrap().session_epoch;
  assert!(m.live_project_main_actor_guard(&id,&project,2,&old_epoch).is_err());
+ assert!(m.project_main_ready_status(&id,&project,2,&old_epoch).is_none());
+ assert!(m.project_main_ready_status(&id,&project,1,"wrong-epoch").is_none());
  assert!(m.live_project_main_actor_guard(&id,&project,1,"wrong-epoch").is_err());
  let until=Instant::now()+Duration::from_secs(5);
  let original=loop{if let Ok(g)=m.live_project_main_actor_guard(&id,&project,1,&old_epoch){break g}
   assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));};
  // Busy snapshots fail closed, so require an actual observable live instant.
  let until=Instant::now()+Duration::from_secs(5);
- while !original(){assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));}
+ while !original()||m.project_main_ready_status(&id,&project,1,&old_epoch).is_none(){assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));}
  current.store(false,Ordering::Release);assert!(!original(),"existing reviewed actor authority revoked");
- m.close(&id).unwrap();assert!(!original());close(&mut m,&id);assert!(!original());
+ m.close(&id).unwrap();assert!(!original());assert!(m.project_main_ready_status(&id,&project,1,&old_epoch).is_none());close(&mut m,&id);assert!(!original());
  current.store(true,Ordering::Release);
  m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup(),true,|_|None).unwrap();
  wait(&m,&id,|s|s.phase==SessionPhase::Ready);let new_epoch=m.status(&id).unwrap().session_epoch;
- assert_ne!(old_epoch,new_epoch);assert!(!original());
+ assert_ne!(old_epoch,new_epoch);assert!(!original());assert!(m.project_main_ready_status(&id,&project,1,&old_epoch).is_none());
  assert!(m.live_project_main_actor_guard(&id,&project,1,&old_epoch).is_err());
  let until=Instant::now()+Duration::from_secs(5);
  let new=loop{if let Ok(g)=m.live_project_main_actor_guard(&id,&project,1,&new_epoch){break g}

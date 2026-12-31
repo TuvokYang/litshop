@@ -74,6 +74,13 @@ impl PromptTaskConfig{
     pub(crate) fn validate_target(&self,project:&str,generation:u64,role:StudyAgentRole,binding:&str,revision:u64)->Result<()>{
         self.validate_origin(project,generation,&self.source_task_id,binding,revision,Some(role))
     }
+    /// Explicit resident owner rebind carries unchanged task-local text into
+    /// a new reviewed authority generation. Never changes role or tools and
+    /// never silently refreshes a running prompt.
+    pub(crate) fn resident_rebind(&self,project:&str,generation:u64,source:&str,binding:&str,revision:u64)->Result<Self>{
+        self.validate()?;ensure!(self.project_id==project&&generation>=self.project_generation&&self.source_task_id==source&&self.target_role==StudyAgentRole::Verifier&&self.target_binding_id==binding&&self.target_binding_revision==revision,"Resident prompt origin or role differs");
+        let mut next=self.clone();next.project_generation=generation;next.validate()?;Ok(next)
+    }
     pub fn has_override(&self)->bool{self.role_prompt_override.is_some()}
 }
 

@@ -199,7 +199,7 @@ fn native_research_vscode_cross_language()->Result<()>{
             .env("LITSHOP_TEST_NATIVE_RESEARCH_BASE",f.root.parent().unwrap()).env("LITSHOP_TEST_NATIVE_RESEARCH_ROOT",&f.root)
             .env("LITSHOP_TEST_NATIVE_RESEARCH_CONFIG",&f.config).env("LITSHOP_TEST_NATIVE_RESEARCH_PROJECT",&f.project_id)
             .env("LITSHOP_TEST_NATIVE_RESEARCH_GENERATION",f.generation.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_TASK",&f.task_id)
-            .env("LITSHOP_TEST_NATIVE_RESEARCH_TASK_REVISION",f.task_revision.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM",if reclaim{"1"}else{"0"}).env("LITSHOP_TEST_NATIVE_RESEARCH_GRAPH",graph.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RESIDENT","0").env("LITSHOP_TEST_NATIVE_RESEARCH_ORIGINAL","0").status()?;
+            .env("LITSHOP_TEST_NATIVE_RESEARCH_TASK_REVISION",f.task_revision.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM",if reclaim{"1"}else{"0"}).env("LITSHOP_TEST_NATIVE_RESEARCH_GRAPH",graph.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RESIDENT","0").env("LITSHOP_TEST_NATIVE_RESEARCH_ORIGINAL","0").env("LITSHOP_TEST_NATIVE_RESEARCH_RESERVATION_REBIND","0").status()?;
         assert!(status.success(),"Actual VS Code native Research client fixture failed");
         let store=StudyStore::open(&f.root.join("schedule"))?;
         if graph==1{let project=StudyProject::open(&f.root,&f.library)?;let p=project.snapshot()?;let scope=store.graph_control_scope(&project,&p)?.context("Expected actual revoked GraphControl receipt")?;assert!(scope.policy.is_none()&&!store.graph_control_scope_active(&project,&p)?);}
@@ -214,7 +214,7 @@ fn native_research_vscode_cross_language()->Result<()>{
     // Mode 5 directly submits the retained plaintext range. Mode 6 first
     // opens the actual owner-issued disposable Markdown source, then submits
     // the exact editor-style selection proof at a nonzero UTF-8 offset.
-    for original_mode in [false,true]{
+    for (original_mode,rebind_mode) in [(false,false),(true,false),(false,true)]{
     let (f,source,quote,reference)=resident_fixture_with_original_markdown(original_mode)?;
     let Some(native_resident_claim_source::Locator::Plaintext(locator))=source.locator.as_ref()else{panic!("Exact fixture plaintext locator")};
     let manifest=litshop_core::LibraryReader::open(&f.library)?.load(&source.unit_id)?;
@@ -227,6 +227,7 @@ fn native_research_vscode_cross_language()->Result<()>{
         .env("LITSHOP_TEST_NATIVE_RESEARCH_TASK_REVISION",f.task_revision.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM","0")
         .env("LITSHOP_TEST_NATIVE_RESEARCH_GRAPH","0").env("LITSHOP_TEST_NATIVE_RESEARCH_RESIDENT","1")
         .env("LITSHOP_TEST_NATIVE_RESEARCH_ORIGINAL",if original_mode{"1"}else{"0"})
+        .env("LITSHOP_TEST_NATIVE_RESEARCH_RESERVATION_REBIND",if rebind_mode{"1"}else{"0"})
         .env("LITSHOP_TEST_NATIVE_RESIDENT_SOURCE_BYTE_OFFSET",locator.byte_offset.to_string())
         .env("LITSHOP_TEST_NATIVE_RESIDENT_UTF8_BOM_BYTES",if original_mode{"3"}else{"0"})
         .env("LITSHOP_TEST_NATIVE_RESIDENT_ORIGINAL_BYTE_LENGTH",attachment.size.to_string())
@@ -239,7 +240,11 @@ fn native_research_vscode_cross_language()->Result<()>{
     let store=StudyStore::open(&f.root.join("schedule"))?;let board=store.snapshot()?;
     let original=board.tasks.iter().find(|t|t.id==f.task_id).context("Original terminal task")?;
     assert_eq!(original.status,TaskStatus::Succeeded);assert_eq!(original.revision,f.task_revision);assert!(board.tasks.iter().all(|t|t.active_run.is_none()));
-    let resident=store.coordinator_progress()?.and_then(|c|c.resident_verifier).context("Actual resident binding")?;
+    let progress=store.coordinator_progress()?.context("Actual Coordinator journal")?;
+    let reservation=progress.resident_reservation.context("Actual durable reservation")?;
+    let resident=progress.resident_verifier.context("Actual resident binding")?;
+    assert_eq!(reservation.task_id,resident.task_id);
+    if rebind_mode{assert!(reservation.sequence>reservation.origin_sequence,"Actual Node actor-only rebind journal missing");}
     assert_eq!(board.tasks.iter().filter(|t|t.title=="Verify evidence").count(),1);assert!(board.tasks.iter().any(|t|t.id==resident.task_id&&t.title=="Verify evidence"));
     let project=StudyProject::open(&f.root,&f.library)?;let runner=litshop_research::study_runner::StudyRunner::new(store,2)?;
     let records=runner.native_claim_history(&project,0,16)?;
@@ -481,9 +486,9 @@ for line in sys.stdin:
    turn=p['_meta'][ext]['turnId']
    for name in ('read_coordinator_progress','delegate_study_task'):call(turn,'load',{'name':name})
    current=call(turn,'read_coordinator_progress',{});candidate=next(c for c in current['candidates'] if c['role']=='verifier')
-   d=call(turn,'delegate_study_task',{'expected_schedule_revision':current['schedule_revision'],'title':'Verify evidence','prompt':'Inspect bibliographic evidence','dependencies':[],'candidate_id':candidate['candidate_id']})
-   assert d['status']=='pending' and d['dispatched'] is False,d
-   answer='Standalone verifier delegated'
+   d=call(turn,'delegate_study_task',{'expected_schedule_revision':current['schedule_revision'],'title':'Verify evidence','prompt':'Inspect bibliographic evidence','dependencies':[],'candidate_id':candidate['candidate_id'],'intent':'resident_verifier'})
+   assert d['status']=='pending' and d['dispatched'] is False and d['intent']=='resident_verifier',d
+   answer='Dedicated verifier reserved'
   elif 'Assess only the following claim' in prompt:
    data=json.loads(prompt.splitlines()[-1]);assert data['original_excerpt']=='The synthetic measurement was 42.',data
    answer=json.dumps({'claim_id':data['claim_id'],'grade':'supported','reason':'Exact excerpt states measurement.'})
@@ -532,7 +537,11 @@ impl HostBridge for ResidentHost{
         assert_eq!(v.review_sha256.len(),64);assert_eq!(v.request_sha256.len(),64);
         match v.preview.as_ref().expect("Typed exact review"){
             Preview::Doi(d)=>{assert!(d.canonical_dois.is_empty());assert_eq!(d.provider,NativeResidentDoiProvider::Crossref as i32);self.doi_reviews.fetch_add(1,Ordering::AcqRel);},
-            Preview::Association(a)=>assert!(a.references.iter().all(|r|r.manifest_sha256.is_some())),
+            Preview::Association(a)=>{assert!(a.references.iter().all(|r|r.manifest_sha256.is_some()));
+                if a.reservation_rebind{assert!(a.references.is_empty()&&a.launch.is_none()&&a.reviewed_prompt.is_none());
+                    assert!(a.task.as_ref().is_some_and(|t|t.reservation_rebind&&t.can_renew&&!t.can_launch));
+                    assert!(matches!(v.request.as_ref().and_then(|r|r.action.as_ref()),Some(native_resident_control_request::Action::Renew(r)) if r.reservation_rebind&&r.selection.as_ref().is_some_and(|s|s.reference_ids.is_empty())));}
+            },
             Preview::Claim(c)=>{assert_eq!(c.quote_sha256.len(),64);assert_eq!(c.claim_sha256.len(),64);assert!(c.reference.as_ref().unwrap().manifest_sha256.is_some());},_=>{}
         }
         self.reviews.fetch_add(1,Ordering::AcqRel);self.approve.load(Ordering::Acquire)
@@ -614,7 +623,7 @@ fn actual_native_resident_owner_scope_local_only_doi_claim_stop_and_same_task_re
         let l=v.live.as_ref().unwrap();let stop=A::Stop(NativeResidentStop{task_id:l.task_id.clone(),expected_task_revision:l.task_revision,attempt_id:l.attempt_id.clone(),actor:l.actor.clone()});
         assert!(matches!(c.native_resident_control(resident_ctl(&v,stop))?.outcome,Some(O::StopAccepted(_))));
         let v=resident_wait(&mut c,&main,|v|v.task_choices.iter().any(|r|r.can_renew))?;let renew=resident_selection(&v,&reference,true);
-        let O::Renewed(renewed)=c.native_resident_control(resident_ctl(&v,A::Renew(NativeResidentRenew{selection:Some(renew)})))?.outcome.unwrap()else{panic!("Missing renewal receipt")};assert_eq!(renewed.task_id,task_id);
+        let O::Renewed(renewed)=c.native_resident_control(resident_ctl(&v,A::Renew(NativeResidentRenew{selection:Some(renew),reservation_rebind:false})))?.outcome.unwrap()else{panic!("Missing renewal receipt")};assert_eq!(renewed.task_id,task_id);
         let v=resident_view(&mut c,&main)?;let selection=resident_selection(&v,&reference,false);
         let O::Launched(second)=c.native_resident_control(resident_ctl(&v,A::Launch(NativeResidentLaunch{selection:Some(selection),allow_profile_auth:false})))?.outcome.unwrap()else{panic!("Missing same-task retry launch")};assert_eq!(second.task_id,task_id);assert_ne!(second.attempt_id,receipt.attempt_id);
         let v=resident_wait(&mut c,&main,|v|v.live.as_ref().is_some_and(|l|l.actor.is_some()))?;
@@ -626,6 +635,59 @@ fn actual_native_resident_owner_scope_local_only_doi_claim_stop_and_same_task_re
         let store=StudyStore::open(&f.root.join("schedule"))?;let board=store.snapshot()?;assert_eq!(board.tasks.iter().filter(|r|r.title=="Verify evidence").count(),1);assert!(board.tasks.iter().all(|r|r.active_run.is_none()));
         assert_eq!(store.coordinator_progress()?.unwrap().resident_verifier.unwrap().task_id,task_id);
     }
+    Ok(())
+}
+
+#[test]
+fn actual_native_reserved_verifier_rebind_is_actor_only_and_keeps_same_task()->Result<()>{
+    use native_resident_control_request::Action as A;use native_resident_control_result::Outcome as O;
+    let (f,_source,_quote,reference)=resident_fixture()?;
+    let approve=Arc::new(AtomicBool::new(false));let reviews=Arc::new(AtomicUsize::new(0));let doi_reviews=Arc::new(AtomicUsize::new(0));
+    let mut c=Client::connect_with_native_research_owner(SpawnOptions::new(daemon(),f.library.clone(),"actual pre-first resident Coordinator rebind"),Box::new(ResidentHost{approve:approve.clone(),reviews:reviews.clone(),doi_reviews:doi_reviews.clone()}),f.root.clone(),f.config.clone(),f.project_id.clone(),f.generation)?;
+    let main=scope(&f,&c,false);
+    let start=|c:&mut Client|->Result<NativeResearchStatus>{
+        let mut list=c.native_research_profiles(main.clone())?;list.profiles.retain(|p|p.name=="Resident fixture Coordinator");
+        let ready=c.native_research_status(main.clone())?;
+        c.native_research_control(ctl(&ready,NativeResearchOperation::Start,None,Some(selected(&list)),Some(NativeResearchWorkflow{delegate:true,..Default::default()})))?;
+        wait(c,&main,|s|s.can_send)
+    };
+    let ready=start(&mut c)?;let first_epoch=ready.session_epoch.clone().context("First actual Coordinator")?;
+    c.native_research_control(ctl(&ready,NativeResearchOperation::Send,Some("Delegate verifier".into()),None,None))?;
+    let ready=wait(&mut c,&main,|s|s.can_send)?;
+    let view=resident_view(&mut c,&main)?;
+    let reservation=view.reservation.clone().context("Persisted first reservation")?;
+    assert_eq!(view.task_choices.len(),1);assert!(view.task_choices[0].can_launch&&!view.task_choices[0].reservation_rebind&&view.live.is_none());
+    let old=resident_ctl(&view,A::Launch(NativeResidentLaunch{selection:Some(resident_selection(&view,&reference,false)),allow_profile_auth:false}));
+    // Resident observation does not consume the Main status view.
+    c.native_research_control(ctl(&ready,NativeResearchOperation::Close,None,None,None))?;
+    wait(&mut c,&main,|s|s.worker_reaped)?;
+    let blocked=resident_view(&mut c,&main)?;
+    assert_eq!(blocked.reservation.as_ref(),Some(&reservation));
+    assert!(blocked.coordinator_epoch.is_none()&&blocked.task_choices.is_empty()&&blocked.live.is_none());
+    let ready=start(&mut c)?;assert_ne!(ready.session_epoch.as_deref(),Some(first_epoch.as_str()));
+    assert!(c.native_resident_control(old).is_err());assert_eq!(reviews.load(Ordering::Acquire),0);
+    let build=|v:&NativeResidentView,rebind:bool,refs:Vec<String>|{
+        let choice=v.task_choices.first().expect("Exact rebind choice");
+        resident_ctl(v,A::Renew(NativeResidentRenew{selection:Some(NativeResidentSelection{task_id:choice.task_id.clone(),expected_task_revision:choice.task_revision,reference_ids:refs,coordinator_epoch:v.coordinator_epoch.clone().unwrap()}),reservation_rebind:rebind}))
+    };
+    let v=resident_view(&mut c,&main)?;assert_eq!(v.reservation.as_ref(),Some(&reservation));assert_eq!(v.task_choices.len(),1);
+    assert!(v.task_choices[0].can_renew&&!v.task_choices[0].can_launch&&v.task_choices[0].reservation_rebind);
+    assert!(c.native_resident_control(build(&v,false,vec![])).is_err());
+    let v=resident_view(&mut c,&main)?;assert!(c.native_resident_control(build(&v,true,vec![reference])).is_err());
+    assert_eq!(reviews.load(Ordering::Acquire),0,"Wrong intent or source scope must fail before owner review");
+    let v=resident_view(&mut c,&main)?;let denied=build(&v,true,vec![]);
+    assert!(c.native_resident_control(denied.clone()).is_err());assert!(c.native_resident_control(denied).is_err());assert_eq!(reviews.load(Ordering::Acquire),1);
+    approve.store(true,Ordering::Release);let v=resident_view(&mut c,&main)?;
+    let O::Renewed(receipt)=c.native_resident_control(build(&v,true,vec![]))?.outcome.context("Actual actor rebind receipt")?else{panic!("Wrong resident rebind outcome")};
+    assert_eq!(receipt.task_id,reservation.task_id);assert!(receipt.task_revision>reservation.task_revision);
+    let v=resident_view(&mut c,&main)?;let current=v.reservation.context("Same reservation after rebind")?;
+    assert_eq!(current.task_id,reservation.task_id);assert_eq!(current.task_revision,receipt.task_revision);
+    assert!(v.live.is_none()&&v.task_choices.len()==1&&v.task_choices[0].can_launch&&!v.task_choices[0].can_renew&&!v.task_choices[0].reservation_rebind);
+    c.stop();let store=StudyStore::open(&f.root.join("schedule"))?;
+    let progress=store.coordinator_progress()?.context("Durable actor-only rebind")?;let saved=progress.resident_reservation.context("Persisted re-bound reservation")?;
+    assert_eq!(saved.task_id,reservation.task_id);assert!(saved.sequence>saved.origin_sequence);
+    assert!(progress.resident_verifier.is_none(),"Rebind cannot grant a live resident or source lease");
+    assert_eq!(store.dashboard()?.timelines.get(&saved.task_id).map_or(0,|t|t.attempt_count),0);assert_eq!(doi_reviews.load(Ordering::Acquire),0);
     Ok(())
 }
 

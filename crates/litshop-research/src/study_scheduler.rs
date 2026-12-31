@@ -30,6 +30,8 @@ pub use progress_events::{ProgressEvent,ProgressEventKind};
 #[path="project_coordinator.rs"] mod coordinator;
 pub use coordinator::*;
 #[path="study_claim_journal.rs"] mod claim_journal;
+#[path="study_claim_settlement.rs"] mod claim_settlement;
+pub use claim_settlement::{ClaimSettlementItem,QuiescentClaimSettlementReview};
 #[path="study_result_completion.rs"] mod result_completion;
 pub use result_completion::ResidentResultWitness;
 pub(crate) use result_completion::{read_result_completion,ResultCompletion};
@@ -474,6 +476,8 @@ enum Action {
         expected: u64,
         run: String,
         dependencies: Vec<DependencyFence>,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        resident_binding:Option<u64>,
     },
     Running {
         id: String,
@@ -503,6 +507,8 @@ enum Action {
         id: String,
         expected: u64,
         reason: String,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        resident_binding:Option<u64>,
     },
     Recover {
         id: String,
@@ -604,6 +610,10 @@ struct Projection {
     todos:BTreeMap<String,StudyTodo>,
     owner_task_inputs:BTreeMap<String,OwnerTaskInput>,
     coordinator: coordinator::CoordinatorProjection,
+    /// Replay-derived: a legacy resident has crossed its first explicitly
+    /// typed owner binding transition. All later journal actions must honor
+    /// the same dedicated-task restrictions as new reservations.
+    typed_resident_task:Option<String>,
     handoffs: handoff::HandoffProjection,
     claims:BTreeMap<String,crate::claim_assessment::ClaimAssessmentRecord>,
     graph_proposals:BTreeMap<String,GraphProposalRecord>,
@@ -647,7 +657,21 @@ impl Projection {
         );
         Ok(record)
     }
-    fn validate_spec(&self, id: &str, spec: &TaskSpec) -> Result<()> {
+    /// Explicit new intent is enforced even when replaying a correctly
+    /// rehashed journal. Historic pre-reservation assignments retain older
+    /// replay semantics, but newly authored actions always fence either kind.
+    fn resident_task(&self,id:&str,current:bool)->bool{
+        self.typed_resident_task.as_deref()==Some(id)||self.coordinator.main.as_ref().is_some_and(|m|m.resident_reservation.as_ref().is_some_and(|r|r.task_id==id)||(current&&m.resident_verifier.as_ref().is_some_and(|r|r.task_id==id)))
+    }
+    fn validate_resident_transition(&self,id:&str,binding:Option<u64>,current:bool)->Result<()>{
+        if !self.resident_task(id,current)&&binding.is_none(){return Ok(())}
+        let main=self.coordinator.main.as_ref().context("Dedicated resident Coordinator missing")?;
+        let resident=main.resident_verifier.as_ref().context("Dedicated resident launch/scope approval required")?;
+        ensure!(binding==Some(resident.sequence)&&resident.task_id==id&&main.phase==coordinator::CoordinatorPhase::RecordedActive&&main.actor.as_ref()==Some(&resident.coordinator)
+            &&resident.association_revision.is_some(),"Dedicated resident transition requires exact reviewed actor and association binding");
+        let t=self.task(id)?;ensure!(t.graph_pin.is_none()&&t.task.parent_id.is_none()&&t.task.dependencies.is_empty()&&t.task.assigned_agent.as_ref().is_some_and(|a|a.binding.as_ref()==Some(&(resident.target_role.binding_id.clone(),resident.target_role.binding_revision))),"Dedicated resident task structure changed");Ok(())
+    }
+    fn validate_spec(&self, id: &str, spec: &TaskSpec,current:bool) -> Result<()> {
         bounded(&spec.title, MAX_TITLE, false, "task title")?;
         bounded(&spec.prompt, MAX_TEXT, false, "task prompt")?;
         if let Some(config)=&spec.prompt_config{config.validate()?;}
@@ -658,7 +682,7 @@ impl Projection {
         let mut unique = BTreeSet::new();
         for dep in &spec.dependencies {
             ensure!(
-                dep != id && valid_id(dep) && unique.insert(dep),
+                dep != id && valid_id(dep) && unique.insert(dep)&&!self.resident_task(dep,current),
                 "Invalid or duplicate dependency"
             );
             let record = self.task(dep)?;
@@ -670,7 +694,7 @@ impl Projection {
         if let Some(parent) = &spec.parent_id {
             ensure!(
                 parent != id
-                    && valid_id(parent)
+                    && valid_id(parent)&&!self.resident_task(parent,current)
                     && self.task(parent)?.task.status != TaskStatus::Invalidated,
                 "Invalid parent task"
             );
@@ -910,10 +934,10 @@ impl Projection {
         );
         match action {
             Action::Coordinator { operation } => self.apply_coordinator(seq, operation, current)?,
-            Action::Handoff { operation } => self.apply_handoff(seq, operation)?,
+            Action::Handoff { operation } => self.apply_handoff(seq, operation,current)?,
             Action::ClaimAssessment {operation}=>self.apply_claim(seq,operation)?,
-            Action::PromptGraphPin{id,expected,pin}=>self.apply_graph_pin(seq,id,*expected,pin)?,
-            Action::GraphProposal{operation}=>self.apply_graph_proposal(seq,operation)?,
+            Action::PromptGraphPin{id,expected,pin}=>{ensure!(!self.resident_task(id,current),"Dedicated resident cannot have a prompt graph pin");self.apply_graph_pin(seq,id,*expected,pin)?;},
+            Action::GraphProposal{operation}=>self.apply_graph_proposal(seq,operation,current)?,
             Action::Create { title, goal } => {
                 bounded(title, MAX_TITLE, false, "study title")?;
                 bounded(goal, MAX_TEXT, true, "study goal")?;
@@ -943,7 +967,7 @@ impl Projection {
                         && self.tasks.len() < MAX_STUDY_TASKS,
                     "Invalid or excessive research task IDs"
                 );
-                self.validate_spec(id, spec)?;
+                self.validate_spec(id, spec,current)?;
                 self.tasks.insert(
                     id.clone(),
                     TaskRecord {
@@ -977,12 +1001,13 @@ impl Projection {
                 );
             }
             Action::Edit { id, expected, spec } => {
+                ensure!(!self.resident_task(id,current),"Dedicated resident cannot be repurposed through ordinary task editing");
                 ensure!(
                     self.current(id, *expected)?.task.status == TaskStatus::Pending,
                     "Only pending research tasks can be edited; retry or create a new task"
                 );
                 ensure!(spec.prompt_config.is_none(),"Raw task edit cannot change frozen prompt configuration");
-                self.validate_spec(id, spec)?;
+                self.validate_spec(id, spec,current)?;
                 self.update(id, seq, |r| {
                     r.task.title = spec.title.clone();
                     r.task.prompt = spec.prompt.clone();
@@ -991,6 +1016,7 @@ impl Projection {
                 });
             }
             Action::OwnerPrompt{id,expected,prompt}=>{
+                ensure!(!self.resident_task(id,current),"Dedicated resident prompt requires its owner launch review");
                 let task=&self.current(id,*expected)?.task;
                 ensure!(task.status==TaskStatus::Pending&&task.active_run.is_none(),"Only an exact pending task can accept a saved owner prompt");
                 bounded(prompt,MAX_TEXT,false,"owner task prompt")?;
@@ -1015,6 +1041,7 @@ impl Projection {
                 // transition. This is owner evidence retained but not sent.
             }
             Action::Assign { id, expected, agent } => {
+                ensure!(!self.resident_task(id,current),"Dedicated resident cannot be reassigned through ordinary task editing");
                 agent.validate()?;
                 let task = &self.current(id, *expected)?.task;
                 ensure!(task.status == TaskStatus::Pending, "Only a pending task can be assigned");
@@ -1025,8 +1052,9 @@ impl Projection {
                 id,
                 expected,
                 run,
-                dependencies,
+                dependencies,resident_binding,
             } => {
+                self.validate_resident_transition(id,*resident_binding,current)?;
                 ensure!(
                     self.current(id, *expected)?.task.status == TaskStatus::Pending,
                     "Research task not pending"
@@ -1046,6 +1074,7 @@ impl Projection {
                     &self.fences(id,current)? == dependencies,
                     "Research dependency result changed"
                 );
+                if resident_binding.is_some(){self.typed_resident_task=Some(id.clone());}
                 self.runs.insert(run.clone());
                 self.update(id, seq, |r| {
                     r.task.status = TaskStatus::Claimed;
@@ -1056,6 +1085,7 @@ impl Projection {
                 });
             }
             Action::Running { id, run, agent, descriptor_reviewed } => {
+                if self.resident_task(id,current){let m=self.coordinator.main.as_ref().and_then(|m|m.resident_verifier.as_ref()).context("Missing reviewed resident binding")?;ensure!(!*descriptor_reviewed&&agent.as_ref().is_some_and(|a|a.prompt_graph.is_none()&&a.role.as_ref()==Some(&m.target_role)),"Resident attempt cannot use ordinary task lifecycle or graph");}
                 ensure!(!*descriptor_reviewed||agent.as_ref().and_then(|a|a.role.as_ref()).is_some(),"Same-actor descriptor needs exact saved role");
                 if let Some(agent)=agent{agent.validate()?;}
                 ensure!(self.coordinator.main.is_none()||agent.as_ref().and_then(|a|a.role.as_ref()).is_none_or(|r|r.role!=crate::study_project::StudyAgentRole::Coordinator),
@@ -1080,6 +1110,7 @@ impl Projection {
                 output,
             } => {
                 let record = self.attempt(id, run)?;
+                ensure!(!self.resident_task(id,current)||*status!=TaskStatus::Succeeded,"Persistent verifier cannot complete as one-shot success");
                 ensure!(
                     status.finishable()
                         && (*status != TaskStatus::Succeeded
@@ -1120,6 +1151,7 @@ impl Projection {
                 expected,
                 reason,
             } => {
+                ensure!(!self.resident_task(id,current),"Dedicated resident cannot be cancelled as an ordinary pending task");
                 let status = self.current(id, *expected)?.task.status;
                 bounded(reason, MAX_TEXT, false, "cancel reason")?;
                 // An active worker must first acknowledge termination via
@@ -1133,6 +1165,7 @@ impl Projection {
                 expected,
                 reason,
             } => {
+                ensure!(!self.resident_task(id,current),"Dedicated resident cannot be invalidated through ordinary task editing");
                 let status = self.current(id, *expected)?.task.status;
                 bounded(reason, MAX_TEXT, false, "invalidation reason")?;
                 ensure!(
@@ -1146,8 +1179,10 @@ impl Projection {
             Action::Retry {
                 id,
                 expected,
-                reason,
+                reason,resident_binding,
             } => {
+                self.validate_resident_transition(id,*resident_binding,current)?;
+                ensure!(resident_binding.is_none_or(|binding|binding.checked_add(1)==Some(seq)),"Resident retry must immediately follow its new owner-reviewed renewal event");
                 let status = self.current(id, *expected)?.task.status;
                 bounded(reason, MAX_TEXT, false, "retry reason")?;
                 // A succeeded task can be explicitly rerun only if no active
@@ -1158,6 +1193,7 @@ impl Projection {
                         && !self.active_descendant(id),
                     "Research task cannot be retried"
                 );
+                if resident_binding.is_some(){self.typed_resident_task=Some(id.clone());}
                 self.update(id, seq, |r| {
                     r.task.status = TaskStatus::Pending;
                     r.task.last_output = None;
@@ -1168,6 +1204,7 @@ impl Projection {
                 });
             }
             Action::Lifecycle{id,run,index,event}=>{
+                ensure!(!self.resident_task(id,current),"Dedicated tool-free resident cannot publish ordinary lifecycle receipts");
                 let record=self.attempt(id,run)?;
                 ensure!(record.task.status==TaskStatus::Running&&record.lifecycle_next==*index&&*index<128,"Lifecycle event is stale or out of order");
                 ensure!(serde_json::to_vec(event)?.len()<=32*1024,"Lifecycle event exceeds journal budget");
@@ -1703,9 +1740,10 @@ impl StudyStore {
             .values()
             .filter(|r| r.task.status.is_active())
             .count() as u64 + u64::from(next.coordinator.main.as_ref().is_some_and(|m|m.phase.is_open()));
+        let open_claims=next.open_claim_count();
         ensure!(
-            head.seq + active <= MAX_STUDY_EVENTS
-                && head.bytes + active * MAX_EVENT as u64 <= MAX_JOURNAL,
+            head.seq + active + open_claims <= MAX_STUDY_EVENTS
+                && head.bytes + active * MAX_EVENT as u64 + open_claims * claim_settlement::CLAIM_RETIRE_EVENT_BYTES <= MAX_JOURNAL,
             "Research journal capacity reserved for attempt completion"
         );
         let mut denied = false;
@@ -1888,7 +1926,7 @@ impl StudyStore {
     pub fn retry(&mut self, id: &str, expected_revision: u64, reason: &str) -> Result<()> {
         self.append(vec![Action::Retry {
             id: id.into(),
-            expected: expected_revision,
+            expected: expected_revision,resident_binding:None,
             reason: reason.into(),
         }])
     }
@@ -1912,6 +1950,14 @@ impl StudyStore {
     /// Same exact normal scheduler claim; group native approval may supply
     /// a live owner/Coordinator scope guard checked inside durable commit.
     pub(crate) fn claim_ready_guarded(&mut self,max_active:usize,allowed:&BTreeMap<String,u64>,guard:&dyn Fn()->bool)->Result<Vec<StudyClaim>>{
+        self.claim_ready_with_resident(max_active,allowed,None,guard)
+    }
+    pub(crate) fn claim_resident_ready_guarded(&mut self,max_active:usize,id:&str,revision:u64,binding:u64,guard:&dyn Fn()->bool)->Result<Vec<StudyClaim>>{
+        ensure!(self.state.resident_task(id,true),"No dedicated resident task");
+        self.state.validate_resident_transition(id,Some(binding),true)?;
+        self.claim_ready_with_resident(max_active,&BTreeMap::from([(id.to_owned(),revision)]),Some((id,binding)),guard)
+    }
+    fn claim_ready_with_resident(&mut self,max_active:usize,allowed:&BTreeMap<String,u64>,resident:Option<(&str,u64)>,guard:&dyn Fn()->bool)->Result<Vec<StudyClaim>>{
         self.healthy()?;
         ensure!(
             max_active > 0
@@ -1937,6 +1983,7 @@ impl StudyStore {
             .values()
             .filter(|r| {
                 r.task.status == TaskStatus::Pending
+                    && (if self.state.resident_task(&r.task.id,true){resident.is_some_and(|(id,_)|id==r.task.id)}else{resident.is_none()})
                     && allowed.get(&r.task.id) == Some(&r.task.revision)
                     && r.task.dependencies.iter().all(|dep| ready.contains(dep))
             })
@@ -1951,7 +1998,7 @@ impl StudyStore {
                     dependencies: self.state.fences(&id,true)?,
                     id,
                     expected: r.task.revision,
-                    run: new_id(),
+                    run: new_id(),resident_binding:resident.map(|(_,sequence)|sequence),
                 })
             })
             .collect::<Result<_>>()?;
@@ -3284,7 +3331,7 @@ mod tests {
 
     // Build an actual old on-disk append-only journal, without changing any
     // historical record or exposing a legacy-write bypass in production.
-    fn append_legacy_fixture(study:&mut StudyStore,actions:&[Action]){
+    pub(super) fn append_legacy_fixture(study:&mut StudyStore,actions:&[Action]){
         let mut state=study.state.clone();
         let mut seq=study.head.seq;
         let mut previous=study.head.digest.clone();
@@ -3318,7 +3365,7 @@ mod tests {
             Action::TodoAdd{id:item.clone(),task:a.clone(),expected_task:a_rev,run:None,title:"Legacy added checklist".into()},
             // Historical scheduler could successfully dispatch B even with
             // A's post-success TODO pending, or amended criteria later Done.
-            Action::Claim{id:b.clone(),expected:b_rev,run:old_b_run.clone(),dependencies:vec![DependencyFence{id:a.clone(),revision:a_rev}]},
+            Action::Claim{id:b.clone(),expected:b_rev,run:old_b_run.clone(),dependencies:vec![DependencyFence{id:a.clone(),revision:a_rev}],resident_binding:None},
             Action::Running{id:b.clone(),run:old_b_run.clone(),agent:None,descriptor_reviewed:false},
             Action::Finish{id:b.clone(),run:old_b_run.clone(),status:TaskStatus::Succeeded,output:"historical B".into()},
             Action::TodoStatus{id:item.clone(),task:a.clone(),expected_task:a_rev,run:None,expected:item_rev,status:TodoStatus::Done,reason:"Legacy finished amended checklist".into()},

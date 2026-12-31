@@ -1859,6 +1859,17 @@ impl SessionManager{
             ||scope.task_id.is_some()||scope.task_attempt_id.is_some(){return None}
         Some(s.status.clone())
     }
+    /// Fast, nonblocking exact Ready observation for a host journal fence.
+    /// Does not execute an authority callback (which may acquire the project
+    /// lock). A caller must separately validate the existing live actor guard
+    /// before entering its reviewed project transaction.
+    pub fn project_main_ready_status(&self,id:&str,project:&str,generation:u64,epoch:&str)->Option<SessionStatus>{
+        let entry=self.entries.get(id)?;if entry.worker.is_finished(){return None}
+        let s=entry.shared.try_lock().ok()?;let scope=s.transcript_scope.as_ref()?;
+        if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)||scope.task_id.is_some()||scope.task_attempt_id.is_some()
+            ||s.status.local_id!=id||s.status.session_epoch!=epoch||s.status.phase!=SessionPhase::Ready||s.status.active_turn.is_some()||s.status.remote_id.as_ref().is_none_or(String::is_empty)||entry.worker.is_finished(){return None}
+        Some(s.status.clone())
+    }
     /// Capture the current exact, attached non-task project actor for a
     /// host-owned disclosure check. This is a liveness observation, not a
     /// Coordinator role proof: the caller must already have verified that

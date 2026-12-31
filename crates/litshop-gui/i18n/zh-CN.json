@@ -11397,7 +11397,7 @@
   "study.resident.stopped": {"compact": "已停止", "full": "已停止"},
   "study.resident.refresh": {"compact": "刷新", "full": "刷新"},
   "study.resident.scope": {"compact": "在当前研究内使用协调器已委派的独立校验任务。不会为每篇文献新建任务，也不会默认查询外部来源。", "full": "在当前研究内使用协调器已委派的独立校验任务。不会为每篇文献新建任务，也不会默认查询外部来源。"},
-  "study.resident.no-candidate": {"compact": "暂无符合条件的待启动校验任务。请协调器委派独立、无任务依赖的校验器，或等待协调器空闲。", "full": "暂无符合条件的待启动校验任务。请协调器委派独立、无任务依赖的校验器，或等待协调器空闲。"},
+  "study.resident.no-candidate": {"compact": "暂无可启动的专用校验任务。请协调器预留任务，或检查已预留任务的角色配置及协调器状态。", "full": "暂无可启动的专用校验任务。请协调器预留任务，或检查已预留任务的角色配置及协调器状态。"},
   "study.resident.profile-auth": {"compact": "允许使用配置的认证引用", "full": "允许使用配置的认证引用"},
   "study.resident.references": {"compact": "关联文献（最多256篇）", "full": "关联文献（最多256篇）"},
   "study.resident.launch-review": {"compact": "审核启动", "full": "审核启动"},
@@ -11432,5 +11432,7 @@
   "study.resident.claim-enqueued": {"compact": "已加入持续校验器队列", "full": "已加入持续校验器队列"},
   "study.resident.claim-region-failed": {"compact": "选定区域与已审核原文范围不匹配，请关联当前文献版本并重新提取。", "full": "选定区域与已审核原文范围不匹配，请关联当前文献版本并重新提取。"},
   "study.resident.claim-no-verifier": {"compact": "请先选择已有持续校验器的研究。", "full": "请先选择已有持续校验器的研究。"},
+  "study.resident.rebind": {"compact": "重新绑定协调器", "full": "重新绑定协调器"},
+  "study.resident.rebind-scope": {"compact": "保留原专用校验任务及历史，仅审核新的协调器绑定；关联文献、执行和来源均在后续单独审核。", "full": "保留原专用校验任务及历史，仅审核新的协调器绑定；关联文献、执行和来源均在后续单独审核。"},
   "study.resident.projection-unavailable": {"compact": "已提交操作，暂时无法读取当前校验器状态", "full": "已提交操作，暂时无法读取当前校验器状态"}
 }

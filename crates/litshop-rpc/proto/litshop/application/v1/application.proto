@@ -2245,6 +2245,7 @@ message NativeResidentTaskChoice {
   string profile_name = 4;
   bool can_launch = 5;
   bool can_renew = 6;
+  bool reservation_rebind = 7; // pre-first launch: actor-only, no source scope
 }
 message NativeResidentReference {
   string reference_id = 1;
@@ -2304,6 +2305,11 @@ message NativeResidentViewRequest {
   uint32 reference_offset = 4;
   uint32 reference_limit = 5; // 0 => default64, else 1..256
 }
+message NativeResidentReservationSummary {
+  string task_id = 1;
+  uint64 task_revision = 2;
+  string title = 3;
+}
 message NativeResidentView {
   NativeResearchScope scope = 1;
   string view_id = 2; // single-use exact owner witness
@@ -2316,12 +2322,16 @@ message NativeResidentView {
   optional string coordinator_epoch = 9;
   uint32 eligible_reference_total = 10;
   optional uint32 next_reference_offset = 11;
+  NativeResidentReservationSummary reservation = 12; // durable pre-first reservation, not a live actor
 }
 message NativeResidentLaunch {
   NativeResidentSelection selection = 1;
   bool allow_profile_auth = 2; // separate explicit permission; no credentials passed
 }
-message NativeResidentRenew { NativeResidentSelection selection = 1; }
+message NativeResidentRenew {
+  NativeResidentSelection selection = 1;
+  bool reservation_rebind = 2; // explicit actor-only intent; reference_ids must be empty
+}
 message NativeResidentActorScope {
   NativeResidentActor actor = 1;
   string association_revision = 2;
@@ -2388,6 +2398,7 @@ message NativeResidentAssociationReview {
   string coordinator_epoch = 4;
   NativeIndependentLaunchDetails launch = 5; // launch only; renewal is not execution
   optional string reviewed_prompt = 6; // exact bounded launch prompt only
+  bool reservation_rebind = 7; // must agree with request and held task, no references or launch
 }
 message NativeResidentDoiReview {
   NativeResidentActorScope scope = 1;

@@ -11,7 +11,7 @@ use litshop_plugins::agent_profiles::{AgentRegistry,default_registry_path};
 use litshop_network::{ProxyTarget,resolve_device_route};
 
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct NativeResidentChoice{pub task_id:String,pub task_revision:u64,pub title:String,pub profile_name:String,pub status:TaskStatus,pub renewal_required:bool,pub can_renew:bool}
+pub struct NativeResidentChoice{pub task_id:String,pub task_revision:u64,pub title:String,pub profile_name:String,pub status:TaskStatus,pub renewal_required:bool,pub can_renew:bool,pub reservation_rebind:bool}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct NativeResidentReferenceChoice{
     pub reference_id:String,pub title:String,pub unit_id:String,pub revision:u64,
@@ -48,7 +48,7 @@ fn standalone(s:&RunnerState,t:&StudyTask,schedule:&crate::study_scheduler::Stud
 /// existing scheduled task review, not a new provider/worker mechanism.
 pub struct NativeResidentLaunchReview{
     owner:Arc<()>,project:StudyProject,snapshot:ProjectSnapshot,coordinator:CoordinatorActor,
-    association:ResidentAssociationLease,attempt:StudyAttemptReview,references:Vec<String>,visible:Vec<NativeResidentReferenceChoice>,
+    association:ResidentAssociationLease,attempt:StudyAttemptReview,references:Vec<String>,visible:Vec<NativeResidentReferenceChoice>,marker_sequence:u64,
 }
 impl NativeResidentLaunchReview{
     pub fn project_id(&self)->&str{&self.snapshot.id}
@@ -62,13 +62,14 @@ impl NativeResidentLaunchReview{
 }
 pub struct NativeResidentRenewalReview{
     owner:Arc<()>,project:StudyProject,snapshot:ProjectSnapshot,coordinator:CoordinatorActor,
-    association:ResidentAssociationLease,task:NativeResidentChoice,visible:Vec<NativeResidentReferenceChoice>,
+    association:ResidentAssociationLease,task:NativeResidentChoice,visible:Vec<NativeResidentReferenceChoice>,prior_sequence:u64,
 }
 impl NativeResidentRenewalReview{
     pub fn project_id(&self)->&str{&self.snapshot.id}
     pub fn project_generation(&self)->u64{self.snapshot.generation}
     pub fn coordinator_epoch(&self)->&str{&self.coordinator.session_epoch}
     pub fn task(&self)->&NativeResidentChoice{&self.task}
+    pub fn is_reservation_rebind(&self)->bool{self.task.reservation_rebind}
     pub fn references(&self)->&[NativeResidentReferenceChoice]{&self.visible}
     pub fn association_revision(&self)->&str{&self.association.revision().association_revision}
 }
@@ -106,20 +107,23 @@ impl StudyRunner{
         let routes=project.role_routing()?;let registry=AgentRegistry::load(&default_registry_path()?)?;
         let mut out=vec![];
         for t in &schedule.tasks{
+            if main.resident_task_id()!=Some(t.id.as_str()){continue}
             let Some(choice)=t.assigned_agent.as_ref()else{continue};let Some((id,rev))=choice.binding.as_ref()else{continue};
             let Some(role)=routes.find(&p,id)else{continue};if role.role!=StudyAgentRole::Verifier||role.revision!=*rev||role.profile_id!=choice.profile_id||!standalone(s,t,&schedule){continue}
             let Some(profile)=registry.profiles.iter().find(|p|p.id==choice.profile_id&&p.revision==choice.profile_revision&&role.role.allows_profile(p))else{continue};
             let name=if s.sessions.result_guard().check_bytes(profile.name.as_bytes()).is_ok(){profile.name.clone()}else{"Verifier".into()};
             let Some(origin)=main.delegations.get(&t.id)else{continue};if origin.target_role.role!=StudyAgentRole::Verifier{continue}
-            let renewal=if let Some(old)=&main.resident_verifier{
+            let (renewal,rebind)=if let Some(old)=&main.resident_verifier{
                 if old.task_id!=t.id{continue}
                 if !matches!(t.status,TaskStatus::Pending|TaskStatus::Interrupted|TaskStatus::Failed|TaskStatus::Cancelled){continue}
-                t.status!=TaskStatus::Pending||old.coordinator!=actor||old.target_role.project_generation!=p.generation||old.association_revision.is_none()
+                (t.status!=TaskStatus::Pending||old.coordinator!=actor||old.target_role.project_generation!=p.generation||old.association_revision.is_none(),false)
             }else{
-                if t.status!=TaskStatus::Pending||t.revision!=origin.sequence||origin.origin.actor!=actor||origin.target_role.binding_id!=role.id||origin.target_role.binding_revision!=role.revision{continue}
-                false
+                let Some(reserved)=&main.resident_reservation else{continue};
+                if origin.intent!=crate::study_scheduler::DelegationIntent::ResidentVerifier||reserved.task_id!=t.id||reserved.origin_sequence!=origin.sequence||t.status!=TaskStatus::Pending||t.revision!=reserved.task_revision||reserved.target_role.binding_id!=role.id||reserved.target_role.binding_revision!=role.revision{continue}
+                let changed=reserved.coordinator!=actor||reserved.target_role.project_generation!=p.generation;
+                (changed,changed)
             };
-            out.push(NativeResidentChoice{task_id:t.id.clone(),task_revision:t.revision,title:t.title.clone(),profile_name:name,status:t.status,renewal_required:renewal,can_renew:main.resident_verifier.is_some()});
+            out.push(NativeResidentChoice{task_id:t.id.clone(),task_revision:t.revision,title:t.title.clone(),profile_name:name,status:t.status,renewal_required:renewal,can_renew:main.resident_verifier.is_some()||rebind,reservation_rebind:rebind});
         }
         ensure!(out.len()<=64,"Too many standalone verifier delegations; reduce the candidate set through the Coordinator");
         Ok(out)
@@ -135,20 +139,21 @@ impl StudyRunner{
         ensure!(binding.role==StudyAgentRole::Verifier&&binding.revision==*binding_rev&&binding.profile_id==choice.profile_id,"Verifier role changed");
         let registry_path=default_registry_path()?;let registry=AgentRegistry::load(&registry_path)?;
         let profile=registry.profiles.iter().find(|p|p.id==choice.profile_id&&p.revision==choice.profile_revision&&binding.role.allows_profile(p)).context("Reviewed Verifier profile unavailable")?;
-        if let Some(old)=s.store.coordinator_progress()?.and_then(|m|m.resident_verifier){
-            ensure!(old.association_revision.as_deref()==Some(association.revision().association_revision.as_str()),"Reviewed renewed association has changed; review renewal again");
-        }
+        let main=s.store.coordinator_progress()?.context("Missing dedicated resident reservation")?;
+        let marker_sequence=if let Some(old)=&main.resident_verifier{
+            ensure!(old.association_revision.as_deref()==Some(association.revision().association_revision.as_str()),"Reviewed renewed association has changed; review renewal again");old.sequence
+        }else{let reserved=main.resident_reservation.as_ref().context("No dedicated reservation")?;ensure!(reserved.task_id==task_id&&reserved.coordinator==coordinator&&reserved.task_revision==expected_revision,"Reservation requires explicit owner rebind");reserved.sequence};
         let mut attempt=self.review_with_profile_auth(task_id,profile.review()?,allow_profile_auth)?.with_agent_role(project.clone(),binding,registry_path)?.with_resident_literature_verifier()?;
         s.sessions.result_guard().check_json(&serde_json::to_value(&attempt.launch().profile().args)?)?;
         s.sessions.result_guard().check_bytes(attempt.prompt().as_bytes())?;
         attempt.resident_association=Some(association.clone());
         let visible=references(&snapshot,Some(&association));
-        Ok(NativeResidentLaunchReview{owner:s.owner.clone(),project:project.clone(),snapshot,coordinator,association,attempt,references:reference_ids,visible})
+        Ok(NativeResidentLaunchReview{owner:s.owner.clone(),project:project.clone(),snapshot,coordinator,association,attempt,references:reference_ids,visible,marker_sequence})
     }
     pub fn start_native_resident_launch(&mut self,review:NativeResidentLaunchReview,approved:bool)->Result<String>{
         let s=self.state();let task=review.attempt.task().id.clone();
         ensure!(approved&&Arc::ptr_eq(&s.owner,&review.owner)&&s.native_resident_start.is_none()&&s.native_resident.is_none()&&association_is_current(&review.project,&review.snapshot,&review.association)&&live_coordinator(s,&review.snapshot,true)?==review.coordinator
-            &&self.native_resident_choices(&review.project)?.iter().any(|t|t.task_id==task&&t.task_revision==review.attempt.task().revision&&!t.renewal_required),"Resident launch approval or reviewed scope changed");
+            &&self.native_resident_choices(&review.project)?.iter().any(|t|t.task_id==task&&t.task_revision==review.attempt.task().revision&&!t.renewal_required)&&s.store.coordinator_progress()?.is_some_and(|m|m.resident_verifier.as_ref().map(|r|r.sequence).or_else(||m.resident_reservation.as_ref().map(|r|r.sequence))==Some(review.marker_sequence)),"Resident launch approval or reviewed scope changed");
         s.sessions.result_guard().check_json(&serde_json::to_value(&review.attempt.launch().profile().args)?)?;
         s.sessions.result_guard().check_bytes(review.attempt.prompt().as_bytes())?;
         let profile=review.attempt.launch().profile().id.clone();let expected=review.attempt.launch().network_route().clone();
@@ -184,17 +189,25 @@ impl StudyRunner{
     }
     pub fn prepare_native_resident_renewal(&mut self,project:&StudyProject,reference_ids:Vec<String>)->Result<NativeResidentRenewalReview>{
         self.native_owner(project)?;
-        let current=self.state().store.coordinator_progress()?.and_then(|m|m.resident_verifier).context("No persistent verifier to renew")?;
-        let task=self.native_resident_choices(project)?.into_iter().find(|t|t.task_id==current.task_id).context("No explicit same-task resident renewal is available")?;
+        let main=self.state().store.coordinator_progress()?.context("No persistent verifier to renew")?;let target=main.resident_task_id().context("No dedicated resident reservation")?;
+        let task=self.native_resident_choices(project)?.into_iter().find(|t|t.task_id==target&&t.can_renew).context("No explicit same-task resident renewal is available")?;
+        let prior_sequence=main.resident_verifier.as_ref().map(|r|r.sequence).or_else(||main.resident_reservation.as_ref().map(|r|r.sequence)).context("Resident binding missing")?;
+        // Before first launch, rebind only the reservation. No references or
+        // source/route approval may be retained by this operation.
+        ensure!(!task.reservation_rebind||reference_ids.is_empty(),"Reservation rebind is actor-only; review references with the subsequent separate launch");
         let snapshot=project.try_snapshot()?;let association=ResidentAssociationLease::prepare(project,&snapshot,&reference_ids,true)?;
         let s=self.state();let coordinator=live_coordinator(s,&snapshot,true)?;let visible=references(&snapshot,Some(&association));
-        ensure!(task.renewal_required||current.association_revision.as_deref()!=Some(association.revision().association_revision.as_str()),"Resident review has no changed scope or terminal attempt");
-        Ok(NativeResidentRenewalReview{owner:s.owner.clone(),project:project.clone(),snapshot,coordinator,association,task,visible})
+        ensure!(task.renewal_required||main.resident_verifier.as_ref().is_some_and(|r|r.association_revision.as_deref()!=Some(association.revision().association_revision.as_str())),"Resident review has no changed scope or terminal attempt");
+        Ok(NativeResidentRenewalReview{owner:s.owner.clone(),project:project.clone(),snapshot,coordinator,association,task,visible,prior_sequence})
     }
     pub fn approve_native_resident_renewal(&mut self,review:NativeResidentRenewalReview,approved:bool)->Result<String>{
         let s=self.state();ensure!(approved&&Arc::ptr_eq(&s.owner,&review.owner)&&s.native_resident_start.is_none()&&association_is_current(&review.project,&review.snapshot,&review.association)&&live_coordinator(s,&review.snapshot,true)?==review.coordinator
-            &&self.native_resident_choices(&review.project)?.iter().any(|t|t.task_id==review.task.task_id&&t.task_revision==review.task.task_revision)&&s.store.coordinator_progress()?.and_then(|m|m.resident_verifier).is_some_and(|r|r.task_id==review.task.task_id),"Resident renewal review is stale");
-        let task=self.renew_native_resident_task(&review.project,&review.snapshot,&review.association,true,&||true)?;
+            &&self.native_resident_choices(&review.project)?.iter().any(|t|t==&review.task)&&s.store.coordinator_progress()?.is_some_and(|m|m.resident_task_id()==Some(review.task.task_id.as_str())&&m.resident_verifier.as_ref().map(|r|r.sequence).or_else(||m.resident_reservation.as_ref().map(|r|r.sequence))==Some(review.prior_sequence)),"Resident renewal/rebind review is stale");
+        let task=if review.task.reservation_rebind{
+            ensure!(review.visible.is_empty(),"Resident reservation rebind cannot grant a source");
+            let s=self.state_mut();let coordinator=s.native_owner.as_ref().context("Live Coordinator unavailable")?.coordinator_sessions();
+            s.store.rebind_resident_reservation(&review.project,&review.snapshot,coordinator,&review.task.task_id,review.task.task_revision,review.prior_sequence,true,&||true)?
+        }else{self.renew_native_resident_task(&review.project,&review.snapshot,&review.association,true,&||true)?};
         ensure!(task==review.task.task_id,"Unexpected resident renewal task");Ok(task)
     }
     pub fn native_resident_owner_view(&self,project:&StudyProject)->Result<Option<NativeResidentOwnerView>>{
@@ -280,7 +293,7 @@ mod tests{
         let m=library.load(&id)?;let a=m.attachments[0].clone();
         let mut p=project.link(project.snapshot()?.generation,crate::study_project::LiteratureSnapshot::from_manifest(&m)?)?;
         let script=base.join("peer.py");
-        let peer=crate::study_scheduler::COORDINATOR_TEST_PEER.replace("'Verify analysis',[serial['task_id']]","'Verify analysis',[]").replace("'Synthesize report',[verify['task_id'],review['task_id']]","'Synthesize report',[review['task_id']]");
+        let peer=crate::study_scheduler::COORDINATOR_TEST_PEER.replace("'Verify analysis',[serial['task_id']]","'Verify analysis',[]").replace("'Synthesize report',[verify['task_id'],review['task_id']]","'Synthesize report',[review['task_id']]").replace("'candidate_id':c['candidate_id']}","'candidate_id':c['candidate_id'],'intent':'resident_verifier' if role=='verifier' else 'one_shot'}");
         ensure!(peer!=crate::study_scheduler::COORDINATOR_TEST_PEER&&!peer.contains("'Synthesize report',[verify['task_id'],review['task_id']]"),"Standalone resident fixture was not configured");
         let peer=peer.replace("'text':sys.argv[1]","'text':(json.dumps({'claim_id':json.loads(p['prompt'][-1]['text'].splitlines()[-1])['claim_id'],'grade':'supported','reason':'Exact excerpt states measurement.'}) if 'Assess only the following claim' in p['prompt'][-1]['text'] else sys.argv[1])");
         std::fs::write(&script,peer)?;
@@ -325,12 +338,26 @@ mod tests{
         loop{runner.poll()?;if research_validation_status(library.root(),&p.id,&idkey)?.is_some_and(|s|s.state==ValidationState::Unverifiable){break}ensure!(Instant::now()<deadline,"Local-only bibliography did not complete");thread::sleep(Duration::from_millis(5));}
         let state=runner.native_resident_owner_view(&project)?.unwrap();assert!(state.local_only&&state.provider.is_none());assert_eq!(state.actor.as_ref(),Some(&actor));
         let selection=ClaimSource::Plaintext{selection:AgentSourceSelection{unit_id:id,revision:m.revision,locator:AgentSourceLocator::AttachmentUtf8{attachment_id:a.id,version:a.version,sha256:a.sha256},offset:0,length:quote.len() as u32}};
-        let review=runner.prepare_native_claim_review(&reference,selection,quote,"Measurement reported was 42.".into(),None)?;
+        let review=runner.prepare_native_claim_review(&reference,selection.clone(),quote,"Measurement reported was 42.".into(),None)?;
         let claim=runner.enqueue_native_claim_review(review,true)?;
         loop{runner.poll()?;if runner.native_claim_history(&project,0,16)?.iter().any(|r|r.request.id==claim&&r.grade()==ClaimGrade::Supported){break}ensure!(Instant::now()<deadline,"Claim not assessed");thread::sleep(Duration::from_millis(5));}
         assert_eq!(runner.state().sessions.status(&run).unwrap().started_turn_count,Some(2));assert_eq!(runner.snapshot()?.tasks.len(),5);
+        let mut stopped_claims=vec![];
+        for text in ["Queued claim A, no provider call","Queued claim B, no provider call"]{
+            let review=runner.prepare_native_claim_review(&reference,selection.clone(),quote,text.into(),None)?;
+            stopped_claims.push(runner.enqueue_native_claim_review(review,true)?);
+        }
+        // No scheduler tick has selected either claim. Exact owner stop must
+        // retire BOTH approvals, not just whichever claim_lane is occupied.
+        assert_eq!(runner.state().sessions.status(&run).unwrap().started_turn_count,Some(2));
         let stop=runner.native_resident_owner_view(&project)?.unwrap();assert!(runner.stop_native_resident_exact(&project,&stop,false).is_err());runner.stop_native_resident_exact(&project,&stop,true)?;
         while runner.active_count()>0{runner.poll()?;ensure!(Instant::now()<deadline,"Resident not reaped");thread::sleep(Duration::from_millis(5));}
+        let rows=runner.native_claim_history(&project,0,16)?;
+        for id in stopped_claims{
+            let row=rows.iter().find(|r|r.request.id==id).context("Queued claim retirement missing")?;
+            assert!(matches!(row.state,crate::claim_assessment::ClaimAssessmentState::Unassessed{reason:crate::claim_assessment::ClaimUnavailable::OwnerCancelled}));
+            assert!(row.admitted_actor.is_none()&&row.admitted_prompt_sha256.is_none());
+        }
         let renew=runner.prepare_native_resident_renewal(&project,refs.clone())?;assert_eq!(renew.task().task_id,c.task_id);assert!(runner.approve_native_resident_renewal(renew,false).is_err());
         let renew=runner.prepare_native_resident_renewal(&project,refs.clone())?;let same=runner.approve_native_resident_renewal(renew,true)?;assert_eq!(same,c.task_id);
         let b=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Verifier).unwrap();

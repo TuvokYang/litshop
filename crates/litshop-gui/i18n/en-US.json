@@ -11397,7 +11397,7 @@
   "study.resident.stopped": {"compact": "Stopped", "full": "Stopped"},
   "study.resident.refresh": {"compact": "Refresh", "full": "Refresh"},
   "study.resident.scope": {"compact": "Use a standalone verifier already delegated by this research Coordinator. No per-literature task or automatic external source lookup.", "full": "Use a standalone verifier already delegated by this research Coordinator. No per-literature task or automatic external source lookup."},
-  "study.resident.no-candidate": {"compact": "No eligible pending verifier. Ask the Coordinator to delegate an independent verifier with no task dependencies, or wait until the Coordinator is idle.", "full": "No eligible pending verifier. Ask the Coordinator to delegate an independent verifier with no task dependencies, or wait until the Coordinator is idle."},
+  "study.resident.no-candidate": {"compact": "No dedicated Verifier is currently available to launch. Reserve one through the Coordinator, or check the reserved role and Coordinator status.", "full": "No dedicated Verifier is currently available to launch. Reserve one through the Coordinator, or check the reserved role and Coordinator status."},
   "study.resident.profile-auth": {"compact": "Allow configured authentication references", "full": "Allow configured authentication references"},
   "study.resident.references": {"compact": "Reviewed references (up to 256)", "full": "Reviewed references (up to 256)"},
   "study.resident.launch-review": {"compact": "Review launch", "full": "Review launch"},
@@ -11432,5 +11432,7 @@
   "study.resident.claim-enqueued": {"compact": "Added to resident verifier queue", "full": "Added to resident verifier queue"},
   "study.resident.claim-region-failed": {"compact": "The region no longer matches the reviewed original. Associate the current literature revision and select again.", "full": "The region no longer matches the reviewed original. Associate the current literature revision and select again."},
   "study.resident.claim-no-verifier": {"compact": "Select a research project with a live resident verifier first.", "full": "Select a research project with a live resident verifier first."},
+  "study.resident.rebind": {"compact": "Rebind Coordinator", "full": "Rebind Coordinator"},
+  "study.resident.rebind-scope": {"compact": "Keep the same reserved Verifier and history. Review only the new Coordinator binding; launch, references and source access require separate approval.", "full": "Keep the same reserved Verifier and history. Review only the new Coordinator binding; launch, references and source access require separate approval."},
   "study.resident.projection-unavailable": {"compact": "Action committed; current verifier status is temporarily unavailable", "full": "Action committed; current verifier status is temporarily unavailable"}
 }

@@ -44,26 +44,50 @@ impl Projection {
         ensure!(todos==total,"Research still has incomplete TODOs");
         let resident_service=if let Some(main)=self.coordinator.main.as_ref(){
             ensure!(main.project_id==project_id,"Coordinator journal belongs to another research");
-            // A stopped verifier has no execution authority, but the exact
-            // historical owner assignment remains the source of its identity.
-            if let Some(binding)=main.resident_verifier.as_ref(){
-                let task=self.task(&binding.task_id)?;
-                if matches!(task.task.status,TaskStatus::Pending|TaskStatus::Cancelled|TaskStatus::Interrupted|TaskStatus::Failed){
-                    let origin=main.delegations.get(&binding.task_id).context("Resident delegation unavailable")?;
+            // A reserved or stopped verifier has no execution grant. The
+            // verified journal retains its original delegation, current
+            // reservation (if any), and separate owner assignment (if any).
+            if let Some(id)=main.resident_task_id(){
+                let task=self.task(id)?;
+                let reservation=main.resident_reservation.as_ref();
+                let binding=main.resident_verifier.as_ref();
+                if reservation.is_none()&&task.task.status==TaskStatus::Invalidated{
+                    // Preserve previously valid legacy owner retirement. New
+                    // reservations cannot be invalidated through ordinary UI.
+                    None
+                }else{
+                    ensure!(matches!(task.task.status,TaskStatus::Pending|TaskStatus::Cancelled|TaskStatus::Interrupted|TaskStatus::Failed),
+                        "Resident service is not an ordinary completed deliverable");
+                    let origin=main.delegations.get(id).context("Resident delegation unavailable")?;
+                    let (actor,role)=if let Some(binding)=binding{
+                        ensure!(binding.task_id==id,"Resident assignment identity differs");
+                        (&binding.coordinator,&binding.target_role)
+                    }else{
+                        let reservation=reservation.context("Dedicated reservation missing")?;
+                        ensure!(task.task.status==TaskStatus::Pending&&task.task.revision==reservation.task_revision&&task.timeline.attempt_count==0
+                            &&task.timeline.last_run.is_none()&&task.timeline.ended_ms.is_none()&&task.task.last_output.is_none(),
+                            "Unassigned resident reservation is not inert");
+                        (&reservation.coordinator,&reservation.target_role)
+                    };
+                    if let Some(reservation)=reservation{
+                        ensure!(reservation.task_id==id&&reservation.origin_sequence==origin.sequence&&origin.intent==DelegationIntent::ResidentVerifier
+                            &&reservation.task_revision<=task.task.revision
+                            &&reservation.target_role.binding_id==role.binding_id&&reservation.target_role.binding_revision==role.binding_revision
+                            &&binding.is_none_or(|b|b.sequence>reservation.sequence),
+                            "Dedicated reservation provenance differs");
+                    }
                     ensure!(!main.phase.is_open()&&origin.target_role.role==StudyAgentRole::Verifier
-                        &&binding.target_role.role==StudyAgentRole::Verifier
-                        &&binding.coordinator.project_id==project_id&&binding.target_role.project_id==project_id
-                        &&binding.target_role.project_generation==binding.coordinator.project_generation
-                        &&binding.coordinator.project_generation<=generation
+                        &&role.role==StudyAgentRole::Verifier&&actor.project_id==project_id&&role.project_id==project_id
+                        &&role.project_generation==actor.project_generation&&actor.project_generation<=generation
                         &&task.task.parent_id.is_none()&&task.task.dependencies.is_empty()&&task.graph_pin.is_none()
-                        &&task.task.assigned_agent.as_ref().is_some_and(|a|a.binding.as_ref()==Some(&(binding.target_role.binding_id.clone(),binding.target_role.binding_revision)))
-                        &&!dashboard.schedule.tasks.iter().any(|t|t.status!=TaskStatus::Invalidated&&(t.dependencies.contains(&binding.task_id)||t.parent_id.as_ref()==Some(&binding.task_id))),
+                        &&task.task.assigned_agent.as_ref().is_some_and(|a|a.binding.as_ref()==Some(&(role.binding_id.clone(),role.binding_revision)))
+                        &&!dashboard.schedule.tasks.iter().any(|t|t.status!=TaskStatus::Invalidated&&(t.dependencies.iter().any(|d|d==id)||t.parent_id.as_deref()==Some(id))),
                         "Resident service is not quiescent or its exact dedicated identity changed");
-                    Some(ResidentResultWitness{project_id:project_id.to_owned(),task_id:binding.task_id.clone(),task_revision:task.task.revision,status:task.task.status,
-                        delegation_sequence:origin.sequence,reservation_sequence:None,assignment_sequence:Some(binding.sequence),
-                        coordinator_epoch:binding.coordinator.session_epoch.clone(),authority_generation:binding.coordinator.project_generation,
+                    Some(ResidentResultWitness{project_id:project_id.to_owned(),task_id:id.to_owned(),task_revision:task.task.revision,status:task.task.status,
+                        delegation_sequence:origin.sequence,reservation_sequence:reservation.map(|r|r.sequence),assignment_sequence:binding.map(|r|r.sequence),
+                        coordinator_epoch:actor.session_epoch.clone(),authority_generation:actor.project_generation,
                         attempt_count:task.timeline.attempt_count,schedule_sha256:digest.to_owned()})
-                }else{None}
+                }
             }else{None}
         }else{None};
         let is_service=|id:&str|resident_service.as_ref().is_some_and(|r|r.task_id==id);
@@ -122,12 +146,15 @@ mod tests{
         s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Activate{expected:revision,actor:actor.clone()}}])?;
         let id=new_id();let verifier=role(project,generation,StudyAgentRole::Verifier);
         let revision=s.coordinator_progress()?.unwrap().revision;
-        s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Delegate{expected:revision,source:CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None,xml:None},id:id.clone(),spec:spec("Resident verifier"),agent:TaskAgentChoice{profile_id:"verifier".into(),profile_revision:1,binding:Some((verifier.binding_id.clone(),verifier.binding_revision))},target_role:verifier.clone()}}])?;
+        s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Delegate{expected:revision,source:CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None,xml:None},id:id.clone(),spec:spec("Resident verifier"),agent:TaskAgentChoice{profile_id:"verifier".into(),profile_revision:1,binding:Some((verifier.binding_id.clone(),verifier.binding_revision))},target_role:verifier.clone(),intent:DelegationIntent::OneShot}}])?;
         let task_revision=s.state.task(&id)?.task.revision;
         let revision=s.coordinator_progress()?.unwrap().revision;
-        s.append(vec![Action::Coordinator{operation:CoordinatorEvent::ResidentVerifier{expected:revision,previous:None,actor:actor.clone(),task:id.clone(),task_revision,target_role:verifier.clone(),association_revision:Some("c".repeat(64))}}])?;
-        let run=s.claim_ready(1,&BTreeMap::from([(id.clone(),task_revision)]))?.remove(0).run_id;
-        s.mark_running_with_agent(&id,&run,Some(agent("verifier",verifier)))?;
+        crate::study_scheduler::tests::append_legacy_fixture(s,&[
+            Action::Coordinator{operation:CoordinatorEvent::ResidentVerifier{expected:revision,previous:None,actor:actor.clone(),task:id.clone(),task_revision,target_role:verifier.clone(),association_revision:Some("c".repeat(64)),owner_renewal:false}}]);
+        let run=new_id();
+        crate::study_scheduler::tests::append_legacy_fixture(s,&[
+            Action::Claim{id:id.clone(),expected:task_revision,run:run.clone(),dependencies:vec![],resident_binding:None},
+            Action::Running{id:id.clone(),run:run.clone(),agent:Some(agent("verifier",verifier)),descriptor_reviewed:false}]);
         Ok((id,run,actor))
     }
     fn close(s:&mut StudyStore)->Result<()>{

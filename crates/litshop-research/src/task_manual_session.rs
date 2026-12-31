@@ -164,6 +164,7 @@ impl TaskManualRuntime{
         Ok(Self{owner:Uuid::new_v4(),project:project.clone(),registry:default_registry_path()?,sessions,
             actor:None,orphan_activity:None,ended:None,review:None,view:None,reclaim:None,closing:false})
     }
+    pub(crate) fn reclaim_task_id(&self)->Option<&str>{self.actor.as_ref().map(|a|a.header.source.task_id.as_str())}
     pub(crate) fn reclaim_available(&self)->bool{self.reclaim.is_none()&&self.actor.as_ref().is_some_and(|a|a.header.source.attempt_id.is_some()&&matches!(a.header.source.status,TaskStatus::Succeeded|TaskStatus::Failed|TaskStatus::Cancelled|TaskStatus::Interrupted)&&!a.failed&&a.pending.is_none())}
     pub fn prepare(&mut self,task:&str,revision:u64,profile_id:&str,profile_revision:u64)->Result<TaskManualLaunchReview>{
         self.review=None;self.observe()?;

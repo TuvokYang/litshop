@@ -646,6 +646,12 @@ impl Active {
 }
 
 fn finish_terminal(store:&mut StudyStore, active:&Active,run:&str,mut terminal:Terminal)->Result<()>{
+    if let Some(resident)=&active.resident{
+        let role=active.role.as_ref().context("Missing retired resident role")?;
+        // Caller has already joined the worker. Driver shutdown ordinarily
+        // settled these rows; this exact-attempt fallback is idempotent.
+        store.settle_reaped_claim_attempt(&role.project_id,role.generation,&active.task_id,run,&resident.coordinator_epoch,terminal.status==TaskStatus::Cancelled)?;
+    }
     if let Some(life)=active.grant.as_ref().and_then(|g|g.lease.lifecycle()){
         let snapshot=life.snapshot()?;
         store.record_lifecycle(&active.task_id,run,&snapshot)?;
@@ -1210,7 +1216,7 @@ impl StudyRunner {
     pub fn native_reclaim_history(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,task_id:&str)->Result<Vec<crate::study_scheduler::ReclaimRecord>>{
         let s=self.state();s.store.task_reclaim_history(project,snapshot,task_id,&s.sessions.result_guard(),&||true)
     }
-    pub fn native_reclaim_available(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.reclaim_available())}
+    pub fn native_reclaim_available(&self)->bool{let s=self.state();s.native_owner.as_ref().is_some_and(|o|o.reclaim_available()&&o.reclaim_task_id().is_some_and(|id|s.store.is_resident_task(id).is_ok_and(|reserved|!reserved)))}
     pub fn native_manual_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.manual_live())}
     pub fn native_coordinator_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.coordinator_live())}
     pub fn native_owner_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.live())}
@@ -1438,7 +1444,7 @@ impl StudyRunner {
         ensure!(s.active.len() < s.max_active, "Scheduled ACP concurrency limit reached");
         approve_launch_scope(&review.launch, review.allows_profile_auth)?;
         let snapshot=s.store.snapshot()?;let (task, deps) = reviewed_task(&snapshot, &review.task.id)?;
-        ensure!(review.resident_verifier||!s.store.coordinator_progress()?.as_ref().and_then(|m|m.resident_verifier.as_ref()).is_some_and(|r|r.task_id==task.id),"Persistent Verifier requires explicit resident launch review, not ordinary task dispatch");
+        ensure!(review.resident_verifier||!s.store.is_resident_task(&task.id)?,"Persistent Verifier requires explicit resident launch review, not ordinary task dispatch");
         if let Some(pin)=s.store.task_graph_pin(&task.id)?{
             ensure!(review.prompt_graph_receipt()==Some(&pin.graph)&&review.role.as_ref().is_some_and(|r|r.project_id==pin.project_id&&r.generation==pin.project_generation),
                 "Task requires its explicitly saved graph pin; review again");
@@ -1498,6 +1504,7 @@ impl StudyRunner {
             }
             _=>return Err(anyhow!("The independently reviewed research authority is missing or unexpected")),
         }
+        let mut checked_resident_actor=None;
         let resident_coordinator_epoch=if review.resident_verifier {
             let role=review.role.as_ref().context("Resident verifier role missing")?;
             ensure!(role.binding.role==StudyAgentRole::Verifier&&review.research.is_none()&&review.lifecycle.is_none()&&grant.is_none()&&factory.is_none()&&task.dependencies.is_empty()&&task.parent_id.is_none()&&review.handoffs.is_none(),"Resident verifier is a dedicated tool-free task");
@@ -1506,7 +1513,14 @@ impl StudyRunner {
             ensure!(main.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive,"Resident verifier requires this Coordinator's exact delegation");
             ensure!(!s.active.values().any(|a|a.resident.is_some()),"Only one resident verifier per research group");
             let snapshot=role.project.snapshot()?;
-            s.store.record_resident_verifier(&role.project,&snapshot,&task,&role.receipt(),review.resident_association.as_ref(),&||role.profile_current())?;
+            // Native owner path has the real Coordinator worker and existing
+            // reviewed authority. Evaluate the full observer before the
+            // project lock, then only its nonblocking Ready fence in commit.
+            if let Some(owner)=s.native_owner.as_ref(){
+                checked_resident_actor=Some((actor.clone(),actor.checked_ready_guard(owner.coordinator_sessions())?));
+            }
+            let owner=&s.native_owner;
+            s.store.record_resident_verifier(&role.project,&snapshot,&task,&role.receipt(),review.resident_association.as_ref(),&||role.profile_current()&&checked_resident_actor.as_ref().is_none_or(|(a,_)|owner.as_ref().is_some_and(|o|a.ready_on(o.coordinator_sessions()))))?;
             Some(actor.session_epoch.clone())
         }else{None};
         let xml_prompt=if review.resident_verifier{None}else{review.xml_system_prompt()?};
@@ -1517,11 +1531,15 @@ impl StudyRunner {
         ensure!(review.executor.as_ref().is_none_or(ReviewedExecutor::current)&&review.role.as_ref().is_none_or(ReviewedStudyRole::current),"Reviewed Agent changed before claim");
         let allowed = BTreeMap::from([(task.id.clone(), task.revision)]);
         let native_owner=&s.native_owner;
-        let admission=||review.delegated_admission.as_ref().is_none_or(|f|
+        let admission=||checked_resident_actor.as_ref().is_none_or(|(actor,authority)|authority()&&native_owner.as_ref().is_some_and(|owner|actor.ready_on(owner.coordinator_sessions())))&&review.resident_association.as_ref().is_none_or(|a|a.current())&&review.delegated_admission.as_ref().is_none_or(|f|
             f.task_id==task.id&&f.task_revision==task.revision
                 &&review.role.as_ref().is_some_and(|r|r.binding.id==f.binding_id)
                 &&native_owner.as_ref().is_some_and(|owner|owner.delegated_admission_current(f)));
-        let mut claims = s.store.claim_ready_guarded(s.max_active, &allowed,&admission)?;
+        let mut claims=if review.resident_verifier{
+            let resident=s.store.coordinator_progress()?.and_then(|m|m.resident_verifier).context("Missing reviewed resident binding")?;
+            ensure!(resident.task_id==task.id,"Reviewed resident identity changed");
+            s.store.claim_resident_ready_guarded(s.max_active,&task.id,task.revision,resident.sequence,&admission)?
+        }else{s.store.claim_ready_guarded(s.max_active,&allowed,&admission)?};
         let claim = claims.pop().context("Reviewed task is no longer ready or capacity unavailable")?;
         ensure!(claims.is_empty() && claim.task.id == task.id &&
             claim.dependency_outputs == review.dependency_outputs, "Scheduler claim changed");
@@ -3942,3 +3960,7 @@ for line in sys.stdin:
         Ok(())
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "resident_reservation_acceptance.rs"]
+mod resident_reservation_acceptance;

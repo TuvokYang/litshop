@@ -1,7 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {create} from '@bufbuild/protobuf';import {createHash} from 'node:crypto';
-import {NativeResearchTarget,NativeResidentPhase as P,NativeResidentDoiProvider as D,NativeResidentClaimState as S,NativeResidentClaimGrade as G,NativeResidentViewSchema,NativeResidentTaskChoiceSchema,NativeResidentReferenceSchema,NativeResidentActorSchema,NativeResidentClaimSummarySchema,ReviewNativeResidentActionSchema,NativeResidentControlResultSchema,NativeResearchScopeSchema} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
-import {RESIDENT_DOI_DISCLOSURE,validateResidentView,residentActorScope,residentRequest,validateResidentReview,validateResidentOutcome} from '../src/native_resident_model';
+import {NativeResearchTarget,NativeResidentPhase as P,NativeResidentDoiProvider as D,NativeResidentClaimState as S,NativeResidentClaimGrade as G,NativeResidentViewSchema,NativeResidentTaskChoiceSchema,NativeResidentReservationSummarySchema,NativeIndependentLaunchDetailsSchema,NativeResidentReferenceSchema,NativeResidentActorSchema,NativeResidentClaimSummarySchema,ReviewNativeResidentActionSchema,NativeResidentControlResultSchema,NativeResearchScopeSchema} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {RESIDENT_DOI_DISCLOSURE,validateResidentView,residentActorScope,residentRequest,validateResidentReview,validateResidentOutcome,residentReservationState,residentChoiceAllows} from '../src/native_resident_model';
 import {decodeNativeResearchIntent,decodeNativeResearchView} from '../../../ui/webview/src/native-research-contract';
 const id=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'),hash='a'.repeat(64),digest=(s:string)=>createHash('sha256').update(s).digest('hex');
 const scope=create(NativeResearchScopeSchema,{ownerSession:id(1),projectId:id(2),projectGeneration:3n,target:NativeResearchTarget.MAIN});
@@ -18,6 +18,34 @@ test('association review binds actual task, current coordinator, exact chosen re
  const receipt=create(NativeResidentControlResultSchema,{outcome:{case:'launched',value:{taskId:task.taskId,attemptId:actor.attemptId}}});validateResidentOutcome(req,review,receipt);assert.throws(()=>validateResidentOutcome(req,review,{...receipt,outcome:{case:'launched',value:{taskId:id(10),attemptId:actor.attemptId,$typeName:'litshop.application.v1.NativeResidentLaunchReceipt'}}}));
  const page0=create(NativeResidentViewSchema,{...view,eligibleReferenceTotal:2,nextReferenceOffset:1});validateResidentView(page0,scope,0n,32,0,1);
  const other={...r,referenceId:id(22)};const page1=create(NativeResidentViewSchema,{...view,eligibleReferences:[other],eligibleReferenceTotal:2});validateResidentView(page1,scope,0n,32,1,1);assert.throws(()=>validateResidentView({...page1,eligibleReferenceTotal:3},scope,0n,32,1,1));residentRequest(page1,{case:'launch',value:{selection}},[r,other]);
+});
+test('reserved task rebind is actor-only, explicit, and distinct from source renewal/launch',()=>{
+ const reservation=create(NativeResidentReservationSummarySchema,{taskId:task.taskId,taskRevision:task.taskRevision,title:task.title});
+ const ready=create(NativeResidentViewSchema,{...view,reservation});validateResidentView(ready,scope,0n,32);assert.equal(residentReservationState(ready),'ready');
+ assert.equal(residentReservationState(view),undefined); // compatibility: old daemon never implies a saved reservation
+ const blocked=create(NativeResidentViewSchema,{...ready,taskChoices:[],coordinatorEpoch:undefined});validateResidentView(blocked,scope,0n,32);assert.equal(residentReservationState(blocked),'blocked');assert.equal(residentActorScope(blocked),undefined);
+ const choice=create(NativeResidentTaskChoiceSchema,{...task,canLaunch:false,canRenew:true,reservationRebind:true});
+ const changed=create(NativeResidentViewSchema,{...ready,taskChoices:[choice]});validateResidentView(changed,scope,0n,32);assert.equal(residentReservationState(changed),'rebind');assert(residentChoiceAllows(choice,'rebind'));assert(!residentChoiceAllows(choice,'launch')&&!residentChoiceAllows(choice,'renew'));
+ for(const malformed of [{...changed,reservation:undefined},{...changed,reservation:{...reservation,taskId:id(22)}},{...changed,reservation:{...reservation,taskRevision:5n}},{...changed,live:live.live},{...changed,taskChoices:[{...choice,canLaunch:true}]},{...changed,taskChoices:[{...choice,reservationRebind:false}]},{...changed,schedulerAvailable:false}])assert.throws(()=>validateResidentView(malformed,scope,0n,32));
+ const selection={taskId:task.taskId,expectedTaskRevision:task.taskRevision,referenceIds:[],coordinatorEpoch:actor.coordinatorEpoch};
+ const action={case:'renew' as const,value:{selection,reservationRebind:true}};const req=residentRequest(changed,action);
+ assert.throws(()=>residentRequest(blocked,action));assert.throws(()=>residentRequest(ready,action));assert.throws(()=>residentRequest(live,action));
+ assert.throws(()=>residentRequest(changed,{case:'renew',value:{selection}}));assert.throws(()=>residentRequest(changed,{case:'launch',value:{selection,allowProfileAuth:false}}));
+ assert.throws(()=>residentRequest(changed,{case:'renew',value:{reservationRebind:true,selection:{...selection,referenceIds:[r.referenceId]}}}));
+ assert.throws(()=>residentRequest(changed,{case:'renew',value:{reservationRebind:true,selection:{...selection,coordinatorEpoch:id(22)}}}));
+ assert.throws(()=>residentRequest(changed,{case:'renew',value:{reservationRebind:true,selection:{...selection,expectedTaskRevision:5n}}}));
+ const review=create(ReviewNativeResidentActionSchema,{request:req,preview:{case:'association',value:{task:choice,associationRevision:hash,references:[],coordinatorEpoch:actor.coordinatorEpoch,reservationRebind:true}}});validateResidentReview(changed,req,review);
+ assert(review.preview.case==='association');const a=review.preview.value;
+ for(const preview of [{...a,reservationRebind:false},{...a,task:{...choice,reservationRebind:false}},{...a,references:[ref]},{...a,reviewedPrompt:'Wrong'},{...a,launch:create(NativeIndependentLaunchDetailsSchema,{profileName:'Verifier',profileRevision:1n})}]){
+  // Use the generated message constructor to exercise the reverse receipt shape.
+  const forged=create(ReviewNativeResidentActionSchema,{request:req,preview:{case:'association',value:preview}});assert.throws(()=>validateResidentReview(changed,req,forged));
+ }
+ const receipt=create(NativeResidentControlResultSchema,{outcome:{case:'renewed',value:{taskId:task.taskId,taskRevision:5n}}});validateResidentOutcome(req,review,receipt);
+ assert.throws(()=>validateResidentOutcome(req,review,create(NativeResidentControlResultSchema,{outcome:{case:'renewed',value:{taskId:task.taskId,taskRevision:4n}}})));
+ // The ordinary explicit renewal remains independent and may review references.
+ const normal=residentRequest(live,{case:'renew',value:{selection:{...selection,referenceIds:[r.referenceId]}}});
+ const normalReview=create(ReviewNativeResidentActionSchema,{request:normal,preview:{case:'association',value:{task:live.taskChoices[0],associationRevision:hash,references:[ref],coordinatorEpoch:actor.coordinatorEpoch}}});validateResidentReview(live,normal,normalReview);
+ assert.throws(()=>validateResidentReview(live,normal,create(ReviewNativeResidentActionSchema,{request:normal,preview:{case:'association',value:{task:live.taskChoices[0],associationRevision:hash,references:[ref],coordinatorEpoch:actor.coordinatorEpoch,reservationRebind:true}}})));
 });
 test('source review only exact live actor, no guessed quote locator or replayed claim',()=>{
  validateResidentView(live,scope,0n,32);const witness=residentActorScope(live)!;assert(witness);assert.throws(()=>residentRequest(live,{case:'localOnly',value:{...witness,associationRevision:'b'.repeat(64)}}));

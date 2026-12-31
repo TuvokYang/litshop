@@ -59,13 +59,13 @@ impl ResidentDialog{
     fn review_launch(&mut self,renew:bool,cx:&mut Context<Self>){
         if self.review.is_some()||self.settled{return}
         let Some(choice)=self.selected.and_then(|i|self.choices.get(i)).cloned()else{return;};if renew&&!choice.can_renew||!renew&&choice.renewal_required{return}
-        let stamp=self.stamp.clone();let refs=self.refs.iter().filter(|r|self.checked.contains(&r.reference_id)).map(|r|r.reference_id.clone()).collect::<Vec<_>>();let auth=self.allow_auth;
+        let stamp=self.stamp.clone();let refs=if choice.reservation_rebind{vec![]}else{self.refs.iter().filter(|r|self.checked.contains(&r.reference_id)).map(|r|r.reference_id.clone()).collect::<Vec<_>>()};let auth=self.allow_auth;
         let result=self.owner.update_entity(cx,move|owner,_|{
             let s=&mut owner.scheduler_ui;stamp.check(s)?;let project=s.assert_project()?;
             if renew{
                 let r=s.current_runner()?.prepare_native_resident_renewal(&project,refs)?;
                 anyhow::ensure!(r.task().task_id==choice.task_id&&r.task().task_revision==choice.task_revision,"Renewal changed");
-                let detail=format!("{}\n{}\n\n{}",approval_visible(&r.task().title),i18n::text("study.resident.renew-scope"),describe_refs(r.references()));
+                let detail=format!("{}\n{}\n\n{}",approval_visible(&r.task().title),i18n::text(if r.is_reservation_rebind(){"study.resident.rebind-scope"}else{"study.resident.renew-scope"}),describe_refs(r.references()));
                 Ok::<_,anyhow::Error>((ResidentReview::Renew(r),detail))
             }else{
                 let r=s.current_runner()?.prepare_native_resident_launch(&project,&choice.task_id,choice.task_revision,refs,auth)?;
@@ -128,7 +128,7 @@ impl Render for ResidentDialog{
         let pages=filtered.len().div_ceil(40).max(1);self.refs_page=self.refs_page.min(pages-1);let page=self.refs_page;
         let current=self.selected.and_then(|i|self.choices.get(i));
         let launch=choosing&&current.is_some_and(|c|!c.renewal_required);
-        let renew=choosing&&current.is_some_and(|c|c.can_renew);
+        let renew=choosing&&current.is_some_and(|c|c.can_renew);let rebind=current.is_some_and(|c|c.reservation_rebind);
         let status=self.view.as_ref().map(|v|format!("{}  ·  {}",approval_visible(&v.title),i18n::text(phase_key(v.phase))));
         let source=live&&self.view.as_ref().is_some_and(|v|v.phase==NativeResidentOwnerPhase::NeedsSourceReview);
         let stop=live&&self.view.as_ref().is_some_and(|v|v.attempt_id.is_some()&&v.phase!=NativeResidentOwnerPhase::Stopping);
@@ -147,7 +147,8 @@ impl Render for ResidentDialog{
                             .child(div().min_w_0().flex_1().flex().flex_col().child(approval_visible(&c.title)).child(muted(approval_visible(&c.profile_name))))
                             .on_click(cx.listener(move|this,_,_,cx|{if this.review.is_none(){this.selected=this.choices.iter().position(|c|c.task_id==id&&c.task_revision==revision);cx.notify();}}))
                     }))
-                    .child(div().flex().items_center().gap_2().child(ds::neutral_checkbox("resident-auth",self.allow_auth,true,i18n::text("study.resident.profile-auth").into(),cx).on_click(cx.listener(|this,_,_,cx|{this.allow_auth=!this.allow_auth;cx.notify();}))).child(muted(i18n::text("study.resident.profile-auth"))))
+                    .children(rebind.then(||muted(i18n::text("study.resident.rebind-scope"))))
+                    .when(!rebind&&current.is_some(),|d|d.child(div().flex().items_center().gap_2().child(ds::neutral_checkbox("resident-auth",self.allow_auth,true,i18n::text("study.resident.profile-auth").into(),cx).on_click(cx.listener(|this,_,_,cx|{this.allow_auth=!this.allow_auth;cx.notify();}))).child(muted(i18n::text("study.resident.profile-auth"))))
                     .child(div().flex().items_center().justify_between().child(i18n::text("study.resident.references")).child(muted(format!("{}/256",self.checked.len()))))
                     .child(Input::new(&self.filter).appearance(true).w_full())
                     .children(filtered.iter().skip(page*40).take(40).map(|(i,r)|{
@@ -160,7 +161,7 @@ impl Render for ResidentDialog{
                     .child(div().flex().justify_end().items_center().gap_2()
                         .child(ds::chat_action("resident-refs-prev","chevron-left",i18n::action("study.resident.previous"),page>0).when(page>0,|d|d.on_click(cx.listener(|this,_,_,cx|{this.refs_page=this.refs_page.saturating_sub(1);cx.notify();}))))
                         .child(muted(format!("{}/{}",page+1,pages)))
-                        .child(ds::chat_action("resident-refs-next","chevron-right",i18n::action("study.resident.next"),page+1<pages).when(page+1<pages,|d|d.on_click(cx.listener(|this,_,_,cx|{this.refs_page+=1;cx.notify();})))))))
+                        .child(ds::chat_action("resident-refs-next","chevron-right",i18n::action("study.resident.next"),page+1<pages).when(page+1<pages,|d|d.on_click(cx.listener(|this,_,_,cx|{this.refs_page+=1;cx.notify();}))))))))
                 .children(live.then(||div().flex().flex_col().gap_2()
                     .children(self.view.as_ref().map(|v|muted(if v.local_only{i18n::text("study.resident.local-only")}else if v.provider.is_some(){i18n::text("study.resident.official-reviewed")}else{i18n::text("study.resident.no-source")})))
                     .children(source.then(||div().flex().gap_2().flex_wrap()
@@ -172,7 +173,7 @@ impl Render for ResidentDialog{
             .child(div().flex().gap_2().justify_end()
                 .child(button("resident-dialog-cancel",i18n::action("agent.cancel")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx))))
                 .children(launch.then(||button("resident-launch-review",i18n::action("study.resident.launch-review")).on_click(cx.listener(|this,_,_,cx|this.review_launch(false,cx)))))
-                .children(renew.then(||button("resident-renew-review",i18n::action("study.resident.renew")).on_click(cx.listener(|this,_,_,cx|this.review_launch(true,cx)))))
+                .children(renew.then(||button("resident-renew-review",i18n::action(if rebind{"study.resident.rebind"}else{"study.resident.renew"})).on_click(cx.listener(|this,_,_,cx|this.review_launch(true,cx)))))
                 .children(stop.then(||button("resident-stop-review",i18n::action("study.resident.stop")).on_click(cx.listener(|this,_,_,cx|{if let Some(v)=this.view.clone(){this.review=Some(ResidentReview::Stop(v));this.details=i18n::text("study.resident.stop-scope").into();cx.notify();}}))))
                 .children((self.review.is_some()&&!self.settled).then(||button("resident-apply",i18n::action("study.resident.apply")).on_click(cx.listener(|this,_,w,cx|this.apply(w,cx))))))
     }
