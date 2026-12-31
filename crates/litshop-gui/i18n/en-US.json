@@ -536,6 +536,46 @@
     "compact": "Acquire",
     "full": "Search and acquire literature"
   },
+  "acquisition.provider.wos.api": {
+    "compact": "Web of Science · API",
+    "full": "Web of Science · API"
+  },
+  "acquisition.provider.xplore.api": {
+    "compact": "IEEE Xplore · API",
+    "full": "IEEE Xplore · API"
+  },
+  "acquisition.provider.scholar": {
+    "compact": "Google Scholar · Browser",
+    "full": "Google Scholar · Browser"
+  },
+  "acquisition.provider.wos.browser": {
+    "compact": "Web of Science · Browser",
+    "full": "Web of Science · Browser"
+  },
+  "acquisition.api.credential": {
+    "compact": "API credential",
+    "full": "API credential"
+  },
+  "acquisition.api.credential.help": {
+    "compact": "Only for this literature service. Remove an existing or expired credential in the credential manager before adding a new one.",
+    "full": "Only for this literature service. Remove an existing or expired credential in the credential manager before adding a new one."
+  },
+  "acquisition.api.unavailable": {
+    "compact": "Service credential unavailable. Check or configure the API credential.",
+    "full": "Service credential unavailable. Check or configure the API credential."
+  },
+  "acquisition.api.review": {
+    "compact": "Review bibliographic request",
+    "full": "Review bibliographic request"
+  },
+  "acquisition.api.confirm": {
+    "compact": "Confirm search",
+    "full": "Confirm search"
+  },
+  "acquisition.api.manual.fulltext": {
+    "compact": "Open the full text with your existing browser access and review its capture. Restricted full text is never downloaded automatically.",
+    "full": "Open the full text with your existing browser access and review its capture. Restricted full text is never downloaded automatically."
+  },
   "acquisition.provider.crossref": {
     "compact": "Crossref",
     "full": "Crossref"

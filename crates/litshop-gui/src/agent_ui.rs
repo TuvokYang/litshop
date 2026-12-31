@@ -2050,7 +2050,7 @@ impl AgentWindow{
                 .on_click(cx.listener(|this,_,_,cx|{let r=this.toggle_workspace_grant();this.report(r,cx);}))))
              .children((research_draft&&c.research_mode!=ResearchMode::None).then(||{
                  let weak=cx.weak_entity();let id=c.id.clone();
-                 Button::new("agent-public-search").small().ghost().when(compact_composer,|b|b.child(ds::icon("search",ds::INK,17.))).when(!compact_composer,|b|b.label(c.public_search.map(|p|match p{litshop_capture::literature_search::SearchProvider::Crossref=>"Crossref",litshop_capture::literature_search::SearchProvider::CrossrefIeee=>"IEEE",litshop_capture::literature_search::SearchProvider::EuropePmc=>"PMC",litshop_capture::literature_search::SearchProvider::Arxiv=>"arXiv"}).unwrap_or(i18n::compact("research.public.scope")))).tooltip(i18n::text("research.public.scope"))
+                 Button::new("agent-public-search").small().ghost().when(compact_composer,|b|b.child(ds::icon("search",ds::INK,17.))).when(!compact_composer,|b|b.label(c.public_search.map(|p|match p{litshop_capture::literature_search::SearchProvider::Crossref=>"Crossref",litshop_capture::literature_search::SearchProvider::CrossrefIeee=>"IEEE",litshop_capture::literature_search::SearchProvider::EuropePmc=>"PMC",litshop_capture::literature_search::SearchProvider::Arxiv=>"arXiv",litshop_capture::literature_search::SearchProvider::WebOfScience=>"Web of Science",litshop_capture::literature_search::SearchProvider::IeeeXplore=>"IEEE Xplore"}).unwrap_or(i18n::compact("research.public.scope")))).tooltip(i18n::text("research.public.scope"))
                     .dropdown_menu(move|menu,_,_|{
                         use litshop_capture::literature_search::SearchProvider::*;
                         let mut menu=menu;
@@ -2514,7 +2514,7 @@ mod artifact_dock;
 #[path="agent_lifecycle_review_ui.rs"]
 mod lifecycle_review_ui;
 #[path="execution_secret_ui.rs"]
-mod execution_secret_ui;
+pub(crate) mod execution_secret_ui;
 #[path="agent_transcript_history_ui.rs"]
 mod transcript_history_ui;
 #[path="agent_workspace_review_ui.rs"]

@@ -536,6 +536,46 @@
     "compact": "获取",
     "full": "在线检索与获取文献"
   },
+  "acquisition.provider.wos.api": {
+    "compact": "Web of Science · API",
+    "full": "Web of Science · API"
+  },
+  "acquisition.provider.xplore.api": {
+    "compact": "IEEE Xplore · API",
+    "full": "IEEE Xplore · API"
+  },
+  "acquisition.provider.scholar": {
+    "compact": "Google 学术 · 浏览器",
+    "full": "Google 学术 · 浏览器"
+  },
+  "acquisition.provider.wos.browser": {
+    "compact": "Web of Science · 浏览器",
+    "full": "Web of Science · 浏览器"
+  },
+  "acquisition.api.credential": {
+    "compact": "API 凭据",
+    "full": "API 凭据"
+  },
+  "acquisition.api.credential.help": {
+    "compact": "仅用于该文献服务。已存在或失效的凭据可先在密钥管理器删除，再保存新凭据。",
+    "full": "仅用于该文献服务。已存在或失效的凭据可先在密钥管理器删除，再保存新凭据。"
+  },
+  "acquisition.api.unavailable": {
+    "compact": "该服务凭据不可用，请检查或配置 API 凭据。",
+    "full": "该服务凭据不可用，请检查或配置 API 凭据。"
+  },
+  "acquisition.api.review": {
+    "compact": "确认检索请求（元数据）",
+    "full": "确认检索请求（元数据）"
+  },
+  "acquisition.api.confirm": {
+    "compact": "确认检索",
+    "full": "确认检索"
+  },
+  "acquisition.api.manual.fulltext": {
+    "compact": "全文需在浏览器使用你已有的访问权限，再由采集器审查导入；不会自动下载受限内容。",
+    "full": "全文需在浏览器使用你已有的访问权限，再由采集器审查导入；不会自动下载受限内容。"
+  },
   "acquisition.provider.crossref": {
     "compact": "索引",
     "full": "Crossref"
