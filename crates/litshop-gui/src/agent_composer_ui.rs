@@ -9,6 +9,11 @@ const TEXT_PASTE_THRESHOLD:usize=16*1024;
 const HISTORY_THUMBNAIL_LIMIT:usize=12;
 const HISTORY_PREVIEW_PARALLEL:usize=2;
 fn paste_as_attachment(text:&str)->bool{text.len()>=TEXT_PASTE_THRESHOLD}
+fn attachment_ingress_error(error:anyhow::Error)->anyhow::Error{
+    if error.is::<litshop_plugins::execution_result_guard::Withheld>(){
+        anyhow::anyhow!(i18n::text("agent.attachment.credential-denied"))
+    }else{error}
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct SelectedCitation { project:String, reference:String, meta:litshop_research::study_project::LiteratureSnapshot }
@@ -214,10 +219,10 @@ impl AgentWindow{
         self.editable_prompt_target(id)?;
         anyhow::ensure!(!paths.is_empty()&&paths.len()<=8,i18n::text("agent.attachment.limit"));
         self.conversations.get_mut(id).unwrap().prompt_draft.busy=true;
-        let key=id.to_owned();let callback=key.clone();
+        let key=id.to_owned();let callback=key.clone();let guard=self.manager.result_guard();
         let r=worker(window,cx,move||{
             let store=AttachmentStore::device()?;let mut failure=None;
-            for path in paths{if let Err(e)=store.import_file(&key,&path){failure=Some(format!("{e:#}"));break;}}
+            for path in paths{if let Err(e)=store.import_file(&key,&path,&guard){failure=Some(attachment_ingress_error(e).to_string());break;}}
             Ok((snapshot(&key)?,failure))
         },move|this,result,_,cx|match result{
             Ok((s,error))=>{this.finish_prompt_snapshot(&callback,Ok(s),cx);if let Some(error)=error{this.error=Some(error);cx.notify();}},
@@ -251,11 +256,12 @@ impl AgentWindow{
         self.editable_prompt_target(id)?;
         anyhow::ensure!(text.len() as u64<=litshop_research::prompt_attachments::MAX_TEXT_BYTES,i18n::text("agent.paste.limit"));
         self.conversations.get_mut(id).unwrap().prompt_draft.busy=true;
-        let key=id.to_owned();let callback=key.clone();
+        let key=id.to_owned();let callback=key.clone();let guard=self.manager.result_guard();
         let r=worker(window,cx,move||{
             let store=AttachmentStore::device()?;
-            // Preserve exact UTF-8, including whitespace and trailing newline.
-            let error=store.import_bytes(&key,i18n::text("agent.paste.filename"),text.as_bytes()).err().map(|e|format!("{e:#}"));
+            // Preserve exact UTF-8, including whitespace and trailing newline,
+            // only after live admission. On refusal the clipboard stays intact.
+            let error=store.import_bytes(&key,i18n::text("agent.paste.filename"),text.as_bytes(),&guard).err().map(|e|attachment_ingress_error(e).to_string());
             Ok((snapshot(&key)?,error))
         },move|this,result,_,cx|match result{
             Ok((s,error))=>{this.finish_prompt_snapshot(&callback,Ok(s),cx);if let Some(error)=error{this.error=Some(error);cx.notify();}},
@@ -441,11 +447,11 @@ impl AgentWindow{
         self.editable_prompt_target(id)?;
         anyhow::ensure!(audio.mime=="audio/wav"&&audio.duration_ms<=60_000,i18n::text("agent.audio.unsupported"));
         self.conversations.get_mut(id).unwrap().prompt_draft.busy=true;
-        let key=id.to_owned();let callback=key.clone();
+        let key=id.to_owned();let callback=key.clone();let guard=self.manager.result_guard();
         let r=worker(window,cx,move||{
             let store=AttachmentStore::device()?;
             litshop_plugins::prompt_content::validate_pcm_wave(&audio.bytes)?;
-            store.import_bytes(&key,i18n::text("agent.audio.filename"),&audio.bytes)?;
+            store.import_bytes(&key,i18n::text("agent.audio.filename"),&audio.bytes,&guard).map_err(attachment_ingress_error)?;
             snapshot(&key)
         },move|this,result,_,cx|this.finish_prompt_snapshot(&callback,result,cx));
         if r.is_err(){self.conversations.get_mut(id).unwrap().prompt_draft.busy=false;}r

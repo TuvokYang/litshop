@@ -327,8 +327,11 @@ fn renew_completed_xml_attempt(c:&Conversation)->Result<()>{
     Ok(())
 }
 fn composer_message(c:&Conversation,cx:&App)->Result<(String,String)>{
+    composer_message_with_question(c,cx,None)
+}
+fn composer_message_with_question(c:&Conversation,cx:&App,projected_question:Option<&str>)->Result<(String,String)>{
     let project=c.owner_project.as_ref().map(|p|p.id.as_str());
-    let question=execution_secret_ui::project_prompt(c.composer.read(cx).value().trim(),project,cx)?;
+    let question=match projected_question{Some(text)=>execution_secret_ui::project_prompt(text,project,cx)?,None=>execution_secret_ui::project_prompt(c.composer.read(cx).value().trim(),project,cx)?};
     let source=execution_secret_ui::project_prompt(c.source.read(cx).value().as_ref(),project,cx)?;
     anyhow::ensure!((!question.is_empty()||c.prompt_draft.has_files())&&question.len()<=32*1024&&source.len()<=448*1024,i18n::text("agent.input-limit"));
     anyhow::ensure!(c.transcript_bytes()<=MAX_TRANSCRIPT_BYTES-512*1024,i18n::text("agent.history-limit"));
@@ -1562,11 +1565,18 @@ impl AgentWindow{
         let c=self.conversations.get_mut(&self.active).context("conversation missing")?;
         anyhow::ensure!(!c.busy&&c.connected&&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none(),"conversation not ready");
         anyhow::ensure!(c.tools_authorized(),i18n::text("research.revoked"));
-        let (prompt,display)=composer_message(c,cx)?;
+        // Stage recognizable owner-entered keys only in this exact existing
+        // ordinary lifecycle. Queues/attachments and terminal attempts use
+        // normal safe masking because their eventual binding may differ.
+        let enrollment=if let Some(l)=c.research_lease.as_ref().and_then(|lease|lease.lifecycle()){
+            l.stage_owner_secret_input(&c.id,c.owner_project.as_ref().map(|p|p.id.as_str()),c.composer.read(cx).value().trim(),true)?
+        }else{None};
+        let (prompt,display)=composer_message_with_question(c,cx,enrollment.as_ref().map(|e|e.projected()))?;
         // XML completion occurs after the provider end_turn and exact owner
         // review; explicit next Send binds a fresh local attempt.
         if c.research_mode.xml(){if let Some(l)=c.research_lease.as_ref().and_then(|l|l.lifecycle()).filter(|l|l.is_terminal()){l.renew_ordinary_attempt()?;}}
         let turn=self.manager.send_visible(&c.id,prompt,display.clone(),true)?;
+        if let Some(enrollment)=enrollment{enrollment.commit();}
         c.messages.push((true,display));
         c.turn=Some(turn);c.busy=true;c.response.clear();c.scroll.request_tail();
         c.composer.update(cx,|s,cx|s.set_value("",window,cx));

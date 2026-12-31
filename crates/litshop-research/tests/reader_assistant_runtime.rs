@@ -106,6 +106,8 @@ fn actual_reading_assistant_translation_cache_conversation_and_cancel()->Result<
     assert!(runtime.open(declined,false,validity.clone()).is_err());assert!(!root.path().join("spawned").exists());
     let id=runtime.open(review,true,validity.clone())?;
     wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
+    let in_use=litshop_plugins::agent_settings_projection::PreparedRoleChange::prepare(&registry_path,&profile.id,profile.revision,AgentRoleKind::Translator,false)?;
+    assert!(in_use.confirm(true).is_err()); // cannot silently change the reviewed active actor
     let request=runtime.prepare_request(id,ReaderAction::Translate{target_language:"zh-CN".into()})?;
     assert_eq!(request.key(),&expected_key);
     assert!(!request.outgoing_prompt().contains(&source.unit_id)&&!request.outgoing_prompt().contains(&profile.id)&&!request.outgoing_prompt().contains(&original.relative_path));

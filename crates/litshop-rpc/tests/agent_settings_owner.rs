@@ -19,7 +19,7 @@ impl HostBridge for LocalOwner{
     fn review_agent_settings_role(&mut self,review:&ReviewAgentSettingsRole)->bool{
         let requested=review.requested.as_ref().expect("review request");
         assert_eq!(review.profile_name,"Synthetic owner profile");
-        assert_eq!(requested.role,AgentSettingsRole::Writer as i32);
+        assert!(matches!(AgentSettingsRole::try_from(requested.role),Ok(AgentSettingsRole::Writer|AgentSettingsRole::Translator|AgentSettingsRole::Assistant)));
         assert!(review.old_enabled&&!requested.enabled);
         self.calls.fetch_add(1,Ordering::SeqCst);
         self.approve.load(Ordering::SeqCst)
@@ -95,7 +95,24 @@ fn native_owner_read_role_review_deny_approve_and_stale_view()->Result<()>{
     assert!(!rows.profiles[0].roles.contains(&(AgentSettingsRole::Writer as i32)));
     assert!(rows.profiles[0].roles.contains(&(AgentSettingsRole::Reviewer as i32)));
     assert_eq!(calls.load(Ordering::SeqCst),2);
+    assert!(rows.profiles[0].roles.contains(&(AgentSettingsRole::Translator as i32)));
+    assert!(rows.profiles[0].roles.contains(&(AgentSettingsRole::Assistant as i32)));
+    let mut translator=change(&rows);translator.role=AgentSettingsRole::Translator as i32;
+    let translated=writer.change_agent_settings_role(translator)?;assert!(translated.applied);
+    let rows=translated.snapshot.expect("fresh translator role snapshot");
+    assert_eq!(rows.profiles[0].revision,3);
+    assert!(!rows.profiles[0].roles.contains(&(AgentSettingsRole::Translator as i32)));
+    assert!(rows.profiles[0].roles.contains(&(AgentSettingsRole::Assistant as i32)));
+    let mut assistant=change(&rows);assistant.role=AgentSettingsRole::Assistant as i32;
+    let assisted=writer.change_agent_settings_role(assistant)?;assert!(assisted.applied);
+    let rows=assisted.snapshot.expect("fresh assistant role snapshot");
+    assert_eq!(rows.profiles[0].revision,4);
+    assert!(!rows.profiles[0].roles.contains(&(AgentSettingsRole::Assistant as i32)));
+    assert!(rows.profiles[0].roles.contains(&(AgentSettingsRole::Coordinator as i32)));
+    assert_eq!(calls.load(Ordering::SeqCst),4);
     let actual=AgentRegistry::load(&registry)?;
+    assert!(!actual.profiles[0].roles.translator&&!actual.profiles[0].roles.assistant);
+    assert_eq!(actual.profiles[0].config_choices,profile.config_choices);
     assert!(!actual.profiles[0].roles.writer);assert_eq!(actual.profiles[0].research_tools,profile.research_tools);
     assert_eq!(actual.profiles[0].custom_prompt,profile.custom_prompt);
     writer.stop();
