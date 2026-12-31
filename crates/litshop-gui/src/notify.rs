@@ -5,22 +5,35 @@ use std::{collections::VecDeque, time::{Duration, Instant}};
 const HISTORY_LIMIT: usize = 64;
 const TEXT_LIMIT: usize = 2048;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Severity { Normal, Warning, Error }
+
 #[derive(Debug)]
 pub(super) struct Entry {
+    pub id: usize,
     pub message: String,
-    pub error: bool,
+    pub severity: Severity,
     unread: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Notify {
     entries: VecDeque<Entry>, // newest first
+    next_id: usize,
     until: Option<Instant>,
     pub open: bool,
 }
 
 impl Notify {
     pub fn record(&mut self, message: &str, error: bool, now: Instant) {
+        self.push(message, if error { Severity::Error } else { Severity::Normal }, now);
+    }
+
+    pub fn warn(&mut self, message: &str, now: Instant) {
+        self.push(message, Severity::Warning, now);
+    }
+
+    fn push(&mut self, message: &str, severity: Severity, now: Instant) {
         let message = message.trim();
         if message.is_empty() { return; }
         let message = if message.len() <= TEXT_LIMIT { message.to_owned() } else {
@@ -29,8 +42,10 @@ impl Notify {
             format!("{}…", &message[..end])
         };
         if self.entries.len() == HISTORY_LIMIT { self.entries.pop_back(); }
-        self.entries.push_front(Entry { message, error, unread: !self.open });
-        self.until = (!self.open).then(|| now + Duration::from_secs(if error { 20 } else { 5 }));
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.entries.push_front(Entry { id, message, severity, unread: !self.open });
+        self.until = (!self.open).then(|| now + Duration::from_secs(match severity { Severity::Error => 20, Severity::Warning => 8, Severity::Normal => 5 }));
     }
 
     pub fn transient(&self, now: Instant) -> Option<&Entry> {
@@ -44,10 +59,18 @@ impl Notify {
             true
         } else { false }
     }
-    pub fn badge(&self) -> Option<bool> {
-        let mut incoming = self.entries.iter().filter(|n| n.unread).peekable();
-        incoming.peek()?;
-        Some(incoming.any(|n| n.error))
+    pub fn badge(&self) -> Option<Severity> {
+        self.entries.iter().filter(|n| n.unread).map(|n| n.severity).max()
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.until = None;
+    }
+    pub fn remove(&mut self, id: usize) {
+        if self.entries.front().is_some_and(|n| n.id == id) {
+            self.until = None;
+        }
+        self.entries.retain(|n| n.id != id);
     }
     pub fn toggle(&mut self) {
         self.open = !self.open;
@@ -67,14 +90,14 @@ mod tests {
         let t = Instant::now();
         let mut n = Notify::default();
         n.record("rendering", false, t);
-        assert_eq!(n.badge(), Some(false));
+        assert_eq!(n.badge(), Some(Severity::Normal));
         assert!(n.transient(t + Duration::from_secs(4)).is_some());
         assert!(n.expire(t + Duration::from_secs(5)));
         assert!(n.transient(t + Duration::from_secs(5)).is_none());
         assert!(!n.expire(t + Duration::from_secs(6)));
         n.record("failed", true, t);
         n.record("ready", false, t);
-        assert_eq!(n.badge(), Some(true));
+        assert_eq!(n.badge(), Some(Severity::Error));
         assert_eq!(n.history().count(), 3);
         n.record("failure", true, t);
         assert!(n.transient(t + Duration::from_secs(19)).is_some());
@@ -93,8 +116,46 @@ mod tests {
         assert_eq!(n.badge(), None);
         n.toggle();
         n.record("later", false, t);
-        assert_eq!(n.badge(), Some(false));
+        assert_eq!(n.badge(), Some(Severity::Normal));
         assert_eq!(n.history().map(|x| x.message.as_str()).collect::<Vec<_>>(), ["later", "while open", "first"]);
+    }
+    #[test]
+    fn warning_is_transient_but_remains_in_history() {
+        let t = Instant::now();
+        let mut n = Notify::default();
+        n.warn("部分正文暂未索引", t);
+        assert_eq!(n.badge(), Some(Severity::Warning));
+        assert!(n.expire(t + Duration::from_secs(8)));
+        assert!(n.transient(t + Duration::from_secs(8)).is_none());
+        assert_eq!(n.history().next().unwrap().severity, Severity::Warning);
+        n.toggle();
+        assert_eq!(n.history().len(), 1);
+        assert_eq!(n.badge(), None);
+    }
+    #[test]
+    fn removing_one_or_all_updates_unread_and_never_replays_a_previous_toast() {
+        let t = Instant::now();
+        let mut n = Notify::default();
+        n.warn("one", t);
+        n.record("two", true, t);
+        let error = n.history().next().unwrap().id;
+        n.record("three", false, t);
+        let normal = n.history().next().unwrap().id;
+        assert_eq!(n.badge(), Some(Severity::Error));
+        n.remove(error);
+        assert_eq!(n.badge(), Some(Severity::Warning));
+        assert_eq!(n.transient(t).unwrap().message, "three");
+        n.remove(normal);
+        assert!(n.transient(t).is_none());
+        n.toggle();
+        n.clear();
+        assert!(n.open);
+        assert_eq!(n.history().len(), 0);
+        assert_eq!(n.badge(), None);
+        n.toggle();
+        n.record("new", true, t);
+        assert_eq!(n.transient(t).unwrap().message, "new");
+        assert!(n.history().all(|e| e.id != error && e.id != normal));
     }
     #[test]
     fn history_is_bounded_and_does_not_split_non_ascii() {
@@ -105,7 +166,7 @@ mod tests {
         n.record("one error", true, t);
         for _ in 0..HISTORY_LIMIT { n.record(&"库".repeat(4000), false, t); }
         assert_eq!(n.history().len(), HISTORY_LIMIT);
-        assert_eq!(n.badge(), Some(false));
+        assert_eq!(n.badge(), Some(Severity::Normal));
         assert!(n.history().all(|x| x.message.len() <= TEXT_LIMIT && x.message.ends_with('…')));
     }
 }

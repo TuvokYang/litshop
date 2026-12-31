@@ -1,5 +1,7 @@
 {
   "notify.history": { "compact": "通知", "full": "通知" },
+  "notify.clear-all": { "compact": "全部", "full": "清空全部通知" },
+  "notify.remove": { "compact": "清除", "full": "清除此条通知" },
   "notify.empty": { "compact": "暂无", "full": "暂无通知" },
   "feedback.dismiss": {
     "compact": "关闭",

@@ -1,5 +1,7 @@
 {
   "notify.history": { "compact": "Notifications", "full": "Notifications" },
+  "notify.clear-all": { "compact": "Clear", "full": "Clear all notifications" },
+  "notify.remove": { "compact": "Clear", "full": "Clear this notification" },
   "notify.empty": { "compact": "Empty", "full": "No notifications" },
   "feedback.dismiss": {
     "compact": "Close",
