@@ -31,7 +31,9 @@ fn live_coordinator(s:&RunnerState,p:&ProjectSnapshot,ready:bool)->Result<Coordi
     let main=s.store.coordinator_progress()?.context("No Coordinator journal")?;
     let actor=main.actor.as_ref().context("No recorded Coordinator actor")?;
     ensure!(main.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive&&actor.project_id==p.id&&actor.project_generation==p.generation,"Current Coordinator is required");
-    let status=s.native_owner.as_ref().context("No native owner")?.coordinator_sessions().project_main_status(&actor.conversation_id,&p.id,p.generation).context("No actual Coordinator session")?;
+    let sessions=s.native_owner.as_ref().context("No native owner")?.coordinator_sessions();
+    let status=(if ready{sessions.project_main_ready_status(&actor.conversation_id,&p.id,p.generation,&actor.session_epoch)}
+        else{sessions.project_main_status(&actor.conversation_id,&p.id,p.generation)}).context("No exact Coordinator session for requested readiness")?;
     ensure!(status.session_epoch==actor.session_epoch&&status.remote_id.is_some()&&status.binding.profile_id==actor.agent.profile_id&&status.binding.profile_revision==actor.agent.profile_revision&&status.binding.executable_sha256==actor.agent.executable_sha256&&if ready{status.phase==SessionPhase::Ready&&status.active_turn.is_none()}else{matches!(status.phase,SessionPhase::Ready|SessionPhase::Running)},"Exact live Coordinator unavailable");
     Ok(actor.clone())
 }

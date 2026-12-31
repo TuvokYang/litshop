@@ -74,21 +74,30 @@ impl SubagentCapability {
 struct Usage {calls:u64,last:u64}
 /// Host-to-host only, deliberately not serializable or cloneable. Consumed at
 /// confirmed compaction handoff, never created from an agent's summary.
-pub struct PreloadReceipt {workspace:Uuid, task:Option<Uuid>, source:Uuid, frequent: Vec<(String,String)>}
+pub struct PreloadReceipt {scope:CatalogScope,source:Uuid, frequent: Vec<(String,String)>}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum CatalogScope { Research{workspace:Uuid,task:Option<Uuid>}, IndependentChat(Uuid) }
 
 pub struct SessionCatalog {
-    workspace:Uuid, task:Option<Uuid>, session:Uuid,
+    scope:CatalogScope, session:Uuid,
     frozen:BTreeMap<String,Entry>, staged:BTreeMap<String,Entry>, active:BTreeSet<String>, uses:BTreeMap<String,Usage>,
     clock:u64, fresh:bool,
 }
 impl SessionCatalog {
-    pub fn new(workspace:Uuid,task:Option<Uuid>,entries:Vec<Entry>,mut live:impl FnMut(&Entry)->bool)->Result<Self>{
+    pub fn new(workspace:Uuid,task:Option<Uuid>,entries:Vec<Entry>,live:impl FnMut(&Entry)->bool)->Result<Self>{
+        Self::new_scoped(CatalogScope::Research{workspace,task},entries,live)
+    }
+    pub(crate) fn independent(chat:Uuid,entries:Vec<Entry>)->Result<Self>{
+        ensure!(!chat.is_nil()&&chat.get_version_num()==4&&entries.iter().all(|e|e.kind==CapabilityKind::Tool),"Invalid independent capability catalogue");
+        Self::new_scoped(CatalogScope::IndependentChat(chat),entries,|_|true)
+    }
+    fn new_scoped(scope:CatalogScope,entries:Vec<Entry>,mut live:impl FnMut(&Entry)->bool)->Result<Self>{
         ensure!(entries.len()<=MAX_ENTRIES,"too many capabilities");
         let mut frozen=BTreeMap::new();
         for e in entries { ensure!(frozen.insert(e.name.clone(),e).is_none(),"duplicate capability"); }
         let mut active=BTreeSet::new();
         if frozen.get(READER).is_some_and(&mut live) { active.insert(READER.into()); }
-        Ok(Self{workspace,task,session:Uuid::new_v4(),frozen,staged:BTreeMap::new(),active,uses:BTreeMap::new(),clock:0,fresh:true})
+        Ok(Self{scope,session:Uuid::new_v4(),frozen,staged:BTreeMap::new(),active,uses:BTreeMap::new(),clock:0,fresh:true})
     }
     pub fn get(&self,name:&str)->Option<&Entry>{self.staged.get(name).or_else(||self.frozen.get(name))}
     /// Host control-plane only: explicitly publish an exact reviewed executable
@@ -144,14 +153,13 @@ impl SessionCatalog {
         let mut freq=self.uses.iter().filter(|(n,u)|u.calls>=MIN_CALLS && n.as_str()!=READER &&
             self.get(n).is_some_and(|e|matches!(e.kind,CapabilityKind::Tool|CapabilityKind::Mcp))).collect::<Vec<_>>();
         freq.sort_by(|(na,a),(nb,b)| b.calls.cmp(&a.calls).then_with(||b.last.cmp(&a.last)).then_with(||na.cmp(nb)));
-        PreloadReceipt{workspace:self.workspace,task:self.task,source:self.session,frequent:freq.into_iter().take(MAX_PRELOAD)
+        PreloadReceipt{scope:self.scope,source:self.session,frequent:freq.into_iter().take(MAX_PRELOAD)
             .filter_map(|(n,_)|self.get(n).map(|e|(n.clone(),e.revision.clone()))).collect()}
     }
     /// Call only after the compaction manager confirms a successful fresh
     /// session handoff, while assembling its first (not already sent) context.
     pub fn apply_handoff(&mut self,receipt:PreloadReceipt,mut live:impl FnMut(&Entry)->bool)->Result<Vec<String>> {
-        ensure!(self.fresh && receipt.source!=self.session && receipt.workspace==self.workspace &&
-            receipt.task==self.task,"wrong or already active compaction destination");
+        ensure!(self.fresh && receipt.source!=self.session && receipt.scope==self.scope,"wrong or already active compaction destination");
         self.fresh=false;
         let mut restored=vec![];
         for (name,revision) in receipt.frequent{
@@ -196,6 +204,19 @@ mod tests{
         assert!(unrelated.apply_handoff(a.preload_receipt(),|_|true).is_err());
         let mut intact=SessionCatalog::new(w,t,mk(true),|_|true).unwrap();
         assert_eq!(intact.apply_handoff(a.preload_receipt(),|_|true).unwrap(),["other","find","mcp_search"]);
+    }
+    #[test]
+    fn independent_chat_and_research_capability_receipts_never_cross_scope(){
+        let same_uuid=Uuid::new_v4();let defs=vec![e(CapabilityKind::Tool,"find",'a')];
+        let mut chat=SessionCatalog::independent(same_uuid,defs.clone()).unwrap();
+        chat.load("find",|_|true).unwrap();
+        for _ in 0..2{assert!(chat.record_success("find",|_|true));}
+        let mut research=SessionCatalog::new(same_uuid,None,defs.clone(),|_|true).unwrap();
+        assert!(research.apply_handoff(chat.preload_receipt(),|_|true).is_err());
+        let mut other_chat=SessionCatalog::independent(Uuid::new_v4(),defs.clone()).unwrap();
+        assert!(other_chat.apply_handoff(chat.preload_receipt(),|_|true).is_err());
+        let mut same_chat=SessionCatalog::independent(same_uuid,defs).unwrap();
+        assert_eq!(same_chat.apply_handoff(chat.preload_receipt(),|_|true).unwrap(),["find"]);
     }
     #[test]
     fn public_catalog_has_only_names_descriptions_and_roles_never_host_details(){

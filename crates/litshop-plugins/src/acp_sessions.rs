@@ -368,6 +368,8 @@ pub struct SessionStatus{
     pub remote_id:Option<String>,
     pub error:Option<String>,
     pub connection_failure:Option<AcpConnectFailure>,pub updates_truncated:bool,pub negotiated:Option<Arc<NegotiatedCapabilities>>,
+    /// Observed at actual initialize, even if provider authentication/attach fails.
+    pub transport_observation:Option<crate::transport_probe::ObservedToolCapabilities>,
     /// Compare-and-set revision of the provider's full editable config state.
     pub config_revision:u64,
     /// Any runtime data change, including telemetry on an idle session.
@@ -700,6 +702,17 @@ struct Entry{shared:Arc<Mutex<State>>,tx:mpsc::SyncSender<Command>,worker:thread
     worker_liveness:std::sync::Weak<()>,
     #[cfg(target_os="linux")] guard:std::sync::Weak<LaunchGuard>,
 }
+/// Move-only host preview of the *actual* continuation setup including any
+/// restored schemas. It cannot open a provider session or execute a tool.
+pub struct PreparedCompactionSetup{
+    setup:AcpSessionSetup,receipt:String,source:crate::context_compaction::ManualCompactionPlan,
+    source_binding:SessionBinding,source_caps:Arc<NegotiatedCapabilities>,digest:String,
+    reviewed_launch:AgentLaunchReview,
+}
+impl PreparedCompactionSetup{
+    pub fn prompt(&self)->Option<&str>{self.setup.compaction_prompt()}
+    pub fn digest(&self)->&str{&self.digest}
+}
 /// Host-private staged continuation. No public send/config/queue methods: the
 /// fresh child may initialize, but cannot execute a task or replay old turns.
 /// Dropping it closes only the candidate. Owner commits the exact live epoch.
@@ -836,6 +849,7 @@ impl SessionManager{
         // Reject the entire forged research ceiling before the ACP child
         // opens or a lazy discovery response reaches the model.
         setup.validate_workload_catalog()?;
+        if setup.has_tool_catalog(){setup=setup.with_effective_tool_transport(review.effective_tool_transport()?)?;}
         ensure!(setup.manager_workspace_binding_current(&local_id),
             "Workspace or XML main Coordinator requires exact project or independent conversation binding");
         let mut project_launch=setup.project_launch.clone();
@@ -873,7 +887,7 @@ impl SessionManager{
         let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,compacted_context:None,compacted_pending:false,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
@@ -895,6 +909,13 @@ impl SessionManager{
                 client.restrict_to_research_controls();
                 {let mut s=worker_state.lock().unwrap();if s.status.phase==SessionPhase::Closing{return Ok(())}s.cancel=Some(client.cancel_handle());}
                 client.initialize().context(AcpConnectFailure::Handshake)?;
+                guard.verify(&review)?;
+                let witness=crate::transport_probe::TransportProbeWitness::observed(&review,client.agent_capabilities())?;
+                {let mut s=worker_state.lock().unwrap();s.status.transport_observation=Some(witness.capabilities());s.runtime_changed();}
+                // Advisory capability cache only. The freshly initialized
+                // connection still checks the original frozen mode before
+                // session/new. An unavailable cache never grants a tool.
+                let _=crate::transport_probe::remember(&review,&witness);
                 // Direct native calls are permitted only while this exact reviewed
                 // conversation has a currently approved prompt, never during
                 // attach/replay or following cancellation. Do not hold the
@@ -1760,40 +1781,76 @@ impl SessionManager{
         if let Some(view)=&s.lazy_view{accepted.bind_preload(view.make_preload()?);}
         Ok(accepted)
     }
-    /// Stage an ordinary coordinator's reviewed compaction without disturbing
-    /// the active actor. This is not arbitrary task replacement or provider
-    /// compaction. The host builds a fresh reviewed prompt/capability set here,
-    /// never on a registry edit or provider notification. No prompt is sent.
-    pub fn stage_compacted_continuation(&self,accepted:&crate::context_compaction::AcceptedCompaction,
-        expected_receipt:&str,review:AgentLaunchReview,choices:Vec<AcpConfigChoice>,approved:bool,
-        build:impl FnOnce()->Result<AcpSessionSetup>,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)
-        ->Result<CompactionContinuation>{
-        ensure!(approved&&expected_receipt==accepted.receipt(),"Explicit receipt-bound continuation approval required");
+    /// Build the exact private setup to display before confirmation. Restore
+    /// the frequent schemas once here; do not mutate an approved prompt later.
+    pub fn prepare_compacted_continuation_setup(&self,accepted:&crate::context_compaction::AcceptedCompaction,
+        expected_receipt:&str,review:&AgentLaunchReview,mut setup:AcpSessionSetup)->Result<PreparedCompactionSetup>{
+        ensure!(expected_receipt==accepted.receipt(),"Exact continuation receipt required");
         let p=accepted.plan();let (local,_)=p.source_actor();
         let source=self.entries.get(local).context("Unknown source actor")?;
         let (binding,caps,preload)={let s=source.shared.lock().unwrap();
             ensure!(!source.worker.is_finished()&&compaction_source_current(&s,p),"Source changed or has pending work");
             let caps=s.status.negotiated.clone().context("Source capabilities unavailable")?;
             ensure!(compaction_model(&caps).is_some(),"Source model identity not freshly reported; cannot verify continuation model");
-            // Configuration/launch identity (including cwd and auxiliary
-            // executable inputs) cannot change silently across this handoff.
-            ensure!(s.status.binding==SessionBinding::from_review(&review),"Continuation launch does not match original reviewed profile");
+            ensure!(s.status.binding==SessionBinding::from_review(review),"Continuation launch does not match original reviewed profile");
             (s.status.binding.clone(),caps,s.lazy_view.as_ref().map(|v|v.make_preload()).transpose()?)
         };
+        ensure!(setup.project_launch.as_ref()==Some(p.scope())&&setup.task_attempt.is_none()&&setup.independent_workspace_id.is_none(),"Continuation scope differs from reviewed compaction");
+        if setup.has_tool_catalog(){setup=setup.with_effective_tool_transport(review.effective_tool_transport()?)?;}
+        if let Some(ticket)=preload{ensure!(setup.lazy_view().is_some(),"Missing continuation capability catalogue");setup.restore_preload(ticket)?;}
+        let digest=setup.freeze_compaction_review(&self.result_guard)?;
+        Ok(PreparedCompactionSetup{setup,receipt:expected_receipt.into(),source:p.clone(),source_binding:binding,source_caps:caps,digest,reviewed_launch:review.clone()})
+    }
+    /// Consume one reviewed preview. No rebuilding, second restoration or
+    /// implicit update of the approved setup after the confirmation digest.
+    pub fn stage_prepared_compacted_continuation(&self,accepted:&crate::context_compaction::AcceptedCompaction,
+        expected_receipt:&str,prepared:PreparedCompactionSetup,reviewed_digest:&str,review:AgentLaunchReview,
+        choices:Vec<AcpConfigChoice>,approved:bool,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)
+        ->Result<CompactionContinuation>{
+        ensure!(approved&&expected_receipt==accepted.receipt()&&prepared.receipt==expected_receipt
+            &&prepared.digest==reviewed_digest,"Explicit exact continuation setup approval required");
+        let p=accepted.plan();let (local,_)=p.source_actor();
+        ensure!(prepared.source.source_actor()==p.source_actor()&&prepared.source.source_sha256()==p.source_sha256()
+            &&prepared.source.scope()==p.scope()&&prepared.source.through_turn()==p.through_turn()
+            &&prepared.source.config_revision==p.config_revision,"Continuation source preview changed");
+        let source=self.entries.get(local).context("Unknown source actor")?;
+        {let s=source.shared.lock().unwrap();
+            ensure!(!source.worker.is_finished()&&compaction_source_current(&s,p)
+                &&s.status.binding==prepared.source_binding&&s.status.binding==SessionBinding::from_review(&review)
+                &&s.status.negotiated.as_ref()==Some(&prepared.source_caps),"Continuation source changed after preview");
+        }
+        // SessionBinding deliberately omits raw route and profile values.
+        // That history identity alone cannot replace the exact approved
+        // launch in a move-only continuation preview.
+        let original=&prepared.reviewed_launch;
+        ensure!(original.profile()==review.profile()&&original.program()==review.program()
+            &&original.sha256()==review.sha256()&&original.cwd()==review.cwd()
+            &&original.cwd_fingerprint()==review.cwd_fingerprint()&&original.auxiliary_hashes()==review.auxiliary_hashes()
+            &&original.network_route()==review.network_route()
+            &&(!prepared.setup.has_tool_catalog()||original.effective_tool_transport()?==review.effective_tool_transport()?),
+            "Exact continuation launch or transport changed after preview");
+        prepared.setup.check_compaction_review(reviewed_digest)?;
         let store=TurnTranscriptStore::device_existing()?.context("No transcript archive")?;
         let context=accepted.handoff_text(&store)?;
         ensure!(context.len()<=MAX_PROMPT,"Reviewed compaction context exceeds ACP limit");
         self.result_guard.check_bytes(context.as_bytes())?;
-        let mut setup=build()?;
-        ensure!(setup.project_launch.as_ref()==Some(p.scope())&&setup.task_attempt.is_none()&&setup.independent_workspace_id.is_none(),"Continuation scope differs from reviewed compaction");
-        // One restore into this specific fresh setup. A rejected or abandoned
-        // stage never changes the source and a retry obtains a new bounded
-        // ticket only from the still-current source. Revoked tools are omitted
-        // by the host adapter; no stale schema or grant is promoted.
-        if let Some(ticket)=preload{if setup.lazy_view().is_some(){setup.restore_preload(ticket)?;}}
         let mut staged=Self::new();staged.set_result_guard(self.result_guard.clone())?;
-        staged.open_new_with_setup(local.to_owned(),review,choices,setup,true,auth)?;
-        Ok(CompactionContinuation{staged,source:p.clone(),receipt:expected_receipt.into(),source_binding:binding,source_caps:caps,context})
+        staged.open_new_with_setup(local.to_owned(),review,choices,prepared.setup,true,auth)?;
+        Ok(CompactionContinuation{staged,source:p.clone(),receipt:expected_receipt.into(),source_binding:prepared.source_binding,source_caps:prepared.source_caps,context})
+    }
+    /// Legacy explicit caller for a text-only compaction setup. Dynamic
+    /// capability continuation requires the move-only exact preview above.
+    pub fn stage_compacted_continuation(&self,accepted:&crate::context_compaction::AcceptedCompaction,
+        expected_receipt:&str,review:AgentLaunchReview,choices:Vec<AcpConfigChoice>,approved:bool,
+        build:impl FnOnce()->Result<AcpSessionSetup>,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)
+        ->Result<CompactionContinuation>{
+        ensure!(approved&&expected_receipt==accepted.receipt(),"Explicit receipt-bound continuation approval required");
+        let source=self.entries.get(accepted.plan().source_actor().0).context("Unknown source actor")?;
+        ensure!(source.shared.lock().unwrap().lazy_view.is_none(),"Dynamic compaction requires exact setup preview");
+        let setup=build()?;ensure!(setup.lazy_view().is_none()&&setup.native_loop_names().is_none()&&setup.xml_catalog.is_none(),"Tool-capable compaction requires exact setup preview");
+        let prepared=self.prepare_compacted_continuation_setup(accepted,expected_receipt,&review,setup)?;
+        let digest=prepared.digest().to_owned();
+        self.stage_prepared_compacted_continuation(accepted,expected_receipt,prepared,&digest,review,choices,approved,auth)
     }
     /// Compare-and-set publication of the ready staged actor. A failed check
     /// drops the candidate; the old actor remains the active entry. The old
@@ -1859,7 +1916,9 @@ impl SessionManager{
             ||scope.task_id.is_some()||scope.task_attempt_id.is_some(){return None}
         Some(s.status.clone())
     }
-    /// Fast, nonblocking exact Ready observation for a host journal fence.
+    /// Fast, nonblocking exact *logical idle* observation for a host journal
+    /// fence. An XML provider can be physically Ready while a tool review,
+    /// effect, or result disclosure still belongs to its unfinished input.
     /// Does not execute an authority callback (which may acquire the project
     /// lock). A caller must separately validate the existing live actor guard
     /// before entering its reviewed project transaction.
@@ -1867,7 +1926,10 @@ impl SessionManager{
         let entry=self.entries.get(id)?;if entry.worker.is_finished(){return None}
         let s=entry.shared.try_lock().ok()?;let scope=s.transcript_scope.as_ref()?;
         if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)||scope.task_id.is_some()||scope.task_attempt_id.is_some()
-            ||s.status.local_id!=id||s.status.session_epoch!=epoch||s.status.phase!=SessionPhase::Ready||s.status.active_turn.is_some()||s.status.remote_id.as_ref().is_none_or(String::is_empty)||entry.worker.is_finished(){return None}
+            ||s.status.local_id!=id||s.status.session_epoch!=epoch||!s.runtime_idle()||!s.logical.permits_new_attempt()
+            ||!s.queue.as_ref().is_none_or(QueueStore::permits_manual)||s.status.remote_id.as_ref().is_none_or(String::is_empty)||entry.worker.is_finished(){return None}
+        #[cfg(target_os="linux")]
+        if s.verification_job.is_some(){return None}
         Some(s.status.clone())
     }
     /// Capture the current exact, attached non-task project actor for a
@@ -1900,6 +1962,34 @@ impl SessionManager{
             same()&&authority.as_ref().is_none_or(|g|g())&&same()
         });
         ensure!(guard(),"Project actor unavailable");Ok(guard)
+    }
+    /// A physical Ready state alone is NOT idle while an XML tool execution
+    /// or its disclosure/continuation is pending. Reclaim reminders are
+    /// one-shot host notifications and must wait for the actual logical
+    /// input to finish. A pending compacted context belongs to the next
+    /// explicit owner message, not an automatic reminder.
+    fn main_fresh_turn_ready(s:&State,project:&str,generation:u64,epoch:&str,notification:bool)->bool{
+        s.transcript_scope.as_ref().is_some_and(|scope|scope.project_id.as_deref()==Some(project)
+            &&scope.project_revision==Some(generation)&&scope.task_id.is_none()&&scope.task_attempt_id.is_none())
+            &&s.status.session_epoch==epoch&&s.status.remote_id.is_some()&&s.runtime_idle()
+            &&s.logical.permits_new_attempt()&&s.logical.authorized()
+            &&s.queue.as_ref().is_none_or(QueueStore::permits_manual)
+            &&(!notification||(!s.compacted_pending&&!s.status.transcript_persist_failed))
+            &&{#[cfg(target_os="linux")] {s.verification_job.is_none()} #[cfg(not(target_os="linux"))] {true}}
+    }
+    pub fn project_main_fresh_turn_ready(&self,id:&str,project:&str,generation:u64,epoch:&str,notification:bool)->bool{
+        self.entries.get(id).is_some_and(|e|e.shared.lock().is_ok_and(|s|Self::main_fresh_turn_ready(&s,project,generation,epoch,notification)))
+    }
+    /// Exact once-reviewed host notification admission, checked atomically
+    /// under the real SessionManager state lock. Failure is never an
+    /// invitation to blindly replay the notification.
+    pub fn send_project_main_notification(&self,id:&str,project:&str,generation:u64,epoch:&str,text:String,approved:bool)->Result<u64>{
+        ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT,"Explicit bounded host notification approval required");
+        let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        ensure!(Self::main_fresh_turn_ready(&s,project,generation,epoch,true),"Exact main Coordinator logical input is not idle");
+        // Fresh exact host prompt, not a previously disclosed read result.
+        // The guarded XML continuation release path remains independent.
+        Self::send_locked_reviewed(entry,&mut s,text.clone(),text,vec![],None,None,true,true,None)
     }
     /// Host-only exact scheduled actor observation. Ordinary sessions and
     /// another task/attempt cannot be mistaken for this verifier.

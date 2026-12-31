@@ -220,6 +220,7 @@ pub struct AgentProbe {
     pub version: Option<String>,
     pub protocol_version: Option<u32>,
     pub auth_methods: Vec<AcpAuthMethod>,
+    pub transport_witness:Option<crate::transport_probe::TransportProbeWitness>,
     pub message: String,
 }
 
@@ -861,15 +862,18 @@ pub(crate) fn check_agy_runtime_options(review:&AgentLaunchReview)->Result<()> {
     }
     Ok(())
 }
-fn initialize_reviewed(review:&AgentLaunchReview)->Result<(u32,Vec<AcpAuthMethod>)>{
+fn initialize_reviewed(review:&AgentLaunchReview)->Result<(u32,Vec<AcpAuthMethod>,crate::transport_probe::TransportProbeWitness)>{
     let mut client=AcpClient::spawn_reviewed(review,true)?;
     let result=client.initialize()?;
     ensure!(result["protocolVersion"].as_u64()==Some(1),"ACP v1 handshake required");
     let methods=client.auth_methods().to_vec();
+    review.reverify()?;
+    let witness=crate::transport_probe::TransportProbeWitness::observed(review,client.agent_capabilities())?;
+    let _=crate::transport_probe::remember(review,&witness);
     // Drop shuts down the reviewed direct child. No session/authentication or
     // document request is ever made during testing.
     drop(client);
-    Ok((1,methods))
+    Ok((1,methods,witness))
 }
 
 /// Explicitly approved exact version/ACP check. Failures stay visible as
@@ -878,7 +882,7 @@ pub fn probe_reviewed(review:&AgentCandidateReview,confirmed:bool)->Result<Agent
     ensure!(confirmed,"Explicit trust in the reviewed ACP candidate is required");
     review.launch.reverify()?;
     let mut candidate=review.candidate.clone();
-    let mut probe=AgentProbe{candidate:candidate.clone(),status:AgentStatus::Failed,version:None,protocol_version:None,auth_methods:vec![],message:"ACP initialization failed or timed out.".into()};
+    let mut probe=AgentProbe{candidate:candidate.clone(),status:AgentStatus::Failed,version:None,protocol_version:None,auth_methods:vec![],transport_witness:None,message:"ACP initialization failed or timed out.".into()};
     probe.version=local_command(&review.launch,review.launch.program(),&candidate.version_args).ok().and_then(|s|version_from_output(&s));
     if let Some(path)=&candidate.codex_path{
         let min=candidate.min_codex_version.as_deref().and_then(parse_version).context("Codex adapter minimum version not known")?;
@@ -898,10 +902,10 @@ pub fn probe_reviewed(review:&AgentCandidateReview,confirmed:bool)->Result<Agent
             if result.is_ok(){candidate.args=fallback.profile().args.clone();}
         }
     }
-    if let Ok((protocol_version,auth_methods))=result{
+    if let Ok((protocol_version,auth_methods,witness))=result{
         probe.candidate=candidate;
         probe.protocol_version=Some(protocol_version);
-        probe.auth_methods=auth_methods;
+        probe.auth_methods=auth_methods;probe.transport_witness=Some(witness);
         probe.status=AgentStatus::Ready;
         probe.message=if probe.version.is_some(){"ACP v1 initialized successfully. Provider login/model access not tested."}else{"ACP v1 initialized successfully. Version unavailable; provider login/model access not tested."}.into();
     }

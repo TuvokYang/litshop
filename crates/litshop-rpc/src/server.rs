@@ -349,7 +349,10 @@ impl ReadScope {
                             "Item not available in reviewed library",
                         ));
                     }
-                    let (editable, manifest_sha256) = if self.writer.is_some() {
+                    // A verified immutable research result remains readable in
+                    // an owner-writer session, but is not an editable record.
+                    // The actual seal, not an item-type label, is authoritative.
+                    let (editable, manifest_sha256) = if self.writer.is_some() && !litshop_core::is_sealed_research_result(&m) {
                         (
                             Some(crate::mutation::editable(&m)),
                             crate::mutation::manifest_digest(&m)?,

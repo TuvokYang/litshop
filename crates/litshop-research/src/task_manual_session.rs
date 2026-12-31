@@ -414,8 +414,8 @@ impl TaskManualRuntime{
                 db.get(&manual.header.chat.id).is_ok_and(|h|h==manual.header)
                 &&db.is_open_epoch(&manual.header.chat.id,&manual.epoch).unwrap_or(false))
     }
-    /// Native owner host tick: send the explicitly requested review once to
-    /// the actual selected Coordinator when idle. Its native decision tool
+    /// Owner host tick: send the explicitly requested review once to
+    /// the actual selected Coordinator when logically idle. Its decision tool
     /// writes the exact receipt. Consume that decision without a second
     /// owner modal; the initial request only allowed fresh *pending* work.
     /// No replay on restart, transport uncertainty or scope change.
@@ -434,13 +434,13 @@ impl TaskManualRuntime{
             ReclaimState::Requested=>{
                 if !permit.attempted_delivery&&manual.pending.is_none()&&!manual.failed
                     &&self.sessions.status(&manual.header.chat.id).is_some_and(|s|s.phase==SessionPhase::Ready&&s.session_epoch==manual.epoch)
-                    &&coordinator.status(coordinator_sessions).is_some_and(|s|s.phase==SessionPhase::Ready){
+                    &&coordinator.fresh_turn_ready(coordinator_sessions,true){
                     // The task message, title and reason are read from the
                     // scoped list tool. Send only the host-generated request
                     // ID; no arbitrary user data or secret in the reminder.
                     permit.attempted_delivery=true;
                     let text=format!("Terminal task reclaim request {}. Call list_task_reclaims to inspect this request, then decide_task_reclaim. Approval does not launch a new attempt.",record.request.request_id);
-                    let turn=coordinator.send(coordinator_sessions,text,true)?;
+                    let turn=coordinator.send_reclaim_notification(coordinator_sessions,text)?;
                     self.reclaim=Some(permit);
                     return Ok(Some(ManualReclaimUpdate::Sent{request_id:record.request.request_id,turn}));
                 }
@@ -566,6 +566,122 @@ mod tests{
         let page=history.page(&header.chat.id,header.chat.revision,ChatMessageCursor::default(),8)?.unwrap();
         assert!(page.chunks.is_empty()&&page.next.is_none());
         Ok(())
+    }
+    #[test]
+    fn actual_xml_reclaim_waits_for_logical_idle_and_consumes_exact_decision_once()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().canonicalize()?.join(format!("litshop-xml-reclaim-{}",Uuid::new_v4()));
+        for x in ["config/litshop","home","cache","data","tmp"]{fs::create_dir_all(root.join(x))?;}
+        let result=Command::new(std::env::current_exe()?)
+            .args(["--exact","task_manual_session::tests::isolated_xml_reclaim_worker","--ignored","--nocapture"])
+            .env_clear().env("PATH","/usr/bin:/bin").env("HOME",root.join("home")).env("XDG_CONFIG_HOME",root.join("config"))
+            .env("XDG_CACHE_HOME",root.join("cache")).env("XDG_DATA_HOME",root.join("data")).env("TMPDIR",root.join("tmp"))
+            .env("LITSHOP_XML_RECLAIM_TEST_ROOT",&root).output()?;
+        let stdout=String::from_utf8_lossy(&result.stdout);
+        ensure!(result.status.success()&&stdout.contains("test task_manual_session::tests::isolated_xml_reclaim_worker ... ok"),
+            "Actual XML reclaim isolated fixture failed:\n{}\n{}",stdout,String::from_utf8_lossy(&result.stderr));Ok(())
+    }
+    #[test]
+    #[ignore="isolated actual owned XML ACP reclaim fixture"]
+    fn isolated_xml_reclaim_worker()->Result<()>{
+        use crate::{study_project::StudyAgentRole,study_scheduler::{MainSessionReview,MainWorkflowSelection,TaskSpec}};
+        use litshop_plugins::{agent_profiles::{ResearchAccess,ResearchTransport},agent_loop::TerminalReason};
+        let root=PathBuf::from(std::env::var_os("LITSHOP_XML_RECLAIM_TEST_ROOT").context("Isolated fixture root required")?);
+        let suffix=root.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("litshop-xml-reclaim-")).context("Invalid fixture root")?;
+        ensure!(Uuid::parse_str(suffix)?.get_version_num()==4&&root.canonicalize()?==root&&!root.join("library").exists(),"Refusing nonfresh fixture");
+        let library=root.join("library");drop(litshop_core::Library::open(&library)?);
+        let project=StudyProject::create(&root.join("studies"),&library,"XML reclaim fixture","")?;
+        let control=project.root().join("schedule");fs::create_dir(&control)?;
+        let mut store=StudyStore::create(&control,"XML reclaim fixture","")?;
+        let task=store.add_task(TaskSpec{prompt_config:None,title:"Terminal task".into(),prompt:"Prior work".into(),dependencies:vec![],parent_id:None})?;
+        let old=store.snapshot()?.tasks[0].revision;
+        let claim=store.claim_ready(1,&[(task.clone(),old)].into_iter().collect())?.remove(0);
+        store.mark_running(&task,&claim.run_id)?;store.finish(&task,&claim.run_id,TaskStatus::Succeeded,"Old historical output")?;
+        let revision=store.snapshot()?.tasks[0].revision;
+        let peer=root.join("peer.py");fs::write(&peer,include_str!("../tests/fixtures/owned_xml_reclaim_coordinator.py"))?;
+        let mut profile=AgentProfile::new("XML reclaim controlled peer".into(),Path::new("/usr/bin/python3").canonicalize()?)?;
+        profile.args=vec![peer.to_str().context("Fixture path")?.into()];profile.timeout_seconds=15;
+        profile.research_access=ResearchAccess::ReadWrite;profile.research_transport=ResearchTransport::Xml;
+        profile.research_tools=Some(std::collections::BTreeSet::from([litshop_plugins::todo_wire::DELEGATE.into()]));
+        let registry=default_registry_path()?;let mut profiles=AgentRegistry::load(&registry)?;
+        profiles.insert(profile.clone())?;profiles.save(&registry)?;
+        let snapshot=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Coordinator,"Coordinator",&profile.id,&profile.name)?;
+        let binding=snapshot.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
+        let review=MainSessionReview::prepare(&store,&project,&snapshot,&registry,&binding.id,MainWorkflowSelection{metadata:true,checklist:false,delegate:true,result_proposal:false})?;
+        assert!(review.uses_xml());
+        let guard=ResultGuard::default();let mut sessions=SessionManager::new();sessions.set_result_guard(guard.clone())?;
+        let mut coordinator=MainCoordinatorSession::start(&mut store,&mut sessions,review,true)?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        while coordinator.live_reclaim_actor(&sessions).is_err(){
+            coordinator.poll(&mut store,&mut sessions)?;
+            ensure!(Instant::now()<deadline,"Actual XML Coordinator not admitted");std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut manual=TaskManualRuntime::new(&project,guard)?;
+        let review=manual.prepare(&task,revision,&profile.id,profile.revision)?;
+        let epoch=manual.start(review,true,|_|None)?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        let view=loop{let v=manual.status()?;if v.can_send(){break v}
+            ensure!(Instant::now()<deadline,"Actual manual actor not ready");std::thread::sleep(Duration::from_millis(10));};
+        assert!(coordinator.fresh_turn_ready(&sessions,true));
+        let hold=coordinator.send(&sessions,"Hold logical turn".into(),true)?;
+        // Do not poll the sole Coordinator host yet. This holds the actual
+        // pending XML load call at physical Ready, where naive phase-only
+        // reminder admission would consume the one-shot notification.
+        let deadline=Instant::now()+Duration::from_secs(15);
+        while !coordinator.status(&sessions).is_some_and(|s|s.phase==SessionPhase::Ready&&s.completed_turn==Some(hold))
+            ||sessions.xml_pending_call(coordinator.id(),hold).is_none(){
+            ensure!(Instant::now()<deadline,"XML pending tool review unavailable");std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!coordinator.fresh_turn_ready(&sessions,true));
+        assert!(!coordinator.fresh_turn_ready(&sessions,false));
+        let request=manual.request_reclaim(view,&mut store,&coordinator,&sessions,"Revisit prior task".into(),true)?;
+        assert_eq!(request.request.manual_session_epoch,epoch);
+        assert!(manual.poll_reclaim(&mut store,&coordinator,&sessions)?.is_none());
+        assert_eq!(coordinator.status(&sessions).unwrap().completed_turn,Some(hold));
+        assert_eq!(store.exact_reclaim(&project,&snapshot,&request.request.request_id)?.state,ReclaimState::Requested);
+        let deadline=Instant::now()+Duration::from_secs(20);let mut sent=vec![];let mut consumed=None;
+        while consumed.is_none()||sessions.logical_terminal(coordinator.id()).is_none_or(|r|sent.first().is_none_or(|t|r.final_turn.is_none_or(|x|x<*t))){
+            coordinator.poll(&mut store,&mut sessions)?;
+            if let Some(update)=manual.poll_reclaim(&mut store,&coordinator,&sessions)?{
+                match update{
+                    ManualReclaimUpdate::Sent{request_id,turn}=>{assert_eq!(request_id,request.request.request_id);assert!(turn>hold&&sent.is_empty());sent.push(turn);},
+                    ManualReclaimUpdate::Resolved(record)=>{assert!(consumed.is_none());consumed=Some(record);},
+                }
+            }
+            ensure!(Instant::now()<deadline,"Actual XML reclaim did not complete");std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sent.len(),1);assert_eq!(sessions.logical_terminal(coordinator.id()).unwrap().reason,TerminalReason::Completed);
+        let pending=store.snapshot()?.tasks[0].clone();assert_eq!(pending.status,TaskStatus::Pending);assert!(pending.active_run.is_none());
+        assert!(matches!(consumed.unwrap().state,ReclaimState::Consumed{pending_revision,..} if pending_revision==pending.revision));
+        // Read the actual journal under its sole writer's control, keeping
+        // only synthetic fixture evidence. Exact claimed XML receipt, no
+        // model-provided native/owner receipt, one Decide + one Consume.
+        let db=rusqlite::Connection::open_with_flags(control.join("study-scheduler.sqlite3"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut stmt=db.prepare("SELECT body FROM scheduler_events ORDER BY seq")?;
+        let mut counts=(0,0);let mut receipt_turn=0;let mut old_call=None;
+        for row in stmt.query_map([],|r|r.get::<_,String>(0))?{
+            let value:serde_json::Value=serde_json::from_str(&row?)?;
+            if value["kind"]!="handoff"||value["operation"]["id"]!=request.request.request_id{continue}
+            let step=&value["operation"]["step"];
+            let step_name=step.get("step").and_then(|v|v.as_str()).unwrap_or_default();
+            if step_name=="decide"{
+                counts.0+=1;let origin=&step["control"];
+                assert!(origin["xml"]["permit_sequence"].as_u64().is_some_and(|v|v>0));
+                assert!(origin.get("native").is_none());receipt_turn=origin["turn"].as_u64().unwrap();
+                old_call=Some(litshop_plugins::research_xml::XmlToolCall{name:"decide_task_reclaim".into(),id:"reclaim-6".into(),
+                    arguments:serde_json::json!({"request_id":request.request.request_id,"expected_request_revision":step["expected"],
+                        "expected_main_revision":step["coordinator_revision"],"approved":true,"reason":"Re-review before fresh dispatch"})});
+            }else if step_name=="consume"{counts.1+=1;}
+        }
+        assert_eq!(counts,(1,1));assert!(receipt_turn>=sent[0]);drop(stmt);drop(db);
+        assert!(sessions.xml_authorize_tool(coordinator.id(),&old_call.context("Actual XML decision frame missing")?).is_err(),"Consumed XML permit cannot be claimed again");
+        assert!(manual.poll_reclaim(&mut store,&coordinator,&sessions)?.is_none());
+        manual.shutdown()?;coordinator.close(&sessions)?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        while !coordinator.finished(){coordinator.poll(&mut store,&mut sessions)?;
+            ensure!(Instant::now()<deadline,"Actual XML Coordinator not reaped");std::thread::sleep(Duration::from_millis(10));}
+        drop(store);let reopened=StudyStore::open(&control)?;
+        assert_eq!(reopened.snapshot()?.tasks[0],pending);Ok(())
     }
     #[test]
     fn actual_terminal_task_manual_session_then_reopen_without_dag_mutation()->Result<()>{

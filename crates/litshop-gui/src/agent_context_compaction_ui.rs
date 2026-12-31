@@ -5,7 +5,7 @@
 use super::*;
 use crate::owned_dialog::{self,DialogOwner,DialogSpec};
 use litshop_plugins::{
-    acp_sessions::CompactionContinuation,
+    acp_sessions::{CompactionContinuation,PreparedCompactionSetup},
     acp::{AcpConfigChoice,AcpSessionSetup,AcpNativeTools},
     context_compaction::{ManualCompactionPlan,SummaryProposal},
     turn_transcript::TurnTranscriptStore,
@@ -51,7 +51,8 @@ struct ContinuationInput{
 }
 struct ContinuationReview{
     input:ContinuationInput,review:AgentLaunchReview,
-    extensions:litshop_research::study_extensions::FrozenExtensions,prompt:String,
+    prompt:String,setup:Option<AcpSessionSetup>,prepared:Option<PreparedCompactionSetup>,
+    lazy:Arc<litshop_research::lazy_transport::LazyTransport>,
 }
 impl ContinuationReview{
     fn prepare(input:ContinuationInput)->Result<Self>{
@@ -61,9 +62,17 @@ impl ContinuationReview{
         anyhow::ensure!(project_review::ProjectBinding::from_snapshot(project.root(),&snapshot)==input.project&&input.lease.authorized(),i18n::text("agent.compact.changed"));
         let registry=litshop_plugins::agent_profiles::default_registry_path()?;
         let extensions=litshop_research::study_extensions::Policy::for_launch(&registry,&project,uuid::Uuid::parse_str(&input.project.id)?,Some(uuid::Uuid::parse_str(&input.local)?))?;
-        let mut custom=input.profile.prompt().unwrap_or_default();custom.push_str(&extensions.text);
+        let mut custom=input.profile.prompt().unwrap_or_default();custom.push_str(extensions.text());
         let prompt=compose_research_prompt(input.mode,input.lease.tool_definitions(),Some(&custom))?;
-        Ok(Self{input,review,extensions,prompt})
+        let lease=input.lease.clone();let mode=input.mode;
+        let lazy=litshop_research::lazy_transport::LazyTransport::new(uuid::Uuid::parse_str(&input.project.id)?,Some(uuid::Uuid::parse_str(&input.local)?),lease.tool_definitions(),Some(extensions))?;
+        let dispatch=lease.clone();
+        let native=if mode.xml(){None}else{Some(lazy.native(AcpNativeTools::new_owned_guarded(lease.tool_definitions().to_vec(),move|n,a,g|dispatch.call_tool_owned_guarded(n,a,g))?)?)};
+        let live=lease.clone();let lifecycle=lease.lifecycle().context("ordinary lifecycle unavailable")?.clone();
+        let setup=AcpSessionSetup::new(native,Some(prompt.clone()))?.for_project(&input.project.id,input.project.generation)?
+            .with_session_authority_guard(move||live.authorized()).with_lifecycle_renewal(move||lifecycle.renew_ordinary_attempt());
+        let setup=if mode.xml(){setup.with_xml_loop(&lazy.xml_names(),true)?.with_xml_lazy(lazy.clone())?}else{setup};
+        Ok(Self{input,review,prompt,setup:Some(setup),prepared:None,lazy})
     }
 }
 struct StagedContinuation{
@@ -180,7 +189,18 @@ impl CompactionDialog {
         cx.spawn(async move|weak,cx|{
             let result=work.await;let _=weak.update(cx,|this,cx|{
                 if this.generation!=generation||!matches!(this.phase,Phase::PreparingContinuation){return;}
-                match result{Ok(r)=>{this.phase=Phase::Continuation(r);cx.notify();},Err(e)=>this.fail(e,cx)}
+                match result.and_then(|mut r|{
+                    // Freeze actual restored schema text into the private
+                    // destination before displaying the continuation review.
+                    let prepared=this.owner.update_entity(cx,|owner,_|{
+                        Self::continuation_current(owner,&r)?;
+                        let accepted=owner.conversations[&r.input.local].accepted_compaction.as_ref().context("reviewed summary receipt missing")?;
+                        let setup=r.setup.take().context("continuation setup missing")?;
+                        owner.manager.prepare_compacted_continuation_setup(accepted,&r.input.receipt,&r.review,setup)
+                    }).and_then(|r|r)?;
+                    r.prompt=prepared.prompt().context("reviewed continuation prompt missing")?.to_owned();
+                    r.prepared=Some(prepared);Ok(r)
+                }){Ok(r)=>{this.phase=Phase::Continuation(r);cx.notify();},Err(e)=>this.fail(e,cx)}
             });
         }).detach();cx.notify();
     }
@@ -197,21 +217,17 @@ impl CompactionDialog {
     fn stage(&mut self,cx:&mut Context<Self>){
         if !matches!(self.phase,Phase::Continuation(_)){return;}
         if let Err(e)=self.verify_source(cx){self.fail(e,cx);return;}
-        let Phase::Continuation(review)=std::mem::replace(&mut self.phase,Phase::Failed)else{unreachable!()};
+        let Phase::Continuation(mut review)=std::mem::replace(&mut self.phase,Phase::Failed)else{unreachable!()};
         let result=self.owner.update_entity(cx,move|owner,_|{
             owner.reload()?;Self::continuation_current(owner,&review)?;
             let input=&review.input;
             let c=&owner.conversations[&input.local];
             let accepted=c.accepted_compaction.as_ref().context("reviewed summary receipt missing")?;
-            let lease=input.lease.clone();let mode=input.mode;
-            let lazy=litshop_research::lazy_transport::LazyTransport::new(uuid::Uuid::parse_str(&input.project.id)?,None,lease.tool_definitions(),Some(review.extensions.clone()))?;
-            let dispatch=lease.clone();
-            let native=if mode.xml(){None}else{Some(lazy.native(AcpNativeTools::new_owned_guarded(lease.tool_definitions().to_vec(),move|n,a,g|dispatch.call_tool_owned_guarded(n,a,g))?)?)};
-            let live=lease.clone();let lifecycle=lease.lifecycle().context("ordinary lifecycle unavailable")?.clone();
-            let setup=AcpSessionSetup::new(native,Some(review.prompt.clone()))?.for_project(&input.project.id,input.project.generation)?
-                .with_session_authority_guard(move||live.authorized()).with_lifecycle_renewal(move||lifecycle.renew_ordinary_attempt());
-            let setup=if mode.xml(){setup.with_xml_loop(&lazy.xml_names(),true)?.with_xml_lazy(lazy.clone())?}else{setup};
-            let candidate=owner.manager.stage_compacted_continuation(accepted,&input.receipt,review.review.clone(),input.choices.clone(),true,||Ok(setup),|_|None)?;
+            let prepared=review.prepared.take().context("exact continuation preview missing")?;
+            anyhow::ensure!(prepared.prompt()==Some(review.prompt.as_str()),"Continuation preview changed");
+            let digest=prepared.digest().to_owned();
+            let candidate=owner.manager.stage_prepared_compacted_continuation(accepted,&input.receipt,prepared,&digest,review.review.clone(),input.choices.clone(),true,|_|None)?;
+            let lazy=review.lazy.clone();
             Ok(StagedContinuation{candidate,review,lazy})
         }).and_then(|r|r);
         match result{Ok(staged)=>{self.phase=Phase::Staging(staged);self.error=None;},Err(e)=>{self.fail(e,cx);return;}}
@@ -293,6 +309,9 @@ impl Render for CompactionDialog{
             Phase::Continuation(review)=>div().flex().flex_col().gap_3()
                 .child(div().text_sm().child(i18n::text("agent.compact.review-continuation")))
                 .child(div().text_sm().child(approval_visible(&review.input.profile.name)))
+                .child(div().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} · {}",
+                    i18n::text(if review.input.mode.xml(){"agent.settings.xml"}else{"agent.settings.native"}),
+                    approval_visible(&review.review.network_summary()))))
                 .child(div().text_xs().text_color(rgb(ds::MUTED)).child(review.input.choices.iter().map(|c|format!("{}: {}",c.config_id,c.value)).collect::<Vec<_>>().join("  ")))
                 .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("agent.compact.scope-unchanged")))
                 .child(div().text_sm().whitespace_normal().child(approval_visible(&review.prompt))),

@@ -85,6 +85,7 @@ impl IndependentSubagents{
         }
         Ok(Arc::new(Self{presence,chat_id,root,registry:registry_path.into(),candidates:selected,result_guard,review:Arc::new(review),active:Mutex::new(None),revoked:AtomicBool::new(false),used:AtomicUsize::new(0),events:Mutex::new(VecDeque::new())}))
     }
+    pub fn chat_id(&self)->Uuid{self.chat_id}
     pub fn directory(&self)->Vec<Value>{
         self.candidates.iter().map(|c|json!({"candidate_id":c.alias,"label":c.label,"description":c.description})).collect()
     }

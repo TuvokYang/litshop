@@ -2,12 +2,14 @@
 //! Opening this dialog or selecting a source never dispatches a provider.
 use super::*;
 use litshop_research::{
-    study_runner::{NativeResidentChoice,NativeResidentReferenceChoice,NativeResidentOwnerView,NativeResidentOwnerPhase,NativeResidentLaunchReview,NativeResidentRenewalReview,NativeResidentDoiProvider},
+    study_runner::{NativeResidentChoice,NativeResidentReferenceChoice,NativeResidentOwnerView,NativeResidentOwnerPhase,NativeResidentLaunchReview,NativeResidentRenewalReview,NativeResidentDoiProvider,NativeHistoricalClaimSettlementReview},
     reviewed_doi_source::DoiSourceReview,
-    claim_assessment::{ClaimReview,ClaimSource},
+    claim_assessment::{ClaimReview,ClaimSource,ClaimUnavailable},
+    study_scheduler::ClaimSettlementItem,
 };
 // Actual actor type belongs to Core's durable validation lane.
 use litshop_core::literature_validation::ResearchValidationActor as ClaimActor;
+use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
 
 fn phase_key(p:NativeResidentOwnerPhase)->&'static str{match p{
     NativeResidentOwnerPhase::Opening=>"study.resident.opening",NativeResidentOwnerPhase::Idle=>"study.resident.idle",NativeResidentOwnerPhase::NeedsSourceReview=>"study.resident.source-needed",
@@ -27,12 +29,31 @@ fn describe_refs(refs:&[NativeResidentReferenceChoice])->String{
 fn safe_review(s:&SchedulerUi,text:&str)->String{
     s.result_guard.project_prompt(text).map(|v|approval_visible(&v)).unwrap_or_else(|_|i18n::text("study.resident.withheld").into())
 }
-enum ResidentReview{Launch(NativeResidentLaunchReview),Renew(NativeResidentRenewalReview),Doi(DoiSourceReview),Local(NativeResidentOwnerView),Stop(NativeResidentOwnerView)}
+fn settlement_reason_key(reason:ClaimUnavailable)->Option<&'static str>{match reason{
+    ClaimUnavailable::SourceUnavailable=>Some("study.resident.settlement-unsubmitted"),
+    ClaimUnavailable::DispatchUncertain=>Some("study.resident.settlement-uncertain"),
+    _=>None,
+}}
+/// Only the original journal sequence and the actual proposed disposition
+/// identify each reviewed row on screen. Owner-visible task title is already
+/// projected by the runner; no claim body, UUID, attempt or epoch is rendered.
+fn settlement_details(title:&str,items:&[ClaimSettlementItem])->Result<String>{
+    anyhow::ensure!(!items.is_empty()&&items.len()<=1024&&items[0].updated_sequence>0&&items.windows(2).all(|r|r[0].updated_sequence<r[1].updated_sequence),"Invalid historical claim settlement preview");
+    let mut lines=vec![title.to_owned(),i18n::format_text("study.resident.settlement-count",&[("count",items.len().to_string())]),i18n::text("study.resident.settlement-scope").into(),String::new()];
+    for row in items{
+        let key=settlement_reason_key(row.reason).context("Unsupported historical settlement disposition")?;
+        lines.push(format!("{} · {}",i18n::format_text("study.resident.settlement-record",&[("sequence",row.updated_sequence.to_string())]),i18n::text(key)));
+    }
+    Ok(lines.join("\n"))
+}
+enum ResidentReview{Launch(NativeResidentLaunchReview),Renew(NativeResidentRenewalReview),Doi(DoiSourceReview),Local(NativeResidentOwnerView),Stop(NativeResidentOwnerView),Settlement(NativeHistoricalClaimSettlementReview)}
 struct ResidentDialog{
     owner:DialogOwner<AgentWindow>,stamp:ResidentProjectStamp,choices:Vec<NativeResidentChoice>,refs:Vec<NativeResidentReferenceChoice>,
     selected:Option<usize>,checked:BTreeSet<String>,allow_auth:bool,view:Option<NativeResidentOwnerView>,refs_page:usize,filter:Entity<InputState>,
     review:Option<ResidentReview>,details:String,error:bool,settled:bool,
+    settlement_available:bool,settlement_error:bool,settlement_receipt:Option<usize>,lifetime:Arc<AtomicBool>,
 }
+impl Drop for ResidentDialog{fn drop(&mut self){self.lifetime.store(false,Ordering::Release);}}
 impl ResidentDialog{
     fn close(&mut self,w:&mut Window,cx:&mut Context<Self>){
         let weak=cx.weak_entity();w.defer(cx,move|w,cx|{if owned_dialog::prepare_child_close(w,cx){w.remove_window();}else{let _=weak.update(cx,|this,cx|{this.error=true;cx.notify();});}});
@@ -44,17 +65,17 @@ impl ResidentDialog{
         let prior=self.refs.clone();
         let result=self.owner.update_entity(cx,move|owner,_|{
             let s=&mut owner.scheduler_ui;stamp.check(s)?;let project=s.assert_project()?;let runner=s.current_runner()?;
-            Ok::<_,anyhow::Error>((runner.native_resident_owner_view(&project)?,runner.native_resident_choices(&project)?,runner.native_resident_references(&project)?))
+            Ok::<_,anyhow::Error>((runner.native_resident_owner_view(&project)?,runner.native_resident_choices(&project)?,runner.native_resident_references(&project)?,runner.native_historical_claim_settlement_available(&project).unwrap_or(false)))
         }).and_then(|r|r);
-        match result{Ok((view,choices,refs))=>{
-            let changed=self.view!=view||self.choices!=choices||self.refs!=refs||self.error;
+        match result{Ok((view,choices,refs,settlement_available))=>{
+            let changed=self.view!=view||self.choices!=choices||self.refs!=refs||self.settlement_available!=settlement_available||self.error;
             if changed{
-                self.view=view;self.choices=choices;self.refs=refs;
+                self.view=view;self.choices=choices;self.refs=refs;self.settlement_available=settlement_available;
                 self.selected=selected.and_then(|(id,rev)|self.choices.iter().position(|c|c.task_id==id&&c.task_revision==rev));
                 self.checked.retain(|id|prior.iter().find(|r|&r.reference_id==id).is_some_and(|old|self.refs.iter().any(|r|r.reference_id==old.reference_id&&r.unit_id==old.unit_id&&r.revision==old.revision)));
                 self.error=false;cx.notify();
             }
-        },Err(_)=>{if !self.error{self.error=true;cx.notify();}}}
+        },Err(_)=>{let changed=self.settlement_available||!self.error;self.settlement_available=false;self.error=true;if changed{cx.notify();}}}
     }
     fn review_launch(&mut self,renew:bool,cx:&mut Context<Self>){
         if self.review.is_some()||self.settled{return}
@@ -64,7 +85,7 @@ impl ResidentDialog{
             let s=&mut owner.scheduler_ui;stamp.check(s)?;let project=s.assert_project()?;
             if renew{
                 let r=s.current_runner()?.prepare_native_resident_renewal(&project,refs)?;
-                anyhow::ensure!(r.task().task_id==choice.task_id&&r.task().task_revision==choice.task_revision,"Renewal changed");
+                anyhow::ensure!(r.task().task_id==choice.task_id&&r.task().task_revision==choice.task_revision&&r.is_reservation_rebind()==choice.reservation_rebind,"Renewal changed");
                 let detail=format!("{}\n{}\n\n{}",approval_visible(&r.task().title),i18n::text(if r.is_reservation_rebind(){"study.resident.rebind-scope"}else{"study.resident.renew-scope"}),describe_refs(r.references()));
                 Ok::<_,anyhow::Error>((ResidentReview::Renew(r),detail))
             }else{
@@ -97,26 +118,48 @@ impl ResidentDialog{
         }).and_then(|r|r);
         match result{Ok((review,details))=>{self.review=Some(review);self.details=details;self.error=false;},Err(_)=>self.error=true}cx.notify();
     }
+    fn review_settlement(&mut self,cx:&mut Context<Self>){
+        if self.review.is_some()||self.settled||!self.settlement_available{return}
+        let stamp=self.stamp.clone();let life=self.lifetime.clone();
+        let result=self.owner.update_entity(cx,move|owner,_|{
+            let s=&mut owner.scheduler_ui;stamp.check(s)?;let project=s.assert_project()?;
+            let review=s.current_runner()?.prepare_native_historical_claim_settlement(&project,&||life.load(Ordering::Acquire))?;
+            let title=if review.task_title().trim().is_empty(){i18n::text("study.resident.title").to_owned()}else{safe_review(s,review.task_title())};
+            let details=settlement_details(&title,review.items())?;
+            Ok::<_,anyhow::Error>((review,details))
+        }).and_then(|r|r);
+        match result{Ok((review,details))=>{self.review=Some(ResidentReview::Settlement(review));self.details=details;self.error=false;self.settlement_error=false;},Err(_)=>{self.settlement_available=false;self.settlement_error=true;}}
+        cx.notify();
+    }
     fn apply(&mut self,w:&mut Window,cx:&mut Context<Self>){
-        let Some(review)=self.review.take()else{return};let stamp=self.stamp.clone();
+        let Some(review)=self.review.take()else{return};let stamp=self.stamp.clone();let life=self.lifetime.clone();
+        let is_settlement=matches!(&review,ResidentReview::Settlement(_));
         let result=self.owner.update_entity(cx,move|owner,cx|{
             let s=&mut owner.scheduler_ui;stamp.check(s)?;let project=s.assert_project()?;let runner=s.current_runner()?;
-            match review{
-                ResidentReview::Launch(r)=>{runner.start_native_resident_launch(r,true)?;}
-                ResidentReview::Renew(r)=>{runner.approve_native_resident_renewal(r,true)?;}
-                ResidentReview::Doi(r)=>{runner.approve_native_resident_doi_review(r,true)?;}
+            let settled=match review{
+                ResidentReview::Launch(r)=>{runner.start_native_resident_launch(r,true)?;None}
+                ResidentReview::Renew(r)=>{runner.approve_native_resident_renewal(r,true)?;None}
+                ResidentReview::Doi(r)=>{runner.approve_native_resident_doi_review(r,true)?;None}
                 ResidentReview::Local(expected)=>{
                     let actual=runner.native_resident_owner_view(&project)?.context("Resident unavailable")?;
                     anyhow::ensure!(actual.actor==expected.actor&&actual.association_revision==expected.association_revision&&actual.phase==NativeResidentOwnerPhase::NeedsSourceReview,"Source choice changed");
-                    runner.enable_native_resident_local_only(true)?;
+                    runner.enable_native_resident_local_only(true)?;None
                 },
-                ResidentReview::Stop(expected)=>runner.stop_native_resident_exact(&project,&expected,true)?,
-            }
+                ResidentReview::Stop(expected)=>{runner.stop_native_resident_exact(&project,&expected,true)?;None},
+                ResidentReview::Settlement(r)=>Some(runner.approve_native_historical_claim_settlement(&project,r,true,&||life.load(Ordering::Acquire))?),
+            };
             let view=runner.native_resident_owner_view(&project);
             match view{Ok(v)=>s.native_owner.resident_view=v,Err(_)=>{s.native_owner.resident_view=None;s.error=Some(i18n::text("study.resident.projection-unavailable").into());}}
-            cx.notify();Ok::<_,anyhow::Error>(())
+            // A durable settlement receipt is never converted into a failed
+            // operation just because the subsequent read projection fails.
+            if settled.is_some()&&s.refresh().is_err(){s.error=Some(i18n::text("study.resident.projection-unavailable").into());}
+            cx.notify();Ok::<_,anyhow::Error>(settled)
         }).and_then(|r|r);
-        match result{Ok(())=>{self.settled=true;self.close(w,cx)},Err(_)=>{self.error=true;cx.notify();}}
+        match result{
+            Ok(Some(count))=>{self.settled=true;self.settlement_available=false;self.settlement_error=false;self.error=false;self.settlement_receipt=Some(count);cx.notify();},
+            Ok(None)=>{self.settled=true;self.close(w,cx)},
+            Err(_)=>{if is_settlement{self.settlement_error=true;self.settlement_available=false;}else{self.error=true;}cx.notify();}
+        }
     }
 }
 impl Render for ResidentDialog{
@@ -129,17 +172,20 @@ impl Render for ResidentDialog{
         let current=self.selected.and_then(|i|self.choices.get(i));
         let launch=choosing&&current.is_some_and(|c|!c.renewal_required);
         let renew=choosing&&current.is_some_and(|c|c.can_renew);let rebind=current.is_some_and(|c|c.reservation_rebind);
+        let settle=choosing&&self.settlement_available;
+        let settling=matches!(self.review.as_ref(),Some(ResidentReview::Settlement(_)));
         let status=self.view.as_ref().map(|v|format!("{}  ·  {}",approval_visible(&v.title),i18n::text(phase_key(v.phase))));
         let source=live&&self.view.as_ref().is_some_and(|v|v.phase==NativeResidentOwnerPhase::NeedsSourceReview);
         let stop=live&&self.view.as_ref().is_some_and(|v|v.attempt_id.is_some()&&v.phase!=NativeResidentOwnerPhase::Stopping);
         div().size_full().min_h_0().flex().flex_col().gap_2().p_4()
             .child(heading(i18n::text("study.resident.title")))
             .children(status.map(|s|div().text_sm().child(s)))
-            .child(muted(i18n::text("study.resident.scope")))
+            .children((!settling&&self.settlement_receipt.is_none()).then(||muted(i18n::text("study.resident.scope"))))
             .child(div().id("resident-review-content").flex_1().min_h_0().min_w_0().overflow_y_scroll().flex().flex_col().gap_2()
                 .children(self.review.as_ref().map(|_|div().text_sm().whitespace_normal().child(self.details.clone())))
+                .children(self.settlement_receipt.map(|count|div().text_sm().whitespace_normal().child(i18n::format_text("study.resident.settlement-done",&[("count",count.to_string())]))))
                 .children(choosing.then(||div().flex().flex_col().gap_2()
-                    .children(self.choices.is_empty().then(||muted(i18n::text("study.resident.no-candidate"))))
+                    .children((self.choices.is_empty()&&!settle).then(||muted(i18n::text("study.resident.no-candidate"))))
                     .children(self.choices.iter().enumerate().map(|(i,c)|{
                         let chosen=self.selected==Some(i);let id=c.task_id.clone();let revision=c.task_revision;
                         div().id(("resident-task",i)).w_full().min_w_0().flex().gap_2().items_center().rounded_md().px_2().py_1().hover(|d|d.bg(rgb(ds::HOVER))).when(chosen,|d|d.bg(rgb(ds::HOVER))).cursor_pointer()
@@ -149,7 +195,7 @@ impl Render for ResidentDialog{
                     }))
                     .children(rebind.then(||muted(i18n::text("study.resident.rebind-scope"))))
                     .when(!rebind&&current.is_some(),|d|d.child(div().flex().items_center().gap_2().child(ds::neutral_checkbox("resident-auth",self.allow_auth,true,i18n::text("study.resident.profile-auth").into(),cx).on_click(cx.listener(|this,_,_,cx|{this.allow_auth=!this.allow_auth;cx.notify();}))).child(muted(i18n::text("study.resident.profile-auth"))))
-                    .child(div().flex().items_center().justify_between().child(i18n::text("study.resident.references")).child(muted(format!("{}/256",self.checked.len()))))
+                    .when(!rebind&&current.is_some(),|d|d.child(div().flex().items_center().justify_between().child(i18n::text("study.resident.references")).child(muted(format!("{}/256",self.checked.len()))))
                     .child(Input::new(&self.filter).appearance(true).w_full())
                     .children(filtered.iter().skip(page*40).take(40).map(|(i,r)|{
                         let selected=self.checked.contains(&r.reference_id);let id=r.reference_id.clone();let unit=r.unit_id.clone();let revision=r.revision;let i=*i;
@@ -161,7 +207,7 @@ impl Render for ResidentDialog{
                     .child(div().flex().justify_end().items_center().gap_2()
                         .child(ds::chat_action("resident-refs-prev","chevron-left",i18n::action("study.resident.previous"),page>0).when(page>0,|d|d.on_click(cx.listener(|this,_,_,cx|{this.refs_page=this.refs_page.saturating_sub(1);cx.notify();}))))
                         .child(muted(format!("{}/{}",page+1,pages)))
-                        .child(ds::chat_action("resident-refs-next","chevron-right",i18n::action("study.resident.next"),page+1<pages).when(page+1<pages,|d|d.on_click(cx.listener(|this,_,_,cx|{this.refs_page+=1;cx.notify();}))))))))
+                        .child(ds::chat_action("resident-refs-next","chevron-right",i18n::action("study.resident.next"),page+1<pages).when(page+1<pages,|d|d.on_click(cx.listener(|this,_,_,cx|{this.refs_page+=1;cx.notify();})))))))))
                 .children(live.then(||div().flex().flex_col().gap_2()
                     .children(self.view.as_ref().map(|v|muted(if v.local_only{i18n::text("study.resident.local-only")}else if v.provider.is_some(){i18n::text("study.resident.official-reviewed")}else{i18n::text("study.resident.no-source")})))
                     .children(source.then(||div().flex().gap_2().flex_wrap()
@@ -170,24 +216,27 @@ impl Render for ResidentDialog{
                         .child(button("resident-local-only",i18n::action("study.resident.local-only")).on_click(cx.listener(|this,_,_,cx|this.review_source(None,cx))))))
                     .children(self.view.as_ref().map(|v|div().text_sm().whitespace_normal().child(describe_refs(&v.references)))))))
             .children(self.error.then(||div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("study.resident.review-failed"))))
+            .children(self.settlement_error.then(||div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("study.resident.settlement-failed"))))
             .child(div().flex().gap_2().justify_end()
-                .child(button("resident-dialog-cancel",i18n::action("agent.cancel")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx))))
+                .child(button("resident-dialog-cancel",i18n::action(if self.settled{"study.agent.close"}else{"agent.cancel"})).on_click(cx.listener(|this,_,w,cx|this.close(w,cx))))
+                .children(settle.then(||button("resident-settlement-review",i18n::action("study.resident.settlement-review")).on_click(cx.listener(|this,_,_,cx|this.review_settlement(cx)))))
                 .children(launch.then(||button("resident-launch-review",i18n::action("study.resident.launch-review")).on_click(cx.listener(|this,_,_,cx|this.review_launch(false,cx)))))
                 .children(renew.then(||button("resident-renew-review",i18n::action(if rebind{"study.resident.rebind"}else{"study.resident.renew"})).on_click(cx.listener(|this,_,_,cx|this.review_launch(true,cx)))))
                 .children(stop.then(||button("resident-stop-review",i18n::action("study.resident.stop")).on_click(cx.listener(|this,_,_,cx|{if let Some(v)=this.view.clone(){this.review=Some(ResidentReview::Stop(v));this.details=i18n::text("study.resident.stop-scope").into();cx.notify();}}))))
-                .children((self.review.is_some()&&!self.settled).then(||button("resident-apply",i18n::action("study.resident.apply")).on_click(cx.listener(|this,_,w,cx|this.apply(w,cx))))))
+                .children((self.review.is_some()&&!self.settled).then(||button("resident-apply",i18n::action(if settling{"study.resident.settlement-confirm"}else{"study.resident.apply"})).on_click(cx.listener(|this,_,w,cx|this.apply(w,cx))))))
     }
 }
 impl AgentWindow{
     pub(super) fn resident_verification_action(&self,cx:&mut Context<Self>)->Option<gpui::Stateful<Div>>{
         let s=&self.scheduler_ui;let stamp=ResidentProjectStamp::current(s)?;
-        let enabled=s.input_action_available()&&(s.native_owner.group_epoch().is_some()||s.native_owner.resident_view.is_some());
+        let enabled=s.input_action_available()&&(s.native_owner.group_epoch().is_some()||s.native_owner.resident_view.is_some()||s.native_owner.progress.as_ref().is_some_and(|p|p.resident_verifier.is_some()));
         Some(ds::chat_action("study-resident-verification","agent-verifier",i18n::action("study.resident.title"),enabled)
             .when(enabled,|d|d.on_click(cx.listener(move|this,_,w,cx|{let r=this.open_resident_verification(&stamp,w,cx);this.report(r,cx)}))))
     }
     fn open_resident_verification(&mut self,stamp:&ResidentProjectStamp,w:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let s=&mut self.scheduler_ui;stamp.check(s)?;let project=s.assert_project()?;let runner=s.current_runner()?;
         let view=runner.native_resident_owner_view(&project)?;let choices=runner.native_resident_choices(&project)?;let refs=runner.native_resident_references(&project)?;
+        let settlement_available=runner.native_historical_claim_settlement_available(&project).unwrap_or(false);
         let selected=(choices.len()==1).then_some(0);
         let checked=if refs.len()<=256{refs.iter().map(|r|r.reference_id.clone()).collect()}else{BTreeSet::new()};
         s.native_owner.resident_view=view.clone();let stamp=stamp.clone();
@@ -200,7 +249,7 @@ impl AgentWindow{
                     executor.timer(Duration::from_millis(750)).await;
                     if !matches!(weak.update(cx,|this,cx|{if this.settled{return false}if this.review.is_none(){this.refresh(cx);}true}),Ok(true)){break}
                 }).detach();
-                ResidentDialog{owner,stamp,choices,refs,selected,checked,allow_auth:false,view,refs_page:0,filter,review:None,details:String::new(),error:false,settled:false}
+                ResidentDialog{owner,stamp,choices,refs,selected,checked,allow_auth:false,view,refs_page:0,filter,review:None,details:String::new(),error:false,settled:false,settlement_available,settlement_error:false,settlement_receipt:None,lifetime:Arc::new(AtomicBool::new(true))}
             })?;
         Ok(())
     }
@@ -294,5 +343,26 @@ impl AgentWindow{
                 ClaimDialog{owner,stamp,actor,source,quote,refs,selected,input,target,locator,origin,review:None,error:false,settled:false}
             })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod historical_settlement_presentation_tests{
+    use super::*;
+    fn row(sequence:u64,reason:ClaimUnavailable)->ClaimSettlementItem{
+        ClaimSettlementItem{claim_id:format!("private-claim-{sequence}"),updated_sequence:sequence,reason,
+            actor:ClaimActor{project_id:"private-project".into(),project_generation:1,task_id:"private-task".into(),attempt_id:"private-attempt".into(),session_epoch:"private-session".into(),coordinator_epoch:"private-coordinator".into()}}
+    }
+    #[test]
+    fn exact_review_rows_show_only_sequence_title_and_proposed_unassessed_reason(){
+        let a=row(37,ClaimUnavailable::SourceUnavailable);let b=row(59,ClaimUnavailable::DispatchUncertain);
+        let text=settlement_details("Verified historical task",&[a.clone(),b.clone()]).unwrap();
+        assert!(text.contains("Verified historical task")&&text.contains("37")&&text.contains("59"));
+        assert!(text.contains(i18n::text("study.resident.settlement-unsubmitted"))&&text.contains(i18n::text("study.resident.settlement-uncertain")));
+        assert!(!text.contains("private-"));
+        assert!(settlement_details("Task",&[]).is_err());
+        assert!(settlement_details("Task",&[b.clone(),a.clone()]).is_err());
+        assert!(settlement_details("Task",&[a.clone(),a]).is_err());
+        assert!(settlement_details("Task",&[row(37,ClaimUnavailable::InvalidReply)]).is_err());
     }
 }

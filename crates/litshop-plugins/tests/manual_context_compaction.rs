@@ -11,10 +11,25 @@ def send(v):print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
 def reply(r,v):send(dict(id=r['id'],result=v))
 for line in sys.stdin:
  r=json.loads(line);m=r.get('method');p=r.get('params')
- if m=='initialize':reply(r,dict(protocolVersion=1,agentCapabilities={}))
+ if m=='initialize':
+  caps={}
+  if mode.startswith('preview-'):
+   caps={'sessionCapabilities':{'systemPrompt':{}}}
+   if mode=='preview-native':caps['_meta']={'litshop.researchTools':{'version':1}}
+  reply(r,dict(protocolVersion=1,agentCapabilities=caps))
  elif m=='session/new':
-  assert not p['mcpServers'] and '_meta' not in p and 'systemPrompt' not in p
-  if mode=='staged':
+  assert not p['mcpServers']
+  if mode.startswith('preview-'):
+   prompt=p['systemPrompt']['content'][0]['text']
+   if prompt.startswith('preview base'):
+    base,restored=prompt.split('\nAlready loaded in this context: ',1)
+    assert base=='preview base' and json.loads(restored)==[{'name':'get_item','inputSchema':{'type':'object'}}]
+    assert prompt.count('Already loaded in this context:')==1
+    if mode=='preview-native':assert p['_meta']['litshop.researchTools']['tools']==json.loads(restored)
+    else:assert '_meta' not in p
+   else:assert prompt=='source prompt'
+  else:assert '_meta' not in p and 'systemPrompt' not in p
+  if mode=='staged' or mode.startswith('preview-'):
    model='other-model' if pathlib.Path(sys.argv[0]).with_suffix('.different-model').exists() else 'fixture-model'
    reply(r,dict(sessionId='S',configOptions=[dict(id='model',name='Model',category='model',type='select',currentValue=model,options=[dict(value=model,name='Fixture model')])]))
   else:reply(r,dict(sessionId='S'))
@@ -27,6 +42,8 @@ for line in sys.stdin:
     reply(r,dict(stopReason='refusal'));continue
    out=v['prior_summary']+'|'+','.join(str(i['turn']) for i in v['visible_turns'])
    send(dict(method='session/update',params=dict(sessionId='S',update=dict(sessionUpdate='usage_update',used=80,size=12000))))
+  elif mode.startswith('preview-'):
+   out='preview actor reply'
   elif mode=='staged':
    if 'reviewed_historical_context' in t:
     v=json.loads(t);assert v['explicit_user_request']=='continue explicitly'
@@ -42,7 +59,10 @@ for line in sys.stdin:
  else:raise AssertionError(m)
 "#;
 fn profile(p:&Path,mode:&str)->AgentProfile{
- let mut v=AgentProfile::new(mode.into(),p.into()).unwrap();v.args=vec![mode.into()];v.timeout_seconds=5;v
+ let mut v=AgentProfile::new(mode.into(),p.into()).unwrap();v.args=vec![mode.into()];v.timeout_seconds=5;
+ if mode=="preview-native"{v.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Native;}
+ if mode=="preview-xml"{v.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Xml;}
+ v
 }
 fn ready(m:&SessionManager,id:&str)->String{
  let deadline=Instant::now()+Duration::from_secs(15);
@@ -102,6 +122,8 @@ fn open(m:&mut SessionManager,p:&Path,mode:&str,id:&str,project:&str){
  assert!(m.send_compacted_context(&fresh,"original",&new,true).is_err());
  assert_eq!(store.read(&epoch,3).unwrap().start.user_text,"retained evidence");
  staged_continuation(&mut m,&p);
+ exact_lazy_preview(&p,"preview-native");
+ exact_lazy_preview(&p,"preview-xml");
 }
 
 // This is intentionally part of the same environment-isolated fixture binary;
@@ -147,3 +169,84 @@ fn staged_continuation(m:&mut SessionManager,p:&Path){
  assert_eq!(store.read(&new,3).unwrap().start.user_text,"original advances during preview");
 }
 fn super_profile(p:&Path)->litshop_plugins::agent_profiles::AgentLaunchReview{profile(p,"sum").review().unwrap()}
+
+
+// Controlled lazy-view adapter. The real catalog's success-count/hash tests
+// live in litshop-research; this fixture proves the actual SessionManager/ACP
+// transport consumes the same restored setup the owner previewed.
+#[derive(Default)]
+struct PreviewView{
+    restored:std::sync::atomic::AtomicBool,
+    changed:std::sync::atomic::AtomicBool,
+}
+fn preview_schema()->serde_json::Value{serde_json::json!({"name":"get_item","inputSchema":{"type":"object"}})}
+impl litshop_plugins::acp::LazyNativeView for PreviewView{
+    fn visible_definitions(&self)->anyhow::Result<Vec<serde_json::Value>>{
+        use std::sync::atomic::Ordering::Acquire;
+        if !self.restored.load(Acquire){return Ok(vec![])}
+        let mut def=preview_schema();if self.changed.load(Acquire){def["inputSchema"]["type"]=serde_json::json!("string");}
+        Ok(vec![def])
+    }
+    fn is_active(&self,_:&str)->bool{false}
+    fn load(&self,_:&serde_json::Value)->anyhow::Result<serde_json::Value>{anyhow::bail!("Fixture does not execute tools")}
+    fn record_return(&self,_:&str,_:&serde_json::Value){}
+    fn make_preload(&self)->anyhow::Result<Box<dyn std::any::Any+Send+Sync>>{Ok(Box::new("get_item".to_owned()))}
+    fn restore_preload(&self,ticket:Box<dyn std::any::Any+Send+Sync>)->anyhow::Result<Vec<String>>{
+        use std::sync::atomic::Ordering::AcqRel;
+        anyhow::ensure!(*ticket.downcast::<String>().map_err(|_|anyhow::anyhow!("Wrong ticket"))?=="get_item"&&!self.restored.swap(true,AcqRel),"Reuse");
+        Ok(vec!["get_item".into()])
+    }
+}
+fn lazy_setup(mode:&str,view:std::sync::Arc<PreviewView>,prompt:&str,project:&str)->anyhow::Result<AcpSessionSetup>{
+    let setup=if mode=="preview-native"{
+        let native=litshop_plugins::acp::AcpNativeTools::new(vec![preview_schema()],|_,_|anyhow::bail!("No tool execution"))?.with_lazy_view(view)?;
+        AcpSessionSetup::new(Some(native),Some(prompt.into()))?
+    }else{
+        AcpSessionSetup::new(None,Some(prompt.into()))?.with_xml_loop(&["get_item".into(),"load".into()],false)?.with_xml_lazy(view)?
+    };
+    setup.for_project(project,1)
+}
+fn exact_lazy_preview(p:&Path,mode:&str){
+    use std::sync::{Arc,atomic::Ordering};
+    let local=mode;let project="research";let profile=profile(p,mode);
+    let mut manager=SessionManager::new();
+    manager.open_new_with_setup(local.into(),profile.review().unwrap(),vec![],
+        lazy_setup(mode,Arc::new(PreviewView::default()),"source prompt",project).unwrap(),true,|_|None).unwrap();
+    let epoch=ready(&manager,local);
+    for text in ["source first","source retained"]{manager.send(local,text.into(),true).unwrap();ready(&manager,local);}
+    let plan=manager.prepare_context_compaction(local,&epoch,1).unwrap();
+    let store=TurnTranscriptStore::device_existing().unwrap().unwrap();
+    let proposal=plan.run(&store,&super_profile(p),true).unwrap();let digest=proposal.digest();
+    let accepted=manager.accept_context_compaction(proposal,&digest,true).unwrap();let receipt=accepted.receipt().to_owned();
+    // Legacy stage cannot invisibly restore a dynamic catalogue.
+    assert!(manager.stage_compacted_continuation(&accepted,&receipt,profile.review().unwrap(),vec![],true,
+        ||panic!("No unreviewed dynamic setup"),|_|None).is_err());
+    let make=|v:Arc<PreviewView>|manager.prepare_compacted_continuation_setup(&accepted,&receipt,
+        &profile.review().unwrap(),lazy_setup(mode,v,"preview base",project).unwrap()).unwrap();
+    let prepared=make(Arc::new(PreviewView::default()));
+    assert_eq!(prepared.prompt().unwrap().matches("Already loaded in this context:").count(),1);
+    assert!(prepared.prompt().unwrap().contains("get_item"));
+    assert!(manager.stage_prepared_compacted_continuation(&accepted,&receipt,prepared,"wrong-digest",
+        profile.review().unwrap(),vec![],true,|_|None).is_err());
+    let altered=Arc::new(PreviewView::default());let prepared=make(altered.clone());let digest=prepared.digest().to_owned();
+    altered.changed.store(true,Ordering::Release);
+    assert!(manager.stage_prepared_compacted_continuation(&accepted,&receipt,prepared,&digest,
+        profile.review().unwrap(),vec![],true,|_|None).is_err());
+    let prepared=make(Arc::new(PreviewView::default()));let digest=prepared.digest().to_owned();
+    // Same executable and history SessionBinding, different owner profile
+    // launch values: cannot silently replace the already-reviewed preview.
+    let mut changed_profile=profile.clone();changed_profile.timeout_seconds+=1;
+    assert!(manager.stage_prepared_compacted_continuation(&accepted,&receipt,prepared,&digest,
+        changed_profile.review().unwrap(),vec![],true,|_|None).is_err());
+    let prepared=make(Arc::new(PreviewView::default()));let digest=prepared.digest().to_owned();
+    let staged=manager.stage_prepared_compacted_continuation(&accepted,&receipt,prepared,&digest,profile.review().unwrap(),vec![],true,|_|None).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(15);
+    let next=loop{let status=staged.status().unwrap();
+        if status.phase==SessionPhase::Ready{break status.session_epoch}
+        assert!(!matches!(status.phase,SessionPhase::Closed|SessionPhase::Failed)&&Instant::now()<deadline,"{status:?}");
+        thread::sleep(Duration::from_millis(4));};
+    assert_eq!(staged.status().unwrap().started_turn_count,Some(0));assert_eq!(manager.status(local).unwrap().session_epoch,epoch);
+    manager.commit_compacted_continuation(staged,&receipt,&next,true).unwrap();
+    assert_eq!(manager.status(local).unwrap().session_epoch,next);
+    assert_eq!(store.read(&epoch,2).unwrap().start.user_text,"source retained");
+}

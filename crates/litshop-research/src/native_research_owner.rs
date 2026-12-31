@@ -16,7 +16,7 @@ impl NativeMainLaunchReview{
     pub fn review(&self)->&MainSessionReview{&self.review}
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
-struct MainFence{epoch:String,revision:u64,phase:SessionPhase,active_turn:Option<u64>,completed_turn:Option<u64>,owner_closing:bool}
+struct MainFence{epoch:String,revision:u64,phase:SessionPhase,active_turn:Option<u64>,completed_turn:Option<u64>,owner_closing:bool,fresh_turn_ready:bool}
 pub struct NativeMainView{
     owner:Uuid,nonce:Uuid,fence:MainFence,
     pub progress:CoordinatorProgress,pub epoch:String,pub phase:SessionPhase,
@@ -26,7 +26,7 @@ pub struct NativeMainView{
 impl NativeMainView{
     fn admitted(&self)->bool{self.progress.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive
         &&self.progress.actor.as_ref().is_some_and(|a|a.session_epoch==self.epoch)}
-    pub fn can_send(&self)->bool{!self.fence.owner_closing&&self.admitted()&&self.phase==SessionPhase::Ready&&self.active_turn.is_none()}
+    pub fn can_send(&self)->bool{!self.fence.owner_closing&&self.fence.fresh_turn_ready&&self.admitted()&&self.phase==SessionPhase::Ready&&self.active_turn.is_none()}
     pub fn can_cancel(&self)->bool{!self.fence.owner_closing&&self.admitted()&&self.phase==SessionPhase::Running&&self.active_turn.is_some()}
     pub fn can_close(&self)->bool{!self.fence.owner_closing&&matches!(self.phase,SessionPhase::Ready|SessionPhase::Running|SessionPhase::Opening)}
 }
@@ -103,7 +103,7 @@ impl NativeResearchOwnerRuntime{
         let progress=store.coordinator_progress()?.context("Coordinator journal unavailable")?;
         ensure!(progress.conversation_id==c.id()&&progress.actor.as_ref().is_none_or(|a|a.session_epoch==status.session_epoch),"Coordinator epoch changed");
         let fence=MainFence{epoch:status.session_epoch.clone(),revision:progress.revision,phase:status.phase,
-            active_turn:status.active_turn,completed_turn:status.completed_turn,owner_closing:self.closing||c.closing()};
+            active_turn:status.active_turn,completed_turn:status.completed_turn,owner_closing:self.closing||c.closing(),fresh_turn_ready:c.fresh_turn_ready(&self.coordinator_sessions,false)};
         Ok(NativeMainView{owner:self.id,nonce,fence,progress,epoch:status.session_epoch,phase:status.phase,active_turn:status.active_turn,completed_turn:status.completed_turn,connection_failure:status.connection_failure})
     }
     pub(crate) fn coordinator_failure(&self)->Option<AcpConnectFailure>{

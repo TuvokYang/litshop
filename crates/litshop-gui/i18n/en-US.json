@@ -8183,6 +8183,9 @@
     "compact": "Access",
     "full": "Research access ceiling"
   },
+  "agent.transport.observed-native": {"compact": "Native tools", "full": "Native tool extension observed"},
+  "agent.transport.observed-xml": {"compact": "XML compatibility", "full": "Native tool extension not advertised; XML compatibility not yet verified"},
+  "agent.transport.review-mismatch": {"compact": "Transport changed", "full": "Choose the reviewed transport for this profile or test the connection again"},
   "agent.settings.transport": {
     "compact": "Transport",
     "full": "Tool transport"
@@ -11434,5 +11437,14 @@
   "study.resident.claim-no-verifier": {"compact": "Select a research project with a live resident verifier first.", "full": "Select a research project with a live resident verifier first."},
   "study.resident.rebind": {"compact": "Rebind Coordinator", "full": "Rebind Coordinator"},
   "study.resident.rebind-scope": {"compact": "Keep the same reserved Verifier and history. Review only the new Coordinator binding; launch, references and source access require separate approval.", "full": "Keep the same reserved Verifier and history. Review only the new Coordinator binding; launch, references and source access require separate approval."},
-  "study.resident.projection-unavailable": {"compact": "Action committed; current verifier status is temporarily unavailable", "full": "Action committed; current verifier status is temporarily unavailable"}
+  "study.resident.projection-unavailable": {"compact": "Action committed; current verifier status is temporarily unavailable", "full": "Action committed; current verifier status is temporarily unavailable"},
+  "study.resident.settlement-review": {"compact": "Review unresolved history", "full": "Review unresolved history"},
+  "study.resident.settlement-count": {"compact": "Review {count} historical records", "full": "Review {count} historical records"},
+  "study.resident.settlement-scope": {"compact": "Mark only these stopped-session records as unassessed. Preserve their history; do not replay or claim scientific validation.", "full": "Mark only these stopped-session records as unassessed. Preserve their history; do not replay or claim scientific validation."},
+  "study.resident.settlement-record": {"compact": "Record sequence {sequence}", "full": "Record sequence {sequence}"},
+  "study.resident.settlement-unsubmitted": {"compact": "Original execution unavailable (not submitted)", "full": "Original execution unavailable (not submitted)"},
+  "study.resident.settlement-uncertain": {"compact": "Dispatch outcome uncertain", "full": "Dispatch outcome uncertain"},
+  "study.resident.settlement-confirm": {"compact": "Confirm unassessed", "full": "Confirm unassessed"},
+  "study.resident.settlement-done": {"compact": "Marked {count} historical records unassessed; nothing was replayed and no scientific validation is implied.", "full": "Marked {count} historical records unassessed; nothing was replayed and no scientific validation is implied."},
+  "study.resident.settlement-failed": {"compact": "Historical review is stale or a session has not been reaped. Inspect again; nothing will automatically retry.", "full": "Historical review is stale or a session has not been reaped. Inspect again; nothing will automatically retry."}
 }

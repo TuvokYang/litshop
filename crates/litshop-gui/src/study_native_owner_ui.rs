@@ -259,8 +259,10 @@ impl GroupScopeDialog{
                 let auth=i18n::text(if r.allows_profile_auth(){"study.native.group-auth-allowed"}else{"study.native.group-auth-denied"});
                 let args=launch.profile().launch_args().ok().and_then(|a|serde_json::to_string(&a).ok()).and_then(|v|s.result_guard.project_prompt(&v).ok()).unwrap_or_else(||i18n::text("study.native.group-args-unavailable").into());
                 let auxiliary=launch.auxiliary_hashes().iter().map(|(p,sha)|format!("{}: {}",approval_visible(&p.to_string_lossy()),sha)).collect::<Vec<_>>().join("\n");
-                let base=format!("{} · {}\n{}\n{}: {}\n{}\n{}: {}\n{}",i18n::text(study_agent_roles_ui::role_key(binding.role)),approval_visible(&binding.name),
-                    launch_summary(launch),i18n::text("study.native.group-argv"),approval_visible(&args),auth,i18n::text("study.native.group-auth-home"),i18n::text(if launch.profile().persistent_auth_home{"study.native.group-auth-allowed"}else{"study.native.group-auth-denied"}),auxiliary);
+                let mode=launch.effective_tool_transport()?;
+                let transport=format!("{}: {}",i18n::text("agent.settings.transport"),i18n::text(if mode.uses_xml(){"agent.settings.xml"}else{"agent.settings.native"}));
+                let base=format!("{} · {}\n{}\n{}\n{}: {}\n{}\n{}: {}\n{}",i18n::text(study_agent_roles_ui::role_key(binding.role)),approval_visible(&binding.name),
+                    launch_summary(launch),transport,i18n::text("study.native.group-argv"),approval_visible(&args),auth,i18n::text("study.native.group-auth-home"),i18n::text(if launch.profile().persistent_auth_home{"study.native.group-auth-allowed"}else{"study.native.group-auth-denied"}),auxiliary);
                 let read=match r.read_scope(){
                     Some(read)=>{
                         let requested=selected.iter().find(|p|p.binding==*binding).and_then(|p|p.reads.selection(&p.binding.id)).context("Group read selection changed")?;
@@ -561,13 +563,16 @@ impl AgentWindow{
             let binding=routing.selected(&snapshot,litshop_research::study_project::StudyAgentRole::Coordinator).context(i18n::text("study.native.choose-coordinator"))?.clone();
             let profiles=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
             let profile=profiles.profiles.iter().find(|v|v.id==binding.profile_id&&v.enabled).context("Coordinator profile unavailable")?;
-            let xml=profile.research_transport==litshop_plugins::agent_profiles::ResearchTransport::Xml;
-            // Offer only actual reviewed workflow features; native-only
-            // result publication and reclaim are not implied by XML.
-            let r=state.current_runner()?.prepare_native_coordinator(&p,&binding.id,MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:!xml})?;
+            let xml=profile.review()?.effective_tool_transport()?.uses_xml();
+            // Native/Both retain the existing selection. XML can prepare a
+            // candidate only when that exact profile explicitly enables the
+            // proposal tool. Neither path publishes without owner review.
+            let result_proposal=!xml||profile.tool_ceiling().contains(litshop_research::research_result_tools::PROPOSE_TOOL);
+            let r=state.current_runner()?.prepare_native_coordinator(&p,&binding.id,MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal})?;
             anyhow::ensure!(r.review().uses_xml()==xml,"Coordinator transport changed; review again");
             let title=i18n::text("study.agent.coordinator").to_string();
-            let detail=format!("{}\n\n{}\n\n{}",launch_summary(r.review().launch()),i18n::text("study.native.main-scope"),approval_visible(r.review().prompt()));
+            let transport=format!("{}: {}",i18n::text("agent.settings.transport"),i18n::text(if r.review().uses_xml(){"agent.settings.xml"}else{"agent.settings.native"}));
+            let detail=format!("{}\n{}\n\n{}\n\n{}",launch_summary(r.review().launch()),transport,i18n::text("study.native.main-scope"),approval_visible(r.review().prompt()));
             (LaunchChoice::Main(r),title,detail)
         }else{
             let task=state.selected_task().cloned().context("Select a historical task")?;

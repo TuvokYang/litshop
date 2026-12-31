@@ -645,3 +645,59 @@ fn provision_cross_language_pending_recovery_fixture() -> Result<()> {
     )?;
     Ok(())
 }
+
+/// Use actual owner publication and .lit import, not a metadata label or
+/// fabricated marker, to prove the read projection and review deny both paths.
+#[cfg(target_os="linux")]
+#[test]
+#[ignore="requires verified local workspace test filesystem"]
+fn sealed_published_and_imported_results_are_read_only_even_in_writer_session()->Result<()> {
+    use litshop_research::{study_project::StudyProject,study_scheduler::{StudyStore,TaskSpec,TaskStatus},
+        research_result::{ResearchResultManifest,ResultFileRole},research_result_controller::{ArchiveProject,ArchiveLifetime},
+        research_result_service::{ArchiveRequest,ArchiveFileRequest,ArchiveConfirmation,ArchiveCommitOutcome}};
+    use sha2::{Digest,Sha256};
+    use std::{collections::BTreeMap,fs};
+    let root=std::env::var_os("LITSHOP_TEST_ARCHIVE_EXT_ROOT").ok_or_else(||anyhow::anyhow!("Verified local test filesystem required"))?;
+    let td=tempfile::tempdir_in(root)?;
+    let original_root=td.path().join("library");let imported_root=td.path().join("imported-library");
+    let mut lib=litshop_core::Library::open(&original_root)?;
+    let project=StudyProject::create(&td.path().join("studies"),lib.root(),"Sealed result fixture","")?;
+    let schedule=project.root().join("schedule");fs::create_dir(&schedule)?;
+    let mut store=StudyStore::create(&schedule,"Sealed result fixture","")?;
+    let task=store.add_task(TaskSpec{title:"Completed work".into(),prompt:"Controlled fixture".into(),dependencies:vec![],parent_id:None,prompt_config:None})?;
+    let rev=store.snapshot()?.tasks.iter().find(|t|t.id==task).unwrap().revision;
+    let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),rev)]))?.remove(0).run_id;
+    store.mark_running(&task,&run)?;store.finish(&task,&run,TaskStatus::Succeeded,"Controlled report")?;drop(store);
+    fs::write(project.workspace().join("report.md"),b"# Actual published result fixture")?;
+    let lifetime=ArchiveLifetime::default();let guard=lifetime.guard();
+    let inspection=ArchiveProject::inspect(lib.root(),project.root(),&guard)?;
+    let review=inspection.prepare(&lib,ArchiveRequest{title:"Sealed result".into(),selected:vec![ArchiveFileRequest{path:"report.md".into(),role:ResultFileRole::FinalReport}],remote_snapshot:None},true,&guard,&||true)?;
+    let confirmation=ArchiveConfirmation{candidate_unit_id:review.view().preview.unit_id.clone(),review_sha256:review.view().review_sha256.clone(),approved:true};
+    let ArchiveCommitOutcome::Published{selection}=review.confirm(&mut lib,confirmation,&||true)? else{anyhow::bail!("Result not published")};
+    let published_id=selection.selected_unit_id;let sealed=lib.load(&published_id)?;
+    assert!(litshop_core::is_sealed_research_result(&sealed));let manifest=ResearchResultManifest::from_unit(&sealed)?;
+    let package=td.path().join("result.lit");lib.export_lit(&published_id,&package)?;drop(lib);
+    let mut imported=litshop_core::Library::open(&imported_root)?;let imported_id=imported.import_lit(&package)?;
+    assert_eq!(ResearchResultManifest::from_unit(&imported.load(&imported_id)?)?,manifest);drop(imported);
+    for (library,id) in [(&original_root,published_id),(&imported_root,imported_id)] {
+        // Do not confuse a user's ordinary item-type label with an actual seal.
+        let mut writer=litshop_core::Library::open(library)?;
+        let ordinary=writer.create_with_metadata("Unsealed ordinary label",litshop_core::Metadata{item_type:Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE.into()),..Default::default()})?;
+        let before=writer.load(&id)?;
+        let exact_digest=hex::encode(Sha256::digest(serde_json::to_vec(&before)?));drop(writer);
+        let mut c=Client::connect(opts(library,true))?;
+        assert!(c.capabilities().mutation);
+        let detail=c.get(GetItem{id:id.clone()})?;
+        assert_eq!(detail.summary.as_ref().unwrap().revision,before.revision);
+        assert!(detail.editable.is_none()&&detail.manifest_sha256.is_empty());
+        assert!(c.get(GetItem{id:ordinary})?.editable.is_some());
+        // Direct native caller even with the independently known exact digest
+        // receives no approval token. No operation journal can be committed.
+        let attempt=Operation::Edit(EditMetadata{item_id:id.clone(),expected_revision:before.revision,expected_manifest_sha256:exact_digest,after:Some(EditableMetadata{title:"Illicit edit".into(),..Default::default()})});
+        err_code(c.review_metadata(request(&c,&op(),attempt)),-32020);
+        c.stop();drop(c);
+        let again=litshop_core::LibraryReader::open(library)?.load(&id)?;
+        assert_eq!(again,before);assert_eq!(ResearchResultManifest::from_unit(&again)?,manifest);
+    }
+    Ok(())
+}

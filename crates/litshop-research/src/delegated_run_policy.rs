@@ -96,6 +96,9 @@ impl DelegatedRunScopeReview{
                 .context("Delegated research role unavailable")?.clone();
             let profile=profiles.profiles.iter().find(|p|p.id==binding.profile_id&&p.enabled&&binding.role.allows_profile(p)).context("Exact saved delegated profile unavailable")?;
             let launch=profile.review()?;
+            // A group owner approves the exact frozen transport alongside
+            // the child profile. No per-child lookup may choose a later mode.
+            launch.effective_tool_transport()?;
             crate::study_runner::approve_launch_scope(&launch,selection.allow_profile_auth)?;
             let reviewed=reads.remove(&binding.id).map(|r|ReviewedDelegatedReads::prepare(project,&snapshot,&binding,&launch,r)).transpose()?;
             roles.push(ReviewedDelegatedRole{binding,launch,allow_profile_auth:selection.allow_profile_auth,reads:reviewed});

@@ -11,8 +11,9 @@ fn complete(m:&SessionManager,id:&str,turn:u64){
 }
 fn profile()->AgentProfile{
  let mut p=AgentProfile::new("Owned queue fixture".into(),PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture"))).unwrap();
- p.args=vec!["--queue-proof".into()];p.timeout_seconds=10;p
+ p.args=vec!["--queue-proof".into()];p.timeout_seconds=10;p.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Native;p
 }
+fn xml_profile()->AgentProfile{let mut p=profile();p.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Xml;p}
 fn start(m:&mut SessionManager,id:&str,root:&std::path::Path,scope:QueueScope){
  m.open_new(id.into(),profile().review().unwrap(),vec![],true,|_|None).unwrap();
  wait(m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.join("queues"),scope).unwrap();
@@ -134,7 +135,7 @@ fn close(m:&mut SessionManager,id:&str){
  use litshop_plugins::{acp::AcpSessionSetup,agent_loop::ToolResult};
  let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="xml-queue";let scope=QueueScope::default();
  let setup=AcpSessionSetup::new(None,None).unwrap().with_xml_loop(&["get_item".into()],false).unwrap();
- m.open_new_with_setup(id.into(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ m.open_new_with_setup(id.into(),xml_profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
  wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
  let t=m.send(id,"initial".into(),true).unwrap();
  let a=m.enqueue_after(id,t,"xml-queued".into(),"show".into(),true).unwrap();
@@ -161,7 +162,7 @@ fn close(m:&mut SessionManager,id:&str){
  for admitted in [false,true]{
   let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();
   let setup=AcpSessionSetup::default().with_xml_loop(&["get_item".into()],false).unwrap();
-  m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+  m.open_new_with_setup(id.clone(),xml_profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
   wait(&m,&id,|s|s.phase==SessionPhase::Ready);
   let epoch=m.status(&id).unwrap().session_epoch;
   let first=m.send(&id,"xml-queued".into(),true).unwrap();complete(&m,&id,first);
@@ -273,11 +274,49 @@ fn close(m:&mut SessionManager,id:&str){
   assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));};
  close(&mut m,&id);assert!(!new());assert!(!original());
 }
+#[test]fn actual_project_main_logical_idle_fence_rejects_xml_intermediate_ready_and_accepts_native_terminal(){
+ use litshop_plugins::{acp::{AcpNativeTools,AcpSessionSetup},agent_loop::ToolResult,agent_profiles::ResearchTransport};
+ use serde_json::json;
+ let project=uuid::Uuid::new_v4().to_string();
+ let wait_idle=|manager:&SessionManager,id:&str,epoch:&str|{
+  let until=Instant::now()+Duration::from_secs(5);
+  while manager.project_main_ready_status(id,&project,1,epoch).is_none(){assert!(Instant::now()<until,"No exact logical idle actor");thread::sleep(Duration::from_millis(5));}
+ };
+ // Actual project main XML workflow, not an independent generic session.
+ let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();let mut p=profile();p.research_transport=ResearchTransport::Xml;
+ let setup=AcpSessionSetup::default().for_project(&project,1).unwrap().with_xml_loop(&["read_coordinator_progress".into()],false).unwrap().with_xml_main_coordinator(&id).unwrap().with_session_authority_guard(||true);
+ m.open_new_with_setup(id.clone(),p.review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ let epoch=wait(&m,&id,|s|s.phase==SessionPhase::Ready).session_epoch;wait_idle(&m,&id,&epoch);
+ let t=m.send(&id,"xml-main-idle-proof".into(),true).unwrap();complete(&m,&id,t);
+ let call=m.xml_pending_call(&id,t).expect("Actual pending Coordinator tool frame");assert_eq!(call.name,"read_coordinator_progress");
+ assert!(m.logical_terminal(&id).is_none());assert!(m.project_main_ready_status(&id,&project,1,&epoch).is_none(),"Physical Ready is not logical idle");
+ // Exact same live actor authority is still available; it cannot stand in
+ // for the stricter owner-mutation idle observation.
+ let until=Instant::now()+Duration::from_secs(5);
+ loop{if m.live_project_main_actor_guard(&id,&project,1,&epoch).is_ok(){break}assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));}
+ let effect=m.xml_authorize_tool(&id,&call).unwrap();assert!(m.project_main_ready_status(&id,&project,1,&epoch).is_none());
+ let wire=effect.finish(ToolResult::Returned(json!({"tasks":[]}))).unwrap().unwrap();
+ assert!(m.project_main_ready_status(&id,&project,1,&epoch).is_none(),"Awaiting exact disclosure is not idle");
+ let terminal=m.send_xml_continuation(&id,t,&wire,"Reviewed Coordinator result".into(),true).unwrap();complete(&m,&id,terminal);
+ assert!(m.logical_terminal(&id).unwrap().provider_end_turn_verified);wait_idle(&m,&id,&epoch);close(&mut m,&id);
+ // Real native tool-capable project actor; actual native completion remains
+ // admissible once its logical machine is terminal, not just handshake-ready.
+ let id=uuid::Uuid::new_v4().to_string();let mut p=profile();p.args=vec!["--queue-lifecycle".into()];p.research_transport=ResearchTransport::Native;
+ let tools=AcpNativeTools::new_guarded(vec![litshop_plugins::lifecycle_wire::definition("complete").unwrap()],|name,_,current|{
+  assert!(current());assert_eq!(name,"complete");Ok(json!({"report_recorded":true,"terminal":true,"success_verified":false}))
+ }).unwrap();
+ let setup=AcpSessionSetup::new(Some(tools),Some("Owned native idle fixture".into())).unwrap().for_project(&project,1).unwrap().with_session_authority_guard(||true);
+ m.open_new_with_setup(id.clone(),p.review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ let epoch=wait(&m,&id,|s|s.phase==SessionPhase::Ready).session_epoch;wait_idle(&m,&id,&epoch);
+ let t=m.send(&id,"first lifecycle".into(),true).unwrap();assert!(m.project_main_ready_status(&id,&project,1,&epoch).is_none());complete(&m,&id,t);
+ assert!(m.logical_terminal(&id).unwrap().provider_end_turn_verified);wait_idle(&m,&id,&epoch);close(&mut m,&id);
+}
+
 #[test]fn withholding_xml_call_stops_original_queued_claim_not_next(){
  use litshop_plugins::acp::AcpSessionSetup;
  let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="xml-denied";let scope=QueueScope::default();
  let setup=AcpSessionSetup::default().with_xml_loop(&["get_item".into()],false).unwrap();
- m.open_new_with_setup(id.into(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ m.open_new_with_setup(id.into(),xml_profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
  wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
  let t=m.send(id,"first".into(),true).unwrap();m.enqueue_after(id,t,"xml-queued".into(),"xml".into(),true).unwrap();
  let b=m.enqueue_after(id,t,"must not run".into(),"next".into(),true).unwrap();complete(&m,id,t);

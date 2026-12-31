@@ -82,6 +82,7 @@ fn actual_setup_and_first_turn_compatibility_only_once()->anyhow::Result<()>{
     let calls=Arc::new(AtomicUsize::new(0));
     for mode in ["native","fallback"]{
         let mut profile=AgentProfile::new(format!("Owned {mode}"),python.clone())?;
+        profile.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Native;
         profile.args=vec![script.to_str().unwrap().to_owned(),mode.into()];
         profile.timeout_seconds=10;
         let observed=calls.clone();

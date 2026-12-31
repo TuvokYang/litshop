@@ -378,7 +378,9 @@ impl AgentProfile {
             "Proxy environment references conflict with module routing; remove them and configure Network settings");
         let network=litshop_network::resolve_device_route(&litshop_network::ProxyTarget::Agent(self.id.clone()))?;
         let auxiliary_hashes=review_auxiliary_inputs(self,&program)?;
-        Ok(AgentLaunchReview{profile:self.clone(),program,sha256,cwd,cwd_fingerprint,network,auxiliary_hashes})
+        let mut reviewed=AgentLaunchReview{profile:self.clone(),program,sha256,cwd,cwd_fingerprint,network,auxiliary_hashes,effective_transport:None};
+        reviewed.effective_transport=crate::transport_probe::freeze(&reviewed).ok();
+        Ok(reviewed)
     }
 }
 /// Exact immutable review snapshot, never serialized, granting nothing by itself.
@@ -391,9 +393,13 @@ pub struct AgentLaunchReview {
     cwd_fingerprint: Option<String>,
     network: litshop_network::ResolvedRoute,
     auxiliary_hashes: Vec<(PathBuf,String)>,
+    effective_transport:Option<crate::transport_probe::EffectiveToolTransport>,
 }
 impl AgentLaunchReview {
     pub fn profile(&self)->&AgentProfile{&self.profile}
+    pub fn effective_tool_transport(&self)->Result<crate::transport_probe::EffectiveToolTransport>{
+        self.effective_transport.context("Tool transport not yet observed for this exact profile. Test connection or explicitly select Native/XML.")
+    }
     pub fn program(&self)->&Path{&self.program}
     pub fn sha256(&self)->&str{&self.sha256}
     /// Direct Node entrypoint and/or explicitly configured CODEX_PATH are also

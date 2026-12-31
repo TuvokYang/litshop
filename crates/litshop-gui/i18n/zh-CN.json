@@ -8183,6 +8183,9 @@
     "compact": "访问",
     "full": "文献访问上限"
   },
+  "agent.transport.observed-native": {"compact": "原生工具", "full": "已检测到原生工具扩展"},
+  "agent.transport.observed-xml": {"compact": "XML 兼容", "full": "未声明原生工具扩展，XML 兼容待实际验证"},
+  "agent.transport.review-mismatch": {"compact": "调用方式变化", "full": "请选择当前配置所核验的工具调用方式，或重新测试连接"},
   "agent.settings.transport": {
     "compact": "方式",
     "full": "工具调用方式"
@@ -11434,5 +11437,14 @@
   "study.resident.claim-no-verifier": {"compact": "请先选择已有持续校验器的研究。", "full": "请先选择已有持续校验器的研究。"},
   "study.resident.rebind": {"compact": "重新绑定协调器", "full": "重新绑定协调器"},
   "study.resident.rebind-scope": {"compact": "保留原专用校验任务及历史，仅审核新的协调器绑定；关联文献、执行和来源均在后续单独审核。", "full": "保留原专用校验任务及历史，仅审核新的协调器绑定；关联文献、执行和来源均在后续单独审核。"},
-  "study.resident.projection-unavailable": {"compact": "已提交操作，暂时无法读取当前校验器状态", "full": "已提交操作，暂时无法读取当前校验器状态"}
+  "study.resident.projection-unavailable": {"compact": "已提交操作，暂时无法读取当前校验器状态", "full": "已提交操作，暂时无法读取当前校验器状态"},
+  "study.resident.settlement-review": {"compact": "审核历史未评估记录", "full": "审核历史未评估记录"},
+  "study.resident.settlement-count": {"compact": "本次审核 {count} 条历史记录", "full": "本次审核 {count} 条历史记录"},
+  "study.resident.settlement-scope": {"compact": "仅将已停止会话的这些记录标记为未评估，保留原记录，不重新执行，不代表科学验证通过。", "full": "仅将已停止会话的这些记录标记为未评估，保留原记录，不重新执行，不代表科学验证通过。"},
+  "study.resident.settlement-record": {"compact": "记录序号 {sequence}", "full": "记录序号 {sequence}"},
+  "study.resident.settlement-unsubmitted": {"compact": "原执行已不可用（未提交）", "full": "原执行已不可用（未提交）"},
+  "study.resident.settlement-uncertain": {"compact": "提交结果未确认", "full": "提交结果未确认"},
+  "study.resident.settlement-confirm": {"compact": "确认标记未评估", "full": "确认标记未评估"},
+  "study.resident.settlement-done": {"compact": "已标记 {count} 条历史记录为未评估；没有重新执行，也不代表科学验证通过。", "full": "已标记 {count} 条历史记录为未评估；没有重新执行，也不代表科学验证通过。"},
+  "study.resident.settlement-failed": {"compact": "历史记录审核已失效或仍有未回收会话。请重新检查，不会自动重试。", "full": "历史记录审核已失效或仍有未回收会话。请重新检查，不会自动重试。"}
 }

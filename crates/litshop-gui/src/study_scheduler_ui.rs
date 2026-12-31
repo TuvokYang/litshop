@@ -207,14 +207,16 @@ fn selectable_tools(profile: &AgentProfile) -> Vec<SelectableTool> {
                 write: true,
             }),
     );
-    rows.retain(|r| ceiling.contains(r.name) && profile.allows_research(r.write, study_runner::scheduled_xml(profile), false)&&(!study_runner::scheduled_xml(profile)||study_runner::scheduled_xml_tool(r.name)));
+    let Some(mode)=litshop_plugins::transport_probe::configured_mode_hint(profile)else{return vec![]};
+    let xml=mode==litshop_plugins::transport_probe::EffectiveToolMode::Xml;
+    rows.retain(|r| ceiling.contains(r.name) && profile.allows_research(r.write,xml,false)&&(!xml||study_runner::scheduled_xml_tool(r.name)));
     rows
 }
 fn role_tools(profile:&AgentProfile,role:Option<&StudyAgentBinding>)->Vec<SelectableTool>{
     let mut rows=selectable_tools(profile);
     if let Some(binding)=role { rows.retain(|row|binding.role.allows_scheduled_tool(row.name)); }
     if role.is_some_and(|r|!r.retired&&r.role==litshop_research::study_project::StudyAgentRole::Coordinator) &&
-        !study_runner::scheduled_xml(profile)&&profile.tool_ceiling().contains(litshop_plugins::todo_wire::DELEGATE) && profile.allows_research(true,false,false) {
+        litshop_plugins::transport_probe::configured_mode_hint(profile)==Some(litshop_plugins::transport_probe::EffectiveToolMode::Native)&&profile.tool_ceiling().contains(litshop_plugins::todo_wire::DELEGATE) && profile.allows_research(true,false,false) {
         rows.push(SelectableTool{name:litshop_plugins::todo_wire::DELEGATE,domain:GrantDomain::Project,write:true});
     }
     rows
@@ -258,7 +260,7 @@ fn grant_options(form: &TaskGrantForm) -> Result<(ResearchMode, ResearchScopeCho
         );
     }
     Ok((
-        if study_runner::scheduled_xml(&form.profile){ResearchMode::XmlRead}else if write {
+        if study_runner::scheduled_xml(&form.profile)?{ResearchMode::XmlRead}else if write {
             ResearchMode::NativeWrite
         } else {
             ResearchMode::NativeRead
@@ -591,6 +593,10 @@ impl SchedulerUi {
                         let checklist=self.runner.as_ref().context("Study unavailable")?.dashboard()?.todos.into_iter()
                             .filter(|t|t.task_id==p.task_id&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
                         review=review.with_lifecycle(project,checklist)?;
+                        if review.agent_role().is_some(){
+                            let title=self.runner.as_ref().context("Study unavailable")?.permanent_task_descriptor_title(&p.task_id)?;
+                            review=review.with_attempt_descriptor(title)?;
+                        }
                         if self.secret_requests_available&&permits_execution_secrets{review=review.with_execution_secret_request()?;}
                     }
                     if let Some(grant) = grant {
@@ -1249,6 +1255,7 @@ impl AgentWindow {
         );
         anyhow::ensure!(review.lifecycle_definitions().is_some(),"Scheduled attempt lacks host lifecycle");
         let allow_secret=review.lifecycle_definitions().is_some_and(|v|v.iter().any(|d|d["name"]==litshop_plugins::execution_secret_wire::TOOL));
+        let descriptor=review.descriptor_title().cloned();
         if let Some(grant) = grant {
             // Scheduled agent effects never fall back to a human modal.
             // The device has no attested isolated reviewer launcher yet.
@@ -1261,13 +1268,13 @@ impl AgentWindow {
             let questions=&mut self.lifecycle_questions;
             let secrets=&self.secret_requests;
             self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|{
-                let life=questions.lease(binding)?;if allow_secret{secrets.attach(life)}else{Ok(life)}
+                let life=questions.lease_with_descriptor(binding,descriptor.clone())?;if allow_secret{secrets.attach(life)}else{Ok(life)}
             })?;
         }else{
             let questions=&mut self.lifecycle_questions;
             let secrets=&self.secret_requests;
             self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,None,true,|binding|{
-                let life=questions.lease(binding)?;if allow_secret{secrets.attach(life)}else{Ok(life)}
+                let life=questions.lease_with_descriptor(binding,descriptor.clone())?;if allow_secret{secrets.attach(life)}else{Ok(life)}
             })?;
         }
         self.scheduler_ui.refresh()
@@ -2632,6 +2639,9 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
     review_field(rows, "study.task.profile", &format!("{} · r{}", profile.name, profile.revision));
     if let Some(role) = r.agent_role() {
         review_field(rows, "study.agent.role", &scheduler_role_label(profile, role));
+    }
+    if r.research().is_some()||r.lifecycle_definitions().is_some(){
+        if let Ok(mode)=launch.effective_tool_transport(){review_field(rows,"agent.settings.transport",i18n::text(if mode.uses_xml(){"agent.settings.xml"}else{"agent.settings.native"}));}
     }
     if let Some(scope) = r.research() {
         review_lines(rows, i18n::compact("study.task.grant-summary"), &scope.project_root.to_string_lossy(), true);

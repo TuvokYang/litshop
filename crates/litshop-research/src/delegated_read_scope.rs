@@ -31,7 +31,7 @@ pub fn delegated_read_tool_choices(binding:&StudyAgentBinding,profile:&AgentProf
     ensure!(!binding.retired&&binding.profile_id==profile.id&&binding.role.is_delegatable()&&binding.role.allows_profile(profile),
         "Selected research role/profile differs");
     let mut choices=DelegatedReadToolChoices::default();
-    let xml=crate::study_runner::scheduled_xml(profile);
+    let xml=crate::study_runner::scheduled_xml(profile)?;
     if !profile.allows_research(false,xml,false){return Ok(choices)}
     let ceiling=profile.tool_ceiling();
     for d in ToolCatalog::for_surface(ToolSurface::CombinedResearch)?.descriptors(){
