@@ -25,7 +25,7 @@ fn annotation_swatch(id:impl Into<gpui::ElementId>,color:u32,label:&str,selected
         .border_1().border_color(rgb(if selected{ds::ACCENT}else{ds::LINE}))
         .cursor_pointer().focus(|s|s.border_color(rgb(ds::ACCENT))).hover(|s|s.border_color(rgb(ds::INK)))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-        .child(div().size_full().rounded_sm().bg(rgb(color)).flex().items_center().justify_center()
+        .child(div().size_full().rounded_sm().bg(gpui::rgb(color)).flex().items_center().justify_center()
             .children(selected.then(||ds::icon("check",ds::INK,12.))))
 }
 
@@ -792,7 +792,7 @@ impl Workbench {
         let (w,h)=r.page_size(page);
         let bounds=r.page_bounds_map.entry(page).or_insert_with(||std::rc::Rc::new(std::cell::Cell::new(None))).clone();
         let image=r.image_for(page).cloned();
-        let mut paper=div().id(("pdf-paper",page as usize)).relative().w(px(w)).h(px(h)).flex_shrink_0().bg(rgb(0xffffff)).shadow_sm();
+        let mut paper=div().id(("pdf-paper",page as usize)).relative().w(px(w)).h(px(h)).flex_shrink_0().bg(gpui::rgb(crate::native_palette::PAPER)).shadow_sm();
         if let Some(image)=image{
             paper=paper.child(img(image.image).w(px(w)).h(px(h)));
             let source=&r.source;
@@ -832,7 +832,7 @@ impl Workbench {
                             .child(ds::action("palette-excerpt","quote",crate::i18n::action("palette-excerpt"),false).on_click(cx.listener(|this,_,window,cx|{let res=this.note_from_selection(window,cx);this.report(res,crate::i18n::text("status.excerpt-and-source-added-to-note-draft"));cx.notify();})))));   
                 }
             }
-        }else{paper=paper.child(div().size_full().flex().items_center().justify_center().text_sm().text_color(rgb(MUTED)).child(format!("{page}")));}
+        }else{paper=paper.child(div().size_full().flex().items_center().justify_center().text_sm().text_color(gpui::rgb(0x707070)).child(format!("{page}")));}
         div().w_full().h(px(h+16.)).flex().justify_center().items_start().pt(px(8.)).child(paper).into_any_element()
     }
     fn render_thumbnail(&mut self,ix:usize,cx:&mut Context<Self>)->AnyElement{
@@ -840,7 +840,7 @@ impl Workbench {
         let active=r.visible_page==page;
         let im=r.thumb_cache.get(&page).cloned();
         let ratio=im.as_ref().map(|i|i.height as f32/i.width as f32).or_else(||r.geometry.get(&page).map(|g|g.height_points/g.width_points)).unwrap_or(1.414).clamp(0.2,5.);
-        div().w_full().flex().flex_col().items_center().py_2().gap_1().child(div().id(("pdf-thumb",page as usize)).w(px(124.)).h(px((120.*ratio).min(300.)+4.)).rounded_sm().border_2().border_color(rgb(if active{0x8AB4F8}else{0xF0F0F0})).bg(rgb(0xffffff)).cursor_pointer()
+        div().w_full().flex().flex_col().items_center().py_2().gap_1().child(div().id(("pdf-thumb",page as usize)).w(px(124.)).h(px((120.*ratio).min(300.)+4.)).rounded_sm().border_2().border_color(rgb(if active{0x8AB4F8}else{0xF0F0F0})).bg(gpui::rgb(crate::native_palette::PAPER)).cursor_pointer()
             .children(im.map(|im|img(im.image).w(px(120.)).h(px((120.*ratio).min(300.)))))
             .on_click(cx.listener(move|this,_,_,cx|{let res=this.request_page(page,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
             .child(div().text_xs().child(page.to_string())).into_any_element()
@@ -1195,7 +1195,7 @@ impl Workbench {
              .children((r.loading && r.viewport_source.is_none()).then(||muted(crate::i18n::text("ui.reader-ui.loading-page-in-the-background"))))
             .child(div().flex().flex_1().min_h_0().min_w_0()
                 .children(r.sidebar_open.then(||self.render_reader_sidebar(cx)))
-                .child(div().id("pdf-horizontal").flex_1().min_w_0().min_h_0().overflow_x_scroll().flex().child(gpui::list(r.list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_continuous_page(i,cx))).flex_1().min_h_0().min_w(px(r.logical_width()+24.)))))
+                .child(div().id("pdf-horizontal").bg(crate::native_theme::pdf_surround()).flex_1().min_w_0().min_h_0().overflow_x_scroll().flex().child(gpui::list(r.list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_continuous_page(i,cx))).flex_1().min_h_0().min_w(px(r.logical_width()+24.)))))
             .children((r.composer_open||r.select_region||!self.reader_comment_input.read(cx).value().trim().is_empty()).then(||div().border_t_1().border_color(rgb(BORDER)).p_1().bg(rgb(0xffffff)).flex().flex_col().gap_1()
                 .children(r.select_region.then(||div().flex().flex_col().gap_1()
                     .child(div().flex().gap_1().items_center().child(div().flex_1().min_w_0().child(Input::new(&self.reader_rect_input)))

@@ -263,7 +263,7 @@ fn open_library_window_with(
                 let agent=weak.upgrade().and_then(|view|view.read(cx).embedded_agent.clone());
                 agent.is_none_or(|agent|agent.update(cx,|agent,cx|agent.may_close_filed_window(window,cx)))
             });
-            cx.new(|cx| Root::new(view, window, cx))
+            cx.new(|cx| crate::native_theme::root(view, window, cx))
         },
     )?;
     cx.activate(true);
@@ -371,7 +371,7 @@ pub(super) fn open_library_recovery_window(error: String, startup: Option<PathBu
             let input=cx.new(|cx|InputState::new(window,cx).placeholder(crate::i18n::text("library.transfer.path")));
             StartupLibraryRecovery{original_error:error,error:None,input,startup,busy:false}
         });
-        cx.new(|cx|Root::new(view,window,cx))
+        cx.new(|cx|crate::native_theme::root(view,window,cx))
     })?;
     cx.activate(true);
     Ok(())

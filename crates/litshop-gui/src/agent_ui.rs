@@ -2288,7 +2288,7 @@ fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_op
                 view.shutdown();true
             }).unwrap_or(true)
         });
-        cx.new(|cx|Root::new(view,window,cx))
+        cx.new(|cx|crate::native_theme::root(view,window,cx))
     })?;
     if let Some(owner)=owner{
         // User-initiated launch, no TOPMOST or synchronous frame change.

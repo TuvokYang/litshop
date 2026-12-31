@@ -56,6 +56,9 @@ mod duplicate_merge_ui;
 mod tag_facets_ui;
 mod operation_dialog;
 mod design_system;
+mod native_palette;
+mod native_theme;
+use native_theme::rgb;
 mod window_chrome;
 #[cfg(windows)]
 mod windows_identity;
@@ -65,11 +68,10 @@ mod i18n;
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
     App, Application, Bounds, Context, Div, ElementId, Entity, SharedString, Stateful,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
     uniform_list,
 };
 use gpui_component::{
-    Root,
     input::{Input, InputState},
 };
 use litshop_core::{AnnotationInput, Library, UnitManifest};
@@ -3124,9 +3126,7 @@ fn main() -> ExitCode {
     let failed = startup_failed.clone();
     Application::new().with_assets(design_system::DesignAssets).run(move |cx: &mut App| {
         gpui_component::init(cx);
-        // The desktop shell currently uses a fixed light palette. Match the
-        // component controls to it, independent of OS dark appearance.
-        gpui_component::Theme::change(gpui_component::ThemeMode::Light, None, cx);
+        native_theme::init(cx);
         gpui_component::set_locale(i18n::locale().component_tag());
         let result = match root_result {
             Ok(root) => profiles_ui::open_library_window(root, startup, cx),

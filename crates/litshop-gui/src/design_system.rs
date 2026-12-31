@@ -1,5 +1,6 @@
 //! litshop native design system; independently authored embedded vector assets.
-use gpui::{div, px, rgb, svg, AssetSource, Div, ElementId, SharedString, Stateful, Styled, InteractiveElement, StatefulInteractiveElement, ParentElement};
+use gpui::{div, px, svg, AssetSource, Div, ElementId, SharedString, Stateful, Styled, InteractiveElement, StatefulInteractiveElement, ParentElement};
+use crate::native_theme::rgb;
 use gpui::prelude::FluentBuilder;
 use std::borrow::Cow;
 
@@ -124,13 +125,14 @@ pub(super) const fn glyph_color(requested:u32)->u32 {
     if requested==ACCENT { INK } else { requested }
 }
 pub fn icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
-    state_icon(name,glyph_color(color),size)
+    svg().path(SharedString::from(format!("lit/icons/{name}.svg")))
+        .size(px(size)).flex_shrink_0().text_color(rgb(glyph_color(color)))
 }
 /// Explicitly preserve the measured state or the user's annotation color.
 /// Use only for a status/annotation indicator, never for category decoration.
 pub fn state_icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
     svg().path(SharedString::from(format!("lit/icons/{name}.svg")))
-        .size(px(size)).flex_shrink_0().text_color(rgb(color))
+        .size(px(size)).flex_shrink_0().text_color(gpui::rgb(color))
 }
 /// Platform-native checkbox visual. The embedded check glyph avoids
 /// relying on external component assets which may be absent in our AssetSource.
