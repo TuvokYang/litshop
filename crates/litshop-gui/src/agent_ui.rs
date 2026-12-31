@@ -1709,7 +1709,7 @@ impl AgentWindow{
                         }
                         if end<t.result.text.len(){c.response.push_str("\n[…]");}
                         match t.result.stop_reason.as_str(){
-                            ""|"end_turn"=>{},
+                            ""|"end_turn"|"cancelled_before_dispatch"=>{},
                             "cancelled"=>c.response.push_str(&format!("\n{}",i18n::text("agent.cancelled"))),
                             "reference_committed"=>c.response.push_str(&format!("\n{}",i18n::text("research.references.committed"))),
                             other=>c.response.push_str(&format!("\n[{}]",other)),

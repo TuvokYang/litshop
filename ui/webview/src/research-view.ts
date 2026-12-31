@@ -31,7 +31,7 @@ export function messagePresentation(kind:ResearchSnapshot['messages'][number]['k
 }
 type ApiCardKind='assistant'|'api_result'|'tool'|'report'|'complete';
 const apiTitles:Record<ApiCardKind,string>={assistant:'API 回复',api_result:'API 回复',tool:'工具调用',report:'报告',complete:'完成'};
-const turnOutcomes={completed:'完成',cancelled:'取消',failed:'失败',interrupted:'中断'} as const;
+const turnOutcomes={completed:'完成',cancelled:'取消',failed:'失败',interrupted:'中断',cancelled_before_dispatch:'发送前取消'} as const;
 /** Rich renderer seam: only the body gets Markdown/typed rich content.
  * Never feed a card title, metrics, or duplicate summary through the body. */
 export function renderConversationBody(target:HTMLElement,text:string):void{renderRichContent(target,text)}
@@ -59,12 +59,13 @@ export function recordedCardStatistics(m?:HistoryMetrics):string[]{
 export function renderApiCard(kind:ApiCardKind,text:string,turn?:Pick<CoordinatorHistoryTurn,'startedMs'|'endedMs'|'outcome'|'metrics'|'sourceTruncated'>,completion?:TaskCompletionSnapshot){
   const card=el('article','message api-result api-call-card');card.dataset.kind=kind;
   const header=el('div','api-card-header'),heading=el('div','api-card-heading');
-  const title=el('span','api-card-title',apiTitles[kind]);heading.append(title);
+  const unsent=turn?.outcome==='cancelled_before_dispatch';
+  const title=el('span','api-card-title',unsent?'发送前取消':apiTitles[kind]);heading.append(title);
   if(turn||completion){
     const times=el('div','api-card-times');
     const item=(label:string,ms:number)=>{const t=el('time','api-card-time',label+' '+time(ms));t.title=fullTime(ms);t.setAttribute('datetime',new Date(ms).toISOString());return t};
     if(completion?.actualTiming){times.append(item('开始',completion.actualTiming.startedMs),item('结束',completion.actualTiming.endedMs));times.title='已观测的原生工具调用区间（含审批和传输）；记录时间 '+fullTime(completion.committedMs)}
-    else if(turn){times.append(item('轮次开始',turn.startedMs));if(turn.endedMs!==undefined)times.append(item('轮次结束',turn.endedMs));if(turn.outcome&&!completion)times.append(el('span','api-card-outcome',turnOutcomes[turn.outcome]))}
+    else if(turn){times.append(item('轮次开始',turn.startedMs));if(turn.endedMs!==undefined)times.append(item('轮次结束',turn.endedMs));if(turn.outcome&&!completion&&!unsent)times.append(el('span','api-card-outcome',turnOutcomes[turn.outcome]))}
     if(completion){if(!completion.actualTiming)times.append(item('记录时间',completion.committedMs));if(completion.outcome!=='completed')times.append(el('span','api-card-outcome',completion.outcome==='blocked'?'阻塞':'失败'))}
     heading.append(times);
   }
@@ -76,7 +77,7 @@ export function renderApiCard(kind:ApiCardKind,text:string,turn?:Pick<Coordinato
   const body=el('div','message-body api-card-content');renderConversationBody(body,text);
   // Checklist and dependency receipts are already available in the task progress and board.
   // Render only the report body here: no repeated progress or raw internal UUIDs.
-  card.append(header,body);return {card,body};
+  card.append(header);if(!unsent||text.length)card.append(body);return {card,body};
 }
 
 export function observedUsageLabels(execution:ObservedExecution|undefined){
@@ -282,7 +283,7 @@ export class ResearchView {
   }
   private turnMeta(turn?:RecordedTurn){
     if(!turn)return undefined;const box=el('div','projection-turn');const top=el('div','projection-meta');
-    const statuses={completed:'完成',cancelled:'取消',failed:'失败',interrupted:'中断'};const bases={provider_turn:'供应商单轮',observed_model_calls:'观测模型调用',legacy_response_unknown_scope:'旧记录（范围未知）',unreported:'未报告'};
+    const statuses={completed:'完成',cancelled:'取消',failed:'失败',interrupted:'中断',cancelled_before_dispatch:'发送前取消'};const bases={provider_turn:'供应商单轮',observed_model_calls:'观测模型调用',legacy_response_unknown_scope:'旧记录（范围未知）',unreported:'未报告'};
     top.append(el('span','projection-label','最近记录轮次 '+turn.turn+' · '+statuses[turn.outcome]));this.appendMetric(top,'开始',fullTime(turn.startedMs));this.appendMetric(top,'结束',fullTime(turn.endedMs));this.appendMetric(top,progressLabels(this.snapshot?.locale).elapsed,duration(turn.elapsedMs));this.appendMetric(top,'模型调用',String(turn.observedModelCalls));box.append(top);
     const metrics=el('div','projection-meta');const st=turn.stats;
     this.appendMetric(metrics,'Token 口径',bases[turn.tokenBasis]);

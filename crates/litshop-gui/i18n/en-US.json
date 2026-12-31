@@ -1,4 +1,5 @@
 {
+  "agent.cancelled-before-dispatch": {"compact": "Cancelled before dispatch", "full": "Cancelled before dispatch"},
   "agent.subagent.profile": {"compact": "Local Agent configuration", "full": "Local Agent configuration"},
   "agent.subagent.program": {"compact": "Executable", "full": "Executable"},
   "agent.subagent.hash": {"compact": "Executable digest", "full": "Executable digest"},

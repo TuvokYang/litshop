@@ -844,14 +844,21 @@ impl SessionManager{
                 let mut pending_command=None;
                 let mut queued_drain_batches=0usize;
                 loop{
-                    let command=if pending_command.is_some(){pending_command.take()}else{
+                    let mut command=if pending_command.is_some(){pending_command.take()}else{
                         match rx.recv_timeout(std::time::Duration::from_millis(100)){
                             Ok(command)=>Some(command),
                             Err(mpsc::RecvTimeoutError::Timeout)=>None,
                             Err(mpsc::RecvTimeoutError::Disconnected)=>break,
                         }
                     };
-                    if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{break;}
+                    let closing=worker_state.lock().unwrap().status.phase==SessionPhase::Closing;
+                    // A locally admitted Turn must retain its user input and
+                    // definite unsent terminal when Close wins before dispatch.
+                    // A timeout receive can precede the owner's send+close.
+                    // Check the already admitted channel once more under the
+                    // observed closing boundary before discarding anything.
+                    if closing&&command.is_none(){command=rx.try_recv().ok();}
+                    if closing&&!matches!(&command,Some(Command::Turn{..})){break;}
                     {let mut s=worker_state.lock().unwrap();s.logical.idle_tick();s.publish_logical();}
                     // Consume idle notifications before starting the next
                     // command. Never knowingly send a stale config selection
@@ -859,10 +866,10 @@ impl SessionManager{
                     // A flooding peer cannot indefinitely stall an accepted
                     // command: bound successive drain batches and fail closed.
                     let cb=worker_state.clone();
-                    let queue_empty=client.drain_idle_events_bounded(&id,move|event|{
+                    let queue_empty=if closing{true}else{client.drain_idle_events_bounded(&id,move|event|{
                         let mut s=cb.lock().unwrap();
                         if s.status.phase!=SessionPhase::Closing{s.accept_runtime_event(&event);}
-                    })?;
+                    })?};
                     if !queue_empty{
                         if command.is_some(){
                             pending_command=command;
@@ -985,7 +992,8 @@ impl SessionManager{
                                 let mut s=worker_state.lock().unwrap();
                                 let valid=s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested&&
                                     s.queue.as_ref().is_some_and(|q|s.queue_owner(q.scope().clone()).is_ok_and(|o|q.valid_claim(entry_id,turn,&o)));
-                                if !valid{
+                                let explicitly_stopped=s.status.active_turn==Some(turn)&&s.cancel_requested&&matches!(s.status.phase,SessionPhase::Running|SessionPhase::Closing);
+                                if !valid&&!explicitly_stopped{
                                     if s.logical.enabled(){s.logical.session_ended();s.publish_logical();}
                                     else{s.queue_finish(turn,QueueEntryState::Stopped{turn},false);}
                                     s.status.active_turn=None;
@@ -999,27 +1007,13 @@ impl SessionManager{
                             let environment_data=environment.as_ref().filter(|d|!d.data.is_empty()).map(|d|d.data.as_str());
                             let compatibility=environment_data.is_some()||wire.is_some()||!attachments.is_empty();
                             let wire_text=wire.as_deref().unwrap_or(&text);
-                            let mut prompt_attempted=false;
+                            // The exact generation survives handle retirement.
+                            // Writer admission is not a provider acknowledgement.
+                            let dispatch=client.cancel_handle();
                             let mut archive=None;
                             let mut partial=String::new();
                             let mut partial_truncated=false;
                             let result=guard.verify(&review).and_then(|_|{
-                                if client.lifecycle_completed(){
-                                    // The prompt/queue claim came from an
-                                    // explicit owner action and the previous
-                                    // actual provider end_turn is verified by
-                                    // both actor and transport. Never renew a
-                                    // task-bound scheduler grant by queue.
-                                    {
-                                        let s=worker_state.lock().unwrap();
-                                        ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested
-                                            &&s.last_turn.as_ref().is_some_and(|t|t.result.stop_reason=="end_turn"),"previous lifecycle attempt is not normally completed");
-                                        if queue_claim.is_some(){
-                                            ensure!(s.queue.as_ref().is_some_and(|q|q.scope().task_id.is_none()),"task-bound queue requires a fresh reviewed attempt");
-                                        }
-                                    }
-                                    client.renew_lifecycle_turn()?;
-                                }
                                 // Recheck after queue claim and policy rotation, before
                                 // the local transcript write or provider dispatch.
                                 result_guard.check_bytes(visible.as_bytes())?;
@@ -1028,7 +1022,7 @@ impl SessionManager{
                                 result_guard.check_json(&serde_json::to_value(&attachments)?)?;
                                 // Publish the owner-facing request before any wire dispatch.
                                 let (local,epoch,scope)={let s=worker_state.lock().unwrap();
-                                    ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested,"turn stopped before sending");
+                                    ensure!(matches!(s.status.phase,SessionPhase::Running|SessionPhase::Closing)&&s.status.active_turn==Some(turn),"Admitted turn identity changed before journaling");
                                     (s.status.local_id.clone(),s.status.session_epoch.clone(),s.transcript_scope.clone().unwrap_or_default())};
                                 let started=TurnTranscriptStore::default_device().and_then(|store|{
                                     let start=store.begin(local,epoch,turn,scope,visible.clone())?;Ok((store,start))
@@ -1038,14 +1032,33 @@ impl SessionManager{
                                     Err(e)=>{let mut s=worker_state.lock().unwrap();s.status.transcript_persist_failed=true;s.runtime_changed();return Err(e);}
                                 }
                                 {let mut s=worker_state.lock().unwrap();
-                                    ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested,"turn stopped before sending");
+                                    ensure!(matches!(s.status.phase,SessionPhase::Running|SessionPhase::Closing)&&s.status.active_turn==Some(turn),"Admitted turn identity changed after journaling");
                                     s.start_observer(turn);
+                                    if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
                                 }
+                                if client.lifecycle_completed(){
+                                    // The prompt/queue claim came from an
+                                    // explicit owner action and the previous
+                                    // actual provider end_turn is verified by
+                                    // both actor and transport. Never renew a
+                                    // task-bound scheduler grant by queue.
+                                    {
+                                        let s=worker_state.lock().unwrap();
+                                        if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
+                                        ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)
+                                            &&s.last_turn.as_ref().is_some_and(|t|t.result.stop_reason=="end_turn"),"previous lifecycle attempt is not normally completed");
+                                        if queue_claim.is_some(){
+                                            ensure!(s.queue.as_ref().is_some_and(|q|q.scope().task_id.is_none()),"task-bound queue requires a fresh reviewed attempt");
+                                        }
+                                    }
+                                    client.renew_lifecycle_turn()?;
+                                }
+                                let bound=prompt_content::scoped_binding(wire_text,&attachments,client.prompt_capabilities(),environment_data)?;
                                 {let s=worker_state.lock().unwrap();
-                                    let bound=prompt_content::scoped_binding(wire_text,&attachments,client.prompt_capabilities(),environment_data)?;
+                                    if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
+                                    ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn),"Admitted turn identity changed before provider claim");
                                     s.logical.claim_provider(turn,&bound)?;
                                 }
-                                prompt_attempted=true;
                                 client.prompt_with_environment(&id,wire_text,&attachments,environment_data,|event|{
                                 if let AcpEvent::AgentText{text:chunk}=&event{
                                     if chunk.len()<=8*1024*1024-partial.len()&&!partial_truncated{partial.push_str(chunk);}else{partial_truncated=true;}
@@ -1056,6 +1069,9 @@ impl SessionManager{
                                 if compatibility&&matches!(&event,AcpEvent::UserText{..}){return;}
                                 let mut s=cb.lock().unwrap();if s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn){s.event(Some(turn),event);}
                             })});
+                            let prompt_attempted=dispatch.prompt_enqueued();
+                            let cancelled_before_dispatch=!prompt_attempted&&result.as_ref().is_ok_and(|r|r.stop_reason=="cancelled");
+                            let result=result.map(|mut r|{if cancelled_before_dispatch{r.stop_reason="cancelled_before_dispatch".into();}r});
                             // Local admission, a cancellation (which can happen BEFORE any bytes)
                             // and a lost transport reply are not evidence of provider acceptance.
                             let mut env_receipt=environment_data.map(|d|crate::turn_telemetry::EnvironmentReceipt{
@@ -1073,6 +1089,7 @@ impl SessionManager{
                             // queue receipt. XML intermediate turns are never queue completion.
                             let outcome=match &result{
                                 Ok(_) if normal=>TurnOutcome::Completed,
+                                Ok(_) if cancelled_before_dispatch=>TurnOutcome::CancelledBeforeDispatch,
                                 Ok(r) if r.stop_reason=="cancelled"=>TurnOutcome::Cancelled,
                                 Ok(r) if matches!(r.stop_reason.as_str(),"refusal")=>TurnOutcome::Failed,
                                 Ok(_)=>TurnOutcome::Interrupted,
@@ -1091,7 +1108,9 @@ impl SessionManager{
                             if let Some(record)=telemetry{s.receipt_published(record,persisted);}
                             if archive_failed{s.status.transcript_persist_failed=true;s.queue_pause("Conversation archive receipt failed; queue paused");s.runtime_changed();}
 
-                            if s.logical.enabled(){
+                            if s.logical.enabled()&&cancelled_before_dispatch&&!archive_failed{
+                                s.logical.cancel_before_dispatch();s.publish_logical();
+                            }else if s.logical.enabled(){
                                 let end=match &result{
                                     Ok(r) if normal&&!archive_failed=>ProviderEnd::EndTurn{text:r.text.clone(),truncated:false},
                                     Ok(r) if r.stop_reason=="cancelled"=>ProviderEnd::Cancelled,
@@ -1099,9 +1118,19 @@ impl SessionManager{
                                     _=>ProviderEnd::Interrupted};
                                 s.logical.provider_finished(turn,end);s.publish_logical();
                             }else{s.queue_finish(turn,if archive_failed{QueueEntryState::Uncertain{turn}}else{queue_outcome},normal&&!archive_failed);}
-                            if s.status.phase==SessionPhase::Closing{break;}
-                            match result{Ok(result)=>{let terminal=result.stop_reason=="reference_committed";s.finish(turn,if attachments.is_empty(){text}else{visible},result);if terminal{s.status.phase=SessionPhase::Closed;break;}},Err(_)=>{s.status.error=Some(if s.status.transcript_persist_failed{"Conversation archive unavailable; turn not sent or final receipt not saved"}else{"ACP turn failed; reconnect explicitly"}.into());s.status.phase=SessionPhase::Failed;break;}}
-                            if s.status.phase==SessionPhase::Closing{break;}s.status.phase=SessionPhase::Ready;
+                            // Record the actual terminal (including a local
+                            // unsent cancellation) even if Close races it.
+                            let closing=s.status.phase==SessionPhase::Closing;
+                            match result{
+                                Ok(result)=>{
+                                    let terminal=result.stop_reason=="reference_committed";
+                                    s.finish(turn,if attachments.is_empty(){text}else{visible},result);
+                                    if terminal{s.status.phase=SessionPhase::Closed;break;}
+                                    if archive_failed&&!closing{s.status.error=Some("Conversation archive receipt failed; reconnect explicitly".into());s.status.phase=SessionPhase::Failed;break;}
+                                },
+                                Err(_)=>{if closing{break;}s.status.error=Some(if s.status.transcript_persist_failed{"Conversation archive unavailable; turn not sent or final receipt not saved"}else{"ACP turn failed; reconnect explicitly"}.into());s.status.phase=SessionPhase::Failed;break;}
+                            }
+                            if s.status.phase==SessionPhase::Closing{break;}s.status.phase=SessionPhase::Ready;s.runtime_changed();
                         }
                     }
                 }
@@ -1431,14 +1460,15 @@ impl SessionManager{
     pub fn cancel(&self,id:&str,turn:u64)->Result<()>{
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn),"stale cancellation");
-        s.cancel_requested=true;s.logical.stop();s.queue_pause("Active turn cancelled; queue paused");
-        s.cancel.as_ref().context("cancel unavailable")?.cancel();Ok(())
+        let handle=s.cancel.as_ref().context("cancel unavailable")?.clone();
+        s.cancel_requested=true;handle.cancel();s.logical.stop();s.queue_pause("Active turn cancelled; queue paused");
+        s.runtime_changed();Ok(())
     }
     pub fn close(&self,id:&str)->Result<()>{
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         if matches!(s.status.phase,SessionPhase::Closed|SessionPhase::Failed){return Ok(())}
         #[cfg(target_os="linux")] if let Some(job)=&s.verification_job{job.cancel();}
-        s.cancel_requested=true;s.logical.stop();s.publish_logical();s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;if let Some(handle)=&s.cancel{handle.cancel();}
+        s.cancel_requested=true;if let Some(handle)=&s.cancel{handle.cancel();}s.logical.stop();s.publish_logical();s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;
         let _=entry.tx.try_send(Command::Close);Ok(())
     }
     /// Only remove a returned worker, never join a running child on UI thread.

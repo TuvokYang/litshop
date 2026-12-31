@@ -1,4 +1,5 @@
 {
+  "agent.cancelled-before-dispatch": {"compact": "发送前取消", "full": "发送前取消"},
   "agent.subagent.profile": {"compact": "本地 Agent 配置", "full": "本地 Agent 配置"},
   "agent.subagent.program": {"compact": "执行程序", "full": "执行程序"},
   "agent.subagent.hash": {"compact": "程序摘要", "full": "程序摘要"},

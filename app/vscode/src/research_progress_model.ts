@@ -97,7 +97,7 @@ function recorded(t?:ResearchRecordedTurn):RecordedTurn|undefined{
   if(!t?.statistics)return undefined;
   const turn=number(t.turn),startedMs=millis(t.startedMs),endedMs=millis(t.endedMs),elapsedMs=number(t.statistics.elapsedMs),observedModelCalls=number(t.statistics.observedModelCalls);
   if(turn===undefined||startedMs===undefined||endedMs===undefined||elapsedMs===undefined||observedModelCalls===undefined)return undefined;
-  const outcome=({[ResearchTurnOutcome.COMPLETED]:'completed',[ResearchTurnOutcome.CANCELLED]:'cancelled',[ResearchTurnOutcome.FAILED]:'failed',[ResearchTurnOutcome.INTERRUPTED]:'interrupted'} as const)[t.outcome as 1|2|3|4];
+  const outcome=({[ResearchTurnOutcome.COMPLETED]:'completed',[ResearchTurnOutcome.CANCELLED]:'cancelled',[ResearchTurnOutcome.FAILED]:'failed',[ResearchTurnOutcome.INTERRUPTED]:'interrupted',[ResearchTurnOutcome.CANCELLED_BEFORE_DISPATCH]:'cancelled_before_dispatch'} as const)[t.outcome as 1|2|3|4|5];
   const tokenBasis=({[ResearchTokenBasis.PROVIDER_TURN]:'provider_turn',[ResearchTokenBasis.OBSERVED_MODEL_CALLS]:'observed_model_calls',[ResearchTokenBasis.LEGACY_RESPONSE_UNKNOWN_SCOPE]:'legacy_response_unknown_scope',[ResearchTokenBasis.UNREPORTED]:'unreported'} as const)[t.statistics.tokenBasis as 1|2|3|4];
   if(!outcome||!tokenBasis)return undefined;
   const v=t.statistics,st:Statistics={read:number(v.tokens?.read),write:number(v.tokens?.write),readCache:number(v.tokens?.readCache),writeCache:number(v.tokens?.writeCache),rounds:number(v.tools?.rounds),averageTps:finite(v.averageTps),peakTps:finite(v.maxTps),rpm:finite(v.rpm),cacheHitPercent:finite(v.cacheHitPercent)};
