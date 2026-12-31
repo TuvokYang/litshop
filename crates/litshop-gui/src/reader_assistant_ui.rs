@@ -5,7 +5,7 @@ use crate::reader_assistant_selection::Selection;
 use gpui_component::{Disableable,Sizable,button::Button};
 use crate::{design_system as ds,i18n,owned_dialog};
 use litshop_core::reader_assistant::{ReaderAssistantAnchor,ReaderAssistantDescriptor,ReaderAssistantKind,ReaderAssistantKey,ReaderAssistantMessage,ReaderAssistantRecord,ReaderAssistantRole,ReaderAssistantSource};
-use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal};
+use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal,reader_profile_eligible};
 use litshop_plugins::{agent_profiles::{AgentRegistry,ConfigValue},execution_result_guard::ResultGuard};
 
 #[derive(Default)]
@@ -164,7 +164,12 @@ impl Workbench {
 }
 
 #[derive(Clone)]
-struct ProfileChoice {id:String,revision:u64,name:String,model:Option<String>}
+struct ProfileChoice {id:String,revision:u64,name:String,model:Option<String>,translate:bool,assist:bool}
+impl ProfileChoice{
+    fn allows(&self,purpose:ReaderAssistantKind)->bool{
+        match purpose{ReaderAssistantKind::Translation=>self.translate,ReaderAssistantKind::Conversation=>self.assist}
+    }
+}
 struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
 enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction),Submit(bool),Stop,Shutdown}
 enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Error}
@@ -173,14 +178,17 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
     std::thread::spawn(move||{
         let result=(||->Result<()>{
             let registry=litshop_plugins::agent_profiles::default_registry_path()?;
-            let profiles=AgentRegistry::load(&registry)?.profiles.into_iter().filter(|p|p.enabled&&p.cwd.is_none()&&!p.require_os_isolation&&p.environment_refs.iter().all(|n|n.eq_ignore_ascii_case("CODEX_PATH"))).map(|p|{
+            let profiles=AgentRegistry::load(&registry)?.profiles.into_iter().filter_map(|p|{
+                let translate=reader_profile_eligible(&p,ReaderAssistantKind::Translation);
+                let assist=reader_profile_eligible(&p,ReaderAssistantKind::Conversation);
+                if !translate&&!assist{return None;}
                 let models=p.config_choices.iter().filter(|c|matches!(c.id.as_str(),"model"|"model_id"|"modelId")).filter_map(|c|if let ConfigValue::Select(s)=&c.value{Some(s.clone())}else{None}).collect::<Vec<_>>();
-                ProfileChoice{id:p.id,revision:p.revision,name:p.name,model:if models.len()==1{models.into_iter().next()}else{None}}
+                Some(ProfileChoice{id:p.id,revision:p.revision,name:p.name,model:if models.len()==1{models.into_iter().next()}else{None},translate,assist})
             }).collect::<Vec<_>>();
             tx.send(Event::Profiles(profiles))?;
             let mut runtime=ReaderAssistantRuntime::new(guard)?;
             let mut launch=None::<ReaderAssistantLaunch>;let mut request=None::<ReaderPromptReview>;
-            let mut session=None::<uuid::Uuid>;let mut current=None::<ReaderRequestId>;let mut phase=None::<ReaderPhase>;let mut pending_action=None::<ReaderAction>;
+            let mut session=None::<uuid::Uuid>;let mut current=None::<ReaderRequestId>;let mut phase=None::<ReaderPhase>;let mut pending_action=None::<ReaderAction>;let mut session_kind=None::<ReaderAssistantKind>;
             let run=(||->Result<()>{
                 while live.load(Ordering::Acquire){
                     match rx.recv_timeout(Duration::from_millis(60)){
@@ -191,7 +199,8 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                 match command{
                                     Command::PrepareLaunch(p,action)=>{
                                         anyhow::ensure!(session.is_none()&&source_current(&root,&selection.source),"Reading source changed");
-                                        let l=ReaderAssistantLaunch::prepare(&registry,&p.id,selection.source.clone(),selection.anchor.clone(),selection.text.clone(),p.model.as_deref())?;
+                                        anyhow::ensure!(p.allows(action.purpose()),"Profile is not eligible for this reader role");
+                                        let l=ReaderAssistantLaunch::prepare(&registry,&p.id,selection.source.clone(),selection.anchor.clone(),selection.text.clone(),action.purpose(),p.model.as_deref())?;
                                         anyhow::ensure!(l.launch().profile().revision==p.revision,"Agent profile changed");
                                         if let ReaderAction::Translate{target_language}=&action{
                                             if let Some(record)=runtime.cached_translation(&l,target_language,&litshop_core::LibraryReader::open(&root)?,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?{
@@ -206,12 +215,15 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         let l=launch.take().context("Launch review expired")?;
                                         if approved{
                                             anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
-                                            let current=live.clone();
-                                            session=Some(runtime.open(l,true,Arc::new(move||current.load(Ordering::Acquire)))?);
+                                            let current=live.clone();let scope_root=root.clone();let scope_source=selection.source.clone();
+                                            let purpose=l.purpose();
+                                            session=Some(runtime.open(l,true,Arc::new(move||current.load(Ordering::Acquire)&&source_current(&scope_root,&scope_source)))?);
+                                            session_kind=Some(purpose);
                                         }else{pending_action=None;tx.send(Event::Phase(ReaderPhase::Closed))?;}
                                     }
                                     Command::Prepare(action)=>{
                                         anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
+                                        anyhow::ensure!(session_kind==Some(action.purpose()),"Reader action has a different reviewed role");
                                         let r=runtime.prepare_request(session.context("Model not connected")?,action)?;
                                         tx.send(Event::Prompt(r.user_text().to_owned()))?;request=Some(r);
                                     }
@@ -220,6 +232,10 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         if approved{
                                             anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
                                             current=Some(runtime.submit(r,true)?);
+                                        }else if session_kind==Some(ReaderAssistantKind::Translation){
+                                            // Declining the one-shot prompt leaves no resident translator.
+                                            runtime.close(session.context("Translation actor unavailable")?)?;
+                                            tx.send(Event::Phase(ReaderPhase::Closing))?;
                                         }else{tx.send(Event::Phase(ReaderPhase::Ready))?;}
                                     }
                                     Command::Stop=>{if let (Some(id),Some(r))=(session,current){runtime.stop(id,r)?;}}
@@ -230,9 +246,19 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                     }
                     if let Some(id)=session{
                         let poll=runtime.poll(id)?;
-                        if phase!=Some(poll.phase){phase=Some(poll.phase);tx.send(Event::Phase(poll.phase))?;}
                         for chunk in poll.text_chunks{tx.send(Event::Chunk(chunk))?;}
                         if let Some(terminal)=poll.terminal{current=None;tx.send(Event::Terminal(terminal))?;}
+                        // Closed status alone is not removal: wait until the
+                        // worker has actually returned and released its profile
+                        // lease before accepting another one-shot connection.
+                        if poll.worker_reaped&&runtime.reap_closed(id)?{
+                            session=None;session_kind=None;current=None;pending_action=None;request=None;
+                            phase=Some(ReaderPhase::Closed);tx.send(Event::Phase(ReaderPhase::Closed))?;
+                            if poll.phase==ReaderPhase::Failed{tx.send(Event::Error)?;}
+                            continue;
+                        }
+                        let visible_phase=if matches!(poll.phase,ReaderPhase::Closed|ReaderPhase::Failed){ReaderPhase::Closing}else{poll.phase};
+                        if phase!=Some(visible_phase){phase=Some(visible_phase);tx.send(Event::Phase(visible_phase))?;}
                         if poll.phase==ReaderPhase::Ready{
                             if let Some(action)=pending_action.take(){
                                 if source_current(&root,&selection.source){
@@ -264,7 +290,7 @@ struct Dialog {
     root:PathBuf,selection:Selection,
     live:Arc<AtomicBool>,sender:mpsc::Sender<Command>,receiver:mpsc::Receiver<Event>,
     profiles:Vec<ProfileChoice>,selected:Option<usize>,lang:Entity<InputState>,question:Entity<InputState>,
-    preparing:bool,launch:Option<LaunchSummary>,prompt:Option<String>,phase:Option<ReaderPhase>,error:bool,
+    preparing:bool,launch:Option<LaunchSummary>,prompt:Option<String>,phase:Option<ReaderPhase>,active_kind:Option<ReaderAssistantKind>,error:bool,
     result_guard:ResultGuard,stream:String,terminal:Option<ReaderTerminal>,cached:Option<ReaderAssistantRecord>,thread_record:Option<ReaderAssistantRecord>,pending_record:Option<(ReaderAssistantRecord,Option<u64>)>,saved:bool,saving:bool,
 }
 impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);}}
@@ -277,7 +303,7 @@ impl Dialog {
         cx.spawn(async move|weak,cx|{
             loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
         }).detach();
-        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,error:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:None,pending_record:None,saved:false,saving:false}
+        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:None,pending_record:None,saved:false,saving:false}
     }
     fn poll(&mut self,cx:&mut Context<Self>)->bool{
         let mut changed=false;
@@ -286,7 +312,7 @@ impl Dialog {
                 Event::Profiles(rows)=>{self.profiles=rows;self.preparing=false;},
                 Event::Launch(review)=>{self.launch=Some(review);self.preparing=false;},
                 Event::Prompt(p)=>{self.prompt=Some(p);self.preparing=false;},
-                Event::Phase(p)=>{self.phase=Some(p);self.preparing=p==ReaderPhase::Opening||p==ReaderPhase::Running;if p==ReaderPhase::Failed{self.error=true;}},
+                Event::Phase(p)=>{self.phase=Some(p);self.preparing=matches!(p,ReaderPhase::Opening|ReaderPhase::Running|ReaderPhase::Closing);if p==ReaderPhase::Closed{self.active_kind=None;}if p==ReaderPhase::Failed{self.error=true;}},
                 Event::Chunk(chunk)=>{if self.stream.len().saturating_add(chunk.len())<=256*1024{self.stream.push_str(&chunk);}},
                 Event::Terminal(t)=>{
                     // An explicitly requested completed reply belongs in the
@@ -297,7 +323,7 @@ impl Dialog {
                     self.terminal=Some(t);self.preparing=false;self.saved=false;self.pending_record=None;
                     if completed{self.save(cx);}
                 },
-                Event::Cache(record)=>{self.cached=Some(record);self.preparing=false;self.saved=true;},
+                Event::Cache(record)=>{self.cached=Some(record);self.active_kind=None;self.preparing=false;self.saved=true;},
                 Event::Error=>{self.error=true;self.preparing=false;self.launch=None;self.prompt=None;}
             }},
             Err(mpsc::TryRecvError::Empty)=>break,
@@ -305,16 +331,32 @@ impl Dialog {
         }}
         if changed{cx.notify();}true
     }
+    fn can_action(&self,purpose:ReaderAssistantKind)->bool{
+        if self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some()||
+            self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!self.saved{return false;}
+        match self.phase{
+            Some(ReaderPhase::Ready)=>self.active_kind==Some(purpose),
+            None|Some(ReaderPhase::Closed)=>self.selected.and_then(|i|self.profiles.get(i)).is_some_and(|p|p.allows(purpose)),
+            _=>false,
+        }
+    }
     fn action(&mut self,translate:bool,cx:&mut Context<Self>){
         if self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some(){return;}
         if self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!self.saved{return;}
         let action=if translate{ReaderAction::Translate{target_language:self.lang.read(cx).value().trim().to_owned()}}else{ReaderAction::Chat{question:self.question.read(cx).value().trim().to_owned()}};
+        let purpose=action.purpose();if !self.can_action(purpose){return;}
         let cmd=match self.phase{
             Some(ReaderPhase::Ready)=>Command::Prepare(action),
-            None|Some(ReaderPhase::Closed)=>{let Some(profile)=self.selected.and_then(|i|self.profiles.get(i)).cloned()else{return;};Command::PrepareLaunch(profile,action)},
+            None|Some(ReaderPhase::Closed)=>{
+                let Some(profile)=self.selected.and_then(|i|self.profiles.get(i)).cloned().filter(|p|p.allows(purpose))else{return;};
+                // A new provider session does not inherit another session's
+                // live context. Old records remain in the literature history.
+                self.thread_record=None;
+                Command::PrepareLaunch(profile,action)
+            },
             _=>return,
         };
-        self.preparing=true;self.error=false;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
+        self.active_kind=Some(purpose);self.preparing=true;self.error=false;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
         if self.sender.send(cmd).is_err(){self.preparing=false;self.error=true;}cx.notify();
     }
     fn confirm_launch(&mut self,approved:bool,cx:&mut Context<Self>){
@@ -386,6 +428,8 @@ impl Render for Dialog{
                 div().id(("reader-assistant-profile",i)).h(px(28.)).px_2().flex().items_center().gap_2().rounded_sm()
                     .when(self.selected==Some(i),|d|d.bg(rgb(ds::SELECTED))).hover(|d|d.bg(rgb(ds::HOVER)))
                     .child(div().flex_1().text_sm().child(p.name.clone()))
+                    .children(p.translate.then(||muted(i18n::text("reader.assistant.translate"))))
+                    .children(p.assist.then(||muted(i18n::text("reader.assistant.chat"))))
                     .children(p.model.as_ref().map(|m|muted(m.clone())))
                     .when(!busy&&self.launch.is_none(),|d|d.cursor_pointer().on_click(cx.listener(move|this,_,_,cx|{this.selected=Some(i);cx.notify();})))
             }));
@@ -427,14 +471,14 @@ impl Render for Dialog{
             if busy{body=body.child(muted(i18n::text("reader.assistant.loading")));}
             if self.error{body=body.child(muted(i18n::text("reader.assistant.unavailable")));}
         }
-        let enable=!busy&&self.launch.is_none()&&self.prompt.is_none()&&(self.terminal.as_ref().is_none_or(|t|t.disposition!=ReaderDisposition::Completed||t.answer.is_none())||self.saved)&&
-            (self.phase==Some(ReaderPhase::Ready)||((self.phase.is_none()||self.phase==Some(ReaderPhase::Closed))&&self.selected.is_some()));
+        let enable_translate=self.can_action(ReaderAssistantKind::Translation);
+        let enable_assistant=self.can_action(ReaderAssistantKind::Conversation);
         div().size_full().min_w_0().min_h_0().flex().flex_col().bg(rgb(ds::SURFACE)).child(body)
             .child(div().flex().flex_col().gap_1().p_2().border_t_1().border_color(rgb(ds::LINE))
-                .child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.lang).disabled(!enable)))
-                    .child(Button::new("reader-assistant-translate").small().disabled(!enable).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(true,cx)))))
-                .child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.question).disabled(!enable)))
-                    .child(Button::new("reader-assistant-chat").small().disabled(!enable).label(i18n::compact("reader.assistant.chat")).on_click(cx.listener(|this,_,_,cx|this.action(false,cx)))))
+                .child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.lang).disabled(!enable_translate)))
+                    .child(Button::new("reader-assistant-translate").small().disabled(!enable_translate).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(true,cx)))))
+                .child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.question).disabled(!enable_assistant)))
+                    .child(Button::new("reader-assistant-chat").small().disabled(!enable_assistant).label(i18n::compact("reader.assistant.chat")).on_click(cx.listener(|this,_,_,cx|this.action(false,cx)))))
                 .child(div().flex().justify_end().gap_2()
                     .children((self.phase==Some(ReaderPhase::Running)).then(||Button::new("reader-assistant-stop").small().label(i18n::compact("reader.assistant.stop")).on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);}))))
                     .child(Button::new("reader-assistant-close").small().label(i18n::compact("reader.assistant.close")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx))))))
