@@ -383,7 +383,17 @@ use session_logical::SessionLoop;
 pub use session_logical::XmlExecution;
 use crate::agent_loop::{LoopEvent,LoopEffect,LoopPermit,LoopPhase,ProviderEnd,ToolResult,TerminalReason};
 use crate::research_xml::XmlToolCall;
+/// Host-owned turn metadata; never an ACP tool, model profile, system prompt or archive entry.
+/// Implementations must only project small in-memory observations on the admission lane.
+pub trait TurnEnvironment: Send + Sync {
+    fn prepare(&self, usage: &SessionUsageSnapshot) -> Result<EnvironmentDelivery>;
+}
+pub struct EnvironmentDelivery {
+    pub data: String,
+    pub acknowledge: Box<dyn FnOnce() + Send>,
+}
 struct State{
+    environment: Option<Arc<dyn TurnEnvironment>>,
     logical:SessionLoop,
     status:SessionStatus,cancel:Option<CancelHandle>,cancel_requested:bool,next_turn:u64,
     queue:Option<QueueStore>,turn_observer:Option<TurnAccumulator>,
@@ -635,7 +645,7 @@ impl<T> VerificationJob<T>{
 impl<T> Drop for VerificationJob<T>{fn drop(&mut self){self.state.cancel();}}
 #[cfg(target_os="linux")]
 type VerificationCommand=Box<dyn FnOnce(&LaunchGuard,&Arc<Mutex<State>>)+Send>;
-enum Command{Turn{turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>},Close,
+enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>},Close,
     SetConfig{expected_revision:u64,choice:AcpConfigChoice,legacy:Option<LegacySelector>},
     RefreshQuota,
     #[cfg(target_os="linux")] Verification(VerificationCommand),
@@ -743,7 +753,7 @@ impl SessionManager{
         let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
@@ -936,7 +946,7 @@ impl SessionManager{
                             s.runtime_changed();
                         }
                         #[cfg(target_os="linux")] Command::Verification(job)=>{job(&guard,&worker_state);if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{break;}},
-                        Command::Turn{turn,text,visible,wire,attachments,queue_claim}=>{
+                        Command::Turn{environment,turn,text,visible,wire,attachments,queue_claim}=>{
                             // The exact claim was persisted before command
                             // admission. Recheck after idle provider updates,
                             // immediately before any prompt can cross the wire.
@@ -955,7 +965,8 @@ impl SessionManager{
                                 }
                             }
                             let cb=worker_state.clone();
-                            let compatibility=wire.is_some()||!attachments.is_empty();
+                            let environment_data=environment.as_ref().filter(|d|!d.data.is_empty()).map(|d|d.data.as_str());
+                            let compatibility=environment_data.is_some()||wire.is_some()||!attachments.is_empty();
                             let wire_text=wire.as_deref().unwrap_or(&text);
                             let mut prompt_attempted=false;
                             let mut archive=None;
@@ -994,11 +1005,11 @@ impl SessionManager{
                                     s.start_observer(turn);
                                 }
                                 {let s=worker_state.lock().unwrap();
-                                    let bound=prompt_content::binding_payload(wire_text,&attachments,client.prompt_capabilities())?;
+                                    let bound=prompt_content::scoped_binding(wire_text,&attachments,client.prompt_capabilities(),environment_data)?;
                                     s.logical.claim_provider(turn,&bound)?;
                                 }
                                 prompt_attempted=true;
-                                client.prompt_with_attachments(&id,wire_text,&attachments,|event|{
+                                client.prompt_with_environment(&id,wire_text,&attachments,environment_data,|event|{
                                 if let AcpEvent::AgentText{text:chunk}=&event{
                                     if chunk.len()<=8*1024*1024-partial.len()&&!partial_truncated{partial.push_str(chunk);}else{partial_truncated=true;}
                                 }
@@ -1008,6 +1019,14 @@ impl SessionManager{
                                 if compatibility&&matches!(&event,AcpEvent::UserText{..}){return;}
                                 let mut s=cb.lock().unwrap();if s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn){s.event(Some(turn),event);}
                             })});
+                            // Local admission, a cancellation (which can happen BEFORE any bytes)
+                            // and a lost transport reply are not evidence of provider acceptance.
+                            let mut env_receipt=environment_data.map(|d|crate::turn_telemetry::EnvironmentReceipt{
+                                frame_sha256:format!("{:x}",Sha256::digest(d.as_bytes())),acknowledged:false});
+                            if result.as_ref().is_ok_and(|r|r.stop_reason=="end_turn"){
+                                if let Some(delivery)=environment{(delivery.acknowledge)();
+                                    if let Some(r)=&mut env_receipt{r.acknowledged=true;}}
+                            }
                             let mut s=worker_state.lock().unwrap();
                             s.cancel=Some(client.cancel_handle());
                             s.status.active_turn=None;
@@ -1023,7 +1042,7 @@ impl SessionManager{
                                 Err(_) if s.cancel_requested=>TurnOutcome::Interrupted,
                                 Err(_)=>TurnOutcome::Failed,
                             };
-                            let telemetry=s.finish_observer(outcome);
+                            let telemetry=s.finish_observer(outcome).map(|mut r|{Arc::make_mut(&mut r).set_environment_receipt(env_receipt);r});
                             drop(s);
                             let persisted=telemetry.as_ref().is_some_and(|record|TurnTelemetryStore::default_device().and_then(|store|store.append(record)).is_ok());
                             let receipt=telemetry.as_ref().filter(|_|persisted).map(|r|r.id.clone());
@@ -1294,7 +1313,7 @@ impl SessionManager{
         let turn=s.next_turn;ensure!(turn<u64::MAX&&turn>completed_turn,"queue turn limit");
         let claim=s.queue.as_mut().unwrap().claim_with_attachments(&owner,completed_turn,turn);s.runtime_changed();
         let Some((dispatch,prompt,attachments))=claim?else{return Ok(None);};
-        if let Err(e)=Self::send_locked(entry,&mut s,prompt,dispatch.display.clone(),attachments,Some(dispatch.entry_id.clone()),None){
+        if let Err(e)=Self::send_locked(entry,&mut s,prompt,dispatch.display.clone(),attachments,Some(dispatch.entry_id.clone()),None,true){
             s.queue_finish(turn,QueueEntryState::Stopped{turn},false);return Err(e);
         }
         Ok(Some(dispatch))
@@ -1313,7 +1332,7 @@ impl SessionManager{
         ensure!(explicit_send_approved&&(!text.trim().is_empty()||!attachments.is_empty())&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"explicit bounded turn approval required");
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         ensure!(s.queue.as_ref().is_none_or(QueueStore::permits_manual),"queued research work is waiting; pause the queue before sending another prompt");
-        Self::send_locked(entry,&mut s,text,visible,attachments,None,None)
+        Self::send_locked(entry,&mut s,text,visible,attachments,None,None,true)
     }
     /// A local archive label, never a tool grant. Explicitly frozen before
     /// the first send; no retroactive reclassification of old turns.
@@ -1325,14 +1344,26 @@ impl SessionManager{
         ensure!(!s.transcript_scope_frozen&&s.transcript_scope.as_ref().is_none_or(|p|p.project_id==scope.project_id&&p.project_revision==scope.project_revision&&p.task_id.is_none())&&matches!(s.status.phase,SessionPhase::Opening|SessionPhase::Ready),"transcript scope already bound");
         s.transcript_scope=Some(scope.clone());Ok(())
     }
-    fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>)->Result<u64>{
+    /// Freeze one host projection to an already bound actor. Never carry the binding
+    /// to a second actor, a different project revision, or a saved transcript.
+    pub fn bind_turn_environment(&self,id:&str,epoch:&str,scope:&TranscriptScope,environment:Arc<dyn TurnEnvironment>)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let mut s=entry.shared.lock().unwrap();
+        ensure!(scope.project_id.is_some() && s.transcript_scope.as_ref()==Some(scope) && s.status.session_epoch==epoch
+            && s.environment.is_none() && !s.transcript_scope_frozen && matches!(s.status.phase,SessionPhase::Opening|SessionPhase::Ready),
+            "stale turn environment");
+        s.environment=Some(environment);Ok(())
+    }
+    fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
         ensure!(s.runtime_idle(),"conversation is not idle and ready");
         #[cfg(target_os="linux")] ensure!(s.verification_job.is_none(),"verification in progress");
         let turn=s.next_turn;ensure!(turn<u64::MAX,"conversation turn limit");
+        let delivery = if fresh { s.environment.as_ref().map(|e|e.prepare(&s.status.usage)).transpose()? }else{None};
+        let environment_data=delivery.as_ref().filter(|d|!d.data.is_empty()).map(|d|d.data.as_str());
         let wire=s.fallback_prompt.as_deref().map(|p|fallback_wire(p,&text)).transpose()?;
         let caps=s.status.negotiated.as_ref().context("Session capabilities unavailable")?.prompt_capabilities;
         ensure!(continuation.is_none()||attachments.is_empty(),"Tool continuation cannot inject attachments");
-        let bound=prompt_content::binding_payload(wire.as_deref().unwrap_or(&text),&attachments,caps)?;
+        let bound=prompt_content::scoped_binding(wire.as_deref().unwrap_or(&text),&attachments,caps,environment_data)?;
         let reported=s.status.usage.context.as_ref().map(|v|(v.used,v.size));
         s.status.host_context_budget.admit(reported,bound.len())?;
         let (status,scope)=(s.status.clone(),s.transcript_scope.clone());
@@ -1342,7 +1373,7 @@ impl SessionManager{
         s.status.cumulative_tool_calls=s.completed_tool_calls;
         {let usage=Arc::make_mut(&mut s.status.usage);usage.model_call=None;usage.turn=None;}
         s.status.runtime_error=None;s.runtime_changed();
-        if entry.tx.try_send(Command::Turn{turn,text,visible,wire,attachments,queue_claim}).is_err(){s.logical.session_ended();s.publish_logical();s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
+        if entry.tx.try_send(Command::Turn{environment:delivery,turn,text,visible,wire,attachments,queue_claim}).is_err(){s.logical.session_ended();s.publish_logical();s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
         // Only admitted, actual worker turns increment this count. Queue
         // staging, config refusal and idle provider/tool events never do.
         s.status.started_turn_count=s.status.started_turn_count.and_then(|n|n.checked_add(1));
@@ -1416,7 +1447,7 @@ impl SessionManager{
             "Handoff requires fresh epoch of the same research task and workspace generation");
         let store=TurnTranscriptStore::device_existing()?.context("No transcript archive")?;
         let text=accepted.handoff_text(&store)?;
-        Self::send_locked(entry,&mut s,text.clone(),text,vec![],None,None)
+        Self::send_locked(entry,&mut s,text.clone(),text,vec![],None,None,false)
     }
     /// Host-only exact project session observation; no remote ID, paths,
     /// tool grants or mutation. Main Coordinator is not a scheduler child.
