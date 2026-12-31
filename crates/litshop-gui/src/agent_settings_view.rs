@@ -78,6 +78,7 @@ impl AgentWindow{
                 }))))
             .child(Input::new(&self.profile_search))
             .child(Button::new("agent-secret-manager").small().ghost().label(i18n::compact("secret.manager")).on_click(cx.listener(|this,_,w,cx|{let r=this.open_secret_manager(w,cx);this.report(r,cx);})))
+            .child(Button::new("agent-workspace-snapshot-settings").small().ghost().label(i18n::compact("snapshot.settings.title")).on_click(cx.listener(|this,_,w,cx|{let r=crate::workspace_snapshot_settings_ui::open(w,cx);this.report(r,cx);})))
             .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("agent.settings.local-profiles")))
             .child(div().id("agent-settings-profiles").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
                 .children(rows.into_iter().map(|(i,p)|{
