@@ -191,6 +191,48 @@ GCC 14.2.0 Debian，C++20，-O2/-Wall/-Wextra/-Wpedantic/-Werror。工作区 sta
 
 两种 port 各 3 个集成夹具全通过，主夹具终态 9 generations、26 events、9,067 logical journal bytes（两者相同）。原 binary 13/13、SQLite 15/15 恢复/事务测试全部通过，小型 lazy auto/forced 与平台契约也通过。未测真实机器断电、多进程/多主机非合作写者、Windows/macOS backend 或任意 exec 的自动读写归因；未改 Litshop 生产依赖、RPC、dev/main。所有测试目录清理。
 
+## 原生程序 file-effect 轨迹：独立研究，不启用真实 MXC workload
+
+### MXC 的真实信息边界（源码/文档核验）
+
+已有项目固定 Microsoft mxc-sdk 1.3.0、stable contract 1.0.0。直接检查本地该锁定版本源码，而非仅根据概念：
+
+- SDK src/sandbox.rs 的 ExecutionResult/MxcProcess：wait 结果、warning、stdout/stderr、可选 output_metadata；id() 是子进程 PID，kill/wait 的完整后代范围取决于 backend。已有 IsolationSession 的 wrapper 终止并不证明其命令或后代已终止。参见 [v1.3.0 SDK README](https://github.com/microsoft/mxc/blob/v1.3.0/src/mxc-sdk/README.md)。
+- SDK src/core/mxc_common/models.rs:1433 处 SandboxOutputMetadata 只有 optional capture_denials 与 capture_denials_error。CaptureDenialsOutput 有文档位置、exit code、unique denial 数、truncation、可选 retained trace，并不是成功写/读及 before/after 的证据。ProcessContainer config 默认不启用，Block 记录拒绝；Allow 实际改变授权语义、放行原拒绝，**不能为了获得轨迹启用 Allow**。该诊断可能包含敏感绝对路径，禁止直接传给模型。[MXC 1.0.0 policy](https://github.com/microsoft/mxc/blob/v1.3.0/docs/containment-policy/1.0.0/policy.md)。
+- 本仓库 crates/litshop-mxc/src/runtime.rs 请求只授予自己创建的私有 run 文件夹写入，已审查输入先复制验证 digest，整个 project/library 否定范围，受限 env/network/ui；run_sdk 结果只取退出态与 bounded streams，不输出逐文件轨迹。Runtime::execute 在 staging 前独立 admission gate 拒绝当前 backend，CapabilityProbe 永不返回 Runtime。RunResult（src/lib.rs）仅 review_id、output dir、状态、stdout/stderr 和 truncation。详见 [MXC_EXECUTION_ACCEPTANCE](../../docs/MXC_EXECUTION_ACCEPTANCE.md)。现有实际云 Linux probe 因 kernel 私有网络初始化被拒绝，Windows native/msvc 与 macOS 尚未验收，本阶段不运行 SDK/工作负载、不更改这些 hold。
+
+因此 MXC 只应未来负责 **已审查的隔离和生命周期**；文件效果由同一 WTE 的 immutable base、隔离 private view、确切 terminal/frozen receipt 和逻辑文件净差异决定。stdout 的宣称、PID、denial 个数或 watcher 没有事件都不能替代 before/after 或进程树终止证明。只有在隔离与全进程树 no-writer 状态独立通过之后，才可对正式 workspace 发布。
+
+### 跨平台信号选择
+
+| 平台 | 未来可选局部信号 | 正确性依据及限制 |
+|---|---|---|
+| Linux | 仅受控 private directory 的 inotify；若未来经允许使用每事务独立 OverlayFS upper 则从逻辑树取候选 | inotify 无 actor/PID、队列溢出、mmap 修改可能不通知；whiteout/opaque/metacopy、无实际修改的 copy-up 都不能当成最终 Delta。从封存 lower 与稳定 merged view 逐字节核对；经受控 cgroup/PID namespace 等证明完整树退出才能 Seal。 |
+| Windows | 指定受控目录 Handle 的 ReadDirectoryChangesW；如另经许可可参考 NTFS USN 或 ETW FileIo | ReadDirectoryChangesW overflow 返回空 buffer；USN 是卷上 reason/合并记录、不含内容和可靠任务归因；ETW 需正确关联事件、可丢失，不能自动保存 before，且不需要默认开 kernel 全盘 tracing。Job Object 可作为树边界候选，必须拒绝 breakaway 并复核 active 状态，不能仅等 main pid 或 completion 消息。真实 PSEC/NTFS/ReFS 仍未准入。 |
+| macOS | 仅自身 staging subtree 的 FSEvents | coalesced/drop 需重新枚举，不能从通知推 actor；Endpoint Security 需受限 entitlement/系统扩展/授权，不作为默认，绝不要求安装或扩大用户权限。Seatbelt 也需单独证明完整进程树和私有视图；native APFS 文件 backend 尚未执行。 |
+
+主参考：[Linux inotify(7)](https://man7.org/linux/man-pages/man7/inotify.7.html)、[OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html)、[cgroup v2 populated](https://docs.kernel.org/admin-guide/cgroup-v2.html)、[Windows ReadDirectoryChangesW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw)、[Change Journal Records](https://learn.microsoft.com/en-us/windows/desktop/FileIO/change-journal-records)、[FileIo ETW](https://learn.microsoft.com/windows/win32/etw/fileio)、[Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)、[Apple FSEvents rescan](https://developer.apple.com/documentation/coreservices/1455361-fseventstreameventflags/kfseventstreameventflagmustscansubdirs)、[Endpoint Security](https://developer.apple.com/documentation/endpointsecurity)。本阶段仅 Linux 局部 inotify 实际使用，不安装/启用其他信号，不采用全盘 hook 或高权限监视。
+
+### 固定 native child 研究夹具与 file-effect 合约
+
+新增 wte_native_effect.inc 和 Engine 内部 fixture_begin_native / fixture_seal_native。只支持自建 0700 平面普通文件 staging，目前最多 256 个文件、2 MiB 总量。不会读任意真实工作区，不接受命令/外部路径，不启动外部可执行文件；实际 fork 固定 C++ 子进程与已知孙进程，直接在自己新建的私有物化目录执行 write、truncate、delete、rename、mmap/msync。固定子进程等待已知孙进程并发 terminal marker，父进程 waitpid 验证整个**夹具已知**树终态；未 wait/非零退出拒绝 Seal。子进程是可信夹具代码，不是受 MXC 限制的任意程序；fork 继承 FD、不保证 adversarial containment，没有生产进程树证明。
+
+1. 从 immutable protected Head 封存物化此小目录后，为原有文件持有只读 staged inode pin；这一步在没有 clone 时会复制全部小基线，不宣称已实现任意原生 exec 的惰性 CoW。
+2. 设置局部非阻塞 inotify（只看 staging 根）收集有界 relative path/mask/cookie 提示，保留 available/overflow 或 dropped 指示。通知不含 PID、不作 read-set，也不代表完整写序列；若 unavailable 或 overflow，继续完整稳定净比较，不能用缺少事件判没有修改。
+3. 已知终态成功后检查 private root identity、实际所有已知 protected live head 无外部漂移、完整 flat stage enumeration；拒绝未知类型、symlink/hardlink、跨卷、越界、条目/容量超限。完整 after FD 比较实际 bytes+普通 metadata，封存前后重新核验文件集与 stamps。未替换正式工作区；仍通过原 Engine / Pending / Delta / immutable Versions / publication receipt / Undo/Redo 发表。
+4. 既有受保护路径变化或删除，保存必要的 before/after。已知受保护 staged inode 移动到另一名（保持 pin，避免普通 inode 重用）且相同卷/独立链接/内容可核对，记录 proven move source/target；新的目的名属于原有对象而非普通生成物，前后像复用已封存版本。若只能看到旧名消失与新名出现（如 copy+delete，即使 bytes 相同），不猜 rename，旧删除保护、新路径普通生成。覆盖既有目标保留旧目标前像。
+5. 一般新生成文件只作为普通 output 路径/来源记录，其字节无历史副本，独立显式普通发布不进入版本/代；不属于撤销/重做范围，不能自动删除。创建再删除的临时文件若期末无保护净影响不生成 Delta。只产普通 output 的任务为 conversation_only。
+6. 同一持久日志新增 kind 7 PreparedNative / kind 8 NativeCheckpoint，原 op/actor/gen/Delta 和 SQL CAS 未变。NativeEvidence 带固定 fixture-only contract tag、advisory count/coverage、已核验净效果类别、proven staged move 的原路径与内部匹配 dev/inode token、普通输出**相对名而非字节**。重启仍恢复原 op 元数据；没有逐系统调用时间线/路径/PID 准确归因，等待和事件之外的读集未知，因此 Intent::ExecNet 永不自动 rebase。原始事件列表仅当前夹具内存提示，不把敏感路径或原始 OS 轨迹当模型输入。
+
+### 实测结果
+
+C++20 GCC strict，同样运行不带 SQLite 的 binary port 和已有锁定 SQLite 3.46.0 optional port；新增 --native-effects-binary / --native-effects-sqlite。两端结果一致：
+
+- 实际固定子进程+已知孙进程，原 8 个保护文件，9 个受保护 net Delta（write、delete、原 inode 改新名、覆盖 rename、copy+delete、mmap、孙进程写入）。生成两个普通新文件，其中一个内容恰等原被删文件但不同 inode，**未进入保护历史**。版本 11 = 8 初始+3 修改后像，两个证明的 rename 后像直接复用原版本。普通输出显式发表后 Undo/Redo 不修改它，无重新执行 child；跨新 Engine 重开原 op 1、证据类别与 move-origin token、gen3/11版本仍在。日志 13,287 logical bytes，各自相同。
+- 局部 inotify 在实际 fixture 收到 **21 条** advisory hints，未观察到 overflow；真实 mmap 修改对应 IN_MODIFY 为 **0**。因此直接实测 watcher 不能作为完整轨迹或版本正确性的依据；实际 byte compare 仍发现并恢复 mmap 前后态。
+- 还实测：未获得终态证明时拒绝；人为关闭 watcher 后仅生成普通 output 的情况仍无文件系统 generation/额外 history version，NativeCheckpoint 跨重开保留；非零退出、未支持 symlink 类型、正式保护文件外部竞争改写均拒绝 seal，未把 private stage 发布。所有夹具临时文件清理。
+- 原 SQLite 15/15、binary 13/13 恢复、并行 rebase 各3案例、小 lazy/文件能力 contract 旧验收继续通过。真实跨平台 native exec、恶意逃逸/子进程脱离、后台持续写、密钥/外部副作用、真实断电、目录树/ADS/ACL/跨机归因仍未验收；不修改生产 MXC admission，不合 dev。
+
 ## 明确尚未验收
 
 - **非生产事务引擎**：一条进程内、受控、单发布者 fixture，外部编辑只在确定的测试时点注入。路径验证和 FD 比对不是原子 compare-and-swap，不能保证外部 VS Code、旧句柄或不合作 writer 在核验与 rename 之间不会竞争；多个路径发布不是瞬时原子。出错后保留 recovery_required；本次只验收进程终止且已 fsync 的 journal/stage 恢复。尚未实测真实断电/存储控制器持久性、fsync/ENOSPC 的任意时点和文件系统重启；已验证可选 SQLite 研究事务适配器，尚未接入生产、版本回收或大规模阈值管理。相同 inode 的不合作写者如果复原完全相同内容与 mtime，不能靠 rename 后 ctime 模糊窗口证明确切来源；需要生产独立不可写 stage 与 OS 级独占/授权边界。

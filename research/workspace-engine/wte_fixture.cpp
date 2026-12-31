@@ -27,6 +27,9 @@
 #error "This research fixture has only a Linux implementation; do not claim native Windows/macOS support."
 #endif
 #include <fcntl.h>
+#include <dirent.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/file.h>
@@ -178,7 +181,7 @@ public:
         return Root(Fd(checked(::openat(p.dir.get(), p.name.c_str(),
             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), "reopen fixture directory")));
     }
-    std::string fixture_sqlite_path() const {
+    std::string fixture_directory_path() const {
         // SQLite's unix NOFOLLOW VFS rejects procfs magic links. Resolve
         // only our existing pinned private fixture directory, then verify
         // directory identity and use its fixed internal filename. This is
@@ -193,11 +196,33 @@ public:
         auto pinned=stat_fd(fd_);
         require(S_ISDIR(st.st_mode)&&st.st_dev==pinned.st_dev&&st.st_ino==pinned.st_ino
             &&st.st_uid==::geteuid()&&(st.st_mode&0077)==0,"sqlite fixture identity changed");
-        return resolved+"/journal.sqlite3";
+        return resolved;
     }
+    std::string fixture_sqlite_path() const{return fixture_directory_path()+"/journal.sqlite3";}
     std::pair<dev_t, ino_t> identity() const {
         auto s = stat_fd(fd_);
         return {s.st_dev, s.st_ino};
+    }
+    std::vector<Path> flat_fixture_files() const {
+        // Native-effect research intentionally admits only a bounded flat
+        // regular-file staging directory, not arbitrary directory trees.
+        Fd scan(checked(::openat(fd_.get(),".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),"open own scan root"));
+        verify_dir(scan);int n=checked(::fcntl(scan.get(),F_DUPFD_CLOEXEC,0),"duplicate scan root");
+        DIR* raw=::fdopendir(n);
+        if(!raw){::close(n);sysfail("fdopendir own stage");}
+        struct Close{DIR* value;~Close(){::closedir(value);}} close{raw};
+        std::vector<Path> paths;U64 total=0;
+        while(true) {
+            errno=0;auto* item=::readdir(raw);
+            if(!item){if(errno)sysfail("readdir private stage");break;}
+            Path name=item->d_name;if(name=="."||name=="..")continue;
+            require(components(name).size()==1&&paths.size()<256,"native stage entry bound");
+            auto f=open(name);require(f.has_value(),"native stage entry disappeared");
+            auto bytes=metadata(*f).size;
+            require(bytes<=2*1024*1024-total,"native stage byte budget");
+            total+=bytes;paths.push_back(std::move(name));
+        }
+        std::sort(paths.begin(),paths.end());return paths;
     }
     std::optional<Fd> open(const Path& name, bool write = false) const {
         auto p = parent(name);
@@ -533,6 +558,7 @@ class View {
     Intent intent;
     std::map<Path, Head> expected;
     friend class Engine;
+    friend class NativeStage;
     Slot resolve(const Path& p) const {
         require(versions_ != nullptr && !frozen_, "view is closed or frozen");
         static_cast<void>(components(p));
@@ -658,10 +684,23 @@ struct SavedView {
     std::map<Path, Stamp> upper_stamps;
     std::string manifest;
 };
+enum class EffectKind { ProtectedChange,ProtectedDelete,ProvenMoveToProtected,ProvenMoveToNew,OrdinaryOutput };
+struct FileEffect {
+    Path path;EffectKind kind;std::optional<Path> origin;
+    std::optional<std::pair<U64,U64>> staged_move_id=std::nullopt; // internal matched dev/inode, not UI
+};
+struct NativeEvidence {
+    // Evidence of this fixed fixture's known child/descendant terminal
+    // receipt and bounded net comparison, never native MXC admission.
+    bool hint_available{},hint_incomplete{};
+    U64 advisory_events{};
+    std::vector<FileEffect> effects;
+};
 struct Pending {
     U64 base;
     Intent intent;
     std::vector<Delta> changes;
+    std::optional<NativeEvidence> native=std::nullopt;
 };
 struct Operation {
     U64 id;
@@ -671,6 +710,7 @@ struct Operation {
     bool undone = false;
     U64 undo_generation = 0;
     std::optional<U64> merged_from_base;
+    std::optional<NativeEvidence> native=std::nullopt;
 };
 struct Event {
     U64 operation, generation;
@@ -678,6 +718,7 @@ struct Event {
     std::optional<U64> reversal_of;
     std::chrono::system_clock::time_point at;
     std::optional<U64> merged_from_base;
+    std::optional<NativeEvidence> native=std::nullopt;
 };
 class Engine;
 class ReviewedRebase {
@@ -696,6 +737,7 @@ public:
     U64 original_base()const{return witness_.original_base;}
     U64 reviewed_generation()const{return pending_.base;}
 };
+#include "wte_native_effect.inc"
 #include "wte_durable.inc"
 class Engine {
     Root live_;
@@ -717,10 +759,11 @@ class Engine {
             std::chrono::system_clock::now().time_since_epoch()).count());
     }
     void memory_event(U64 id,U64 generation,std::string_view actor,std::string_view action,
-                      std::string_view state,std::optional<U64> reversal,U64 at,std::optional<U64> merged_from=std::nullopt) {
+                      std::string_view state,std::optional<U64> reversal,U64 at,std::optional<U64> merged_from=std::nullopt,
+                      std::optional<NativeEvidence> native=std::nullopt) {
         require(at<=static_cast<U64>(std::numeric_limits<std::int64_t>::max()/1000000),"journal event time invalid");
         events_.push_back({id,generation,std::string(actor),std::string(action),std::string(state),
-                           reversal,std::chrono::system_clock::time_point(std::chrono::milliseconds(at)),merged_from});
+                           reversal,std::chrono::system_clock::time_point(std::chrono::milliseconds(at)),merged_from,std::move(native)});
     }
     static std::optional<U64> get_id(Wire& w) {
         auto id=w.get(); if(id) return id; return std::nullopt;
@@ -769,14 +812,15 @@ class Engine {
         return p.rebase ? std::optional<U64>(p.rebase->original_base):std::nullopt;
     }
     void event(U64 id, std::string_view actor, std::string_view action, std::string_view state,
-               std::optional<U64> reversal_of = std::nullopt) {
+               std::optional<U64> reversal_of = std::nullopt,std::optional<NativeEvidence> native=std::nullopt) {
         auto at=now_ms();
         if(journal_) {
-            Wire w; w.put(static_cast<U64>(Record::SimpleEvent)); w.put(id); w.put(generation_);
+            Wire w; w.put(static_cast<U64>(native?Record::NativeCheckpoint:Record::SimpleEvent)); w.put(id); w.put(generation_);
             w.str(actor); w.str(action); w.str(state); w.put(reversal_of.value_or(0)); w.put(at);
+            if(native)put_native(w,*native);
             try { journal_->append(std::move(w)); } catch(...) { recovery_required_=true;throw; }
         }
-        memory_event(id,generation_,actor,action,state,reversal_of,at);
+        memory_event(id,generation_,actor,action,state,reversal_of,at,std::nullopt,std::move(native));
     }
     bool validate(const std::vector<Delta>& changes) const {
         return std::all_of(changes.begin(), changes.end(),
@@ -794,7 +838,7 @@ class Engine {
     void put_prepared(const Publication& p) {
         auto at=now_ms();
         if(journal_) {
-            Wire w; w.put(static_cast<U64>(p.rebase?Record::PreparedRebase:Record::Prepared)); w.put(p.operation); w.put(p.base);
+            Wire w; w.put(static_cast<U64>(p.rebase?Record::PreparedRebase:p.native?Record::PreparedNative:Record::Prepared)); w.put(p.operation); w.put(p.base);
             w.put(static_cast<U64>(p.intent)); w.str(p.actor); w.str(p.action);
             w.put(p.reversal_of.value_or(0)); w.put(at); w.put(p.receipts.size());
             for(const auto& r:p.receipts) {
@@ -807,9 +851,10 @@ class Engine {
                     w.str(path);put_ref(w,head.version,versions_);put_optional_stamp(w,head.live);w.put(head.revision);
                 }
             }
+            if(p.native)put_native(w,*p.native);
             journal_->append(std::move(w));
         }
-        memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p));
+        memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
     }
     static std::vector<Delta> deltas(const Publication& p) {
         std::vector<Delta> result;
@@ -819,7 +864,7 @@ class Engine {
     void advance_original(const Publication& p) {
         if(p.action=="operation") {
             require(!p.reversal_of && originals_.emplace(p.operation,
-                Operation{p.operation,p.intent,generation_,deltas(p),false,0,original_base_of(p)}).second,"duplicate original");
+                Operation{p.operation,p.intent,generation_,deltas(p),false,0,original_base_of(p),p.native}).second,"duplicate original");
         } else {
             require(p.reversal_of.has_value(),"reversal lacks original");
             auto& o=originals_.at(*p.reversal_of);
@@ -915,7 +960,7 @@ class Engine {
             ensure_fault(Fault::AfterCommit);
             for(const auto& [path,head]:post) heads_[path]=head;
             ++generation_; advance_original(p);
-            memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at,original_base_of(p));
+            memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at,original_base_of(p),p.native);
             clean_committed_staging(p);
             prepared_.reset(); recovery_required_=false;
             return true;
@@ -928,9 +973,13 @@ class Engine {
     }
     bool apply(U64 id, const std::vector<Delta>& changes, std::string_view actor, std::string_view action,
                Intent intent, std::optional<U64> reversal_of = std::nullopt,
-               std::optional<RebaseWitness> rebase=std::nullopt) {
+               std::optional<RebaseWitness> rebase=std::nullopt,std::optional<NativeEvidence> native=std::nullopt) {
         if (recovery_required_ || !validate(changes) || (rebase&&!rebase_checks(*rebase))) { event(id, actor, action, "conflict", reversal_of); return false; }
-        Publication p{id,generation_,intent,std::string(actor),std::string(action),reversal_of,{},std::move(rebase)};
+        if(native) {
+            require(intent==Intent::ExecNet&&action=="operation"&&!rebase&&!reversal_of,"native evidence attached to wrong action");
+            verify_native_evidence(*native,changes);
+        }
+        Publication p{id,generation_,intent,std::string(actor),std::string(action),reversal_of,{},std::move(rebase),std::move(native)};
         auto discard=[&] {
             for(const auto& r:p.receipts) if(r.delta.after) {
                 auto f=stage_root().open(r.staging);
@@ -992,7 +1041,7 @@ class Engine {
                     require(id && live && heads_.emplace(path,Head{id,live}).second,"invalid initial head");
                 }
                 initialized=true;
-            } else if(record==Record::Prepared||record==Record::PreparedRebase) {
+            } else if(record==Record::Prepared||record==Record::PreparedRebase||record==Record::PreparedNative) {
                 require(!prepared_,"overlapping publication intents");
                 Publication p{};p.operation=w.get();p.base=w.get();auto mode=w.get();
                 require(mode<=static_cast<U64>(Intent::ExecNet),"invalid journal intent");
@@ -1024,6 +1073,10 @@ class Engine {
                     for(const auto& r:p.receipts) require(witness.dependencies.contains(r.delta.path),"unwitnessed rebased write");
                     p.rebase=std::move(witness);
                 }
+                if(record==Record::PreparedNative) {
+                    require(p.intent==Intent::ExecNet&&p.action=="operation"&&!p.reversal_of,"native journal action");
+                    p.native=get_native(w);verify_native_evidence(*p.native,deltas(p));
+                }
                 if(p.action=="operation") require(!p.reversal_of,"unexpected reversal");
                 else {
                     require((p.action=="undo" || p.action=="redo") && p.reversal_of && originals_.contains(*p.reversal_of),
@@ -1045,7 +1098,7 @@ class Engine {
                             && expected[i].after==actual[i].after,"reversal delta mismatch");
                 }
                 next_operation_=p.operation;
-                memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p));
+                memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
                 prepared_=std::move(p);
             } else if(record==Record::Committed) {
                 auto id=w.get(),generation=w.get(),at=w.get(),count=w.get();
@@ -1063,16 +1116,21 @@ class Engine {
                     heads_[path]={after,st,generation};
                 }
                 generation_=generation;advance_original(p);
-                memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at,original_base_of(p));
+                memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at,original_base_of(p),p.native);
                 prepared_.reset();
-            } else if(record==Record::SimpleEvent) {
+            } else if(record==Record::SimpleEvent||record==Record::NativeCheckpoint) {
                 auto id=w.get(),generation=w.get();auto actor=w.str(),action=w.str(),state=w.str();
                 auto reversal=get_id(w);auto at=w.get();
                 require(generation==generation_ && id>0 && (id>next_operation_
                     || (prepared_ && id==prepared_->operation && state=="recovery_required")),
                     "invalid event sequence");
                 next_operation_=std::max(next_operation_,id);
-                memory_event(id,generation,actor,action,state,reversal,at);
+                std::optional<NativeEvidence> native;
+                if(record==Record::NativeCheckpoint) {
+                    require(action=="checkpoint"&&state=="conversation_only"&&!reversal,"native checkpoint state");
+                    native=get_native(w);verify_native_evidence(*native,{});
+                }
+                memory_event(id,generation,actor,action,state,reversal,at,std::nullopt,std::move(native));
             } else throw std::runtime_error("unknown journal record");
             w.end();
         }
@@ -1112,6 +1170,7 @@ public:
     const Root& live() const { return live_; }
     U64 generation() const { return generation_; }
     std::optional<U64> operation_origin(U64 id)const{return originals_.at(id).merged_from_base;}
+    const std::optional<NativeEvidence>& operation_effects(U64 id)const{return originals_.at(id).native;}
     U64 version_count() const { return versions_.count(); }
     U64 history_bytes() const { return versions_.bytes(); }
     const std::vector<Event>& events() const { return events_; }
@@ -1205,9 +1264,11 @@ public:
         overwrite(tree, saved.upper_stamps.begin()->first, "simulated upper drift");
     }
 private:
-    Pending build_pending(View& view,const std::vector<Path>& explicit_creates,U64 effective_base) {
+    Pending build_pending(View& view,const std::vector<Path>& explicit_creates,U64 effective_base,
+                          const std::set<Path>& verified_native_moves={}) {
         require(view.versions_ == &versions_ && !view.frozen_, "inactive or unrelated view");
         require(explicit_creates.empty() || view.intent == Intent::Typed, "exec output cannot become typed create");
+        require(verified_native_moves.empty()||view.intent==Intent::ExecNet,"native moves only in fixed fixture seal");
         Pending result{effective_base, view.intent, {}};
         if (effective_base != generation_ || recovery_required_) return result; // no stale post images
         // Inspect only dirty logical names. Retain known protected files
@@ -1223,6 +1284,11 @@ private:
                 && view.exists(path), "explicit create must be absent at base and present in upper");
         }
         for(const auto& path:view.protected_rename_targets_) if(view.exists(path))explicit_names.insert(path);
+        for(const auto& path:verified_native_moves) {
+            auto old=view.expected.find(path);
+            require((old==view.expected.end()||!old->second.version)&&view.exists(path),"invalid native move target");
+            explicit_names.insert(path);
+        }
         for (const auto& [path, slot] : view.overlay_) {
             auto it = view.expected.find(path);
             VersionRef before = it == view.expected.end() ? std::nullopt : it->second.version;
@@ -1292,8 +1358,11 @@ public:
     std::optional<U64> commit(Pending&& p, std::string_view actor) {
         U64 id = ++next_operation_;
         if (p.base != generation_ || recovery_required_) { event(id, actor, "operation", "conflict"); return std::nullopt; }
-        if (p.changes.empty()) { event(id, actor, "checkpoint", "conversation_only"); return std::nullopt; }
-        if (!apply(id, p.changes, actor, "operation",p.intent)) return std::nullopt;
+        if (p.changes.empty()) {
+            if(p.native){require(p.intent==Intent::ExecNet,"invalid native checkpoint");verify_native_evidence(*p.native,{});}
+            event(id, actor, "checkpoint", "conversation_only",std::nullopt,std::move(p.native)); return std::nullopt;
+        }
+        if (!apply(id, p.changes, actor, "operation",p.intent,std::nullopt,std::nullopt,std::move(p.native))) return std::nullopt;
         return id;
     }
     bool undo(U64 original, std::string_view actor) {
@@ -1316,6 +1385,100 @@ public:
         if (!o.undone || o.undo_generation != generation_) { event(id, actor, "redo", "conflict", original); return false; }
         if (!apply(id, o.changes, actor, "redo",o.intent,original)) return false;
         return true;
+    }
+    NativeStage fixture_begin_native() {
+        auto view=begin(Intent::ExecNet);
+        std::map<Path,Fd> pins;
+        for(const auto& [path,head]:view.expected) if(head.version) {
+            require(components(path).size()==1,"native fixture admits flat baseline only");
+            versions_.materialize(*head.version,view.upper_,path);
+            auto fd=view.upper_.open(path);require(fd.has_value(),"staged baseline missing");
+            pins.emplace(path,std::move(*fd));
+        }
+        require(view.upper_.flat_fixture_files().size()==pins.size(),"native fixture baseline manifest mismatch");
+        return NativeStage(std::move(view),std::move(pins));
+    }
+    NativeSeal fixture_seal_native(NativeStage& stage) {
+        auto& view=stage.view_;
+        require(stage.complete_&&stage.success_&&!stage.sealed_&&view.versions_==&versions_
+                &&view.base==generation_&&!recovery_required_,"native fixture is not successful/quiescent/current");
+        require(view.upper_.identity()==stage.root_identity_,"staged root identity changed");
+        for(const auto& [path,head]:heads_)require(stamp_still(path,head),"live protected state drift");
+        auto names=view.upper_.flat_fixture_files();
+        std::map<Path,Fd> after;std::map<Path,Stamp> after_stamps;
+        for(const auto& path:names) {
+            auto f=view.upper_.open(path);require(f.has_value(),"native after image missing");
+            after_stamps.emplace(path,stamp(*f));after.emplace(path,std::move(*f));
+        }
+        NativeSeal result{Pending{generation_,Intent::ExecNet,{}},{},{},stage.trace_.drain()};
+        std::set<Path> verified_moves;
+        for(const auto& [path,head]:view.expected) if(head.version) {
+            auto found=after.find(path);
+            if(found==after.end()) {
+                view.overlay_[path]={};result.effects.push_back({path,EffectKind::ProtectedDelete,std::nullopt});
+            } else {
+                view.overlay_[path]=Slot::upper(path);
+                auto current=view.upper_.open(path);
+                require(current&&stamp(*current)==after_stamps.at(path),"native after entry drifted");
+                if(!versions_.equal(head.version,current))
+                    result.effects.push_back({path,EffectKind::ProtectedChange,std::nullopt});
+            }
+        }
+        for(const auto& [path,fd]:after) {
+            auto known=view.expected.find(path);
+            view.overlay_[path]=Slot::upper(path);
+            auto actual=stamp(fd);require(actual==after_stamps.at(path),"native after FD drifted");
+            std::optional<Path> original;
+            for(const auto& [old,pin]:stage.pins_) {
+                auto origin=stamp(pin); // open pin prevents ordinary inode reuse
+                if(old!=path&&origin.dev==actual.dev&&origin.ino==actual.ino) {
+                    require(!original&&bytes_equal(pin,fd),"ambiguous original staged inode");
+                    original=old;
+                }
+            }
+            if(original) {
+                auto old=view.expected.at(*original).version;
+                auto candidate=view.upper_.open(path);
+                if(versions_.equal(old,candidate))view.overlay_[path]=Slot::lower(*old);
+            }
+            if(known!=view.expected.end()&&known->second.version) {
+                if(original){
+                    auto row=std::find_if(result.effects.begin(),result.effects.end(),[&](const FileEffect& e){return e.path==path;});
+                    if(row!=result.effects.end()){row->kind=EffectKind::ProvenMoveToProtected;row->origin=original;
+                        row->staged_move_id=std::pair<U64,U64>{actual.dev,actual.ino};}
+                    else result.effects.push_back({path,EffectKind::ProvenMoveToProtected,original,std::pair<U64,U64>{actual.dev,actual.ino}});
+                }
+                continue;
+            }
+            if(original) {
+                // A new name is not an ordinary generated file only when
+                // we can prove a previously protected staged inode moved.
+                verified_moves.insert(path);
+                result.effects.push_back({path,EffectKind::ProvenMoveToNew,original,std::pair<U64,U64>{actual.dev,actual.ino}});
+            } else {
+                stage.ordinary_.emplace(path,actual);
+                result.ordinary.push_back(path);
+                result.effects.push_back({path,EffectKind::OrdinaryOutput,std::nullopt});
+            }
+        }
+        result.pending=build_pending(view,{},generation_,verified_moves);
+        require(view.upper_.flat_fixture_files()==names,"native after file set drifted while sealing");
+        for(const auto& [path,s]:after_stamps) {
+            auto f=view.upper_.open(path);require(f&&stamp(*f)==s,"native after image changed while sealing");
+        }
+        for(const auto& [path,head]:heads_)require(stamp_still(path,head),"native live drift while sealing");
+        result.pending.native=NativeEvidence{result.trace.available,result.trace.incomplete,
+            result.trace.hints.size(),result.effects};
+        verify_native_evidence(*result.pending.native,result.pending.changes);
+        stage.sealed_=true;
+        return result;
+    }
+    void fixture_publish_native_output(NativeStage& stage,const Path& path) {
+        require(stage.sealed_&&stage.success_&&stage.ordinary_.contains(path),"not a reviewed ordinary fixture output");
+        auto f=stage.view_.upper_.open(path);
+        require(f&&stamp(*f)==stage.ordinary_.at(path),"ordinary fixture output drift");
+        ordinary_output(stage.view_,path);
+        stage.ordinary_.erase(path);
     }
     void ordinary_output(const View& view, const Path& name) {
         require(!heads_.contains(name) && !live_.open(name), "ordinary output cannot overwrite protected/live file");
@@ -1467,6 +1630,122 @@ void run_fs_capability() {
         "Linux handle proof, hardlink, collision, symlink, independent bytes\n"
         <<"Linux actual materialization clone_success="<<copier.stats.reflinked
         <<" stream_copies="<<copier.stats.fallback<<" force_stream_copies="<<forced.stats.fallback<<'\n';
+}
+void native_effect_case(JournalKind kind) {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
+    static_cast<void>(root.child("journal-storage"));
+    std::vector<Path> inputs{"input.txt","delete.txt","source.txt","overwrite-from.txt","overwrite-to.txt",
+        "copy-source.txt","mapped.bin","descendant.txt"};
+    for(const auto& path:inputs)write_new(live,path,"old-"+path);
+    Copier copy(true);
+    {
+    Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        inputs,root.reopen_child("journal-storage"),false,kind);
+    auto stage=e.fixture_begin_native();
+    stage.start(NativeCase::Changes);
+    bool refused=false;
+    try{static_cast<void>(e.fixture_seal_native(stage));}catch(const std::exception&){refused=true;}
+    require(refused&&e.version_count()==inputs.size()&&e.generation()==0,"seal before terminal proof");
+    require(stage.wait(),"fixed native child/descendant did not complete");
+    auto sealed=e.fixture_seal_native(stage);
+    require(sealed.pending.intent==Intent::ExecNet&&sealed.pending.changes.size()==9
+        &&e.version_count()==inputs.size()+3&&sealed.ordinary==std::vector<Path>{"generated.bin","same-bytes.bin"},
+        "native net changes or outputs misclassified");
+    auto effect=[&](const Path& path,EffectKind kind,std::optional<Path> origin=std::nullopt){
+        return std::any_of(sealed.effects.begin(),sealed.effects.end(),[&](const FileEffect& x){
+            return x.path==path&&x.kind==kind&&x.origin==origin
+                &&x.staged_move_id.has_value()==origin.has_value();});
+    };
+    require(effect("mapped.bin",EffectKind::ProtectedChange)&&effect("descendant.txt",EffectKind::ProtectedChange)
+        &&effect("renamed.txt",EffectKind::ProvenMoveToNew,"source.txt")
+        &&effect("overwrite-to.txt",EffectKind::ProvenMoveToProtected,"overwrite-from.txt")
+        &&effect("same-bytes.bin",EffectKind::OrdinaryOutput)&&effect("copy-source.txt",EffectKind::ProtectedDelete),
+        "native effect provenance wrong");
+    require(std::none_of(sealed.effects.begin(),sealed.effects.end(),[](const FileEffect& x){return x.path=="temporary.txt";}),
+        "transient path created reversible net effect");
+    require(read_text(live,"input.txt")=="old-input.txt"&&!live.open("renamed.txt")&&!live.open("generated.bin"),
+        "native child modified formal live workspace");
+    auto mapped_hints=std::count_if(sealed.trace.hints.begin(),sealed.trace.hints.end(),[](const TraceHint& x){
+        return x.path=="mapped.bin"&&(x.mask&IN_MODIFY);});
+    auto mapped_changed="Xld-mapped.bin";
+    auto id=e.commit(std::move(sealed.pending),"fixed-native-task");
+    require(id==1&&read_text(live,"input.txt")=="changed previous input"&&!live.open("delete.txt")
+        &&!live.open("source.txt")&&read_text(live,"renamed.txt")=="old-source.txt"
+        &&!live.open("overwrite-from.txt")&&read_text(live,"overwrite-to.txt")=="old-overwrite-from.txt"
+        &&!live.open("copy-source.txt")&&read_text(live,"mapped.bin")==mapped_changed
+        &&read_text(live,"descendant.txt")=="changed by known descendant",
+        "native protected post-images differ");
+    for(const auto& output:sealed.ordinary)e.fixture_publish_native_output(stage,output);
+    auto versions=e.version_count();
+    require(e.undo(*id,"owner")&&e.version_count()==versions
+        &&read_text(live,"source.txt")=="old-source.txt"&&!live.open("renamed.txt")
+        &&read_text(live,"copy-source.txt")=="old-copy-source.txt"&&read_text(live,"same-bytes.bin")=="old-copy-source.txt"
+        &&read_text(live,"generated.bin")=="new calculation result"&&read_text(live,"mapped.bin")=="old-mapped.bin",
+        "native undo altered ordinary output or failed original byte restoration");
+    require(e.redo(*id,"owner")&&e.version_count()==versions&&read_text(live,"mapped.bin")==mapped_changed
+        &&read_text(live,"generated.bin")=="new calculation result","native redo reran or lost generated output");
+    std::cout<<"PASS native task-bound net effects (fixed child+known descendant) backend="
+        <<(kind==JournalKind::Sqlite?"sqlite":"binary")<<" protected_deltas=9 ordinary_outputs=2"
+        <<" hint_available="<<sealed.trace.available<<" hint_incomplete="<<sealed.trace.incomplete
+        <<" advisory_events="<<sealed.trace.hints.size()<<" mmap_modify_hints="<<mapped_hints
+        <<" versions="<<e.version_count()<<" journal_bytes="<<e.journal_bytes()<<'\n';
+    }
+    Engine reopened(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {},root.reopen_child("journal-storage"),true,kind);
+    const auto& evidence=reopened.operation_effects(1);
+    require(evidence&&evidence->effects.size()==11&&reopened.version_count()==11&&reopened.generation()==3
+        &&std::any_of(evidence->effects.begin(),evidence->effects.end(),[](const FileEffect& f){
+            return f.path=="renamed.txt"&&f.kind==EffectKind::ProvenMoveToNew&&f.origin=="source.txt"&&f.staged_move_id.has_value();}),
+        "native effect evidence missing after journal reopen");
+    std::cout<<"PASS persisted native effect classes and original operation after restart\n";
+}
+void native_output_failure_cases(JournalKind kind) {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
+    static_cast<void>(root.child("journal-storage"));
+    write_new(live,"input.txt","before");
+    Copier copy(true);
+    {
+    Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {"input.txt"},root.reopen_child("journal-storage"),false,kind);
+    auto output=e.fixture_begin_native();output.fixture_disable_hints();output.start(NativeCase::OutputsOnly);
+    require(output.wait(),"output-only child");
+    auto sealed=e.fixture_seal_native(output);
+    require(!sealed.trace.available&&sealed.trace.incomplete&&sealed.pending.changes.empty()
+        &&sealed.ordinary==std::vector<Path>{"only-output.txt"}&&e.version_count()==1,
+        "missing hints falsely classified protected effect");
+    require(!e.commit(std::move(sealed.pending),"output-only")&&e.generation()==0&&e.version_count()==1
+        &&e.events().back().state=="conversation_only"&&e.events().back().native
+        &&e.events().back().native->effects.size()==1,"output-only native operation created file version");
+    e.fixture_publish_native_output(output,"only-output.txt");
+    auto failed=e.fixture_begin_native();failed.start(NativeCase::Failed);
+    require(!failed.wait(),"fixed failure was successful");
+    bool refused=false;
+    try{static_cast<void>(e.fixture_seal_native(failed));}catch(const std::exception&){refused=true;}
+    require(refused&&e.version_count()==1&&e.generation()==0&&read_text(live,"input.txt")=="before",
+        "failed child published side effects");
+    auto unsupported=e.fixture_begin_native();unsupported.start(NativeCase::UnknownType);
+    require(unsupported.wait(),"unsupported type fixture didn't run");
+    refused=false;
+    try{static_cast<void>(e.fixture_seal_native(unsupported));}catch(const std::exception&){refused=true;}
+    require(refused&&e.version_count()==1&&e.generation()==0&&!live.open("foreign-type"),
+        "unverified type entered history");
+    auto drift=e.fixture_begin_native();drift.start(NativeCase::OutputsOnly);require(drift.wait(),"external drift fixture");
+    overwrite(live,"input.txt","competing writer");
+    refused=false;try{static_cast<void>(e.fixture_seal_native(drift));}catch(const std::exception&){refused=true;}
+    require(refused&&e.version_count()==1&&read_text(live,"input.txt")=="competing writer","native external drift accepted");
+    }
+    Engine reopened(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {},root.reopen_child("journal-storage"),true,kind);
+    require(reopened.generation()==0&&reopened.version_count()==1&&reopened.events().size()==1
+        &&reopened.events().front().native&&!reopened.events().front().native->hint_available
+        &&reopened.events().front().native->effects.size()==1&&read_text(live,"only-output.txt")=="ordinary-only",
+        "native conversation-only evidence not durable");
+    std::cout<<"PASS native absent hints/output-only, failure, unsafe type/external drift rejected; generation=0 versions=1\n";
+}
+void run_native_effects(JournalKind kind) {
+    native_effect_case(kind);native_output_failure_cases(kind);
 }
 void parallel_merge_case(JournalKind kind) {
     Fixture fixture;auto root=fixture.get();auto live=root.child("live");
@@ -2138,6 +2417,14 @@ int main(int argc, char** argv) {
     try {
         // No path, process, script or network arguments are accepted. Only a
         // deterministic test mode for the copy fallback can be selected.
+        if(argc==2 && std::string_view(argv[1])=="--native-effects-binary"){run_native_effects(JournalKind::Binary);return 0;}
+        if(argc==2 && std::string_view(argv[1])=="--native-effects-sqlite"){
+#ifdef WTE_WITH_SQLITE
+            run_native_effects(JournalKind::Sqlite);return 0;
+#else
+            std::cerr<<"SQLite not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--parallel-merge-binary"){run_parallel_merge(JournalKind::Binary);return 0;}
         if(argc==2 && std::string_view(argv[1])=="--parallel-merge-sqlite"){
 #ifdef WTE_WITH_SQLITE
@@ -2164,7 +2451,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;

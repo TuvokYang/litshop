@@ -12,6 +12,7 @@ add_test(NAME forced_stream_copy COMMAND wte_fixture --force-copy)
 add_test(NAME durable_crash_recovery COMMAND wte_fixture --recovery-only)
 add_test(NAME filesystem_capability_contract COMMAND wte_fixture --fs-capability-only)
 add_test(NAME parallel_reviewed_merge_binary COMMAND wte_fixture --parallel-merge-binary)
+add_test(NAME native_file_effects_binary COMMAND wte_fixture --native-effects-binary)
 
 # Research-only optional dependency; never downloads or vendors SQLite.
 set(WTE_SQLITE_INCLUDE_DIR "" CACHE PATH "Explicit existing directory containing sqlite3.h")
@@ -26,4 +27,5 @@ if(WTE_SQLITE_INCLUDE_DIR OR WTE_SQLITE_LIBRARY)
   target_link_libraries(wte_fixture PRIVATE "${WTE_SQLITE_LIBRARY}" Threads::Threads ${CMAKE_DL_LIBS} m)
   add_test(NAME sqlite_crash_recovery COMMAND wte_fixture --recovery-sqlite)
   add_test(NAME parallel_reviewed_merge_sqlite COMMAND wte_fixture --parallel-merge-sqlite)
+  add_test(NAME native_file_effects_sqlite COMMAND wte_fixture --native-effects-sqlite)
 endif()

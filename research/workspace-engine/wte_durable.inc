@@ -70,6 +70,52 @@ VersionRef get_ref(Wire& w, Versions& versions) {
     versions.register_known(id,{{static_cast<mode_t>(mode),modified,size},sealed});
     return id;
 }
+void verify_native_evidence(const NativeEvidence& evidence,const std::vector<Delta>& changes) {
+    require(evidence.advisory_events<=1024&&evidence.effects.size()<=512
+        &&(evidence.hint_available||(evidence.hint_incomplete&&!evidence.advisory_events)),"invalid native evidence bounds");
+    std::map<Path,Delta> written;
+    for(const auto& d:changes)require(written.emplace(d.path,d).second,"duplicate native delta");
+    std::set<Path> seen;
+    for(const auto& f:evidence.effects) {
+        static_cast<void>(components(f.path));
+        require(seen.insert(f.path).second,"duplicate native effect");
+        auto d=written.find(f.path);
+        bool moved=f.kind==EffectKind::ProvenMoveToProtected||f.kind==EffectKind::ProvenMoveToNew;
+        require(moved==f.origin.has_value()&&moved==f.staged_move_id.has_value()
+            &&(!f.origin||*f.origin!=f.path)&&(!f.staged_move_id||f.staged_move_id->second!=0),"invalid native move evidence");
+        if(f.origin)static_cast<void>(components(*f.origin));
+        if(f.kind==EffectKind::OrdinaryOutput){require(d==written.end(),"ordinary output entered reversible delta");continue;}
+        // A verified move into a protected target can have byte/metadata
+        // identical content; record the lineage without forcing a version.
+        if(f.kind==EffectKind::ProvenMoveToProtected&&d==written.end())continue;
+        require(d!=written.end(),"effect not in native delta");
+        if(f.kind==EffectKind::ProtectedDelete)require(d->second.before&&!d->second.after,"delete delta mismatch");
+        else if(f.kind==EffectKind::ProvenMoveToNew)require(!d->second.before&&d->second.after,"new move delta mismatch");
+        else require(d->second.before&&d->second.after,"protected edit delta mismatch");
+        written.erase(d);
+    }
+    require(written.empty(),"native delta omitted effect");
+}
+void put_native(Wire& w,const NativeEvidence& n) {
+    w.put(1); // fixed-fixture-only terminal evidence contract, NOT MXC receipt
+    w.put(n.hint_available?1:0);w.put(n.hint_incomplete?1:0);w.put(n.advisory_events);w.put(n.effects.size());
+    for(const auto& f:n.effects){w.str(f.path);w.put(static_cast<U64>(f.kind));w.put(f.origin?1:0);
+        if(f.origin){w.str(*f.origin);w.put(f.staged_move_id->first);w.put(f.staged_move_id->second);}}
+}
+NativeEvidence get_native(Wire& w) {
+    require(w.get()==1,"unknown native evidence contract");
+    auto available=w.get(),incomplete=w.get(),count=w.get(),effects=w.get();
+    require(available<=1&&incomplete<=1&&count<=1024&&effects<=512,"invalid native trace record");
+    NativeEvidence result{available!=0,incomplete!=0,count,{}};
+    for(U64 i=0;i<effects;++i) {
+        auto path=w.path();auto kind=w.get(),origin=w.get();
+        require(kind<=static_cast<U64>(EffectKind::OrdinaryOutput)&&origin<=1,"invalid native effect kind");
+        std::optional<Path> from;std::optional<std::pair<U64,U64>> move;
+        if(origin){from=w.path();auto dev=w.get(),ino=w.get();move=std::pair<U64,U64>{dev,ino};}
+        result.effects.push_back({path,static_cast<EffectKind>(kind),from,move});
+    }
+    return result;
+}
 bool same_renamed_inode(const Stamp& original,const Stamp& now) {
     // A same-volume rename may alter ctime. It must preserve original
     // device/inode, mode, size, mtime and verified content.
@@ -88,8 +134,9 @@ struct Publication {
     std::optional<U64> reversal_of;
     std::vector<PathReceipt> receipts;
     std::optional<RebaseWitness> rebase;
+    std::optional<NativeEvidence> native;
 };
-enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6 };
+enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6, PreparedNative=7, NativeCheckpoint=8 };
 enum class Fault { None, AfterPrepare, AfterFirstPublish, AfterSecondPublish, AfterAllPublish, AfterCommit, BeforeSqliteCommit };
 enum class JournalKind { Binary, Sqlite };
 class JournalPort {
