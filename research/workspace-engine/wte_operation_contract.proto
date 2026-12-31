@@ -81,7 +81,7 @@ message ApplyRequest {
   // local Instant/clock values are not portable across devices or restarts.
 }
 message Receipt {
-  enum Outcome { OUTCOME_UNSPECIFIED = 0; COMMITTED = 1; NO_FILE_EFFECT = 2; DENIED = 3; CONFLICT = 4; RECOVERY_REQUIRED = 5; TRANSPORT_UNKNOWN = 6; PREPARED_PENDING = 7; }
+  enum Outcome { OUTCOME_UNSPECIFIED = 0; COMMITTED = 1; NO_FILE_EFFECT = 2; DENIED = 3; CONFLICT = 4; RECOVERY_REQUIRED = 5; TRANSPORT_UNKNOWN = 6; PREPARED_PENDING = 7; STORAGE_BLOCKED = 8; PREPARE_FAILED = 9; }
   Binding immutable_origin = 1;
   bytes request_id = 2;
   Outcome outcome = 3;

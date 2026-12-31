@@ -25,6 +25,7 @@
 #include <vector>
 #include "wte_fs_capability.hpp"
 #include "wte_sha256.hpp"
+#include "wte_host_adapter.hpp"
 
 #if !defined(__linux__)
 #error "This research fixture has only a Linux implementation; do not claim native Windows/macOS support."
@@ -923,6 +924,20 @@ public:
 };
 #include "wte_native_effect.inc"
 #include "wte_durable.inc"
+// Stable hexadecimal conversion for this private typed-driver proof. The
+// version ID is a scoped canonical numeric Engine ref, not a new authority.
+template<std::size_t N> std::string host_hex(const std::array<std::uint8_t,N>& value){
+    constexpr char symbols[]="0123456789abcdef";std::string out;out.reserve(2*N);for(auto byte:value){out.push_back(symbols[byte>>4]);out.push_back(symbols[byte&15]);}return out;
+}
+template<std::size_t N> std::array<std::uint8_t,N> host_unhex(std::string_view value){
+    require(value.size()==N*2,"invalid host hex size");std::array<std::uint8_t,N> out{};
+    auto nibble=[](char c)->unsigned{require((c>='0'&&c<='9')||(c>='a'&&c<='f'),"invalid host hex");return static_cast<unsigned>(c<='9'?c-'0':c-'a'+10);};
+    for(std::size_t i=0;i<N;++i)out[i]=static_cast<std::uint8_t>(nibble(value[2*i])*16+nibble(value[2*i+1]));
+    return out;
+}
+host::Id host_version_id(VersionId id){
+    require(id>0,"unknown engine version identity");host::Id result{};result[0]='W';result[1]='T';result[2]='E';result[3]='V';for(unsigned i=0;i<8;++i)result[8+i]=static_cast<std::uint8_t>((id>>(8*i))&255);return result;
+}
 class Engine {
     Root live_;
     Root views_;
@@ -933,6 +948,7 @@ class Engine {
     std::map<U64, Operation> originals_;
     std::vector<Event> events_;
     HostIndex host_requests_; // derived from the SAME verified frames
+    std::map<std::string,std::vector<host::Change>> host_change_projection_; // immutable prepared delta projection, rebuilt from authority
     std::map<U64,std::map<Path,U64>> host_dependency_revisions_; // derived at original/host reversal terminals; no second log
     U64 generation_ = 0, next_view_ = 0, next_operation_ = 0, next_stage_ = 0;
     bool recovery_required_ = false;
@@ -1012,6 +1028,28 @@ class Engine {
     }
     static std::optional<U64> original_base_of(const Publication& p) {
         return p.rebase ? std::optional<U64>(p.rebase->original_base):std::nullopt;
+    }
+    std::optional<host::VersionRef> typed_version_projection(VersionRef ref){
+        if(!ref)return {};
+        Wire metadata;metadata.str("wte:host:sealed-version:v1");put_ref(metadata,ref,versions_);
+        auto file=versions_.open_verified(*ref);return host::VersionRef{host_version_id(*ref),host_unhex<32>(sha256_fd(file)),host_unhex<32>(sha256_bytes(metadata.bytes)),versions_.describe(*ref).size};
+    }
+    std::vector<host::Change> typed_change_projection(const HostRequest& request,const std::vector<Delta>& changes,const std::map<Path,AdoptedBefore>& adopted){
+        std::vector<host::Change> result;result.reserve(changes.size());
+        for(const auto& d:changes){
+            auto prior=known_head(d.path);if(auto old=adopted.find(d.path);old!=adopted.end())prior=old->second.head;
+            require(prior.version==d.before,"typed preview prior mismatch");
+            // If dependency closure was independently reviewed, classify the
+            // exact selected paths only; never classify by filename heuristic.
+            const auto kind=request.dependency&&std::binary_search(request.dependency->selected.begin(),request.dependency->selected.end(),d.path)?host::FileClass::Dependency:host::FileClass::Protected;
+            result.push_back({d.path,typed_version_projection(d.before),typed_version_projection(d.after),prior.revision,kind});
+        }
+        return result;
+    }
+    void remember_host_changes(const Publication& p){
+        if(!p.host)return;
+        auto changes=typed_change_projection(*p.host,deltas(p),p.adopted);
+        require(host_change_projection_.emplace(p.host->request_id,std::move(changes)).second,"duplicate host prepared delta projection");
     }
     void host_scope(const HostRequest& h)const{
         validate_host(h);
@@ -1147,7 +1185,7 @@ class Engine {
             }
             journal_->append(with_host(std::move(w),p.host));
         }
-        if(p.host)project_host(host_requests_,*p.host,p.operation,p.base,"prepared");
+        if(p.host){project_host(host_requests_,*p.host,p.operation,p.base,"prepared");remember_host_changes(p);}
         memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
     }
     static std::vector<Delta> deltas(const Publication& p) {
@@ -1444,7 +1482,7 @@ class Engine {
                     !host->checkpoint&&host->review_digest==host_review_digest(*host,deltas(p),p.adopted),"host prepared review mismatch");
                     if(host->reversal){auto expected=host_reversal_changes(*host,false);require(p.adopted.empty()&&expected.size()==p.receipts.size(),"host reversal replay shape");
                         for(std::size_t i=0;i<expected.size();++i){const auto& d=p.receipts[i].delta;require(d.path==expected[i].path&&d.before==expected[i].before&&d.after==expected[i].after,"host reversal replay delta mismatch");}}
-                    project_host(host_requests_,*host,p.operation,p.base,"prepared");}
+                    project_host(host_requests_,*host,p.operation,p.base,"prepared");remember_host_changes(p);}
                 next_operation_=p.operation;
                 memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
                 prepared_=std::move(p);
@@ -1840,6 +1878,34 @@ public:
         if (!apply(id, p.changes, actor, "operation",p.intent,std::nullopt,std::nullopt,std::move(p.native),std::move(p.adopted))) return std::nullopt;
         return id;
     }
+    Pending fixture_prepare_typed_driver(const host::TypedFile& mutation,std::string_view bytes){
+        require(journal_&&journal_->unchanged()&&!recovery_required_&&!prepared_&&host::relative_shape(mutation.relative_path),"typed driver workspace unavailable");
+        const auto& path=mutation.relative_path;static_cast<void>(components(path));auto current_file=live_.open(path);
+        if(mutation.after)require(bytes.size()==mutation.after->bytes&&host_unhex<32>(sha256_bytes(bytes))==mutation.after->sha256,"typed stage bytes differ");
+        else require(bytes.empty(),"typed delete carries data");
+        if(mutation.action==host::TypedAction::Create){
+            require(!mutation.expected_before&&mutation.after&&!current_file&&!known_head(path).version,"typed create target not missing");
+            auto view=begin(Intent::Typed);view.create(path,bytes);return seal(view,{path});
+        }
+        require((mutation.action==host::TypedAction::Delete||mutation.action==host::TypedAction::Replace)&&mutation.expected_before&&current_file&&
+            host_unhex<32>(sha256_fd(*current_file))==*mutation.expected_before,"typed driver exact existing digest differs");
+        require(mutation.after.has_value()==(mutation.action==host::TypedAction::Replace),"typed driver data shape differs");
+        if(!heads_.contains(path)){
+            auto review=review_existing(path);require(host_unhex<32>(review.sha256)==*mutation.expected_before,"typed existing review drift");
+            return prepare_existing(std::move(review),mutation.action==host::TypedAction::Replace?ExistingAction::Replace:ExistingAction::Delete,bytes);
+        }
+        require(known_head(path).version&&stamp_still(path,known_head(path))&&versions_.equal(known_head(path).version,current_file),"typed known prior differs");
+        auto view=begin(Intent::Typed);if(mutation.action==host::TypedAction::Replace)view.replace(path,bytes);else view.erase(path);return seal(view);
+    }
+    std::vector<host::Change> fixture_typed_driver_preview(const HostRequest& h,const Pending& p){
+        require(h.review_digest==host_review_digest(h,p.changes,p.adopted),"typed driver preview digest mismatch");return typed_change_projection(h,p.changes,p.adopted);
+    }
+    std::vector<host::Change> fixture_typed_driver_reversal_preview(const HostRequest& h){
+        auto changes=host_reversal_changes(h,true);require(h.review_digest==host_review_digest(h,changes,{}),"reversal driver preview digest mismatch");return typed_change_projection(h,changes,{});
+    }
+    std::vector<host::Change> fixture_typed_driver_history(const HostIndexEntry& inspected,const std::function<bool()>& guard)const{
+        static_cast<void>(fixture_host_committed_changes(inspected,guard));return host_change_projection_.at(inspected.request.request_id);
+    }
     HostRequest fixture_review_host_request(HostRequest host,const Pending& p){
         require(journal_&&journal_->unchanged()&&!recovery_required_&&!host.reversal&&p.intent==Intent::Typed&&!p.native&&p.base==generation_&&host.base==p.base,"host review unavailable");
         host.checkpoint=p.changes.empty();validate_host(host,false);require(validate(p.changes,p.adopted),"host review before images changed");
@@ -2100,6 +2166,7 @@ public:
     bool bound(Target target,Handle h)const{return target==h;}
     bool equal_bytes(Handle a,Handle b)const{return data[a]==data[b];}
 };
+#include "wte_engine_host_driver.inc"
 void run_fs_capability() {
     fs::CapabilityFacts refs{fs::Host::Windows,fs::Volume::ReFS};
     refs.local_same_volume=true;refs.checked_ordinary_metadata=true;
@@ -3122,6 +3189,74 @@ void run_recovery(JournalKind kind=JournalKind::Binary) {
     conversation_only_reopen_case(kind);
 }
 #ifdef WTE_WITH_SQLITE
+host::Id typed_fixture_id(char c){return host_unhex<16>(std::string(32,c));}
+host::Digest typed_fixture_digest(std::string_view v){return host_unhex<32>(sha256_bytes(v));}
+host::Binding typed_fixture_binding(){return {host::Subject::Study,typed_fixture_id('1'),typed_fixture_id('2'),typed_fixture_id('3'),typed_fixture_id('4'),typed_fixture_id('5'),typed_fixture_id('6'),7,8,9};}
+host::Approval typed_fixture_approve(const host::Preview& p){return {p.request.binding,p.request.request_id,p.review_id,p.exact_review_digest,100,true};}
+void sqlite_typed_host_driver_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"source","before source");write_new(live,"old-result","ordinary existing bytes");write_new(live,"keep-output","ordinary keep");
+    Copier copy(true);auto guard=[](){return true;};auto now=[](){return U64{10};};auto binding=typed_fixture_binding();host::Receipt written{},deleted{},checkpoint{},reverted{},forward{};
+    auto refused=[&](auto&& call){bool denied=false;try{call();}catch(const std::exception&){denied=true;}require(denied,"invalid actual typed driver request accepted");};
+    {
+        Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"source"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        FixtureEngineOperationPort port(engine,binding);host::Bridge bridge(port);auto blob=port.fixture_stage(typed_fixture_id('a'),"after source");
+        host::Request write{binding,typed_fixture_id('b'),0,host::TypedFile{host::TypedAction::Replace,"source",typed_fixture_digest("before source"),blob}};
+        auto wrong=write;std::get<host::TypedFile>(wrong.intent).relative_path="../source";refused([&]{static_cast<void>(bridge.prepare(wrong,guard));});
+        wrong=write;std::get<host::TypedFile>(wrong.intent).expected_before=typed_fixture_digest("wrong prior");refused([&]{static_cast<void>(bridge.prepare(wrong,guard));});
+        wrong=write;std::get<host::TypedFile>(wrong.intent).after->sha256=typed_fixture_digest("wrong staged bytes");refused([&]{static_cast<void>(bridge.prepare(wrong,guard));});
+        wrong=write;wrong.binding.workspace=typed_fixture_id('f');refused([&]{static_cast<void>(bridge.prepare(wrong,guard));});
+        auto denied_preview=bridge.prepare(write,guard);auto denial=typed_fixture_approve(denied_preview.preview());denial.exact_review_digest=typed_fixture_digest("wrong reviewed change");
+        auto denied=bridge.apply(std::move(denied_preview),denial,guard,now);require(denied.outcome==host::Outcome::Denied&&engine.generation()==0&&read_text(live,"source")=="before source"&&!bridge.inspect(binding,write.request_id,guard),"review denial changed authority or file");
+        write.request_id=typed_fixture_id('c');auto preview=bridge.prepare(write,guard);auto expected=preview.preview().changes;
+        require(expected.size()==1&&expected[0].before&&expected[0].after&&expected[0].before->sha256==typed_fixture_digest("before source")&&expected[0].after->sha256==blob.sha256&&expected[0].before_revision==0,"driver preview not actual sealed prior/after");
+        auto approval=typed_fixture_approve(preview.preview());written=bridge.apply(std::move(preview),approval,guard,now);
+        require(written.outcome==host::Outcome::Committed&&written.journal_operation==1&&written.current_generation==1&&written.changes==expected&&read_text(live,"source")=="after source","actual typed Bridge write failed");
+        refused([&]{static_cast<void>(bridge.apply(std::move(preview),approval,guard,now));});
+        std::cout<<"PASS real Bridge -> typed review -> Engine/SQLite edit; actual exact refs, stage/scope/digest/approval denials and one use\n";
+        host::Request del{binding,typed_fixture_id('d'),1,host::TypedFile{host::TypedAction::Delete,"old-result",typed_fixture_digest("ordinary existing bytes"),{}}};
+        auto prepared=bridge.prepare(del,guard);require(prepared.preview().changes.size()==1&&prepared.preview().changes.front().before&&!prepared.preview().changes.front().after,"actual existing delete preview absent prior");
+        auto approved=typed_fixture_approve(prepared.preview());port.fixture_drop_next_reply();auto unknown=bridge.apply(std::move(prepared),approved,guard,now);
+        require(unknown.outcome==host::Outcome::TransportUnknown&&!unknown.current_generation&&!unknown.journal_operation&&!live.open("old-result"),"lost actual commit reply faked state");
+        auto found=bridge.inspect(binding,del.request_id,guard);require(found&&found->outcome==host::Outcome::Committed&&found->journal_operation==2&&found->changes.size()==1&&!found->changes.front().after,"actual lost delete receipt missing");deleted=*found;
+        refused([&]{static_cast<void>(bridge.apply(std::move(prepared),approved,guard,now));});
+        auto no_effect_blob=port.fixture_stage(typed_fixture_id('e'),"ordinary keep");host::Request no_effect{binding,typed_fixture_id('f'),engine.generation(),host::TypedFile{host::TypedAction::Replace,"keep-output",typed_fixture_digest("ordinary keep"),no_effect_blob}};
+        auto count=engine.version_count();auto no_effect_preview=bridge.prepare(no_effect,guard);require(no_effect_preview.preview().verified_no_file_effect&&no_effect_preview.preview().changes.empty(),"actual explicit no-effect preview differs");
+        auto no_effect_approved=typed_fixture_approve(no_effect_preview.preview());checkpoint=bridge.apply(std::move(no_effect_preview),no_effect_approved,guard,now);
+        require(checkpoint.outcome==host::Outcome::NoFileEffect&&checkpoint.current_generation==2&&engine.generation()==2&&engine.version_count()==count&&read_text(live,"keep-output")=="ordinary keep","real checkpoint version/generation changed");
+        host::PrivateViewPin view{typed_fixture_id('1'),typed_fixture_id('2'),engine.generation(),{typed_fixture_id('3'),typed_fixture_digest("compat"),typed_fixture_digest("closure")},host::ViewMode::TypedLogical};
+        host::Request unbound{binding,typed_fixture_id('9'),engine.generation(),host::PublishView{view,typed_fixture_digest("sealed")}};refused([&]{static_cast<void>(bridge.prepare(unbound,guard));});
+        std::cout<<"PASS actual PreparedExisting delete + lost reply -> unknown -> authoritative inspect; no-effect ordinary checkpoint, unbound view held\n";
+    }
+    {
+        Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        auto current=binding;current.actor=typed_fixture_id('7');current.session=typed_fixture_id('8');current.lease=typed_fixture_id('9');++current.writer_epoch;
+        FixtureEngineOperationPort port(engine,current);host::Bridge bridge(port);auto found=bridge.inspect(current,deleted.request_id,guard);
+        require(found&&found->binding==binding&&found->journal_operation==deleted.journal_operation&&found->changes==deleted.changes,"actual reopened history projection differs or origin replaced");
+        auto old=bridge.inspect(current,written.request_id,guard);auto no_effect=bridge.inspect(current,checkpoint.request_id,guard);require(old&&old->changes==written.changes&&no_effect&&no_effect->outcome==host::Outcome::NoFileEffect,"reopened source/checkpoint receipt lost");
+        auto duplicate=host::Request{current,deleted.request_id,engine.generation(),host::TypedFile{host::TypedAction::Delete,"old-result",typed_fixture_digest("ordinary existing bytes"),{}}};refused([&]{static_cast<void>(bridge.prepare(duplicate,guard));});
+        auto wrong_scope=current;wrong_scope.subject_id=typed_fixture_id('f');refused([&]{static_cast<void>(bridge.inspect(wrong_scope,deleted.request_id,guard));});
+        auto versions=engine.version_count();host::Request undo{current,typed_fixture_id('1'),engine.generation(),host::Reverse{host::ReverseDirection::Undo,deleted.request_id,*deleted.journal_operation}};
+        auto undo_preview=bridge.prepare(undo,guard);require(!undo_preview.preview().changes.front().before&&undo_preview.preview().changes.front().after==deleted.changes.front().before,"actual reverse preview did not use saved exact before");
+        auto undo_approved=typed_fixture_approve(undo_preview.preview());reverted=bridge.apply(std::move(undo_preview),undo_approved,guard,now);
+        require(reverted.outcome==host::Outcome::Committed&&reverted.reverses==deleted.journal_operation&&reverted.binding==current&&engine.generation()==3&&read_text(live,"old-result")=="ordinary existing bytes"&&engine.version_count()==versions,"actual typed driver Undo failed");
+        host::Request redo{current,typed_fixture_id('2'),engine.generation(),host::Reverse{host::ReverseDirection::Redo,deleted.request_id,*deleted.journal_operation}};
+        auto redo_preview=bridge.prepare(redo,guard);auto redo_approved=typed_fixture_approve(redo_preview.preview());forward=bridge.apply(std::move(redo_preview),redo_approved,guard,now);
+        require(forward.outcome==host::Outcome::Committed&&forward.reverses==deleted.journal_operation&&engine.generation()==4&&!live.open("old-result")&&engine.version_count()==versions&&read_text(live,"keep-output")=="ordinary keep","actual typed driver Redo changed ordinary output/version content");
+        Db check(root.reopen_child("journal-storage"),true);require(check.scalar("SELECT count(*) FROM host_requests")==5&&check.scalar("SELECT count(*) FROM frames")==10&&read_sql_state(check).generation==4,"adapter second or duplicate durable operation");
+        std::cout<<"PASS reopen scoped exact origin/delta history + actual host Undo/Redo via same Bridge/journal; ordinary output untouched\n";
+    }
+    {
+        Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        auto current=binding;++current.writer_epoch;current.lease=typed_fixture_id('8');FixtureEngineOperationPort port(engine,current);host::Bridge bridge(port);
+        auto old=bridge.inspect(current,reverted.request_id,guard),next=bridge.inspect(current,forward.request_id,guard);
+        require(old&&next&&old->binding==reverted.binding&&old->reverses==reverted.reverses&&old->changes==reverted.changes&&next->changes==forward.changes&&next->reverses==forward.reverses,"actual reversal history projection changed after reopen");
+        auto blob=port.fixture_stage(typed_fixture_id('7'),"new authored file");host::Request create{current,typed_fixture_id('a'),engine.generation(),host::TypedFile{host::TypedAction::Create,"new-authored",{},blob}};
+        auto preview=bridge.prepare(create,guard);auto approve=typed_fixture_approve(preview.preview());auto receipt=bridge.apply(std::move(preview),approve,guard,now);
+        require(receipt.outcome==host::Outcome::Committed&&!receipt.changes.front().before&&read_text(live,"new-authored")=="new authored file"&&read_text(live,"keep-output")=="ordinary keep","explicit typed create failed or output changed");
+        std::cout<<"PASS reversal origin and immutable refs survive restart; explicit typed create separate from ordinary results\n";
+    }
+}
 HostRequest fixture_host_request(char key,U64 base){
     HostRequest h;h.request_id=std::string(32,key);h.request_digest=sha256_bytes(std::string("exact host input ")+key);h.review_id=std::string(32,'e');
     h.workspace=std::string(32,'1');h.subject_kind="study";h.subject=std::string(32,'2');h.actor=std::string(32,'3');h.task=std::string(32,'4');
@@ -3823,6 +3958,13 @@ int main(int argc, char** argv) {
 #endif
         }
         if(argc==2 && std::string_view(argv[1])=="--fs-capability-only") {run_fs_capability();return 0;}
+        if(argc==2 && std::string_view(argv[1])=="--typed-host-driver-sqlite") {
+#ifdef WTE_WITH_SQLITE
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_typed_host_driver_case();return 0;
+#else
+            std::cerr<<"SQLite journal not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--host-reversal-sqlite") {
 #ifdef WTE_WITH_SQLITE
             std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_reversal_joint_case();sqlite_host_reversal_conflict_case(false,false);sqlite_host_reversal_conflict_case(true,false);sqlite_host_reversal_conflict_case(false,true);sqlite_host_reversal_existing_case();sqlite_host_reversal_fault_case();return 0;
@@ -3868,7 +4010,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--typed-host-driver-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;

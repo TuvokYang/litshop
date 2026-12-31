@@ -133,7 +133,7 @@ inline bool valid(const Preview& p){
     if(std::holds_alternative<Reverse>(p.request.intent)&&p.changes.empty())return false;
     return true;
 }
-enum class Outcome {Committed,NoFileEffect,Denied,Conflict,RecoveryRequired,TransportUnknown,PreparedPending};
+enum class Outcome {Committed,NoFileEffect,Denied,Conflict,RecoveryRequired,TransportUnknown,PreparedPending,StorageBlocked,PrepareFailed};
 struct Receipt {
     Binding binding;Id request_id;Outcome outcome;U64 base_generation{};std::optional<U64> current_generation;
     // Native journal sequence/operation identity, not an adapter-assigned ID.
@@ -152,7 +152,7 @@ inline bool matches(const Preview& preview,const Receipt& receipt){
     if(receipt.outcome==Outcome::NoFileEffect)return preview.verified_no_file_effect&&receipt.current_generation==receipt.base_generation&&receipt.changes.empty()&&!receipt.dependency&&!receipt.reverses&&(!receipt.journal_operation||*receipt.journal_operation);
     // Pending/conflict status may have an actual authority operation ID but
     // cannot present uncommitted changes as successful published history.
-    return (receipt.outcome==Outcome::Denied||receipt.outcome==Outcome::Conflict||receipt.outcome==Outcome::RecoveryRequired)&&
+    return (receipt.outcome==Outcome::Denied||receipt.outcome==Outcome::Conflict||receipt.outcome==Outcome::RecoveryRequired||receipt.outcome==Outcome::StorageBlocked||receipt.outcome==Outcome::PrepareFailed)&&
         (!receipt.current_generation||*receipt.current_generation>=receipt.base_generation)&&receipt.changes.empty()&&!receipt.dependency&&!receipt.reverses&&(!receipt.journal_operation||*receipt.journal_operation);
 }
 inline bool valid_history_receipt(const Receipt& r){
@@ -162,7 +162,7 @@ inline bool valid_history_receipt(const Receipt& r){
         r.current_generation==r.base_generation+1&&(!r.reverses||(*r.reverses>0&&r.reverses!=r.journal_operation));
     if(r.outcome==Outcome::PreparedPending)return r.journal_operation&&r.changes.empty()&&!r.dependency&&!r.reverses&&r.current_generation==r.base_generation;
     if(r.outcome==Outcome::NoFileEffect)return r.changes.empty()&&!r.dependency&&!r.reverses&&r.current_generation==r.base_generation;
-    return (r.outcome==Outcome::Denied||r.outcome==Outcome::Conflict||r.outcome==Outcome::RecoveryRequired)&&r.changes.empty()&&!r.dependency&&!r.reverses&&
+    return (r.outcome==Outcome::Denied||r.outcome==Outcome::Conflict||r.outcome==Outcome::RecoveryRequired||r.outcome==Outcome::StorageBlocked||r.outcome==Outcome::PrepareFailed)&&r.changes.empty()&&!r.dependency&&!r.reverses&&
         (!r.current_generation||*r.current_generation>=r.base_generation);
 }
 struct Approval {Binding binding;Id request_id,review_id;Digest exact_review_digest;U64 deadline_tick{};bool allowed=false;};

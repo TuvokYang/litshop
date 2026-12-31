@@ -349,3 +349,5 @@ Linux OverlayFS/FICLONE、macOS APFS clone/VM、Windows NTFS/ReFS/ProjFS 与卷�
 实际同一 SQLite operation journal 的 host request 唯一身份/lookup/恢复入口 `./wte_fixture --host-requests-sqlite`；原有 PREPARED/terminal 原子 frame 扩展、选定依赖前后 closure digest、请求幂等与丢响应查找均限研究夹具。当时无实际生产 sidecar/IPC 或 host-bound reversal（下一阶段已在同一研究 journal 完成 reversal proof），详见 [Host operation adapter](HOST_OPERATION_ADAPTER.md#5-后续实际宿主请求身份同一-enginesqlite-frame-验证)。
 
 宿主审查绑定的 Undo/Redo、schema2 原操作 lineage、selected dependency revision ABA 与 crash replay 新入口 `./wte_fixture --host-reversal-sqlite`，仍独立研究，非生产集成；见 [Host operation adapter §6](HOST_OPERATION_ADAPTER.md#6-host-bound-undoredo实际原日志后续阶段)。
+
+真实本地 typed Bridge → WTE Engine/SQLite 驱动入口 `./wte_fixture --typed-host-driver-sqlite`，已验证普通相对文件 edit/delete/create、精确 Undo/Redo、authority inspect、丢回执与重开。仍是研究 fixture（sealed private view/依赖 manifest projection 暂未连接、非生产 IPC/MXC）；见 [Host adapter §7](HOST_OPERATION_ADAPTER.md#7-研究型本地-typed-driver-已实际连接-bridge-与-enginesqlite)。
