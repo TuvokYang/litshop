@@ -8,10 +8,10 @@ test('composer counters retain unknowns, actual reported zero, and archival prov
  assert.equal(composerStatistics({rounds:0,toolCalls:0,currentTps:0},undefined,undefined).text,'轮次 0 · 工具 0 · 速度 0.00 TPS');
  assert.equal(composerStatistics({averageTps:52.34,peakTps:67},undefined,undefined).text,'轮次 — · 工具 — · 速度 — TPS');
  const archive={coverage:'observed_only',linkedPhysicalTurns:3,distinctObservedToolCalls:8,averageWallTps:98.2};
- assert.equal(composerStatistics(undefined,archive,undefined).text,'记录轮次 3 · 工具 8 · 速度 — TPS');
+ assert.equal(composerStatistics(undefined,archive,undefined).text,'轮次 3 · 工具 8 · 速度 — TPS');
  assert.match(composerStatistics(undefined,archive,undefined).detail,/非实时总量/);
- assert.equal(composerStatistics(undefined,undefined,{availability:'available',totalTurns:4,hasMore:false}).text,'记录轮次 4 · 工具 — · 速度 — TPS');
- assert.equal(composerStatistics(undefined,undefined,{availability:'available',totalTurns:4,hasMore:true}).text,'记录轮次 — · 工具 — · 速度 — TPS');
+ assert.equal(composerStatistics(undefined,undefined,{availability:'available',totalTurns:4,hasMore:false}).text,'轮次 4 · 工具 — · 速度 — TPS');
+ assert.equal(composerStatistics(undefined,undefined,{availability:'available',totalTurns:4,hasMore:true}).text,'轮次 — · 工具 — · 速度 — TPS');
  assert.equal(composerStatistics(undefined,undefined,{availability:'missing',totalTurns:0}).text,'轮次 — · 工具 — · 速度 — TPS');
 });
 test('read-only layout does not require or accept live provider/policy capabilities',()=>{
