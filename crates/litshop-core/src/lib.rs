@@ -1046,15 +1046,20 @@ impl Library {
     }
 
     pub fn import_lit(&mut self, path: &Path) -> Result<String> {
-        self.import_lit_checked(path, None)
+        self.import_lit_checked(path, None, &mut || Ok(()))
+    }
+    /// Cancellable during private staging, never after publication begins.
+    pub fn import_lit_with_cancel(&mut self, path: &Path, mut check: impl FnMut() -> Result<()>) -> Result<String> {
+        self.import_lit_checked(path, None, &mut check)
     }
     /// Verify and import a package only if its authenticated/expected unit identity agrees.
     /// The expected ID must come from the caller's trusted commit or transport metadata.
     pub fn import_lit_expected(&mut self, path: &Path, expected_id: &str) -> Result<String> {
         validate_id(expected_id)?;
-        self.import_lit_checked(path, Some(expected_id))
+        self.import_lit_checked(path, Some(expected_id), &mut || Ok(()))
     }
-    fn import_lit_checked(&mut self, path: &Path, expected_id: Option<&str>) -> Result<String> {
+    fn import_lit_checked(&mut self, path: &Path, expected_id: Option<&str>, check: &mut dyn FnMut() -> Result<()>) -> Result<String> {
+        check()?;
         let stage = Stage::new(&self.root)?;
         let mut source = File::open(path)?;
         let mut magic = [0u8; 4];
@@ -1068,7 +1073,9 @@ impl Library {
         let mut total = 0u64;
         let mut seen = BTreeSet::new();
         let mut actual_files = BTreeSet::new();
+        let mut buf = [0u8; 64 * 1024];
         for idx in 0..zip.len() {
+            check()?;
             let mut entry = zip.by_index(idx)?;
             let raw = entry.name().to_string();
             let is_dir = entry.is_dir();
@@ -1110,7 +1117,18 @@ impl Library {
             fs::create_dir_all(dest.parent().unwrap())?;
             let mut file = create_new(&dest)?;
             let limit = entry.size();
-            let copied = io::copy(&mut (&mut entry).take(limit.saturating_add(1)), &mut file)?;
+            let mut bounded = (&mut entry).take(limit.saturating_add(1));
+            let mut copied = 0u64;
+            loop {
+                check()?;
+                let n = match bounded.read(&mut buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if n == 0 { break; }
+                file.write_all(&buf[..n])?;
+                copied += n as u64;
+            }
             ensure!(copied == limit, "archive entry size mismatch");
             file.sync_all()?;
             actual_files.insert(rel.to_owned());
@@ -1133,6 +1151,7 @@ impl Library {
             actual_files == expected,
             "package contains undeclared or missing files"
         );
+        check()?; // last cancellation boundary, before any unit/index mutation
         self.install_stage(stage, latest, inventory)
     }
 

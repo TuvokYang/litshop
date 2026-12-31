@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone)]
 pub(crate) struct DialogSpec {
     title: SharedString,
+    icon: &'static str,
     width: f32,
     height: f32,
     min_width: f32,
@@ -24,11 +25,16 @@ impl DialogSpec {
     pub(crate) fn new(title: impl Into<SharedString>, width: f32, height: f32) -> Self {
         Self {
             title: title.into(),
+            icon: "app-mark",
             width,
             height,
             min_width: width.min(440.),
             min_height: height.min(320.),
         }
+    }
+    pub(crate) fn icon(mut self, icon: &'static str) -> Self {
+        self.icon = icon;
+        self
     }
     pub(crate) fn min_size(mut self, width: f32, height: f32) -> Self {
         self.min_width = width;
@@ -324,9 +330,23 @@ pub(crate) fn focus_active(window: &Window, cx: &mut App) -> bool {
     true
 }
 
+/// Restore the exact owner *before* destroying its owned HWND. Windows
+/// otherwise chooses a different active window while its owner is disabled.
+/// The registry/shield stays alive until actual child closure.
+pub(crate) fn prepare_child_close(window: &Window, cx: &mut App) -> bool {
+    let child = id(window);
+    let binding = cx.try_global::<Registry>().and_then(|r| r.entries.values()
+        .find(|e| e.child.is_some_and(|h| handle_id(h) == child)).map(|e| e.binding));
+    let Some(binding) = binding else { return true; };
+    cx.global_mut::<Registry>().entries.get_mut(&binding.parent)
+        .filter(|e| e.binding == binding)
+        .is_none_or(|e| e.native.prepare_child_close(window))
+}
+
 struct Frame<D: Render + 'static> {
     binding: Binding,
     title: SharedString,
+    icon: &'static str,
     body: Entity<D>,
 }
 impl<D: Render + 'static> Render for Frame<D> {
@@ -339,9 +359,10 @@ impl<D: Render + 'static> Render for Frame<D> {
             .size_full()
             .flex()
             .flex_col()
-            .child(crate::window_chrome::standalone_header(
+            .child(crate::window_chrome::standalone_header_with_icon(
                 window,
                 self.title.clone(),
+                self.icon,
                 false,
                 false,
             ))
@@ -424,6 +445,7 @@ pub(crate) fn open<T: 'static, D: Render + 'static>(
     };
     let display = parent.display(cx).map(|d| d.id());
     let title = spec.title.clone();
+    let icon = spec.icon;
     let bounds = Bounds::centered(display, size(px(spec.width), px(spec.height)), cx);
     let child_result = cx.open_window(
         WindowOptions {
@@ -446,6 +468,7 @@ pub(crate) fn open<T: 'static, D: Render + 'static>(
             let frame = cx.new(|_| Frame {
                 binding,
                 title,
+                icon,
                 body,
             });
             cx.new(|cx| Root::new(frame, window, cx))
@@ -633,6 +656,7 @@ mod native {
         pub(super) fn bind(&mut self, _: &Window) -> Result<()> {
             Ok(())
         }
+        pub(super) fn prepare_child_close(&mut self, _: &Window) -> bool { true }
         pub(super) fn release(&mut self, _restore_focus: bool) -> Option<FocusReturn> {
             None
         }
@@ -654,6 +678,8 @@ mod native {
     unsafe extern "system" {
         fn IsWindow(hwnd: Hwnd) -> i32;
         fn IsWindowEnabled(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn SetActiveWindow(hwnd: Hwnd) -> Hwnd;
         fn EnableWindow(hwnd: Hwnd, enabled: i32) -> i32;
         fn GetForegroundWindow() -> Hwnd;
         fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
@@ -802,6 +828,38 @@ mod native {
                 "native dialog could not disable its owner"
             );
             Ok(())
+        }
+    }
+    impl Owner {
+        pub(super) fn prepare_child_close(&mut self, dialog: &Window) -> bool {
+            if !self.current() || hwnd(dialog).ok() != Some(self.child)
+                || identity(self.child).is_err()
+                || unsafe { GetWindow(self.child, GW_OWNER) } != self.parent
+            {
+                return false;
+            }
+            if self.restore_enabled {
+                // Re-enable while both HWNDs still exist. Never minimize,
+                // change maximized placement, or activate another window.
+                unsafe { EnableWindow(self.parent, 1); }
+                if !self.current() || unsafe { IsWindowEnabled(self.parent) } == 0 {
+                    eprintln!("litshop: cannot restore modal owner before close");
+                    return false;
+                }
+                self.restore_enabled = false;
+            }
+            // If the closing child still owns the foreground, activate its
+            // exact enabled parent while both are live. GPUI's WM_ACTIVATE
+            // handler dispatches asynchronously. Do not call activate_window
+            // (which also reapplies window placement and simulates Alt).
+            if self.current()
+                && unsafe { GetForegroundWindow() } == self.child
+                && unsafe { IsWindowEnabled(self.parent) } != 0
+                && unsafe { IsIconic(self.parent) } == 0
+            {
+                unsafe { SetActiveWindow(self.parent); }
+            }
+            true
         }
     }
     pub(super) struct FocusReturn {

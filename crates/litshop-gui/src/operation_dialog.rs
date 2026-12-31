@@ -105,7 +105,7 @@ impl OperationDialog {
                 return false;
             }
             crate::file_picker::cancel(window);
-            true
+            owned_dialog::prepare_child_close(window, cx)
         });
         Self {
             owner,
@@ -123,12 +123,21 @@ impl OperationDialog {
         self.closing = true;
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let owner = self.owner.clone();
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let kind = self.kind;
         window.defer(cx, move |window, cx| {
+            if !owned_dialog::prepare_child_close(window, cx) {
+                // Native owner could not be restored; leave the child live.
+                // Its titlebar close callback can retry owner restoration.
+                window.refresh();
+                return;
+            }
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             if owner.update_entity(cx, |this, _| {
                 this.desktop.close_operation_for_review
-                    && this.desktop.pending_operation == Some(OperationKind::SyncReview)
-                    && this.services.sync_review_open
+                    && (kind == OperationKind::Profiles
+                        || (this.desktop.pending_operation == Some(OperationKind::SyncReview)
+                            && this.services.sync_review_open))
             }).unwrap_or(false) {
                 owner.return_active_child_focus(window, cx);
             }
@@ -194,6 +203,8 @@ impl Workbench {
             !self.pending_native_review() && self.research_writes.is_empty(),
             crate::i18n::text("operation.review-first")
         );
+        anyhow::ensure!(kind != OperationKind::Profiles || !self.profiles.transfer_active(),
+            crate::i18n::text("library.transfer.applying"));
         self.clear_operation_feedback();
         self.desktop.operation_serial = self.desktop.operation_serial.wrapping_add(1);
         let serial = self.desktop.operation_serial;
@@ -204,7 +215,11 @@ impl Workbench {
                 Some((self.filter_input.clone(), self.query_tags.clone()));
         }
         self.set_operation_flag(kind, true);
-        let (width, height) = kind.dimensions();
+        let (width, height) = if kind == OperationKind::Profiles && self.profiles.has_transfer_review() {
+            (700., crate::profiles_ui::LOCATION_REVIEW_HEIGHT)
+        } else {
+            kind.dimensions()
+        };
         let spec = DialogSpec::new(kind.title(), width, height)
             .min_size(width.min(460.), height.min(340.));
         let opened = owned_dialog::open(window, cx, spec, move |owner, window, cx| {
@@ -323,10 +338,11 @@ impl Workbench {
             self.profiles.cancel_transfer_review();
         }
         if kind==OperationKind::SyncReview { self.discard_sync_modal_review(); }
+        let preserve_feedback = kind == OperationKind::Profiles && self.desktop.close_operation_for_review;
         self.desktop.close_operation_for_review = false;
         self.set_operation_flag(kind, false);
         self.desktop.operation = None;
-        self.clear_operation_feedback();
+        if !preserve_feedback { self.clear_operation_feedback(); }
         self.picker_epoch = self.picker_epoch.wrapping_add(1);
         cx.notify();
     }
@@ -432,12 +448,15 @@ impl Workbench {
         if self.desktop.operation.is_some() {
             return;
         }
+        if self.desktop.pending_operation.is_none() && self.profiles.has_transfer_review() {
+            self.desktop.pending_operation = Some(OperationKind::Profiles);
+        }
         // Linux floating transients select the currently keyboard-focused
         // parent. The native child-close and FocusIn events may be separate.
         // Keep the exact owner-bound Sync review pending until its own window
         // is active; never consume authorization or target another window.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if self.desktop.pending_operation == Some(OperationKind::SyncReview)
+        if matches!(self.desktop.pending_operation, Some(OperationKind::SyncReview | OperationKind::Profiles))
             && !cx.active_window().is_some_and(|h| h.window_id() == window.window_handle().window_id())
         {
             return;
@@ -450,14 +469,18 @@ impl Workbench {
                 || this.pending_native_review()
                 || !this.research_writes.is_empty()
             {
+                if kind == OperationKind::Profiles && this.profiles.has_transfer_review() {
+                    this.desktop.pending_operation = Some(kind);
+                }
                 return;
             }
+            if kind == OperationKind::Profiles && !this.profiles.has_transfer_review() { return; }
             if kind == OperationKind::Batch && this.batch_preview.is_none() {
                 return;
             }
             if kind==OperationKind::SyncReview && !this.services.sync_review_open{return;}
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            if kind == OperationKind::SyncReview
+            if matches!(kind, OperationKind::SyncReview | OperationKind::Profiles)
                 && !cx.active_window().is_some_and(|h| h.window_id() == window.window_handle().window_id())
             {
                 this.desktop.pending_operation = Some(kind);
@@ -484,6 +507,9 @@ impl Workbench {
                 this.open_operation(kind, window, cx)
             };
             if let Err(e) = result {
+                if kind == OperationKind::Profiles && this.profiles.has_transfer_review() {
+                    this.desktop.pending_operation = Some(kind);
+                }
                 this.report(Err(e), "");
             }
             cx.notify();
@@ -564,7 +590,7 @@ impl Workbench {
                         .p_3()
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .flex().flex_col()
                         .child(panel)
                         .into_any_element()
                 })
@@ -603,13 +629,13 @@ impl Workbench {
                     && !self.services.sync_review_open)
                     .then(|| self.render_operation_diagnostics(cx)),
             )
-            .children((kind!=OperationKind::SyncReview&&(self.job.is_some() || !self.status.is_empty())).then(|| self.render_operation_status(cx)))
+            .children((!matches!(kind, OperationKind::SyncReview | OperationKind::Profiles)&&(self.job.is_some() || !self.status.is_empty())).then(|| self.render_operation_status(cx)))
             .into_any_element()
     }
     /// Render the sole Core writer's actual progress in the operation that
     /// initiated (or currently owns) the user's attention. The parent banner
     /// is hidden while this window is active, so no duplicate progress panels.
-    fn render_operation_status(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    pub(super) fn render_operation_status(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let job = self.job.as_ref();
         let message = job
             .map(|job| job.last_progress.clone())

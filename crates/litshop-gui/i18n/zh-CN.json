@@ -3913,8 +3913,8 @@
     "full": "浏览文件/目录"
   },
   "package-path-cancel": {
-    "compact": "关闭",
-    "full": "关闭"
+    "compact": "取消",
+    "full": "取消"
   },
   "palette-excerpt": {
     "compact": "摘录",
@@ -9014,6 +9014,10 @@
     "compact": "附件",
     "full": "已提交附件"
   },
+  "package.dialog.background": {
+    "compact": "后台",
+    "full": "后台导入"
+  },
   "package.dialog.running": {
     "compact": "处理",
     "full": "正在处理"
@@ -9129,6 +9133,14 @@
   "library.transfer.path": {
     "compact": "目录",
     "full": "目标文献库绝对路径"
+  },
+  "library.transfer.apply": {
+    "compact": "应用",
+    "full": "应用"
+  },
+  "library.transfer.dismiss": {
+    "compact": "取消",
+    "full": "取消"
   },
   "library.transfer.select": {
     "compact": "选择",

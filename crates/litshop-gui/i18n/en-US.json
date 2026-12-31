@@ -3913,7 +3913,7 @@
     "full": "Browse for a file or folder"
   },
   "package-path-cancel": {
-    "compact": "Close",
+    "compact": "Cancel",
     "full": "Close the panel"
   },
   "palette-excerpt": {
@@ -9014,6 +9014,10 @@
     "compact": "Files",
     "full": "Committed attachments"
   },
+  "package.dialog.background": {
+    "compact": "Background",
+    "full": "Run in background"
+  },
   "package.dialog.running": {
     "compact": "Working",
     "full": "Working"
@@ -9129,6 +9133,14 @@
   "library.transfer.path": {
     "compact": "Target",
     "full": "Absolute library directory"
+  },
+  "library.transfer.apply": {
+    "compact": "Apply",
+    "full": "Apply"
+  },
+  "library.transfer.dismiss": {
+    "compact": "Cancel",
+    "full": "Cancel"
   },
   "library.transfer.select": {
     "compact": "Select",
