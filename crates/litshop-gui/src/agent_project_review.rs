@@ -479,7 +479,7 @@ mod tests{
         let dir=tempfile::tempdir()?;
         let mut profile=AgentProfile::new("Fixture".into(),dir.path().join("agent"))?;
         profile.research_access=ResearchAccess::Read;
-        let mut binding=LaunchReviewBinding{local_id:"public".into(),profile,mode:ResearchMode::NativeRead,
+        let mut binding=LaunchReviewBinding{independent_workspace:None,independent_context:None,local_id:"public".into(),profile,mode:ResearchMode::NativeRead,
             scope:ResearchScopeChoice::PublicOnly,project:None,workspace:false,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy(),public_search:Some(SearchProvider::Crossref),public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,
             context:ResearchContext::default(),test:false,history:None};
         let prepare=|binding:LaunchReviewBinding|GrantPreparation{binding,project_snapshot:None,library_root:dir.path().into(),host:None,mcp_manager:None}.prepare();
@@ -546,7 +546,7 @@ mod tests{
         profile.research_tools=Some(BTreeSet::from(["get_study_project".into(),"list_study_references".into(),"get_study_reference".into(),"get_item".into(),"add_item".into()]));
         // No library-host access for metadata-only; no whole-library permission.
         assert!(!profile.allow_library_scope);
-        let binding=LaunchReviewBinding{local_id:"1".into(),profile:profile.clone(),mode:ResearchMode::XmlRead,scope:ResearchScopeChoice::ProjectOnly,
+        let binding=LaunchReviewBinding{independent_workspace:None,independent_context:None,local_id:"1".into(),profile:profile.clone(),mode:ResearchMode::XmlRead,scope:ResearchScopeChoice::ProjectOnly,
             project:Some(ProjectBinding::from_snapshot(project.root(),&current)),workspace:false,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy(),public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,context:ResearchContext::default(),test:false,history:None};
         let meta=GrantPreparation{binding:binding.clone(),project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:None,mcp_manager:None}.prepare()?;
         let owner=meta.owner_project()?.unwrap();
@@ -593,7 +593,7 @@ mod tests{
         let mut profile=AgentProfile::new("fixture".into(),td.path().join("agent.exe"))?;
         profile.research_access=ResearchAccess::ReadWrite;
         profile.research_tools=Some(BTreeSet::from(["get_item".into(),litshop_plugins::acquisition_wire::SEARCH.into()]));
-        let binding=LaunchReviewBinding{local_id:"absent-fixture".into(),profile,mode:ResearchMode::NativeWrite,
+        let binding=LaunchReviewBinding{independent_workspace:None,independent_context:None,local_id:"absent-fixture".into(),profile,mode:ResearchMode::NativeWrite,
             scope:ResearchScopeChoice::Selected,project:Some(p.clone()),workspace:false,
             workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy(),
             public_search:Some(SearchProvider::Crossref),public_context:Some(p),mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,

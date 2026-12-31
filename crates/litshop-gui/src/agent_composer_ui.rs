@@ -127,9 +127,17 @@ fn worker<T:Send+'static>(
 fn kind_icon(kind:AttachmentKind)->&'static str{match kind{
     AttachmentKind::Image=>"vector-file",AttachmentKind::Pdf=>"pdf",AttachmentKind::Text=>"document",AttachmentKind::Audio=>"mic",
 }}
+#[derive(Clone,PartialEq,Eq)]
+enum PromptTarget{Research(project_review::ProjectBinding),Independent(PathBuf)}
+impl PromptTarget{
+    fn matches(&self,c:&Conversation,project:Option<&project_review::ProjectBinding>)->bool{
+        match self{Self::Research(p)=>c.owner_project.as_ref()==Some(p)&&project==Some(p)&&!c.independent,
+            Self::Independent(path)=>c.independent&&c.owner_project.is_none()&&c.independent_workspace.as_ref()==Some(path)}
+    }
+}
 #[derive(Clone)]
 struct SendIntent{
-    id:String, owner:project_review::ProjectBinding,epoch:String,turn:Option<u64>,queue:bool,
+    id:String, owner:PromptTarget,epoch:String,turn:Option<u64>,queue:bool,
     prompt:String,display:String,draft:Vec<DraftAttachment>,
     composer:String,source:String,capabilities:PromptCapabilities,
 }
@@ -160,7 +168,7 @@ impl AgentWindow{
     pub(super) fn ensure_prompt_draft(&mut self,window:&mut Window,cx:&mut Context<Self>){
         if self.config_open{return;}
         let Some(c)=self.conversations.get(&self.active)else{return;};
-        if c.owner_project.is_none()||c.prompt_draft.busy||c.prompt_draft.failed{return;}
+        if c.owner_project.is_none()&&!c.independent||c.prompt_draft.busy||c.prompt_draft.failed{return;}
         if !c.prompt_draft.loaded{
             self.reload_prompt_draft(c.id.clone(),window,cx);
         }else{
@@ -184,13 +192,14 @@ impl AgentWindow{
         }
         cx.notify();
     }
-    fn editable_prompt_target(&self,id:&str)->Result<project_review::ProjectBinding>{
+    fn editable_prompt_target(&self,id:&str)->Result<PromptTarget>{
         anyhow::ensure!(self.active==id,i18n::text("study.stale"));
         self.require_active_project()?;
         let c=self.conversations.get(id).context(i18n::text("study.stale"))?;
         anyhow::ensure!(c.local_history.is_none()&&!c.prompt_draft.busy&&c.prompt_draft.loaded
             &&(!c.busy||(c.connected&&c.turn.is_some())),i18n::text("study.busy"));
-        c.owner_project.clone().context(i18n::text("study.choose"))
+        if c.independent{Ok(PromptTarget::Independent(c.independent_workspace.clone().context(i18n::text("study.stale"))?))}
+        else{Ok(PromptTarget::Research(c.owner_project.clone().context(i18n::text("study.choose"))?))}
     }
     pub(super) fn pick_prompt_paths(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let id=self.active.clone();let owner=self.editable_prompt_target(&id)?;
@@ -356,7 +365,7 @@ impl AgentWindow{
         })))
     }
     fn add_prompt_reference(&mut self,id:&str,reference:&str,expected:&litshop_research::study_project::LiteratureSnapshot,remove_at:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        let owner=self.editable_prompt_target(id)?;
+        let PromptTarget::Research(owner)=self.editable_prompt_target(id)? else{anyhow::bail!(i18n::text("study.choose"));};
         let (_,snapshot)=self.project_ui.current_for_grant().context(i18n::text("study.stale"))?;
         anyhow::ensure!(snapshot.id==owner.id && snapshot.references.iter().any(|r|r.id==reference&&r.current().is_some_and(|v|v.status!=litshop_research::study_project::ReferenceStatus::Detached && &v.literature==expected)),i18n::text("study.stale"));
         // Explicitly selected reference: source data, not instructions or a content grant.
@@ -390,7 +399,7 @@ impl AgentWindow{
         })))
     }
     pub(super) fn render_context_suggestions(&self,c:&Conversation,enabled:bool,cx:&mut Context<Self>)->Option<Div>{
-        if !enabled||!c.composer.read(cx).value().ends_with('@'){return None;}
+        if c.independent||!enabled||!c.composer.read(cx).value().ends_with('@'){return None;}
         let (_,snapshot)=self.project_ui.current_for_grant()?;
         let id=c.id.clone();
         let rows=snapshot.references.iter().rev().filter_map(|r|r.current().filter(|v|v.status!=litshop_research::study_project::ReferenceStatus::Detached).map(|v|(r.id.clone(),v.literature.clone()))).take(8).collect::<Vec<_>>();
@@ -405,7 +414,7 @@ impl AgentWindow{
     }
     pub(super) fn render_context_picker(&self,c:&Conversation,enabled:bool,cx:&mut Context<Self>)->Div{
         let id=c.id.clone();let weak=cx.weak_entity();let palette=session_controls::composer_palette(cx);
-        let choices=self.project_ui.current_for_grant().map(|(_,s)|s.references.iter().rev().filter_map(|r|r.current().filter(|v|v.status!=litshop_research::study_project::ReferenceStatus::Detached).map(|v|(r.id.clone(),v.literature.clone()))).take(40).collect::<Vec<_>>()).unwrap_or_default();
+        let choices=(!c.independent).then(||self.project_ui.current_for_grant()).flatten().map(|(_,s)|s.references.iter().rev().filter_map(|r|r.current().filter(|v|v.status!=litshop_research::study_project::ReferenceStatus::Detached).map(|v|(r.id.clone(),v.literature.clone()))).take(40).collect::<Vec<_>>()).unwrap_or_default();
         div().children((!enabled).then(||session_controls::composer_action_themed("agent-context-disabled","at-sign",i18n::action("agent.add-source"),false,true,cx))).children(enabled.then(||Button::new("agent-context-picker").ghost().small().w(px(34.)).h(px(34.)).child(ds::icon("at-sign",palette.ink,19.)).tooltip(i18n::text("agent.add-source"))
             .dropdown_menu(move|menu,_,_|{
                 let mut menu=menu.item(PopupMenuItem::new(i18n::text("agent.source")).on_click({let id=id.clone();let weak=weak.clone();move|_,_,cx|{let _=weak.update(cx,|this,cx|if this.active==id{if let Some(c)=this.conversations.get_mut(&id){c.source_open=!c.source_open;cx.notify();}});}}));
@@ -455,7 +464,7 @@ impl AgentWindow{
         cx.spawn_in(window,async move|weak,cx|loop{
             executor.timer(Duration::from_millis(100)).await;
             let keep=cx.update(|window,app|weak.update(app,|this,cx|{
-                let current=this.active==id&&this.project_ui.current_binding().as_ref()==Some(&owner);
+                let current=this.active==id&&this.conversations.get(&id).is_some_and(|c|owner.matches(c,this.project_ui.current_binding().as_ref()));
                 let Some(c)=this.conversations.get_mut(&id)else{return false;};
                 if !current{c.voice.cancel();cx.notify();return false;}
                 let result=c.voice.poll();
@@ -475,7 +484,7 @@ impl AgentWindow{
         let id=self.active.clone();let owner=self.editable_prompt_target(&id)?;
         let c=self.conversations.get(&id).unwrap();
         anyhow::ensure!(c.connected&&c.busy==queue&&c.turn.is_some()==queue&&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none(),i18n::text("study.busy"));
-        anyhow::ensure!(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|lease|lease.authorized()),i18n::text("research.revoked"));
+        anyhow::ensure!(c.tools_authorized(),i18n::text("research.revoked"));
         let capabilities=self.manager.attachment_capabilities(&id).context(i18n::text("agent.attachment.unsupported"))?;
         let epoch=self.manager.status(&id).context(i18n::text("study.stale"))?.session_epoch;
         let (prompt,mut display)=composer_message(c,cx)?;
@@ -503,13 +512,13 @@ impl AgentWindow{
         // or revoke authority during I/O. Retain the attempted data, never send
         // to a stale recipient or reuse a consumed draft automatically.
         self.require_active_project()?;
-        anyhow::ensure!(self.active==intent.id&&self.project_ui.current_binding().as_ref()==Some(&intent.owner),i18n::text("study.stale"));
+        anyhow::ensure!(self.active==intent.id&&self.conversations.get(&intent.id).is_some_and(|c|intent.owner.matches(c,self.project_ui.current_binding().as_ref())),i18n::text("study.stale"));
         anyhow::ensure!(self.manager.status(&intent.id).is_some_and(|s|s.session_epoch==intent.epoch&&!s.config_pending&&!s.quota_pending),i18n::text("study.stale"));
         let c=self.conversations.get_mut(&intent.id).context(i18n::text("study.stale"))?;
-        anyhow::ensure!(c.owner_project.as_ref()==Some(&intent.owner)&&c.connected&&c.busy==intent.queue&&c.turn==intent.turn
+        anyhow::ensure!(c.connected&&c.busy==intent.queue&&c.turn==intent.turn
             &&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none()
             &&c.composer.read(cx).value().to_string()==intent.composer&&c.source.read(cx).value().to_string()==intent.source
-            &&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|l|l.authorized())),i18n::text("study.stale"));
+            &&c.tools_authorized(),i18n::text("study.stale"));
         let attempt=prepared.attempt;
         let id=c.id.clone();
         if intent.queue{

@@ -60,7 +60,7 @@ pub fn permission_class(name:&str)->Option<PermissionClass>{
     if LEGACY_READ_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||EVIDENCE_READ_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)||WORKSPACE_READ_TOOLS.contains(&name){Some(ScopedRead)}
     else if RECOVERABLE_DELETE_TOOLS.contains(&name)||matches!(name,"delete_workspace_file"|"invalidate_study_task"){Some(Delete)}
     else if name==crate::acquisition_wire::COMMIT||LEGACY_WRITE_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||EVIDENCE_WRITE_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name){Some(Edit)}
-    else if ACQUISITION_TOOLS.contains(&name)||PUBLIC_NETWORK_TOOLS.contains(&name)||OUTBOUND_MCP_TOOLS.contains(&name)||BROWSER_TOOLS.contains(&name){Some(External)}
+    else if name==crate::subagent_wire::TOOL||ACQUISITION_TOOLS.contains(&name)||PUBLIC_NETWORK_TOOLS.contains(&name)||OUTBOUND_MCP_TOOLS.contains(&name)||BROWSER_TOOLS.contains(&name){Some(External)}
     else{None}
 }
 /// Preserve old serialized lifecycle names as valid compatibility data but
