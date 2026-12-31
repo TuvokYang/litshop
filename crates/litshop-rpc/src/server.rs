@@ -578,5 +578,9 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
         };
         write_frame(&mut output, &reply(req.request_id, result))?;
     }
+    // On normal inherited-stdio EOF, report the actual cleanup result.
+    // Drop still attempts cancellation/reap on an unexpected transport
+    // error, but a failed synthetic close must not report clean exit.
+    if let Some(agent)=scope.synthetic_agent.as_mut(){agent.shutdown()?;}
     Ok(())
 }

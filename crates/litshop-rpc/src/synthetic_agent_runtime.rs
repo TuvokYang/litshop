@@ -167,7 +167,7 @@ impl SyntheticAgentRuntime{
             project_generation:self.fixture.project_snapshot.generation,profile_id:self.fixture.profile.id.clone(),profile_name:self.fixture.profile.name.clone(),
             phase:phase as i32,conversation_id:self.actor.as_ref().map(|a|a.id().to_owned()),session_epoch:epoch,runtime_revision:revision,active_turn:active,completed_turn:complete,
             history:self.history.clone(),active_user_text:self.user.as_ref().filter(|(turn,_)|Some(*turn)==active).map(|(_,text)|text.clone()),
-            active_agent_text:self.partial.as_ref().filter(|(turn,_)|Some(*turn)==active).map(|(_,text)|text.clone()),can_send:phase==SyntheticAgentPhase::Ready&&started<MAX_TURNS&&!archive_failed,
+            active_agent_text:self.partial.as_ref().filter(|(turn,text)|Some(*turn)==active&&!text.is_empty()).map(|(_,text)|text.clone()),can_send:phase==SyntheticAgentPhase::Ready&&started<MAX_TURNS&&!archive_failed,
             can_stop:phase==SyntheticAgentPhase::Running&&active.is_some(),history_truncated:self.history_truncated,archive_failed,worker_reaped:finished}
     }
     pub(crate) fn status(&mut self,req:SyntheticAgentStatusRequest)->Wire<SyntheticAgentStatus>{
@@ -200,7 +200,9 @@ impl SyntheticAgentRuntime{
                 let text=req.text.filter(|v|valid_text(v)).ok_or_else(invalid)?;
                 let actor=self.actor.as_ref().ok_or_else(unavailable)?;
                 let turn=actor.send(&self.sessions,text.clone(),true).map_err(|_|stale())?;
-                self.user=Some((turn,text));self.partial=Some((turn,String::new()));admitted=Some(turn);
+                // Do not project an empty response as received ACP text. Only a
+                // real SessionUpdate can populate partial.
+                self.user=Some((turn,text));self.partial=None;admitted=Some(turn);
             },
             SyntheticAgentOperation::Stop if req.text.is_none()&&old.can_stop=>{
                 let actor=self.actor.as_ref().ok_or_else(stale)?;
@@ -213,7 +215,7 @@ impl SyntheticAgentRuntime{
         }
         Ok(SyntheticAgentControlResult{accepted:true,admitted_turn:admitted})
     }
-    fn shutdown(&mut self)->Result<()>{
+    pub(crate) fn shutdown(&mut self)->Result<()>{
         let Some(actor)=self.actor.as_mut() else{return Ok(())};
         if actor.finished(){return Ok(())}
         actor.close(&self.sessions)?;
