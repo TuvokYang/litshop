@@ -7548,6 +7548,14 @@
     "compact": "Browse",
     "full": "Choose a working directory"
   },
+  "agent.independent.move-workspace": {
+    "compact": "Move",
+    "full": "Move the standalone workspace explicitly before filing this conversation into a research project."
+  },
+  "agent.independent.new": {
+    "compact": "New",
+    "full": "New standalone conversation"
+  },
   "agent.new-chat": {
     "compact": "New",
     "full": "New conversation"

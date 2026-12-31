@@ -7548,6 +7548,14 @@
     "compact": "浏览",
     "full": "选择工作目录"
   },
+  "agent.independent.move-workspace": {
+    "compact": "迁移",
+    "full": "独立对话的工作区需要先完成专门迁移，不能通过关联研究隐藏原工作区。"
+  },
+  "agent.independent.new": {
+    "compact": "新建",
+    "full": "新建独立对话"
+  },
   "agent.new-chat": {
     "compact": "新建",
     "full": "新建对话"

@@ -1095,7 +1095,7 @@ impl AgentWindow {
                 i18n::text("research.project.stale")
             );
             let (mode, scope, workspace) = grant_options(form)?;
-            let binding = LaunchReviewBinding {
+            let binding = LaunchReviewBinding {independent_workspace:None,independent_context:None,
                 local_id: format!("task-{}-r{}", id, revision),
                 profile: profile.clone(),
                 mode,
