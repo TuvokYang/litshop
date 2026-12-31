@@ -47,6 +47,7 @@ pub(crate) struct ProgressCapture {
     pub summary_source_revisions:BTreeMap<String,u64>,
     pub coordinator:Option<CoordinatorProgress>,
     pub coordinator_actors:Vec<CoordinatorActor>,
+    pub handoffs:Vec<HandoffProgressSummary>,
 }
 impl StudyScheduleBinding {
     pub(super) fn read_only_connection(&self)->Result<Connection>{
@@ -120,7 +121,7 @@ impl StudyScheduleBinding {
         let (events,events_discarded_through)=events.finish();
         let summary_source_revisions=projection.tasks.iter().filter_map(|(id,record)|
             record.summary.as_ref().map(|_|(id.clone(),record.summary_source_revision))).collect();
-        Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator:projection.coordinator.main.clone(),coordinator_actors})
+        Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator:projection.coordinator.main.clone(),coordinator_actors,handoffs:projection.handoff_progress_summaries()?})
     }
     /// Read exactly one selected completion event by its verified sequence.
     /// The general progress replay retained only a canonical fingerprint, not
@@ -155,6 +156,25 @@ impl StudyScheduleBinding {
             journal_sequence:index.sequence,committed_ms:time,report,
             duplicate_assistant_epoch:None,duplicate_assistant_turn:None,actual_timing:None,
         }))
+    }
+    /// Resolve just the immutable original payload, against the same
+    /// captured journal head and canonical payload fingerprint.
+    pub(crate) fn handoff_payload(&self,row:&HandoffProgressSummary,stamp:&(u64,String))->Result<HandoffSubmission>{
+        ensure!(row.sequence>0&&row.sequence<=stamp.0,"Handoff witness outside captured journal");
+        let mut connection=self.read_only_connection()?;
+        let tx=connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let head=read_head(&tx)?;
+        ensure!(head.seq==stamp.0&&head.digest==stamp.1,"Handoff journal head changed");
+        let (time,body,previous,digest):(u64,String,String,String)=tx.query_row(
+            "SELECT time,body,previous,digest FROM scheduler_events WHERE seq=?1 AND length(CAST(body AS BLOB))<=?2",
+            params![row.sequence,MAX_EVENT as u64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        ensure!(time==row.created_ms&&body.len()<=MAX_EVENT&&digest==hash(row.sequence,time,&previous,&body),"Handoff journal row changed");
+        let action:Action=serde_json::from_str(&body)?;
+        let Action::Handoff{operation:handoff::HandoffEvent::Enqueue{id,project_id,project_generation,submission,route}}=action else{
+            anyhow::bail!("Verified handoff source event unavailable")
+        };
+        ensure!(id==row.event_id&&project_id==row.project_id&&project_generation==row.project_generation&&row.matches_payload(&submission,&route)?,"Handoff source differs from captured record");
+        tx.commit()?;self.current()?;Ok(submission)
     }
     /// Lightweight publication fence against a newer committed journal head.
     /// The actual frozen rows were verified by capture_progress. A changed

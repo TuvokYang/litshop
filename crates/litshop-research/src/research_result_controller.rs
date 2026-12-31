@@ -198,7 +198,7 @@ mod controller_tests{
         let p=StudyProject::create(&dir.path().join("projects"),lib.root(),"Running research","")?;
         fs::create_dir(p.root().join("schedule"))?;
         let mut store=StudyStore::create(&p.root().join("schedule"),"Fixture","Research")?;
-        let task=store.add_task(TaskSpec{title:"Task".into(),prompt:"Reproduce".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(TaskSpec{prompt_config:None, title:"Task".into(),prompt:"Reproduce".into(),dependencies:vec![],parent_id:None})?;
         let rev=store.snapshot()?.tasks[0].revision;
         let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),rev)]))?.remove(0).run_id;
         store.mark_running(&task,&run)?;
@@ -219,7 +219,7 @@ mod controller_tests{
         let p=StudyProject::create(&dir.path().join("projects"),lib.root(),"Completed research","")?;
         fs::create_dir(p.root().join("schedule"))?;
         let mut store=StudyStore::create(&p.root().join("schedule"),"Fixture","Research")?;
-        let task=store.add_task(TaskSpec{title:"Task".into(),prompt:"Reproduce".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(TaskSpec{prompt_config:None, title:"Task".into(),prompt:"Reproduce".into(),dependencies:vec![],parent_id:None})?;
         let life=ArchiveLifetime::default();let guard=life.guard();
         assert!(ArchiveProject::inspect(lib.root(),p.root(),&guard).is_err());
         // A vanished/stale GUI must not cause scheduler recovery.

@@ -372,6 +372,7 @@ impl Client {
                 && (!caps.research_progress_coordinator_events||(caps.research_progress_events&&caps.research_coordinator_progress))
                 && (!caps.research_coordinator_history||(caps.research_coordinator_progress&&archive_base.is_some()))
                 && (!caps.research_task_history||(caps.research_progress&&archive_base.is_some()))
+                && (!caps.research_handoff_history||caps.research_progress)
                 && (if caps.research_progress {
                     caps.research_read&&options.research_base.is_some()
                         && uuid::Uuid::parse_str(&caps.research_progress_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.research_progress_session)
@@ -618,6 +619,70 @@ impl Client {
         }
         if position.turn_index>v.total_turns||v.next!=(position.turn_index<v.total_turns).then_some(position)
             ||v.next.is_some()&&v.chunks.len()!=limit as usize{return self.unexpected()}
+        Ok(v)
+    }
+    /// Read the same canonical bounded handoff event from either side.
+    /// Detail selection is explicit and exact, never a path or model grant.
+    pub fn read_handoff_history(&mut self,scope:ResearchProgressScope,participant_id:String,after_sequence:u64,limit:u32,event_id:Option<String>)->Result<HandoffHistoryPage>{
+        let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==s);
+        ensure!(self.capabilities().research_handoff_history&&id(&participant_id)&&(1..=32).contains(&limit)
+            &&event_id.as_ref().is_none_or(|v|id(v)&&after_sequence==0&&limit==1),"Handoff history unavailable or invalid");
+        let session=self.progress_session()?;
+        let reply=self.request(Method::ReadHandoffHistory(ReadHandoffHistory{progress_session:session,scope:Some(scope.clone()),participant_id:participant_id.clone(),after_sequence,limit,event_id:event_id.clone()}))?;
+        let Reply::HandoffHistoryPage(v)=reply else{return self.unexpected()};
+        if v.scope.as_ref()!=Some(&scope)||v.participant_id!=participant_id||v.rows.len()>limit as usize
+            ||event_id.is_some()&&v.rows.len()!=1||v.next_after_sequence.is_some()&&v.rows.len()!=limit as usize{return self.unexpected()}
+        let endpoint=|e:&ResearchHandoffEndpoint|{
+            id(&e.participant_id)&&e.revision>0&&match ResearchHandoffEndpointKind::try_from(e.kind){
+                Ok(ResearchHandoffEndpointKind::Task)=>e.session_epoch.is_none()&&e.attempt_id.as_ref().is_none_or(|s|id(s)),
+                Ok(ResearchHandoffEndpointKind::Coordinator)=>e.attempt_id.is_none()&&e.session_epoch.as_ref().is_some_and(|s|id(s)),
+                _=>false}
+        };
+        let mut prior=after_sequence;let mut seen=std::collections::BTreeSet::new();
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        for row in &v.rows{
+            let (Some(source),Some(target))=(&row.source,&row.target)else{return self.unexpected()};
+            let state=ResearchHandoffState::try_from(row.state);
+            let claimed=matches!(state,Ok(ResearchHandoffState::ApiClaimed|ResearchHandoffState::ApiAdmitted|ResearchHandoffState::ApiUncertain));
+            let admitted=matches!(state,Ok(ResearchHandoffState::ApiAdmitted));
+            let direction=if source.participant_id==participant_id{ResearchHandoffDirection::Outgoing}else if target.participant_id==participant_id{ResearchHandoffDirection::Incoming}else{return self.unexpected()};
+            if !id(&row.event_id)||!seen.insert(&row.event_id)||event_id.as_ref().is_some_and(|id|id!=&row.event_id)
+                ||row.project_generation==0||row.project_generation>scope.project_generation||row.sequence<=prior||row.revision<row.sequence||scope.schedule_revision.is_none_or(|head|row.revision>head)
+                ||!endpoint(source)||!endpoint(target)||source.participant_id==target.participant_id||row.direction!=direction as i32
+                ||ResearchHandoffKind::try_from(row.kind).is_err()||row.kind==ResearchHandoffKind::Unspecified as i32
+                ||state.is_err()||row.state==ResearchHandoffState::Unspecified as i32||row.summary.trim().is_empty()||row.summary.chars().count()>128||row.summary.chars().any(char::is_control)
+                ||guard.check_bytes(row.summary.as_bytes()).is_err()||row.created_ms==0||row.updated_ms<row.created_ms||row.attempts>3
+                ||row.reference_count>16||row.artifact_count>16||row.todo_count>32||claimed!=row.receive_attempt_id.is_some()||claimed!=row.receive_session_epoch.is_some()
+                ||row.receive_attempt_id.as_ref().is_some_and(|v|!id(v))||row.receive_session_epoch.as_ref().is_some_and(|v|!id(v))
+                ||admitted!=row.admitted_turn.is_some()||row.admitted_turn==Some(0)||event_id.is_some()!=row.detail.is_some(){return self.unexpected()}
+            if let Some(route)=&row.route{
+                let port=|v:&str|!v.is_empty()&&v.len()<=64&&v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
+                let kind=match ResearchSignalKind::try_from(route.schema_kind){
+                    Ok(ResearchSignalKind::ExperimentPlan)=>ResearchHandoffKind::ExperimentPlan,
+                    Ok(ResearchSignalKind::Result)=>ResearchHandoffKind::Result,Ok(ResearchSignalKind::Note)=>ResearchHandoffKind::Evidence,
+                    Ok(ResearchSignalKind::Verification|ResearchSignalKind::VerificationFailed|ResearchSignalKind::VerificationSupported|ResearchSignalKind::VerificationInconclusive)=>ResearchHandoffKind::Verification,
+                    _=>return self.unexpected(),
+                };
+                if kind as i32!=row.kind||!port(&route.output_port)||!port(&route.input_slot)||route.graph_revision==0||route.schema_version!=1||route.source_turn==0||!id(&route.source_session_epoch)
+                    ||!matches!(ResearchSignalProtocol::try_from(route.origin_protocol),Ok(ResearchSignalProtocol::Native|ResearchSignalProtocol::Xml))
+                    ||source.kind!=ResearchHandoffEndpointKind::Task as i32||source.attempt_id.is_none()||target.kind!=ResearchHandoffEndpointKind::Task as i32||target.attempt_id.is_some(){return self.unexpected()}
+            }
+            if let Some(detail)=&row.detail{
+                if detail.references.len()!=row.reference_count as usize||detail.artifacts.len()!=row.artifact_count as usize||detail.remaining_todo_ids.len()!=row.todo_count as usize
+                    ||detail.references.iter().any(|r|!id(&r.reference_id)||!id(&r.unit_id)||r.reference_generation==0||r.unit_revision==0
+                        ||ResearchHandoffReferenceStatus::try_from(r.status).is_err()||r.status==0||r.doi.as_ref().is_some_and(|d|d.len()>512||guard.check_bytes(d.as_bytes()).is_err())
+                        ||match r.locator.as_ref(){Some(research_handoff_reference::Locator::PdfPage(p))=>*p==0||*p>1_000_000,Some(research_handoff_reference::Locator::SectionTitle(t))=>t.trim().is_empty()||t.chars().count()>128||guard.check_bytes(t.as_bytes()).is_err(),None=>false})
+                    ||detail.artifacts.iter().any(|a|!(a.sha256.len()==64&&a.sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))||litshop_plugins::validate_workspace_relative_path(&a.relative_path).is_err())
+                    ||detail.remaining_todo_ids.iter().any(|id_|!id(id_))
+                    ||(row.kind==ResearchHandoffKind::Verification as i32)!=detail.verification.is_some()
+                    ||detail.verification.as_ref().is_some_and(|f|ResearchHandoffVerificationCategory::try_from(f.category).is_err()||f.category==0
+                        ||ResearchHandoffVerificationOutcome::try_from(f.outcome).is_err()||f.outcome==0||f.summary.trim().is_empty()||f.summary.chars().count()>128||guard.check_bytes(f.summary.as_bytes()).is_err()
+                        ||f.reference_ids.len()>16||f.artifact_paths.len()>16||f.reference_ids.iter().any(|r|!detail.references.iter().any(|v|v.reference_id==*r))
+                        ||f.artifact_paths.iter().any(|p|!detail.artifacts.iter().any(|v|v.relative_path==*p))){return self.unexpected()}
+            }
+            prior=row.sequence;
+        }
+        if v.next_after_sequence.is_some_and(|next|next!=prior||event_id.is_some()) {return self.unexpected()}
         Ok(v)
     }
     pub fn read_task_history(&mut self,scope:ResearchProgressScope,task_id:String,attempt_id:String,expected_claim_revision:u64,

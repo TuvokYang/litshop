@@ -3,6 +3,7 @@ use crate::design_system as ds;
 use gpui::{AnyElement, ClipboardItem, img};
 use litshop_pdf::publication::{
     EpubLinkTarget, EpubNavigation, EpubReader, LayoutBlock, LayoutKind, read_html_image, parse_markdown_layout,
+    HtmlReaderLayout,VerifiedHtmlPages,
 };
 use std::collections::BTreeMap;
 use sha2::{Digest,Sha256};
@@ -17,6 +18,8 @@ pub struct Publication {
     pub attachment_id: String,
     pub version: u64,
     pub sha256: String,
+    bytes:u64,
+    html_pages:Option<Arc<VerifiedHtmlPages>>,
     pub markdown: bool,
     markdown_ranges: Arc<Vec<(usize,usize)>>,
     markdown_raw:Arc<String>,
@@ -102,7 +105,9 @@ enum SearchLocator {
 }
 
 impl Publication {
+    pub(super) fn is_streamed(&self)->bool{self.html_pages.is_some()}
     pub fn current_fragment(&self) -> Option<String> {
+        if self.is_streamed(){return None;}
         if let Some((index, id)) = self.anchor_hint.as_ref() {
             if *index == self.offset && self.fragments.get(id) == Some(index) {
                 return Some(id.clone());
@@ -121,7 +126,7 @@ impl Publication {
             })
     }
     pub(super) fn assistant_source(&self)->Option<litshop_core::reader_assistant::ReaderAssistantSource>{
-        (!self.epub).then(||litshop_core::reader_assistant::ReaderAssistantSource{unit_id:self.unit_id.clone(),attachment_id:self.attachment_id.clone(),attachment_version:self.version,delta_id:None,sha256:self.sha256.clone()})
+        (!self.epub&&!self.is_streamed()).then(||litshop_core::reader_assistant::ReaderAssistantSource{unit_id:self.unit_id.clone(),attachment_id:self.attachment_id.clone(),attachment_version:self.version,delta_id:None,sha256:self.sha256.clone()})
     }
     pub(super) fn assistant_selection(&self,index:usize)->Option<crate::reader_assistant_selection::Selection>{
         use litshop_core::reader_assistant::ReaderAssistantAnchor;
@@ -170,6 +175,27 @@ impl Publication {
         key.validate_selection(text.get(range.clone()).context("Reader anchor is not a UTF-8 text range")?)?;
         self.assistant_selection=Some(BlockSelection{block:index,start:range.start,end:range.end,dragging:false});
         self.offset=index;self.anchor_hint=None;self.search_excerpt=None;Ok(())
+    }
+    fn install_html(mut self,layout:HtmlReaderLayout,page:u32,current:&dyn Fn()->bool)->Result<Self>{
+        match layout{
+            HtmlReaderLayout::Native(layout)=>{
+                anyhow::ensure!(page==1,"HTML native layout has one document section");
+                self.page=1;self.count=1;self.blocks=Arc::new(layout.blocks);self.fragments=Arc::new(layout.fragment_targets);Ok(self)
+            }
+            HtmlReaderLayout::Stream(pages)=>{
+                self.html_pages=Some(Arc::new(pages));self.load_stream_page(page,current)
+            }
+        }
+    }
+    fn load_stream_page(mut self,page:u32,current:&dyn Fn()->bool)->Result<Self>{
+        let pages=self.html_pages.as_ref().context("No verified HTML viewport")?;
+        anyhow::ensure!(pages.completion().source_sha256==self.sha256&&pages.completion().source_bytes==self.bytes,"HTML reader identity changed");
+        let view=pages.read_page(page,current)?;self.page=page;self.count=pages.page_count();
+        self.blocks=Arc::new(view.blocks);self.offset=0;
+        // Stream ordinals are never old native HTML anchors or globally
+        // unique fragments. Until that separate index exists, only exact
+        // attachment-level research links and page reading are allowed.
+        self.fragments=Arc::new(BTreeMap::new());self.assistant_selection=None;self.anchor_hint=None;self.search_excerpt=None;self.images.clear();Ok(self)
     }
     fn load(mut self, page: u32) -> Result<Self> {
         if self.markdown {
@@ -329,17 +355,17 @@ impl Workbench {
     ) -> Result<()> {
         let unit_id = self.selected_id()?;
         self.prepare_reader_open(&unit_id, &id, &format!("publication:{epub}"))?;
-        let (offset, fragment) = self
+        let (offset, fragment, prior_stream) = self
             .tabs
             .pending_location
             .as_ref()
             .and_then(|t| match &t.cursor {
                 reader_tabs::Cursor::Publication {
-                    offset, fragment, ..
-                } => Some((*offset, fragment.clone())),
+                    offset, fragment, streamed, ..
+                } => Some((*offset, fragment.clone(),*streamed)),
                 _ => None,
             })
-            .unwrap_or((0, None));
+            .unwrap_or((0, None,false));
         let (offset, fragment) = if expected.is_some() {
             (0, None)
         } else {
@@ -347,16 +373,21 @@ impl Workbench {
         };
         self.start_job(
             crate::i18n::text("reader-label.publication.parse-job"),
-            false,
-            move |lib, _| {
-                let path = lib.verified_attachment_path(&unit_id, &id)?;
-                let item = lib.load(&unit_id)?;
+            true,
+            move |lib, control| {
+                control.check()?;let item = lib.load(&unit_id)?;
                 let attachment = item
                     .attachments
                     .iter()
                     .find(|a| a.id == id)
                     .context("缺少出版物附件")?;
                 let version = attachment.version;
+                let markdown=!epub&&is_markdown(&attachment.media_type,&attachment.file_name);
+                let html=!epub&&!markdown&&crate::html_attachment::is_html(&attachment.media_type,&attachment.file_name);
+                let (path,html_layout)=if html{
+                    let result=lib.read_html_publication(&unit_id,&id,version,&attachment.sha256,attachment.size,&||!control.cancelled());
+                    control.check()?;let (path,layout)=result?;(path,Some(layout))
+                }else{(lib.verified_attachment_path(&unit_id,&id)?,None)};
                 match expected.as_ref() {
                     Some(SearchLocator::Epub {
                         version: target_version,
@@ -385,7 +416,7 @@ impl Workbench {
                     }
                     None => {}
                 }
-                let mut publication = Publication {
+                let publication = Publication {
                     path,
                     name,
                     page: 1,
@@ -395,7 +426,7 @@ impl Workbench {
                     attachment_id: id,
                     version,
                     sha256: attachment.sha256.clone(),
-                    markdown: !epub && is_markdown(&attachment.media_type,&attachment.file_name),
+                    bytes:attachment.size,html_pages:None,markdown,
                     markdown_ranges: Arc::new(vec![]),
                     markdown_raw:Arc::new(String::new()),
                     assistant_selection:None,
@@ -408,8 +439,16 @@ impl Workbench {
                     anchor_hint: None,
                     search_excerpt: None,
                     images: BTreeMap::new(),
+                };
+                let mut publication=match html_layout{
+                    Some(layout)=>{let result=publication.install_html(layout,chapter,&||!control.cancelled());control.check()?;result?},
+                    None=>publication.load(chapter)?,
+                };
+                control.check()?;anyhow::ensure!(!prior_stream||publication.is_streamed(),"HTML streaming reading location no longer available");
+                if publication.is_streamed(){
+                    anyhow::ensure!(expected.is_none()&&fragment.is_none()&&(prior_stream||(chapter==1&&offset==0)),"Existing HTML index/fragment is not a verified stream location; open the attachment directly");
                 }
-                .load(chapter)?;
+
                 if let Some(SearchLocator::Html {
                     block_index,
                     fragment,
@@ -488,11 +527,14 @@ impl Workbench {
         )?;
         self.start_job(
             crate::i18n::text("reader-label.publication.chapter-job"),
-            false,
-            move |lib, _| {
-                verify_publication(lib, &current)?;
-                Ok(jobs::Outcome {
-                    publication: Some(current.load(page)?),
+            true,
+            move |lib, control| {
+                let publication=if current.is_streamed(){
+                    anyhow::ensure!(lib.check_html_reader_binding(&current.unit_id,&current.attachment_id,current.version,&current.sha256,current.bytes)?==current.path,"HTML reader source binding changed");
+                    let result=current.load_stream_page(page,&||!control.cancelled());control.check()?;result?
+                }else{verify_publication(lib,&current)?;current.load(page)?};
+                control.check()?;Ok(jobs::Outcome {
+                    publication: Some(publication),
                     skip_refresh: true,
                     ..Default::default()
                 })
@@ -764,7 +806,8 @@ impl Workbench {
                 .flex_wrap()
                 .gap_1()
                 .children(b.runs.iter().enumerate().map(|(run_index, run)| {
-                    let mut text = div().child(run.text.chars().take(12000).collect::<String>());
+                    let display=if p.is_streamed(){run.text.clone()}else{run.text.chars().take(12000).collect::<String>()};
+                    let mut text = div().min_w_0().whitespace_normal().child(display);
                     if run.bold {
                         text = text.font_weight(gpui::FontWeight::BOLD)
                     }
@@ -827,12 +870,12 @@ impl Workbench {
         let next = p.page + 1;
         div().id("publication-reader").flex_1().min_w_0().h_full().overflow_y_scroll().p_4().flex().flex_col().gap_2()
            .child(heading(p.name.clone()))
-           .child(muted(crate::i18n::text(if p.markdown{"reader.assistant.markdown-layout"}else{"ui.publication-ui.offline-semantic-layout-of-headings-paragraphs-lists-link-markers-code-a"})))
+           .child(muted(crate::i18n::text(if p.markdown{"reader.assistant.markdown-layout"}else if p.is_streamed(){"reader.html-stream.layout"}else{"ui.publication-ui.offline-semantic-layout-of-headings-paragraphs-lists-link-markers-code-a"})))
            .child(div().flex().flex_wrap().gap_2()
               .child(button("close-pub",crate::i18n::action("close-pub")).on_click(cx.listener(|this,_,_,cx|{this.close_active_view();cx.notify();})))
-              .children((p.page>1).then(||button("prev-chapter",crate::i18n::action("prev-chapter")).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.publication_chapter(prev,cx){this.report(Err(e),"");}cx.notify();}))))
-              .child(muted(crate::i18n::format_text("dynamic.publication.chapter-block",&[("chapter",format!("{}",p.page)),("chapters",format!("{}",p.count)),("start",format!("{}",start)),("end",format!("{}",end)),("total",format!("{}",p.blocks.len()))])))
-              .children((p.page<p.count).then(||button("next-chapter",crate::i18n::action("next-chapter")).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.publication_chapter(next,cx){this.report(Err(e),"");}cx.notify();}))))
+              .children((p.page>1).then(||button("prev-chapter",crate::i18n::action(if p.is_streamed(){"reader-prev"}else{"prev-chapter"})).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.publication_chapter(prev,cx){this.report(Err(e),"");}cx.notify();}))))
+              .child(muted(if p.is_streamed(){crate::i18n::format_text("reader.html-stream.page",&[("page",p.page.to_string()),("pages",p.count.to_string())])}else{crate::i18n::format_text("dynamic.publication.chapter-block",&[("chapter",format!("{}",p.page)),("chapters",format!("{}",p.count)),("start",format!("{}",start)),("end",format!("{}",end)),("total",format!("{}",p.blocks.len()))])}))
+              .children((p.page<p.count).then(||button("next-chapter",crate::i18n::action(if p.is_streamed(){"reader-next"}else{"next-chapter"})).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.publication_chapter(next,cx){this.report(Err(e),"");}cx.notify();}))))
               .children((start>0).then(||button("prev-chunk",crate::i18n::action("prev-chunk")).on_click(cx.listener(move|this,_,_,cx|{if let Some(p)=this.publication.as_mut(){p.offset=start.saturating_sub(BLOCK_PAGE);p.assistant_selection=None;}cx.notify();}))))
               .children((end<p.blocks.len()).then(||button("next-chunk",crate::i18n::action("next-chunk")).on_click(cx.listener(move|this,_,_,cx|{if let Some(p)=this.publication.as_mut(){p.offset=end;p.assistant_selection=None;}cx.notify();}))))
               .children(p.assistant_source().map(|_|crate::design_system::action("publication-reader-assistant-history","list",crate::i18n::action("reader.assistant.history"),false).on_click(cx.listener(|this,_,_,cx|this.toggle_reader_assistant_history(cx)))))
@@ -867,7 +910,7 @@ impl Workbench {
         Publication{path,name:"paper.md".into(),page:1,count:1,epub:false,
             unit_id:"00000000-0000-4000-8000-000000000001".into(),
             attachment_id:"00000000-0000-4000-8000-000000000002".into(),
-            version,sha256,markdown:true,markdown_ranges:Arc::new(vec![]),markdown_raw:Arc::new(String::new()),
+            version,sha256,bytes:raw.len() as u64,html_pages:None,markdown:true,markdown_ranges:Arc::new(vec![]),markdown_raw:Arc::new(String::new()),
             assistant_selection:None,offset:0,blocks:Arc::new(vec![]),fragments:Arc::new(BTreeMap::new()),
             navigation:None,navigation_issue:None,navigation_visible:false,anchor_hint:None,search_excerpt:None,images:BTreeMap::new()}.load(1)
     }

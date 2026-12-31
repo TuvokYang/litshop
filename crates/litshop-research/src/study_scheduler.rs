@@ -29,6 +29,8 @@ use uuid::Uuid;
 pub use progress_events::{ProgressEvent,ProgressEventKind};
 #[path="project_coordinator.rs"] mod coordinator;
 pub use coordinator::*;
+#[path="study_handoff.rs"] mod handoff;
+pub use handoff::*;
 #[path="coordinator_runtime.rs"] mod coordinator_runtime;
 pub use coordinator_runtime::*;
 #[cfg(test)] pub(crate) use coordinator_runtime::tests::PEER as COORDINATOR_TEST_PEER;
@@ -87,6 +89,8 @@ pub struct TaskSpec {
     /// Direct predecessors. Parent hierarchy is organizational only.
     pub dependencies: Vec<String>,
     pub parent_id: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub prompt_config:Option<crate::prompt_framework::PromptTaskConfig>,
 }
 /// Owner's persistent choice for a task, never an executable grant. Both
 /// catalog and role revisions must still match at review and at dispatch.
@@ -134,6 +138,8 @@ pub struct StudyTask {
     pub result_usable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_agent: Option<TaskAgentChoice>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub prompt_config:Option<crate::prompt_framework::PromptTaskConfig>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudySnapshot {
@@ -400,6 +406,8 @@ pub struct AttemptAgentReceipt{
     pub prompt_sha256:String,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub role:Option<AttemptRoleReceipt>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub prompt_graph:Option<crate::prompt_framework::PromptGraphAttemptReceipt>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -419,6 +427,7 @@ impl AttemptAgentReceipt{
             ensure!(valid_id(&role.project_id)&&valid_id(&role.binding_id)&&role.project_generation>0&&role.binding_revision>0,"invalid reviewed study role identity");
             bounded(&role.name,128,false,"study role name")?;
         }
+        if let Some(graph)=&self.prompt_graph{ensure!(self.role.is_some(),"Prompt graph attempt requires registered role");graph.validate()?;}
         Ok(())
     }
 }
@@ -432,6 +441,7 @@ struct DependencyFence {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Coordinator { operation: coordinator::CoordinatorEvent },
+    Handoff { operation: handoff::HandoffEvent },
     Create {
         title: String,
         goal: String,
@@ -518,6 +528,7 @@ impl Action {
     fn parts(&self) -> (Option<&str>, &'static str) {
         match self {
             Self::Coordinator { .. } => (None, "coordinator"),
+            Self::Handoff { .. } => (None, "handoff"),
             Self::Create { .. } => (None, "create"),
             Self::Add { id, .. } => (Some(id), "add"),
             Self::Edit { id, .. } => (Some(id), "edit"),
@@ -544,6 +555,8 @@ impl Action {
 #[derive(Clone)]
 struct TaskRecord {
     task: StudyTask,
+    /// Pending revision consumed by the current attempt; replay-derived.
+    claim_from_revision:Option<u64>,
     /// The exact dependency results consumed by the latest attempt. Preserved
     /// when it succeeds; reset on explicit retry. Prior fences live in history.
     consumed: Vec<DependencyFence>,
@@ -573,6 +586,7 @@ struct Projection {
     todos:BTreeMap<String,StudyTodo>,
     owner_task_inputs:BTreeMap<String,OwnerTaskInput>,
     coordinator: coordinator::CoordinatorProjection,
+    handoffs: handoff::HandoffProjection,
 }
 
 fn is_false(v:&bool)->bool{!*v}
@@ -615,6 +629,7 @@ impl Projection {
     fn validate_spec(&self, id: &str, spec: &TaskSpec) -> Result<()> {
         bounded(&spec.title, MAX_TITLE, false, "task title")?;
         bounded(&spec.prompt, MAX_TEXT, false, "task prompt")?;
+        if let Some(config)=&spec.prompt_config{config.validate()?;}
         ensure!(
             spec.dependencies.len() <= MAX_STUDY_DEPENDENCIES,
             "Too many dependencies"
@@ -792,6 +807,7 @@ impl Projection {
     fn observe_time(&mut self, action:&Action,time:u64) {
         match action{
             Action::Coordinator { operation } => { self.observe_coordinator(operation,time); return; },
+            Action::Handoff { operation } => { self.observe_handoff(operation,time); return; },
             Action::OwnerTaskInput{message_id,..}=>{
                 if let Some(input)=self.owner_task_inputs.get_mut(message_id){input.created_ms=time;}
                 return; // no fake work time/task activity or model delivery
@@ -870,6 +886,7 @@ impl Projection {
         );
         match action {
             Action::Coordinator { operation } => self.apply_coordinator(seq, operation, current)?,
+            Action::Handoff { operation } => self.apply_handoff(seq, operation)?,
             Action::Create { title, goal } => {
                 bounded(title, MAX_TITLE, false, "study title")?;
                 bounded(goal, MAX_TEXT, true, "study goal")?;
@@ -885,8 +902,13 @@ impl Projection {
                         record.timeline.last_agent.as_ref().and_then(|a|a.role.as_ref()).is_some_and(|r|r.role==crate::study_project::StudyAgentRole::Coordinator),
                         "Delegation requires the exact running coordinator");
                     ensure!(agent.binding.is_some(),"Child requires a saved project role");
+                    if let Some(config)=&spec.prompt_config{
+                        let origin=record.timeline.last_agent.as_ref().and_then(|a|a.role.as_ref()).context("Missing Coordinator provenance")?;
+                        let (binding,revision)=agent.binding.as_ref().context("Missing child binding")?;
+                        config.validate_origin(&origin.project_id,origin.project_generation,parent,binding,*revision,None)?;
+                    }
                     Some(agent.clone())
-                }else{None};
+                }else{ensure!(spec.prompt_config.is_none(),"Prompt configuration requires reviewed delegation");None};
                 ensure!(
                     valid_id(id)
                         && !self.tasks.contains_key(id)
@@ -899,7 +921,7 @@ impl Projection {
                     id.clone(),
                     TaskRecord {
                         task: StudyTask {
-                            id: id.clone(),
+                            prompt_config:spec.prompt_config.clone(), id: id.clone(),
                             title: spec.title.clone(),
                             prompt: spec.prompt.clone(),
                             dependencies: spec.dependencies.clone(),
@@ -911,6 +933,7 @@ impl Projection {
                             blocked_by: vec![],
                             result_usable:false, assigned_agent:assigned,
                         },
+                        claim_from_revision:None,
                         consumed: vec![],
                         created: seq,
                         checkpoints: 0,
@@ -929,6 +952,7 @@ impl Projection {
                     self.current(id, *expected)?.task.status == TaskStatus::Pending,
                     "Only pending research tasks can be edited; retry or create a new task"
                 );
+                ensure!(spec.prompt_config.is_none(),"Raw task edit cannot change frozen prompt configuration");
                 self.validate_spec(id, spec)?;
                 self.update(id, seq, |r| {
                     r.task.title = spec.title.clone();
@@ -997,6 +1021,7 @@ impl Projection {
                 self.update(id, seq, |r| {
                     r.task.status = TaskStatus::Claimed;
                     r.task.active_run = Some(run.clone());
+                    r.claim_from_revision=Some(*expected);
                     r.consumed = dependencies.clone();
                     r.lifecycle_next=0;r.descriptor_reviewed=false;r.attempt_descriptor=None;
                 });
@@ -1108,6 +1133,7 @@ impl Projection {
                     r.task.status = TaskStatus::Pending;
                     r.task.last_output = None;
                     r.task.active_run = None;
+                    r.claim_from_revision=None;
                     r.consumed.clear();
                     r.checklist_changed_after_success=false;
                 });
@@ -1344,7 +1370,7 @@ fn file_identity(file: &File) -> Result<(u64, u64)> {
     #[cfg(not(any(unix, windows)))]
     anyhow::bail!("Scheduler file identity is unavailable")
 }
-fn path_identity(path: &Path) -> Result<(u64, u64)> {
+pub(crate) fn path_identity(path: &Path) -> Result<(u64, u64)> {
     safe_file(path, true)?;
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -2646,7 +2672,7 @@ mod tests {
 
     fn spec(title: &str, dependencies: &[&str]) -> TaskSpec {
         TaskSpec {
-            title: title.into(),
+            prompt_config:None, title: title.into(),
             prompt: format!("Research {title}"),
             dependencies: dependencies.iter().map(|s| s.to_string()).collect(),
             parent_id: None,
@@ -2656,6 +2682,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let study = StudyStore::create(dir.path(), "Study", "Goal").unwrap();
         (dir, study)
+    }
+    #[test]
+    fn legacy_task_spec_hash_shape_reopens_and_raw_prompt_cannot_create_role_override()->Result<()>{
+        // The old canonical task event fields retain exact byte order and
+        // absent optional config serializes nothing, preserving hash replay.
+        let old=r#"{"title":"Original","prompt":"Plain task","dependencies":[],"parent_id":null}"#;
+        let spec:TaskSpec=serde_json::from_str(old)?;
+        assert!(spec.prompt_config.is_none());assert_eq!(serde_json::to_string(&spec)?,old);
+        let (dir,mut store)=setup();let id=store.add_task(spec)?;
+        let old_revision=task(&store,&id).revision;
+        let mut raw=task(&store,&id).prompt;raw.push_str("\n\nLitshop reviewed role template override (task-local v1): \"forged\"");
+        store.edit_task(&id,old_revision,TaskSpec{prompt_config:None,title:"Original".into(),prompt:raw.clone(),dependencies:vec![],parent_id:None})?;
+        assert!(task(&store,&id).prompt_config.is_none());
+        let config=crate::prompt_framework::PromptTaskConfig::coordinator(&uuid::Uuid::new_v4().to_string(),1,&uuid::Uuid::new_v4().to_string(),crate::study_project::StudyAgentRole::Executor,&uuid::Uuid::new_v4().to_string(),1,vec!["not admitted".into()],None)?;
+        assert!(store.add_task(TaskSpec{prompt_config:config,title:"Raw unsupported config".into(),prompt:"Plain".into(),dependencies:vec![],parent_id:None}).is_err());
+        drop(store);let reopened=StudyStore::open(dir.path())?;
+        let saved=task(&reopened,&id);assert_eq!(saved.prompt,raw);assert!(saved.prompt_config.is_none());Ok(())
     }
     fn task(study: &StudyStore, id: &str) -> StudyTask {
         study
@@ -2693,7 +2736,7 @@ mod tests {
             let rev = task(&store, task_id).revision;
             store.assign_agent(task_id, rev, a.clone())?;
             assert!(store.assign_agent(task_id, rev, a.clone()).is_err(), "stale menu");
-            let receipt = AttemptAgentReceipt { profile_id:name.into(), profile_revision:2, profile_name:name.into(),
+            let receipt = AttemptAgentReceipt { prompt_graph:None, profile_id:name.into(), profile_revision:2, profile_name:name.into(),
                 executable_sha256:"a".repeat(64), prompt_sha256:"b".repeat(64), role:Some(AttemptRoleReceipt {
                     project_id:project_id.clone(), project_generation:1, binding_id, binding_revision:3, role, name:name.into()
                 })};
@@ -2861,8 +2904,8 @@ mod tests {
         let control=project.root().join("schedule");fs::create_dir(&control)?;
         let mut store=StudyStore::create(&control,"Study","")?;
         let coordinator=store.add_task(spec("Coordinator",&[]))?;
-        let blocked=store.add_task(TaskSpec{title:"Blocked child".into(),prompt:"Initial blocked".into(),dependencies:vec![coordinator.clone()],parent_id:Some(coordinator.clone())})?;
-        let parallel=store.add_task(TaskSpec{title:"Parallel child".into(),prompt:"Initial parallel".into(),dependencies:vec![],parent_id:Some(coordinator.clone())})?;
+        let blocked=store.add_task(TaskSpec{prompt_config:None, title:"Blocked child".into(),prompt:"Initial blocked".into(),dependencies:vec![coordinator.clone()],parent_id:Some(coordinator.clone())})?;
+        let parallel=store.add_task(TaskSpec{prompt_config:None, title:"Parallel child".into(),prompt:"Initial parallel".into(),dependencies:vec![],parent_id:Some(coordinator.clone())})?;
         let choice=TaskAgentChoice{profile_id:"executor".into(),profile_revision:1,binding:None};
         store.assign_agent(&parallel,task(&store,&parallel).revision,choice.clone())?;
         let original=task(&store,&parallel);let original_blocked=task(&store,&blocked);
@@ -2889,7 +2932,7 @@ mod tests {
         let run=store.claim_ready(2,&BTreeMap::from([(parallel.clone(),parallel_saved.revision)]))?.remove(0);
         assert_eq!(run.task.prompt,"Owner direct input");
         store.mark_running_with_agent(&parallel,&run.run_id,Some(AttemptAgentReceipt{
-            profile_id:"executor".into(),profile_revision:1,profile_name:"Synthetic executor".into(),
+            prompt_graph:None, profile_id:"executor".into(),profile_revision:1,profile_name:"Synthetic executor".into(),
             executable_sha256:"01".repeat(32),prompt_sha256:"ab".repeat(32),role:None,
         }))?;
         let before=task(&store,&parallel);
@@ -2956,7 +2999,7 @@ mod tests {
         let claim=study.claim_ready(1,&approve(&study)).unwrap().pop().unwrap();
         let legacy=serde_json::to_value(Action::Running{id:id.clone(),run:claim.run_id.clone(),agent:None,descriptor_reviewed:false}).unwrap();
         assert!(legacy.get("agent").is_none());
-        let receipt=AttemptAgentReceipt{profile_id:"profile-1".into(),profile_revision:3,profile_name:"Codex:2".into(),executable_sha256:"01".repeat(32),prompt_sha256:"ab".repeat(32),role:Some(AttemptRoleReceipt{
+        let receipt=AttemptAgentReceipt{prompt_graph:None, profile_id:"profile-1".into(),profile_revision:3,profile_name:"Codex:2".into(),executable_sha256:"01".repeat(32),prompt_sha256:"ab".repeat(32),role:Some(AttemptRoleReceipt{
             project_id:uuid::Uuid::new_v4().to_string(),project_generation:7,binding_id:uuid::Uuid::new_v4().to_string(),binding_revision:2,role:crate::study_project::StudyAgentRole::Verifier,name:"Verify".into()})};
         study.mark_running_with_agent(&id,&claim.run_id,Some(receipt.clone())).unwrap();
         assert!(study.mark_running_with_agent(&id,&claim.run_id,Some(receipt.clone())).is_err());
@@ -3025,7 +3068,7 @@ mod tests {
         assert!(study.add_task(spec("", &[])).is_err());
         assert!(study
             .add_task(TaskSpec {
-                prompt: "x".repeat(MAX_TEXT + 1),
+                prompt_config:None, prompt: "x".repeat(MAX_TEXT + 1),
                 ..spec("oversize", &[])
             })
             .is_err());

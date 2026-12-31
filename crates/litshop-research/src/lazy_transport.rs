@@ -58,6 +58,7 @@ fn public_description(name:&str)->String{
         "run_subagent"=>"Ask a temporary helper to independently examine a bounded problem and return its report.",
         "complete"=>"Submit the final task report.",
         "phase_report"=>"Record a progress report.",
+        "emit_signal"=>"Emit typed evidence through a declared output port.",
         "ask_question"=>"Ask a question and wait for an answer.",
         "call_reviewed_mcp_tool"=>"Call a selected MCP tool.",
         "read_reviewed_mcp_resource"=>"Read a selected MCP resource.",

@@ -1172,5 +1172,8 @@ pub use html_index::*;
 mod markdown_layout;
 pub use markdown_layout::*;
 
+mod html_semantic_stream;
+pub use html_semantic_stream::*;
+
 mod caption_index;
 pub use caption_index::*;

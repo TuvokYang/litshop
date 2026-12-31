@@ -2885,6 +2885,8 @@
     "compact": "Info",
     "full": "Verified installation SHA256 {digest}"
   },
+  "reader.html-stream.layout": {"compact": "Large HTML: verified static content, paged reading; scripts and legacy index anchors unavailable.", "full": "Large HTML: verified static content, paged reading; scripts and legacy index anchors unavailable."},
+  "reader.html-stream.page": {"compact": "Page {page} / {pages}", "full": "Page {page} / {pages}"},
   "dynamic.publication.chapter-block": {
     "compact": "Info",
     "full": "Chapter {chapter}/{chapters} · Blocks {start}–{end} / {total}"

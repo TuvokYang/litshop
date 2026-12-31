@@ -386,7 +386,7 @@ mod tests {
                 preferred: true,
             };
             let r = AttemptAgentReceipt {
-                profile_id: p.id.clone(),
+                prompt_graph:None, profile_id: p.id.clone(),
                 profile_revision: p.revision,
                 profile_name: p.name.clone(),
                 executable_sha256: "a".repeat(64),

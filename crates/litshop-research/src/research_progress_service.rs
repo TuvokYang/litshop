@@ -188,6 +188,15 @@ pub struct ProgressEventsPage {
     pub next_after_sequence:Option<u64>,
 }
 
+pub struct ResearchHandoffRow{
+    pub direction:crate::study_scheduler::HandoffDirection,
+    pub summary:crate::study_scheduler::HandoffProgressSummary,
+    pub payload:Option<crate::study_scheduler::HandoffSubmission>,
+}
+pub struct ResearchHandoffPage{
+    pub scope:ProgressScope,pub participant:String,pub rows:Vec<ResearchHandoffRow>,pub next_after_sequence:Option<u64>,
+}
+
 // Intentionally not serializable, not Debug, and not a filesystem grant.
 // A server must hold it under the already authenticated owner's context,
 // rather than reconstructing it from arbitrary RPC-supplied IDs or paths.
@@ -205,6 +214,7 @@ pub struct ResearchProgressView{
     task_history_attempts:Vec<ProgressAttempt>,
     task_history_archives:Option<(Option<TurnTelemetryStore>,Option<TurnTranscriptStore>)>,
     task_history:Option<crate::task_history::TaskHistory>,
+    handoffs:Vec<crate::study_scheduler::HandoffProgressSummary>,
 }
 
 fn no_schedule(project:&StudyProject)->Result<bool>{
@@ -321,11 +331,13 @@ impl ResearchProgressView{
             project_name:project_state.name.clone(),schedule_initialized:false,schedule_title:None,
             total_tasks:0,total_todos:0,total_attempts:0,task_progress:(0,0).into(),todo_progress:(0,0).into(),
             effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,
-        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None,coordinator_history:None,task_history_attempts:vec![],task_history_archives:None,task_history:None};
+        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None,coordinator_history:None,task_history_attempts:vec![],task_history_archives:None,task_history:None,handoffs:vec![]};
         if !absent{
             let binding=unavailable(StudyScheduleBinding::open(&project.root().join("schedule")))?;
-            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator,coordinator_actors}=unavailable(binding.capture_progress())?;
+            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator,coordinator_actors,handoffs}=unavailable(binding.capture_progress())?;
             view.events=events;view.events_discarded_through=events_discarded_through;
+            ensure!(handoffs.iter().all(|r|r.project_id==project_state.id&&r.project_generation<=project_state.generation),"Handoff journal scope mismatch");
+            view.handoffs=handoffs;
             ensure!(coordinator.as_ref().is_none_or(|m|m.project_id==project_state.id),"Coordinator journal scope mismatch");
             view.coordinator=coordinator;
             ensure!(current(),"Progress request cancelled");
@@ -453,6 +465,28 @@ impl ResearchProgressView{
         let page=unavailable(self.task_history.as_ref().context("Task history unavailable")?.page(cursor,limit))?;
         self.check_current(current)?;Ok(page)
     }
+    /// Owner-scoped side history, bounded metadata cards or exactly one
+    /// lazily selected original payload. No journal or ACP writer.
+    pub fn handoff_history(&self,scope:&ProgressScope,participant:&str,after:u64,limit:usize,event_id:Option<&str>,result_guard:&litshop_plugins::execution_result_guard::ResultGuard,current:&dyn Fn()->bool)->Result<ResearchHandoffPage>{
+        ensure!(scope==&self.header.scope&&uuid(participant)&&(1..=32).contains(&limit)&&event_id.is_none_or(|v|uuid(v)&&after==0&&limit==1),"Invalid handoff history view or selection");
+        self.check_current(current)?;
+        ensure!(self.tasks.iter().any(|t|t.id==participant)||self.coordinator.as_ref().is_some_and(|m|m.conversation_id==participant),"Unknown handoff participant");
+        let mut rows=self.handoffs.iter().filter(|r|r.sequence>after&&r.direction(participant).is_some()&&event_id.is_none_or(|id|r.event_id==id));
+        let mut result=Vec::new();
+        for summary in rows.by_ref().take(limit){
+            result_guard.check_json(&serde_json::to_value(summary)?)?;
+            let payload=if event_id.is_some(){
+                let (schedule,stamp)=self.schedule.as_ref().context("Handoff schedule unavailable")?;
+                let payload=unavailable(schedule.handoff_payload(summary,stamp))?;
+                result_guard.check_json(&serde_json::to_value(&payload)?)?;Some(payload)
+            }else{None};
+            result.push(ResearchHandoffRow{direction:summary.direction(participant).unwrap(),summary:summary.clone(),payload});
+        }
+        ensure!(event_id.is_none()||result.len()==1,"Handoff event not in participant's history");
+        let next_after_sequence=if rows.next().is_some(){result.last().map(|r|r.summary.sequence)}else{None};
+        self.check_current(current)?;
+        Ok(ResearchHandoffPage{scope:scope.clone(),participant:participant.into(),rows:result,next_after_sequence})
+    }
     pub fn header(&self,current:&dyn Fn()->bool)->Result<ProgressHeader>{
         self.check_current(current)?;Ok(self.header.clone())
     }
@@ -534,7 +568,7 @@ mod tests{
         ResearchProgressView::capture(p,&identity.id,identity.generation,&||true,||Ok((None,None)))
     }
     fn task_spec(title:&str,dep:Vec<String>,parent_id:Option<String>)->TaskSpec{
-        TaskSpec{title:title.into(),prompt:"NEVER_PROJECT_PROMPT".into(),dependencies:dep,parent_id}
+        TaskSpec{prompt_config:None, title:title.into(),prompt:"NEVER_PROJECT_PROMPT".into(),dependencies:dep,parent_id}
     }
     fn task_revision(s:&StudyStore,id:&str)->Result<u64>{
         Ok(s.snapshot()?.tasks.into_iter().find(|t|t.id==id).context("task missing")?.revision)
@@ -590,7 +624,7 @@ mod tests{
         let first=running(&mut s,&parent,None)?;
         s.finish(&parent,&first,TaskStatus::Failed,"NEVER_PROJECT_OUTPUT")?;
         s.retry(&parent,task_revision(&s,&parent)?,"owner reviewed retry")?;
-        let actual=AttemptAgentReceipt{profile_id:"fixture-profile".into(),profile_revision:3,profile_name:"Fixture Agent".into(),
+        let actual=AttemptAgentReceipt{prompt_graph:None, profile_id:"fixture-profile".into(),profile_revision:3,profile_name:"Fixture Agent".into(),
             executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
             role:Some(AttemptRoleReceipt{project_id:project.id.clone(),project_generation:project.generation,
                 binding_id:Uuid::new_v4().to_string(),binding_revision:2,role:StudyAgentRole::Coordinator,name:"Lead".into()})};
@@ -665,7 +699,7 @@ mod tests{
         let mut s=store(&p)?;
         let parent=s.add_task(task_spec("Parent",vec![],None))?;
         let other=s.add_task(task_spec("Another branch",vec![],None))?;
-        let agent=AttemptAgentReceipt{profile_id:lead,profile_revision:1,profile_name:"Lead profile".into(),
+        let agent=AttemptAgentReceipt{prompt_graph:None, profile_id:lead,profile_revision:1,profile_name:"Lead profile".into(),
             executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:Some(AttemptRoleReceipt{
                 project_id:project.id.clone(),project_generation:project.generation,binding_id:lead_binding.id.clone(),
                 binding_revision:lead_binding.revision,role:StudyAgentRole::Coordinator,name:lead_binding.name.clone(),
@@ -727,7 +761,7 @@ mod tests{
     fn persisted_turn_metrics_require_exact_attempt_profile_and_transcript_link()->Result<()>{
         let(tmp,p)=setup()?;let identity=p.snapshot()?;let mut s=store(&p)?;
         let task=s.add_task(task_spec("Metric",vec![],None))?;
-        let agent=AttemptAgentReceipt{profile_id:"fixture".into(),profile_revision:1,profile_name:"Fixture".into(),
+        let agent=AttemptAgentReceipt{prompt_graph:None, profile_id:"fixture".into(),profile_revision:1,profile_name:"Fixture".into(),
             executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:None};
         let run=running(&mut s,&task,Some(agent.clone()))?;
         let base=tmp.path().join("archive");fs::create_dir(&base)?;

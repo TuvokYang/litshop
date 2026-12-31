@@ -130,7 +130,7 @@ impl AcpNativeTools {
         // Old literature-only callers retain their exact behavior. Workspace
         // calls must explicitly pass the current turn guard into the typed
         // dispatcher (in particular after a blocking owner approval).
-        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::agent_profiles::RESULT_PROPOSAL_TOOLS.contains(&n)||crate::acquisition_wire::is_tool(n)||n==crate::execution_secret_wire::TOOL||crate::lifecycle_wire::is_tool(n)||n=="run_subagent")),
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::agent_profiles::RESULT_PROPOSAL_TOOLS.contains(&n)||crate::acquisition_wire::is_tool(n)||n==crate::execution_secret_wire::TOOL||crate::lifecycle_wire::is_tool(n)||n=="run_subagent"||n==crate::signal_wire::TOOL)),
             "Workspace, external and TODO tools require the guarded native dispatcher");
         Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
     }
@@ -149,6 +149,7 @@ impl AcpNativeTools {
         definitions: Vec<Value>,
         dispatch: impl Fn(&str, &Value, OwnedTurnGuard) -> Result<Value> + Send + Sync + 'static,
     ) -> Result<Self> {
+        ensure!(!definitions.iter().any(|d|d["name"]==crate::signal_wire::TOOL),"Signal tools require actual invocation receipts");
         Self::build(definitions,move|name,args,guard,_|dispatch(name,args,guard))
     }
     /// Requires the SessionManager-owned claimed logical permit; a direct
@@ -1230,6 +1231,7 @@ impl AcpClient {
                 if name==crate::execution_secret_wire::TOOL{crate::execution_secret_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,args).map_err(|_|native_research_denied())?;}
                 if crate::lifecycle_wire::is_tool(name){crate::lifecycle_wire::parse(name,args).map_err(|_|native_research_denied())?;}
+                if name==crate::signal_wire::TOOL{crate::signal_wire::parse(args).map_err(|_|native_research_denied())?;ensure!(self.session_setup.task_attempt.is_some(),"Signal tool needs exact task binding");}
                 if name==crate::subagent_wire::TOOL{
                     if self.session_setup.independent_workspace_id.is_none(){return Err(native_research_denied())}
                     crate::subagent_wire::parse(args).map_err(|_|native_research_denied())?;

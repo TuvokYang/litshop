@@ -170,7 +170,7 @@ mod tests {
         let control = project.root().join("schedule");
         fs::create_dir(&control)?;
         let mut store = StudyStore::create(&control, "Fixture plan", "Fixture goal")?;
-        let id = store.add_task(TaskSpec { title: "Evidence".into(), prompt: "PRIVATE_FIXTURE_PROMPT".into(), dependencies: vec![], parent_id: None })?;
+        let id = store.add_task(TaskSpec { prompt_config:None, title: "Evidence".into(), prompt: "PRIVATE_FIXTURE_PROMPT".into(), dependencies: vec![], parent_id: None })?;
         let task_revision = |s: &StudyStore| -> Result<u64> {
             s.snapshot()?.tasks.into_iter().find(|row| row.id == id).map(|row| row.revision).context("Fixture revision missing")
         };
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(role.profile_id, agent.id);
         assert!(pending.actual_attempt_agent.is_none());
         assert!(pending.committed_summary.is_none());
-        let different = store.add_task(TaskSpec { title: "Invalid binding pairing".into(), prompt: "Fixture".into(), dependencies: vec![], parent_id: None })?;
+        let different = store.add_task(TaskSpec { prompt_config:None, title: "Invalid binding pairing".into(), prompt: "Fixture".into(), dependencies: vec![], parent_id: None })?;
         let different_revision = store.snapshot()?.tasks.into_iter()
             .find(|row| row.id == different).context("Other task missing")?.revision;
         store.assign_agent(&different, different_revision, TaskAgentChoice {
@@ -201,7 +201,7 @@ mod tests {
         // Real journal transitions with an explicitly constructed synthetic
         // attempt receipt; no commercial Agent is represented as having run.
         let receipt = AttemptAgentReceipt {
-            profile_id: agent.id.clone(), profile_revision: agent.revision, profile_name: agent.name.clone(),
+            prompt_graph:None, profile_id: agent.id.clone(), profile_revision: agent.revision, profile_name: agent.name.clone(),
             executable_sha256: "a".repeat(64), prompt_sha256: "b".repeat(64),
             role: Some(AttemptRoleReceipt {
                 project_id: snapshot.id.clone(), project_generation: snapshot.generation,

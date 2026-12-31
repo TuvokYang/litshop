@@ -19,7 +19,7 @@ use std::{collections::{BTreeMap,BTreeSet},path::PathBuf,sync::Arc,time::Duratio
 
 const TOOL:&str="inspect_study_task_dependencies";
 fn spec(title:&str,dependencies:Vec<String>,parent_id:Option<String>)->TaskSpec {
-    TaskSpec{title:title.into(),prompt:"PRIVATE_SYNTHETIC_PROMPT".into(),dependencies,parent_id}
+    TaskSpec{prompt_config:None, title:title.into(),prompt:"PRIVATE_SYNTHETIC_PROMPT".into(),dependencies,parent_id}
 }
 fn complete(store:&mut StudyStore,id:&str)->Result<()> {
     let rev=store.snapshot()?.tasks.into_iter().find(|t|t.id==id).context("task")?.revision;

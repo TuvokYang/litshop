@@ -47,7 +47,7 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "add_study_task","update_study_task","invalidate_study_task",
     "list_study_reference_candidates","link_study_reference","replace_study_reference","search_research_results","read_research_result","link_research_result",
     "list_study_task_checkpoints","append_study_task_checkpoint","inspect_study_task_dependencies",
-    "complete","ask_question","phase_report","load","request_execution_secret","run_subagent",
+    "complete","ask_question","phase_report","load","request_execution_secret","run_subagent",crate::signal_wire::TOOL,
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) || crate::ptc_wire::is_name(name) }
 /// Launch-reviewed local disclosure policy shared by interactive cards and
@@ -61,7 +61,7 @@ pub fn session_read(name:&str)->bool{
     // included even when its operation is named "read".
     is_xml_research_tool(name)&&crate::agent_profiles::permission_class(name)==Some(crate::agent_profiles::PermissionClass::ScopedRead)
 }
-pub fn session_control(name:&str)->bool{matches!(name,"phase_report"|"complete"|"ask_question"|"request_execution_secret")}
+pub fn session_control(name:&str)->bool{matches!(name,"phase_report"|"complete"|"ask_question"|"request_execution_secret"|crate::signal_wire::TOOL)}
 
 
 
@@ -224,6 +224,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "search_public_literature"=>&["query","limit"],
         "request_execution_secret"=>&["name","purpose","variable"],
         crate::subagent_wire::TOOL=>&["candidate_id","instruction"],
+        crate::signal_wire::TOOL=>crate::signal_wire::KEYS,
         "call_reviewed_mcp_tool"=>&["selection_id","arguments"],
         "read_reviewed_mcp_resource"=>&["selection_id"],
         "list_selected_browser_page"|"list_selected_browser_links"|"find_selected_browser_identifiers"=>&[],
@@ -267,6 +268,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,&arguments)?;}
     if crate::lifecycle_wire::is_tool(name){crate::lifecycle_wire::parse(name,&arguments)?;}
     if name==crate::subagent_wire::TOOL{crate::subagent_wire::parse(&arguments)?;}
+    if name==crate::signal_wire::TOOL{crate::signal_wire::parse(&arguments)?;}
     Ok(Some(XmlToolCall{name:name.into(),id:id.into(),arguments}))
 }
 

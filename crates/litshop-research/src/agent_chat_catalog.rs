@@ -9,6 +9,10 @@ use std::{fs, path::{Path, PathBuf}, time::Duration};
 use uuid::Uuid;
 #[path="chat_message_storage.rs"]
 mod message_storage;
+#[path="task_manual_chat_storage.rs"]
+mod manual_storage;
+pub use manual_storage::{ManualTaskSource,ManualChatHeader,ManualEpochReceipt,ManualTurnReceipt};
+pub(crate) use manual_storage::ManualCatalog;
 
 // Distinct admission, transport and compatibility budgets. The v3 SQL
 // constraints and full-record GPUI/portable v1 readers still require the

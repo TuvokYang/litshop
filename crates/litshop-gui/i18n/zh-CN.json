@@ -2885,6 +2885,8 @@
     "compact": "详情",
     "full": "已核验安装 SHA256 {digest}"
   },
+  "reader.html-stream.layout": {"compact": "大型 HTML：已核验静态内容，分页阅读；不执行脚本，不支持旧索引锚点。", "full": "大型 HTML：已核验静态内容，分页阅读；不执行脚本，不支持旧索引锚点。"},
+  "reader.html-stream.page": {"compact": "第 {page} / {pages} 页", "full": "第 {page} / {pages} 页"},
   "dynamic.publication.chapter-block": {
     "compact": "详情",
     "full": "章节 {chapter}/{chapters} · 块 {start}–{end} / {total}"
