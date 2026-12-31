@@ -8268,6 +8268,22 @@
     "compact": "Comment",
     "full": "Edit annotation comment only"
   },
+  "agent.tool.result-prepare": {
+    "compact": "Propose result",
+    "full": "Prepare a pending research result"
+  },
+  "agent.tool.result-search": {
+    "compact": "Search results",
+    "full": "Search selected research results"
+  },
+  "agent.tool.result-read": {
+    "compact": "Read result",
+    "full": "Read selected research result"
+  },
+  "agent.tool.result-link": {
+    "compact": "Link result",
+    "full": "Link sealed research result"
+  },
   "agent.tool.reference-candidates": {
     "compact": "Candidates",
     "full": "Read selected reference candidates"
@@ -11159,5 +11175,8 @@
   "result.publish-action": {
     "full": "Publish research results",
     "compact": "Publish"
-  }
+  },
+  "result.proposals": {"compact": "Proposals", "full": "Research result proposals"},
+  "result.manual-files": {"compact": "Select files", "full": "Select result files manually"},
+  "result.proposal-check-existing": {"compact": "Check published results", "full": "Publication was attempted; check published results before retrying"}
 }

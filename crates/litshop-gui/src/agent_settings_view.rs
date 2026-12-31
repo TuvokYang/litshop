@@ -162,7 +162,7 @@ impl AgentWindow{
                 let active=page==self.settings_page;
                 ds::action(("agent-config-tab",i),page.icon(),i18n::selected(i18n::action(page.key()),active),true)
                     .when(active,|d|d.bg(rgb(ds::SELECTED)))
-                    .on_click(cx.listener(move|this,_,_,cx|{this.settings_page=page;cx.notify();}))
+                    .on_click(cx.listener(move|this,_,_,cx|{this.settings_page=page;if page==SettingsPage::Network{this.catalog.open_network();}cx.notify();}))
             }));
         let contents=match if rules_only{SettingsPage::Prompt}else{self.settings_page}{
             SettingsPage::Connection=>self.render_connection(is_compact,cx),

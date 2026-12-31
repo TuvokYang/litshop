@@ -48,6 +48,7 @@ pub mod study_workspace_tools;
 pub mod workspace_artifact;
 pub mod artifact_preview;
 pub mod research_result;
+pub mod research_result_tools;
 pub mod research_archive;
 pub mod archive_collections;
 pub mod literature_restore;

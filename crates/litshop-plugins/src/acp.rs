@@ -130,7 +130,7 @@ impl AcpNativeTools {
         // Old literature-only callers retain their exact behavior. Workspace
         // calls must explicitly pass the current turn guard into the typed
         // dispatcher (in particular after a blocking owner approval).
-        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::acquisition_wire::is_tool(n)||n==crate::execution_secret_wire::TOOL||crate::lifecycle_wire::is_tool(n)||n=="run_subagent")),
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::agent_profiles::RESULT_PROPOSAL_TOOLS.contains(&n)||crate::acquisition_wire::is_tool(n)||n==crate::execution_secret_wire::TOOL||crate::lifecycle_wire::is_tool(n)||n=="run_subagent")),
             "Workspace, external and TODO tools require the guarded native dispatcher");
         Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
     }
@@ -294,6 +294,13 @@ impl AcpSessionSetup {
             ||self.xml_catalog.as_ref().is_some_and(|(n,_)|n.contains("run_subagent"));
         ensure!(!has_child||(self.independent_workspace_id.is_some()&&self.project_launch.is_none()&&self.task_attempt.is_none()),
             "Temporary subagent requires an independent parent conversation");
+        let result_scope=|name:&str|matches!(name,"search_research_results"|"read_research_result"|"link_research_result");
+        let has_result=self.native.as_ref().is_some_and(|n|n.names.iter().any(|name|result_scope(name)))
+            ||self.xml_catalog.as_ref().is_some_and(|(n,_)|n.iter().any(|name|result_scope(name)));
+        let has_proposal=self.native.as_ref().is_some_and(|n|n.names.contains("prepare_research_result"));
+        ensure!(!has_result||self.project_launch.is_some(),"Result tools require reviewed project scope");
+        ensure!(!has_proposal||(self.project_launch.is_some()&&self.task_attempt.is_none()&&self.independent_workspace_id.is_none()),"Result preparation requires main Coordinator scope");
+        ensure!(self.xml_catalog.as_ref().is_none_or(|(n,_)|!n.contains("prepare_research_result")),"Main Coordinator proposal transport unavailable in XML");
         if self.project_launch.is_some(){
             ensure!(self.independent_workspace_id.is_none(),"Independent workspace cannot be a research project");
             return Ok(())

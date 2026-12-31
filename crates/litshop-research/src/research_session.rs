@@ -597,6 +597,9 @@ impl ResearchSessionLease {
         } else {
             bail!("tool is not authorized")
         };
+        if matches!(name,"search_research_results"|"read_research_result")&&(!grant_current()||!self.authorized()){
+            return Err(litshop_plugins::acp::native_research_denied());
+        }
         ensure!(
             grant_current() && self.authorized(),
             "research authority changed before result release"

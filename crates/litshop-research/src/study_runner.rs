@@ -2424,7 +2424,7 @@ for line in sys.stdin:
         }
         registry.save(&registry_path)?;
         let main_binding=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
-        let review=MainSessionReview::prepare(&store,&project,&p,&registry_path,&main_binding.id,MainWorkflowSelection{metadata:true,checklist:true,delegate:true})?;
+        let review=MainSessionReview::prepare(&store,&project,&p,&registry_path,&main_binding.id,MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:false})?;
         let mut sessions=SessionManager::new();
         let mut coordinator=MainCoordinatorSession::start(&mut store,&mut sessions,review,true)?;
         wait_main(&mut coordinator,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready))?;

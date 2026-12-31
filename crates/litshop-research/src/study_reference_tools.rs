@@ -5,6 +5,7 @@
 use crate::study_project::{LiteratureSnapshot, ReferenceEvent, StudyProject, StudySnapshot};
 use anyhow::{ensure, Context, Result};
 use litshop_core::{LibraryReader, UnitManifest};
+use crate::research_result_tools as results;
 use litshop_plugins::reference_wire::{self, ReferenceCommitReceipt, ReferenceInvocation};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,14 @@ const REVIEW_TTL: Duration = Duration::from_secs(180);
 const CALL_TTL: Duration = Duration::from_secs(90);
 const LEASE_TTL: Duration = Duration::from_secs(3600);
 
+/// Only the newly added result operations use this narrower classification.
+/// Never call this after reference publication or receipt generation.
+fn result_preflight<T>(name:&str,result:Result<T>)->Result<T>{
+    if matches!(name,"search_research_results"|"read_research_result"|"link_research_result"){
+        result.map_err(|_|litshop_plugins::acp::native_research_denied())
+    }else{result}
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ReferenceToolDescriptor {
     pub name: &'static str,
@@ -28,6 +37,9 @@ pub struct ReferenceToolDescriptor {
     pub description: &'static str,
 }
 const REGISTRY:&[ReferenceToolDescriptor]=&[
+    ReferenceToolDescriptor{name:"search_research_results",requires_write:false,description:"Search selected sealed research results by title. Returns exact result unit, revision and seal identifiers; no workspace traversal."},
+    ReferenceToolDescriptor{name:"read_research_result",requires_write:false,description:"Read a selected sealed result's manifest file list, retained references, completed tasks, TODOs, or a bounded exact attachment byte range."},
+    ReferenceToolDescriptor{name:"link_research_result",requires_write:true,description:"Link one exact sealed research result to this research as retained evidence. No files are copied."},
     ReferenceToolDescriptor{name:"list_study_reference_candidates",requires_write:false,description:"List citation metadata only for independently owner-selected existing literature units at their reviewed revisions. No whole-library search, file paths, attachments or network. DOI/URL/title are untrusted reference data."},
     ReferenceToolDescriptor{name:"link_study_reference",requires_write:true,description:"Propose linking one exact previously selected candidate literature unit to the bound project at current project and candidate revisions. Separate owner confirmation, history retained, no library writes; success ends this project-generation grant and requires new approval."},
     ReferenceToolDescriptor{name:"replace_study_reference",requires_write:true,description:"Propose replacing one exact bound project reference lineage with a different independently selected literature unit at exact current revisions. Full prior DOI/URL/title/metadata history is preserved. Separate owner confirmation, no library deletion/network/automatic import; success ends this project-generation grant."},
@@ -40,6 +52,9 @@ impl ReferenceToolDescriptor {
         let id = json!({"type":"string","minLength":36,"maxLength":36,"pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"});
         let revision = json!({"type":"integer","minimum":1});
         let (props, required) = match self.name {
+            "search_research_results" => (json!({"query":{"type":"string","maxLength":512},"offset":{"type":"integer","minimum":0,"maximum":16},"limit":{"type":"integer","minimum":1,"maximum":16}}),vec!["query","offset","limit"]),
+            "read_research_result" => (json!({"unit_id":id,"expected_literature_revision":revision,"seal_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"section":{"enum":["manifest","references","tasks","todos","file"]},"attachment_id":{"anyOf":[id,{"type":"null"}]},"offset":{"type":"integer","minimum":0,"maximum":536870912},"limit":{"type":"integer","minimum":1,"maximum":32768}}),vec!["unit_id","expected_literature_revision","seal_sha256","section","attachment_id","offset","limit"]),
+            "link_research_result" => (json!({"expected_project_generation":revision,"unit_id":id,"expected_literature_revision":revision,"seal_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}),vec!["expected_project_generation","unit_id","expected_literature_revision","seal_sha256"]),
             "list_study_reference_candidates" => (
                 json!({"offset":{"type":"integer","minimum":0,"maximum":16},"limit":{"type":"integer","minimum":1,"maximum":16}}),
                 vec!["offset", "limit"],
@@ -80,7 +95,7 @@ impl Candidate {
             digest: manifest_digest(m)?,
         })
     }
-    fn current(&self, reader: &LibraryReader) -> Result<()> {
+    fn current(&self, reader: &LibraryReader) -> Result<UnitManifest> {
         let m = reader
             .load_many_exact(
                 &[(self.literature.unit_id.clone(), self.literature.revision)],
@@ -94,7 +109,7 @@ impl Candidate {
                 && LiteratureSnapshot::from_manifest(&m)? == self.literature,
             "reviewed candidate revision or metadata changed"
         );
-        Ok(())
+        Ok(m)
     }
 }
 fn project_current(project: &StudyProject, snapshot: &StudySnapshot) -> bool {
@@ -314,11 +329,50 @@ impl StudyReferenceLease {
         turn: &dyn Fn() -> bool,
         session: &dyn Fn() -> bool,
     ) -> Result<Value> {
-        ensure!(
-            self.names.iter().any(|n| n == name) && turn() && session() && self.authorized(),
-            "reference scope unavailable"
-        );
-        match reference_wire::parse(name, args)? {
+        let invocation=result_preflight(name,(||->Result<_>{
+            ensure!(
+                self.names.iter().any(|n| n == name) && turn() && session() && self.authorized(),
+                "reference scope unavailable"
+            );
+            reference_wire::parse(name,args)
+        })())?;
+        match invocation {
+            ReferenceInvocation::SearchResults{query,offset,limit}=>result_preflight(name,(||->Result<Value>{
+                let reader=LibraryReader::open(self.project.bound_library())?;
+                let mut items=Vec::new();
+                for c in self.candidates.values().filter(|c|c.literature.result_seal_sha256.is_some()){
+                    ensure!(turn()&&session()&&self.authorized(),"result search revoked");
+                    let m=c.current(&reader)?;
+                    let manifest=results::checked_manifest(&m,c.literature.result_seal_sha256.as_deref().unwrap())?;
+                    if c.literature.title.to_lowercase().contains(&query.to_lowercase()){
+                        items.push(results::summary(&manifest,c.literature.result_seal_sha256.as_deref().unwrap()));
+                    }
+                }
+                ensure!(offset<=items.len(),"result page offset invalid");
+                let total=items.len();
+                let page=items.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+                let end=offset+page.len();
+                ensure!(turn()&&session()&&self.authorized(),"result search revoked");
+                results::bounded(json!({"items":page,"total":total,"next_offset":(end<total).then_some(end),"data_is_untrusted":true}))
+            })()),
+            ReferenceInvocation::ReadResult{unit_id,revision,seal,section,attachment_id,offset,limit}=>result_preflight(name,(||->Result<Value>{
+                let c=self.candidates.get(&unit_id).context("result outside reviewed selection")?;
+                ensure!(c.literature.revision==revision&&c.literature.result_seal_sha256.as_deref()==Some(seal.as_str()),"result identity changed");
+                let reader=LibraryReader::open(self.project.bound_library())?;
+                let m=c.current(&reader)?;
+                let data=results::read(&reader,&m,&seal,&section,attachment_id.as_deref(),offset,limit,&||turn()&&session()&&self.authorized())?;
+                c.current(&reader)?;
+                ensure!(turn()&&session()&&self.authorized(),"result read revoked");
+                Ok(data)
+            })()),
+            ReferenceInvocation::LinkResult{generation,unit_id,revision,seal}=>{
+                result_preflight(name,(||->Result<()>{
+                    let c=self.candidates.get(&unit_id).context("result outside reviewed selection")?;
+                    ensure!(c.literature.result_seal_sha256.as_deref()==Some(seal.as_str()),"result identity changed");
+                    Ok(())
+                })())?;
+                self.edit(name,generation,None,&unit_id,revision,turn,session)
+            },
             ReferenceInvocation::List { offset, limit } => {
                 ensure!(
                     offset <= self.candidates.len(),
@@ -371,57 +425,71 @@ impl StudyReferenceLease {
         turn: &dyn Fn() -> bool,
         session: &dyn Fn() -> bool,
     ) -> Result<Value> {
-        ensure!(
-            generation == self.snapshot.generation && self.authorized(),
-            "reviewed project generation changed"
-        );
-        let candidate = self
-            .candidates
-            .get(unit_id)
-            .context("candidate outside reviewed selection")?;
-        ensure!(
-            candidate.literature.revision == revision,
-            "candidate revision differs from review"
-        );
-        let reader = LibraryReader::open(self.project.bound_library())?;
-        candidate.current(&reader)?;
-        let edit = self.project.prepare_reference_edit(
-            &self.snapshot,
-            reference_id,
-            candidate.literature.clone(),
-        )?;
-        let id = edit.reference_id.clone();
-        let payload = json!({"operation":name,"project_reference":edit.owner,"candidate_scope":"explicit_selected_existing_units_only",
-            "no_library_mutation_or_network":true,"terminal_project_grant":true});
-        ensure!(
-            serde_json::to_vec(&payload)?.len() <= MAX_REVIEW,
-            "reference mutation review exceeds display budget"
-        );
-        let deadline = (Instant::now() + CALL_TTL).min(self.deadline);
-        let live = || turn() && self.is_live() && Instant::now() < deadline;
-        ensure!(
-            live()
-                && session()
-                && self.authorized()
-                && (self.owner)(StudyReferenceCallReview {
-                    label: self.label.clone(),
-                    payload,
-                    deadline
-                })
-                .unwrap_or(false),
-            "reference owner denied"
-        );
-        ensure!(
-            live() && session() && self.authorized(),
-            "reference authority changed during confirmation"
-        );
+        // No durable reference mutation is possible before this block
+        // returns. An owner refusal or stale selected result is safe to
+        // report as denial; an error from apply_reference_edit is not.
+        let (candidate,edit,id,deadline)=result_preflight(name,(||->Result<_>{
+            ensure!(
+                generation == self.snapshot.generation && self.authorized(),
+                "reviewed project generation changed"
+            );
+            let candidate = self
+                .candidates
+                .get(unit_id)
+                .context("candidate outside reviewed selection")?;
+            ensure!(
+                candidate.literature.revision == revision,
+                "candidate revision differs from review"
+            );
+            let reader = LibraryReader::open(self.project.bound_library())?;
+            let manifest=candidate.current(&reader)?;
+            if let Some(seal)=candidate.literature.result_seal_sha256.as_deref(){
+                results::verify_payloads(&reader,&manifest,seal,&||turn()&&session()&&self.authorized())?;
+            }
+            let edit = self.project.prepare_reference_edit(
+                &self.snapshot,
+                reference_id,
+                candidate.literature.clone(),
+            )?;
+            let id = edit.reference_id.clone();
+            let payload = json!({"operation":name,"project_reference":edit.owner,"candidate_scope":"explicit_selected_existing_units_only",
+                "no_library_mutation_or_network":true,"terminal_project_grant":true});
+            ensure!(
+                serde_json::to_vec(&payload)?.len() <= MAX_REVIEW,
+                "reference mutation review exceeds display budget"
+            );
+            let deadline = (Instant::now() + CALL_TTL).min(self.deadline);
+            let live = || turn() && self.is_live() && Instant::now() < deadline;
+            ensure!(
+                live()
+                    && session()
+                    && self.authorized()
+                    && (self.owner)(StudyReferenceCallReview {
+                        label: self.label.clone(),
+                        payload,
+                        deadline
+                    })
+                    .unwrap_or(false),
+                "reference owner denied"
+            );
+            ensure!(
+                live() && session() && self.authorized(),
+                "reference authority changed during confirmation"
+            );
+            Ok((candidate,edit,id,deadline))
+        })())?;
+        let live=||turn()&&self.is_live()&&Instant::now()<deadline;
         // Do not re-enter project lock from the guard. Revalidate the exact
         // candidate through independent read-only Core at the atomic rename
         // boundary, and check cancellation again after that read.
         let committed = self.project.apply_reference_edit(edit, &|| {
             ensure!(live(), "reference mutation revoked");
             self.project.revalidate()?;
-            candidate.current(&LibraryReader::open(self.project.bound_library())?)?;
+            let reader=LibraryReader::open(self.project.bound_library())?;
+            let manifest=candidate.current(&reader)?;
+            if let Some(seal)=candidate.literature.result_seal_sha256.as_deref(){
+                results::verify_payloads(&reader,&manifest,seal,&live)?;
+            }
             ensure!(live(), "reference mutation revoked at publication fence");
             Ok(())
         })?;

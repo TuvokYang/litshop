@@ -5,7 +5,7 @@ use uuid::Uuid;
 fn specimen(title:&str,doi:Option<&str>,author:Option<&str>,date:Option<&str>)->LiteratureSnapshot{
     LiteratureSnapshot{unit_id:Uuid::new_v4().to_string(),revision:1,title:title.into(),doi:doi.map(str::to_owned),
         url:Some("https://example.org/paper".into()),creators:author.into_iter().map(str::to_owned).collect(),
-        date:date.map(str::to_owned),publication:None,item_type:None}
+        date:date.map(str::to_owned),publication:None,item_type:None,result_seal_sha256:None}
 }
 fn publish(library:&mut Library,s:&LiteratureSnapshot)->Result<LiteratureSnapshot>{
     let id=library.create_with_metadata(&s.title,Metadata{

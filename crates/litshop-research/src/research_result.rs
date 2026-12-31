@@ -29,7 +29,7 @@ fn ms()->Result<u64>{Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOC
 /// Explicit selections only; no recursive directory export. Known sensitive
 /// and transient names are denied; the owner must also review file contents
 /// for secrets (no filename rule can prove arbitrary source is secret-free).
-fn reviewed_path(path:&str)->Result<RelativePath>{
+pub(crate) fn reviewed_path(path:&str)->Result<RelativePath>{
     let p=RelativePath::new(path)?;
     for part in path.split('/'){
         let x=part.to_ascii_lowercase();
@@ -75,6 +75,8 @@ pub struct ArchiveContents{
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub remote_workspace_snapshot:Option<WorkspaceSnapshotRef>,
     pub files:Vec<ArchivedFile>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub proposal_id:Option<String>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +89,7 @@ impl ArchivePreview{
         let c=&self.contents;
         ensure!(self.schema==1&&uuid(&self.unit_id)&&self.unit_revision>1&&uuid(&c.project_id)&&c.workspace_id==c.project_id&&
             c.project_generation>0&&c.schedule_revision>0&&text(&c.title,512)&&c.title.trim()==c.title,"Invalid result package identity");
+        if let Some(id)=&c.proposal_id{ensure!(uuid(id),"Invalid result proposal identity");}
         if let Some(remote)=&c.remote_workspace_snapshot{
             ensure!(remote.workspace_id==c.workspace_id&&uuid(&remote.revision_id)&&is_hash(&remote.manifest_sha256),"Invalid remote workspace snapshot pointer");
         }
@@ -282,12 +285,18 @@ impl ResearchArchiveReview{
         let todos=dashboard.todos.iter().map(|t|ArchivedTodo{id:t.id.clone(),task_id:t.task_id.clone(),title:t.title.clone(),revision:t.revision,status:t.status,ended_ms:t.ended_ms.or(t.invalidated_ms)}).collect();
         let preview=ArchivePreview{schema:1,unit_id:stage.id().into(),unit_revision:stage.load()?.revision.checked_add(1).context("Archive revision overflow")?,
             contents:ArchiveContents{title:title.into(),project_id:p.id.clone(),workspace_id:p.id.clone(),project_generation:p.generation,schedule_revision:dashboard.schedule.revision,
-                references:p.references.clone(),tasks,todos,files,remote_workspace_snapshot}};
+                references:p.references.clone(),tasks,todos,files,remote_workspace_snapshot,proposal_id:None}};
         preview.validate()?;
         ensure!(current()&&project.snapshot()?==p&&complete_dashboard(store,project)?==dashboard,"Research changed during review");
         Ok(Self{origin:project.clone(),project:p,dashboard,workspace,stage,preview})
     }
     pub fn preview(&self)->&ArchivePreview{&self.preview}
+    /// Only the reviewed owner-proposal service can attach this ID. It is
+    /// committed into the preview digest and immutable canonical seal.
+    pub(crate) fn bind_proposal(mut self,id:&str)->Result<Self>{
+        ensure!(self.preview.contents.proposal_id.is_none()&&uuid(id),"Invalid result proposal binding");
+        self.preview.contents.proposal_id=Some(id.into());self.preview.validate()?;Ok(self)
+    }
     /// Owner-local preview of an exact selected file in the staged review.
     /// Revalidate the same handle-relative bytes against the original hash.
     /// No arbitrary workspace path or unselected sibling is disclosed.
@@ -307,6 +316,13 @@ impl ResearchArchiveReview{
     pub fn archive(self,library:&mut Library,project:&StudyProject,store:&StudyStore,expected_review_sha256:&str,approved:bool,current:&dyn Fn()->bool)->Result<String>{
         ensure!(approved&&current()&&self.preview.review_sha256()?==expected_review_sha256&&library.root()==project.bound_library()&&self.origin.root()==project.root(),"Explicit exact reviewed archive approval required");
         ensure!(complete_dashboard(store,project)?==self.dashboard,"Research scheduler changed after review");
+        if let Some(id)=&self.preview.contents.proposal_id{
+            let p=crate::research_result_tools::proposal_current(project,store,id)?;
+            ensure!(crate::research_result_tools::proposal_matches(&p,&self.preview),"Result proposal changed after review");
+            // Same sole writer is held continuously through canonical
+            // publication. A prior successful rename cannot be overlooked.
+            crate::research_result_tools::ensure_proposal_unpublished(library,&self.project.id,id,current)?;
+        }
         self.origin.try_with_reviewed_snapshot(&self.project,||{
             self.workspace.check_current()?;
             for evidence in &self.preview.contents.files{
@@ -359,7 +375,7 @@ mod archive_tests{
         fs::write(project.workspace().join("unselected.tmp"),b"Never include this file")?;
         let p=project.snapshot()?;
         let linked=LiteratureSnapshot{unit_id:Uuid::new_v4().to_string(),revision:7,title:"Primary evidence".into(),
-            doi:Some("10.1234/fixture".into()),url:Some("https://example.org/paper".into()),creators:vec!["Research Author".into()],date:Some("2026".into()),publication:Some("Journal".into()),item_type:Some("journalArticle".into())};
+            doi:Some("10.1234/fixture".into()),url:Some("https://example.org/paper".into()),creators:vec!["Research Author".into()],date:Some("2026".into()),publication:Some("Journal".into()),item_type:Some("journalArticle".into()),result_seal_sha256:None};
         project.link(p.generation,linked.clone())?;
         Ok((dir,lib,project,schedule,linked.unit_id))
     }
@@ -369,6 +385,62 @@ mod archive_tests{
         let t=store.add_task(spec("Verify result"))?;let task=store.snapshot()?.tasks.into_iter().find(|v|v.id==t).unwrap();
         let run=store.claim_ready(1,&BTreeMap::from([(t.clone(),task.revision)]))?.remove(0).run_id;
         store.mark_running(&t,&run)?;store.finish(&t,&run,TaskStatus::Succeeded,"Owner-reviewed test receipt")
+    }
+    #[test]
+    #[ignore="Requires explicitly selected verified local workspace test filesystem"]
+    fn actual_result_tools_search_read_and_link_exact_seal()->Result<()>{
+        use crate::study_reference_tools::StudyReferenceReview;
+        use crate::study_tools::StudyToolReview;
+        use crate::ResearchSessionLease;
+        use serde_json::json;
+        use base64::{engine::general_purpose::STANDARD,Engine};
+        use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}};
+        use litshop_plugins::acp::is_definite_precommit_denial;
+        let(dir,mut lib,project,mut store,_)=setup()?;
+        complete(&mut store)?;
+        let stage=ResearchArchiveReview::prepare(&lib,&project,&store,"Sealed fixture",selected(),true,&||true)?;
+        let digest=stage.preview().review_sha256()?;
+        let id=stage.archive(&mut lib,&project,&store,&digest,true,&||true)?;
+        let unit=lib.load(&id)?;let seal=unit.metadata.extra[RESEARCH_RESULT_DIGEST_KEY].clone();
+        let attached=ResearchResultManifest::from_unit(&unit)?.contents.files[0].attachment_id.clone();
+        let other=lib.create("UNSELECTED literature")?;
+        let target=StudyProject::create(&dir.path().join("projects"),lib.root(),"Evidence consumer","")?;
+        let names=BTreeSet::from(["search_research_results".into(),"read_research_result".into(),"link_research_result".into()]);
+        let review=StudyReferenceReview::prepare(&target,"Fixture",&BTreeSet::from([id.clone()]),&names)?;
+        let calls=Arc::new(AtomicUsize::new(0));let count=calls.clone();let expected=seal.clone();
+        let approved=Arc::new(AtomicBool::new(false));let gate=approved.clone();
+        let refs=review.approve(true,move|r|{assert_eq!(r.payload()["project_reference"]["new"]["literature"]["result_seal_sha256"],expected);count.fetch_add(1,Ordering::SeqCst);Ok(gate.load(Ordering::Acquire))},|_|{})?;
+        let project_read=StudyToolReview::prepare(&target,"Fixture",&BTreeSet::from(["get_study_project".into()]))?.approve(true)?;
+        let lease=ResearchSessionLease::with_references(None,Some(project_read),None,None,None,None,None,Some(refs))?;
+        let page=lease.call_tool("search_research_results",&json!({"query":"fixture","offset":0,"limit":16}))?;
+        assert_eq!(page["items"][0]["unit_id"],id);assert_eq!(page["items"][0]["seal_sha256"],seal);
+        assert!(!page.to_string().contains("UNSELECTED"));assert_eq!(calls.load(Ordering::SeqCst),0);
+        let read=json!({"unit_id":id,"expected_literature_revision":unit.revision,"seal_sha256":seal,"section":"manifest","attachment_id":null,"offset":0,"limit":8});
+        let manifest=lease.call_tool("read_research_result",&read)?;assert_eq!(manifest["data"]["items"].as_array().unwrap().len(),2);
+        let mut file=read.clone();file["section"]=json!("file");file["attachment_id"]=json!(attached);file["limit"]=json!(8);
+        let data=lease.call_tool("read_research_result",&file)?;
+        let bytes=STANDARD.decode(data["data"]["data"].as_str().unwrap())?;
+        assert_eq!(bytes.len(),8);assert_eq!(data["data"]["selected_file_sha256_verified"],true);
+        let mut foreign=read.clone();foreign["unit_id"]=json!(other);assert!(is_definite_precommit_denial(&lease.call_tool("read_research_result",&foreign).unwrap_err()));
+        let mut bad=read.clone();bad["seal_sha256"]=json!("0".repeat(64));assert!(is_definite_precommit_denial(&lease.call_tool("read_research_result",&bad).unwrap_err()));
+        assert!(is_definite_precommit_denial(&lease.call_tool("search_research_results",&json!({"query":"fixture","offset":16,"limit":16})).unwrap_err()));
+        let link=json!({"expected_project_generation":target.snapshot()?.generation,"unit_id":id,"expected_literature_revision":unit.revision,"seal_sha256":seal});
+        let mut stale=link.clone();stale["expected_literature_revision"]=json!(unit.revision+1);
+        assert!(is_definite_precommit_denial(&lease.call_tool("link_research_result",&stale).unwrap_err()));
+        assert_eq!(calls.load(Ordering::SeqCst),0);
+        assert!(is_definite_precommit_denial(&lease.call_tool("link_research_result",&link).unwrap_err()));
+        assert!(target.snapshot()?.references.is_empty()&&lease.authorized());
+        approved.store(true,Ordering::Release);
+        let receipt=lease.call_tool("link_research_result",&link)?;
+        assert_eq!(receipt["committed"],true);assert!(!lease.authorized());assert_eq!(calls.load(Ordering::SeqCst),2);
+        let snapshot=target.snapshot()?;assert_eq!(snapshot.references.len(),1);
+        let retained=&snapshot.references[0].current().unwrap().literature;
+        assert_eq!(retained.result_seal_sha256.as_deref(),Some(seal.as_str()));
+        let mut legacy=retained.clone();legacy.result_seal_sha256=None;
+        assert!(legacy.matches_retained(retained));assert!(!retained.matches_retained(&legacy));
+        assert_eq!(StudyProject::open(target.root(),lib.root())?.snapshot()?,snapshot);
+        assert_eq!(lib.list()?.len(),2); // no file copy or result modification
+        Ok(())
     }
     #[test]
     #[ignore="Requires explicitly selected verified local workspace test filesystem"]

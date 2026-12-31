@@ -574,7 +574,7 @@ mod selected_citations_tests {
         assert!(draft.reference_context("study-a").unwrap().is_empty());
         draft.references.push(SelectedCitation{project:"study-a".into(),reference:"lineage".into(),meta:
             litshop_research::study_project::LiteratureSnapshot{unit_id:"unit".into(),revision:3,title:"A paper".into(),doi:Some("10.1234/p".into()),
-                url:None,creators:vec!["Author".into()],date:None,publication:None,item_type:None}});
+                url:None,creators:vec!["Author".into()],date:None,publication:None,item_type:None,result_seal_sha256:None}});
         assert!(draft.reference_context("study-b").is_err());
         let wire=draft.reference_context("study-a").unwrap();let item=&wire[0];
         assert_eq!(item["unit_id"],"unit");assert_eq!(item["reference_id"],"lineage");assert_eq!(item["revision"],3);

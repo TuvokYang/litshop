@@ -258,6 +258,9 @@ impl CatalogUi {
     pub(super) fn opened(&mut self){
         self.scan();self.proxy.load();
     }
+    /// Network settings open from the actual stored device configuration.
+    /// ProxyUi::load preserves an in-progress edit or save.
+    pub(super) fn open_network(&mut self){self.proxy.load();}
     pub(super) fn has_dialog(&self)->bool{ self.dialog.is_some() }
     fn current_dialog(&self,generation:u64,kind:AgentKind)->bool{
         self.run_generation.current(generation)&&self.dialog.as_ref().is_some_and(|d|d.kind()==kind)
@@ -698,7 +701,7 @@ impl AgentWindow{
                         muted(review_lines(&candidate.args)).into_any_element()));
                 }
             }
-            if state.scan_error{body=body.child(Button::new("add-agent-rescan").small().ghost().label(i18n::compact("agent.refresh"))
+            if state.scan_error{body=body.child(Button::new("add-agent-rescan").small().ghost().label(i18n::compact("agent.catalog.retry"))
                 .on_click(cx.listener(|this,_,_,cx|{this.catalog.scan();cx.notify();})));}
 
         }
@@ -823,8 +826,10 @@ impl AgentWindow{
         let mut body=div().flex().flex_col().gap_2().px_3().py_2().child(muted(i18n::text("agent.proxy.hint")));
         if state.loading(){body=body.child(chip("agent.catalog.scanning"));}
         if let Some(notice)=state.notice{body=body.child(muted(i18n::text(notice)));}
-        body=body.child(ds::action("agent-proxy-refresh","refresh",i18n::action("agent.refresh"),true)
-            .when(state.loading(),|d|d.opacity(0.45)).on_click(cx.listener(|this,_,_,cx|{this.catalog.proxy.load();cx.notify();})));
+        if !state.loading()&&state.edit.is_none()&&state.notice==Some("agent.proxy.failed"){
+            body=body.child(Button::new("agent-proxy-retry").small().label(i18n::compact("agent.catalog.retry"))
+                .on_click(cx.listener(|this,_,_,cx|{this.catalog.proxy.load();cx.notify();})));
+        }
         let Some(manager)=&state.manager else{return panel("agent.proxy.title","settings",body)};
         let mut targets=vec![
             (ProxyTarget::Default,i18n::text("agent.proxy.default").to_owned()),

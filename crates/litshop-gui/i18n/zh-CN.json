@@ -8268,6 +8268,22 @@
     "compact": "批注",
     "full": "仅修改批注评论"
   },
+  "agent.tool.result-prepare": {
+    "compact": "成果提案",
+    "full": "准备待审查的研究成果"
+  },
+  "agent.tool.result-search": {
+    "compact": "搜索成果",
+    "full": "搜索选定的研究成果"
+  },
+  "agent.tool.result-read": {
+    "compact": "读取成果",
+    "full": "读取选定的研究成果"
+  },
+  "agent.tool.result-link": {
+    "compact": "关联成果",
+    "full": "关联已封存的研究成果"
+  },
   "agent.tool.reference-candidates": {
     "compact": "候选",
     "full": "读取选定的文献候选"
@@ -11159,5 +11175,8 @@
   "result.publish-action": {
     "full": "发布研究成果",
     "compact": "发布"
-  }
+  },
+  "result.proposals": {"compact": "成果提案", "full": "成果提案"},
+  "result.manual-files": {"compact": "手动选择文件", "full": "手动选择成果文件"},
+  "result.proposal-check-existing": {"compact": "请核对已发布成果", "full": "已尝试提交，请核对已发布成果后再操作"}
 }
