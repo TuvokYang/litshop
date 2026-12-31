@@ -1067,50 +1067,87 @@ class Engine {
         if(dep&&host.reversal->direction=="undo"){std::swap(dep->compatibility_before,dep->compatibility_after);std::swap(dep->root_before,dep->root_after);}
         return dep;
     }
+    std::vector<Path> host_selected_paths(const HostRequest& h)const{
+        if(h.dependency)return h.dependency->selected;
+        if(h.view)return h.view->selected;
+        if(h.reversal){const auto& original=host_original_entry(h).request;if(original.view)return original.view->selected;}
+        return {};
+    }
     std::vector<Delta> host_reversal_changes(const HostRequest& host,bool physical)const{
         const auto& original=host_original_entry(host);const auto& op=originals_.at(original.operation);const bool undo=host.reversal->direction=="undo";
         require(host.base==generation_&&op.intent==Intent::Typed&&!op.native&&host.dependency==host_reversed_dependency(host),"host reversal scope or dependency root changed");
         require(undo?!op.undone:op.undone,"host reversal lineage state changed");
         if(undo){for(const auto& d:op.changes)require(known_head(d.path).revision==op.committed_generation,"host undo superseded path revision");}
         else require(op.undo_generation==generation_,"host redo stale generation");
-        if(host.dependency){
+        auto selected=host_selected_paths(host);
+        if(!selected.empty()){
             const auto& revisions=host_dependency_revisions_.at(original.operation);
-            require(revisions.size()==host.dependency->selected.size(),"host dependency revision coverage missing");
-            for(const auto& path:host.dependency->selected){auto known=revisions.find(path);require(known!=revisions.end()&&known_head(path).revision==known->second&&
+            require(revisions.size()==selected.size(),"host dependency revision coverage missing");
+            for(const auto& path:selected){auto known=revisions.find(path);require(known!=revisions.end()&&known_head(path).revision==known->second&&
                 (!physical||stamp_still(path,known_head(path))),"host dependency later actor or physical drift");}
         }
         auto changes=op.changes;if(undo)for(auto& d:changes)std::swap(d.before,d.after);
         require(!physical||validate(changes),"host reversal before image changed");return changes;
     }
     void remember_host_dependency_terminal(const Publication& p){
-        if(!p.host||!p.host->dependency)return;
-        std::map<Path,U64> revisions;for(const auto& path:p.host->dependency->selected)revisions.emplace(path,known_head(path).revision);
+        if(!p.host)return;
+        auto selected=host_selected_paths(*p.host);if(selected.empty())return;
+        std::map<Path,U64> revisions;for(const auto& path:selected)revisions.emplace(path,known_head(path).revision);
         host_dependency_revisions_.insert_or_assign(p.reversal_of.value_or(p.operation),std::move(revisions));
     }
     void append_host_ref(Wire& w,VersionRef ref){
         put_ref(w,ref,versions_);if(ref)w.str(sha256_fd(versions_.open_verified(*ref)));
     }
-    std::pair<std::string,std::string> host_dependency_roots(const HostDependency& dep,const std::vector<Delta>& changes,const std::map<Path,AdoptedBefore>& adopted){
-        Wire before,after;before.str("wte:dependency:verified-selected:v1");after.str("wte:dependency:verified-selected:v1");
-        before.str(dep.compatibility_before);after.str(dep.compatibility_after);before.put(dep.selected.size());after.put(dep.selected.size());bool touched=false;
-        for(const auto& path:dep.selected){
+    std::string typed_view_base_digest(const std::map<Path,Head>& baseline,U64 generation){
+        require(baseline.size()<=4096,"typed view baseline bound");Wire w;w.str("wte:typed-view:base:v1");w.put(generation);w.put(baseline.size());
+        for(const auto& [path,head]:baseline){w.str(path);put_ref(w,head.version,versions_);put_optional_stamp(w,head.live);w.put(head.revision);if(head.version)static_cast<void>(versions_.open_verified(*head.version));}
+        return sha256_bytes(w.bytes);
+    }
+    std::string host_selected_root(const std::vector<Path>& selected,std::string_view compatibility,const std::vector<Delta>& changes,
+        const std::map<Path,AdoptedBefore>& adopted,bool after,bool* touched=nullptr){
+        require(!selected.empty()&&selected.size()<=256&&hash_shape(compatibility),"invalid selected dependency scope");
+        Wire root;root.str("wte:dependency:verified-selected:v1");root.str(compatibility);root.put(selected.size());Path previous_path;
+        for(const auto& path:selected){
+            static_cast<void>(components(path));require(previous_path.empty()||previous_path<path,"selected scope not unique/sorted");previous_path=path;
             auto found=std::find_if(changes.begin(),changes.end(),[&](const Delta& d){return d.path==path;});
             auto previous=known_head(path).version;if(auto adopt=adopted.find(path);adopt!=adopted.end())previous=adopt->second.head.version;
-            auto next=previous;if(found!=changes.end()){require(found->before==previous,"dependency exact prior differs");next=found->after;touched=true;}
-            require(previous||next,"dependency selection missing both sides");before.str(path);after.str(path);append_host_ref(before,previous);append_host_ref(after,next);
+            auto next=previous;if(found!=changes.end()){require(found->before==previous,"dependency exact prior differs");next=found->after;if(touched)*touched=true;}
+            // A previously known tombstone is an exact missing selected slot,
+            // not permission to enroll arbitrary untracked names.
+            require(previous||next||heads_.contains(path),"dependency selection unknown both sides");root.str(path);append_host_ref(root,after?next:previous);
         }
-        require(touched,"dependency transition lacks selected changed path");
-        return {sha256_bytes(before.bytes),sha256_bytes(after.bytes)};
+        return sha256_bytes(root.bytes);
+    }
+    std::pair<std::string,std::string> host_dependency_roots(const HostDependency& dep,const std::vector<Delta>& changes,const std::map<Path,AdoptedBefore>& adopted){
+        bool touched=false;auto before=host_selected_root(dep.selected,dep.compatibility_before,changes,adopted,false,&touched);
+        auto after=host_selected_root(dep.selected,dep.compatibility_after,changes,adopted,true);require(touched,"dependency transition lacks selected changed path");return {std::move(before),std::move(after)};
+    }
+    std::string typed_view_seal_digest(const HostViewWitness& view,const std::vector<Delta>& changes,const std::optional<HostDependency>& dep,U64 generation){
+        require(changes.size()<=4096,"view delta bound");Wire w;w.str("wte:typed-view:seal:v1");w.str(view.view_id);w.str(view.base_digest);w.put(generation);
+        w.str(view.compatibility);w.str(view.dependency_root);w.put(view.selected.size());for(const auto& p:view.selected)w.str(p);
+        w.put(dep?1:0);if(dep){w.str(dep->compatibility_before);w.str(dep->compatibility_after);w.str(dep->root_before);w.str(dep->root_after);}
+        w.put(changes.size());for(const auto& d:changes){w.str(d.path);append_host_ref(w,d.before);append_host_ref(w,d.after);}
+        require(w.bytes.size()<=JOURNAL_FRAME_LIMIT,"view seal digest bound");return sha256_bytes(w.bytes);
+    }
+    void verify_host_view(const HostRequest& h,const std::vector<Delta>& changes,const std::map<Path,AdoptedBefore>& adopted){
+        if(!h.view)return;
+        const auto& view=*h.view;require(adopted.empty()&&view.base_digest==typed_view_base_digest(heads_,generation_),"view reviewed base mismatch");
+        bool touched=false;require(host_selected_root(view.selected,view.compatibility,changes,{},false,&touched)==view.dependency_root&&touched==h.dependency.has_value(),"view selected origin/transition mismatch");
+        require(typed_view_seal_digest(view,changes,h.dependency,generation_)==view.sealed_effect,"view actual sealed effect mismatch");
     }
     bool host_dependency_current(const std::optional<HostRequest>& host,const std::set<Path>& publishing={})const{
-        if(!host||!host->dependency)return true;
-        for(const auto& path:host->dependency->selected)if(!publishing.contains(path)&&!stamp_still(path,known_head(path)))return false;
+        if(!host)return true;
+        // Strict typed view admission currently uses complete known physical
+        // baseline as conservative dependency/read fence (not watcher-based).
+        if(host->view&&!native_heads_current(publishing))return false;
+        for(const auto& path:host_selected_paths(*host))if(!publishing.contains(path)&&!stamp_still(path,known_head(path)))return false;
         return true;
     }
     std::string host_review_digest(HostRequest h,const std::vector<Delta>& changes,const std::map<Path,AdoptedBefore>& adopted){
         // Actual sealed protected refs, exact prior logical/physical proof and
         // scope metadata bind the owner review. No user-supplied after image.
         validate_host(h,false);require(h.base==generation_&&h.checkpoint==changes.empty()&&changes.size()<=4096,"host review base/action mismatch");
+        verify_host_view(h,changes,adopted);
         if(h.dependency){auto roots=host_dependency_roots(*h.dependency,changes,adopted);require(h.dependency->root_before==roots.first&&h.dependency->root_after==roots.second,"dependency reviewed roots differ");}
         h.review_digest.clear();Wire w;w.str("wte:host:exact-review:v1");put_host(w,h);w.put(changes.size());Path previous;
         for(const auto& d:changes){
@@ -1878,6 +1915,27 @@ public:
         if (!apply(id, p.changes, actor, "operation",p.intent,std::nullopt,std::nullopt,std::move(p.native),std::move(p.adopted))) return std::nullopt;
         return id;
     }
+    HostViewWitness fixture_pin_typed_view(const View& view,std::string id,const std::vector<Path>& selected,std::string compatibility){
+        require(journal_&&journal_->unchanged()&&!recovery_required_&&!prepared_&&view.versions_==&versions_&&!view.frozen_&&view.intent==Intent::Typed&&
+            view.base==generation_&&view.expected==heads_&&host_id(id)&&native_heads_current(),"typed view pin base unavailable");
+        auto closure=host_selected_root(selected,compatibility,{}, {},false);
+        Wire identity;identity.str("wte:typed-view:actual-root-id:v1");identity.str(id);auto root_id=view.upper_.identity();identity.put(root_id.first);identity.put(root_id.second);identity.str(view.directory_);identity.put(view.base);
+        return {sha256_bytes(identity.bytes).substr(0,32),typed_view_base_digest(view.expected,view.base),std::move(compatibility),std::move(closure),{},selected};
+    }
+    struct SealedTypedView {Pending pending;HostViewWitness witness;std::optional<HostDependency> dependency;};
+    SealedTypedView fixture_seal_typed_view(View& view,HostViewWitness witness,std::string after_compatibility){
+        require(journal_&&journal_->unchanged()&&!recovery_required_&&!prepared_&&view.versions_==&versions_&&!view.frozen_&&view.intent==Intent::Typed&&
+            view.base==generation_&&view.expected==heads_&&hash_shape(after_compatibility)&&native_heads_current()&&
+            witness.base_digest==typed_view_base_digest(view.expected,view.base)&&witness.dependency_root==host_selected_root(witness.selected,witness.compatibility,{}, {},false),"typed view seal stale or mismatched");
+        auto pending=seal(view);view.frozen_=true;require(pending.base==generation_&&pending.adopted.empty()&&validate(pending.changes,pending.adopted),"typed view exact seal unavailable");
+        bool touched=false;auto before=host_selected_root(witness.selected,witness.compatibility,pending.changes,{},false,&touched);
+        require(before==witness.dependency_root,"typed view dependency prior changed");std::optional<HostDependency> dep;
+        if(touched){auto after=host_selected_root(witness.selected,after_compatibility,pending.changes,{},true);require(before!=after,"typed view dependency no-op transition");
+            dep=HostDependency{witness.selected,witness.compatibility,std::move(after_compatibility),std::move(before),std::move(after)};}
+        else require(after_compatibility==witness.compatibility,"compatibility-only transition unsupported");
+        witness.sealed_effect=typed_view_seal_digest(witness,pending.changes,dep,generation_);
+        return {std::move(pending),std::move(witness),std::move(dep)};
+    }
     Pending fixture_prepare_typed_driver(const host::TypedFile& mutation,std::string_view bytes){
         require(journal_&&journal_->unchanged()&&!recovery_required_&&!prepared_&&host::relative_shape(mutation.relative_path),"typed driver workspace unavailable");
         const auto& path=mutation.relative_path;static_cast<void>(components(path));auto current_file=live_.open(path);
@@ -1936,7 +1994,7 @@ public:
             host.review_digest==host_review_digest(host,p.changes,p.adopted)&&guard(),"host request differs from reviewed content");
         auto id=++next_operation_;
         if(p.changes.empty()){
-            require(p.adopted.empty()&&!host.dependency,"checkpoint cannot change dependency or files");
+            require(p.adopted.empty()&&!host.dependency&&host_dependency_current(host)&&guard(),"checkpoint cannot change dependency or files or use stale view");
             event(id,host.actor,"checkpoint","conversation_only",std::nullopt,std::nullopt,host);
         }else static_cast<void>(apply(id,p.changes,host.actor,"operation",Intent::Typed,std::nullopt,std::nullopt,std::nullopt,std::move(p.adopted),host,guard));
         return host_requests_.at(host.request_id);
@@ -3193,6 +3251,93 @@ host::Id typed_fixture_id(char c){return host_unhex<16>(std::string(32,c));}
 host::Digest typed_fixture_digest(std::string_view v){return host_unhex<32>(sha256_bytes(v));}
 host::Binding typed_fixture_binding(){return {host::Subject::Study,typed_fixture_id('1'),typed_fixture_id('2'),typed_fixture_id('3'),typed_fixture_id('4'),typed_fixture_id('5'),typed_fixture_id('6'),7,8,9};}
 host::Approval typed_fixture_approve(const host::Preview& p){return {p.request.binding,p.request.request_id,p.review_id,p.exact_review_digest,100,true};}
+void sqlite_typed_view_bridge_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    for(const auto& p:{"source",".venv/dep",".venv/fixed",".venv/remove","lock.yml"})write_new(live,p,"before");
+    write_new(live,"ordinary","ordinary existing output");Copier copy(true);auto guard=[](){return true;};auto now=[](){return U64{10};};
+    auto a=typed_fixture_binding(),b=a;b.actor=typed_fixture_id('7');b.session=typed_fixture_id('8');b.lease=typed_fixture_id('9');++b.writer_epoch;
+    std::vector<Path> selected{".venv/dep",".venv/fixed",".venv/remove","lock.yml"};auto old_compat=typed_fixture_digest("old environment"),new_compat=typed_fixture_digest("new environment");
+    host::Receipt joint{},noop{},undo{},redo{};host::PrivateViewPin original_pin;U64 copies=0,versions=0;
+    auto reject=[&](auto&& call){bool denied=false;try{call();}catch(const std::exception&){denied=true;}require(denied,"unverified typed view accepted");};
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"source",".venv/dep",".venv/fixed",".venv/remove","lock.yml"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        FixtureEngineOperationPort pa(e,a),pb(e,b);host::Bridge ba(pa),bb(pb);
+        auto materialized_before=e.view_stats().copyup_bytes;auto copied_before=copy.stats.logical_bytes;
+        original_pin=pa.fixture_open_view(selected,old_compat,guard);auto independent=pb.fixture_open_view(selected,old_compat,guard);
+        require(original_pin.view!=independent.view&&original_pin.base_root==independent.base_root&&original_pin.dependency==independent.dependency&&
+            e.view_stats().copyup_bytes==materialized_before&&copy.stats.logical_bytes==copied_before,"typed views duplicated lower or identity mismatched");
+        require(pb.fixture_view_read(independent,".venv/dep",guard)=="before"&&e.view_stats().copyup_bytes==materialized_before,"read copied dependency lower");
+        reject([&]{static_cast<void>(pb.fixture_view_read(original_pin,"source",guard));});
+        auto wrong_pin=original_pin;wrong_pin.dependency.closure=typed_fixture_digest("invented root");reject([&]{static_cast<void>(pa.fixture_view_read(wrong_pin,"source",guard));});
+        auto mutate=[&](std::string path,char stage,std::string value){auto blob=pa.fixture_stage(typed_fixture_id(stage),std::move(value));pa.fixture_view_mutate(original_pin,{host::TypedAction::Replace,std::move(path),typed_fixture_digest("before"),blob},guard);};
+        mutate("source",'a',"after source");mutate(".venv/dep",'b',"after dep");mutate("lock.yml",'c',"after lock");
+        pa.fixture_view_mutate(original_pin,{host::TypedAction::Delete,".venv/remove",typed_fixture_digest("before"),{}},guard);
+        auto output=pa.fixture_stage(typed_fixture_id('d'),"private generated output");pa.fixture_view_ordinary_output(original_pin,"private-generated",output,guard);
+        require(pa.fixture_view_read(original_pin,".venv/dep",guard)=="after dep"&&pb.fixture_view_read(independent,".venv/dep",guard)=="before"&&read_text(live,".venv/dep")=="before","private view leaked mutation");
+        copies=e.view_stats().copyup_bytes-materialized_before;require(copies==18,"unexpected private dependency materialization");
+        auto sealed=pa.fixture_seal_view(original_pin,new_compat,guard);require(sealed.view==original_pin,"sealed actual view pin changed");
+        auto fake=sealed;fake.sealed_effect=typed_fixture_digest("forged seal");host::Request forged{a,typed_fixture_id('a'),e.generation(),fake};reject([&]{static_cast<void>(ba.prepare(forged,guard));});
+        fake=sealed;fake.view.dependency.manifest=typed_fixture_id('f');forged.intent=fake;reject([&]{static_cast<void>(ba.prepare(forged,guard));});
+        host::Request cross{b,typed_fixture_id('e'),e.generation(),sealed};reject([&]{static_cast<void>(bb.prepare(cross,guard));});
+        host::Request publish{a,typed_fixture_id('a'),e.generation(),sealed};auto preview=ba.prepare(publish,guard);auto dep=preview.preview().dependency;
+        require(dep&&dep->before==original_pin.dependency&&dep->after!=dep->before&&dep->after.compatibility==new_compat&&preview.preview().changes.size()==4,"actual sealed dependency transition missing");
+        auto approval=typed_fixture_approve(preview.preview());joint=ba.apply(std::move(preview),approval,guard,now);
+        require(joint.outcome==host::Outcome::Committed&&joint.journal_operation==1&&joint.current_generation==1&&joint.dependency==dep&&read_text(live,"source")=="after source"&&read_text(live,".venv/dep")=="after dep"&&
+            !live.open(".venv/remove")&&!live.open("private-generated")&&read_text(live,"ordinary")=="ordinary existing output","joint view publication or ordinary output scope differs");
+        require(pb.fixture_view_read(independent,".venv/dep",guard)=="before"&&pb.fixture_view_read(independent,".venv/remove",guard)=="before","old view lower identity changed");
+        reject([&]{static_cast<void>(pb.fixture_seal_view(independent,old_compat,guard));});
+        reject([&]{static_cast<void>(ba.prepare(publish,guard));});
+        versions=e.version_count();auto reuse=pb.fixture_open_view(selected,new_compat,guard);require(reuse.dependency==dep->after&&reuse.base_root!=original_pin.base_root&&
+            pb.fixture_view_read(reuse,".venv/fixed",guard)=="before"&&e.view_stats().copyup_bytes-materialized_before==copies,"post-deletion tombstone manifest or shared lower differs");
+        auto checkpoint=pb.fixture_seal_view(reuse,new_compat,guard);host::Request no_effect{b,typed_fixture_id('b'),e.generation(),checkpoint};auto pp=bb.prepare(no_effect,guard);require(pp.preview().verified_no_file_effect&&!pp.preview().dependency&&pp.preview().changes.empty(),"unchanged dependency reuse fabricated transition");
+        auto approved=typed_fixture_approve(pp.preview());noop=bb.apply(std::move(pp),approved,guard,now);
+        require(noop.outcome==host::Outcome::NoFileEffect&&noop.current_generation==1&&e.generation()==1&&e.version_count()==versions,"read-only reuse created file generation/version");
+        std::cout<<"PASS actual two typed view pins share immutable roots (zero open/read copy), private edits copy-up "<<copies<<" bytes; exact joint manifest transition and no-effect reuse, stale/foreign/forged seal rejected, ordinary output not published\n";
+    }
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        FixtureEngineOperationPort port(e,b);host::Bridge bridge(port);auto found=bridge.inspect(b,joint.request_id,guard);auto checkpoint=bridge.inspect(b,noop.request_id,guard);
+        require(found&&found->dependency==joint.dependency&&found->changes==joint.changes&&found->binding==a&&checkpoint&&checkpoint->outcome==host::Outcome::NoFileEffect,"actual schema3 view receipt lost on reopen");
+        host::Request revert{b,typed_fixture_id('c'),e.generation(),host::Reverse{host::ReverseDirection::Undo,joint.request_id,*joint.journal_operation}};
+        auto preview=bridge.prepare(revert,guard);require(preview.preview().dependency&&preview.preview().dependency->before==joint.dependency->after&&preview.preview().dependency->after==joint.dependency->before,"actual reverse manifest mismatch");
+        auto approval=typed_fixture_approve(preview.preview());undo=bridge.apply(std::move(preview),approval,guard,now);
+        require(undo.outcome==host::Outcome::Committed&&undo.reverses==joint.journal_operation&&e.generation()==2&&read_text(live,"source")=="before"&&read_text(live,".venv/dep")=="before"&&read_text(live,".venv/remove")=="before"&&read_text(live,"lock.yml")=="before"&&e.version_count()==versions,"actual view bridge undo gave mixed dependency state");
+        auto restored=port.fixture_open_view(selected,old_compat,guard);require(restored.dependency==original_pin.dependency,"restored manifest identity not original");
+        host::Request forward{b,typed_fixture_id('d'),e.generation(),host::Reverse{host::ReverseDirection::Redo,joint.request_id,*joint.journal_operation}};
+        auto pp=bridge.prepare(forward,guard);auto approved=typed_fixture_approve(pp.preview());redo=bridge.apply(std::move(pp),approved,guard,now);
+        require(redo.outcome==host::Outcome::Committed&&redo.dependency==joint.dependency&&e.generation()==3&&read_text(live,"source")=="after source"&&read_text(live,"lock.yml")=="after lock"&&!live.open(".venv/remove")&&!live.open("private-generated")&&read_text(live,"ordinary")=="ordinary existing output"&&e.version_count()==versions,"actual view bridge redo mixed or output changed");
+        auto fresh=port.fixture_open_view(selected,new_compat,guard);require(fresh.dependency==joint.dependency->after,"redo selected manifest identity changed");
+        Db check(root.reopen_child("journal-storage"),true);require(check.scalar("SELECT count(*) FROM host_requests")==4&&check.scalar("SELECT count(*) FROM frames")==8,"typed view split durable transaction");
+        std::cout<<"PASS reopened actual Bridge Undo/Redo exact original/forward manifest IDs and paths; no package rerun or new version bytes, single original journal\n";
+    }
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        FixtureEngineOperationPort port(e,a);host::Bridge bridge(port);auto old=bridge.inspect(a,undo.request_id,guard),forward=bridge.inspect(a,redo.request_id,guard);
+        require(old&&forward&&old->dependency==undo.dependency&&forward->dependency==redo.dependency&&old->changes==undo.changes&&forward->changes==redo.changes,"mixed schema3/schema2 manifest history projection changed");
+    }
+}
+void sqlite_typed_view_read_scope_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"source","before");write_new(live,".venv/dep","read-only dep");write_new(live,"ordinary","ordinary");Copier copy(true);auto binding=typed_fixture_binding();auto guard=[](){return true;};auto now=[](){return U64{10};};host::Receipt source{};
+    const std::vector<Path> selected{".venv/dep"};auto compat=typed_fixture_digest("same environment");
+    auto reject=[&](auto&& call){bool denied=false;try{call();}catch(const std::exception&){denied=true;}require(denied,"unverified read-only view accepted");};
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"source",".venv/dep"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        FixtureEngineOperationPort port(e,binding);host::Bridge bridge(port);auto pin=port.fixture_open_view(selected,compat,guard);require(port.fixture_view_read(pin,".venv/dep",guard)=="read-only dep","read-only pin bytes");
+        auto stage=port.fixture_stage(typed_fixture_id('a'),"after source");port.fixture_view_mutate(pin,{host::TypedAction::Replace,"source",typed_fixture_digest("before"),stage},guard);
+        auto seal=port.fixture_seal_view(pin,compat,guard);host::Request request{binding,typed_fixture_id('a'),e.generation(),seal};auto preview=bridge.prepare(request,guard);require(!preview.preview().dependency&&preview.preview().changes.size()==1,"read-only reuse fabricated transition");
+        auto approved=typed_fixture_approve(preview.preview());source=bridge.apply(std::move(preview),approved,guard,now);require(source.outcome==host::Outcome::Committed&&!source.dependency,"source-only view failed");
+        auto bad=port.fixture_open_view(selected,compat,guard);reject([&]{static_cast<void>(port.fixture_seal_view(bad,typed_fixture_digest("unproved compatibility change"),guard));});
+        auto later=e.begin(Intent::Typed);later.replace(".venv/dep","external newer dep");auto id=e.commit(e.seal(later),"later actor").value();require(e.undo(id,"later actor")&&read_text(live,".venv/dep")=="read-only dep","read-only dependency ABA setup");
+    }
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        FixtureEngineOperationPort port(e,binding);host::Bridge bridge(port);auto receipt=bridge.inspect(binding,source.request_id,guard);require(receipt&&!receipt->dependency&&receipt->changes==source.changes,"source-only view receipt fabricated transition");
+        host::Request undo{binding,typed_fixture_id('b'),e.generation(),host::Reverse{host::ReverseDirection::Undo,source.request_id,*source.journal_operation}};reject([&]{static_cast<void>(bridge.prepare(undo,guard));});
+        require(read_text(live,"source")=="after source"&&read_text(live,"ordinary")=="ordinary","read-scope dependency conflict changed source");
+        std::cout<<"PASS source-only view persisted exact read dependency witness without transition; compatibility-only changes refused, reopened selected-dependency ABA blocks old Undo\n";
+    }
+}
 void sqlite_typed_host_driver_case(){
     Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
     write_new(live,"source","before source");write_new(live,"old-result","ordinary existing bytes");write_new(live,"keep-output","ordinary keep");
@@ -3958,6 +4103,13 @@ int main(int argc, char** argv) {
 #endif
         }
         if(argc==2 && std::string_view(argv[1])=="--fs-capability-only") {run_fs_capability();return 0;}
+        if(argc==2 && std::string_view(argv[1])=="--typed-view-bridge-sqlite") {
+#ifdef WTE_WITH_SQLITE
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_typed_view_bridge_case();sqlite_typed_view_read_scope_case();return 0;
+#else
+            std::cerr<<"SQLite journal not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--typed-host-driver-sqlite") {
 #ifdef WTE_WITH_SQLITE
             std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_typed_host_driver_case();return 0;
@@ -4010,7 +4162,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--typed-host-driver-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--typed-host-driver-sqlite|--typed-view-bridge-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;

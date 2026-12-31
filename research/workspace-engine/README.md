@@ -350,4 +350,6 @@ Linux OverlayFS/FICLONE、macOS APFS clone/VM、Windows NTFS/ReFS/ProjFS 与卷�
 
 宿主审查绑定的 Undo/Redo、schema2 原操作 lineage、selected dependency revision ABA 与 crash replay 新入口 `./wte_fixture --host-reversal-sqlite`，仍独立研究，非生产集成；见 [Host operation adapter §6](HOST_OPERATION_ADAPTER.md#6-host-bound-undoredo实际原日志后续阶段)。
 
-真实本地 typed Bridge → WTE Engine/SQLite 驱动入口 `./wte_fixture --typed-host-driver-sqlite`，已验证普通相对文件 edit/delete/create、精确 Undo/Redo、authority inspect、丢回执与重开。仍是研究 fixture（sealed private view/依赖 manifest projection 暂未连接、非生产 IPC/MXC）；见 [Host adapter §7](HOST_OPERATION_ADAPTER.md#7-研究型本地-typed-driver-已实际连接-bridge-与-enginesqlite)。
+真实本地 typed Bridge → WTE Engine/SQLite 驱动入口 `./wte_fixture --typed-host-driver-sqlite`，已验证普通相对文件 edit/delete/create、精确 Undo/Redo、authority inspect、丢回执与重开。仍是研究 fixture（该阶段 sealed private view/依赖 manifest projection 暂未连接，下一阶段 §8 已接通本地 typed view；非生产 IPC/MXC）；见 [Host adapter §7](HOST_OPERATION_ADAPTER.md#7-研究型本地-typed-driver-已实际连接-bridge-与-enginesqlite)。
+
+真实本地 typed View / `PublishView` + scoped dependency manifest 共享、同一 journal 联合发布、Undo/Redo 入口 `./wte_fixture --typed-view-bridge-sqlite`；严格当前代与物理 fence，非原生挂载/worktree、非生产 IPC/MXC。详见 [Host adapter §8](HOST_OPERATION_ADAPTER.md#8-actual-typed-view-pin--selected-manifest-接入同一本地-bridge)。
