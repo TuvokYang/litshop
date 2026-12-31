@@ -69,7 +69,7 @@ export function taskHeaderMetrics(s:Pick<ResearchSnapshot,'stats'|'progress'>,hi
  if(execution){
   const u=observedUsageLabels(execution);usage.push(...u.values);coverage=u.coverage;
   add(execution.inputTotal===undefined?'读取':'输入',execution.inputTotal??execution.read,formatTokens);add('输出',execution.write,formatTokens);add('读缓存',execution.readCache,formatTokens);add('写缓存',execution.writeCache,formatTokens);add('缓存命中率',execution.cacheHitPercent,n=>n.toFixed(2)+'%');add('RPM',execution.observedWallRpm,formatTokens);add('平均 TPS',execution.averageWallTps,formatTokens);add('最高 TPS',execution.peakReportedTps,formatTokens);
-  add('已链接记录轮次',execution.linkedPhysicalTurns);add('模型调用（观测）',execution.observedModelCalls);add('工具轮次（观测）',execution.toolRounds);add('工具调用（观测）',execution.distinctObservedToolCalls);add('已链接历时',execution.linkedWallMs,elapsed);
+  add('轮次',execution.linkedPhysicalTurns);add('模型调用（观测）',execution.observedModelCalls);add('工具轮次（观测）',execution.toolRounds);add('工具调用（观测）',execution.distinctObservedToolCalls);add('已链接历时',execution.linkedWallMs,elapsed);
  }else if(stats){
   add('读取',stats.read,formatTokens,true);add('输出',stats.write,formatTokens,true);add('读缓存',stats.readCache,formatTokens);add('写缓存',stats.writeCache,formatTokens);add('缓存',stats.cacheHitPercent,n=>n.toFixed(2)+'%',true);add('RPM',stats.rpm,formatTokens,true);add('平均 TPS',stats.averageTps,formatTokens);add('最高 TPS',stats.peakTps,formatTokens);add('工具轮次',stats.rounds);add('工具调用',stats.toolCalls);
   if(stats.balance){const v=formatBalance(stats.balance.amount,stats.balance.currency);if(v!==undefined){metrics.push({label:'余额',value:v});usage.push(v)}}
@@ -79,7 +79,7 @@ export function taskHeaderMetrics(s:Pick<ResearchSnapshot,'stats'|'progress'>,hi
   coverage='实际已加载 '+turns.length+' / '+history.totalTurns+' 记录轮次；仅合计已报告的数值，缺失未计入';
   // Input total and raw read have different semantics. Never merge them.
   add('输入',sum(t=>t.metrics?.inputTotal),formatTokens,true);add('读取',sum(t=>t.metrics?.read),formatTokens,false);add('输出',sum(t=>t.metrics?.write),formatTokens,true);add('读缓存',sum(t=>t.metrics?.readCache),formatTokens);add('写缓存',sum(t=>t.metrics?.writeCache),formatTokens);add('模型调用（观测）',sum(t=>t.metrics?.observedModelCalls));
-  add('记录轮次',turns.length,String,usage.length===0);add('已读结束轮次历时',sum(t=>t.endedMs===undefined?undefined:t.endedMs-t.startedMs),elapsed);
+  add('轮次',turns.length,String,usage.length===0);add('已读结束轮次历时',sum(t=>t.endedMs===undefined?undefined:t.endedMs-t.startedMs),elapsed);
  }
  add('开始',p?.times?.startedMs,fullTime);add('结束',p?.times?.endedMs,fullTime);add('失效',p?.times?.invalidatedMs,fullTime);
  if(p?.effectiveWork?.measuredMs!==undefined)add('工作',p.effectiveWork.measuredMs,n=>elapsed(n)+(p.effectiveWork?.coverage==='partial'?'（部分）':''));
@@ -93,7 +93,7 @@ export function composerStatistics(stats:Statistics|undefined,execution:Observed
   const rounds=stats?.rounds??(!stats?(execution?.linkedPhysicalTurns?execution.linkedPhysicalTurns:history?.availability==='available'&&!history.hasMore?history.totalTurns:undefined):undefined);
   const tools=stats?.toolCalls??(!stats?execution?.distinctObservedToolCalls:undefined);
   const speed=stats?.currentTps;
-  const text=(recorded?(en?'Recorded turns ':'记录轮次 '):(en?'Turns ':'轮次 '))+(rounds??'—')+' · '+(en?'Tools ':'工具 ')+(tools??'—')+' · '+(en?'Speed ':'速度 ')+(speed===undefined?'—':formatDecimal(speed))+' TPS';
+  const text=(en?'Turns ':'轮次 ')+(rounds??'—')+' · '+(en?'Tools ':'工具 ')+(tools??'—')+' · '+(en?'Speed ':'速度 ')+(speed===undefined?'—':formatDecimal(speed))+' TPS';
   return {text,detail:recorded?(en?'Archived physical turns and distinct observed tool calls; not live totals':'归档物理轮次与已观测的不重复工具调用；非实时总量'):(en?'Live provider counters; — means not reported':'实时会话统计；— 表示未报告')};
 }
 export function recordedHistoryAvailabilityLabel(availability:CoordinatorHistorySnapshot['availability']|undefined):string|undefined{
@@ -184,7 +184,7 @@ export class ResearchView {
     const p=s.progress;
     if(p?.selection==='task'){
       const group=el('div','todo-record-summary');
-      const fields=[p.times?.startedMs===undefined?undefined:'开始 '+fullTime(p.times.startedMs),p.times?.endedMs===undefined?undefined:'结束 '+fullTime(p.times.endedMs),p.effectiveWork?.measuredMs===undefined?undefined:'工作 '+this.workText(p.effectiveWork),p.execution?.linkedWallMs===undefined?undefined:'已链接历时 '+duration(p.execution.linkedWallMs),p.execution?.linkedPhysicalTurns===undefined?undefined:'记录轮次 '+p.execution.linkedPhysicalTurns,p.execution?.toolRounds===undefined?undefined:'工具轮次 '+p.execution.toolRounds,p.execution?.distinctObservedToolCalls===undefined?undefined:'工具调用 '+p.execution.distinctObservedToolCalls].filter(Boolean);
+      const fields=[p.times?.startedMs===undefined?undefined:'开始 '+fullTime(p.times.startedMs),p.times?.endedMs===undefined?undefined:'结束 '+fullTime(p.times.endedMs),p.effectiveWork?.measuredMs===undefined?undefined:'工作 '+this.workText(p.effectiveWork),p.execution?.linkedWallMs===undefined?undefined:'已链接历时 '+duration(p.execution.linkedWallMs),p.execution?.linkedPhysicalTurns===undefined?undefined:'轮次 '+p.execution.linkedPhysicalTurns,p.execution?.toolRounds===undefined?undefined:'工具轮次 '+p.execution.toolRounds,p.execution?.distinctObservedToolCalls===undefined?undefined:'工具调用 '+p.execution.distinctObservedToolCalls].filter(Boolean);
       if(fields.length){group.append(el('span','todo-time',fields.join(' · ')));box.append(group)}
     }
     const list=el('div','todo-record-list');list.setAttribute('role','list');
