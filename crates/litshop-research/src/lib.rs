@@ -17,6 +17,7 @@ pub mod toolchain_awareness;
 pub mod reviewer_policy;
 pub mod execution_security_alerts;
 pub mod study_scheduler;
+pub mod literature_verifier_port;
 pub mod study_runner;
 pub mod environment_sources;
 pub mod python_environment;

@@ -1550,6 +1550,15 @@ impl SessionManager{
             ||scope.task_id.is_some()||scope.task_attempt_id.is_some(){return None}
         Some(s.status.clone())
     }
+    /// Host-only exact scheduled actor observation. Ordinary sessions and
+    /// another task/attempt cannot be mistaken for this verifier.
+    pub fn project_task_status(&self,project:&str,generation:u64,task:&str,attempt:&str)->Option<SessionStatus>{
+        let entry=self.entries.get(attempt)?;let s=entry.shared.lock().ok()?;
+        let scope=s.transcript_scope.as_ref()?;
+        if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)
+            ||scope.task_id.as_deref()!=Some(task)||scope.task_attempt_id.as_deref()!=Some(attempt){return None}
+        Some(s.status.clone())
+    }
     pub fn worker_reaped(&self,id:&str,epoch:&str)->bool{
         self.entries.get(id).is_some_and(|e|e.worker.is_finished()&&e.shared.lock().is_ok_and(|s|s.status.session_epoch==epoch))
     }

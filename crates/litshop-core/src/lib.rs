@@ -70,6 +70,7 @@ pub use semantic_merge::{
 pub mod ocr_corrections;
 mod rich_notes;
 pub mod reader_assistant;
+pub mod literature_validation;
 mod note_backlinks;
 pub use note_backlinks::{BacklinkIndexReport,NoteLinkTarget, NoteBacklinkQuery, NoteBacklinkCursor, NoteBacklink, NoteBacklinkPage};
 pub use ocr_corrections::OcrCorrectionRecord;
@@ -291,6 +292,7 @@ impl LibraryReader {
     pub fn list(&self) -> Result<Vec<ItemSummary>> {
         self.search("")
     }
+    pub fn validation_status(&self,id:&str)->Result<Option<literature_validation::ValidationStatus>>{literature_validation::current_status(&self.root,id)}
     pub fn search(&self, query: &str) -> Result<Vec<ItemSummary>> {
         if let Some(db) = index::reader_db(&self.root) {
             return index::search_items(&db, query);
@@ -301,6 +303,8 @@ impl LibraryReader {
     }
 }
 pub struct Library {
+    // Stop the bounded local worker before releasing the writer/root handles.
+    validation_worker:Option<literature_validation::ValidationWorker>,
     root: PathBuf,
     // Declaration order is teardown order: the SQLite connection MUST
     // close before releasing the lifetime writer lock.
@@ -359,6 +363,7 @@ impl Library {
             }
         }
         let mut lib = Self {
+            validation_worker:None,
             root,
             db,
             _writer_lock: lock,
@@ -389,8 +394,20 @@ impl Library {
                 lib.warnings.push(format!("canonical adoption for {} rolled back; staged evidence preserved in recovery/rolled-back",recovery.unit_id));
             }
         }
+        lib.validation_worker=literature_validation::ValidationWorker::start(lib.root.clone());
         Ok(lib)
     }
+
+    pub fn validation_worker_state(&self)->literature_validation::ValidationWorkerState{
+        self.validation_worker.as_ref().map_or(literature_validation::ValidationWorkerState::Unavailable,|w|w.state())
+    }
+    pub fn validation_status(&self,id:&str)->Result<Option<literature_validation::ValidationStatus>>{literature_validation::current_status(&self.root,id)}
+    /// Request a durable pause/resume for the single library validator. Wait
+    /// for the returned acknowledgment on a background lane, not the writer.
+    pub fn request_validation_pause(&self,paused:bool)->Result<std::sync::mpsc::Receiver<Result<()>>>{
+        self.validation_worker.as_ref().context("Validation worker unavailable")?.request_pause(paused)
+    }
+    fn notify_validation(&self,m:&UnitManifest){if !m.deleted&&!self.private_import_stage{if let Some(w)=&self.validation_worker{w.notice(&m.id,m.revision);}}}
 
     pub fn root(&self) -> &Path {
         &self.root
@@ -1455,6 +1472,7 @@ impl Library {
         if self.private_import_stage {
             return Ok(());
         }
+        self.notify_validation(m);
         self.warnings=index::project(&self.db,m,&self.root)?;
         Ok(())
     }
@@ -1477,6 +1495,7 @@ impl Library {
             && !m.deleted && !prior.deleted
             && prior.annotations != m.annotations && prior.attachments == m.attachments
         {
+            self.notify_validation(&m);
             index::project_annotation(&self.db, &m, &self.root).map(|warnings| self.warnings = warnings)
         } else {
             self.project(&m)

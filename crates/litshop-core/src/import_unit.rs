@@ -260,6 +260,7 @@ impl Library {
         fs::create_dir(root.join("staging"))?;
         let lock = WriterLock::try_acquire(create_new(&root.join(".writer.lock"))?)?;
         let mut library = Library {
+            validation_worker:None,
             root,
             db: Connection::open_in_memory()?,
             _writer_lock: lock,
@@ -459,6 +460,7 @@ impl Library {
         durability_checkpoint("import_destination_verified")?;
         import_recovery::clear_verified(&self.root,&receipt)?;
         durability_checkpoint("import_intent_cleared")?;
+        self.notify_validation(&latest);
         sparse::remember_verified(&self.root,&id,&final_verified.files,&final_verified.identities);
         // The projection can reuse only fresh identities of the actually
         // verified destination, not the worker's potentially older witness.
