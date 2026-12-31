@@ -356,24 +356,9 @@ impl SnapshotBackend for Engine{
     }
 }
 
-#[cfg(test)]mod tests{
-    use super::*;
-    #[test]fn typed_argv_never_executes_shell_or_retired_api(){
-        let commit="a".repeat(66);let argv=Call::ProjectExport("litshop/safe","/tmp/path with ; shell chars",&commit).argv();
-        assert_eq!(argv.iter().map(|v|v.to_str().unwrap()).collect::<Vec<_>>(),vec!["project","export","litshop/safe","/tmp/path with ; shell chars","--branch","main","--at",commit.as_str(),"--detail","--json"]);
-        assert!(!full_commit(&"a".repeat(64)));assert!(!full_commit(&"A".repeat(66)));assert!(!safe_name("--force"));
-        assert!(windows_stage_path("C:\\Users\\Owner\\A b").is_ok());assert!(windows_stage_path("\\\\other\\share\\x").is_err());assert!(windows_stage_path("C:\\foo\\..\\x").is_err());
-    }
-    #[test]fn parses_wsl2_exact_distribution_without_install(){
-        let input="  NAME               STATE           VERSION\r\n* Ubuntu-24.04       Stopped         2\r\n  Legacy             Running         1\r\n  Debian             Running         2\r\n";
-        let utf16=input.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
-        assert_eq!(parse_wsl_list(&utf16).unwrap(),vec!["Ubuntu-24.04","Debian"]);assert_eq!(parse_wsl_list(input.as_bytes()).unwrap(),vec!["Ubuntu-24.04","Debian"]);
-    }
-    #[cfg(target_os="linux")]
-    #[test]fn synthetic_cli_roundtrip_and_immutable_commit_pin(){
-        use crate::workspace_snapshots::{SnapshotScope,SnapshotEntry,SnapshotEntryKind};
-        use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
-        let d=tempfile::tempdir().unwrap();let fixture=d.path().join("layerfs-fixture");
+#[cfg(all(test,target_os="linux"))]
+pub(crate) fn write_cli_fixture(fixture:&Path){
+    use std::os::unix::fs::PermissionsExt;
         let script=r#"#!/usr/bin/python3
 import json,sys,os,shutil,pathlib
 args=sys.argv[1:]
@@ -409,10 +394,32 @@ if (f,c)==('project','export'):
   shutil.copytree(project,args[3]);answer({'commit':commit,'symlink_count':0})
 raise AssertionError('unexpected command')
 "#;
-        fs::write(&fixture,script).unwrap();fs::set_permissions(&fixture,fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(fixture,script).unwrap();fs::set_permissions(fixture,fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn typed_argv_never_executes_shell_or_retired_api(){
+        let commit="a".repeat(66);let argv=Call::ProjectExport("litshop/safe","/tmp/path with ; shell chars",&commit).argv();
+        assert_eq!(argv.iter().map(|v|v.to_str().unwrap()).collect::<Vec<_>>(),vec!["project","export","litshop/safe","/tmp/path with ; shell chars","--branch","main","--at",commit.as_str(),"--detail","--json"]);
+        assert!(!full_commit(&"a".repeat(64)));assert!(!full_commit(&"A".repeat(66)));assert!(!safe_name("--force"));
+        assert!(windows_stage_path("C:\\Users\\Owner\\A b").is_ok());assert!(windows_stage_path("\\\\other\\share\\x").is_err());assert!(windows_stage_path("C:\\foo\\..\\x").is_err());
+    }
+    #[test]fn parses_wsl2_exact_distribution_without_install(){
+        let input="  NAME               STATE           VERSION\r\n* Ubuntu-24.04       Stopped         2\r\n  Legacy             Running         1\r\n  Debian             Running         2\r\n";
+        let utf16=input.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        assert_eq!(parse_wsl_list(&utf16).unwrap(),vec!["Ubuntu-24.04","Debian"]);assert_eq!(parse_wsl_list(input.as_bytes()).unwrap(),vec!["Ubuntu-24.04","Debian"]);
+    }
+    #[cfg(target_os="linux")]
+    #[test]fn synthetic_cli_roundtrip_and_immutable_commit_pin(){
+        use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
+        let d=tempfile::tempdir().unwrap();let fixture=d.path().join("layerfs-fixture");
+        write_cli_fixture(&fixture);
         let stage=d.path().join("stage");let mut dir=fs::DirBuilder::new();dir.mode(0o700);dir.create(&stage).unwrap();dir.create(stage.join("empty")).unwrap();
         fs::write(stage.join("paper.txt"),b"research fixture").unwrap();fs::set_permissions(stage.join("paper.txt"),fs::Permissions::from_mode(0o600)).unwrap();
-        let manifest=SnapshotManifest{project_id:uuid::Uuid::new_v4(),snapshot_id:uuid::Uuid::new_v4(),scope:SnapshotScope::EntireWorkspace,entries:vec![SnapshotEntry{path:"empty".into(),kind:SnapshotEntryKind::Directory},SnapshotEntry{path:"paper.txt".into(),kind:SnapshotEntryKind::File{bytes:16,sha256:format!("{:x}",Sha256::digest(b"research fixture"))}}]};
+        // Deserialize the persisted wire contract so added optional metadata
+        // fields exercise their backwards-compatible defaults.
+        let manifest:SnapshotManifest=serde_json::from_value(serde_json::json!({"project_id":uuid::Uuid::new_v4(),"snapshot_id":uuid::Uuid::new_v4(),"scope":"entire_workspace","entries":[{"path":"empty","kind":{"kind":"directory"}},{"path":"paper.txt","kind":{"kind":"file","bytes":16,"sha256":format!("{:x}",Sha256::digest(b"research fixture"))}}]})).unwrap();
         let home=d.path().join("backend");let candidate=Candidate::Native{executable:fixture};let mut engine=Engine::private_default(&candidate,home.clone()).unwrap();
         engine.admit(true,&||true).unwrap();let handle=engine.save(&manifest,&stage,&||true).unwrap();assert_eq!(handle,format!("lfs2:{}","a".repeat(66)));
         assert!(engine.save(&manifest,&stage,&||true).is_err()); // no overwrite or retry

@@ -146,11 +146,14 @@ fn activate_at(root:&Path,settings_path:&Path,old:&SnapshotSettings,next:Snapsho
     old.save(settings_path,next)
 }
 
-type DynamicStore=SnapshotStore<Box<dyn SnapshotBackend>>;
+pub type DynamicStore=SnapshotStore<Box<dyn SnapshotBackend>>;
 fn native(root:&Path,lease:&WorkspaceLease)->Result<DynamicStore>{
     let backend:Box<dyn SnapshotBackend>=Box::new(snapshots::open_native_backend(root,lease)?);SnapshotStore::open(root,lease,backend)
 }
-fn check_device_boundary(device:&Path,lease:&WorkspaceLease)->Result<()>{checked_ancestors(device)?;ordinary_dir(device,true)?;lease.check_snapshot_storage(device)}
+fn check_device_boundary(device:&Path,lease:&WorkspaceLease)->Result<()>{
+    checked_ancestors(device).map_err(|_|anyhow!("LayerFS endpoint registry is unavailable; apply its exact device settings"))?;
+    ordinary_dir(device,true).map_err(|_|anyhow!("LayerFS endpoint registry is not private"))?;lease.check_snapshot_storage(device)
+}
 fn open_new_at(device:&Path,root:&Path,lease:&WorkspaceLease,preference:&SnapshotPreference)->Result<DynamicStore>{
     preference.validate()?;match preference{
         SnapshotPreference::Native=>native(root,lease),
@@ -202,4 +205,46 @@ pub fn open_for_version(root:&Path,lease:&WorkspaceLease,id:Uuid)->Result<Dynami
         let id1=record(&root,&first).unwrap();let id2=record(&root,&second).unwrap();assert_ne!(id1,id2);assert_eq!(lookup(&root,&id1).unwrap().fingerprint,first.fingerprint);assert_eq!(lookup(&root,&id2).unwrap().fingerprint,second.fingerprint);
         let mut changed=first.clone();changed.fingerprint="c".repeat(64);assert!(require_record(&root,&changed).is_err());assert_eq!(record(&root,&first).unwrap(),id1);
     }
+    #[cfg(target_os="linux")]
+    #[test]fn actual_catalog_routes_old_layerfs_version_after_switching_to_native()->Result<()>{
+        use std::os::unix::fs::DirBuilderExt;
+        use crate::study_workspace::{WorkspaceRootReview,WorkspaceRights,RelativePath};
+        let dir=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let workspace=dir.path().join("workspace");let library=dir.path().join("library");
+        for p in [&workspace,&library]{fs::DirBuilder::new().mode(0o700).create(p)?;}
+        let root=dir.path().join("catalog");let device=dir.path().join(ROUTING_DIR);let settings_path=dir.path().join("settings.sqlite");
+        let lease=WorkspaceRootReview::new(Uuid::new_v4(),&workspace,&library)?.approve(true,WorkspaceRights::ALL)?;
+        fs::write(workspace.join("paper.txt"),b"initial paper")?;fs::create_dir(workspace.join("empty"))?;
+        let old=SnapshotSettings::load(&settings_path)?;assert_eq!(old.preference,SnapshotPreference::Native);
+        let mut initial=open_new_at(&device,&root,&lease,&old.preference)?;
+        let first=initial.capture(&lease,&||true)?;assert_eq!(first.backend,NATIVE_ID);drop(initial);
+        let executable=dir.path().join("layerfs-fixture");layerfs::write_cli_fixture(&executable);
+        let preference=SnapshotPreference::LayerFs{endpoint:LayerFsEndpoint::Native{executable:executable.clone()}};
+        assert!(!probe_at(&device,&preference)?.operation_ready);assert!(open_new_at(&device,&root,&lease,&preference).is_err());
+        let active=activate_at(&device,&settings_path,&old,preference.clone())?;
+        assert!(probe_at(&device,&preference)?.operation_ready);assert_eq!(active.preference,preference);
+        let mut store=open_new_at(&device,&root,&lease,&active.preference)?;
+        let layer=store.capture(&lease,&||true)?;assert_eq!(layer.backend,layerfs::BACKEND_ID);assert!(parse_pin(&layer.handle).is_ok());drop(store);
+        // Changing default does not alter the stored endpoint or commit.
+        let switched=activate_at(&device,&settings_path,&active,SnapshotPreference::Native)?;
+        fs::write(workspace.join("paper.txt"),b"revision two")?;
+        let mut new=open_new_at(&device,&root,&lease,&switched.preference)?;
+        let second=new.capture(&lease,&||true)?;assert_eq!(second.backend,NATIVE_ID);drop(new);
+        let mut prior=open_version_at(&device,&root,&lease,layer.manifest.snapshot_id)?;
+        let p=RelativePath::new("paper.txt")?;
+        let preview=prior.preview_restore(&lease,layer.manifest.snapshot_id,&[p.clone()],&||true)?;
+        prior.apply_restore(&lease,preview,true,&||true)?;drop(prior);
+        assert_eq!(fs::read(workspace.join("paper.txt"))?,b"initial paper");assert!(workspace.join("empty").is_dir());
+        let history=open_history(&root,lease.project_id())?;
+        assert_eq!(history.version(layer.manifest.snapshot_id)?.handle,layer.handle);
+        assert_eq!(history.version(second.manifest.snapshot_id)?.backend,NATIVE_ID);drop(history);
+        // Disappeared or changed LayerFS never falls back to a Native payload.
+        fs::write(&executable,b"not the previously admitted executable")?;
+        assert!(open_version_at(&device,&root,&lease,layer.manifest.snapshot_id).is_err());
+        assert!(open_new_at(&device,&root,&lease,&preference).is_err());
+        assert!(open_version_at(&device,&root,&lease,first.manifest.snapshot_id).is_ok());
+        assert_eq!(fs::read(workspace.join("paper.txt"))?,b"initial paper");
+        Ok(())
+    }
+
 }
