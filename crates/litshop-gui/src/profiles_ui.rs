@@ -12,9 +12,9 @@ use litshop_core::{
     LibraryRestoreReport, LibraryTransferApplied, LibraryTransferMode as Mode,
     LibraryTransferReview,
 };
-/// Compact initial path selector, larger only after an actual transfer starts.
-pub(super) const LOCATION_CHOOSER_HEIGHT: f32 = 218.;
-const LOCATION_PROGRESS_HEIGHT: f32 = 480.;
+/// Compact chooser; existing libraries get a separate merge review.
+pub(super) const LOCATION_CHOOSER_HEIGHT: f32 = 176.;
+pub(super) const LOCATION_REVIEW_HEIGHT: f32 = 440.;
 pub struct Profiles {
     pub show: bool,
     owner: gpui::AnyWindowHandle,
@@ -141,6 +141,9 @@ impl Profiles {
         }
         Ok(())
     }
+    pub(super) fn has_transfer_review(&self) -> bool {
+        self.review.is_some()
+    }
     pub(super) fn transfer_active(&self) -> bool {
         self.active
     }
@@ -168,10 +171,7 @@ impl Profiles {
                     && !this.profiles.active
                     && this.profiles.review.is_none()
                 {
-                    if let Err(error) = this.begin_library_transfer(window, cx) {
-                        this.report(Err(error), "");
-                    }
-                    cx.notify();
+                    this.submit_library_location(window, cx);
                 }
             },
         )
@@ -195,6 +195,11 @@ impl Profiles {
             crate::i18n::text("library.transfer.path"),
             false,
         );
+        if self.review.is_none() {
+            self.target.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            self.last_report = None;
+            self.notice = None;
+        }
         self._target_subscription = Self::subscribe_target(&self.target, window, cx);
     }
     pub fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
@@ -424,9 +429,26 @@ impl Workbench {
                     this.job.is_none() && this.profiles.review.is_none(),
                     "Library operation changed"
                 );
-                this.begin_library_transfer_to(path, window, cx)
+                // Browsing stages a path only. Applying is the sole action
+                // that authorizes a transfer or saves the default.
+                anyhow::ensure!(this.profiles.show && !this.desktop.close_operation_for_review,
+                    "Library location dialog closed");
+                let text = crate::path_display::visible_text(path.to_str().context("Target location cannot be represented as text")?);
+                this.profiles.target.update(cx, |state, cx| state.set_value(text, window, cx));
+                Ok(())
             },
         )
+    }
+    fn submit_library_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.profiles.show || self.desktop.close_operation_for_review { return; }
+        if let Err(error) = self.begin_library_transfer(window, cx) {
+            self.report(Err(error), "");
+        }
+        // Close the configuration window, even for rejected input. Errors
+        // and ongoing transfers belong to the owner's normal feedback.
+        self.desktop.close_operation_for_review = true;
+        self.profiles.show = false;
+        cx.notify();
     }
     fn begin_library_transfer(
         &mut self,
@@ -506,22 +528,15 @@ impl Workbench {
             cx,
         )?;
         self.profiles.active = true;
-        // The ordinary path selection is compact. Expand exactly once after
-        // dispatching a real transfer, for its progress and potential merge
-        // review. Resizing from the click/picker completion, not per render,
-        // avoids scrolling jitter and synchronous layout reentrancy.
-        if self.desktop.operation == Some(crate::operation_dialog::OperationKind::Profiles) {
-            let viewport = window.viewport_size();
-            if viewport.height < px(LOCATION_PROGRESS_HEIGHT) {
-                window.resize(size(viewport.width, px(LOCATION_PROGRESS_HEIGHT)));
-            }
-        }
         Ok(())
     }
     pub(super) fn receive_library_transfer_review(&mut self, review: LibraryTransferReview) {
         // A review completed after the dialog was closed is not implicitly
         // approved. It remains inert and requires an explicit second click.
         self.profiles.review = Some(review);
+        // The chooser is already closing or closed. Queue a *new* modal,
+        // rather than re-expanding the closed chooser.
+        self.desktop.pending_operation = Some(crate::operation_dialog::OperationKind::Profiles);
     }
     fn apply_library_transfer(&mut self, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(
@@ -554,6 +569,16 @@ impl Workbench {
         )?;
         self.profiles.active = true;
         Ok(())
+    }
+    fn submit_library_merge(&mut self, cx: &mut Context<Self>) {
+        if !self.profiles.show || self.desktop.close_operation_for_review { return; }
+        if let Err(error) = self.apply_library_transfer(cx) {
+            self.report(Err(error), "");
+            self.profiles.cancel_transfer_review();
+        }
+        self.desktop.close_operation_for_review = true;
+        self.profiles.show = false;
+        cx.notify();
     }
     pub(super) fn receive_library_transfer_result(
         &mut self,
@@ -650,7 +675,7 @@ impl Workbench {
         let mut panel = div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(muted(crate::i18n::format_text(
                 "dynamic.library.current",
                 &[("path", crate::path_display::visible_path(current))],
@@ -670,9 +695,10 @@ impl Workbench {
             .children(p.error.as_ref().map(|e| muted(e.clone())))
             .children(p.notice.as_ref().map(|e| muted(e.clone())))
             .children(p.last_report.as_ref().map(report_panel));
+        let footer;
         if let Some(review) = p.review.as_ref() {
             let partial = review.has_conflicts();
-            let mut box_ = div()
+            let box_ = div()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -703,35 +729,17 @@ impl Workbench {
                 } else {
                     "library.transfer.safe-review"
                 })));
-            if !busy {
-                box_ = box_.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            button(
-                                "library-transfer-approve",
-                                crate::i18n::action("library.transfer.confirm"),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Err(e) = this.apply_library_transfer(cx) {
-                                    this.report(Err(e), "");
-                                }
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            button(
-                                "library-transfer-cancel",
-                                crate::i18n::action("library.transfer.cancel"),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.profiles.cancel_transfer_review();
-                                cx.notify();
-                            })),
-                        ),
-                );
-            }
+            footer = div().flex().justify_end().gap_2()
+                .children((!busy).then(|| button("library-transfer-approve", crate::i18n::action("library.transfer.apply"))
+                    .min_w(px(64.)).flex().justify_center()
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_library_merge(cx)))))
+                .child(button("library-transfer-cancel", crate::i18n::action("library.transfer.dismiss"))
+                    .min_w(px(64.)).flex().justify_center()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.profiles.cancel_transfer_review();
+                        this.profiles.show = false;
+                        cx.notify();
+                    })));
             panel = panel.child(box_);
         } else {
             let mut row = div().flex().gap_2().items_center().child(
@@ -755,25 +763,25 @@ impl Workbench {
                             }
                             cx.notify();
                         })),
-                    )
-                    .child(
-                        button(
-                            "library-transfer-operation",
-                            crate::i18n::action("library.transfer.select"),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Err(e) = this.begin_library_transfer(window, cx) {
-                                this.report(Err(e), "");
-                            }
-                            cx.notify();
-                        })),
                     );
             }
-            panel = panel
-                .child(row)
-                .child(muted(crate::i18n::text("library.transfer.hint")));
+            panel = panel.child(row);
+            footer = div().w_full().flex().justify_end().gap_2()
+                    .children((!busy).then(|| button("library-transfer-apply", crate::i18n::action("library.transfer.apply"))
+                        .min_w(px(64.)).flex().justify_center()
+                        .on_click(cx.listener(|this, _, window, cx| this.submit_library_location(window, cx)))))
+                    .child(button("library-transfer-dismiss", crate::i18n::action("library.transfer.dismiss"))
+                        .min_w(px(64.)).flex().justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.profiles.show = false;
+                            cx.notify();
+                        })));
         }
-        Some(panel)
+        Some(div().size_full().flex().flex_col().gap_2()
+            .child(div().id("library-location-body").flex_1().min_h_0().overflow_y_scroll()
+                .child(panel)
+                .children((!self.status.is_empty() || busy).then(|| self.render_operation_status(cx))))
+            .child(footer.flex_shrink_0()))
     }
 }
 #[cfg(test)]

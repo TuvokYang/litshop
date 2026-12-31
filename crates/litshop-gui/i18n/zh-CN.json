@@ -9130,6 +9130,14 @@
     "compact": "目录",
     "full": "目标文献库绝对路径"
   },
+  "library.transfer.apply": {
+    "compact": "应用",
+    "full": "应用"
+  },
+  "library.transfer.dismiss": {
+    "compact": "取消",
+    "full": "取消"
+  },
   "library.transfer.select": {
     "compact": "选择",
     "full": "选择此文献库路径"

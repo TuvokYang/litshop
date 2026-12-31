@@ -9130,6 +9130,14 @@
     "compact": "Target",
     "full": "Absolute library directory"
   },
+  "library.transfer.apply": {
+    "compact": "Apply",
+    "full": "Apply"
+  },
+  "library.transfer.dismiss": {
+    "compact": "Cancel",
+    "full": "Cancel"
+  },
   "library.transfer.select": {
     "compact": "Select",
     "full": "Use this saved directory"
