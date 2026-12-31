@@ -732,7 +732,7 @@ mod tests{
             turn:1,started_at_unix_ms:100,ended_at_unix_ms:500,outcome:TurnOutcome::Completed,config_before:TurnConfigSnapshot::default(),
             config_after:TurnConfigSnapshot::default(),context_before:None,context_after:None,cumulative_before:None,cumulative_after:None,
             cost_before:None,cost_after:None,quota_before:None,quota_after:None,quota_after_observed:false,reported_turn:None,
-            model_calls:vec![],model_calls_truncated:false,statistics:stats};
+            model_calls:vec![],model_calls_truncated:false,statistics:stats,native_tool_timing:None};
         telemetry.append(&record)?;
         let capture=||ResearchProgressView::capture(&p,&identity.id,identity.generation,&||true,
             ||Ok((Some(telemetry.clone()),Some(transcripts.clone()))));
