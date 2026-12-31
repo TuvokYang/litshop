@@ -729,17 +729,17 @@ impl Workbench {
                 } else {
                     "library.transfer.safe-review"
                 })));
-            footer = div().flex().justify_end().gap_2()
-                .children((!busy).then(|| button("library-transfer-approve", crate::i18n::action("library.transfer.apply"))
-                    .min_w(px(64.)).flex().justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| this.submit_library_merge(cx)))))
-                .child(button("library-transfer-cancel", crate::i18n::action("library.transfer.dismiss"))
-                    .min_w(px(64.)).flex().justify_center()
+            footer = div().w_full().flex_shrink_0().flex().items_center().justify_end().gap_2()
+                .children((!p.transfer_active()).then(|| ds::dialog_button("library-transfer-cancel", crate::i18n::action("library.transfer.dismiss"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.profiles.cancel_transfer_review();
-                        this.profiles.show = false;
+                        if !this.profiles.transfer_active(){
+                            this.profiles.cancel_transfer_review();
+                            this.profiles.show = false;
+                        }
                         cx.notify();
-                    })));
+                    }))))
+                .children((!busy).then(|| ds::dialog_button("library-transfer-approve", crate::i18n::action("library.transfer.apply"))
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_library_merge(cx)))));
             panel = panel.child(box_);
         } else {
             let mut row = div().flex().gap_2().items_center().child(
@@ -751,11 +751,10 @@ impl Workbench {
             if !busy {
                 row = row
                     .child(
-                        ds::action(
+                        ds::dialog_field_icon(
                             "library-transfer-browse",
                             "folder-open",
                             crate::i18n::action("library.transfer.browse"),
-                            false,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Err(e) = this.choose_library_transfer_path(window, cx) {
@@ -766,22 +765,21 @@ impl Workbench {
                     );
             }
             panel = panel.child(row);
-            footer = div().w_full().flex().justify_end().gap_2()
-                    .children((!busy).then(|| button("library-transfer-apply", crate::i18n::action("library.transfer.apply"))
-                        .min_w(px(64.)).flex().justify_center()
-                        .on_click(cx.listener(|this, _, window, cx| this.submit_library_location(window, cx)))))
-                    .child(button("library-transfer-dismiss", crate::i18n::action("library.transfer.dismiss"))
-                        .min_w(px(64.)).flex().justify_center()
+            footer = div().w_full().flex_shrink_0().flex().items_center().justify_end().gap_2()
+                    .children((!p.transfer_active()).then(|| ds::dialog_button("library-transfer-dismiss", crate::i18n::action("library.transfer.dismiss"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.profiles.show = false;
+                            if !this.profiles.transfer_active(){this.profiles.show = false;}
                             cx.notify();
-                        })));
+                        }))))
+                    .children((!busy).then(|| ds::dialog_button("library-transfer-apply", crate::i18n::action("library.transfer.apply"))
+                        .on_click(cx.listener(|this, _, window, cx| this.submit_library_location(window, cx)))));
+
         }
         Some(div().size_full().flex().flex_col().gap_2()
             .child(div().id("library-location-body").flex_1().min_h_0().overflow_y_scroll()
                 .child(panel)
                 .children((!self.status.is_empty() || busy).then(|| self.render_operation_status(cx))))
-            .child(footer.flex_shrink_0()))
+            .child(footer.flex_shrink_0().pt_2().border_t_1().border_color(rgb(BORDER))))
     }
 }
 #[cfg(test)]

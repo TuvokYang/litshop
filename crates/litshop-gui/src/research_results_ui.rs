@@ -1294,7 +1294,6 @@ impl Render for Dialog {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(heading(label("result.title"))))
                     .child(
                         small("result-tab-archive", "result.archive", !busy)
                             .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
@@ -1325,13 +1324,13 @@ impl Render for Dialog {
                     .text_color(rgb(0xB42318))
                     .child(safe_multiline(e))
             }))
-            .child(div().flex().justify_end().child(
+            .child(div().w_full().flex_shrink_0().flex().justify_end().pt_2().border_t_1().border_color(rgb(BORDER)).child(
                 small("result-close", "result.close", can_close).on_click(cx.listener(
-                    move |this, _, window, _| {
+                    move |this, _, window, cx| {
                         if !this.publishing.load(Ordering::Acquire) {
                             this.lifetime.cancel();
                             this.discard_review();
-                            window.remove_window();
+                            window.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});
                         }
                     },
                 )),

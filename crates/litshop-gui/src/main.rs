@@ -1537,8 +1537,7 @@ impl Workbench {
                                 .and_then(|entries| Ok(serde_json::to_string_pretty(&entries)?));
                             match result {
                                 Ok(output) => {
-                                    this.services.output = output;
-                                    this.services.output_open = true;
+                                    this.services.mcp_audit_output = Some(output);
                                 }
                                 Err(e) => this.report(Err(e), ""),
                             }
@@ -2521,6 +2520,7 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        agent_ui::register_settings_workbench(window,&self.root,cx);
         if let Some(path) = self.profiles.superseded_target() {
             let message = crate::i18n::format_text(
                 "library.transfer.superseded", &[("path", crate::path_display::visible_path(path))]);

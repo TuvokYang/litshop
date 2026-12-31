@@ -7,14 +7,19 @@ export const policyOperations=['read','edit','delete','execute','external','netw
 export type PolicyOperation=typeof policyOperations[number];
 export const policyModes=['manual','scoped_auto','reviewer'] as const;
 export type PolicyMode=typeof policyModes[number];
-export const settingsModules=['models','skills','workflows','mcp'] as const;
+export const settingsModules=['models','mcp','skills','workflows','rules'] as const;
 export type SettingsModule=typeof settingsModules[number];
 export type ResourceModule=Exclude<SettingsModule,'models'>;
 export type ResourceLevel='global'|'workspace'|'task';
 export interface ScopeIdentity {projectId:string;generation:number;workspaceId?:string;taskId?:string;taskRevision?:number}
+export interface ProfileConnection {kind:'managed'|'custom';timeoutSeconds:number;workingDirectory:'temporary'|'configured';environmentRefCount:number;persistentAuth:boolean;requireOsIsolation:boolean;osIsolationAvailable:boolean}
+export interface ProfilePrompt {template:'none'|'deep_read'|'review'|'evidence'|'methods'|'gaps'|'verify'|'synthesis'|'reproduce';customConfigured:boolean}
+export interface ProfileNetwork {mode:'direct'|'system'|'explicit';source:'profile'|'agent_default'|'application_default'|'default'}
 export interface AgentProfileRow {
   id:string;revision:number;name:string;enabled:boolean;roles:AgentRole[];
   provider?:string;model?:string;thinking?:string;contextBudget?:number;
+  modelConfigured?:boolean;thinkingConfigured?:boolean;
+  connection?:ProfileConnection;prompt?:ProfilePrompt;network?:ProfileNetwork;
   capabilities?:string[];transport?:'native'|'xml'|'both';toolCount?:number;
   // These are owner-configured preferences, not discovered provider capability.
   policies?:Partial<Record<Exclude<PolicyOperation,'read'|'network'>,PolicyMode>>;
@@ -61,8 +66,12 @@ const unique=(v:unknown[],key:(v:unknown)=>unknown)=>new Set(v.map(key)).size===
 const rows=(v:unknown,max:number,p:(x:unknown)=>boolean,key:string)=>list(v,max,p)&&unique(v,x=>(x as Record<string,unknown>)[key]);
 const identity=(v:unknown)=>only(v,['projectId','generation','workspaceId','taskId','taskRevision'])&&id(v.projectId)&&pos(v.generation)&&opt(v.workspaceId,id)&&opt(v.taskId,id)&&opt(v.taskRevision,pos)&&((v.taskId===undefined)===(v.taskRevision===undefined));
 const policies=(v:unknown)=>only(v,['edit','delete','execute','external'])&&Object.values(v).every(m=>one(m,policyModes));
-const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,5,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>text(x,256))&&opt(v.model,x=>text(x,256))&&opt(v.thinking,x=>text(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies);
-const resource=(v:unknown)=>only(v,['id','revision','name','level','module','selected','effective','applied','editable'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&one(v.level,['global','workspace','task'])&&one(v.module,['skills','workflows','mcp'])&&bool(v.selected)&&bool(v.effective)&&opt(v.applied,bool)&&bool(v.editable)&&(!v.effective||v.selected);
+const connection=(v:unknown)=>only(v,['kind','timeoutSeconds','workingDirectory','environmentRefCount','persistentAuth','requireOsIsolation','osIsolationAvailable'])&&one(v.kind,['managed','custom'])&&pos(v.timeoutSeconds)&&count(v.environmentRefCount)&&one(v.workingDirectory,['temporary','configured'])&&['persistentAuth','requireOsIsolation','osIsolationAvailable'].every(k=>bool(v[k]));
+const prompt=(v:unknown)=>only(v,['template','customConfigured'])&&one(v.template,['none','deep_read','review','evidence','methods','gaps','verify','synthesis','reproduce'])&&bool(v.customConfigured);
+const network=(v:unknown)=>only(v,['mode','source'])&&one(v.mode,['direct','system','explicit'])&&one(v.source,['profile','agent_default','application_default','default']);
+const profileLabel=(v:unknown,max:number)=>text(v,max)&&!/[\\/\u0000-\u001f\u007f]/.test(v as string);
+const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies','connection','prompt','network','modelConfigured','thinkingConfigured'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,5,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>profileLabel(x,256))&&opt(v.model,x=>profileLabel(x,256))&&opt(v.thinking,x=>profileLabel(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies)&&opt(v.connection,connection)&&opt(v.prompt,prompt)&&opt(v.network,network)&&opt(v.modelConfigured,bool)&&opt(v.thinkingConfigured,bool);
+const resource=(v:unknown)=>only(v,['id','revision','name','level','module','selected','effective','applied','editable'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&one(v.level,['global','workspace','task'])&&one(v.module,['skills','workflows','mcp','rules'])&&bool(v.selected)&&bool(v.effective)&&opt(v.applied,bool)&&bool(v.editable)&&(!v.effective||v.selected);
 const workspace=(v:unknown)=>only(v,['operation','inside','outside','insideEditable','outsideEditable','effectiveInside','effectiveOutside','reviewerAvailable','mode','allowedModes'])&&one(v.operation,policyOperations)&&['inside','outside','insideEditable','outsideEditable'].every(k=>bool(v[k]))&&['effectiveInside','effectiveOutside','reviewerAvailable'].every(k=>opt(v[k],bool))&&opt(v.mode,x=>one(x,policyModes))&&opt(v.allowedModes,x=>list(x,3,y=>one(y,policyModes))&&unique(x,y=>y))&&(!v.allowedModes||v.mode!==undefined);
 const roleBinding=(v:unknown)=>only(v,['id','revision','role','name','profileId','profileRevision','preferred','available'])&&id(v.id)&&pos(v.revision)&&one(v.role,agentRoles)&&text(v.name,256)&&id(v.profileId)&&opt(v.profileRevision,pos)&&bool(v.preferred)&&bool(v.available)&&(!v.available||v.profileRevision!==undefined);
 const capabilityKeys=['editRoles','editWorkspacePolicy','editResource','reviewPending','addProfile','editProfile','deleteProfile'] as const;

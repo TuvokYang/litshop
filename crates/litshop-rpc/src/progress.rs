@@ -144,7 +144,7 @@ fn turn(p:domain::RecordedTurnStatistics)->ResearchRecordedTurn{
     ResearchRecordedTurn{attempt_id:p.attempt_id,session_epoch:p.session_epoch,turn:p.turn,telemetry_id:p.telemetry_id,
         project_generation:p.project_generation,started_ms:p.started_ms,ended_ms:p.ended_ms,
         outcome:(match p.outcome{
-            TurnOutcome::Completed=>ResearchTurnOutcome::Completed,TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,
+            TurnOutcome::Completed=>ResearchTurnOutcome::Completed,TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,TurnOutcome::CancelledBeforeDispatch=>ResearchTurnOutcome::CancelledBeforeDispatch,
             TurnOutcome::Failed=>ResearchTurnOutcome::Failed,TurnOutcome::Interrupted=>ResearchTurnOutcome::Interrupted,
         }) as i32,
         statistics:Some(turn_statistics(stats))}
@@ -201,7 +201,7 @@ fn history_chunk(p:domain::HistoryChunk)->WireResult<CoordinatorHistoryChunk>{
     Ok(CoordinatorHistoryChunk{turn_index:count(p.turn_index)?,session_epoch:p.session_epoch,turn:p.turn,project_generation:p.project_generation,
         profile_name:p.profile_name,started_ms:p.started_ms,ended_ms:p.ended_ms,
         outcome:p.outcome.map(|o|(match o{TurnOutcome::Completed=>ResearchTurnOutcome::Completed,
-            TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,TurnOutcome::Failed=>ResearchTurnOutcome::Failed,
+            TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,TurnOutcome::CancelledBeforeDispatch=>ResearchTurnOutcome::CancelledBeforeDispatch,TurnOutcome::Failed=>ResearchTurnOutcome::Failed,
             TurnOutcome::Interrupted=>ResearchTurnOutcome::Interrupted}) as i32),
         origin:history_origin(p.origin),byte_offset:count(p.byte_offset)?,message_complete:p.message_complete,text:p.text,
         source_truncated:p.source_truncated,telemetry:p.telemetry.map(|t|CoordinatorHistoryTelemetry{

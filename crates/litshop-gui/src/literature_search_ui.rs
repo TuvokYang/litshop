@@ -1626,7 +1626,7 @@ impl Render for LiteratureSearchDialog {
             .child(self.render_provider(cx))
             .child(self.render_target(cx))
             .child(content)
-            .child(
+            .children((self.error.is_some()||self.notice.is_some()).then(||
                 div()
                     .h(px(26.))
                     .flex_shrink_0()
@@ -1653,7 +1653,7 @@ impl Render for LiteratureSearchDialog {
                             .as_ref()
                             .map(|text| muted(text.clone()).truncate()),
                     ),
-            )
+            ))
             .child(self.render_footer(cx))
     }
 }

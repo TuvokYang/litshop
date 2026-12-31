@@ -1,10 +1,14 @@
-import {agentRoles,settingsModules,decodeAgentSettings,matchSettingsIntent,type AgentSettingsHost,type SettingsSnapshot,type SettingsIntent,type SettingsCommand,type AgentProfileRow,type ResourceModule,type WorkspacePolicyRow,type AgentRole,type PolicyOperation,type PolicyMode,type SettingsModule} from './agent-settings-contract.js';
+import {agentRoles,settingsModules,decodeAgentSettings,matchSettingsIntent,type AgentSettingsHost,type SettingsSnapshot,type SettingsIntent,type SettingsCommand,type AgentProfileRow,type ResourceModule,type AgentRole,type PolicyOperation,type PolicyMode,type SettingsModule} from './agent-settings-contract.js';
 
 type Lang='zh-CN'|'en-US';
+const profileTabs=['connection','capabilities','tools','prompt','advanced','network','logs'] as const;
+type ProfileTab=typeof profileTabs[number];
 const labels={
-  'zh-CN':{models:'模型',skills:'Skills',workflows:'Workflows',mcp:'MCP',profile:'模型配置',roles:'角色',connection:'连接',capabilities:'能力',tools:'工具',advanced:'高级',policy:'权限',add:'添加',edit:'编辑',delete:'删除',global:'全局',workspace:'工作区',task:'任务',inside:'项目内',outside:'项目外',effective:'有效',applied:'已应用',available:'可用',unavailable:'不可用',unconfigured:'未配置',enabled:'启用',disabled:'禁用',hostBudget:'上下文预算',selected:'已选',preferred:'首选',review:'授权',mode:'审批',model:'模型',thinking:'思考',transport:'协议'},
-  'en-US':{models:'Models',skills:'Skills',workflows:'Workflows',mcp:'MCP',profile:'Model settings',roles:'Roles',connection:'Connection',capabilities:'Capabilities',tools:'Tools',advanced:'Advanced',policy:'Permissions',add:'Add',edit:'Edit',delete:'Delete',global:'Global',workspace:'Workspace',task:'Task',inside:'Inside',outside:'Outside',effective:'Effective',applied:'Applied',available:'Available',unavailable:'Unavailable',unconfigured:'Not configured',enabled:'Enabled',disabled:'Disabled',hostBudget:'Context budget',selected:'Selected',preferred:'Preferred',review:'Review',mode:'Approval',model:'Model',thinking:'Thinking',transport:'Transport'},
+  'zh-CN':{models:'模型配置',skills:'Skills',workflows:'Workflows',mcp:'MCP',rules:'Rules',profile:'模型配置',search:'搜索模型配置',noResults:'未找到配置',prompt:'提示',network:'网络',logs:'日志',roles:'角色',connection:'连接',provider:'提供者',installKind:'来源',capabilities:'能力',tools:'工具',advanced:'高级',policy:'权限',add:'添加',edit:'编辑',delete:'删除',global:'全局',workspace:'工作区',task:'任务',inside:'项目内',outside:'项目外',effective:'有效',applied:'已应用',available:'可用',unavailable:'不可用',unconfigured:'未配置',enabled:'启用',disabled:'禁用',hostBudget:'上下文预算',selected:'已选',preferred:'首选',review:'授权',mode:'审批',model:'模型',thinking:'思考',transport:'协议',configured:'已配置',managed:'托管',custom:'自定义',timeout:'超时',cwd:'工作目录',temporary:'临时',env:'环境变量引用',persistentAuth:'持久认证',isolationRequired:'要求隔离',isolationAvailable:'可用隔离',template:'科研模板',customPrompt:'自定义提示',none:'无',networkMode:'代理模式',networkSource:'配置来源'},
+  'en-US':{models:'Model settings',skills:'Skills',workflows:'Workflows',mcp:'MCP',rules:'Rules',profile:'Model settings',search:'Search model settings',noResults:'No matching profiles',prompt:'Prompt',network:'Network',logs:'Logs',roles:'Roles',connection:'Connection',provider:'Provider',installKind:'Source',capabilities:'Capabilities',tools:'Tools',advanced:'Advanced',policy:'Permissions',add:'Add',edit:'Edit',delete:'Delete',global:'Global',workspace:'Workspace',task:'Task',inside:'Inside',outside:'Outside',effective:'Effective',applied:'Applied',available:'Available',unavailable:'Unavailable',unconfigured:'Not configured',enabled:'Enabled',disabled:'Disabled',hostBudget:'Context budget',selected:'Selected',preferred:'Preferred',review:'Review',mode:'Approval',model:'Model',thinking:'Thinking',transport:'Transport',configured:'Configured',managed:'Managed',custom:'Custom',timeout:'Timeout',cwd:'Working directory',temporary:'Temporary',env:'Environment references',persistentAuth:'Persistent auth',isolationRequired:'Isolation required',isolationAvailable:'Isolation available',template:'Research template',customPrompt:'Custom prompt',none:'None',networkMode:'Proxy mode',networkSource:'Configuration source'},
 } as const;
+const templateNames={ 'zh-CN':{none:'无',deep_read:'精读',review:'综述',evidence:'证据',methods:'方法',gaps:'研究缺口',verify:'验证',synthesis:'综合',reproduce:'复现'},'en-US':{none:'None',deep_read:'Deep read',review:'Review',evidence:'Evidence',methods:'Methods',gaps:'Research gaps',verify:'Verify',synthesis:'Synthesis',reproduce:'Reproduce'}} as const;
+const networkNames={'zh-CN':{direct:'直连',system:'系统',explicit:'指定',profile:'模型配置',agent_default:'Agent 默认',application_default:'应用默认',default:'默认'},'en-US':{direct:'Direct',system:'System',explicit:'Explicit',profile:'Profile',agent_default:'Agent default',application_default:'Application default',default:'Default'}} as const;
 const roleNames:Record<Lang,Record<AgentRole,string>>={'zh-CN':{coordinator:'协调',executor:'执行',verifier:'验证',writer:'写作',reviewer:'审查'},'en-US':{coordinator:'Coordinator',executor:'Executor',verifier:'Verifier',writer:'Writer',reviewer:'Reviewer'}};
 const operationNames:Record<Lang,Record<PolicyOperation,string>>={'zh-CN':{read:'读取',edit:'写入',delete:'删除',execute:'执行',external:'外部',network:'联网'},'en-US':{read:'Read',edit:'Write',delete:'Delete',execute:'Run',external:'External',network:'Network'}};
 const modeNames:Record<Lang,Record<PolicyMode,string>>={'zh-CN':{manual:'人工',scoped_auto:'范围内自动',reviewer:'审查器'},'en-US':{manual:'Manual',scoped_auto:'Scoped auto',reviewer:'Reviewer'}};
@@ -25,17 +29,24 @@ export class AgentSettingsView {
   private snapshot?:SettingsSnapshot;
   private module:SettingsModule='models';
   private expanded=new Set<string>();
+  private profileTabs=new Map<string,ProfileTab>();
+  private search='';
   private busy=false;
   constructor(private readonly root:HTMLElement,private readonly host?:AgentSettingsHost,private readonly ownerChannel=false){this.render()}
   update(value:unknown):boolean {
     const next=decodeAgentSettings(value,this.ownerChannel&&!!this.host);
-    if(!next){this.snapshot=undefined;this.busy=false;this.render();return false;}
+    if(!next){this.clear();return false;}
     if(this.snapshot?.viewId===next.viewId&&next.revision<this.snapshot.revision)return false;
-    if(this.snapshot?.viewId!==next.viewId)this.expanded.clear();
+    // The owner transport issues fresh view IDs for new catalogs. Preserve only
+    // local presentation state for still-present profile IDs; intent authority
+    // always comes from the newly validated snapshot. clear() resets a session.
+    const ids=new Set(next.profiles?.map(p=>p.id)??[]);
+    for(const id of this.expanded)if(!ids.has(id))this.expanded.delete(id);
+    for(const id of this.profileTabs.keys())if(!ids.has(id))this.profileTabs.delete(id);
     if(this.snapshot?.revision!==next.revision||this.snapshot?.viewId!==next.viewId)this.busy=false;
     this.snapshot=next;this.render();return true;
   }
-  clear(){this.snapshot=undefined;this.busy=false;this.expanded.clear();this.render()}
+  clear(){this.snapshot=undefined;this.busy=false;this.expanded.clear();this.profileTabs.clear();this.search='';this.render()}
   private request(command:SettingsCommand){
     const s=this.snapshot;if(!s||!this.host||!this.ownerChannel||this.busy)return;
     const intent:SettingsIntent={version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,scope:s.scope,requestId:crypto.randomUUID(),command};
@@ -47,20 +58,54 @@ export class AgentSettingsView {
   reviewEnded(){this.busy=false;this.render()}
   private profile(p:AgentProfileRow,lang:Lang) {
     const t=labels[lang],s=this.snapshot!,cap=s.capabilities;
-    const d=el('details','agent-profile-row');d.open=this.expanded.has(p.id);d.addEventListener('toggle',()=>{if(d.open)this.expanded.add(p.id);else this.expanded.delete(p.id)});
+    const d=el('details','agent-profile-row');d.open=this.expanded.has(p.id);d.addEventListener('toggle',()=>{if(!d.isConnected)return;if(d.open)this.expanded.add(p.id);else this.expanded.delete(p.id)});
     const summary=el('summary','agent-profile-heading'),left=el('div','agent-profile-description');
-    left.append(el('div','agent-profile-name',p.name));const parts=[p.provider,p.model,p.thinking!==undefined?t.thinking+': '+p.thinking:undefined].filter(Boolean);
+    left.append(el('div','agent-profile-name',p.name));
+    const roleLine=el('div','agent-profile-roles');for(const role of p.roles)roleLine.append(el('span','agent-role-tag',roleNames[lang][role]));
+    if(roleLine.children.length)left.append(roleLine);
+    const parts=[p.provider,p.model??(p.modelConfigured?t.model+': '+t.configured:undefined),p.thinking!==undefined?t.thinking+': '+p.thinking:p.thinkingConfigured?t.thinking+': '+t.configured:undefined].filter(Boolean);
     if(parts.length)left.append(el('small','agent-profile-subtitle',parts.join(' · ')));
-    const right=el('div','agent-profile-tags');for(const role of p.roles)right.append(el('span','agent-role-tag',roleNames[lang][role]));
+    const right=el('div','agent-profile-tags');
     for(const badge of p.capabilities??[])right.append(el('span','agent-cap-tag',badge));
     if(!p.enabled)right.append(el('span','agent-cap-tag muted',t.disabled));
     summary.append(left,right);d.append(summary);
     const content=el('div','agent-profile-details');
-    const connection:Node[]=[];if(p.provider)connection.push(metric(t.connection,p.provider));if(p.transport)connection.push(metric(t.transport,p.transport));connection.push(metric(t.enabled,p.enabled?'✓':'—'));content.append(section(t.connection,connection));
-    const abilities:Node[]=[];if(p.model)abilities.push(metric(t.model,p.model));if(p.thinking)abilities.push(metric(t.thinking,p.thinking));if(p.contextBudget!==undefined)abilities.push(metric(t.hostBudget,compact(p.contextBudget)));if(abilities.length)content.append(section(t.capabilities,abilities));
-    if(p.toolCount!==undefined)content.append(section(t.tools,[metric(t.tools,String(p.toolCount))]));
-    if(p.policies){const rows=Object.entries(p.policies).map(([op,m])=>metric(operationNames[lang][op as PolicyOperation],modeNames[lang][m]));if(rows.length)content.append(section(t.advanced,rows))}
-    const roles=el('div','agent-settings-role-grid');for(const r of agentRoles){const l=el('label','agent-settings-check',roleNames[lang][r]);l.prepend(checkbox(roleNames[lang][r],p.roles.includes(r),cap.editRoles&&!this.busy,()=>this.request({kind:'set_role',profileId:p.id,profileRevision:p.revision,role:r,enabled:!p.roles.includes(r)})));roles.append(l)}content.append(section(t.roles,[roles]));
+    const tabs=el('div','agent-profile-tabs'),panel=el('div','agent-profile-tab-panel');tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label',p.name);
+    const selectTab=(selected:ProfileTab)=>{
+      this.profileTabs.set(p.id,selected);
+      for(const b of tabs.querySelectorAll<HTMLButtonElement>('button')){const active=b.dataset.tab===selected;b.setAttribute('aria-selected',String(active));b.tabIndex=active?0:-1;}
+      panel.setAttribute('aria-label',t[selected]);panel.replaceChildren();
+      const rows:Node[]=[];
+      switch(selected){
+        case 'connection': {
+          if(p.provider)rows.push(metric(t.provider,p.provider));
+          if(p.transport)rows.push(metric(t.transport,p.transport));
+          rows.push(metric(t.enabled,p.enabled?'✓':'—'));
+          if(p.connection){const c=p.connection;rows.push(metric(t.installKind,c.kind==='managed'?t.managed:t.custom),metric(t.timeout,c.timeoutSeconds+' s'),metric(t.cwd,c.workingDirectory==='temporary'?t.temporary:t.configured),metric(t.env,String(c.environmentRefCount)),metric(t.persistentAuth,c.persistentAuth?'✓':'—'));}
+          const roles=el('div','agent-settings-role-grid');
+          for(const r of agentRoles){const l=el('label','agent-settings-check',roleNames[lang][r]);l.prepend(checkbox(roleNames[lang][r],p.roles.includes(r),cap.editRoles&&!this.busy,()=>this.request({kind:'set_role',profileId:p.id,profileRevision:p.revision,role:r,enabled:!p.roles.includes(r)})));roles.append(l)}
+          rows.push(el('div','agent-setting-label',t.roles),roles);break;
+        }
+        case 'capabilities':
+          if(p.model||p.modelConfigured)rows.push(metric(t.model,p.model??t.configured));if(p.thinking||p.thinkingConfigured)rows.push(metric(t.thinking,p.thinking??t.configured));if(p.contextBudget!==undefined)rows.push(metric(t.hostBudget,compact(p.contextBudget)));
+          for(const badge of p.capabilities??[])rows.push(metric(badge,t.available));break;
+        case 'tools':if(p.toolCount!==undefined)rows.push(metric(t.tools,String(p.toolCount)));break;
+        case 'prompt':if(p.prompt)rows.push(metric(t.template,templateNames[lang][p.prompt.template]),metric(t.customPrompt,p.prompt.customConfigured?t.configured:t.unconfigured));break;
+        case 'advanced':
+          if(p.policies)rows.push(...Object.entries(p.policies).map(([op,m])=>metric(operationNames[lang][op as PolicyOperation],modeNames[lang][m])));
+          if(p.connection)rows.push(metric(t.isolationRequired,p.connection.requireOsIsolation?'✓':'—'),metric(t.isolationAvailable,p.connection.osIsolationAvailable?'✓':'—'));break;
+        case 'network':if(p.network)rows.push(metric(t.networkMode,networkNames[lang][p.network.mode]),metric(t.networkSource,networkNames[lang][p.network.source]));break;
+      }
+      panel.append(...(rows.length?rows:[el('small','agent-settings-muted',t.unavailable)]));
+    };
+    panel.setAttribute('role','tabpanel');
+    for(const tab of profileTabs){const b=btn(t[tab],()=>selectTab(tab));b.classList.add('agent-profile-tab');b.dataset.tab=tab;b.setAttribute('role','tab');tabs.append(b)}
+    tabs.addEventListener('keydown',event=>{const buttons=Array.from(tabs.querySelectorAll('button'));const index=buttons.indexOf(document.activeElement as HTMLButtonElement);if(index<0)return;let next:number;
+      if(event.key==='ArrowLeft')next=(index+buttons.length-1)%buttons.length;else if(event.key==='ArrowRight')next=(index+1)%buttons.length;else if(event.key==='Home')next=0;else if(event.key==='End')next=buttons.length-1;else return;
+      event.preventDefault();selectTab(profileTabs[next]!);buttons[next]!.focus();
+    });
+    selectTab(this.profileTabs.get(p.id)??'connection');
+    content.append(tabs,panel);
     const actions=el('div','agent-settings-actions');
     if(cap.editProfile)actions.append(btn(t.edit,()=>this.request({kind:'edit_profile',profileId:p.id,profileRevision:p.revision}),this.busy));
     if(cap.deleteProfile)actions.append(btn(t.delete,()=>this.request({kind:'delete_profile',profileId:p.id,profileRevision:p.revision}),this.busy));
@@ -81,12 +126,12 @@ export class AgentSettingsView {
   }
   private resources(s:SettingsSnapshot,lang:Lang,module:ResourceModule){
     const t=labels[lang],body=el('div','agent-resource-list');
-    if(s.resources===undefined){body.append(el('small','agent-settings-muted',t.unavailable));return body;}
+    if(s.resources===undefined||!s.resources.some(r=>r.module===module)){body.append(el('small','agent-settings-muted',t.unavailable));return body;}
     for(const level of ['global','workspace','task'] as const){
       if(level==='workspace'&&!s.scope?.workspaceId||level==='task'&&!s.scope?.taskId)continue;
       const group=el('section','agent-resource-group');group.append(el('h4','',t[level]));
       const selected=s.resources.filter(r=>r.module===module&&r.level===level);
-      if(!selected.length)group.append(el('small','agent-settings-muted',t.unconfigured));
+      if(!selected.length)group.append(el('small','agent-settings-muted',t.unavailable));
       for(const row of selected){const line=el('div','agent-resource-row'),label=el('label','agent-settings-check',row.name);label.prepend(checkbox(row.name,row.selected,row.editable&&s.capabilities.editResource&&!this.busy,()=>this.request({kind:'set_resource',resourceId:row.id,resourceRevision:row.revision,level,enabled:!row.selected})));line.append(label);if(row.effective)line.append(el('small','effective-mark',t.available));if(row.applied===true)line.append(el('small','agent-settings-muted',t.applied));group.append(line)}body.append(group);
     }return body;
   }
@@ -99,16 +144,42 @@ export class AgentSettingsView {
   }
   private render(){
     const s=this.snapshot,lang=s?.locale??'zh-CN',t=labels[lang],surface=el('section','agent-settings-surface');
+    const previousList=this.root.querySelector<HTMLElement>('.agent-settings-list');
+    const previousScroll=previousList?.dataset.module===this.module?previousList.scrollTop:0;
+    const hadSearchFocus=this.root.querySelector('.agent-settings-search input')===document.activeElement;
     const nav=el('nav','agent-settings-nav');nav.setAttribute('aria-label',t.profile);
     for(const name of settingsModules){const b=btn(t[name],()=>{this.module=name;this.render()});b.classList.toggle('selected',this.module===name);b.setAttribute('aria-current',this.module===name?'page':'false');nav.append(b)}
-    const detail=el('div','agent-settings-detail'),header=el('header','agent-settings-heading');header.append(el('h3','',this.module==='models'?t.profile:t[this.module]));if(this.module==='models'&&s?.capabilities.addProfile)header.append(btn(t.add,()=>this.request({kind:'add_profile'}),this.busy));detail.append(header);
-    if(!s)detail.append(el('small','agent-settings-muted',t.unavailable));
-    else if(this.module==='models'){
-      if(s.profiles===undefined)detail.append(el('small','agent-settings-muted',t.unavailable));else if(!s.profiles.length)detail.append(el('small','agent-settings-muted',t.unconfigured));else for(const p of s.profiles)detail.append(this.profile(p,lang));
-      if(s.roleBindings){const b=el('div','agent-binding-list');for(const r of s.roleBindings){const row=el('div','agent-binding-row');row.append(el('span','agent-role-tag',roleNames[lang][r.role]),el('span','',r.name));if(r.preferred)row.append(el('small','',t.preferred));if(!r.available)row.append(el('small','agent-settings-muted',t.unavailable));b.append(row)}detail.append(section(t.roles,[b]))}
-      if(s.scope?.workspaceId)detail.append(section(t.policy,[this.policy(s,lang)]));
-    }else detail.append(this.resources(s,lang,this.module));
-    if(s){const card=this.pending(s,lang);if(card)detail.append(card)}
-    surface.append(nav,detail);this.root.replaceChildren(surface);
+    const detail=el('div','agent-settings-detail'),list=el('div','agent-settings-list');
+    list.setAttribute('aria-label',t[this.module]);list.dataset.module=this.module;
+    let searchInput:HTMLInputElement|undefined;
+    if(this.module==='models'){
+      const search=el('label','agent-settings-search');const icon=el('img','agent-settings-icon');icon.src=new URL('icons/search.svg',import.meta.url).href;icon.alt='';icon.setAttribute('aria-hidden','true');
+      const input=el('input');input.type='search';input.setAttribute('aria-label',t.search);input.placeholder=t.search;input.value=this.search;search.append(icon,input);detail.append(search);searchInput=input;
+      if(s?.profiles!==undefined){
+        const entries=s.profiles.map(p=>({profile:p,row:this.profile(p,lang)}));list.append(...entries.map(e=>e.row));
+        const empty=el('p','agent-settings-muted agent-settings-empty');
+        const filter=()=>{
+          this.search=input.value;const query=this.search.trim().toLocaleLowerCase(lang);
+          let visible=0;
+          for(const {profile,row} of entries){
+            const fields=[profile.name,profile.provider,profile.model,profile.thinking,...profile.roles.map(r=>roleNames[lang][r])];
+            row.hidden=!!query&&!fields.some(v=>v?.toLocaleLowerCase(lang).includes(query));if(!row.hidden)visible++;
+          }
+          empty.hidden=visible>0;empty.textContent=entries.length?t.noResults:t.unconfigured;
+        };input.addEventListener('input',filter);list.append(empty);filter();
+      }else list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
+      if(s?.roleBindings){const b=el('div','agent-binding-list');for(const r of s.roleBindings){const row=el('div','agent-binding-row');row.append(el('span','agent-role-tag',roleNames[lang][r.role]),el('span','',r.name));if(r.preferred)row.append(el('small','',t.preferred));if(!r.available)row.append(el('small','agent-settings-muted',t.unavailable));b.append(row)}list.append(section(t.roles,[b]))}
+      if(s?.scope?.workspaceId)list.append(section(t.policy,[this.policy(s,lang)]));
+    }else if(!s)list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
+    else list.append(this.resources(s,lang,this.module));
+    if(s){const card=this.pending(s,lang);if(card)list.append(card)}
+    detail.append(list);
+    if(this.module==='models'&&s?.capabilities.addProfile){
+      const footer=el('div','agent-settings-footer'),add=btn('',()=>this.request({kind:'add_profile'}),this.busy);
+      add.classList.add('agent-settings-add');add.setAttribute('aria-label',t.add);add.title=t.add;
+      const icon=el('img','agent-settings-icon');icon.src=new URL('icons/add.svg',import.meta.url).href;icon.alt='';icon.setAttribute('aria-hidden','true');add.append(icon);footer.append(add);detail.append(footer);
+    }
+    surface.append(nav,detail);this.root.replaceChildren(surface);list.scrollTop=previousScroll;
+    if(hadSearchFocus)searchInput?.focus({preventScroll:true});
   }
 }

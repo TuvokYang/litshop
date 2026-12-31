@@ -380,3 +380,81 @@ fn voice()->litshop_plugins::prompt_content::PromptAttachment{
  assert!(m.send_with_attachments(id,"audio-proof".into(),"Over limit".into(),vec![a.clone(),a],true).is_err());
  assert!(m.status(id).unwrap().completed_turn.is_none());close(&mut m,id);
 }
+
+#[test]
+fn actual_predispatch_and_provider_cancellation_preserve_history_queue_and_epoch(){
+ use litshop_plugins::{acp::{AcpSessionSetup,AcpEvent},turn_transcript::TurnTranscriptStore,turn_telemetry::TurnOutcome};
+ use std::sync::{Arc,Mutex,Condvar,mpsc,atomic::{AtomicBool,Ordering}};
+ // An explicit fixture guard pauses the worker at the real prompt
+ // authority check. No OS, provider or config is mocked; the compiled
+ // ACP peer rejects any prohibited marker that crosses the wire.
+ let armed=Arc::new(AtomicBool::new(false));
+ let release=Arc::new((Mutex::new(false),Condvar::new()));
+ let (entered_tx,entered_rx)=mpsc::sync_channel::<()>(1);
+ let a=armed.clone();let r=release.clone();
+ let setup=AcpSessionSetup::default().with_session_authority_guard(move||{
+  if thread::current().name()==Some("lit-acp-conversation")&&a.swap(false,Ordering::AcqRel){
+   entered_tx.send(()).unwrap();
+   let (lock,ready)=&*r;let state=lock.lock().unwrap();
+   let (state,timeout)=ready.wait_timeout_while(state,Duration::from_secs(8),|released|!*released).unwrap();
+   return *state&&!timeout.timed_out();
+  }
+  true
+ });
+ let root=tempfile::tempdir().unwrap();let mut profile=profile();profile.args=vec!["--cancel-dispatch-proof".into()];
+ let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();let scope=QueueScope::default();
+ m.open_new_with_setup(id.clone(),profile.review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ wait(&m,&id,|s|s.phase==SessionPhase::Ready);m.configure_queue(&id,&root.path().join("queues"),scope.clone()).unwrap();
+ let epoch=m.status(&id).unwrap().session_epoch;
+ let arm=||{*release.0.lock().unwrap()=false;armed.store(true,Ordering::Release);};
+ let unblock=||{*release.0.lock().unwrap()=true;release.1.notify_all();};
+ let assert_unsent=|m:&SessionManager,turn:u64,prompt:&str,visible:&str|{
+  let saved=m.last_turn(&id).unwrap();assert_eq!(saved.turn,turn);assert_eq!(saved.user_text,prompt);
+  assert!(saved.result.text.is_empty());assert_eq!(saved.result.stop_reason,"cancelled_before_dispatch");
+  let store=TurnTranscriptStore::device_existing().unwrap().unwrap();let actual=store.read(&epoch,turn).unwrap();
+  let terminal=actual.terminal.unwrap();assert_eq!(terminal.outcome,TurnOutcome::CancelledBeforeDispatch);assert!(terminal.assistant_text.is_empty());
+  assert_eq!(actual.start.user_text,visible);assert!(!m.status(&id).unwrap().transcript_persist_failed);
+ };
+ // Deterministic local cancellation while the real worker is preparing
+ // the outbound prompt, before writer admission.
+ arm();let first=m.send(&id,"never-dispatch-owner".into(),true).unwrap();
+ entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();m.cancel(&id,first).unwrap();unblock();
+ complete(&m,&id,first);assert_unsent(&m,first,"never-dispatch-owner","never-dispatch-owner");
+ assert!(m.queue_status(&id).unwrap().paused);
+ // A later real prompt is the peer's first prompt. Queue a second
+ // owner-approved input against its actual completion boundary.
+ let normal=m.send(&id,"ordinary-proof".into(),true).unwrap();m.resume_queue(&id,true).unwrap();
+ let queued=m.enqueue_after(&id,normal,"never-dispatch-queued".into(),"Queued reviewed text".into(),true).unwrap();
+ complete(&m,&id,normal);assert_eq!(m.last_turn(&id).unwrap().result.text,"COUNT:1:ordinary-proof");
+ arm();let q=m.dispatch_queued_after(&id,normal,&scope).unwrap().unwrap();assert_eq!(q.entry_id,queued.id);
+ entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();m.cancel(&id,q.turn).unwrap();unblock();
+ complete(&m,&id,q.turn);assert_unsent(&m,q.turn,"never-dispatch-queued","Queued reviewed text");
+ let status=m.queue_status(&id).unwrap();assert!(status.paused);assert!(status.entries.is_empty(),"Terminal claims must leave the active queue display");
+ // The active queue projection deliberately hides stopped/completed rows.
+ // Read the real durable receipt for the exact claim and epoch, not a
+ // fabricated terminal or mere absence of a pending row.
+ let disk:serde_json::Value=serde_json::from_reader(std::fs::File::open(root.path().join("queues").join(&id).join("queue.json")).unwrap()).unwrap();
+ assert_eq!(disk["paused"],true);assert_eq!(disk["owner"]["session_epoch"],epoch);
+ let entries=disk["entries"].as_array().unwrap();let matching:Vec<_>=entries.iter().filter(|e|e["id"].as_str()==Some(queued.id.as_str())).collect();
+ assert_eq!(matching.len(),1);assert_eq!(matching[0]["owner"]["session_epoch"],epoch);
+ assert_eq!(serde_json::from_value::<QueueEntryState>(matching[0]["state"].clone()).unwrap(),QueueEntryState::Stopped{turn:q.turn});
+ assert!(m.dispatch_queued_after(&id,q.turn,&scope).unwrap().is_none());
+ // Actual active protocol cancellation after the peer proves receipt
+ // with its initial output; no inference from elapsed time.
+ let actual=m.send(&id,"active-cancel-proof".into(),true).unwrap();
+ let deadline=Instant::now()+Duration::from_secs(10);
+ loop{let ready=m.drain_updates(&id).unwrap().into_iter().any(|u|u.turn==Some(actual)&&matches!(u.event,AcpEvent::AgentText{text} if text=="COUNT:2:active-cancel-proof "));
+  if ready{break;}assert!(Instant::now()<deadline,"Actual ACP peer did not acknowledge prompt");thread::sleep(Duration::from_millis(5));}
+ assert!(m.cancel(&id,q.turn).is_err(),"Stale cancelled turn cannot cancel the next epoch/turn");
+ m.cancel(&id,actual).unwrap();complete(&m,&id,actual);
+ let result=m.last_turn(&id).unwrap();assert_eq!(result.result.stop_reason,"cancelled");assert_eq!(result.result.text,"COUNT:2:active-cancel-proof ");
+ assert_eq!(TurnTranscriptStore::device_existing().unwrap().unwrap().read(&epoch,actual).unwrap().terminal.unwrap().outcome,TurnOutcome::Cancelled);
+ let later=m.send(&id,"after-proof".into(),true).unwrap();complete(&m,&id,later);assert_eq!(m.last_turn(&id).unwrap().result.text,"COUNT:3:after-proof");
+ // Closing while another admitted prompt is unsent preserves its exact
+ // local terminal and does not reopen or dispatch the cancelled command.
+ arm();let closing=m.send(&id,"never-dispatch-close".into(),true).unwrap();
+ entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();m.close(&id).unwrap();unblock();
+ wait(&m,&id,|s|s.phase==SessionPhase::Closed);assert_unsent(&m,closing,"never-dispatch-close","never-dispatch-close");
+ let until=Instant::now()+Duration::from_secs(5);while !m.worker_reaped(&id,&epoch){assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));}
+ m.forget_closed(&id).unwrap();
+}

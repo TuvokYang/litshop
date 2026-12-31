@@ -372,6 +372,88 @@ fn add_home_dirs(out:&mut Vec<PathBuf>,seen:&mut HashSet<PathBuf>,home:&Path){
         add_dir(out,seen,home.join(leaf));
     }
 }
+// The per-user Google Gemini desktop installer stores successive versions at
+// %LOCALAPPDATA%/Google/Gemini/app-X.Y.Z. This is a separate AGY candidate
+// source, not a generic recursive executable search. In particular Gemini.exe
+// (the GUI) is never treated as ACP. No version is executed during discovery.
+const MAX_GEMINI_ROOT_ENTRIES:usize=512;
+const MAX_GEMINI_VERSIONS:usize=32;
+const AGY_APP_SUBDIRS:&[&str]=&["","bin","resources/bin","resources/app/bin",
+    "resources/app","resources","resources/app.asar.unpacked/bin"];
+
+fn plain_local_dir(path:&Path)->Option<PathBuf>{
+    if !clean_path(path){return None}
+    let meta=fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir()||meta.file_type().is_symlink(){return None}
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()&0x400!=0{return None}
+    }
+    let canonical=path.canonicalize().ok()?;
+    clean_path(&canonical).then_some(canonical)
+}
+fn plain_child_dir(root:&Path,relative:&str)->Option<PathBuf>{
+    let mut current=root.to_path_buf();
+    for part in Path::new(relative).components(){
+        let Component::Normal(name)=part else{return None};
+        current=plain_local_dir(&current.join(name))?;
+        if !current.starts_with(root){return None}
+    }
+    Some(current)
+}
+fn app_candidate_dirs(root:&Path)->Vec<PathBuf>{
+    let Some(root)=plain_local_dir(root) else{return vec![]};
+    AGY_APP_SUBDIRS.iter().filter_map(|relative| {
+        if relative.is_empty(){Some(root.clone())}else{plain_child_dir(&root,relative)}
+    }).collect()
+}
+fn gemini_version_dirs(root:&Path)->Vec<PathBuf>{
+    let Some(root)=plain_local_dir(root) else{return vec![]};
+    let Ok(items)=fs::read_dir(&root) else{return vec![]};
+    let mut versions=Vec::new();
+    // Fail closed if the directory cannot be completely enumerated within
+    // the bound, rather than choosing an arbitrary old installation.
+    for (index,item) in items.enumerate(){
+        if index>=MAX_GEMINI_ROOT_ENTRIES{return vec![]}
+        let Ok(item)=item else{return vec![]};
+        let name=item.file_name();
+        let Some(version)=name.to_str().and_then(|name|name.strip_prefix("app-"))
+            .filter(|version|version.bytes().all(|b|b.is_ascii_digit()||b==b'.')).and_then(parse_version) else{continue};
+        if let Some(path)=plain_child_dir(&root,name.to_str().unwrap()){versions.push((version,path));}
+    }
+    versions.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
+    versions.into_iter().take(MAX_GEMINI_VERSIONS).map(|(_,path)|path).collect()
+}
+fn app_agy_candidate(root:&Path)->Option<AgentCandidate>{
+    for dir in app_candidate_dirs(root){
+        let file=dir.join(executable_name(AgentKind::Antigravity.executable()));
+        let Some(program)=native_executable(&file) else{continue};
+        // Do not follow an executable alias beyond this version directory or
+        // turn a GUI executable with a misleading link name into an Agent.
+        if program.parent()!=Some(dir.as_path())||!provider_leaf(AgentKind::Antigravity,&program){continue}
+        return Some(AgentCandidate::make(AgentKind::Antigravity,program,vec![],"local Google Gemini desktop ACP".into()))
+    }
+    None
+}
+fn provider_leaf(kind:AgentKind,path:&Path)->bool{
+    let Some(name)=path.file_name().and_then(|v|v.to_str()) else{return false};
+    discovery_executable_names(kind).iter().any(|expected|{
+        #[cfg(windows)] {name.eq_ignore_ascii_case(expected)}
+        #[cfg(not(windows))] {name==expected}
+    })
+}
+fn is_gemini_desktop_path(path:&Path)->bool{
+    let mut previous_google=false;
+    for component in path.components(){
+        let name=component.as_os_str().to_str().unwrap_or("");
+        if previous_google&&name.eq_ignore_ascii_case("Gemini"){return true}
+        previous_google=name.eq_ignore_ascii_case("Google");
+    }
+    false
+}
+fn versioned_agy_candidate(root:&Path)->Option<AgentCandidate>{
+    gemini_version_dirs(root).iter().find_map(|dir|app_agy_candidate(dir))
+}
 // npm's documented global prefix layout is <prefix>/node_modules and
 // executables in <prefix> on Windows; <prefix>/lib/node_modules and
 // executables in <prefix>/bin on Unix. Probe the explicit local prefix
@@ -472,9 +554,20 @@ fn discovered(entry:AgentCatalogEntry,candidate:AgentCandidate)->AgentDetection{
 /// Fixed provider names and bounded path probes only. No child is launched.
 pub fn discover_agents(managed_root:&Path)->Vec<AgentDetection>{
     let dirs=search_dirs(managed_root);
-    discover_at(managed_root,&dirs)
+    #[cfg(windows)]
+    let desktop_root=env::var_os("LOCALAPPDATA").map(PathBuf::from).and_then(|local|{
+        let root=plain_local_dir(&local)?;
+        plain_child_dir(&root,"Google/Gemini")
+    });
+    #[cfg(not(windows))]
+    let desktop_root:Option<PathBuf>=None;
+    discover_at_with_desktop(managed_root,&dirs,desktop_root.as_deref())
 }
-fn discover_at(_managed_root:&Path,dirs:&[PathBuf])->Vec<AgentDetection>{
+#[cfg(test)]
+fn discover_at(managed_root:&Path,dirs:&[PathBuf])->Vec<AgentDetection>{
+    discover_at_with_desktop(managed_root,dirs,None)
+}
+fn discover_at_with_desktop(_managed_root:&Path,dirs:&[PathBuf],desktop_root:Option<&Path>)->Vec<AgentDetection>{
     let node=dirs.iter().take(MAX_PATH_DIRS).find_map(|p|native_executable(&p.join(executable_name("node"))));
     builtin_agent_catalog().into_iter().map(|entry|{
         let kind=entry.kind;
@@ -532,13 +625,20 @@ fn discover_at(_managed_root:&Path,dirs:&[PathBuf])->Vec<AgentDetection>{
             Err(_)=>return AgentDetection{entry,status:AgentStatus::Failed,candidate:None,message:"Managed installation metadata or integrity check failed.".into()},
             Ok(None)=>{}
         }
+        if kind==AgentKind::Antigravity{
+            if let Some(candidate)=desktop_root.and_then(versioned_agy_candidate){
+                return discovered(entry,candidate)
+            }
+        }
         let mut seen_unsupported=false;
         let executable_names=discovery_executable_names(kind);
         for dir in dirs.iter().take(MAX_PATH_DIRS){
             for name in &executable_names{
                 let direct=dir.join(name);
                 if let Some(program)=native_executable(&direct){
-                    return discovered(entry,AgentCandidate::make(kind,program,vec![],"native local executable".into()))
+                    if kind!=AgentKind::Gemini||!(is_gemini_desktop_path(&direct)||is_gemini_desktop_path(&program)){
+                        return discovered(entry,AgentCandidate::make(kind,program,vec![],"native local executable".into()))
+                    }
                 }
                 seen_unsupported|=fs::symlink_metadata(&direct).is_ok();
             }
@@ -557,6 +657,129 @@ fn discover_at(_managed_root:&Path,dirs:&[PathBuf])->Vec<AgentDetection>{
         }else{(AgentStatus::Missing,"No local ACP agent found.")};
         AgentDetection{entry,status,candidate:None,message:message.into()}
     }).collect()
+}
+
+/// Resolve one explicitly selected file or directory to a local built-in ACP
+/// candidate. This only reads bounded installation metadata; it never launches
+/// the selected file, uses a shell shim, downloads, or falls back to an
+/// unrelated PATH agent. The caller must independently review the returned
+/// candidate and use probe_reviewed for an actual handshake.
+pub fn discover_selected_agent(kind:AgentKind,selected:&Path,managed_root:&Path)->Result<AgentCandidate>{
+    ensure!(clean_path(selected),"Select an absolute local executable or installation directory");
+    let meta=fs::metadata(selected).context("Selected ACP location unavailable")?;
+    let selection=selected.canonicalize()?;
+    ensure!(clean_path(&selection),"Selected ACP location is not local");
+    // Only inspect managed receipts for paths within the managed store.
+    let selected_managed=managed_root.canonicalize().ok().is_some_and(|root|selection.starts_with(root));
+    if selected_managed{
+        let candidate=discover_at_with_desktop(managed_root,&[],None).into_iter()
+            .find(|row|row.entry.kind==kind).and_then(|row|row.candidate)
+            .filter(|candidate|candidate.managed_pin.is_some() &&
+                (candidate.program==selection||(meta.is_dir()&&candidate.program.starts_with(&selection))));
+        return candidate.context("Selected managed ACP installation is not the verified active slot")
+    }
+    if kind==AgentKind::Gemini&&(is_gemini_desktop_path(selected)||is_gemini_desktop_path(&selection)){
+        anyhow::bail!("The Gemini desktop application is not a Gemini CLI ACP preset; select its AGY CLI instead")
+    }
+    if meta.is_file(){
+        // A recognized npm wrapper is metadata only. Resolve its official
+        // adjacent package manifest; a selected JS file must itself be the
+        // manifest's exact entrypoint. No shell/JS is executed during discovery.
+        if let Some(pkg)=kind.catalog().npm_package{
+            let parent=selection.parent().context("Selected ACP file has no directory")?;
+            let shim=selected.file_name().and_then(|name|name.to_str()).is_some_and(|name|
+                name.eq_ignore_ascii_case(&format!("{}.cmd",kind.executable())));
+            let js=selection.extension().and_then(|ext|ext.to_str()).is_some_and(|ext|matches!(ext,"js"|"mjs"|"cjs"));
+            if shim||js{
+                let local_dirs=[parent.to_owned(),parent.join("bin")];
+                let node=local_dirs.iter().chain(search_dirs(managed_root).iter())
+                    .find_map(|dir|native_executable(&dir.join(executable_name("node"))))
+                    .context("No recognized local Node runtime for the selected official package")?;
+                let mut roots=Vec::new();
+                if shim{roots.extend(npm_package_roots(parent));}
+                else{
+                    for ancestor in parent.ancestors().take(8){
+                        if ancestor.ends_with(pkg){
+                            let mut root=ancestor;
+                            for _ in pkg.split('/') {root=root.parent().context("Invalid package directory")?;}
+                            roots.push(root.to_owned());
+                        }
+                    }
+                }
+                for root in roots{
+                    if let Some(candidate)=package_candidate(kind,&root,&node){
+                        let Some(entry)=candidate.prefix.first().map(Path::new) else{continue};
+                        if (shim&&entry.starts_with(&root.join(pkg).canonicalize()?))
+                            ||(js&&entry==selection){
+                            return Ok(candidate)
+                        }
+                    }
+                }
+                anyhow::bail!("Selected wrapper or script does not identify the official ACP package entrypoint")
+            }
+        }
+        // A GUI EXE or unknown executable is not an ACP preset.
+        // The existing custom profile flow can still review explicit commands.
+        ensure!(provider_leaf(kind,selected),"Selected file is not a recognized ACP executable for this provider");
+        let program=native_executable(&selection).context("Selected executable is not a supported native binary")?;
+        ensure!(provider_leaf(kind,&program),"Selected executable alias does not resolve to this ACP provider");
+        return Ok(AgentCandidate::make(kind,program,vec![],"manually selected native ACP".into()))
+    }
+    ensure!(meta.is_dir(),"Selected ACP location is not a file or directory");
+    let selection=plain_local_dir(&selection).context("Selected ACP directory unavailable")?;
+    if kind==AgentKind::Antigravity{
+        if let Some(candidate)=versioned_agy_candidate(&selection).or_else(||app_agy_candidate(&selection)){
+            return Ok(candidate)
+        }
+    }
+    let mut local_dirs=vec![selection.clone()];
+    if let Some(bin)=plain_child_dir(&selection,"bin"){local_dirs.push(bin);}
+    for dir in &local_dirs{
+        for name in discovery_executable_names(kind){
+            let Some(program)=native_executable(&dir.join(name)) else{continue};
+            if program.starts_with(&selection)&&provider_leaf(kind,&program){
+                return Ok(AgentCandidate::make(kind,program,vec![],"manually selected native ACP".into()))
+            }
+        }
+    }
+    // Official npm package metadata, not .cmd/.ps1 wrappers. The Node runtime
+    // may come from an exact supported local search location, but the package
+    // entrypoint MUST be inside the owner-selected installation directory.
+    let node=local_dirs.iter().chain(search_dirs(managed_root).iter()).find_map(|dir|native_executable(&dir.join(executable_name("node"))));
+    if let Some(node)=node{
+        for dir in &local_dirs{
+            let mut modules=vec![dir.clone()];
+            modules.extend(npm_package_roots(dir));
+            if let Some(pkg)=kind.catalog().npm_package{
+                // Owner can select the actual scoped package directory, e.g.
+                // .../node_modules/@google/gemini-cli, as well as its prefix.
+                let mut ancestor=dir.as_path();
+                for _ in pkg.split('/') {if let Some(parent)=ancestor.parent(){ancestor=parent;}}
+                modules.push(ancestor.to_path_buf());
+            }
+            for root in modules{
+                if let Some(candidate)=package_candidate(kind,&root,&node){
+                    if candidate.prefix.first().is_some_and(|p|Path::new(p).starts_with(&selection)){
+                        return Ok(candidate)
+                    }
+                }
+            }
+        }
+    }
+    if kind==AgentKind::Antigravity{
+        anyhow::bail!("No AGY ACP executable in the selected installation directory; the Gemini desktop GUI alone is not an ACP CLI")
+    }
+    anyhow::bail!("No recognized ACP executable or official Node package in the selected installation directory")
+}
+
+/// Detect all recognized providers in one explicitly selected location so the
+/// UI can offer the actual matches. An ambiguous folder remains a user choice.
+pub fn discover_selected_agents(selected:&Path,managed_root:&Path)->Result<Vec<AgentCandidate>>{
+    ensure!(clean_path(selected)&&fs::metadata(selected).is_ok(),"Selected ACP location unavailable");
+    let candidates=builtin_agent_catalog().into_iter().filter_map(|entry|
+        discover_selected_agent(entry.kind,selected,managed_root).ok()).collect::<Vec<_>>();
+    ensure!(!candidates.is_empty(),"No recognized ACP provider in the selected location");
+    Ok(candidates)
 }
 
 fn parse_version(s:&str)->Option<[u64;3]>{
@@ -589,7 +812,9 @@ fn local_command(review:&AgentLaunchReview,program:&Path,args:&[String])->Result
     for key in ["HOME","USERPROFILE","TMP","TEMP","TMPDIR","XDG_CONFIG_HOME","XDG_CACHE_HOME"]{cmd.env(key,workspace.path());}
     // Version probing intentionally does not send any credential reference.
     #[cfg(windows)]{
-        use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+        cmd.env("APPDATA",workspace.path()).env("LOCALAPPDATA",workspace.path());
     }
     #[cfg(unix)]{
         use std::os::unix::process::CommandExt;cmd.process_group(0);
@@ -825,6 +1050,99 @@ mod tests{
             .output()?;
         ensure!(child.status.success()&&String::from_utf8_lossy(&child.stdout).contains("1 passed"),
             "isolated AGY discovery failed: {} {}",String::from_utf8_lossy(&child.stdout),String::from_utf8_lossy(&child.stderr));
+        Ok(())
+    }
+    fn structural_fixture(path:&Path)->Result<()>{
+        #[cfg(windows)] fs::write(path,b"MZ\0\0 metadata-only fixture")?;
+        #[cfg(target_os="linux")] fs::write(path,b"\x7fELF metadata-only fixture")?;
+        #[cfg(target_os="macos")] fs::write(path,b"\xfe\xed\xfa\xcf metadata-only fixture")?;
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path,fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn gemini_desktop_numeric_version_and_nested_exact_cli()->Result<()>{
+        let td=tempfile::tempdir()?;
+        let root=td.path().join("Google/Gemini");
+        let managed=td.path().join("managed");
+        let older=root.join("app-1.9.3");
+        let latest=root.join("app-1.29.3");
+        let future=root.join("app-2.0.0");
+        let malformed=root.join("app-99.0.0-preview");
+        for folder in [&older,&latest,&future,&malformed]{fs::create_dir_all(folder.join("resources/bin"))?;}
+        structural_fixture(&older.join(executable_name("agy")))?;
+        structural_fixture(&latest.join("resources/bin").join(executable_name("agy")))?;
+        structural_fixture(&future.join(executable_name("Gemini")))?; // GUI alone
+        structural_fixture(&malformed.join(executable_name("agy")))?;
+        let dirs=gemini_version_dirs(&root);
+        assert_eq!(dirs,[future.canonicalize()?,latest.canonicalize()?,older.canonicalize()?]);
+        let actual=latest.join("resources/bin").join(executable_name("agy")).canonicalize()?;
+        assert_eq!(versioned_agy_candidate(&root).unwrap().program,actual);
+        // Only AGY is checked inside the desktop installation.
+        let rows=discover_at_with_desktop(&managed,&[],Some(&root));
+        let agy=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();
+        assert_eq!(agy.status,AgentStatus::Found);
+        assert_eq!(agy.candidate.as_ref().unwrap().args,["acp"]);
+        assert!(rows.iter().filter(|r|r.entry.kind!=AgentKind::Antigravity).all(|r|r.status==AgentStatus::Missing));
+        // Manual app root, exact version dir, or exact CLI file resolve the
+        // same provider and command, without ever launching the fixture.
+        for selection in [&root,&latest,&actual]{
+            let c=discover_selected_agents(selection,&managed)?;
+            assert_eq!(c.len(),1);
+            assert_eq!(c[0].program,actual);
+            assert_eq!(c[0].kind,AgentKind::Antigravity);
+            assert_eq!(c[0].args,["acp"]);
+        }
+        assert!(discover_selected_agent(AgentKind::Antigravity,&future,&managed).is_err());
+        assert!(discover_selected_agents(&future.join(executable_name("Gemini")),&managed).is_err());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn gemini_desktop_skips_external_version_and_nested_aliases()->Result<()>{
+        let td=tempfile::tempdir()?;
+        let root=td.path().join("Gemini");
+        let old=root.join("app-1.0.0");
+        let new=root.join("app-2.0.0");
+        let outside=td.path().join("outside");
+        fs::create_dir_all(&old)?;
+        fs::create_dir_all(&new)?;
+        fs::create_dir_all(&outside)?;
+        structural_fixture(&outside.join("agy"))?;
+        structural_fixture(&old.join("agy"))?;
+        std::os::unix::fs::symlink(&outside,root.join("app-9.0.0"))?;
+        std::os::unix::fs::symlink(&outside,new.join("bin"))?;
+        std::os::unix::fs::symlink(outside.join("agy"),new.join("agy"))?;
+        assert_eq!(versioned_agy_candidate(&root).unwrap().program,old.join("agy").canonicalize()?);
+        assert!(discover_selected_agent(AgentKind::Antigravity,&new,&td.path().join("managed")).is_err());
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_google_gemini_localappdata_scan_without_path()->Result<()>{
+        const CHILD:&str="LITSHOP_TEST_GEMINI_DESKTOP_LOCALAPPDATA";
+        if let Some(local)=env::var_os(CHILD).map(PathBuf::from){
+            let rows=discover_agents(&local.join("managed"));
+            let agy=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();
+            assert_eq!(agy.status,AgentStatus::Found);
+            assert_eq!(agy.candidate.as_ref().unwrap().program,
+                local.join("Google/Gemini/app-1.29.3/resources/bin/agy.exe").canonicalize()?);
+            return Ok(())
+        }
+        let td=tempfile::tempdir()?;
+        let local=td.path().join("Local AppData");
+        let bin=local.join("Google/Gemini/app-1.29.3/resources/bin");
+        fs::create_dir_all(&bin)?;
+        structural_fixture(&bin.join("agy.exe"))?;
+        let child=Command::new(env::current_exe()?)
+            .args(["--exact","agent_catalog::tests::windows_google_gemini_localappdata_scan_without_path","--nocapture"])
+            .env(CHILD,&local).env("LOCALAPPDATA",&local)
+            .env("USERPROFILE",td.path()).env("HOME",td.path()).env("APPDATA",td.path())
+            .env("ProgramFiles",td.path()).env("ProgramFiles(x86)",td.path()).env("PATH","")
+            .env_remove("npm_config_prefix").env_remove("NPM_CONFIG_PREFIX").output()?;
+        ensure!(child.status.success()&&String::from_utf8_lossy(&child.stdout).contains("1 passed"),"Windows isolated Gemini desktop discovery fixture failed");
         Ok(())
     }
     #[test]

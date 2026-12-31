@@ -16,7 +16,6 @@ pub(super) enum OperationKind {
     Profiles,
     Services,
     SyncReview,
-    Advanced,
 }
 impl OperationKind {
     fn title(self) -> &'static str {
@@ -28,17 +27,15 @@ impl OperationKind {
             Self::Profiles => "text.library-configuration",
             Self::Services => "text.settings",
             Self::SyncReview => "sync.dialog.title",
-            Self::Advanced => "text.advanced-operations",
         })
     }
     fn dimensions(self) -> (f32, f32) {
         match self {
             Self::New => (520., 180.),
-            Self::Search => (610., 520.),
+            Self::Search => (610., 400.),
             Self::Profiles => (700., crate::profiles_ui::LOCATION_CHOOSER_HEIGHT),
             Self::Batch | Self::Organization => (760., 660.),
-            Self::Advanced => (610., 420.),
-            Self::Services => (900., 720.),
+            Self::Services => (840., 600.),
             Self::SyncReview => (640., 460.),
         }
     }
@@ -269,7 +266,6 @@ impl Workbench {
             OperationKind::Profiles => self.profiles.show = value,
             OperationKind::Services => self.services.open = value,
             OperationKind::SyncReview => self.services.sync_review_open = value,
-            OperationKind::Advanced => self.desktop.menu_open = value,
         }
     }
     fn operation_active(&self, kind: OperationKind, serial: u64) -> bool {
@@ -289,7 +285,6 @@ impl Workbench {
             OperationKind::Profiles => self.profiles.show,
             OperationKind::Services => self.services.open,
             OperationKind::SyncReview => self.services.sync_review_open,
-            OperationKind::Advanced => self.desktop.menu_open,
         }
     }
     fn finish_operation(
@@ -416,7 +411,7 @@ impl Workbench {
             OperationKind::Services => {
                 self.services.rebind_inputs(window, cx);
                 self.browser_connector.rebind_inputs(window, cx);
-                rebind_input(&mut self.mcp_port_input, window, cx, "", false);
+                if self.desktop.service_tab==ServiceTab::Security {rebind_input(&mut self.mcp_port_input, window, cx, "", false);}
             }
             _ => {}
         }
@@ -603,7 +598,6 @@ impl Workbench {
             }
             OperationKind::Services => self.render_services(cx),
             OperationKind::SyncReview => self.render_sync_dialog(cx).into_any_element(),
-            OperationKind::Advanced => self.render_advanced_operations(cx).into_any_element(),
         };
         div()
             .size_full()
@@ -620,16 +614,9 @@ impl Workbench {
                     .flex_col()
                     .child(body),
             )
-            .children(
-                (kind == OperationKind::Services
-                    && self.desktop.service_tab == ServiceTab::Recovery
-                    && self.plugin_run_review.is_none()
-                    && self.plugin_menu_review.is_none()
-                    && self.conflict.is_none()
-                    && !self.services.sync_review_open)
-                    .then(|| self.render_operation_diagnostics(cx)),
-            )
-            .children((!matches!(kind, OperationKind::SyncReview | OperationKind::Profiles)&&(self.job.is_some() || !self.status.is_empty())).then(|| self.render_operation_status(cx)))
+            // Completed messages belong to the shared notification center.
+            // An operation may still show its live cancellable progress.
+            .children((!matches!(kind, OperationKind::SyncReview | OperationKind::Profiles) && self.job.is_some()).then(|| self.render_operation_status(cx)))
             .into_any_element()
     }
     /// Render the sole Core writer's actual progress in the operation that
@@ -686,12 +673,11 @@ impl Workbench {
                 )
             }))
     }
-    fn render_operation_diagnostics(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        div().id("operation-diagnostics").max_h(px(220.)).overflow_y_scroll().p_2().flex().flex_col().gap_1()
+    pub(super) fn render_operation_diagnostics(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        div().id("operation-diagnostics").min_w_0().flex().flex_col().gap_2()
             .children(self.index_status.as_ref().filter(|s|!s.complete).map(|status|{
-                div().p_2().bg(rgb(0xFFF6D9)).flex().gap_2().items_center()
-                    .child(div().flex_1().child(if status.pending==0{crate::i18n::text("dynamic-label.index-warning-short").to_owned()}else{crate::i18n::format_text("dynamic.index.incomplete",&[("pending",status.pending.to_string()),("total",status.units.to_string())])})
-                    .children((status.pending==0).then(||self.library.as_ref().map(|l|l.warnings().iter().take(3).map(|w|muted(w.clone())).collect::<Vec<_>>()).unwrap_or_default()).into_iter().flatten()))
+                div().flex().flex_wrap().gap_2().items_center()
+                    .child(div().flex_1().child(if status.pending==0{crate::i18n::text("dynamic-label.index-warning-short").to_owned()}else{crate::i18n::format_text("dynamic.index.incomplete",&[("pending",status.pending.to_string()),("total",status.units.to_string())])}))
                     .children((status.pending>0).then(||button("pause-index",if self.index_autocomplete{crate::i18n::action("pause-index-pause")}else{crate::i18n::action("pause-index")}).on_click(cx.listener(|this,_,_,cx|{this.index_autocomplete=!this.index_autocomplete;cx.notify();}))))
             }))
             .children(self.index_status.as_ref().filter(|s|s.complete&&!s.source_coverage_complete).map(|_|muted(crate::i18n::text("ui.main.the-derived-index-is-ready-but-some-original-text-coverage-is-incomplete"))))

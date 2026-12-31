@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {decodeAgentSettings,matchSettingsIntent} from '../dist/agent-settings-contract.js';
+import {settingsModules,decodeAgentSettings,matchSettingsIntent} from '../dist/agent-settings-contract.js';
 const caps={editRoles:true,editWorkspacePolicy:true,editResource:true,reviewPending:false,addProfile:true,editProfile:true,deleteProfile:true};
 const snapshot=()=>({version:1,viewId:'owned-view',revision:5,locale:'zh-CN',scope:{projectId:'p',generation:4,workspaceId:'w',taskId:'t',taskRevision:7},capabilities:{...caps},profiles:[{id:'profile',revision:2,name:'Configured profile',enabled:true,roles:['coordinator','executor','verifier','writer','reviewer'],contextBudget:128000,transport:'native',toolCount:4,policies:{edit:'reviewer'}}],resources:[{id:'s-g',revision:1,name:'Evidence',module:'skills',level:'global',selected:true,effective:true,editable:true},{id:'s-w',revision:3,name:'Evidence',module:'skills',level:'workspace',selected:true,effective:false,editable:true},{id:'s-t',revision:7,name:'Evidence',module:'skills',level:'task',selected:false,effective:false,editable:true}],workspacePolicy:[{operation:'read',inside:true,outside:false,insideEditable:true,outsideEditable:false,effectiveInside:false},{operation:'edit',inside:true,outside:false,insideEditable:true,outsideEditable:false,mode:'scoped_auto',allowedModes:['manual','scoped_auto','reviewer'],reviewerAvailable:false},{operation:'execute',inside:true,outside:false,insideEditable:false,outsideEditable:false,effectiveInside:false},{operation:'delete',inside:false,outside:false,insideEditable:false,outsideEditable:false}]});
 const intent=(s,command)=>({version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,scope:s.scope,requestId:'r-1',command});
@@ -36,4 +36,17 @@ test('compact approval requires exact reviewed call and option, no raw JSON fiel
  assert.equal(decodeAgentSettings(s,true),s);const c={kind:'answer_permission',reviewId:'call',reviewRevision:9,optionId:'approve'};
  assert.ok(matchSettingsIntent(s,intent(s,c),true));assert.equal(matchSettingsIntent(s,intent(s,{...c,reviewRevision:8}),true),undefined);assert.equal(matchSettingsIntent(s,intent(s,{...c,optionId:'always'}),true),undefined);
  assert.equal(decodeAgentSettings({...s,pending:{...s.pending,rawJson:{secret:true}}},true),undefined);
+});
+
+test('owner projection carries bounded display metadata, rules and real module ordering',()=>{
+ assert.deepEqual(settingsModules,['models','mcp','skills','workflows','rules']);
+ const s=snapshot(),p=s.profiles[0];
+ Object.assign(p,{model:'gpt-5',thinking:'high',modelConfigured:true,thinkingConfigured:true,connection:{kind:'managed',timeoutSeconds:90,workingDirectory:'temporary',environmentRefCount:2,persistentAuth:true,requireOsIsolation:true,osIsolationAvailable:false},prompt:{template:'evidence',customConfigured:true},network:{mode:'explicit',source:'profile'}});
+ s.resources.push({id:'rules-global',revision:2,name:'Owner rule',module:'rules',level:'global',selected:true,effective:true,editable:false});
+ assert.equal(decodeAgentSettings(s,true),s);
+ assert.equal(decodeAgentSettings(s,false),undefined);
+ for(const mutate of [
+  p=>{p.connection.cwd='/Users/private'},p=>{p.prompt.raw='secret'},p=>{p.network.url='secret'},p=>{p.model='/Users/private'},p=>{p.thinking='x\nsecret'},p=>{p.connection.timeoutSeconds=-1},p=>{p.prompt.template='unexpected'},
+ ]){const copy=structuredClone(s);mutate(copy.profiles[0]);assert.equal(decodeAgentSettings(copy,true),undefined);}
+ const r=s.resources.at(-1);assert.equal(matchSettingsIntent(s,intent(s,{kind:'set_resource',resourceId:r.id,resourceRevision:r.revision,level:r.level,enabled:false}),true),undefined);
 });

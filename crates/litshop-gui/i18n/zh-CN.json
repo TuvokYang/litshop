@@ -1,4 +1,5 @@
 {
+  "agent.cancelled-before-dispatch": {"compact": "发送前取消", "full": "发送前取消"},
   "agent.subagent.profile": {"compact": "本地 Agent 配置", "full": "本地 Agent 配置"},
   "agent.subagent.program": {"compact": "执行程序", "full": "执行程序"},
   "agent.subagent.hash": {"compact": "程序摘要", "full": "程序摘要"},
@@ -6930,6 +6931,10 @@
     "compact": "自定",
     "full": "自定义"
   },
+  "agent.picker.program-folder": {
+    "compact": "目录",
+    "full": "选择 Agent 安装目录"
+  },
   "agent.picker.provider": {
     "compact": "来源",
     "full": "提供方"
@@ -7898,6 +7903,10 @@
     "compact": "已测",
     "full": "连接测试通过"
   },
+  "agent.settings.saved-choice": {
+    "compact": "已配置",
+    "full": "已保存配置，尚未重新探测"
+  },
   "agent.settings.not-tested": {
     "compact": "未测",
     "full": "待测试"
@@ -8446,6 +8455,10 @@
   "agent.catalog.review-hint": {
     "compact": "审阅",
     "full": "仅批准以下确切程序与参数进行 ACP 初始化检测；程序将独立运行，不授予文献访问权限。"
+  },
+  "agent.catalog.selected-path-invalid": {
+    "compact": "不符",
+    "full": "无法识别或校验所选路径的 Agent，请检查程序或安装目录。"
   },
   "agent.catalog.review-failed": {
     "compact": "失败",
@@ -10948,5 +10961,15 @@
   "ptc.unavailable": {"compact": "缺失", "full": "工具源码不可用，可取消启用。"},
   "ptc.enable": {"compact": "启用", "full": "启用此已审阅版本"},
   "ptc.disable": {"compact": "停用", "full": "停用此工具"},
-  "ptc.apply": {"compact": "应用", "full": "应用选择"}
+  "ptc.apply": {"compact": "应用", "full": "应用选择"},
+  "agent.settings.models": {"compact": "模型配置", "full": "模型配置"},
+  "agent.settings.mcp": {"compact": "MCP", "full": "MCP"},
+  "agent.settings.skills": {"compact": "Skills", "full": "Skills"},
+  "agent.settings.workflows": {"compact": "Workflows", "full": "Workflows"},
+  "agent.settings.rules": {"compact": "Rules", "full": "Rules"},
+  "agent.settings.thinking": {"compact": "思考等级", "full": "思考等级"},
+  "agent.settings.no-matches": {"compact": "没有匹配的配置", "full": "没有匹配的配置"},
+  "agent.settings.profile-rules": {"compact": "按 Agent 配置编辑规则和自定义提示词。", "full": "按 Agent 配置编辑规则和自定义提示词。"},
+  "agent.settings.mcp-owner-unavailable": {"compact": "文献库 MCP 的原生管理窗口不可用。请从当前文献库打开 Agent 配置。", "full": "文献库 MCP 的原生管理窗口不可用。请从当前文献库打开 Agent 配置。"},
+  "agent.settings.close-owner-unavailable": {"compact": "无法恢复所属设置窗口，请重试关闭。配置不会重复保存。", "full": "无法恢复所属设置窗口，请重试关闭。配置不会重复保存。"}
 }
