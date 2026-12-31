@@ -358,7 +358,7 @@ struct ProfileForm{
     program_path:Option<PathBuf>,cwd_path:Option<PathBuf>,
     cwd:Entity<InputState>,env_refs:Vec<Entity<InputState>>,timeout:Entity<InputState>,context_budget:Entity<InputState>,agy_agent:Entity<InputState>,agy:litshop_plugins::agent_runtime_options::AgyOptions,custom_prompt:Entity<InputState>,
     edit:Option<(String,u64)>,draft_id:Option<String>,managed_pin:Option<litshop_plugins::agent_catalog::ManagedAgentPin>,
-    enabled:bool,roles:AgentRoles,access:ResearchAccess,transport:ResearchTransport,whole_library:bool,persistent_auth_home:bool,
+    enabled:bool,roles:AgentRoles,access:ResearchAccess,transport:ResearchTransport,whole_library:bool,persistent_auth_home:bool,require_os_isolation:bool,
     template:ResearchTemplate,choices:Vec<ProfileChoice>,tools:BTreeSet<String>,approval_policies:litshop_plugins::approval_policy::ApprovalPolicies,
     subscriptions:Vec<gpui::Subscription>,
 }
@@ -367,7 +367,7 @@ impl ProfileForm{
         let mut this=Self{name:input_hint(window,cx,1,"",i18n::text("agent.profile-name")),program:input_hint(window,cx,1,"",i18n::text("agent.settings.program-hint")),args:vec![],
             program_path:None,cwd_path:None,cwd:input_hint(window,cx,1,"",i18n::text("agent.settings.temp-workspace")),env_refs:vec![],timeout:input(window,cx,1,"180"),context_budget:input_hint(window,cx,1,"",i18n::text("agent.budget.hint")),agy_agent:input_hint(window,cx,1,"",i18n::text("agent.settings.agent-default")),agy:Default::default(),
             custom_prompt:input_hint(window,cx,5,"",i18n::text("agent.settings.prompt-hint")),edit:None,draft_id:None,managed_pin:None,enabled:true,roles:AgentRoles::default(),
-            access:ResearchAccess::Off,transport:ResearchTransport::Both,whole_library:false,persistent_auth_home:false,
+            access:ResearchAccess::Off,transport:ResearchTransport::Both,whole_library:false,persistent_auth_home:false,require_os_isolation:false,
             template:ResearchTemplate::None,choices:vec![],tools:BTreeSet::new(),approval_policies:Default::default(),subscriptions:vec![]};
         this.observe(cx);this
     }
@@ -387,7 +387,7 @@ impl ProfileForm{
         self.args=p.args.iter().map(|s|input(window,cx,1,s)).collect();
         self.env_refs=p.environment_refs.iter().map(|s|input(window,cx,1,s)).collect();
         self.agy=p.agy.clone();self.enabled=p.enabled;self.roles=p.roles.clone();self.access=p.research_access;self.transport=p.research_transport;
-        self.whole_library=p.allow_library_scope;self.persistent_auth_home=p.persistent_auth_home;self.tools=p.tool_ceiling();self.approval_policies=p.approval_policies;self.template=p.research_template;self.choices=p.config_choices.clone();self.observe(cx);
+        self.whole_library=p.allow_library_scope;self.persistent_auth_home=p.persistent_auth_home;self.require_os_isolation=p.require_os_isolation;self.tools=p.tool_ceiling();self.approval_policies=p.approval_policies;self.template=p.research_template;self.choices=p.config_choices.clone();self.observe(cx);
     }
     fn profile(&self,cx:&Context<AgentWindow>)->Result<AgentProfile>{
         let name=self.name.read(cx).value().trim().to_owned();
@@ -406,7 +406,7 @@ impl ProfileForm{
         p.context_budget=litshop_plugins::agent_runtime_options::ContextBudget::parse(self.context_budget.read(cx).value().as_ref()).context(i18n::text("agent.budget.invalid"))?;
         p.agy=self.agy.clone();p.agy.agent=self.agy_agent.read(cx).value().trim().to_owned();
         p.enabled=self.enabled;p.roles=self.roles.clone();p.research_access=self.access;p.research_transport=self.transport;
-        p.allow_library_scope=self.whole_library;p.managed_pin=self.managed_pin.clone();p.persistent_auth_home=self.persistent_auth_home;p.research_tools=Some(self.tools.clone());p.approval_policies=self.approval_policies;p.research_template=self.template;p.custom_prompt=self.custom_prompt.read(cx).value().to_string();
+        p.allow_library_scope=self.whole_library;p.managed_pin=self.managed_pin.clone();p.persistent_auth_home=self.persistent_auth_home;p.require_os_isolation=self.require_os_isolation;p.research_tools=Some(self.tools.clone());p.approval_policies=self.approval_policies;p.research_template=self.template;p.custom_prompt=self.custom_prompt.read(cx).value().to_string();
         p.config_choices=self.choices.clone();p.validate()?;Ok(p)
     }
     fn empty(&self,cx:&Context<AgentWindow>)->bool{
@@ -415,7 +415,7 @@ impl ProfileForm{
             &&self.custom_prompt.read(cx).value().is_empty()&&self.choices.is_empty()&&self.tools.is_empty()
             &&self.context_budget.read(cx).value().trim().is_empty()&&self.agy_agent.read(cx).value().trim().is_empty()&&self.agy.is_default()&&self.approval_policies.is_default()
             &&self.timeout.read(cx).value().to_string()=="180"&&self.enabled&&self.roles==AgentRoles::default()&&!self.whole_library
-            &&self.managed_pin.is_none()&&!self.persistent_auth_home&&self.access==ResearchAccess::Off&&self.transport==ResearchTransport::Both&&self.template==ResearchTemplate::None
+            &&self.managed_pin.is_none()&&!self.persistent_auth_home&&!self.require_os_isolation&&self.access==ResearchAccess::Off&&self.transport==ResearchTransport::Both&&self.template==ResearchTemplate::None
     }
 }
 #[derive(Clone)]
@@ -941,6 +941,8 @@ impl AgentWindow{
             "program":reviewed.program(),"sha256":reviewed.sha256(),"args":p.launch_args()?,"profile_roles":p.roles,"approval_policies":p.approval_policies,
             "cwd":reviewed.cwd(),"cwd_fingerprint":reviewed.cwd_fingerprint(),"environment_refs":p.environment_refs,
             "timeout_seconds":p.timeout_seconds,"persistent_auth_home":p.persistent_auth_home,
+            "require_os_isolation":p.require_os_isolation,"os_isolation_verified":false,
+            "process_boundary":"trusted_external_os_permissions","workspace_tmp_enforced":false,"file_access_audit_verified":false,
             "network_route":reviewed.network_summary(),"auxiliary_hashes":reviewed.auxiliary_hashes(),"managed_pin":p.managed_pin});
         let mut profile_prompt=(!self.test_review&&self.reviewed_history.is_none()).then(||p.prompt()).flatten();
         if let Some(ext)=&extensions {

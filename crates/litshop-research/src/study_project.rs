@@ -890,7 +890,18 @@ impl StudyProject {
         let lock_id = new_lock(&root.join(LOCK_FILE))?;
         match selected {
             Some(selected) => selected.record(&root, lock_id)?,
-            None => private_dir(&root.join(WORKSPACE_DIR))?,
+            None => {
+                // A newly created private default workspace owns exactly
+                // one fixed scratch location. No mutation of a selected
+                // existing workspace occurs merely through root selection.
+                let workspace=root.join(WORKSPACE_DIR);
+                private_dir(&workspace)?;
+                let identity=path_identity(&workspace,true)?;
+                private_dir(&workspace.join("tmp"))?;
+                ensure!(path_identity(&workspace,true)?==identity,"workspace changed during initialization");
+                let _=path_identity(&workspace.join("tmp"),true)?;
+                sync_directory(&workspace)?;
+            },
         }
         sync_directory(&root)?;
         let project = Self::bind(&root, &library, lock_id)?;

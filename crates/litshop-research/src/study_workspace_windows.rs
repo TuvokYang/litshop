@@ -982,8 +982,58 @@ pub(super) struct Lease {
     project: ProjectBinding,
     gate: Mutex<()>,
 }
+/// Fixed host-owned environment metadata only. This is not a WorkspaceLease:
+/// no writing, arbitrary output or execution capability is exposed. The same
+/// held NTFS handles reject reparses and path aliases before content reads.
+pub(crate) struct EnvironmentMetadataDir(Directory);
+impl EnvironmentMetadataDir{
+    pub(crate) fn open(path:&Path)->Result<Self>{Ok(Self(absolute_dir(path,false)?))}
+    pub(crate) fn child(&self,name:&str)->Result<Option<Self>>{
+        match dir_child(&self.0,name,false,false,false){
+            Ok(d)=>Ok(Some(Self(d))),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e.into()),
+        }
+    }
+    pub(crate) fn names(&self,max:usize)->Result<Vec<String>>{names_pinned(&self.0,max)}
+    pub(crate) fn entry(&self,name:&str)->Result<Option<&'static str>>{
+        self.0.assert_valid()?;
+        let file=match relative_open(&self.0.file,name,FILE_READ_ATTRIBUTES|0x00100000,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_OPEN,0){
+            Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),
+        };
+        let tag:FILE_ATTRIBUTE_TAG_INFO=query(&file,FileAttributeTagInfo)?;
+        let standard:FILE_STANDARD_INFO=query(&file,FileStandardInfo)?;
+        ensure!(!standard.DeletePending&&identity(&file)?.volume==self.0.id.volume,"Unsafe environment entry");
+        if tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT!=0{return Ok(Some("link_unresolved"));}
+        check_name(&file,name)?;
+        Ok((!standard.Directory&&tag.FileAttributes&FILE_ATTRIBUTE_DEVICE==0).then_some("file"))
+    }
+    pub(crate) fn owner_config_file(&self,name:&str,max:usize)->Result<Option<Vec<u8>>>{
+        self.0.check_private()?;
+        let mut f=match open_file(&self.0,name,false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())};
+        let m=checked_file(&f)?;
+        ensure!(m.EndOfFile>=0&&m.EndOfFile as u64<=max as u64,"Device metadata registry exceeds bounds");
+        let mut bytes=Vec::new();Read::by_ref(&mut f).take(max as u64+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=max&&bytes.len() as u64==m.EndOfFile as u64,"Device metadata registry changed");
+        Ok(Some(bytes))
+    }
+    pub(crate) fn small_file(&self,name:&str,max:usize)->Result<Option<Vec<u8>>>{
+        self.0.assert_valid()?;
+        let mut f=match relative_open(&self.0.file,name,FILE_GENERIC_READ,FILE_SHARE_READ,FILE_OPEN,FILE_NON_DIRECTORY_FILE){
+            Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),
+        };
+        check_name(&f,name)?;
+        let m=plain(&f,false)?;
+        ensure!(identity(&f)?.volume==self.0.id.volume&&m.EndOfFile>=0&&m.EndOfFile as u64<=max as u64,"Environment metadata exceeds the read boundary");
+        let mut bytes=Vec::new();Read::by_ref(&mut f).take(max as u64+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=max&&bytes.len() as u64==m.EndOfFile as u64,"Environment metadata changed");
+        Ok(Some(bytes))
+    }
+}
 fn names(dir: &Directory, max: usize) -> Result<Vec<String>> {
     dir.check_private()?;
+    names_pinned(dir,max)
+}
+fn names_pinned(dir:&Directory,max:usize)->Result<Vec<String>>{
+    dir.assert_valid()?;
     // Restart enumeration on this exact held directory. No pathname-based
     // read_dir; parsing is bounded by the aligned resident buffer.
     let mut storage = vec![0u64; 8192];
@@ -1092,6 +1142,19 @@ impl Lease {
         );
         Ok(())
     }
+    pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
+        use std::os::windows::ffi::OsStrExt;
+        let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;
+        self.verify(lease)?;
+        // The original directory and ancestors are held without delete
+        // sharing. Query this exact reviewed local directory; then reverify
+        // all identities before publishing free bytes. No drive enumeration.
+        let path:Vec<u16>=self.binding.path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let(mut available,mut total)=(0u64,0u64);
+        ensure!(unsafe{GetDiskFreeSpaceExW(path.as_ptr(),&mut available,&mut total,null_mut())}!=0,"workspace disk unavailable");
+        self.verify(lease)?;
+        crate::workspace_resources::DiskSample::checked(available,total).context("invalid workspace disk count")
+    }
     fn gate(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
         self.gate
             .lock()
@@ -1109,6 +1172,25 @@ impl Lease {
             "workspace parent changed"
         );
         Ok(())
+    }
+    pub(super) fn temporary_identity(&self,lease:&WorkspaceLease)->Result<Option<Identity>>{
+        let _g=self.gate()?;
+        self.verify(lease)?;
+        let entry=match entry_at(&self.binding.root,"tmp"){
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{self.verify(lease)?;return Ok(None)}
+            Err(e)=>return Err(e.into()),
+            Ok(entry)=>entry,
+        };
+        check_name(&entry,"tmp")?;
+        private_directory(&entry)?;
+        let expected=identity(&entry)?;
+        ensure!(expected.volume==self.binding.root.id.volume,"workspace/tmp volume changed");
+        let dir=dir_at(&self.binding.root,"tmp")?;
+        ensure!(dir.id==expected,"workspace/tmp identity changed");
+        self.verify(lease)?;
+        let reopened=dir_at(&self.binding.root,"tmp")?;
+        ensure!(reopened.id==expected&&ids(&dir)?==ids(&reopened)?,"workspace/tmp identity changed");
+        Ok(Some(expected))
     }
     pub(super) fn list(
         &self,
@@ -1888,6 +1970,26 @@ mod tests {
     }
     fn p(s: &str) -> RelativePath {
         RelativePath::new(s).unwrap()
+    }
+
+    #[test]
+    fn ntfs_tmp_preparation_preserves_existing_file_and_refuses_replacement()->Result<()>{
+        let f=Fixture::new()?;
+        let lease=f.lease()?;
+        assert!(lease.prepare_temporary_directory(false,&||true).is_err());
+        assert!(!f.root.join("tmp").exists());
+        let proof=lease.prepare_temporary_directory(true,&||true)?;
+        lease.revalidate_temporary_directory(&proof)?;
+        fs::write(f.root.join("tmp/output.log"),b"retained temporary bytes")?;
+        lease.prepare_temporary_directory(true,&||true)?;
+        assert_eq!(fs::read(f.root.join("tmp/output.log"))?,b"retained temporary bytes");
+        fs::rename(f.root.join("tmp"),f.root.join("retained-tmp"))?;
+        fs::write(f.root.join("tmp"),b"do not overwrite")?;
+        assert!(lease.prepare_temporary_directory(true,&||true).is_err());
+        assert!(lease.revalidate_temporary_directory(&proof).is_err());
+        assert_eq!(fs::read(f.root.join("tmp"))?,b"do not overwrite");
+        assert_eq!(fs::read(f.root.join("retained-tmp/output.log"))?,b"retained temporary bytes");
+        Ok(())
     }
 
     // Must be executed on real Windows NTFS, not inferred from a cross-link.

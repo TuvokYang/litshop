@@ -394,6 +394,13 @@ fn ensure_within_mount(root: &Directory, path: &Path) -> Result<()> {
 fn disjoint(a: &Path, b: &Path) -> bool {
     !a.starts_with(b) && !b.starts_with(a)
 }
+/// The platform policy is not a file-read/write audit. SDK v1.3.0
+/// denial-only capture does not establish coverage of allowed operations.
+pub const fn verified_file_access_audit_available()->bool{false}
+pub fn require_verified_file_access_audit()->Result<()>{
+    bail!("Complete verified file access audit unavailable")
+}
+
 /// Host-only project binding. The application must construct this from its
 /// existing StudyProject (not caller/agent-provided absolute tool paths) and
 /// retain its project workspace lease during staging and execution.
@@ -721,6 +728,7 @@ struct InputReview {
 pub struct RunReview {
     id: Uuid,
     binding: ProjectBinding,
+    temp_root: Directory,
     program: FileReview,
     staged_program: Option<PathBuf>,
     args: Vec<String>,
@@ -749,6 +757,22 @@ pub struct NetworkGrant {
 pub struct ApprovedRun {
     review: RunReview,
 }
+fn reviewed_temporary_root(binding:&ProjectBinding)->Result<Directory>{
+    // Directory creation is the owner's reviewed WorkspaceLease operation,
+    // not this helper. Never create, select an alias or implicitly fall back.
+    let expected=binding.workspace.path.join("tmp");
+    let dir=Directory::review(&expected)?;
+    ensure!(dir.path==expected,"Reviewed workspace/tmp path changed");
+    ensure_within_mount(&binding.workspace,&dir.path)?;
+    #[cfg(unix)]{
+        use std::os::unix::fs::{MetadataExt,PermissionsExt};
+        let m=safe_metadata(&dir.path)?;
+        ensure!(m.uid()==unsafe{libc::geteuid()}&&m.permissions().mode()&0o777==0o700,"workspace/tmp must be the owner-reviewed private directory");
+    }
+    // Native Windows security acceptance remains held. Structural identity
+    // checks do not claim complete ACL isolation on Windows.
+    dir.reverify()?;Ok(dir)
+}
 impl RunReview {
     pub fn prepare(
         binding: ProjectBinding,
@@ -759,6 +783,7 @@ impl RunReview {
         network: NetworkIntent,
     ) -> Result<Self> {
         binding.reverify()?;
+        let temp_root=reviewed_temporary_root(&binding)?;
         network.validate()?;
         ensure!(
             timeout > Duration::ZERO && timeout <= MAX_TIMEOUT,
@@ -833,6 +858,7 @@ impl RunReview {
         Ok(Self {
             id: Uuid::new_v4(),
             binding,
+            temp_root,
             program,
             staged_program,
             args,
@@ -847,7 +873,7 @@ impl RunReview {
             executable:self.program.path.to_string_lossy().into_owned(),executable_sha256:hex_digest(&self.program.sha256),
             staged_executable:self.staged_program.as_ref().map(|p|p.to_string_lossy().into_owned()),
             argv:self.args.clone(),input_files:self.inputs.iter().map(|i|(i.relative.to_string_lossy().into_owned(),hex_digest(&i.file.sha256))).collect(),
-            timeout_ms:self.timeout.as_millis() as u64,network:self.network.clone(),writable_scope:"fresh project-owned run directory; selected inputs copied, no library or project control writes".into()
+            timeout_ms:self.timeout.as_millis() as u64,network:self.network.clone(),writable_scope:"workspace/tmp/run-*; reviewed private tmp root and fresh run directory; selected inputs copied, no library or project control writes".into()
         }
     }
     /// Distinct consent; binds only the exact current review and destination.
@@ -863,6 +889,7 @@ impl RunReview {
     }
     pub fn approve(self, approved: bool, network: Option<NetworkGrant>) -> Result<ApprovedRun> {
         ensure!(approved, "owner execution approval required");
+        ensure!(reviewed_temporary_root(&self.binding)?==self.temp_root,"Reviewed workspace/tmp identity changed");
         match (&self.network, network) {
             (NetworkIntent::Denied, None) => {}
             (NetworkIntent::DirectTcp { .. }, Some(grant))
@@ -1061,6 +1088,7 @@ mod tests {
         let workspace = project.join("workspace");
         let library = t.path().join("library");
         fs::create_dir_all(&workspace).unwrap();
+        {use std::os::unix::fs::DirBuilderExt;let mut b=fs::DirBuilder::new();b.mode(0o700);b.create(workspace.join("tmp")).unwrap();}
         fs::create_dir(&library).unwrap();
         let program = workspace.join("experiment");
         fs::copy("/usr/bin/printf", &program).unwrap();
@@ -1082,7 +1110,7 @@ mod tests {
             Some("experiment")
         );
         assert_eq!(review.summary().input_files.len(), 2);
-        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 3);
         fs::write(&data, b"changed").unwrap();
         assert!(review
             .inputs
@@ -1123,6 +1151,25 @@ mod tests {
     }
     #[cfg(target_os = "linux")]
     #[test]
+    fn exact_private_tmp_must_exist_and_cannot_be_replaced_after_review(){
+        use std::os::unix::fs::{symlink,DirBuilderExt};
+        let t=tempfile::tempdir().unwrap();
+        let id=Uuid::new_v4();let root=t.path().join(id.to_string());let w=root.join("workspace");let lib=t.path().join("library");
+        fs::create_dir_all(&w).unwrap();fs::create_dir(&lib).unwrap();
+        let binding=ProjectBinding::review(id,&root,&w,&lib).unwrap();
+        let prepare=||RunReview::prepare(binding.clone(),Path::new("/usr/bin/printf"),vec!["fixture".into()],&[],Duration::from_secs(1),NetworkIntent::Denied);
+        assert!(prepare().is_err());
+        symlink(&lib,w.join("tmp")).unwrap();
+        assert!(prepare().is_err());
+        fs::remove_file(w.join("tmp")).unwrap();
+        let mut b=fs::DirBuilder::new();b.mode(0o700);b.create(w.join("tmp")).unwrap();
+        let review=prepare().unwrap();
+        fs::rename(w.join("tmp"),w.join("old-tmp")).unwrap();b.create(w.join("tmp")).unwrap();
+        assert!(review.approve(true,None).is_err());
+        assert!(!verified_file_access_audit_available()&&require_verified_file_access_audit().is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
     fn prepared_review_does_not_write_and_network_is_separate() {
         let t = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
@@ -1130,6 +1177,7 @@ mod tests {
         let workspace = root.join("workspace");
         let library = t.path().join("library");
         fs::create_dir_all(&workspace).unwrap();
+        {use std::os::unix::fs::DirBuilderExt;let mut b=fs::DirBuilder::new();b.mode(0o700);b.create(workspace.join("tmp")).unwrap();}
         fs::create_dir(&library).unwrap();
         let make = || {
             RunReview::prepare(
@@ -1154,6 +1202,6 @@ mod tests {
         let a = make();
         let g = a.approve_network(true).unwrap();
         assert!(a.approve(true, Some(g)).is_ok());
-        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 1);
     }
 }

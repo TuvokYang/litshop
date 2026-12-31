@@ -37,7 +37,7 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "get_study_project", "list_study_references", "get_study_reference",
     "list_workspace", "read_workspace_file", "create_workspace_directory",
     "write_workspace_file", "delete_workspace_file", "list_workspace_transactions", "verify_workspace_artifact",
-    "restore_workspace_file", "search_public_literature",
+    "restore_workspace_file", "inspect_workspace_cleanup_candidate", "search_public_literature",
     "search_missing_reference","stage_reference_pdf","commit_reference_acquisition",
     "call_reviewed_mcp_tool","read_reviewed_mcp_resource",
     "list_selected_browser_page","read_selected_browser_page","find_selected_browser_identifiers","list_selected_browser_links","request_selected_browser_navigation",

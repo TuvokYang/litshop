@@ -24,6 +24,8 @@ fn verify_restored(client: &DavClient, pin: &WorkspaceSnapshotRef, files: &[(&st
     assert_eq!(r.snapshot(), pin);
     let path = r.retain(true).unwrap();
     assert!(path.join("empty").is_dir());
+    assert!(path.join("tmp").is_dir());
+    assert!(fs::read_dir(path.join("tmp")).unwrap().next().is_none());
     for (p, b) in files {
         assert_eq!(&fs::read(path.join(p)).unwrap(), b);
     }
@@ -299,4 +301,41 @@ fn path_policy_and_collision_reject_before_reading_any_file() {
         )
         .is_err());
     }
+}
+
+
+#[test]
+fn legacy_v1_root_tmp_is_verified_not_restored_and_nested_tmp_survives(){
+    use sha2::{Digest,Sha256};
+    let server=Server::start();
+    let client=DavClient::new(&server.addr,None,None).unwrap();
+    let id=Uuid::new_v4();
+    assert!(validate_workspace_snapshot_path("tmp/cache.bin").is_err());
+    assert!(validate_workspace_snapshot_path("TMP/cache.bin").is_err());
+    assert!(validate_workspace_snapshot_path("results/tmp/final.txt").is_ok());
+    assert!(PreparedWorkspaceSnapshot::prepare(id,vec!["tmp/secret.bin".into()],vec![],MIN_CHUNK_SIZE,
+        |_|panic!("temporary file must be excluded before reading")).is_err());
+    let prepared=prepare(id,&[("cache.bin",b"old temporary data".to_vec()),
+        ("results/tmp/final.txt",b"actual result".to_vec())],MIN_CHUNK_SIZE);
+    let published=client.publish_workspace_snapshot(&prepared,None,true).unwrap();
+    let mut old=client.workspace_snapshot_manifest(&published.snapshot).unwrap();
+    old.files.iter_mut().find(|f|f.relative_path=="cache.bin").unwrap().relative_path="tmp/cache.bin".into();
+    old.files.sort_by(|a,b|a.relative_path.cmp(&b.relative_path));
+    old.directories.push("tmp".into());old.directories.sort();
+    // Fixture only: the old release could publish this valid V1 manifest.
+    old.validate().unwrap();
+    let bytes=serde_json::to_vec(&old).unwrap();
+    let mut pin=published.snapshot;
+    pin.manifest_sha256=format!("{:x}",Sha256::digest(&bytes));
+    let manifest_path=format!("/litshop-workspaces-v1/{id}/revisions/{}/manifest.json",pin.revision_id);
+    server.state.lock().unwrap().files.insert(manifest_path,(bytes,r#""old-v1""#.into()));
+    let restored=client.stage_workspace_restore(&pin,true).unwrap().retain(true).unwrap();
+    assert!(restored.join("tmp").is_dir());
+    assert!(fs::read_dir(restored.join("tmp")).unwrap().next().is_none());
+    assert_eq!(fs::read(restored.join("results/tmp/final.txt")).unwrap(),b"actual result");
+    fs::remove_dir_all(restored).unwrap(); // only fixture's retained staging
+    let chunk=&old.files.iter().find(|f|f.relative_path=="tmp/cache.bin").unwrap().chunks[0];
+    let path=format!("/litshop-workspaces-v1/{id}/revisions/{}/chunks/{}",chunk.revision_id,chunk.sha256);
+    server.state.lock().unwrap().files.get_mut(&path).unwrap().0[0]^=1;
+    assert!(client.stage_workspace_restore(&pin,true).is_err(),"ignored tmp bytes must still pass original digest checks");
 }

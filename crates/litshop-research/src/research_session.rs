@@ -344,6 +344,15 @@ impl ResearchSessionLease {
             "research scope changed during reference reconciliation");
         Ok(receipt)
     }
+    /// Host-only reviewed workspace root. A caller separately checks its
+    /// automatic-read setting and never serializes the path into an Agent
+    /// prompt. Workspace metadata does not inherit a library or filing grant.
+    pub(crate) fn environment_workspace_root(&self)->Result<Option<&std::path::Path>>{
+        let Some(w)=self.workspace.as_ref()else{return Ok(None)};
+        if !w.rights().read||!self.names.iter().any(|n|n=="read_workspace_file"){return Ok(None)}
+        ensure!(self.authorized()&&w.is_live(),"workspace environment authority unavailable");
+        Ok(Some(w.workspace_root()))
+    }
     pub fn has_project(&self) -> bool {
         self.project.is_some()
     }
@@ -379,6 +388,17 @@ impl ResearchSessionLease {
         Some((project,task,generation))
     }
 
+    /// Reuse the exact reviewed session scope for low-disk advice. Without
+    /// an admitted read lease the observer obtains no candidate details.
+    pub(crate) fn cleanup_advice(&self,paths:&[String],guard:&dyn Fn()->bool)
+        ->Result<Vec<crate::workspace_cleanup::CleanupCandidate>>{
+        ensure!(self.authorized()&&guard(),"cleanup observation unavailable");
+        let Some(workspace)=&self.workspace else{return Ok(Vec::new())};
+        let result=workspace.cleanup_advice(paths,&||guard()&&self.authorized())?;
+        ensure!(self.authorized()&&guard(),"cleanup observation authority changed");
+        Ok(result)
+    }
+
     /// Owner-only: no new registered tool or raw filesystem path. A stale
     /// receipt cannot select another revision or widen the reviewed scope.
     pub fn read_workspace_artifact(&self,receipt:litshop_plugins::acp::WorkspaceArtifactReceipt)
@@ -393,6 +413,13 @@ impl ResearchSessionLease {
         let workspace=self.workspace.take().context("No reviewed workspace scope")?;
         self.workspace=Some(workspace.with_read_reviewer(reviewer)?);
         Ok(self)
+    }
+    /// Host observation through the session's already granted root. No
+    /// caller-supplied path or process/environment authority is introduced.
+    pub fn workspace_disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
+        if !self.is_live(){return None}
+        let value=self.workspace.as_ref()?.disk_sample()?;
+        self.is_live().then_some(value)
     }
     pub fn workspace_scope_details(&self) -> Option<Value> {
         self.workspace

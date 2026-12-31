@@ -61,7 +61,7 @@ fn scheduled_operation_writes(name:&str)->Option<bool>{
             "get_study_project"|"list_study_references"|"get_study_reference"|
             "get_citation_metadata"|"export_bibliography"|"list_item_children"|
             "list_study_tasks"|"get_study_task"|"list_study_task_history"|"list_study_task_checkpoints"|"inspect_study_task_dependencies"|
-            "list_workspace"|"read_workspace_file"|"list_workspace_transactions"|"verify_workspace_artifact"=>Some(false),
+            "list_workspace"|"read_workspace_file"|"list_workspace_transactions"|"verify_workspace_artifact"|"inspect_workspace_cleanup_candidate"=>Some(false),
             "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"append_study_task_checkpoint"|"delegate_study_task"=>Some(true),
              _=>None,
     }

@@ -33,6 +33,9 @@ pub struct AcpConfig {
     /// Must be set only after the user understands the executable is trusted
     /// and can access resources at their OS permission level.
     pub trusted_external_process: bool,
+    /// Independent fail-closed constraint for legacy/native callers. Never
+    /// satisfied by trusted executable consent, temporary CWD or proxy.
+    pub require_os_isolation: bool,
     /// False by default: child receives only basic platform variables and
     /// the isolated session workspace. Enable only with explicit approval.
     pub inherit_environment: bool,
@@ -44,6 +47,7 @@ impl AcpConfig {
             args,
             timeout: Duration::from_secs(180),
             trusted_external_process: false,
+            require_os_isolation: false,
             inherit_environment: false,
         }
     }
@@ -797,10 +801,13 @@ impl AcpClient {
     ) -> Result<Self> {
         ensure!(confirmed, "Explicit trust in the reviewed ACP process is required");
         let p = review.profile();
+        // Gate before even a vendor help/version command or managed home.
+        p.require_available_process_boundary()?;
         crate::agent_catalog::check_agy_runtime_options(review)?;
         let mut config = AcpConfig::new(review.program().to_path_buf(), p.launch_args()?);
         config.timeout = Duration::from_secs(p.timeout_seconds);
         config.trusted_external_process = true;
+        config.require_os_isolation=p.require_os_isolation;
         Self::spawn_inner(config, Some(review))
     }
 
@@ -808,6 +815,7 @@ impl AcpClient {
         config: AcpConfig,
         reviewed: Option<&crate::agent_profiles::AgentLaunchReview>,
     ) -> Result<Self> {
+        ensure!(!config.require_os_isolation,"Strict ACP workspace OS isolation unavailable; no trusted-process fallback");
         ensure!(
             config.trusted_external_process,
             "External ACP executable is not OS-sandboxed. Explicit trust is required."

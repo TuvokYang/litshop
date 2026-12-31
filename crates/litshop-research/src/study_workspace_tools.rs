@@ -43,6 +43,7 @@ pub enum StudyWorkspaceToolId {
     ListWorkspaceTransactions,
     RestoreWorkspaceFile,
     VerifyWorkspaceArtifact,
+    InspectWorkspaceCleanupCandidate,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct StudyWorkspaceToolDescriptor {
@@ -82,6 +83,10 @@ const REGISTRY: &[StudyWorkspaceToolDescriptor] = &[
     StudyWorkspaceToolDescriptor {
         id: VerifyWorkspaceArtifact, name: "verify_workspace_artifact", requires_write: false,
         description: "Verify exact committed workspace artifact receipt, current full file SHA-256 and (for a replacement) retained previous full digest. Supply receipt_id, path, expected_sha256 and optionally expected_previous_sha256. Read-only, bounded 64 MiB per file, no current or historical file content, execution, network, or scientific correctness claim. Restore checks its own receipt and current bytes only, not restoration lineage.",
+    },
+    StudyWorkspaceToolDescriptor {
+        id: InspectWorkspaceCleanupCandidate, name: "inspect_workspace_cleanup_candidate", requires_write: false,
+        description: "Inspect the size and SHA-256 of one explicitly named temporary file in workspace/tmp. A filename is not proof of disposability. This tool never deletes files.",
     },
     StudyWorkspaceToolDescriptor {
         id: RestoreWorkspaceFile, name: "restore_workspace_file", requires_write: true,
@@ -140,6 +145,7 @@ impl StudyWorkspaceToolDescriptor {
                 "data":{"type":"string","maxLength":MAX_ENCODED_WRITE}}),
                 json!(["path", "expected_sha256", "encoding", "data"]),
             ),
+            InspectWorkspaceCleanupCandidate => (json!({"path":path_schema()}),json!(["path"])),
             DeleteWorkspaceFile => (
                 json!({"path":path_schema(),"expected_sha256":sha_schema(false)}),
                 json!(["path", "expected_sha256"]),
@@ -182,7 +188,7 @@ impl Selection {
             .collect::<Result<BTreeSet<_>>>()?;
         let rights = WorkspaceRights {
             list: ids.contains(&ListWorkspace) || ids.contains(&ListWorkspaceTransactions),
-            read: ids.contains(&ReadWorkspaceFile)||ids.contains(&VerifyWorkspaceArtifact),
+            read: ids.contains(&ReadWorkspaceFile)||ids.contains(&VerifyWorkspaceArtifact)||ids.contains(&InspectWorkspaceCleanupCandidate),
             write: [
                 CreateWorkspaceDirectory,
                 WriteWorkspaceFile,
@@ -282,6 +288,7 @@ enum Invocation {
         limit: usize,
     },
     VerifyArtifact{receipt_id:Uuid,path:RelativePath,sha:String,expected_previous:Option<String>},
+    InspectCleanup{path:RelativePath},
     Restore {
         receipt_id: Uuid,
         path: RelativePath,
@@ -353,6 +360,7 @@ fn invocation(id: StudyWorkspaceToolId, args: &Value) -> Result<Invocation> {
         CreateWorkspaceDirectory => &["path"],
         WriteWorkspaceFile => &["path", "expected_sha256", "encoding", "data"],
         DeleteWorkspaceFile => &["path", "expected_sha256"],
+        InspectWorkspaceCleanupCandidate => &["path"],
         ListWorkspaceTransactions => &["after", "limit"],
         RestoreWorkspaceFile => &["receipt_id", "path", "expected_sha256"],
         VerifyWorkspaceArtifact=>&["receipt_id","path","expected_sha256","expected_previous_sha256"],
@@ -402,6 +410,7 @@ fn invocation(id: StudyWorkspaceToolId, args: &Value) -> Result<Invocation> {
                 data,
             }
         }
+        InspectWorkspaceCleanupCandidate => Invocation::InspectCleanup{path:crate::workspace_cleanup::path(text(args,"path")?)?},
         DeleteWorkspaceFile => Invocation::Delete {
             path: path(args, "path")?,
             sha: sha(text(args, "expected_sha256")?)?,
@@ -691,6 +700,45 @@ impl StudyWorkspaceToolLease {
         self.current().is_ok()
     }
 
+    /// Scoped owner observation only. Avoid queuing behind a mutation or
+    /// review, and recheck the live grant before and after the volume query.
+    pub(crate) fn disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
+        let _gate=self.gate.try_lock().ok()?;
+        if !(self.selection.rights.read||self.selection.rights.list){return None}
+        self.current().ok()?;
+        let sample=self.lease.disk_sample()?;
+        self.current().ok()?;
+        Some(sample)
+    }
+    /// Low-disk advisory only. The caller supplies explicitly known paths
+    /// from this reviewed project's own event stream. No new authority is
+    /// acquired, no directory is walked, and manual-read review is never
+    /// bypassed by a background job.
+    pub(crate) fn cleanup_advice(&self,paths:&[String],guard:&dyn Fn()->bool)
+        ->Result<Vec<crate::workspace_cleanup::CleanupCandidate>>{
+        ensure!(paths.len()<=crate::workspace_cleanup::MAX_CLEANUP_CANDIDATES,"too many cleanup candidates");
+        ensure!(guard(),"cleanup observation unavailable");
+        if !self.selection.ids.contains(&ReadWorkspaceFile)||self.read_reviewer.is_some(){
+            return Ok(Vec::new());
+        }
+        let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace operation already active"))?;
+        self.current()?;
+        let mut seen=BTreeSet::new();
+        let mut result=Vec::new();
+        for raw in paths{
+            ensure!(guard()&&self.is_locally_live(),"cleanup observation revoked");
+            if !seen.insert(raw.as_str()){continue;}
+            if let Ok(path)=crate::workspace_cleanup::path(raw){
+                if let Ok(candidate)=crate::workspace_cleanup::inspect(&self.lease,&path,&||guard()&&self.is_locally_live()){
+                    result.push(candidate);
+                }
+            }
+        }
+        self.current()?;
+        ensure!(guard(),"cleanup observation revoked");
+        Ok(result)
+    }
+
     /// Owner-local artifact read, independent of transport message contents.
     /// The exact live reviewed READ grant is still mandatory.
     pub(crate) fn read_artifact(&self, receipt:litshop_plugins::acp::WorkspaceArtifactReceipt,
@@ -827,6 +875,16 @@ impl StudyWorkspaceToolLease {
                 value["data"] = json!(encoding.encode(read.bytes)?);
                 value["next_offset"] = json!(next);
             }
+            Invocation::InspectCleanup{path}=>{
+                let candidate=crate::workspace_cleanup::inspect(&self.lease,&path,&||grant()&&session()&&self.is_locally_live())?;
+                value["path"]=json!(candidate.path);
+                value["size"]=json!(candidate.size);
+                value["sha256"]=json!(candidate.sha256);
+                value["disposable_proven"]=json!(false);
+                // Existing reviewed delete retains original bytes in
+                // transaction history. A move cannot claim freed storage.
+                value["frees_disk_space"]=json!(false);
+            }
             Invocation::VerifyArtifact{receipt_id,path,sha,expected_previous}=>{
                 let proof=self.lease.verify_committed_artifact(receipt_id,&path,&sha,expected_previous.as_deref(),&||grant()&&self.is_locally_live())?;
                 // The internally scoped low-level proof already checks the
@@ -936,7 +994,7 @@ mod tests {
     #[test]
     fn exact_workspace_registry_schema_and_bounds() {
         let all: BTreeSet<_> = REGISTRY.iter().map(|d| d.name).collect();
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 9);
         for d in REGISTRY {
             let schema = d.definition();
             assert_eq!(schema["name"], d.name);
@@ -1154,6 +1212,98 @@ mod tests {
             let mut other=OwnerArtifactPreview::new(lease.clone(),scope.clone())?;assert!(other.read(&request(current.clone(),ArtifactAction::Open)).is_err());other.revoke();lease.revoke()?;assert!(host.read(&request(current,ArtifactAction::Open)).is_err());
             Ok(())
         }
+        #[test]
+        fn cleanup_candidate_composite_read_only_and_exact_reviewed_delete()->Result<()>{
+            let f=Fixture::new()?;
+            let root=f.project.workspace();
+            assert!(root.join("tmp").is_dir());
+            fs::write(root.join("tmp/result.log"),b"temporary run output")?;
+            fs::write(root.join("tmp/unlisted.json"),b"not an explicit candidate")?;
+            fs::write(root.join("result.log"),b"permanent output")?;
+            let external=f.library.join("external.tmp");
+            fs::write(&external,b"outside protected")?;
+            std::os::unix::fs::symlink(&external,root.join("tmp/link.tmp"))?;
+            fs::hard_link(&external,root.join("tmp/hard.tmp"))?;
+            std::os::unix::fs::symlink(&f.library,root.join("tmp/foreign-directory"))?;
+            let accepted=Arc::new(AtomicBool::new(false));let allow=accepted.clone();
+            let reviewed=Arc::new(Mutex::new(Vec::new()));let observed=reviewed.clone();
+            let stale=Arc::new(AtomicBool::new(false));let change=stale.clone();
+            let file=root.join("tmp/result.log");
+            let callback_file=file.clone();
+            let workspace=f.tool_review(&["inspect_workspace_cleanup_candidate","read_workspace_file","delete_workspace_file"])?.approve(true,move|request|{
+                assert_eq!(request.tool_name(),"delete_workspace_file");
+                assert_eq!(request.receipt().target,"tmp/result.log");
+                assert!(request.data().is_none());
+                observed.lock().unwrap().push(request.receipt().clone());
+                if change.load(Ordering::SeqCst){
+                    fs::write(&callback_file,b"new exact contents")?;
+                }
+                Ok(allow.load(Ordering::SeqCst))
+            })?;
+            let project=StudyToolReview::prepare_scope_only(&f.project,"cleanup fixture")?.approve(true)?;
+            let lease=ResearchSessionLease::with_workspace(None,Some(project),Some(workspace))?;
+            let inspect=json!({"path":"tmp/result.log"});
+            let candidate=lease.call_tool("inspect_workspace_cleanup_candidate",&inspect)?;
+            assert_eq!(candidate["path"],"tmp/result.log");
+            assert_eq!(candidate["size"],b"temporary run output".len() as u64);
+            assert_eq!(candidate["sha256"],sha_bytes(b"temporary run output"));
+            assert_eq!(candidate["disposable_proven"],false);
+            assert_eq!(candidate["frees_disk_space"],false);
+            assert!(!candidate.to_string().contains(root.to_str().unwrap()));
+            assert!(!candidate.to_string().contains("temporary run output"));
+            let xml=litshop_plugins::research_xml::XmlToolCall{name:"inspect_workspace_cleanup_candidate".into(),id:"cleanup-inspect".into(),arguments:inspect.clone()};
+            let xml_reply=litshop_plugins::research_xml::encode_tool_result(&xml,&candidate)?;
+            assert!(xml_reply.contains("tmp/result.log"));
+            for path in ["/absolute","../external.tmp","tmp/../result.log","temp/file.tmp","result.log","tmp/.hidden","tmp/link.tmp","tmp/hard.tmp","tmp/foreign-directory/external.tmp","tmp"]{
+                assert!(lease.call_tool("inspect_workspace_cleanup_candidate",&json!({"path":path})).is_err(),"{path}");
+            }
+            let known=["tmp/result.log","tmp/result.log","result.log","tmp/link.tmp","tmp/foreign-directory/external.tmp"]
+                .iter().map(|p|p.to_string()).collect::<Vec<_>>();
+            let advice=lease.cleanup_advice(&known,&||true)?;
+            assert_eq!(advice.len(),1);assert_eq!(advice[0].path,"tmp/result.log");
+            assert!(reviewed.lock().unwrap().is_empty());
+            assert_eq!(fs::read(&external)?,b"outside protected");
+            assert_eq!(fs::read(root.join("tmp/unlisted.json"))?,b"not an explicit candidate");
+            let delete=json!({"path":"tmp/result.log","expected_sha256":candidate["sha256"]});
+            assert!(lease.call_tool("delete_workspace_file",&delete).is_err());
+            assert_eq!(fs::read(&file)?,b"temporary run output");
+            accepted.store(true,Ordering::SeqCst);
+            stale.store(true,Ordering::SeqCst);
+            assert!(lease.call_tool("delete_workspace_file",&delete).is_err());
+            assert_eq!(fs::read(&file)?,b"new exact contents");
+            stale.store(false,Ordering::SeqCst);
+            // A changed candidate is re-inspected and the ordinary delete
+            // path obtains a fresh exact review; no special purge authority.
+            let next=lease.call_tool("inspect_workspace_cleanup_candidate",&inspect)?;
+            let result=lease.call_tool("delete_workspace_file",&json!({"path":next["path"],"expected_sha256":next["sha256"]}))?;
+            assert_eq!(result["committed"],true);
+            assert!(!file.exists());
+            assert_eq!(reviewed.lock().unwrap().len(),3);
+            let id=result["receipt"]["id"].as_str().unwrap();
+            assert_eq!(fs::read(root.join(".litshop-workspace/transactions").join(id).join("content"))?,b"new exact contents");
+            assert_eq!(fs::read(root.join("result.log"))?,b"permanent output");
+            assert_eq!(fs::read(&external)?,b"outside protected");
+            Ok(())
+        }
+
+        #[test]
+        fn cleanup_advisory_never_bypasses_manual_read_or_missing_scope()->Result<()>{
+            let f=Fixture::new()?;
+            fs::write(f.project.workspace().join("tmp/item"),b"data")?;
+            let path=["tmp/item".to_string()];
+            let lease=f.tool_review(&["inspect_workspace_cleanup_candidate","read_workspace_file"])?.approve(true,|_|panic!("no mutation requested"))?
+                .with_read_reviewer(|_,_|Ok(false))?;
+            assert!(lease.cleanup_advice(&path,&||true)?.is_empty());
+            assert!(lease.call_tool("inspect_workspace_cleanup_candidate",&json!({"path":"tmp/item"})).is_err());
+            assert!(lease.call_tool("delete_workspace_file",&json!({"path":"tmp/item","expected_sha256":sha_bytes(b"data")})).is_err());
+            drop(lease);
+            let only=f.tool_review(&["list_workspace"])?.approve(true,|_|Ok(false))?;
+            assert!(only.cleanup_advice(&path,&||true)?.is_empty());
+            assert!(only.call_tool("inspect_workspace_cleanup_candidate",&json!({"path":"tmp/item"})).is_err());
+            assert_eq!(fs::read(f.project.workspace().join("tmp/item"))?,b"data");
+            Ok(())
+        }
+
         #[test]
         fn workspace_provider_composite_actual_write_read_delete_restore() -> Result<()> {
             let f = Fixture::new()?;
