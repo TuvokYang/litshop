@@ -254,6 +254,7 @@ impl AgentWindow{
         Some(desired.clamp(MIN_WIDTH,self.research_dock_max(viewport)?))
     }
     pub(super) fn select_research_graph_tab(&mut self){
+        self.chat_filing.cancel_open();
         if let Some(c)=self.conversations.get_mut(&self.active){c.artifacts.graph_selected=true;c.artifacts.graph_hovered=false;}
     }
     pub(super) fn render_artifact_dock(&self,viewport:f32,cx:&mut Context<Self>)->Option<Div>{

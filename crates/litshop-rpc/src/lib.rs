@@ -14,6 +14,8 @@ mod mutation;
 mod progress;
 mod research_archive_owner;
 mod independent_chat_owner;
+mod independent_agent_runtime;
+#[doc(hidden)] pub use independent_agent_runtime::serve_independent_agent_fixture;
 mod roots;
 mod server;
 pub use framing::{read_frame, write_frame};

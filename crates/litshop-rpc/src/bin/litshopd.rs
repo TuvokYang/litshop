@@ -12,6 +12,10 @@ fn run() -> anyhow::Result<()> {
         return litshop_rpc::serve_synthetic_agent_fixture(&PathBuf::from(&all[3]),io::stdin().lock(),io::stdout().lock());
     }
 
+    if all.len()==4&&all[0]==OsStr::new("--independent-agent-owner")&&all[1]==OsStr::new("allow")&&all[2]==OsStr::new("--independent-agent-rpc-root"){
+        return litshop_rpc::serve_independent_agent_fixture(&PathBuf::from(&all[3]),io::stdin().lock(),io::stdout().lock());
+    }
+
     let mut library = None;
     let mut research = None;
     let mut archive = None;
