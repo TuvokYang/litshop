@@ -69,6 +69,7 @@ pub use semantic_merge::{
 };
 pub mod ocr_corrections;
 mod rich_notes;
+pub mod reader_assistant;
 mod note_backlinks;
 pub use note_backlinks::{BacklinkIndexReport,NoteLinkTarget, NoteBacklinkQuery, NoteBacklinkCursor, NoteBacklink, NoteBacklinkPage};
 pub use ocr_corrections::OcrCorrectionRecord;
@@ -183,6 +184,10 @@ pub struct Note {
     pub resources: Vec<NoteResource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<EvidenceNoteReceipt>,
+    /// Dedicated, tightly bounded reader-assistant descriptor. Full messages
+    /// remain in the immutable structured document, not the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_assistant: Option<reader_assistant::ReaderAssistantDescriptor>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnnotationInput {
@@ -742,6 +747,7 @@ impl Library {
             document: None,
             resources: vec![],
             evidence: None,
+            reader_assistant: None,
         });
         self.commit(m)
     }
@@ -908,6 +914,8 @@ impl Library {
     pub fn remove_note(&mut self, id: &str, note_id: &str) -> Result<()> {
         let mut m = self.load(id)?;
         ensure!(!m.deleted, "unit is deleted");
+        ensure!(m.notes.iter().find(|n|n.id==note_id).is_none_or(|n|n.reader_assistant.is_none()),
+            "Use the reading-assistant record removal operation");
         let len = m.notes.len();
         m.notes.retain(|n| n.id != note_id);
         ensure!(m.notes.len() != len, "unknown note");
@@ -1774,6 +1782,10 @@ fn validate_manifest(m: &UnitManifest) -> Result<()> {
             "notes/",
         )?;
         rich_notes::validate_note_manifest(n)?;
+        reader_assistant::validate_note_manifest(n)?;
+        if let Some(desc)=&n.reader_assistant{
+            ensure!(desc.key.source.unit_id==m.id,"Reading-assistant record belongs to a different literature unit");
+        }
         evidence_note::validate_receipt(n)?;
         ensure!(
             n.size == n.text.len() as u64
