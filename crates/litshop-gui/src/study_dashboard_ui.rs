@@ -510,7 +510,7 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
 mod tests{
     use super::*;
     fn task(id:&str,deps:&[&str])->StudyTask{
-        StudyTask{id:id.into(),title:id.into(),prompt:String::new(),dependencies:deps.iter().map(|d|d.to_string()).collect(),parent_id:None,
+        StudyTask{prompt_config:None, id:id.into(),title:id.into(),prompt:String::new(),dependencies:deps.iter().map(|d|d.to_string()).collect(),parent_id:None,
             status:TaskStatus::Pending,revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None}
     }
     #[test]

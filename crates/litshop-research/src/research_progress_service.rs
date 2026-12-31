@@ -534,7 +534,7 @@ mod tests{
         ResearchProgressView::capture(p,&identity.id,identity.generation,&||true,||Ok((None,None)))
     }
     fn task_spec(title:&str,dep:Vec<String>,parent_id:Option<String>)->TaskSpec{
-        TaskSpec{title:title.into(),prompt:"NEVER_PROJECT_PROMPT".into(),dependencies:dep,parent_id}
+        TaskSpec{prompt_config:None, title:title.into(),prompt:"NEVER_PROJECT_PROMPT".into(),dependencies:dep,parent_id}
     }
     fn task_revision(s:&StudyStore,id:&str)->Result<u64>{
         Ok(s.snapshot()?.tasks.into_iter().find(|t|t.id==id).context("task missing")?.revision)

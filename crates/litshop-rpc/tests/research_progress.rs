@@ -26,8 +26,8 @@ fn fixture()->Result<Fixture>{
     let empty=StudyProject::create(&base,&lib,"Empty study","")?;
     let control=project.root().join("schedule");std::fs::create_dir(&control)?;
     let mut store=StudyStore::create(&control,"Research plan","PRIVATE_GOAL")?;
-    let task=store.add_task(TaskSpec{title:"Parent task".into(),prompt:"PRIVATE_PROMPT".into(),dependencies:vec![],parent_id:None})?;
-    let child=store.add_task(TaskSpec{title:"Child task".into(),prompt:"PRIVATE_CHILD_PROMPT".into(),
+    let task=store.add_task(TaskSpec{prompt_config:None, title:"Parent task".into(),prompt:"PRIVATE_PROMPT".into(),dependencies:vec![],parent_id:None})?;
+    let child=store.add_task(TaskSpec{prompt_config:None, title:"Child task".into(),prompt:"PRIVATE_CHILD_PROMPT".into(),
         dependencies:vec![task.clone()],parent_id:Some(task.clone())})?;
     let todo=store.add_todo(store.snapshot()?.revision,&task,rev(&store,&task)?,None,"Collect evidence",&||true)?;
     let invalidated=store.add_todo(store.snapshot()?.revision,&task,rev(&store,&task)?,None,"Retained obsolete row",&||true)?;
