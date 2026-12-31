@@ -5,9 +5,9 @@ struct TraceHint { Path path;std::uint32_t mask,cookie; }; // no PID; advisory
 struct TraceSummary { bool available{},incomplete{};std::vector<TraceHint> hints; };
 class FixtureTrace {
     Fd fd_;
-    bool present_{};
+    bool present_{},nested_scope_{};
 public:
-    explicit FixtureTrace(const Root& root):fd_(::inotify_init1(IN_NONBLOCK|IN_CLOEXEC)) {
+    explicit FixtureTrace(const Root& root,bool nested=false):fd_(::inotify_init1(IN_NONBLOCK|IN_CLOEXEC)),nested_scope_(nested) {
         if(fd_.get()>=0) {
             auto path=root.fixture_directory_path();
             int watch=::inotify_add_watch(fd_.get(),path.c_str(),
@@ -17,7 +17,7 @@ public:
     }
     void fixture_disable(){present_=false;fd_=Fd();}
     TraceSummary drain() {
-        TraceSummary result{present_,!present_,{}};
+        TraceSummary result{present_,!present_||nested_scope_,{}};
         if(!present_)return result;
         alignas(inotify_event) std::array<char,8192> buf{};
         while(true) {
@@ -52,7 +52,7 @@ struct NativeSeal {
     std::vector<Path> ordinary;
     TraceSummary trace;
 };
-enum class NativeCase { Changes,OutputsOnly,Failed,UnknownType };
+enum class NativeCase { Changes,OutputsOnly,Failed,UnknownType,Dependencies,UnselectedOverwrite };
 class NativeStage {
     friend class Engine;
     View view_;
@@ -62,8 +62,24 @@ class NativeStage {
     FixtureTrace trace_;
     pid_t child_=-1;
     Fd ack_;
-    bool complete_{},success_{},sealed_{},expects_descendant_{};
+    bool complete_{},success_{},sealed_{},expects_descendant_{},complete_known_base_{};
     static void fixed_child(const Root& root,NativeCase mode) {
+        if(mode==NativeCase::UnselectedOverwrite){
+            write_new(root,"node_modules/pkg/untouched.bin","unselected collision");return;
+        }
+        if(mode==NativeCase::Dependencies) {
+            overwrite(root,".venv/lib/pkg.bin","updated Python dependency by task");
+            write_new(root,"results/calc.bin","ordinary calculation output");
+            write_new(root,"node_modules/pkg/generated.bin","ordinary new dependency-side artifact");
+            auto descendant=::fork();if(descendant<0)sysfail("dependency fixture descendant");
+            if(descendant==0){
+                try{overwrite(root,"node_modules/pkg/index.bin","updated Node dependency by descendant");::_exit(0);}
+                catch(...){::_exit(82);}
+            }
+            int status{};while(::waitpid(descendant,&status,0)<0){if(errno!=EINTR)sysfail("wait dependency descendant");}
+            require(WIFEXITED(status)&&WEXITSTATUS(status)==0,"dependency fixture descendant failure");
+            return;
+        }
         if(mode==NativeCase::OutputsOnly) {
             write_new(root,"only-output.txt","ordinary-only");
             write_new(root,"temporary.txt","discard");root.erase("temporary.txt");return;
@@ -101,8 +117,9 @@ class NativeStage {
         int status{};while(::waitpid(descendant,&status,0)<0){if(errno!=EINTR)sysfail("wait fixture descendant");}
         require(WIFEXITED(status)&&WEXITSTATUS(status)==0,"fixture descendant failed");
     }
-    NativeStage(View&& view,std::map<Path,Fd>&& pins):view_(std::move(view)),pins_(std::move(pins)),
-        root_identity_(view_.upper_.identity()),trace_(view_.upper_) {}
+    NativeStage(View&& view,std::map<Path,Fd>&& pins,bool complete_known_base,bool nested)
+        :view_(std::move(view)),pins_(std::move(pins)),root_identity_(view_.upper_.identity()),
+         trace_(view_.upper_,nested),complete_known_base_(complete_known_base) {}
 public:
     NativeStage(const NativeStage&)=delete;NativeStage& operator=(const NativeStage&)=delete;
     ~NativeStage(){
@@ -110,10 +127,12 @@ public:
         // process scanning or arbitrary pid termination.
         if(child_>0&&!complete_){int status;while(::waitpid(child_,&status,0)<0&&errno==EINTR){}}
     }
+    std::vector<Path> fixture_staged_paths()const{return view_.upper_.fixture_regular_files();}
+    std::string fixture_read(const Path& path)const{return read_text(view_.upper_,path);}
     void fixture_disable_hints(){require(child_<0,"already started");trace_.fixture_disable();}
     void start(NativeCase mode) {
         require(child_<0&&!complete_&&!sealed_,"fixture process already started");
-        expects_descendant_=mode==NativeCase::Changes;
+        expects_descendant_=mode==NativeCase::Changes||mode==NativeCase::Dependencies;
         int pipe[2]{};checked(::pipe2(pipe,O_CLOEXEC),"fixture terminal pipe");
         Fd read(pipe[0]),write(pipe[1]);
         child_=::fork();if(child_<0)sysfail("fixture child");

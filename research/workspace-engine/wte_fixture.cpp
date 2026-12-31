@@ -178,8 +178,10 @@ public:
     }
     Root reopen_child(const Path& name) const {
         auto p = parent(name);
-        return Root(Fd(checked(::openat(p.dir.get(), p.name.c_str(),
+        Root sub(Fd(checked(::openat(p.dir.get(), p.name.c_str(),
             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), "reopen fixture directory")));
+        require(sub.device_==device_,"reopened fixture directory crossed device");
+        return sub;
     }
     std::string fixture_directory_path() const {
         // SQLite's unix NOFOLLOW VFS rejects procfs magic links. Resolve
@@ -203,26 +205,42 @@ public:
         auto s = stat_fd(fd_);
         return {s.st_dev, s.st_ino};
     }
-    std::vector<Path> flat_fixture_files() const {
-        // Native-effect research intentionally admits only a bounded flat
-        // regular-file staging directory, not arbitrary directory trees.
-        Fd scan(checked(::openat(fd_.get(),".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),"open own scan root"));
-        verify_dir(scan);int n=checked(::fcntl(scan.get(),F_DUPFD_CLOEXEC,0),"duplicate scan root");
-        DIR* raw=::fdopendir(n);
-        if(!raw){::close(n);sysfail("fdopendir own stage");}
-        struct Close{DIR* value;~Close(){::closedir(value);}} close{raw};
-        std::vector<Path> paths;U64 total=0;
-        while(true) {
-            errno=0;auto* item=::readdir(raw);
-            if(!item){if(errno)sysfail("readdir private stage");break;}
-            Path name=item->d_name;if(name=="."||name=="..")continue;
-            require(components(name).size()==1&&paths.size()<256,"native stage entry bound");
-            auto f=open(name);require(f.has_value(),"native stage entry disappeared");
-            auto bytes=metadata(*f).size;
-            require(bytes<=2*1024*1024-total,"native stage byte budget");
-            total+=bytes;paths.push_back(std::move(name));
-        }
-        std::sort(paths.begin(),paths.end());return paths;
+    std::vector<Path> fixture_regular_files() const {
+        // Bounded nested private fixture scanner. Never follows a directory
+        // symlink, special node, mount crossing, or unowned subdirectory.
+        std::vector<Path> paths;U64 total=0,entries=0;
+        auto scan=[&](auto&& self,const Root& root,const Path& prefix,unsigned depth)->void {
+            require(depth<=8,"native stage depth bound");
+            Fd scanfd(checked(::openat(root.fd_.get(),".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),
+                              "open own scan root"));
+            root.verify_dir(scanfd);
+            int n=checked(::fcntl(scanfd.get(),F_DUPFD_CLOEXEC,0),"duplicate scan root");
+            DIR* raw=::fdopendir(n);
+            if(!raw){::close(n);sysfail("fdopendir own stage");}
+            struct Close{DIR* value;~Close(){::closedir(value);}} close{raw};
+            while(true) {
+                errno=0;auto* item=::readdir(raw);
+                if(!item){if(errno)sysfail("readdir private stage");break;}
+                Path leaf=item->d_name;if(leaf=="."||leaf=="..")continue;
+                require(components(leaf).size()==1&&++entries<=256,"native stage entry bound");
+                Path path=prefix.empty()?leaf:prefix+"/"+leaf;
+                static_cast<void>(components(path));
+                struct stat s{};
+                checked(::fstatat(root.fd_.get(),leaf.c_str(),&s,AT_SYMLINK_NOFOLLOW),"stat private stage entry");
+                if(S_ISDIR(s.st_mode)) {
+                    auto sub=root.reopen_child(leaf);
+                    require(sub.identity()==std::pair<dev_t,ino_t>{s.st_dev,s.st_ino},"directory identity drift during scan");
+                    self(self,sub,path,depth+1);
+                }else {
+                    require(S_ISREG(s.st_mode),"unsupported native stage file type");
+                    auto f=root.open(leaf);require(f&&stamp(*f).dev==s.st_dev&&stamp(*f).ino==s.st_ino,
+                        "native stage entry identity drift");
+                    auto bytes=metadata(*f).size;require(bytes<=2*1024*1024-total,"native stage byte budget");
+                    total+=bytes;paths.push_back(std::move(path));
+                }
+            }
+        };
+        scan(scan,*this,"",0);std::sort(paths.begin(),paths.end());return paths;
     }
     std::optional<Fd> open(const Path& name, bool write = false) const {
         auto p = parent(name);
@@ -695,6 +713,8 @@ struct NativeEvidence {
     bool hint_available{},hint_incomplete{};
     U64 advisory_events{};
     std::vector<FileEffect> effects;
+    bool complete_known_base=true;
+    std::vector<Path> selected_inputs; // existing immutable input scope, not full native read set
 };
 struct Pending {
     U64 base;
@@ -808,6 +828,21 @@ class Engine {
         }
         return true;
     }
+    bool native_heads_current(const std::set<Path>& publishing={})const {
+        for(const auto& [path,head]:heads_)
+            if(!publishing.contains(path)&&!stamp_still(path,head))return false;
+        return true;
+    }
+    bool native_scope_current(const NativeEvidence& e)const {
+        // Tag-1 research journal was whole-known flat and did not record
+        // selected names. Tag-2 requires the explicit current input set.
+        if(e.selected_inputs.empty())return e.complete_known_base;
+        U64 present=0;
+        for(const auto& [path,head]:heads_){static_cast<void>(path);if(head.version)++present;}
+        if(e.complete_known_base!=(present==e.selected_inputs.size()))return false;
+        for(const auto& path:e.selected_inputs)if(!known_head(path).version)return false;
+        return true;
+    }
     static std::optional<U64> original_base_of(const Publication& p) {
         return p.rebase ? std::optional<U64>(p.rebase->original_base):std::nullopt;
     }
@@ -913,7 +948,7 @@ class Engine {
         auto& p=*prepared_;
         std::set<Path> publishing;
         for(const auto& r:p.receipts)publishing.insert(r.delta.path);
-        if(p.rebase&&!rebase_checks(*p.rebase,publishing)) {
+        if((p.rebase&&!rebase_checks(*p.rebase,publishing))||(p.native&&!native_heads_current(publishing))) {
             recovery_required_=true;event(p.operation,p.actor,p.action,"recovery_required",p.reversal_of);return false;
         }
         // Entire batch is inspected first; no mutation if any before/after
@@ -928,6 +963,7 @@ class Engine {
             std::size_t published=0;
             for(const auto& r:p.receipts) {
                 require(!p.rebase||rebase_checks(*p.rebase,publishing),"rebase dependency drift during publication");
+                require(!p.native||native_heads_current(publishing),"native protected state drift during publication");
                 auto where=position(r);
                 require(where!=Position::Conflict,"path drift during publication");
                 if(where==Position::Before) {
@@ -943,6 +979,7 @@ class Engine {
             // Recheck every path including previously published paths before
             // recording a terminal receipt. Do not invoke operation producer.
             require(!p.rebase||rebase_checks(*p.rebase,publishing),"rebase dependency drift before terminal");
+            require(!p.native||native_heads_current(publishing),"native protected state drift before terminal");
             std::map<Path,Head> post;
             for(const auto& r:p.receipts) {
                 require(position(r)==Position::After,"path drift before terminal record");
@@ -974,10 +1011,10 @@ class Engine {
     bool apply(U64 id, const std::vector<Delta>& changes, std::string_view actor, std::string_view action,
                Intent intent, std::optional<U64> reversal_of = std::nullopt,
                std::optional<RebaseWitness> rebase=std::nullopt,std::optional<NativeEvidence> native=std::nullopt) {
-        if (recovery_required_ || !validate(changes) || (rebase&&!rebase_checks(*rebase))) { event(id, actor, action, "conflict", reversal_of); return false; }
+        if (recovery_required_ || !validate(changes) || (rebase&&!rebase_checks(*rebase)) || (native&&!native_heads_current())) { event(id, actor, action, "conflict", reversal_of); return false; }
         if(native) {
             require(intent==Intent::ExecNet&&action=="operation"&&!rebase&&!reversal_of,"native evidence attached to wrong action");
-            verify_native_evidence(*native,changes);
+            verify_native_evidence(*native,changes);require(native_scope_current(*native),"native selected scope does not bind current heads");
         }
         Publication p{id,generation_,intent,std::string(actor),std::string(action),reversal_of,{},std::move(rebase),std::move(native)};
         auto discard=[&] {
@@ -1001,7 +1038,7 @@ class Engine {
                     p.receipts.push_back({d,before_stamp,temporary,*before_stamp});
                 }
             }
-            if(!validate(changes)||(p.rebase&&!rebase_checks(*p.rebase))) { discard(); event(id,actor,action,"conflict",reversal_of);return false; }
+            if(!validate(changes)||(p.rebase&&!rebase_checks(*p.rebase))||(p.native&&!native_heads_current())) { discard(); event(id,actor,action,"conflict",reversal_of);return false; }
         } catch(...) {
             discard(); event(id,actor,action,"prepare_failed",reversal_of); throw;
         }
@@ -1076,6 +1113,7 @@ class Engine {
                 if(record==Record::PreparedNative) {
                     require(p.intent==Intent::ExecNet&&p.action=="operation"&&!p.reversal_of,"native journal action");
                     p.native=get_native(w);verify_native_evidence(*p.native,deltas(p));
+                    require(native_scope_current(*p.native),"native scope replay mismatch");
                 }
                 if(p.action=="operation") require(!p.reversal_of,"unexpected reversal");
                 else {
@@ -1128,7 +1166,7 @@ class Engine {
                 std::optional<NativeEvidence> native;
                 if(record==Record::NativeCheckpoint) {
                     require(action=="checkpoint"&&state=="conversation_only"&&!reversal,"native checkpoint state");
-                    native=get_native(w);verify_native_evidence(*native,{});
+                    native=get_native(w);verify_native_evidence(*native,{});require(native_scope_current(*native),"native checkpoint scope mismatch");
                 }
                 memory_event(id,generation,actor,action,state,reversal,at,std::nullopt,std::move(native));
             } else throw std::runtime_error("unknown journal record");
@@ -1358,6 +1396,7 @@ public:
     std::optional<U64> commit(Pending&& p, std::string_view actor) {
         U64 id = ++next_operation_;
         if (p.base != generation_ || recovery_required_) { event(id, actor, "operation", "conflict"); return std::nullopt; }
+        if(p.native&&(!native_heads_current()||!native_scope_current(*p.native))){event(id,actor,"operation","conflict");return std::nullopt;}
         if (p.changes.empty()) {
             if(p.native){require(p.intent==Intent::ExecNet,"invalid native checkpoint");verify_native_evidence(*p.native,{});}
             event(id, actor, "checkpoint", "conversation_only",std::nullopt,std::move(p.native)); return std::nullopt;
@@ -1370,7 +1409,7 @@ public:
         auto& o = originals_.at(original);
         // Unknown exec read set: strict generation; typed fixture steps
         // may undo over unrelated changes only after exact path validation.
-        if (o.undone || (o.intent == Intent::ExecNet && generation_ != o.committed_generation)
+        if (o.undone || (o.native&&!native_heads_current()) || (o.intent == Intent::ExecNet && generation_ != o.committed_generation)
             || std::any_of(o.changes.begin(),o.changes.end(),[&](const Delta& d){return known_head(d.path).revision!=o.committed_generation;})) {
             event(id, actor, "undo", "conflict", original); return false;
         }
@@ -1382,21 +1421,37 @@ public:
     bool redo(U64 original, std::string_view actor) {
         U64 id = ++next_operation_;
         auto& o = originals_.at(original);
-        if (!o.undone || o.undo_generation != generation_) { event(id, actor, "redo", "conflict", original); return false; }
+        if (!o.undone || o.undo_generation != generation_ || (o.native&&!native_heads_current())) { event(id, actor, "redo", "conflict", original); return false; }
         if (!apply(id, o.changes, actor, "redo",o.intent,original)) return false;
         return true;
     }
-    NativeStage fixture_begin_native() {
+    NativeStage fixture_begin_native(const std::vector<Path>& selected={}) {
         auto view=begin(Intent::ExecNet);
+        std::set<Path> selection;
+        if(selected.empty()) {
+            for(const auto& [path,head]:view.expected)if(head.version)selection.insert(path);
+        }else {
+            for(const auto& path:selected) {
+                static_cast<void>(components(path));auto it=view.expected.find(path);
+                require(it!=view.expected.end()&&it->second.version&&selection.insert(path).second,
+                    "native input must be exact existing protected path");
+            }
+        }
+        U64 selected_bytes=0,known_count=0;
+        for(const auto& [path,head]:view.expected){static_cast<void>(path);if(head.version)++known_count;}
         std::map<Path,Fd> pins;
-        for(const auto& [path,head]:view.expected) if(head.version) {
-            require(components(path).size()==1,"native fixture admits flat baseline only");
+        bool nested=false;
+        for(const auto& path:selection) {
+            const auto& head=view.expected.at(path);
+            auto bytes=versions_.describe(*head.version).size;
+            require(bytes<=2*1024*1024-selected_bytes&&pins.size()<256,"native selected input budget");
+            selected_bytes+=bytes;nested=nested||path.find('/')!=Path::npos;
             versions_.materialize(*head.version,view.upper_,path);
             auto fd=view.upper_.open(path);require(fd.has_value(),"staged baseline missing");
             pins.emplace(path,std::move(*fd));
         }
-        require(view.upper_.flat_fixture_files().size()==pins.size(),"native fixture baseline manifest mismatch");
-        return NativeStage(std::move(view),std::move(pins));
+        require(view.upper_.fixture_regular_files().size()==pins.size(),"native fixture baseline manifest mismatch");
+        return NativeStage(std::move(view),std::move(pins),selection.size()==known_count,nested);
     }
     NativeSeal fixture_seal_native(NativeStage& stage) {
         auto& view=stage.view_;
@@ -1404,7 +1459,7 @@ public:
                 &&view.base==generation_&&!recovery_required_,"native fixture is not successful/quiescent/current");
         require(view.upper_.identity()==stage.root_identity_,"staged root identity changed");
         for(const auto& [path,head]:heads_)require(stamp_still(path,head),"live protected state drift");
-        auto names=view.upper_.flat_fixture_files();
+        auto names=view.upper_.fixture_regular_files();
         std::map<Path,Fd> after;std::map<Path,Stamp> after_stamps;
         for(const auto& path:names) {
             auto f=view.upper_.open(path);require(f.has_value(),"native after image missing");
@@ -1412,7 +1467,17 @@ public:
         }
         NativeSeal result{Pending{generation_,Intent::ExecNet,{}},{},{},stage.trace_.drain()};
         std::set<Path> verified_moves;
-        for(const auto& [path,head]:view.expected) if(head.version) {
+        // Missing unselected inputs are not deletions. A program that
+        // creates a path known to exist outside its reviewed baseline has
+        // no valid before-image admission for this native view.
+        for(const auto& [path,fd]:after) {
+            static_cast<void>(fd);
+            auto it=view.expected.find(path);
+            require(it==view.expected.end()||!it->second.version||stage.pins_.contains(path),
+                "native child wrote unselected existing protected input");
+        }
+        for(const auto& [path,pin]:stage.pins_) {
+            static_cast<void>(pin);const auto& head=view.expected.at(path);
             auto found=after.find(path);
             if(found==after.end()) {
                 view.overlay_[path]={};result.effects.push_back({path,EffectKind::ProtectedDelete,std::nullopt});
@@ -1462,13 +1527,15 @@ public:
             }
         }
         result.pending=build_pending(view,{},generation_,verified_moves);
-        require(view.upper_.flat_fixture_files()==names,"native after file set drifted while sealing");
+        require(view.upper_.fixture_regular_files()==names,"native after file set drifted while sealing");
         for(const auto& [path,s]:after_stamps) {
             auto f=view.upper_.open(path);require(f&&stamp(*f)==s,"native after image changed while sealing");
         }
         for(const auto& [path,head]:heads_)require(stamp_still(path,head),"native live drift while sealing");
+        std::vector<Path> selected;
+        for(const auto& [path,pin]:stage.pins_){static_cast<void>(pin);selected.push_back(path);}
         result.pending.native=NativeEvidence{result.trace.available,result.trace.incomplete,
-            result.trace.hints.size(),result.effects};
+            result.trace.hints.size(),result.effects,stage.complete_known_base_,std::move(selected)};
         verify_native_evidence(*result.pending.native,result.pending.changes);
         stage.sealed_=true;
         return result;
@@ -1746,6 +1813,140 @@ void native_output_failure_cases(JournalKind kind) {
 }
 void run_native_effects(JournalKind kind) {
     native_effect_case(kind);native_output_failure_cases(kind);
+}
+const std::vector<Path> dependency_selection{".venv/lib/pkg.bin","node_modules/pkg/index.bin"};
+std::vector<Path> prepare_dependency_fixture(const Root& live) {
+    write_new(live,dependency_selection[0],"base-python");
+    write_new(live,dependency_selection[1],"base-node");
+    write_new(live,".venv/lib/untouched.bin",std::string(64*1024,'p'));
+    write_new(live,"node_modules/pkg/untouched.bin",std::string(64*1024,'n'));
+    static_cast<void>(live.child("results")); // existing reviewed empty output directory
+    write_new(live,"notes.txt","other protected state");
+    return {dependency_selection[0],dependency_selection[1],".venv/lib/untouched.bin",
+        "node_modules/pkg/untouched.bin","notes.txt"};
+}
+void native_dependency_isolation(JournalKind kind) {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
+    static_cast<void>(root.child("journal-storage"));
+    auto inputs=prepare_dependency_fixture(live);Copier copy(true);
+    Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        inputs,root.reopen_child("journal-storage"),false,kind);
+    auto before=copy.stats.logical_bytes;
+    auto a=e.fixture_begin_native(dependency_selection),b=e.fixture_begin_native(dependency_selection);
+    auto staged_bytes=copy.stats.logical_bytes-before;
+    require(a.fixture_staged_paths()==dependency_selection&&b.fixture_staged_paths()==dependency_selection
+        &&staged_bytes==2*(std::string_view("base-python").size()+std::string_view("base-node").size()),
+        "unselected native dependency bytes materialized");
+    a.start(NativeCase::Dependencies);require(a.wait(),"dependency fixture child");
+    require(b.fixture_read(dependency_selection[0])=="base-python"&&b.fixture_read(dependency_selection[1])=="base-node"
+        &&read_text(live,dependency_selection[0])=="base-python","dependency stages leaked writes");
+    auto sealed=e.fixture_seal_native(a);
+    require(sealed.pending.changes.size()==2&&sealed.pending.native&&!sealed.pending.native->complete_known_base
+        &&sealed.pending.native->selected_inputs==dependency_selection&&sealed.trace.incomplete
+        &&sealed.ordinary==std::vector<Path>{"node_modules/pkg/generated.bin","results/calc.bin"}
+        &&e.version_count()==inputs.size()+2,"native dependency effect scope");
+    require(e.commit(std::move(sealed.pending),"dependency-task")==1,"dependency protected commit");
+    for(const auto& path:sealed.ordinary)e.fixture_publish_native_output(a,path);
+    require(read_text(live,dependency_selection[0])=="updated Python dependency by task"
+        &&read_text(live,dependency_selection[1])=="updated Node dependency by descendant"
+        &&b.fixture_read(dependency_selection[0])=="base-python","private dependency isolation after commit");
+    b.start(NativeCase::Dependencies);require(b.wait(),"stale stage child");
+    bool refused=false;try{static_cast<void>(e.fixture_seal_native(b));}catch(const std::exception&){refused=true;}
+    require(refused&&e.version_count()==inputs.size()+2,"stale native stage incorrectly rebased");
+    auto wrong=e.fixture_begin_native(dependency_selection);wrong.start(NativeCase::UnselectedOverwrite);
+    require(wrong.wait(),"unselected write fixture");
+    refused=false;try{static_cast<void>(e.fixture_seal_native(wrong));}catch(const std::exception&){refused=true;}
+    require(refused&&read_text(live,"node_modules/pkg/untouched.bin")==std::string(64*1024,'n')
+        &&e.version_count()==inputs.size()+2,"unselected existing dependency overwritten");
+    require(e.undo(1,"owner")&&read_text(live,dependency_selection[0])=="base-python"
+        &&read_text(live,dependency_selection[1])=="base-node"
+        &&read_text(live,"results/calc.bin")=="ordinary calculation output"
+        &&read_text(live,"node_modules/pkg/generated.bin")=="ordinary new dependency-side artifact",
+        "dependency undo affected ordinary generated files");
+    require(e.redo(1,"owner")&&read_text(live,".venv/lib/untouched.bin")==std::string(64*1024,'p')
+        &&read_text(live,"node_modules/pkg/untouched.bin")==std::string(64*1024,'n')
+        &&read_text(live,dependency_selection[0])=="updated Python dependency by task"
+        &&e.version_count()==inputs.size()+2,"dependency redo or unselected files wrong");
+    std::cout<<"PASS native selected dependencies isolated stages=2 selected_materialized_bytes="<<staged_bytes
+        <<" untouched_dependency_bytes="<<128*1024<<" protected_delta=2 ordinary_outputs=2"
+        <<" stale/unselected rejected backend="<<(kind==JournalKind::Sqlite?"sqlite":"binary")<<'\n';
+}
+void native_dependency_crash(JournalKind kind,Fault fault,bool drift) {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
+    static_cast<void>(root.child("journal-storage"));auto inputs=prepare_dependency_fixture(live);
+    auto supervisor=::fork();if(supervisor<0)sysfail("fork dependency supervisor");
+    if(supervisor==0) {
+        try {
+            Copier copy(true);
+            Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+                inputs,root.reopen_child("journal-storage"),false,kind);
+            auto stage=e.fixture_begin_native(dependency_selection);stage.start(NativeCase::Dependencies);
+            require(stage.wait(),"dependency child before publication");
+            auto sealed=e.fixture_seal_native(stage);require(sealed.pending.changes.size()==2,"dependency delta before crash");
+            // Explicit ordinary publication is independent; the other output
+            // stays in private view for later review, never auto-promoted.
+            e.fixture_publish_native_output(stage,"results/calc.bin");
+            e.fixture_fault(fault);static_cast<void>(e.commit(std::move(sealed.pending),"dependency-task"));::_exit(78);
+        }catch(const std::exception& e){std::cerr<<e.what()<<'\n';::_exit(79);}
+    }
+    int status{};while(::waitpid(supervisor,&status,0)<0){if(errno!=EINTR)sysfail("wait dependency supervisor");}
+    require(WIFEXITED(status)&&WEXITSTATUS(status)==77,"dependency fault injection missed");
+    auto private_view=root.reopen_child("views").reopen_child("view-1");
+    auto ordinary_before=stamp(*live.open("results/calc.bin"));
+    auto private_before=stamp(*private_view.open("node_modules/pkg/generated.bin"));
+    require(read_text(live,"results/calc.bin")=="ordinary calculation output"
+        &&!live.open("node_modules/pkg/generated.bin")
+        &&read_text(private_view,"node_modules/pkg/generated.bin")=="ordinary new dependency-side artifact",
+        "ordinary publication boundary lost");
+    if(fault==Fault::AfterFirstPublish)require(read_text(live,dependency_selection[0])=="updated Python dependency by task"
+        &&read_text(live,dependency_selection[1])=="base-node","partial dependency publication layout");
+    if(drift)overwrite(live,"node_modules/pkg/untouched.bin","external dependency change");
+    Copier copy(true);
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+            {},root.reopen_child("journal-storage"),true,kind);
+        if(drift){
+            require(e.needs_recovery()&&!e.recover_pending()&&e.generation()==0&&e.needs_recovery()
+                 &&read_text(live,dependency_selection[1])=="base-node"
+                 &&read_text(live,"node_modules/pkg/untouched.bin")=="external dependency change"
+                 &&stamp(*live.open("results/calc.bin"))==ordinary_before
+                 &&stamp(*private_view.open("node_modules/pkg/generated.bin"))==private_before,
+                 "dependency recovery ignored external unselected drift");
+            std::cout<<"PASS partial native dependency recovery frozen, untouched competing file and both outputs preserved\n";return;
+        }
+        if(fault==Fault::AfterCommit)require(e.generation()==1&&!e.needs_recovery(),"terminal dependency receipt lost");
+        else require(e.generation()==0&&e.needs_recovery()&&e.recover_pending(),"dependency partial recovery failed");
+        require(e.generation()==1&&e.operation_effects(1)&&e.operation_effects(1)->selected_inputs==dependency_selection
+            &&!e.operation_effects(1)->complete_known_base&&e.version_count()==inputs.size()+2
+            &&read_text(live,dependency_selection[1])=="updated Node dependency by descendant",
+            "dependency scope or recovered after image wrong");
+        require(e.undo(1,"owner")&&read_text(live,dependency_selection[0])=="base-python"
+            &&read_text(live,dependency_selection[1])=="base-node","dependency recovered undo");
+    }
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+            {},root.reopen_child("journal-storage"),true,kind);
+        require(e.redo(1,"owner")&&e.generation()==3&&e.version_count()==inputs.size()+2
+            &&read_text(live,dependency_selection[0])=="updated Python dependency by task"
+            &&read_text(live,".venv/lib/untouched.bin")==std::string(64*1024,'p')
+            &&read_text(live,"node_modules/pkg/untouched.bin")==std::string(64*1024,'n')
+            &&stamp(*live.open("results/calc.bin"))==ordinary_before
+            &&stamp(*private_view.open("node_modules/pkg/generated.bin"))==private_before
+            &&!live.open("node_modules/pkg/generated.bin"),"dependency recovery undo/redo touched ordinary or untouched file");
+        std::cout<<"PASS native dependency fault="<<static_cast<int>(fault)<<" recovery/undo/redo both ordinary outputs preserved"
+            <<" generation="<<e.generation()<<" versions="<<e.version_count()<<" journal_bytes="<<e.journal_bytes()
+            <<" backend="<<(kind==JournalKind::Sqlite?"sqlite":"binary")<<'\n';
+    }
+}
+void run_native_dependencies(JournalKind kind) {
+    native_dependency_isolation(kind);
+    native_dependency_crash(kind,Fault::AfterPrepare,false);
+    native_dependency_crash(kind,Fault::AfterFirstPublish,false);
+    native_dependency_crash(kind,Fault::AfterAllPublish,false);
+    native_dependency_crash(kind,Fault::AfterCommit,false);
+    native_dependency_crash(kind,Fault::AfterFirstPublish,true);
 }
 void parallel_merge_case(JournalKind kind) {
     Fixture fixture;auto root=fixture.get();auto live=root.child("live");
@@ -2417,6 +2618,14 @@ int main(int argc, char** argv) {
     try {
         // No path, process, script or network arguments are accepted. Only a
         // deterministic test mode for the copy fallback can be selected.
+        if(argc==2 && std::string_view(argv[1])=="--native-deps-binary"){run_native_dependencies(JournalKind::Binary);return 0;}
+        if(argc==2 && std::string_view(argv[1])=="--native-deps-sqlite"){
+#ifdef WTE_WITH_SQLITE
+            run_native_dependencies(JournalKind::Sqlite);return 0;
+#else
+            std::cerr<<"SQLite not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--native-effects-binary"){run_native_effects(JournalKind::Binary);return 0;}
         if(argc==2 && std::string_view(argv[1])=="--native-effects-sqlite"){
 #ifdef WTE_WITH_SQLITE
@@ -2451,7 +2660,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;

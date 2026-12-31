@@ -215,11 +215,11 @@ GCC 14.2.0 Debian，C++20，-O2/-Wall/-Wextra/-Wpedantic/-Werror。工作区 sta
 
 ### 固定 native child 研究夹具与 file-effect 合约
 
-新增 wte_native_effect.inc 和 Engine 内部 fixture_begin_native / fixture_seal_native。只支持自建 0700 平面普通文件 staging，目前最多 256 个文件、2 MiB 总量。不会读任意真实工作区，不接受命令/外部路径，不启动外部可执行文件；实际 fork 固定 C++ 子进程与已知孙进程，直接在自己新建的私有物化目录执行 write、truncate、delete、rename、mmap/msync。固定子进程等待已知孙进程并发 terminal marker，父进程 waitpid 验证整个**夹具已知**树终态；未 wait/非零退出拒绝 Seal。子进程是可信夹具代码，不是受 MXC 限制的任意程序；fork 继承 FD、不保证 adversarial containment，没有生产进程树证明。
+新增 wte_native_effect.inc 和 Engine 内部 fixture_begin_native / fixture_seal_native。初版支持自建 0700 平面普通文件 staging；下节已扩展到受限嵌套普通文件，目前 256 个目录/文件条目、最大深度 8、2 MiB 文件总量。不会读任意真实工作区，不接受命令/外部路径，不启动外部可执行文件；实际 fork 固定 C++ 子进程与已知孙进程，直接在自己新建的私有物化目录执行 write、truncate、delete、rename、mmap/msync。固定子进程等待已知孙进程并发 terminal marker，父进程 waitpid 验证整个**夹具已知**树终态；未 wait/非零退出拒绝 Seal。子进程是可信夹具代码，不是受 MXC 限制的任意程序；fork 继承 FD、不保证 adversarial containment，没有生产进程树证明。
 
 1. 从 immutable protected Head 封存物化此小目录后，为原有文件持有只读 staged inode pin；这一步在没有 clone 时会复制全部小基线，不宣称已实现任意原生 exec 的惰性 CoW。
 2. 设置局部非阻塞 inotify（只看 staging 根）收集有界 relative path/mask/cookie 提示，保留 available/overflow 或 dropped 指示。通知不含 PID、不作 read-set，也不代表完整写序列；若 unavailable 或 overflow，继续完整稳定净比较，不能用缺少事件判没有修改。
-3. 已知终态成功后检查 private root identity、实际所有已知 protected live head 无外部漂移、完整 flat stage enumeration；拒绝未知类型、symlink/hardlink、跨卷、越界、条目/容量超限。完整 after FD 比较实际 bytes+普通 metadata，封存前后重新核验文件集与 stamps。未替换正式工作区；仍通过原 Engine / Pending / Delta / immutable Versions / publication receipt / Undo/Redo 发表。
+3. 已知终态成功后检查 private root identity、实际所有已知 protected live head 无外部漂移、完整受限 stage enumeration；拒绝未知类型、symlink/hardlink、跨卷、越界、条目/容量超限。完整 after FD 比较实际 bytes+普通 metadata，封存前后重新核验文件集与 stamps。未替换正式工作区；仍通过原 Engine / Pending / Delta / immutable Versions / publication receipt / Undo/Redo 发表。
 4. 既有受保护路径变化或删除，保存必要的 before/after。已知受保护 staged inode 移动到另一名（保持 pin，避免普通 inode 重用）且相同卷/独立链接/内容可核对，记录 proven move source/target；新的目的名属于原有对象而非普通生成物，前后像复用已封存版本。若只能看到旧名消失与新名出现（如 copy+delete，即使 bytes 相同），不猜 rename，旧删除保护、新路径普通生成。覆盖既有目标保留旧目标前像。
 5. 一般新生成文件只作为普通 output 路径/来源记录，其字节无历史副本，独立显式普通发布不进入版本/代；不属于撤销/重做范围，不能自动删除。创建再删除的临时文件若期末无保护净影响不生成 Delta。只产普通 output 的任务为 conversation_only。
 6. 同一持久日志新增 kind 7 PreparedNative / kind 8 NativeCheckpoint，原 op/actor/gen/Delta 和 SQL CAS 未变。NativeEvidence 带固定 fixture-only contract tag、advisory count/coverage、已核验净效果类别、proven staged move 的原路径与内部匹配 dev/inode token、普通输出**相对名而非字节**。重启仍恢复原 op 元数据；没有逐系统调用时间线/路径/PID 准确归因，等待和事件之外的读集未知，因此 Intent::ExecNet 永不自动 rebase。原始事件列表仅当前夹具内存提示，不把敏感路径或原始 OS 轨迹当模型输入。
@@ -232,6 +232,39 @@ C++20 GCC strict，同样运行不带 SQLite 的 binary port 和已有锁定 SQL
 - 局部 inotify 在实际 fixture 收到 **21 条** advisory hints，未观察到 overflow；真实 mmap 修改对应 IN_MODIFY 为 **0**。因此直接实测 watcher 不能作为完整轨迹或版本正确性的依据；实际 byte compare 仍发现并恢复 mmap 前后态。
 - 还实测：未获得终态证明时拒绝；人为关闭 watcher 后仅生成普通 output 的情况仍无文件系统 generation/额外 history version，NativeCheckpoint 跨重开保留；非零退出、未支持 symlink 类型、正式保护文件外部竞争改写均拒绝 seal，未把 private stage 发布。所有夹具临时文件清理。
 - 原 SQLite 15/15、binary 13/13 恢复、并行 rebase 各3案例、小 lazy/文件能力 contract 旧验收继续通过。真实跨平台 native exec、恶意逃逸/子进程脱离、后台持续写、密钥/外部副作用、真实断电、目录树/ADS/ACL/跨机归因仍未验收；不修改生产 MXC admission，不合 dev。
+
+## 原生依赖私有增量物化、净作用与故障恢复
+
+此阶段延续上面的固定 fork native fixture 和同一 SQLite/binary journal。真实依赖层仍没有 native mount/overlay、FICLONE 实测成功或任意 exec 的 read-set 证明；不能将逻辑 view 的 lazy copy-up 冒称普通目录原生 lazy CoW。新测试精确限制在自己声明的既有输入范围：
+
+- 通过同一 immutable Versions 保存一次已审查的保护基线；每个 native fixture view 只从原基线选择物化指定已存在的保护路径，不把其他 actor 的可写 .venv/node_modules 硬链接或直接共享。没有 clone 的 ext 家族使用原安全独立 stream 复制，仅声明路径被物化。未选择的保护路径未出现于 view **不等于删除**。若固定子进程创建与未选择但正式已存在的保护路径同名的文件，拒绝整个 Seal，不擅自推定 before 或发布覆盖。
+- 两个私有 view 可同时持有同一不可变基线并独立运行；仍是单一发表者、任意 native ExecNet 读集未知，不允许陈旧 native view 自动 rebase。真正动态 Python/Node package import 需要可信完整 native filesystem 后端或准确授权输入集合；本声明 fixture 不能直接替代完整运行环境。
+- 扫描扩展为受限嵌套普通文件：逐级 pinned directory FD + fstatat no-follow + same device/owner/identity 校验；最多 256 条目、最大目录深度 8、路径 grammar 仍受限、2 MiB 合计文件体积；symlink/hardlink/特殊或跨设备拒绝。根 inotify 不递归，所以有嵌套依赖时标记提示 coverage incomplete，无论是否见到事件都复核完整独立 view。现有普通输出目的目录由 fixture host 事先以私有目录创建，不实现任意生产目录操作。
+- NativeEvidence tag 2 在原 PreparedNative/NativeCheckpoint frame 中保存 selected existing input paths + complete-known-base 标志（仅说明覆盖已知保护 manifest，**不是完整程序 read-set**）。沿用原 op/actor/intent/CAS/version reference，SQLite 不储存 ordinary output bytes。默认未知新产物包括生成于 node_modules 下的普通文件都不自动纳入可逆历史。若将来是明确授权、具备完整操作 manifest 的依赖安装/升级，必须另行判定哪些新增文件明确属于 protected typed 副作用；本阶段不承诺可撤销整个 npm/pip 安装。
+- Native publication 在 prepare、每个 path 发表和 terminal 前验证所有未被当前事务改动的已知保护 Head，而不是只看 modified paths；recovery 同理。即使外部写者修改的是**未选择**的既有 dependency，也保留其新状态并冻结未完成发表。已发表路径由原 before/after staged inode receipt 判定；恢复不会重跑原程序。Undo/Redo 严格 ExecNet generation 和已知保护 head 检查，仅恢复受保护版本，普通文件不会被删除/回写。
+- 两种普通成果独立场景：独立 host 确认后在正式目录发布，或留在本次 private view 等待后续处理。后者在事务重启后仍存在，不自动晋升，不随撤销而删除。尚无生产版普通成果恢复 UI、未提交视图持久索引/回收策略；夹具全部结束后才清理自身根。
+
+### 真实小型 fixture 验收
+
+GCC C++20 strict，--native-deps-binary 和显式链接已有 SQLite 3.46.0 的 --native-deps-sqlite，同一测试代码。基线包含五个保护文件：已知选定 .venv/lib/pkg.bin 11 B、node_modules/pkg/index.bin 9 B，两处未选依赖各 64 KiB，另一普通已保护输入。初次封存共同基线后，打开两个实际 private native stage 的 selected data 物化共 **40 bytes**；未选的 **131,072 bytes** 依赖在两次 stage 中均未重复复制，也未被误判为删除。实际固定子进程/已知孙进程更新两个选定的既有依赖文件，生成普通 results/calc.bin 与 node_modules/pkg/generated.bin。源基线与 sibling stage 隔离；陈旧 native view 和写入未选已存在依赖的尝试均拒绝。
+
+| 故障案例 | Binary | SQLite WAL/FULL |
+|---|---|---|
+| 双选择视图隔离、普通 outputs 不入历史、stale/未选冲突、Undo/Redo | PASS | PASS |
+| prepared 后真实 supervisor _exit，内层固定子进程均已结束 | PASS | PASS |
+| 第一保护路径发布后 _exit | PASS | PASS |
+| 两保护路径均发布、terminal 尚未写时 _exit | PASS | PASS |
+| terminal fsync 后 _exit | PASS | PASS |
+| 第一保护路径发布后，外部改写未选择但既有的 dependency | PASS：拒绝恢复剩余路径 | PASS：同左 |
+
+每种 port 6/6 通过。4 个可恢复故障案例均重建同一个原 operation，终态 generation 3、7 protected versions（5 初始+2 修改后像）、4,923 logical journal bytes。已显式发表的 results/calc.bin 与未晋升的 private node_modules/pkg/generated.bin 两者在 recovery/Undo/Redo 后 **原始 inode/mtime/ctime/size/mode stamp 均不变**，未晋升结果不出现在正式目录。外部冲突案例两者仍保留，未完成的 Node 依赖保留原值，不猜测或覆盖。fixture 并未保存或回滚生成结果的历史版本；原 native effects、parallel merge、SQLite 15/15、binary 13/13、small lazy、filesystem capability contract 全部回归通过。所有测试目录均清理。40 bytes 是所选小 fixture 的实际文件物化量，不是 .venv/node_modules 任意工作负载的空间或性能保证，不包含初始冻结、发表与撤销的额外 I/O。
+
+### 跨平台原生依赖 backend 后续限制
+
+- Linux：将来有可信私有 OverlayFS upper/invariant lower 才可能给完整 native 目录真正 lazy copy-up；decode whiteout/redirect/metacopy 必须走逻辑视图，现有 MXC readwritePaths 是 bind grant，不提供可逆 version layer。普通 ext4 不能假定 FICLONE 或 rootless mount 可用。参考 [Linux OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html) 和 [MXC Bubblewrap v1.3.0](https://github.com/microsoft/mxc/blob/v1.3.0/docs/backends/bwrap/bubblewrap-backend.md)。
+- Windows：同卷已验收 ReFS file block clone 可降低选定文件的初始复制，NTFS independent stream fallback；均不表示零成本投影整个 dependency tree。全量惰性 native VFS 需要独立可信平台 backend/权限与保真验收，暂不引入驱动、ProjFS/WinFsp/Dokany 或管理员挂载。[ReFS Block Cloning](https://learn.microsoft.com/en-us/windows/win32/fileio/block-cloning)、[Projected File System](https://learn.microsoft.com/en-us/windows/win32/projfs/projected-file-system) 仅供未来设计。Windows junction/reparse/ADS/ACL/file-ID 与 package-manager 硬链接模型必须独立处理，不能把可写硬链接当 CoW。
+- macOS：APFS 同卷 fclonefileat 对不存在的单文件目标共享块是候选，仍需验证普通 mode/ACL/xattr/resource fork/路径身份；非 APFS 走安全 stream。不得假装有整树 lazy native view、无需原生 SDK 的通过验收或静默复制外部 symlink。[Apple clonefile](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2)。
+- 三平台常见真实 .venv/bin/python、node_modules/.bin 或 pnpm store 带链接/特殊 metadata，本次只验证 regular-file 子集。未来要识别受批准、作用域内的相对安全 links，并隔离可写 inode、保留必要普通 metadata；越界链接、未知 mount 和不清楚的完整性一律不准入。没有可核验原生 execution isolation/process quiescence 时仍不向 Agent 注册可逆 exec。未使用 git worktree、未安装依赖或挂载、未更改正式目录或真实 MXC 安全配置，不合 dev。
 
 ## 明确尚未验收
 

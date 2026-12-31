@@ -73,8 +73,14 @@ VersionRef get_ref(Wire& w, Versions& versions) {
 void verify_native_evidence(const NativeEvidence& evidence,const std::vector<Delta>& changes) {
     require(evidence.advisory_events<=1024&&evidence.effects.size()<=512
         &&(evidence.hint_available||(evidence.hint_incomplete&&!evidence.advisory_events)),"invalid native evidence bounds");
+    std::set<Path> selected;
+    for(const auto& path:evidence.selected_inputs){
+        static_cast<void>(components(path));require(selected.insert(path).second,"duplicate selected native input");
+    }
+    require(selected.size()<=256,"native input manifest bound");
     std::map<Path,Delta> written;
-    for(const auto& d:changes)require(written.emplace(d.path,d).second,"duplicate native delta");
+    for(const auto& d:changes)require(written.emplace(d.path,d).second
+        &&(!d.before||selected.empty()||selected.contains(d.path)),"duplicate or out-of-scope native delta");
     std::set<Path> seen;
     for(const auto& f:evidence.effects) {
         static_cast<void>(components(f.path));
@@ -83,7 +89,7 @@ void verify_native_evidence(const NativeEvidence& evidence,const std::vector<Del
         bool moved=f.kind==EffectKind::ProvenMoveToProtected||f.kind==EffectKind::ProvenMoveToNew;
         require(moved==f.origin.has_value()&&moved==f.staged_move_id.has_value()
             &&(!f.origin||*f.origin!=f.path)&&(!f.staged_move_id||f.staged_move_id->second!=0),"invalid native move evidence");
-        if(f.origin)static_cast<void>(components(*f.origin));
+        if(f.origin){static_cast<void>(components(*f.origin));require(selected.empty()||selected.contains(*f.origin),"move origin outside selected native inputs");}
         if(f.kind==EffectKind::OrdinaryOutput){require(d==written.end(),"ordinary output entered reversible delta");continue;}
         // A verified move into a protected target can have byte/metadata
         // identical content; record the lineage without forcing a version.
@@ -97,22 +103,30 @@ void verify_native_evidence(const NativeEvidence& evidence,const std::vector<Del
     require(written.empty(),"native delta omitted effect");
 }
 void put_native(Wire& w,const NativeEvidence& n) {
-    w.put(1); // fixed-fixture-only terminal evidence contract, NOT MXC receipt
+    require(!n.selected_inputs.empty(),"native new record lacks explicit input scope");
+    w.put(2); // fixture-only evidence with explicit selected input set, NOT MXC receipt
     w.put(n.hint_available?1:0);w.put(n.hint_incomplete?1:0);w.put(n.advisory_events);w.put(n.effects.size());
     for(const auto& f:n.effects){w.str(f.path);w.put(static_cast<U64>(f.kind));w.put(f.origin?1:0);
         if(f.origin){w.str(*f.origin);w.put(f.staged_move_id->first);w.put(f.staged_move_id->second);}}
+    w.put(n.complete_known_base?1:0);w.put(n.selected_inputs.size());for(const auto& path:n.selected_inputs)w.str(path);
 }
 NativeEvidence get_native(Wire& w) {
-    require(w.get()==1,"unknown native evidence contract");
+    auto tag=w.get();require(tag==1||tag==2,"unknown native evidence contract");
     auto available=w.get(),incomplete=w.get(),count=w.get(),effects=w.get();
     require(available<=1&&incomplete<=1&&count<=1024&&effects<=512,"invalid native trace record");
-    NativeEvidence result{available!=0,incomplete!=0,count,{}};
+    NativeEvidence result{available!=0,incomplete!=0,count,{},true,{}};
     for(U64 i=0;i<effects;++i) {
         auto path=w.path();auto kind=w.get(),origin=w.get();
         require(kind<=static_cast<U64>(EffectKind::OrdinaryOutput)&&origin<=1,"invalid native effect kind");
         std::optional<Path> from;std::optional<std::pair<U64,U64>> move;
         if(origin){from=w.path();auto dev=w.get(),ino=w.get();move=std::pair<U64,U64>{dev,ino};}
         result.effects.push_back({path,static_cast<EffectKind>(kind),from,move});
+    }
+    if(tag==2){
+        auto complete=w.get(),selected=w.get();
+        require(complete<=1&&selected>0&&selected<=256,"invalid native selected scope");
+        result.complete_known_base=complete!=0;
+        for(U64 i=0;i<selected;++i)result.selected_inputs.push_back(w.path());
     }
     return result;
 }
