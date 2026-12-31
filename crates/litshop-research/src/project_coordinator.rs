@@ -90,7 +90,7 @@ impl CoordinatorProjection {
         let m=self.main.as_ref().context("No explicit main Coordinator")?;
         ensure!(m.revision==expected,"Main Coordinator revision changed");Ok(m)
     }
-    fn control(&mut self,expected:u64,source:&CoordinatorControl)->Result<()> {
+    pub(super) fn control(&mut self,expected:u64,source:&CoordinatorControl)->Result<()> {
         let m=self.exact(expected)?;
         ensure!(m.phase==CoordinatorPhase::RecordedActive&&m.actor.as_ref()==Some(&source.actor)
             &&source.turn>0&&valid_id(&source.request_id),"Stale Coordinator actor or control");

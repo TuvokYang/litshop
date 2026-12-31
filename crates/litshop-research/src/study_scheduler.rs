@@ -29,6 +29,8 @@ use uuid::Uuid;
 pub use progress_events::{ProgressEvent,ProgressEventKind};
 #[path="project_coordinator.rs"] mod coordinator;
 pub use coordinator::*;
+#[path="study_handoff.rs"] mod handoff;
+pub use handoff::*;
 #[path="coordinator_runtime.rs"] mod coordinator_runtime;
 pub use coordinator_runtime::*;
 #[cfg(test)] pub(crate) use coordinator_runtime::tests::PEER as COORDINATOR_TEST_PEER;
@@ -432,6 +434,7 @@ struct DependencyFence {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Coordinator { operation: coordinator::CoordinatorEvent },
+    Handoff { operation: handoff::HandoffEvent },
     Create {
         title: String,
         goal: String,
@@ -518,6 +521,7 @@ impl Action {
     fn parts(&self) -> (Option<&str>, &'static str) {
         match self {
             Self::Coordinator { .. } => (None, "coordinator"),
+            Self::Handoff { .. } => (None, "handoff"),
             Self::Create { .. } => (None, "create"),
             Self::Add { id, .. } => (Some(id), "add"),
             Self::Edit { id, .. } => (Some(id), "edit"),
@@ -544,6 +548,8 @@ impl Action {
 #[derive(Clone)]
 struct TaskRecord {
     task: StudyTask,
+    /// Pending revision consumed by the current attempt; replay-derived.
+    claim_from_revision:Option<u64>,
     /// The exact dependency results consumed by the latest attempt. Preserved
     /// when it succeeds; reset on explicit retry. Prior fences live in history.
     consumed: Vec<DependencyFence>,
@@ -573,6 +579,7 @@ struct Projection {
     todos:BTreeMap<String,StudyTodo>,
     owner_task_inputs:BTreeMap<String,OwnerTaskInput>,
     coordinator: coordinator::CoordinatorProjection,
+    handoffs: handoff::HandoffProjection,
 }
 
 fn is_false(v:&bool)->bool{!*v}
@@ -792,6 +799,7 @@ impl Projection {
     fn observe_time(&mut self, action:&Action,time:u64) {
         match action{
             Action::Coordinator { operation } => { self.observe_coordinator(operation,time); return; },
+            Action::Handoff { operation } => { self.observe_handoff(operation,time); return; },
             Action::OwnerTaskInput{message_id,..}=>{
                 if let Some(input)=self.owner_task_inputs.get_mut(message_id){input.created_ms=time;}
                 return; // no fake work time/task activity or model delivery
@@ -870,6 +878,7 @@ impl Projection {
         );
         match action {
             Action::Coordinator { operation } => self.apply_coordinator(seq, operation, current)?,
+            Action::Handoff { operation } => self.apply_handoff(seq, operation)?,
             Action::Create { title, goal } => {
                 bounded(title, MAX_TITLE, false, "study title")?;
                 bounded(goal, MAX_TEXT, true, "study goal")?;
@@ -911,6 +920,7 @@ impl Projection {
                             blocked_by: vec![],
                             result_usable:false, assigned_agent:assigned,
                         },
+                        claim_from_revision:None,
                         consumed: vec![],
                         created: seq,
                         checkpoints: 0,
@@ -997,6 +1007,7 @@ impl Projection {
                 self.update(id, seq, |r| {
                     r.task.status = TaskStatus::Claimed;
                     r.task.active_run = Some(run.clone());
+                    r.claim_from_revision=Some(*expected);
                     r.consumed = dependencies.clone();
                     r.lifecycle_next=0;r.descriptor_reviewed=false;r.attempt_descriptor=None;
                 });
@@ -1108,6 +1119,7 @@ impl Projection {
                     r.task.status = TaskStatus::Pending;
                     r.task.last_output = None;
                     r.task.active_run = None;
+                    r.claim_from_revision=None;
                     r.consumed.clear();
                     r.checklist_changed_after_success=false;
                 });
