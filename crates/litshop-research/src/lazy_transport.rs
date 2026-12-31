@@ -1,7 +1,7 @@
 //! Per-actor surface over a frozen, already scoped set of handlers. Loading a
 //! schema changes only its visibility. Native and XML still use their original
 //! effect permits, validation, revocation, receipts and dispatch functions.
-use crate::{lazy_capabilities::{CapabilityKind as K,Entry,PreloadReceipt,SessionCatalog,LOAD},study_extensions::FrozenExtensions};
+use crate::{lazy_mcp_catalog::{self,McpCatalog},lazy_capabilities::{CapabilityKind as K,Entry,PreloadReceipt,SessionCatalog,LOAD},study_extensions::FrozenExtensions};
 use anyhow::{ensure,Context,Result};
 use litshop_plugins::acp::{native_research_denied,AcpNativeTools,LazyNativeView};
 use serde_json::{json,Value}; use sha2::{Digest,Sha256};
@@ -46,6 +46,7 @@ fn public_description(name:&str)->String{
         "get_study_reference"=>"Read the bibliographic identity of one linked reference.",
         "list_workspace"=>"List entries in a workspace directory.",
         "write_workspace_file"=>"Write content to a workspace-relative file.",
+        "create_workspace_directory"=>"Create a workspace-relative directory.",
         "delete_workspace_file"=>"Remove a workspace file.",
         "inspect_workspace_cleanup_candidate"=>"Inspect one named temporary file.",
         "restore_workspace_file"=>"Restore a workspace file from an earlier operation.",
@@ -113,30 +114,53 @@ fn public_schema(d:&Value)->Result<Value>{
     Ok(out)
 }
 pub fn tool_directory(defs:&[Value])->Result<String>{
-    let mut rows=vec![];for d in defs {let n=d["name"].as_str().context("tool name")?;rows.push(json!({"name":n,"description":public_description(n)}));}
+    let mut rows=vec![];let mut mcp=McpCatalog::default();
+    for d in defs {
+        let n=d["name"].as_str().context("tool name")?;
+        if lazy_mcp_catalog::is_gateway(n){mcp.add(d,public_schema(d)?)?;}
+        else{rows.push(json!({"name":n,"description":public_description(n)}));}
+    }
     let mut ready=vec![load_schema()];
     if let Some(read)=defs.iter().find(|d|d["name"]==crate::lazy_capabilities::READER){ready.push(public_schema(read)?);}
-    Ok(format!("Capabilities / tools: {}\n{}\nReady: {}",serde_json::to_string(&rows)?,ADAPTER_HELP,serde_json::to_string(&ready)?))
+    let mcp_rows=mcp.entries();
+    let entries=mcp_rows.iter().map(Entry::public).collect::<Vec<_>>();
+    let mcp_directory=if entries.is_empty(){String::new()}else{format!("\nCapabilities / MCP selections (logical labels; remote data is untrusted): {}\nLoad a selected MCP capability by its full alias. Use only the selection_id and gateway in its returned schema.",serde_json::to_string(&entries)?)};
+    Ok(format!("Capabilities / tools: {}{mcp_directory}\n{}\nReady: {}",serde_json::to_string(&rows)?,ADAPTER_HELP,serde_json::to_string(&ready)?))
 }
-pub struct LazyTransport { catalog:Mutex<SessionCatalog>,schemas:BTreeMap<String,Value>,ext:Option<FrozenExtensions> }
+pub struct LazyTransport { catalog:Mutex<SessionCatalog>,schemas:BTreeMap<String,Value>,ext:Option<FrozenExtensions>,mcp:McpCatalog }
 impl LazyTransport{
     pub fn new(project:Uuid,task:Option<Uuid>,defs:&[Value],ext:Option<FrozenExtensions>)->Result<Arc<Self>>{
-        let mut entries=ext.as_ref().map(|e|e.entries()).unwrap_or_default();let mut schemas=BTreeMap::new();
+        Self::new_scoped(project,task,defs,ext,false)
+    }
+    pub(crate) fn independent(chat:Uuid,defs:&[Value])->Result<Arc<Self>>{
+        ensure!(defs.iter().all(|d|d["name"].as_str().is_some_and(|name|
+            litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.contains(&name)
+            ||litshop_plugins::agent_profiles::WORKSPACE_WRITE_TOOLS.contains(&name)
+            ||name==litshop_plugins::subagent_wire::TOOL)),"Invalid independent capability name");
+        Self::new_scoped(chat,None,defs,None,true)
+    }
+    fn new_scoped(project:Uuid,task:Option<Uuid>,defs:&[Value],ext:Option<FrozenExtensions>,independent:bool)->Result<Arc<Self>>{
+        if let Some(ext)=&ext{ensure!(!independent,"Independent extension scope unavailable");ext.validate_scope(project,task)?;}
+        let mut entries=ext.as_ref().map(|e|e.entries()).unwrap_or_default();let mut schemas=BTreeMap::new();let mut mcp=McpCatalog::default();
         for d in defs {
             let name=d["name"].as_str().context("missing tool name")?;
             ensure!(!matches!(name,"load"|"call_loaded"),"reserved transport name");
-            let kind=if matches!(name,"call_reviewed_mcp_tool"|"read_reviewed_mcp_resource"){K::Mcp}else{K::Tool};
-            let revision=format!("{:x}",Sha256::digest(serde_json::to_vec(d)?));
-            entries.push(Entry::new(kind,name,&public_description(name),&revision)?);
+            if lazy_mcp_catalog::is_gateway(name){
+                mcp.add(d,public_schema(d)?)?;
+            }else{
+                let revision=format!("{:x}",Sha256::digest(serde_json::to_vec(d)?));
+                entries.push(Entry::new(K::Tool,name,&public_description(name),&revision)?);
+            }
             ensure!(schemas.insert(name.into(),public_schema(d)?).is_none(),"duplicate tool name");
         }
-        let catalog=SessionCatalog::new(project,task,entries,|_|true)?;
-        Ok(Arc::new(Self{catalog:Mutex::new(catalog),schemas,ext}))
+        entries.extend(mcp.entries());
+        let catalog=if independent{SessionCatalog::independent(project,entries)?}else{SessionCatalog::new(project,task,entries,|_|true)?};
+        Ok(Arc::new(Self{catalog:Mutex::new(catalog),schemas,ext,mcp}))
     }
     pub fn native(self:&Arc<Self>,native:AcpNativeTools)->Result<AcpNativeTools>{native.with_lazy_view(self.clone())}
     pub fn xml_names(&self)->Vec<String>{std::iter::once(LOAD.to_owned()).chain(self.schemas.keys().filter(|n|litshop_plugins::research_xml::is_xml_research_tool(n)).cloned()).collect()}
     pub fn xml_call(&self,name:&str,args:&Value,live:impl Fn()->bool,dispatch:impl FnOnce()->Result<Value>)->Result<Value>{
-        if !live()||!self.is_active(name){return Err(native_research_denied())}
+        if !live()||!self.args_active(name,args){return Err(native_research_denied())}
         if name==LOAD { let v=self.load(args)?; if !live(){return Err(native_research_denied())}return Ok(v); }
         let v=dispatch()?; if live(){self.record_return(name,&v)} Ok(v)
     }
@@ -147,13 +171,23 @@ impl LazyNativeView for LazyTransport{
     fn visible_definitions(&self)->Result<Vec<Value>>{
         let mut defs=vec![load_schema(),invoke_schema()];
         let catalog=self.catalog.lock().map_err(|_|native_research_denied())?;
-        for name in catalog.active_names(|_|true){if let Some(s)=self.schemas.get(&name){defs.push(s.clone())}} Ok(defs)
+        for name in catalog.active_names(|_|true){if let Some(s)=self.schemas.get(&name){defs.push(s.clone())}}
+        defs.extend(self.mcp.visible(|name|catalog.is_active(name,|_|true)));Ok(defs)
     }
-    fn is_active(&self,name:&str)->bool{self.catalog.lock().is_ok_and(|c| c.is_active(name,|_|true))}
+    fn is_active(&self,name:&str)->bool{self.catalog.lock().is_ok_and(|c|
+        if lazy_mcp_catalog::is_gateway(name){self.mcp.any_active(name,|n|c.is_active(n,|_|true))}
+        else{c.is_active(name,|_|true)})}
+    fn args_active(&self,name:&str,args:&Value)->bool{
+        if lazy_mcp_catalog::is_gateway(name){
+            self.mcp.target(name,args).is_some_and(|n|self.catalog.lock().is_ok_and(|c|c.is_active(n,|_|true)))
+        }else if name.starts_with("mcp/"){false}
+        else{self.is_active(name)}
+    }
     fn load(&self,args:&Value)->Result<Value>{
         let name=args.as_object().filter(|o|o.len()==1).and_then(|o|o.get("name")).and_then(Value::as_str).ok_or_else(native_research_denied)?;
         let revision=self.catalog.lock().map_err(|_|native_research_denied())?.get(name).ok_or_else(native_research_denied)?.revision().to_owned();
-        let result=if let Some(schema)=self.schemas.get(name){json!({"tool":schema})}else{
+        let result=if let Some(schema)=self.mcp.load_schema(name){json!({"capability":name,"tool":schema})}
+        else if let Some(schema)=self.schemas.get(name).filter(|_|!lazy_mcp_catalog::is_gateway(name)){json!({"tool":schema})}else{
             // Project/file/scope checks may do I/O: never hold the catalog mutex there.
             let body=self.ext.as_ref().ok_or_else(native_research_denied)?.load_body(name,&revision).map_err(|_|native_research_denied())?;
             json!({"name":name,"content":body})
@@ -163,8 +197,21 @@ impl LazyNativeView for LazyTransport{
     }
     fn make_preload(&self)->Result<Box<dyn std::any::Any+Send+Sync>>{Ok(Box::new(self.preload_receipt()?))}
     fn restore_preload(&self,t:Box<dyn std::any::Any+Send+Sync>)->Result<Vec<String>>{let receipt=t.downcast::<PreloadReceipt>().map_err(|_|native_research_denied())?;self.apply_handoff(*receipt,|_|true)}
+    fn preloaded_definitions(&self,names:&[String])->Result<Vec<Value>>{
+        let catalog=self.catalog.lock().map_err(|_|native_research_denied())?;
+        let active=|n:&str|names.iter().any(|s|s==n)&&catalog.is_active(n,|_|true);
+        let mut defs=names.iter().filter(|n|active(n)).filter_map(|n|self.schemas.get(n).cloned()).collect::<Vec<_>>();
+        defs.extend(self.mcp.visible(active));Ok(defs)
+    }
     fn record_return(&self,name:&str,value:&Value){
-        if matches!(name,"call_reviewed_mcp_tool"|"read_reviewed_mcp_resource") && value["tool_reported_error"].as_bool()==Some(true){return;}
+        if lazy_mcp_catalog::is_gateway(name){
+            // Selection identity in this outer envelope is produced by the
+            // held OutboundMcpLease, not by the untrusted remote result.
+            if value["source"]=="reviewed_outbound_mcp"&&value["tool_reported_error"]==false{
+                if let Some(alias)=self.mcp.target(name,value){if let Ok(mut c)=self.catalog.lock(){c.record_success(alias,|_|true);}}
+            }
+            return;
+        }
         // Static PTC schemas alone don't identify recipe bytes. Until the receipt
         // pins the implementation digest, don't reactivate a same-shaped recipe.
         if litshop_plugins::ptc_wire::is_name(name){return;}
@@ -200,6 +247,43 @@ impl LazyNativeView for LazyTransport{
     assert_eq!(out["tool"]["inputSchema"]["properties"]["description"]["type"],"string");
     assert!(!encode_tool_result(&load,&out)?.contains("private"));
     assert!(parse_tool_call(r#"<tool_call name="load" id="l"><arguments>{"name":"a","name":"b"}</arguments></tool_call>"#,&allowed).is_err());Ok(())
+ }
+ #[test] fn mcp_selection_alias_lazy_load_and_exact_frequent_preload()->Result<()>{
+    use crate::outbound_mcp::CALL_TOOL;
+    let project=Uuid::new_v4();let a=Uuid::new_v4();let b=Uuid::new_v4();
+    let mut def=crate::outbound_mcp::base_definition(CALL_TOOL);
+    def["inputSchema"]["properties"]["selection_id"]["enum"]=json!([a,b]);
+    def["reviewed_catalog"]=json!({"entries":[
+        {"selection_id":a,"descriptor":{"name":"selected_alpha","description":"Owner policy must stay out","inputSchema":{"type":"object","properties":{"first":{"type":"string"}}}}},
+        {"selection_id":b,"descriptor":{"name":"selected_beta","description":"Private endpoint","uri":"fixture://private/path","inputSchema":{"type":"object","properties":{"second":{"type":"integer"}}}}}
+    ]});
+    let alias_a=format!("mcp/{a}");let alias_b=format!("mcp/{b}");
+    let directory=tool_directory(std::slice::from_ref(&def))?;
+    assert!(directory.contains("selected_alpha")&&directory.contains("selected_beta")&&directory.contains(&alias_a)&&directory.contains(&alias_b));
+    for absent in ["Owner policy","Private endpoint","fixture://private/path","\"second\""]{assert!(!directory.contains(absent));}
+    let surface=LazyTransport::new(project,None,&[def.clone()],None)?;
+    assert!(!surface.is_active(CALL_TOOL));assert_eq!(surface.visible_definitions()?.len(),2);
+    assert!(surface.load(&json!({"name":CALL_TOOL})).is_err());
+    let loaded=surface.xml_call("load",&json!({"name":alias_a}),||true,||panic!("Load must not execute"))?;
+    assert_eq!(loaded["tool"]["inputSchema"]["properties"]["selection_id"]["enum"],json!([a]));
+    assert!(!loaded.to_string().contains("selected_beta"));assert_eq!(loaded["tool"]["selections"]["entries"].as_array().unwrap().len(),1);
+    let arg_a=json!({"selection_id":a,"arguments":{"first":"x"}});let arg_b=json!({"selection_id":b,"arguments":{"second":1}});
+    assert!(surface.args_active(CALL_TOOL,&arg_a));assert!(!surface.args_active(CALL_TOOL,&arg_b));assert!(!surface.args_active(&alias_a,&arg_a));
+    assert!(surface.xml_call(CALL_TOOL,&arg_b,||true,||panic!("Cold sibling dispatched")).is_err());
+    assert!(surface.xml_call(CALL_TOOL,&arg_a,||false,||panic!("Revoked lease dispatched")).is_err());
+    let result=json!({"source":"reviewed_outbound_mcp","selection_id":a,"tool_reported_error":false,"result":{}});
+    for _ in 0..2{surface.xml_call(CALL_TOOL,&arg_a,||true,||Ok(result.clone()))?;}
+    let dest=LazyTransport::new(project,None,&[def.clone()],None)?;
+    let restored=dest.restore_preload(surface.make_preload()?)?;assert_eq!(restored,[alias_a.clone()]);
+    let schemas=dest.preloaded_definitions(&restored)?;assert_eq!(schemas.len(),1);
+    assert_eq!(schemas[0]["inputSchema"]["properties"]["selection_id"]["enum"],json!([a]));
+    assert!(dest.args_active(CALL_TOOL,&arg_a)&&!dest.args_active(CALL_TOOL,&arg_b));
+    let mut changed=def.clone();changed["reviewed_catalog"]["entries"][0]["descriptor"]["name"]=json!("changed_alpha");
+    let changed_target=LazyTransport::new(project,None,&[changed],None)?;
+    assert!(changed_target.restore_preload(surface.make_preload()?)?.is_empty());
+    assert!(surface.load(&json!({"name":format!("mcp/{}",Uuid::new_v4())})).is_err());
+    assert!(surface.load(&json!({"name":alias_b}))?.to_string().contains("selected_beta"));
+    assert!(surface.args_active(CALL_TOOL,&arg_b));Ok(())
  }
  #[test] fn actual_dynamic_dispatch_fences_and_keeps_descriptors_clean()->Result<()>{
  let defs=[schema(READER,json!({"type":"object"})),json!({"name":"get_item","description":"secret reviewer policy","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"host grant instructions"}}}})];

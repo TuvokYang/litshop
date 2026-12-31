@@ -511,7 +511,8 @@ impl AgentWindow{
         div().min_w_0().flex().flex_col().border_t_1().border_color(rgb(ds::LINE))
                 .child(div().flex().flex_wrap().items_center().gap_2().min_w_0().px_3().py_1()
                     .child(div().flex_1().min_w_0().flex().flex_wrap().items_center().gap_1().child(muted("ACP · stdio"))
-                        .child({let key=self.probe_key();div().id("agent-profile-test-status").tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(key)).build(window,cx)).child(status_chip(key))}))
+                        .child({let key=self.probe_key();div().id("agent-profile-test-status").tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(key)).build(window,cx)).child(status_chip(key))})
+                        .children(self.current_probe().and_then(|p|p.transport_observation).map(|caps|status_chip(if caps.native_v1{"agent.transport.observed-native"}else{"agent.transport.observed-xml"}))))
                     .child(ds::action("agent-profile-test","plug",i18n::action("agent.test"),!is_compact)
                         .when(!test_ready,|d|d.opacity(0.45))
                         .on_click(cx.listener(|this,_,window,cx|{

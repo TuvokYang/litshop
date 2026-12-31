@@ -387,7 +387,14 @@ impl CatalogUi {
         // Ready certifies initialize, not authentication or literature
         // capability. The existing launch review remains authoritative.
         anyhow::ensure!(matches!(probe.status,AgentStatus::Ready),i18n::text("agent.catalog.probe-failed"));
-        probe.candidate.profile()
+        let mut profile=probe.candidate.profile()?;
+        if let Some(witness)=&probe.transport_witness{
+            // The draft is visible and editable before save. Capability
+            // observed on the exact catalog probe is not a grant, and we
+            // do not claim the new profile ID was independently probed.
+            profile.research_transport=if witness.capabilities().native_v1{litshop_plugins::agent_profiles::ResearchTransport::Native}else{litshop_plugins::agent_profiles::ResearchTransport::Xml};
+        }
+        Ok(profile)
     }
     pub(super) fn poll(&mut self)->bool{
         let mut changed=self.proxy.poll();
@@ -763,6 +770,7 @@ impl AgentWindow{
                 body=body.child(chip(status_key(&probe.status))).child(catalog_notice(&probe.message));
                 if let Some(version)=&probe.version{body=body.child(safe_notice(version));}
                 if let Some(version)=probe.protocol_version{body=body.child(format!("ACP v{version}"));}
+                if let Some(witness)=&probe.transport_witness{body=body.child(chip(if witness.capabilities().native_v1{"agent.transport.observed-native"}else{"agent.transport.observed-xml"}));}
                 if ready{
                     if !self.add_profile_dialog&&self.settings_dirty(cx){body=body.child(div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("agent.catalog.replace-draft")));}
                     controls=controls.child(ds::action("agent-catalog-apply","check",i18n::action("agent.add-agent"),true)

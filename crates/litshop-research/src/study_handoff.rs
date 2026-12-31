@@ -528,7 +528,7 @@ mod tests{
         let request=ReclaimRequest{request_id:new_id(),task_id:f.source.clone(),terminal_revision:old.revision,terminal_attempt_id:f.run.clone(),
             manual_session_epoch:new_id(),coordinator:HandoffEndpoint::Coordinator{conversation_id:actor.conversation_id.clone(),revision:m.revision,session_epoch:actor.session_epoch.clone()},reason:"Review prior result".into()};
         let requested=f.store.request_task_reclaim(&f.project,&f.snapshot,request.clone(),&guard,&||true)?;
-        let accepted=CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None,xml:None};
+        let accepted=CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:Some(CoordinatorNativeReceipt{logical_id:new_id(),permit_sequence:1,call_sha256:"a".repeat(64)}),xml:None};
         let approved=f.store.decide_task_reclaim(&f.project,&f.snapshot,&request.request_id,requested.revision,m.revision,accepted,true,"Allow new review".into(),&guard,&||true)?;
         let source=crate::agent_chat_catalog::ManualTaskSource{project_id:f.snapshot.id.clone(),project_generation:f.snapshot.generation,task_id:f.source.clone(),task_revision:old.revision,status:old.status,
             attempt_id:Some(f.run.clone()),attempt_claim_revision:Some(old.revision-2),source_epoch:None};
@@ -557,7 +557,7 @@ mod tests{
         assert_eq!(old_receipt.revision,approved.revision);
         assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&old_receipt,&source,&request.manual_session_epoch,&actor,&guard,&||true).is_err());
         let approved=f.store.decide_task_reclaim(&f.project,&f.snapshot,&request2.request_id,r2.revision,m.revision,
-            CoordinatorControl{actor:actor.clone(),turn:2,request_id:new_id(),native:None,xml:None},true,"Fresh manual epoch review".into(),&guard,&||true)?;
+            CoordinatorControl{actor:actor.clone(),turn:2,request_id:new_id(),native:None,xml:Some(CoordinatorXmlReceipt{logical_id:new_id(),permit_sequence:3,call_sha256:"b".repeat(64)})},true,"Fresh manual epoch review".into(),&guard,&||true)?;
         let request=request2;
         // Existing Retry policy rejects an active downstream consumer. The
         // Consume action must roll back too; approval remains untouched.
@@ -604,7 +604,17 @@ mod tests{
         let mut other=actor.clone();other.session_epoch=new_id();
         let invalid=CoordinatorControl{actor:other,turn:1,request_id:new_id(),native:None,xml:None};
         assert!(f.store.decide_task_reclaim(&f.project,&f.snapshot,&request.request_id,requested.revision,m.revision,invalid,true,"Allow".into(),&guard,&||true).is_err());
-        let accepted=CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None,xml:None};
+        let missing=CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None,xml:None};
+        assert!(f.store.decide_task_reclaim(&f.project,&f.snapshot,&request.request_id,requested.revision,m.revision,missing.clone(),true,"Unproved".into(),&guard,&||true).is_err());
+        // Existing hash-chained legacy decision without a transport receipt
+        // remains readable on replay, but cannot be written anew.
+        let legacy=ReclaimEvent::Decide{expected:requested.revision,coordinator_revision:m.revision,control:missing,approved:true,reason:"Legacy decision".into()};
+        let mut old_projection=f.store.state.clone();
+        old_projection.apply_reclaim(requested.revision+1,&request.request_id,&legacy,false)?;
+        assert!(matches!(old_projection.handoffs.reclaims[&request.request_id].state,ReclaimState::Approved{..}));
+        let accepted=CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None,xml:Some(CoordinatorXmlReceipt{logical_id:new_id(),permit_sequence:1,call_sha256:"a".repeat(64)})};
+        let mut mixed=accepted.clone();mixed.native=Some(CoordinatorNativeReceipt{logical_id:new_id(),permit_sequence:2,call_sha256:"b".repeat(64)});
+        assert!(f.store.decide_task_reclaim(&f.project,&f.snapshot,&request.request_id,requested.revision,m.revision,mixed,true,"Mixed proof".into(),&guard,&||true).is_err());
         let approved=f.store.decide_task_reclaim(&f.project,&f.snapshot,&request.request_id,requested.revision,m.revision,accepted.clone(),true,"Allow new review".into(),&guard,&||true)?;
         assert!(matches!(approved.state,ReclaimState::Approved{..}));assert_eq!(task(&f.store,&f.source),old);
         assert!(f.store.decide_task_reclaim(&f.project,&f.snapshot,&request.request_id,approved.revision,m.revision,accepted,false,"Replay".into(),&guard,&||true).is_err());

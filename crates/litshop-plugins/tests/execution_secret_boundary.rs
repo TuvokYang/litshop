@@ -81,6 +81,7 @@ for line in sys.stdin:
  if 'id' in r:print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
 "#)?;
     let mut profile=AgentProfile::new("Credential XML fixture".into(),PathBuf::from("/usr/bin/python3").canonicalize()?)?;
+    profile.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Xml;
     profile.args=vec![script.to_string_lossy().into_owned(),marker.to_string_lossy().into_owned()];
     profile.cwd=Some(td.path().to_owned());profile.timeout_seconds=10;
     let guard=ResultGuard::default();
@@ -138,6 +139,7 @@ emit(dict(method='session/update',params={'sessionId':'S','update':{'sessionUpda
 reply(r,dict(stopReason='end_turn'))
 "#)?;
     let mut profile=AgentProfile::new("Security signal fixture".into(),"/usr/bin/python3".into())?;
+    profile.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Native;
     profile.args=vec!["-B".into(),script.to_string_lossy().into_owned()];
     profile.timeout_seconds=5;
     let project=uuid::Uuid::new_v4().to_string();let task=uuid::Uuid::new_v4().to_string();let run=uuid::Uuid::new_v4().to_string();

@@ -42,6 +42,11 @@ pub struct CoordinatorControl {
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub xml:Option<CoordinatorXmlReceipt>,
 }
+impl CoordinatorControl{
+    /// New model-driven effects must carry exactly one accepted transport
+    /// receipt. Generic historical owner controls may predate this proof.
+    pub(crate) fn has_transport_receipt(&self)->bool{self.native.is_some()!=self.xml.is_some()}
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinatorText {
@@ -217,7 +222,7 @@ impl Projection {
                 self.coordinator.control(*expected,source)?;
                 request.validate()?;
                 let main=self.coordinator.main.as_mut().unwrap();
-                ensure!(request.expected_main_revision==*expected&&source.native.is_some()&&valid_id(id)&&main.result_proposals.len()<MAX_PROPOSALS&&!main.result_proposals.contains_key(id),"invalid/replayed result proposal");
+                ensure!(request.expected_main_revision==*expected&&source.has_transport_receipt()&&valid_id(id)&&main.result_proposals.len()<MAX_PROPOSALS&&!main.result_proposals.contains_key(id),"invalid/replayed result proposal");
                 main.result_proposals.insert(id.clone(),ResultProposal{id:id.clone(),request:request.clone(),origin:source.clone(),sequence:seq,created_ms:0});
             },
             ResidentVerifier{expected,previous,actor,task,task_revision,target_role,association_revision,owner_renewal}=>{
@@ -345,11 +350,21 @@ impl StudyStore {
     pub fn resident_task_id(&self)->Result<Option<String>>{self.healthy()?;Ok(self.state.coordinator.main.as_ref().and_then(|m|m.resident_task_id().map(str::to_owned)))}
     pub fn prepare_main_coordinator(&self,project:&StudyProject,snapshot:&ProjectSnapshot,binding:&StudyAgentBinding,
         review:AgentLaunchReview,prompt_sha256:String)->Result<MainCoordinatorReview>{
+        let conversation_id=self.coordinator_progress()?.map(|m|m.conversation_id).unwrap_or_else(new_id);
+        self.prepare_main_coordinator_with_id(project,snapshot,binding,review,prompt_sha256,conversation_id)
+    }
+    /// The initial conversation UUID must exist before the task-level
+    /// capability directory is frozen into the reviewed prompt. This is only
+    /// an inert local identifier; the later Reserve transaction remains the
+    /// sole admission and compare-and-swap point.
+    pub(crate) fn prepare_main_coordinator_with_id(&self,project:&StudyProject,snapshot:&ProjectSnapshot,binding:&StudyAgentBinding,
+        review:AgentLaunchReview,prompt_sha256:String,conversation_id:String)->Result<MainCoordinatorReview>{
         self.healthy()?;ensure!(self.root==project.root().join("schedule")&&project.is_agent_binding_current(&snapshot.id,snapshot.generation,binding)
             &&review.cwd().is_none()&&binding.role==StudyAgentRole::Coordinator&&binding.role.allows_profile(review.profile())&&binding.profile_id==review.profile().id,
             "Invalid exact project Coordinator profile");
         let old=self.state.coordinator.main.as_ref();ensure!(old.is_none_or(|m|!m.phase.is_open()),"Main Coordinator already reserved or open");
-        let conversation_id=old.map(|m|m.conversation_id.clone()).unwrap_or_else(new_id);
+        ensure!(uuid::Uuid::parse_str(&conversation_id).is_ok_and(|id|id.get_version_num()==4&&id.to_string()==conversation_id)
+            &&old.is_none_or(|m|m.conversation_id==conversation_id),"Coordinator conversation changed");
         let agent=AttemptAgentReceipt{prompt_graph:None, profile_id:review.profile().id.clone(),profile_revision:review.profile().revision,
             profile_name:review.profile().name.clone(),executable_sha256:review.sha256().into(),prompt_sha256,
             role:Some(AttemptRoleReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,binding_id:binding.id.clone(),
@@ -418,7 +433,7 @@ impl StudyStore {
         let preflight=(||->Result<u64>{
             check_scope(project,snapshot,&source.actor)?;
             let main=self.coordinator_progress()?.context("Coordinator unavailable")?;
-            ensure!(main.phase==CoordinatorPhase::RecordedActive&&main.actor.as_ref()==Some(&source.actor)&&main.revision==request.expected_main_revision&&main.result_proposals.len()<MAX_PROPOSALS&&source.native.is_some(),"proposal actor or revision unavailable");
+            ensure!(main.phase==CoordinatorPhase::RecordedActive&&main.actor.as_ref()==Some(&source.actor)&&main.revision==request.expected_main_revision&&main.result_proposals.len()<MAX_PROPOSALS&&source.has_transport_receipt(),"proposal actor or revision unavailable");
             crate::research_result_tools::verify_proposal(project,&request,guard)?;
             Ok(main.revision)
         })().map_err(|_|litshop_plugins::acp::native_research_denied())?;

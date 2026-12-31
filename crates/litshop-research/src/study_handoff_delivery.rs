@@ -186,6 +186,9 @@ impl Projection{
                     sequence:seq,revision:seq,created_ms:0,updated_ms:0,state:ReclaimState::Requested,superseded_by:None});
             }
             ReclaimEvent::Decide{expected,coordinator_revision,control,approved,reason}=>{
+                // Replay preserves historical pre-receipt decision rows.
+                // A new decision must prove an actual native XOR XML call.
+                ensure!(!current||control.has_transport_receipt(),"Accepted Coordinator transport receipt required");
                 let record=self.handoffs.reclaims.get(id).context("Task reclaim request missing")?;
                 ensure!(record.revision==*expected&&record.state==ReclaimState::Requested&&record.superseded_by.is_none()&&text_128(reason)
                     &&control.actor.project_id==record.project_id&&control.actor.project_generation==record.generation
@@ -322,8 +325,17 @@ impl StudyStore{
     }
     /// Existing accepted CoordinatorControl only; no permission is conferred.
     pub(crate) fn decide_task_reclaim(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,id:&str,expected:u64,coordinator_revision:u64,control:CoordinatorControl,approved:bool,reason:String,result_guard:&ResultGuard,guard:&dyn Fn()->bool)->Result<ReclaimRecord>{
-        self.handoff_scope(project,snapshot)?;
-        let payload=serde_json::json!({"reason":reason});result_guard.check_json(&payload)?;
+        let payload=serde_json::json!({"reason":reason});
+        // This stage is read-only. Missing/mixed origin, stale request,
+        // invalid reason or revoked scope is a definite pre-effect denial,
+        // not a reason to stop a valid XML logical attempt. Errors during
+        // the following journal append remain potentially uncertain.
+        (||->Result<()>{
+            ensure!(control.has_transport_receipt()&&text_128(&reason)&&guard(),"Exact live reclaim effect required");
+            self.reclaim_for_actor(project,snapshot,id,expected,&control.actor)?;
+            ensure!(self.coordinator_progress()?.is_some_and(|m|m.revision==coordinator_revision),"Coordinator revision changed");
+            result_guard.check_json(&payload)?;Ok(())
+        })().map_err(|_|litshop_plugins::acp::native_research_denied())?;
         let current=||guard()&&result_guard.check_json(&payload).is_ok();
         project.try_with_reviewed_snapshot(snapshot,||{
             let r=self.state.handoffs.reclaims.get(id).context("Reclaim missing")?;

@@ -47,10 +47,11 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "add_study_task","update_study_task","invalidate_study_task",
     "list_study_reference_candidates","link_study_reference","replace_study_reference","search_research_results","read_research_result","link_research_result",
     "list_study_task_checkpoints","append_study_task_checkpoint","inspect_study_task_dependencies",
-    "complete","ask_question","phase_report","load","request_execution_secret","run_subagent",crate::signal_wire::TOOL,
+    "complete","ask_question","phase_report",crate::lifecycle_wire::TASK_DESCRIPTOR,"load","request_execution_secret","run_subagent",crate::signal_wire::TOOL,
     // Host-owned main Coordinator XML workflow. Names alone grant nothing.
     "read_coordinator_progress","set_coordinator_title","report_coordinator_progress","add_coordinator_todo","set_coordinator_todo",
     crate::todo_wire::DELEGATE,"inspect_prompt_graph","propose_prompt_graph",
+    "list_task_reclaims","decide_task_reclaim","prepare_research_result",
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) || crate::ptc_wire::is_name(name) }
 /// Launch-reviewed local disclosure policy shared by interactive cards and
@@ -64,7 +65,7 @@ pub fn session_read(name:&str)->bool{
     // included even when its operation is named "read".
     is_xml_research_tool(name)&&crate::agent_profiles::permission_class(name)==Some(crate::agent_profiles::PermissionClass::ScopedRead)
 }
-pub fn session_control(name:&str)->bool{matches!(name,"phase_report"|"complete"|"ask_question"|"request_execution_secret"|crate::signal_wire::TOOL)}
+pub fn session_control(name:&str)->bool{matches!(name,"phase_report"|"complete"|"ask_question"|crate::lifecycle_wire::TASK_DESCRIPTOR|"request_execution_secret"|crate::signal_wire::TOOL)}
 
 
 
@@ -227,6 +228,9 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "set_coordinator_todo"=>&["expected_main_revision","id","expected_item_revision","status","reason"],
         "inspect_prompt_graph"=>&["revision"],
         "propose_prompt_graph"=>&["expected_main_revision","request"],
+        "list_task_reclaims"=>&["after","limit"],
+        "decide_task_reclaim"=>&["request_id","expected_request_revision","expected_main_revision","approved","reason"],
+        "prepare_research_result"=>&["expected_main_revision","title","selected"],
         "get_study_project"=>&[],
         "list_study_references"=>&["offset","limit"],
         "get_study_reference"=>&["id","offset","limit"],
@@ -325,8 +329,15 @@ mod tests {
         assert!(parse_tool_call(&invalid,&["propose_prompt_graph"]).is_err());
         let invalid=frame("inspect_prompt_graph","three",r#"{"revision":1,"permit_sequence":2}"#);
         assert!(parse_tool_call(&invalid,&["inspect_prompt_graph"]).is_err());
-        assert!(!is_xml_research_tool("list_task_reclaims"));
-        assert!(!is_xml_research_tool("prepare_research_result"));
+        for (name,args) in [("list_task_reclaims",r#"{"after":0,"limit":16}"#),
+            ("decide_task_reclaim",r#"{"request_id":"id","expected_request_revision":1,"expected_main_revision":2,"approved":true,"reason":"reviewed"}"#),
+            ("prepare_research_result",r#"{"expected_main_revision":1,"title":"Report","selected":[]}"#)]{
+            assert!(is_xml_research_tool(name));
+            assert!(parse_tool_call(&frame(name,"exact",args),&[name]).unwrap().is_some());
+            assert!(parse_tool_call(&frame(name,"not-selected",args),&["get_item"]).is_err());
+            let mut forged:Value=serde_json::from_str(args).unwrap();forged["xml_origin"]=Value::Object(Default::default());
+            assert!(parse_tool_call(&frame(name,"forged",&forged.to_string()),&[name]).is_err());
+        }
     }
     #[test]
     fn workspace_xml_whole_frame_and_duplicate_keys_are_strict(){

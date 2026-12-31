@@ -102,12 +102,37 @@ pub struct QuiescentClaimSettlementReview {
 impl QuiescentClaimSettlementReview {
     pub fn prepare(project:&StudyProject,guard:&dyn Fn()->bool)->Result<Self>{
         ensure!(guard(),"Claim settlement review closed");
-        let snapshot=project.try_snapshot()?;
         let binding=StudyScheduleBinding::open(&project.root().join("schedule"))?;
         let store=binding.open_idle_for_review()?;
+        Self::prepare_bound(project,binding,&store,guard)
+    }
+    fn check_binding(binding:&StudyScheduleBinding,store:&StudyStore,project:&StudyProject)->Result<()>{
+        binding.current()?;store.healthy()?;
+        ensure!(binding.root==project.root().join("schedule")&&store.root()==binding.root.as_path()
+            &&store.db_id==binding.db_id&&store.lock_id==binding.lock_id,"Historical claim scheduler identity changed");
+        Ok(())
+    }
+    fn prepare_bound(project:&StudyProject,binding:StudyScheduleBinding,store:&StudyStore,guard:&dyn Fn()->bool)->Result<Self>{
+        ensure!(guard(),"Claim settlement review closed");
+        Self::check_binding(&binding,store,project)?;
+        let snapshot=project.try_snapshot()?;
         let rows=store.state.quiescent_claim_items(&snapshot.id,snapshot.generation)?;
         ensure!(!rows.is_empty()&&guard()&&project.try_snapshot()?==snapshot,"No current quiescent unresolved claim");
         Ok(Self{project:project.clone(),snapshot,binding,head_revision:store.head.seq,head_sha256:store.head.digest.clone(),rows})
+    }
+    /// Sole-writer native board already owns the exact scheduler. These paths
+    /// neither open a second connection/lease nor recover any abandoned run.
+    pub(crate) fn available_held(project:&StudyProject,store:&StudyStore)->Result<bool>{
+        ensure!(store.root()==project.root().join("schedule"),"Historical claim repair outside selected research");
+        store.healthy()?;
+        if store.state.open_claim_count()==0{return Ok(false)}
+        let snapshot=project.try_snapshot()?;
+        let rows=store.state.quiescent_claim_items(&snapshot.id,snapshot.generation)?;
+        Ok(!rows.is_empty()&&project.try_snapshot()?==snapshot)
+    }
+    pub(crate) fn prepare_held(project:&StudyProject,store:&StudyStore,guard:&dyn Fn()->bool)->Result<Self>{
+        let binding=StudyScheduleBinding::open(&project.root().join("schedule"))?;
+        Self::prepare_bound(project,binding,store,guard)
     }
     pub fn items(&self)->&[ClaimSettlementItem]{&self.rows}
     pub fn schedule_revision(&self)->u64{self.head_revision}
@@ -117,6 +142,14 @@ impl QuiescentClaimSettlementReview {
     pub fn approve(self,project:&StudyProject,approved:bool,guard:&dyn Fn()->bool)->Result<usize>{
         ensure!(approved&&guard()&&project.root()==self.project.root()&&project.bound_library()==self.project.bound_library(),"Explicit exact historical claim retirement required");
         let mut store=self.binding.open_idle_for_review()?;
+        self.approve_held(project,&mut store,approved,guard)
+    }
+    /// The caller must also ensure the runner owns no retained physical
+    /// worker. Guard is cancellation-only and must not reacquire the reviewed
+    /// project lock during this transaction.
+    pub(crate) fn approve_held(self,project:&StudyProject,store:&mut StudyStore,approved:bool,guard:&dyn Fn()->bool)->Result<usize>{
+        ensure!(approved&&guard()&&project.root()==self.project.root()&&project.bound_library()==self.project.bound_library(),"Explicit exact historical claim retirement required");
+        Self::check_binding(&self.binding,store,project)?;
         ensure!(store.head.seq==self.head_revision&&store.head.digest==self.head_sha256
             &&store.state.quiescent_claim_items(&self.snapshot.id,self.snapshot.generation)?==self.rows,
             "Historical claim settlement preview changed");
@@ -179,6 +212,42 @@ mod tests{
         s.finish(&actor.task_id,&actor.attempt_id,TaskStatus::Cancelled,"Test stopped")?;
         let revision=s.coordinator_progress()?.unwrap().revision;s.append(vec![Action::Coordinator{operation:coordinator::CoordinatorEvent::Close{expected:revision}}])?;
         drop(s);let s=StudyStore::open(d.path())?;assert_eq!(s.state.open_claim_count(),0);Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="actual retained StudyRunner writer, requires verified local workspace filesystem"]
+    fn historical_native_claim_settlement_uses_sole_runner_writer_and_rechecks_review()->Result<()>{
+        use crate::study_runner::StudyRunner;
+        let base=std::env::var_os("LITSHOP_TEST_ARCHIVE_EXT_ROOT").context("Verified test-only filesystem required")?;
+        let d=tempfile::tempdir_in(base)?;let lib=litshop_core::Library::open(d.path().join("library"))?;
+        let project=StudyProject::create(&d.path().join("studies"),lib.root(),"Legacy claims","")?;
+        let p=project.snapshot()?;let schedule=project.root().join("schedule");fs::create_dir(&schedule)?;
+        let mut s=StudyStore::create(&schedule,"Claims","")?;
+        let actor=start_legacy(&mut s,&p.id,p.generation)?;
+        let pending=queue(&mut s,&actor,"Queued orphan")?;let admitted=queue(&mut s,&actor,"Admitted orphan")?;
+        s.admit_claim(&admitted,actor.clone(),"f".repeat(64),&||true)?;
+        s.finish(&actor.task_id,&actor.attempt_id,TaskStatus::Cancelled,"Historical stop")?;
+        let revision=s.coordinator_progress()?.unwrap().revision;s.append(vec![Action::Coordinator{operation:coordinator::CoordinatorEvent::Close{expected:revision}}])?;
+        let mut runner=StudyRunner::new(s,1)?;
+        assert_eq!(runner.active_count(),0);assert!(runner.native_historical_claim_settlement_available(&project)?);
+        assert!(QuiescentClaimSettlementReview::prepare(&project,&||true).is_err(),"Second writer must remain unavailable while board owns scheduler");
+        let review=runner.prepare_native_historical_claim_settlement(&project,&||true)?;
+        assert_eq!(review.task_title(),"Resident verifier");assert_eq!(review.items().len(),2);
+        assert!(runner.approve_native_historical_claim_settlement(&project,review,false,&||true).is_err());
+        let stale=runner.prepare_native_historical_claim_settlement(&project,&||true)?;
+        runner.store_mut()?.add_task(TaskSpec{title:"Changed head".into(),prompt:"No claim mutation".into(),parent_id:None,dependencies:vec![],prompt_config:None})?;
+        assert!(runner.approve_native_historical_claim_settlement(&project,stale,true,&||true).is_err());
+        let review=runner.prepare_native_historical_claim_settlement(&project,&||true)?;
+        assert!(runner.approve_native_historical_claim_settlement(&project,review,true,&||false).is_err());
+        let current=runner.prepare_native_historical_claim_settlement(&project,&||true)?;
+        assert_eq!(runner.approve_native_historical_claim_settlement(&project,current,true,&||true)?,2);
+        assert!(!runner.native_historical_claim_settlement_available(&project)?);
+        let rows=runner.native_claim_history(&project,0,16)?;
+        assert!(rows.iter().any(|r|r.request.id==pending&&matches!(r.state,ClaimAssessmentState::Unassessed{reason:ClaimUnavailable::SourceUnavailable})));
+        assert!(rows.iter().any(|r|r.request.id==admitted&&r.admitted_actor.as_ref()==Some(&actor)&&matches!(r.state,ClaimAssessmentState::Unassessed{reason:ClaimUnavailable::DispatchUncertain})));
+        runner.shutdown_blocking()?;
+        let s=StudyStore::open(&schedule)?;assert_eq!(s.state.open_claim_count(),0);
+        Ok(())
     }
     #[cfg(target_os="linux")]
     #[test]

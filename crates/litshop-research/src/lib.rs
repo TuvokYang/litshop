@@ -4,6 +4,7 @@ pub mod tool_runtime;
 pub mod tool_registry;
 pub mod lazy_capabilities;
 pub mod lazy_transport;
+mod lazy_mcp_catalog;
 pub mod study_project;
 pub mod role_workspace_guidance;
 pub mod prompt_framework;
@@ -1084,6 +1085,7 @@ mod tests{
 
 pub mod agent_chat_catalog;
 pub mod independent_subagents;
+pub mod independent_lazy_tools;
 pub mod archive_history;
 
 pub mod prompt_attachments;

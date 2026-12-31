@@ -11,9 +11,12 @@ pub(super) struct LifecycleQuestions{tx:mpsc::SyncSender<Pending>,rx:mpsc::Recei
 impl Default for LifecycleQuestions{fn default()->Self{let(tx,rx)=mpsc::sync_channel(4);Self{tx,rx,pending:VecDeque::new(),gates:BTreeMap::new(),bindings:BTreeMap::new(),delegated_alive:Arc::new(AtomicBool::new(true)),retained:vec![],attempts:vec![],scan:None,next_scan:Instant::now(),recovery:None,notice:None,notice_until:None}}}
 fn current(p:&Pending)->bool{p.live.load(Ordering::Acquire)&&Instant::now()<p.review.deadline}
 impl LifecycleQuestions{
-    pub(super) fn lease(&mut self,binding:LifecycleBinding)->Result<LifecycleLease>{
+    pub(super) fn lease(&mut self,binding:LifecycleBinding)->Result<LifecycleLease>{self.lease_with_descriptor(binding,None)}
+    pub(super) fn lease_with_descriptor(&mut self,binding:LifecycleBinding,title:Option<Option<String>>)->Result<LifecycleLease>{
+        anyhow::ensure!(title.is_none()||binding.task.is_some(),"Descriptor requires exact scheduled task");
         let key=binding.conversation.clone();self.cancel(&key);let gate=Arc::new(AtomicBool::new(true));self.gates.insert(key.clone(),gate.clone());self.bindings.insert(key.clone(),binding.clone());let tx=self.tx.clone();
-        let names=lifecycle_wire::TOOLS.iter().map(|n|n.to_string()).collect();
+        let mut names=lifecycle_wire::TOOLS.iter().map(|n|n.to_string()).collect::<BTreeSet<_>>();
+        if title.is_some(){names.insert(lifecycle_wire::TASK_DESCRIPTOR.into());}
         let reviewer=move|review:QuestionReview,grant:&dyn Fn()->bool|{
             anyhow::ensure!(review.binding.conversation==key&&gate.load(Ordering::Acquire)&&grant(),"question no longer current");
             let (reply,rx)=mpsc::sync_channel(1);let live=Arc::new(AtomicBool::new(true));let deadline=review.deadline;
@@ -26,7 +29,7 @@ impl LifecycleQuestions{
             }
             live.store(false,Ordering::Release);anyhow::bail!("question interrupted")
         };
-        if binding.task.is_some(){LifecycleLease::new(binding,&names,reviewer)}else{LifecycleLease::new_durable(binding,&names,LifecycleArchive::device_default()?,reviewer)}
+        if let Some(title)=title{LifecycleLease::new_task_descriptor(binding,&names,title,reviewer)}else if binding.task.is_some(){LifecycleLease::new(binding,&names,reviewer)}else{LifecycleLease::new_durable(binding,&names,LifecycleArchive::device_default()?,reviewer)}
     }
     /// Created only while approving an exact native group scope. The actual
     /// child lifecycle lease remains the sole grant; a group review is not
