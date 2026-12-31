@@ -48,7 +48,7 @@ test('actual ResearchView mounts the entire disabled composer and only authorize
  const {ResearchView}=await import('../dist/research-view.js');
  const oldDocument=globalThis.document,oldFrame=globalThis.requestAnimationFrame;
  const root=new DomNode('main'),intents=[];
- globalThis.document={activeElement:null,createElement:t=>new DomNode(t)};
+ globalThis.document={activeElement:null,defaultView:{navigator:{}},createElement:t=>{const node=new DomNode(t);node.ownerDocument=globalThis.document;return node}};
  globalThis.requestAnimationFrame=f=>{f();return 0};
  try{
    const view=new ResearchView(root,{send:m=>intents.push(m)});
