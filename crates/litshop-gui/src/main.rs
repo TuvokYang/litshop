@@ -57,6 +57,8 @@ mod tag_facets_ui;
 mod operation_dialog;
 mod design_system;
 mod window_chrome;
+#[cfg(windows)]
+mod windows_identity;
 mod owned_dialog;
 mod i18n;
 
@@ -3099,6 +3101,10 @@ impl Render for Workbench {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Err(hr) = windows_identity::establish() {
+        gpui::write_windows_startup_diagnostic("app-identity", &anyhow!("HRESULT 0x{:08X}", hr as u32));
+    }
     if let Some(code)=file_picker::maybe_run_helper(){return code;}
     let argument = i18n::startup(env::args_os().skip(1));
     let (root_result, startup) = match argument {
