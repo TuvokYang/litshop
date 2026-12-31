@@ -878,34 +878,6 @@ fn attrs(file: &File) -> Result<(Identity, u64, i64, i64)> {
         b.ChangeTime,
     ))
 }
-fn metadata_from_filetime(ticks:i64)->Result<SnapshotFileMetadata>{
-    // NTFS LastWriteTime is signed 100ns ticks since 1601-01-01.
-    let unix=ticks as i128-116444736000000000i128;
-    Ok(SnapshotFileMetadata{
-        unix_mode:None,
-        modified_unix_seconds:i64::try_from(unix.div_euclid(10_000_000))?,
-        modified_nanoseconds:u32::try_from(unix.rem_euclid(10_000_000)*100)?,
-    })
-}
-fn apply_snapshot_metadata(file:&File,metadata:Option<&SnapshotFileMetadata>)->Result<()>{
-    // Preserve verified NTFS ACL ownership. Unix mode cannot be translated
-    // into DACLs; the caller refuses that incompatible metadata explicitly.
-    if let Some(m)=metadata{
-        ensure!(m.supported_on_current_platform(),"snapshot metadata cannot be restored on NTFS");
-        let ticks=(m.modified_unix_seconds as i128)*10_000_000+
-            (m.modified_nanoseconds as i128)/100+116444736000000000i128;
-        let ticks=u64::try_from(ticks)?;
-        ensure!(ticks<=i64::MAX as u64,"snapshot modification time out of NTFS range");
-        let time=windows_sys::Win32::Foundation::FILETIME{dwLowDateTime:ticks as u32,dwHighDateTime:(ticks>>32) as u32};
-        win_ok(unsafe{SetFileTime(raw(file),null(),null(),&time)})
-            .context("unable to restore verified snapshot modification time")?;
-        file.sync_all()?;
-        ensure!(metadata_from_filetime(attrs(file)?.2)?.matches_desired(m),
-            "NTFS did not preserve reviewed snapshot modification time");
-    }else{file.sync_all()?;}
-    checked_file(file)?;
-    Ok(())
-}
 fn capture_handle(file: &mut File, range: Option<(u64, usize)>) -> Result<(Snapshot, Vec<u8>)> {
     capture_handle_guarded(file, range, &|| true)
 }
@@ -914,15 +886,10 @@ fn capture_handle_guarded(
     range: Option<(u64, usize)>,
     current: &dyn Fn() -> bool,
 ) -> Result<(Snapshot, Vec<u8>)> {
-    capture_handle_bounded(file,range,MAX_FILE_BYTES,current)
-}
-fn capture_handle_bounded(
-    file:&mut File,range:Option<(u64,usize)>,bound:u64,current:&dyn Fn()->bool,
-)->Result<(Snapshot,Vec<u8>)>{
     ensure!(current(), "workspace verification authorization unavailable");
     let before = attrs(file)?;
     ensure!(
-        before.1 <= bound,
+        before.1 <= MAX_FILE_BYTES,
         "workspace file exceeds verified read limit"
     );
     let (start, max) = range.unwrap_or((0, 0));
@@ -944,7 +911,7 @@ fn capture_handle_bounded(
             break;
         }
         ensure!(
-            pos + n as u64 <= bound,
+            pos + n as u64 <= MAX_FILE_BYTES,
             "workspace file grew beyond verified read limit"
         );
         digest.update(&buf[..n]);
@@ -1226,38 +1193,6 @@ fn receipt(
     }
 }
 impl Lease {
-    pub(super) fn check_snapshot_storage(&self,path:&Path)->Result<()> {
-        let present=match std::fs::symlink_metadata(path){
-            Ok(_)=>true,Err(e)if e.kind()==io::ErrorKind::NotFound=>false,Err(e)=>return Err(e.into()),
-        };
-        let existing=if present{path}else{path.parent().context("snapshot parent unavailable")?};
-        let directory=absolute_dir(existing,present)?;
-        for root in [&self.binding.root,&self.binding.library] {
-            ensure!(!ids(&directory)?.contains(&root.id)&&(!present||!ids(root)?.contains(&directory.id)),
-                "snapshot storage overlaps live data");
-        }
-        Ok(())
-    }
-    pub(super) fn snapshot_entry(&self,lease:&WorkspaceLease,path:&RelativePath)->Result<WorkspaceSnapshotStat>{
-        let _gate=self.gate()?;self.verify(lease)?;
-        let (parent,name)=self.parent(path)?;
-        let stat=match entry_at(&parent,&name){
-            Err(e)if e.kind()==io::ErrorKind::NotFound=>WorkspaceSnapshotStat::Missing,
-            Err(e)=>return Err(e.into()),
-            Ok(entry)=>{
-                check_name(&entry,&name)?;
-                ensure!(identity(&entry)?.volume==parent.id.volume,"workspace volume changed");
-                let std:FILE_STANDARD_INFO=query(&entry,FileStandardInfo)?;
-                if std.Directory&&private_directory(&entry).is_ok(){WorkspaceSnapshotStat::Directory}
-                else if let Ok(m)=checked_file(&entry){WorkspaceSnapshotStat::File(m.EndOfFile as u64)}
-                else if litshop_sync::workspace_webdav::is_workspace_dependency_path(path.as_str()){
-                    WorkspaceSnapshotStat::DependencyLink(self.dependency_observation(path,Some(&entry))?)
-                }else{bail!("workspace checkpoint path is not an ordinary entry")}
-            }
-        };
-        self.verify_parent(path,&parent)?;self.verify(lease)?;
-        Ok(stat)
-    }
     pub(super) fn verify(&self, lease: &WorkspaceLease) -> Result<()> {
         ensure!(!lease.is_revoked(), "workspace lease revoked");
         self.binding.verify()?;
@@ -1479,11 +1414,13 @@ impl Lease {
             sha256: snapshot.sha256,
         })
     }
-    pub(super) fn archive_stream(&self,lease:&WorkspaceLease,path:&RelativePath,out:&mut dyn Write,current:&dyn Fn()->bool)->Result<WorkspaceArchiveRead>{
-        Ok(self.archive_stream_metadata(lease,path,out,current)?.0)
-    }
-    pub(super) fn archive_stream_metadata(&self,lease:&WorkspaceLease,path:&RelativePath,out:&mut dyn Write,current:&dyn Fn()->bool)
-        ->Result<(WorkspaceArchiveRead,SnapshotFileMetadata)>{
+    pub(super) fn archive_stream(
+        &self,
+        lease: &WorkspaceLease,
+        path: &RelativePath,
+        out: &mut dyn Write,
+        current: &dyn Fn() -> bool,
+    ) -> Result<WorkspaceArchiveRead> {
         let _g = self.gate()?;
         ensure!(current(), "workspace archive read canceled or revoked");
         self.verify(lease)?;
@@ -1501,7 +1438,7 @@ impl Lease {
         );
         self.verify(lease)?;
         ensure!(current(), "workspace archive read canceled or revoked");
-        Ok((read,metadata_from_filetime(before.2)?))
+        Ok(read)
     }
     pub(super) fn review_write(
         &self,
@@ -1662,67 +1599,6 @@ impl Lease {
             });
         }
         self.finish(&tx, &parent, &review.receipt)
-    }
-    /// The native NTFS route uses the same exclusive handle-relative
-    /// publication as ordinary mutations, but streams an owner snapshot.
-    pub(super) fn apply_snapshot_file(&self,lease:&WorkspaceLease,path:&RelativePath,expected:WriteExpectation,expected_metadata:Option<&SnapshotFileMetadata>,
-        source:Option<SnapshotFileSource<'_>>,current:&dyn Fn()->bool)->Result<MutationReceipt>{
-        let _g=self.gate()?;self.verify(lease)?;
-        let (parent,name)=self.parent(path)?;parent.sync()?;
-        let mut old=match expected{
-            WriteExpectation::Missing=>{ensure_missing(&parent,&name)?;None}
-            WriteExpectation::Sha256(sha)=>{
-                let mut file=open_file(&parent,&name,true)?;
-                let snap=capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
-                ensure!(snap.sha256==sha&&expected_metadata.is_none_or(|m|metadata_from_filetime(snap.mtime).is_ok_and(|now|now==*m)),
-                    "workspace snapshot restore conflict");Some((file,snap))
-            }
-        };
-        let record=receipt(lease,match (&old,&source){
-            (_,None)=>MutationKind::Delete,
-            (Some(_),Some(_))=>MutationKind::Replace,
-            (None,Some(_))=>MutationKind::Create,
-        },path,old.as_ref().map(|(_,s)|s.sha256.clone()),source.as_ref().map(|s|s.sha256.to_owned()),None);
-        let tx=self.begin(&record)?;
-        let prepared=if let Some(s)=source{
-            let mut file=new_file(&tx,STAGED)?;
-            let result=copy_archive_bytes(s.reader,&mut file,s.bytes,current)?;
-            ensure!(result.sha256==s.sha256,"workspace snapshot source digest changed");
-            apply_snapshot_metadata(&file,s.metadata)?;tx.sync()?;
-            let snap=capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
-            ensure!(snap.size==s.bytes&&snap.sha256==s.sha256,"workspace staged snapshot bytes changed");
-            Some((file,snap))
-        }else{None};
-        if let Some((file,snap))=old.as_mut(){
-            ensure!(capture_handle_bounded(file,None,MAX_ARCHIVE_FILE_BYTES,current)?.0==*snap,"workspace changed before snapshot restore");
-        }else{ensure_missing(&parent,&name)?;}
-        self.verify(lease)?;self.verify_parent(path,&parent)?;
-        ensure!(current()&&!lease.is_revoked(),"snapshot restore authorization revoked");
-        let result=(||->Result<()>{
-            // Cancellation is checked before the first rename. Once the
-            // old file moves, finish the transaction or retain both files.
-            if let Some((old,snap))=old.as_mut(){
-                old.sync_all()?;
-                rename_guarded(old,&tx,CONTENT,&||!lease.is_revoked()&&current())?;
-                old.sync_all()?;parent.sync()?;tx.sync()?;
-                let retained=capture_handle_bounded(old,None,MAX_ARCHIVE_FILE_BYTES,&||true)?.0;
-                ensure!(same_moved(&retained,snap)&&retained.mtime==snap.mtime,"retained original changed");
-            }
-            if let Some((mut file,snap))=prepared{
-                ensure_missing(&parent,&name)?;
-                if old.is_some(){rename(&file,&parent,&name)?;}
-                else{rename_guarded(&file,&parent,&name,&||!lease.is_revoked()&&current())?;}
-                file.sync_all()?;
-                let published=capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,&||true)?.0;
-                ensure!(same_moved(&published,&snap)&&published.mtime==snap.mtime,"published snapshot bytes or time changed");
-            }
-            Ok(())
-        })();
-        if let Err(e)=result{
-            let _=parent.sync();let _=tx.sync();
-            return Err(e).with_context(||format!("snapshot restore incomplete; inspect retained transaction {}",record.id))
-        }
-        self.finish(&tx,&parent,&record)
     }
     pub(super) fn review_delete(
         &self,

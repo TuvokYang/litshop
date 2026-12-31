@@ -575,21 +575,8 @@ impl std::fmt::Display for NativeResearchDenied{
 impl std::error::Error for NativeResearchDenied{}
 pub fn native_research_denied()->anyhow::Error{anyhow::Error::new(NativeResearchDenied)}
 
-/// Exact local precondition failure. Never construct after a mutation may
-/// have started. No path, provider output or backend diagnostic is retained
-/// in the model-visible error.
-#[derive(Debug)]
-pub struct WorkspaceCheckpointBlocked;
-impl std::fmt::Display for WorkspaceCheckpointBlocked{
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
-        f.write_str(WORKSPACE_CHECKPOINT_BLOCKED_MESSAGE)
-    }
-}
-impl std::error::Error for WorkspaceCheckpointBlocked{}
-pub const WORKSPACE_CHECKPOINT_BLOCKED_MESSAGE:&str =
-    "Workspace checkpoint unavailable or stale; no requested file change was attempted. Ask the user to check snapshot storage and explicitly retry.";
 pub fn is_definite_precommit_denial(error:&anyhow::Error)->bool{
-    error.is::<NativeResearchDenied>()||error.is::<WorkspaceCheckpointBlocked>()
+    error.is::<NativeResearchDenied>()
 }
 
 
@@ -1263,7 +1250,6 @@ impl AcpClient {
                 // its receipt, but should not tell the child to retry a
                 // mutation that is already committed. Close instead.
                 Err(_) if self.reference_terminal.is_some()=>Ok(()),
-                Err(error) if error.is::<WorkspaceCheckpointBlocked>()=>self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":WORKSPACE_CHECKPOINT_BLOCKED_MESSAGE}})),
                 Err(_)=>self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Native tool denied, unavailable or outcome uncertain; inspect current state before retrying"}}))
             };
             if sent.is_ok()&&(success||definite_denial){if let (Some(host),Some(p))=(&self.session_setup.native_loop,&logical_reply){host.sent(p)?;}}

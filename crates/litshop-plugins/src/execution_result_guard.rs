@@ -33,35 +33,6 @@ impl std::fmt::Display for Withheld {
     }
 }
 impl std::error::Error for Withheld {}
-/// Host-only bounded binary scanner pinned to the current credential catalog
-/// revision. Snapshot backends call it with chunks including the requested
-/// overlap. Neither the matcher, known values nor storage paths leave the host.
-#[derive(Clone)]
-pub struct SnapshotContentGuard {
-    guard:ResultGuard,
-    revision:u64,
-    overlap:usize,
-    known:bool,
-}
-impl SnapshotContentGuard {
-    pub fn overlap_bytes(&self)->usize{self.overlap}
-    pub fn has_known_matcher(&self)->bool{self.known}
-    pub fn check_current(&self)->Result<()>{
-        let s=self.guard.state.read().map_err(|_|Withheld)?;
-        ensure!(s.revision==self.revision&&!matches!(&s.policy,Policy::Blocked),
-            "Snapshot credential policy changed");
-        Ok(())
-    }
-    pub fn check_chunk(&self,bytes:&[u8])->Result<()>{
-        let s=self.guard.state.read().map_err(|_|Withheld)?;
-        ensure!(s.revision==self.revision,"Snapshot credential policy changed");
-        match &s.policy{
-            Policy::Baseline=>Ok(()),
-            Policy::Managed(matcher,_,Some(_)) if !matcher(bytes)=>Ok(()),
-            _=>Err(Withheld.into()),
-        }
-    }
-}
 impl ResultGuard {
     pub(crate) fn for_attempt(&self,alerts:SecurityAlertChannel)->Result<Self>{
         ensure!(self.alerts.is_none(),"Security observation channel already scoped");
@@ -142,15 +113,6 @@ impl ResultGuard {
     /// No known pattern bound means no prefix may be released.
     pub fn requires_buffering(&self)->bool {
         !self.state.read().is_ok_and(|s|matches!(&s.policy,Policy::Baseline|Policy::Managed(_,_,Some(_))))
-    }
-    pub fn snapshot_content_guard(&self)->Result<SnapshotContentGuard>{
-        let s=self.state.read().map_err(|_|Withheld)?;
-        let (known,overlap)=match &s.policy{
-            Policy::Baseline=>(false,0),
-            Policy::Managed(_,_,Some(max)) if *max<=1024*1024=>(true,max.saturating_sub(1)),
-            _=>return Err(Withheld.into()),
-        };
-        Ok(SnapshotContentGuard{guard:self.clone(),revision:s.revision,overlap,known})
     }
     pub fn check_bytes(&self,bytes:&[u8])->Result<()> {
         // The callback is never invoked while holding shared credential

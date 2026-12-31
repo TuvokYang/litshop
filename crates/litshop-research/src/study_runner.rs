@@ -1048,7 +1048,6 @@ impl StudyRunner {
         ensure!(claims.is_empty() && claim.task.id == task.id &&
             claim.dependency_outputs == review.dependency_outputs, "Scheduler claim changed");
         let run = claim.run_id;
-        let snapshot_guard=s.sessions.result_guard();
         let made=(||->Result<Option<ActiveGrant>>{
             let lease=match (&review.lifecycle,factory){
                 (Some(control),Some(make))=>{
@@ -1065,7 +1064,6 @@ impl StudyRunner {
                 _=>return Err(anyhow!("Lifecycle factory mismatch")),
             };
             lease.map(|l|{
-                l.bind_snapshot_guard(snapshot_guard)?;
                 l.bind_environment_writer(uuid::Uuid::parse_str(&task.id)?)?;
                 ActiveGrant::new(l,&task.id,review.role.as_ref().map(|r|r.extensions.clone()).or_else(||review.executor.as_ref().map(|e|e.extensions.clone())))
             }).transpose()
