@@ -112,6 +112,13 @@ pub struct WorkspaceArchiveRead {
     pub sha256: String,
 }
 
+/// Owner-only stream of one authenticated snapshot file. Its final bytes are
+/// independently hashed inside the workspace transaction before publication.
+pub(crate) struct SnapshotFileSource<'a>{
+    pub reader:&'a mut dyn std::io::Read,
+    pub bytes:u64,
+    pub sha256:&'a str,
+}
 /// Copy only the confirmed length, in bounded blocks, with no whole-file
 /// allocation. The platform still verifies pinned handle/path/parent identity
 /// and metadata after this copy before the receipt may be returned.
@@ -575,6 +582,23 @@ impl WorkspaceLease {
             let _ = (path, out);
             bail!("secure workspace archive operations unavailable")
         }
+    }
+
+    /// Owner snapshot rollback; the Agent read/write/delete limits are not
+    /// widened. The current hash/missing proof, approved recovery checkpoint,
+    /// source size and digest are bound by the caller to this one mutation.
+    /// Moves the prior file to the normal durable transaction directory.
+    pub(crate) fn apply_snapshot_file(&self,path:&RelativePath,expected:WriteExpectation,source:Option<SnapshotFileSource<'_>>,
+        current:&dyn Fn()->bool)->Result<MutationReceipt>{
+        self.allow(if source.is_some(){self.rights.write}else{self.rights.delete})?;
+        ensure!(current(),"snapshot restore authorization cancelled");
+        if let WriteExpectation::Sha256(sha)=&expected{valid_sha(sha)?;}
+        if let Some(s)=&source{ensure!(s.bytes<=MAX_ARCHIVE_FILE_BYTES,"snapshot restore file too large");valid_sha(s.sha256)?;}
+        else{ensure!(matches!(&expected,WriteExpectation::Sha256(_)),"snapshot deletion requires an exact current digest");}
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.apply_snapshot_file(self,path,expected,source,&||!self.is_revoked()&&current())}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {let _=(path,expected,source);bail!("secure snapshot restore unavailable")}
     }
 
     /// Owner-only exact committed artifact read. The same confined handle
@@ -1317,11 +1341,16 @@ mod linux {
         range: Option<(u64, usize)>,
         current:&dyn Fn()->bool,
     )->Result<(Snapshot,Vec<u8>)>{
+        capture_bounded(parent,name,range,MAX_FILE_BYTES,current)
+    }
+    fn capture_bounded(
+        parent:&File,name:&str,range:Option<(u64,usize)>,bound:u64,current:&dyn Fn()->bool,
+    )->Result<(Snapshot,Vec<u8>)>{
         ensure!(current(),"workspace artifact verification revoked");
         let mut f = file_at(parent, name)?;
         let before = ordinary_file(&f)?;
         ensure!(
-            before.len() <= MAX_FILE_BYTES,
+            before.len() <= bound,
             "workspace file exceeds verified read limit"
         );
         let (start, max) = range.unwrap_or((0, 0));
@@ -1341,7 +1370,7 @@ mod linux {
                 break;
             }
             ensure!(
-                pos + n as u64 <= MAX_FILE_BYTES,
+                pos + n as u64 <= bound,
                 "workspace file grew beyond verified read limit"
             );
             digest.update(&buf[..n]);
@@ -1932,6 +1961,77 @@ mod linux {
                 );
             }
             self.finish(&tx, &parent, &review.receipt)
+        }
+        /// A separate 10 GiB owner rollback route. Ordinary Agent mutation
+        /// entrypoints continue to use capture_guarded/MAX_FILE_BYTES.
+        pub(super) fn apply_snapshot_file(&self,lease:&WorkspaceLease,path:&RelativePath,expected:WriteExpectation,
+            source:Option<SnapshotFileSource<'_>>,current:&dyn Fn()->bool)->Result<MutationReceipt>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let (parent,name)=self.parent(path)?;
+            let before=match expected{
+                WriteExpectation::Missing=>{ensure_missing(&parent,&name)?;None}
+                WriteExpectation::Sha256(sha)=>{
+                    let s=capture_bounded(&parent,&name,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
+                    ensure!(s.sha256==sha,"workspace snapshot restore conflict");Some(s)
+                }
+            };
+            let record=receipt(lease,match (&before,&source){
+                (_,None)=>MutationKind::Delete,
+                (Some(_),Some(_))=>MutationKind::Replace,
+                (None,Some(_))=>MutationKind::Create,
+            },path,before.as_ref().map(|s|s.sha256.clone()),source.as_ref().map(|s|s.sha256.to_owned()),None);
+            let tx=self.begin(&record)?;
+            let prepared=if let Some(s)=source{
+                let mut file=new_file(&tx,CONTENT)?;
+                let result=copy_archive_bytes(s.reader,&mut file,s.bytes,current)?;
+                ensure!(result.sha256==s.sha256,"workspace snapshot source digest changed");
+                file.sync_all()?;tx.sync_all()?;
+                let verified=capture_bounded(&tx,CONTENT,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
+                ensure!(verified.size==s.bytes&&verified.sha256==s.sha256,"workspace staged snapshot bytes changed");
+                Some(verified)
+            }else{None};
+            match &before{
+                Some(old)=>ensure!(capture_bounded(&parent,&name,None,MAX_ARCHIVE_FILE_BYTES,current)?.0==*old,"workspace file changed before snapshot restore"),
+                None=>ensure_missing(&parent,&name)?,
+            }
+            self.verify(lease)?;self.verify_parent(path,&parent)?;
+            ensure!(current()&&!lease.is_revoked(),"snapshot restore revoked before publication");
+            // The workspace control dir and every parent are on the leased
+            // volume. Only rename/exchange after the exact digest review.
+            let verify=|parent:&File,name:&str|capture_bounded(parent,name,None,MAX_ARCHIVE_FILE_BYTES,&||true);
+            match (&before,&prepared){
+                (Some(old),Some(new))=>{
+                    rename(&tx,CONTENT,&parent,&name,libc::RENAME_EXCHANGE)?;
+                    let retained=verify(&tx,CONTENT);let published=verify(&parent,&name);
+                    if !retained.as_ref().is_ok_and(|(s,_)|same_moved(s,old))||
+                        !published.as_ref().is_ok_and(|(s,_)|same_moved(s,new)){
+                        if let (Ok((retained,_)),Ok((published,_)))=(&retained,&published){
+                            if same_moved(published,new)&&verify(&tx,CONTENT).is_ok_and(|(s,_)|same_moved(&s,retained))
+                                &&verify(&parent,&name).is_ok_and(|(s,_)|same_moved(&s,published)){
+                                let _=rename(&tx,CONTENT,&parent,&name,libc::RENAME_EXCHANGE);
+                            }
+                        }
+                        let _=parent.sync_all();let _=tx.sync_all();
+                        bail!("snapshot restore incomplete; inspect retained transaction {}",record.id)
+                    }
+                }
+                (None,Some(new))=>{
+                    rename(&tx,CONTENT,&parent,&name,libc::RENAME_NOREPLACE)?;
+                    ensure!(verify(&parent,&name).is_ok_and(|(s,_)|same_moved(&s,new)),
+                        "snapshot restore incomplete; inspect retained transaction {}",record.id);
+                }
+                (Some(old),None)=>{
+                    rename(&parent,&name,&tx,CONTENT,libc::RENAME_NOREPLACE)?;
+                    if !verify(&tx,CONTENT).is_ok_and(|(s,_)|same_moved(&s,old)){
+                        let _=rename(&tx,CONTENT,&parent,&name,libc::RENAME_NOREPLACE);
+                        let _=parent.sync_all();let _=tx.sync_all();
+                        bail!("snapshot deletion incomplete; inspect retained transaction {}",record.id)
+                    }
+                }
+                _=>bail!("invalid snapshot mutation"),
+            }
+            self.finish(&tx,&parent,&record)
         }
         pub(super) fn review_delete(
             &self,

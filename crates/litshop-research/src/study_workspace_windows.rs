@@ -886,10 +886,15 @@ fn capture_handle_guarded(
     range: Option<(u64, usize)>,
     current: &dyn Fn() -> bool,
 ) -> Result<(Snapshot, Vec<u8>)> {
+    capture_handle_bounded(file,range,MAX_FILE_BYTES,current)
+}
+fn capture_handle_bounded(
+    file:&mut File,range:Option<(u64,usize)>,bound:u64,current:&dyn Fn()->bool,
+)->Result<(Snapshot,Vec<u8>)>{
     ensure!(current(), "workspace verification authorization unavailable");
     let before = attrs(file)?;
     ensure!(
-        before.1 <= MAX_FILE_BYTES,
+        before.1 <= bound,
         "workspace file exceeds verified read limit"
     );
     let (start, max) = range.unwrap_or((0, 0));
@@ -911,7 +916,7 @@ fn capture_handle_guarded(
             break;
         }
         ensure!(
-            pos + n as u64 <= MAX_FILE_BYTES,
+            pos + n as u64 <= bound,
             "workspace file grew beyond verified read limit"
         );
         digest.update(&buf[..n]);
@@ -1631,6 +1636,64 @@ impl Lease {
             });
         }
         self.finish(&tx, &parent, &review.receipt)
+    }
+    /// The native NTFS route uses the same exclusive handle-relative
+    /// publication as ordinary mutations, but streams an owner snapshot.
+    pub(super) fn apply_snapshot_file(&self,lease:&WorkspaceLease,path:&RelativePath,expected:WriteExpectation,
+        source:Option<SnapshotFileSource<'_>>,current:&dyn Fn()->bool)->Result<MutationReceipt>{
+        let _g=self.gate()?;self.verify(lease)?;
+        let (parent,name)=self.parent(path)?;parent.sync()?;
+        let mut old=match expected{
+            WriteExpectation::Missing=>{ensure_missing(&parent,&name)?;None}
+            WriteExpectation::Sha256(sha)=>{
+                let mut file=open_file(&parent,&name,true)?;
+                let snap=capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
+                ensure!(snap.sha256==sha,"workspace snapshot restore conflict");Some((file,snap))
+            }
+        };
+        let record=receipt(lease,match (&old,&source){
+            (_,None)=>MutationKind::Delete,
+            (Some(_),Some(_))=>MutationKind::Replace,
+            (None,Some(_))=>MutationKind::Create,
+        },path,old.as_ref().map(|(_,s)|s.sha256.clone()),source.as_ref().map(|s|s.sha256.to_owned()),None);
+        let tx=self.begin(&record)?;
+        let prepared=if let Some(s)=source{
+            let mut file=new_file(&tx,STAGED)?;
+            let result=copy_archive_bytes(s.reader,&mut file,s.bytes,current)?;
+            ensure!(result.sha256==s.sha256,"workspace snapshot source digest changed");
+            file.sync_all()?;tx.sync()?;
+            let snap=capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
+            ensure!(snap.size==s.bytes&&snap.sha256==s.sha256,"workspace staged snapshot bytes changed");
+            Some((file,snap))
+        }else{None};
+        if let Some((file,snap))=old.as_mut(){
+            ensure!(capture_handle_bounded(file,None,MAX_ARCHIVE_FILE_BYTES,current)?.0==*snap,"workspace changed before snapshot restore");
+        }else{ensure_missing(&parent,&name)?;}
+        self.verify(lease)?;self.verify_parent(path,&parent)?;
+        ensure!(current()&&!lease.is_revoked(),"snapshot restore authorization revoked");
+        let result=(||->Result<()>{
+            // Cancellation is checked before the first rename. Once the
+            // old file moves, finish the transaction or retain both files.
+            if let Some((old,snap))=old.as_mut(){
+                old.sync_all()?;
+                rename_guarded(old,&tx,CONTENT,&||!lease.is_revoked()&&current())?;
+                old.sync_all()?;parent.sync()?;tx.sync()?;
+                ensure!(same_moved(&capture_handle_bounded(old,None,MAX_ARCHIVE_FILE_BYTES,&||true)?.0,snap),"retained original changed");
+            }
+            if let Some((mut file,snap))=prepared{
+                ensure_missing(&parent,&name)?;
+                if old.is_some(){rename(&file,&parent,&name)?;}
+                else{rename_guarded(&file,&parent,&name,&||!lease.is_revoked()&&current())?;}
+                file.sync_all()?;
+                ensure!(same_moved(&capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,&||true)?.0,&snap),"published snapshot bytes changed");
+            }
+            Ok(())
+        })();
+        if let Err(e)=result{
+            let _=parent.sync();let _=tx.sync();
+            return Err(e).with_context(||format!("snapshot restore incomplete; inspect retained transaction {}",record.id))
+        }
+        self.finish(&tx,&parent,&record)
     }
     pub(super) fn review_delete(
         &self,

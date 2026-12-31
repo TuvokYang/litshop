@@ -2,11 +2,11 @@
 //! content; it never receives a live workspace or grants Agent tool authority.
 //! Native rollback is a guarded sequence of individual lease mutations, not
 //! an atomic whole-tree replacement or task-specific writable filesystem.
-use crate::study_workspace::{EntryKind, RelativePath, WorkspaceLease, WorkspaceSnapshotStat, WriteExpectation, MAX_ARCHIVE_FILE_BYTES, MAX_LIST_ENTRIES, MAX_FILE_BYTES, MAX_WRITE_BYTES};
+use crate::study_workspace::{EntryKind, RelativePath, WorkspaceLease, WorkspaceSnapshotStat, SnapshotFileSource, WriteExpectation, MAX_ARCHIVE_FILE_BYTES, MAX_LIST_ENTRIES};
 use crate::execution_secrets::SecretMatcher;
 use anyhow::{bail, ensure, Context, Result};
 use litshop_sync::workspace_webdav::{WorkspaceDependencyLink};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,BTreeSet}, fs::{self, File, OpenOptions}, io::{Read,Write}, path::{Path,PathBuf},sync::Arc};
@@ -23,6 +23,17 @@ const MAX_HANDLE:usize=1024;
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum SnapshotScope { EntireWorkspace, Paths(Vec<String>) }
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum SnapshotToolCategory{Write,Delete,CreateDirectory,Restore}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub enum SnapshotOrigin{
+    Manual,
+    AgentMutation{task_id:Option<Uuid>,category:SnapshotToolCategory},
+    AgentRun{task_id:Option<Uuid>},
+    RestoreSafety{snapshot_id:Uuid},
+}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 pub enum SnapshotEntryKind {
@@ -78,7 +89,7 @@ pub fn validate_manifest(m:&SnapshotManifest)->Result<()> {
     }
     let mut total=0u64;
     let mut prior=None::<&str>;
-    let mut entries=BTreeMap::new();let mut folds=BTreeSet::new();
+    let mut entries:BTreeMap<&str,&SnapshotEntryKind>=BTreeMap::new();let mut folds=BTreeSet::new();
     let mut files=Vec::new();let mut dirs=Vec::new();let mut links=Vec::new();
     for e in &m.entries {
         ensure!(snapshot_path_allowed(&e.path)&&prior.is_none_or(|p|p<e.path.as_str()),"invalid or duplicate snapshot entry");
@@ -88,7 +99,7 @@ pub fn validate_manifest(m:&SnapshotManifest)->Result<()> {
             ensure!(paths.iter().any(|p|is_below(&e.path,p)||matches!(&e.kind,SnapshotEntryKind::Directory)&&is_below(p,&e.path)),"snapshot entry outside reviewed scope");
         }
         if let Some(p)=parent(&e.path){
-            ensure!(entries.get(p).is_some_and(|k|matches!(k,SnapshotEntryKind::Directory))||
+            ensure!(entries.get(p).is_some_and(|k|matches!(**k,SnapshotEntryKind::Directory))||
                 matches!(&e.kind,SnapshotEntryKind::Missing),"snapshot parent not a directory");
         }
         match &e.kind {
@@ -293,27 +304,37 @@ impl SnapshotBackend for NativeSnapshotBackend{
     }
 }
 
+/// An owner-held, revision-pinned policy. Implementations must reject on
+/// stale/revoked credential state. No secret values are returned by this API.
+pub trait SnapshotContentPolicy:Send+Sync{
+    fn check_current(&self)->Result<()>;
+    fn check_chunk(&self,bytes:&[u8])->Result<()>;
+    fn overlap_bytes(&self)->usize;
+    fn has_known_matcher(&self)->bool{false}
+}
 /// Stream content into a private stage with bounded overlap checks. Unknown
 /// encodings and arbitrary embedded secrets are not claimed detectable.
-struct FilteredWriter<'a>{
-    dest:File, matcher:Option<&'a SecretMatcher>,tail:Zeroizing<Vec<u8>>,
+struct FilteredWriter<'a,W:Write>{
+    dest:W, matcher:Option<&'a SecretMatcher>,policy:Option<&'a dyn SnapshotContentPolicy>,tail:Zeroizing<Vec<u8>>,
 }
-impl Write for FilteredWriter<'_>{
+impl<W:Write> Write for FilteredWriter<'_,W>{
     fn write(&mut self,buf:&[u8])->std::io::Result<usize>{
         let mut scan=Zeroizing::new(Vec::with_capacity(self.tail.len()+buf.len()));
         scan.extend_from_slice(&self.tail);scan.extend_from_slice(buf);
         let text=Zeroizing::new(String::from_utf8_lossy(&scan).into_owned());
         if self.matcher.is_some_and(|m|m.contains_bytes(&scan))
-            ||!litshop_plugins::execution_result_guard::potential_credential_spans(&text).is_empty(){
-            return Err(std::io::Error::other("snapshot content contains credential material"))
+            ||!litshop_plugins::execution_result_guard::potential_credential_spans(&text).is_empty()
+            ||self.policy.is_some_and(|p|p.check_current().is_err()||p.check_chunk(&scan).is_err()){
+            return Err(std::io::Error::other("snapshot content filter refused payload"))
         }
-        let retain=(self.matcher.map(SecretMatcher::max_pattern_bytes).unwrap_or(0).max(8192)).min(scan.len());
+        let overlap=self.matcher.map(SecretMatcher::max_pattern_bytes).unwrap_or(0).max(self.policy.map(|v|v.overlap_bytes()).unwrap_or(0)).max(8192);
+        if overlap>1024*1024{return Err(std::io::Error::other("snapshot content policy exceeds streaming overlap limit"))}
+        let retain=overlap.min(scan.len());
         self.tail.clear();self.tail.extend_from_slice(&scan[scan.len()-retain..]);
         self.dest.write_all(buf)?;Ok(buf.len())
     }
     fn flush(&mut self)->std::io::Result<()>{self.dest.flush()}
 }
-
 /// Enumerate the reviewed tree without traversing unsafe links.
 fn children(lease:&WorkspaceLease,dir:Option<&RelativePath>,guard:&dyn Fn()->bool)->Result<BTreeMap<String,SnapshotEntryKind>> {
     let mut map=BTreeMap::new();let mut after=None;
@@ -387,7 +408,7 @@ fn normalize_links(entries:&mut BTreeMap<String,SnapshotEntryKind>)->Result<()>{
     for link in litshop_sync::workspace_webdav::finalize_dependency_links(links,&dirs,&files)?{entries.insert(link.relative_path.clone(),SnapshotEntryKind::DependencyLink{link});}
     Ok(())
 }
-fn snapshot_stage(lease:&WorkspaceLease,scope:SnapshotScope,dir:&Path,matcher:Option<&SecretMatcher>,guard:&dyn Fn()->bool)->Result<SnapshotManifest>{
+fn snapshot_stage(lease:&WorkspaceLease,scope:SnapshotScope,dir:&Path,matcher:Option<&SecretMatcher>,policy:Option<&dyn SnapshotContentPolicy>,guard:&dyn Fn()->bool)->Result<SnapshotManifest>{
     lease.check_current()?;current(guard)?;
     let mut entries=gather(lease,&scope,guard)?;
     let mut total=0u64;
@@ -398,7 +419,7 @@ fn snapshot_stage(lease:&WorkspaceLease,scope:SnapshotScope,dir:&Path,matcher:Op
             SnapshotEntryKind::File{bytes,sha256}=>{
                 total=total.checked_add(*bytes).context("snapshot size overflow")?;
                 ensure!(total<=MAX_TOTAL&&*bytes<=MAX_ARCHIVE_FILE_BYTES,"snapshot too large");
-                let mut writer=FilteredWriter{dest:create_file(&dir.join(path))?,matcher,tail:Zeroizing::new(Vec::new())};
+                let mut writer=FilteredWriter{dest:create_file(&dir.join(path))?,matcher,policy,tail:Zeroizing::new(Vec::new())};
                 let got=lease.archive_stream(&RelativePath::new(&*path)?,&mut writer,guard)?;
                 ensure!(got.total_bytes==*bytes,"workspace changed during checkpoint");
                 *sha256=got.sha256;writer.dest.sync_all()?;
@@ -437,26 +458,89 @@ pub struct RestoreReceipt{pub operation_id:Uuid,pub restored_snapshot:Uuid,pub r
 #[derive(Clone,Debug,Serialize)]
 pub struct RestoreOperation{pub operation_id:Uuid,pub restored_snapshot:Uuid,pub recovery_snapshot:Uuid,pub state:String}
 #[derive(Clone,Debug,Serialize)]
-pub struct SnapshotSummary{pub snapshot_id:Uuid,pub created_ms:i64,pub files:i64,pub directories:i64,pub bytes:i64,pub backend:String}
+pub struct SnapshotSummary{pub snapshot_id:Uuid,pub created_ms:i64,pub files:i64,pub directories:i64,pub bytes:i64,pub backend:String,pub origin:Option<SnapshotOrigin>,pub known_matcher:Option<bool>}
 /// Device-local owner catalog, with an exclusive writer lock and immutable
 /// manifest per version. Recovery receipts survive interrupted restores.
 pub struct SnapshotStore<B:SnapshotBackend>{
-    root:PrivateRoot, db:Connection,_lock:File,backend:B,project:Uuid,identity:Uuid,matcher:Option<Arc<SecretMatcher>>,
+    root:PrivateRoot, db:Connection,_lock:File,backend:B,project:Uuid,identity:Uuid,matcher:Option<Arc<SecretMatcher>>,policy:Option<Arc<dyn SnapshotContentPolicy>>,origin:SnapshotOrigin,
+}
+fn catalog_version(db:&Connection,project:Uuid,id:Uuid)->Result<SnapshotVersion>{
+        let (blob,digest,backend,handle):(Vec<u8>,String,String,String)=db.query_row(
+            "SELECT manifest,digest,backend,handle FROM versions WHERE id=?1 AND project=?2 AND length(manifest)<=?3",
+            params![id.to_string(),project.to_string(),MAX_MANIFEST as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let manifest:SnapshotManifest=serde_json::from_slice(&blob)?;
+        ensure!(manifest.snapshot_id==id&&manifest.project_id==project&&manifest_digest(&manifest)?==digest,"snapshot catalog integrity failure");
+        Ok(SnapshotVersion{manifest,manifest_sha256:digest,backend,handle})
+    }
+
+fn has_version_column(db:&Connection,column:&str)->Result<bool>{
+    Ok(db.query_row("SELECT count(*) FROM pragma_table_info('versions') WHERE name=?1",[column],|r|r.get::<_,i64>(0))?==1)
+}
+fn catalog_recent(db:&Connection,project:Uuid,limit:usize)->Result<Vec<SnapshotSummary>>{
+    ensure!((1..=256).contains(&limit),"invalid snapshot page");
+    // Only fixed SQL identifiers selected from the known schema.
+    let origin_col=if has_version_column(db,"origin")?{"origin"}else{"NULL"};
+    let matcher_col=if has_version_column(db,"known_matcher")?{"known_matcher"}else{"NULL"};
+    let query=format!("SELECT id,created_ms,files,directories,bytes,backend,{origin_col},{matcher_col} FROM versions WHERE project=?1 ORDER BY created_ms DESC,id DESC LIMIT ?2");
+    let mut stmt=db.prepare(&query)?;
+    let rows=stmt.query_map(params![project.to_string(),limit as i64],|r|
+        Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,
+            r.get::<_,String>(5)?,r.get::<_,Option<Vec<u8>>>(6)?,r.get::<_,Option<bool>>(7)?)))?;
+    rows.map(|row|{
+        let (id,created_ms,files,directories,bytes,backend,origin,known_matcher)=row?;
+        ensure!(created_ms>=0&&files>=0&&directories>=0&&bytes>=0,"invalid snapshot summary");
+        let origin=match origin{Some(bytes)=>{ensure!(bytes.len()<=1024,"invalid snapshot origin");Some(serde_json::from_slice(&bytes)?)},None=>None};
+        Ok(SnapshotSummary{snapshot_id:Uuid::parse_str(&id)?,created_ms,files,directories,bytes,backend,origin,known_matcher})
+    }).collect()
+}
+fn catalog_restore_operations(db:&Connection)->Result<Vec<RestoreOperation>>{
+        let mut stmt=db.prepare("SELECT id,target,recovery,state FROM restores ORDER BY rowid DESC LIMIT 256")?;
+        let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
+        rows.map(|r|{let (id,t,rec,state)=r?;Ok(RestoreOperation{operation_id:Uuid::parse_str(&id)?,restored_snapshot:Uuid::parse_str(&t)?,recovery_snapshot:Uuid::parse_str(&rec)?,state})}).collect()
+    }
+/// Read-only owner history; no workspace lease, backend invocation, snapshot
+/// creation or authorization. Active writer transactions may yield busy.
+pub struct SnapshotHistory{root:PrivateRoot,db:Connection,project:Uuid}
+impl SnapshotHistory{
+    pub fn open(root:&Path,project:Uuid)->Result<Self>{
+        ensure!(!project.is_nil(),"invalid snapshot research");
+        let root=PrivateRoot::open(root)?;
+        let path=root.path.join(CATALOG);read_file(&path)?;
+        for suffix in ["-journal","-wal","-shm"]{
+            let p=root.path.join(format!("{CATALOG}{suffix}"));
+            match fs::symlink_metadata(&p){Ok(_)=>{read_file(&p)?;},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())}
+        }
+        let db=Connection::open_with_flags(&path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+        db.busy_timeout(std::time::Duration::from_millis(75))?;
+        let (n,bound):(i64,String)=db.query_row("SELECT count(*), min(project) FROM binding",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        ensure!(n==1&&bound==project.to_string(),"snapshot catalog belongs to another research");
+        root.verify()?;
+        Ok(Self{root,db,project})
+    }
+    pub fn version(&self,id:Uuid)->Result<SnapshotVersion>{self.root.verify()?;catalog_version(&self.db,self.project,id)}
+    pub fn recent(&self,limit:usize)->Result<Vec<SnapshotSummary>>{self.root.verify()?;catalog_recent(&self.db,self.project,limit)}
+    pub fn restore_operations(&self)->Result<Vec<RestoreOperation>>{self.root.verify()?;catalog_restore_operations(&self.db)}
+}
+pub fn prepare_snapshot_catalog(root:&Path,lease:&WorkspaceLease)->Result<()>{
+    if fs::symlink_metadata(root).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound){
+        check_ancestors(root.parent().context("snapshot parent unavailable")?)?;
+        lease.check_snapshot_storage(root)?;
+        secure_dir_create(root)?;
+    }
+    lease.check_snapshot_storage(root)?;PrivateRoot::open(root)?.verify()
+}
+pub fn open_native_backend(root:&Path,lease:&WorkspaceLease)->Result<NativeSnapshotBackend>{
+    prepare_snapshot_catalog(root,lease)?;
+    let root_guard=PrivateRoot::open(root)?;
+    let payload=root.join("native");
+    if fs::symlink_metadata(&payload).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound){secure_dir_create(&payload)?;}
+    root_guard.verify()?;lease.check_snapshot_storage(&payload)?;
+    NativeSnapshotBackend::open(&payload)
 }
 impl SnapshotStore<NativeSnapshotBackend>{
-    /// Existing private parent, e.g. the research control directory, and a
-    /// new fixed child outside the reviewed workspace/literature roots.
     pub fn open_native(root:&Path,lease:&WorkspaceLease)->Result<Self>{
-        if fs::symlink_metadata(root).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound){
-            check_ancestors(root.parent().context("snapshot parent unavailable")?)?;
-            lease.check_snapshot_storage(root)?;
-            secure_dir_create(root)?;
-        }
-        lease.check_snapshot_storage(root)?;
-        let root_guard=PrivateRoot::open(root)?;
-        let payload=root.join("native");
-        if fs::symlink_metadata(&payload).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound){secure_dir_create(&payload)?;}
-        root_guard.verify()?;Self::open(root,lease,NativeSnapshotBackend::open(&payload)?)
+        Self::open(root,lease,open_native_backend(root,lease)?)
     }
 }
 impl<B:SnapshotBackend> SnapshotStore<B>{
@@ -479,29 +563,40 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
         let db=Connection::open(&db_path)?;
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS binding(project TEXT PRIMARY KEY NOT NULL);
-            CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, project TEXT NOT NULL, manifest BLOB NOT NULL, digest TEXT NOT NULL, backend TEXT NOT NULL, handle TEXT NOT NULL, created_ms INTEGER NOT NULL, files INTEGER NOT NULL, directories INTEGER NOT NULL, bytes INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, project TEXT NOT NULL, manifest BLOB NOT NULL, digest TEXT NOT NULL, backend TEXT NOT NULL, handle TEXT NOT NULL, created_ms INTEGER NOT NULL, files INTEGER NOT NULL, directories INTEGER NOT NULL, bytes INTEGER NOT NULL, origin BLOB, known_matcher INTEGER);
             CREATE TABLE IF NOT EXISTS restores(id TEXT PRIMARY KEY, target TEXT NOT NULL, recovery TEXT NOT NULL, state TEXT NOT NULL);")?;
+        if !has_version_column(&db,"origin")?{db.execute("ALTER TABLE versions ADD COLUMN origin BLOB",[])?;}
+        if !has_version_column(&db,"known_matcher")?{db.execute("ALTER TABLE versions ADD COLUMN known_matcher INTEGER",[])?;}
         let project=lease.project_id();
         db.execute("INSERT INTO binding(project) SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM binding)",[project.to_string()])?;
         let (n,bound):(i64,String)=db.query_row("SELECT count(*), min(project) FROM binding",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         ensure!(n==1&&bound==project.to_string(),"snapshot catalog belongs to another research");
         root.verify()?;
-        Ok(Self{root,db,_lock:lock,backend,project,identity:Uuid::new_v4(),matcher:None})
+        Ok(Self{root,db,_lock:lock,backend,project,identity:Uuid::new_v4(),matcher:None,policy:None,origin:SnapshotOrigin::Manual})
     }
     pub fn set_secret_matcher(&mut self,matcher:Arc<SecretMatcher>){self.matcher=Some(matcher);}
+    pub fn set_content_guard(&mut self,policy:Arc<dyn SnapshotContentPolicy>){self.policy=Some(policy);}
+    pub fn set_origin(&mut self,origin:SnapshotOrigin){self.origin=origin;}
     fn check(&self,lease:&WorkspaceLease,g:&dyn Fn()->bool)->Result<()>{
-        current(g)?;ensure!(lease.project_id()==self.project,"snapshot research scope changed");
+        current(g)?;if let Some(p)=&self.policy{p.check_current()?;}
+        ensure!(lease.project_id()==self.project,"snapshot research scope changed");
         self.root.verify()?;lease.check_snapshot_storage(&self.root.path)?;
         if let Some(path)=self.backend.private_storage_path(){lease.check_snapshot_storage(path)?;}Ok(())
     }
     fn save(&mut self,lease:&WorkspaceLease,scope:SnapshotScope,g:&dyn Fn()->bool)->Result<SnapshotVersion>{
         self.check(lease,g)?;
+        ensure!(match &self.origin{
+            SnapshotOrigin::AgentMutation{task_id,..}|SnapshotOrigin::AgentRun{task_id}=>task_id.is_none_or(|id|!id.is_nil()),
+            SnapshotOrigin::RestoreSafety{snapshot_id}=>!snapshot_id.is_nil(),SnapshotOrigin::Manual=>true,
+        },"invalid snapshot origin");
         let temp=tempfile::Builder::new().prefix(".capture-").tempdir_in(&self.root.path)?;
         let dir=temp.path().join("tree");secure_dir_create(&dir)?;
-        let manifest=snapshot_stage(lease,scope,&dir,self.matcher.as_deref(),g)?;
+        let manifest=snapshot_stage(lease,scope,&dir,self.matcher.as_deref(),self.policy.as_deref(),g)?;
         self.check(lease,g)?;
         let digest=manifest_digest(&manifest)?;
-        let handle=self.backend.save(&manifest,&dir,g)?;
+        let policy=self.policy.as_ref();
+        let guarded=||g()&&policy.is_none_or(|p|p.check_current().is_ok());
+        let handle=self.backend.save(&manifest,&dir,&guarded)?;
         ensure!(!handle.is_empty()&&handle.len()<=MAX_HANDLE&&!handle.chars().any(char::is_control),"invalid snapshot pin");
         self.check(lease,g)?;
         let backend=self.backend.backend_id().to_owned();let id=manifest.snapshot_id.to_string();
@@ -509,8 +604,10 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
         let created=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis().min(i64::MAX as u128) as i64;
         let (mut files,mut dirs,mut size)=(0i64,0i64,0i64);
         for e in &manifest.entries {match &e.kind{SnapshotEntryKind::File{bytes,..}=>{files+=1;size+=*bytes as i64},SnapshotEntryKind::Directory=>dirs+=1,_=>{}}}
-        self.db.execute("INSERT INTO versions(id,project,manifest,digest,backend,handle,created_ms,files,directories,bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![id,self.project.to_string(),bytes,digest,backend,handle,created,files,dirs,size])?;
+        let origin=serde_json::to_vec(&self.origin)?;
+        let known_matcher=self.matcher.is_some()||self.policy.as_ref().is_some_and(|v|v.has_known_matcher());
+        self.db.execute("INSERT INTO versions(id,project,manifest,digest,backend,handle,created_ms,files,directories,bytes,origin,known_matcher) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![id,self.project.to_string(),bytes,digest,backend,handle,created,files,dirs,size,origin,known_matcher])?;
         Ok(SnapshotVersion{manifest,manifest_sha256:digest,backend,handle})
     }
     pub fn capture(&mut self,lease:&WorkspaceLease,g:&dyn Fn()->bool)->Result<SnapshotVersion>{self.save(lease,SnapshotScope::EntireWorkspace,g)}
@@ -519,33 +616,15 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
         ensure!(!selected.is_empty()&&selected.len()<=MAX_ENTRIES&&selected.iter().all(|p|snapshot_path_allowed(p)),"invalid snapshot selection");
         self.save(lease,SnapshotScope::Paths(selected.into_iter().collect()),g)
     }
-    pub fn version(&self,id:Uuid)->Result<SnapshotVersion>{
-        self.root.verify()?;
-        let (blob,digest,backend,handle):(Vec<u8>,String,String,String)=self.db.query_row(
-            "SELECT manifest,digest,backend,handle FROM versions WHERE id=?1 AND project=?2 AND length(manifest)<=?3",
-            params![id.to_string(),self.project.to_string(),MAX_MANIFEST as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-        let manifest:SnapshotManifest=serde_json::from_slice(&blob)?;
-        ensure!(manifest.snapshot_id==id&&manifest.project_id==self.project&&manifest_digest(&manifest)?==digest,"snapshot catalog integrity failure");
-        Ok(SnapshotVersion{manifest,manifest_sha256:digest,backend,handle})
-    }
+    pub fn version(&self,id:Uuid)->Result<SnapshotVersion>{self.root.verify()?;catalog_version(&self.db,self.project,id)}
     pub fn versions(&self,after:Option<Uuid>,limit:usize)->Result<Vec<Uuid>>{
         self.root.verify()?;ensure!((1..=256).contains(&limit),"invalid snapshot page");
         let mut stmt=self.db.prepare("SELECT id FROM versions WHERE project=?1 AND id>?2 ORDER BY id LIMIT ?3")?;
         let rows=stmt.query_map(params![self.project.to_string(),after.map(|v|v.to_string()).unwrap_or_default(),limit as i64],|r|r.get::<_,String>(0))?;
         rows.map(|r|Ok(Uuid::parse_str(&r?)?)).collect()
     }
-    pub fn recent(&self,limit:usize)->Result<Vec<SnapshotSummary>>{
-        self.root.verify()?;ensure!((1..=256).contains(&limit),"invalid snapshot page");
-        let mut stmt=self.db.prepare("SELECT id,created_ms,files,directories,bytes,backend FROM versions WHERE project=?1 ORDER BY created_ms DESC,id DESC LIMIT ?2")?;
-        let rows=stmt.query_map(params![self.project.to_string(),limit as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?)))?;
-        rows.map(|row|{let (id,created_ms,files,directories,bytes,backend)=row?;Ok(SnapshotSummary{snapshot_id:Uuid::parse_str(&id)?,created_ms,files,directories,bytes,backend})}).collect()
-    }
-    pub fn restore_operations(&self)->Result<Vec<RestoreOperation>>{
-        self.root.verify()?;
-        let mut stmt=self.db.prepare("SELECT id,target,recovery,state FROM restores ORDER BY rowid DESC LIMIT 256")?;
-        let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
-        rows.map(|r|{let (id,t,rec,state)=r?;Ok(RestoreOperation{operation_id:Uuid::parse_str(&id)?,restored_snapshot:Uuid::parse_str(&t)?,recovery_snapshot:Uuid::parse_str(&rec)?,state})}).collect()
-    }
+    pub fn recent(&self,limit:usize)->Result<Vec<SnapshotSummary>>{self.root.verify()?;catalog_recent(&self.db,self.project,limit)}
+    pub fn restore_operations(&self)->Result<Vec<RestoreOperation>>{self.root.verify()?;catalog_restore_operations(&self.db)}
     fn live(&self,lease:&WorkspaceLease,path:&str,g:&dyn Fn()->bool)->Result<SnapshotEntryKind>{
         let (mut found,_)=observe(lease,path,g)?;
         if let SnapshotEntryKind::File{bytes,sha256}=&mut found{
@@ -584,10 +663,19 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
             if &before==*after{continue}
             let supported=match (&before,*after){
                 (SnapshotEntryKind::Missing,SnapshotEntryKind::Directory)=>true,
-                (SnapshotEntryKind::Missing,SnapshotEntryKind::File{bytes,..})=>*bytes<=MAX_WRITE_BYTES as u64,
-                (SnapshotEntryKind::File{bytes:a,..},SnapshotEntryKind::File{bytes:b,..})=>*a<=MAX_FILE_BYTES&&*b<=MAX_WRITE_BYTES as u64,
-                (SnapshotEntryKind::File{bytes,..},SnapshotEntryKind::Missing)=>*bytes<=MAX_FILE_BYTES,
-                (SnapshotEntryKind::Missing,SnapshotEntryKind::DependencyLink{link})=>cfg!(target_os="linux")&&link.target_path.is_some()&&link.issue.is_none(),
+                (SnapshotEntryKind::Missing,SnapshotEntryKind::File{bytes,..})=>*bytes<=MAX_ARCHIVE_FILE_BYTES,
+                (SnapshotEntryKind::File{bytes:a,..},SnapshotEntryKind::File{bytes:b,..})=>*a<=MAX_ARCHIVE_FILE_BYTES&&*b<=MAX_ARCHIVE_FILE_BYTES,
+                (SnapshotEntryKind::File{bytes,..},SnapshotEntryKind::Missing)=>*bytes<=MAX_ARCHIVE_FILE_BYTES,
+                (SnapshotEntryKind::Missing,SnapshotEntryKind::DependencyLink{link})=>{
+                    if !cfg!(target_os="linux")||link.issue.is_some(){false}
+                    else if let Some(target)=&link.target_path{
+                        let current=self.live(lease,target,g)?;
+                        matches!(current,SnapshotEntryKind::Directory|SnapshotEntryKind::File{..})||
+                            (current==SnapshotEntryKind::Missing&&map.get(target.as_str()).is_some_and(|k|
+                                matches!(k,SnapshotEntryKind::Directory|SnapshotEntryKind::File{..}))&&
+                                paths.iter().any(|p|is_below(target,p.as_str())))
+                    }else{false}
+                },
                 _=>false,
             };
             if !supported{unsupported.push(path.to_owned());}
@@ -607,13 +695,26 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
         let v=self.version(preview.snapshot)?;
         let temp=tempfile::Builder::new().prefix(".restore-").tempdir_in(&self.root.path)?;
         let stage=temp.path().join("tree");
-        self.backend.materialize(&v,&stage,g)?;
+        let policy=self.policy.as_ref();
+        let guarded=||g()&&policy.is_none_or(|p|p.check_current().is_ok());
+        self.backend.materialize(&v,&stage,&guarded)?;
         verify_materialized_tree(&v.manifest,&stage,g)?;
+        for c in &preview.current{
+            if let SnapshotEntryKind::File{bytes,sha256}=&c.after{
+                let filter=FilteredWriter{dest:std::io::sink(),matcher:self.matcher.as_deref(),policy:self.policy.as_deref(),tail:Zeroizing::new(Vec::new())};
+                let (n,sha)=hash_copy(read_file(&stage.join(&c.path))?,filter,*bytes,g)?;
+                ensure!(n==*bytes&&sha==*sha256,"snapshot materialized content changed");
+            }
+        }
+        self.check(lease,g)?;
         let paths:Vec<_>=preview.current.iter().map(|c|RelativePath::new(&c.path)).collect::<Result<_>>()?;
         // Verify every current value before storing recovery, and prove the
         // captured recovery state matches exactly what owner reviewed.
         for c in &preview.current{ensure!(self.live(lease,&c.path,g)?==c.before,"workspace changed after restore preview")}
-        let recovery=self.capture_paths(lease,&paths,g)?;
+        let original_origin=std::mem::replace(&mut self.origin,SnapshotOrigin::RestoreSafety{snapshot_id:preview.snapshot});
+        let recovery=self.capture_paths(lease,&paths,g);
+        self.origin=original_origin;
+        let recovery=recovery?;
         let recover:BTreeMap<_,_>=recovery.manifest.entries.iter().map(|e|(e.path.as_str(),&e.kind)).collect();
         for c in &preview.current{ensure!(recover.get(c.path.as_str())==Some(&&c.before),"pre-restore snapshot changed");}
         let op=Uuid::new_v4();
@@ -624,22 +725,20 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
             self.check(lease,g)?;
             ensure!(self.live(lease,&c.path,g)?==c.before,"workspace changed during restore");
             let p=RelativePath::new(&c.path)?;
+            let guarded=||g()&&self.policy.as_ref().is_none_or(|p|p.check_current().is_ok());
             match (&c.before,&c.after){
                 (SnapshotEntryKind::Missing,SnapshotEntryKind::Directory)=>{
-                    let r=lease.review_create_dir(&p)?;lease.apply_create_dir_guarded(r,true,g)?;
+                    let r=lease.review_create_dir(&p)?;lease.apply_create_dir_guarded(r,true,&guarded)?;
                 }
                 (SnapshotEntryKind::File{sha256,..},SnapshotEntryKind::Missing)=>{
-                    let r=lease.review_delete(&p,sha256)?;lease.apply_delete_guarded(r,true,g)?;
+                    lease.apply_snapshot_file(&p,WriteExpectation::Sha256(sha256.clone()),None,&guarded)?;
                 }
-                (SnapshotEntryKind::Missing,SnapshotEntryKind::DependencyLink{link})=>lease.restore_snapshot_link(link,g)?,
+                (SnapshotEntryKind::Missing,SnapshotEntryKind::DependencyLink{link})=>lease.restore_snapshot_link(link,&guarded)?,
                 (before,SnapshotEntryKind::File{bytes,sha256})=>{
-                    ensure!(*bytes<=MAX_WRITE_BYTES as u64,"snapshot file too large for guarded restore");
-                    let f=read_file(&stage.join(&c.path))?;
-                    let mut data=Vec::with_capacity(*bytes as usize);f.take(*bytes+1).read_to_end(&mut data)?;
-                    ensure!(data.len() as u64==*bytes&&format!("{:x}",Sha256::digest(&data))==*sha256,"restore payload changed");
+                    let mut f=read_file(&stage.join(&c.path))?;
                     let expected=match before{SnapshotEntryKind::Missing=>WriteExpectation::Missing,
                         SnapshotEntryKind::File{sha256,..}=>WriteExpectation::Sha256(sha256.clone()),_=>bail!("unsupported restore kind")};
-                    let r=lease.review_write(&p,expected,data)?;lease.apply_write_guarded(r,true,g)?;
+                    lease.apply_snapshot_file(&p,expected,Some(SnapshotFileSource{reader:&mut f,bytes:*bytes,sha256}),&guarded)?;
                 }
                 _=>bail!("unsupported restore kind")
             }
@@ -743,4 +842,63 @@ mod tests{
         assert_eq!(store.recent(10)?.len(),1);
         Ok(())
     }
+    #[test]
+    fn stream_owner_restore_large_file_preserves_recovery_and_agent_limits()->Result<()>{
+        let f=fixture()?;let path=f.workspace.join("large.bin");
+        fn fill(path:&Path,len:u64,byte:u8)->Result<String>{
+            let mut file=File::create(path)?;let chunk=[byte;64*1024];let mut remaining=len;let mut hash=Sha256::new();
+            while remaining>0{let n=remaining.min(chunk.len() as u64) as usize;file.write_all(&chunk[..n])?;hash.update(&chunk[..n]);remaining-=n as u64;}
+            file.sync_all()?;Ok(format!("{:x}",hash.finalize()))
+        }
+        let original_size=18*1024*1024+11;let old_hash=fill(&path,original_size,0x31)?;
+        let mut store=SnapshotStore::open_native(&f.root,&f.lease)?;
+        let task=Uuid::new_v4();store.set_origin(SnapshotOrigin::AgentRun{task_id:Some(task)});
+        let v=store.capture_paths(&f.lease,&[p("large.bin")],&||true)?;
+        let reader=SnapshotHistory::open(&f.root,f.lease.project_id())?;
+        let summary=reader.recent(10)?;assert_eq!(summary[0].origin,Some(SnapshotOrigin::AgentRun{task_id:Some(task)}));
+        assert_eq!(summary[0].known_matcher,Some(false));
+        assert!(SnapshotHistory::open(&f.root,Uuid::new_v4()).is_err());
+        let new_size=64*1024*1024+1;let new_hash=fill(&path,new_size,0x32)?;
+        // Ordinary Agent read remains limited; owner capture/rollback is separate.
+        assert!(f.lease.read(&p("large.bin"),0,1).is_err());
+        let review=store.preview_restore(&f.lease,v.manifest.snapshot_id,&[p("large.bin")],&||true)?;
+        assert!(review.unsupported().is_empty());
+        let receipt=store.apply_restore(&f.lease,review,true,&||true)?;
+        let fetched=f.lease.archive_stream(&p("large.bin"),&mut std::io::sink(),&||true)?;
+        assert_eq!(fetched.total_bytes,original_size);assert_eq!(fetched.sha256,old_hash);
+        let review=store.preview_restore(&f.lease,receipt.recovery_snapshot,&[p("large.bin")],&||true)?;
+        assert!(review.unsupported().is_empty());store.apply_restore(&f.lease,review,true,&||true)?;
+        let fetched=f.lease.archive_stream(&p("large.bin"),&mut std::io::sink(),&||true)?;
+        assert_eq!(fetched.total_bytes,new_size);assert_eq!(fetched.sha256,new_hash);
+        assert!(reader.restore_operations()?.iter().all(|o|o.state=="complete"));
+        Ok(())
+    }
+    #[test]
+    fn stale_content_policy_refuses_publication_and_restore()->Result<()>{
+        use std::sync::atomic::{AtomicBool,Ordering};
+        struct Policy(AtomicBool);
+        impl SnapshotContentPolicy for Policy{
+            fn check_current(&self)->Result<()>{ensure!(self.0.load(Ordering::Acquire),"stale");Ok(())}
+            fn check_chunk(&self,bytes:&[u8])->Result<()>{ensure!(!bytes.windows(4).any(|s|s==b"STOP"),"blocked");Ok(())}
+            fn overlap_bytes(&self)->usize{4}
+            fn has_known_matcher(&self)->bool{true}
+        }
+        let f=fixture()?;
+        fs::write(f.workspace.join("a"),b"STOP was previously allowed")?;
+        let mut store=SnapshotStore::open_native(&f.root,&f.lease)?;
+        let v=store.capture_paths(&f.lease,&[p("a")],&||true)?;
+        let policy=Arc::new(Policy(AtomicBool::new(true)));
+        store.set_content_guard(policy.clone());
+        fs::write(f.workspace.join("a"),b"new safe")?;
+        let review=store.preview_restore(&f.lease,v.manifest.snapshot_id,&[p("a")],&||true)?;
+        assert!(store.apply_restore(&f.lease,review,true,&||true).is_err());
+        assert_eq!(fs::read(f.workspace.join("a"))?,b"new safe");
+        assert!(store.restore_operations()?.is_empty());
+        let v=store.capture_paths(&f.lease,&[p("a")],&||true)?;
+        assert_eq!(store.recent(10)?.into_iter().find(|s|s.snapshot_id==v.manifest.snapshot_id).unwrap().known_matcher,Some(true));
+        policy.0.store(false,Ordering::Release);
+        assert!(store.capture_paths(&f.lease,&[p("a")],&||true).is_err());
+        Ok(())
+    }
+
 }
