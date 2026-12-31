@@ -328,7 +328,7 @@ fn legacy_v1_root_tmp_is_verified_not_restored_and_nested_tmp_survives(){
     let mut pin=published.snapshot;
     pin.manifest_sha256=format!("{:x}",Sha256::digest(&bytes));
     let manifest_path=format!("/litshop-workspaces-v1/{id}/revisions/{}/manifest.json",pin.revision_id);
-    server.state.lock().unwrap().files.insert(manifest_path,(bytes,""old-v1"".into()));
+    server.state.lock().unwrap().files.insert(manifest_path,(bytes,r#""old-v1""#.into()));
     let restored=client.stage_workspace_restore(&pin,true).unwrap().retain(true).unwrap();
     assert!(restored.join("tmp").is_dir());
     assert!(fs::read_dir(restored.join("tmp")).unwrap().next().is_none());
