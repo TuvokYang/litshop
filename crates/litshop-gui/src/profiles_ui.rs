@@ -21,6 +21,7 @@ pub struct Profiles {
     config: Config,
     error: Option<String>,
     target: Entity<InputState>,
+    target_picked: Option<PickedLibraryPath>,
     _target_subscription: gpui::Subscription,
     active: bool,
     review: Option<LibraryTransferReview>,
@@ -30,6 +31,27 @@ pub struct Profiles {
     // and external-session UI if needed, but never let it reopen or mutate
     // the old library after the selected location became authoritative.
     superseded: Option<PathBuf>,
+}
+/// A native picker supplies the exact selected path, independently of its
+/// human-facing spelling. In particular, do not derive a Windows verbatim
+/// path's authority from the displayed DOS or UNC text.
+struct PickedLibraryPath {
+    shown: String,
+    exact: PathBuf,
+}
+impl PickedLibraryPath {
+    fn new(exact: PathBuf) -> Result<Self> {
+        let shown=crate::path_display::visible_text(exact.to_str().context("Target location cannot be represented as text")?);
+        Ok(Self{shown,exact})
+    }
+    fn resolve(picked:Option<&Self>, input:&str)->PathBuf{
+        picked.filter(|p|p.shown==input).map(|p|p.exact.clone()).unwrap_or_else(||PathBuf::from(input))
+    }
+    fn changed(picked:&mut Option<Self>,input:&str){
+        // Once manually edited, even retyping the old visible spelling is
+        // an explicit path rather than resurrection of the prior picker.
+        if picked.as_ref().is_some_and(|p|p.shown!=input){*picked=None;}
+    }
 }
 fn ordinary(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
@@ -166,6 +188,10 @@ impl Profiles {
             input,
             window,
             |this, _, event: &gpui_component::input::InputEvent, window, cx| {
+                if matches!(event,gpui_component::input::InputEvent::Change){
+                    let input=this.profiles.target.read(cx).value().to_string();
+                    PickedLibraryPath::changed(&mut this.profiles.target_picked,&input);
+                }
                 if matches!(event, gpui_component::input::InputEvent::PressEnter { .. })
                     && this.profiles.show
                     && !this.profiles.active
@@ -196,6 +222,7 @@ impl Profiles {
             false,
         );
         if self.review.is_none() {
+            self.target_picked=None;
             self.target.update(cx, |state, cx| state.set_value(String::new(), window, cx));
             self.last_report = None;
             self.notice = None;
@@ -217,6 +244,7 @@ impl Profiles {
             config,
             error,
             target,
+            target_picked:None,
             _target_subscription: target_subscription,
             active: false,
             review: None,
@@ -278,6 +306,7 @@ struct StartupLibraryRecovery {
     original_error: String,
     error: Option<String>,
     input: Entity<InputState>,
+    picked: Option<PickedLibraryPath>,
     startup: Option<PathBuf>,
     busy: bool,
 }
@@ -287,7 +316,7 @@ impl StartupLibraryRecovery {
             return;
         }
         let input = self.input.read(cx).value().to_string();
-        let path = PathBuf::from(input);
+        let path=PickedLibraryPath::resolve(self.picked.as_ref(),&input);
         if !path.is_absolute() {
             self.error = Some(crate::i18n::text("library.recovery.absolute").into());
             cx.notify();
@@ -337,9 +366,14 @@ impl gpui::Render for StartupLibraryRecovery {
                         if let Err(error) = crate::file_picker::request(request, window, cx, |this, result, window, cx| {
                             match result {
                                 Ok(Some(paths)) if paths.len()==1 => {
-                                    match paths[0].to_str() {
-                                        Some(text) => {this.input.update(cx, |input,cx| input.set_value(crate::path_display::visible_text(text),window,cx)); this.error=None;}
-                                        None => this.error=Some(crate::i18n::text("library.recovery.absolute").into()),
+                                    match PickedLibraryPath::new(paths[0].clone()) {
+                                        Ok(picked) => {
+                                            let shown=picked.shown.clone();
+                                            this.picked=Some(picked);
+                                            this.input.update(cx, |input,cx| input.set_value(shown,window,cx));
+                                            this.error=None;
+                                        }
+                                        Err(_) => this.error=Some(crate::i18n::text("library.recovery.absolute").into()),
                                     }
                                 }
                                 Ok(_) => {}
@@ -369,7 +403,13 @@ pub(super) fn open_library_recovery_window(error: String, startup: Option<PathBu
     },move|window,cx|{
         let view=cx.new(|cx|{
             let input=cx.new(|cx|InputState::new(window,cx).placeholder(crate::i18n::text("library.transfer.path")));
-            StartupLibraryRecovery{original_error:error,error:None,input,startup,busy:false}
+            cx.subscribe(&input,|this:&mut StartupLibraryRecovery,_,event,cx|{
+                if matches!(event,gpui_component::input::InputEvent::Change){
+                    let input=this.input.read(cx).value().to_string();
+                    PickedLibraryPath::changed(&mut this.picked,&input);
+                }
+            }).detach();
+            StartupLibraryRecovery{original_error:error,error:None,input,picked:None,startup,busy:false}
         });
         cx.new(|cx|crate::native_theme::root(view,window,cx))
     })?;
@@ -433,8 +473,10 @@ impl Workbench {
                 // that authorizes a transfer or saves the default.
                 anyhow::ensure!(this.profiles.show && !this.desktop.close_operation_for_review,
                     "Library location dialog closed");
-                let text = crate::path_display::visible_text(path.to_str().context("Target location cannot be represented as text")?);
-                this.profiles.target.update(cx, |state, cx| state.set_value(text, window, cx));
+                let picked=PickedLibraryPath::new(path)?;
+                let shown=picked.shown.clone();
+                this.profiles.target_picked=Some(picked);
+                this.profiles.target.update(cx, |state, cx| state.set_value(shown, window, cx));
                 Ok(())
             },
         )
@@ -455,7 +497,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let entered = PathBuf::from(self.profiles.target.read(cx).value().to_string());
+        let input=self.profiles.target.read(cx).value().to_string();
+        let entered=PickedLibraryPath::resolve(self.profiles.target_picked.as_ref(),&input);
         self.begin_library_transfer_to(entered, window, cx)
     }
     fn begin_library_transfer_to(
@@ -785,6 +828,26 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_picker_path_is_used_only_until_visible_input_is_edited(){
+        // Literal Windows witnesses exercise the authority boundary on
+        // every test platform; path_display tests separately verify the
+        // actual DOS/UNC display transformation.
+        for (exact,shown) in [
+            (r"\\?\C:\Documents\litshop",r"C:\Documents\litshop"),
+            (r"\\?\UNC\server\share\litshop",r"\\server\share\litshop"),
+        ]{
+            let exact=PathBuf::from(exact);
+            let mut picked=Some(PickedLibraryPath{shown:shown.into(),exact:exact.clone()});
+            PickedLibraryPath::changed(&mut picked,shown);
+            assert_eq!(PickedLibraryPath::resolve(picked.as_ref(),shown),exact);
+            let different=format!("{shown}-manual");
+            assert_eq!(PickedLibraryPath::resolve(picked.as_ref(),&different),PathBuf::from(&different));
+            PickedLibraryPath::changed(&mut picked,&different);
+            assert!(picked.is_none());
+            assert_eq!(PickedLibraryPath::resolve(picked.as_ref(),shown),PathBuf::from(shown));
+        }
+    }
     #[test]
     fn preferred_is_saved_only_by_explicit_persistence_and_invalid_config_preserved() -> Result<()>
     {

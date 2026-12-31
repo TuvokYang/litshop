@@ -9259,6 +9259,8 @@
     "compact": "待补全",
     "full": "导入完成，索引待补全：{warnings} 条警告。新增 {imported}，跳过 {skipped}。报告：{path}"
   },
+  "package.dialog.zotero-report-unverified": {"compact":"报告待核查","full":"导入完成：新增 {imported}，跳过 {skipped}。转换报告未能确认保存，已导入的文献保留，请勿重复导入。"},
+  "package.dialog.zotero-index-report-unverified": {"compact":"待核查","full":"导入完成，索引待补全：{warnings} 条警告。新增 {imported}，跳过 {skipped}。转换报告未能确认保存，请勿重复导入。"},
   "package.dialog.zotero-finished": {
     "compact": "完成",
     "full": "新增 {imported}，跳过 {skipped}。报告：{path}"
@@ -11147,6 +11149,7 @@
   "study.graph.inactive-history": {"compact": "历史范围未启用，需重新审查授权。", "full": "历史范围未启用，需重新审查授权。"},
   "study.graph.include": {"compact": "加入图", "full": "加入图"},
   "study.graph.inspect": {"compact": "读取", "full": "读取"},
+  "study.graph.requires-role-rebind": {"compact":"需重新绑定","full":"该历史版本仅供查看。请重新绑定角色并审查新图版本后固定。"},
   "study.graph.invalid-version": {"compact": "此版本不存在、不属于当前研究代或不可验证。", "full": "此版本不存在、不属于当前研究代或不可验证。"},
   "study.graph.latest-version": {"compact": "已保存的最新版本", "full": "已保存的最新版本"},
   "study.graph.link": {"compact": "连接", "full": "连接"},

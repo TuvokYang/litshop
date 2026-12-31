@@ -9259,6 +9259,8 @@
     "compact": "Pending",
     "full": "Imported {imported}, skipped {skipped}. Indexing incomplete: {warnings} warnings. Report: {path}"
   },
+  "package.dialog.zotero-report-unverified": {"compact":"Report unverified","full":"Import complete: {imported} added, {skipped} skipped. The conversion report could not be verified as saved; imported literature is retained. Do not import again."},
+  "package.dialog.zotero-index-report-unverified": {"compact":"Review","full":"Import complete; indexing deferred: {warnings} warnings. {imported} added, {skipped} skipped. The conversion report could not be verified as saved. Do not import again."},
   "package.dialog.zotero-finished": {
     "compact": "Complete",
     "full": "Imported {imported}, skipped {skipped}. Report: {path}"
@@ -11147,6 +11149,7 @@
   "study.graph.inactive-history": {"compact": "Historical scope inactive; new owner review required.", "full": "Historical scope inactive; new owner review required."},
   "study.graph.include": {"compact": "Include task", "full": "Include task"},
   "study.graph.inspect": {"compact": "Inspect", "full": "Inspect"},
+  "study.graph.requires-role-rebind": {"compact":"Rebind required","full":"This historical version is read-only. Rebind roles and review a new graph revision before pinning."},
   "study.graph.invalid-version": {"compact": "Version missing, belongs to an older generation, or cannot be verified.", "full": "Version missing, belongs to an older generation, or cannot be verified."},
   "study.graph.latest-version": {"compact": "Latest saved revision", "full": "Latest saved revision"},
   "study.graph.link": {"compact": "Link", "full": "Link"},

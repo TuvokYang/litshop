@@ -29,6 +29,7 @@ export async function showNativeGraphConfiguration(client:NativeResearchAgentCli
  const tab=await vscode.window.showQuickPick(options,{title:t('研究图','Research graph')});if(!live()||!tab)return;
  let action:GraphAction|undefined;
  if(tab.key==='scope'){
+  if(!view.schedulerAvailable){const p=state?.policy;void vscode.window.showInformationMessage(t('范围记录（只读）','Scope record (read only)'),{modal:true,detail:[scopeState,...(p?.coordinator?[label(p.coordinator,zh),...p.children.map(c=>label(c,zh)),[p.topology?t('拓扑','Topology'):'',p.taskRules?t('任务规则','Task rules'):'',p.roleTemplate?t('角色提示','Role prompt'):''].filter(Boolean).join(' / '),t('固定任务上限 ','Maximum pins ')+p.maxPins]:[])].join('\n')});return}
   const select=await vscode.window.showQuickPick([{label:t('配置范围','Configure scope'),key:'set'},...(state?.policy?[{label:t('撤销范围','Revoke scope'),key:'revoke'}]:[])],{title:t('范围','Scope')+' · '+scopeState});if(!select||!live())return;
   if(select.key==='revoke'&&state)action={case:'revokeScope',value:{expectedScopeRevision:state.revision}};
   else if(select.key==='set'){
@@ -43,15 +44,15 @@ export async function showNativeGraphConfiguration(client:NativeResearchAgentCli
    const rows=view.proposals.map(p=>({label:t('来源轮次 ','Turn ')+p.sourceTurn+' · v'+p.baseRevision,description:p.state===State.PENDING?t('待审','Pending'):p.state===State.REJECTED?t('已拒绝','Rejected'):p.state===State.APPLIED?t('已应用','Applied'):t('图已提交；待固定 v','Graph committed; pins pending v')+p.appliedGraphRevision,proposal:p}));
    const choice=await vscode.window.showQuickPick([...rows,...(view.nextProposalAfter?[{label:t('下一页','Next page'),proposal:undefined}]:[])],{title:t('提案','Proposals')});if(!choice||!live())return;
    if(!choice.proposal){view=await client.graphView(view.nextProposalAfter);continue}const p=choice.proposal;
-   if(p.state!==State.PENDING){void vscode.window.showInformationMessage(choice.label,{modal:true,detail:proposalText(view,p,zh)});return}
+   if(p.state!==State.PENDING||!view.schedulerAvailable){void vscode.window.showInformationMessage(choice.label,{modal:true,detail:proposalText(view,p,zh)});return}
    const available=p.projectGeneration===view.scope?.projectGeneration&&p.edits.every(e=>view.taskLabels.some(l=>l.taskId===e.taskId&&l.title)&&(!e.targetTaskId||view.taskLabels.some(l=>l.taskId===e.targetTaskId&&l.title)))&&p.pins.every(x=>view.taskLabels.some(l=>l.taskId===x.taskId&&l.title));
    const decision=await vscode.window.showQuickPick([...(available?[{label:t('审核并应用','Review and apply'),apply:true}]:[]),{label:t('审核并拒绝','Review and reject'),apply:false}],{title:choice.label});if(!decision||!live())return;action={case:'proposalDecision',value:{proposalId:p.proposalId,expectedProposalRevision:p.revision,apply:decision.apply}};break;
   }
  }else{
   if(view.latestRevision===0n){void vscode.window.showInformationMessage(t('尚无可固定图版本。','No registered graph version.'));return}
   const revision=await vscode.window.showInputBox({title:t('明确选择图版本','Select exact graph revision'),prompt:t('当前最新仅供参考：v','Latest for reference only: v')+view.latestRevision,validateInput:v=>/^[1-9][0-9]{0,19}$/.test(v)&&BigInt(v)<=view.latestRevision?undefined:t('输入存在的版本号','Enter an existing revision')});if(!revision||!live())return;
-  view=await client.graphView(0n,0,BigInt(revision));if(!live()||!view.graph)return;const g=view.graph;if(g.requiresRoleRebind){void vscode.window.showWarningMessage(t('此图需要重新绑定角色，禁止固定。','This graph requires role rebinding and cannot be pinned.'));return}
-  const tasks=await vscode.window.showQuickPick(g.tasks.filter(x=>x.pending&&x.taskRevision>0n).map(x=>({label:x.title,description:role(x.role,zh)+(x.savedGraphRevision?' · v'+x.savedGraphRevision:''),task:x})),{canPickMany:true,title:t('固定到待执行任务 · v','Pin pending tasks · v')+g.revision});if(!tasks?.length||tasks.length>32||!live())return;
+  view=await client.graphView(0n,0,BigInt(revision));if(!live()||!view.graph)return;const g=view.graph;if(g.requiresRoleRebind||g.projectGeneration!==view.scope?.projectGeneration||!view.schedulerAvailable){const items=g.tasks.map(x=>x.title+' · '+role(x.role,zh)+': '+x.inputs.map(p=>p.id).join(', ')+' → '+x.outputs.map(p=>p.id).join(', '));const links=g.links.map(x=>name(view,x.sourceTaskId,zh)+' / '+x.outputPort+' → '+name(view,x.targetTaskId,zh)+' / '+x.inputSlot);void vscode.window.showInformationMessage(!view.schedulerAvailable?t('图记录（只读）','Graph record (read only)'):t('此图需要重新绑定角色，禁止固定。','This graph requires role rebinding and cannot be pinned.'),{modal:true,detail:['v'+g.revision,...items,...links].join('\n')});return}
+  const tasks=await vscode.window.showQuickPick(g.tasks.filter(x=>x.pending&&x.taskRevision>0n&&view.taskLabels.some(l=>l.taskId===x.taskId&&l.title===x.title&&l.taskRevision===x.taskRevision&&l.role===x.role)).map(x=>({label:x.title,description:role(x.role,zh)+(x.savedGraphRevision?' · v'+x.savedGraphRevision:''),task:x})),{canPickMany:true,title:t('固定到待执行任务 · v','Pin pending tasks · v')+g.revision});if(!tasks?.length||tasks.length>32||!live())return;
   action={case:'pinTasks',value:{graphRevision:g.revision,items:tasks.map(x=>({taskId:x.task.taskId,expectedTaskRevision:x.task.taskRevision}))}};
  }
  if(!action||!live())return;const result=await client.graphControl(view,action);if(!live())return;showResult(result,zh);

@@ -122,6 +122,9 @@ fn proposal_current(selection:&NativeSelectionStamp,p:&GraphProjection,r:&GraphP
     r.project_id==selection.project&&r.project_generation==selection.generation&&r.state==GraphProposalState::Pending
         &&p.actor.as_ref().is_some_and(|(id,epoch)|id==&r.coordinator_id&&epoch==&r.coordinator_epoch)
 }
+fn graph_pin_current(selection:&NativeSelectionStamp,g:&PromptGraphInspection)->bool{
+    g.project_id==selection.project&&g.project_generation==selection.generation&&!g.requires_role_rebind
+}
 fn scope_state(p:&GraphProjection)->&'static str{
     if p.active{"study.graph.active"}else if p.scope.as_ref().is_some_and(|r|r.policy.is_some()){"study.graph.inactive-history"}else{"study.graph.not-authorized"}
 }
@@ -233,12 +236,15 @@ impl GraphControlDialog{
     }
     fn inspect_version(&mut self,cx:&mut Context<Self>){
         let Ok(revision)=self.version_input.read(cx).value().trim().parse::<u64>()else{self.error=Some(i18n::text("study.graph.invalid-version").into());cx.notify();return;};
-        if revision==0||!self.projection_known||self.decision.is_some(){return}
+        if revision==0{self.error=Some(i18n::text("study.graph.invalid-version").into());cx.notify();return}
+        if !self.projection_known||self.decision.is_some(){return}
         let selection=self.selection.clone();
         let result=self.owner.update_entity(cx,move|owner,_|{
             let s=&mut owner.scheduler_ui;selection.check(s)?;let p=s.assert_project()?;let snapshot=p.snapshot()?;
             let graph=PromptGraphRegistry::inspect_revision(&p,&snapshot,revision,&s.result_guard)?;
-            anyhow::ensure!(graph.project_generation==snapshot.generation&&graph.project_id==snapshot.id&&graph.revision==revision,"Historical graph generation");
+            // Explicit historical revisions may be inspected read-only.
+            // Only a current, locally rebound revision can be pinned.
+            anyhow::ensure!(graph.project_generation<=snapshot.generation&&graph.project_id==snapshot.id&&graph.revision==revision,"Foreign graph revision");
             Ok::<_,anyhow::Error>(graph)
         }).and_then(|r|r);
         match result{Ok(graph)=>{self.pin_graph=Some(graph);self.pin_tasks.clear();self.error=None;},Err(_)=>{self.pin_graph=None;self.pin_tasks.clear();self.error=Some(i18n::text("study.graph.invalid-version").into());}}
@@ -246,6 +252,9 @@ impl GraphControlDialog{
     }
     fn prepare_pins(&mut self,cx:&mut Context<Self>){
         let Some(graph)=self.pin_graph.as_ref()else{return};
+        if !graph_pin_current(&self.selection,graph){
+            self.pin_tasks.clear();self.error=Some(i18n::text("study.graph.requires-role-rebind").into());cx.notify();return
+        }
         if !self.projection_known||self.pin_tasks.is_empty()||self.pin_tasks.len()>32||self.decision.is_some()||self.version_input.read(cx).value().trim().parse::<u64>().ok()!=Some(graph.revision){self.error=Some(i18n::text("study.graph.invalid-version").into());cx.notify();return}
         let requests=self.pin_tasks.iter().map(|(id,rev)|GraphPinRequest{task_id:id.clone(),expected_task_revision:*rev}).collect::<Vec<_>>();
         let selection=self.selection.clone();let revision=graph.revision;let digest=graph.digest.clone();
@@ -331,7 +340,7 @@ impl GraphControlDialog{
                     .child(ds::icon(study_agent_roles_ui::role_icon_name(b.role),ds::MUTED,20.))
                     .child(div().flex_1().min_w_0().text_sm().child(role_name(b)))
             }))
-            .children([(0,self.draft.topology,"study.graph.topology"),(1,self.draft.task_rules,"study.graph.task-rules"),(2,self.draft.role_template,"study.graph.role-template")].into_iter().map(|(i,checked,key)|{
+            .children([(0u32,self.draft.topology,"study.graph.topology"),(1,self.draft.task_rules,"study.graph.task-rules"),(2,self.draft.role_template,"study.graph.role-template")].into_iter().map(|(i,checked,key)|{
                 div().w_full().flex().items_center().gap_2().py_1().child(ds::neutral_checkbox(("graph-option",i),checked,true,i18n::text(key).into(),cx).on_click(cx.listener(move|this,_,_,cx|{
                     if this.decision.is_none(){match i{0=>this.draft.topology=!this.draft.topology,1=>this.draft.task_rules=!this.draft.task_rules,_=>this.draft.role_template=!this.draft.role_template}cx.notify();}
                 }))).child(div().text_sm().child(i18n::text(key)))
@@ -374,8 +383,17 @@ impl GraphControlDialog{
                 .child(div().flex_1().min_w_0().child(Input::new(&self.version_input).w_full()))
                 .child(button("graph-inspect-version",i18n::action("study.graph.inspect")).flex_shrink_0().on_click(cx.listener(|this,_,_,cx|this.inspect_version(cx)))));
         if let Some(graph)=self.pin_graph.as_ref().filter(|g|self.version_input.read(cx).value().trim().parse::<u64>().ok()==Some(g.revision)){
-            page=page.child(div().text_sm().child(format!("{} {}",i18n::text("study.graph.version"),graph.revision)))
-                .children(self.projection.tasks.iter().filter(|t|t.status==TaskStatus::Pending&&graph.tasks.iter().any(|g|g.task_id==t.id)).enumerate().map(|(i,t)|{
+            page=page.child(div().text_sm().child(format!("{} {}",i18n::text("study.graph.version"),graph.revision)));
+            if !graph_pin_current(&self.selection,graph){
+                // Preserve inspectable history but make no promise of
+                // executable roles or pins on this device.
+                return page.child(muted(i18n::text("study.graph.requires-role-rebind")))
+                    .child(muted(format!("{} {} · {} {}",i18n::text("study.graph.contracts"),graph.tasks.len(),i18n::text("study.graph.links"),graph.links.len())))
+                    .children(graph.tasks.iter().map(|t|div().w_full().min_w_0().flex().items_center().gap_2().py_1()
+                        .child(ds::icon(study_agent_roles_ui::role_icon_name(t.role),ds::MUTED,20.))
+                        .child(div().flex_1().min_w_0().text_sm().child(task_name(&self.projection,&t.task_id)))));
+            }
+            page=page.children(self.projection.tasks.iter().filter(|t|t.status==TaskStatus::Pending&&graph.tasks.iter().any(|g|g.task_id==t.id)).enumerate().map(|(i,t)|{
                     let key=(t.id.clone(),t.revision);let checked=self.pin_tasks.contains(&key);
                     div().w_full().min_w_0().flex().items_center().gap_2().py_1().child(ds::neutral_checkbox(("graph-pin-task",i),checked,true,approval_visible(&t.title).into(),cx).on_click(cx.listener(move|this,_,_,cx|{
                         if !this.pin_tasks.remove(&key)&&this.pin_tasks.len()<32{this.pin_tasks.insert(key.clone());}cx.notify();
@@ -445,6 +463,18 @@ mod graph_control_tests{
         GraphProjection{scope:None,active:false,coordinator:Some(binding("coord",StudyAgentRole::Coordinator)),
             actor:Some(("conversation".into(),"epoch-1".into())),roles:vec![binding("child",StudyAgentRole::Executor)],
             tasks:vec![],proposals:vec![],proposals_unavailable:false,latest:Some(1),journal:7,routing:Some(1)}
+    }
+    #[test]
+    fn historical_or_unresolved_graphs_are_read_only_even_at_same_generation(){
+        let sel=NativeSelectionStamp{root:PathBuf::from("fixture"),project:"project".into(),generation:2,main:true,task:None};
+        let mut graph=PromptGraphInspection{revision:1,digest:"a".repeat(64),project_id:"project".into(),project_generation:2,tasks:vec![],links:vec![],requires_role_rebind:false};
+        assert!(graph_pin_current(&sel,&graph));
+        graph.requires_role_rebind=true;
+        assert!(!graph_pin_current(&sel,&graph),"same-generation restored graph is read-only");
+        graph.requires_role_rebind=false;graph.project_generation=1;
+        assert!(!graph_pin_current(&sel,&graph),"old-generation graph is read-only");
+        graph.project_generation=2;graph.project_id="foreign".into();
+        assert!(!graph_pin_current(&sel,&graph));
     }
     #[test]
     fn scope_draft_stays_inert_without_explicit_roles_and_capabilities(){

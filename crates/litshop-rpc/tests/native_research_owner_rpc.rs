@@ -314,3 +314,98 @@ fn forged_graph_reverse_and_superseded_view_cannot_activate_scope()->Result<()>{
     assert!(matches!(response(&mut output,6)?,Reply::Error(e) if e.code==-32162));send(&mut input,7,Method::NativeGraphControl(req))?;assert!(matches!(response(&mut output,7)?,Reply::Error(e) if e.code==-32161));drop(input);assert!(child.wait()?.success());
     let store=StudyStore::open(&f.root.join("schedule"))?;let project=StudyProject::open(&f.root,&f.library)?;let p=project.snapshot()?;assert!(store.graph_control_scope(&project,&p)?.is_none());Ok(())
 }
+
+/// Actual scheduled ACP signal, not a fabricated journal or RPC peer. The
+/// ordinary progress client must project two original enqueue events once each.
+#[test]
+fn actual_board_signal_rpc_pages_native_fanout_without_payload_or_writer()->Result<()>{
+    use litshop_plugins::{agent_profiles::{ResearchAccess,ResearchTransport},execution_result_guard::ResultGuard};
+    use litshop_research::{lifecycle_tools::LifecycleLease,prompt_framework::{PromptGraphRegistry,TaskContract,TaskLink,TaskSlot,SignalPort,SignalSchema,SignalKind},study_runner::StudyRunner,study_scheduler::TaskAgentChoice};
+    use std::os::unix::fs::{PermissionsExt,DirBuilderExt};
+    let temp=tempfile::tempdir()?;
+    let root=temp.path().canonicalize()?;
+    let library=root.join("library");drop(Library::open(&library)?);
+    let base=root.join("projects");let project=StudyProject::create(&base,&library,"Board signal fixture","")?;
+    let peer=root.join("reviewed-signal-peer");
+    std::fs::write(&peer,include_bytes!("../../litshop-research/tests/fixtures/owned_signal_agent.py"))?;
+    std::fs::set_permissions(&peer,std::fs::Permissions::from_mode(0o700))?;
+    let mut profile=AgentProfile::new("Owned signal fixture".into(),peer)?;
+    profile.timeout_seconds=10;profile.research_access=ResearchAccess::Read;profile.research_transport=ResearchTransport::Native;
+    profile.args=vec!["native".into(),"plan_ready".into()];
+    let registry_path=root.join("profiles.json");let mut registry=AgentRegistry::default();registry.insert(profile)?;registry.save(&registry_path)?;
+    let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+    let mut p=project.snapshot()?;
+    for (role,name) in [(StudyAgentRole::Coordinator,"Coordinate"),(StudyAgentRole::Researcher,"Research"),(StudyAgentRole::Executor,"Execute")]{
+        p=project.declare_agent(p.generation,role,name,&profile.id,&profile.name)?;
+    }
+    let coord=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
+    let src=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Researcher).unwrap();
+    let dst=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Executor).unwrap();
+    let control=project.root().join("schedule");std::fs::DirBuilder::new().mode(0o700).create(&control)?;
+    let mut store=StudyStore::create(&control,"Board signals","Verify actual enqueue paging")?;
+    let spec=|title:&str,prompt:&str,dependencies|TaskSpec{title:title.into(),prompt:prompt.into(),dependencies,parent_id:None,prompt_config:None};
+    let source=store.add_task(spec("Signal source","Emit frozen plan",vec![]))?;
+    let target_a=store.add_task(spec("Signal target A","Consume plan A",vec![source.clone()]))?;
+    let target_b=store.add_task(spec("Signal target B","Consume plan B",vec![source.clone()]))?;
+    for (id,role) in [(&source,src),(&target_a,dst),(&target_b,dst)]{
+        let revision=store.snapshot()?.tasks.iter().find(|t|&t.id==id).unwrap().revision;
+        store.assign_agent(id,revision,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,binding:Some((role.id.clone(),role.revision))})?;
+    }
+    let schema=SignalSchema::handoff(SignalKind::ExperimentPlan);
+    let contract=|id:&str,role:&litshop_research::study_project::StudyAgentBinding,is_source:bool|->Result<TaskContract>{
+        Ok(TaskContract{task_id:uuid::Uuid::parse_str(id)?,task_revision:store.snapshot()?.tasks.iter().find(|t|t.id==id).unwrap().revision,role:role.role,
+            binding_id:uuid::Uuid::parse_str(&role.id)?,binding_revision:role.revision,
+            inputs:if is_source{vec![]}else{vec![TaskSlot{id:"experiment_plan".into(),schema:schema.clone()}]},
+            outputs:if is_source{vec![SignalPort{id:"plan_ready".into(),schema:schema.clone()}]}else{vec![]},
+            rules:Default::default(),coordinator_rules:vec![],role_prompt_override:None})
+    };
+    let contracts=vec![contract(&source,src,true)?,contract(&target_a,dst,false)?,contract(&target_b,dst,false)?];
+    let links=[&target_a,&target_b].into_iter().map(|id|Ok(TaskLink{source_task:uuid::Uuid::parse_str(&source)?,output_port:"plan_ready".into(),
+        target_task:uuid::Uuid::parse_str(id)?,input_slot:"experiment_plan".into()})).collect::<Result<Vec<_>>>()?;
+    let guard=ResultGuard::default();
+    let reviewed=PromptGraphRegistry::prepare(&project,&p,&store,&coord.id,contracts,links,&guard)?;
+    let graph=PromptGraphRegistry::commit(&project,&p,&store,reviewed,true,&guard,&||true)?;
+    let frozen=PromptGraphRegistry::load_task(&project,&p,&store,graph.revision,&source,&guard)?;
+    let mut runner=StudyRunner::new(store,2)?;
+    let reviewed=runner.review(&source,profile.review()?)?.with_agent_role(project.clone(),src.clone(),registry_path)?
+        .with_prompt_binding(frozen)?.with_lifecycle(project.clone(),vec![])?;
+    let reviewed=runner.review_pending_handoffs(reviewed)?;
+    let attempt=runner.approve_with_lifecycle(reviewed,None,true,|binding|LifecycleLease::new(binding,
+        &litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect(),|_,_|Ok(None)))?;
+    let deadline=Instant::now()+Duration::from_secs(20);
+    while runner.active_count()>0{runner.poll()?;assert!(Instant::now()<deadline,"Actual ACP signal peer deadline");std::thread::sleep(Duration::from_millis(10));}
+    let before=runner.snapshot()?;
+    assert_eq!(before.tasks.iter().find(|t|t.id==source).unwrap().status,TaskStatus::Succeeded);
+    let original=runner.handoff_history(&project,&p,&source,0,32,&||true)?;
+    assert_eq!(original.records.len(),2);
+    let mut opts=SpawnOptions::new(daemon(),library,"actual board signal read-only");opts.research_base=Some(base);
+    let mut client=Client::connect(opts)?;
+    assert!(client.capabilities().research_board_signals&&!client.capabilities().native_graph_control&&!client.capabilities().mutation);
+    let scope=client.open_research_progress(p.id.clone(),p.generation)?.scope.context("Exact held board progress")?;
+    let first=client.read_board_signals(scope.clone(),0,1)?;
+    assert_eq!(first.rows.len(),1);assert_eq!(first.high_water_sequence,before.revision);
+    let cursor=first.next_after_sequence.context("Second original signal")?;
+    let second=client.read_board_signals(scope.clone(),cursor,1)?;
+    assert_eq!(second.rows.len(),1);assert!(second.next_after_sequence.is_none());
+    let mut ids=std::collections::BTreeSet::new();let mut targets=std::collections::BTreeSet::new();
+    for row in first.rows.iter().chain(&second.rows){
+        let expected=original.records.iter().find(|r|r.record.id==row.event_id).context("Exact original event")?;
+        let original_route=expected.record.route.as_ref().context("Original frozen signal route")?;
+        assert!(ids.insert(row.event_id.clone()));assert!(row.detail.is_none());
+        let from=row.source.as_ref().context("Board source")?;let to=row.target.as_ref().context("Board target")?;
+        assert_eq!(from.participant_id,source);assert_eq!(from.attempt_id.as_deref(),Some(attempt.as_str()));targets.insert(to.participant_id.clone());
+        let route=row.route.as_ref().context("Board route")?;
+        assert_eq!(route.graph_revision,graph.revision);assert_eq!(route.output_port,"plan_ready");assert_eq!(route.input_slot,"experiment_plan");
+        assert_eq!(route.origin_protocol,ResearchSignalProtocol::Native as i32);assert_eq!(route.schema_kind,ResearchSignalKind::ExperimentPlan as i32);
+        assert_eq!(route.source_turn,original_route.origin.turn);assert_eq!(row.summary,"Actual frozen plan");
+    }
+    assert_eq!(targets,std::collections::BTreeSet::from([target_a.clone(),target_b.clone()]));
+    let mut forged=scope.clone();forged.project_id=uuid::Uuid::new_v4().to_string();
+    assert!(client.read_board_signals(forged,0,1).is_err());
+    client.release_research_progress(scope.clone())?;
+    assert!(client.read_board_signals(scope,0,1).is_err());
+    client.stop();
+    assert_eq!(runner.snapshot()?,before,"Ordinary board RPC cannot mutate or recover the live writer");
+    runner.shutdown_blocking()?;
+    Ok(())
+}

@@ -817,10 +817,14 @@ impl Workbench {
                             self.pdf_index_reset_review = None;
                             self.refresh()
                         };
+                        let import_report_warning=package_ui::notify_import_report_warning(&outcome,&mut self.notifications,Instant::now());
+                        if import_report_warning {
+                            self.status=outcome.message.clone();self.error=false;
+                        }
                         if let Err(e) = refresh {
                             if let Some(completion)=package_completion.as_mut(){completion.refresh_warning=Some(format!("{e:#}"));}
                             self.report(Err(e), "");
-                        } else if !outcome.message.is_empty() {
+                        } else if !import_report_warning && !outcome.message.is_empty() {
                             self.report(Ok(()), outcome.message.clone());
                         }
                         if let Some(page) = outcome.trash_page.take() {
@@ -2306,19 +2310,11 @@ impl Workbench {
                     #[cfg(unix)] std::fs::File::open(lib.root())?.sync_all()?;
                     Ok(())
                 })();
-                saved.context(crate::i18n::text("package.dialog.report-failed"))?;
-                let count = report.index_warnings.len();
-                let mut args = vec![
-                    ("imported",report.imported_units.to_string()),("skipped",report.skipped_units.to_string()),
-                    ("path",crate::path_display::visible_path(&dest)),
-                ];
-                let key = if count == 0 { "package.dialog.zotero-finished" } else {
-                    args.push(("warnings", count.to_string()));
-                    "package.dialog.zotero-index-deferred"
-                };
-                let mut outcome = jobs::Outcome::message(crate::i18n::format_text(key,&args));
-                outcome.import_index_warning_count = count;
-                Ok(outcome)
+                // Conversion and verified reconciliation already committed.
+                // Report-write failure must not become an import failure, or
+                // advertise a report path that was not durably published.
+                Ok(package_ui::zotero_committed_outcome(report.imported_units,report.skipped_units,
+                    report.index_warnings.len(),saved.is_ok().then_some(dest.as_path())))
             },
             cx,
         )

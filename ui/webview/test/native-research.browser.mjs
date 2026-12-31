@@ -8,7 +8,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
-const dist=fileURLToPath(new URL('../dist/',import.meta.url)),temporary=await mkdtemp(path.join(tmpdir(),'litshop-native-research-view-'));
+const dist=process.env.WEBVIEW_DIST?path.resolve(process.env.WEBVIEW_DIST):fileURLToPath(new URL('../dist/',import.meta.url)),temporary=await mkdtemp(path.join(tmpdir(),'litshop-native-research-view-'));
 const evidence=process.env.EVIDENCE_DIR??temporary;await mkdir(evidence,{recursive:true});
 const mime={'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml'};
 const server=createServer(async(req,res)=>{
