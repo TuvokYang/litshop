@@ -4,7 +4,7 @@
 //! No ordinary progress RPC should expose this owner-only metadata.
 use crate::{
     agent_catalog::builtin_agent_catalog,
-    agent_profiles::{AgentRegistry,AgentRoleKind,ResearchTransport},
+    agent_profiles::{AgentProfile,AgentRegistry,AgentRoleKind,ConfigValue,ResearchTemplate,ResearchTransport},
     approval_policy::{ApprovalMode,ApprovalPolicies,WorkspaceAccessPolicy},
 };
 use serde::Serialize;
@@ -26,6 +26,75 @@ pub struct AgentProfileRow {
     pub policies:ApprovalPolicies,
     pub require_os_isolation:bool,
     pub os_isolation_available:bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub model:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub thinking:Option<String>,
+    pub model_configured:bool,
+    pub thinking_configured:bool,
+    pub connection:ConnectionSummary,
+    pub prompt:PromptSummary,
+}
+#[derive(Debug,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ConnectionSummary{
+    pub kind:&'static str,pub timeout_seconds:u64,pub working_directory:&'static str,
+    pub environment_ref_count:usize,pub persistent_auth:bool,pub require_os_isolation:bool,pub os_isolation_available:bool,
+}
+#[derive(Debug,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct PromptSummary{pub template:&'static str,pub custom_configured:bool}
+#[derive(Debug,Serialize)]
+pub struct NetworkSummary{pub mode:&'static str,pub source:&'static str}
+/// Only exact public model-name grammar. A vendor may use arbitrary opaque
+/// option values (including account or credential references); suppress
+/// those rather than treating an arbitrary ConfigValue as display metadata.
+pub fn public_model_label(value:&str)->bool{
+    if value.len()>64||!value.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'-'|b'.')){return false}
+    let mut tokens=value.split('-');
+    let Some(family)=tokens.next() else{return false};
+    if !matches!(family,"gpt"|"claude"|"gemini"|"deepseek"|"grok"|"qwen"|"mistral"|"llama"|"o1"|"o3"|"o4"){return false}
+    let mut suffix=false;
+    for token in tokens{
+        suffix=true;
+        let version=token.strip_prefix('v').or_else(||token.strip_prefix('r')).unwrap_or(token);
+        let number=!version.is_empty()&&version.len()<=10&&version.split('.').all(|p|!p.is_empty()&&p.len()<=4&&p.bytes().all(|b|b.is_ascii_digit()));
+        if !number&&!matches!(token,"mini"|"nano"|"codex"|"pro"|"astra"|"preview"|"turbo"|"chat"|"latest"|"max"|"medium"|"low"|"high"|"sonnet"|"haiku"|"opus"|"flash"|"lite"|"thinking"|"reasoner"|"large"|"small"|"instruct"){return false}
+    }
+    suffix||matches!(family,"o1"|"o3"|"o4")
+}
+pub fn public_thinking_label(value:&str)->bool{
+    matches!(value,"none"|"off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"auto"|"default"|"extra-high")
+}
+fn selected(profile:&AgentProfile,ids:&[&str],public:fn(&str)->bool)->(bool,Option<String>){
+    let mut choices=profile.config_choices.iter().filter(|c|ids.contains(&c.id.as_str()));
+    let first=choices.next();
+    let configured=first.is_some();
+    // Multiple aliases may conflict; never pick an arbitrary winner.
+    let value=if choices.next().is_none(){
+        first.and_then(|c|match &c.value{ConfigValue::Select(value) if public(value)=>Some(value.clone()),_=>None})
+    }else{None};
+    (configured,value)
+}
+fn template(value:ResearchTemplate)->&'static str{match value{
+    ResearchTemplate::None=>"none",ResearchTemplate::DeepRead=>"deep_read",ResearchTemplate::Review=>"review",
+    ResearchTemplate::Evidence=>"evidence",ResearchTemplate::Methods=>"methods",ResearchTemplate::Gaps=>"gaps",
+    ResearchTemplate::Verify=>"verify",ResearchTemplate::Synthesis=>"synthesis",ResearchTemplate::Reproduce=>"reproduce",
+}}
+/// Load only the caller-reviewed fixed device settings path. Project route
+/// mode and assignment precedence; never resolve/probe a route, expose an
+/// endpoint, bypass list, environment value or proxy credential.
+pub fn network_rows(registry:&AgentRegistry,path:&std::path::Path)->anyhow::Result<std::collections::BTreeMap<String,NetworkSummary>>{
+    use litshop_network::{ProxyManager,ProxyRoute,ProxyTarget};
+    let routes=ProxyManager::load(path)?;
+    Ok(registry.profiles.iter().map(|p|{
+        let target=ProxyTarget::Agent(p.id.clone());
+        let source=if routes.routes().contains_key(&target){"profile"}
+            else if routes.routes().contains_key(&ProxyTarget::AgentDefault){"agent_default"}
+            else if routes.routes().contains_key(&ProxyTarget::Default){"application_default"}else{"default"};
+        let mode=match routes.route(&target){ProxyRoute::Direct=>"direct",ProxyRoute::System=>"system",ProxyRoute::Explicit{..}=>"explicit"};
+        (p.id.clone(),NetworkSummary{mode,source})
+    }).collect())
 }
 
 /// Keeps provider/model observations distinct from declared configuration.
@@ -35,7 +104,10 @@ pub struct AgentProfileRow {
 /// only with an independently held session receipt.
 pub fn profile_rows(registry:&AgentRegistry)->anyhow::Result<Vec<AgentProfileRow>>{
     registry.validate()?;
-    Ok(registry.profiles.iter().map(|profile|AgentProfileRow{
+    Ok(registry.profiles.iter().map(|profile|{
+        let (model_configured,model)=selected(profile,&["model","model_id","modelId"],public_model_label);
+        let (thinking_configured,thinking)=selected(profile,&["thinking","thinking_level","thinkingLevel","reasoning","reasoning_effort","reasoningEffort","effort"],public_thinking_label);
+        AgentProfileRow{
         id:profile.id.clone(),revision:profile.revision,name:profile.name.clone(),
         enabled:profile.enabled,
         // Eligibility remains a configured preference even for a disabled
@@ -48,7 +120,15 @@ pub fn profile_rows(registry:&AgentRegistry)->anyhow::Result<Vec<AgentProfileRow
         policies:profile.approval_policies,
         require_os_isolation:profile.require_os_isolation,
         os_isolation_available:crate::agent_profiles::AgentProfile::os_isolation_available(),
-    }).collect())
+        model,thinking,model_configured,thinking_configured,
+        connection:ConnectionSummary{
+            kind:if profile.managed_pin.is_some(){"managed"}else{"custom"},timeout_seconds:profile.timeout_seconds,
+            working_directory:if profile.cwd.is_some(){"configured"}else{"temporary"},environment_ref_count:profile.environment_refs.len(),
+            persistent_auth:profile.persistent_auth_home,require_os_isolation:profile.require_os_isolation,
+            os_isolation_available:AgentProfile::os_isolation_available(),
+        },
+        prompt:PromptSummary{template:template(profile.research_template),custom_configured:!profile.custom_prompt.trim().is_empty()},
+    }}).collect())
 }
 
 // Preferences and grants are never merged. This is a read-only projection
@@ -152,6 +232,46 @@ mod tests{
         assert!(!data.contains("private")&&!data.contains("PRIVATE_SYSTEM_PROMPT")&&!data.contains("program")&&!data.contains("configChoices")&&!data.contains("provider")&&!data.contains("\"model\""));
         assert_eq!(row[0]["contextBudget"],128000);
         assert_eq!(row[0]["roles"],serde_json::json!(["coordinator","executor","reviewer"]));
+        Ok(())
+    }
+    #[test]
+    fn saved_categories_redact_opaque_options_and_route_endpoints()->anyhow::Result<()>{
+        use crate::agent_profiles::ProfileChoice;
+        use litshop_network::{ProxyManager,ProxyRoute,ProxyTarget};
+        let temp=tempfile::tempdir()?;
+        let mut p=AgentProfile::new("Owner agent".into(),std::env::current_exe()?)?;
+        p.cwd=Some(temp.path().join("PRIVATE_WORKSPACE"));
+        p.environment_refs=vec!["PRIVATE_TOKEN_NAME".into()];p.persistent_auth_home=true;p.require_os_isolation=true;
+        p.research_template=ResearchTemplate::Verify;p.custom_prompt="PRIVATE_PROMPT_BODY".into();
+        p.config_choices=vec![
+            ProfileChoice{id:"model".into(),value:ConfigValue::Select("gpt-5.2-codex".into())},
+            ProfileChoice{id:"reasoning_effort".into(),value:ConfigValue::Select("high".into())},
+            ProfileChoice{id:"custom".into(),value:ConfigValue::Select("PRIVATE_OPTION".into())},
+        ];
+        let mut registry=AgentRegistry::default();registry.insert(p.clone())?;
+        let rows=profile_rows(&registry)?;
+        let json=serde_json::to_value(&rows)?;
+        assert_eq!(json[0]["model"],"gpt-5.2-codex");assert_eq!(json[0]["thinking"],"high");
+        assert_eq!(json[0]["connection"]["workingDirectory"],"configured");
+        assert_eq!(json[0]["connection"]["environmentRefCount"],1);
+        assert_eq!(json[0]["prompt"]["template"],"verify");
+        assert_eq!(json[0]["prompt"]["customConfigured"],true);
+        assert!(!json.to_string().contains("PRIVATE_"));
+        registry.profiles[0].config_choices[0].value=ConfigValue::Select("/private/opaque-model".into());
+        registry.profiles[0].config_choices[1].value=ConfigValue::Select("custom-secret-effort".into());
+        let row=profile_rows(&registry)?.pop().unwrap();
+        assert!(row.model_configured&&row.thinking_configured&&row.model.is_none()&&row.thinking.is_none());
+        assert!(!public_model_label("gpt-sk-private-token")&&!public_model_label("gpt-00000000000000"));
+        let path=temp.path().join("network-routes.json");
+        let mut proxy=ProxyManager::default();
+        proxy.set_route(ProxyTarget::Default,ProxyRoute::System)?;
+        proxy.set_route(ProxyTarget::Agent(p.id.clone()),ProxyRoute::Explicit{endpoint:"http://private-proxy.example:8080".into(),bypass:vec![]})?;
+        proxy.save(&path)?;
+        let routes=network_rows(&registry,&path)?;
+        assert_eq!(routes[&p.id].mode,"explicit");assert_eq!(routes[&p.id].source,"profile");
+        assert!(!serde_json::to_string(&routes)?.contains("private-proxy"));
+        std::fs::write(&path,"invalid PRIVATE_ROUTE")?;
+        assert!(network_rows(&registry,&path).is_err());
         Ok(())
     }
     #[test]

@@ -986,6 +986,31 @@ enum AgentSettingsTransport {
   AGENT_SETTINGS_TRANSPORT_XML = 2;
   AGENT_SETTINGS_TRANSPORT_BOTH = 3;
 }
+// Display-only, bounded settings categories. No program/cwd path, argument,
+// environment name/value, prompt body, proxy address or session credential.
+message AgentSettingsConnection {
+  string kind = 1; // managed | custom
+  uint32 timeout_seconds = 2;
+  string working_directory = 3; // temporary | configured
+  uint32 environment_ref_count = 4;
+  bool persistent_auth = 5;
+  bool require_os_isolation = 6;
+  bool os_isolation_available = 7;
+}
+message AgentSettingsPrompt {
+  string template = 1;
+  bool custom_configured = 2;
+}
+message AgentSettingsNetwork {
+  string mode = 1; // direct | system | explicit
+  string source = 2; // profile | agent_default | application_default | default
+}
+message AgentSettingsGlobalResource {
+  string id = 1; // stable public packaged resource identifier
+  string name = 2;
+  string module = 3; // skills | workflows
+  bool selected = 4; // global eligibility only, not active session grant
+}
 message AgentSettingsProfile {
   string id = 1;
   uint64 revision = 2;
@@ -1000,6 +1025,14 @@ message AgentSettingsProfile {
   AgentSettingsApprovalMode delete = 11;
   AgentSettingsApprovalMode execute = 12;
   AgentSettingsApprovalMode external = 13;
+  optional string model = 14; // safe public saved name, not negotiated observation
+  optional string thinking = 15;
+  optional bool model_configured = 16;
+  optional bool thinking_configured = 17;
+  AgentSettingsConnection connection = 18;
+  AgentSettingsPrompt prompt = 19;
+  AgentSettingsNetwork network = 20;
+
 }
 message ListAgentSettingsProfiles { string settings_session = 1; }
 message AgentSettingsProfiles {
@@ -1007,6 +1040,9 @@ message AgentSettingsProfiles {
   string view_id = 2; // exact last registry view, retained only in the daemon
   repeated AgentSettingsProfile profiles = 3;
   bool role_review_available = 4;
+  repeated AgentSettingsGlobalResource global_resources = 5;
+  bool global_resources_available = 6;
+
 }
 message ChangeAgentSettingsRole {
   string settings_session = 1;
