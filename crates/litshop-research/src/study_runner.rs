@@ -287,6 +287,14 @@ impl StudyAttemptReview {
         self.prompt=lifecycle_prompt(self.prompt,Some(&lifecycle))?;
         self.lifecycle=Some(lifecycle);Ok(self)
     }
+    /// An actual application owner secure-input callback may be included in
+    /// the exact scheduled lifecycle review. This does not grant execution.
+    pub fn with_execution_secret_request(mut self)->Result<Self>{
+        let control=self.lifecycle.as_mut().context("Reviewed lifecycle required")?;
+        ensure!(!control.definitions.iter().any(|d|d["name"]==litshop_plugins::execution_secret_wire::TOOL),"Secret request already reviewed");
+        control.definitions.push(litshop_plugins::execution_secret_wire::definition());
+        control.definitions.sort_by(|a,b|a["name"].as_str().cmp(&b["name"].as_str()));Ok(self)
+    }
     /// Explicit native same-attempt descriptor review, not the independent
     /// summary worker. The previously committed permanent title is pinned
     /// again against the sole journal at actual approval.
@@ -787,12 +795,16 @@ impl RunnerState {
 pub struct StudyRunner { state: Option<RunnerState> }
 impl StudyRunner {
     pub fn new(store: StudyStore, max_active: usize) -> Result<Self> {
+        Self::new_with_result_guard(store,max_active,Default::default())
+    }
+    pub fn new_with_result_guard(store:StudyStore,max_active:usize,guard:litshop_plugins::execution_result_guard::ResultGuard)->Result<Self>{
         ensure!((1..=MAX_ACTIVE).contains(&max_active), "Invalid scheduled ACP concurrency");
         ensure!(!store.snapshot()?.tasks.iter().any(|t| t.status.is_active()),
             "Study has active attempts; reopen to recover abandoned attempts before scheduling");
         let checkpoint_writer = Some(LiveCheckpointWriter::register(&store)?);
+        let mut sessions=SessionManager::new();sessions.set_result_guard(guard)?;
         Ok(Self { state: Some(RunnerState {
-            checkpoint_writer, store, summaries:Default::default(), sessions: SessionManager::new(), active: BTreeMap::new(), statistics:BTreeMap::new(),
+            checkpoint_writer, store, summaries:Default::default(), sessions, active: BTreeMap::new(), statistics:BTreeMap::new(),
             owner: Arc::new(()), max_active, faulted: false,
         }) })
     }

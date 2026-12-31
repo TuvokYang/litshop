@@ -5,6 +5,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+litshop-path-policy = { path = "../litshop-path-policy" }
 anyhow = "1"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 hex = "0.4"

@@ -288,6 +288,8 @@ struct PendingReview {
 
 #[derive(Default)]
 pub(super) struct SchedulerUi {
+    result_guard:litshop_plugins::execution_result_guard::ResultGuard,
+    secret_requests_available:bool,
     root: Option<PathBuf>,
     project_name: String,
     project_id:Option<String>,
@@ -323,6 +325,11 @@ pub(super) struct SchedulerUi {
     error: Option<String>,
 }
 impl SchedulerUi {
+    pub(super) fn with_result_guard(result_guard:litshop_plugins::execution_result_guard::ResultGuard)->Self{
+        Self{result_guard,..Default::default()}
+    }
+    pub(super) fn set_secret_requests_available(&mut self,value:bool){self.secret_requests_available=value;}
+
     fn clear_attempt_review(&mut self) {
         // Dropping the receiver cancels an unapproved preparation. It has
         // not issued a lease or opened an agent process.
@@ -552,6 +559,7 @@ impl SchedulerUi {
                         let checklist=self.runner.as_ref().context("Study unavailable")?.dashboard()?.todos.into_iter()
                             .filter(|t|t.task_id==p.task_id&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
                         review=review.with_lifecycle(project,checklist)?;
+                        if self.secret_requests_available{review=review.with_execution_secret_request()?;}
                     }
                     if let Some(grant) = grant {
                         let binding = grant
@@ -642,7 +650,7 @@ impl SchedulerUi {
             i18n::text("study.task.close-busy")
         );
         let labels = std::mem::take(&mut self.finished_workspace_sessions);
-        *self = Self::default();
+        *self = Self{result_guard:self.result_guard.clone(),secret_requests_available:self.secret_requests_available,..Default::default()};
         self.finished_workspace_sessions = labels;
         Ok(())
     }
@@ -663,9 +671,9 @@ impl SchedulerUi {
         let control = p.root().join("schedule");
         // Never overwrite an existing, failed, or corrupt control directory.
         std::fs::create_dir(&control)?;
-        self.runner = Some(StudyRunner::new(
+        self.runner = Some(StudyRunner::new_with_result_guard(
             StudyStore::create(&control, &plan_title, goal)?,
-            2,
+            2,self.result_guard.clone(),
         )?);
         self.goal = None;
         self.refresh()
@@ -818,6 +826,7 @@ impl AgentWindow {
         }
         self.expand_project_tree(&root);
         self.scheduler_ui = SchedulerUi {
+            result_guard:self.secret_requests.guard(),secret_requests_available:self.secret_requests.available(),
             root: Some(root),
             project_name: name,
             project_generation: generation,
@@ -835,7 +844,7 @@ impl AgentWindow {
             match std::fs::symlink_metadata(&control) {
                 Ok(_) => {
                     self.scheduler_ui.runner =
-                        Some(StudyRunner::new(StudyStore::open(&control)?, 2)?)
+                        Some(StudyRunner::new_with_result_guard(StudyStore::open(&control)?,2,self.scheduler_ui.result_guard.clone())?)
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -867,7 +876,7 @@ impl AgentWindow {
         anyhow::ensure!(state.pending_prompt_editable()&&state.input_binding().as_ref()==Some(binding)&&binding.run.is_none(),"Task input review changed");
         let task=state.selected_task().cloned().context("Select a task")?;
         let draft=state.composers.get(&task.id).filter(|d|d.revision==task.revision&&d.run.is_none()).context("Task draft changed")?;
-        let prompt=draft.input.read(cx).value().to_string();
+        let prompt=super::execution_secret_ui::project_prompt(draft.input.read(cx).value().as_ref(),Some(&binding.project_id),cx)?;
         anyhow::ensure!(!prompt.trim().is_empty(),"Task prompt is empty");
         if prompt==task.prompt{return Ok(());}
         let project=state.assert_project()?;let expected=project.snapshot()?;
@@ -894,7 +903,7 @@ impl AgentWindow {
         anyhow::ensure!(state.owner_input_editable()&&state.input_binding().as_ref()==Some(binding),"Task attempt input review changed");
         let run=binding.run.as_deref().context("Missing task attempt")?;
         let draft=state.composers.get(&binding.task_id).filter(|d|d.revision==binding.task_revision&&d.run==binding.run).context("Task attempt draft changed")?;
-        let text=draft.input.read(cx).value().to_string();let input=draft.input.clone();
+        let text=super::execution_secret_ui::project_prompt(draft.input.read(cx).value().as_ref(),Some(&binding.project_id),cx)?;let input=draft.input.clone();
         anyhow::ensure!(!text.trim().is_empty(),"Owner task input is empty");
         let project=state.assert_project()?;let expected=project.snapshot()?;
         anyhow::ensure!(expected.id==binding.project_id&&expected.generation==binding.project_generation,"Project review changed");
@@ -1177,6 +1186,7 @@ impl AgentWindow {
             "Agent profile changed; review again"
         );
         anyhow::ensure!(review.lifecycle_definitions().is_some(),"Scheduled attempt lacks host lifecycle");
+        let allow_secret=review.lifecycle_definitions().is_some_and(|v|v.iter().any(|d|d["name"]==litshop_plugins::execution_secret_wire::TOOL));
         if let Some(grant) = grant {
             // Scheduled agent effects never fall back to a human modal.
             // The device has no attested isolated reviewer launcher yet.
@@ -1187,10 +1197,16 @@ impl AgentWindow {
                 .then(||Arc::new(|_:&str,_:serde_json::Value,_:std::time::Instant|Ok(false)) as workspace_review_ui::ExternalReviewer);
             let lease=grant.approve_with_todo_reviewer(self.research_control.as_ref(),Some(reviewer),None,None,None,todo_reviewer)?;
             let questions=&mut self.lifecycle_questions;
-            self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|questions.lease(binding))?;
+            let secrets=&self.secret_requests;
+            self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|{
+                let life=questions.lease(binding)?;if allow_secret{secrets.attach(life)}else{Ok(life)}
+            })?;
         }else{
             let questions=&mut self.lifecycle_questions;
-            self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,None,true,|binding|questions.lease(binding))?;
+            let secrets=&self.secret_requests;
+            self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,None,true,|binding|{
+                let life=questions.lease(binding)?;if allow_secret{secrets.attach(life)}else{Ok(life)}
+            })?;
         }
         self.scheduler_ui.refresh()
     }

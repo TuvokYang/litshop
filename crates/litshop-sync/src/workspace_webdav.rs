@@ -128,13 +128,13 @@ pub fn validate_workspace_snapshot_path(path: &str) -> Result<()> {
 /// The designated temporary directory is the FIRST workspace-relative
 /// component only. A user's nested project source directory foo/tmp stays.
 pub fn is_root_temporary_path(path: &str) -> bool {
-    if path.len()>1024{return false;}
-    path.split('/').next().is_some_and(|v|folded(v).trim_end_matches([' ','.'])=="tmp")
+    litshop_path_policy::is_root_tmp(path)
 }
 /// Compatibility verifier for already published manifests/archives. Older V1
 /// data may contain workspace/tmp; verify its original digest but never
 /// materialize these entries. All new writes use the strict validator above.
 pub fn validate_workspace_snapshot_path_for_read(path: &str) -> Result<()> {
+    litshop_path_policy::reject_sensitive_locator(path)?;
     directory::valid_relative(path)?;
     ensure!(
         path.len() <= 1024 && path.split('/').count() <= 32,
