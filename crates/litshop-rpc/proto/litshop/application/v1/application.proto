@@ -50,6 +50,7 @@ message Capabilities {
   bool research_coordinator_history = 77; // explicit reviewed archive; immutable actual visible text
   bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
   bool research_task_history = 79; // reviewed immutable actual child attempt text
+  bool research_handoff_history = 84; // owner-scoped same-journal handoff cards and lazy detail
   bool research_progress_coordinator_events = 78; // RPC75 opt-in expanded structural events
   bool agent_settings_owner = 80; // explicitly bound native stdio only
   string agent_settings_session = 81;
@@ -162,6 +163,7 @@ message ApplicationRequest {
     ReadCoordinatorProgress read_coordinator_progress = 76;
     ReadCoordinatorHistory read_coordinator_history = 77;
     ReadTaskHistory read_task_history = 79;
+    ReadHandoffHistory read_handoff_history = 84;
     ListAgentSettingsProfiles list_agent_settings_profiles = 80;
     ChangeAgentSettingsRole change_agent_settings_role = 81;
     InboundMcpStatusRequest inbound_mcp_status = 90;
@@ -203,6 +205,7 @@ message ApplicationResponse {
     CoordinatorProgressPage coordinator_progress_page = 76;
     CoordinatorHistoryPage coordinator_history_page = 77;
     TaskHistoryPage task_history_page = 79;
+    HandoffHistoryPage handoff_history_page = 84;
     AgentSettingsProfiles agent_settings_profiles = 80;
     AgentSettingsRoleResult agent_settings_role_result = 81;
     InboundMcpStatus inbound_mcp_status = 90;
@@ -959,6 +962,125 @@ message TaskHistoryPage {
   CoordinatorHistoryCursor next = 8;
   optional string session_epoch = 9;
   TaskCompletionReceipt completion = 10; // initial page only; exact recorded lifecycle, not inferred output
+}
+// One original journal event has outgoing and incoming projections. The
+// optional event_id selects a single exact immutable original payload.
+message ReadHandoffHistory {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  string participant_id = 3;
+  uint64 after_sequence = 4;
+  uint32 limit = 5;
+  optional string event_id = 6;
+}
+message HandoffHistoryPage {
+  ResearchProgressScope scope = 1;
+  string participant_id = 2;
+  repeated ResearchHandoffRow rows = 3;
+  optional uint64 next_after_sequence = 4;
+}
+enum ResearchHandoffDirection {
+  RESEARCH_HANDOFF_DIRECTION_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_DIRECTION_INCOMING = 1;
+  RESEARCH_HANDOFF_DIRECTION_OUTGOING = 2;
+}
+enum ResearchHandoffEndpointKind {
+  RESEARCH_HANDOFF_ENDPOINT_KIND_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_ENDPOINT_KIND_TASK = 1;
+  RESEARCH_HANDOFF_ENDPOINT_KIND_COORDINATOR = 2;
+}
+message ResearchHandoffEndpoint {
+  ResearchHandoffEndpointKind kind = 1;
+  string participant_id = 2;
+  uint64 revision = 3;
+  optional string attempt_id = 4;
+  optional string session_epoch = 5;
+}
+enum ResearchHandoffKind {
+  RESEARCH_HANDOFF_KIND_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_KIND_EVIDENCE = 1;
+  RESEARCH_HANDOFF_KIND_EXPERIMENT_PLAN = 2;
+  RESEARCH_HANDOFF_KIND_RESULT = 3;
+  RESEARCH_HANDOFF_KIND_VERIFICATION = 4;
+  RESEARCH_HANDOFF_KIND_REVIEW_REQUEST = 5;
+  RESEARCH_HANDOFF_KIND_REVIEW_FEEDBACK = 6;
+  RESEARCH_HANDOFF_KIND_PHASE_REPORT = 7;
+}
+enum ResearchHandoffState {
+  RESEARCH_HANDOFF_STATE_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_STATE_QUEUED = 1;
+  RESEARCH_HANDOFF_STATE_OFFERED = 2;
+  RESEARCH_HANDOFF_STATE_RETRY_PENDING = 3;
+  RESEARCH_HANDOFF_STATE_EXHAUSTED = 4;
+  RESEARCH_HANDOFF_STATE_HOST_ACKNOWLEDGED = 5;
+  RESEARCH_HANDOFF_STATE_UNCERTAIN = 6;
+  RESEARCH_HANDOFF_STATE_API_CLAIMED = 7;
+  RESEARCH_HANDOFF_STATE_API_ADMITTED = 8;
+  RESEARCH_HANDOFF_STATE_API_UNCERTAIN = 9;
+}
+message ResearchHandoffRow {
+  string event_id = 1;
+  uint64 project_generation = 2;
+  uint64 sequence = 3;
+  uint64 revision = 4;
+  ResearchHandoffEndpoint source = 5;
+  ResearchHandoffEndpoint target = 6;
+  ResearchHandoffDirection direction = 7;
+  ResearchHandoffKind kind = 8;
+  string summary = 9;
+  ResearchHandoffState state = 10;
+  uint64 created_ms = 11;
+  uint64 updated_ms = 12;
+  uint32 attempts = 13;
+  uint32 reference_count = 14;
+  uint32 artifact_count = 15;
+  uint32 todo_count = 16;
+  optional string receive_attempt_id = 17;
+  optional string receive_session_epoch = 18;
+  optional uint64 admitted_turn = 19; // actual admission, not provider delivery/completion
+  ResearchHandoffDetail detail = 20;
+}
+enum ResearchHandoffReferenceStatus {
+  RESEARCH_HANDOFF_REFERENCE_STATUS_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_REFERENCE_STATUS_ATTACHED = 1;
+  RESEARCH_HANDOFF_REFERENCE_STATUS_MISSING = 2;
+  RESEARCH_HANDOFF_REFERENCE_STATUS_DETACHED = 3;
+}
+message ResearchHandoffReference {
+  string reference_id = 1;
+  uint64 reference_generation = 2;
+  string unit_id = 3;
+  uint64 unit_revision = 4;
+  ResearchHandoffReferenceStatus status = 5;
+  optional string doi = 6;
+  oneof locator { uint32 pdf_page = 7; string section_title = 8; }
+}
+message ResearchHandoffArtifact { string relative_path = 1; string sha256 = 2; }
+enum ResearchHandoffVerificationCategory {
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_LITERATURE_AUTHENTICITY = 1;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_CITATION_SUPPORT = 2;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_EXPERIMENT_REPRODUCTION = 3;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_CODE_REPRODUCTION = 4;
+}
+enum ResearchHandoffVerificationOutcome {
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_SUPPORTED = 1;
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_NOT_SUPPORTED = 2;
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_INCONCLUSIVE = 3;
+}
+message ResearchHandoffVerification {
+  ResearchHandoffVerificationCategory category = 1;
+  ResearchHandoffVerificationOutcome outcome = 2;
+  string summary = 3;
+  repeated string reference_ids = 4;
+  repeated string artifact_paths = 5;
+}
+message ResearchHandoffDetail {
+  repeated ResearchHandoffReference references = 1;
+  repeated ResearchHandoffArtifact artifacts = 2;
+  repeated string remaining_todo_ids = 3;
+  ResearchHandoffVerification verification = 4;
 }
 // Exact owner-selected child scheduler lifecycle receipt. Its reported
 // outcome is the Agent's claim, NOT a separate verification of task success.

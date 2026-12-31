@@ -112,3 +112,26 @@ manual-session identity and consume an approved decision exactly once at a new
 reviewed attempt admission. Approval alone is not a launch grant; archival
 invalidated tasks remain terminal. This change does not implement manual
 conversation opening or actual dispatch/UI/RPC.
+
+## Live scheduler and owner-scoped RPC
+
+The final reviewed launch prompt includes the frozen handoff batch as JSON
+data, explicitly separated from trusted task/role instructions. The existing
+launch approval covers the exact reviewed bytes, not another per-event dialog.
+An omitted or newly changed pending batch invalidates the review. At the real
+first Ready ACP session, the host fences exact transcript scope and epoch,
+durably claims all frozen event IDs once, then admits exactly one initial turn
+under the same SessionManager actor lock. The journal marks ApiAdmitted only
+with the actual local admission watermark, never inferred model delivery or
+completion. A failed/uncertain admission is not replayed. The visible ordinary
+task transcript keeps its original instruction; incoming/outgoing cards come
+from the sole journal, not duplicated prompt text.
+
+Read-only application protobuf tag84 `ReadHandoffHistory` is available only
+under the existing reviewed progress root, exact project/generation and frozen
+journal head/view/session. Source and target each see the same original event
+ID with direction. The bounded list contains metadata cards (not full payloads);
+an explicit event_id detail selection reads the original Enqueue SQLite row
+only, verifies the captured payload digest and unchanged head, and returns
+typed references/artifacts/TODO IDs/verification findings. No provider profile,
+absolute path, unrelated research or execution authority is serialized.

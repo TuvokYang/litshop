@@ -158,6 +158,25 @@ pub struct HandoffOffer{pub handoff_id:String,pub offer_id:String,pub revision:u
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct HandoffPage{pub records:Vec<HandoffRecord>,pub next_after:Option<u64>}
 
+/// Bounded immutable metadata projection. The detail is resolved lazily
+/// from its exact original enqueue event, not another copy of the payload.
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+pub struct HandoffProgressSummary{
+    pub event_id:String,pub project_id:String,pub project_generation:u64,pub sequence:u64,pub revision:u64,
+    pub source:HandoffEndpoint,pub target:HandoffEndpoint,pub kind:HandoffKind,pub summary:String,
+    pub state:HandoffState,pub created_ms:u64,pub updated_ms:u64,pub attempts:u8,
+    pub reference_count:u32,pub artifact_count:u32,pub todo_count:u32,pub payload_sha256:String,
+}
+impl HandoffProgressSummary{
+    pub fn direction(&self,participant:&str)->Option<HandoffDirection>{
+        if self.source.id()==participant{Some(HandoffDirection::Outgoing)}else if self.target.id()==participant{Some(HandoffDirection::Incoming)}else{None}
+    }
+    pub(super) fn matches_payload(&self,submission:&HandoffSubmission)->Result<bool>{
+        Ok(self.source==submission.source&&self.target==submission.target&&self.kind==submission.kind&&self.summary==submission.summary
+            &&self.reference_count==submission.references.len() as u32&&self.artifact_count==submission.artifacts.len() as u32
+            &&self.todo_count==submission.remaining_todo_ids.len() as u32&&self.payload_sha256==format!("{:x}",Sha256::digest(serde_json::to_vec(submission)?)))
+    }
+}
 #[derive(Clone,Default)]
 pub(super) struct HandoffProjection{
     records:BTreeMap<String,HandoffRecord>,keys:BTreeMap<String,String>,project_id:Option<String>,offers:BTreeSet<String>,
@@ -175,6 +194,16 @@ pub(super) enum HandoffEvent{
 }
 impl HandoffEvent{fn id(&self)->&str{match self{Self::Enqueue{id,..}|Self::Offer{id,..}|Self::Resolve{id,..}|Self::Delivery{id,..}|Self::Reclaim{id,..}=>id}}}
 impl Projection{
+    pub(super) fn handoff_progress_summaries(&self)->Result<Vec<HandoffProgressSummary>>{
+        let mut rows=self.handoffs.records.values().map(|r|Ok(HandoffProgressSummary{
+            event_id:r.id.clone(),project_id:r.project_id.clone(),project_generation:r.project_generation,sequence:r.sequence,revision:r.revision,
+            source:r.submission.source.clone(),target:r.submission.target.clone(),kind:r.submission.kind,summary:r.submission.summary.clone(),state:r.state.clone(),
+            created_ms:r.created_ms,updated_ms:r.updated_ms,attempts:r.attempts,reference_count:r.submission.references.len() as u32,
+            artifact_count:r.submission.artifacts.len() as u32,todo_count:r.submission.remaining_todo_ids.len() as u32,
+            payload_sha256:format!("{:x}",Sha256::digest(serde_json::to_vec(&r.submission)?)),
+        })).collect::<Result<Vec<_>>>()?;
+        rows.sort_by_key(|r|r.sequence);Ok(rows)
+    }
     fn validate_handoff_endpoint(&self,ep:&HandoffEndpoint,project_id:&str,generation:u64,source:bool,exact:bool)->Result<()>{
         match ep{
             HandoffEndpoint::Task{task_id,revision,attempt_id}=>{
