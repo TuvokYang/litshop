@@ -5,6 +5,7 @@ import {matchLibraryIntent,type LibrarySnapshot,type LibraryIntent,type LibraryI
 import {ResearchView} from './research-view.js';
 import {IndependentChatView,appendStandaloneHistory,type StandaloneHistory} from './independent-chat-view.js';
 import type {CoordinatorHistorySnapshot} from './coordinator-history-presentation.js';
+import {matchHandoffNavigation,matchHandoffDetail,type HandoffHistory,type HandoffQuery,type HandoffNavigation,type HandoffDetailQuery} from './handoff-presentation.js';
 import type {CoordinatorSnapshot} from './coordinator-presentation.js';
 import {AgentSettingsView} from './agent-settings-view.js';
 import {ResearchBoardShell,projectBoardProjection} from './research-board-shell.js';
@@ -66,7 +67,7 @@ class BrowserWorkbench{
  private chatView?:IndependentChatView;
  private project?:ResearchProject;
  private projectSnapshot?:ResearchSnapshot;
- private coordinatorSnapshot?:CoordinatorSnapshot;
+ private coordinatorSnapshot?:CoordinatorSnapshot;private handoffHistory?:HandoffHistory;
  private coordinatorSelected=false;
  private researchSnapshot?:ResearchSnapshot;
  private revision=0;
@@ -195,9 +196,9 @@ class BrowserWorkbench{
   const previous=this.mode;
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
-  this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.libraryPage=undefined;this.projectPage=undefined;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
+  this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;this.libraryPage=undefined;this.projectPage=undefined;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
-  this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)}):undefined;
+  this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)},undefined,undefined,undefined,q=>this.navigateHandoff(q),q=>this.detailHandoff(q)):undefined;
   await this.work(async(signal,c)=>{
    if(previous&&previous!==mode)await this.backend.clear(previous,signal);
    const caps=await this.backend.capabilities(signal);if(!this.current(c))return;this.caps=caps;
@@ -214,7 +215,7 @@ class BrowserWorkbench{
     const selected=restore?.mode==='research'&&restore.projectId&&caps.researchProgress?page.projects.find(p=>p.id===restore.projectId):undefined;
     if(selected){const scoped=await this.backend.selectProject(selected,signal);if(!this.current(c))return;
      this.project=selected;this.projectSnapshot=scoped;await this.loadCoordinator(selected,scoped,signal);if(!this.current(c))return;this.publishResearch(scoped);
-     if(restore?.mode==='research'&&restore.coordinatorId&&this.coordinatorSnapshot?.main?.conversationId===restore.coordinatorId){const history=await this.loadCoordinatorHistory(selected,scoped,signal);if(!this.current(c))return;this.activateCoordinator(selected,restore.coordinatorId,history)}
+     if(restore?.mode==='research'&&restore.coordinatorId&&this.coordinatorSnapshot?.main?.conversationId===restore.coordinatorId){const history=await this.loadCoordinatorHistory(selected,scoped,signal);if(!this.current(c))return;this.activateCoordinator(selected,restore.coordinatorId,history);await this.loadCoordinatorHandoffs(signal,c)}
      else if(restore?.mode==='research'&&restore.taskId&&scoped.progress?.canSelectTask&&scoped.progress.tasks?.some(t=>t.id===restore.taskId)){
       const task=await this.backend.selectTask(selected,scoped,restore.taskId,signal);if(!this.current(c))return;this.publishResearch(task);await this.loadTaskHistory(selected,task,signal,c);
      }
@@ -295,7 +296,7 @@ class BrowserWorkbench{
   // All scope changes happen only after the new exact history is verified.
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.researchView?.applyHostMessage({version:1,type:'research.clear'});this.researchView=undefined;
-  this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;
+  this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;
   this.chatHistory=appendStandaloneHistory(undefined,page);
   this.chatView=new IndependentChatView(this.content,this.locale,{more:()=>void this.loadMoreHistory(),refresh:()=>void this.refreshChat()});
   this.chatView.render(this.chatHistory);this.renderResearchTree();this.rememberSelection();
@@ -331,10 +332,10 @@ class BrowserWorkbench{
  private leaveIndependent(){
   if(!this.chatHistory)return;
   this.chatHistory=undefined;this.chatView=undefined;this.content.replaceChildren();
-  this.researchView=new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)});
+  this.researchView=new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)},undefined,undefined,undefined,q=>this.navigateHandoff(q),q=>this.detailHandoff(q));
  }
  private publishResearch(snapshot:ResearchSnapshot,animateArchive=false){
-  if(!this.researchView)return;this.coordinatorSelected=false;
+  if(!this.researchView)return;this.coordinatorSelected=false;this.handoffHistory=undefined;
   // Project rows open the actual dependency board. Individual task selection
   // still uses the original verified task projection and existing ResearchView.
   const project=this.project,board=project?projectBoardProjection(project,snapshot,this.coordinatorSnapshot):undefined;
@@ -385,13 +386,13 @@ class BrowserWorkbench{
  private activateCoordinator(project:ResearchProject,expectedConversationId:string,history?:CoordinatorHistorySnapshot){
    const current=this.coordinatorSnapshot,main=current?.main;if(!main||!current||main.conversationId!==expectedConversationId||this.project?.id!==project.id||current.projectId!==project.id||current.generation!==project.generation||current.viewRevision!==this.projectSnapshot?.revision||!this.researchView)return;
    this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
-   if(this.researchView.applyCoordinatorSnapshot(current,history)){this.coordinatorSelected=true;this.renderResearchTree();this.rememberSelection()}
+   this.handoffHistory=undefined;if(this.researchView.applyCoordinatorSnapshot(current,history)){this.coordinatorSelected=true;this.renderResearchTree();this.rememberSelection()}
  }
  private async selectCoordinator(project:ResearchProject){
    const main=this.coordinatorSnapshot?.main;if(!main||this.project?.id!==project.id||this.coordinatorSnapshot?.projectId!==project.id)return;
    const expected=main.conversationId;this.stopBoardPoll();
    await this.work(async(signal,c)=>{const scoped=await this.backend.selectProject(project,signal);if(!this.current(c))return;this.projectSnapshot=scoped;await this.loadCoordinator(project,scoped,signal);if(!this.current(c))return;
-    if(this.coordinatorSnapshot?.main?.conversationId!==expected){this.publishResearch(scoped);return}const history=await this.loadCoordinatorHistory(project,scoped,signal);if(!this.current(c))return;this.activateCoordinator(project,expected,history);
+    if(this.coordinatorSnapshot?.main?.conversationId!==expected){this.publishResearch(scoped);return}const history=await this.loadCoordinatorHistory(project,scoped,signal);if(!this.current(c))return;this.activateCoordinator(project,expected,history);await this.loadCoordinatorHandoffs(signal,c);
    });
  }
  private async selectProject(project:ResearchProject){
@@ -413,9 +414,27 @@ class BrowserWorkbench{
   });
  }
  private async loadTaskHistory(project:ResearchProject,snapshot:ResearchSnapshot,signal:AbortSignal,owner:AbortController){
-   const attemptId=snapshot.progress?.lastAttemptId;if(!attemptId||!this.caps?.researchTaskHistory||!snapshot.progress?.attempts?.some(a=>a.id===attemptId))return;
-   const history=await this.backend.taskHistory(project,snapshot,attemptId,signal);
-   if(this.current(owner)&&this.researchSnapshot===snapshot)this.researchView?.applyTaskHistory(history);
+   const attemptId=snapshot.progress?.lastAttemptId;
+   if(attemptId&&this.caps?.researchTaskHistory&&snapshot.progress?.attempts?.some(a=>a.id===attemptId)){
+    try{const history=await this.backend.taskHistory(project,snapshot,attemptId,signal);if(this.current(owner)&&this.researchSnapshot===snapshot)this.researchView?.applyTaskHistory(history)}catch{/* do not invent archived turns */}
+   }
+   if(this.current(owner)&&this.researchSnapshot===snapshot)await this.loadHandoffs({projectId:project.id,generation:project.generation,viewRevision:snapshot.revision,participant:{kind:'task',id:snapshot.taskId}},signal,owner);
+ }
+ private async loadCoordinatorHandoffs(signal:AbortSignal,owner:AbortController){
+  const c=this.coordinatorSnapshot;if(c?.main&&this.coordinatorSelected)await this.loadHandoffs({projectId:c.projectId,generation:c.generation,viewRevision:c.viewRevision,participant:{kind:'coordinator',id:c.main.conversationId}},signal,owner)
+ }
+ private async loadHandoffs(q:HandoffQuery,signal:AbortSignal,owner:AbortController){
+  if(!this.caps?.researchHandoffHistory||!this.current(owner))return;
+  try{const h=await this.backend.handoffHistory(q,signal);if(this.current(owner)&&this.researchView?.applyHandoffHistory(h))this.handoffHistory=h}catch{/* unavailable, no fictional cards */}
+ }
+ private navigateHandoff(query:HandoffNavigation){
+  const h=this.handoffHistory,q=h&&matchHandoffNavigation(h,query),project=this.project;if(!q||!project||project.id!==q.projectId||project.generation!==q.generation||this.busy)return;
+  if(q.target.kind==='task'&&this.projectSnapshot?.progress?.tasks?.some(r=>r.id===q.target.id))void this.selectTask(project,q.target.id);
+  else if(q.target.kind==='coordinator'&&this.coordinatorSnapshot?.main?.conversationId===q.target.id)void this.selectCoordinator(project);
+ }
+ private async detailHandoff(query:HandoffDetailQuery){
+  const history=this.handoffHistory,q=history&&matchHandoffDetail(history,query);if(!history||!q||this.busy)return;
+  try{const d=await this.backend.handoffDetail(history,q,this.active?.signal);if(this.handoffHistory===history)return d}catch{/* unavailable */}
  }
  private onResearchIntent(intent:CommandEnvelope){
   if(this.mode!=='research'||!this.project||!this.projectSnapshot||this.researchSnapshot!==this.projectSnapshot||intent.type!=='research.intent'||intent.version!==1||intent.projectId!==this.project.id||intent.taskId!==this.project.id||intent.expectedRevision!==this.projectSnapshot.revision||intent.command.kind!=='select_task')return;
