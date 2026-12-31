@@ -687,6 +687,8 @@ use linux as platform;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(windows)]
+pub(crate) use windows::EnvironmentMetadataDir;
 
 #[cfg(target_os = "linux")]
 mod linux {

@@ -14,6 +14,7 @@ pub mod reviewer_policy;
 pub mod study_scheduler;
 pub mod study_runner;
 pub mod environment_sources;
+pub mod python_environment;
 mod missing_literature_context;
 pub mod research_progress_service;
 mod coordinator_history;
