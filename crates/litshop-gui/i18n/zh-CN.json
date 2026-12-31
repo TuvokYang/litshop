@@ -1,4 +1,6 @@
 {
+  "notify.history": { "compact": "通知", "full": "通知" },
+  "notify.empty": { "compact": "暂无", "full": "暂无通知" },
   "feedback.dismiss": {
     "compact": "关闭",
     "full": "关闭提示"
@@ -8865,6 +8867,14 @@
   "package.dialog.worker-failed": {
     "compact": "失败",
     "full": "后台任务意外退出；已提交的数据保留，请重新打开文献库"
+  },
+  "package.dialog.index-deferred": {
+    "compact": "待补全",
+    "full": "导入完成，索引待补全"
+  },
+  "package.dialog.zotero-index-deferred": {
+    "compact": "待补全",
+    "full": "导入完成，索引待补全：{warnings} 条警告。新增 {imported}，跳过 {skipped}。报告：{path}"
   },
   "package.dialog.zotero-finished": {
     "compact": "完成",

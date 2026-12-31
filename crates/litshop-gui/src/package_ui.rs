@@ -176,7 +176,7 @@ impl PackagePanel {
             view.update_progress(cx);
             let mut result = result;
             // The importer only emits Finished after successful conversion
-            // and indexing. A subsequent report-publication error must not
+            // and index verification (which permits verified derivation warnings). A subsequent report-publication error must not
             // misrepresent the already committed work as failed conversion.
             if result.kind == TerminalKind::Failed
                 && view.progress.as_ref().is_some_and(|p| {
@@ -185,10 +185,11 @@ impl PackagePanel {
                         .is_some_and(|entry| matches!(entry.event, ImportProgress::Finished { .. }))
                 })
             {
-                result.kind = TerminalKind::Completed;
+                let deferred = view.progress.as_ref().is_some_and(|p| p.index_warning_count != 0);
+                result.kind = if deferred { TerminalKind::IndexDeferred } else { TerminalKind::Completed };
                 let warning = std::mem::replace(
                     &mut result.detail,
-                    i18n::text("package.dialog.complete").into(),
+                    i18n::text(if deferred { "package.dialog.index-deferred" } else { "package.dialog.complete" }).into(),
                 );
                 result.refresh_warning = Some(match result.refresh_warning.take() {
                     Some(previous) => format!("{warning}\n{previous}"),
@@ -214,6 +215,7 @@ impl PackagePanel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalKind {
     Completed,
+    IndexDeferred,
     Cancelled,
     Failed,
 }
@@ -226,7 +228,7 @@ impl Completion {
     pub fn from_result(result: &Result<jobs::Outcome>) -> Self {
         match result {
             Ok(outcome) => Self {
-                kind: TerminalKind::Completed,
+                kind: if outcome.import_index_warning_count != 0 { TerminalKind::IndexDeferred } else { TerminalKind::Completed },
                 detail: outcome.message.clone(),
                 refresh_warning: None,
             },
@@ -714,6 +716,7 @@ pub fn progress_line(event: &ImportProgress) -> String {
             annotations,
             unresolved,
             skipped_deleted,
+            ..
         } => i18n::format_text(
             "package.event.finished",
             &[
@@ -914,6 +917,7 @@ impl PackageDialog {
         let cancelling = running.is_some_and(jobs::Control::cancelled);
         let status = match self.terminal.as_ref().map(|t| t.kind) {
             Some(TerminalKind::Completed) => "package.dialog.complete",
+            Some(TerminalKind::IndexDeferred) => "package.dialog.index-deferred",
             Some(TerminalKind::Cancelled) => "package.dialog.cancelled",
             Some(TerminalKind::Failed) => "package.dialog.failed",
             None if cancelling => "package.dialog.cancelling",
@@ -921,14 +925,14 @@ impl PackageDialog {
         };
         let color = match self.terminal.as_ref().map(|t| t.kind) {
             Some(TerminalKind::Completed) => 0x217A52,
-            Some(TerminalKind::Cancelled) => ds::WARN,
+            Some(TerminalKind::Cancelled | TerminalKind::IndexDeferred) => ds::WARN,
             Some(TerminalKind::Failed) => ds::DANGER,
             None => ds::INK,
         };
         let icon = match self.terminal.as_ref().map(|t| t.kind) {
             Some(TerminalKind::Completed) => "check",
             Some(TerminalKind::Cancelled) => "stop",
-            Some(TerminalKind::Failed) => "warning",
+            Some(TerminalKind::Failed | TerminalKind::IndexDeferred) => "warning",
             None if self.mode.is_import() => "library-import",
             None => self.mode.icon(),
         };
@@ -1076,7 +1080,7 @@ impl PackageDialog {
                                     && self
                                         .terminal
                                         .as_ref()
-                                        .is_some_and(|t| t.kind == TerminalKind::Completed))
+                                        .is_some_and(|t| matches!(t.kind, TerminalKind::Completed | TerminalKind::IndexDeferred)))
                                 .then(|| div().w_full().h_full().rounded_full().bg(rgb(color))),
                             ),
                     ),
@@ -1428,6 +1432,9 @@ mod modal_tests {
             Completion::from_result(&cancelled).kind,
             TerminalKind::Cancelled
         );
+        let mut partial = jobs::Outcome::message("committed with a verified warning");
+        partial.import_index_warning_count = 1;
+        assert_eq!(Completion::from_result(&Ok(partial)).kind, TerminalKind::IndexDeferred);
         let unrelated: Result<jobs::Outcome> = Err(anyhow!("unrelated failure"));
         assert_eq!(
             Completion::from_result(&unrelated).kind,

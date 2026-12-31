@@ -26,6 +26,7 @@ pub struct ImportProgressView {
     pub annotations: usize,
     pub unresolved: usize,
     pub skipped_deleted: usize,
+    pub index_warning_count: usize,
     pub unattached: usize,
     pub revision: u64,
     pub dropped: u64,
@@ -91,8 +92,9 @@ impl ImportLog {
                 annotations,
                 unresolved,
                 skipped_deleted,
+                index_warning_count,
             } => {
-                // Final report is authoritative only on successful index rebuild.
+                // Durably imported counts are independent of derived-index warnings.
                 // No synthetic progress is generated during snapshot or indexing.
                 self.view.imported = *imported;
                 self.view.skipped = *skipped;
@@ -101,6 +103,7 @@ impl ImportLog {
                 self.view.annotations = *annotations;
                 self.view.unresolved = *unresolved;
                 self.view.skipped_deleted = *skipped_deleted;
+                self.view.index_warning_count = *index_warning_count;
             }
             _ => {}
         }
@@ -200,6 +203,7 @@ impl Control {
 #[derive(Default)]
 pub struct Outcome {
     pub message: String,
+    pub import_index_warning_count: usize,
     pub selected: Option<String>,
     pub trash_page: Option<crate::trash_ui::PageUpdate>,
     pub trash_target: Option<crate::trash_ui::TrashTarget>,

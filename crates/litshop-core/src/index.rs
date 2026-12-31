@@ -43,7 +43,7 @@ pub use source_coverage::{
     SourceCoverage, SourceCoverageKind, SourceCoverageRange, SourceCoverageState,
     SourceCoverageSummary,
 };
-const INDEX_SCHEMA_VERSION: i64 = 14;
+const INDEX_SCHEMA_VERSION: i64 = 15;
 const SCRUB_AFTER_SECONDS: u64 = 300;
 const GENERATION_FILE: &str = "index-projection.json";
 const MAX_SEARCH_LIMIT: usize = 500;
@@ -273,7 +273,7 @@ pub(crate) fn open_db(path: &Path) -> Result<Connection> {
         public_metadata::install_schema(&tx, false)?;
         tx.execute_batch("PRAGMA user_version=14;")?;
         tx.commit()?;
-    } else if version != INDEX_SCHEMA_VERSION {
+    } else if !matches!(version, 14 | INDEX_SCHEMA_VERSION) {
         let tx = db.unchecked_transaction()?;
         negative::drop_schema(&tx)?;
         // The old schema is derived only. It is safe to discard its projection, never unit data.
@@ -303,13 +303,36 @@ pub(crate) fn open_db(path: &Path) -> Result<Connection> {
             CREATE VIRTUAL TABLE search_trigram USING fts5(body, content='', contentless_delete=1, tokenize='trigram');
             CREATE TABLE index_generation(singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation TEXT NOT NULL,dirty INTEGER NOT NULL CHECK(dirty IN (0,1)),unit_count INTEGER NOT NULL,pending INTEGER NOT NULL,last_scrub INTEGER NOT NULL,warnings TEXT NOT NULL);
             INSERT INTO index_generation VALUES (1,'uninitialized',1,0,0,0,'[]');
-            PRAGMA user_version=14;
+            PRAGMA user_version=15;
         ")?;
         negative::install_schema(&tx)?;
         source_coverage::install_schema(&tx)?;
         resumable::install_schema(&tx)?;
         semantic_resumable::install_schema(&tx)?;
         public_metadata::install_schema(&tx, true)?;
+        tx.commit()?;
+    }
+    // v14 imposed a 16 MiB raw HTML markup limit. The newer parser can
+    // handle larger snapshots without changing the authoritative attachment.
+    // Invalidate only units whose exact verified-source receipt reports that
+    // old limit. Never drop the library index or retry unrelated parser errors.
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 14 {
+        let tx = db.unchecked_transaction()?;
+        let affected = tx.execute(
+            "UPDATE unit_projection SET complete=0, signature=''
+             WHERE EXISTS (SELECT 1 FROM source_coverage c
+               WHERE c.unit_id=unit_projection.id
+               AND c.state='unsupported'
+               AND json_extract(c.coverage_json,'$.kind')='html'
+               AND json_extract(c.coverage_json,'$.verified_source')=1
+               AND json_extract(c.coverage_json,'$.detail')=?1)",
+            ["HTML source exceeds parser markup limit; no partial raw-markup projection"],
+        )?;
+        if affected > 0 {
+            tx.execute("UPDATE index_generation SET dirty=1,pending=(SELECT count(*) FROM unit_projection WHERE complete=0) WHERE singleton=1", [])?;
+            tx.execute("UPDATE search_negative_state SET ready=0,tracking=0,changes=0 WHERE singleton=1", [])?;
+        }
+        tx.execute_batch("PRAGMA user_version=15;")?;
         tx.commit()?;
     }
     // Additive secondary index: existing V1 projections need only create this index,

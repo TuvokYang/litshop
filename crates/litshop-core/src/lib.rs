@@ -116,6 +116,9 @@ fn validate_research_result_seal(m:&UnitManifest)->Result<()>{
 pub const FORMAT_VERSION: u32 = 1;
 pub const UNIT_FORMAT_MAGIC: &str = "LIT-LITERATURE-UNIT";
 const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+/// New local HTML attachments and snapshot documents: 10240 MiB, separate
+/// from ZIP64/unit history, model tool payloads and parser memory budgets.
+pub const MAX_HTML_ATTACHMENT_BYTES: u64 = litshop_publication::MAX_HTML_SOURCE_BYTES;
 const MAX_PACKAGE_ENTRIES: usize = 200_000;
 const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -655,7 +658,7 @@ impl Library {
         let original_name = file_name(path)?;
         let aid = Uuid::new_v4().to_string();
         let relative_path = format!("attachments/{aid}-v1{}", safe_extension(path));
-        let f = store_file_checked(&root, &relative_path, path, check)?;
+        let f = store_new_attachment_file(&root, &relative_path, path, false, check)?;
         m.attachments.push(Attachment {
             id: aid,
             file_name: original_name,
@@ -699,7 +702,7 @@ impl Library {
         );
         let mut resources = Vec::new();
         for (rel, src) in source_files {
-            resources.push(store_file(&root, &format!("{prefix}/{rel}"), &src)?);
+            resources.push(store_new_attachment_file(&root, &format!("{prefix}/{rel}"), &src, rel == entry_name, &|| Ok(()))?);
         }
         let relative_path = format!("{prefix}/{entry_name}");
         let primary = resources
@@ -2296,6 +2299,64 @@ fn store_file_checked(root: &Path, rel: &str, source: &Path, check: &dyn Fn() ->
     ensure!(md.len() <= MAX_PACKAGE_BYTES, "source exceeds size limit");
     let input = File::open(source)?;
     store_stream_checked(root, rel, input, check)
+}
+/// Limit only newly added local attachment/snapshot bytes. Existing
+/// authority, recovery, ZIP64 and transport retain their original limits.
+fn html_attachment_limit(source: &Path, is_html_entry: bool) -> u64 {
+    if is_html_entry || source.extension().and_then(|e| e.to_str())
+        .is_some_and(|e| ["html", "htm", "xht", "xhtml"].iter().any(|kind| e.eq_ignore_ascii_case(kind)))
+    { MAX_HTML_ATTACHMENT_BYTES } else { MAX_PACKAGE_BYTES }
+}
+struct BoundedAttachmentRead<R> { input: R, remaining: u64 }
+impl<R: Read> Read for BoundedAttachmentRead<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() { return Ok(0); }
+        if self.remaining == 0 {
+            let mut extra = [0u8; 1];
+            if self.input.read(&mut extra)? != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "attachment grew beyond size limit"));
+            }
+            return Ok(0);
+        }
+        let n = buffer.len().min(self.remaining.min(usize::MAX as u64) as usize);
+        let received = self.input.read(&mut buffer[..n])?;
+        self.remaining -= received as u64;
+        Ok(received)
+    }
+}
+fn store_new_attachment_file(root: &Path, rel: &str, source: &Path, is_html_entry: bool, check: &dyn Fn() -> Result<()>) -> Result<StoredFile> {
+    check()?;
+    let md = fs::symlink_metadata(source)?;
+    ensure!(md.is_file() && !md.file_type().is_symlink(), "source must be an ordinary file");
+    let limit = html_attachment_limit(source, is_html_entry);
+    ensure!(md.len() <= limit, "attachment exceeds size limit ({} MiB)", limit / (1024 * 1024));
+    // The streaming guard independently checks growth between stat/open/copy;
+    // it errors rather than treating an over-limit prefix as a full original.
+    let input = BoundedAttachmentRead { input: File::open(source)?, remaining: limit };
+    store_stream_checked(root, rel, input, check)
+}
+
+#[cfg(test)]
+mod html_limit_tests {
+    use super::*;
+    #[test]
+    fn local_html_admission_and_stream_growth_are_bounded() -> Result<()> {
+        assert_eq!(MAX_HTML_ATTACHMENT_BYTES, 10_240 * 1024 * 1024);
+        for name in ["paper.HTML", "paper.htm", "paper.xht", "paper.xhtml"] {
+            assert_eq!(html_attachment_limit(Path::new(name), false), MAX_HTML_ATTACHMENT_BYTES);
+        }
+        assert_eq!(html_attachment_limit(Path::new("snapshot"), true), MAX_HTML_ATTACHMENT_BYTES);
+        assert_eq!(html_attachment_limit(Path::new("video.mp4"), false), MAX_PACKAGE_BYTES);
+        let mut exact = BoundedAttachmentRead { input: &b"abc"[..], remaining: 3 };
+        let mut out = vec![];
+        exact.read_to_end(&mut out)?;
+        assert_eq!(&out, b"abc");
+        let mut oversized = BoundedAttachmentRead { input: &b"abcd"[..], remaining: 3 };
+        let mut out = vec![];
+        assert!(oversized.read_to_end(&mut out).is_err());
+        assert_eq!(&out, b"abc");
+        Ok(())
+    }
 }
 // Only the new UUID-named resource from this exclusive writer operation
 // may be discarded; packed generated metadata lives in the staging path.

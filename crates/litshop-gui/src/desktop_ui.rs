@@ -124,7 +124,7 @@ fn tree_children(m: &UnitManifest) -> Vec<TreeChild> {
     m.attachments.iter().map(|a| TreeChild {
         kind: TreeKind::Attachment, id: a.id.clone(), title: a.file_name.chars().take(500).collect(),
         icon: if a.media_type == "application/pdf" { "pdf" }
-            else if a.media_type == "text/html" || a.media_type == "application/epub+zip" { "document" }
+            else if crate::html_attachment::is_html(&a.media_type, &a.file_name) || a.media_type == "application/epub+zip" { "document" }
             else { "attachment" },
         sha: a.sha256.clone(), version: a.version,
     }).chain(m.notes.iter().map(|n| TreeChild {
@@ -193,6 +193,8 @@ pub struct DesktopState {
     pub show_diagnostics: bool,
     pub reader_sidebar: bool,
     pub inspector_visible: bool,
+    pub(super) panel_widths: crate::library_split::Widths,
+    pub(super) split_pointer_x: f32,
     pub inspector: Inspector,
     pub quick_note: bool,
     pub(crate) evidence_receipt_open: Option<crate::evidence_receipt_model::ReceiptKey>,
@@ -226,6 +228,8 @@ impl Default for DesktopState {
             show_diagnostics: false,
             reader_sidebar: false,
             inspector_visible: true,
+            panel_widths: crate::library_split::Widths {left:ds::LEFT_WIDTH, right:ds::INSPECTOR_WIDTH},
+            split_pointer_x: 0.,
             inspector: Inspector::Info,
             quick_note: false,
             evidence_receipt_open: None,
@@ -666,7 +670,7 @@ impl Workbench {
         bar
     }
 
-    pub fn render_desktop_toolbar(&self, reading: bool, cx: &mut Context<Self>) -> Div {
+    pub fn render_desktop_toolbar(&self, reading: bool, panes: crate::library_split::Widths, cx: &mut Context<Self>) -> Div {
         let new_weak = cx.weak_entity();
         let new_menu = Button::new("desktop-new-menu")
             .icon(Icon::empty().path("lit/icons/add.svg"))
@@ -826,7 +830,7 @@ impl Workbench {
         let bar = div()
             .h(px(ds::TOOLBAR_HEIGHT)).flex_shrink_0().bg(rgb(0xF7F7F7))
             .border_b_1().border_color(rgb(ds::LINE)).flex().items_center().gap_1()
-            .children((!reading).then(|| div().w(px(ds::LEFT_WIDTH)).flex_shrink_0().flex().items_center().justify_between().px_2().border_r_1().border_color(rgb(ds::LINE))
+            .children((!reading).then(|| div().w(px(panes.left)).flex_shrink_0().flex().items_center().justify_between().px_2().border_r_1().border_color(rgb(ds::LINE))
                 .child(ds::action("desktop-collection-add-bar","folder-add",crate::i18n::action("desktop-collection-add-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_operation(OperationKind::Organization,window,cx){this.report(Err(e),"");}cx.notify();})))
                 .child(ds::action("desktop-collection-search-bar","search",crate::i18n::action("desktop-collection-search-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_operation(OperationKind::Search,window,cx){this.report(Err(e),"");}cx.notify();})))))
             .child(new_menu)
@@ -869,7 +873,7 @@ impl Workbench {
                     },
                 )),
             )
-            .children(self.desktop.inspector_visible.then(||div().w(px(ds::INSPECTOR_WIDTH+36.-108.)).flex_shrink_0().h_full().border_l_1().border_color(rgb(ds::LINE))))
+            .children((panes.right>0.).then(||div().w(px((panes.right+crate::library_split::INSPECTOR_RAIL-108.).max(0.))).flex_shrink_0().h_full().border_l_1().border_color(rgb(ds::LINE))))
             .children(reading.then(|| {
                 ds::action("desktop-reader-sidebar", "layout", crate::i18n::action("desktop-reader-sidebar"), false).on_click(
                     cx.listener(|this, _, _, cx| {
@@ -1578,7 +1582,7 @@ impl Workbench {
         div().h(px(1.)).bg(rgb(ds::LINE))
     }
     pub fn desktop_inspector_rail(&self,cx:&mut Context<Self>)->Div {
-        div().w(px(36.)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
+        div().w(px(crate::library_split::INSPECTOR_RAIL)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
             .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}else{this.desktop.inspector_visible=!this.desktop.inspector_visible;}cx.notify();})))
             .children([
                 (Inspector::Info,"info",crate::i18n::text("text-information")),
@@ -1603,18 +1607,15 @@ impl Workbench {
         a: litshop_core::Attachment,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if a.media_type == "application/pdf" {
+        if crate::html_attachment::is_html(&a.media_type, &a.file_name) {
+            self.open_publication(a.id, a.file_name, false, cx)
+        } else if a.media_type == "application/pdf" {
             self.desktop.inspector = Inspector::Annotations;
             self.open_pdf(a.id, None, 1, cx)
         } else if a.media_type == "application/epub+zip"
             || a.file_name.to_lowercase().ends_with(".epub")
         {
             self.open_publication(a.id, a.file_name, true, cx)
-        } else if a.media_type == "text/html"
-            || a.file_name.to_lowercase().ends_with(".html")
-            || a.file_name.to_lowercase().ends_with(".htm")
-        {
-            self.open_publication(a.id, a.file_name, false, cx)
         } else if a.media_type.starts_with("audio/") || a.media_type.starts_with("video/") {
             self.open_media(a.id, a.file_name, cx)
         } else {
@@ -1724,6 +1725,7 @@ impl Workbench {
                     .child(div()
                         .flex_1().min_w_0()
                         .id(SharedString::from(format!("desktop-attach-{}", a.id)))
+                        .tab_index(0)
                         .p_2()
                         .rounded_md()
                         .bg(rgb(ds::SURFACE))
@@ -1756,7 +1758,9 @@ impl Workbench {
                                 ),
                         )
                         .child(ds::icon("chevron-right", ds::MUTED, 14.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            if crate::html_attachment::is_html(&attachment.media_type, &attachment.file_name)
+                                && event.click_count() != 2 && !matches!(event, gpui::ClickEvent::Keyboard(_)) { return; }
                             if let Err(e) = this.desktop_open_attachment(attachment.clone(), cx) {
                                 this.report(Err(e), "");
                             }

@@ -9,7 +9,6 @@ use gpui::{
     SharedString, Subscription, WeakEntity, Window, WindowBounds, WindowOptions, div, prelude::*,
     px, size,
 };
-use gpui_component::Root;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
@@ -471,7 +470,7 @@ pub(crate) fn open<T: 'static, D: Render + 'static>(
                 icon,
                 body,
             });
-            cx.new(|cx| Root::new(frame, window, cx))
+            cx.new(|cx| crate::native_theme::root(frame, window, cx))
         },
     );
     let child = match child_result {

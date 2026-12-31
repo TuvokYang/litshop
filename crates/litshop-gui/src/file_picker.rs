@@ -424,7 +424,8 @@ struct ManualPrompt {
 }
 impl gpui::Render for ManualPrompt {
     fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl gpui::IntoElement {
-        use gpui::{div,prelude::*,px,rgb};
+        use gpui::{div,prelude::*,px};
+        use crate::native_theme::rgb;
         use gpui_component::input::Input;
         use super::{button,heading,muted};
         let prompt=if self.request.title.is_empty(){manual_label().to_owned()}else{self.request.title.clone()};
@@ -455,7 +456,7 @@ impl gpui::Render for ManualPrompt {
 }
 fn manual_prompt(request:Request,explanation:String,tx:mpsc::SyncSender<Selection>,cx:&mut gpui::App)->Result<gpui::AnyWindowHandle>{
     use gpui::{Bounds,WindowBounds,WindowOptions,TitlebarOptions,px,size};
-    use gpui_component::{Root,input::InputState};
+    use gpui_component::input::InputState;
     let bounds=Bounds::centered(None,size(px(620.),px(390.)),cx);
     let handle=cx.open_window(WindowOptions{
         window_bounds:Some(WindowBounds::Windowed(bounds)),
@@ -467,7 +468,7 @@ fn manual_prompt(request:Request,explanation:String,tx:mpsc::SyncSender<Selectio
             let input=cx.new(|cx|InputState::new(window,cx).multi_line(request.mode==Mode::Files).rows(if request.mode==Mode::Files{4}else{1}).placeholder(manual_label()));
             ManualPrompt{request,explanation,input,tx:Some(tx),error:None}
         });
-        cx.new(|cx|Root::new(view,window,cx))
+        cx.new(|cx|crate::native_theme::root(view,window,cx))
     })?;
     Ok(handle.into())
 }
