@@ -1980,7 +1980,9 @@ for line in sys.stdin:
         assert {t['name'] for t in p['_meta'][ext]['tools']}=={'load','call_loaded'}
         r={'sessionId':session}
     elif m=='session/prompt':
-        t=p['_meta'][ext]['turnId'];text=p['prompt'][0]['text']
+        # Host observations precede the reviewed task text; they are never task instructions.
+        t=p['_meta'][ext]['turnId'];text=p['prompt'][-1]['text']
+        assert all(b['type']=='text' and b['text'].startswith('Litshop host environment (') for b in p['prompt'][:-1])
         def extract(marker):
             if marker not in text:return []
             return json.JSONDecoder().raw_decode(text.split(marker,1)[1])[0]
