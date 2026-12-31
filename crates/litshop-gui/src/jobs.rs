@@ -245,6 +245,7 @@ pub struct Outcome {
     pub annotation_review: Option<crate::annotation_merge_ui::AnnotationReview>,
     pub clear_annotation_review: bool,
     pub clear_annotation_note_selection:Option<u64>,
+    pub reader_markup: Option<crate::reader_ui::MarkupCompletion>,
     pub clear_record_review: bool,
     pub sync_preview: Option<litshop_sync::LibrarySyncPreview>,
     pub sync_result:Option<litshop_sync::LibrarySyncOutcome>,

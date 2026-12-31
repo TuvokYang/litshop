@@ -532,6 +532,10 @@ enum Action {
     SummaryCommit {
         id:String,
         summary:crate::task_summary::TaskSummary,
+        // Old events omit this flag and retain their original serialized
+        // bytes; only new typed commits establish the permanent title.
+        #[serde(default,skip_serializing_if="is_false")]
+        permanent_title:bool,
     },
     Checkpoint {
         id: String,
@@ -1265,17 +1269,28 @@ impl Projection {
                     .context("checkpoint count overflow")?;
                 record.last_checkpoint = Some(seq);
             }
-            Action::SummaryCommit{id,summary}=>{
+            Action::SummaryCommit{id,summary,permanent_title}=>{
                 summary.validate()?;
                 let record=self.task(id)?;
-                ensure!(!record.descriptor_reviewed&&record.permanent_descriptor_title.is_none()&&crate::task_summary::eligible(record.task.status)&&summary.committed_at_ms==0
+                if *permanent_title{
+                    summary.validate_new()?;
+                    ensure!(record.permanent_descriptor_title.as_ref().is_none_or(|title|title==&summary.title),"Permanent task title differs");
+                }else{
+                    // Historical loose summaries never established a stable
+                    // title. They cannot be inserted by a current writer, or
+                    // downgrade a task after a new-format title is committed.
+                    ensure!(!current&&record.permanent_descriptor_title.is_none(),"Legacy summary cannot change permanent task metadata");
+                }
+                ensure!(!record.descriptor_reviewed&&crate::task_summary::eligible(record.task.status)&&summary.committed_at_ms==0
                     &&summary.source.task_id==*id&&summary.source.task_revision==record.task.revision
                     &&summary.source.source_revision==record.summary_source_revision
                     &&summary.source.attempt_id==record.timeline.last_run,
                     "task summary source changed");
                 ensure!(record.summary.as_ref().is_none_or(|s|s.source.source_revision<summary.source.source_revision),
                     "duplicate or obsolete task summary");
-                self.tasks.get_mut(id).expect("checked task").summary=Some(summary.clone());
+                let record=self.tasks.get_mut(id).expect("checked task");
+                if *permanent_title{record.permanent_descriptor_title.get_or_insert_with(||summary.title.clone());}
+                record.summary=Some(summary.clone());
             },
             Action::Recover { id, run } => {
                 self.attempt(id, run)?;
@@ -2097,7 +2112,7 @@ impl StudyStore {
         ensure!(self.root==project.root().join("schedule"),"summary project changed");
         project.try_with_reviewed_snapshot(expected,||{
             let r=self.state.task(task)?;
-            if r.descriptor_reviewed||r.permanent_descriptor_title.is_some()||!crate::task_summary::eligible(r.task.status)||r.timeline.last_run.is_none(){return Ok(None)}
+            if r.descriptor_reviewed||!crate::task_summary::eligible(r.task.status)||r.timeline.last_run.is_none(){return Ok(None)}
             let mut todos=self.state.todos.values().filter(|t|t.task_id==task&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
             let done=todos.iter().filter(|t|t.status==TodoStatus::Done).count();
             let count=todos.len();todos.sort_by_key(|t|(t.status==TodoStatus::Done,t.updated_ms));
@@ -2106,7 +2121,7 @@ impl StudyStore {
                 source:SummarySource{project_id:expected.id.clone(),project_generation:expected.generation,
                     task_id:task.into(),task_revision:r.task.revision,source_revision:r.summary_source_revision,
                     attempt_id:r.timeline.last_run.clone()},
-                authored_title:summary_excerpt(&r.task.title,128),status:r.task.status,recent_reports:r.summary_reports.clone(),todos:todo_projection,
+                authored_title:summary_excerpt(&r.task.title,128),permanent_title:r.permanent_descriptor_title.clone(),status:r.task.status,recent_reports:r.summary_reports.clone(),todos:todo_projection,
                 stats:SummaryStats{todos_total:count,todos_done:done,checkpoint_count:r.checkpoints,attempt_count:r.timeline.attempt_count,
                     started_ms:r.timeline.started_ms,ended_ms:r.timeline.ended_ms},
             }))
@@ -2123,7 +2138,7 @@ impl StudyStore {
         let summary=candidate.into_summary();
         ensure!(self.root==project.root().join("schedule")&&summary.source.project_id==expected.id
             &&summary.source.project_generation==expected.generation,"summary project changed");
-        project.try_with_reviewed_snapshot(expected,||self.append_guarded(vec![Action::SummaryCommit{id:summary.source.task_id.clone(),summary}],guard))
+        project.try_with_reviewed_snapshot(expected,||self.append_guarded(vec![Action::SummaryCommit{id:summary.source.task_id.clone(),summary,permanent_title:true}],guard))
     }
 
     pub fn history(&self, after: u64, limit: usize) -> Result<Vec<StudyEvent>> {
@@ -3348,6 +3363,58 @@ mod tests {
         tx.execute("UPDATE scheduler_head SET seq=?1,digest=?2,bytes=?3 WHERE id=1",params![seq,previous,bytes]).unwrap();
         tx.commit().unwrap();
         study.load().unwrap();
+    }
+    #[test]
+    fn permanent_summary_title_is_prospective_replayed_and_cannot_be_downgraded()->Result<()>{
+        use crate::task_summary::{SummarySource,TaskSummary,TaskSummaryProfile};
+        let (dir,mut study)=setup();let id=study.add_task(spec("Authored original",&[]))?;
+        let project=new_id();let profile=TaskSummaryProfile{profile_id:new_id(),profile_revision:1};
+        let event=|s:&StudyStore,title:String,overview:String,permanent_title:bool|{
+            let record=s.state.task(&id).unwrap();
+            Action::SummaryCommit{id:id.clone(),summary:TaskSummary{
+                source:SummarySource{project_id:project.clone(),project_generation:1,task_id:id.clone(),
+                    task_revision:record.task.revision,source_revision:record.summary_source_revision,attempt_id:record.timeline.last_run.clone()},
+                profile:profile.clone(),title,overview,committed_at_ms:0},permanent_title}
+        };
+        let run=study.claim_ready(1,&BTreeMap::from([(id.clone(),task(&study,&id).revision)]))?.remove(0);
+        succeed(&mut study,&run,"old summary source");
+        let legacy=event(&study,"研".repeat(17),"证".repeat(129),false);
+        let raw=serde_json::to_string(&legacy)?;assert!(!raw.contains("permanent_title"));
+        assert_eq!(raw,serde_json::to_string(&serde_json::from_str::<Action>(&raw)?)?);
+        assert!(study.append(vec![legacy.clone()]).is_err());
+        append_legacy_fixture(&mut study,&[legacy]);
+        drop(study);let mut study=StudyStore::open(dir.path())?;
+        assert_eq!(study.task_summary(&id)?.unwrap().title.chars().count(),17);
+        assert!(study.permanent_task_descriptor_title(&id)?.is_none());
+        study.retry(&id,task(&study,&id).revision,"Explicit next attempt")?;
+        let run=study.claim_ready(1,&BTreeMap::from([(id.clone(),task(&study,&id).revision)]))?.remove(0);
+        study.mark_running(&id,&run.run_id)?;
+        let title="研".repeat(15)+"🧪";
+        assert!(study.append(vec![event(&study,title.clone()+"研","Fresh".into(),true)]).is_err());
+        assert!(study.append(vec![event(&study,title.clone(),"证".repeat(129),true)]).is_err());
+        study.append(vec![event(&study,title.clone(),"First accepted overview".into(),true)])?;
+        assert_eq!(study.permanent_task_descriptor_title(&id)?.as_deref(),Some(title.as_str()));
+        let revision=task(&study,&id).revision;
+        study.add_todo(study.snapshot()?.revision,&id,revision,Some(run.run_id.clone()),"Changed committed progress",&||true)?;
+        let before=study.history(0,128)?;
+        assert!(study.append(vec![event(&study,"Renamed".into(),"New progress".into(),true)]).is_err());
+        let downgrade=event(&study,"Legacy rename".into(),"New progress".into(),false);
+        assert!(study.state.clone().apply(study.head.seq+1,&downgrade,false).is_err());
+        assert!(study.append(vec![downgrade]).is_err());
+        assert_eq!(study.history(0,128)?,before);
+        study.append(vec![event(&study,title.clone(),"Second accepted overview".into(),true)])?;
+        assert_eq!(task(&study,&id).revision,revision);assert_eq!(task(&study,&id).title,"Authored original");
+        study.finish(&id,&run.run_id,TaskStatus::Failed,"Attempt ended")?;
+        drop(study);let mut study=StudyStore::open(dir.path())?;
+        assert_eq!(study.permanent_task_descriptor_title(&id)?.as_deref(),Some(title.as_str()));
+        assert_eq!(study.task_summary(&id)?.unwrap().overview,"Second accepted overview");
+        study.retry(&id,task(&study,&id).revision,"Reviewed retry")?;
+        let run=study.claim_ready(1,&BTreeMap::from([(id.clone(),task(&study,&id).revision)]))?.remove(0);
+        study.mark_running(&id,&run.run_id)?;
+        assert!(study.append(vec![event(&study,"Changed again".into(),"Retry progress".into(),true)]).is_err());
+        study.append(vec![event(&study,title.clone(),"Third attempt overview".into(),true)])?;
+        assert_eq!(study.permanent_task_descriptor_title(&id)?.as_deref(),Some(title.as_str()));
+        Ok(())
     }
     #[test]
     fn legacy_post_success_checklist_and_consumer_history_replay_but_cannot_authorize_new_work(){

@@ -115,7 +115,7 @@ mod tests {
             ensure!(!cancelled.load(Ordering::Acquire), "cancelled");
             Ok(serde_json::to_vec(&serde_json::json!({
                 "sourceRevision": input.source.source_revision,
-                "title": "Reviewed evidence",
+                "title": "Evidence review",
                 "overview": "Synthetic summary of verified fixture work"
             }))?)
         }

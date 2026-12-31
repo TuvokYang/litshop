@@ -16,7 +16,7 @@ export interface SealedResearchResultSummary {
 export interface LibraryItemDetail {summary:LibraryItemSummary;creators:string[];doi?:string;date?:string;publication?:string;itemType?:string;attachments:number;notes:number;annotations:number;editable?:EditableMetadata;manifestSha256?:string;verification?:VerificationSummary;researchResult?:SealedResearchResultSummary}
 export interface LibrarySnapshot {
   viewRevision:number;locale:Locale;mode:'detail'|'list_detail';items:LibraryItemSummary[];
-  selectedItemId?:string;detail?:LibraryItemDetail;canSelect:boolean;canSearch:boolean;hasMore:boolean;query?:string;canReviewMetadata:boolean;
+  selectedItemId?:string;detail?:LibraryItemDetail;canSelect:boolean;canSearch:boolean;hasMore:boolean;query?:string;canReviewMetadata:boolean;resultListing?:true;
 }
 export type LibraryCommand=
   | {kind:'select_item';itemId:string;expectedRevision:string}
@@ -68,9 +68,10 @@ export function decodeLibraryHostMessage(value:unknown):LibraryHostMessage|undef
  if(value.type==='library.clear')return {version:1,type:'library.clear'};
  if(value.type!=='library.snapshot'||!record(value.snapshot))return undefined;
  const s=value.snapshot;
- if(!Object.keys(s).every(k=>['viewRevision','locale','mode','items','selectedItemId','detail','canSelect','canSearch','hasMore','query','canReviewMetadata'].includes(k)))return undefined;
+ if(!Object.keys(s).every(k=>['viewRevision','locale','mode','items','selectedItemId','detail','canSelect','canSearch','hasMore','query','canReviewMetadata','resultListing'].includes(k)))return undefined;
  if(!uint(s.viewRevision)||s.viewRevision===0||!isLocale(s.locale)||(s.mode!=='detail'&&s.mode!=='list_detail')||!array(s.items,256,summary)||!optional(s.selectedItemId,uuid)||!optional(s.detail,detail)||!bool(s.canSelect)||!bool(s.canSearch)||!bool(s.hasMore)||!optional(s.query,y=>text(y,4096))||!bool(s.canReviewMetadata))return undefined;
  const typed=s as unknown as LibrarySnapshot;
+ if(s.resultListing!==undefined&&(s.resultListing!==true||typed.mode!=='list_detail'||typed.canSearch||typed.canReviewMetadata||typed.detail&&!typed.detail.researchResult||typed.items.some(i=>BigInt(i.revision)<=1n)))return undefined;
  const items=new Map(typed.items.map(item=>[item.id,item]));if(items.size!==typed.items.length)return undefined;
  if(typed.mode==='detail'&&(typed.items.length||typed.canSelect||typed.canSearch||typed.hasMore))return undefined;
  if(typed.selectedItemId&&typed.mode==='list_detail'&&!items.has(typed.selectedItemId))return undefined;

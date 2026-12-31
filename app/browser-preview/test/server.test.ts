@@ -237,3 +237,30 @@ test('actual marked standalone preview creates one real catalog row, exposes no 
     assert.equal((await post('chats/create',{chatId:randomUUID()})).status,503);
   }finally{await preview?.close();await rm(base,{recursive:true,force:true});}
 });
+
+// Real, explicitly marked disposable preview root containing imported sealed
+// results. No mock provider or production library can supply this fixture.
+const sealedDaemon=process.env.LITSHOP_PREVIEW_SEALED_DAEMON,sealedRoot=process.env.LITSHOP_PREVIEW_SEALED_ROOT,sealedItem=process.env.LITSHOP_PREVIEW_SEALED_ITEM,sealedLookalike=process.env.LITSHOP_PREVIEW_SEALED_LOOKALIKE;
+test('actual preview sealed-result root lists only verified seals and gates continuation and selection',{skip:!(sealedDaemon||sealedRoot||sealedItem||sealedLookalike)},async()=>{
+ assert(sealedDaemon&&sealedRoot&&sealedItem&&sealedLookalike,'Incomplete sealed-result preview fixture');
+ const server=await openPreview({root:sealedRoot,daemon:sealedDaemon,assets,port:0,locale:'en-US'}),port=server.port,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
+ const get=(route:string)=>request(port,'/api/preview/'+route,'GET',header);
+ const post=(route:string,x:unknown)=>request(port,'/api/preview/'+route,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
+ const ok=async(response:ReturnType<typeof request>)=>{const r=await response;assert.equal(r.status,200,r.body);assert(!r.body.includes(sealedRoot));return JSON.parse(r.body)};
+ try{
+  const caps=await ok(get('capabilities'));assert(caps.readOnly&&caps.sealedResearchResultList);
+  assert.equal((await request(port,'/api/preview/library/results')).status,403);
+  assert.equal((await post('library/results/page',{token:randomUUID()})).status,409);
+  let page=await ok(get('library/results')),seen:string[]=[],pageCount=0,selected=false;
+  for(;;){
+   assert(!JSON.stringify(page).includes(sealedLookalike));assert(page.examined<=12&&page.items.length+page.unverified<=page.examined);
+   assert(!page.generation&&!page.afterId&&!page.cursor);
+   for(const item of page.items){assert(!seen.includes(item.id));seen.push(item.id);if(item.id===sealedItem){const detail=await ok(post('library/select',{itemId:item.id,revision:item.revision}));assert(detail.snapshot.detail.researchResult);assert(!detail.snapshot.canReviewMetadata&&!detail.snapshot.detail.editable&&!detail.snapshot.detail.manifestSha256);selected=true}}
+   assert.equal((await post('library/select',{itemId:sealedLookalike,revision:'1'})).status,409);
+   pageCount++;if(!page.hasMore)break;assert(page.nextToken&&pageCount<16);
+   const once=page.nextToken;page=await ok(post('library/results/page',{token:once}));assert.equal((await post('library/results/page',{token:once})).status,409);
+  }
+  assert(selected);assert.deepEqual(seen,[sealedItem]);if(process.env.LITSHOP_PREVIEW_SEALED_MUST_PAGE==='1')assert(pageCount>1);
+  const first=await ok(get('library/results'));if(first.nextToken){await ok(get('library'));assert.equal((await post('library/results/page',{token:first.nextToken})).status,409);}
+ }finally{await server.close()}
+});

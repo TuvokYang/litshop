@@ -1031,6 +1031,7 @@ impl Workbench {
                             self.annotation_review = Some(review);
                         }
                         if outcome.clear_record_review { self.records.clear(); }
+                        if let Some(completion)=outcome.reader_markup.take(){self.finish_reader_markup(completion,cx);}
                         if let Some(serial)=outcome.clear_annotation_note_selection {if let Some(r)=self.reader.as_mut().filter(|r|r.open_serial==serial){r.sidebar_ann_selected.clear();}}
                         if outcome.clear_annotation_review {
                             self.annotation_review = None;
@@ -1172,6 +1173,10 @@ impl Workbench {
                 self.package_panel.finish(&package_control,package_ui::Completion::interrupted(),cx);
                 self.job = None;
                 self.profiles.finish_transfer_job();
+                if let Some(r)=self.reader.as_mut().filter(|r|r.markup_pending){
+                    r.markup_pending=false;
+                    r.markup_reopen_required=true;
+                }
                 self.report(
                     Err(anyhow!(
                         "后台工作任务意外退出；数据文件保留。请重新打开库以恢复索引。"

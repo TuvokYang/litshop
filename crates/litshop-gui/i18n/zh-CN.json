@@ -230,6 +230,18 @@
     "compact": "准备",
     "full": "正在准备经核验的只读副本"
   },
+  "reader.annotation.saving": {
+    "compact": "保存中",
+    "full": "正在后台保存批注…"
+  },
+  "reader.annotation.reopen-required": {
+    "compact": "重新打开",
+    "full": "批注保存状态需要核对。请重新打开 PDF 或文献库后检查原有批注，不要重复提交。"
+  },
+  "reader.annotation.saved-index-warning": {
+    "compact": "已保存",
+    "full": "独立 PDF 批注已保存；索引更新未完成，请重新打开文献库修复索引。"
+  },
   "reader.annotation.stale": {
     "compact": "失效",
     "full": "PDF 来源已变更，请重新打开后保存批注。"

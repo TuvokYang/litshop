@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {BrowserNotificationInbox,notificationText,notificationSource} from '../dist/browser-notifications.js';
+import {BrowserNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate} from '../dist/browser-notifications.js';
 test('preview inbox retains classified real errors and their source after a transient expires',()=>{
  const n=new BrowserNotificationInbox();
  assert.equal(n.badge,'normal');assert.equal(n.history.length,0);
@@ -22,4 +22,17 @@ test('history remains bounded and drops the oldest entry rather than losing new 
  const n=new BrowserNotificationInbox();for(let i=1;i<=70;i++)n.record('http-unavailable','library',i);
  assert.equal(n.history.length,64);assert.equal(n.history[0].time,70);assert.equal(n.history.at(-1).time,7);
  n.dismissTransient();assert.equal(n.transient(70),undefined);assert.equal(n.history.length,64);
+});
+
+ test('focus follows exact entry across a new arrival, nearest remaining row on removal, and never steals outside focus',()=>{
+ const focus={action:'remove',id:10,index:0};
+ assert.deepEqual(notificationFocusAfterUpdate(focus,[11,10,9]),{action:'remove',id:10,index:1});
+ assert.deepEqual(notificationFocusAfterUpdate({action:'remove',id:10,index:1},[11,9]),{action:'remove',id:9,index:1});
+ assert.deepEqual(notificationFocusAfterUpdate({action:'remove',id:9,index:1},[11]),{action:'remove',id:11,index:0});
+ assert.deepEqual(notificationFocusAfterUpdate(focus,[]),{action:'close'});
+ assert.deepEqual(notificationFocusAfterUpdate({action:'clear'},[10]),{action:'clear'});
+ assert.deepEqual(notificationFocusAfterUpdate({action:'clear'},[]),{action:'close'});
+ assert.deepEqual(notificationFocusAfterUpdate({action:'mute'},[10]),{action:'mute'});
+ assert.deepEqual(notificationFocusAfterUpdate({action:'close'},[10]),{action:'close'});
+ assert.equal(notificationFocusAfterUpdate(undefined,[11,10]),undefined);
 });

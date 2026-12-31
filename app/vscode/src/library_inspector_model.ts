@@ -23,19 +23,19 @@ export function librarySnapshot(detail:ItemDetail,revision:number,locale:Locale,
 /** Native tree supplies the only initial selection. Fetch exact detail; later
  * refresh refers only to that same item under the same live local client. */
 export class LibraryInspectorModel{
-  private active?:{client:Reader;itemId:string};
+  private active?:{client:Reader;itemId:string;sealed?:ItemSummary};
   private current?:LibrarySnapshot;
   private generation=0;
   private viewRevision=0;
   get snapshot(){return this.current;}
   clear(){++this.generation;this.active=undefined;this.current=undefined;}
   private nextRevision(){if(this.viewRevision>=Number.MAX_SAFE_INTEGER)throw Error('Library view revision exhausted');return ++this.viewRevision;}
-  async select(client:Reader,item:ItemSummary,locale:Locale,canReview:boolean){
-    const ticket=++this.generation;this.current=undefined;this.active={client,itemId:item.id};
+  async select(client:Reader,item:ItemSummary,locale:Locale,canReview:boolean,requireSealed=false){
+    const ticket=++this.generation;this.current=undefined;this.active={client,itemId:item.id,...(requireSealed?{sealed:item}:{})};
     try{
       const detail=await client.get(item.id);
       if(ticket!==this.generation||client.isClosed)return undefined;
-      if(!detail.summary||detail.summary.id!==item.id||detail.summary.revision!==item.revision||detail.summary.title!==item.title)throw Error('Selected item changed; refresh the literature tree');
+      if(!detail.summary||detail.summary.id!==item.id||detail.summary.revision!==item.revision||detail.summary.title!==item.title||requireSealed&&!detail.researchResult)throw Error('Selected item changed; refresh the literature tree');
       this.current=librarySnapshot(detail,this.nextRevision(),locale,client.canWrite,canReview);return this.current;
     }catch(e){if(ticket!==this.generation)return undefined;this.clear();throw e;}
   }
@@ -46,7 +46,7 @@ export class LibraryInspectorModel{
     try{
       const detail=await client.get(active.itemId);
       if(ticket!==this.generation||client.isClosed)return undefined;
-      if(detail.summary?.id!==active.itemId)throw Error('Selected item changed');
+      if(detail.summary?.id!==active.itemId||active.sealed&&(!detail.researchResult||detail.summary.revision!==active.sealed.revision||detail.summary.title!==active.sealed.title))throw Error('Selected item changed');
       this.current=librarySnapshot(detail,this.nextRevision(),locale,client.canWrite,canReview);return this.current;
     }catch(e){if(ticket!==this.generation)return undefined;this.clear();throw e;}
   }

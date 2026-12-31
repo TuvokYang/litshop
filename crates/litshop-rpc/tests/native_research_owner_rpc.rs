@@ -720,6 +720,26 @@ fn actual_imported_resident_result_detail_and_full_seal_projection()->Result<()>
         assert!(status.success(),"Actual compiled native TypeScript sealed-result inspector failed");
     }
     assert_eq!(litshop_core::LibraryReader::open(&import_root)?.load(&id)?,before);
+    // Optional actual browser-preview HTTP proof on a separately marked
+    // disposable root. Ordinary lookalike type labels exceed the 12-candidate
+    // page bound; only the actual imported .lit result can be selected.
+    if let Some(entry)=std::env::var_os("LITSHOP_TEST_BROWSER_SEALED_RESULT_ENTRY"){
+        let entry=PathBuf::from(entry).canonicalize()?;
+        let preview_root=f._temp.path().join("result-preview");std::fs::create_dir(&preview_root)?;
+        std::fs::write(preview_root.join(".litshop-preview.json"),br#"{"version":1,"purpose":"litshop-dev-preview"}"#)?;
+        let mut preview_lib=Library::open(preview_root.join("library"))?;
+        let preview_id=preview_lib.import_lit(&package)?;
+        assert_eq!(ResearchResultManifest::from_unit(&preview_lib.load(&preview_id)?)?,sealed);
+        let mut ordinary=Vec::new();for i in 0..25{ordinary.push(preview_lib.create_with_metadata(&format!("Ordinary result-labelled item {i}"),Metadata{item_type:Some(RESEARCH_RESULT_ITEM_TYPE.into()),..Default::default()})?);}
+        let lookalike=ordinary.first().context("Ordinary lookalike fixture")?.clone();drop(preview_lib);
+        let status=Command::new("node").arg("--test").arg("--test-name-pattern=actual preview sealed-result root").arg(entry)
+            .env("LITSHOP_PREVIEW_SEALED_DAEMON",daemon()).env("LITSHOP_PREVIEW_SEALED_ROOT",&preview_root).env("LITSHOP_PREVIEW_SEALED_ITEM",&preview_id)
+            .env("LITSHOP_PREVIEW_SEALED_LOOKALIKE",&lookalike).env("LITSHOP_PREVIEW_SEALED_MUST_PAGE","1").status()?;
+        assert!(status.success(),"Actual loopback browser-preview result pagination fixture failed");
+        let reader=litshop_core::LibraryReader::open(preview_root.join("library"))?;
+        assert_eq!(ResearchResultManifest::from_unit(&reader.load(&preview_id)?)?,sealed);
+        assert_eq!(reader.list()?.len(),26,"Read-only loopback preview did not mutate the library");
+    }
     // Create a separate synthetic unit through the real Core staging API.
     // Its shallow seal and exact attachment identities are valid but its
     // historical resident task revision is forged. Real GetItem must deny.
@@ -732,9 +752,13 @@ fn actual_imported_resident_result_detail_and_full_seal_projection()->Result<()>
     let raw=serde_json::to_string(&forgery)?;let digest=format!("{:x}",Sha256::digest(raw.as_bytes()));
     let metadata=Metadata{item_type:Some(RESEARCH_RESULT_ITEM_TYPE.into()),extra:BTreeMap::from([(RESEARCH_RESULT_MANIFEST_KEY.into(),raw),(RESEARCH_RESULT_DIGEST_KEY.into(),digest)]),..Default::default()};
     let bad_id=bad.publish_reviewed_research_result_checked(stage,metadata,&review_sha,true,&||Ok(()))?;
-    let bad_manifest=bad.load(&bad_id)?;assert!(litshop_core::is_sealed_research_result(&bad_manifest));assert!(ResearchResultManifest::from_unit(&bad_manifest).is_err());drop(bad);
+    let bad_manifest=bad.load(&bad_id)?;assert!(litshop_core::is_sealed_research_result(&bad_manifest));assert!(ResearchResultManifest::from_unit(&bad_manifest).is_err());
+    let valid_id=bad.import_lit(&package)?;assert!(ResearchResultManifest::from_unit(&bad.load(&valid_id)?).is_ok());drop(bad);
     let mut read=Client::connect(SpawnOptions::new(daemon(),bad_root,"forged full-seal actual denial"))?;
-    assert!(read.get(GetItem{id:bad_id}).is_err());read.stop();
+    assert!(read.get(GetItem{id:bad_id.clone()}).is_err());
+    let mixed=read.list_sealed_research_results(ListSealedResearchResults{after:None,candidate_limit:12})?;
+    assert_eq!(mixed.examined,2);assert_eq!(mixed.unverified,1);assert_eq!(mixed.items.len(),1);assert_eq!(mixed.items[0].id,valid_id);
+    assert!(!format!("{mixed:?}").contains(&bad_id));assert!(mixed.next.is_none());read.stop();
     Ok(())
 }
 

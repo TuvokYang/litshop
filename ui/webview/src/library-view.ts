@@ -37,9 +37,11 @@ export class LibraryView {
     const selected=item.id===s.selectedItemId;
     const row=s.canSelect?btn('','lit-row',()=>this.intent(s,{kind:'select_item',itemId:item.id,expectedRevision:item.revision})):el('div','lit-row');
     if(selected)row.classList.add('selected');row.setAttribute('role','option');row.setAttribute('aria-selected',String(selected));
-    const title=el('span','row-title');const compound=this.glyph('lit-unit');compound.classList.add('compound');title.append(compound,el('span','library-title',item.title));row.title=item.title;row.append(title);rows.append(row);
+    const title=el('span','row-title');const compound=this.glyph(s.resultListing?'research':'lit-unit');compound.classList.add('compound');title.append(compound,el('span','library-title',item.title));row.title=item.title;row.append(title);rows.append(row);
   }
-  pane.append(rows);if(s.hasMore)pane.append(btn(l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
+  pane.append(rows);
+  if(s.resultListing&&!s.items.length)pane.append(el('span','library-empty',s.locale==='en-US'?(s.hasMore?'No verified results on this page. Continue to the next page.':'No verified results on this page.'):(s.hasMore?'本页无已核验成果，可继续下一页。':'本页无已核验成果。')));
+  if(s.hasMore)pane.append(btn(s.resultListing?(s.locale==='en-US'?'Next page':'下一页'):l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
  }
  private counts(s:LibrarySnapshot,d:LibraryItemDetail){
   const l=labels[s.locale],box=el('div','library-counts');
