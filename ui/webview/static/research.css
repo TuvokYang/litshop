@@ -161,7 +161,7 @@ body{display:flex;flex-direction:column}
 .research-view .todo-time,.research-view .invalid-reason{display:block;padding-left:22px;font-size:12px;color:var(--muted);line-height:1.45;overflow-wrap:anywhere}
 .research-view .todo-record-summary .todo-time{padding-left:0}
 .research-view .progress-overlay>.task-progress-edge{padding:0;min-height:2px;height:2px;border-radius:0 0 8px 8px}
-.research-view .research-work-tabs{display:flex;align-items:center;gap:12px;margin:5px auto 0;width:calc(100% - 24px);max-width:780px;min-height:27px;flex:none}
+.research-view .research-work-tabs{display:flex;align-items:center;gap:12px;margin:5px auto 0;width:calc(100% - 24px);max-width:780px;box-sizing:border-box;padding-inline:16px;min-height:27px;flex:none}
 .research-view .research-work-tab{min-height:26px;padding:0 8px;border:0;border-bottom:2px solid transparent;background:none;font-size:12px;color:var(--muted);font-weight:400}
 .research-view .research-work-tab[aria-selected=true]{border-bottom-color:var(--ink);color:var(--ink)}
 .research-view .research-work-tab:hover{background:var(--com-hover)}
