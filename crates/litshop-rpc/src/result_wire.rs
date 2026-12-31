@@ -71,6 +71,22 @@ pub(crate) fn valid_detail(d:&ItemDetail)->bool{
         &&d.editable.is_none()&&d.manifest_sha256.is_empty()&&d.notes==0&&d.annotations==0&&d.verification.is_none())
 }
 
+pub(crate) fn valid_list(request:&ListSealedResearchResults,page:&SealedResearchResultsPage)->bool{
+    let valid_uuid=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|!u.is_nil()&&u.to_string()==s);
+    let limit=request.candidate_limit;
+    if !(1..=litshop_core::MAX_RESEARCH_RESULT_CANDIDATES as u32).contains(&limit)||!valid_uuid(&page.generation)
+        ||page.examined>limit||page.unverified>page.examined||page.items.len() as u64+u64::from(page.unverified)>u64::from(page.examined){return false}
+    if request.after.as_ref().is_some_and(|c|!valid_uuid(&c.token)||c.generation!=page.generation){return false}
+    if page.next.as_ref().is_some_and(|c|c.generation!=page.generation||!valid_uuid(&c.token)||request.after.as_ref().is_some_and(|a|a.token==c.token)||page.examined!=limit){return false}
+    let mut previous="";
+    for item in &page.items{
+        if !valid_uuid(&item.id)||item.id.as_str()<=previous||item.revision<=1||item.title.is_empty()||item.title.trim()!=item.title||item.title.len()>8192||item.title.chars().any(char::is_control)
+            {return false}
+        previous=&item.id;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

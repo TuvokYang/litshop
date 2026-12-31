@@ -36,3 +36,19 @@ export class BrowserNotificationInbox{
  clear(){this.rows=[];this.dismissTransient()}
  remove(id:number){if(this.rows[0]?.id===id)this.dismissTransient();this.rows=this.rows.filter(e=>e.id!==id)}
 }
+
+// Logical focus belongs to an existing action or a specific in-memory entry,
+// never to the translated label or its current DOM index.
+export type NotificationFocus={action:'mute'|'clear'|'close'}|{action:'remove';id:number;index:number};
+export function notificationFocusAfterUpdate(previous:NotificationFocus|undefined,ids:readonly number[]):NotificationFocus|undefined{
+ if(!previous)return undefined; // focus outside the inbox must not move
+ if(previous.action==='clear')return ids.length?previous:{action:'close'};
+ if(previous.action!=='remove')return previous;
+ const retained=ids.indexOf(previous.id);
+ if(retained>=0)return {action:'remove',id:previous.id,index:retained};
+ if(!ids.length)return {action:'close'};
+ // On removal/eviction focus the nearest remaining row at the old visual
+ // index (the previous row if the removed row was last).
+ const index=Math.max(0,Math.min(previous.index,ids.length-1));
+ return {action:'remove',id:ids[index]!,index};
+}

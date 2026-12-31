@@ -440,6 +440,13 @@ impl Client {
             _ => self.unexpected(),
         }
     }
+    pub fn list_sealed_research_results(&mut self,p:ListSealedResearchResults)->Result<SealedResearchResultsPage>{
+        ensure!(self.capabilities().sealed_research_result_list,"Sealed result list capability unavailable");
+        match self.request(Method::ListSealedResearchResults(p.clone()))?{
+            Reply::SealedResearchResultsPage(page) if crate::result_wire::valid_list(&p,&page)=>Ok(page),
+            _=>self.unexpected(),
+        }
+    }
     pub fn search(&mut self, p: SearchItems) -> Result<ItemPage> {
         match self.request(Method::SearchLibrary(p))? {
             Reply::ItemPage(v) => Ok(v),

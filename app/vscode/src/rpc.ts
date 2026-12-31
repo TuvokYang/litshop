@@ -4,10 +4,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import {projectEvidencePage,projectVerification} from './research_evidence_model';
 import {projectResearchResult} from './research_result_model';
+import {validSealedResultPage,RESULT_CANDIDATE_LIMIT} from './sealed_result_list';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
   ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchEvidenceSelection, ResearchHandoffDirection, ResearchHandoffEndpointKind, ResearchHandoffKind, ResearchHandoffState, ResearchHandoffReferenceStatus, ResearchHandoffVerificationCategory, ResearchHandoffVerificationOutcome, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryCursorSchema, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTurnOutcome, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
-  type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
+  type SealedResearchResultsPage, type SealedResultCursor, type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
   IndependentWorkspaceState, type IndependentChatSummary, type IndependentChatPage, type IndependentChatHistory, type IndependentChatCursor,
@@ -19,7 +20,7 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; coordinatorHistoryPage:CoordinatorHistoryPage; taskHistoryPage:TaskHistoryPage; handoffHistoryPage:HandoffHistoryPage; boardSignalsPage:BoardSignalsPage; researchEvidencePage:ResearchEvidencePage; independentChatPage:IndependentChatPage; independentChatHistory:IndependentChatHistory; independentChatCreated:IndependentChatSummary };
+type ResponseValues = { sealedResearchResultsPage:SealedResearchResultsPage; itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; coordinatorHistoryPage:CoordinatorHistoryPage; taskHistoryPage:TaskHistoryPage; handoffHistoryPage:HandoffHistoryPage; boardSignalsPage:BoardSignalsPage; researchEvidencePage:ResearchEvidencePage; independentChatPage:IndependentChatPage; independentChatHistory:IndependentChatHistory; independentChatCreated:IndependentChatSummary };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
 export type ProgressSelectionInput=NonNullable<MessageInitShape<typeof ResearchProgressSelectionSchema>['kind']>;
 export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
@@ -372,6 +373,13 @@ export class ApplicationClient {
   async list(after?: ItemCursor, signal?: AbortSignal) {
     const r = await this.request({case:'listLibrary',value:{limit:64,after}},signal);
     return this.expected(r,'itemPage');
+  }
+  get canReadSealedResults(){return !this.closed&&!!this.caps?.libraryRead&&!!this.caps?.sealedResearchResultList;}
+  async sealedResults(after?:SealedResultCursor,signal?:AbortSignal){
+    demand(this.canReadSealedResults,'Sealed result library root unavailable');
+    const r=await this.request({case:'listSealedResearchResults',value:{candidateLimit:RESULT_CANDIDATE_LIMIT,after}},signal);
+    const page=this.expected(r,'sealedResearchResultsPage');
+    demand(validSealedResultPage(page,after),'Invalid sealed result page');return page;
   }
   async search(query: string, after?: ItemCursor, signal?: AbortSignal) {
     const r = await this.request({case:'searchLibrary',value:{query,limit:64,after}},signal);

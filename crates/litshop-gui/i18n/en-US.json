@@ -230,6 +230,18 @@
     "compact": "Prepare",
     "full": "Preparing verified read-only copy"
   },
+  "reader.annotation.saving": {
+    "compact": "Saving",
+    "full": "Saving annotation in the background…"
+  },
+  "reader.annotation.reopen-required": {
+    "compact": "Reopen",
+    "full": "The annotation save needs reconciliation. Reopen the PDF or library and check existing annotations before submitting again."
+  },
+  "reader.annotation.saved-index-warning": {
+    "compact": "Saved",
+    "full": "The PDF annotation was saved; index update did not finish. Reopen the library to repair the index."
+  },
   "reader.annotation.stale": {
     "compact": "Stale",
     "full": "The PDF source changed. Reopen it before saving an annotation."

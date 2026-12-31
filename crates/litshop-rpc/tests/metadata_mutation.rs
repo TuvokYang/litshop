@@ -693,7 +693,23 @@ fn sealed_published_and_imported_results_are_read_only_even_in_writer_session()-
         let result=detail.research_result.as_ref().ok_or_else(||anyhow::anyhow!("Missing verified result projection"))?;
         assert_eq!(result.item_revision,before.revision);assert_eq!(result.completed_tasks,1);assert!(result.resident_service.is_none());
         assert_eq!(result.file_roles,vec![ResearchResultFileCount{role:ResearchResultFileRole::FinalReport as i32,count:1}]);
-        let lookalike=c.get(GetItem{id:ordinary})?;assert!(lookalike.editable.is_some()&&lookalike.research_result.is_none());
+        let lookalike=c.get(GetItem{id:ordinary.clone()})?;assert!(lookalike.editable.is_some()&&lookalike.research_result.is_none());
+        assert!(c.capabilities().sealed_research_result_list);
+        let mut after=None;let mut verified=Vec::new();let mut examined=0;let mut pages=0;
+        loop{
+            let page=c.list_sealed_research_results(ListSealedResearchResults{after:after.clone(),candidate_limit:1})?;
+            // No candidate title/ID leaked in the opaque continuation.
+            let wire=format!("{page:?}");assert!(!wire.contains(&ordinary)&&!wire.contains("Unsealed ordinary label"));
+            assert_eq!(page.unverified,0);examined+=page.examined;pages+=1;
+            verified.extend(page.items.into_iter().map(|r|r.id));after=page.next;
+            if after.is_none(){break;}assert!(pages<5);
+        }
+        assert_eq!(verified,vec![id.clone()]);assert_eq!(examined,2);assert_eq!(pages,2);
+        let first=c.list_sealed_research_results(ListSealedResearchResults{after:None,candidate_limit:1})?;
+        let held=first.next.ok_or_else(||anyhow::anyhow!("held result continuation"))?;
+        c.list_sealed_research_results(ListSealedResearchResults{after:Some(held.clone()),candidate_limit:1})?;
+        assert!(c.list_sealed_research_results(ListSealedResearchResults{after:Some(held),candidate_limit:1}).is_err());
+
         // Direct native caller even with the independently known exact digest
         // receives no approval token. No operation journal can be committed.
         let attempt=Operation::Edit(EditMetadata{item_id:id.clone(),expected_revision:before.revision,expected_manifest_sha256:exact_digest,after:Some(EditableMetadata{title:"Illicit edit".into(),..Default::default()})});

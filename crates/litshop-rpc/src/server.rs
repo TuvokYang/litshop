@@ -90,6 +90,7 @@ pub struct ReadScope {
     library: RootBinding,
     reader: LibraryReader,
     studies: Option<RootBinding>,
+    result_cursor:Option<(SealedResultCursor,litshop_core::ResearchResultCandidateCursor)>,
     writer: Option<crate::mutation::Engine>,
     progress: Option<crate::progress::ProgressViews>,
     agent_settings:Option<crate::agent_settings_owner::AgentSettingsOwner>,
@@ -126,6 +127,7 @@ impl ReadScope {
             library,
             reader,
             studies,
+            result_cursor:None,
             writer,
             progress,
             agent_settings:None,
@@ -202,6 +204,7 @@ impl ReadScope {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,
             library_read: true,
+            sealed_research_result_list:true,
             research_read: self.studies.is_some(),
             mutation: self.writer.is_some(),
             event_subscription: false,
@@ -302,6 +305,35 @@ impl ReadScope {
                             .map_err(|_| storage())?,
                     )?))
                 })
+            }
+            Method::ListSealedResearchResults(p)=>{
+                if !(1..=litshop_core::MAX_RESEARCH_RESULT_CANDIDATES as u32).contains(&p.candidate_limit)
+                    ||p.after.as_ref().is_some_and(|c|!uuid(&c.generation)||!uuid(&c.token)){return Err(invalid())}
+                let held=self.result_cursor.take();
+                let after=match &p.after{
+                    None=>None,
+                    Some(expected)=>{let (token,position)=held.filter(|(token,_)|token==expected).ok_or_else(||RpcError::new(-32010,"Reviewed result cursor stale; reload library"))?;let _=token;Some(position)}
+                };
+                let mut next_held=None;
+                let response=self.guarded(||{
+                    let found=self.reader.read_research_result_candidates(after.as_ref(),p.candidate_limit as usize).map_err(|_|storage())?;
+                    let examined=found.manifests.len() as u32;let mut items=Vec::new();let mut unverified=0;
+                    for m in found.manifests{
+                        // Core's indexed type is a candidate filter ONLY.
+                        // The same full domain seal used by GetItem is required.
+                        match crate::result_wire::project(&m){
+                            Ok(Some(_))=>items.push(bounded_summary(litshop_core::ItemSummary{id:m.id,title:m.title,revision:m.revision})?),
+                            Ok(None)=>{},
+                            Err(_)=>{unverified+=1;},
+                        }
+                    }
+                    let next=found.next.map(|position|{let token=SealedResultCursor{generation:position.generation.clone(),token:uuid::Uuid::new_v4().to_string()};next_held=Some((token.clone(),position));token});
+                    let page=SealedResearchResultsPage{generation:found.generation,next,examined,unverified,items};
+                    if !crate::result_wire::valid_list(&p,&page){return Err(size_error())}
+                    if self.reader.research_result_candidate_generation().map_err(|_|storage())?!=page.generation{return Err(RpcError::new(-32010,"Reviewed result cursor changed; reload library"))}
+                    Ok(Reply::SealedResearchResultsPage(page))
+                });
+                if response.is_ok(){self.result_cursor=next_held;}response
             }
             Method::SearchLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;

@@ -39,6 +39,7 @@ message Capabilities {
   string owner_session = 11;
   bool committed_event_poll = 12;
   bool metadata_recovery = 13;
+  bool sealed_research_result_list = 16; // bounded verified library root, read-only
   // Additive read-only progress capability, independent of metadata writer.
   // Session epoch is present only for an owner-authorized research root.
   bool research_progress = 70;
@@ -109,6 +110,17 @@ message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
 message SearchItems { string query = 1; ItemCursor after = 2; uint32 limit = 3; }
 message GetItem { string id = 1; }
+// Type-index candidates are not results until independently verified.
+// Cursor advances over examined candidates, so an empty page can have more.
+message SealedResultCursor { string generation = 1; string token = 2; } // one-use host-held position; no hidden candidate ID
+message ListSealedResearchResults { SealedResultCursor after = 1; uint32 candidate_limit = 2; }
+message SealedResearchResultsPage {
+  string generation = 1;
+  repeated ItemSummary items = 2;
+  SealedResultCursor next = 3;
+  uint32 examined = 4;
+  uint32 unverified = 5; // claimed full seal failed; never returned as a result
+}
 message ItemSummary { string id = 1; string title = 2; uint64 revision = 3; }
 message ItemPage { repeated ItemSummary items = 1; ItemCursor next = 2; }
 message OptionalString { string value = 1; }
@@ -203,6 +215,7 @@ message ApplicationRequest {
     InspectMetadataRecovery inspect_metadata_recovery = 13;
     ReviewMetadataRecovery review_metadata_recovery = 14;
     CommitMetadataRecovery commit_metadata_recovery = 15;
+    ListSealedResearchResults list_sealed_research_results = 16;
     OpenResearchProgress open_research_progress = 70;
     ReadResearchProgressPage read_research_progress_page = 71;
     ReleaseResearchProgress release_research_progress = 72;
@@ -258,6 +271,7 @@ message ApplicationResponse {
     RecoveryStatus recovery_status = 11;
     RecoveryReview recovery_review = 12;
     RecoveryOutcome recovery_outcome = 13;
+    SealedResearchResultsPage sealed_research_results_page = 16;
     ResearchProgressHeader research_progress_opened = 70;
     ResearchProgressPage research_progress_page = 71;
     ResearchProgressEventsPage research_progress_events_page = 75;

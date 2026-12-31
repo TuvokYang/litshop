@@ -55,3 +55,10 @@ test('sealed result inspector exposes archived counts/status without inventing c
  assert.equal(decodeLibraryHostMessage(wrap({...sealed,detail:{...sealed.detail,editable:detail.editable,manifestSha256:detail.manifestSha256}})),undefined);
  const reserved={...result,residentService:{status:'pending',attemptCount:'0',reservedBeforeFirstLaunch:true}};assert(decodeLibraryHostMessage(wrap({...sealed,detail:{...sealed.detail,researchResult:reserved}})));assert(researchResultRows(reserved,'en-US').some(x=>x.value.includes('Reserved, not started')));
 });
+
+test('virtual sealed result list allows a sparse page and next without metadata review or ordinary item fallback',()=>{
+ const sparse={viewRevision:9,locale:'en-US',mode:'list_detail',items:[],canSelect:true,canSearch:false,canReviewMetadata:false,hasMore:true,resultListing:true};
+ assert(decodeLibraryHostMessage({version:1,type:'library.snapshot',snapshot:sparse}));
+ assert.deepEqual(matchLibraryIntent(sparse,{version:1,type:'library.intent',expectedViewRevision:9,requestId:'next',command:{kind:'load_more'}}),{kind:'load_more'});
+ for(const invalid of [{...sparse,canReviewMetadata:true},{...sparse,canSearch:true},{...sparse,resultListing:false},{...sparse,mode:'detail'}])assert.equal(decodeLibraryHostMessage({version:1,type:'library.snapshot',snapshot:invalid}),undefined);
+});

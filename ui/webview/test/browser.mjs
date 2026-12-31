@@ -114,25 +114,41 @@ try{
   await evaluate("document.querySelector('.browser-notification').click()");await wait("document.querySelector('.browser-notification-row')");
   const initial=await evaluate("({message:document.querySelector('.browser-notification-message').textContent,source:document.querySelector('.browser-notification-meta span').textContent,count:document.querySelector('.browser-notification-title').textContent,transient:!document.querySelector('.browser-status').hidden,w:document.querySelector('.browser-notification-history').offsetWidth,h:document.querySelector('.browser-notification-history').offsetHeight})");
   assert.deepEqual(initial,{message:'预览服务无法完成此请求。',source:'文献库',count:'通知 (1)',transient:false,w:420,h:196});
-  // Dispatch from ordinary keyboard input (not a pointer outside the inbox)
-  // to check incoming rows while the panel is still open.
+  // Hold exact row-removal keyboard focus while the next actual HTTP
+  // failure arrives. The old entry moves down one position, but Enter must
+  // still remove that same row, never the newly arrived error.
+  const originalFocus=await evaluate("(()=>{const b=document.querySelector('[data-notification-action=remove]');b.focus();return b.dataset.notificationRow})()");
   await evaluate("document.querySelector('.browser-nav-item[aria-label=研究]').click()");
   await wait("document.querySelectorAll('.browser-notification-row').length===2");
   assert.equal(await evaluate("document.querySelector('.browser-notification-meta span').textContent"),'研究');
   assert.equal(await evaluate("document.querySelector('.browser-status').hidden"),true);
   await capture('notification-inbox.png');
-  await evaluate("document.querySelector('.browser-notification-action[aria-pressed]').click()");
+  assert.equal(await evaluate("document.activeElement?.dataset.notificationRow"),originalFocus);
+  const enter=async()=>{await call('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,nativeVirtualKeyCode:13});await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,nativeVirtualKeyCode:13})};
+  await enter();await wait("document.querySelectorAll('.browser-notification-row').length===1");
+  const remaining=await evaluate("({id:document.querySelector('[data-notification-action=remove]').dataset.notificationRow,active:document.activeElement?.dataset.notificationRow,source:document.querySelector('.browser-notification-meta span').textContent})");
+  assert.notEqual(remaining.id,originalFocus);assert.equal(remaining.active,remaining.id);assert.equal(remaining.source,'研究');
+  // An outside focused control stays focused across the next incoming
+  // failure (programmatic activation does not dispatch an outside pointer).
+  await evaluate("(()=>{document.querySelector('.browser-sidebar-splitter').focus();document.querySelector('.browser-nav-item[aria-label=文献]').click()})()");
+  await wait("document.querySelectorAll('.browser-notification-row').length===2");
+  assert.equal(await evaluate("document.activeElement===document.querySelector('.browser-sidebar-splitter')"),true);
+  await evaluate("(()=>{const b=document.querySelector('.browser-notification-action[aria-pressed]');b.focus();b.click()})()");
   assert.equal(await evaluate("document.querySelector('.browser-notification-action[aria-pressed]').getAttribute('aria-pressed')"),'true');
+  assert.equal(await evaluate("document.activeElement?.dataset.notificationAction"),'mute');
   await evaluate("document.querySelector('[aria-label=关闭通知记录]').click()");
   await evaluate("document.querySelector('.browser-nav-item[aria-label=文献]').click()");await wait("document.querySelector('.browser-notification').dataset.severity==='error'");
   assert.equal(await evaluate("document.querySelector('.browser-status').hidden"),true);
   await evaluate("document.querySelector('.browser-notification').click()");await wait("document.querySelectorAll('.browser-notification-row').length===3");
   await evaluate("document.querySelector('[aria-label=移除此条通知]').click()");assert.equal(await evaluate("document.querySelectorAll('.browser-notification-row').length"),2);
-  await evaluate("document.querySelector('[aria-label=清除全部通知]').click()");assert.equal(await evaluate("document.querySelector('.browser-notification-title').textContent"),'通知 (0)');
+  await evaluate("document.querySelector('[data-notification-action=clear]').focus()");await enter();await wait("document.querySelector('.browser-notification-title').textContent==='通知 (0)'");assert.equal(await evaluate("document.activeElement?.dataset.notificationAction"),'close');
   assert.equal(await evaluate("document.querySelector('.browser-notification').dataset.severity"),'normal');await capture('notification-cleared.png');
   await call('Emulation.setDeviceMetricsOverride',{width:360,height:660,deviceScaleFactor:1,mobile:false});await delay(100);
   const popup=await evaluate("(()=>{const r=document.querySelector('.browser-notification-history').getBoundingClientRect();return {left:r.left,right:r.right,width:document.documentElement.clientWidth}})()");
   assert(popup.left>=0&&popup.right<=popup.width,JSON.stringify(popup));await capture('notification-narrow.png');
+  await call('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27,nativeVirtualKeyCode:27});await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27,nativeVirtualKeyCode:27});
+  await wait("!document.querySelector('.browser-notification-history')");assert.equal(await evaluate("document.activeElement===document.querySelector('.browser-notification')"),true);
+
 
   assert.ok(!errors.length,errors.join('\n'));console.log(JSON.stringify({desktop:bounds,overlay,narrow,productionEmpty:true,evidence},null,2));
 }finally{try{ws?.close()}catch{};browser?.kill();server.kill();await delay(500);if(evidence!==temporary)await rm(temporary,{recursive:true,force:true})}

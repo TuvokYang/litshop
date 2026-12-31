@@ -14,12 +14,13 @@ import {SharedLibraryInspectorProvider} from './library_inspector_webview';
 import {librarySnapshot,type FieldReview} from './library_inspector_model';
 import {matchLibraryIntent} from '../../../ui/webview/src/library-contracts';
 import { create } from '@bufbuild/protobuf';
-import { ItemDetailSchema, type ItemCursor, type ItemSummary, type ResearchSummary, type MutationReceipt, type MutationReview, type RecoveryReview, type RecoveryStatus } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import { ItemDetailSchema, type ItemCursor, type SealedResultCursor, type ItemSummary, type ResearchSummary, type MutationReceipt, type MutationReview, type RecoveryReview, type RecoveryStatus } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 type Row =
-  | {kind:'item'; item:ItemSummary; generation:number}
+  | {kind:'item'; item:ItemSummary; generation:number; sealed?:true}
+  | {kind:'sealed-results';generation:number}
   | {kind:'study'; study:ResearchSummary; generation:number}
-  | {kind:'more'; tree:'library'|'research'; generation:number}
+  | {kind:'more'; tree:'library'|'research'|'sealed-results'; generation:number}
   | {kind:'field'; label:string; detail?:string};
 const field = (label:string,detail?:string):Row => ({kind:'field',label,detail});
 const safeLabel = (v:string) => v.replace(/[\u0000-\u001f\u007f]/g,' ').slice(0,384);
@@ -36,24 +37,31 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
   private generation=0;
   private loading?:Promise<void>;
   private details = new Map<string,Promise<Row[]>>();
+  private resultRows:Row[]=[];private resultCursor?:SealedResultCursor;private resultsLoaded=false;private resultsLoading?:Promise<void>;
   query='';
   constructor(readonly kind:'library'|'research',private readonly client:()=>ApplicationClient|undefined,private readonly report:(message:string)=>void){}
   reset() {
-    this.generation++; this.rows=[];this.cursor=undefined;this.loaded=false;this.loading=undefined;this.details.clear();
+    this.generation++; this.rows=[];this.cursor=undefined;this.loaded=false;this.loading=undefined;this.details.clear();this.resultRows=[];this.resultCursor=undefined;this.resultsLoaded=false;this.resultsLoading=undefined;
     this.change.fire(undefined);
   }
   dispose(){ this.generation++;this.change.dispose();this.details.clear(); }
   async getChildren(element?:Row):Promise<Row[]> {
     const c=this.client();
     if (!c || c.isClosed) return [];
+    if(element?.kind==='sealed-results'){
+      if(this.kind!=='library'||element.generation!==this.generation||!c.canReadSealedResults)return [];
+      if(!this.resultsLoaded)await this.resultPage();
+      return [...this.resultRows,...(this.resultCursor?[{kind:'more',tree:'sealed-results',generation:this.generation} as Row]:[])];
+    }
     if (element) {
-      if(element.kind!=='item'||element.generation!==this.generation) return [];
+      if(element.kind!=='item' ||element.generation!==this.generation) return [];
       if(this.kind!=='library')return [];
-      let detail=this.details.get(element.item.id);
+      const detailKey=(element.sealed?'sealed:':'ordinary:')+element.item.id;let detail=this.details.get(detailKey);
       if(!detail){
         const generation=this.generation;
         detail=c.get(element.item.id).then(item=>{
           if(this.generation!==generation||c!==this.client()||c.isClosed)return [];
+          if(item.summary?.id!==element.item.id||item.summary.revision!==element.item.revision||element.sealed&&!item.researchResult)throw new RpcProblem('Selected item changed; refresh the literature tree');
           const data:Row[]=[];
           for (const [name,value] of [
             ['Authors',item.creators.join('; ')],['DOI',item.doi?.value],['Date',item.date?.value],
@@ -62,18 +70,18 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
           data.push(field('Attachments',String(item.attachments)),field('Notes',String(item.notes)),field('Annotations',String(item.annotations)));
           return data;
         }).catch(e=>{
-          if(this.generation===generation&&c===this.client()){this.report(userError(e));this.details.delete(element.item.id);}
+          if(this.generation===generation&&c===this.client()){this.report(userError(e));this.details.delete(detailKey);}
           return [];
         });
         // Bound detail repository across expansion and long paging sessions.
         if(this.details.size>=128)this.details.clear();
-        this.details.set(element.item.id,detail);
+        this.details.set(detailKey,detail);
       }
       return detail;
     }
     if (this.kind==='research'&&!c.capabilities.researchRead)return [field('No research root selected')];
     if(!this.loaded) await this.page();
-    return [...this.rows,...(this.cursor!==undefined?[{kind:'more',tree:this.kind,generation:this.generation} as Row]:[])];
+    return [...(this.kind==='library'&&c.canReadSealedResults?[{kind:'sealed-results',generation:this.generation} as Row]:[]),...this.rows,...(this.cursor!==undefined?[{kind:'more',tree:this.kind,generation:this.generation} as Row]:[])];
   }
   private page():Promise<void>{
     if(this.loading)return this.loading;
@@ -101,8 +109,29 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
     this.loading=work().finally(()=>{if(generation===this.generation)this.loading=undefined;});
     return this.loading;
   }
+  private resultPage():Promise<void>{
+    if(this.resultsLoading)return this.resultsLoading;
+    const c=this.client(),generation=this.generation;
+    if(this.kind!=='library'||!c?.canReadSealedResults)return Promise.resolve();
+    const work=async()=>{
+      try{
+        const p=await c.sealedResults(this.resultCursor);
+        if(generation!==this.generation||c!==this.client()||c.isClosed)return;
+        if(p.items.some(i=>this.resultRows.some(r=>r.kind==='item'&&r.item.id===i.id)))throw new RpcProblem('Sealed result page changed; refresh library');
+        // Replace one bounded page, the same semantics as the browser.
+        // No accumulated item ceiling can hide later verified results.
+        this.resultRows=p.items.map(item=>({kind:'item',item,generation,sealed:true} as Row));
+        if(!p.items.length)this.resultRows.push(field(vscode.env.language.startsWith('zh')?'本页无已核验成果':'No verified results on this page'));
+        if(p.unverified)this.resultRows.push(field(vscode.env.language.startsWith('zh')?'本页存在未核验成果':'Unverified result candidates',String(p.unverified)));
+        this.resultCursor=p.next;this.resultsLoaded=true;
+      }catch(e){if(generation===this.generation&&c===this.client()){this.resultRows=[];this.resultCursor=undefined;this.resultsLoaded=true;this.resultRows.push(field(vscode.env.language.startsWith('zh')?'成果列表不可用，请刷新文献库':'Result list unavailable; refresh library'));this.report(userError(e));}}
+    };
+    this.resultsLoading=work().finally(()=>{if(generation===this.generation)this.resultsLoading=undefined});return this.resultsLoading;
+  }
+  isResultItem(candidate:unknown){return this.resultRows.some(row=>row===candidate&&row.kind==='item'&&row.sealed&&row.generation===this.generation)}
+  async moreResults(generation:number){if(generation!==this.generation||!this.resultCursor)return;await this.resultPage();if(generation===this.generation)this.change.fire(undefined)}
   currentItem(candidate:unknown):ItemSummary|undefined{
-    return this.rows.find((row):row is Extract<Row,{kind:'item'}>=>row===candidate&&row.kind==='item'&&row.generation===this.generation)?.item;
+    return [...this.rows,...this.resultRows].find((row):row is Extract<Row,{kind:'item'}>=>row===candidate&&row.kind==='item'&&row.generation===this.generation)?.item;
   }
   currentStudy(candidate:unknown):ResearchSummary|undefined{
     return this.rows.find((row):row is Extract<Row,{kind:'study'}>=>row===candidate&&row.kind==='study'&&row.generation===this.generation)?.study;
@@ -112,9 +141,10 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
     await this.page(); if(generation===this.generation)this.change.fire(undefined);
   }
   getTreeItem(row:Row):vscode.TreeItem{
+    if(row.kind==='sealed-results'){const root=new vscode.TreeItem(vscode.env.language.startsWith('zh')?'研究成果':'Research results',vscode.TreeItemCollapsibleState.Collapsed);root.id='library:sealed-results';root.iconPath=new vscode.ThemeIcon('beaker');return root}
     if(row.kind==='item'){
       const item=new vscode.TreeItem(safeLabel(row.item.title)||'Untitled',vscode.TreeItemCollapsibleState.Collapsed);
-      item.id=`literature:${row.item.id}`;item.contextValue='litshop.item';item.iconPath=new vscode.ThemeIcon('book');item.description=`r${row.item.revision}`;
+      item.id=(row.sealed?'sealed-result:':'literature:')+row.item.id;item.contextValue=row.sealed?'litshop.sealedResult':'litshop.item';item.iconPath=new vscode.ThemeIcon('book');item.description=`r${row.item.revision}`;
       item.command={command:'litshop.openLibraryInspector',title:'Open literature details',arguments:[row]};
       return item;
     }
@@ -125,8 +155,9 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
       return item;
     }
     if(row.kind==='more'){
-      const item=new vscode.TreeItem('Load More');item.iconPath=new vscode.ThemeIcon('chevron-down');
-      item.command={command:'litshop.more',title:'Load More',arguments:[row.tree,row.generation]};return item;
+      const label=row.tree==='sealed-results'?(vscode.env.language.startsWith('zh')?'下一页':'Next page'):'Load More';
+      const item=new vscode.TreeItem(label);item.iconPath=new vscode.ThemeIcon('chevron-down');
+      item.command={command:'litshop.more',title:label,arguments:[row.tree,row.generation]};return item;
     }
     const item=new vscode.TreeItem(row.label);item.description=row.detail;return item;
   }
@@ -192,6 +223,7 @@ class Workbench implements vscode.Disposable {
         if(typeof generation!=='number'||!Number.isSafeInteger(generation))return;
         if(tree==='library')return this.library.more(generation);
         if(tree==='research')return this.research.more(generation);
+        if(tree==='sealed-results')return this.library.moreResults(generation);
       }),
     );
     context.subscriptions.push(this);
@@ -204,7 +236,7 @@ class Workbench implements vscode.Disposable {
     const item=this.library.currentItem(row);
     if(!item||!this.client||this.client.isClosed)throw new RpcProblem('Choose a current literature item');
     void vscode.commands.executeCommand(SharedLibraryInspectorProvider.viewId+".focus");
-    await this.libraryInspector.select(item);
+    await this.libraryInspector.select(item,this.library.isResultItem(row));
   }
   private async inspectFieldReview(command:FieldReview,viewRevision:number){
     const {client,scope}=this.activeWriter();
@@ -348,6 +380,7 @@ class Workbench implements vscode.Disposable {
     try{
       let detail:Awaited<ReturnType<ApplicationClient['get']>>|undefined;
       if(row!==undefined){
+        if(this.library.isResultItem(row))throw new RpcProblem('Sealed research results are read-only');
         const item=this.library.currentItem(row);
         if(!item)throw new RpcProblem('Choose a current literature item');
         detail=await client.get(item.id);

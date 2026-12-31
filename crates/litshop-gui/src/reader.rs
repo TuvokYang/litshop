@@ -628,6 +628,12 @@ pub struct Reader {
     pub markup_armed: bool,
     /// Stable ID for the current gesture, cleared by page/tool/source/selection change.
     pub saved_markup: Option<String>,
+    /// Exclusive background writer owns this save until a real receipt.
+    pub markup_pending: bool,
+    /// An unreceipted/partially published save must be reconciled by reopening
+    /// the reader, rather than being retried as a new annotation.
+    pub markup_reopen_required: bool,
+    pub markup_comment_reset: Option<String>,
     pub annotation_kind: String,
     pub annotation_color: u32,
     cache: std::collections::VecDeque<(u32, u32, PageImage, String)>,
@@ -671,6 +677,9 @@ impl Reader {
             exporting: false,
             markup_armed: false,
             saved_markup: None,
+            markup_pending: false,
+            markup_reopen_required: false,
+            markup_comment_reset: None,
             annotation_kind: "highlight".into(),
             annotation_color: 0xF6CB38,
             cache: std::collections::VecDeque::new(),
@@ -707,6 +716,12 @@ impl Reader {
         self.markup_armed = armed;
         self.select_region = armed && style == AnnotationStyle::Region;
         self.annotation_kind = if armed { style.kind() } else { "highlight" }.into();
+    }
+    /// A comment-only save has no selection-sidecar latch. Until the
+    /// deferred input reset runs, do not enqueue the exact committed draft
+    /// a second time. An edited draft or empty color action is independent.
+    pub fn committed_comment_awaiting_reset(&self,comment:&str)->bool{
+        !comment.is_empty()&&self.markup_comment_reset.as_deref()==Some(comment)
     }
     pub fn clear_selection(&mut self) {
         self.saved_markup = None;

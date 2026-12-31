@@ -125,3 +125,17 @@ test('actual sealed imported Rust result reaches the native inspector unchanged 
     }finally{await c.dispose();}
   }
 });
+
+test('sealed result list validates bounded opaque generation pages and rejects normal item fallback',async()=>{
+ const {validSealedResultPage}=await import('../src/sealed_result_list');
+ const {SealedResearchResultsPageSchema,SealedResultCursorSchema}=await import('../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb');
+ const gen='10000000-0000-4000-8000-000000000002',token='10000000-0000-4000-8000-000000000003';
+ const cursor=create(SealedResultCursorSchema,{generation:gen,token});
+ const sparse=create(SealedResearchResultsPageSchema,{generation:gen,next:cursor,examined:12,unverified:1});
+ assert(validSealedResultPage(sparse));assert(!validSealedResultPage(sparse,cursor));
+ const row=create(SealedResearchResultsPageSchema,{generation:gen,examined:2,items:[{id,title:'Sealed',revision:2n}]});
+ assert(validSealedResultPage(row,cursor));assert(!validSealedResultPage({...row,unverified:2},cursor));assert(!validSealedResultPage({...row,items:[{...row.items[0],revision:1n}]},cursor));
+ assert(!validSealedResultPage({...row,generation:'10000000-0000-4000-8000-000000000006'},cursor));
+ const ordinary=make();const reader={isClosed:false,canWrite:true,get:async()=>ordinary};
+ const model=new LibraryInspectorModel();await assert.rejects(model.select(reader,ordinary.summary!,'en-US',true,true),/changed/);assert(!model.snapshot);
+});

@@ -362,12 +362,47 @@ fn actual_independent_compaction_owner_observes_exact_idle_native_and_xml_actors
         assert!(!manager.ordinary_compaction_available(&chat));assert!(manager.prepare_context_compaction(&chat,&epoch,1).is_err());
         let review=IndependentCompactionOwnerReview::prepare(&catalog,presence.clone(),&library,saved.revision,&manager,&epoch)?;
         assert_eq!(review.revision(),saved.revision);assert_eq!(review.through_turn(),final_turn);review.revalidate(&catalog,&library,&manager)?;
+        assert!(review.capture_history(&catalog,&library,&manager,&||true).is_err(),"An actual idle actor cannot manufacture an unflushed visible history");
+        // Flush actual owner-visible conversation only, independently of the
+        // physical ACP continuation records. The XML fixture's intermediate
+        // tool exchange has its own transcript identity, not an extra human
+        // message. The terminal replies come from the actual actor, not
+        // reconstructed or fabricated fixture responses.
+        let history=manager.history(&chat)?;
+        let one=history.turns.iter().find(|t|t.turn==first).context("First actual reply")?;
+        let two=history.turns.iter().find(|t|t.turn==second).context("Second actual human input")?;
+        let terminal=history.turns.iter().find(|t|t.turn==final_turn).context("Actual final reply")?;
+        assert_eq!(one.user_text,"First ordinary prompt");assert_eq!(two.user_text,if kind=="xml"{"Read exact fixture"}else{"Second ordinary prompt"});
+        let messages=vec![(true,one.user_text.clone()),(false,one.result.text.clone()),(true,two.user_text.clone()),(false,terminal.result.text.clone())];
+        assert!(messages.iter().all(|(_,t)|!t.is_empty()));
+        let flushed=catalog.append_held(&presence,saved.revision,0,"Observed independent history","",None,&messages)?;
+        let review=IndependentCompactionOwnerReview::prepare(&catalog,presence.clone(),&library,flushed.revision,&manager,&epoch)?;
+        let transcript=litshop_plugins::turn_transcript::TurnTranscriptStore::device_existing()?.context("Actual persisted independent transcript")?;
+        let first_record=transcript.read(&epoch,first)?;let final_record=transcript.read(&epoch,final_turn)?;
+        let before=(serde_json::to_vec(&first_record.start)?,serde_json::to_vec(&final_record.terminal)?);
+        assert!(review.capture_history(&catalog,&library,&manager,&||false).is_err());
+        let review=IndependentCompactionOwnerReview::prepare(&catalog,presence.clone(),&library,flushed.revision,&manager,&epoch)?;
+        let capture=review.capture_history(&catalog,&library,&manager,&||true)?;
+        assert_eq!(capture.revision(),flushed.revision);assert_eq!(capture.message_count(),4);assert_eq!(capture.through_turn(),final_turn);
+        assert_eq!(capture.title(),"Observed independent history");
+        assert_eq!(capture.normalized_prefix_sha256().len(),64);assert_eq!(capture.transcript_sha256().len(),64);assert_ne!(capture.normalized_prefix_sha256(),capture.transcript_sha256());
+        capture.revalidate(&catalog,&library,&manager,&||true)?;
+        assert!(capture.revalidate(&catalog,&library,&manager,&||false).is_err());
+        assert_eq!(catalog.get(&chat)?.unwrap().body.messages,messages);
+        assert_eq!(before,(serde_json::to_vec(&transcript.read(&epoch,first)?.start)?,serde_json::to_vec(&transcript.read(&epoch,final_turn)?.terminal)?));
+        // A further actual physical turn invalidates this exact capture even
+        // if the owner has not yet filed that new visible message pair.
         let next=manager.send(&chat,"Another ordinary prompt".into(),true)?;
         wait(&manager,&chat,|s|s.phase==SessionPhase::Ready&&s.completed_turn==Some(next))?;
-        assert!(review.revalidate(&catalog,&library,&manager).is_err(),"New completed turn invalidates old owner proof");
-        let fresh=IndependentCompactionOwnerReview::prepare(&catalog,presence.clone(),&library,saved.revision,&manager,&epoch)?;
-        let changed=catalog.save_held(&presence,saved.revision,&ChatBody{title:"Updated local chat".into(),..ChatBody::default()})?;
-        assert!(fresh.revalidate(&catalog,&library,&manager).is_err(),"Chat revision change invalidates the exact proof");
+        assert!(capture.revalidate(&catalog,&library,&manager,&||true).is_err(),"New completed turn invalidates old history capture");
+        let next_history=manager.history(&chat)?;
+        let last=next_history.turns.iter().find(|t|t.turn==next).context("Actual new terminal")?;
+        let flushed=catalog.append_held(&presence,flushed.revision,4,"Observed independent history","",None,&[(true,last.user_text.clone()),(false,last.result.text.clone())])?;
+        let fresh=IndependentCompactionOwnerReview::prepare(&catalog,presence.clone(),&library,flushed.revision,&manager,&epoch)?;
+        let capture=fresh.capture_history(&catalog,&library,&manager,&||true)?;
+        assert_eq!(capture.message_count(),6);assert_eq!(capture.through_turn(),next);capture.revalidate(&catalog,&library,&manager,&||true)?;
+        let changed=catalog.append_held(&presence,flushed.revision,6,"Updated local chat","",None,&[])?;
+        assert!(capture.revalidate(&catalog,&library,&manager,&||true).is_err(),"Chat revision change invalidates the exact history capture");
         let fresh=IndependentCompactionOwnerReview::prepare(&catalog,presence.clone(),&library,changed.revision,&manager,&epoch)?;
         workspace.revoke()?;assert!(fresh.revalidate(&catalog,&library,&manager).is_err());assert!(manager.independent_compaction_source(&chat,&epoch).is_err());
         manager.close(&chat)?;let deadline=Instant::now()+Duration::from_secs(15);

@@ -91,6 +91,10 @@ pub struct SummaryStats {
 pub struct SummaryInput {
     pub source: SummarySource,
     pub authored_title: String,
+    /// On the first accepted new-format summary this title is fixed for the
+    /// logical task, not its individual execution attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permanent_title: Option<String>,
     pub status: TaskStatus,
     pub recent_reports: Vec<String>,
     pub todos: Vec<SummaryTodo>,
@@ -122,6 +126,15 @@ impl TaskSummary {
             "invalid summary text"
         );
         Ok(())
+    }
+    /// New provider output follows the same Unicode limits and plain-text
+    /// contract as the existing scheduled-attempt descriptor. Keep validate()
+    /// compatible with previously committed larger byte-bounded summaries.
+    pub(crate) fn validate_new(&self) -> Result<()> {
+        self.validate()?;
+        litshop_plugins::lifecycle_wire::TaskDescriptor {
+            title: self.title.clone(), summary: self.overview.clone(),
+        }.validate()
     }
 }
 fn valid_id(id: &str) -> bool {
@@ -402,7 +415,9 @@ impl SummaryScheduler {
             overview: r.overview,
             committed_at_ms: 0,
         };
-        summary.validate()?;
+        summary.validate_new()?;
+        ensure!(work.input.permanent_title.as_ref().is_none_or(|title|title==&summary.title),
+            "Permanent task title differs");
         Ok(Some(SummaryCandidate(summary)))
     }
 }
@@ -645,6 +660,7 @@ mod tests {
                 attempt_id: Some(id()),
             },
             authored_title: "Evidence".into(),
+            permanent_title: None,
             status: TaskStatus::Running,
             recent_reports: vec!["milestone".into()],
             todos: vec![],
@@ -770,6 +786,29 @@ mod tests {
         }
     }
     #[test]
+    fn prospective_summary_unicode_limits_and_fixed_title() -> Result<()> {
+        let (p, registry) = profile();
+        let title="研".repeat(15)+"🧪";
+        let overview="证".repeat(127)+"🧪";
+        for (candidate_title,candidate_overview,permanent,accepted) in [
+            (title.clone(),overview.clone(),None,true),
+            (title.clone(),overview.clone(),Some(title.clone()),true),
+            (title.clone()+"研",overview.clone(),None,false),
+            (title.clone(),overview.clone()+"证",None,false),
+            ("新标题".into(),overview.clone(),Some(title.clone()),false),
+        ] {
+            let mut scheduler=SummaryScheduler::default();
+            scheduler.configure(Duration::from_secs(180),Some(p.clone()))?;
+            let mut input=input();input.permanent_title=permanent;
+            let now=Instant::now();
+            let work=scheduler.prepare(input.clone(),None,&registry,now,Duration::from_secs(20),|_,_|true)?.unwrap();
+            let bytes=serde_json::to_vec(&serde_json::json!({"title":candidate_title,"overview":candidate_overview,"sourceRevision":input.source.source_revision}))?;
+            let result=scheduler.finish(work,Ok(bytes),&input.source,&registry,now,|_,_|true);
+            if accepted {assert!(result?.is_some());}else{assert!(result.is_err());}
+        }
+        Ok(())
+    }
+    #[test]
     fn sqlite_writer_retains_summary_across_reopen_and_does_not_trigger_new_work() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let library = litshop_core::Library::open(temp.path().join("library"))?;
@@ -836,6 +875,7 @@ mod tests {
         let saved = store.task_summary(&task)?.unwrap();
         assert!(saved.committed_at_ms > 0);
         assert_eq!(saved.source, input.source);
+        assert_eq!(store.summary_input(&project,&ps,&task)?.unwrap().permanent_title.as_deref(),Some(saved.title.as_str()));
         assert_eq!(
             store.summary_input(&project, &ps, &task)?.unwrap().source,
             input.source
