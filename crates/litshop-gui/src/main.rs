@@ -35,6 +35,7 @@ mod html_attachment;
 mod publication_ui;
 mod reader;
 mod reader_tabs;
+mod reader_research_link;
 mod reader_ui;
 mod pdf_view_history;
 mod reader_annotation_note;
@@ -670,6 +671,7 @@ impl Workbench {
                 let library = prepared.map(Ok).unwrap_or_else(||Library::open_metadata_ready(&root));
                 match library {
                     Ok(mut library) => {
+                        let _=reader_research_link::restore(&root);
                         let result = (|| {
                             let mut outcome =
                                 jobs::Outcome::message(crate::i18n::text(if transferred{"library.transfer.handoff"}else{"status.library-opened"}));

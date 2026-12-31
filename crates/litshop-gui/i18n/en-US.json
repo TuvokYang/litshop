@@ -8725,6 +8725,11 @@
   "study.create.no-assignment": { "compact": "Unset", "full": "Not assigned" },
   "study.create.bad-workspace": { "compact": "Path", "full": "Enter an absolute workspace path" },
   "study.create.workspace-text": { "compact": "Path", "full": "This directory path cannot be displayed without loss" },
+  "reader.research.review-again": { "compact": "The project references changed. Review literature tool access in a new session to read the linked content.", "full": "The project references changed. Review literature tool access in a new session to read the linked content." },
+  "reader.research.link": { "compact": "Add to research", "full": "Add to research" },
+  "reader.research.apply": { "compact": "Apply", "full": "Apply" },
+  "reader.research.search": { "compact": "Search research projects", "full": "Search research projects" },
+  "reader.research.linked": { "compact": "Document linked to research", "full": "Document linked to research" },
   "study.create.apply": { "compact": "Apply", "full": "Create research project" },
   "study.create": {
     "compact": "Create",

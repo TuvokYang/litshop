@@ -143,7 +143,7 @@ fn validate_bytes(meta:&DraftAttachment,bytes:&[u8])->Result<()>{
     Ok(())
 }
 
-fn regular(path:&Path,existing:bool)->Result<Option<fs::Metadata>>{
+pub(crate) fn regular(path:&Path,existing:bool)->Result<Option<fs::Metadata>>{
     match fs::symlink_metadata(path){
         Ok(m)=>{
             ensure!(m.is_file()&&!m.file_type().is_symlink(),"Attachment path is not a regular file");
@@ -155,7 +155,7 @@ fn regular(path:&Path,existing:bool)->Result<Option<fs::Metadata>>{
         Err(e)=>Err(e.into())
     }
 }
-fn private_dir(path:&Path)->Result<PathBuf>{
+pub(crate) fn private_dir(path:&Path)->Result<PathBuf>{
     ensure!(path.is_absolute(),"Attachment directory must be absolute");
     let mut b=fs::DirBuilder::new();b.recursive(true);
     #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}
