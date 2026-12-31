@@ -15,6 +15,10 @@ use litshop_plugins::{
     turn_transcript::TurnTranscriptStore,
 };
 pub use litshop_plugins::turn_telemetry::{TurnStatistics,TurnOutcome,TokenBasis,ToolCounts};
+pub use crate::task_projection_metadata::{AssignedRole,CommittedTaskSummary};
+pub use crate::task_usage::ObservedExecution;
+pub use crate::task_history::TaskHistoryPage;
+pub use crate::coordinator_history::{CoordinatorHistoryPage,HistoryCursor,HistoryOrigin,HistoryChunk,HistoryTelemetry,MAX_HISTORY_PAGE};
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},fs};
 use uuid::Uuid;
@@ -126,9 +130,12 @@ pub struct TaskProjection{
     pub dependencies:Vec<String>,pub blocked_by:Vec<String>,pub status:TaskStatus,pub result_usable:bool,
     pub active_run:Option<String>,pub times:TaskTimes,pub todo_progress:ProgressCounts,
     pub assigned_agent:Option<TaskAgentChoice>,pub actual_attempt_agent:Option<AgentReceipt>,
+    pub assigned_role:Option<AssignedRole>,
+    pub committed_summary:Option<CommittedTaskSummary>,
     pub delegation:Option<DelegationReceipt>,
     pub effective_work:Option<MeasuredWork>,
     pub latest_recorded_turn:Option<RecordedTurnStatistics>,
+    pub execution:Option<ObservedExecution>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
 pub struct TodoProjection{
@@ -147,6 +154,7 @@ pub struct AttemptProjection{
     /// no inferred measurements; absence is intentionally null.
     pub effective_work:Option<MeasuredWork>,
     pub latest_recorded_turn:Option<RecordedTurnStatistics>,
+    pub execution:Option<ObservedExecution>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
@@ -169,6 +177,17 @@ pub struct ProgressPage{
     pub scope:ProgressScope,pub rows:ProgressRows,pub total:usize,pub next:Option<ProgressCursor>,
 }
 
+#[derive(Clone,Debug,Serialize)]
+pub struct ProgressEventsPage {
+    pub scope:ProgressScope,
+    pub after_sequence:u64,
+    pub high_water_sequence:u64,
+    pub discarded_through:u64,
+    pub history_gap:bool,
+    pub rows:Vec<crate::study_scheduler::ProgressEvent>,
+    pub next_after_sequence:Option<u64>,
+}
+
 // Intentionally not serializable, not Debug, and not a filesystem grant.
 // A server must hold it under the already authenticated owner's context,
 // rather than reconstructing it from arbitrary RPC-supplied IDs or paths.
@@ -179,6 +198,13 @@ pub struct ResearchProgressView{
     tasks:Vec<TaskProjection>,
     todos:Vec<TodoProjection>,
     attempts:Vec<AttemptProjection>,
+    events:Vec<crate::study_scheduler::ProgressEvent>,
+    events_discarded_through:u64,
+    coordinator:Option<crate::study_scheduler::CoordinatorProgress>,
+    coordinator_history:Option<crate::coordinator_history::CoordinatorHistory>,
+    task_history_attempts:Vec<ProgressAttempt>,
+    task_history_archives:Option<(Option<TurnTelemetryStore>,Option<TurnTranscriptStore>)>,
+    task_history:Option<crate::task_history::TaskHistory>,
 }
 
 fn no_schedule(project:&StudyProject)->Result<bool>{
@@ -209,21 +235,26 @@ fn actual_turn(project:&str,generation:u64,task:&str,run:&str,agent:&AttemptAgen
         started_ms:r.started_at_unix_ms,ended_ms:r.ended_at_unix_ms,outcome:r.outcome,statistics:r.statistics.clone()})
 }
 fn metrics(project:&str,generation:u64,dash:&StudyDashboard,
-    archives:Result<(Option<TurnTelemetryStore>,Option<TurnTranscriptStore>)>)
-    ->(ArchiveAvailability,BTreeMap<String,RecordedTurnStatistics>){
+    attempts:&[ProgressAttempt],archives:Result<(Option<TurnTelemetryStore>,Option<TurnTranscriptStore>)>)
+    ->(ArchiveAvailability,BTreeMap<String,RecordedTurnStatistics>,crate::task_usage::UsageProjection){
     let (telemetry,transcripts)=match archives{
         Ok((Some(t),Some(a)))=>(t,a),
-        Ok(_)=>return (ArchiveAvailability::Missing,BTreeMap::new()),
-        Err(_)=>return (ArchiveAvailability::Unavailable,BTreeMap::new()),
+        Ok(_)=>return (ArchiveAvailability::Missing,BTreeMap::new(),Default::default()),
+        Err(_)=>return (ArchiveAvailability::Unavailable,BTreeMap::new(),Default::default()),
     };
     let runs=dash.timelines.values().filter_map(|t|t.last_run.clone()).collect::<BTreeSet<_>>();
-    let Ok(records)=telemetry.latest_for_sessions(&runs)else{return (ArchiveAvailability::Unavailable,BTreeMap::new());};
+    let Ok(records)=telemetry.latest_for_sessions(&runs)else{return (ArchiveAvailability::Unavailable,BTreeMap::new(),Default::default());};
     let result=dash.timelines.iter().filter_map(|(task,t)|{
         let run=t.last_run.as_deref()?;let agent=t.last_agent.as_ref()?;
         let record=records.get(run)?;
         actual_turn(project,generation,task,run,agent,record,&transcripts).map(|stats|(task.clone(),stats))
     }).collect();
-    (ArchiveAvailability::Available,result)
+    // Independent aggregate scan; fail closed and preserve the latest linked
+    // receipt even when the old archive exceeds its aggregate budget.
+    match crate::task_usage::collect(project,generation,attempts,&telemetry,&transcripts){
+        Ok(usage)=>(ArchiveAvailability::Available,result,usage),
+        Err(_)=>(ArchiveAvailability::Unavailable,result,Default::default()),
+    }
 }
 fn work_metrics(project:&StudyProject,dash:&StudyDashboard)->(ArchiveAvailability,BTreeMap<WorkQuery,EffectiveWorkSummary>){
     let mut queries=BTreeSet::new();
@@ -249,13 +280,14 @@ fn lookup_work(dash:&StudyDashboard,work:&BTreeMap<WorkQuery,EffectiveWorkSummar
     (value.coverage!=WorkCoverage::Unknown).then(||work_receipt(run,value))
 }
 fn attempt_row(project:&str,dash:&StudyDashboard,a:&ProgressAttempt,work:&BTreeMap<WorkQuery,EffectiveWorkSummary>,
-    statistics:&BTreeMap<String,RecordedTurnStatistics>)->AttemptProjection{
+    statistics:&BTreeMap<String,RecordedTurnStatistics>,usage:&crate::task_usage::UsageProjection)->AttemptProjection{
     let latest=dash.timelines.get(&a.task_id).and_then(|t|t.last_run.as_deref())==Some(a.attempt_id.as_str());
     AttemptProjection{task_id:a.task_id.clone(),attempt_id:a.attempt_id.clone(),claim_revision:a.claim_revision,
         status:a.status,claimed_ms:a.claimed_ms,started_ms:a.started_ms,ended_ms:a.ended_ms,
         actual_agent:a.agent.as_ref().map(|agent|agent_receipt(agent,project)),
         effective_work:latest.then(||lookup_work(dash,work,&a.task_id,None)).flatten(),
-        latest_recorded_turn:statistics.get(&a.task_id).filter(|t|latest&&t.attempt_id==a.attempt_id).cloned()}
+        latest_recorded_turn:statistics.get(&a.task_id).filter(|t|latest&&t.attempt_id==a.attempt_id).cloned(),
+        execution:usage.attempts.get(&a.attempt_id).cloned()}
 }
 
 impl ResearchProgressView{
@@ -289,14 +321,26 @@ impl ResearchProgressView{
             project_name:project_state.name.clone(),schedule_initialized:false,schedule_title:None,
             total_tasks:0,total_todos:0,total_attempts:0,task_progress:(0,0).into(),todo_progress:(0,0).into(),
             effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,
-        },tasks:vec![],todos:vec![],attempts:vec![]};
+        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None,coordinator_history:None,task_history_attempts:vec![],task_history_archives:None,task_history:None};
         if !absent{
             let binding=unavailable(StudyScheduleBinding::open(&project.root().join("schedule")))?;
-            let ProgressCapture{dashboard,stamp,attempts,delegations}=unavailable(binding.capture_progress())?;
+            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator,coordinator_actors}=unavailable(binding.capture_progress())?;
+            view.events=events;view.events_discarded_through=events_discarded_through;
+            ensure!(coordinator.as_ref().is_none_or(|m|m.project_id==project_state.id),"Coordinator journal scope mismatch");
+            view.coordinator=coordinator;
             ensure!(current(),"Progress request cancelled");
             let (work_state,work)=work_metrics(project,&dashboard);
             ensure!(current(),"Progress request cancelled");
-            let (telemetry_state,statistics)=metrics(&project_state.id,project_state.generation,&dashboard,archives());
+            let archives=archives();
+            view.task_history_attempts=attempts.clone();
+            view.task_history_archives=archives.as_ref().ok().cloned();
+            if let Some(main)=view.coordinator.as_ref(){
+                // Retain only reviewed archive handles. Do not read private
+                // conversation text until the owner opens this exact history.
+                let source=archives.as_ref().map(|(t,a)|(t.clone(),a.clone())).map_err(|_|anyhow::anyhow!("Archive unavailable"));
+                view.coordinator_history=Some(crate::coordinator_history::CoordinatorHistory::new(&project_state.id,project_state.generation,main,coordinator_actors,source));
+            }
+            let (telemetry_state,statistics,usage)=metrics(&project_state.id,project_state.generation,&dashboard,&attempts,archives);
             view.header.scope.schedule_revision=Some(stamp.0);view.header.scope.schedule_sha256=Some(stamp.1.clone());
             view.header.schedule_initialized=true;view.header.schedule_title=Some(dashboard.schedule.title.clone());
             view.header.task_progress=dashboard.task_progress().into();view.header.todo_progress=dashboard.todo_progress(None).into();
@@ -317,13 +361,16 @@ impl ResearchProgressView{
                     dependencies:t.dependencies.clone(),blocked_by:t.blocked_by.clone(),status:t.status,result_usable:t.result_usable,
                     active_run:t.active_run.clone(),times:timeline.into(),todo_progress:progress.get(t.id.as_str()).copied().unwrap_or_default().into(),
                     assigned_agent:t.assigned_agent.clone(),actual_attempt_agent:timeline.last_agent.as_ref().map(|a|agent_receipt(a,&project_state.id)),
+                    assigned_role:crate::task_projection_metadata::assigned_role(&project_state,t),
+                    committed_summary:crate::task_projection_metadata::committed_summary(&project_state,t,timeline,
+                        summary_source_revisions.get(&t.id).copied(),dashboard.task_summaries.get(&t.id)),
                     delegation:delegations.get(&t.id).map(Into::into),effective_work:lookup_work(&dashboard,&work,&t.id,None),
-                    latest_recorded_turn:statistics.get(&t.id).cloned()});
+                    latest_recorded_turn:statistics.get(&t.id).cloned(),execution:usage.tasks.get(&t.id).cloned()});
             }
             view.todos=dashboard.todos.iter().map(|t|TodoProjection{id:t.id.clone(),task_id:t.task_id.clone(),title:t.title.clone(),
                 revision:t.revision,status:t.status,created_ms:t.created_ms,updated_ms:t.updated_ms,started_ms:t.started_ms,ended_ms:t.ended_ms,
                 invalidated_ms:t.invalidated_ms,invalidated_reason:t.invalidated_reason.clone(),effective_work:lookup_work(&dashboard,&work,&t.task_id,Some(&t.id))}).collect();
-            view.attempts=attempts.iter().map(|a|attempt_row(&project_state.id,&dashboard,a,&work,&statistics)).collect();
+            view.attempts=attempts.iter().map(|a|attempt_row(&project_state.id,&dashboard,a,&work,&statistics,&usage)).collect();
             view.schedule=Some((binding,stamp));
         }
         view.check_current(current)?;
@@ -341,6 +388,60 @@ impl ResearchProgressView{
         let p_after=unavailable(self.project.snapshot())?;
         ensure!(same&&p_after.id==p.id&&p_after.generation==p.generation&&current(),"Progress snapshot changed; refresh progress");
         Ok(())
+    }
+    /// Read only the verified frozen event suffix. A gap is explicit and
+    /// must establish a fresh baseline, never animate omitted/replayed rows.
+    /// Advance to high_water_sequence only after the final page.
+    pub fn progress_events(&self,scope:&ProgressScope,after:u64,limit:usize,current:&dyn Fn()->bool)->Result<ProgressEventsPage>{
+        self.progress_events_with_coordinator(scope,after,limit,false,current)
+    }
+    pub fn progress_events_with_coordinator(&self,scope:&ProgressScope,after:u64,limit:usize,include_coordinator:bool,current:&dyn Fn()->bool)->Result<ProgressEventsPage>{
+        ensure!(scope==&self.header.scope&&(1..=MAX_PROGRESS_PAGE).contains(&limit),"Invalid progress event scope or page limit");
+        self.check_current(current)?;
+        let high=scope.schedule_revision.unwrap_or(0);
+        ensure!(after<=high,"Event watermark exceeds verified head");
+        let start=self.events.partition_point(|row|row.sequence<=after);
+        // Old clients retain the old task-only stream; omitted main events
+        // still consume true journal sequence numbers. Filter before paging.
+        let mut visible=self.events[start..].iter().filter(|r|include_coordinator||r.coordinator_conversation_id.is_none());
+        let rows=visible.by_ref().take(limit).cloned().collect::<Vec<_>>();
+        let next=if visible.next().is_some(){rows.last().map(|row|row.sequence)}else{None};
+        let page=ProgressEventsPage{scope:scope.clone(),after_sequence:after,high_water_sequence:high,
+            discarded_through:self.events_discarded_through,history_gap:after<self.events_discarded_through,
+            rows,next_after_sequence:next};
+        ensure!(serde_json::to_vec(&page)?.len()<=MAX_PROGRESS_PAGE_BYTES,"Progress event page exceeds budget");
+        self.check_current(current)?;Ok(page)
+    }
+    /// Same immutable canonical journal capture as the task/TODO pages.
+    /// Main absence is explicit; durable Active observation is not a live
+    /// process status. Only trusted local adapter projects this snapshot.
+    pub fn coordinator(&self,scope:&ProgressScope,current:&dyn Fn()->bool)->Result<Option<&crate::study_scheduler::CoordinatorProgress>>{
+        ensure!(scope==&self.header.scope,"Coordinator progress view mismatch");
+        self.check_current(current)?;
+        Ok(self.coordinator.as_ref())
+    }
+    pub fn coordinator_history(&mut self,scope:&ProgressScope,conversation:&str,expected_revision:u64,cursor:Option<HistoryCursor>,limit:usize,current:&dyn Fn()->bool)->Result<CoordinatorHistoryPage>{
+        ensure!(scope==&self.header.scope,"Coordinator history scope changed");
+        self.check_current(current)?;
+        let main=self.coordinator.as_ref().context("Coordinator missing")?;
+        ensure!(main.conversation_id==conversation&&main.revision==expected_revision,"Coordinator history identity changed");
+        let page=unavailable(self.coordinator_history.as_mut().context("Coordinator archive unavailable")?.page(main,cursor,limit))?;
+        self.check_current(current)?;
+        Ok(page)
+    }
+    pub fn task_history(&mut self,scope:&ProgressScope,task_id:&str,attempt_id:&str,claim_revision:u64,
+        cursor:Option<HistoryCursor>,limit:usize,current:&dyn Fn()->bool)->Result<TaskHistoryPage>{
+        ensure!(scope==&self.header.scope,"Task history scope changed");
+        self.check_current(current)?;
+        let attempt=self.task_history_attempts.iter().find(|a|a.task_id==task_id&&a.attempt_id==attempt_id&&a.claim_revision==claim_revision)
+            .context("Task/attempt selection is not in this canonical view")?;
+        if self.task_history.as_ref().is_none_or(|h|h.key()!=(task_id,attempt_id,claim_revision)){
+            ensure!(cursor.is_none(),"Task history continuation selection changed");
+            let archives=self.task_history_archives.clone().context("Task history archive unavailable");
+            self.task_history=Some(crate::task_history::TaskHistory::new(&scope.project_id,scope.project_generation,attempt.clone(),archives));
+        }
+        let page=unavailable(self.task_history.as_ref().context("Task history unavailable")?.page(cursor,limit))?;
+        self.check_current(current)?;Ok(page)
     }
     pub fn header(&self,current:&dyn Fn()->bool)->Result<ProgressHeader>{
         self.check_current(current)?;Ok(self.header.clone())
@@ -651,15 +752,48 @@ mod tests{
         let actual=tasks[0].latest_recorded_turn.as_ref().context("linked turn missing")?;
         assert_eq!(actual.statistics.tokens.write,Some(9));assert_eq!(actual.telemetry_id,id);assert_eq!(actual.attempt_id,run);
         assert!(actual.statistics.max_tps.is_none());
+        let aggregate=tasks[0].execution.as_ref().context("exact aggregate missing")?;
+        assert_eq!(aggregate.linked_physical_turns,1);assert_eq!(aggregate.tokens.write,Some(9));
+        assert_eq!(aggregate.average_wall_tps,Some(22.5));
+        // Independent physical continuation, with no inferred cache bucket.
+        let mut second=record.clone();second.id=Uuid::new_v4().to_string();second.turn=2;
+        second.statistics.tokens.write=Some(31);second.statistics.elapsed_ms=600;
+        second.statistics.average_tps=Some(31.0/0.6);
+        telemetry.append(&second)?;
+        let mut next_start=start.clone();next_start.turn=2;
+        archive_file(&dir.join("2.start.json"),&next_start)?;
+        let mut next_terminal=terminal.clone();
+        next_terminal.start_sha256=format!("{:x}",Sha256::digest(serde_json::to_vec(&next_start)?));
+        next_terminal.telemetry_id=Some(second.id.clone());
+        archive_file(&dir.join("2.end.json"),&next_terminal)?;
+        let mut third=next_start.clone();third.turn=3;
+        archive_file(&dir.join("3.start.json"),&third)?;
+        let multi=capture()?;
+        let ProgressRows::Tasks(multi_tasks)=rows(&multi,ProgressPageKind::Tasks)?else{panic!()};
+        let sum=multi_tasks[0].execution.as_ref().context("multi-turn aggregate missing")?;
+        assert_eq!((sum.archived_physical_starts,sum.linked_physical_turns),(3,2));
+        assert_eq!(sum.tokens.write,Some(40));assert_eq!(sum.tokens.read_cache,None);
+        assert_eq!(sum.average_wall_tps,Some(40.));assert_eq!(sum.observed_model_calls,Some(2));
+        let ProgressRows::Attempts(archived_attempts)=rows(&multi,ProgressPageKind::Attempts{task_id:task.clone()})?else{panic!()};
+        assert_eq!(archived_attempts[0].execution.as_ref(),Some(sum));
+
         let wire=serde_json::to_string(&tasks)?;
         assert!(!wire.contains("RAW_PROVIDER")&&!wire.contains(base.to_str().unwrap()));
         let mut wrong_agent=agent.clone();wrong_agent.profile_revision+=1;
         assert!(actual_turn(&identity.id,identity.generation,&task,&run,&wrong_agent,&record,&transcripts).is_none());
         assert!(actual_turn(&identity.id,identity.generation,&Uuid::new_v4().to_string(),&run,&agent,&record,&transcripts).is_none());
-        let mut stale=record.clone();stale.id=Uuid::new_v4().to_string();stale.session_epoch=Some(Uuid::new_v4().to_string());stale.turn=2;
+        let mut stale=record.clone();stale.id=Uuid::new_v4().to_string();stale.session_epoch=Some(Uuid::new_v4().to_string());stale.turn=4;
         telemetry.append(&stale)?;
         let new_view=capture()?;
-        assert!(matches!(rows(&new_view,ProgressPageKind::Tasks)?,ProgressRows::Tasks(t)if t[0].latest_recorded_turn.is_none()));
+        assert!(matches!(rows(&new_view,ProgressPageKind::Tasks)?,ProgressRows::Tasks(t)if t[0].latest_recorded_turn.is_none()&&t[0].execution.as_ref().is_some_and(|e|e.tokens.write==Some(40))));
+        // An immutable transcript with another epoch under the same run is
+        // ambiguous, never count twice.
+        let bad_dir=base.join("turn-transcripts-v1").join(stale.session_epoch.as_ref().unwrap());
+        b.create(&bad_dir)?;
+        let mut repeated=start.clone();repeated.session_epoch=stale.session_epoch.clone().unwrap();repeated.turn=4;
+        archive_file(&bad_dir.join("4.start.json"),&repeated)?;
+        let ambiguous=capture()?;
+        assert!(matches!(rows(&ambiguous,ProgressPageKind::Tasks)?,ProgressRows::Tasks(t)if t[0].execution.is_none()));
         Ok(())
     }
     #[test]

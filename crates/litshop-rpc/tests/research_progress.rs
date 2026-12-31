@@ -170,3 +170,297 @@ fn raw_wire_cross_epoch_wrong_scope_cursor_and_unauthorized_root_fail_closed()->
     error(a.call(Method::ReadResearchProgressPage(query(a_session,scope)))?,-32031);
     Ok(())
 }
+
+/// Actual daemon read of the verified scheduler journal. The fixture makes
+/// real local owner/scheduler transitions, never manually inserts log rows
+/// or fabricates an Agent communication receipt.
+#[test]
+fn actual_daemon_incremental_progress_events_exact_order_and_no_payload()->Result<()> {
+    let mut f=fixture()?;
+    let p=f.project.snapshot()?;
+    let mut c=Client::connect_with_progress_archive(opts(&f,true),f.archive.clone())?;
+    assert!(c.capabilities().research_progress_events);
+    let base=c.open_research_progress(p.id.clone(),p.generation)?.scope.context("Actual baseline scope")?;
+    let high=base.schedule_revision.context("Actual baseline journal head")?;
+    let mut after=0;let mut baseline_rows=vec![];
+    loop {
+        let page=c.read_research_progress_events(base.clone(),after,2)?;
+        assert_no_paths(&page,&f);
+        assert_eq!(page.high_water_sequence,high);
+        assert!(!page.history_gap);
+        for row in &page.events {assert!(row.sequence>after&&row.sequence<=high);}
+        baseline_rows.extend(page.events);
+        match page.next_after_sequence{Some(next)=>{assert!(next>after);after=next},None=>break}
+    }
+    assert!(baseline_rows.windows(2).all(|rows|rows[0].sequence<rows[1].sequence));
+    assert!(baseline_rows.iter().any(|row|row.kind==ResearchProgressEventKind::TaskRunning as i32&&row.attempt_id.as_deref()==Some(f.run.as_str())));
+    assert!(c.read_research_progress_events(base.clone(),high,1)?.events.is_empty());
+
+    // Real reviewed mutations using exact actual scheduler/TODO revisions on
+    // the active synthetic run. Two distinct chronological increments.
+    let dash=f.store.dashboard()?;
+    let item_rev=dash.todos.iter().find(|t|t.id==f.todo).context("Actual TODO")?.revision;
+    let task_rev=rev(&f.store,&f.task)?;
+    f.store.set_todo_status(dash.schedule.revision,&f.task,task_rev,Some(f.run.clone()),&f.todo,item_rev,TodoStatus::Running,"PRIVATE_EVENT_REASON",&||true)?;
+    let dash=f.store.dashboard()?;
+    let item_rev=dash.todos.iter().find(|t|t.id==f.todo).unwrap().revision;
+    let task_rev=rev(&f.store,&f.task)?;
+    f.store.set_todo_status(dash.schedule.revision,&f.task,task_rev,Some(f.run.clone()),&f.todo,item_rev,TodoStatus::Done,"PRIVATE_EVENT_REASON",&||true)?;
+    // Old snapshot cannot be silently rebound to the new journal.
+    typed_error(c.read_research_progress_events(base.clone(),high,1),-32031);
+    c.release_research_progress(base)?;
+
+    let current=c.open_research_progress(p.id.clone(),p.generation)?.scope.context("Actual current scope")?;
+    let first=c.read_research_progress_events(current.clone(),high,1)?;
+    let second=c.read_research_progress_events(current.clone(),first.next_after_sequence.context("Actual continuation")?,1)?;
+    assert_no_paths(&first,&f);assert_no_paths(&second,&f);
+    assert!(!String::from_utf8_lossy(&first.encode_to_vec()).contains("PRIVATE_EVENT_REASON"));
+    assert!(!String::from_utf8_lossy(&second.encode_to_vec()).contains("PRIVATE_EVENT_REASON"));
+    assert_eq!(first.events.len(),1);assert_eq!(second.events.len(),1);
+    let(a,b)=(&first.events[0],&second.events[0]);
+    assert_eq!(a.sequence,high+1);assert_eq!(b.sequence,high+2);
+    assert_eq!(a.todo_status,Some(ResearchTodoStatus::Running as i32));
+    assert_eq!(b.todo_status,Some(ResearchTodoStatus::Done as i32));
+    for row in [a,b]{
+        assert_eq!(row.kind,ResearchProgressEventKind::TodoStatus as i32);
+        assert_eq!(row.task_id,f.task);
+        assert_eq!(row.todo_id.as_deref(),Some(f.todo.as_str()));
+        assert_eq!(row.attempt_id.as_deref(),Some(f.run.as_str()));
+        assert!(row.parent_task_id.is_none()&&row.parent_attempt_id.is_none());
+    }
+    assert!(second.next_after_sequence.is_none());
+    assert_eq!(second.high_water_sequence,high+2);
+    let duplicate=c.read_research_progress_events(current.clone(),high,2)?;
+    assert_eq!(duplicate.events,vec![a.clone(),b.clone()]);
+    let empty=c.read_research_progress_events(current.clone(),second.high_water_sequence,2)?;
+    assert!(empty.events.is_empty()&&empty.next_after_sequence.is_none());
+    c.release_research_progress(current)?;
+    Ok(())
+}
+
+#[test]
+fn actual_daemon_coordinator_read_does_not_invent_main_from_legacy_tasks()->Result<()>{
+    use litshop_rpc::CoordinatorPageKind;
+    let mut f=fixture()?;let snapshot=f.project.snapshot()?;
+    let mut c=Client::connect_with_progress_archive(opts(&f,true),f.archive.clone())?;
+    assert!(c.capabilities().research_coordinator_progress);
+    let opened=c.open_research_progress(snapshot.id,snapshot.generation)?;
+    assert_eq!(opened.total_tasks,2);
+    let scope=opened.scope.unwrap();
+    for kind in [CoordinatorPageKind::Checklist,CoordinatorPageKind::Delegations]{
+        let page=c.read_coordinator_progress(scope.clone(),kind,0,1)?;
+        assert_no_paths(&page,&f);assert!(page.main.is_none());assert_eq!(page.total,0);
+        assert!(page.checklist.is_empty()&&page.delegations.is_empty()&&page.next_offset.is_none());
+    }
+    let dash=f.store.dashboard()?;
+    f.store.set_todo_status(dash.schedule.revision,&f.task,rev(&f.store,&f.task)?,Some(f.run.clone()),&f.todo,
+        dash.todos.iter().find(|i|i.id==f.todo).unwrap().revision,TodoStatus::Running,"Actual owner choice",&||true)?;
+    typed_error(c.read_coordinator_progress(scope,CoordinatorPageKind::Checklist,0,1),-32031);
+    Ok(())
+}
+
+/// Positive cross-process read of the real isolated fixture written by the
+/// native Coordinator test only after its peer completes and worker reaps.
+#[test]
+#[ignore="requires explicit successfully completed LITSHOP_COORDINATOR_FIXTURE_ROOT"]
+fn actual_native_coordinator_fixture_rpc76_positive_with_five_role_dependencies()->Result<()>{
+    let root=PathBuf::from(std::env::var_os("LITSHOP_COORDINATOR_FIXTURE_ROOT").context("Missing explicit successful fixture root")?);
+    assert!(root.is_absolute()&&root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("litshop-coordinator-fixture-")));
+    let marker:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join(".litshop-preview.json"))?)?;
+    assert_eq!(marker,serde_json::json!({"version":1,"purpose":"litshop-dev-preview"}));
+    let receipt:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
+    assert_eq!(receipt["syntheticTestOnly"],true);assert_eq!(receipt["actualLocalAcp"],true);assert_eq!(receipt["childrenDispatched"],false);
+    let project_id=receipt["projectId"].as_str().context("Fixture project identity")?.to_owned();
+    let generation=receipt["projectGeneration"].as_u64().context("Fixture project generation")?;
+    let main_id=receipt["mainConversationId"].as_str().context("Fixture main identity")?;
+    let mut opt=SpawnOptions::new(daemon(),root.join("library"),"actual-coordinator-fixture");
+    opt.research_base=Some(root.join("studies"));let mut c=Client::connect(opt)?;
+    assert!(c.capabilities().research_coordinator_progress);
+    let h=c.open_research_progress(project_id.clone(),generation)?;assert_eq!(h.total_tasks,5);
+    let scope=h.scope.context("Fixture held view")?;
+    let own=c.read_coordinator_progress(scope.clone(),CoordinatorPageKind::Checklist,0,1)?;
+    let main=own.main.as_ref().context("Actual main unavailable")?;
+    assert_eq!(main.conversation_id,main_id);assert_eq!(main.recorded_phase,CoordinatorRecordedPhase::Closed as i32);
+    assert_eq!(main.title.as_ref().unwrap().value,"实证协调");assert_eq!(main.summary.as_ref().unwrap().value,"实际规划与委派");
+    assert_eq!(own.total,1);assert_eq!(own.checklist.len(),1);assert_eq!(own.checklist[0].status,ResearchTodoStatus::Done as i32);
+    assert_eq!(main.own_checklist_progress.as_ref().unwrap().done,1);
+    let mut cursor=0;let mut edges=BTreeMap::new();loop{
+        let page=c.read_coordinator_progress(scope.clone(),CoordinatorPageKind::Delegations,cursor,2)?;
+        assert_eq!(page.main.as_ref().unwrap().conversation_id,main_id);assert_eq!(page.total,5);
+        for e in page.delegations{
+            assert_eq!(e.source_conversation_id,main_id);assert_ne!(e.child_task_id,main_id);
+            assert_eq!(e.source_role.as_ref().unwrap().role,ResearchRole::Coordinator as i32);
+            assert!(edges.insert(e.child_task_id.clone(),e.target_role.unwrap()).is_none());
+        }
+        match page.next_offset{Some(next)=>cursor=next,None=>break}
+    }
+    let page=c.read_research_progress_page(scope.clone(),tasks(),None,8)?;
+    let Some(Rows::Tasks(rows))=page.rows else{panic!("Missing fixture task rows")};
+    assert_eq!(rows.rows.len(),5);assert_eq!(edges.len(),5);
+    for t in &rows.rows{
+        assert_eq!(t.status,ResearchTaskStatus::Pending as i32);assert!(t.actual_attempt_agent.is_none()&&t.active_run.is_none());
+        let role=t.assigned_role.as_ref().context("Bound role missing")?;
+        let exact=&edges[&t.id];assert_eq!(role.role,exact.role);assert_eq!(role.binding_id,exact.binding_id);
+        assert_eq!(role.binding_revision,exact.binding_revision);
+    }
+    let task=|title:&str|rows.rows.iter().find(|t|t.title==title).unwrap();
+    let ex=task("Extract evidence");let serial=task("Analyze evidence");let verify=task("Verify analysis");let review=task("Review analysis");let writer=task("Synthesize report");
+    assert_eq!(ex.assigned_role.as_ref().unwrap().role,ResearchRole::Executor as i32);
+    assert_eq!(serial.dependencies,vec![ex.id.clone()]);
+    assert_eq!(verify.dependencies,vec![serial.id.clone()]);assert_eq!(review.dependencies,vec![serial.id.clone()]);
+    assert_eq!(writer.dependencies,vec![verify.id.clone(),review.id.clone()]);
+    assert_eq!(verify.assigned_role.as_ref().unwrap().role,ResearchRole::Verifier as i32);
+    assert_eq!(review.assigned_role.as_ref().unwrap().role,ResearchRole::Reviewer as i32);
+    assert_eq!(writer.assigned_role.as_ref().unwrap().role,ResearchRole::Writer as i32);
+    c.release_research_progress(scope)?;
+    Ok(())
+}
+
+#[test]
+#[ignore="requires actual successfully completed LITSHOP_COORDINATOR_FIXTURE_ROOT, read-only"]
+fn actual_coordinator_journal_rpc75_opt_in_structural_events_exact_and_legacy_safe()->Result<()>{
+    let root=PathBuf::from(std::env::var_os("LITSHOP_COORDINATOR_FIXTURE_ROOT").context("Missing exact successful fixture root")?);
+    assert!(root.is_absolute()&&root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("litshop-coordinator-fixture-")));
+    let receipt:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
+    assert_eq!(receipt["actualLocalAcp"],true);assert_eq!(receipt["syntheticTestOnly"],true);
+    let main=receipt["mainConversationId"].as_str().unwrap();
+    let project=receipt["projectId"].as_str().unwrap();
+    let generation=receipt["projectGeneration"].as_u64().unwrap();
+    let mut options=SpawnOptions::new(daemon(),root.join("library"),"actual-coordinator-events");
+    options.research_base=Some(root.join("studies"));
+    let mut c=Client::connect(options)?;
+    assert!(c.capabilities().research_progress_coordinator_events);
+    let h=c.open_research_progress(project.into(),generation)?;let scope=h.scope.unwrap();
+    let mut after=0;let mut events=Vec::new();
+    loop{
+        let page=c.read_research_progress_events_selected(scope.clone(),after,2,true)?;
+        assert!(page.include_coordinator_events&&!page.history_gap);
+        let raw=String::from_utf8_lossy(&page.encode_to_vec()).into_owned();
+        for forbidden in ["实证协调","实际规划与委派","确认方案","Validate method",root.to_str().unwrap(),"call_sha256","session_epoch"]{assert!(!raw.contains(forbidden));}
+        events.extend(page.events);
+        match page.next_after_sequence{Some(next)=>{assert!(next>after);after=next},None=>break}
+    }
+    use ResearchProgressEventKind as K;
+    let kinds=events.iter().map(|e|K::try_from(e.kind).unwrap()).collect::<Vec<_>>();
+    assert_eq!(kinds,[K::CoordinatorReserved,K::CoordinatorActivated,K::CoordinatorTitle,K::CoordinatorSummary,
+        K::CoordinatorTodoAdded,K::CoordinatorTodoStatus,K::CoordinatorDelegated,K::CoordinatorDelegated,K::CoordinatorDelegated,
+        K::CoordinatorDelegated,K::CoordinatorDelegated,K::CoordinatorClosed]);
+    assert!(events.windows(2).all(|w|w[0].sequence<w[1].sequence));
+    assert!(events.iter().all(|e|e.task_id.is_empty()&&e.coordinator_conversation_id.as_deref()==Some(main)&&e.attempt_id.is_none()&&e.parent_task_id.is_none()));
+    let delegated=events.iter().filter_map(|e|e.child_task_id.clone()).collect::<std::collections::BTreeSet<_>>();
+    let expected=receipt["children"].as_array().unwrap().iter().map(|e|e["id"].as_str().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(delegated,expected);assert_eq!(delegated.len(),5);
+    assert_eq!(events[5].coordinator_owner,Some(false));assert_eq!(events[5].todo_status,Some(ResearchTodoStatus::Done as i32));
+    // Older client without opt-in receives no unknown kinds; actual global
+    // journal head unchanged, even though this fixture only has main events.
+    let legacy=c.read_research_progress_events_selected(scope.clone(),0,32,false)?;
+    assert!(!legacy.include_coordinator_events&&legacy.events.is_empty());
+    assert_eq!(legacy.high_water_sequence,scope.schedule_revision.unwrap());
+    let repeated=c.read_research_progress_events_selected(scope.clone(),0,32,true)?;assert_eq!(repeated.events,events);
+    c.release_research_progress(scope)?;Ok(())
+}
+
+#[test]
+#[ignore="actual successful isolated child fixture, read-only"]
+fn actual_child_task_history_rpc79_exact_attempt_visible_turn_and_cursor()->Result<()>{
+    let root=PathBuf::from(std::env::var_os("LITSHOP_TASK_RUNTIME_FIXTURE_ROOT").context("Missing exact controlled child fixture")?);
+    assert!(root.is_absolute()&&root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("litshop-task-runtime-fixture-")));
+    let receipt:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
+    assert_eq!(receipt["actualChildProcessesReaped"],true);assert_eq!(receipt["syntheticTestOnly"],true);
+    let mut opt=SpawnOptions::new(daemon(),root.join("library"),"actual-task-history");
+    opt.research_base=Some(root.join("studies"));
+    let mut c=Client::connect_with_progress_archive(opt,root.join("config/litshop"))?;
+    assert!(c.capabilities().research_task_history);
+    let h=c.open_research_progress(receipt["projectId"].as_str().unwrap().into(),receipt["projectGeneration"].as_u64().unwrap())?;
+    let scope=h.scope.unwrap();let children=receipt["children"].as_array().unwrap();assert_eq!(children.len(),5);
+    let mut epochs=std::collections::BTreeSet::new();
+    for child in children{
+        let task=child["id"].as_str().unwrap().to_owned();let run=child["run"].as_str().unwrap().to_owned();
+        let page=c.read_research_progress_page(scope.clone(),attempts(task.clone()),None,8)?;
+        let Some(Rows::Attempts(rows))=page.rows else{panic!("Missing actual attempt row")};
+        assert_eq!(rows.rows.len(),1);let a=&rows.rows[0];assert_eq!(a.attempt_id,run);
+        let first=c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,None,1)?;
+        assert_eq!(first.availability,ResearchArchiveAvailability::Available as i32,"child history not available: {task}");
+        assert_eq!(first.total_turns,1);let epoch=first.session_epoch.as_ref().unwrap();assert!(epochs.insert(epoch.clone()));
+        assert_eq!(first.chunks.len(),1);let input=&first.chunks[0];assert_eq!(input.origin,CoordinatorHistoryOrigin::Human as i32);
+        assert_eq!(input.text,"Validate method");assert!(!input.text.contains("Reviewed task lifecycle"));assert!(input.telemetry.is_none());
+        let cursor=first.next.clone().context("Actual assistant continuation missing")?;
+        let alien=children.iter().find(|v|v["id"]!=child["id"]).unwrap()["id"].as_str().unwrap().to_owned();
+        typed_error(c.read_task_history(scope.clone(),alien,run.clone(),a.claim_revision,Some(cursor.clone()),1),-32602);
+        let second=c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,Some(cursor.clone()),1)?;
+        assert_eq!(second.session_epoch.as_ref(),Some(epoch));assert!(second.next.is_none());
+        let output=&second.chunks[0];assert_eq!(output.origin,CoordinatorHistoryOrigin::Assistant as i32);
+        assert!(output.text.starts_with("SYNTHETIC-RESULT-"));assert_eq!(output.outcome,Some(ResearchTurnOutcome::Completed as i32));
+        assert_eq!(output.telemetry.as_ref().unwrap().receipt_id,child["telemetryId"].as_str().unwrap());
+        typed_error(c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,Some(cursor),1),-32602);
+        let wrong=Uuid::new_v4().to_string();
+        typed_error(c.read_task_history(scope.clone(),task,wrong,a.claim_revision,None,2),-32031);
+    }
+    assert_eq!(epochs.len(),5);c.release_research_progress(scope)?;Ok(())
+}
+
+#[test]
+#[ignore="actual successful isolated child fixture; only disposable private archive copies mutated"]
+fn actual_child_task_history_rpc79_missing_pair_never_complete()->Result<()>{
+    use litshop_plugins::{turn_telemetry::TurnTelemetryStore,turn_transcript::TurnTranscriptStore};
+    let root=PathBuf::from(std::env::var_os("LITSHOP_TASK_RUNTIME_FIXTURE_ROOT").context("Missing exact controlled child fixture")?);
+    assert!(root.is_absolute()&&root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("litshop-task-runtime-fixture-")));
+    let receipt:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
+    assert_eq!(receipt["actualChildProcessesReaped"],true);assert_eq!(receipt["syntheticTestOnly"],true);
+    let child=&receipt["children"].as_array().context("Missing actual child rows")?[0];
+    let task=child["id"].as_str().unwrap().to_owned();let run=child["run"].as_str().unwrap().to_owned();
+    let id=child["telemetryId"].as_str().context("Missing actual telemetry ID")?;
+    let archive=root.join("config/litshop");
+    let telemetry_path=archive.join("turn-telemetry-v1").join(format!("{id}.json"));
+    let envelope:serde_json::Value=serde_json::from_slice(&std::fs::read(&telemetry_path)?)?;
+    let epoch=envelope["record"]["session_epoch"].as_str().context("Missing actual telemetry epoch")?;
+    let turn=envelope["record"]["turn"].as_u64().context("Missing actual telemetry turn")?;
+    let original=TurnTelemetryStore::open_existing(&archive)?.context("Missing actual telemetry archive")?.read_exact(id,epoch,turn)?;
+    assert_eq!(original.local_session_id,run);
+    let original_start=archive.join("turn-transcripts-v1").join(epoch).join(format!("{turn}.start.json"));
+    let original_end=archive.join("turn-transcripts-v1").join(epoch).join(format!("{turn}.end.json"));
+    let original_bytes=[std::fs::read(&telemetry_path)?,std::fs::read(&original_start)?,std::fs::read(&original_end)?];
+    // The original project and archives are read only. Copy only one exact
+    // previously verified attempt into a new private temporary archive.
+    let copy=tempfile::tempdir()?;let copy_base=copy.path();
+    let t=TurnTelemetryStore::open(copy_base)?;let _=TurnTranscriptStore::open(copy_base)?;
+    let dir=copy_base.join("turn-transcripts-v1").join(epoch);
+    let mut builder=std::fs::DirBuilder::new();
+    #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+    builder.create(&dir)?;
+    let start=dir.join(format!("{turn}.start.json"));let end=dir.join(format!("{turn}.end.json"));
+    std::fs::copy(&telemetry_path,copy_base.join("turn-telemetry-v1").join(format!("{id}.json")))?;
+    std::fs::copy(&original_start,&start)?;std::fs::copy(&original_end,&end)?;
+    let read=||->Result<_>{
+        let mut opt=SpawnOptions::new(daemon(),root.join("library"),"actual-task-history-copy");
+        opt.research_base=Some(root.join("studies"));
+        let mut c=Client::connect_with_progress_archive(opt,copy_base.to_owned())?;
+        let h=c.open_research_progress(receipt["projectId"].as_str().unwrap().into(),receipt["projectGeneration"].as_u64().unwrap())?;
+        let scope=h.scope.unwrap();
+        let page=c.read_research_progress_page(scope.clone(),attempts(task.clone()),None,8)?;
+        let Some(Rows::Attempts(rows))=page.rows else{panic!("Missing actual attempt row")};
+        assert_eq!(rows.rows.len(),1);let a=&rows.rows[0];assert_eq!(a.attempt_id,run);
+        let result=c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,None,8)?;
+        c.release_research_progress(scope)?;Ok(result)
+    };
+    let intact=read()?;assert_eq!(intact.availability,ResearchArchiveAvailability::Available as i32);
+    assert_eq!(intact.total_turns,1);assert_eq!(intact.chunks.len(),2);assert!(intact.next.is_none());
+    let assert_unavailable=|page:TaskHistoryPage|{
+        assert_eq!(page.availability,ResearchArchiveAvailability::Unavailable as i32);
+        assert_eq!(page.total_turns,0);assert!(page.chunks.is_empty()&&page.next.is_none()&&page.session_epoch.is_none());
+    };
+    // Adversarial-only extra immutable record models loss of one whole pair
+    // in a multi-turn archive. This is NOT a provider call or user fixture.
+    // The surviving original turn alone must not be reported as Available.
+    let mut extra=original.clone();extra.id=Uuid::new_v4().to_string();extra.turn=turn.checked_add(1).context("test turn overflow")?;
+    t.append(&extra)?;
+    assert_unavailable(read()?);
+    std::fs::remove_file(copy_base.join("turn-telemetry-v1").join(format!("{}.json",extra.id)))?;
+    // Remove the actual copied terminal alone, then the actual entire pair,
+    // retaining real telemetry. Neither an orphan nor a cleanly missing pair
+    // may be misrepresented as a missing/no-history or successful archive.
+    std::fs::remove_file(&end)?;assert_unavailable(read()?);
+    std::fs::remove_file(&start)?;assert_unavailable(read()?);
+    assert_eq!([std::fs::read(&telemetry_path)?,std::fs::read(&original_start)?,std::fs::read(&original_end)?],original_bytes);
+    Ok(())
+}

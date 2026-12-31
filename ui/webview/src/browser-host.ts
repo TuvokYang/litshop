@@ -2,13 +2,17 @@
 // bridge endpoints; never imports fixture data or accesses local files/URLs.
 import {decodeLibraryHostMessage,isItemRevision,type LibraryHostMessage,type LibraryItemSummary} from './library-contracts.js';
 import {decodeHostMessage,type HostMessage,type ResearchSnapshot} from './contracts.js';
-export interface BrowserCapabilities {version:1;readOnly:true;library:true;researchProgress:boolean}
+import {decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapshot,type TaskHistorySnapshot} from './coordinator-history-presentation.js';
+import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from './coordinator-presentation.js';
+import {boardSequence,decodeBoardEventBatch,type BoardEventBatch} from './research-board-events.js';
+import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery} from './task-card-details.js';
+export interface BrowserCapabilities {version:1;readOnly:true;library:true;researchProgress:boolean;researchProgressEvents?:true;researchTaskDetails?:true;researchCoordinatorProgress?:true;researchCoordinatorHistory?:true;researchTaskHistory?:true;researchProgressCoordinatorEvents?:true}
 export interface LibraryPage {items:LibraryItemSummary[];hasMore:boolean}
 export interface ResearchProject {id:string;name:string;generation:string}
 export interface ProjectPage {projects:ResearchProject[];hasMore:boolean}
 export interface AssetsVersion {version:1;cssRevision:string;jsRevision:string}
-export type PreviewSelection={mode:'library';itemId?:string}|{mode:'research';projectId?:string;taskId?:string};
-type Route='capabilities'|'library'|'library/select'|'research'|'research/select'|'research/task'|'clear'|'assets-version';
+export type PreviewSelection={mode:'library';itemId?:string}|{mode:'research';projectId?:string;taskId?:string;coordinatorId?:string};
+type Route='capabilities'|'library'|'library/select'|'research'|'research/select'|'research/task'|'research/task-details'|'research/events'|'research/coordinator'|'research/coordinator-history'|'research/task-history'|'clear'|'assets-version';
 const record=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const text=(x:unknown):x is string=>typeof x==='string'&&x.length<=8192&&!x.includes('\0');
 const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(x)&&x!=='00000000-0000-0000-0000-000000000000';
@@ -18,10 +22,10 @@ const hash=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x
 export function parsePreviewSelection(raw:unknown):PreviewSelection|undefined{
  if(!record(raw))return undefined;
  if(raw.mode==='library'&&Object.keys(raw).every(k=>k==='mode'||k==='itemId')&&(raw.itemId===undefined||uuid(raw.itemId)))return raw.itemId?{mode:'library',itemId:raw.itemId}:{mode:'library'};
- if(raw.mode==='research'&&Object.keys(raw).every(k=>k==='mode'||k==='projectId'||k==='taskId')&&(raw.projectId===undefined||uuid(raw.projectId))&&(raw.taskId===undefined||(uuid(raw.projectId)&&uuid(raw.taskId))))return {mode:'research',...(raw.projectId?{projectId:raw.projectId}:{}),...(raw.taskId?{taskId:raw.taskId}:{})};
+ if(raw.mode==='research'&&Object.keys(raw).every(k=>k==='mode'||k==='projectId'||k==='taskId'||k==='coordinatorId')&&(raw.projectId===undefined||uuid(raw.projectId))&&(raw.taskId===undefined||(uuid(raw.projectId)&&uuid(raw.taskId)))&&(raw.coordinatorId===undefined||(raw.taskId===undefined&&uuid(raw.projectId)&&uuid(raw.coordinatorId)&&raw.coordinatorId!==raw.projectId)))return {mode:'research',...(raw.projectId?{projectId:raw.projectId}:{}),...(raw.taskId?{taskId:raw.taskId}:{}),...(raw.coordinatorId?{coordinatorId:raw.coordinatorId}:{})};
  return undefined;
 }
-const cssAssets=['gallery.css','research.css','library.css','browser.css'];
+const cssAssets=['gallery.css','research.css','library.css','browser.css','projected-conveyor.css','agent-settings.css'];
 // Only the four already-loaded static style assets at the same exact base
 // origin may be refreshed, with the server's exact revision hash query.
 export function refreshedStylesheet(href:string,base:string,revision:string):string|undefined{
@@ -36,6 +40,7 @@ class PreviewError extends Error {constructor(readonly code:PreviewErrorCode){su
 export function previewErrorCategory(error:unknown):PreviewErrorCode|'unexpected'{return error instanceof PreviewError?error.code:'unexpected'}
 function demand(ok:unknown):asserts ok {if(!ok)throw new PreviewError('projection')}
 export class BrowserReadHost {
+ private capabilitiesValue?:BrowserCapabilities;
  // Window.fetch requires the Window receiver in Chromium. Never capture it
  // as an unbound instance method (Illegal invocation before any HTTP request).
  constructor(private readonly transport:typeof fetch=(input,init)=>globalThis.fetch(input,init)){}
@@ -50,7 +55,7 @@ export class BrowserReadHost {
   const bytes=new Uint8Array(count);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))}catch{throw new PreviewError('invalid-json')}
  }
  async capabilities(signal?:AbortSignal):Promise<BrowserCapabilities>{
-  const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean');return {version:1,readOnly:true,library:true,researchProgress:value.researchProgress};
+  const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean');demand(value.researchProgressEvents===undefined||value.researchProgressEvents===true&&value.researchProgress===true);demand(value.researchCoordinatorProgress===undefined||value.researchCoordinatorProgress===true&&value.researchProgress===true);demand(value.researchTaskDetails===undefined||value.researchTaskDetails===true&&value.researchProgress===true);demand(value.researchCoordinatorHistory===undefined||value.researchCoordinatorHistory===true&&value.researchCoordinatorProgress===true);demand(value.researchProgressCoordinatorEvents===undefined||value.researchProgressCoordinatorEvents===true&&value.researchCoordinatorProgress===true&&value.researchProgressEvents===true);demand(value.researchTaskHistory===undefined||value.researchTaskHistory===true&&value.researchProgress===true);return this.capabilitiesValue={version:1,readOnly:true,library:true,researchProgress:value.researchProgress,...(value.researchProgressEvents===true?{researchProgressEvents:true as const}:{}),...(value.researchTaskDetails===true?{researchTaskDetails:true as const}:{}),...(value.researchCoordinatorProgress===true?{researchCoordinatorProgress:true as const}:{}),...(value.researchCoordinatorHistory===true?{researchCoordinatorHistory:true as const}:{}),...(value.researchTaskHistory===true?{researchTaskHistory:true as const}:{}),...(value.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true as const}:{})};
  }
  async library(signal?:AbortSignal):Promise<LibraryPage>{
   const raw=await this.request('library',undefined,signal);demand(record(raw)&&Array.isArray(raw.items)&&raw.items.length<=256&&typeof raw.hasMore==='boolean');
@@ -82,6 +87,29 @@ export class BrowserReadHost {
  async selectTask(project:ResearchProject,snapshot:ResearchSnapshot,taskId:string,signal?:AbortSignal):Promise<ResearchSnapshot>{
   demand(snapshot.projectId===project.id&&snapshot.taskId===project.id&&snapshot.progress?.selection==='project'&&snapshot.progress.canSelectTask===true&&snapshot.progress.tasks?.some(t=>t.id===taskId)&&uuid(taskId)&&positiveInt(snapshot.revision));
   return this.researchMessage(await this.request('research/task',{projectId:project.id,taskId,revision:snapshot.revision},signal),project.id,taskId,'task');
+ }
+ async taskHistory(project:ResearchProject,snapshot:ResearchSnapshot,attemptId:string,signal?:AbortSignal):Promise<TaskHistorySnapshot>{
+  demand(this.capabilitiesValue?.researchTaskHistory===true&&snapshot.projectId===project.id&&snapshot.progress?.selection==='task'&&snapshot.progress.projectGeneration===project.generation&&uuid(snapshot.taskId)&&snapshot.taskId!==project.id&&positiveInt(snapshot.revision)&&uuid(attemptId)&&snapshot.progress.lastAttemptId===attemptId&&snapshot.progress.attempts?.some(a=>a.id===attemptId));
+  const result=decodeTaskHistory(await this.request('research/task-history',{projectId:project.id,generation:project.generation,revision:snapshot.revision,taskId:snapshot.taskId,attemptId},signal));demand(result&&result.projectId===project.id&&result.generation===project.generation&&result.viewRevision===snapshot.revision&&result.taskId===snapshot.taskId&&result.attemptId===attemptId);return result;
+ }
+ async coordinator(project:ResearchProject,snapshot:ResearchSnapshot,signal?:AbortSignal):Promise<CoordinatorSnapshot>{
+  demand(snapshot.projectId===project.id&&snapshot.taskId===project.id&&snapshot.progress?.selection==='project'&&positiveInt(snapshot.revision));
+  const value=decodeCoordinatorSnapshot(await this.request('research/coordinator',{projectId:project.id,generation:project.generation,revision:snapshot.revision},signal));
+  demand(value&&value.projectId===project.id&&value.generation===project.generation&&value.viewRevision===snapshot.revision);return value;
+ }
+ async coordinatorHistory(project:ResearchProject,snapshot:ResearchSnapshot,coordinator:CoordinatorSnapshot,signal?:AbortSignal):Promise<CoordinatorHistorySnapshot>{
+  const main=coordinator.main;demand(main&&this.capabilitiesValue?.researchCoordinatorHistory===true&&snapshot.projectId===project.id&&snapshot.taskId===project.id&&snapshot.progress?.selection==='project'&&snapshot.revision===coordinator.viewRevision&&coordinator.projectId===project.id&&coordinator.generation===project.generation);
+  const value=decodeCoordinatorHistory(await this.request('research/coordinator-history',{projectId:project.id,generation:project.generation,revision:snapshot.revision,conversationId:main.conversationId,mainRevision:main.revision},signal));
+  demand(value&&value.projectId===project.id&&value.generation===project.generation&&value.viewRevision===snapshot.revision&&value.conversationId===main.conversationId&&value.mainRevision===main.revision);return value;
+ }
+ async taskCardDetails(project:ResearchProject,snapshot:ResearchSnapshot,query:TaskCardDetailQuery,signal?:AbortSignal):Promise<TaskCardDetail>{
+  const q=decodeTaskCardDetailQuery(query);demand(q&&q.projectId===project.id&&q.generation===project.generation&&snapshot.projectId===project.id&&snapshot.taskId===project.id&&snapshot.progress?.selection==='project'&&snapshot.revision===q.revision&&snapshot.progress.projectGeneration===q.generation&&snapshot.progress.tasks?.some(t=>t.id===q.taskId&&(q.taskRevision===undefined||q.taskRevision===t.taskRevision)));
+  const raw=await this.request('research/task-details',{projectId:q.projectId,generation:q.generation,revision:q.revision,taskId:q.taskId,...(q.taskRevision?{taskRevision:q.taskRevision}:{})},signal),decoded=decodeTaskCardDetail(raw,q);demand(decoded);return decoded;
+ }
+ async boardEvents(project:ResearchProject,snapshot:ResearchSnapshot,afterSequence:string,signal?:AbortSignal):Promise<BoardEventBatch>{
+  demand(snapshot.projectId===project.id&&snapshot.taskId===project.id&&snapshot.progress?.selection==='project'&&positiveInt(snapshot.revision)&&boardSequence(afterSequence));
+  const batch=decodeBoardEventBatch(await this.request('research/events',{projectId:project.id,generation:project.generation,revision:snapshot.revision,afterSequence},signal));
+  demand(batch&&batch.projectId===project.id&&batch.generation===project.generation&&batch.revision===snapshot.revision&&batch.afterSequence===afterSequence&&(!this.capabilitiesValue||Boolean(batch.includesCoordinator)===Boolean(this.capabilitiesValue.researchProgressCoordinatorEvents)));return batch;
  }
  async assetsVersion(signal?:AbortSignal):Promise<AssetsVersion>{
   const raw=await this.request('assets-version',undefined,signal);demand(record(raw)&&raw.version===1&&hash(raw.cssRevision)&&hash(raw.jsRevision));return {version:1,cssRevision:raw.cssRevision,jsRevision:raw.jsRevision};

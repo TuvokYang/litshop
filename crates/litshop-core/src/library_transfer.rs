@@ -416,6 +416,12 @@ pub fn export_existing_library_snapshot(
 /// Directory publication must not replace an empty destination created after
 /// preflight. Never fall back to a check-then-replacing rename.
 pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> Result<()> {
+    publish_new_path(source, dest)
+}
+
+/// Shared native no-replace rename, valid for a completed regular file or
+/// directory. No replacing rename or copy-to-final-name fallback.
+fn publish_new_path(source: &Path, dest: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -462,6 +468,33 @@ pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> Result<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     bail!("atomic no-replace library publication unsupported on this platform");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilePublication {
+    /// Both complete names now refer to the same inode until temp cleanup.
+    Linked,
+    /// The complete file was renamed; the temp name is no longer ours.
+    Moved,
+}
+
+/// Publish the completed, synchronized .lit stage in the same directory.
+/// Hard-link publication is safe when available; filesystems that cannot
+/// link must support a native atomic no-replace rename or fail closed.
+/// Never create the final name and stream/copy into it.
+pub(crate) fn publish_new_file(source:&Path,dest:&Path)->Result<FilePublication>{
+    publish_new_file_with(source,dest,|a,b|fs::hard_link(a,b))
+}
+fn publish_new_file_with(
+    source:&Path,dest:&Path,
+    link:impl FnOnce(&Path,&Path)->io::Result<()>,
+)->Result<FilePublication>{
+    ensure!(source!=dest&&source.parent().is_some()&&source.parent()==dest.parent(),
+        "atomic file publication requires distinct same-directory paths");
+    identity(source,false)?;
+    if link(source,dest).is_ok(){return Ok(FilePublication::Linked)}
+    publish_new_path(source,dest).context("Atomic .lit publication failed; destination was not copied")?;
+    Ok(FilePublication::Moved)
 }
 
 struct TransferStage {
@@ -735,6 +768,53 @@ impl LibraryTransferReview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(any(target_os="linux",target_os="macos",windows))]
+    fn atomic_lit_export_no_replace_fallback()->Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let base=tmp.path().canonicalize()?;
+        // Produce a real completed package solely from a synthetic unit.
+        let mut lib=Library::open(base.join("library"))?;
+        let id=lib.create("Atomic export fixture")?;
+        lib.add_note(&id,"verified synthetic note")?;
+        let before=lib.unit_pack_inventory(&id,true)?;
+        let archive=base.join("completed.lit");
+        let mut moved_stage=None;
+        lib.export_lit_using(&id,&archive,|source,target|{
+            moved_stage=Some(source.to_owned());
+            publish_new_file_with(source,target,|_,_|Err(io::Error::new(io::ErrorKind::Unsupported,"simulated no hard links")))
+        })?;
+        assert!(!moved_stage.unwrap().exists());
+        let mut recovered=Library::open(base.join("recovered"))?;
+        assert_eq!(recovered.import_lit(&archive)?,id);
+        assert_eq!(recovered.load(&id)?,lib.load(&id)?);
+        recovered.verify_unit(&id)?;
+        // Simulate a competing publisher taking the target during the
+        // hard-link attempt. The real native fallback must not replace it;
+        // the actual export caller cleans its own completed temp on error.
+        let collided=base.join("occupied.lit");
+        let previous=b"existing owner file";
+        let mut failed_stage=None;
+        let outcome=lib.export_lit_using(&id,&collided,|source,target|{
+            failed_stage=Some(source.to_owned());
+            let staged_bytes=fs::read(source)?;
+            let result=publish_new_file_with(source,target,|_:&Path,target:&Path|{
+                fs::write(target,previous)?;
+                Err(io::Error::new(io::ErrorKind::AlreadyExists,"racing destination"))
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(source)?,staged_bytes);
+            result
+        });
+        assert!(outcome.is_err());
+        assert!(!failed_stage.unwrap().exists());
+        assert_eq!(fs::read(&collided)?,previous);
+        assert!(lib.export_lit(&id,&collided).is_err());
+        assert_eq!(fs::read(&collided)?,previous);
+        assert_eq!(lib.unit_pack_inventory(&id,true)?,before);
+        lib.verify_unit(&id)?;
+        Ok(())
+    }
     #[test]
     fn switch_and_migration_keep_source_and_device_private() -> Result<()> {
         let tmp = tempfile::tempdir()?;

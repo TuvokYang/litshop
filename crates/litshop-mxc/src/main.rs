@@ -7,7 +7,9 @@ fn main() -> std::process::ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args
         .first()
-        .is_some_and(|s| s == "--internal-litshop-mxc-probe-v1")
+        .is_some_and(|s| matches!(s.as_str(), "--internal-litshop-mxc-probe-v1"
+            | "--internal-litshop-mxc-ipc-v1"
+            | "--internal-litshop-mxc-teardown-v1"))
     {
         return match litshop_mxc::selftest_child(&args) {
             Ok(()) => std::process::ExitCode::SUCCESS,

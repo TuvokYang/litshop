@@ -240,9 +240,14 @@ fn looks_like_secret(arg: &str) -> bool {
         || a.split_once("://").is_some_and(|(_,r)|r.split('/').next().is_some_and(|authority|authority.contains('@')))
 }
 impl AgentProfile {
+    /// Recognized Antigravity launcher aliases use the same policy for typed
+    /// arguments, private workspaces and process launch. Keep this predicate
+    /// independent of the subcommand so a changed command cannot bypass the
+    /// provider-specific workspace checks.
     pub fn is_agy(&self)->bool{
         self.managed_pin.as_ref().is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Antigravity)
-            ||self.program.file_stem().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case("agy"))
+            || self.program.file_stem().and_then(|n|n.to_str()).is_some_and(|n|
+                n.eq_ignore_ascii_case("agy") || n.eq_ignore_ascii_case("antigravity"))
     }
 
     /// Allocate one stable identity for an explicitly created profile draft.
@@ -253,8 +258,7 @@ impl AgentProfile {
         p.validate()?; Ok(p)
     }
     pub fn agy_launch(&self)->bool{
-        self.args.first().is_some_and(|v|v=="acp") && (self.managed_pin.as_ref().is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Antigravity)
-            || self.program.file_stem().and_then(|v|v.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("agy")||s.eq_ignore_ascii_case("antigravity")))
+        self.is_agy() && self.args.first().is_some_and(|v|v=="acp")
     }
     pub fn launch_args(&self)->Result<Vec<String>>{
         ensure!(self.agy.is_default()||self.agy_launch(),"AGY-specific settings require an Antigravity ACP profile");
@@ -647,6 +651,22 @@ impl AgentRegistry {
         if let Some(id)=id{ensure!(self.profiles.iter().any(|p|p.id==id&&p.enabled),"Default agent unavailable or disabled");}
         self.default_id=id.map(str::to_owned);Ok(())
     }
+    /// Pin exact saved profiles under the registry publication lock while a
+    /// short trusted host effect commits. No owner dialog or provider request
+    /// may occur inside this callback. Fail closed on an absent/busy lock.
+    pub fn with_reviewed_profiles<T>(path:&Path,expected:&[AgentProfile],effect:impl FnOnce()->Result<T>)->Result<T>{
+        ensure!(path.is_absolute()&&!expected.is_empty(),"Missing exact reviewed registry");
+        let parent=path.parent().context("Missing registry parent")?;
+        let mut name=path.file_name().context("Missing registry filename")?.to_os_string();name.push(".lock");
+        let lock_path=parent.join(name);let meta=fs::symlink_metadata(&lock_path)?;
+        ensure!(meta.file_type().is_file()&&!meta.file_type().is_symlink(),"Invalid registry publication lock");
+        let mut options=OpenOptions::new();options.read(true).write(true);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW);}
+        let lock=options.open(&lock_path)?;FileExt::try_lock_shared(&lock).context("Agent registry busy")?;
+        let current=Self::load(path)?;
+        ensure!(expected.iter().all(|p|current.profiles.iter().any(|v|v==p)),"Reviewed Agent profile changed");
+        effect()
+    }
     pub fn save(&mut self,path:&Path)->Result<()>{
         self.validate()?;
         let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).context("Missing agent registry parent directory")?;
@@ -677,6 +697,32 @@ impl AgentRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn antigravity_aliases_share_workspace_and_argument_identity() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        for alias in ["agy", "AgY.exe", "antigravity", "Antigravity.EXE"] {
+            let mut profile = AgentProfile::new("Antigravity".into(), td.path().join(alias))?;
+            assert!(profile.is_agy());
+            assert!(!profile.agy_launch());
+            profile.args = vec!["acp".into()];
+            assert!(profile.agy_launch());
+            profile.agy.agent = "papers".into();
+            assert_eq!(profile.launch_args()?, ["acp", "--agent", "papers"]);
+            profile.args.push("--".into());
+            assert!(profile.validate().is_err());
+            profile.args = vec!["other".into()];
+            assert!(profile.is_agy());
+            assert!(!profile.agy_launch());
+            assert!(profile.validate().is_err());
+        }
+        let mut other = AgentProfile::new("Another ACP".into(), td.path().join("not-agy.exe"))?;
+        other.args = vec!["acp".into()];
+        assert!(!other.is_agy() && !other.agy_launch());
+        other.agy.sandbox = true;
+        assert!(other.validate().is_err());
+        Ok(())
+    }
+
     #[test]
     fn same_adapter_independent_profiles_and_safe_copy()->Result<()> {
         let td=tempfile::tempdir()?;let path=td.path().join("agents.json");let program=td.path().join("agent.exe");

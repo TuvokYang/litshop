@@ -129,7 +129,7 @@ fn fetch_registry(url: Url) -> Result<Vec<u8>> {
     );
     ensure!(url.host_str().is_some(), "missing registry host");
     let origin = url.origin();
-    let client = super::metadata_http_client_builder()
+    let client = super::metadata_http_client_builder()?
         .https_only(true)
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(8))

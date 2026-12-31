@@ -46,6 +46,20 @@ message Capabilities {
   uint32 research_progress_max_views = 72;
   uint32 research_progress_max_page = 73;
   uint32 research_progress_idle_ms = 74;
+  bool research_progress_events = 75; // verified scheduler metadata only
+  bool research_coordinator_history = 77; // explicit reviewed archive; immutable actual visible text
+  bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
+  bool research_task_history = 79; // reviewed immutable actual child attempt text
+  bool research_progress_coordinator_events = 78; // RPC75 opt-in expanded structural events
+  bool agent_settings_owner = 80; // explicitly bound native stdio only
+  string agent_settings_session = 81;
+  bool agent_role_review = 82;
+  // Separate owner-only private stdio mode; no default listener or writer.
+  bool inbound_mcp_owner = 90;
+  string inbound_mcp_session = 91;
+  // Only a freshly created, isolated synthetic ACP acceptance fixture.
+  bool synthetic_agent_runtime = 100;
+  string synthetic_agent_session = 101;
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -54,6 +68,10 @@ message HostCapabilities {
   bool pick_file = 4;
   bool current_workspace = 5;
   bool watch_workspace = 6;
+  bool agent_settings_owner = 80;
+  bool agent_role_review = 81;
+  bool inbound_mcp_review = 90;
+  bool synthetic_agent_owner = 100;
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -106,6 +124,16 @@ message ApplicationRequest {
     OpenResearchProgress open_research_progress = 70;
     ReadResearchProgressPage read_research_progress_page = 71;
     ReleaseResearchProgress release_research_progress = 72;
+    ReadResearchProgressEvents read_research_progress_events = 75;
+    ReadCoordinatorProgress read_coordinator_progress = 76;
+    ReadCoordinatorHistory read_coordinator_history = 77;
+    ReadTaskHistory read_task_history = 79;
+    ListAgentSettingsProfiles list_agent_settings_profiles = 80;
+    ChangeAgentSettingsRole change_agent_settings_role = 81;
+    InboundMcpStatusRequest inbound_mcp_status = 90;
+    InboundMcpControlRequest inbound_mcp_control = 91;
+    SyntheticAgentStatusRequest synthetic_agent_status = 100;
+    SyntheticAgentControlRequest synthetic_agent_control = 101;
   }
 }
 message ApplicationResponse {
@@ -125,6 +153,16 @@ message ApplicationResponse {
     RecoveryOutcome recovery_outcome = 13;
     ResearchProgressHeader research_progress_opened = 70;
     ResearchProgressPage research_progress_page = 71;
+    ResearchProgressEventsPage research_progress_events_page = 75;
+    CoordinatorProgressPage coordinator_progress_page = 76;
+    CoordinatorHistoryPage coordinator_history_page = 77;
+    TaskHistoryPage task_history_page = 79;
+    AgentSettingsProfiles agent_settings_profiles = 80;
+    AgentSettingsRoleResult agent_settings_role_result = 81;
+    InboundMcpStatus inbound_mcp_status = 90;
+    InboundMcpControlResult inbound_mcp_control_result = 91;
+    SyntheticAgentStatus synthetic_agent_status = 100;
+    SyntheticAgentControlResult synthetic_agent_control_result = 101;
   }
 }
 
@@ -458,6 +496,63 @@ message ResearchRecordedTurn {
   ResearchTurnOutcome outcome = 8;
   ResearchTurnStatistics statistics = 9; // latest linked physical turn, not total/live
 }
+// Current exact owner assignment metadata; never an actual launch, proof
+// of profile availability, or tool grant. A stale/retired binding is absent.
+message ResearchAssignedRole {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  string binding_id = 3;
+  uint64 binding_revision = 4;
+  string profile_id = 5;
+  uint64 profile_revision = 6;
+  ResearchRole role = 7;
+  string name = 8;
+}
+message ResearchSummarySource {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  string task_id = 3;
+  uint64 task_revision = 4;
+  uint64 source_revision = 5;
+  optional string attempt_id = 6;
+}
+message ResearchSummaryProfile {
+  string profile_id = 1;
+  uint64 profile_revision = 2;
+}
+// Actual current committed summary from the existing summary journal.
+// The summary profile may differ from the executing Agent. Neither the
+// title nor the overview is an instruction or a permanent task title.
+message ResearchCommittedTaskSummary {
+  ResearchSummarySource source = 1;
+  ResearchSummaryProfile profile = 2;
+  string title = 3;
+  string overview = 4;
+  uint64 committed_at_ms = 5;
+}
+// Sum of only exact linked durable physical turn receipts. Coverage counts
+// describe archived starts/attempts, not complete provider history; absence
+// is unknown. No per-TODO/model-only duration or logical-round inference.
+message ResearchObservedExecution {
+  uint64 started_attempts = 1;
+  uint64 recorded_attempts = 2;
+  uint64 archived_physical_starts = 3;
+  uint64 linked_physical_turns = 4;
+  uint64 provider_turns = 5;
+  uint64 observed_call_turns = 6;
+  uint64 unreported_turns = 7;
+  ResearchTokens tokens = 8;
+  optional uint64 observed_model_calls = 9;
+  optional uint64 provider_tool_calls = 10;
+  optional uint64 native_tool_calls = 11;
+  optional uint64 distinct_observed_tool_calls = 12;
+  optional uint64 tool_rounds = 13;
+  optional uint64 linked_wall_ms = 14;
+  optional double average_wall_tps = 15;
+  optional double peak_reported_tps = 16;
+  optional double observed_wall_rpm = 17;
+  optional double cache_hit_percent = 18;
+}
 message ResearchTaskProjection {
   string id = 1;
   uint64 revision = 2;
@@ -475,6 +570,9 @@ message ResearchTaskProjection {
   ResearchDelegationReceipt delegation = 14;
   ResearchMeasuredWork effective_work = 15;
   ResearchRecordedTurn latest_recorded_turn = 16;
+  ResearchAssignedRole assigned_role = 17; // exact current binding, not actual attempt
+  ResearchCommittedTaskSummary committed_summary = 18; // absent if stale/unrecorded
+  ResearchObservedExecution execution = 19; // observed history across all actual task attempts
 }
 message ResearchTodoProjection {
   string id = 1;
@@ -501,6 +599,7 @@ message ResearchAttemptProjection {
   ResearchAgentReceipt actual_agent = 8;
   ResearchMeasuredWork effective_work = 9;
   ResearchRecordedTurn latest_recorded_turn = 10;
+  ResearchObservedExecution execution = 11; // same attempt only
 }
 message ResearchTaskRows { repeated ResearchTaskProjection rows = 1; }
 message ResearchTodoRows { repeated ResearchTodoProjection rows = 1; }
@@ -561,6 +660,8 @@ message HostRequest {
     PickFile pick_file = 5;
     Empty workspace_current = 6;
     WatchWorkspace workspace_watch = 7;
+    ReviewAgentSettingsRole review_agent_settings_role = 80;
+    ReviewInboundMcpControl review_inbound_mcp_control = 90;
   }
 }
 message HostResponse {
@@ -572,6 +673,8 @@ message HostResponse {
     PickedFiles files = 5;
     WorkspaceBinding workspace = 6;
     WatchReceipt watch = 7;
+    AgentSettingsRoleDecision agent_settings_role_decision = 80;
+    InboundMcpControlDecision inbound_mcp_control_decision = 90;
   }
 }
 message ApplicationEvent {
@@ -580,4 +683,443 @@ message ApplicationEvent {
     ItemSummary item_changed = 2;
     ResearchSummary project_changed = 3;
   }
+}
+
+// Additive read-only actual scheduler transitions. No raw payloads, no
+// Coordinator-main, A2A, external tool calls or invented Agent attribution.
+// A gap requires a new non-animated baseline. Only commit high_water_sequence
+// after consuming every page of this exact retained view.
+message ReadResearchProgressEvents {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  uint64 after_sequence = 3;
+  uint32 limit = 4;
+  bool include_coordinator_events = 5; // legacy callers default false
+}
+enum ResearchProgressEventKind {
+  RESEARCH_PROGRESS_EVENT_KIND_UNSPECIFIED = 0;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_ADDED = 1;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_DELEGATED = 2;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_ASSIGNED = 3;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_CLAIMED = 4;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_RUNNING = 5;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_FINISHED = 6;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_CANCEL_REQUESTED = 7;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_INVALIDATED = 8;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_RETRIED = 9;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_RECOVERED = 10;
+  RESEARCH_PROGRESS_EVENT_KIND_TODO_ADDED = 11;
+  RESEARCH_PROGRESS_EVENT_KIND_TODO_STATUS = 12;
+  RESEARCH_PROGRESS_EVENT_KIND_TODO_RENAMED = 13;
+  RESEARCH_PROGRESS_EVENT_KIND_LIFECYCLE = 14;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_RESERVED = 15;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_ACTIVATED = 16;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_TITLE = 17;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_SUMMARY = 18;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_TODO_ADDED = 19;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_TODO_STATUS = 20;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_DELEGATED = 21;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_CLOSED = 22;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_RECOVERED = 23;
+}
+message ResearchProgressEvent {
+  uint64 sequence = 1;
+  uint64 time_ms = 2;
+  ResearchProgressEventKind kind = 3;
+  string task_id = 4;
+  optional string attempt_id = 5;
+  optional string parent_task_id = 6;
+  optional string parent_attempt_id = 7;
+  optional string todo_id = 8;
+  optional ResearchTaskStatus task_status = 9;
+  optional ResearchTodoStatus todo_status = 10;
+  optional string coordinator_conversation_id = 11; // main events only; task_id empty
+  optional string child_task_id = 12; // actual pending delegated child, not message
+  optional bool coordinator_owner = 13; // only main TODO status; true for owner choice
+}
+message ResearchProgressEventsPage {
+  ResearchProgressScope scope = 1;
+  uint64 after_sequence = 2;
+  uint64 high_water_sequence = 3;
+  uint64 discarded_through = 4;
+  bool history_gap = 5;
+  repeated ResearchProgressEvent events = 6;
+  optional uint64 next_after_sequence = 7;
+  bool include_coordinator_events = 8; // exact selected stream
+}
+
+
+// The main Coordinator is not a child task. An omitted main is unknown/not
+// created; never infer it from the first task. All fields are frozen to the
+// same opaque verified progress view, not a cross-process live actor claim.
+enum CoordinatorRecordedPhase {
+  COORDINATOR_RECORDED_PHASE_UNSPECIFIED = 0;
+  COORDINATOR_RECORDED_PHASE_RESERVED = 1;
+  COORDINATOR_RECORDED_PHASE_ACTIVE = 2;
+  COORDINATOR_RECORDED_PHASE_CLOSED = 3;
+  COORDINATOR_RECORDED_PHASE_INTERRUPTED = 4;
+}
+enum CoordinatorPageKind {
+  COORDINATOR_PAGE_KIND_UNSPECIFIED = 0;
+  COORDINATOR_PAGE_KIND_CHECKLIST = 1;
+  COORDINATOR_PAGE_KIND_DELEGATIONS = 2;
+}
+message ReadCoordinatorProgress {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  CoordinatorPageKind selection = 3;
+  uint32 offset = 4;
+  uint32 limit = 5;
+}
+message CoordinatorRecordedText {
+  string value = 1;
+  uint64 sequence = 2;
+  uint64 committed_ms = 3;
+  uint64 source_project_generation = 4;
+  string source_profile_id = 5;
+  uint64 source_profile_revision = 6;
+  ResearchRoleReceipt source_role = 7;
+}
+message CoordinatorRecordedMain {
+  string conversation_id = 1;
+  uint64 revision = 2;
+  CoordinatorRecordedPhase recorded_phase = 3;
+  string profile_id = 4;
+  uint64 profile_revision = 5;
+  ResearchRoleReceipt role = 6;
+  uint64 updated_ms = 7;
+  CoordinatorRecordedText title = 8;
+  CoordinatorRecordedText summary = 9;
+  ResearchProgressCounts own_checklist_progress = 10;
+}
+message CoordinatorChecklistRow {
+  string id = 1;
+  string title = 2;
+  uint64 revision = 3;
+  ResearchTodoStatus status = 4;
+  uint64 created_ms = 5;
+  uint64 updated_ms = 6;
+  optional uint64 started_ms = 7;
+  optional uint64 ended_ms = 8;
+  optional uint64 invalidated_ms = 9;
+}
+message CoordinatorDelegationRow {
+  string child_task_id = 1;
+  string source_conversation_id = 2;
+  uint64 sequence = 3;
+  uint64 created_ms = 4;
+  ResearchRoleReceipt source_role = 5;
+  ResearchRoleReceipt target_role = 6;
+}
+message CoordinatorProgressPage {
+  ResearchProgressScope scope = 1;
+  CoordinatorRecordedMain main = 2;
+  CoordinatorPageKind selection = 3;
+  uint32 offset = 4;
+  uint32 total = 5;
+  repeated CoordinatorChecklistRow checklist = 6;
+  repeated CoordinatorDelegationRow delegations = 7;
+  optional uint32 next_offset = 8;
+}
+
+// Scope and conversation must be the canonical activated main, never a
+// task or arbitrary path/epoch. Cursor traverses a frozen archive index.
+enum CoordinatorHistoryOrigin {
+  COORDINATOR_HISTORY_ORIGIN_UNSPECIFIED = 0;
+  COORDINATOR_HISTORY_ORIGIN_HUMAN = 1;
+  COORDINATOR_HISTORY_ORIGIN_ASSISTANT = 2;
+}
+message CoordinatorHistoryCursor {
+  uint32 turn_index = 1;
+  CoordinatorHistoryOrigin origin = 2;
+  uint32 byte_offset = 3;
+}
+message ReadCoordinatorHistory {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  string conversation_id = 3;
+  uint64 expected_main_revision = 4;
+  CoordinatorHistoryCursor cursor = 5;
+  uint32 limit = 6; // 1..8
+}
+message CoordinatorHistoryTelemetry {
+  string receipt_id = 1;
+  optional string reported_model = 2;
+  ResearchTurnStatistics statistics = 3;
+}
+message CoordinatorHistoryChunk {
+  string session_epoch = 1;
+  uint64 turn = 2;
+  uint64 project_generation = 3;
+  string profile_name = 4;
+  uint64 started_ms = 5;
+  optional uint64 ended_ms = 6;
+  optional ResearchTurnOutcome outcome = 7;
+  CoordinatorHistoryOrigin origin = 8;
+  uint32 byte_offset = 9;
+  bool message_complete = 10;
+  string text = 11; // exact UTF-8 chunk <= 8192 bytes
+  bool source_truncated = 12;
+  CoordinatorHistoryTelemetry telemetry = 13; // first assistant chunk only
+  uint32 turn_index = 14;
+}
+message CoordinatorHistoryPage {
+  ResearchProgressScope scope = 1;
+  string conversation_id = 2;
+  uint64 main_revision = 3;
+  ResearchArchiveAvailability availability = 4;
+  uint32 total_turns = 5;
+  repeated CoordinatorHistoryChunk chunks = 6;
+  CoordinatorHistoryCursor next = 7;
+}
+
+// Owner selected actual child attempt, not the main conversation. Only
+// exact terminal attempts with a unique verified actor lifetime are exposed.
+// The HUMAN wire direction is the visible task instruction, never proof of
+// direct user authorship or an inferred agent sender.
+message ReadTaskHistory {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  string task_id = 3;
+  string attempt_id = 4;
+  uint64 expected_claim_revision = 5;
+  CoordinatorHistoryCursor cursor = 6;
+  uint32 limit = 7;
+}
+message TaskHistoryPage {
+  ResearchProgressScope scope = 1;
+  string task_id = 2;
+  string attempt_id = 3;
+  uint64 claim_revision = 4;
+  ResearchArchiveAvailability availability = 5;
+  uint32 total_turns = 6;
+  repeated CoordinatorHistoryChunk chunks = 7;
+  CoordinatorHistoryCursor next = 8;
+  optional string session_epoch = 9;
+}
+
+// Owner-only settings lane. The daemon receives a fixed root ONLY through
+// trusted startup arguments. No profile program, arguments, environment,
+// prompt, workspace paths, secrets, provider probe or execution is serialized.
+// Ordinary progress/browser RPC cannot enable this through HostCapabilities.
+enum AgentSettingsRole {
+  AGENT_SETTINGS_ROLE_UNSPECIFIED = 0;
+  AGENT_SETTINGS_ROLE_COORDINATOR = 1;
+  AGENT_SETTINGS_ROLE_EXECUTOR = 2;
+  AGENT_SETTINGS_ROLE_VERIFIER = 3;
+  AGENT_SETTINGS_ROLE_WRITER = 4;
+  AGENT_SETTINGS_ROLE_REVIEWER = 5;
+}
+enum AgentSettingsApprovalMode {
+  AGENT_SETTINGS_APPROVAL_MODE_UNSPECIFIED = 0;
+  AGENT_SETTINGS_APPROVAL_MODE_MANUAL = 1;
+  AGENT_SETTINGS_APPROVAL_MODE_SCOPED_AUTO = 2;
+  AGENT_SETTINGS_APPROVAL_MODE_REVIEWER = 3;
+}
+enum AgentSettingsTransport {
+  AGENT_SETTINGS_TRANSPORT_UNSPECIFIED = 0;
+  AGENT_SETTINGS_TRANSPORT_NATIVE = 1;
+  AGENT_SETTINGS_TRANSPORT_XML = 2;
+  AGENT_SETTINGS_TRANSPORT_BOTH = 3;
+}
+message AgentSettingsProfile {
+  string id = 1;
+  uint64 revision = 2;
+  string name = 3;
+  bool enabled = 4;
+  repeated AgentSettingsRole roles = 5;
+  optional string declared_provider = 6;
+  optional uint32 context_budget = 7;
+  AgentSettingsTransport transport = 8;
+  uint32 tool_count = 9;
+  AgentSettingsApprovalMode edit = 10;
+  AgentSettingsApprovalMode delete = 11;
+  AgentSettingsApprovalMode execute = 12;
+  AgentSettingsApprovalMode external = 13;
+}
+message ListAgentSettingsProfiles { string settings_session = 1; }
+message AgentSettingsProfiles {
+  string settings_session = 1;
+  string view_id = 2; // exact last registry view, retained only in the daemon
+  repeated AgentSettingsProfile profiles = 3;
+  bool role_review_available = 4;
+}
+message ChangeAgentSettingsRole {
+  string settings_session = 1;
+  string view_id = 2;
+  string profile_id = 3;
+  uint64 expected_profile_revision = 4;
+  AgentSettingsRole role = 5;
+  bool enabled = 6;
+}
+message ReviewAgentSettingsRole {
+  string review_id = 1;
+  ChangeAgentSettingsRole requested = 2;
+  string profile_name = 3;
+  bool old_enabled = 4;
+}
+message AgentSettingsRoleDecision {
+  string review_id = 1;
+  ChangeAgentSettingsRole requested = 2;
+  bool approved = 3;
+}
+message AgentSettingsRoleResult {
+  bool applied = 1;
+  AgentSettingsProfiles snapshot = 2; // actual refreshed registry on success or denial
+}
+
+// Inbound MCP: only explicitly owner-enabled private inherited stdio.
+// OAuth browser clients have no access to this management protocol. No
+// request ID, code, access/refresh token, PKCE challenge, or filesystem path
+// is projected. Names are client self-declarations, not verified identities.
+enum InboundMcpState {
+  INBOUND_MCP_STATE_UNSPECIFIED = 0;
+  INBOUND_MCP_STATE_STOPPED = 1;
+  INBOUND_MCP_STATE_STARTING = 2;
+  INBOUND_MCP_STATE_RUNNING = 3;
+  INBOUND_MCP_STATE_FAILED = 4;
+}
+enum InboundMcpOperation {
+  INBOUND_MCP_OPERATION_UNSPECIFIED = 0;
+  INBOUND_MCP_OPERATION_START = 1;
+  INBOUND_MCP_OPERATION_STOP = 2;
+  INBOUND_MCP_OPERATION_APPROVE = 3;
+  INBOUND_MCP_OPERATION_DENY = 4;
+  INBOUND_MCP_OPERATION_REVOKE = 5;
+}
+message InboundMcpCollection {
+  string membership_key = 1;
+  optional string native_id = 2;
+  optional string display_path = 3; // logical collection, not a filesystem path
+  string status = 4;
+}
+message InboundMcpApproval {
+  string client_name = 1;
+  string redirect_uri = 2;
+  string scope = 3;
+  repeated InboundMcpCollection collections = 4;
+  bool refresh_allowed = 5;
+  uint64 grant_expires_in_seconds = 6;
+  uint64 approved_items = 7;
+  bool attachment_read_allowed = 8;
+  string client_registration_sha256 = 9; // distinct registrations, no secret
+}
+message InboundMcpGrant {
+  string client_name = 1;
+  string scope = 2;
+  repeated InboundMcpCollection collections = 3;
+  uint64 expires_unix_seconds = 4;
+  bool revoked = 5;
+  string client_registration_sha256 = 6;
+}
+message InboundMcpEntry {
+  string id = 1; // opaque management row; not the browser request or token
+  oneof value {
+    InboundMcpApproval pending = 2;
+    InboundMcpGrant grant = 3;
+  }
+}
+message InboundMcpStatusRequest {
+  string owner_session = 1;
+  string after_id = 2;
+  uint32 limit = 3;
+}
+message InboundMcpStatus {
+  string owner_session = 1;
+  string view_id = 2;
+  InboundMcpState state = 3;
+  string resource = 4; // fixed startup-reviewed loopback origin + /mcp
+  repeated InboundMcpEntry entries = 5;
+  string next_after_id = 6;
+  uint32 pending_count = 7;
+  uint32 grant_count = 8;
+}
+message InboundMcpControlRequest {
+  string owner_session = 1;
+  string view_id = 2;
+  InboundMcpOperation operation = 3;
+  string target_id = 4; // required only for pending decision or exact grant revoke
+}
+message ReviewInboundMcpControl {
+  string review_id = 1;
+  InboundMcpControlRequest requested = 2;
+  string resource = 3;
+  InboundMcpEntry entry = 4;
+  // Always read-only service. Attachment reads additionally require their
+  // exact OAuth scope; lifetime and offline refresh enforced by OAuth.
+}
+message InboundMcpControlDecision {
+  ReviewInboundMcpControl reviewed = 1;
+  bool confirmed = 2;
+}
+message InboundMcpControlResult {
+  // True means owner operation accepted (not token issuance; OAuth separately
+  // audits and commits consent, validates PKCE and exact client/resource).
+  bool accepted = 1;
+}
+
+
+// Synthetic-only interactive ACP acceptance peer. Never an ordinary
+// application/Agent activation, provider login, workspace or tool grant.
+enum SyntheticAgentPhase {
+  SYNTHETIC_AGENT_PHASE_UNSPECIFIED = 0;
+  SYNTHETIC_AGENT_PHASE_DISCONNECTED = 1;
+  SYNTHETIC_AGENT_PHASE_OPENING = 2;
+  SYNTHETIC_AGENT_PHASE_READY = 3;
+  SYNTHETIC_AGENT_PHASE_RUNNING = 4;
+  SYNTHETIC_AGENT_PHASE_CLOSING = 5;
+  SYNTHETIC_AGENT_PHASE_CLOSED = 6;
+  SYNTHETIC_AGENT_PHASE_FAILED = 7;
+}
+enum SyntheticAgentOperation {
+  SYNTHETIC_AGENT_OPERATION_UNSPECIFIED = 0;
+  SYNTHETIC_AGENT_OPERATION_CONNECT = 1;
+  SYNTHETIC_AGENT_OPERATION_SEND = 2;
+  SYNTHETIC_AGENT_OPERATION_STOP = 3;
+  SYNTHETIC_AGENT_OPERATION_CLOSE = 4;
+}
+message SyntheticAgentStatusRequest { string owner_session = 1; }
+message SyntheticAgentTurn {
+  uint64 turn = 1;
+  string user_text = 2;
+  string agent_text = 3;
+  string stop_reason = 4; // actual terminal peer response
+}
+message SyntheticAgentStatus {
+  string owner_session = 1;
+  string view_id = 2;
+  string project_id = 3;
+  uint64 project_generation = 4;
+  string profile_id = 5; // fixed synthetic profile; not a selection
+  string profile_name = 6;
+  SyntheticAgentPhase phase = 7;
+  optional string conversation_id = 8;
+  optional string session_epoch = 9;
+  uint64 runtime_revision = 10;
+  optional uint64 active_turn = 11;
+  optional uint64 completed_turn = 12;
+  repeated SyntheticAgentTurn history = 13; // at most 16 actual terminal turns
+  optional string active_user_text = 14; // actual admitted current turn only
+  optional string active_agent_text = 15; // actual received ACP chunks only
+  bool can_send = 16;
+  bool can_stop = 17;
+  bool history_truncated = 18;
+  bool archive_failed = 19;
+  bool worker_reaped = 20;
+}
+message SyntheticAgentControlRequest {
+  string owner_session = 1;
+  string view_id = 2;
+  string project_id = 3;
+  uint64 project_generation = 4;
+  optional string conversation_id = 5;
+  optional string session_epoch = 6;
+  uint64 runtime_revision = 7;
+  optional uint64 active_turn = 8;
+  SyntheticAgentOperation operation = 9;
+  optional string text = 10; // SEND only; bounded literal text, no tool calls
+}
+message SyntheticAgentControlResult {
+  bool accepted = 1;
+  optional uint64 admitted_turn = 2; // returned only by actual SessionManager.send
 }

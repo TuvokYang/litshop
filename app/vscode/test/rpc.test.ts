@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import {CoordinatorPageKind,CoordinatorRecordedPhase,CoordinatorHistoryOrigin,ResearchProgressEventKind} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -34,7 +35,9 @@ async function fixture(mode:string, run:(scope:Awaited<ReturnType<typeof canonic
     await writeFile(binary,Buffer.concat([Buffer.from(`#!${process.execPath}\n`),await readFile(path.join(__dirname,'peer.js'))]),{mode:0o700});
     let researchBase:string|undefined;
     if(mode.startsWith('progress')){researchBase=path.join(root,'research');await mkdir(researchBase);}
-    await run(await canonicalScope({executable:binary,library,researchBase}));
+    let progressArchiveBase:string|undefined;
+    if(mode.startsWith('progress-task-history')){progressArchiveBase=path.join(root,'archive');await mkdir(progressArchiveBase);}
+    await run(await canonicalScope({executable:binary,library,researchBase,progressArchiveBase}));
   }finally{await rm(root,{recursive:true,force:true});}
 }
 test('persistent subprocess: reverse Host query, multiple queued read requests, dispose and scope identity', {skip:process.platform==='win32'}, async()=>{
@@ -123,6 +126,9 @@ test('writer opt-in, exact review, separate commit, bounded event cursor reset a
 });
 for(const mode of ['writer-denied','unsolicited-writer'])test('reject mismatched writer capabilities: '+mode,{skip:process.platform==='win32'},async()=>{
   await fixture(mode,async scope=>{await assert.rejects(ApplicationClient.connect(mode==='writer-denied'?{...scope,metadataWrites:true}:scope,noPdf),/capability differs/);});
+});
+for(const mode of ['unsolicited-inbound-mcp','unsolicited-inbound-mcp-session'])test('ordinary connection rejects unexpected inbound MCP capability: '+mode,{skip:process.platform==='win32'},async()=>{
+  await fixture(mode,async scope=>{await assert.rejects(ApplicationClient.connect(scope,noPdf),/Inbound MCP owner unavailable on ordinary connection/)});
 });
 test('default read-only cannot review, even with caller-created typed operation',{skip:process.platform==='win32'},async()=>{
   await fixture('good',async scope=>{const c=await ApplicationClient.connect(scope,noPdf);try{assert(!c.canWrite);await assert.rejects(c.review(createOperation({title:'Denied'})),/not authorized/);}finally{await c.dispose();}});
@@ -309,7 +315,10 @@ test('actual framed project/task/TODO/attempt reads map to shared evidence witho
       assert.equal(initial.canSend,false);assert.equal(initial.canAttach,false);assert.equal(initial.canStop,false);assert.equal(initial.messages.length,0);assert.equal(initial.progress.transcriptAvailable,false);assert.equal(initial.stats,undefined);
       await assert.rejects(async()=>model.selectTask(initial.projectId,initial.revision+1,initial.progress!.tasks![1].id),/stale/);
       await assert.rejects(async()=>model.selectTask(initial.projectId,initial.revision,randomUUID()),/not in the reviewed/);
-      const selected=await model.selectTask(initial.projectId,initial.revision,initial.progress.tasks![1].id);
+      const selectedRow=initial.progress.tasks![1],query={projectId:initial.projectId,generation:project.generation.toString(),revision:initial.revision,taskId:selectedRow.id,taskRevision:selectedRow.taskRevision};
+      const card=await model.inspectTaskCard(query);assert(card);assert.equal(card.taskId,selectedRow.id);assert.equal(card.todos.length,1);assert.equal(card.todos[0].effectiveWork?.measuredMs,33);assert.equal(model.snapshot,initial,'card read retains object identity and project selection');
+      assert.equal(await model.inspectTaskCard({...query,generation:'9999'}),undefined);assert.equal(await model.inspectTaskCard({...query,taskRevision:'9999'}),undefined);assert.equal(await model.inspectTaskCard({...query,taskId:randomUUID()}),undefined);assert.equal(model.snapshot,initial);
+      const selected=await model.selectTask(initial.projectId,initial.revision,initial.progress.tasks![1].id);assert.equal(await model.inspectTaskCard(query),undefined,'task selection is not a board inspection scope');
       assert(selected);assert(decodeHostMessage({version:1,type:'research.snapshot',snapshot:selected}));
       assert.equal(selected.status,'interrupted');assert.equal(selected.role,'verifier');assert.equal(selected.progress?.actualAgent?.name,'Actual profile');assert.equal(selected.progress?.attempts?.length,1);
       assert.equal(selected.todos.length,1);assert.equal(selected.todos[0].effectiveWork?.measuredMs,33);assert.equal(selected.todos[0].elapsedMs,undefined);
@@ -343,6 +352,125 @@ for(const mode of ['progress-stale','progress-mismatch','progress-bad-cursor','p
       await assert.rejects(c.readResearchProgress(view,{case:'tasks',value:{}}),mode==='progress-stale'?/refresh/:/scope|cursor/);
       if(mode==='progress-stale'){assert(!c.isClosed);await c.releaseResearchProgress(view);}
       else assert(c.isClosed);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC75 synthetic framed peer: exact held view, chronological pages, gap and repeated read',{skip:process.platform==='win32'},async()=>{
+  await fixture('progress-events',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      assert(c.canReadProgressEvents);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      await assert.rejects(c.readResearchProgressEvents({...view},10n,1),/changed or busy/);
+      const first=await c.readResearchProgressEvents(view,10n,1);
+      assert.equal(first.events[0].sequence,11n);assert.equal(first.nextAfterSequence,11n);assert.equal(first.highWaterSequence,12n);
+      const second=await c.readResearchProgressEvents(view,first.nextAfterSequence!,1);
+      assert.equal(second.events[0].sequence,12n);assert.equal(second.nextAfterSequence,undefined);
+      const repeated=await c.readResearchProgressEvents(view,10n,2);assert.deepEqual(repeated.events.map(x=>x.sequence),[11n,12n]);
+      const empty=await c.readResearchProgressEvents(view,12n,2);assert.equal(empty.events.length,0);
+      await c.releaseResearchProgress(view);
+    }finally{await c.dispose();}
+  });
+  await fixture('progress-events-gap',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      const page=await c.readResearchProgressEvents(view,0n,2);assert(page.historyGap);assert.equal(page.discardedThrough,10n);
+      await c.releaseResearchProgress(view);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC75 synthetic malformed structural event fails closed',{skip:process.platform==='win32'},async()=>{
+  await fixture('progress-events-malformed',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      await assert.rejects(c.readResearchProgressEvents(view,10n,2),/Malformed structural/);assert(c.isClosed);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC76 synthetic exact held Coordinator view, separate checklist and delegation', {skip:process.platform==='win32'},async()=>{
+  for(const mode of ['progress-coordinator','progress-coordinator-absent']){
+    await fixture(mode,async scope=>{
+      const c=await ApplicationClient.connect(scope,noPdf);
+      try{
+        assert(c.canReadCoordinatorProgress);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+        await assert.rejects(c.readCoordinatorProgress({...view},CoordinatorPageKind.CHECKLIST),/changed or busy/);
+        const page=await c.readCoordinatorProgress(view,CoordinatorPageKind.CHECKLIST,0,1);
+        const relations=await c.readCoordinatorProgress(view,CoordinatorPageKind.DELEGATIONS,0,1);
+        if(mode.endsWith('absent')){assert(!page.main&&!relations.main);assert.equal(page.total,0);}
+        else{
+          assert.equal(page.main?.recordedPhase,CoordinatorRecordedPhase.ACTIVE);
+          assert.equal(page.main?.title?.value,'研究');assert.equal(page.main?.ownChecklistProgress?.done,1);assert.equal(page.checklist.length,1);
+          assert.equal(relations.delegations[0].sourceConversationId,page.main?.conversationId);
+          assert.notEqual(relations.delegations[0].childTaskId,page.main?.conversationId);
+        }
+        await c.releaseResearchProgress(view);
+      }finally{await c.dispose();}
+    });
+  }
+});
+test('RPC76 synthetic self-delegation is rejected', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-coordinator-bad',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);try{
+      const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      await assert.rejects(c.readCoordinatorProgress(view,CoordinatorPageKind.DELEGATIONS),/Invalid Coordinator delegation provenance/);
+      assert(c.isClosed);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC75 expanded Coordinator event opt-in and legacy stream', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-coordinator-events',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      assert(c.canReadCoordinatorEvents);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      const legacy=await c.readResearchProgressEvents(view,0n,3,false);assert(!legacy.includeCoordinatorEvents);assert.equal(legacy.events.length,0);
+      const first=await c.readResearchProgressEvents(view,0n,2);assert(first.includeCoordinatorEvents);assert.equal(first.nextAfterSequence,11n);
+      assert.equal(first.events[0].kind,ResearchProgressEventKind.COORDINATOR_RESERVED);assert.equal(first.events[0].taskId,'');
+      assert.equal(first.events[1].coordinatorOwner,true);
+      const next=await c.readResearchProgressEvents(view,first.nextAfterSequence!,2);
+      assert.equal(next.events[0].kind,ResearchProgressEventKind.COORDINATOR_DELEGATED);assert.notEqual(next.events[0].childTaskId,next.events[0].coordinatorConversationId);
+      await c.releaseResearchProgress(view);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC75 expanded Coordinator structural self-delegation rejected', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-coordinator-events-bad',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{const view=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readResearchProgressEvents(view,0n,3),/Malformed structural Coordinator event/);assert(c.isClosed);}
+    finally{await c.dispose();}
+  });
+});
+test('RPC79 synthetic held actual-attempt selection and independent cursor', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-task-history',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      assert(c.canReadTaskHistory);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      const tasks=await c.readResearchProgress(view,{case:'tasks',value:{}});assert(tasks.rows.case==='tasks'&&tasks.next);
+      const secondPage=await c.readResearchProgress(view,{case:'tasks',value:{}},tasks.next);assert(secondPage.rows.case==='tasks');
+      const task=secondPage.rows.value.rows[0].id;
+      const attempts=await c.readResearchProgress(view,{case:'attempts',value:{taskId:task}});assert(attempts.rows.case==='attempts');
+      const a=attempts.rows.value.rows[0];
+      await assert.rejects(c.readTaskHistory(view,task,randomUUID(),a.claimRevision),/not issued/);
+      const first=await c.readTaskHistory(view,task,a.attemptId,a.claimRevision,undefined,1);
+      assert.equal(first.chunks[0].origin,CoordinatorHistoryOrigin.HUMAN);assert(first.next);
+      const next=await c.readTaskHistory(view,task,a.attemptId,a.claimRevision,first.next,1);
+      assert.equal(next.chunks[0].origin,CoordinatorHistoryOrigin.ASSISTANT);assert(next.chunks[0].telemetry);
+      await assert.rejects(c.readTaskHistory(view,task,a.attemptId,a.claimRevision,first.next,1),/Unissued/);
+      await c.releaseResearchProgress(view);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC79 synthetic mismatched actor epoch rejected', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-task-history-bad',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      const tasks=await c.readResearchProgress(view,{case:'tasks',value:{}});assert(tasks.rows.case==='tasks'&&tasks.next);
+      const secondPage=await c.readResearchProgress(view,{case:'tasks',value:{}},tasks.next);assert(secondPage.rows.case==='tasks');
+      const task=secondPage.rows.value.rows[0].id;
+      const attempts=await c.readResearchProgress(view,{case:'attempts',value:{taskId:task}});assert(attempts.rows.case==='attempts');
+      const a=attempts.rows.value.rows[0];
+      await assert.rejects(c.readTaskHistory(view,task,a.attemptId,a.claimRevision),/Invalid child archive chunk/);assert(c.isClosed);
     }finally{await c.dispose();}
   });
 });

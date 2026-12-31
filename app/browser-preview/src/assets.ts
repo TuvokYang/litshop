@@ -5,8 +5,8 @@ import {spawn,type ChildProcess} from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 
-const scripts=['browser.js','browser-host.js','contracts.js','research-view.js','library-view.js','library-contracts.js'];
-const styles=['browser.css','gallery.css','research.css','library.css'];
+const scripts=['browser.js','browser-host.js','contracts.js','research-view.js','library-view.js','library-contracts.js','research-board-shell.js','research-board-graph.js','topology-layout.js','two-phase-conveyor.js','projected-conveyor.js','projected-scrollbar.js','research-board-events.js','agent-settings-contract.js','agent-settings-view.js','artifact-tab-panel.js','artifact-document.js','coordinator-presentation.js','coordinator-history-presentation.js','task-card-details.js','task-card-hover.js','task-card-client.js'];
+const styles=['browser.css','gallery.css','research.css','library.css','projected-conveyor.css','agent-settings.css'];
 const fixed=['browser.html',...styles];
 const cssRoutes=new Set(styles.map(name=>'/'+name));
 const type=(name:string)=>name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.css')?'text/css; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':'image/svg+xml';

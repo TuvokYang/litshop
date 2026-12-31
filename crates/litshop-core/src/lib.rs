@@ -940,6 +940,10 @@ impl Library {
     /// Export a complete immutable history to a new .lit ZIP64 container.
     /// Exports never silently overwrite an existing file.
     pub fn export_lit(&self, id: &str, path: &Path) -> Result<()> {
+        self.export_lit_using(id,path,library_transfer::publish_new_file)
+    }
+    fn export_lit_using(&self,id:&str,path:&Path,
+        publish:impl FnOnce(&Path,&Path)->Result<library_transfer::FilePublication>)->Result<()> {
         ensure!(
             path.extension()
                 .and_then(|s| s.to_str())
@@ -957,8 +961,10 @@ impl Library {
             logical
         };
         let temp = parent.join(format!(".{}.lit.tmp", Uuid::new_v4()));
+        let mut temp_owned=false;
         let result = (|| -> Result<()> {
             let file = create_new(&temp)?;
+            temp_owned=true;
             let mut zip = ZipWriter::new(file);
             let mut buffer = vec![0u8; 1024 * 1024];
             for (rel, expected) in &inventory {
@@ -1027,22 +1033,15 @@ impl Library {
             }
             zip.finish()?.sync_all()?;
             ensure!(!path.exists(), "export destination already exists");
-            // Hard-link from a temporary file in the destination directory publishes atomically
-            // without ever replacing an existing destination. This is not a cross-unit link.
-            if fs::hard_link(&temp, path).is_err() {
-                let mut dest = create_new(path)?;
-                if let Err(err) =
-                    io::copy(&mut File::open(&temp)?, &mut dest).and_then(|_| dest.sync_all())
-                {
-                    drop(dest);
-                    let _ = fs::remove_file(path);
-                    return Err(err.into());
-                }
-            }
-            sync_dir(parent)?;
+            // Publish only the already synchronized complete archive. If
+            // a filesystem cannot create hard links, use a native atomic
+            // no-replace rename, never stream a partial file under .lit.
+            let publication=publish(&temp,path)?;
+            if publication==library_transfer::FilePublication::Moved{temp_owned=false;}
+            sync_dir(parent).context("Complete .lit published but directory sync failed; verify before retry")?;
             Ok(())
         })();
-        let _ = fs::remove_file(&temp);
+        if temp_owned{let _=fs::remove_file(&temp);}
         result
     }
 

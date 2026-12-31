@@ -4,6 +4,12 @@
 //! execution or unrestricted Host actions.
 pub mod client;
 mod framing;
+mod agent_settings_owner;
+mod inbound_mcp_owner;
+mod synthetic_agent_runtime;
+mod synthetic_acp_peer;
+#[doc(hidden)] pub use synthetic_agent_runtime::serve_synthetic_agent_fixture;
+#[doc(hidden)] pub use synthetic_acp_peer::run_synthetic_acp_peer;
 mod mutation;
 mod progress;
 mod roots;
@@ -37,6 +43,9 @@ impl std::error::Error for RpcError {}
 pub trait HostBridge: Send + 'static {
     fn capabilities(&self) -> HostCapabilities;
     fn preview_capability(&mut self, kind: DocumentKind) -> PreviewAvailability;
+    /// Called only on the exact owner-selected role change, after daemon
+    /// startup and request binding. Native host must show an explicit review.
+    fn review_agent_settings_role(&mut self, _review: &ReviewAgentSettingsRole) -> bool { false }
 }
 pub struct NoHost;
 impl HostBridge for NoHost {

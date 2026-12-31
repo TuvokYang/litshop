@@ -1,0 +1,131 @@
+//! Actual local daemon subprocess. Only synthetic owner-config paths and
+//! mock native human decisions; no provider installation/auth/network.
+use anyhow::Result;
+use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry};
+use litshop_rpc::{
+    application_request::Method,application_response::Result as Reply,client::{Client,SpawnOptions},
+    frame::Direction,*,
+};
+use std::{
+    path::{Path,PathBuf},
+    process::{Command,Stdio},
+    sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},
+};
+fn daemon()->PathBuf{env!("CARGO_BIN_EXE_litshopd").into()}
+struct LocalOwner{calls:Arc<AtomicUsize>,approve:Arc<AtomicBool>}
+impl HostBridge for LocalOwner{
+    fn capabilities(&self)->HostCapabilities{HostCapabilities{agent_settings_owner:true,agent_role_review:true,preview_capability:true,..Default::default()}}
+    fn preview_capability(&mut self,_kind:DocumentKind)->PreviewAvailability{PreviewAvailability::Unsupported}
+    fn review_agent_settings_role(&mut self,review:&ReviewAgentSettingsRole)->bool{
+        let requested=review.requested.as_ref().expect("review request");
+        assert_eq!(review.profile_name,"Synthetic owner profile");
+        assert_eq!(requested.role,AgentSettingsRole::Writer as i32);
+        assert!(review.old_enabled&&!requested.enabled);
+        self.calls.fetch_add(1,Ordering::SeqCst);
+        self.approve.load(Ordering::SeqCst)
+    }
+}
+fn owner(calls:&Arc<AtomicUsize>,approve:&Arc<AtomicBool>)->Box<dyn HostBridge>{
+    Box::new(LocalOwner{calls:calls.clone(),approve:approve.clone()})
+}
+fn opts(lib:&Path)->SpawnOptions{SpawnOptions::new(daemon(),lib.to_owned(),"test-native-owner")}
+fn fixture()->Result<(tempfile::TempDir,PathBuf,PathBuf,AgentProfile)>{
+    let tmp=tempfile::tempdir()?;let lib=tmp.path().join("library");drop(litshop_core::Library::open(&lib)?);
+    let config=tmp.path().join("config");std::fs::create_dir(&config)?;
+    let path=config.join("agent-profiles.json");
+    let mut registry=AgentRegistry::load(&path)?;
+    let mut profile=AgentProfile::new("Synthetic owner profile".into(),std::env::current_exe()?)?;
+    profile.context_budget=litshop_plugins::agent_runtime_options::ContextBudget::parse("128k")?;
+    profile.custom_prompt="PRIVATE_PROMPT_NEVER_ON_WIRE".into();
+    registry.insert(profile.clone())?;registry.save(&path)?;
+    Ok((tmp,lib,config,profile))
+}
+fn change(view:&AgentSettingsProfiles)->ChangeAgentSettingsRole{
+    ChangeAgentSettingsRole{settings_session:view.settings_session.clone(),view_id:view.view_id.clone(),
+        profile_id:view.profiles[0].id.clone(),expected_profile_revision:view.profiles[0].revision,
+        role:AgentSettingsRole::Writer as i32,enabled:false}
+}
+#[test]
+fn native_owner_read_role_review_deny_approve_and_stale_view()->Result<()>{
+    let (_tmp,lib,config,profile)=fixture()?;
+    let registry=config.join("agent-profiles.json");let before=std::fs::read(&registry)?;
+    let calls=Arc::new(AtomicUsize::new(0));let approve=Arc::new(AtomicBool::new(false));
+    // Even a custom HostBridge declaring settings cannot enable it without
+    // the distinct owner-reviewed startup mode.
+    let mut ordinary=Client::connect_with_host(opts(&lib),owner(&calls,&approve))?;
+    assert!(!ordinary.capabilities().agent_settings_owner&&!ordinary.capabilities().agent_role_review);
+    assert!(ordinary.list_agent_settings_profiles().is_err());ordinary.stop();
+    let mut read=Client::connect_with_agent_settings(opts(&lib),owner(&calls,&approve),config.clone(),false)?;
+    assert!(read.capabilities().agent_settings_owner&&!read.capabilities().agent_role_review);
+    let rows=read.list_agent_settings_profiles()?;
+    assert_eq!(rows.profiles.len(),1);let row=&rows.profiles[0];
+    assert_eq!(row.id,profile.id);assert_eq!(row.revision,1);assert_eq!(row.context_budget,Some(128000));
+    assert_eq!(row.roles.len(),5);assert!(row.declared_provider.is_none());
+    assert!(!format!("{rows:?}").contains("PRIVATE_PROMPT_NEVER_ON_WIRE"));
+    assert!(!format!("{rows:?}").contains(&profile.program.to_string_lossy().to_string()));
+    assert!(read.change_agent_settings_role(change(&rows)).is_err());read.stop();
+    assert_eq!(std::fs::read(&registry)?,before);assert_eq!(calls.load(Ordering::SeqCst),0);
+    let mut writer=Client::connect_with_agent_settings(opts(&lib),owner(&calls,&approve),config.clone(),true)?;
+    assert!(writer.capabilities().agent_settings_owner&&writer.capabilities().agent_role_review);
+    let initial=writer.list_agent_settings_profiles()?;
+    let first=change(&initial);let denial=writer.change_agent_settings_role(first.clone())?;
+    assert!(!denial.applied);assert_eq!(std::fs::read(&registry)?,before);
+    assert_eq!(calls.load(Ordering::SeqCst),1);
+    assert!(writer.change_agent_settings_role(first).is_err()); // stale view no reverse prompt
+    assert_eq!(calls.load(Ordering::SeqCst),1);
+    let fresh=writer.list_agent_settings_profiles()?;
+    approve.store(true,Ordering::SeqCst);
+    let result=writer.change_agent_settings_role(change(&fresh))?;
+    assert!(result.applied);let rows=result.snapshot.expect("fresh snapshot");
+    assert_eq!(rows.profiles[0].revision,2);
+    assert!(!rows.profiles[0].roles.contains(&(AgentSettingsRole::Writer as i32)));
+    assert!(rows.profiles[0].roles.contains(&(AgentSettingsRole::Reviewer as i32)));
+    assert_eq!(calls.load(Ordering::SeqCst),2);
+    let actual=AgentRegistry::load(&registry)?;
+    assert!(!actual.profiles[0].roles.writer);assert_eq!(actual.profiles[0].research_tools,profile.research_tools);
+    assert_eq!(actual.profiles[0].custom_prompt,profile.custom_prompt);
+    writer.stop();
+    Ok(())
+}
+#[test]
+fn forged_host_capability_without_startup_root_stays_disabled()->Result<()>{
+    let (_tmp,lib,config,_)=fixture()?;let path=config.join("agent-profiles.json");let before=std::fs::read(&path)?;
+    let mut child=Command::new(daemon()).arg("--library").arg(&lib).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();
+    let mut exchange=|id,method|->Result<Reply>{
+        write_frame(&mut input,&Frame{direction:Some(Direction::ApplicationRequest(ApplicationRequest{request_id:id,method:Some(method)}))})?;
+        let response=read_frame(&mut output)?.expect("response");
+        match response.direction{Some(Direction::ApplicationResponse(r))=>{assert_eq!(r.request_id,id);Ok(r.result.unwrap())},_=>panic!("unexpected reverse review")}
+    };
+    let init=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged progress".into(),host:Some(HostCapabilities{agent_settings_owner:true,agent_role_review:true,..Default::default()})}))?;
+    assert!(matches!(init,Reply::Capabilities(c) if !c.agent_settings_owner&&!c.agent_role_review&&c.agent_settings_session.is_empty()));
+    let request=ListAgentSettingsProfiles{settings_session:uuid::Uuid::new_v4().to_string()};
+    assert!(matches!(exchange(2,Method::ListAgentSettingsProfiles(request.clone()))?,Reply::Error(e) if e.code==-32070));
+    let write=ChangeAgentSettingsRole{settings_session:request.settings_session,view_id:"made-up".into(),profile_id:"made-up".into(),expected_profile_revision:1,role:AgentSettingsRole::Writer as i32,enabled:false};
+    assert!(matches!(exchange(3,Method::ChangeAgentSettingsRole(write))?,Reply::Error(e) if e.code==-32070));
+    drop(exchange);drop(input);assert!(child.wait()?.success());assert_eq!(std::fs::read(&path)?,before);
+    Ok(())
+}
+#[test]
+fn changed_catalog_or_replaced_physical_root_never_rebinds()->Result<()>{
+    let (tmp,lib,config,_)=fixture()?;
+    let registry_path=config.join("agent-profiles.json");
+    let calls=Arc::new(AtomicUsize::new(0));let approve=Arc::new(AtomicBool::new(true));
+    let mut client=Client::connect_with_agent_settings(opts(&lib),owner(&calls,&approve),config.clone(),true)?;
+    let view=client.list_agent_settings_profiles()?;
+    let mut registry=AgentRegistry::load(&registry_path)?;
+    let second=AgentProfile::new("Unrelated new profile".into(),std::env::current_exe()?)?;
+    registry.insert(second)?;registry.save(&registry_path)?;
+    let after=std::fs::read(&registry_path)?;
+    assert!(client.change_agent_settings_role(change(&view)).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst),0);assert_eq!(std::fs::read(&registry_path)?,after);
+    // Same-path directory swap and exact copy of registry still do not
+    // silently rebind physical authority, even with matching profile data.
+    let old=tmp.path().join("preserved-config");
+    std::fs::rename(&config,&old)?;
+    std::fs::create_dir(&config)?;std::fs::write(&registry_path,&after)?;
+    assert!(client.list_agent_settings_profiles().is_err());
+    assert_eq!(std::fs::read(&registry_path)?,after);assert_eq!(std::fs::read(old.join("agent-profiles.json"))?,after);
+    assert_eq!(calls.load(Ordering::SeqCst),0);
+    client.stop();Ok(())
+}

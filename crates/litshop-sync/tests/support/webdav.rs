@@ -13,6 +13,8 @@ use std::{
 
 #[derive(Default)]
 pub struct State {
+    /// Counts every parsed HTTP operation, including MKCOL/LOCK/PROPFIND.
+    pub request_count: usize,
     pub files: HashMap<String, (Vec<u8>, String)>,
     pub puts: HashMap<String, usize>,
     pub gets: HashMap<String, usize>,
@@ -232,6 +234,7 @@ fn handle_connection(mut socket: TcpStream, data: &Arc<Mutex<State>>) -> std::io
         data.lock().unwrap().head_active -= 1;
     }
     let mut s = data.lock().unwrap();
+    s.request_count += 1;
     let status = match method {
         "MKCOL" if path == "/lit-plaintext-v1" => {
             if s.created_plaintext_namespace

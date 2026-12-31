@@ -58,6 +58,19 @@ project-control ancestor, sibling workspace and separate synthetic literature
 root, denied file creation in each of those locations, denied host loopback,
 no inherited credential/proxy environment, and a different network namespace
 on Linux. Physical canaries and forbidden paths are checked afterwards.
+On Linux, the same fixed probe additionally checks distinct network, mount, PID, IPC and user namespace identities and synthetic
+filesystem/abstract Unix socket isolation. It exercises both SDK cancellation and timeout against a harmless
+nested copy of the diagnostic binary producing a bounded heartbeat file. It
+requires a real descendant to have written in the run directory, an expected
+terminal SDK state, and stable heartbeat contents shortly after teardown while
+the child would otherwise still be running. This checks observed descendant
+write quiescence, **not** complete arbitrary process-tree isolation or proof
+against every OS/SDK flaw. The descendant naturally stops after six seconds;
+there is no arbitrary program or shell exposed by this acceptance operation.
+These additional checks run only after the original containment probe passes.
+Any missing socket, namespace, child or teardown witness fails closed. The
+Windows diagnostic is unchanged and remains admission-held.
+
 This is a minimum capability gate, not a proof against every OS or SDK flaw.
 A successful legacy probe on either backend returns 2, `ready: false`, and
 an explicit admission-held diagnosis; no workload token is returned. A
@@ -145,7 +158,11 @@ the SDK telemetry preference cannot override OS-required diagnostics.
    loopback policy, disabled UI/clipboard/input injection, explicit sanitized
    child environment, and a bounded timeout. Linux additionally exposes its
    normal read-only system runtime and private virtual filesystems; these are
-   not grants to other project or literature data. Windows uses the minimal
+   not grants to other project or literature data. The pinned Linux SDK also
+   read-only binds `/etc`, `/usr/share` and standard executable/library
+   directories. Read-only does not imply confidentiality: a deployment must
+   independently verify those mounts contain no secrets or host-mediated
+   service paths before changing the admission hold. Windows uses the minimal
    explicitly required environment with private LOCALAPPDATA/TEMP in the run.
 6. Linux's official Bubblewrap implementation internally launches
    `/bin/sh -c`. Litshop does not accept shell source: it generates one fixed

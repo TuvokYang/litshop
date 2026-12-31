@@ -47,6 +47,21 @@ impl WorkspaceAccessPolicy{
         self.inside.execute&&exact_live_scope&&mxc_isolation_verified&&(!network_required||network_separately_authorized)
     }
 }
+impl ApprovalPolicies{
+    /// Compute the workspace edit preference from an *already reviewed*
+    /// conversation policy without changing the saved profile. Turning auto
+    /// off retains an explicitly selected reviewer; an unavailable reviewer
+    /// still routes to the owner. Never inherit auto from an older profile
+    /// when this exact conversation disabled it, or change other classes.
+    pub fn for_reviewed_workspace(self,session:Option<WorkspaceAccessPolicy>)->Self{
+        let Some(session)=session else{return self};
+        let mut effective=self;
+        effective.edit=if session.inside.write{ApprovalMode::ScopedAuto}
+            else if self.edit==ApprovalMode::Reviewer{ApprovalMode::Reviewer}
+            else{ApprovalMode::Manual};
+        effective
+    }
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct ApprovalBinding{
     pub profile_id:String,pub profile_revision:u64,pub session_id:String,
@@ -56,7 +71,9 @@ pub struct ApprovalBinding{
 pub enum ApprovalDecision{AskOwner,AskReviewer,AllowScoped,Denied}
 /// Evidence from the trusted capability handler, NOT from agent arguments.
 /// Only reversible workspace mutations currently supply a real auto proof.
-/// Other modules must implement their own actual isolation/target checks.
+/// Execution/external variants are reserved observations, not enabled
+/// routes. Other modules must implement their actual isolation and exact
+/// target/disclosure admission before becoming eligible for ScopedAuto.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ActionProof{None,RecoverableLocal,IsolatedExecution{network_separately_authorized:bool},ReviewedExternal{exact_target_and_disclosure:bool}}
 pub fn route(policies:ApprovalPolicies,tool:&str,reviewed:&ApprovalBinding,current:&ApprovalBinding,live:bool,inside_scope:bool,exact_ceiling:bool,explicit_session_consent:bool,proof:ActionProof,independent_reviewer_ready:bool)->ApprovalDecision{
@@ -68,10 +85,17 @@ pub fn route(policies:ApprovalPolicies,tool:&str,reviewed:&ApprovalBinding,curre
     match policies.mode(class){
         ApprovalMode::Manual=>AskOwner,
         ApprovalMode::Reviewer=>if independent_reviewer_ready{AskReviewer}else{AskOwner},
-        ApprovalMode::ScopedAuto=>match(class,proof){
-            (PermissionClass::Edit|PermissionClass::Delete,ActionProof::RecoverableLocal)=>AllowScoped,
-            (PermissionClass::Execute,ActionProof::IsolatedExecution{network_separately_authorized:true})=>AllowScoped,
-            (PermissionClass::External,ActionProof::ReviewedExternal{exact_target_and_disclosure:true})=>AllowScoped,
+        ApprovalMode::ScopedAuto=>match(tool,class,proof){
+            // Closed, exact implementations whose real host callback has a
+            // recoverable write/delete receipt. A generic class is not proof
+            // for e.g. delete_item, invalidate_study_task, restore, or a future
+            // tool. Keep the independent delete preference.
+            ("write_workspace_file",PermissionClass::Edit,ActionProof::RecoverableLocal)
+            |("delete_workspace_file",PermissionClass::Delete,ActionProof::RecoverableLocal)=>AllowScoped,
+            // No production native execution or external-auto admission proof
+            // exists in this build. A caller-supplied boolean is insufficient.
+            // Such a backend must add its own exact reviewed effect and
+            // enforcement before adding another explicit route here.
             _=>AskOwner,
         }
     }

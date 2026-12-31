@@ -2326,15 +2326,9 @@ impl DavClient {
         selected: Option<&BTreeSet<String>>,
         append_offsets: Option<&BTreeMap<String, u64>>,
     ) -> Result<()> {
+        let guard = local_restore::RestoreGuard::acquire(destination)?;
         let resolver = self.unit_resolver(&m.unit_id, key)?;
-        ensure!(
-            matches!(fs::symlink_metadata(destination),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound),
-            "destination must not exist"
-        );
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let parent = guard.path().parent().context("restore parent missing")?;
         let selected_files: Vec<&DirectoryFile> = m
             .files
             .iter()
@@ -2383,6 +2377,7 @@ impl DavClient {
             selection_tag
         );
         let stage = parent.join(stage_name);
+        guard.verify()?;
         match fs::create_dir(&stage) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -2415,6 +2410,7 @@ impl DavClient {
             "restore staging contains unexpected files; inspect and use a fresh destination"
         );
         for d in &desired.directories {
+            guard.verify()?;
             let dir = join_relative(&stage, d)?;
             match fs::create_dir(&dir) {
                 Ok(()) => (),
@@ -2447,21 +2443,13 @@ impl DavClient {
                     None
                 }
             });
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                ensure!(
-                    meta.is_file() && !is_link_or_reparse(&meta),
-                    "invalid restore file"
-                );
-            }
-            let mut output = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&path)?;
+            guard.verify()?;
+            let mut output = local_restore::open_resume_file(&path)?;
             let append_offset = offset_for(file);
             let desired_size = file.size - append_offset;
             let initial_size = output.metadata()?.len().min(desired_size);
+            guard.verify()?;
+            local_restore::verify_resume_file(&path, &output)?;
             output.set_len(initial_size)?;
             let mut hasher = Sha256::new();
             let mut prefix_valid = true;
@@ -2480,8 +2468,6 @@ impl DavClient {
                 if prefix_valid {
                     hasher.update(&buf);
                 } else {
-                    output.set_len(output_offset)?;
-                    output.seek(SeekFrom::Start(output_offset))?;
                     // Local reuse is content-verified per chunk, not
                     // inferred merely from pathname/mtime/claimed digest.
                     let local_bytes = local_file.as_mut().and_then(|input| {
@@ -2496,6 +2482,10 @@ impl DavClient {
                             self.download_directory_chunk(&m.unit_id, file, chunk, key, &resolver)?
                         }
                     };
+                    guard.verify()?;
+                    local_restore::verify_resume_file(&path, &output)?;
+                    output.set_len(output_offset)?;
+                    output.seek(SeekFrom::Start(output_offset))?;
                     output.write_all(&bytes)?;
                     output.sync_data()?;
                     hasher.update(&bytes);
@@ -2508,6 +2498,7 @@ impl DavClient {
                 file.relative_path
             );
             output.sync_all()?;
+            local_restore::verify_resume_file(&path, &output)?;
         }
         // Byte digests were checked while reading/writing each file above.
         // A final metadata-only walk validates closure without reading a
@@ -2524,13 +2515,13 @@ impl DavClient {
                     .all(|(a, b)| a.relative_path == b.relative_path && a.size == b.size),
             "restored directory does not match manifest"
         );
-        ensure!(
-            matches!(fs::symlink_metadata(destination),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound),
-            "restore destination appeared while downloading; staging retained"
-        );
-        // The caller owns the destination parent and must not concurrently
-        // modify it. Rename on the same volume exposes only a verified tree.
-        fs::rename(&stage, destination)
+        for f in &restored.files {
+            local_restore::verify_staged_file(&join_relative(&stage, &f.relative_path)?)?;
+        }
+        guard.verify()?;
+        // Atomic native no-replace publication, including an empty existing
+        // directory. Verified staging and stable lock are retained on failure.
+        local_restore::publish_directory(&stage, guard.path())
             .context("publish restored directory; verified staging retained on failure")?;
         Ok(())
     }

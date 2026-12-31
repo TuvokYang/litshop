@@ -47,7 +47,7 @@ test('progress terminology preserves elapsed vs work and uses the requested head
 
 test('hot reload retains only opaque selection identities and fixed revision-qualified styles',async()=>{
  assert.deepEqual(parsePreviewSelection({mode:'library',itemId:id}),{mode:'library',itemId:id});
- assert.deepEqual(parsePreviewSelection({mode:'research',projectId:id,taskId}),{mode:'research',projectId:id,taskId});
+ assert.deepEqual(parsePreviewSelection({mode:'research',projectId:id,taskId}),{mode:'research',projectId:id,taskId});assert.deepEqual(parsePreviewSelection({mode:'research',projectId:id,coordinatorId:taskId}),{mode:'research',projectId:id,coordinatorId:taskId});assert.equal(parsePreviewSelection({mode:'research',projectId:id,taskId,coordinatorId:taskId}),undefined);assert.equal(parsePreviewSelection({mode:'research',projectId:id,coordinatorId:id}),undefined);
  for(const raw of [{mode:'research',taskId},{mode:'library',itemId:'C:/private'},{mode:'library',itemId:id,metadata:{title:'private'}},{mode:'research',projectId:id,workspace:'/host/path'},{mode:'research',projectId:id,generation:'2'}])assert.equal(parsePreviewSelection(raw),undefined);
  const rev='a'.repeat(64),base='http://127.0.0.1:4174/browser.html';
  assert.equal(refreshedStylesheet('gallery.css',base,rev),'http://127.0.0.1:4174/gallery.css?v='+rev);

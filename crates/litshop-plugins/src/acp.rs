@@ -62,7 +62,24 @@ fn research_capability(caps: &Value) -> bool {
 // The guard is borrowed only for this synchronous call. It is not a token,
 // cannot be serialized, and must be rechecked after an owner mutation review.
 pub type OwnedTurnGuard = Arc<dyn Fn() -> bool + Send + Sync>;
-type NativeDispatch = dyn Fn(&str, &Value, OwnedTurnGuard) -> Result<Value> + Send + Sync;
+/// Opaque accepted native call identity only constructed after the actual
+/// SessionManager claimed one-shot logical permit. Not model-supplied data.
+#[derive(Clone,Debug)]
+pub struct NativeInvocation {
+    session_epoch:String, logical_id:String, turn:u64, permit_sequence:u64, call_id:String,
+}
+impl NativeInvocation{
+    pub fn session_epoch(&self)->&str{&self.session_epoch}
+    pub fn logical_id(&self)->&str{&self.logical_id}
+    pub fn turn(&self)->u64{self.turn}
+    pub fn permit_sequence(&self)->u64{self.permit_sequence}
+    pub fn call_id(&self)->&str{&self.call_id}
+    fn admitted(permit:&crate::agent_loop::LoopPermit,call_id:&str)->Self{
+        let t=permit.token();Self{session_epoch:t.key().session_epoch.clone(),logical_id:t.key().logical_id.clone(),
+            turn:t.turn(),permit_sequence:t.sequence(),call_id:call_id.to_owned()}
+    }
+}
+type NativeDispatch = dyn Fn(&str, &Value, OwnedTurnGuard, Option<NativeInvocation>) -> Result<Value> + Send + Sync;
 
 /// Local callback, never serialized into ACP history or delivered to the agent.
 pub struct AcpNativeTools {
@@ -97,6 +114,14 @@ impl AcpNativeTools {
         definitions: Vec<Value>,
         dispatch: impl Fn(&str, &Value, OwnedTurnGuard) -> Result<Value> + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::build(definitions,move|name,args,guard,_|dispatch(name,args,guard))
+    }
+    /// Requires the SessionManager-owned claimed logical permit; a direct
+    /// AcpClient caller without that host cannot access this callback.
+    pub fn new_invocation_guarded(definitions:Vec<Value>,dispatch:impl Fn(&str,&Value,OwnedTurnGuard,NativeInvocation)->Result<Value>+Send+Sync+'static)->Result<Self>{
+        Self::build(definitions,move|name,args,guard,invocation|dispatch(name,args,guard,invocation.context("Native logical admission required")?))
+    }
+    fn build(definitions:Vec<Value>,dispatch:impl Fn(&str,&Value,OwnedTurnGuard,Option<NativeInvocation>)->Result<Value>+Send+Sync+'static)->Result<Self>{
         ensure!(
             !definitions.is_empty() && definitions.len() <= 64
                 && serde_json::to_vec(&definitions)?.len() <= 128 * 1024,
@@ -1021,7 +1046,8 @@ impl AcpClient {
                     name:name.into(),id:call_id.into(),arguments:args.clone()
                 })).transpose()?;
                 let tool_guard=if let Some(p)=permit.clone(){let g=grant_current.clone();Arc::new(move||p.guard_current()&&g()) as OwnedTurnGuard}else{grant_current.clone()};
-                let result=(native.dispatch)(name,args,tool_guard).and_then(|value|{
+                let invocation=permit.as_ref().map(|p|NativeInvocation::admitted(p,call_id));
+                let result=(native.dispatch)(name,args,tool_guard,invocation).and_then(|value|{
                     if crate::workspace_wire::is_workspace_tool(name){
                         crate::workspace_wire::validate_result(name,args,&value)?;
                     }
@@ -1450,6 +1476,12 @@ impl AcpClient {
         self.agy_append_attached=false;
         self.native_calls.clear();
         Ok(())
+    }
+    /// Advertised support for reviewed instructions in a *new* session.
+    /// The AGY extension does not imply support on load/resume, and this
+    /// capability does not mean the prompt was accepted or tools granted.
+    pub fn supports_new_session_instructions(&self)->bool{
+        self.initialized&&!self.terminated&&crate::agy_session::supports_new_session_instructions(&self.capabilities)
     }
     /// Missing system capability does not trigger an autonomous message.
     /// Native host may present this text with the first user-reviewed turn.

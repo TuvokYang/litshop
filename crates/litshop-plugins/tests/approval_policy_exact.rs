@@ -45,3 +45,47 @@ fn project_auto_defaults_are_explicit_and_legacy_missing_fields_fail_closed(){
     assert!(!new.may_auto_execute_inside(true,true,true,false));
     assert!(new.may_auto_execute_inside(true,true,false,false));
 }
+
+#[test]
+fn only_actual_workspace_receipts_can_use_scoped_auto(){
+    let b=ApprovalBinding{profile_id:"p".into(),profile_revision:1,session_id:"s".into(),project_id:Some("p".into()),attempt_id:"a".into(),scope_fingerprint:"exact".into()};
+    let policies=ApprovalPolicies{edit:ApprovalMode::ScopedAuto,delete:ApprovalMode::ScopedAuto,execute:ApprovalMode::ScopedAuto,external:ApprovalMode::ScopedAuto};
+    let decision=|tool,proof|route(policies,tool,&b,&b,true,true,true,true,proof,false);
+    assert_eq!(decision("write_workspace_file",ActionProof::RecoverableLocal),ApprovalDecision::AllowScoped);
+    assert_eq!(decision("delete_workspace_file",ActionProof::RecoverableLocal),ApprovalDecision::AllowScoped);
+    for tool in ["update_item","add_note","update_tags","delete_item","invalidate_study_task","create_workspace_directory","restore_workspace_file","update_note_text","update_annotation_comment"]{
+        assert!(matches!(permission_class(tool),Some(PermissionClass::Edit|PermissionClass::Delete)),"{tool}");
+        assert_eq!(decision(tool,ActionProof::RecoverableLocal),ApprovalDecision::AskOwner,"wrong local proof for {tool}");
+    }
+    for tool in ["search_public_literature","call_reviewed_mcp_tool","read_reviewed_mcp_resource","read_selected_browser_page","request_selected_browser_navigation"]{
+        assert_eq!(permission_class(tool),Some(PermissionClass::External));
+        assert_eq!(decision(tool,ActionProof::ReviewedExternal{exact_target_and_disclosure:true}),ApprovalDecision::AskOwner,"no actual auto-external handler for {tool}");
+    }
+    assert_eq!(decision("run_program",ActionProof::IsolatedExecution{network_separately_authorized:true}),ApprovalDecision::Denied);
+    assert_eq!(decision("write_workspace_file",ActionProof::ReviewedExternal{exact_target_and_disclosure:true}),ApprovalDecision::AskOwner);
+    assert_eq!(decision("delete_workspace_file",ActionProof::None),ApprovalDecision::AskOwner);
+    for (live,inside,ceiling) in [(false,true,true),(true,false,true),(true,true,false)]{
+        assert_eq!(route(policies,"write_workspace_file",&b,&b,live,inside,ceiling,true,ActionProof::RecoverableLocal,false),ApprovalDecision::Denied);
+    }
+}
+#[test]
+fn disabling_auto_retains_explicit_reviewer_but_never_grants_an_operation(){
+    let b=ApprovalBinding{profile_id:"p".into(),profile_revision:1,session_id:"s".into(),project_id:Some("p".into()),attempt_id:"a".into(),scope_fingerprint:"exact".into()};
+    let saved=ApprovalPolicies{edit:ApprovalMode::Reviewer,delete:ApprovalMode::Manual,execute:ApprovalMode::Reviewer,external:ApprovalMode::Reviewer};
+    let mut selected=WorkspaceAccessPolicy::new_session();
+    let auto=saved.for_reviewed_workspace(Some(selected));
+    assert_eq!(auto.edit,ApprovalMode::ScopedAuto);assert_eq!(saved.edit,ApprovalMode::Reviewer);
+    assert_eq!(auto.delete,ApprovalMode::Manual);
+    selected.inside.write=false;selected.outside.write=true;
+    let manual_or_reviewer=saved.for_reviewed_workspace(Some(selected));
+    assert_eq!(manual_or_reviewer,saved);
+    let d=|ready,live,inside,ceiling|route(manual_or_reviewer,"write_workspace_file",&b,&b,live,inside,ceiling,true,ActionProof::RecoverableLocal,ready);
+    assert_eq!(d(false,true,true,true),ApprovalDecision::AskOwner);
+    assert_eq!(d(true,true,true,true),ApprovalDecision::AskReviewer);
+    assert_eq!(d(true,true,false,true),ApprovalDecision::Denied);
+    assert_eq!(d(true,false,true,true),ApprovalDecision::Denied);
+    assert_eq!(d(true,true,true,false),ApprovalDecision::Denied);
+    let previously_auto=ApprovalPolicies{edit:ApprovalMode::ScopedAuto,..Default::default()};
+    assert_eq!(previously_auto.for_reviewed_workspace(Some(WorkspaceAccessPolicy::legacy())).edit,ApprovalMode::Manual);
+    assert!(ApprovalPolicies::default().for_reviewed_workspace(Some(WorkspaceAccessPolicy::legacy())).is_default());
+}

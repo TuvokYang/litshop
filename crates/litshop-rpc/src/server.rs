@@ -92,6 +92,9 @@ pub struct ReadScope {
     studies: Option<RootBinding>,
     writer: Option<crate::mutation::Engine>,
     progress: Option<crate::progress::ProgressViews>,
+    agent_settings:Option<crate::agent_settings_owner::AgentSettingsOwner>,
+    inbound_mcp:Option<crate::inbound_mcp_owner::InboundMcpOwner>,
+    pub(crate) synthetic_agent:Option<crate::synthetic_agent_runtime::SyntheticAgentRuntime>,
 }
 impl ReadScope {
     pub fn open(library: &Path, research_base: Option<&Path>) -> Result<Self> {
@@ -120,6 +123,9 @@ impl ReadScope {
             studies,
             writer,
             progress,
+            agent_settings:None,
+            inbound_mcp:None,
+            synthetic_agent:None,
         })
     }
     /// Optional explicitly reviewed configuration/archive base supplied by
@@ -127,6 +133,30 @@ impl ReadScope {
     pub fn with_reviewed_progress_archive_base(mut self,base:&Path)->Result<Self>{
         let studies=self.studies.as_ref().context("Reviewed research base required for progress archive")?;
         self.progress.as_mut().context("Research progress unavailable")?.bind_archive(base,&self.library,studies)?;
+        Ok(self)
+    }
+    /// Owner-reviewed configuration root only from private local startup.
+    /// Independent of progress and metadata writer; ordinary launches never
+    /// probe the device's default config or advertise this authority.
+    pub fn with_reviewed_agent_settings_root(mut self,root:&Path,allow_role_writes:bool)->Result<Self>{
+        ensure!(self.inbound_mcp.is_none(),"Owner settings require a separate daemon from inbound MCP");
+        let binding=RootBinding::open(root)?;
+        validate_disjoint(binding.path(),self.library.path())?;
+        if let Some(studies)=&self.studies{validate_disjoint(binding.path(),studies.path())?;}
+        let settings=crate::agent_settings_owner::AgentSettingsOwner::open(binding.path(),allow_role_writes)?;
+        binding.verify()?;
+        self.agent_settings=Some(settings);
+        Ok(self)
+    }
+    /// Separate native owner-only mode. Neither network clients nor an
+    /// ordinary daemon can bind the authorization store/port through RPC.
+    pub fn with_reviewed_inbound_mcp(mut self,store:&Path,port:u16)->Result<Self>{
+        ensure!(self.studies.is_none()&&self.writer.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none(),
+            "Inbound MCP owner requires a separate restricted daemon");
+        self.library.verify_projection()?;
+        let owner=crate::inbound_mcp_owner::InboundMcpOwner::open(self.library.path(),store,port)?;
+        self.library.verify_projection()?;
+        self.inbound_mcp=Some(owner);
         Ok(self)
     }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
@@ -138,6 +168,13 @@ impl ReadScope {
             event_subscription: false,
             workspace_bridge: false,
             agent_runtime_bridge: false,
+            agent_settings_owner:self.agent_settings.as_ref().is_some_and(|s|s.active()),
+            agent_settings_session:self.agent_settings.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
+            agent_role_review:self.agent_settings.as_ref().is_some_and(|s|s.can_review()),
+            inbound_mcp_owner:self.inbound_mcp.as_ref().is_some_and(|s|s.active()),
+            inbound_mcp_session:self.inbound_mcp.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
+            synthetic_agent_runtime:self.synthetic_agent.as_ref().is_some_and(|s|s.active()),
+            synthetic_agent_session:self.synthetic_agent.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
             host_pdf_preview: preview as i32,
@@ -149,6 +186,11 @@ impl ReadScope {
             committed_event_poll: self.writer.is_some(),
             metadata_recovery: self.writer.is_some(),
             research_progress: self.progress.is_some(),
+            research_progress_events:self.progress.is_some(),
+            research_coordinator_progress:self.progress.is_some(),
+            research_progress_coordinator_events:self.progress.is_some(),
+            research_coordinator_history:self.progress.as_ref().is_some_and(|p|p.has_reviewed_archive()),
+            research_task_history:self.progress.as_ref().is_some_and(|p|p.has_reviewed_archive()),
             research_progress_session: self.progress.as_ref().map(|p|p.session().to_owned()).unwrap_or_default(),
             research_progress_max_views: self.progress.as_ref().map(|_|crate::progress::MAX_VIEWS).unwrap_or(0),
             research_progress_max_page: self.progress.as_ref().map(|_|crate::progress::MAX_PROGRESS_PAGE).unwrap_or(0),
@@ -166,6 +208,12 @@ impl ReadScope {
         match method {
             Method::Initialize(_) => Err(RpcError::new(-32002, "Session already initialized")),
             Method::Capabilities(_) => Ok(Reply::Capabilities(self.capabilities(preview))),
+            Method::ListAgentSettingsProfiles(request)=>self.agent_settings.as_mut().ok_or_else(||RpcError::new(-32070,"Owner agent settings were not enabled at startup"))?.list(request).map(Reply::AgentSettingsProfiles),
+            Method::ChangeAgentSettingsRole(_)=>Err(RpcError::new(-32070,"Exact native owner role review unavailable")),
+            Method::InboundMcpStatus(request)=>self.inbound_mcp.as_mut().ok_or_else(||RpcError::new(-32090,"Owner inbound MCP not enabled"))?.status(request).map(Reply::InboundMcpStatus),
+            Method::InboundMcpControl(_)=>Err(RpcError::new(-32090,"Exact native inbound MCP owner review unavailable")),
+            Method::SyntheticAgentStatus(request)=>self.synthetic_agent.as_mut().ok_or_else(||RpcError::new(-32100,"Synthetic ACP acceptance mode unavailable"))?.status(request).map(Reply::SyntheticAgentStatus),
+            Method::SyntheticAgentControl(request)=>self.synthetic_agent.as_mut().ok_or_else(||RpcError::new(-32100,"Synthetic ACP acceptance mode unavailable"))?.control(request).map(Reply::SyntheticAgentControlResult),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -292,6 +340,14 @@ impl ReadScope {
             }
             Method::OpenResearchProgress(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .open(&self.library,self.studies.as_ref(),req).map(Reply::ResearchProgressOpened),
+            Method::ReadCoordinatorProgress(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_coordinator(&self.library,self.studies.as_ref(),req).map(Reply::CoordinatorProgressPage),
+            Method::ReadTaskHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_task_history(&self.library,self.studies.as_ref(),req).map(Reply::TaskHistoryPage),
+            Method::ReadCoordinatorHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_coordinator_history(&self.library,self.studies.as_ref(),req).map(Reply::CoordinatorHistoryPage),
+            Method::ReadResearchProgressEvents(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_events(&self.library,self.studies.as_ref(),req).map(Reply::ResearchProgressEventsPage),
             Method::ReadResearchProgressPage(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .read_page(&self.library,self.studies.as_ref(),req).map(Reply::ResearchProgressPage),
             Method::ReleaseResearchProgress(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
@@ -386,13 +442,14 @@ fn reply(id: u64, result: WireResult<Reply>) -> Frame {
     }
     frame
 }
-/// Private inherited full-duplex stream. The only implemented reverse Host
-/// method is an actual read-only preview capability query. Other methods in
-/// the schema are not enabled; no shell/editor action occurs in this slice.
+/// Private inherited full-duplex stream. Reverse Host methods are the
+/// read-only preview capability probe and separately enabled exact native
+/// owner role preference review. No shell, provider or editor action.
 pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write) -> Result<()> {
     let mut initialized = false;
     let mut last = 0;
     let mut preview = PreviewAvailability::Unspecified;
+    let mut host_id=0u64;
     while let Some(frame) = read_frame(&mut input)? {
         let Some(Direction::ApplicationRequest(req)) = frame.direction else {
             anyhow::bail!("Unexpected RPC direction")
@@ -425,14 +482,18 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         Err(invalid())
                     }
                     Method::Initialize(p) => {
-                        if p.host.is_some_and(|h| h.preview_capability) {
+                        if let Some(settings)=scope.agent_settings.as_mut(){settings.activate(p.host.as_ref());}
+                        if let Some(mcp)=scope.inbound_mcp.as_mut(){mcp.activate(p.host.as_ref());}
+                        if let Some(agent)=scope.synthetic_agent.as_mut(){agent.activate(p.host.as_ref());}
+                        if p.host.as_ref().is_some_and(|h| h.preview_capability) {
+                            host_id+=1;
                             // This is a daemon-originated Host request, not a
                             // request echo. IDs are separate by direction.
                             write_frame(
                                 &mut output,
                                 &Frame {
                                     direction: Some(Direction::HostRequest(HostRequest {
-                                        request_id: 1,
+                                        request_id: host_id,
                                         method: Some(HostMethod::PreviewCapability(
                                             PreviewCapability {
                                                 kind: DocumentKind::Pdf as i32,
@@ -447,7 +508,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                             let Some(Direction::HostResponse(answer)) = answer.direction else {
                                 anyhow::bail!("Unexpected Host RPC direction")
                             };
-                            ensure!(answer.request_id == 1, "Mismatched reverse Host RPC ID");
+                            ensure!(answer.request_id == host_id, "Mismatched reverse Host RPC ID");
                             preview = match answer.result {
                                 Some(HostReply::Preview(r)) => {
                                     match PreviewAvailability::try_from(r.availability) {
@@ -472,11 +533,54 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         "Initialize application protocol first",
                     )),
                 }
+            } else if let Method::InboundMcpControl(request)=method {
+                match scope.inbound_mcp.as_mut(){
+                    None=>Err(RpcError::new(-32090,"Owner inbound MCP not enabled")),
+                    Some(mcp)=>match mcp.prepare(request){
+                        Err(error)=>Err(error),
+                        Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
+                            ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewInboundMcpControl(prepared.challenge.clone()))}))})?;
+                            let frame=read_frame(&mut input)?.context("Host disconnected during native MCP review")?;
+                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
+                            ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            match answer.result{
+                                Some(HostReply::InboundMcpControlDecision(decision))=>mcp.finish(prepared,decision).map(Reply::InboundMcpControlResult),
+                                _=>Err(RpcError::new(-32092,"Native owner review unavailable or cancelled")),
+                            }
+                        }
+                    }
+                }
+            } else if let Method::ChangeAgentSettingsRole(request)=method {
+                match scope.agent_settings.as_mut(){
+                    None=>Err(RpcError::new(-32070,"Owner agent settings were not enabled at startup")),
+                    Some(settings)=>match settings.prepare(request){
+                        Err(error)=>Err(error),
+                        Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
+                            ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewAgentSettingsRole(prepared.challenge.clone()))}))})?;
+                            let frame=read_frame(&mut input)?.context("Host disconnected during role review")?;
+                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
+                            ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            match answer.result{
+                                Some(HostReply::AgentSettingsRoleDecision(decision))=>settings.finish(prepared,decision).map(Reply::AgentSettingsRoleResult),
+                                Some(HostReply::Error(_))=>Err(RpcError::new(-32072,"Native owner review unavailable or cancelled")),
+                                _=>Err(RpcError::new(-32072,"Native owner review unavailable or cancelled")),
+                            }
+                        }
+                    }
+                }
             } else {
                 scope.dispatch(method, preview)
             }
         };
         write_frame(&mut output, &reply(req.request_id, result))?;
     }
+    // On normal inherited-stdio EOF, report the actual cleanup result.
+    // Drop still attempts cancellation/reap on an unexpected transport
+    // error, but a failed synthetic close must not report clean exit.
+    if let Some(agent)=scope.synthetic_agent.as_mut(){agent.shutdown()?;}
     Ok(())
 }

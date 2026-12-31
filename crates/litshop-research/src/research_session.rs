@@ -161,6 +161,7 @@ impl ResearchSessionLease {
             definitions,
             names,work_item:Mutex::new(None),work_recorder:Mutex::new(None),
         };
+        result.tool_registrations()?;
         ensure!(result.authorized(), "research consent no longer current");
         Ok(result)
     }
@@ -196,18 +197,21 @@ impl ResearchSessionLease {
         self.definitions.extend_from_slice(lease.tool_definitions());self.names.extend_from_slice(lease.tool_names());
         ensure!(self.names.len()<=64&&self.names.iter().collect::<BTreeSet<_>>().len()==self.names.len()&&serde_json::to_vec(&self.definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
         self.lifecycle=Some(lease);
+        self.tool_registrations()?;
         ensure!(self.authorized(),"research consent no longer current");Ok(self)
     }
     pub fn lifecycle_only(lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(lease.binding().project.is_none()&&lease.is_live(),"project-bound lifecycle requires reviewed project scope");
-        Ok(Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)})
+        let result=Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
+        result.tool_registrations()?;Ok(result)
     }
     pub fn project_lifecycle_only(project:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(lease.binding().project.as_deref()==Some(project.project_id())&&lease.is_live()&&project.is_live(),"lifecycle binding differs from reviewed project");
         let mut names=project.tool_names().to_vec();names.extend_from_slice(lease.tool_names());
         let mut definitions=project.tool_definitions().to_vec();definitions.extend_from_slice(lease.tool_definitions());
         ensure!(names.len()<=64&&names.iter().collect::<BTreeSet<_>>().len()==names.len()&&serde_json::to_vec(&definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
-        Ok(Self{literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)})
+        let result=Self{literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
+        result.tool_registrations()?;Ok(result)
     }
     /// An item is attributed only by an explicit scheduler-owned review,
     /// never by the agent or by guessing among multiple running TODOs.
@@ -254,6 +258,25 @@ impl ResearchSessionLease {
     pub fn tool_names(&self) -> &[String] {
         &self.names
     }
+    /// Host-facing metadata for the **already reviewed** tool names and
+    /// unique provider ownership. This is not a grant, a callable handler or
+    /// a disclosure of reviewed scope/schema values. The existing guarded
+    /// dispatch below remains the only combined execution path.
+    pub fn tool_registrations(&self)->Result<Vec<crate::tool_registry::RegisteredTool>>{
+        use crate::tool_registry::{ToolCatalog,ToolOwner,ToolSurface};
+        let c=ToolCatalog::for_surface(ToolSurface::CombinedResearch)?;
+        let mut out=Vec::new();let mut definitions:Vec<&Value>=Vec::new();
+        macro_rules! inspect{($field:ident,$owner:ident)=>{if let Some(l)=&self.$field{
+            out.extend(c.inspect_registration(ToolOwner::$owner,l.tool_names(),l.tool_definitions())?);
+            definitions.extend(l.tool_definitions());
+        }}}
+        inspect!(literature,Literature);inspect!(project,Project);inspect!(workspace,Workspace);inspect!(public_search,PublicSearch);
+        inspect!(outbound_mcp,OutboundMcp);inspect!(browser,Browser);inspect!(todo,Scheduler);inspect!(references,References);inspect!(lifecycle,Lifecycle);
+        ensure!(!out.is_empty()&&out.len()<=64&&out.iter().map(|d|d.name.as_str()).eq(self.names.iter().map(String::as_str))
+            &&out.iter().map(|d|d.name.as_str()).collect::<BTreeSet<_>>().len()==out.len()
+            &&definitions.into_iter().eq(self.definitions.iter()),"Combined tool catalogue ownership changed");
+        Ok(out)
+    }
     pub fn has_project(&self) -> bool {
         self.project.is_some()
     }
@@ -275,6 +298,20 @@ impl ResearchSessionLease {
             .as_ref()
             .map(|l| l.authority.scope.details())
     }
+    /// Exact local UI scope of this independently reviewed workspace READ
+    /// lease. Project-only/main views use project identity as task identity;
+    /// a scheduled child must match its actual lifecycle task binding.
+    pub(crate) fn artifact_preview_scope(&self) -> Option<(&str,&str,u64)> {
+        if !self.authorized() || self.workspace.is_none() || !self.names.iter().any(|n|n=="read_workspace_file") { return None; }
+        let (project,generation)=self.project_binding()?;
+        let task=if let Some(lifecycle)=&self.lifecycle {
+            let binding=lifecycle.binding();
+            if binding.project.as_deref()!=Some(project) { return None; }
+            binding.task.as_deref().unwrap_or(project)
+        } else { project };
+        Some((project,task,generation))
+    }
+
     /// Owner-only: no new registered tool or raw filesystem path. A stale
     /// receipt cannot select another revision or widen the reviewed scope.
     pub fn read_workspace_artifact(&self,receipt:litshop_plugins::acp::WorkspaceArtifactReceipt)
@@ -486,11 +523,20 @@ mod filed_lifecycle_tests {
         assert!(!lease.has_project());
         assert!(lease.tool_names().contains(&"search_library".to_owned()));
         assert!(!lease.tool_names().contains(&"get_study_project".to_owned()));
+        let registrations=lease.tool_registrations()?;
+        assert_eq!(registrations.iter().map(|d|d.name.as_str()).collect::<Vec<_>>(),lease.tool_names().iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(registrations.iter().find(|d|d.name=="search_library").unwrap().owner,crate::tool_registry::ToolOwner::Literature);
+        assert_eq!(registrations.iter().find(|d|d.name=="complete").unwrap().owner,crate::tool_registry::ToolOwner::Lifecycle);
+        assert!(registrations.iter().all(|d|matches!(d.owner,crate::tool_registry::ToolOwner::Literature|crate::tool_registry::ToolOwner::Lifecycle)));
         assert!(lease.call_tool("search_library",&serde_json::json!({"query":"Outside project"})).is_ok());
         assert!(lease.call_tool("get_study_project",&serde_json::json!({})).is_err());
         assert!(lease.authorized());
         lease.revoke()?;
-        assert!(!lease.authorized());Ok(())
+        assert!(!lease.authorized());
+        // Metadata is unchanged after revocation. It must never become a
+        // new source of authority or reactivate the verified tool handler.
+        assert_eq!(lease.tool_registrations()?,registrations);
+        assert!(lease.call_tool("search_library",&serde_json::json!({"query":"Outside project"})).is_err());Ok(())
     }
     #[test]
     fn filed_lifecycle_off_has_only_lifecycle_and_stale_fails_closed()->Result<()>{

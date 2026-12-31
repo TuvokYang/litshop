@@ -1,0 +1,5 @@
+/* Only the isolated synthetic acceptance marker. Shared research/composer
+   geometry and controls are exactly the production ResearchView. */
+.synthetic-agent-mark{display:flex;align-items:center;gap:12px;justify-content:flex-start}
+.synthetic-agent-mark #agent-phase{margin-inline-start:auto}
+.synthetic-agent-mark #agent-close{height:22px;min-height:22px;padding:0 6px;font-size:12px}

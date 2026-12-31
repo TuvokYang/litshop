@@ -73,6 +73,19 @@ pub struct TaskArchivePage{
 }
 #[derive(Clone)]
 pub struct TranscriptRecord{pub start:TranscriptStart,pub terminal:Option<TranscriptTerminal>}
+/// Snapshot identity for an already verified owner-selected actor epoch.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct FrozenTranscriptTurn {
+    pub epoch:String,pub turn:u64,
+    start_sha256:String,terminal_sha256:Option<String>,
+}
+impl FrozenTranscriptTurn{
+    fn from_record(record:&TranscriptRecord)->Result<Self>{
+        Ok(Self{epoch:record.start.session_epoch.clone(),turn:record.start.turn,
+            start_sha256:hash(&serde_json::to_vec(&record.start)?),
+            terminal_sha256:record.terminal.as_ref().map(|v|serde_json::to_vec(v).map(|b|hash(&b))).transpose()?})
+    }
+}
 impl TranscriptRecord{
     pub fn summary(&self)->TranscriptSummary{TranscriptSummary{local_id:self.start.local_id.clone(),session_epoch:self.start.session_epoch.clone(),turn:self.start.turn,scope:self.start.scope.clone(),started_at_unix_ms:self.start.started_at_unix_ms,outcome:self.terminal.as_ref().map(|t|t.outcome),telemetry_id:self.terminal.as_ref().and_then(|t|t.telemetry_id.clone()),request_preview:request_preview(&self.start.user_text)}}
 }
@@ -199,6 +212,65 @@ impl TurnTranscriptStore{
             Err(e)=>return Err(e)
         };Ok(TranscriptRecord{start,terminal})
     }
+    /// Freeze only exact scheduler-activated epoch directories, in supplied
+    /// journal order. No global enumeration or unrelated user conversations.
+    /// New records/terminal publication after capture require a fresh view.
+    pub fn freeze_coordinator_turns(&self,local:&str,project:&str,epochs:&[(String,u64)])->Result<Vec<FrozenTranscriptTurn>>{
+        self.freeze_bound_turns(local,project,epochs,None)
+    }
+    /// Exact already-receipted task epoch, not discovery by user text or an
+    /// arbitrary archive path. This reads only that one epoch directory.
+    pub fn freeze_task_attempt_turns(&self,project:&str,generation:u64,task:&str,attempt:&str,epoch:&str)->Result<Vec<FrozenTranscriptTurn>>{
+        ensure!(uuid(task)&&uuid(attempt),"Invalid child task transcript scope");
+        self.freeze_bound_turns(attempt,project,&[(epoch.to_owned(),generation)],Some((task,attempt)))
+    }
+    fn freeze_bound_turns(&self,local:&str,project:&str,epochs:&[(String,u64)],task:Option<(&str,&str)>)->Result<Vec<FrozenTranscriptTurn>>{
+        ensure!(valid_id(local)&&valid_id(project)&&epochs.len()<=1024&&epochs.iter().all(|(epoch,g)|uuid(epoch)&&*g>0),"Invalid exact transcript selection");
+        private_dir(&self.root,false,true)?;
+        let mut rows=Vec::new();let mut bytes=0u64;let mut visited=0usize;
+        let mut seen=std::collections::BTreeSet::new();
+        for(epoch,generation)in epochs{
+            ensure!(seen.insert(epoch),"Duplicate Coordinator epoch");
+            let path=self.root.join(epoch);
+            match fs::symlink_metadata(&path){
+                Err(e)if e.kind()==std::io::ErrorKind::NotFound=>continue,
+                Err(e)=>return Err(e.into()),Ok(_)=>{}
+            }
+            let dir=self.epoch_dir(epoch,false)?;
+            let mut turns=std::collections::BTreeSet::new();
+            for file in fs::read_dir(&dir)?{
+                visited+=1;ensure!(visited<=MAX_ENTRIES,"Coordinator archive entry budget");
+                let file=file?;let name=file.file_name().to_string_lossy().into_owned();
+                let Some(n)=name.strip_suffix(".start.json").and_then(|n|n.parse::<u64>().ok())else{continue};
+                ensure!(n>0&&name==format!("{n}.start.json")&&turns.insert(n),"Invalid Coordinator turn identity");
+                ensure!(rows.len()+turns.len()<=1024,"Coordinator archive turn budget");
+            }
+            for turn in turns{
+                for name in [format!("{turn}.start.json"),format!("{turn}.end.json")]{
+                    match fs::symlink_metadata(dir.join(name)){
+                        Ok(m)=>{check_file(&m)?;bytes=bytes.checked_add(m.len()).context("Coordinator archive scan overflow")?;},
+                        Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},
+                        Err(e)=>return Err(e.into())
+                    }
+                    ensure!(bytes<=MAX_SCAN,"Coordinator archive byte budget");
+                }
+                let r=self.read(epoch,turn)?;
+                ensure!(r.start.local_id==local&&r.start.scope.project_id.as_deref()==Some(project)
+                    &&r.start.scope.project_revision==Some(*generation)&&r.start.scope.task_id.as_deref()==task.map(|t|t.0)
+                    &&r.start.scope.task_attempt_id.as_deref()==task.map(|t|t.1),"Exact transcript scope mismatch");
+                rows.push(FrozenTranscriptTurn::from_record(&r)?);
+            }
+        }
+        Ok(rows)
+    }
+    pub fn read_frozen_coordinator_turn(&self,frozen:&FrozenTranscriptTurn)->Result<TranscriptRecord>{
+        self.read_frozen_turn(frozen)
+    }
+    pub fn read_frozen_turn(&self,frozen:&FrozenTranscriptTurn)->Result<TranscriptRecord>{
+        let record=self.read(&frozen.epoch,frozen.turn)?;
+        ensure!(&FrozenTranscriptTurn::from_record(&record)?==frozen,"Coordinator transcript changed; refresh history");
+        Ok(record)
+    }
     fn summaries(&self,limit:usize,mut matches:impl FnMut(&TranscriptStart)->bool)->Result<Vec<TranscriptSummary>>{
         ensure!((1..=1024).contains(&limit),"invalid transcript list limit");private_dir(&self.root,false,true)?;
         let mut entries=0usize;let mut bytes=0u64;let mut out=std::collections::BTreeMap::new();
@@ -226,6 +298,24 @@ impl TurnTranscriptStore{
             }
         }
         Ok(out.into_values().rev().collect())
+    }
+    /// One bounded read-only scan for the scheduler's already verified
+    /// attempt identities. Never silently return a newest-only subset for
+    /// totals. Legacy files have no SQL index; exceed the archive budget =>
+    /// unavailable, rather than a plausible-looking incomplete total.
+    pub fn summaries_for_attempts(&self,project_id:&str,attempts:&std::collections::BTreeMap<String,String>)->Result<Vec<TranscriptSummary>>{
+        ensure!(valid_id(project_id)&&attempts.len()<=4096&&attempts.iter().all(|(run,task)|uuid(run)&&valid_id(task)), "Invalid telemetry attempt scope");
+        if attempts.is_empty(){return Ok(vec![]);}
+        let mut count=0usize;
+        let rows=self.summaries(1024,|s|{
+            let matched=s.scope.project_id.as_deref()==Some(project_id)&&
+                s.scope.task_attempt_id.as_deref()==Some(s.local_id.as_str())&&
+                attempts.get(&s.local_id).is_some_and(|task|Some(task.as_str())==s.scope.task_id.as_deref());
+            if matched{count+=1;}
+            matched
+        })?;
+        ensure!(count==rows.len(),"Attempt transcript aggregation exceeds archive budget");
+        Ok(rows)
     }
     pub fn list_attempt(&self,project_id:&str,task_id:&str,attempt_id:&str,limit:usize)->Result<Vec<TranscriptSummary>>{
         ensure!(valid_id(project_id)&&valid_id(task_id)&&uuid(attempt_id),"invalid transcript attempt");
@@ -335,6 +425,27 @@ impl TurnTranscriptStore{
 }
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn exact_coordinator_epoch_freeze_binds_terminal_and_project()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let store=TurnTranscriptStore::open(temp.path())?;
+        let main=uuid::Uuid::new_v4().to_string();let project=uuid::Uuid::new_v4().to_string();let epoch=uuid::Uuid::new_v4().to_string();
+        let scope=TranscriptScope{project_id:Some(project.clone()),project_revision:Some(2),..Default::default()};
+        let start=store.begin(main.clone(),epoch.clone(),1,scope,"Owner-visible request".into())?;
+        let freeze=||store.freeze_coordinator_turns(&main,&project,&[(epoch.clone(),2)]);
+        let initial=freeze()?;
+        assert_eq!(initial.len(),1);assert!(store.read_frozen_coordinator_turn(&initial[0])?.terminal.is_none());
+        let answer="研究𐀀".repeat(2000);
+        store.finish(&start,TurnOutcome::Completed,answer.clone(),false,None)?;
+        assert!(store.read_frozen_coordinator_turn(&initial[0]).is_err());
+        let exact=freeze()?;
+        assert_eq!(store.read_frozen_coordinator_turn(&exact[0])?.terminal.unwrap().assistant_text,answer);
+        assert!(store.freeze_coordinator_turns(&main,&project,&[(epoch.clone(),3)]).is_err());
+        assert!(store.freeze_coordinator_turns(&uuid::Uuid::new_v4().to_string(),&project,&[(epoch.clone(),2)]).is_err());
+        assert!(store.freeze_coordinator_turns(&main,&project,&[(epoch.clone(),2),(epoch,2)]).is_err());
+        Ok(())
+    }
+
     use super::*;
     #[test]
     fn stable_ordinary_page_never_includes_task_or_duplicates(){

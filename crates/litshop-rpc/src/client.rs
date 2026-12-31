@@ -45,6 +45,22 @@ impl SpawnOptions {
         }
     }
 }
+fn valid_agent_settings_view(view:&AgentSettingsProfiles,session:&str,can_review:bool)->bool{
+    use std::collections::BTreeSet;
+    let uuid=|v:&str|uuid::Uuid::parse_str(v).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==v);
+    let safe=|v:&str,cap:usize|!v.trim().is_empty()&&v.len()<=cap&&!v.chars().any(char::is_control);
+    let mut ids=BTreeSet::new();
+    view.settings_session==session&&uuid(&view.view_id)&&view.role_review_available==can_review&&view.profiles.len()<=64
+        &&view.profiles.iter().all(|p|safe(&p.id,64)&&p.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
+            &&ids.insert(&p.id)&&p.revision>0&&safe(&p.name,256)&&p.roles.len()<=5
+            &&p.roles.iter().all(|r|matches!(AgentSettingsRole::try_from(*r),Ok(AgentSettingsRole::Coordinator|AgentSettingsRole::Executor|AgentSettingsRole::Verifier|AgentSettingsRole::Writer|AgentSettingsRole::Reviewer)))
+            &&p.roles.iter().collect::<BTreeSet<_>>().len()==p.roles.len()
+            &&p.declared_provider.as_ref().is_none_or(|v|safe(v,64))
+            &&p.context_budget.is_none_or(|n|n>0)
+            &&matches!(AgentSettingsTransport::try_from(p.transport),Ok(AgentSettingsTransport::Native|AgentSettingsTransport::Xml|AgentSettingsTransport::Both))
+            &&p.tool_count<=64
+            &&[p.edit,p.delete,p.execute,p.external].iter().all(|m|matches!(AgentSettingsApprovalMode::try_from(*m),Ok(AgentSettingsApprovalMode::Manual|AgentSettingsApprovalMode::ScopedAuto|AgentSettingsApprovalMode::Reviewer))))
+}
 pub struct Client {
     child: Option<Child>,
     writer: Option<mpsc::SyncSender<Frame>>,
@@ -54,6 +70,7 @@ pub struct Client {
     abort: AbortHandle,
     timeout: Duration,
     next_id: u64,
+    last_reverse_id:u64,
     host: Box<dyn HostBridge>,
     caps: Option<Capabilities>,
 }
@@ -70,7 +87,19 @@ impl Client {
         Self::connect_with_host_and_progress_archive(options,Box::new(NoHost),Some(archive_base))
     }
     pub fn connect_with_host_and_progress_archive(options: SpawnOptions, host: Box<dyn HostBridge>,archive_base:Option<PathBuf>) -> Result<Self> {
+        Self::connect_reviewed(options,host,archive_base,None)
+    }
+    /// Native local host call only, after explicit owner selection of the
+    /// configuration directory and optional exact role review capability.
+    /// Ordinary/default clients always pass None and cannot advertise owner
+    /// settings. No provider launch or program permissions are implied.
+    pub fn connect_with_agent_settings(options:SpawnOptions,host:Box<dyn HostBridge>,settings_root:PathBuf,allow_role_writes:bool)->Result<Self>{
+        Self::connect_reviewed(options,host,None,Some((settings_root,allow_role_writes)))
+    }
+    fn connect_reviewed(options:SpawnOptions,host:Box<dyn HostBridge>,archive_base:Option<PathBuf>,settings:Option<(PathBuf,bool)>)->Result<Self>{
         ensure!(archive_base.as_ref().is_none_or(|p|p.is_absolute()&&options.research_base.is_some()),"Explicit reviewed research and archive bases required");
+        let declared=host.capabilities();
+        ensure!(settings.as_ref().is_none_or(|(p,write)|p.is_absolute()&&declared.agent_settings_owner&&(!*write||declared.agent_role_review)),"Explicit reviewed native settings host required");
         ensure!(
             options.executable.is_absolute()
                 && options.library.is_absolute()
@@ -110,6 +139,10 @@ impl Client {
         }
         if let Some(base)=archive_base.as_ref(){
             command.arg("--research-progress-archive-base").arg(base);
+        }
+        if let Some((root,allow_role_writes))=&settings{
+            command.arg("--agent-settings-root").arg(root);
+            if *allow_role_writes{command.args(["--agent-role-writes","allow"]);}
         }
         if options.metadata_writes {
             command.args(["--metadata-writes", "allow"]);
@@ -172,14 +205,16 @@ impl Client {
             abort: AbortHandle(Arc::new(AtomicBool::new(false))),
             timeout: options.timeout,
             next_id: 1,
+            last_reverse_id:0,
             host,
             caps: None,
         };
-        let declared = client.host.capabilities();
-        // v1 only implements previewCapability; do not let an adapter
-        // accidentally claim other active host execution methods.
+        // Native owner settings explicitly selected by the local startup
+        // method only. Other active Host methods remain unavailable.
         let advertised = HostCapabilities {
             preview_capability: declared.preview_capability,
+            agent_settings_owner:settings.is_some()&&declared.agent_settings_owner,
+            agent_role_review:settings.as_ref().is_some_and(|(_,allow)|*allow)&&declared.agent_role_review,
             ..Default::default()
         };
         let caps = match client.request(Method::Initialize(Initialize {
@@ -200,7 +235,19 @@ impl Client {
                 } else {
                     caps.owner_session.is_empty()
                 })
+                && !caps.inbound_mcp_owner && caps.inbound_mcp_session.is_empty()
+                && !caps.synthetic_agent_runtime && caps.synthetic_agent_session.is_empty()
                 && !caps.event_subscription
+                && caps.agent_settings_owner==settings.is_some()
+                && caps.agent_role_review==settings.as_ref().is_some_and(|(_,allow)|*allow)
+                && (if caps.agent_settings_owner {
+                    uuid::Uuid::parse_str(&caps.agent_settings_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.agent_settings_session)
+                }else{caps.agent_settings_session.is_empty()})
+                && (!caps.research_progress_events||caps.research_progress)
+                && (!caps.research_coordinator_progress||caps.research_progress)
+                && (!caps.research_progress_coordinator_events||(caps.research_progress_events&&caps.research_coordinator_progress))
+                && (!caps.research_coordinator_history||(caps.research_coordinator_progress&&archive_base.is_some()))
+                && (!caps.research_task_history||(caps.research_progress&&archive_base.is_some()))
                 && (if caps.research_progress {
                     caps.research_read&&options.research_base.is_some()
                         && uuid::Uuid::parse_str(&caps.research_progress_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.research_progress_session)
@@ -289,6 +336,178 @@ impl Client {
         }
         Ok(v)
     }
+    /// Read a bounded actual event suffix, never the raw journal body.
+    /// Callers advance the high-water mark only on a complete final page.
+    pub fn read_research_progress_events(&mut self,scope:ResearchProgressScope,after_sequence:u64,limit:u32)->Result<ResearchProgressEventsPage>{
+        let include=self.capabilities().research_progress_coordinator_events;
+        self.read_research_progress_events_selected(scope,after_sequence,limit,include)
+    }
+    pub fn read_research_progress_events_selected(&mut self,scope:ResearchProgressScope,after_sequence:u64,limit:u32,include_coordinator_events:bool)->Result<ResearchProgressEventsPage>{
+        ensure!(!include_coordinator_events||self.capabilities().research_progress_coordinator_events,"Expanded Coordinator events unavailable");
+        ensure!(self.capabilities().research_progress_events&&(1..=self.capabilities().research_progress_max_page).contains(&limit)
+            &&after_sequence<=scope.schedule_revision.unwrap_or(0),"Research progress events unavailable or invalid request");
+        let session=self.progress_session()?;
+        let reply=self.request(Method::ReadResearchProgressEvents(ReadResearchProgressEvents{progress_session:session,scope:Some(scope.clone()),after_sequence,limit,include_coordinator_events}))?;
+        let Reply::ResearchProgressEventsPage(v)=reply else{return self.unexpected()};
+        let high=scope.schedule_revision.unwrap_or(0);
+        let valid_id=|id:&str|uuid::Uuid::parse_str(id).is_ok_and(|u|!u.is_nil()&&u.to_string()==id);
+        let mut previous=after_sequence.max(v.discarded_through);
+        let rows_valid=v.events.iter().all(|row|{
+            use ResearchProgressEventKind as K;
+            let Ok(kind)=K::try_from(row.kind) else{return false};
+            let main=matches!(kind,K::CoordinatorReserved|K::CoordinatorActivated|K::CoordinatorTitle|K::CoordinatorSummary|K::CoordinatorTodoAdded|K::CoordinatorTodoStatus|K::CoordinatorDelegated|K::CoordinatorClosed|K::CoordinatorRecovered);
+            let main_valid=if main{
+                let todo=matches!(kind,K::CoordinatorTodoAdded|K::CoordinatorTodoStatus);
+                include_coordinator_events&&row.task_id.is_empty()&&row.attempt_id.is_none()&&row.parent_task_id.is_none()&&row.parent_attempt_id.is_none()&&row.task_status.is_none()
+                    &&row.coordinator_conversation_id.as_deref().is_some_and(valid_id)
+                    &&(row.child_task_id.is_some()==(kind==K::CoordinatorDelegated))
+                    &&row.child_task_id.as_deref().is_none_or(|id|valid_id(id)&&row.coordinator_conversation_id.as_deref()!=Some(id))
+                    &&row.todo_id.is_some()==todo&&row.todo_status.is_some()==todo
+                    &&row.coordinator_owner.is_some()==(kind==K::CoordinatorTodoStatus)
+                    &&(kind!=K::CoordinatorTodoAdded||row.todo_status==Some(ResearchTodoStatus::Pending as i32))
+            }else{valid_id(&row.task_id)&&row.coordinator_conversation_id.is_none()&&row.child_task_id.is_none()&&row.coordinator_owner.is_none()};
+            let valid=row.sequence>previous&&row.sequence<=high&&row.time_ms>0&&main_valid
+                &&[row.attempt_id.as_deref(),row.parent_task_id.as_deref(),row.parent_attempt_id.as_deref(),row.todo_id.as_deref()].into_iter().flatten().all(valid_id)
+                &&ResearchProgressEventKind::try_from(row.kind).is_ok_and(|k|k!=ResearchProgressEventKind::Unspecified)
+                &&row.task_status.is_none_or(|status|ResearchTaskStatus::try_from(status).is_ok_and(|s|s!=ResearchTaskStatus::Unspecified))
+                &&row.todo_status.is_none_or(|status|ResearchTodoStatus::try_from(status).is_ok_and(|s|s!=ResearchTodoStatus::Unspecified));
+            previous=row.sequence;valid
+        });
+        if v.scope.as_ref()!=Some(&scope)||v.after_sequence!=after_sequence||v.high_water_sequence!=high||v.include_coordinator_events!=include_coordinator_events
+            ||v.discarded_through>high||v.history_gap!=(after_sequence<v.discarded_through)||v.events.len()>limit as usize||!rows_valid
+            ||v.next_after_sequence.is_some_and(|n|n!=previous||v.events.len()!=limit as usize||n>=high){
+            return self.unexpected();
+        }
+        Ok(v)
+    }
+    pub fn read_coordinator_progress(&mut self,scope:ResearchProgressScope,selection:CoordinatorPageKind,offset:u32,limit:u32)->Result<CoordinatorProgressPage>{
+        ensure!(self.capabilities().research_coordinator_progress&&selection!=CoordinatorPageKind::Unspecified
+            &&(1..=self.capabilities().research_progress_max_page).contains(&limit),"Coordinator read unavailable or invalid");
+        let session=self.progress_session()?;
+        let reply=self.request(Method::ReadCoordinatorProgress(ReadCoordinatorProgress{progress_session:session,scope:Some(scope.clone()),
+            selection:selection as i32,offset,limit}))?;
+        let Reply::CoordinatorProgressPage(v)=reply else{return self.unexpected()};
+        let high=scope.schedule_revision.unwrap_or(0);
+        let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|!u.is_nil()&&u.to_string()==s);
+        let role=|r:&ResearchRoleReceipt,coordinator:bool|r.project_id==scope.project_id&&r.project_generation>0&&r.project_generation<=scope.project_generation
+            &&id(&r.binding_id)&&r.binding_revision>0&&!r.name.trim().is_empty()&&r.name.len()<=128
+            &&if coordinator{r.role==ResearchRole::Coordinator as i32}else{[ResearchRole::Executor,ResearchRole::Verifier,ResearchRole::Reviewer,ResearchRole::Writer].iter().any(|k|*k as i32==r.role)};
+        let profile=|s:&str|!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_');
+        let text=|t:&CoordinatorRecordedText,max:usize,revision:u64|!t.value.is_empty()&&t.value.trim()==t.value&&t.value.chars().count()<=max
+            &&!t.value.chars().any(char::is_control)&&t.sequence>0&&t.sequence<=revision&&t.committed_ms>0
+            &&profile(&t.source_profile_id)&&t.source_profile_revision>0
+            &&t.source_role.as_ref().is_some_and(|r|role(r,true)&&r.project_generation==t.source_project_generation);
+        let row_count=v.checklist.len()+v.delegations.len();
+        let main_valid=match &v.main{
+            None=>v.total==0&&row_count==0,
+            Some(m)=>id(&m.conversation_id)&&m.revision>0&&m.revision<=high&&m.updated_ms>0
+                &&profile(&m.profile_id)&&m.profile_revision>0&&m.role.as_ref().is_some_and(|r|role(r,true))
+                &&CoordinatorRecordedPhase::try_from(m.recorded_phase).is_ok_and(|p|p!=CoordinatorRecordedPhase::Unspecified)
+                &&m.title.as_ref().is_none_or(|t|text(t,16,m.revision))&&m.summary.as_ref().is_none_or(|t|text(t,128,m.revision))
+                &&m.own_checklist_progress.as_ref().is_some_and(|c|c.done<=c.total&&c.total<=256)
+                &&v.checklist.iter().all(|i|id(&i.id)&&!i.title.trim().is_empty()&&i.title.chars().count()<=128&&i.revision>0&&i.revision<=m.revision
+                    &&i.created_ms>0&&i.updated_ms>=i.created_ms&&ResearchTodoStatus::try_from(i.status).is_ok_and(|s|s!=ResearchTodoStatus::Unspecified))
+                &&v.delegations.iter().all(|d|id(&d.child_task_id)&&d.child_task_id!=m.conversation_id&&d.source_conversation_id==m.conversation_id
+                    &&d.sequence>0&&d.sequence<=m.revision&&d.created_ms>0&&d.source_role.as_ref().is_some_and(|r|role(r,true))
+                    &&d.target_role.as_ref().is_some_and(|r|role(r,false)&&d.source_role.as_ref().is_some_and(|s|s.project_generation==r.project_generation))),
+        };
+        let end=offset.checked_add(row_count as u32);
+        if v.scope.as_ref()!=Some(&scope)||v.selection!=selection as i32||v.offset!=offset||offset>v.total
+            ||(offset==v.total&&v.total!=0)||row_count>limit as usize||!main_valid
+            ||(selection==CoordinatorPageKind::Checklist&&(!v.delegations.is_empty()||v.total>256))
+            ||(selection==CoordinatorPageKind::Delegations&&(!v.checklist.is_empty()||v.total>4096))
+            ||end.is_none_or(|n|n>v.total||v.next_offset!=(n<v.total).then_some(n)||(n<v.total&&row_count!=limit as usize)){
+            return self.unexpected()
+        }
+        Ok(v)
+    }
+    pub fn read_coordinator_history(&mut self,scope:ResearchProgressScope,conversation_id:String,expected_main_revision:u64,
+        cursor:Option<CoordinatorHistoryCursor>,limit:u32)->Result<CoordinatorHistoryPage>{
+        ensure!(self.capabilities().research_coordinator_history&&(1..=8).contains(&limit)&&expected_main_revision>0,"Coordinator history unavailable or invalid");
+        let session=self.progress_session()?;
+        let reply=self.request(Method::ReadCoordinatorHistory(ReadCoordinatorHistory{progress_session:session,scope:Some(scope.clone()),
+            conversation_id:conversation_id.clone(),expected_main_revision,cursor:cursor.clone(),limit}))?;
+        let Reply::CoordinatorHistoryPage(v)=reply else{return self.unexpected()};
+        let valid_id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==s);
+        let origin_human=CoordinatorHistoryOrigin::Human as i32;
+        let origin_assistant=CoordinatorHistoryOrigin::Assistant as i32;
+        let mut position=cursor.unwrap_or(CoordinatorHistoryCursor{turn_index:0,origin:origin_human,byte_offset:0});
+        let availability=ResearchArchiveAvailability::try_from(v.availability);
+        if v.scope.as_ref()!=Some(&scope)||v.conversation_id!=conversation_id||v.main_revision!=expected_main_revision
+            ||!valid_id(&conversation_id)||v.total_turns>1024||v.chunks.len()>limit as usize
+            ||availability.is_err()||availability.as_ref().is_ok_and(|a|*a==ResearchArchiveAvailability::Unspecified){
+            return self.unexpected()
+        }
+        if !matches!(availability,Ok(ResearchArchiveAvailability::Available)){
+            if v.total_turns!=0||!v.chunks.is_empty()||v.next.is_some(){return self.unexpected();}
+            return Ok(v)
+        }
+        let mut previous:Option<&CoordinatorHistoryChunk>=None;
+        for row in &v.chunks{
+            let human=row.origin==origin_human;
+            if row.turn_index!=position.turn_index||row.origin!=position.origin||row.byte_offset!=position.byte_offset||
+                row.turn_index>=v.total_turns||!valid_id(&row.session_epoch)||row.turn==0||row.project_generation==0||row.project_generation>scope.project_generation||
+                row.started_ms==0||row.profile_name.trim().is_empty()||row.profile_name.len()>256||row.text.len()>8192||
+                (!row.message_complete&&row.text.is_empty())||row.outcome.is_some()!=row.ended_ms.is_some()||
+                row.outcome.is_some_and(|n|ResearchTurnOutcome::try_from(n).is_err()||n==ResearchTurnOutcome::Unspecified as i32)||
+                (!human&&row.origin!=origin_assistant)||(!human&&row.outcome.is_none())||
+                (human&&(row.source_truncated||row.telemetry.is_some()))||
+                row.telemetry.as_ref().is_some_and(|t|row.byte_offset!=0||!valid_id(&t.receipt_id)||t.statistics.is_none())||
+                previous.is_some_and(|p|p.turn_index==row.turn_index&&(p.session_epoch!=row.session_epoch||p.turn!=row.turn||p.project_generation!=row.project_generation)){
+                return self.unexpected()
+            }
+            if !row.message_complete{
+                let Some(end)=position.byte_offset.checked_add(row.text.len() as u32)else{return self.unexpected()};
+                position.byte_offset=end;
+            }else if human&&row.outcome.is_some(){
+                position.origin=origin_assistant;position.byte_offset=0;
+            }else{position.turn_index+=1;position.origin=origin_human;position.byte_offset=0;}
+            previous=Some(row);
+        }
+        if position.turn_index>v.total_turns||v.next!=(position.turn_index<v.total_turns).then_some(position)
+            ||v.next.is_some()&&v.chunks.len()!=limit as usize{return self.unexpected()}
+        Ok(v)
+    }
+    pub fn read_task_history(&mut self,scope:ResearchProgressScope,task_id:String,attempt_id:String,expected_claim_revision:u64,
+        cursor:Option<CoordinatorHistoryCursor>,limit:u32)->Result<TaskHistoryPage>{
+        ensure!(self.capabilities().research_task_history&&(1..=8).contains(&limit)&&expected_claim_revision>0,"Task history unavailable or invalid");
+        let session=self.progress_session()?;
+        let reply=self.request(Method::ReadTaskHistory(ReadTaskHistory{progress_session:session,scope:Some(scope.clone()),task_id:task_id.clone(),
+            attempt_id:attempt_id.clone(),expected_claim_revision,cursor:cursor.clone(),limit}))?;
+        let Reply::TaskHistoryPage(v)=reply else{return self.unexpected()};
+        let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==s);
+        let human=CoordinatorHistoryOrigin::Human as i32;let assistant=CoordinatorHistoryOrigin::Assistant as i32;
+        let mut pos=cursor.unwrap_or(CoordinatorHistoryCursor{turn_index:0,origin:human,byte_offset:0});
+        let availability=ResearchArchiveAvailability::try_from(v.availability);
+        if v.scope.as_ref()!=Some(&scope)||v.task_id!=task_id||v.attempt_id!=attempt_id||v.claim_revision!=expected_claim_revision
+            ||!id(&task_id)||!id(&attempt_id)||v.total_turns>1024||v.chunks.len()>limit as usize
+            ||availability.is_err()||availability.as_ref().is_ok_and(|a|*a==ResearchArchiveAvailability::Unspecified){return self.unexpected()}
+        if !matches!(availability,Ok(ResearchArchiveAvailability::Available)){
+            if v.session_epoch.is_some()||v.total_turns!=0||!v.chunks.is_empty()||v.next.is_some(){return self.unexpected()}
+            return Ok(v)
+        }
+        let Some(epoch)=v.session_epoch.as_ref().filter(|s|id(s))else{return self.unexpected()};
+        if v.total_turns==0||v.chunks.is_empty(){return self.unexpected()}
+        let mut previous:Option<&CoordinatorHistoryChunk>=None;
+        for row in &v.chunks{
+            let is_human=row.origin==human;
+            if row.turn_index!=pos.turn_index||row.origin!=pos.origin||row.byte_offset!=pos.byte_offset||row.turn_index>=v.total_turns
+                ||&row.session_epoch!=epoch||row.turn==0||row.project_generation==0||row.project_generation>scope.project_generation
+                ||row.started_ms==0||row.ended_ms.is_none_or(|end|end<row.started_ms)||row.outcome.is_none_or(|n|ResearchTurnOutcome::try_from(n).is_err()||n==ResearchTurnOutcome::Unspecified as i32)
+                ||row.profile_name.trim().is_empty()||row.profile_name.len()>256||row.text.len()>8192||(!row.message_complete&&row.text.is_empty())
+                ||(!is_human&&row.origin!=assistant)||(is_human&&(row.source_truncated||row.telemetry.is_some()))
+                ||(!is_human&&row.byte_offset==0&&row.telemetry.is_none())||row.telemetry.as_ref().is_some_and(|t|row.byte_offset!=0||!id(&t.receipt_id)||t.statistics.is_none())
+                ||previous.is_some_and(|p|p.turn_index==row.turn_index&&(p.turn!=row.turn||p.project_generation!=row.project_generation||p.profile_name!=row.profile_name)){
+                return self.unexpected()
+            }
+            if !row.message_complete{let Some(end)=pos.byte_offset.checked_add(row.text.len() as u32)else{return self.unexpected()};pos.byte_offset=end;}
+            else if is_human{pos.origin=assistant;pos.byte_offset=0;}
+            else{pos.turn_index+=1;pos.origin=human;pos.byte_offset=0;}
+            previous=Some(row);
+        }
+        if pos.turn_index>v.total_turns||v.next!=(pos.turn_index<v.total_turns).then_some(pos)||v.next.is_some()&&v.chunks.len()!=limit as usize{return self.unexpected()}
+        Ok(v)
+    }
     pub fn release_research_progress(&mut self,scope:ResearchProgressScope)->Result<()>{
         let session=self.progress_session()?;
         match self.request(Method::ReleaseResearchProgress(ReleaseResearchProgress{progress_session:session,scope:Some(scope)}))?{
@@ -360,6 +579,28 @@ impl Client {
             _ => self.unexpected(),
         }
     }
+    pub fn list_agent_settings_profiles(&mut self)->Result<AgentSettingsProfiles>{
+        let caps=self.capabilities();
+        ensure!(caps.agent_settings_owner,"Owner settings session not enabled");
+        let session=caps.agent_settings_session.clone();
+        let can_review=caps.agent_role_review;
+        match self.request(Method::ListAgentSettingsProfiles(ListAgentSettingsProfiles{settings_session:session.clone()}))?{
+            Reply::AgentSettingsProfiles(rows) if valid_agent_settings_view(&rows,&session,can_review)=>Ok(rows),
+            _=>self.unexpected(),
+        }
+    }
+    pub fn change_agent_settings_role(&mut self,request:ChangeAgentSettingsRole)->Result<AgentSettingsRoleResult>{
+        let caps=self.capabilities();
+        ensure!(caps.agent_role_review&&request.settings_session==caps.agent_settings_session,"Native owner role review unavailable");
+        let session=request.settings_session.clone();
+        let expected=request.clone();
+        match self.request(Method::ChangeAgentSettingsRole(request))?{
+            Reply::AgentSettingsRoleResult(result) if result.snapshot.as_ref().is_none_or(|s|
+                valid_agent_settings_view(s,&session,true)&&(!result.applied||s.profiles.iter().any(|p|
+                    p.id==expected.profile_id&&expected.expected_profile_revision.checked_add(1)==Some(p.revision)&&p.roles.contains(&expected.role)==expected.enabled)))=>Ok(result),
+            _=>self.unexpected(),
+        }
+    }
     fn unexpected<T>(&mut self) -> Result<T> {
         self.stop();
         bail!("Unexpected typed application response")
@@ -387,6 +628,7 @@ impl Client {
         );
         self.next_id += 1;
         let initializing = matches!(method, Method::Initialize(_));
+        let role_request=match &method{Method::ChangeAgentSettingsRole(request)=>Some(request.clone()),_=>None};
         let request = Frame {
             direction: Some(Direction::ApplicationRequest(ApplicationRequest {
                 request_id: id,
@@ -400,6 +642,7 @@ impl Client {
             .context("Application RPC writer unavailable")?;
         let start = Instant::now();
         let mut reverse_seen = false;
+        let mut role_approved=None;
         loop {
             ensure!(
                 !self.abort.0.load(Ordering::Acquire),
@@ -420,10 +663,11 @@ impl Client {
             match frame.direction {
                 Some(Direction::HostRequest(reverse)) => {
                     ensure!(
-                        !reverse_seen && reverse.request_id == 1,
+                        !reverse_seen && self.last_reverse_id.checked_add(1)==Some(reverse.request_id),
                         "Unexpected reverse Host RPC ID"
                     );
                     reverse_seen = true;
+                    self.last_reverse_id=reverse.request_id;
                     let result = match reverse.method {
                         Some(HostMethod::PreviewCapability(p))
                             if initializing && self.host.capabilities().preview_capability =>
@@ -439,6 +683,15 @@ impl Client {
                                 )),
                             }
                         }
+                        Some(HostMethod::ReviewAgentSettingsRole(review)) if self.caps.as_ref().is_some_and(|c|c.agent_role_review)
+                            &&role_request.as_ref()==review.requested.as_ref()&&role_request.is_some()
+                            &&review.requested.as_ref().is_some_and(|r|r.enabled!=review.old_enabled)
+                            &&uuid::Uuid::parse_str(&review.review_id).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==review.review_id)
+                            &&!review.profile_name.trim().is_empty()&&review.profile_name.len()<=256&&!review.profile_name.chars().any(char::is_control)=>{
+                            let approved=self.host.review_agent_settings_role(&review);
+                            role_approved=Some(approved);
+                            HostReply::AgentSettingsRoleDecision(AgentSettingsRoleDecision{review_id:review.review_id,requested:review.requested,approved})
+                        }
                         _ => HostReply::Error(RpcError::new(
                             -32601,
                             "Host operation unsupported in protocol v1",
@@ -448,6 +701,7 @@ impl Client {
                         !self.abort.0.load(Ordering::Acquire),
                         "Application RPC session canceled"
                     );
+                    ensure!(start.elapsed()<self.timeout,"Application RPC deadline exceeded during native review");
                     self.writer
                         .as_ref()
                         .context("Application RPC writer closed")?
@@ -466,6 +720,10 @@ impl Client {
                     );
                     return match response.result {
                         Some(Reply::Error(e)) => Err(e.into()),
+                        Some(Reply::AgentSettingsRoleResult(result)) if role_request.is_some()=>{
+                            ensure!(role_approved.is_some()&&(!result.applied||role_approved==Some(true)),"Role result without exact native review");
+                            Ok(Reply::AgentSettingsRoleResult(result))
+                        },
                         Some(result) => Ok(result),
                         None => Err(anyhow::anyhow!("Missing application RPC result")),
                     };

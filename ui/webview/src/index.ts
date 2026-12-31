@@ -2,12 +2,16 @@
 // typed host snapshot and handles all intents with runtime authority checks.
 import {ResearchView} from './research-view.js';
 import type {CommandEnvelope} from './contracts.js';
-declare global {interface Window {acquireVsCodeApi?:()=>{postMessage(value:CommandEnvelope|{type:'research.ready';version:1}):void}}}
+import {TaskCardDetailClient} from './task-card-client.js';
+import type {TaskCardDetailRequest} from './task-card-details.js';
+type MainSelection={version:1;type:'research.coordinator.select';projectId:string;viewRevision:number;conversationId:string;mainRevision:string};
+declare global {interface Window {acquireVsCodeApi?:()=>{postMessage(value:CommandEnvelope|TaskCardDetailRequest|MainSelection|{type:'research.ready';version:1}):void}}}
 const root=document.getElementById('workspace');
 const bridge=window.acquireVsCodeApi?.();
 if(root&&bridge){
-  const view=new ResearchView(root,{send:intent=>bridge.postMessage(intent)});
-  window.addEventListener('message',event=>{view.applyHostMessage(event.data)});
+  const details=new TaskCardDetailClient(request=>bridge.postMessage(request));
+  const view=new ResearchView(root,{send:intent=>bridge.postMessage(intent)},undefined,details.load,(projectId,viewRevision,conversationId,mainRevision)=>bridge.postMessage({version:1,type:'research.coordinator.select',projectId,viewRevision,conversationId,mainRevision}));
+  window.addEventListener('message',event=>{if(details.receive(event.data))return;const raw=event.data;if(raw?.version===1&&raw.type==='research.coordinator.offer'&&Object.keys(raw).length===3)view.offerCoordinator(raw.snapshot);else if(raw?.version===1&&raw.type==='research.coordinator.snapshot'&&Object.keys(raw).every(k=>['version','type','snapshot','history'].includes(k)))view.applyCoordinatorSnapshot(raw.snapshot,raw.history);else if(raw?.version===1&&raw.type==='research.task-history.snapshot'&&Object.keys(raw).length===3)view.applyTaskHistory(raw.history);else view.applyHostMessage(raw)});
   bridge.postMessage({version:1,type:'research.ready'});
 }
 export {ResearchView};

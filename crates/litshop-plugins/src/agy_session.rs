@@ -2,13 +2,20 @@
 //! custom-tools capability, a permission grant, or a model turn.
 use serde_json::Value;
 
+/// Exact advertised AGY-specific append carrier for session/new only.
+pub(crate) fn append_advertised(caps:&Value)->bool {
+    caps.pointer("/_meta/antigravity/systemPrompt/append").and_then(Value::as_bool)==Some(true)
+}
+/// Read-only new-session capability, not proof that instructions have been
+/// accepted, that load/resume accepts the carrier, or that tools are granted.
+pub(crate) fn supports_new_session_instructions(caps:&Value)->bool {
+    caps.pointer("/sessionCapabilities/systemPrompt").is_some_and(Value::is_object)
+        || append_advertised(caps)
+}
 pub(crate) fn append_on_new(caps: &Value, reviewed: Option<&str>, params: &mut Value) -> bool {
     let Some(prompt) = reviewed else { return false };
     if params.get("systemPrompt").is_some()
-        || caps
-            .pointer("/_meta/antigravity/systemPrompt/append")
-            .and_then(Value::as_bool)
-            != Some(true)
+        || !append_advertised(caps)
     {
         return false;
     }
@@ -26,6 +33,7 @@ mod tests {
         // Observed from the unmodified Google Linux 1.6.2 binary, ACP v1.
         let caps = json!({"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true},"autoReview":true,"turnUsage":true}},"mcpCapabilities":{"http":true}});
         let mut params = json!({"cwd":"/scratch","mcpServers":[],"_meta":{"unrelated":{"v":1}}});
+        assert!(supports_new_session_instructions(&caps));
         assert!(append_on_new(&caps, Some("研究规范"), &mut params));
         assert_eq!(
             params,
@@ -44,6 +52,7 @@ mod tests {
             json!({"_meta":{"antigravity":{"systemPrompt":{"append":"true"}}}}),
         ];
         for caps in cases {
+            assert!(!supports_new_session_instructions(&caps));
             let baseline = json!({"mcpServers":[]});
             let mut p = baseline.clone();
             assert!(!append_on_new(&caps, Some("private"), &mut p));
@@ -58,6 +67,8 @@ mod tests {
         let mut p = base.clone();
         assert!(!append_on_new(&caps, Some("abc"), &mut p));
         assert_eq!(p, base);
+        assert!(supports_new_session_instructions(&json!({"sessionCapabilities":{"systemPrompt":{}}})));
+        assert!(!supports_new_session_instructions(&json!({"sessionCapabilities":{"systemPrompt":true}})));
         let mut p = json!({});
         assert!(!append_on_new(&caps, None, &mut p));
         assert_eq!(p, json!({}));

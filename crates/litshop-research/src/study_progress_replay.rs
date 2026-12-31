@@ -25,6 +25,12 @@ pub(crate) struct ProgressCapture {
     pub stamp:(u64,String),
     pub attempts:Vec<ProgressAttempt>,
     pub delegations:BTreeMap<String,RecordedDelegation>,
+    pub events:Vec<ProgressEvent>,
+    pub events_discarded_through:u64,
+    /// Actual current source revision for each task with a stored summary.
+    pub summary_source_revisions:BTreeMap<String,u64>,
+    pub coordinator:Option<CoordinatorProgress>,
+    pub coordinator_actors:Vec<CoordinatorActor>,
 }
 impl StudyScheduleBinding {
     pub(super) fn read_only_connection(&self)->Result<Connection>{
@@ -42,11 +48,17 @@ impl StudyScheduleBinding {
         let tx=connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut attempts=BTreeMap::<String,ProgressAttempt>::new();
         let mut delegations=BTreeMap::new();
+        let mut events=progress_events::EventCapture::default();
+        let mut coordinator_actors=Vec::new();
         let (projection,head)=load_projection_observing(&tx,|action,seq,time|{
             // All events have already passed the same canonical transition
             // validation and hash-chain checks. Capture only bounded metadata,
             // not prompts, output, owner inbox, or arbitrary event payloads.
+            events.observe(action,seq,time)?;
             match action{
+                Action::Coordinator{operation:coordinator::CoordinatorEvent::Activate{actor,..}}=>{
+                    if coordinator_actors.len()<=1024{coordinator_actors.push(actor.clone());}
+                }
                 Action::Delegate{id,spec,parent_run,..}=>{
                     let parent=spec.parent_id.clone().context("Delegation parent unavailable")?;
                     ensure!(delegations.insert(id.clone(),RecordedDelegation{
@@ -58,7 +70,7 @@ impl StudyScheduleBinding {
                         claim_revision:seq,claimed_ms:time,started_ms:None,ended_ms:None,status:TaskStatus::Claimed,agent:None
                     }).is_none(),"Duplicate attempt provenance");
                 }
-                Action::Running{id,run,agent}=>{
+                Action::Running{id,run,agent,..}=>{
                     let attempt=attempts.get_mut(run).context("Attempt claim unavailable")?;
                     ensure!(&attempt.task_id==id&&attempt.status==TaskStatus::Claimed,"Attempt start differs from claim");
                     attempt.started_ms=Some(time);attempt.status=TaskStatus::Running;attempt.agent=agent.clone();
@@ -77,7 +89,10 @@ impl StudyScheduleBinding {
         self.current()?;
         let mut attempts=attempts.into_values().collect::<Vec<_>>();
         attempts.sort_unstable_by_key(|a|std::cmp::Reverse(a.claim_revision));
-        Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations})
+        let (events,events_discarded_through)=events.finish();
+        let summary_source_revisions=projection.tasks.iter().filter_map(|(id,record)|
+            record.summary.as_ref().map(|_|(id.clone(),record.summary_source_revision))).collect();
+        Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator:projection.coordinator.main.clone(),coordinator_actors})
     }
     /// Lightweight publication fence against a newer committed journal head.
     /// The actual frozen rows were verified by capture_progress. A changed

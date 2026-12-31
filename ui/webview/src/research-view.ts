@@ -1,4 +1,8 @@
-import {decodeHostMessage,formatTokens,formatBalance,toolbarStatistics,progressLabels,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts} from './contracts.js';
+import {decodeHostMessage,taskDisplayTitle,formatTokens,formatBalance,progressLabels,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type CommandEnvelope,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts,type ObservedExecution} from './contracts.js';
+import {decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapshot,type TaskHistorySnapshot} from './coordinator-history-presentation.js';
+import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from './coordinator-presentation.js';
+import {ArtifactTabPanel,validateArtifactDocument} from './artifact-tab-panel.js';
+import {TaskCardHover,type TaskCardDetailLoader} from './task-card-hover.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string):HTMLElementTagNameMap[K]=>{
   const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;
 };
@@ -12,53 +16,188 @@ const fullTime=(ms:number)=>new Date(ms).toLocaleString('zh-CN',{hour12:false});
 const time=(ms?:number)=>ms===undefined||ms>8.64e15?'—':new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(ms);
 const duration=(ms?:number)=>ms===undefined?'—':ms>=3_600_000?Math.floor(ms/3_600_000)+'h '+Math.floor(ms/60_000%60)+'m':Math.floor(ms/60_000)+'m '+Math.floor(ms/1000%60).toString().padStart(2,'0')+'s';
 const formatDecimal=(v:number)=>v.toFixed(2);
+// Only an actual loaded checklist contributes to the current item; a host's
+// exact count may cover paged-out rows and therefore takes precedence.
+export function deriveTodoDisclosure(s:Pick<ResearchSnapshot,'progress'|'todos'>,exactCounts?:ProgressCounts){
+  const counts=exactCounts??s.progress?.todoCounts??{done:s.todos.filter(t=>t.status==='done').length,total:s.todos.filter(t=>t.status!=='invalidated').length};
+  const complete=counts.total>0&&counts.done===counts.total;
+  const current=s.todos.find(t=>t.status==='running')??s.todos.find(t=>t.status==='pending')??s.todos.filter(t=>t.status==='done').at(-1);
+  return {counts,complete,visible:counts.total>0||s.todos.length>0,currentTitle:complete?'进度全部完成':current?.title,showEdge:counts.total>0&&counts.done!==counts.total};
+}
+export function messagePresentation(kind:ResearchSnapshot['messages'][number]['kind']){
+  return kind==='user'?'message human':kind==='api_result'?'message api-result':kind==='coordinator_input'?'message agent task-instruction':'message agent';
+}
+export function observedUsageLabels(execution:ObservedExecution|undefined){
+ if(!execution)return {values:[] as string[],coverage:undefined};
+ const x=execution,values=[x.inputTotal===undefined?(x.read===undefined?undefined:'读取 '+formatTokens(x.read)):'输入 '+formatTokens(x.inputTotal),x.write===undefined?undefined:'输出 '+formatTokens(x.write),x.cacheHitPercent===undefined?undefined:'缓存 '+x.cacheHitPercent.toFixed(2)+'%',x.observedWallRpm===undefined?undefined:'RPM '+formatTokens(x.observedWallRpm),x.averageWallTps===undefined?undefined:'TPS '+formatTokens(x.averageWallTps)].filter((v):v is string=>v!==undefined);
+ return {values,coverage:'实际累计观测：关联物理轮 '+x.linkedPhysicalTurns+' / 归档开始 '+x.archivedPhysicalStarts+'，尝试 '+x.recordedAttempts+' / '+x.startedAttempts+'；未报告数据不计入'};
+}
+/** Portable display-only references. A clipboard value is untrusted and is
+ * never an execution/selection grant. Only exact durable projected scope is
+ * copied; no prompt content, local paths, or credentials. */
+export type TaskReference={version:1;kind:'task';projectId:string;projectGeneration:string;taskId:string;taskRevision:string;title:string;role?:Role;summary?:string;status:TaskState}|{version:1;kind:'coordinator';projectId:string;projectGeneration:string;conversationId:string;mainRevision:string;title:string;role:'coordinator';summary?:string};
+type HeaderSnapshot=Pick<ResearchSnapshot,'projectId'|'taskId'|'taskTitle'|'role'|'stats'|'progress'|'summary'|'todos'|'status'>;
+const headerUuid=(v:unknown):v is string=>typeof v==='string'&&v!=='00000000-0000-0000-0000-000000000000'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v);
+const headerDecimal=(v:unknown):v is string=>typeof v==='string'&&/^[1-9][0-9]{0,19}$/.test(v)&&BigInt(v)<=18446744073709551615n;
+export function taskReference(s:Omit<HeaderSnapshot,'status'>&{status?:TaskState},coordinator?:CoordinatorSnapshot):TaskReference|undefined {
+  if(coordinator?.main){const m=coordinator.main;if(s.projectId!==coordinator.projectId||s.taskId!==m.conversationId||!headerUuid(coordinator.projectId)||!headerUuid(m.conversationId)||coordinator.projectId===m.conversationId||!headerDecimal(coordinator.generation)||!headerDecimal(m.revision))return;
+    return {version:1,kind:'coordinator',projectId:coordinator.projectId,projectGeneration:coordinator.generation,conversationId:m.conversationId,mainRevision:m.revision,title:m.title??m.name,role:'coordinator',...(m.summary?{summary:m.summary}:{})}}
+  const p=s.progress;if(p?.selection!=='task'||!headerUuid(s.projectId)||!headerUuid(s.taskId)||s.projectId===s.taskId||!headerDecimal(p.projectGeneration)||!headerDecimal(p.taskRevision)||!s.status)return;
+  const summary=p.committedSummary,role=p.actualAgent?.role??s.role??p.assignedRole?.role;
+  return {version:1,kind:'task',projectId:s.projectId,projectGeneration:p.projectGeneration,taskId:s.taskId,taskRevision:p.taskRevision,title:taskDisplayTitle(s.taskTitle,summary),...(role?{role}:{}),...(summary?.legacyText===false&&Array.from(summary.overview).length<=128?{summary:summary.overview}:{}),status:s.status};
+}
+export const TASK_REFERENCE_MIME='application/vnd.litshop.task-ref+json';
+export function taskReferenceText(ref:TaskReference):string {
+  const bytes=new TextEncoder().encode(JSON.stringify(ref));let binary='';for(const byte of bytes)binary+=String.fromCharCode(byte);
+  return 'litshop-task-ref:v1:'+btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+/** Clipboard writes only requested by the user. A native consumer must still
+ * validate and resolve the reference; this workbench has no resolver RPC. */
+export async function copyTaskReference(ref:TaskReference,clipboard:Clipboard):Promise<void>{
+ const text=taskReferenceText(ref),mime='web '+TASK_REFERENCE_MIME;
+ if(typeof ClipboardItem!=='undefined'&&typeof ClipboardItem.supports==='function'&&ClipboardItem.supports(mime)&&typeof clipboard.write==='function'){
+  try{await clipboard.write([new ClipboardItem({'text/plain':new Blob([text],{type:'text/plain'}),[mime]:new Blob([JSON.stringify(ref)],{type:TASK_REFERENCE_MIME})})]);return}catch{/* Some hosts forbid custom formats; retain portable text. */}
+ }
+ await clipboard.writeText(text);
+}
+type HeaderMetric={label:string;value:string};
+export function taskHeaderMetrics(s:Pick<ResearchSnapshot,'stats'|'progress'>,history?:CoordinatorHistorySnapshot|TaskHistorySnapshot){
+ const metrics:HeaderMetric[]=[],usage:string[]=[];let coverage:string|undefined;
+ const elapsed=(n:number)=>n<1000?n+'ms':duration(n);
+ const add=(label:string,value:number|undefined,format:(n:number)=>string=String,compact=false)=>{if(value!==undefined){const v=format(value);metrics.push({label,value:v});if(compact)usage.push(label+' '+v)}};
+ const p=s.progress,execution=p?.execution,stats=s.stats;
+ if(execution){
+  const u=observedUsageLabels(execution);usage.push(...u.values);coverage=u.coverage;
+  add(execution.inputTotal===undefined?'读取':'输入',execution.inputTotal??execution.read,formatTokens);add('输出',execution.write,formatTokens);add('读缓存',execution.readCache,formatTokens);add('写缓存',execution.writeCache,formatTokens);add('缓存命中率',execution.cacheHitPercent,n=>n.toFixed(2)+'%');add('RPM',execution.observedWallRpm,formatTokens);add('平均 TPS',execution.averageWallTps,formatTokens);add('最高 TPS',execution.peakReportedTps,formatTokens);
+  add('已链接记录轮次',execution.linkedPhysicalTurns);add('模型调用（观测）',execution.observedModelCalls);add('工具轮次（观测）',execution.toolRounds);add('工具调用（观测）',execution.distinctObservedToolCalls);add('已链接历时',execution.linkedWallMs,elapsed);
+ }else if(stats){
+  add('读取',stats.read,formatTokens,true);add('输出',stats.write,formatTokens,true);add('读缓存',stats.readCache,formatTokens);add('写缓存',stats.writeCache,formatTokens);add('缓存',stats.cacheHitPercent,n=>n.toFixed(2)+'%',true);add('RPM',stats.rpm,formatTokens,true);add('平均 TPS',stats.averageTps,formatTokens);add('最高 TPS',stats.peakTps,formatTokens);add('工具轮次',stats.rounds);add('工具调用',stats.toolCalls);
+  if(stats.balance){const v=formatBalance(stats.balance.amount,stats.balance.currency);if(v!==undefined){metrics.push({label:'余额',value:v});usage.push(v)}}
+ }else if(history?.availability==='available'&&history.turns.length){
+  const turns=history.turns;
+  const sum=(get:(turn:typeof turns[number])=>number|undefined)=>{const x=turns.map(get).filter((v):v is number=>v!==undefined);if(!x.length)return undefined;const n=x.reduce((a,b)=>a+b,0);return Number.isSafeInteger(n)?n:undefined};
+  coverage='实际已加载 '+turns.length+' / '+history.totalTurns+' 记录轮次；仅合计已报告的数值，缺失未计入';
+  // Input total and raw read have different semantics. Never merge them.
+  add('输入',sum(t=>t.metrics?.inputTotal),formatTokens,true);add('读取',sum(t=>t.metrics?.read),formatTokens,false);add('输出',sum(t=>t.metrics?.write),formatTokens,true);add('读缓存',sum(t=>t.metrics?.readCache),formatTokens);add('写缓存',sum(t=>t.metrics?.writeCache),formatTokens);add('模型调用（观测）',sum(t=>t.metrics?.observedModelCalls));
+  add('记录轮次',turns.length,String,usage.length===0);add('已读结束轮次历时',sum(t=>t.endedMs===undefined?undefined:t.endedMs-t.startedMs),elapsed);
+ }
+ add('开始',p?.times?.startedMs,fullTime);add('结束',p?.times?.endedMs,fullTime);add('失效',p?.times?.invalidatedMs,fullTime);
+ if(p?.effectiveWork?.measuredMs!==undefined)add('工作',p.effectiveWork.measuredMs,n=>elapsed(n)+(p.effectiveWork?.coverage==='partial'?'（部分）':''));
+ const first=metrics[0];if(!usage.length&&first)usage.push(first.label+' '+first.value);
+ return {metrics,usage,coverage};
+}
+// The footer has a stable shape even before a provider is attached, but
+// an unavailable capability never becomes a writable control or a zero.
+export function composerStatistics(stats:Statistics|undefined,execution:ObservedExecution|undefined,history:CoordinatorHistorySnapshot|undefined,locale:'zh-CN'|'en-US'='zh-CN'){
+  const en=locale==='en-US',recorded=!stats&&(execution!==undefined||history?.availability==='available');
+  const rounds=stats?.rounds??(!stats?(execution?.linkedPhysicalTurns?execution.linkedPhysicalTurns:history?.availability==='available'&&!history.hasMore?history.totalTurns:undefined):undefined);
+  const tools=stats?.toolCalls??(!stats?execution?.distinctObservedToolCalls:undefined);
+  const speed=stats?.currentTps;
+  const text=(recorded?(en?'Recorded turns ':'记录轮次 '):(en?'Turns ':'轮次 '))+(rounds??'—')+' · '+(en?'Tools ':'工具 ')+(tools??'—')+' · '+(en?'Speed ':'速度 ')+(speed===undefined?'—':formatDecimal(speed))+' TPS';
+  return {text,detail:recorded?(en?'Archived physical turns and distinct observed tool calls; not live totals':'归档物理轮次与已观测的不重复工具调用；非实时总量'):(en?'Live provider counters; — means not reported':'实时会话统计；— 表示未报告')};
+}
+export function recordedHistoryAvailabilityLabel(availability:CoordinatorHistorySnapshot['availability']|undefined):string|undefined{
+ return availability==='missing'?'记录缺失':availability==='unavailable'?'记录不可用':undefined;
+}
 export class ResearchView {
   private snapshot?:ResearchSnapshot;
-  private overlay?:'progress'|'task';
+  private coordinator?:CoordinatorSnapshot;
+  private coordinatorHistory?:CoordinatorHistorySnapshot;
+  private taskHistory?:TaskHistorySnapshot;
+  private offeredCoordinator?:CoordinatorSnapshot;
+  private documentPanel?:ArtifactTabPanel;
+  private overlay?:'progress';
+  private headerExpanded=true;
+  private headerStatsExpanded=false;
+  private activeTab:'work'|'activity'='work';
   private panel?:'policy'|'usage'|'agent'|'model'|'thinking'|'queue'|'context'|'quota'|'balance';
   private drafts=new Map<string,string>();
   private request=0;
   private pendingSubmissions=new Map<string,{requestId:string;text:string}>();
-  constructor(private readonly root:HTMLElement,private readonly host:ResearchHost,private readonly iconBase=new URL('icons/',import.meta.url)){}
+  private cardDetails?:TaskCardHover;
+  constructor(private readonly root:HTMLElement,private readonly host:ResearchHost,private readonly iconBase=new URL('icons/',import.meta.url),loadDetails?:TaskCardDetailLoader,private readonly selectMain?:(projectId:string,viewRevision:number,conversationId:string,mainRevision:string)=>void){if(loadDetails)this.cardDetails=new TaskCardHover(root.ownerDocument,loadDetails,()=>this.snapshot?.locale??'zh-CN')}
   applyHostMessage(raw:unknown):boolean {
     const m=decodeHostMessage(raw);if(!m)return false;
-    if(m.type==='research.clear'){this.snapshot=undefined;this.overlay=undefined;this.panel=undefined;this.root.replaceChildren();return true}
+    if(m.type==='research.clear'){this.cardDetails?.invalidate();this.documentPanel?.clear();this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.offeredCoordinator=undefined;this.snapshot=undefined;this.overlay=undefined;this.panel=undefined;this.headerStatsExpanded=false;this.root.replaceChildren();return true}
     const old=this.snapshot,s=m.snapshot;
     if(old&&old.projectId===s.projectId&&old.taskId===s.taskId&&s.revision<=old.revision)return false;
-    if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId){this.overlay=undefined;this.panel=undefined}
+    this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.offeredCoordinator=undefined;
+    if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId){this.overlay=undefined;this.panel=undefined;this.headerExpanded=true;this.headerStatsExpanded=false;this.activeTab='work'}
     const key=this.key(s),pending=this.pendingSubmissions.get(key);
     if(pending&&s.submissionResult?.requestId===pending.requestId){
       if(s.submissionResult.accepted&&this.drafts.get(key)===pending.text)this.drafts.delete(key);
       this.pendingSubmissions.delete(key);
     }
-    this.snapshot=s;this.render();return true;
+    if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId||old.revision!==s.revision||old.progress?.projectGeneration!==s.progress?.projectGeneration)this.cardDetails?.invalidate();this.snapshot=s;this.documentPanel?.retain(s);this.render();return true;
   }
-  private key(s=this.snapshot){return s?s.projectId+'/'+s.taskId:''}
+  applyTaskHistory(value:unknown):boolean{
+    const history=decodeTaskHistory(value),s=this.snapshot,p=s?.progress;
+    if(!history||!s||p?.selection!=='task'||history.projectId!==s.projectId||history.generation!==p.projectGeneration||history.viewRevision!==s.revision||history.taskId!==s.taskId||history.attemptId!==p.lastAttemptId||!p.attempts?.some(a=>a.id===history.attemptId))return false;
+    this.taskHistory=history;this.render();return true;
+  }
+  offerCoordinator(value:unknown):boolean{
+    const next=decodeCoordinatorSnapshot(value),snapshot=this.snapshot;if(!next?.main||!snapshot||snapshot.progress?.selection!=='project'||next.projectId!==snapshot.projectId||next.viewRevision!==snapshot.revision||snapshot.progress.projectGeneration!==next.generation)return false;
+    this.offeredCoordinator=next;this.activeTab='activity';this.render();return true;
+  }
+  applyCoordinatorSnapshot(value:unknown,historyValue?:unknown):boolean{
+    const next=decodeCoordinatorSnapshot(value);if(!next?.main)return false;const history=historyValue===undefined?undefined:decodeCoordinatorHistory(historyValue);
+    if(historyValue!==undefined&&(!history||history.projectId!==next.projectId||history.generation!==next.generation||history.viewRevision!==next.viewRevision||history.conversationId!==next.main.conversationId||history.mainRevision!==next.main.revision))return false;
+    if(!this.coordinator||this.coordinator.main?.conversationId!==next.main.conversationId){this.overlay=undefined;this.panel=undefined;this.headerExpanded=true;this.headerStatsExpanded=false;this.activeTab='work'}
+    this.cardDetails?.invalidate();this.snapshot=undefined;this.documentPanel?.clear();this.coordinator=next;this.coordinatorHistory=history;this.taskHistory=undefined;this.render();return true;
+  }
+  // Native artifact owners can publish a bounded, verified document through
+  // this separately scoped seam. The ordinary read-only HTTP adapter never
+  // calls it and has no document capability or sandboxed renderer.
+  async applyArtifactDocument(value:unknown):Promise<boolean>{
+    const snapshot=this.snapshot;if(!snapshot)return false;const doc=await validateArtifactDocument(snapshot,value);
+    if(!doc||this.snapshot!==snapshot)return false;
+    this.documentPanel??=new ArtifactTabPanel(()=>this.render(),this.iconBase);
+    return this.documentPanel.show(doc,snapshot);
+  }
+  private key(s:Pick<ResearchSnapshot,'projectId'|'taskId'>|undefined=this.snapshot){return s?s.projectId+'/'+s.taskId:''}
   private intent(command:Command,beforeSend?:(id:string)=>void){const s=this.snapshot;if(!s)return;
     const requestId='webview-'+(++this.request);beforeSend?.(requestId);
     this.host.send({version:1,type:'research.intent',projectId:s.projectId,taskId:s.taskId,expectedRevision:s.revision,requestId,command});
   }
+  /** A host that definitively did not dispatch this exact draft can release
+   * its local pending marker. Never use this for an uncertain transport. */
+  rejectUnsent(intent:CommandEnvelope):boolean{
+    const s=this.snapshot;if(!s||intent.command.kind!=='submit'||intent.projectId!==s.projectId||intent.taskId!==s.taskId)return false;
+    const key=this.key(s),pending=this.pendingSubmissions.get(key);
+    if(!pending||pending.requestId!==intent.requestId||pending.text!==intent.command.text)return false;
+    this.pendingSubmissions.delete(key);this.render();return true;
+  }
   private glyph(name:string){const img=el('img','glyph');img.alt='';img.setAttribute('aria-hidden','true');img.src=new URL(name+'.svg',this.iconBase).href;return img}
   private iconButton(name:string,label:string,action:()=>void,disabled=false){const b=button('','iconbtn',action);b.title=label;b.setAttribute('aria-label',label);b.disabled=disabled;b.append(this.glyph(name));return b}
   private toggle(panel:typeof this.panel){this.panel=this.panel===panel?undefined:panel;this.render()}
-  private switchOverlay(overlay:typeof this.overlay){this.overlay=this.overlay===overlay?undefined:overlay;this.render()}
+  private switchOverlay(overlay:typeof this.overlay){this.overlay=this.overlay===overlay?undefined:overlay;this.headerStatsExpanded=false;this.render()}
   private ring(used:number,total:number,mini=true){const r=el('span',mini?'ring mini-ring':'ring');r.style.setProperty('--used',Math.max(0,Math.min(100,total?used/total*100:0))+'%');return r}
-  private todoOverlay(s:ResearchSnapshot,inline=false){
+  private todoCounts(s:Pick<ResearchSnapshot,'progress'|'todos'>):ProgressCounts {
+    return deriveTodoDisclosure(s).counts;
+  }
+  private progressEdge(counts:ProgressCounts){
+    if(counts.total<=0||counts.done===counts.total)return undefined;
+    const edge=el('div','task-progress-edge');edge.setAttribute('aria-hidden','true');const fill=el('span');fill.style.width=Math.max(0,Math.min(100,100*counts.done/counts.total))+'%';edge.append(fill);return edge;
+  }
+  private todoOverlay(s:Pick<ResearchSnapshot,'progress'|'todos'|'locale'>,inline=false,exactCounts?:ProgressCounts){
     const box=el('div',inline?'todo-content progress-inline':'todo-content progress-overlay');box.setAttribute('role','region');box.setAttribute('aria-label','研究进度');
-    const table=el('table','progress-table');const head=el('thead');const tr=el('tr');
-    const l=progressLabels(s.locale);for(const h of [l.item,l.start,l.end,...(s.progress?[l.invalidated,l.elapsed,l.work]:[l.duration]),l.turns,l.tools])tr.append(el('th','',h));head.append(tr);table.append(head);
-    const body=el('tbody');
+    const p=s.progress;
+    if(p?.selection==='task'){
+      const group=el('div','todo-record-summary');
+      const fields=[p.times?.startedMs===undefined?undefined:'开始 '+fullTime(p.times.startedMs),p.times?.endedMs===undefined?undefined:'结束 '+fullTime(p.times.endedMs),p.effectiveWork?.measuredMs===undefined?undefined:'工作 '+this.workText(p.effectiveWork),p.execution?.linkedWallMs===undefined?undefined:'已链接历时 '+duration(p.execution.linkedWallMs),p.execution?.linkedPhysicalTurns===undefined?undefined:'记录轮次 '+p.execution.linkedPhysicalTurns,p.execution?.toolRounds===undefined?undefined:'工具轮次 '+p.execution.toolRounds,p.execution?.distinctObservedToolCalls===undefined?undefined:'工具调用 '+p.execution.distinctObservedToolCalls].filter(Boolean);
+      if(fields.length){group.append(el('span','todo-time',fields.join(' · ')));box.append(group)}
+    }
+    const list=el('div','todo-record-list');list.setAttribute('role','list');
     for(const item of s.todos){
-      const row=el('tr','todo-'+item.status);const title=el('td');const label=el('span','progress-label');
+      const row=el('div','todo-record todo-'+item.status);row.setAttribute('role','listitem');const heading=el('div','todo-record-head');const label=el('span','progress-label');
       if(item.status==='done')label.append(this.glyph('check'));else label.append(el('span','todo-dot '+(item.status==='pending'?'waiting':'')));
-      label.append(el('span','progress-text',item.title));label.title=stateLabels[item.status];title.append(label);
-      if(item.reason)title.append(el('small','invalid-reason',item.reason));row.append(title);
-      const vals=[time(item.startMs),time(item.endMs),...(s.progress?[time(item.invalidatedMs),duration(item.elapsedMs),this.workText(item.effectiveWork)]:[duration(item.elapsedMs)]),item.rounds?.toString()??'—',item.toolCalls?.toString()??'—'];
-      vals.forEach((v,i)=>{const cell=el('td','active-time',v);const timestamp=i===0?item.startMs:i===1?item.endMs:s.progress&&i===2?item.invalidatedMs:undefined;if(timestamp!==undefined)cell.title=fullTime(timestamp);row.append(cell)});body.append(row);
-    }table.append(body);box.append(table);if(s.progress?.hasMoreTodos)box.append(el('small','projection-more','仅显示已加载事项'));return box;
+      label.append(el('span','progress-text',item.title));heading.append(label,el('span','todo-state',stateLabels[item.status]));row.append(heading);
+      const vals=[item.startMs===undefined?undefined:'开始 '+time(item.startMs),item.endMs===undefined?undefined:'结束 '+time(item.endMs),item.invalidatedMs===undefined?undefined:'失效 '+time(item.invalidatedMs),item.elapsedMs===undefined?undefined:'历时 '+duration(item.elapsedMs),item.effectiveWork?.measuredMs===undefined?undefined:'工作 '+this.workText(item.effectiveWork),item.rounds===undefined?undefined:'轮次 '+item.rounds,item.toolCalls===undefined?undefined:'工具 '+item.toolCalls].filter(Boolean);
+      if(vals.length)row.append(el('span','todo-time',vals.join(' · ')));if(item.reason)row.append(el('span','invalid-reason',item.reason));list.append(row);
+    }box.append(list);if(s.progress?.hasMoreTodos)box.append(el('small','projection-more','仅显示已加载事项'));const edge=this.progressEdge(exactCounts??this.todoCounts(s));if(edge&&!inline)box.append(edge);return box;
   }
   private workText(work?:EffectiveWork){return work?.measuredMs===undefined?'—':duration(work.measuredMs)+(work.coverage==='partial'?'（部分）':'')}
-  private countLabel(counts:ProgressCounts){const cap=el('span','projection-count');cap.append(this.ring(counts.done,counts.total),el('span','',counts.done+'/'+counts.total));return cap}
+  private countLabel(counts:ProgressCounts){const cap=el('span','projection-count');cap.append(el('span','',counts.done+'/'+counts.total));return cap}
   private appendMetric(where:HTMLElement,label:string,value:string|undefined){if(value!==undefined){const row=el('span','projection-metric');row.append(el('span','projection-label',label),el('span','',value));where.append(row)}}
   private taskMeta(status:TaskState,times?:ProgressTimes,agent?:ActualAgent,work?:EffectiveWork,resultUsable?:boolean){
     const box=el('div','projection-meta');box.append(el('span','projection-status status-'+status,taskStates[status]));
@@ -82,27 +221,30 @@ export class ResearchView {
   private progressView(s:ResearchSnapshot){
     const p=s.progress!;const section=el('section','recorded-progress');section.setAttribute('aria-label','研究记录');
     if(p.selection==='project'){
+      const offer=this.offeredCoordinator,main=offer?.main;if(main&&offer&&this.selectMain){
+        const row=el('div','projection-record'),entry=button('','task-text-trigger',()=>this.selectMain?.(offer.projectId,offer.viewRevision,main.conversationId,main.revision));entry.append(this.glyph('agent-coordinator'),el('span','',main.title??main.name));row.append(entry,this.countLabel(main.todoCounts));if(main.summary)row.append(el('div','summary-overview',main.summary));section.append(row);
+      }
       const overall=el('div','projection-section-title');overall.append(el('span','','研究进度'),this.countLabel(p.taskCounts));section.append(overall);
       const tasks=p.tasks??[];const byId=new Map(tasks.map(t=>[t.id,t]));const ancestors=(task:ProgressTaskRow)=>{const seen=new Set([task.id]);let depth=0,id=task.parentId;while(id&&byId.has(id)&&!seen.has(id)&&depth<16){seen.add(id);depth++;id=byId.get(id)?.parentId}return depth};
       const tree=el('div','projection-task-tree');tree.setAttribute('role','list');const emitted=new Set<string>();
       const emit=(task:ProgressTaskRow)=>{if(emitted.has(task.id))return;emitted.add(task.id);const row=el('div','projection-record');row.setAttribute('role','listitem');row.style.paddingInlineStart=Math.min(ancestors(task)*16,64)+'px';
-       const heading=el('div','projection-section-title');heading.append(p.canSelectTask?button(task.title,'task-text-trigger',()=>this.intent({kind:'select_task',taskId:task.id})):el('span','',task.title),this.countLabel(task.todoCounts));row.append(heading,this.taskMeta(task.status,task.times,task.actualAgent,task.effectiveWork,task.resultUsable));
-       if(task.blockedBy?.length){const labels=task.blockedBy.map(id=>byId.get(id)?.title??id);row.append(el('small','projection-label','等待 '+labels.join('，')))}const t=this.turnMeta(task.latestTurn);if(t)row.append(t);tree.append(row);for(const child of tasks.filter(t=>t.parentId===task.id))emit(child)};
+       const heading=el('div','projection-section-title'),taskLabel=p.canSelectTask?button(taskDisplayTitle(task.title,task.committedSummary),'task-text-trigger',()=>this.intent({kind:'select_task',taskId:task.id})):el('span','',taskDisplayTitle(task.title,task.committedSummary));heading.append(taskLabel,this.countLabel(task.todoCounts));row.append(heading,this.taskMeta(task.status,task.times,task.actualAgent,task.effectiveWork,task.resultUsable));if(this.cardDetails&&p.projectGeneration)this.cardDetails.bind(taskLabel,()=>{const current=this.snapshot,cp=current?.progress,detailTask=cp?.tasks?.find(t=>t.id===task.id);if(!current||current.taskId!==current.projectId||cp?.selection!=='project'||!cp.projectGeneration||!detailTask)return;return {projectId:current.projectId,generation:cp.projectGeneration,revision:current.revision,taskId:detailTask.id,...(detailTask.taskRevision?{taskRevision:detailTask.taskRevision}:{})}},()=>task.title);
+       if(task.blockedBy?.length){const labels=task.blockedBy.map(id=>byId.get(id)?.title).filter(Boolean);row.append(el('small','projection-label','等待 '+labels.join('，')))}const t=this.turnMeta(task.latestTurn);if(t)row.append(t);tree.append(row);for(const child of tasks.filter(t=>t.parentId===task.id))emit(child)};
       for(const task of tasks)if(!task.parentId||!byId.has(task.parentId))emit(task);for(const task of tasks)emit(task);section.append(tree);if(p.hasMoreTasks)section.append(el('small','projection-more','仅显示已加载任务'));
     }else section.append(this.taskMeta(s.status,p.times,p.actualAgent,p.effectiveWork));
     const todo=el('div','projection-section-title');todo.append(el('span','',progressLabels(s.locale).table),this.countLabel(p.todoCounts));section.append(todo);if(s.todos.length)section.append(this.todoOverlay(s,true));
     if(!s.todos.length&&p.hasMoreTodos)section.append(el('small','projection-more','事项未加载'));
     if(p.selection==='task'){
       const top=this.turnMeta(p.latestTurn);if(top)section.append(top);
-      if(p.attempts?.length){section.append(el('div','projection-section-title','尝试记录'));for(const attempt of p.attempts){const row=el('div','projection-record');row.append(el('small','projection-label',attempt.id),this.taskMeta(attempt.status,attempt.times,attempt.actualAgent,attempt.effectiveWork));const turn=this.turnMeta(attempt.latestTurn);if(turn&&attempt.latestTurn?.attemptId!==p.latestTurn?.attemptId)row.append(turn);section.append(row)}}
+      if(p.attempts?.length){section.append(el('div','projection-section-title','尝试记录'));for(const attempt of p.attempts){const row=el('div','projection-record');row.append(this.taskMeta(attempt.status,attempt.times,attempt.actualAgent,attempt.effectiveWork));const turn=this.turnMeta(attempt.latestTurn);if(turn&&attempt.latestTurn?.attemptId!==p.latestTurn?.attemptId)row.append(turn);section.append(row)}}
       if(p.hasMoreAttempts)section.append(el('small','projection-more','仅显示已加载尝试'));
     }const artifacts=this.artifacts(s);if(artifacts)section.append(artifacts);return section;
   }
-  private taskOverlay(s:ResearchSnapshot){const box=el('div','task-detail');const meta=el('div','task-detail-meta');meta.append(el('b','',s.taskId),el('span','',s.status));if(s.stats?.rounds!==undefined)meta.append(el('span','','轮次 '+s.stats.rounds));if(s.stats?.toolCalls!==undefined)meta.append(el('span','','工具 '+s.stats.toolCalls));box.append(meta,el('div','task-fulltext',s.taskPrompt??s.taskTitle));return box}
-  private choiceControl(field:'agent'|'model'|'thinking',group:ChoiceGroup,iconName:string,label:string){
-    const b=button('','meta-control menu-trigger',()=>this.toggle(field));b.title=label;b.setAttribute('aria-label',label);b.setAttribute('aria-expanded',String(this.panel===field));const current=group.choices.find(c=>c.id===group.currentId);
-    b.append(el('span','wide-value',current?.label??label));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));b.append(narrow);
-    const wrap=el('div','dropdown up');wrap.append(b);if(this.panel===field){const menu=el('div','popup');menu.setAttribute('role','menu');for(const c of group.choices)menu.append(button(c.label,'ghost',()=>{this.panel=undefined;this.intent({kind:'choose',field,id:c.id});this.render()}));wrap.append(menu)}return wrap;
+  private choiceControl(field:'agent'|'model'|'thinking',group:ChoiceGroup|undefined,iconName:string,label:string,isCurrent:()=>boolean){
+    const enabled=isCurrent()&&group?.selectable!==false&&!!group?.choices.length,current=group?.choices.find(c=>c.id===group.currentId);
+    const b=button('','meta-control menu-trigger',()=>{if(enabled&&isCurrent())this.toggle(field)});b.disabled=!enabled;b.dataset.field=field;b.title=label+'：'+(current?.label??(enabled?'未选':'不可用'));b.setAttribute('aria-label',label);b.setAttribute('aria-expanded',String(enabled&&this.panel===field));
+    b.append(el('span','wide-value',current?.label??label+' —'));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));b.append(narrow);
+    const wrap=el('div','dropdown up');wrap.append(b);if(enabled&&this.panel===field){const menu=el('div','popup');menu.setAttribute('role','menu');for(const c of group!.choices)menu.append(button(c.label,'ghost',()=>{if(!isCurrent())return;this.panel=undefined;this.intent({kind:'choose',field,id:c.id});this.render()}));wrap.append(menu)}return wrap;
   }
   private usagePanel(stats:Statistics){
     const wrap=el('div','popup usage-panel align-right');const breakdown=el('dl');const usage=el('dl');
@@ -117,7 +259,7 @@ export class ResearchView {
     row(usage,'工具轮次',stats.rounds,v=>String(v));row(usage,'工具调用',stats.toolCalls,v=>String(v));row(usage,'RPM',stats.rpm,formatDecimal);row(usage,'缓存命中率',stats.cacheHitPercent,v=>v.toFixed(2)+'%');
     if(usage.childElementCount){if(stats.context)wrap.append(el('hr'));wrap.append(usage)}return wrap;
   }
-  private policyPanel(s:ResearchSnapshot){
+  private policyPanel(s:Pick<ResearchSnapshot,'policy'>){
     const p=s.policy;if(!p)return undefined;const pop=el('div','popup policy-panel');pop.setAttribute('role','group');pop.setAttribute('aria-label','项目授权');
     const mode=el('div','policy-modes');
     for(const m of p.allowedModes){const b=button(modeLabels[m],'flat',()=>this.intent({kind:'set_mode',mode:m}));b.setAttribute('aria-pressed',String(m===p.mode));mode.append(b)}
@@ -143,80 +285,139 @@ export class ResearchView {
     if(!s.artifacts?.length)return undefined;
     const list=el('div','artifact-receipts');list.setAttribute('aria-label','成果');for(const artifact of s.artifacts)list.append(this.artifactRow(s,artifact));return list;
   }
-  private miniUsage(kind:'quota'|'balance',value:string,iconName:string,label:string){
-    const wrap=el('div','dropdown up');const trigger=button('','meta-control quota-control menu-trigger',()=>this.toggle(kind));
-    trigger.title=label+' '+value;trigger.setAttribute('aria-label',trigger.title);trigger.setAttribute('aria-expanded',String(this.panel===kind));
-    trigger.append(el('span','wide-value',value));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));trigger.append(narrow);wrap.append(trigger);
-    if(this.panel===kind){const pop=el('div','popup align-right mini-usage',label+' '+value);wrap.append(pop)}return wrap;
+  private miniUsage(kind:'quota'|'balance',value:string|undefined,iconName:string,label:string,unreported:string){
+    const wrap=el('div','dropdown up');const trigger=button('','meta-control quota-control menu-trigger',()=>{if(value!==undefined)this.toggle(kind)});trigger.disabled=value===undefined;
+    trigger.title=label+' '+(value??'未报告');trigger.setAttribute('aria-label',trigger.title);trigger.setAttribute('aria-expanded',String(value!==undefined&&this.panel===kind));
+    trigger.append(el('span','wide-value',value??unreported));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));trigger.append(narrow);wrap.append(trigger);
+    if(value!==undefined&&this.panel===kind){const pop=el('div','popup align-right mini-usage',label+' '+value);wrap.append(pop)}return wrap;
   }
-  private composer(s:ResearchSnapshot){
+  private composer(s:Omit<ResearchSnapshot,'status'>){
+    const live=()=>this.snapshot===s&&(!s.progress||s.progress.transcriptAvailable);
+    const enabled=live(),policy=enabled?s.policy:undefined;
     const shell=el('div','composer-shell');const authority=el('div','composer-authority');
-    if(s.policy){
-      const drop=el('div','dropdown up');const b=button('','meta-control menu-trigger',()=>this.toggle('policy'));b.title='项目权限';b.setAttribute('aria-label',modeLabels[s.policy.mode]);b.setAttribute('aria-expanded',String(this.panel==='policy'));
-      const shield=el('span','policy-shield');shield.append(this.glyph('shield'));const chevron=el('span','policy-chevron');chevron.append(this.glyph('chevron-down'));b.append(shield,el('span','wide-value',modeLabels[s.policy.mode]),chevron);drop.append(b);if(this.panel==='policy'){const p=this.policyPanel(s);if(p)drop.append(p)}authority.append(drop);shell.append(authority);
-    }
+    const drop=el('div','dropdown up');const b=button('','meta-control menu-trigger',()=>{if(policy&&live())this.toggle('policy')});b.disabled=!policy;b.title='项目权限';b.setAttribute('aria-label',policy?modeLabels[policy.mode]:'项目权限：不可用');b.setAttribute('aria-expanded',String(!!policy&&this.panel==='policy'));
+    const shield=el('span','narrow-value policy-shield');shield.append(this.glyph('shield'));b.append(el('span','wide-value',policy?modeLabels[policy.mode]:'授权 —'),shield);drop.append(b);if(policy&&this.panel==='policy'){const p=this.policyPanel(s);if(p)drop.append(p)}authority.append(drop);shell.append(authority);
     const comp=el('div','composer');const key=this.key(s);
-    if(s.attachments.length){const attachments=el('div','attachments');for(const file of s.attachments){const chip=el('div','chip');const name=el('span','artifact-relative',file.relativePath);name.title=file.relativePath;chip.append(name,this.iconButton('close','移除附件',()=>this.intent({kind:'remove_attachment',file})));attachments.append(chip)}comp.append(attachments)}
-    if(s.contexts?.length){const chips=el('div','context-chips');for(const context of s.contexts){const chip=el('div','chip');chip.append(el('span','',context.label),this.iconButton('close','移除上下文',()=>this.intent({kind:'remove_context',id:context.id})));chips.append(chip)}comp.append(chips)}
-    const input=el('textarea');input.value=this.drafts.get(key)??'';input.rows=3;input.maxLength=65536;input.placeholder='输入消息';input.setAttribute('aria-label','研究输入');
-    const resize=()=>{input.style.height='auto';input.style.height=Math.min(144,Math.max(72,input.scrollHeight))+'px'};
+    if(s.attachments.length){const attachments=el('div','attachments');for(const file of s.attachments){const chip=el('div','chip');const name=el('span','artifact-relative',file.relativePath);name.title=file.relativePath;chip.append(name,this.iconButton('close','移除附件',()=>{if(live())this.intent({kind:'remove_attachment',file})},!enabled));attachments.append(chip)}comp.append(attachments)}
+    if(s.contexts?.length){const chips=el('div','context-chips');for(const context of s.contexts){const chip=el('div','chip');chip.append(el('span','',context.label),this.iconButton('close','移除上下文',()=>{if(live())this.intent({kind:'remove_context',id:context.id})},!enabled));chips.append(chip)}comp.append(chips)}
+    const input=el('textarea');input.value=enabled?(this.drafts.get(key)??''):'';input.rows=3;input.maxLength=65536;input.placeholder='输入消息';input.readOnly=!enabled;input.setAttribute('aria-label','研究输入');
+    // 3 actual 24px lines + 6px vertical padding, up to six lines.
+    const resize=()=>{input.style.height='auto';input.style.height=Math.min(150,Math.max(78,input.scrollHeight))+'px'};
     const actions=el('div','composer-input-actions');
-    if(s.contextChoices?.length||s.canAttach)actions.append(el('div','composer-hint',s.contextChoices?.length?(s.canAttach?'输入 @ 添加上下文，添加文件或图片':'输入 @ 添加上下文'):'添加文件或图片'));
-    actions.append(el('span','spacer'));
-    const submit=(when?:'next_turn'|'after_completion')=>{const text=input.value;if(!text.trim()||this.pendingSubmissions.has(key)||(!when&&!s.canSend)||(when&&!s.queueModes.includes(when)))return;
+    const contextEnabled=enabled&&!!s.contextChoices?.length,contextDrop=el('div','dropdown up');const at=this.iconButton('at-sign','添加上下文',()=>{if(contextEnabled&&live())this.toggle('context')},!contextEnabled);at.setAttribute('aria-expanded',String(contextEnabled&&this.panel==='context'));contextDrop.append(at);
+    if(contextEnabled&&this.panel==='context'){const menu=el('div','popup');menu.setAttribute('role','menu');for(const choice of s.contextChoices!){const option=button(choice.label,'ghost',()=>{if(!live())return;this.panel=undefined;this.intent({kind:'add_context',id:choice.id});this.render()});option.setAttribute('role','menuitem');menu.append(option)}contextDrop.append(menu)}actions.append(contextDrop);
+    actions.append(this.iconButton('add','添加附件',()=>{if(live()&&s.canAttach)this.intent({kind:'pick_attachment'})},!enabled||!s.canAttach));
+    actions.append(el('span','composer-hint',!enabled?'只读':s.canSend?'Ctrl+Enter 发送':''),el('span','spacer'));
+    const submit=(when?:'next_turn'|'after_completion')=>{const text=input.value;if(!live()||!text.trim()||this.pendingSubmissions.has(key)||(!when&&!s.canSend)||(when&&!s.queueModes.includes(when)))return;
       this.drafts.set(key,text);this.panel=undefined;
       this.intent({kind:'submit',text,...(when?{when}:{})},requestId=>this.pendingSubmissions.set(key,{requestId,text}));send.disabled=!s.canStop;if(queueWrap)queueWrap.hidden=true;
     };
     let queueWrap:HTMLDivElement|undefined;
-    if(s.queueModes.length){
+    if(enabled&&s.queueModes.length){
       queueWrap=el('div','dropdown up');queueWrap.hidden=!input.value.trim()||this.pendingSubmissions.has(key);
-      const q=this.iconButton('list','排队',()=>this.toggle('queue'));q.setAttribute('aria-expanded',String(this.panel==='queue'));queueWrap.append(q);
+      const q=this.iconButton('list','排队',()=>{if(live())this.toggle('queue')});q.setAttribute('aria-expanded',String(this.panel==='queue'));queueWrap.append(q);
       if(this.panel==='queue'){const menu=el('div','popup align-right');menu.setAttribute('role','menu');for(const mode of s.queueModes){const item=button(mode==='next_turn'?'下一轮发送':'完成后发送','ghost',()=>submit(mode));item.setAttribute('role','menuitem');menu.append(item)}queueWrap.append(menu)}actions.append(queueWrap);
     }
-    if(s.canVoice&&s.voiceActive)actions.append(el('span','voice-status recording','录音中'));
-    if(s.canVoice)actions.append(this.iconButton(s.voiceActive?'stop':'mic',s.voiceActive?'停止录音':'语音输入',()=>this.intent({kind:'voice_input'})));
-    const send=this.iconButton(s.canStop?'stop':'send',s.canStop?'暂停':'发送',()=>s.canStop?this.intent({kind:'stop'}):submit(),s.canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key)));actions.append(send);
-    input.disabled=!s.canSend&&!s.canStop&&s.queueModes.length===0;
-    input.oninput=()=>{this.drafts.set(key,input.value);resize();send.disabled=s.canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key));if(queueWrap)queueWrap.hidden=!input.value.trim()||this.pendingSubmissions.has(key);
-      if(s.contextChoices?.length&&input.value.endsWith('@')&&this.panel!=='context'){this.panel='context';this.render()}
+    if(enabled&&s.canVoice&&s.voiceActive)actions.append(el('span','voice-status recording','录音中'));
+    actions.append(this.iconButton(s.voiceActive&&enabled?'stop':'mic',s.voiceActive&&enabled?'停止录音':'语音输入',()=>{if(live()&&s.canVoice)this.intent({kind:'voice_input'})},!enabled||!s.canVoice));
+    const canStop=enabled&&s.canStop;
+    const send=this.iconButton(canStop?'stop':'send',canStop?'暂停':'发送',()=>{if(live()){if(canStop)this.intent({kind:'stop'});else submit()}},!enabled||(!canStop&&(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key))));actions.append(send);
+    input.oninput=()=>{if(!live())return;this.drafts.set(key,input.value);resize();send.disabled=canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key));if(queueWrap)queueWrap.hidden=!input.value.trim()||this.pendingSubmissions.has(key);
+      if(contextEnabled&&input.value.endsWith('@')&&this.panel!=='context'){this.panel='context';this.render()}
     };
-    input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&s.canSend){e.preventDefault();submit()}if(e.key==='Escape'&&this.panel){this.panel=undefined;this.render()}};
+    input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&live()&&s.canSend){e.preventDefault();submit()}if(e.key==='Escape'&&this.panel){this.panel=undefined;this.render()}};
     comp.append(input,actions);shell.append(comp);
-    const bar=el('div','composer-toolbar');
-    if(s.contextChoices?.length){
-      const drop=el('div','dropdown up');const at=this.iconButton('at-sign','添加上下文',()=>this.toggle('context'));at.setAttribute('aria-expanded',String(this.panel==='context'));drop.append(at);
-      if(this.panel==='context'){const menu=el('div','popup');menu.setAttribute('role','menu');for(const choice of s.contextChoices){const option=button(choice.label,'ghost',()=>{this.panel=undefined;this.intent({kind:'add_context',id:choice.id});this.render()});option.setAttribute('role','menuitem');menu.append(option)}drop.append(menu)}bar.append(drop)
-    }
-    if(s.canAttach)bar.append(this.iconButton('add','添加附件',()=>this.intent({kind:'pick_attachment'})));
-    if(s.agents)bar.append(this.choiceControl('agent',s.agents,'agent','Agent'));if(s.models)bar.append(this.choiceControl('model',s.models,'agent','模型'));if(s.thinking)bar.append(this.choiceControl('thinking',s.thinking,'settings','思考'));
-    bar.append(el('span','spacer'));
-    if(s.stats){const stat=s.stats;const summary=toolbarStatistics(stat,s.locale);if(summary){const info=el('span','toolbar-stats',summary);info.title=summary;bar.append(info)}
-      bar.append(el('span','spacer'));const right=el('div','toolbar-right');
-      if(stat.quotaRemainingPercent!==undefined)right.append(this.miniUsage('quota',Math.round(stat.quotaRemainingPercent)+'%','clock','剩余额度'));
-      if(stat.balance){const balance=formatBalance(stat.balance.amount,stat.balance.currency);if(balance!==undefined)right.append(this.miniUsage('balance',balance,'document','余额'))}
-      if(stat.context||stat.read!==undefined||stat.write!==undefined||stat.readCache!==undefined||stat.writeCache!==undefined||stat.rounds!==undefined||stat.toolCalls!==undefined||stat.averageTps!==undefined||stat.peakTps!==undefined||stat.rpm!==undefined||stat.cacheHitPercent!==undefined){
-        const usage=button('','meta-control ring-button',()=>this.toggle('usage'));usage.title='上下文和统计';usage.setAttribute('aria-label','上下文和统计');usage.setAttribute('aria-expanded',String(this.panel==='usage'));usage.append(stat.context?this.ring(stat.context.used,stat.context.size,false):this.glyph('info'));const wrap=el('div','dropdown up');wrap.append(usage);if(this.panel==='usage')wrap.append(this.usagePanel(stat));right.append(wrap)
-      }bar.append(right)
-    }
+    const bar=el('div','composer-toolbar'),left=el('div','toolbar-left');
+    left.append(this.choiceControl('agent',enabled?s.agents:undefined,'agent','Agent',live),this.choiceControl('model',enabled?s.models:undefined,'document','模型',live),this.choiceControl('thinking',enabled?s.thinking:undefined,'settings','思考',live));bar.append(left);
+    const stat=enabled?s.stats:undefined,summary=composerStatistics(stat,s.progress?.execution,this.coordinatorHistory,s.locale);
+    const info=el('span','toolbar-stats',summary.text);info.title=summary.text+'；'+summary.detail;info.setAttribute('aria-description',summary.detail);bar.append(info);
+    const right=el('div','toolbar-right');
+    const quota=stat?.quotaRemainingPercent;
+    right.append(this.miniUsage('quota',quota!==undefined&&quota<=100?Math.round(quota)+'%':undefined,'clock','剩余额度','—%'));
+    right.append(this.miniUsage('balance',stat?.balance?formatBalance(stat.balance.amount,stat.balance.currency):undefined,'document','余额','—'));
+    const known=!!stat&&(!!stat.context||Object.entries(stat).some(([k,v])=>v!==undefined&&!['balance','quotaRemainingPercent'].includes(k)));
+    const usage=button('','meta-control ring-button',()=>{if(known)this.toggle('usage')});usage.disabled=!known;usage.title=stat?.context?'上下文和统计':'上下文：未报告';usage.setAttribute('aria-label',usage.title);usage.setAttribute('aria-expanded',String(known&&this.panel==='usage'));usage.append(stat?.context?this.ring(stat.context.used,stat.context.size,false):el('span','context-unknown'));const usageWrap=el('div','dropdown up');usageWrap.append(usage);if(stat&&known&&this.panel==='usage')usageWrap.append(this.usagePanel(stat));right.append(usageWrap);bar.append(right);
     shell.append(bar);requestAnimationFrame(resize);return shell;
   }
+  private taskHeader(s:Omit<HeaderSnapshot,'status'>&{status?:TaskState},exactCounts?:ProgressCounts,recordedSummary?:string,main?:CoordinatorSnapshot){
+    const head=el('div','task-head');
+    const toolbar=el('div','task-header-tools');toolbar.setAttribute('role','toolbar');toolbar.setAttribute('aria-label','任务操作');
+    const collapse=this.iconButton(this.headerExpanded?'chevron-down':'chevron-right',this.headerExpanded?'折叠摘要':'展开摘要',()=>{this.headerExpanded=!this.headerExpanded;this.render()});collapse.setAttribute('aria-expanded',String(this.headerExpanded));
+    const reference=taskReference(s,main),clipboard=head.ownerDocument.defaultView?.navigator.clipboard;
+    const copy=this.iconButton('copy',reference&&clipboard?'复制任务引用':'复制任务引用（无可用范围或剪贴板）',()=>{if(reference&&clipboard)void copyTaskReference(reference,clipboard).then(()=>notifyCopy('已复制任务引用'),()=>notifyCopy('复制失败：剪贴板不可用'))},!reference||!clipboard);
+    const feedback=el('span','task-header-feedback');feedback.setAttribute('role','status');feedback.hidden=true;
+    const notifyCopy=(message:string)=>{feedback.textContent=message;feedback.hidden=false;setTimeout(()=>{feedback.hidden=true},2200)};
+    // The current host has neither a successful compaction/reassembly
+    // capability nor a reviewed task invalidation/delete route. These icons
+    // retain the intended toolbar geometry but never emit a write intent.
+    const reassemble=this.iconButton('refresh','压缩后可重组提示词（当前主机未提供此能力）',()=>{},true);
+    const remove=this.iconButton('trash','删除任务（当前主机未提供审查操作）',()=>{},true);
+    toolbar.append(collapse,copy,reassemble,remove,el('span','spacer'));
+    const observed=taskHeaderMetrics(s,main?this.coordinatorHistory:this.taskHistory);
+    const stat=button('','task-header-stat-button',()=>{this.headerStatsExpanded=!this.headerStatsExpanded;this.overlay=undefined;this.render()});
+    stat.disabled=!observed.metrics.length;stat.title=observed.coverage??(stat.disabled?'暂无实际统计':'查看实际统计');stat.setAttribute('aria-label','查看实际统计');stat.setAttribute('aria-expanded',String(this.headerStatsExpanded&&observed.metrics.length>0));stat.append(this.glyph('chart'));
+    if(observed.usage.length)stat.append(el('span','task-header-usage',observed.usage.join('  ')));
+    toolbar.append(stat);head.append(toolbar,feedback);
+    if(this.headerStatsExpanded&&observed.metrics.length){
+      const detail=el('div','task-header-statistics');detail.setAttribute('role','region');detail.setAttribute('aria-label','实际统计');
+      const heading=el('div','task-header-stat-heading');heading.append(el('span','','实际统计'),this.iconButton('close','关闭统计',()=>{this.headerStatsExpanded=false;this.render()}));detail.append(heading);
+      if(observed.coverage)detail.append(el('small','task-header-coverage',observed.coverage));
+      const list=el('dl');for(const metric of observed.metrics)list.append(el('dt','',metric.label),el('dd','',metric.value));detail.append(list);head.append(detail);
+      detail.onkeydown=(e)=>{if(e.key==='Escape'){this.headerStatsExpanded=false;this.render()}};
+    }
+    const title=el('div','task-title');const role=s.progress?.actualAgent?.role??s.role??s.progress?.assignedRole?.role;if(role){const g=this.glyph('agent-'+role);g.title=roleNames[role]+(!s.progress?.actualAgent?.role&&!s.role&&s.progress?.assignedRole?'（已分派）':'');title.append(g)}
+    const display=taskDisplayTitle(s.taskTitle,s.progress?.committedSummary);const titleText=el('span','task-title-text',display);if(display!==s.taskTitle){title.dataset.authored='原始任务：'+s.taskTitle;titleText.setAttribute('aria-description','原始任务：'+s.taskTitle)}title.append(titleText);head.append(title);
+    const overview=recordedSummary??s.progress?.committedSummary?.overview??s.summary?.overview;if(this.headerExpanded&&overview){const chars=Array.from(overview),summary=el('div','summary-overview',chars.length>128?chars.slice(0,127).join('')+'…':overview);if(chars.length>128)summary.title=overview;head.append(summary);}
+    const disclosureState=deriveTodoDisclosure(s,exactCounts),counts=disclosureState.counts;
+    if(disclosureState.visible){
+      const completed=disclosureState.complete;
+      const disclosure=el('div','task-progress-disclosure');const todo=button('','task-progress-trigger',()=>this.switchOverlay('progress'));todo.setAttribute('aria-expanded',String(this.overlay==='progress'));todo.setAttribute('aria-label','研究进度');todo.append(this.glyph('list'),el('span','task-progress-count'+(completed?' complete':''),counts.done+'/'+counts.total),el('span','task-progress-current'+(completed?' complete':''),disclosureState.currentTitle??''),el('span','spacer'));
+      if(s.progress?.effectiveWork?.measuredMs!==undefined)todo.append(el('span','task-progress-duration',this.workText(s.progress.effectiveWork)));
+      todo.append(this.glyph('chevron-down'));disclosure.append(todo);const edge=this.progressEdge(counts);if(edge&&this.overlay!=='progress')disclosure.append(edge);head.append(disclosure)
+    }return {head,counts};
+  }
+  private mountRecordedHistory(pane:HTMLElement,conversation:HTMLElement,history:CoordinatorHistorySnapshot|TaskHistorySnapshot,child:boolean){
+    const label=recordedHistoryAvailabilityLabel(history.availability);if(label){conversation.append(el('div','history-availability',label));return}
+    if(history.availability==='available'){
+      const rail=el('div','coordinator-history-rail');rail.setAttribute('aria-label','执行轨迹');
+      for(const turn of history.turns){
+        const instruction=child;const human=el('article',instruction?'message agent task-instruction':'message human');human.dataset.historyTurn=String(turn.index);const humanBody=el('div','message-body');if(instruction){human.classList.add(turn.userText.length<=30?'preset-small':turn.userText.length<=100?'preset-medium':'preset-large');humanBody.append(el('div','task-instruction-caption','任务指令'))}humanBody.append(el('div','message-text',turn.userText));human.append(humanBody);conversation.append(human);
+        if(turn.assistantText!==undefined){const assistant=el('article','message api-result');assistant.append(el('div','message-body',turn.assistantText));if(turn.sourceTruncated)assistant.setAttribute('aria-description','原记录已截断');conversation.append(assistant)}
+        const m=turn.metrics,parts=[turn.profileName,turn.model,fullTime(turn.startedMs),turn.endedMs===undefined?undefined:'结束 '+fullTime(turn.endedMs),turn.endedMs===undefined?undefined:'历时 '+duration(turn.endedMs-turn.startedMs),m?.inputTotal===undefined?(m?.read===undefined?undefined:'读取 '+formatTokens(m.read)):'输入 '+formatTokens(m.inputTotal),m?.write===undefined?undefined:'输出 '+formatTokens(m.write),m?.cacheHitPercent===undefined?undefined:'缓存 '+m.cacheHitPercent.toFixed(2)+'%',m?.rpm===undefined?undefined:'RPM '+formatTokens(m.rpm),m?.observedModelCalls===undefined?undefined:'实际模型调用 '+m.observedModelCalls,turn.sourceTruncated?'原记录已截断':undefined].filter(Boolean);
+        const mark=button('','history-turn-mark',()=>human.scrollIntoView({block:'start',behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'}));mark.setAttribute('aria-label',parts.join(' · '));mark.append(el('span','history-turn-dash'),el('span','history-turn-tip',parts.join(' · ')));rail.append(mark);
+      }
+      if(history.turns.length){pane.classList.add('has-history-rail');pane.append(rail)}if(history.hasMore)conversation.append(el('small','projection-more','仅显示已完整读取的历史记录'));
+    }
+  }
+  private coordinatorRender(c:CoordinatorSnapshot){
+    const main=c.main;if(!main)return;
+    const oldInput=this.root.querySelector('textarea'),focused=document.activeElement===oldInput,caret=focused?oldInput?.selectionStart:undefined,oldScroll=this.root.querySelector('.conversation'),bottom=!oldScroll||oldScroll.scrollHeight-oldScroll.scrollTop-oldScroll.clientHeight<64;
+    const v=el('div','mock-chat research-view');const title=main.title??main.name;
+    const presentation:Omit<ResearchSnapshot,'status'>={projectId:c.projectId,taskId:main.conversationId,revision:c.viewRevision,taskTitle:title,role:'coordinator',todos:main.todos,messages:[],attachments:[],queueModes:[],queue:[],canSend:false,canStop:false,canAttach:false};
+    // The scope is a recorded main conversation, not a child TaskState.
+    // No child status, fake historical message, provider or action is issued.
+    const {head}=this.taskHeader(presentation,main.todoCounts,main.summary,c);v.append(head);
+    const tabs=el('div','research-work-tabs');tabs.setAttribute('role','tablist');for(const [key,label] of [['work','工作'],['activity','活动']] as const){const tab=button(label,'research-work-tab',()=>{this.activeTab=key;this.overlay=undefined;this.headerStatsExpanded=false;this.render()});tab.setAttribute('role','tab');tab.setAttribute('aria-selected',String(this.activeTab===key));tabs.append(tab)}v.append(tabs);
+    const pane=el('div','conversation-pane'),conversation=el('div','conversation');conversation.setAttribute('role','log');
+    if(this.activeTab==='activity'){const entry=el('section','recorded-progress');const phase={reserved:'已保留',active:'已记录活动',closed:'已关闭',interrupted:'已中断'}[main.phase];entry.append(el('span','projection-label',phase));if(main.todos.length)entry.append(this.todoOverlay(presentation,true,main.todoCounts));conversation.append(entry)}
+    if(this.activeTab==='work'&&this.coordinatorHistory)this.mountRecordedHistory(pane,conversation,this.coordinatorHistory,false);
+    pane.prepend(conversation);if(this.overlay==='progress'&&main.todos.length)pane.append(this.todoOverlay(presentation,false,main.todoCounts));v.append(pane,this.composer(presentation));this.root.replaceChildren(v);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(focused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}});
+  }
   private render(){
+    this.cardDetails?.close();if(this.coordinator){this.coordinatorRender(this.coordinator);return}
     const s=this.snapshot;if(!s)return;
     const oldInput=this.root.querySelector('textarea');const wasFocused=document.activeElement===oldInput;
     const caret=wasFocused?oldInput?.selectionStart:undefined;const oldScroll=this.root.querySelector('.conversation');const bottom=!oldScroll||oldScroll.scrollHeight-oldScroll.scrollTop-oldScroll.clientHeight<64;
-    const view=el('div','mock-chat research-view');const head=el('div','task-head');const title=el('div','task-title');if(s.role){const g=this.glyph('agent-'+s.role);g.title=roleNames[s.role];title.append(g)}
-    const task=s.progress&&!s.progress.transcriptAvailable?el('span','task-title-text',s.summary?.title??s.taskTitle):button(s.summary?.title??s.taskTitle,'task-text-trigger',()=>this.switchOverlay('task'));if(task instanceof HTMLButtonElement)task.setAttribute('aria-expanded',String(this.overlay==='task'));title.append(task,el('span','spacer'));
-    if(s.progress?.transcriptAvailable!==false&&s.todos.length){const done=s.todos.filter(t=>t.status==='done').length,total=s.todos.filter(t=>t.status!=='invalidated').length;const todo=button('','ghost',()=>this.switchOverlay('progress'));todo.setAttribute('aria-expanded',String(this.overlay==='progress'));todo.setAttribute('aria-label','研究进度');todo.append(this.ring(done,total),el('span','',done+'/'+total),this.glyph('chevron-down'));title.append(todo)}
-    head.append(title);if(s.summary?.overview)head.append(el('div','summary-overview',s.summary.overview));view.append(head);
+    const view=el('div','mock-chat research-view');const {head,counts}=this.taskHeader(s);view.append(head);
+    if(s.progress){const tabs=el('div','research-work-tabs');tabs.setAttribute('role','tablist');for(const [key,label] of [['work','工作'],['activity','活动']] as const){const tab=button(label,'research-work-tab',()=>{this.activeTab=key;this.overlay=undefined;this.headerStatsExpanded=false;this.render()});tab.setAttribute('role','tab');tab.setAttribute('aria-selected',String(this.activeTab===key));tabs.append(tab)}view.append(tabs)}
     const pane=el('div','conversation-pane');
-    if(s.progress&&!s.progress.transcriptAvailable){const read=el('div','conversation progress-scroll');read.append(this.progressView(s));pane.append(read);view.append(pane);this.root.replaceChildren(view);read.scrollTop=oldScroll?.scrollTop??0;return}
     const conversation=el('div','conversation');conversation.setAttribute('role','log');
-    for(const m of s.messages){const text=el('div','message-text',m.text);const klass=m.kind==='user'||m.kind==='coordinator_input'?'message human':m.kind==='api_result'?'message api-result':'message agent';
+    if(this.activeTab==='activity'&&s.progress)conversation.append(this.progressView(s));else for(const m of s.messages){const text=el('div','message-text',m.text);const klass=messagePresentation(m.kind);
       const bubble=el('article',klass);bubble.dataset.kind=m.kind;if(m.role&&klass==='message agent'){const g=this.glyph('agent-'+m.role);g.title=roleNames[m.role];bubble.append(g)}
       const body=el('div','message-body');body.append(text);if(m.file&&isWorkspaceFileRef(m.file)&&!m.artifacts?.some(a=>a.file.relativePath===m.file!.relativePath&&a.file.workspaceId===m.file!.workspaceId&&a.file.generation===m.file!.generation)){const path=el('span','artifact-legacy',m.file.relativePath);path.title=m.file.relativePath;body.append(path)}for(const artifact of m.artifacts??[])body.append(this.artifactRow(s,artifact));bubble.append(body);conversation.append(bubble)}
-    const artifacts=this.artifacts(s);if(artifacts)conversation.append(artifacts);const permission=this.permissionCard(s);if(permission)conversation.append(permission);
-    pane.append(conversation);if(this.overlay==='progress'&&s.todos.length)pane.append(this.todoOverlay(s));if(this.overlay==='task')pane.append(this.taskOverlay(s));view.append(pane);
+    if(this.activeTab==='work'){const artifacts=this.artifacts(s);if(artifacts)conversation.append(artifacts);const permission=this.permissionCard(s);if(permission)conversation.append(permission)}
+    if(this.activeTab==='work'&&this.taskHistory)this.mountRecordedHistory(pane,conversation,this.taskHistory,true);pane.prepend(conversation);if(this.overlay==='progress'&&(s.todos.length||counts.total>0))pane.append(this.todoOverlay(s));view.append(pane);
     if(s.queue.length){const queue=el('div','queuepanel');for(const q of s.queue){const row=el('div','queue-row');row.append(el('small','',q.when==='next_turn'?'下一轮':'完成后'),el('span','queued-text',q.text),this.iconButton('close','移除排队',()=>this.intent({kind:'remove_queue',entryId:q.id})));queue.append(row)}view.append(queue)}
-    view.append(this.composer(s));this.root.replaceChildren(view);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(wasFocused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}})
+    view.append(this.composer(s));if(this.documentPanel?.available){const workspace=el('div','research-with-artifact-panel');workspace.append(view,this.documentPanel.element);this.root.replaceChildren(workspace)}else this.root.replaceChildren(view);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(wasFocused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}})
   }
 }

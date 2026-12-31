@@ -1,0 +1,28 @@
+/* Empty track and actual upper graph reserve disjoint space; no fake rows. */
+.projected-conveyor{position:relative;overflow:auto;scrollbar-gutter:auto;scrollbar-width:none;scroll-behavior:auto;scroll-snap-type:none;overflow-anchor:none;overscroll-behavior:contain;box-sizing:border-box;min-width:0;max-width:780px;width:100%;margin-inline:auto;isolation:isolate;touch-action:pan-y}
+.projected-conveyor-extent{pointer-events:none;visibility:hidden;height:0;overflow:hidden}
+.projected-conveyor-row{position:absolute;left:50%;translate:-50% 0;top:var(--stream-row-top,0px);width:var(--stream-row-width,0px);height:var(--stream-row-height,0px);min-height:0;min-width:0;box-sizing:border-box;display:flex;align-items:center;gap:4px;padding:0 4px;overflow:hidden;white-space:nowrap;font-size:var(--stream-font-size,9px);line-height:1.1;isolation:isolate;visibility:hidden;opacity:var(--stream-row-opacity,1);pointer-events:none;touch-action:pan-y;background:transparent}
+.projected-conveyor-row[data-stream-depth]{visibility:visible;pointer-events:auto}
+.projected-conveyor-row::before{content:'';position:absolute;inset:1px 0;border-radius:3px;z-index:-1;background:color-mix(in srgb,var(--ink,#222) var(--stream-strip-percent,4%),transparent);pointer-events:none}
+.projected-conveyor-row>*{opacity:var(--stream-text-opacity,0);min-width:0;overflow:hidden;text-overflow:ellipsis;font-size:inherit;color:color-mix(in srgb,var(--ink,#222) var(--stream-ink-percent,42%),var(--muted,#888))}
+.projected-conveyor-row time{font-family:ui-monospace,monospace;flex:none;max-width:28%}
+.projected-conveyor-row :is(svg,img){width:var(--stream-icon-size,10px);height:var(--stream-icon-size,10px);opacity:calc(var(--stream-text-opacity,0)*var(--stream-icon-opacity,.7));flex:none}
+/* Same real row object temporarily leaves the track while falling. It has no
+   separate duplicated content. Final vertical descent unfolds inside slot. */
+.projected-conveyor-row.projected-conveyor-drop{position:fixed;translate:none;visibility:visible;pointer-events:none;z-index:1000;color:var(--ink,#222)}
+.projected-conveyor-drop::before{inset:var(--stream-drop-inset,0px) 0;border-radius:var(--stream-drop-radius,4px)}
+@media(prefers-reduced-motion:reduce){.projected-conveyor-drop{visibility:hidden!important}}
+
+/* Hide the native rectangular gutter, but leave the real logical scroll box
+   scrollable. The visual rail is a sibling overlay in the empty outer wedge. */
+.projected-conveyor::-webkit-scrollbar{display:none;width:0;height:0}
+.projected-slanted-scrollbar{position:absolute;z-index:2;inset:0 0 var(--board-log-gap,0px);width:100%;height:calc(100% - var(--board-log-gap,0px));overflow:hidden;pointer-events:none;outline:none;touch-action:none;user-select:none;color:var(--muted,#777)}
+.projected-slanted-scrollbar[data-unavailable=true]{display:none}
+.projected-slanted-scrollbar line{stroke-linecap:round;vector-effect:non-scaling-stroke;fill:none}
+.projected-slanted-rail{stroke:currentColor;stroke-width:1.2;opacity:.22;pointer-events:none}
+.projected-slanted-thumb{stroke:currentColor;stroke-width:3;opacity:.55;pointer-events:none}
+.projected-slanted-hit,.projected-slanted-thumb-hit{stroke:transparent;stroke-width:12;pointer-events:stroke;cursor:pointer;touch-action:none}
+.projected-slanted-thumb-hit{cursor:grab}
+.projected-slanted-scrollbar:hover .projected-slanted-rail,.projected-slanted-scrollbar:focus-visible .projected-slanted-rail,.projected-slanted-scrollbar[data-dragging=true] .projected-slanted-rail{opacity:.52}
+.projected-slanted-scrollbar:hover .projected-slanted-thumb,.projected-slanted-scrollbar:focus-visible .projected-slanted-thumb,.projected-slanted-scrollbar[data-dragging=true] .projected-slanted-thumb{opacity:1}
+.projected-slanted-scrollbar[data-dragging=true] :is(.projected-slanted-thumb-hit,.projected-slanted-hit){cursor:grabbing}

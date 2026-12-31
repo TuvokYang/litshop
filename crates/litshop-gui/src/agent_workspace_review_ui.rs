@@ -40,13 +40,11 @@ impl WorkspaceAuto{
         if binding.project.as_deref()!=Some(&project)||binding.conversation!=session||binding.task.is_some(){return None;}
         let names=scope["tools"].as_array()?.iter().map(|v|v.as_str().map(str::to_owned)).collect::<Option<BTreeSet<_>>>()?;
         let ceiling=profile.tool_ceiling();if !names.iter().all(|n|ceiling.contains(n)){return None;}
-        let mut policies=profile.approval_policies;
-        if let Some(policy)=session_policy{
-            // An explicitly approved session selection can override this
-            // workspace write route only. It cannot grant a tool or alter
-            // saved profile modes, including the independent delete mode.
-            policies.edit=if policy.inside.write{ApprovalMode::ScopedAuto}else{ApprovalMode::Manual};
-        }
+        // Derived only from the exact approved session. Disabling auto
+        // preserves a requested Reviewer preference; this UI has no
+        // isolated Reviewer dispatcher yet, so its actual fallback remains
+        // the local owner queue. Delete and other classes stay independent.
+        let policies=profile.approval_policies.for_reviewed_workspace(session_policy);
         if policies.edit!=ApprovalMode::ScopedAuto&&policies.delete!=ApprovalMode::ScopedAuto{return None;}
         Some(Self{policies,binding:ApprovalBinding{profile_id:profile.id.clone(),profile_revision:profile.revision,session_id:session.into(),project_id:Some(project.clone()),attempt_id:binding.attempt,scope_fingerprint:encode_hex(&Sha256::digest(serde_json::to_vec(scope).ok()?))},
             lifecycle,project,generation:scope["generation"].as_u64()?,root:PathBuf::from(scope["workspace_root"].as_str()?),names})

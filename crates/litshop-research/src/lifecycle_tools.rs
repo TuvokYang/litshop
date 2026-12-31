@@ -1,7 +1,7 @@
 //! Owner-scoped local research attempt state. No filesystem, network, execution,
 //! grants, task success transition, or model authority are available here.
 use anyhow::{ensure,Result};
-use litshop_plugins::{acp::native_research_denied,lifecycle_wire::{self,CompletionReport,LifecycleCall,OwnerAnswer,PhaseReport,QuestionRequest}};
+use litshop_plugins::{acp::native_research_denied,lifecycle_wire::{self,CompletionReport,LifecycleCall,OwnerAnswer,PhaseReport,QuestionRequest,TaskDescriptor}};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use std::{collections::BTreeSet,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
@@ -16,7 +16,7 @@ pub(crate) fn valid(&self)->bool{
 }}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
-pub enum LifecycleEvent { Phase{report:PhaseReport}, Question{review_id:String,request:QuestionRequest}, Answer{review_id:String,answer:OwnerAnswer}, QuestionDenied{review_id:String}, QuestionInterrupted{review_id:String}, Completion{report:CompletionReport} }
+pub enum LifecycleEvent { Descriptor{value:TaskDescriptor}, Phase{report:PhaseReport}, Question{review_id:String,request:QuestionRequest}, Answer{review_id:String,answer:OwnerAnswer}, QuestionDenied{review_id:String}, QuestionInterrupted{review_id:String}, Completion{report:CompletionReport} }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LifecycleSnapshot{pub binding:LifecycleBinding,pub events:Vec<LifecycleEvent>,pub completion:Option<CompletionReport>,pub pending_question:Option<String>,pub revoked:bool}
@@ -25,23 +25,31 @@ pub struct LifecycleSnapshot{pub binding:LifecycleBinding,pub events:Vec<Lifecyc
 pub struct QuestionReview{pub binding:LifecycleBinding,pub review_id:String,pub request:QuestionRequest,pub deadline:Instant}
 type Reviewer=dyn Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync;
 struct State{journal:Option<crate::lifecycle_archive::AttemptJournal>,binding:LifecycleBinding,archived:Vec<LifecycleSnapshot>,events:Vec<LifecycleEvent>,completion:Option<CompletionReport>,pending:Option<String>,last_phase:bool}
-struct Shared{archive:Option<crate::lifecycle_archive::LifecycleArchive>,binding:LifecycleBinding,names:Vec<String>,definitions:Vec<Value>,revoked:AtomicBool,dispatch:Mutex<()>,state:Mutex<State>,review:Arc<Reviewer>}
+struct Shared{descriptor_title:Option<Option<String>>,archive:Option<crate::lifecycle_archive::LifecycleArchive>,binding:LifecycleBinding,names:Vec<String>,definitions:Vec<Value>,revoked:AtomicBool,dispatch:Mutex<()>,state:Mutex<State>,review:Arc<Reviewer>}
 #[derive(Clone)]
 pub struct LifecycleLease(Arc<Shared>);
 impl LifecycleLease{
     /// Caller must obtain explicit owner approval of this exact attempt/scope
     /// and name set before construction. The profile ceiling is independent.
     pub fn new(binding:LifecycleBinding,names:&BTreeSet<String>,reviewer:impl Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync+'static)->Result<Self>{
-        Self::construct(binding,names,None,reviewer)
+        Self::construct(binding,names,None,None,reviewer)
     }
     pub fn new_durable(binding:LifecycleBinding,names:&BTreeSet<String>,archive:crate::lifecycle_archive::LifecycleArchive,reviewer:impl Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync+'static)->Result<Self>{
-        Self::construct(binding,names,Some(archive),reviewer)
+        Self::construct(binding,names,Some(archive),None,reviewer)
     }
-    fn construct(binding:LifecycleBinding,names:&BTreeSet<String>,archive:Option<crate::lifecycle_archive::LifecycleArchive>,reviewer:impl Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync+'static)->Result<Self>{
+    /// Explicit reviewed scheduled-only descriptor: None means a new title;
+    /// Some pins the permanent previously recorded title through retry.
+    pub fn new_task_descriptor(binding:LifecycleBinding,names:&BTreeSet<String>,expected_title:Option<String>,reviewer:impl Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync+'static)->Result<Self>{
+        if let Some(title)=&expected_title{TaskDescriptor{title:title.clone(),summary:"validation".into()}.validate()?;}
+        Self::construct(binding,names,None,Some(expected_title),reviewer)
+    }
+    pub fn descriptor_title(&self)->Option<&Option<String>>{self.0.descriptor_title.as_ref()}
+    fn construct(binding:LifecycleBinding,names:&BTreeSet<String>,archive:Option<crate::lifecycle_archive::LifecycleArchive>,descriptor_title:Option<Option<String>>,reviewer:impl Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync+'static)->Result<Self>{
         ensure!(binding.valid()&&!names.is_empty()&&names.iter().all(|n|lifecycle_wire::is_tool(n)),"invalid reviewed lifecycle binding or scope");
+        ensure!(names.contains(lifecycle_wire::TASK_DESCRIPTOR)==descriptor_title.is_some()&&(descriptor_title.is_none()||binding.task.is_some()),"Task descriptor requires explicit scheduled attempt review");
         let definitions=names.iter().map(|n|lifecycle_wire::definition(n).expect("known tool")).collect();
         let journal=archive.as_ref().map(|a|a.begin(binding.clone())).transpose()?;
-        Ok(Self(Arc::new(Shared{archive,binding:binding.clone(),names:names.iter().cloned().collect(),definitions,revoked:AtomicBool::new(false),dispatch:Mutex::new(()),state:Mutex::new(State{journal,binding,archived:Vec::new(),events:Vec::new(),completion:None,pending:None,last_phase:false}),review:Arc::new(reviewer)})))
+        Ok(Self(Arc::new(Shared{descriptor_title,archive,binding:binding.clone(),names:names.iter().cloned().collect(),definitions,revoked:AtomicBool::new(false),dispatch:Mutex::new(()),state:Mutex::new(State{journal,binding,archived:Vec::new(),events:Vec::new(),completion:None,pending:None,last_phase:false}),review:Arc::new(reviewer)})))
     }
     pub fn binding(&self)->&LifecycleBinding{&self.0.binding}
     pub fn current_binding(&self)->Result<LifecycleBinding>{Ok(self.0.state.lock().map_err(|_|native_research_denied())?.binding.clone())}
@@ -82,6 +90,11 @@ impl LifecycleLease{
         let mut state=self.0.state.lock().map_err(|_|native_research_denied())?;
         if !live()||state.completion.is_some()||state.pending.is_some()||state.events.len()>=128{return Err(native_research_denied());}
         match call{
+            LifecycleCall::Descriptor(value)=>{
+                if state.binding.task.is_none()||!self.0.descriptor_title.as_ref().is_some_and(|t|t.as_ref().is_none_or(|title|title==&value.title))||state.events.iter().any(|e|matches!(e,LifecycleEvent::Descriptor{..})){return Err(native_research_denied());}
+                state.events.push(LifecycleEvent::Descriptor{value});self.persist(&mut state)?;
+                Ok(json!({"descriptor_recorded":true,"published":false}))
+            }
             LifecycleCall::Complete(report)=>{
                 if state.binding.task.is_none()&&report.checklist.is_empty(){return Err(native_research_denied());}
                 state.events.push(LifecycleEvent::Completion{report:report.clone()});state.completion=Some(report);self.persist(&mut state)?;
