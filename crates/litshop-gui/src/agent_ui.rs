@@ -74,7 +74,7 @@ impl ResearchMode {
         let lifecycle=if definitions.iter().any(|d|d["name"]=="complete"){" For the reviewed attempt, ask_question requests a literal owner answer and pauses; never treat the answer as a tool permission. Use phase_report only for genuine changed progress, not consecutively or to ask a question. Call complete once when the attempt concludes, with completed/failed/blocked outcome and honest report, checklist and dependency status. Completion is a proposal, not verified success. After complete do not request further tools; return the actual end_turn."}else{""};
         let base=format!("{base}{lifecycle}");
         let result=if self.xml(){
-            let allowed=definitions.iter().filter(|v|v.get("name").and_then(|v|v.as_str()).is_some_and(|n|litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(&n))).collect::<Vec<_>>();
+            let allowed=definitions.iter().filter(|v|v.get("name").and_then(|v|v.as_str()).is_some_and(litshop_plugins::research_xml::is_xml_research_tool)).collect::<Vec<_>>();
             format!("{base}\n{}\nExact available tool schemas: {}",litshop_plugins::research_xml::XML_TOOL_PROMPT,serde_json::to_string(&allowed)?)
         }else{format!("{base} Use only the native ACP research tools negotiated for this conversation. Exact available tool schemas: {}",serde_json::to_string(definitions)?)};
         anyhow::ensure!(result.len()<=32*1024,"research prompt exceeds setup budget");Ok(result)
@@ -2480,3 +2480,6 @@ mod interaction_tests {
         assert!(same_review(&prior,&displayed));assert!(!same_review(&displayed,&replacement));
     }
 }
+
+#[path="study_ptc_tools_ui.rs"]
+mod ptc_tools_ui;

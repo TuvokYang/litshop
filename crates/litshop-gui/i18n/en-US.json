@@ -10703,5 +10703,12 @@
   "study.task.review-summary": {"compact": "Summary", "full": "Task authorization summary"},
   "study.task.review-schedule-live": {"compact": "Schedule", "full": "Current project schedule, including future appended tasks. Changes require separate approval."},
   "study.task.review-retained": {"compact": "Retained", "full": "Only the reviewed retained project data; exact contents in Details."},
-  "study.task.review-workspace-rights": {"compact": "Workspace", "full": "Workspace rights"}
+  "study.task.review-workspace-rights": {"compact": "Workspace", "full": "Workspace rights"},
+  "ptc.title": {"compact": "PTC tools", "full": "Research tool plugins"},
+  "ptc.future": {"compact": "Future", "full": "Changes apply only to new sessions; current tasks keep their loaded tools."},
+  "ptc.changed": {"compact": "Changed", "full": "Source changed; review required"},
+  "ptc.unavailable": {"compact": "Missing", "full": "Tool source unavailable. Disable the selection if necessary."},
+  "ptc.enable": {"compact": "Enable", "full": "Enable this reviewed version"},
+  "ptc.disable": {"compact": "Disable", "full": "Disable this tool"},
+  "ptc.apply": {"compact": "Apply", "full": "Apply selection"}
 }

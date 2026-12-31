@@ -1003,3 +1003,5 @@ mod tests{
 pub mod agent_chat_catalog;
 
 pub mod prompt_attachments;
+pub mod study_ptc;
+pub mod study_ptc_pins;

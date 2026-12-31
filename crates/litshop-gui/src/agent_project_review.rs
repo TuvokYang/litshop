@@ -35,6 +35,7 @@ pub(super) struct SessionReview{
     pub(super) mcp_context:Option<ProjectBinding>,
     pub(super) browser_share:Option<litshop_capture::browser_session::BrowserSelection>,
     pub(super) browser_context:Option<ProjectBinding>,
+    ptc:Option<litshop_research::study_ptc::PtcSnapshot>,
     literature:Option<ResearchGrantReview>,
     project:Option<StudyToolReview>,
     workspace:Option<StudyWorkspaceToolReview>,
@@ -57,6 +58,7 @@ impl SessionReview{
         if self.public.is_some(){defs.push(litshop_research::public_search::definition());}
         if let Some(g)=&self.mcp{defs.extend_from_slice(g.tool_definitions());}
         if let Some(g)=&self.browser{defs.extend_from_slice(g.tool_definitions());}
+        if let Some(s)=&self.ptc {defs.extend(s.definitions().cloned());}
         defs
     }
     pub(super) fn owner_scope(&self,mode:ResearchMode)->Result<Value>{
@@ -140,7 +142,8 @@ impl SessionReview{
             g.approve(true,move|r|match &reference_reviewer{Some(callback)=>callback(r.session_label(),r.payload().clone(),r.deadline()),None=>Ok(false)},
                 move|notice|{if let Some(tx)=&commit_observer{let _=tx.send(notice);}})
         }).transpose()?;
-        ResearchSessionLease::with_references(literature,project,workspace,public,mcp,browser,todo,references)
+        let session=ResearchSessionLease::with_references(literature,project,workspace,public,mcp,browser,todo,references)?;
+        if let Some(pins)=self.ptc{session.with_ptc_tools(pins)}else{Ok(session)}
     }
 }
 
@@ -208,19 +211,21 @@ impl GrantPreparation {
     /// Never allow the preparation to omit a selected name or add another.
     pub(super) fn prepare_exact(mut self,names:BTreeSet<String>)->Result<SessionReview>{
         anyhow::ensure!(!names.is_empty()&&names.is_subset(&self.binding.profile.tool_ceiling()),i18n::text("agent.settings.policy-denied"));
+        // Scheduler attempts get exactly the requested base tools, not interactive profile pins.
         self.binding.profile.research_tools=Some(names.clone());
-        let grant=self.prepare()?;
+        let grant=self.prepare_inner(false)?;
         let actual=grant.definitions().iter().filter_map(|v|v["name"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
         anyhow::ensure!(actual==names,i18n::text("agent.settings.policy-denied"));
         Ok(grant)
     }
-    pub(super) fn prepare(self)->Result<SessionReview>{
+    pub(super) fn prepare(self)->Result<SessionReview>{self.prepare_inner(true)}
+    fn prepare_inner(self,interactive_ptc:bool)->Result<SessionReview>{
         let profile=&self.binding.profile;
         let mode=self.binding.mode;
         let scope=self.binding.scope;
         let context=&self.binding.context;
         let label=format!("Research {}",self.binding.local_id);
-        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),public_context:self.binding.public_context.clone(),mcp_selections:self.binding.mcp_selections.clone(),mcp_context:self.binding.mcp_context.clone(),browser_share:self.binding.browser_share.clone(),browser_context:self.binding.browser_context.clone(),literature:None,project:None,workspace:None,todo:None,references:None,public:None,mcp:None,browser:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
+        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),public_context:self.binding.public_context.clone(),mcp_selections:self.binding.mcp_selections.clone(),mcp_context:self.binding.mcp_context.clone(),browser_share:self.binding.browser_share.clone(),browser_context:self.binding.browser_context.clone(),ptc:None,literature:None,project:None,workspace:None,todo:None,references:None,public:None,mcp:None,browser:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
         if let Some(provider)=self.binding.public_search{
             anyhow::ensure!(profile.allows_research(mode.write(),mode.xml(),false)&&profile.tool_ceiling().contains(litshop_research::public_search::TOOL_NAME),i18n::text("agent.settings.policy-denied"));
             combined.public=Some(litshop_research::public_search::PublicSearchReview::prepare(provider,&label)?);
@@ -287,6 +292,10 @@ impl GrantPreparation {
                 let candidates=StudyReferenceReview::prepare(&project,&label,&context.selected_ids,&reference_names)?;
                 anyhow::ensure!(candidates.project_snapshot()==review.snapshot(),i18n::text("research.project.stale"));
                 combined.references=Some(candidates);
+            }
+            if interactive_ptc{
+                use litshop_research::study_ptc_pins as pins;
+                combined.ptc=pins::review(&pins::default_path()?,&project,&profile.id)?;
             }
             combined.project=Some(review);
         }else{

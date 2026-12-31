@@ -201,3 +201,4 @@ pub mod research_xml;
 
 // Owner-reviewed research artifact receipts (no code execution).
 pub mod research_verification;
+pub mod ptc_wire;

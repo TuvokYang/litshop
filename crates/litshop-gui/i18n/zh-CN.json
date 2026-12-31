@@ -10703,5 +10703,12 @@
   "study.task.review-summary": {"compact": "摘要", "full": "任务授权摘要"},
   "study.task.review-schedule-live": {"compact": "进度", "full": "当前项目进度表，含后续追加的任务。变更需单独授权。"},
   "study.task.review-retained": {"compact": "保留", "full": "仅审查过的项目保留数据；完整内容见详情。"},
-  "study.task.review-workspace-rights": {"compact": "权限", "full": "工作区权限"}
+  "study.task.review-workspace-rights": {"compact": "权限", "full": "工作区权限"},
+  "ptc.title": {"compact": "工具插件", "full": "研究工具插件"},
+  "ptc.future": {"compact": "后续", "full": "仅影响新会话，当前任务保持已加载的工具。"},
+  "ptc.changed": {"compact": "待审", "full": "源码已变更，需重新审阅"},
+  "ptc.unavailable": {"compact": "缺失", "full": "工具源码不可用，可取消启用。"},
+  "ptc.enable": {"compact": "启用", "full": "启用此已审阅版本"},
+  "ptc.disable": {"compact": "停用", "full": "停用此工具"},
+  "ptc.apply": {"compact": "应用", "full": "应用选择"}
 }

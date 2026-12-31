@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 pub(crate) enum StudyCommand {
     /// Inspect implemented native literature tool definitions (not a grant).
     ToolCatalog,
+    /// Inspect workspace recipes, exact dependencies, contents and approval hashes (does not execute).
+    PtcList { project:PathBuf },
+    /// Pin a reviewed recipe to this project and device-local Agent profile. Never adds base permissions.
+    PtcEnable { project:PathBuf, profile:String, name:String, sha256:String },
+    /// Forget a recipe pin for subsequent launches; does not delete the file.
+    PtcDisable { project:PathBuf, profile:String, name:String },
     /// Create an independent study project outside the literature library.
     Create {
         name: String,
@@ -141,6 +147,17 @@ fn spec(title: &str, prompt: &str, dependencies: &[String], parent: &Option<Stri
 
 pub(crate) fn run(library: &Path, command: &StudyCommand) -> Result<()> {
     match command {
+        StudyCommand::PtcList{project:path}=>print(&litshop_research::study_ptc::PtcReview::discover(&project(library,path)?)?.descriptors()),
+        StudyCommand::PtcEnable{project:path,profile,name,..}|StudyCommand::PtcDisable{project:path,profile,name}=>{
+            use litshop_plugins::agent_profiles::{AgentRegistry,default_registry_path};
+            use litshop_research::study_ptc_pins as pins;
+            let p=project(library,path)?;let id=p.snapshot()?.id;
+            let reg=AgentRegistry::load(&default_registry_path()?)?;
+            ensure!(reg.profiles.iter().any(|v|v.id==*profile),"unknown profile");
+            let digest=if let StudyCommand::PtcEnable{sha256,..}=command{Some(sha256.as_str())}else{None};
+            pins::set(&pins::default_path()?,&p,profile,name,digest)?;
+            print(&serde_json::json!({"project":id,"tool":name,"enabled":matches!(command,StudyCommand::PtcEnable{..})}))
+        }
         StudyCommand::ToolCatalog => {
             use litshop_research::tool_runtime::tool_registry;
             let tools = tool_registry().iter().map(|d| serde_json::json!({
