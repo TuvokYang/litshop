@@ -2,7 +2,7 @@
 // endpoint attempt/session epoch, hash, UUID labels or authority is rendered.
 import {createHash} from 'node:crypto';
 import {toBinary} from '@bufbuild/protobuf';
-import {ResearchHandoffEndpointSchema,ResearchHandoffRouteSchema,ResearchArchiveAvailability,ResearchHandoffEndpointKind,ResearchHandoffDirection,type ResearchHandoffRow,type ResearchHandoffEndpoint,type ResearchProgressHeader,type ResearchProgressCursor} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ResearchHandoffEndpointSchema,ResearchHandoffRouteSchema,ResearchArchiveAvailability,ResearchHandoffEndpointKind,ResearchHandoffDirection,ResearchHandoffState,ResearchTaskStatus,type ResearchHandoffRow,type ResearchHandoffEndpoint,type ResearchProgressHeader,type ResearchProgressCursor} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {taskDisplayTitle,type ProgressTaskRow} from '../../../ui/webview/src/contracts';
 import type {CoordinatorSnapshot} from '../../../ui/webview/src/coordinator-presentation';
 import {decodeHandoffHistory,decodeHandoffDetail,decodeHandoffRoute,type HandoffHistory,type HandoffQuery,type HandoffRow,type HandoffEndpoint,type HandoffDetailQuery,type HandoffDetail} from '../../../ui/webview/src/handoff-presentation';
@@ -18,19 +18,38 @@ const number=(v:bigint)=>{const n=Number(v);if(!Number.isSafeInteger(n)||n<0)thr
  * lazy details to both immutable endpoints without exposing their epochs. */
 const witness=(row:ResearchHandoffRow)=>{if(!row.source||!row.target)throw Error('Missing handoff endpoint');const a=toBinary(ResearchHandoffEndpointSchema,row.source),b=toBinary(ResearchHandoffEndpointSchema,row.target);return createHash('sha256').update(String(a.length)+':').update(a).update(String(b.length)+':').update(b).update(JSON.stringify([row.receiveAttemptId??null,row.receiveSessionEpoch??null,row.admittedTurn?.toString()??null])).update(row.route?toBinary(ResearchHandoffRouteSchema,row.route):new Uint8Array()).digest('hex')};
 export function projectSignalRoute(row:ResearchHandoffRow){const r=row.route;if(!r)return;const result=decodeHandoffRoute({outputPort:r.outputPort,inputSlot:r.inputSlot,graphRevision:r.graphRevision.toString(),schemaKind:r.schemaKind,schemaVersion:r.schemaVersion,sourceTurn:r.sourceTurn.toString(),protocol:r.originProtocol===1?'native':r.originProtocol===2?'xml':undefined});if(!result)throw Error('Invalid frozen route projection');return result}
-const actualEpoch=(row:ResearchHandoffRow,e:ResearchHandoffEndpoint)=>e.sessionEpoch??(e===row.source?row.route?.sourceSessionEpoch:e===row.target&&e.attemptId===row.receiveAttemptId?row.receiveSessionEpoch:undefined);
-const epochKey=(e:ResearchHandoffEndpoint)=>e.participantId+':'+e.attemptId;
-function exactTask(e:ResearchHandoffEndpoint,task:ProgressTaskRow|undefined){return !!task&&task.taskRevision===e.revision.toString()&&task.lastAttemptId===e.attemptId}
-export function handoffRow(row:ResearchHandoffRow,tasks:readonly ProgressTaskRow[],coordinator?:CoordinatorSnapshot,generation=row.projectGeneration.toString(),epochs:ReadonlyMap<string,string>=new Map()):HandoffRow{
+/** The journal's pending destination only acquires a physical identity through
+ * its own recorded API claim. A task's current/latest run is never a fallback. */
+const received=(row:ResearchHandoffRow,e:ResearchHandoffEndpoint)=>e===row.target&&e.kind===ResearchHandoffEndpointKind.TASK&&[ResearchHandoffState.API_CLAIMED,ResearchHandoffState.API_ADMITTED,ResearchHandoffState.API_UNCERTAIN].includes(row.state)&&!!row.receiveAttemptId&&!!row.receiveSessionEpoch;
+const actualAttempt=(row:ResearchHandoffRow,e:ResearchHandoffEndpoint)=>e.attemptId??(received(row,e)?row.receiveAttemptId:undefined);
+const actualEpoch=(row:ResearchHandoffRow,e:ResearchHandoffEndpoint)=>e.sessionEpoch??(e===row.source?row.route?.sourceSessionEpoch:received(row,e)&&actualAttempt(row,e)===row.receiveAttemptId?row.receiveSessionEpoch:undefined);
+const epochKey=(e:ResearchHandoffEndpoint,attempt:string)=>e.participantId+':'+attempt;
+const archived=(t:ProgressTaskRow|undefined)=>!!t&&['completed','failed','cancelled','interrupted','invalidated'].includes(t.status);
+const archivedAttempt=(s:ResearchTaskStatus)=>[ResearchTaskStatus.SUCCEEDED,ResearchTaskStatus.FAILED,ResearchTaskStatus.CANCELLED,ResearchTaskStatus.INTERRUPTED,ResearchTaskStatus.INVALIDATED].includes(s);
+interface ArchiveWitness{sessionEpoch:string;claimRevision:bigint}
+/** Only the exact last physical attempt can open the existing retained archive.
+ * The task revision naturally advances after a handoff; the claim and archived
+ * epoch, rather than a new latest-task revision, establish the identity. */
+function archiveCandidate(row:ResearchHandoffRow,e:ResearchHandoffEndpoint,task:ProgressTaskRow|undefined){
+ const attempt=actualAttempt(row,e),epoch=actualEpoch(row,e);
+ if(!archived(task)||!task?.taskRevision||BigInt(task.taskRevision)<e.revision||!attempt||task.lastAttemptId!==attempt||!epoch)return;
+ if(e===row.target&&(row.receiveAttemptId!==undefined||row.receiveSessionEpoch!==undefined)&&(!received(row,e)||row.receiveAttemptId!==attempt||row.receiveSessionEpoch!==epoch))return;
+ return {attempt,epoch,key:epochKey(e,attempt)};
+}
+export function handoffRow(row:ResearchHandoffRow,tasks:readonly ProgressTaskRow[],coordinator?:CoordinatorSnapshot,generation=row.projectGeneration.toString(),epochs:ReadonlyMap<string,ArchiveWitness>=new Map()):HandoffRow{
  const endpoint=(e:ResearchHandoffEndpoint):HandoffEndpoint=>{
   const currentGeneration=row.projectGeneration.toString()===generation;
   if(e.kind===ResearchHandoffEndpointKind.TASK){
-   const task=tasks.find(t=>t.id===e.participantId),sameDelivery=e!==row.target||((!row.receiveAttemptId||row.receiveAttemptId===e.attemptId)&&(!row.receiveSessionEpoch||row.receiveSessionEpoch===actualEpoch(row,e)));
-   const epoch=actualEpoch(row,e);const physical=e.attemptId?!!epoch&&epochs.get(epochKey(e))===epoch:!epoch;
-   const exact=currentGeneration&&exactTask(e,task)&&sameDelivery&&physical;
+   const task=tasks.find(t=>t.id===e.participantId),candidate=archiveCandidate(row,e,task),proof=candidate&&epochs.get(candidate.key);
+   // Initial pending assignment and actual archived attempt are separate.
+   // A pending recipient's recorded claim follows its enqueue revision;
+   // a source/already-physical endpoint cannot precede its own claim.
+   const physical=!!candidate&&!!proof&&proof.sessionEpoch===candidate.epoch&&proof.claimRevision>0n&&proof.claimRevision<=BigInt(task!.taskRevision!)&&(e.attemptId?proof.claimRevision<=e.revision:received(row,e)&&proof.claimRevision>e.revision);
+   const direct=!actualAttempt(row,e)&&!actualEpoch(row,e)&&(e!==row.target||row.receiveAttemptId===undefined&&row.receiveSessionEpoch===undefined)&&!task?.lastAttemptId&&task?.taskRevision===e.revision.toString();
+   const exact=currentGeneration&&(physical||direct);
    // Current assigned role or AI summary is not the role/title of an earlier
    // attempt. Keep only the authored task name for orientation if known.
-   const role=exact?(e.attemptId?task?.actualAgent?.role:task?.assignedRole?.role):undefined;
+   const role=exact?(physical?task?.actualAgent?.role:task?.assignedRole?.role):undefined;
    return {kind:'task',id:e.participantId,location:exact?'exact':task?'historical':'unavailable',...(task?{title:exact?taskDisplayTitle(task.title,task.committedSummary):task.title}:{}),...(role&&role!=='coordinator'?{role}:{})};
   }
   if(e.kind!==ResearchHandoffEndpointKind.COORDINATOR)throw Error('Unknown endpoint');
@@ -52,16 +71,15 @@ export async function readHandoffSnapshot(client:Reader,header:ResearchProgressH
   raw.push(...p.rows);hasMore=p.nextAfterSequence!==undefined;if(!hasMore)break;
   if(p.nextAfterSequence!<=cursor)throw Error('Handoff cursor changed');cursor=p.nextAfterSequence!;
  }
- // An archived current child attempt can prove its physical session epoch.
- // No epoch guessing from IDs, no scanning unrelated attempts. Limit the
- // optional checks to 16 exact candidates on this already held read view.
- const epochs=new Map<string,string>(),candidates=new Map<string,ResearchHandoffEndpoint>();
- for(const row of raw){if(row.projectGeneration.toString()!==q.generation)continue;for(const e of [row.source,row.target])if(e?.kind===ResearchHandoffEndpointKind.TASK&&e.attemptId&&actualEpoch(row,e)&&exactTask(e,tasks.find(t=>t.id===e.participantId))&&candidates.size<16)candidates.set(epochKey(e),e)}
- if(client.canReadTaskHistory&&client.readTaskHistory&&client.readResearchProgress)for(const [key,e] of candidates){
-  const task=tasks.find(t=>t.id===e.participantId);if(!task||!['completed','failed','cancelled','interrupted','invalidated'].includes(task.status))continue;
+ // A completed/retained child attempt can prove its physical session epoch
+ // even after task revision advances. No epoch guessing or retry rebinding.
+ // At most 16 exact archive candidates on this already held read view.
+ const epochs=new Map<string,ArchiveWitness>(),candidates=new Map<string,{endpoint:ResearchHandoffEndpoint;attempt:string}>();
+ for(const row of raw){if(row.projectGeneration.toString()!==q.generation)continue;for(const e of [row.source,row.target])if(e?.kind===ResearchHandoffEndpointKind.TASK){const c=archiveCandidate(row,e,tasks.find(t=>t.id===e.participantId));if(c&&candidates.size<16)candidates.set(c.key,{endpoint:e,attempt:c.attempt})}}
+ if(client.canReadTaskHistory&&client.readTaskHistory&&client.readResearchProgress)for(const [key,{endpoint:e,attempt}] of candidates){
   try{let cursor:ResearchProgressCursor|undefined;let claim:bigint|undefined;
-   for(let page=0;page<8;page++){const p=await client.readResearchProgress(header,{case:'attempts',value:{taskId:e.participantId}},cursor);if(p.rows.case!=='attempts')break;const row=p.rows.value.rows.find(a=>a.attemptId===e.attemptId);if(row){claim=row.claimRevision;break}if(!p.next)break;cursor=p.next}
-   if(claim!==undefined){const page=await client.readTaskHistory(header,e.participantId,e.attemptId!,claim,undefined,1);if(page.availability===ResearchArchiveAvailability.AVAILABLE&&page.sessionEpoch)epochs.set(key,page.sessionEpoch)}
+   for(let page=0;page<8;page++){const p=await client.readResearchProgress(header,{case:'attempts',value:{taskId:e.participantId}},cursor);if(p.rows.case!=='attempts')break;const row=p.rows.value.rows.find(a=>a.taskId===e.participantId&&a.attemptId===attempt);if(row){if(archivedAttempt(row.status)&&row.claimRevision>0n)claim=row.claimRevision;break}if(!p.next)break;cursor=p.next}
+   if(claim!==undefined){const page=await client.readTaskHistory(header,e.participantId,attempt,claim,undefined,1);if(page.taskId===e.participantId&&page.attemptId===attempt&&page.claimRevision===claim&&page.availability===ResearchArchiveAvailability.AVAILABLE&&page.sessionEpoch)epochs.set(key,{sessionEpoch:page.sessionEpoch,claimRevision:claim})}
   }catch{/* No archive proof: the historical endpoint stays non-clickable. */}
  }
  const rows=raw.map(r=>handoffRow(r,tasks,coordinator,q.generation,epochs));

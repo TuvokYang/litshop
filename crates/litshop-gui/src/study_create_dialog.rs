@@ -6,6 +6,7 @@ use crate::owned_dialog::{self, DialogOwner, DialogSpec};
 use gpui_component::button::Button;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::{Disableable, Sizable};
+use super::super::study_agent_roles_ui::{profile_picker_enabled,profile_picker_label,profile_picker_labels};
 
 fn workspace_choice(raw: &str) -> Result<Option<PathBuf>> {
     if raw.is_empty() { return Ok(None); }
@@ -176,11 +177,13 @@ impl CreateDialog {
     fn role_row(&self, index:usize, role:StudyAgentRole, cx:&mut Context<Self>) -> Div {
         let candidates=self.profiles.iter().filter(|p|role.allows_profile(p)).cloned().collect::<Vec<_>>();
         let weak=cx.weak_entity(); let empty=i18n::text("study.create.no-assignment");
-        let selected=self.choices[index].as_ref().map(|p|approval_visible(&p.name)).unwrap_or_else(||empty.into());
+        let labels=profile_picker_labels(&self.profiles);
+        let selected=self.choices[index].as_ref().map(|p|profile_picker_label(&labels,p));
         let no_choices=candidates.is_empty();
+        let can_clear=selected.is_some();
         let picker=Button::new(("study-create-profile",index)).small().outline()
-            .disabled(self.saving.get() || no_choices)
-            .label(if no_choices {i18n::text("study.agent.no-profiles").into()}else{selected})
+            .disabled(!profile_picker_enabled(self.saving.get(),!no_choices,can_clear))
+            .label(selected.unwrap_or_else(||if no_choices{i18n::text("study.agent.no-eligible-profiles").into()}else{empty.into()}))
             .dropdown_menu(move |menu,_,_|{
                 let clear=weak.clone();
                 let mut menu=menu.item(PopupMenuItem::new(empty).on_click(move|_,_,cx|{
@@ -188,7 +191,7 @@ impl CreateDialog {
                 }));
                 for p in &candidates {
                     let target=weak.clone();let p=p.clone();
-                    menu=menu.item(PopupMenuItem::new(approval_visible(&p.name)).on_click(move|_,_,cx|{
+                    menu=menu.item(PopupMenuItem::new(profile_picker_label(&labels,&p)).on_click(move|_,_,cx|{
                         let _=target.update(cx,|d,cx|{if !d.saving.get(){d.choices[index]=Some(p.clone());cx.notify();}});
                     }));
                 }

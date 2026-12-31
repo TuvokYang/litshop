@@ -81,6 +81,7 @@ message Capabilities {
   string native_research_session = 151;
   bool native_graph_control = 160; // exact native Research owner + separate review capability
   bool native_resident_verification = 162; // exact private Research owner + separate host review
+  bool native_resident_original_selection = 164; // private native owner only, checked display copies
   // Exact bounded metadata enrichment for native virtual literature rows.
   uint32 desktop_cell_max_batch = 130; // 0 means unavailable
 }
@@ -102,6 +103,7 @@ message HostCapabilities {
   bool native_research_review = 150;
   bool native_graph_review = 160;
   bool native_resident_review = 162;
+  bool native_resident_original_editor = 164; // actual native editor HostBridge
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -201,6 +203,8 @@ message ApplicationRequest {
     NativeGraphControlRequest native_graph_control = 161;
     NativeResidentViewRequest native_resident_view = 162;
     NativeResidentControlRequest native_resident_control = 163;
+    NativeResidentOriginalListRequest native_resident_original_list = 164;
+    NativeResidentOriginalOpenRequest native_resident_original_open = 165;
     ReadDesktopCells read_desktop_cells = 130;
   }
 }
@@ -251,6 +255,8 @@ message ApplicationResponse {
     NativeGraphControlResult native_graph_control_result = 161;
     NativeResidentView native_resident_view = 162;
     NativeResidentControlResult native_resident_control_result = 163;
+    NativeResidentOriginalList native_resident_original_list = 164;
+    NativeResidentOriginalDisplay native_resident_original_display = 165;
     DesktopCells desktop_cells = 130;
   }
 }
@@ -2544,4 +2550,59 @@ message ResearchEvidencePage {
   uint32 total = 3;
   oneof rows { ResearchEvidenceReferenceRows references = 4; ResearchEvidenceClaimRows claims = 5; }
   optional uint32 next_offset = 6;
+}
+
+// Private native original-source picker, not a model/tool, generic read path
+// or browser capability. Scope is an actual current resident and its reviewed
+// reference. No input path or arbitrary library lookup.
+enum NativeResidentOriginalKind {
+  NATIVE_RESIDENT_ORIGINAL_KIND_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_ORIGINAL_KIND_PLAINTEXT = 1;
+  NATIVE_RESIDENT_ORIGINAL_KIND_MARKDOWN = 2;
+}
+message NativeResidentOriginalScope {
+  NativeResearchScope scope = 1; // exact MAIN owner
+  NativeResidentActorScope actor = 2;
+  string reference_id = 3;
+  string manifest_sha256 = 4; // exact reviewed reference digest
+}
+message NativeResidentOriginalListRequest {
+  NativeResidentOriginalScope source = 1;
+  uint32 offset = 2;
+  uint32 limit = 3; // 1..16
+}
+message NativeResidentOriginalChoice {
+  string selection_id = 1; // one-use per-page alias; extension-private
+  string attachment_id = 2;
+  uint64 attachment_version = 3;
+  string attachment_sha256 = 4;
+  uint64 byte_length = 5;
+  string display_name = 6; // safe basename, never a path or internal identifier
+  NativeResidentOriginalKind kind = 7;
+}
+message NativeResidentOriginalList {
+  NativeResidentOriginalScope source = 1;
+  string list_id = 2; // replaced by any subsequent list
+  string unit_id = 3;
+  uint64 unit_revision = 4;
+  uint32 offset = 5;
+  uint32 total = 6;
+  repeated NativeResidentOriginalChoice choices = 7;
+  optional uint32 next_offset = 8;
+}
+message NativeResidentOriginalOpenRequest {
+  NativeResidentOriginalScope source = 1;
+  string list_id = 2;
+  string selection_id = 3;
+}
+message NativeResidentOriginalDisplay {
+  NativeResidentOriginalScope source = 1;
+  string list_id = 2;
+  string selection_id = 3;
+  string unit_id = 4;
+  uint64 unit_revision = 5;
+  NativeResidentOriginalChoice choice = 6;
+  string display_receipt_id = 7;
+  string display_file = 8; // owner-only exact canonical local disposable COPY, never original
+  uint32 utf8_bom_bytes = 9; // 0 or 3, verified against bytes
 }

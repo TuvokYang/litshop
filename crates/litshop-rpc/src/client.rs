@@ -151,6 +151,7 @@ pub struct Client {
     host: Box<dyn HostBridge>,
     caps: Option<Capabilities>,
     native_research_startup:bool,
+    native_research_config:Option<PathBuf>,
     research_shutdown_pending:Arc<AtomicBool>,
 }
 impl Client {
@@ -343,6 +344,7 @@ impl Client {
             // Set before initialize: the daemon may have obtained a writer
             // even if its capability reply is lost or rejected.
             native_research_startup:native_research.is_some(),
+            native_research_config:native_research.as_ref().map(|(_,config,_,_)|config.clone()),
             research_shutdown_pending:Arc::new(AtomicBool::new(false)),
         };
         // Native owner settings explicitly selected by the local startup
@@ -357,6 +359,7 @@ impl Client {
             native_research_review:native_research.is_some()&&declared.native_research_review,
             native_graph_review:native_research.is_some()&&declared.native_research_review&&declared.native_graph_review,
             native_resident_review:native_research.is_some()&&declared.native_research_review&&declared.native_resident_review,
+            native_resident_original_editor:native_research.is_some()&&declared.native_research_review&&declared.native_resident_review&&declared.native_resident_original_editor,
             ..Default::default()
         };
         let caps = match client.request(Method::Initialize(Initialize {
@@ -369,6 +372,7 @@ impl Client {
         };
         ensure!(caps.native_graph_control==(native_research.is_some()&&declared.native_research_review&&declared.native_graph_review),"Unexpected native GraphControl scope");
         ensure!(caps.native_resident_verification==(native_research.is_some()&&declared.native_research_review&&declared.native_resident_review),"Unexpected native resident verification scope");
+        ensure!(caps.native_resident_original_selection==(native_research.is_some()&&declared.native_research_review&&declared.native_resident_review&&declared.native_resident_original_editor),"Unexpected native original source scope");
         ensure!(caps.native_research_owner==native_research.is_some()&&(if caps.native_research_owner{crate::native_independent_agent::uuid(&caps.native_research_session)}else{caps.native_research_session.is_empty()}),"Unexpected native Research owner scope");
         ensure!(!caps.independent_agent_runtime&&caps.independent_agent_session.is_empty()
             &&caps.independent_chat_read==native.is_some()
@@ -920,6 +924,15 @@ impl Client {
     }
     pub fn native_research_history(&mut self,req:NativeResearchHistoryRequest)->Result<NativeResearchHistory>{
         let scope=req.scope.clone().context("Native research scope required")?;self.require_research_scope(&scope)?;let id=req.conversation_id.clone();let revision=req.expected_revision;match self.request(Method::NativeResearchHistory(req))?{Reply::NativeResearchHistory(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&v.history.as_ref().and_then(|h|h.summary.as_ref()).is_some_and(|h|h.chat_id==id&&h.revision==revision),"Invalid native research history scope");Ok(v)},_=>self.unexpected()}
+    }
+    pub fn native_resident_original_list(&mut self,req:NativeResidentOriginalListRequest)->Result<NativeResidentOriginalList>{
+        ensure!(self.capabilities().native_resident_original_selection,"Native original source unavailable");self.require_research_scope(req.source.as_ref().and_then(|s|s.scope.as_ref()).context("Native original scope required")?)?;
+        match self.request(Method::NativeResidentOriginalList(req.clone()))?{Reply::NativeResidentOriginalList(v)=>{ensure!(crate::native_resident_original::valid_list(&req,&v),"Invalid native original source list");Ok(v)},_=>self.unexpected()}
+    }
+    pub fn native_resident_original_open(&mut self,req:NativeResidentOriginalOpenRequest,list:&NativeResidentOriginalList)->Result<NativeResidentOriginalDisplay>{
+        ensure!(self.capabilities().native_resident_original_selection,"Native original source unavailable");self.require_research_scope(req.source.as_ref().and_then(|s|s.scope.as_ref()).context("Native original scope required")?)?;
+        ensure!(list.source==req.source&&list.list_id==req.list_id&&list.choices.iter().any(|c|c.selection_id==req.selection_id),"Native original selection was not issued");
+        match self.request(Method::NativeResidentOriginalOpen(req.clone()))?{Reply::NativeResidentOriginalDisplay(v)=>{ensure!(self.native_research_config.as_ref().is_some_and(|config|crate::native_resident_original::valid_display_for_list(&req,&v,list,config)),"Invalid native original display");Ok(v)},_=>self.unexpected()}
     }
     pub fn native_resident_view(&mut self,req:NativeResidentViewRequest)->Result<NativeResidentView>{
         ensure!(self.capabilities().native_resident_verification,"Native resident verification unavailable");self.require_research_scope(req.scope.as_ref().context("Native resident scope required")?)?;

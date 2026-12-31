@@ -183,6 +183,7 @@ class Workbench implements vscode.Disposable {
       vscode.commands.registerCommand('litshop.reconcileMutation',handle(()=>this.reconcile())),
       vscode.commands.registerCommand('litshop.openResearchProgress',(row:unknown)=>this.openResearchProgress(row).catch(e=>report(userError(e)))),
       vscode.commands.registerCommand('litshop.openNativeResearch',(row:unknown)=>this.nativeResearch.open(this.scope,this.research.currentStudy(row),this.client).catch(e=>report(userError(e)))),
+      vscode.commands.registerCommand('litshop.submitOriginalEvidence',()=>this.nativeResearch.submitOriginalEvidence()),
       vscode.commands.registerCommand('litshop.openLibraryInspector',(row:unknown)=>this.openLibraryInspector(row).catch(e=>report(userError(e)))),
       vscode.commands.registerCommand('litshop.disconnect',handle(()=>this.disconnect())),
       vscode.commands.registerCommand('litshop.refresh',handle(()=>this.refresh())),

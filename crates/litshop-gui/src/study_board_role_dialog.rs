@@ -66,17 +66,26 @@ impl Render for BoardRoles{
         let busy=self.busy;
         let mut layout=div().size_full().p_3().min_h_0().flex().flex_col().gap_2().bg(rgb(ds::SURFACE));
         if let Some(s)=&self.state{
+            let labels=profile_picker_labels(&s.registry.profiles);
             let mut rows=div().id("role-route-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1();
             for (index,role) in StudyAgentRole::SELECTABLE.into_iter().enumerate(){
                 let original=s.routes.selected(&s.snapshot,role);
-                let label=if let Some((_,draft))=s.changes.iter().find(|(r,_)|*r==role){draft.as_ref().map(|p|approval_visible(&p.name))}
-                    else{original.map(|b|match s.registry.profiles.iter().find(|p|p.id==b.profile_id&&role.allows_profile(p)){
-                        Some(p)=>approval_visible(&p.name),None=>format!("{} ({})",approval_visible(&b.profile_name_hint),i18n::compact("agent.live.unavailable"))
-                    })}.unwrap_or_else(||i18n::compact("study.agent.routing.manual").to_owned());
-                let weak=cx.weak_entity();let candidates=eligible_profiles(&s.registry,Some(role));
-                let btn=Button::new(("board-role-pick",index)).label(label).small().disabled(busy).dropdown_menu(move|menu,_,_|{
+                let candidates=eligible_profiles(&s.registry,Some(role));
+                let has_candidates=!candidates.is_empty();
+                let draft=s.changes.iter().find(|(r,_)|*r==role);
+                // A persisted stale route may resolve to no visible binding at all.
+                // Keep the existing manual/unassign action usable even when
+                // every saved profile is missing or ineligible.
+                let label=if let Some((_,draft))=draft{draft.as_ref().map(|p|profile_picker_label(&labels,p))}
+                    else{original.map(|b|match s.registry.profiles.iter().find(|p|p.id==b.profile_id){
+                        Some(p) if role.allows_profile(p)=>profile_picker_label(&labels,p),
+                        Some(p)=>format!("{} ({})",profile_picker_label(&labels,p),i18n::compact("agent.live.unavailable")),
+                        None=>format!("{} ({})",approval_visible(&b.profile_name_hint),i18n::compact("agent.live.unavailable"))
+                    })}.unwrap_or_else(||i18n::compact(if has_candidates{"study.agent.routing.manual"}else{"study.agent.no-eligible-profiles"}).to_owned());
+                let weak=cx.weak_entity();let labels=labels.clone();
+                let btn=Button::new(("board-role-pick",index)).label(label).small().disabled(!profile_picker_enabled(busy,has_candidates,true)).dropdown_menu(move|menu,_,_|{
                     let clear=weak.clone();let mut menu=menu.item(PopupMenuItem::new(i18n::compact("study.agent.routing.manual")).on_click(move|_,_,cx|{let _=clear.update(cx,|this,cx|this.choose(role,None,cx));}));
-                    for p in candidates.clone(){let w=weak.clone();menu=menu.item(PopupMenuItem::new(approval_visible(&p.name)).on_click(move|_,_,cx|{
+                    for p in candidates.clone(){let w=weak.clone();menu=menu.item(PopupMenuItem::new(profile_picker_label(&labels,&p)).on_click(move|_,_,cx|{
                         let _=w.update(cx,|this,cx|this.choose(role,Some(p.clone()),cx));
                     }));}menu
                 });

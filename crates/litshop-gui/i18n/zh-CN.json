@@ -10981,6 +10981,7 @@
   "result.workspace": {"compact": "工区", "full": "工作区"},
   "result.workspace-id": {"compact": "标识", "full": "工作区标识"},
   "result.project": {"compact": "研究", "full": "研究标识"},
+  "result.resident-service": {"compact": "常驻验证器：保留实际服务状态，不计入成果交付完成，也不代表科学验证通过。", "full": "常驻验证器：保留实际服务状态，不计入成果交付完成，也不代表科学验证通过。"},
   "result.tasks": {"compact": "任务", "full": "任务"},
   "result.parent": {"compact": "上级", "full": "上级目录"},
   "result.first": {"compact": "首页", "full": "第一页"},

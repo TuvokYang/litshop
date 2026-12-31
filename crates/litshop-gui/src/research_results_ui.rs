@@ -1120,6 +1120,20 @@ impl Dialog {
                 c.todos.len(),
                 c.schedule_revision
             )))
+            .children(c.resident_service.as_ref().map(|r|{
+                use litshop_research::study_scheduler::TaskStatus;
+                let status=match r.status{
+                    TaskStatus::Pending=>"study.task.pending",
+                    TaskStatus::Cancelled=>"study.task.cancelled",
+                    TaskStatus::Interrupted=>"study.task.interrupted",
+                    TaskStatus::Failed=>"study.task.failed",
+                    _=>"result.resident-service",
+                };
+                let title=c.tasks.iter().find(|t|t.id==r.task_id).map(|t|safe(&t.title)).unwrap_or_default();
+                div().flex().flex_col().gap_1()
+                    .child(muted(label("result.resident-service")))
+                    .child(div().text_sm().child(format!("{} · {}",title,label(status))))
+            }))
             .child(heading(format!(
                 "{} · {} · {} {}",
                 label("result.references"),

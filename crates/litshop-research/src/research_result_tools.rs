@@ -36,7 +36,13 @@ pub(crate) fn read(reader:&LibraryReader,unit:&UnitManifest,seal:&str,section:&s
     let data=match section{
         "manifest"=>page(&c.files,offset,limit)?,
         "references"=>page(&c.references,offset,limit)?,
-        "tasks"=>page(&c.tasks,offset,limit)?,
+        "tasks"=>{
+            let mut data=page(&c.tasks,offset,limit)?;
+            if let Some(service)=&c.resident_service{
+                data["resident_service"]=serde_json::to_value(service)?;
+            }
+            data
+        },
         "todos"=>page(&c.todos,offset,limit)?,
         "file"=>{
             let selected=c.files.iter().find(|f|Some(f.attachment_id.as_str())==attachment).context("file is not in the sealed result")?;
