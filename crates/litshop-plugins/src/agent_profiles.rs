@@ -571,7 +571,8 @@ pub fn default_registry_path()->Result<PathBuf>{
 #[derive(Debug)]
 pub struct ProfileUseLease { _lock:File }
 impl ProfileUseLease {
-    pub fn shared(id:&str)->Result<Self>{Self::at(&default_registry_path()?,id,false)}
+    pub fn shared(id:&str)->Result<Self>{Self::shared_at(&default_registry_path()?,id)}
+    pub fn shared_at(registry:&Path,id:&str)->Result<Self>{Self::at(registry,id,false)}
     pub fn exclusive(path:&Path,id:&str)->Result<Self>{Self::at(path,id,true)}
     fn at(registry:&Path,id:&str,exclusive:bool)->Result<Self>{
         ensure!(!id.is_empty()&&id.len()<=64&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'),"Invalid agent profile ID");

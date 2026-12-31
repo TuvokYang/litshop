@@ -1,6 +1,22 @@
 {
   "notify.history": { "compact": "Notifications", "full": "Notifications" },
+  "notify.clear-all": { "compact": "Clear", "full": "Clear all notifications" },
+  "notify.remove": { "compact": "Clear", "full": "Clear this notification" },
+  "notify.mute": { "compact": "Mute", "full": "Mute notifications" },
+  "notify.unmute": { "compact": "Unmute", "full": "Unmute notifications" },
+  "notify.source-library": { "compact": "Library", "full": "Library" },
+  "notify.source-research": { "compact": "Research", "full": "Research" },
+  "notify.source-index": { "compact": "Index", "full": "Index" },
+  "notify.source-workbench": { "compact": "Workbench", "full": "Workbench" },
   "notify.empty": { "compact": "Empty", "full": "No notifications" },
+  "notify.coverage.pending": {"compact": "Index", "full": "Pending extraction {n}"},
+  "notify.coverage.partial": {"compact": "Index", "full": "Partial text {n}"},
+  "notify.coverage.unsupported": {"compact": "Index", "full": "Unsupported extraction {n}"},
+  "notify.coverage.integrity": {"compact": "Index", "full": "Source integrity failed {n}"},
+  "notify.coverage.metadata": {"compact": "Index", "full": "Metadata only {n}"},
+  "notify.coverage.detail": {"compact": "Index", "full": "Attachment text: {counts}. Open Source Coverage in item details."},
+  "notify.coverage.projection": {"compact": "Index", "full": "Library index checks are incomplete. See Recovery for diagnostics."},
+  "notify.coverage.unavailable": {"compact": "Index", "full": "Cannot read index status. See Recovery for diagnostics."},
   "feedback.dismiss": {
     "compact": "Close",
     "full": "Dismiss message"
@@ -8620,6 +8636,11 @@
     "compact": "Missing",
     "full": "Literature source unavailable or no longer current"
   },
+  "study.create.default-workspace": { "compact": "Default", "full": "Automatic · {base}" },
+  "study.create.no-assignment": { "compact": "Unset", "full": "Not assigned" },
+  "study.create.bad-workspace": { "compact": "Path", "full": "Enter an absolute workspace path" },
+  "study.create.workspace-text": { "compact": "Path", "full": "This directory path cannot be displayed without loss" },
+  "study.create.apply": { "compact": "Apply", "full": "Create research project" },
   "study.create": {
     "compact": "Create",
     "full": "Create research project"
@@ -9763,6 +9784,8 @@
   "study.chat.move": { "full": "Associate conversation", "compact": "Associate" },
   "study.chat.move-detail": { "full": "Associate “{chat}” with “{project}”? No tool access is granted and the original record stays unchanged.", "compact": "Associate" },
   "study.agent.purpose": { "full": "Capability and scope", "compact": "Scope" },
+  "study.agent.routing": { "full": "Role profiles", "compact": "Role profiles" },
+  "study.agent.routing.manual": { "full": "Manual", "compact": "Manual" },
   "study.agent.preferred": { "full": "Preferred for this role", "compact": "Preferred" },
   "study.task.delegate": { "full": "Delegate child task", "compact": "Delegate" },
   "study.agent.role": {

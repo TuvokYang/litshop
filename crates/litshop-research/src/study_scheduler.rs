@@ -1737,6 +1737,17 @@ impl StudyStore {
         }])?;
         Ok(id)
     }
+    /// Stamp a role preference and profile revision once, with the new task in
+    /// the same SQLite transaction. No existing journal record is rewritten.
+    pub fn add_task_for_role(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,registry:&litshop_plugins::agent_profiles::AgentRegistry,role:crate::study_project::StudyAgentRole,spec:TaskSpec)->Result<String>{
+        ensure!(self.root==project.root().join("schedule"),"Wrong study schedule");
+        let routes=project.role_routing()?;
+        let assignment=routes.new_assignment(snapshot,registry,role)?;
+        let id=new_id();let mut actions=vec![Action::Add{id:id.clone(),spec}];
+        if let Some(agent)=assignment{actions.push(Action::Assign{id:id.clone(),expected:self.head.seq+1,agent})}
+        project.try_with_reviewed_snapshot(snapshot,||self.append_guarded(actions,&||project.role_routing().is_ok_and(|r|r.revision==routes.revision)))?;
+        Ok(id)
+    }
     pub fn assign_agent(&mut self, id: &str, expected_revision: u64, agent: TaskAgentChoice) -> Result<()> {
         self.append(vec![Action::Assign { id: id.into(), expected: expected_revision, agent }])
     }

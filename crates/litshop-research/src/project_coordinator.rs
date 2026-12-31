@@ -209,7 +209,7 @@ impl MainCoordinatorReview{
 }
 fn check_scope(project:&StudyProject,snapshot:&ProjectSnapshot,actor:&CoordinatorActor)->Result<()>{
     ensure!(actor.project_id==snapshot.id&&actor.project_generation==snapshot.generation&&actor.agent.role.as_ref().is_some_and(|r|
-        r.project_id==snapshot.id&&r.project_generation==snapshot.generation&&snapshot.agent_bindings.iter().any(|b|!b.retired&&b.role==StudyAgentRole::Coordinator&&b.id==r.binding_id&&b.revision==r.binding_revision&&b.profile_id==actor.agent.profile_id)),
+        r.project_id==snapshot.id&&r.project_generation==snapshot.generation&&project.role_routing().is_ok_and(|routes|routes.find(snapshot,&r.binding_id).is_some_and(|b|b.role==StudyAgentRole::Coordinator&&b.revision==r.binding_revision&&b.profile_id==actor.agent.profile_id))),
         "Coordinator project or role changed");
     project.revalidate()
 }
@@ -286,7 +286,7 @@ impl StudyStore {
         spec:TaskSpec,binding:&StudyAgentBinding,profile:&AgentProfile,guard:&dyn Fn()->bool)->Result<String>{
         check_scope(project,snapshot,&source.actor)?;
         ensure!(matches!(binding.role,StudyAgentRole::Executor|StudyAgentRole::Verifier|StudyAgentRole::Reviewer|StudyAgentRole::Writer)
-            &&!binding.retired&&snapshot.agent_bindings.iter().any(|b|b==binding)&&binding.profile_id==profile.id&&profile.enabled&&binding.role.allows_profile(profile),"Invalid child role/profile");
+            &&!binding.retired&&project.role_routing()?.find(snapshot,&binding.id)==Some(binding)&&binding.profile_id==profile.id&&profile.enabled&&binding.role.allows_profile(profile),"Invalid child role/profile");
         profile.validate()?;
         let id=new_id();let agent=TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,binding:Some((binding.id.clone(),binding.revision))};
         let target_role=AttemptRoleReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,binding_id:binding.id.clone(),binding_revision:binding.revision,role:binding.role,name:binding.name.clone()};

@@ -18,6 +18,9 @@ pub(crate) enum StudyCommand {
         description: String,
         #[arg(long)]
         base: Option<PathBuf>,
+        /// Exact owner-selected workspace directory; omit to create a managed workspace.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
     /// List project roots and metadata; use a root for subsequent commands.
     List { #[arg(long)] base: Option<PathBuf> },
@@ -151,10 +154,10 @@ pub(crate) fn run(library: &Path, command: &StudyCommand) -> Result<()> {
             })).collect::<Vec<_>>();
             print(&tools)
         }
-        StudyCommand::Create { name, description, base } => {
+        StudyCommand::Create { name, description, base, workspace } => {
             let base = base.clone().map(Ok).unwrap_or_else(default_project_base)?;
-            let p = StudyProject::create(&base, library, name, description)?;
-            print(&serde_json::json!({"root":p.root(),"project":p.snapshot()?}))
+            let p = StudyProject::create_with_workspace(&base, library, name, description, workspace.as_deref())?;
+            print(&serde_json::json!({"root":p.root(),"workspace":p.workspace(),"project":p.snapshot()?}))
         }
         StudyCommand::List { base } => {
             let base = base.clone().map(Ok).unwrap_or_else(default_project_base)?;

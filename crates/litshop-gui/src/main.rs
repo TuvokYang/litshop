@@ -20,6 +20,7 @@ mod research_activity;
 mod research_results_ui;
 mod media_ui;
 mod native_sync_ui;
+mod coverage_notice;
 mod notify;
 mod notify_ui;
 mod ocr_ui;
@@ -293,6 +294,7 @@ struct Workbench {
     // One chat workspace per library window; switching away detaches only
     // rendering, not the entity, active session, transcript, or drafts.
     embedded_agent: Option<Entity<agent_ui::AgentWindow>>,
+    embedded_agent_notice: Option<String>,
     research_host: Option<litshop_research::ResearchHost>,
     research_rx: Option<mpsc::Receiver<native_research_review::PendingWrite>>,
     research_writes: VecDeque<native_research_review::PendingWrite>,
@@ -322,6 +324,7 @@ struct Workbench {
     editing_note: Option<String>,
     job: Option<jobs::State>,
     index_status: Option<litshop_core::IndexStatus>,
+    coverage_notifications: coverage_notice::Observer,
     index_autocomplete: bool,
     plaintext_index: plaintext_index_ui::PlaintextIndexUi,
     reader: Option<reader::Reader>,
@@ -504,6 +507,7 @@ impl Workbench {
             desktop: desktop_ui::DesktopState::default(),
             mode: WorkbenchMode::Library,
             embedded_agent: None,
+            embedded_agent_notice: None,
             research_host: None,
             research_rx: None,
             research_writes: VecDeque::new(),
@@ -533,6 +537,7 @@ impl Workbench {
             editing_note: None,
             job: None,
             index_status: None,
+            coverage_notifications: Default::default(),
             plaintext_index: Default::default(),
             index_autocomplete: true,
             reader: None,
@@ -729,7 +734,7 @@ impl Workbench {
             return false;
         };
         match job.receiver.try_recv() {
-            Ok(done) => {
+            Ok((done, index_snapshot)) => {
                 let index_job = job.last_progress.contains("后台补全索引");
                 let package_control = job.control.clone();
                 self.finish_sync_modal_job(&package_control, &done.result);
@@ -738,7 +743,17 @@ impl Workbench {
                 self.job = None;
                 self.profiles.finish_transfer_job();
                 self.library = done.library;
-                self.index_status = self.library.as_ref().and_then(|l| l.index_status().ok());
+                self.index_status = index_snapshot.and_then(|snapshot| {
+                    if let Some(issue) = self.coverage_notifications.observe(snapshot.root, snapshot.observation) {
+                        let message = issue.message();
+                        if issue.is_error() {
+                            self.notifications.record_from(notify::Source::Index, &message, true, Instant::now());
+                        } else {
+                            self.notifications.warn_from(notify::Source::Index, &message, Instant::now());
+                        }
+                    }
+                    snapshot.status
+                });
                 match done.result {
                     Ok(mut outcome) => {
                         if let Some(id) = outcome.selected.take() {
@@ -1898,7 +1913,8 @@ impl Workbench {
             Ok(()) => (success.into(), false),
             Err(err) => (format!("{err:#}"), true),
         };
-        self.notifications.record(&message, error, Instant::now());
+        let source=if self.mode==WorkbenchMode::Library { notify::Source::Library } else { notify::Source::Research };
+        self.notifications.record_from(source, &message, error, Instant::now());
         self.status = message;
         self.error = error;
     }
@@ -2372,12 +2388,26 @@ impl Workbench {
             }else{
                 let library_root = self.root.clone();
                 let host = self.native_research_host();
-                self.embedded_agent = Some(cx.new(|cx| {
+                let agent = cx.new(|cx| {
                     let mut agent = agent_ui::AgentWindow::embedded(library_root, window, cx);
                     agent.set_research_control(host);
                     agent.set_research_context(context);
                     agent
-                }));
+                });
+                // Only new or changed embedded Agent errors become notifications.
+                // Repainting an unmodified error (e.g. provider polling) must not
+                // fill the inbox with the same message.
+                cx.observe(&agent, |this, agent, cx| {
+                    let error=agent.read(cx).notification_error().map(str::to_owned);
+                    if this.embedded_agent_notice!=error {
+                        this.embedded_agent_notice=error.clone();
+                        if let Some(error)=error {
+                            this.notifications.record_from(notify::Source::Research,&error,true,Instant::now());
+                            cx.notify();
+                        }
+                    }
+                }).detach();
+                self.embedded_agent = Some(agent);
             }
         }
         if self.mode!=mode {

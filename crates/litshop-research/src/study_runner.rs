@@ -290,10 +290,10 @@ impl StudyAttemptReview {
     pub fn with_agent_role(mut self,project:StudyProject,binding:StudyAgentBinding,registry_path:PathBuf)->Result<Self>{
         ensure!(self.role.is_none()&&self.executor.is_none()&&!binding.retired&&binding.profile_id==self.launch.profile().id&&binding.role.allows_profile(self.launch.profile()),"Invalid study Agent role binding");
         let snapshot=project.snapshot()?;
-        ensure!(snapshot.agent_bindings.iter().any(|b|b==&binding&&!b.retired),"Study Agent role changed; review again");
+        ensure!(project.role_routing()?.find(&snapshot,&binding.id)==Some(&binding),"Study Agent role changed; review again");
         let candidates=if binding.role==StudyAgentRole::Coordinator {
             let registry=litshop_plugins::agent_profiles::AgentRegistry::load(&registry_path)?;
-            crate::study_project::delegation_candidates(&snapshot,&registry)
+            project.role_routing()?.candidates(&snapshot,&registry)
         }else{Vec::new()};
         let role=ReviewedStudyRole{project,project_id:snapshot.id,generation:snapshot.generation,binding,candidates,registry_path,profile:self.launch.profile().clone()};
         ensure!(role.current(),"Study Agent role or saved profile changed; review again");

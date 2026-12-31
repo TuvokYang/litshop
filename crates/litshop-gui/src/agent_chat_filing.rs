@@ -33,7 +33,7 @@ pub(super) struct Filing {
     closing_window:bool,
 }
 impl Filing {
-    pub(super) fn polling(&self)->bool{self.listing.is_some()||!self.inflight.is_empty()||!self.dirty.is_empty()}
+    fn pending_io(&self)->bool{self.listing.is_some()||!self.inflight.is_empty()||!self.dirty.is_empty()}
     fn frozen(&self,id:&str)->bool{self.failed.contains(id)||self.inflight.get(id).is_some_and(|f|f.destination.is_some())}
     fn start(&mut self,id:&str,stamp:Stamp,dest:Option<project_review::ProjectBinding>,f:impl FnOnce()->Result<(ChatRecord,Option<Arc<ChatPresence>>)>+Send+'static)->Result<()>{
         anyhow::ensure!(!self.inflight.contains_key(id),i18n::text("study.busy"));
@@ -51,12 +51,16 @@ fn body(c:&Conversation,marker:&Stamp)->ChatBody{
     ChatBody{title,draft:marker.draft.clone(),messages:c.messages.clone(),workspace_policy:Some(c.workspace_policy)}
 }
 impl AgentWindow{
-    pub(super) fn update_filing(&mut self,cx:&mut Context<Self>){
-        if self.config_open{return;}
+    /// Poll independently of paint. An in-flight read is not a new frame:
+    /// publish its completion/error or a change in the pending indicator.
+    pub(super) fn update_filing(&mut self,cx:&mut Context<Self>)->bool{
+        if self.config_open{return false;}
+        let was_pending=self.chat_filing.pending_io();
         let mut done=Vec::new();
         for (id,flight) in &self.chat_filing.inflight {
             match flight.rx.try_recv(){Ok(result)=>done.push((id.clone(),result)),Err(mpsc::TryRecvError::Disconnected)=>done.push((id.clone(),Err(anyhow::anyhow!(i18n::text("study.worker-failed"))))),Err(mpsc::TryRecvError::Empty)=>{}}
         }
+        let mut changed=!done.is_empty();
         for (id,result) in done{
             let flight=self.chat_filing.inflight.remove(&id).unwrap();
             match result{
@@ -83,6 +87,7 @@ impl AgentWindow{
         if let Some((which,rx))=&self.chat_filing.listing{
             let result=match rx.try_recv(){Ok(result)=>Some(result),Err(mpsc::TryRecvError::Disconnected)=>Some(Err(anyhow::anyhow!(i18n::text("study.worker-failed")))),Err(mpsc::TryRecvError::Empty)=>None};
             if let Some(result)=result{
+                changed=true;
                 let matches=current.as_ref().is_some_and(|p|bound(which,p));
                 let which=which.clone();self.chat_filing.listing=None;
                 if matches{
@@ -96,7 +101,7 @@ impl AgentWindow{
             if self.chat_filing.listing.is_none()&&self.chat_filing.listed.as_ref()!=Some(&key){
                 let (tx,rx)=mpsc::sync_channel(1);let target=key.clone();
                 match std::thread::Builder::new().name("research-chat-list".into()).spawn(move||{let result=ChatCatalog::device().and_then(|db|db.list_project(&target));let _=tx.send(result);}) {
-                    Ok(_)=>self.chat_filing.listing=Some((key,rx)),Err(e)=>{self.chat_filing.listed=Some(key);self.error=Some(e.to_string());}
+                    Ok(_)=>self.chat_filing.listing=Some((key,rx)),Err(e)=>{changed=true;self.chat_filing.listed=Some(key);self.error=Some(e.to_string());}
                 }
             }
         }
@@ -122,9 +127,10 @@ impl AgentWindow{
                 let lease=match existing{Some(lease)=>lease,None=>Arc::new(db.hold(&key)?)};
                 let row=if let Some(rev)=rev{db.save_held(&lease,rev,&payload)?}else{db.insert(&key,&p,&payload)?};
                 Ok((row,Some(lease)))
-            }){self.chat_filing.failed.insert(id.clone());self.error=Some(format!("{e:#}"));}
+            }){changed=true;self.chat_filing.failed.insert(id.clone());self.error=Some(format!("{e:#}"));}
         }
         self.chat_filing.force_flush=false;
+        changed || was_pending!=self.chat_filing.pending_io()
     }
     pub(super) fn dirty_chat_pending(&self,id:&str)->bool{
         self.chat_filing.inflight.contains_key(id)||self.chat_filing.dirty.contains_key(id)||self.chat_filing.failed.contains(id)
