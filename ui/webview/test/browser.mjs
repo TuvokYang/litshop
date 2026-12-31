@@ -78,7 +78,20 @@ try{
   await wait("document.querySelector('.fixture-mark').textContent.includes('仅收到审阅意图：url')");
   assert.equal(await evaluate("[...document.querySelectorAll('.shared-library-inspector dt')].some(e=>e.textContent==='URL')"),false);
   await evaluate("document.querySelectorAll('.lit-row')[1].click()");await wait("!document.querySelector('.library-add-menu')");
-  assert.equal(await evaluate("document.querySelectorAll('.library-count').length"),1);await capture('literature.png');
+  assert.equal(await evaluate("document.querySelectorAll('.library-count').length"),1);
+  // Exercising actual pointer hover catches the shared button-hover cascade:
+  // selection must remain legible and its composite SVG must follow the theme.
+  const hoverPoint=await evaluate("(()=>{const r=document.querySelector('.lit-row.selected').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()");
+  await call('Input.dispatchMouseEvent',{type:'mouseMoved',...hoverPoint});
+  for(const theme of ['light','dark']){
+    await evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+    const colours=await evaluate("(()=>{const row=document.querySelector('.lit-row.selected:hover');const style=getComputedStyle(row);return [style.color,style.backgroundColor,getComputedStyle(row.querySelector('img')).filter]})()");
+    const luminance=css=>css.match(/\d+/g).slice(0,3).map(Number).map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((a,v,i)=>a+v*[.2126,.7152,.0722][i],0);
+    const [a,b]=colours.slice(0,2).map(luminance).sort((x,y)=>y-x);
+    assert.ok((a+.05)/(b+.05)>=4.5,`selected hover has poor contrast: ${theme} ${colours}`);
+    assert.equal(colours[2],theme==='dark'?'invert(1)':'none');
+  }
+  await evaluate("delete document.documentElement.dataset.theme");await capture('literature.png');
   await call('Page.navigate',{url:base+'/library.html'});await wait("document.readyState==='complete' && document.title==='Litshop'");
   assert.equal(await evaluate("document.querySelector('#workspace').childElementCount"),0);
   // Static fixture has no backend API; this deliberately checks that actual
