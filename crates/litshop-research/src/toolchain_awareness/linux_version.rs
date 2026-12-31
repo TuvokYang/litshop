@@ -115,7 +115,24 @@ fn query(path:&Path,kind:ToolchainKind)->Option<String>{
             Err(_)=>{terminate(&mut child);return None}
         }
         match child.try_wait(){
-            Ok(Some(status))=>{if !status.success(){return None}break}
+            Ok(Some(status))=>{
+                if !status.success(){return None}
+                // A final output write may race the earlier nonblocking read
+                // and exit notification. Drain only the bounded pipe data.
+                loop{
+                    match stdout.read(&mut tmp){
+                        Ok(n) if n>0=>{
+                            if data.len()+n>OUTPUT_CAP{return None}
+                            data.extend_from_slice(&tmp[..n]);
+                        }
+                        Ok(_)=>break,
+                        Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
+                        Err(e) if e.kind()==ErrorKind::WouldBlock=>break,
+                        Err(_)=>return None,
+                    }
+                }
+                break
+            }
             Ok(None)=>std::thread::sleep(Duration::from_millis(5)),
             Err(_)=>{terminate(&mut child);return None}
         }
@@ -136,6 +153,29 @@ pub(super) fn probe(path:&Path,kind:ToolchainKind)->Option<Version>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(any(target_arch="x86_64",target_arch="aarch64"))]
+    #[test]fn native_probe_network_filter_denies_actual_socket_syscalls(){
+        // Child runs no external command and never attempts a network address.
+        // Only async-signal-safe libc calls after fork.
+        let filter=network_filter();
+        let child=unsafe{libc::fork()};
+        assert!(child>=0);
+        if child==0{
+            unsafe{
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0{libc::_exit(90)}
+                let p=libc::sock_fprog{len:filter.len() as u16,filter:filter.as_ptr() as *mut _};
+                if libc::prctl(libc::PR_SET_SECCOMP,libc::SECCOMP_MODE_FILTER,&p as *const libc::sock_fprog)!=0{libc::_exit(91)}
+                if libc::socket(libc::AF_INET,libc::SOCK_STREAM,0)!=-1||*libc::__errno_location()!=libc::EPERM{libc::_exit(92)}
+                if libc::socket(libc::AF_UNIX,libc::SOCK_STREAM,0)!=-1||*libc::__errno_location()!=libc::EPERM{libc::_exit(93)}
+                if libc::syscall(libc::SYS_io_uring_setup,1usize,std::ptr::null::<u8>())!=-1||*libc::__errno_location()!=libc::EPERM{libc::_exit(94)}
+                libc::_exit(0)
+            }
+        }
+        let mut status=0;
+        assert_eq!(unsafe{libc::waitpid(child,&mut status,0)},child);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status),0);
+    }
     #[test]fn version_parsing_does_not_expose_stdout_or_paths(){
         assert_eq!(parse(ToolchainKind::Node,b"v22.12.0\n").as_deref(),Some("22.12.0"));
         assert_eq!(parse(ToolchainKind::GnuCpp,b"g++ (Debian 14.2.0-19) 14.2.0\nsecret /home/test").as_deref(),Some("14.2.0"));

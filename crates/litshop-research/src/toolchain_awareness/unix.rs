@@ -67,6 +67,11 @@ fn select(dirs:&[PathBuf],kind:ToolchainKind,names:&[String])->Option<Entry>{
     // One verified executable per kind; never invoke tools collected from an
     // unsanitized directory or unreviewed user-supplied executable.
     for dir in dirs{
+        // Apple's /usr/bin C++ names are dispatch shims, and g++ is
+        // commonly an alias for clang. Prefer actual installed toolchains;
+        // an OS shim alone is not evidence a compiler is installed.
+        #[cfg(target_os="macos")]
+        if kind!=ToolchainKind::Node&&(dir==Path::new("/usr/bin")||dir==Path::new("/bin")){continue;}
         for name in names{
             if let Some(path)=validate_system(&dir.join(name)){
                 let metadata=version(&path,kind);
