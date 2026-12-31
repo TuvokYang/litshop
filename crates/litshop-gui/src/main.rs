@@ -20,6 +20,8 @@ mod research_activity;
 mod research_results_ui;
 mod media_ui;
 mod native_sync_ui;
+mod notify;
+mod notify_ui;
 mod ocr_ui;
 mod organization;
 mod package_ui;
@@ -276,16 +278,6 @@ impl WorkbenchMode {
         if pending_native_review { Self::Library } else { self }
     }
 }
-fn feedback_deadline(error: bool, now: Instant) -> Instant {
-    now + Duration::from_secs(if error { 20 } else { 5 })
-}
-fn feedback_is_live(deadline: Option<Instant>, now: Instant) -> bool {
-    deadline.is_some_and(|deadline| now < deadline)
-}
-fn show_main_feedback(message: &str, operation_open: bool, deadline: Option<Instant>, now: Instant) -> bool {
-    !operation_open && !message.is_empty() && feedback_is_live(deadline, now)
-}
-
 struct Workbench {
     library: Option<Library>,
     root: PathBuf,
@@ -404,7 +396,7 @@ struct Workbench {
 
     status: String,
     error: bool,
-    feedback_until: Option<Instant>,
+    notifications: notify::Notify,
     mcp_rx: Option<mpsc::Receiver<McpEvent>>,
     mcp_shutdown: Option<Arc<AtomicBool>>,
     mcp_control: Option<litshop_mcp::McpControl>,
@@ -614,7 +606,7 @@ impl Workbench {
 
             status: String::new(),
             error: false,
-            feedback_until: None,
+            notifications: Default::default(),
             mcp_rx: None,
             mcp_shutdown: None,
             mcp_control: None,
@@ -1149,9 +1141,8 @@ impl Workbench {
             executor.timer(Duration::from_secs(3)).await;
             if weak
                 .update(cx, |this, cx| {
-                    if this.desktop.operation.is_none() && this.feedback_until.is_some()
-                        && !feedback_is_live(this.feedback_until, Instant::now()) {
-                        this.clear_operation_feedback();
+                    if this.notifications.expire(Instant::now()) {
+                        if this.desktop.operation.is_none() { this.clear_operation_feedback(); }
                         cx.notify();
                     }
                     this.pending_capture.extend(this.external_monitor.changed());
@@ -1722,6 +1713,7 @@ impl Workbench {
     fn poll_mcp(&mut self) -> bool {
         let mut changed = false;
         let mut stopped = None;
+        let mut ready_notice = None;
         if let Some(rx) = &self.mcp_rx {
             loop {
                 match rx.try_recv() {
@@ -1729,12 +1721,10 @@ impl Workbench {
                         self.mcp_grants = control.authorizations();
                         self.mcp_clients = control.registered_clients();
                         self.mcp_control = Some(control);
-                        self.status = format!(
+                        ready_notice = Some(format!(
                             "本机 MCP 服务已监听 127.0.0.1:{}；客户端必须明确授权。",
                             self.mcp_active_port.unwrap_or(38445)
-                        );
-                        self.error = false;
-                        self.feedback_until = Some(feedback_deadline(false, Instant::now()));
+                        ));
                         changed = true;
                     }
                     Ok(McpEvent::ScopePreparation(rows)) => {
@@ -1781,6 +1771,7 @@ impl Workbench {
                 }
             }
         }
+        if let Some(message) = ready_notice { self.report(Ok(()), message); }
         if let Some(result) = stopped {
             self.mcp_rx = None;
             self.mcp_active_port = None;
@@ -1896,39 +1887,15 @@ impl Workbench {
     fn clear_operation_feedback(&mut self) {
         self.status.clear();
         self.error = false;
-        self.feedback_until = None;
     }
     fn report(&mut self, result: Result<()>, success: impl Into<String>) {
         let (message, error) = match result {
             Ok(()) => (success.into(), false),
             Err(err) => (format!("{err:#}"), true),
         };
+        self.notifications.record(&message, error, Instant::now());
         self.status = message;
         self.error = error;
-        self.feedback_until = (!self.status.is_empty()).then(|| feedback_deadline(error, Instant::now()));
-    }
-    fn render_main_feedback(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        // The owned operation renders its own progress/result and keeps its
-        // exception visible until close. Generic main feedback is ephemeral.
-        if !show_main_feedback(&self.status, self.desktop.operation.is_some(), self.feedback_until, Instant::now()) {
-            return None;
-        }
-        let color = if self.error { 0xB42318 } else { MUTED };
-        Some(div().id("main-operation-feedback")
-            .absolute().top(px(10.)).right(px(12.))
-            .w(px(420.)).max_w(gpui::relative(0.95)).max_h(px(180.))
-            .block_mouse_except_scroll().rounded_md().shadow_md()
-            .border_1().border_color(rgb(if self.error { 0xE7ADAA } else { BORDER }))
-            .bg(rgb(0xFFFFFF)).p_2().flex().items_start().gap_2()
-            .child(div().id("main-operation-feedback-message").flex_1().min_w_0()
-                .max_h(px(152.)).overflow_y_scroll().text_sm().text_color(rgb(color))
-                .child(self.status.clone()))
-            .child(design_system::action("dismiss-main-feedback", "close",
-                crate::i18n::action("feedback.dismiss"), false)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.clear_operation_feedback();
-                    cx.notify();
-                }))))
     }
     const INITIAL_PAGE: usize = 200;
     pub fn refresh_rows(&mut self) -> Result<()> {
@@ -2478,7 +2445,8 @@ impl Workbench {
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
                 .child(div().relative().flex_1().min_w_0().min_h_0().h_full().child(body)
-                    .children(self.render_main_feedback(cx))));
+                    .children(self.notification_history(cx))))
+            .child(self.notification_footer(cx));
         crate::owned_dialog::guard_content(shell,window,cx)
     }
 }
@@ -3043,26 +3011,6 @@ impl Render for Workbench {
                     },
                 ))
             }))
-            .children(self.job.as_ref().filter(|job|!self.package_panel.owns_job(&job.control)&&(self.desktop.operation.is_none()||self.pending_native_review()||!self.research_writes.is_empty())).map(|job| {
-                div()
-                    .p_2()
-                    .bg(rgb(0xDDEEF8))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().child(job.last_progress.clone()))
-                    .children(job.cancellable.then(|| {
-                        button("cancel-job", crate::i18n::action("cancel-job")).on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(job) = &this.job {
-                                job.control.cancel();
-                                if job.last_progress.contains("后台补全索引") {
-                                    this.index_autocomplete = false;
-                                }
-                            }
-                            cx.notify();
-                        }))
-                    }))
-            }))
             .children(scope_preparation)
             .children(approval)
             .children(self.render_mutation_approval(window,cx))
@@ -3075,25 +3023,6 @@ impl Render for Workbench {
                     .child(middle)
                     .children(inspector_open.then_some(right))
                     .children((!self.trash.open && (self.reader.is_none()||inspector_open)).then(||self.desktop_inspector_rail(cx))),
-            )
-            .child(
-                div()
-                    .bg(rgb(0xffffff))
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .px_3()
-                    .py_1()
-                    .text_xs()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().flex().items_center().gap_1().text_color(rgb(MUTED))
-                        .child(design_system::icon("library",ACCENT,13.))
-                        .child(format!("{} · {}",self.root.file_name().and_then(|n|n.to_str()).unwrap_or(crate::i18n::text("footer.library")),self.visible_unit_count_label())))
-                    .child(div().flex_1().min_w_0())
-                    .children(self.background_import_button(cx))
-                    .children(self.operation_review_button(cx))
-                    .children(self.index_status.as_ref().map(|s|div().text_color(rgb(if s.complete&&s.source_coverage_complete{ACCENT}else{design_system::WARN})).child(if s.complete&&s.source_coverage_complete{crate::i18n::text("footer.index-ready")}else if s.pending>0{crate::i18n::text("footer.indexing")}else{crate::i18n::text("footer.coverage-incomplete")}))),
             );
         self.workspace_shell(library_view, window,cx)
     }
@@ -3157,23 +3086,6 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn main_operation_feedback_is_transient_and_dismissable() {
-        let now = Instant::now();
-        assert!(!feedback_is_live(None, now));
-        let success = Some(feedback_deadline(false, now));
-        assert!(feedback_is_live(success, now));
-        assert!(!feedback_is_live(success, now + Duration::from_secs(5)));
-        let error = Some(feedback_deadline(true, now));
-        assert!(feedback_is_live(error, now + Duration::from_secs(5)));
-        assert!(!feedback_is_live(error, now + Duration::from_secs(20)));
-        assert!(!feedback_is_live(None, now + Duration::from_secs(1)));
-        assert!(show_main_feedback("target must not be nested within a library", false, error, now));
-        assert!(!show_main_feedback("target must not be nested within a library", true, error, now));
-        assert!(!show_main_feedback("target must not be nested within a library", false, error, now + Duration::from_secs(20)));
-        assert!(!show_main_feedback("", false, error, now));
-    }
-
     use super::*;
 
     #[test]

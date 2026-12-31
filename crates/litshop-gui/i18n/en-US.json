@@ -1,4 +1,6 @@
 {
+  "notify.history": { "compact": "Notifications", "full": "Notifications" },
+  "notify.empty": { "compact": "Empty", "full": "No notifications" },
   "feedback.dismiss": {
     "compact": "Close",
     "full": "Dismiss message"

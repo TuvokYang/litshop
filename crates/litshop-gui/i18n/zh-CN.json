@@ -1,4 +1,6 @@
 {
+  "notify.history": { "compact": "通知", "full": "通知" },
+  "notify.empty": { "compact": "暂无", "full": "暂无通知" },
   "feedback.dismiss": {
     "compact": "关闭",
     "full": "关闭提示"
