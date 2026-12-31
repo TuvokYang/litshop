@@ -160,6 +160,7 @@ void bind_state(Statement& q,int i,const SqlState& s) {
     q.integer(i,s.seq);q.integer(i+1,s.generation);q.integer(i+2,s.pending);
     q.integer(i+3,s.last);q.integer(i+4,s.bytes);
 }
+#include "wte_sqlite_index_pages.inc"
 class SqliteJournal final : public JournalPort {
     Root root_;
     Fd lock_;
@@ -285,6 +286,93 @@ public:
             auto f=root_.open(name);if(f) result+=metadata(*f).size;
         }
         return result;
+    }
+    // Owner-maintenance fixture, only invoked by Engine's research-only helper
+    // after actual authoritative confirmed state and physical proof validation.
+    SqlState fixture_index_head(){require(unchanged(),"derived cache lost writer fence");return state_;}
+    DerivedStoreStats fixture_publish_index_pages(const SqlState& expected,const std::map<Path,Head>& heads,bool fault=false){
+        require(unchanged()&&state_==expected&&!expected.pending,"derived cache head CAS refused");
+        const auto pages=derive_pages_from_verified_heads(heads);
+        DerivedStoreStats result{0,pages.pages.size()};
+        db_->exec("BEGIN IMMEDIATE");
+        try{
+            require(read_sql_state(*db_)==expected&&db_->scalar("PRAGMA data_version")==data_version_,"derived cache head changed");
+            const auto digest=derive_prefix_digest(*db_,expected,db_identity_);
+            create_derived_index_schema(*db_);
+            for(const auto& [hash,payload]:pages.pages){
+                Statement put(db_->get(),"INSERT INTO derived_index_pages VALUES(?,?) ON CONFLICT(hash) DO NOTHING");
+                put.text(1,hash);put.blob(2,payload);put.done();result.added_pages+=sqlite3_changes(db_->get());
+                Statement check(db_->get(),"SELECT payload FROM derived_index_pages WHERE hash=?");check.text(1,hash);
+                require(check.row()&&check.string(0,true)==payload&&!check.row(),"derived immutable page corrupted");
+            }
+            // Select from the SAME authoritative state under exact CAS. No
+            // update to authoritative journal_state, no new operation/event.
+            Statement insert(db_->get(),"INSERT INTO derived_index_roots SELECT seq,generation,pending,last_operation,logical_bytes,?,?"
+                " FROM journal_state WHERE id=1 AND seq=? AND generation=? AND pending=? AND last_operation=? AND logical_bytes=?"
+                " ON CONFLICT(seq) DO NOTHING");
+            insert.text(1,digest);insert.text(2,pages.root);bind_state(insert,3,expected);insert.done();
+            require(read_sql_state(*db_)==expected&&verify_derived_index_root(*db_,expected,digest,pages),"derived root CAS failed");
+            if(fault)::_exit(77); // only cache txn; underlying operation already confirmed
+            db_->exec("COMMIT");root_.flush_parent("journal.sqlite3");return result;
+        }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
+    }
+    bool fixture_verified_index_pages(const std::map<Path,Head>& heads){
+        try{
+            if(!unchanged()||state_.pending)return false;
+            db_->exec("BEGIN");
+            bool hit=false;
+            try{
+                require(read_sql_state(*db_)==state_&&db_->scalar("PRAGMA data_version")==data_version_,"derived cache read fence");
+                hit=verify_derived_index_root(*db_,state_,derive_prefix_digest(*db_,state_,db_identity_),derive_pages_from_verified_heads(heads));
+                db_->exec("COMMIT");
+            }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
+            return hit&&unchanged();
+        }catch(const std::exception&){return false;} // optional cache never authorizes
+    }
+    DerivedRootWitness fixture_index_root_witness(const std::map<Path,Head>& heads){
+        require(unchanged()&&!state_.pending,"derived root witness unavailable");db_->exec("BEGIN");
+        try{
+            require(read_sql_state(*db_)==state_&&db_->scalar("PRAGMA data_version")==data_version_,"derived witness read fence");
+            DerivedRootWitness witness{state_,derive_prefix_digest(*db_,state_,db_identity_),derive_pages_from_verified_heads(heads)};
+            require(verify_derived_index_root(*db_,state_,witness.prefix_digest,witness.pages),"current cache unverified");
+            db_->exec("COMMIT");require(unchanged(),"derived witness changed");return witness;
+        }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
+    }
+    void fixture_pin_index_root(const SqlState& expected,const DerivedPinInventory& inventory,const DerivedPin& pin,const std::map<Path,Head>& heads){
+        require(unchanged()&&state_==expected&&!state_.pending&&!pin.id.empty()&&pin.id.size()<=128&&inventory.complete&&
+            pin.root_seq==expected.seq&&static_cast<U64>(pin.kind)>=1&&static_cast<U64>(pin.kind)<=4,"derived pin review unavailable");
+        db_->exec("BEGIN IMMEDIATE");try{
+            require(read_sql_state(*db_)==expected&&db_->scalar("PRAGMA data_version")==data_version_,"derived pin head changed");verify_derived_inventory(*db_,inventory);
+            auto pages=derive_pages_from_verified_heads(heads);require(pin.root_hash==pages.root&&
+                verify_derived_index_root(*db_,expected,derive_prefix_digest(*db_,expected,db_identity_),pages),"derived pin current root unverified");
+            Statement put(db_->get(),"INSERT INTO derived_root_pins VALUES(?,?,?,?)");put.text(1,pin.id);put.integer(2,static_cast<U64>(pin.kind));put.integer(3,pin.root_seq);put.text(4,pin.root_hash);put.done();
+            require(sqlite3_changes(db_->get())==1,"derived pin duplicate");advance_derived_pin_epoch(*db_,inventory.epoch);
+            db_->exec("COMMIT");root_.flush_parent("journal.sqlite3");
+        }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
+    }
+    void fixture_release_index_pin(const SqlState& expected,const DerivedPinInventory& inventory,const DerivedPin& pin,bool exact_host_release){
+        // Test host alone supplies the exact reviewed lifecycle receipt (e.g.
+        // waitpid of its own controlled child). A bool is NOT production proof.
+        require(exact_host_release&&unchanged()&&state_==expected&&!state_.pending,"derived pin release unproved");
+        db_->exec("BEGIN IMMEDIATE");try{
+            require(read_sql_state(*db_)==expected&&db_->scalar("PRAGMA data_version")==data_version_,"derived release head changed");verify_derived_inventory(*db_,inventory);
+            Statement del(db_->get(),"DELETE FROM derived_root_pins WHERE pin_id=? AND kind=? AND root_seq=? AND root_hash=?");
+            del.text(1,pin.id);del.integer(2,static_cast<U64>(pin.kind));del.integer(3,pin.root_seq);del.text(4,pin.root_hash);del.done();
+            require(sqlite3_changes(db_->get())==1,"derived pin release changed");advance_derived_pin_epoch(*db_,inventory.epoch);
+            db_->exec("COMMIT");root_.flush_parent("journal.sqlite3");
+        }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
+    }
+    DerivedGcStats fixture_collect_index_pages(const SqlState& expected,const std::map<Path,Head>& heads,const DerivedPinInventory& inventory,
+        const std::vector<DerivedRootWitness>& roots,const std::set<U64>& retire,bool fault=false){
+        require(unchanged()&&state_==expected&&!state_.pending&&inventory.complete,"derived GC owner/head/pin fence unavailable");
+        db_->exec("BEGIN IMMEDIATE");try{
+            require(read_sql_state(*db_)==expected&&db_->scalar("PRAGMA data_version")==data_version_,"derived GC head changed");
+            DerivedRootWitness current{expected,derive_prefix_digest(*db_,expected,db_identity_),derive_pages_from_verified_heads(heads)};
+            auto stats=collect_derived_page_rows(*db_,expected,current,roots,inventory,retire,db_identity_);
+            require(read_sql_state(*db_)==expected&&verify_derived_index_root(*db_,expected,current.prefix_digest,current.pages),"derived GC affected current root");
+            if(fault)::_exit(77); // cache-only deletion rolled back; authority untouched
+            db_->exec("COMMIT");root_.flush_parent("journal.sqlite3");return stats;
+        }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
     }
     void fixture_abort_next_append() override{abort_next_=true;}
 };

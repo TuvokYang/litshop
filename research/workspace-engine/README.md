@@ -335,3 +335,9 @@ Version GC 不遍历正式 worktree、.venv、node_modules、普通结果、其�
 ## 持久 generation-root 的 touched-key 索引
 
 见 [派生 generation index 设计与小夹具](GENERATION_INDEX.md)。新增 standalone C++20 immutable AVL proof，6/6 PASS：20,000 path heads，Begin 无 node copy/lookup，单 key 实际终态只复制 14 nodes；31 touched keys 复制 414 nodes 且只有一次 generation，旧 pin/新 head 精确冲突处理，释放旧 pin 后仅 index nodes 回收、历史版本仍保留。当前仍纯 in-memory terminal projection，不是真实 SQLite 持久索引、实际文件 scope 或性能倍数；后续复用**同一个**共享 operation journal。
+
+持久 path-head generation-root 的纯模型及派生缓存恢复边界见 [Generation index 研究](GENERATION_INDEX.md)。独立 C++20 checkpoint 试验确实写私有临时 cache 文件并测试截断/损坏，权威 journal 确认流与独立 witness 仍为模拟；实际 SQLite journal 未接此索引，不把缓存作为第二权威。
+
+同一真实 SQLite 研究 journal 的可选 Merkle 元数据页验证入口 `./wte_fixture --index-pages-sqlite`（显式已有 SQLite 链接启用）。目前全量独立计算 expected root，仅实际验证 SQLite 页增量插入、完整 journal head CAS、可丢弃缓存异常与原文件事务恢复隔离，详见 [Generation index 研究](GENERATION_INDEX.md)。不是生产索引，也不是冷启动性能优化。
+
+同一 SQLite 派生页 durable pins 与保守 cache-only GC 验证 `./wte_fixture --index-pins-sqlite`；真实测试仅使用新建小夹具、owner 保留的独立 witness 与受控进程 wait/退出，GC 不涉及原版本数据、工作区或普通成果。生产跨 host 持久 pin 证明尚未准入。

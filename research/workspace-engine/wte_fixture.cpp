@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 #include "wte_fs_capability.hpp"
+#include "wte_sha256.hpp"
 
 #if !defined(__linux__)
 #error "This research fixture has only a Linux implementation; do not claim native Windows/macOS support."
@@ -508,44 +509,7 @@ public:
 };
 // Standard SHA-256 for the isolated byte-proof fixture. Production should use
 // its maintained crypto provider; the test uses a bounded existing FD only.
-std::string sha256_bytes(std::string_view input) {
-    constexpr std::array<std::uint32_t,64> k{
-        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
-    std::array<std::uint32_t,8> h{0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
-    require(input.size()<=FILE_LIMIT,"hash input bound");
-    const auto bits=static_cast<U64>(input.size())*8;
-    const auto blocks=(input.size()+9+63)/64;
-    auto byte=[&](std::size_t i)->std::uint32_t{
-        if(i<input.size())return static_cast<unsigned char>(input[i]);
-        if(i==input.size())return 0x80;
-        if(i>=blocks*64-8)return (bits>>((blocks*64-1-i)*8))&255;
-        return 0;
-    };
-    for(std::size_t block=0;block<blocks;++block){
-        std::array<std::uint32_t,64> w{};
-        for(std::size_t i=0;i<16;++i){const auto off=block*64+i*4;
-            w[i]=(byte(off)<<24)|(byte(off+1)<<16)|(byte(off+2)<<8)|byte(off+3);}
-        for(std::size_t i=16;i<64;++i){auto a=w[i-15],b=w[i-2];
-            w[i]=w[i-16]+(std::rotr(a,7)^std::rotr(a,18)^(a>>3))+w[i-7]+(std::rotr(b,17)^std::rotr(b,19)^(b>>10));}
-        auto a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],z=h[7];
-        for(std::size_t i=0;i<64;++i){
-            auto t1=z+(std::rotr(e,6)^std::rotr(e,11)^std::rotr(e,25))+((e&f)^(~e&g))+k[i]+w[i];
-            auto t2=(std::rotr(a,2)^std::rotr(a,13)^std::rotr(a,22))+((a&b)^(a&c)^(b&c));
-            z=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;
-        }
-        h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=z;
-    }
-    constexpr char hex[]="0123456789abcdef";std::string out;out.reserve(64);
-    for(auto n:h)for(int shift=28;shift>=0;shift-=4)out.push_back(hex[(n>>shift)&15]);
-    return out;
-}
+using wte::proof::sha256_bytes;
 std::string sha256_fd(const Fd& source){
     auto before=stamp(source);auto size=metadata(source).size;
     require(size<=FILE_LIMIT,"hash FD bound");std::string bytes(static_cast<std::size_t>(size),'\0');
@@ -1471,6 +1435,40 @@ public:
         if(f==Fault::BeforeSqliteCommit) journal_->fixture_abort_next_append();
         else fault_=f;
     }
+#ifdef WTE_WITH_SQLITE
+    SqlState fixture_index_head(){
+        auto* sql=dynamic_cast<SqliteJournal*>(journal_.get());require(sql&&!needs_recovery()&&!prepared_,"index cache unavailable");return sql->fixture_index_head();
+    }
+    DerivedStoreStats fixture_publish_index_pages(const SqlState& expected,bool fault=false){
+        auto* sql=dynamic_cast<SqliteJournal*>(journal_.get());require(sql&&!needs_recovery()&&!prepared_&&expected.generation==generation_,"index cache scope refused");
+        for(const auto& [path,head]:heads_)require(stamp_still(path,head),"index cache physical source drift");
+        return sql->fixture_publish_index_pages(expected,heads_,fault);
+    }
+    DerivedRootWitness fixture_index_root_witness(){
+        auto* sql=dynamic_cast<SqliteJournal*>(journal_.get());require(sql&&!needs_recovery()&&!prepared_,"derived owner unavailable");
+        for(const auto& [path,head]:heads_)require(stamp_still(path,head),"derived physical source changed");
+        return sql->fixture_index_root_witness(heads_);
+    }
+    void fixture_pin_index_root(const SqlState& expected,const DerivedPinInventory& inventory,const DerivedPin& pin){
+        auto* sql=dynamic_cast<SqliteJournal*>(journal_.get());require(sql&&!needs_recovery()&&!prepared_&&generation_==expected.generation,"derived owner unavailable");
+        for(const auto& [path,head]:heads_)require(stamp_still(path,head),"derived physical source changed");
+        sql->fixture_pin_index_root(expected,inventory,pin,heads_);
+    }
+    void fixture_release_index_pin(const SqlState& expected,const DerivedPinInventory& inventory,const DerivedPin& pin,bool exact_host_release){
+        auto* sql=dynamic_cast<SqliteJournal*>(journal_.get());require(sql&&!needs_recovery()&&!prepared_&&generation_==expected.generation,"derived owner unavailable");
+        sql->fixture_release_index_pin(expected,inventory,pin,exact_host_release);
+    }
+    DerivedGcStats fixture_collect_index_pages(const SqlState& expected,const DerivedPinInventory& inventory,const std::vector<DerivedRootWitness>& roots,const std::set<U64>& retire,bool fault=false){
+        auto* sql=dynamic_cast<SqliteJournal*>(journal_.get());require(sql&&!needs_recovery()&&!prepared_&&generation_==expected.generation,"derived owner unavailable");
+        for(const auto& [path,head]:heads_)require(stamp_still(path,head),"derived physical source changed");
+        return sql->fixture_collect_index_pages(expected,heads_,inventory,roots,retire,fault);
+    }
+    bool fixture_verified_index_pages(){
+        auto* sql=dynamic_cast<SqliteJournal*>(journal_.get());if(!sql||needs_recovery()||prepared_)return false;
+        for(const auto& [path,head]:heads_)if(!stamp_still(path,head))return false;
+        return sql->fixture_verified_index_pages(heads_);
+    }
+#endif
     bool needs_recovery() const { return recovery_required_; }
     bool recover_pending() {
         require(journal_ && prepared_ && recovery_required_,"no durable pending publication");
@@ -2978,6 +2976,140 @@ void run_recovery(JournalKind kind=JournalKind::Binary) {
     conversation_only_reopen_case(kind);
 }
 #ifdef WTE_WITH_SQLITE
+void sqlite_index_pin_gc_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    std::vector<Path> paths;for(unsigned i=100;i<115;++i){auto p="item-"+std::to_string(i);write_new(live,p,"before");paths.push_back(p);}write_new(live,"ordinary","kept");
+    Copier copy(true);std::vector<DerivedRootWitness> roots;DerivedPinInventory inventory{0,{},true};DerivedPin process{},reader{},draft{},history{};SqlState current;
+    auto add=[&](Engine& e,DerivedPin& pin,DerivedPinKind kind,std::string id){
+        pin={std::move(id),kind,roots.back().state.seq,roots.back().pages.root};e.fixture_pin_index_root(roots.back().state,inventory,pin);
+        ++inventory.epoch;inventory.pins.push_back(pin);std::sort(inventory.pins.begin(),inventory.pins.end(),[](const auto& a,const auto& b){return a.id<b.id;});
+    };
+    auto release=[&](Engine& e,const DerivedPin& pin,bool reviewed){e.fixture_release_index_pin(current,inventory,pin,reviewed);++inventory.epoch;
+        inventory.pins.erase(std::remove(inventory.pins.begin(),inventory.pins.end(),pin),inventory.pins.end());};
+    auto denied=[&](auto&& call){bool rejected=false;try{call();}catch(const std::exception&){rejected=true;}require(rejected,"unsafe derived GC/pin accepted");};
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,paths,root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        e.fixture_publish_index_pages(e.fixture_index_head());roots.push_back(e.fixture_index_root_witness());add(e,history,DerivedPinKind::History,"history-pin");add(e,process,DerivedPinKind::Process,"controlled-process");
+        auto a=e.begin(Intent::Typed);a.replace(paths.back(),"after-A");require(e.commit(e.seal(a),"A")==1,"first terminal");
+        e.fixture_publish_index_pages(e.fixture_index_head());roots.push_back(e.fixture_index_root_witness());add(e,reader,DerivedPinKind::Reader,"reader-pin");add(e,draft,DerivedPinKind::Draft,"saved-draft");
+        auto b=e.begin(Intent::Typed);b.replace(paths.front(),"after-B");require(e.commit(e.seal(b),"B")==2,"second terminal");
+        current=e.fixture_index_head();e.fixture_publish_index_pages(current);roots.push_back(e.fixture_index_root_witness());
+        auto gc=[&](const DerivedPinInventory& pins,const std::vector<DerivedRootWitness>& witnesses,U64 retired){return e.fixture_collect_index_pages(current,pins,witnesses,{retired});};
+        denied([&]{static_cast<void>(gc(inventory,roots,roots[0].state.seq));});denied([&]{static_cast<void>(gc(inventory,roots,roots[1].state.seq));});
+        auto stale=inventory;--stale.epoch;denied([&]{static_cast<void>(gc(stale,roots,roots[1].state.seq));});
+        auto incomplete=inventory;incomplete.complete=false;denied([&]{static_cast<void>(gc(incomplete,roots,roots[1].state.seq));});
+        incomplete=inventory;incomplete.pins.pop_back();denied([&]{static_cast<void>(gc(incomplete,roots,roots[1].state.seq));});
+        auto missing=roots;missing.pop_back();denied([&]{static_cast<void>(gc(inventory,missing,roots[1].state.seq));});
+        missing=roots;missing[0].pages.pages.erase(missing[0].pages.pages.begin());denied([&]{static_cast<void>(gc(inventory,missing,roots[1].state.seq));});
+        denied([&]{static_cast<void>(e.fixture_collect_index_pages(roots[1].state,inventory,roots,{roots[0].state.seq}));});
+        Db check(root.reopen_child("journal-storage"),true);require(read_derived_pins(check)==inventory.pins&&derived_pin_epoch(check)==inventory.epoch&&read_sql_state(check)==current,"denial changed pin/journal");
+        std::cout<<"PASS durable history/process/reader/draft pins; stale head/epoch or missing root/page/pin proof denied\n";
+    }
+    // Unknown orphan cache page has no trusted retired-root witness; never sweep.
+    const auto orphan=sha256_bytes("unknown private page");{
+        Db db(root.reopen_child("journal-storage"));Statement put(db.get(),"INSERT INTO derived_index_pages VALUES(?,?)");put.text(1,orphan);put.blob(2,"unknown private page");put.done();
+    }
+    // Host has exact child launch/wait receipt. No generic PID lookup or TTL
+    // release. Process exit alone never mutates the durable pin row.
+    pid_t child=::fork();require(child>=0,"controlled pin process fork");if(child==0)::_exit(77);
+    int status=0;const bool reaped=::waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==77;require(reaped,"controlled process not reaped");
+    U64 pages_before=0,versions_before=0,epoch_before=0;
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        Db check(root.reopen_child("journal-storage"),true);require(read_derived_pins(check)==inventory.pins,"process crash auto-released pin");
+        denied([&]{e.fixture_release_index_pin(current,inventory,process,false);});
+        auto wrong=process;wrong.root_hash=sha256_bytes("incorrect root");denied([&]{e.fixture_release_index_pin(current,inventory,wrong,true);});
+        auto old=inventory;release(e,process,reaped);denied([&]{e.fixture_release_index_pin(current,old,process,true);});
+        // Reader transaction is explicitly ended by host before release.
+        check.exec("BEGIN");require(check.scalar("SELECT count(*) FROM derived_index_roots")==3,"reader snapshot roots");
+        denied([&]{static_cast<void>(e.fixture_collect_index_pages(current,inventory,roots,{roots[1].state.seq}));});
+        check.exec("COMMIT");release(e,reader,true);
+        denied([&]{static_cast<void>(e.fixture_collect_index_pages(current,inventory,roots,{roots[1].state.seq}));}); // draft still pinned
+        release(e,draft,true);require(read_derived_pins(check)==std::vector<DerivedPin>{history}&&derived_pin_epoch(check)==inventory.epoch,"only history pin expected");
+        pages_before=check.scalar("SELECT count(*) FROM derived_index_pages");versions_before=check.scalar("SELECT count(*) FROM versions");epoch_before=inventory.epoch;
+        std::cout<<"PASS controlled process exited but pin persisted; exact reviewed release only, reader/draft lifetimes independent\n";
+    }
+    // Real crash after cache-only deletes/epoch bump but before COMMIT.
+    child=::fork();require(child>=0,"GC fault fork");if(child==0){try{
+        Copier c(true);Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),c,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        static_cast<void>(e.fixture_collect_index_pages(current,inventory,roots,{roots[1].state.seq},true));::_exit(78);
+    }catch(...){::_exit(79);}}
+    require(::waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==77,"GC txn crash injection not reached");
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        Db check(root.reopen_child("journal-storage"),true);require(derived_pin_epoch(check)==epoch_before&&check.scalar("SELECT count(*) FROM derived_index_pages")==pages_before&&check.scalar("SELECT count(*) FROM derived_index_roots")==3&&read_sql_state(check)==current,"partial GC committed after crash");
+        auto missing=roots;missing.erase(missing.begin()+1);denied([&]{static_cast<void>(e.fixture_collect_index_pages(current,inventory,missing,{roots[1].state.seq}));});
+        auto gc=e.fixture_collect_index_pages(current,inventory,roots,{roots[1].state.seq});
+        require(gc.removed_roots==1&&gc.removed_pages>0&&derived_pin_epoch(check)==epoch_before+1&&
+            check.scalar("SELECT count(*) FROM derived_index_roots")==2&&check.scalar("SELECT count(*) FROM derived_index_pages")==pages_before-gc.removed_pages&&
+            check.scalar("SELECT count(*) FROM versions")==versions_before&&read_sql_state(check)==current&&e.fixture_verified_index_pages(),"GC changed authority or retained pages");
+        Statement unknown(check.get(),"SELECT payload FROM derived_index_pages WHERE hash=?");unknown.text(1,orphan);require(unknown.row()&&unknown.string(0,true)=="unknown private page"&&!unknown.row(),"unknown orphan swept");
+        for(const auto& w:{roots.front(),roots.back()})require(verify_derived_index_root(check,w.state,w.prefix_digest,w.pages),"active/history root lost page");
+        denied([&]{static_cast<void>(e.fixture_collect_index_pages(current,inventory,roots,{roots[1].state.seq}));});
+        require(e.undo(1,"owner")&&read_text(live,paths.back())=="before"&&read_text(live,paths.front())=="after-B"&&read_text(live,"ordinary")=="kept"&&e.version_count()==versions_before,"version/ordinary affected by cache GC");
+        std::cout<<"PASS GC crash rolled back pages and epoch; retired "<<gc.removed_pages<<" unshared pages, current/history/unknown and original versions preserved; exact undo works\n";
+    }
+}
+void sqlite_index_pages_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    std::vector<Path> paths;for(unsigned i=100;i<131;++i){auto path="source-"+std::to_string(i)+".txt";write_new(live,path,"before");paths.push_back(path);}
+    write_new(live,"ordinary.txt","ordinary output");Copier copy(true);
+    U64 pages_before_fault=0,roots_before_fault=0;SqlState state_before_fault;
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,paths,root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        auto initial=e.fixture_index_head();auto first=e.fixture_publish_index_pages(initial);
+        require(first.added_pages==31&&first.root_pages==31&&e.fixture_verified_index_pages(),"initial cache page projection");
+        auto view=e.begin(Intent::Typed);view.replace(paths.back(),"after");require(e.commit(e.seal(view),"executor")==1,"actual terminal commit");
+        require(!e.fixture_verified_index_pages(),"stale cache accepted after authoritative commit");
+        bool refused=false;try{static_cast<void>(e.fixture_publish_index_pages(initial));}catch(const std::exception&){refused=true;}require(refused,"stale cache CAS accepted");
+        auto current=e.fixture_index_head();auto next=e.fixture_publish_index_pages(current);
+        require(next.added_pages==5&&next.root_pages==31&&e.fixture_verified_index_pages()&&e.generation()==1,"one-key cache pages not shared");
+        require(e.fixture_publish_index_pages(current).added_pages==0,"immutable page replay not idempotent");
+        Db reader(root.reopen_child("journal-storage"),true);
+        require(read_sql_state(reader)==current&&reader.scalar("SELECT count(*) FROM frames")==3&&reader.scalar("SELECT count(*) FROM versions")==32,"cache altered authoritative state");
+        std::cout<<"PASS same SQLite journal: 31 initial pages, 5 novel pages for one changed exact head; no new authority event\n";
+        auto noop=e.begin(Intent::Typed);require(!e.commit(e.seal(noop),"no-file-effect"),"unexpected no-op commit");
+        auto event=e.fixture_index_head();require(event.generation==current.generation&&event.seq>current.seq&&!e.fixture_verified_index_pages(),"same generation changed prefix not fenced");
+        refused=false;try{static_cast<void>(e.fixture_publish_index_pages(current));}catch(const std::exception&){refused=true;}require(refused,"same-generation old seq accepted");
+        require(e.fixture_publish_index_pages(event).added_pages==0&&e.fixture_verified_index_pages(),"prefix-only checkpoint needs no data pages");
+        pages_before_fault=reader.scalar("SELECT count(*) FROM derived_index_pages");roots_before_fault=reader.scalar("SELECT count(*) FROM derived_index_roots");state_before_fault=read_sql_state(reader);
+        std::cout<<"PASS exact journal sequence incl no-file event, stale CAS rejected, unchanged head added zero pages\n";
+    }
+    // Child really commits a typed file operation, THEN starts optional cache
+    // txn and exits before its COMMIT. Cache must not undo durable operation.
+    const auto pid=::fork();require(pid>=0,"derived fault fork");if(pid==0){try{
+        Copier child_copy(true);Engine child(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),child_copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        auto view=child.begin(Intent::Typed);view.replace(paths.front(),"committed by child");require(child.commit(child.seal(view),"child")!=std::nullopt,"child terminal failed");
+        static_cast<void>(child.fixture_publish_index_pages(child.fixture_index_head(),true));::_exit(78);
+    }catch(...){::_exit(79);}}
+    int status=0;require(::waitpid(pid,&status,0)==pid&&WIFEXITED(status)&&WEXITSTATUS(status)==77,"derived fault not reached");
+    U64 version_count=0;
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        Db reader(root.reopen_child("journal-storage"),true);
+        require(e.generation()==2&&!e.needs_recovery()&&read_text(live,paths.front())=="committed by child"&&read_text(live,"ordinary.txt")=="ordinary output"&&
+            reader.scalar("SELECT count(*) FROM derived_index_pages")==pages_before_fault&&reader.scalar("SELECT count(*) FROM derived_index_roots")==roots_before_fault&&
+            read_sql_state(reader).seq==state_before_fault.seq+2&&!e.fixture_verified_index_pages(),"cache fault masked authoritative commit or left partial root");
+        auto retry=e.fixture_publish_index_pages(e.fixture_index_head());require(retry.added_pages==5&&e.fixture_verified_index_pages(),"cache retry after failure");
+        version_count=e.version_count();std::cout<<"PASS interrupted cache transaction rolled back pages/root; actual file commit survived and cache rebuilt\n";
+    }
+    // Fault corrupts the disposable root page only after Engine closes, so
+    // actual journal freshness remains independent. No cache-supplied deletion.
+    {
+        Db fault(root.reopen_child("journal-storage"));fault.exec("UPDATE derived_index_pages SET payload=zeroblob(8) WHERE hash=(SELECT root_hash FROM derived_index_roots ORDER BY seq DESC LIMIT 1)");
+    }
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        require(!e.fixture_verified_index_pages()&&e.version_count()==version_count&&!e.needs_recovery(),"bad cache authorized or poisoned journal");
+        bool refused=false;try{static_cast<void>(e.fixture_publish_index_pages(e.fixture_index_head()));}catch(const std::exception&){refused=true;}require(refused&&!e.needs_recovery(),"corrupt immutable page accepted or blocked authority");
+        require(e.undo(1,"owner")&&read_text(live,paths.back())=="before"&&read_text(live,paths.front())=="committed by child", "cache affected actual exact undo");
+        auto gc=e.collect_unreferenced();(void)gc;
+        require(e.version_count()==version_count&&read_text(live,"ordinary.txt")=="ordinary output","cache corruption affected history or ordinary output");
+        std::cout<<"PASS corrupt optional page cache miss; real independent undo/history/GC unaffected, ordinary output retained\n";
+    }
+}
 void sqlite_read_concurrency_case() {
     Fixture fixture;auto root=fixture.get();auto live=root.child("live");
     static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
@@ -3319,6 +3451,20 @@ int main(int argc, char** argv) {
 #endif
         }
         if(argc==2 && std::string_view(argv[1])=="--fs-capability-only") {run_fs_capability();return 0;}
+        if(argc==2 && std::string_view(argv[1])=="--index-pins-sqlite") {
+#ifdef WTE_WITH_SQLITE
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_index_pin_gc_case();return 0;
+#else
+            std::cerr<<"SQLite journal not compiled\n";return 2;
+#endif
+        }
+        if(argc==2 && std::string_view(argv[1])=="--index-pages-sqlite") {
+#ifdef WTE_WITH_SQLITE
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_index_pages_case();return 0;
+#else
+            std::cerr<<"SQLite journal not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--recovery-sqlite") {
 #ifdef WTE_WITH_SQLITE
             std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';
@@ -3336,7 +3482,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;

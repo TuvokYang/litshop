@@ -154,7 +154,9 @@ struct Collection {
     std::set<U64> additionally_reachable,collectable,held_unknown;
     std::size_t visited_nodes{};
 };
+class CheckpointCodec;
 class GenerationIndex {
+    friend class CheckpointCodec;
     Owner owner_=std::make_shared<const int>(0);
     std::shared_ptr<Counters> stats_=std::make_shared<Counters>();
     Root root_;
