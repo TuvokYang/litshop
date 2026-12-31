@@ -40,8 +40,11 @@ pub mod browser_tools;
 mod browser_identifiers;
 pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
+pub mod layerfs_snapshot_backend;
+pub mod workspace_snapshot_routing;
 pub mod workspace_cleanup;
 pub mod workspace_sync;
+pub mod workspace_snapshots;
 pub mod workspace_sync_service;
 pub mod study_workspace_tools;
 pub mod workspace_artifact;
@@ -1075,3 +1078,5 @@ pub mod prompt_attachments;
 pub mod study_ptc;
 pub mod study_ptc_runtime;
 pub mod study_ptc_pins;
+
+pub mod workspace_snapshot_settings;
