@@ -146,6 +146,7 @@ pub(crate) fn verify_note_document_staged(unit: &Path, note: &Note) -> Result<()
     }
 }
 pub(crate) fn verify_note_document_value(data: &serde_json::Value, note: &Note) -> Result<()> {
+    reader_assistant::verify_document_value(data,note)?;
     let info = inspect_document(data)?;
     ensure!(info.id == note.id, "structured note identity mismatch");
     let declared = note
@@ -166,6 +167,8 @@ fn prepare_note(
     new_resources: &[NoteResourceInput],
     old: Option<&Note>,
 ) -> Result<Note> {
+    ensure!(document.get("reader_assistant").is_none()&&old.is_none_or(|n|n.reader_assistant.is_none()),
+        "Use dedicated reading-assistant record operations");
     let info = inspect_document(document)?;
     let mut available: BTreeMap<String, NoteResource> = old
         .map(|n| {
@@ -242,6 +245,7 @@ fn prepare_note(
         document: Some(doc),
         resources,
         evidence: None,
+        reader_assistant:None,
     };
     validate_note_manifest(&note)?;
     Ok(note)
@@ -407,6 +411,8 @@ impl Library {
             .find(|n| n.id == note_id)
             .ok_or_else(|| anyhow!("note absent from selected history"))?
             .clone();
+        ensure!(old.reader_assistant.is_none()&&current.notes.iter().find(|n|n.id==note_id).is_none_or(|n|n.reader_assistant.is_none()),
+            "Use literature history or dedicated reading-assistant record operations");
         let restored = if let Some(mut document) = read_note_document(&unit, &old)? {
             let max = self
                 .note_history(item_id, note_id)?

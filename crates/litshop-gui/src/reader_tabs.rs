@@ -187,7 +187,9 @@ impl Workbench {
     }
     pub fn close_active_view(&mut self) {
         self.remember_reader_tab();
+        self.library_results=None;
         self.pdf_index_reset_review = None;
+        self.reader_assistant.clear();
         self.reader = None;
         self.publication = None;
         self.search_source = None;

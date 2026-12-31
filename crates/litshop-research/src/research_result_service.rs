@@ -8,7 +8,7 @@ use crate::{
         ResultFileRole, ResultFileSelection, WorkspaceSnapshotRef},
     study_project::StudyProject,
     study_scheduler::StudyStore,
-    study_workspace::WorkspaceRights,
+    study_workspace::{WorkspaceRights,WorkspaceLease,EntryKind,RelativePath},
 };
 use anyhow::{ensure,Context,Result};
 use litshop_core::{Library,RESEARCH_RESULT_ITEM_TYPE};
@@ -192,6 +192,24 @@ pub struct RestoreDestinationInspection{
     pub plan:ResultRestorePlan,pub destination_project_id:String,pub destination_generation:u64,pub checked_empty:bool,
     pub restore_authorized:bool,
 }
+// StudyProject now creates workspace/tmp for every new project. Only that
+// exact empty directory is part of a fresh destination. Never skip hidden,
+// uninspectable, nonempty, alias or dependency state during this review.
+fn fresh_restore_workspace(lease:&WorkspaceLease)->Result<bool>{
+    let safe=|list:&crate::study_workspace::WorkspaceList|
+        !list.truncated&&list.skipped_unsafe==0&&list.skipped_sensitive==0&&list.dependency_links.is_empty();
+    let entries=lease.portable_list_after(None,None,2)?;
+    if !safe(&entries){return Ok(false)}
+    match entries.entries.as_slice(){
+        []=>Ok(true),
+        [entry] if entry.path=="tmp"&&entry.kind==EntryKind::Directory=>{
+            let path=RelativePath::new("tmp")?;
+            let children=lease.portable_list_after(Some(&path),None,1)?;
+            Ok(safe(&children)&&children.entries.is_empty())
+        }
+        _=>Ok(false),
+    }
+}
 /// Accept only a newly created independent managed project directory, with
 /// no previous task state, data, aliases, or inaccessible files. No original
 /// workspace is recreated or populated by this service.
@@ -206,11 +224,9 @@ pub fn validate_restore_destination(library:&Library,target:&StudyProject,plan:&
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},_=>anyhow::bail!("Destination already has research task state"),
     }
     let lease=target.review_workspace()?.approve(true,WorkspaceRights::READ_ONLY)?;
-    let entries=lease.list(None,1)?;
-    ensure!(entries.entries.is_empty()&&!entries.truncated&&entries.skipped_unsafe==0,"Destination workspace is not empty or contains unknown entries");
+    ensure!(fresh_restore_workspace(&lease)?,"Destination workspace is not empty or contains unknown entries");
     lease.check_current()?;
-    let after=lease.list(None,1)?;
-    ensure!(after.entries.is_empty()&&!after.truncated&&after.skipped_unsafe==0
+    ensure!(fresh_restore_workspace(&lease)?
         &&std::fs::symlink_metadata(target.root().join("schedule")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound)
         &&target.snapshot()?==snapshot&&current(),"Destination changed during inspection");
     Ok(RestoreDestinationInspection{plan:plan.clone(),destination_project_id:snapshot.id,destination_generation:snapshot.generation,checked_empty:true,restore_authorized:false})
@@ -288,6 +304,15 @@ mod application_tests{
         let check=validate_restore_destination(&lib,&fresh,&plan,true,&||true)?;
         assert!(check.checked_empty&&!check.restore_authorized);
         assert_ne!(check.destination_project_id,project_id);
+        let tmp=fresh.workspace().join("tmp").join("existing.tmp");
+        fs::write(&tmp,b"Do not overwrite temporary state")?;
+        assert!(validate_restore_destination(&lib,&fresh,&plan,true,&||true).is_err());
+        assert_eq!(fs::read(&tmp)?,b"Do not overwrite temporary state");
+        fs::remove_file(&tmp)?;
+        let hidden=fresh.workspace().join(".env");
+        fs::write(&hidden,b"PRIVATE_TEST_VALUE=not-a-real-key")?;
+        assert!(validate_restore_destination(&lib,&fresh,&plan,true,&||true).is_err());
+        fs::remove_file(&hidden)?;
         assert!(!fresh.workspace().join("report.md").exists(),"Planning must not restore or execute");
         let mut forged=plan.clone();forged.execution_authorized=true;
         assert!(validate_restore_destination(&lib,&fresh,&forged,true,&||true).is_err());

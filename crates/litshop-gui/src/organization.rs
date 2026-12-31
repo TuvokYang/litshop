@@ -464,6 +464,8 @@ impl Workbench {
         let rows = collection_rows(&self.facets_collections, &o.empty, &o.collapsed);
         let row_count = rows.len();
         div()
+            .flex_shrink_0()
+            .px_3().pt_2()
             .flex()
             .flex_col()
             .gap_1()
@@ -473,7 +475,7 @@ impl Workbench {
                     .gap_1()
                     .items_center()
                     .child(
-                        button(
+                        crate::design_system::dialog_button(
                             "collections-toggle",
                             if o.show {
                                 crate::i18n::action("collections-toggle-folders")
@@ -486,13 +488,6 @@ impl Workbench {
                             cx.notify();
                         })),
                     )
-                    .child(
-                        button("org-settings", if o.management { crate::i18n::action("org-settings-back") } else { crate::i18n::action("org-settings") })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.organization.management = !this.organization.management;
-                                cx.notify();
-                            })),
-                    ),
             )
             .children(o.error.as_ref().map(|e| muted(e.clone())))
             .children(o.show.then(|| {
@@ -581,31 +576,34 @@ impl Workbench {
     }
     pub fn render_organization_management(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let o = &self.organization;
-        div().id("organization-management").flex_1().h_full().overflow_y_scroll().p_3().flex().flex_col().gap_3()
-          .child(heading(crate::i18n::text("ui.organization.organization-and-saved-searches")))
-          .child(button("close-org",crate::i18n::action("close-org")).on_click(cx.listener(|this,_,_,cx|{this.organization.management=false;cx.notify();})))
+        let body=div().id("organization-management").flex_1().min_h_0().min_w_0().overflow_y_scroll().p_3().flex().flex_col().gap_3()
           .child(self.stable_org_management(cx))
           .child(card().child(heading(crate::i18n::text("ui.organization.manage-collection-tree")))
             .child(muted(crate::i18n::format_text("dynamic.organization.current",&[("collection",format!("{}",o.selected.as_deref().unwrap_or(crate::i18n::text("dynamic-label.not-selected"))))])))
             .child(muted(crate::i18n::text("ui.organization.empty-collection-placeholders-stay-local-membership-and-paths-are-stored")))
             .child(Input::new(&o.folder))
             .child(div().flex().flex_wrap().gap_1()
-                .child(button("create-empty-folder",crate::i18n::action("create-empty-folder")).on_click(cx.listener(|this,_,_,cx|{let res=this.create_collection(cx);this.report(res,crate::i18n::text("status.local-collection-placeholder-saved"));cx.notify();})))
-                .child(button("drop-empty-folder",crate::i18n::action("drop-empty-folder")).on_click(cx.listener(|this,_,_,cx|{let res=this.remove_empty_collection(cx);this.report(res,crate::i18n::text("status.local-placeholder-removed"));cx.notify();})))
-                .child(button("preview-rename-folder",crate::i18n::action("preview-rename-folder")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.rename_collection_preview(false,cx){this.report(Err(e),"");}cx.notify();})))
-                .child(button("preview-remove-folder",crate::i18n::action("preview-remove-folder")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.rename_collection_preview(true,cx){this.report(Err(e),"");}cx.notify();})))
-                .child(button("preview-add-member",crate::i18n::action("preview-add-member")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.assign_collection_preview(false,cx){this.report(Err(e),"");}cx.notify();})))
-                .child(button("preview-remove-member",crate::i18n::action("preview-remove-member")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.assign_collection_preview(true,cx){this.report(Err(e),"");}cx.notify();})))))
+                .child(crate::design_system::dialog_button("create-empty-folder",crate::i18n::action("create-empty-folder")).on_click(cx.listener(|this,_,_,cx|{let res=this.create_collection(cx);this.report(res,crate::i18n::text("status.local-collection-placeholder-saved"));cx.notify();})))
+                .child(crate::design_system::dialog_button("drop-empty-folder",crate::i18n::action("drop-empty-folder")).on_click(cx.listener(|this,_,_,cx|{let res=this.remove_empty_collection(cx);this.report(res,crate::i18n::text("status.local-placeholder-removed"));cx.notify();})))
+                .child(crate::design_system::dialog_button("preview-rename-folder",crate::i18n::action("preview-rename-folder")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.rename_collection_preview(false,cx){this.report(Err(e),"");}cx.notify();})))
+                .child(crate::design_system::dialog_button("preview-remove-folder",crate::i18n::action("preview-remove-folder")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.rename_collection_preview(true,cx){this.report(Err(e),"");}cx.notify();})))
+                .child(crate::design_system::dialog_button("preview-add-member",crate::i18n::action("preview-add-member")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.assign_collection_preview(false,cx){this.report(Err(e),"");}cx.notify();})))
+                .child(crate::design_system::dialog_button("preview-remove-member",crate::i18n::action("preview-remove-member")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.assign_collection_preview(true,cx){this.report(Err(e),"");}cx.notify();})))))
           .child(card().child(heading(crate::i18n::text("ui.organization.saved-searches")))
             .child(muted(crate::i18n::text("ui.organization.save-current-search-criteria-not-copies-of-results-local-configuration-r")))
             .child(Input::new(&o.saved_name))
-            .child(button("save-search-query",crate::i18n::action("save-search-query")).on_click(cx.listener(|this,_,_,cx|{let res=this.save_query(cx);this.report(res,crate::i18n::text("status.search-criteria-saved"));cx.notify();})))
+            .child(crate::design_system::dialog_button("save-search-query",crate::i18n::action("save-search-query")).on_click(cx.listener(|this,_,_,cx|{let res=this.save_query(cx);this.report(res,crate::i18n::text("status.search-criteria-saved"));cx.notify();})))
             .children(o.queries.iter().enumerate().map(|(i,(name,query))|{
                 let q=query.clone();let key=name.clone();
-                div().flex().gap_2().child(button(("saved-run",i),crate::i18n::data(name.clone())).on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.apply_query(q.clone(),window,cx){this.report(Err(e),"");}else{this.organization.management=false;}cx.notify();})))
-                .child(button(("saved-remove",i),crate::i18n::action("saved-remove")).on_click(cx.listener(move|this,_,_,cx|{let res=this.remove_query(key.clone());this.report(res,crate::i18n::text("status.saved-query-removed"));cx.notify();})))
-            })))
-          .into_any_element()
+                div().flex().gap_2().child(crate::design_system::dialog_button(("saved-run",i),crate::i18n::data(name.clone())).on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.apply_query(q.clone(),window,cx){this.report(Err(e),"");}else{this.organization.management=false;}cx.notify();})))
+                .child(crate::design_system::dialog_button(("saved-remove",i),crate::i18n::action("saved-remove")).on_click(cx.listener(move|this,_,_,cx|{let res=this.remove_query(key.clone());this.report(res,crate::i18n::text("status.saved-query-removed"));cx.notify();})))
+            })));
+        div().flex_1().min_h_0().min_w_0().flex().flex_col().child(body)
+            .child(div().w_full().flex_shrink_0().flex().items_center().justify_end().px_3().py_2()
+                .border_t_1().border_color(rgb(BORDER))
+                .child(crate::design_system::dialog_button("close-org",crate::i18n::action("package.dialog.close"))
+                    .on_click(cx.listener(|this,_,_,cx|{this.organization.management=false;cx.notify();}))))
+            .into_any_element()
     }
 }
 #[cfg(test)]

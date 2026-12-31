@@ -5,7 +5,7 @@ use crate::{roots::RootBinding, *};
 use anyhow::Result;
 use litshop_plugins::{
     agent_profiles::{AgentRegistry,AgentRoleKind,ResearchTransport},
-    agent_settings_projection::{profile_rows,PreparedRoleChange},
+    agent_settings_projection::{profile_rows,network_rows,PreparedRoleChange},
     approval_policy::ApprovalMode,
 };
 use sha2::{Digest,Sha256};
@@ -83,16 +83,44 @@ impl AgentSettingsOwner{
     fn issue_view(&mut self)->Wire<AgentSettingsProfiles>{
         let registry=self.read_registry().map_err(|_|changed())?;
         let rows=profile_rows(&registry).map_err(|_|changed())?;
-        let profiles=rows.into_iter().map(|p| Ok(AgentSettingsProfile{
+        let routes=(||->Result<_>{
+            self.root.verify_optional_plain_file("network-routes.json")?;
+            let routes=network_rows(&registry,&self.root.path().join("network-routes.json"))?;
+            self.root.verify_optional_plain_file("network-routes.json")?;
+            Ok(routes)
+        })().ok();
+        let resources=(||->Result<_>{
+            let verify=||->Result<()>{
+                for file in ["study-extensions.sqlite3","study-extensions.sqlite3-journal","study-extensions.sqlite3-wal","study-extensions.sqlite3-shm"]{
+                    self.root.verify_optional_plain_file(file)?;
+                }Ok(())
+            };
+            verify()?;
+            let resources=litshop_research::study_extensions::global_builtin_selections(&self.registry_path())?
+                .into_iter().map(|r|AgentSettingsGlobalResource{id:r.id,name:r.name,module:r.module.into(),selected:r.selected}).collect::<Vec<_>>();
+            verify()?;Ok(resources)
+        })().ok();
+        // Optional categories fail independently; they never invent a
+        // default on corruption or enable a new settings capability.
+        self.verify_controls(None).map_err(|_|changed())?;
+        let profiles=rows.into_iter().map(|p| {
+            let network=routes.as_ref().and_then(|rows|rows.get(&p.id)).map(|n|AgentSettingsNetwork{mode:n.mode.into(),source:n.source.into()});
+            Ok(AgentSettingsProfile{
             id:p.id,revision:p.revision,name:p.name,enabled:p.enabled,
             roles:p.roles.into_iter().map(role_to_wire).collect(),
             declared_provider:p.provider,context_budget:p.context_budget,transport:transport(p.transport),
             tool_count:u32::try_from(p.tool_count).map_err(|_|changed())?,
             edit:mode(p.policies.edit),delete:mode(p.policies.delete),execute:mode(p.policies.execute),external:mode(p.policies.external),
-        })).collect::<Wire<Vec<_>>>()?;
+            model:p.model,thinking:p.thinking,model_configured:Some(p.model_configured),thinking_configured:Some(p.thinking_configured),
+            connection:Some(AgentSettingsConnection{kind:p.connection.kind.into(),timeout_seconds:u32::try_from(p.connection.timeout_seconds).map_err(|_|changed())?,
+                working_directory:p.connection.working_directory.into(),environment_ref_count:u32::try_from(p.connection.environment_ref_count).map_err(|_|changed())?,
+                persistent_auth:p.connection.persistent_auth,require_os_isolation:p.connection.require_os_isolation,os_isolation_available:p.connection.os_isolation_available}),
+            prompt:Some(AgentSettingsPrompt{template:p.prompt.template.into(),custom_configured:p.prompt.custom_configured}),
+            network,
+        })}).collect::<Wire<Vec<_>>>()?;
         let id=uuid();
         let reply=AgentSettingsProfiles{settings_session:self.session.clone(),view_id:id.clone(),
-            profiles,role_review_available:self.role_review_active};
+            profiles,role_review_available:self.role_review_active,global_resources_available:resources.is_some(),global_resources:resources.unwrap_or_default()};
         self.view=Some(View{id,registry});
         Ok(reply)
     }

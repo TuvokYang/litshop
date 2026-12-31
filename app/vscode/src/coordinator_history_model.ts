@@ -5,7 +5,7 @@ import {decodeCoordinatorHistory,decodeTaskHistory,MAX_HISTORY_TEXT_BYTES,type T
 type Reader=Pick<ApplicationClient,'canReadCoordinatorHistory'|'readCoordinatorHistory'>;
 const safe=(v:bigint|undefined)=>v===undefined||v>BigInt(Number.MAX_SAFE_INTEGER)?undefined:Number(v);
 const rate=(v:number|undefined)=>v===undefined||!Number.isFinite(v)||v<0?undefined:v;
-const outcome=(v:ResearchTurnOutcome|undefined)=>({[ResearchTurnOutcome.COMPLETED]:'completed',[ResearchTurnOutcome.CANCELLED]:'cancelled',[ResearchTurnOutcome.FAILED]:'failed',[ResearchTurnOutcome.INTERRUPTED]:'interrupted'} as const)[v as ResearchTurnOutcome.COMPLETED|ResearchTurnOutcome.CANCELLED|ResearchTurnOutcome.FAILED|ResearchTurnOutcome.INTERRUPTED];
+const outcome=(v:ResearchTurnOutcome|undefined)=>({[ResearchTurnOutcome.COMPLETED]:'completed',[ResearchTurnOutcome.CANCELLED]:'cancelled',[ResearchTurnOutcome.FAILED]:'failed',[ResearchTurnOutcome.INTERRUPTED]:'interrupted',[ResearchTurnOutcome.CANCELLED_BEFORE_DISPATCH]:'cancelled_before_dispatch'} as const)[v as ResearchTurnOutcome.COMPLETED|ResearchTurnOutcome.CANCELLED|ResearchTurnOutcome.FAILED|ResearchTurnOutcome.INTERRUPTED|ResearchTurnOutcome.CANCELLED_BEFORE_DISPATCH];
 // Keep each actual tool source separate: provider and native telemetry may
 // refer to the same operation and must never be added as if distinct calls.
 function toolCounts(t?:ResearchToolCounts){

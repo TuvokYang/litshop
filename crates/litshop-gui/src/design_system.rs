@@ -43,6 +43,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/panel-right.svg", include_bytes!("design/icons/panel-right.svg")),
     ("lit/icons/research.svg", include_bytes!("design/icons/research.svg")),
     ("lit/icons/popout.svg", include_bytes!("design/icons/popout.svg")),
+    ("lit/icons/pin.svg", include_bytes!("design/icons/pin.svg")),
     ("lit/icons/send.svg", include_bytes!("design/icons/send.svg")),
     ("lit/icons/sidebar.svg", include_bytes!("design/icons/sidebar.svg")),
     ("lit/icons/stop.svg", include_bytes!("design/icons/stop.svg")),
@@ -177,6 +178,19 @@ pub fn action(
         .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx));
     if show_label { base.child(label) } else { base.child(icon(name, MUTED, 17.)) }
 }
+/// Bordered, text-only actions for an owned dialog's content/footer.
+pub fn dialog_button(id: impl Into<ElementId>, label: crate::i18n::ActionText) -> Stateful<Div> {
+    crate::button(id, label).h(px(CONTROL_HEIGHT)).min_w(px(64.))
+        .flex_shrink_0().flex().items_center().justify_center().px_3().py_0()
+}
+/// An icon-only field companion matches a GPUI Medium Input's 32px height.
+/// It intentionally remains distinct from unbordered 28px toolbar actions.
+pub fn dialog_field_icon(id: impl Into<ElementId>, name: &'static str, label: crate::i18n::ActionText) -> Stateful<Div> {
+    action(id,name,label,false).size(px(32.)).flex_shrink_0().px_0()
+        .border_1().border_color(rgb(LINE)).bg(rgb(SURFACE))
+        .hover(|s|s.bg(rgb(HOVER)))
+}
+
 /// Compact conversation controls share the same embedded icon system as the
 /// literature workbench. The full localized action remains the tooltip; enabled
 /// controls can be activated with mouse or the standard GPUI keyboard click.
@@ -255,6 +269,17 @@ pub fn divider() -> Div { div().h(px(1.)).bg(rgb(LINE)).w_full().flex_shrink_0()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owned_dialog_action_and_field_companion_have_fixed_geometry() {
+        let label=crate::i18n::data("Apply");
+        let mut action=dialog_button("dialog-geometry-action",label.clone());
+        let mut field=dialog_field_icon("dialog-geometry-field","folder",label);
+        assert_eq!(action.style().size.height,Some(px(CONTROL_HEIGHT).into()));
+        assert_eq!(field.style().size.height,Some(px(32.).into()));
+        assert_eq!(field.style().size.width,Some(px(32.).into()));
+        assert_eq!(action.style().align_items,Some(gpui::AlignItems::Center));
+        assert_eq!(field.style().align_items,Some(gpui::AlignItems::Center));
+    }
     #[test]
     fn normal_glyphs_are_monochrome_and_contrast_remains() {
         assert_eq!(glyph_color(ACCENT),INK);

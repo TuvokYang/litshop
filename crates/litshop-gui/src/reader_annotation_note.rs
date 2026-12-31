@@ -76,7 +76,7 @@ impl AnnotationNoteDialog{
     fn save(&mut self,window:&mut Window,cx:&mut Context<Self>){
         let review=self.review.clone();let title=self.title.read(cx).value().to_string();
         let result=self.owner.update_entity(cx,move|this,cx|this.commit_annotation_note(review,&title,cx)).and_then(|r|r);
-        match result{Ok(())=>window.remove_window(),Err(e)=>{self.error=Some(format!("{e:#}"));cx.notify();}}
+        match result{Ok(())=>window.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()}),Err(e)=>{self.error=Some(format!("{e:#}"));cx.notify();}}
     }
 }
 impl Render for AnnotationNoteDialog{
@@ -98,9 +98,9 @@ impl Render for AnnotationNoteDialog{
                         .children((!a.comment.trim().is_empty()).then(||div().text_sm().text_color(rgb(ds::MUTED)).child(preview_text(&a.comment))))
                 })))
             .children(self.error.as_ref().map(|err|div().text_xs().text_color(rgb(ds::DANGER)).child(display_untrusted(err,512))))
-            .child(div().flex().justify_end().gap_2()
-                .child(button("annotation-note-cancel",crate::i18n::action("pdf.external.cancel")).on_click(cx.listener(|_,_,w,_|w.remove_window())))
-                .child(button("annotation-note-save",crate::i18n::selected(crate::i18n::action("reader.annotation-note.save"),true)).on_click(cx.listener(|this,_,w,cx|this.save(w,cx)))))
+            .child(div().w_full().flex_shrink_0().flex().items_center().justify_end().gap_2().pt_2().border_t_1().border_color(rgb(ds::LINE))
+                .child(ds::dialog_button("annotation-note-cancel",crate::i18n::action("pdf.external.cancel")).on_click(cx.listener(|_,_,w,cx|w.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()}))))
+                .child(ds::dialog_button("annotation-note-save",crate::i18n::selected(crate::i18n::action("reader.annotation-note.save"),true)).on_click(cx.listener(|this,_,w,cx|this.save(w,cx)))))
     }
 }
 impl Workbench{
