@@ -43,6 +43,8 @@ pub enum Observation {
     /// An authorized, display-safe execution message, NOT raw stdout/stderr or an argv.
     BackgroundExec { job: Uuid, offset: u64, message: String },
     PeerTask { group: Uuid, task: Uuid, status: String },
+    /// Bounded, untrusted task display title from the authorized scheduler projection.
+    PeerTaskNamed { group: Uuid, task: Uuid, title: String, status: String },
 }
 
 #[derive(Clone, Debug)]
@@ -131,10 +133,25 @@ impl EnvManager {
                 }
                 (SourceKind::FileChange, key, data)
             },
-            Observation::PeerTask{group,task,status} => {
+            ob @ (Observation::PeerTask{..}|Observation::PeerTaskNamed{..}) => {
+                let (group,task,status,title)=match ob {
+                    Observation::PeerTask{group,task,status}=>(group,task,status,None),
+                    Observation::PeerTaskNamed{group,task,status,title}=>(group,task,status,Some(title)),
+                    _=>unreachable!()
+                };
                 ensure!(group==scope.group && !task.is_nil() && task!=scope.task,"not a peer in this research group");
                 ensure!(matches!(status.as_str(),"pending"|"claimed"|"running"|"succeeded"|"failed"|"cancelled"|"interrupted"|"invalidated"|"waiting"|"completed"|"blocked"|"skipped"),"unknown task state");
-                (SourceKind::PeerTask, task.to_string(), json!({"source":"peer_task","task":task.to_string(),"status":status}))
+                let mut data=json!({"source":"peer_task","task":task.to_string(),"status":status});
+                if let Some(title)=title {
+                    ensure!(title.chars().count() <= 128 && !title.chars().any(char::is_control),
+                        "invalid peer display title");
+                    // Titles are untrusted display data, not filesystem references. Omit
+                    // path-like text rather than distributing a host path between actors.
+                    if !title.trim().is_empty() && !title.contains(['/', '\\']) {
+                        data["title"]=json!(title);
+                    }
+                }
+                (SourceKind::PeerTask, task.to_string(), data)
             },
             Observation::BackgroundExec{job,offset,message} => {
                 ensure!(self.modes.contains_key(&SourceKind::BackgroundExec),"source not registered");
@@ -295,6 +312,47 @@ mod tests {
         let f=m.prepare()?;assert!(f.text().len()<MAX_BYTES);
         let mut second=EnvManager::new(s);let other=second.prepare()?;
         assert!(m.commit(&other).is_err());assert!(second.commit(&f).is_err());m.commit(&f)?;Ok(())
+    }
+    #[test]
+    fn named_peer_replays_status_only_changes_and_scope_isolation()->Result<()>{
+        let s=scope(); let other=scope(); let mut m=EnvManager::new(s.clone());
+        m.register(SourceKind::PeerTask,DisplayMode::Delta)?;
+        let ob=|group,task,title:&str,status:&str|Observation::PeerTaskNamed{group,task,title:title.into(),status:status.into()};
+        for bad in [ob(other.group,other.task,"外部任务","running"),
+            ob(s.group,s.task,"本任务","running"),
+            ob(s.group,other.task,"bad\ncontrol","running"),
+            ob(s.group,other.task,&"界".repeat(129),"running")]{
+            assert!(m.observe(&s,bad).is_err());
+        }
+        m.observe(&s,ob(s.group,other.task,"文献复核","pending"))?;
+        let f=m.prepare()?;assert_eq!(val(&f)["entries"][0]["title"],"文献复核");m.commit(&f)?;
+        m.observe(&s,ob(s.group,other.task,"文献复核","pending"))?;
+        let f=m.prepare()?;assert!(f.text().is_empty());m.commit(&f)?;
+        m.observe(&s,ob(s.group,other.task,"文献复核","running"))?;
+        let f=m.prepare()?;assert_eq!(val(&f)["entries"][0]["status"],"running");m.commit(&f)?;
+        m.observe(&s,ob(s.group,other.task,"/home/u/private","running"))?;
+        let f=m.prepare()?;assert!(val(&f)["entries"][0].get("title").is_none());m.commit(&f)?;
+        m.observe(&s,Observation::PeerTask{group:s.group,task:other.task,status:"succeeded".into()})?;
+        let f=m.prepare()?;assert_eq!(val(&f)["entries"].as_array().unwrap().len(),1);
+        assert_eq!(val(&f)["entries"][0]["status"],"succeeded");
+        assert!(!f.text().contains("/home"));Ok(())
+    }
+    #[test]
+    fn unicode_named_peers_fit_full_frame()->Result<()>{
+        let s=scope();let mut m=EnvManager::new(s.clone());
+        m.register(SourceKind::PeerTask,DisplayMode::Delta)?;
+        m.register(SourceKind::BackgroundExec,DisplayMode::Delta)?;
+        for _ in 0..MAX_ENTITIES{
+            m.observe(&s,Observation::PeerTaskNamed{group:s.group,task:Uuid::new_v4(),
+                title:"𠀀".repeat(128),status:"interrupted".into()})?;
+        }
+        let job=Uuid::new_v4();
+        for n in 0..MAX_EVENTS{
+            m.observe(&s,Observation::BackgroundExec{job,offset:n as u64,message:"\"".repeat(192)})?;
+        }
+        let f=m.prepare()?;assert!(f.text().len()<MAX_BYTES);
+        assert_eq!(val(&f)["entries"].as_array().unwrap().len(),MAX_ENTITIES+MAX_EVENTS);
+        Ok(())
     }
     #[test]
     fn file_receipts_distinguish_repeated_writes_and_replay()->Result<()>{
