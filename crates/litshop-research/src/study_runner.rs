@@ -2017,8 +2017,13 @@ for line in sys.stdin:
         assert!(stats.max_tps.is_none(),"No generation-only timing emitted");
         if stats.elapsed_ms>0{
             let wall_secs=stats.elapsed_ms as f64/1000.;
-            assert_eq!(stats.average_tps,Some(300.*scale as f64/wall_secs));
-            assert_eq!(stats.rpm,Some(120./wall_secs));
+            // Archived JSON rates can differ from the recomputed value by one ULP.
+            // Inputs, outputs, cache counts, and timestamps above remain exact.
+            for (actual,expected) in [(stats.average_tps,300.*scale as f64/wall_secs),(stats.rpm,120./wall_secs)] {
+                let actual=actual.context("Missing archived rate")?;
+                assert!(actual.is_finite() && (actual-expected).abs()<=2.*f64::EPSILON*expected.abs(),
+                    "archived rate {actual} does not match {expected}");
+            }
         }
         let context=receipt.context_after.as_ref().context("Mock peer context notification missing")?;
         assert_eq!((context.used,context.size),(20000+1000*scale,200000));

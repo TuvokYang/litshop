@@ -15,12 +15,16 @@ body{display:flex;flex-direction:column}
 .shared-library-list .lib-col{display:flex;flex:none}
 .shared-library-rows{min-height:0;overflow:auto;flex:1}
 .shared-library-list .lit-row{display:flex;gap:6px;padding:0 8px;width:100%;text-align:left;min-width:0;border-radius:0}
+/* Selection and hover share the neutral theme palette; never leave a white
+   label on the light button-hover background. Keep selection while hovering. */
+:root .shared-library-list .lit-row.selected,
+:root .shared-library-list .lit-row.selected:hover{color:var(--ink);background:var(--selected)}
 .shared-library-list .lit-row:not(button){cursor:default}
 .shared-library-list .row-title{flex:1;min-width:0}
 .shared-library-list .library-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .shared-library-list .library-more{align-self:center;flex:none;margin:4px}
 .library-glyph{width:16px;height:16px;display:inline-block;vertical-align:middle;flex:none}
-:root[data-theme=dark] .shared-library-view .library-glyph,.shared-library-list .lit-row.selected .library-glyph{filter:invert(1)}
+:root[data-theme=dark] .shared-library-view .library-glyph{filter:invert(1)}
 .shared-library-view .shared-library-inspector{grid-column:auto;min-height:0;min-width:0;overflow:auto;background:var(--sidebar);padding:10px 12px;gap:8px;border-top:0;border-left:1px solid var(--line)}
 .shared-library-view.detail-only .shared-library-inspector{border-left:0}
 .library-inspector-head{display:flex;align-items:center;gap:6px;padding-bottom:6px;border-bottom:1px solid var(--line);font-size:13px;position:relative}
