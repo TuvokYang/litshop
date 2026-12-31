@@ -896,6 +896,44 @@ message TaskHistoryPage {
   repeated CoordinatorHistoryChunk chunks = 7;
   CoordinatorHistoryCursor next = 8;
   optional string session_epoch = 9;
+  TaskCompletionReceipt completion = 10; // initial page only; exact recorded lifecycle, not inferred output
+}
+// Exact owner-selected child scheduler lifecycle receipt. Its reported
+// outcome is the Agent's claim, NOT a separate verification of task success.
+// Journal time is commit time, never tool start/end time.
+enum TaskCompletionOutcome {
+  TASK_COMPLETION_OUTCOME_UNSPECIFIED = 0;
+  TASK_COMPLETION_OUTCOME_COMPLETED = 1;
+  TASK_COMPLETION_OUTCOME_FAILED = 2;
+  TASK_COMPLETION_OUTCOME_BLOCKED = 3;
+}
+message TaskCompletionCheckItem { string item = 1; bool done = 2; }
+message TaskCompletionDependency { string id = 1; bool resolved = 2; }
+message TaskCompletionTiming {
+  string session_epoch = 1;
+  uint64 turn = 2;
+  string call_sha256 = 3;
+  uint64 started_ms = 4;
+  optional uint64 ended_ms = 5;
+  optional uint64 elapsed_ms = 6;
+  string outcome = 7; // exact actual observation only
+}
+message TaskCompletionReceipt {
+  string tool_name = 1; // the recorded Lifecycle Completion corresponds to "complete"
+  string task_id = 2;
+  string attempt_id = 3;
+  uint64 claim_revision = 4;
+  uint64 journal_sequence = 5;
+  uint64 committed_ms = 6;
+  TaskCompletionOutcome outcome = 7;
+  string report = 8; // canonical validated report text, <=8192 UTF-8 bytes
+  repeated TaskCompletionCheckItem checklist = 9;
+  repeated TaskCompletionDependency dependencies = 10;
+  // Duplicate *content* witness only, for one complete verified archive
+  // turn with exact byte equality. Not call timing or another invocation.
+  optional string duplicate_assistant_epoch = 11;
+  optional uint64 duplicate_assistant_turn = 12;
+  TaskCompletionTiming actual_timing = 13; // absent without unique exact observed call linkage
 }
 
 // Owner-only settings lane. The daemon receives a fixed root ONLY through

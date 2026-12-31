@@ -477,11 +477,38 @@ impl Client {
         let Reply::TaskHistoryPage(v)=reply else{return self.unexpected()};
         let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==s);
         let human=CoordinatorHistoryOrigin::Human as i32;let assistant=CoordinatorHistoryOrigin::Assistant as i32;
+        let initial=cursor.is_none();
         let mut pos=cursor.unwrap_or(CoordinatorHistoryCursor{turn_index:0,origin:human,byte_offset:0});
         let availability=ResearchArchiveAvailability::try_from(v.availability);
         if v.scope.as_ref()!=Some(&scope)||v.task_id!=task_id||v.attempt_id!=attempt_id||v.claim_revision!=expected_claim_revision
             ||!id(&task_id)||!id(&attempt_id)||v.total_turns>1024||v.chunks.len()>limit as usize
             ||availability.is_err()||availability.as_ref().is_ok_and(|a|*a==ResearchArchiveAvailability::Unspecified){return self.unexpected()}
+        if let Some(c)=v.completion.as_ref(){
+            let outcome=match TaskCompletionOutcome::try_from(c.outcome){
+                Ok(TaskCompletionOutcome::Completed)=>"completed",Ok(TaskCompletionOutcome::Failed)=>"failed",Ok(TaskCompletionOutcome::Blocked)=>"blocked",
+                _=>return self.unexpected(),
+            };
+            if !initial||c.tool_name!="complete"||c.task_id!=task_id||c.attempt_id!=attempt_id||c.claim_revision!=expected_claim_revision
+                ||c.journal_sequence<=expected_claim_revision||scope.schedule_revision.is_none_or(|s|c.journal_sequence>s)||c.committed_ms==0
+                ||c.duplicate_assistant_epoch.is_some()!=c.duplicate_assistant_turn.is_some()
+                ||c.duplicate_assistant_epoch.as_ref().is_some_and(|e|!id(e)||v.session_epoch.as_ref()!=Some(e)||v.total_turns!=1
+                    ||!matches!(availability,Ok(ResearchArchiveAvailability::Available)))||c.duplicate_assistant_turn==Some(0){
+                return self.unexpected()
+            }
+            let report=serde_json::json!({"outcome":outcome,"report":c.report,
+                "checklist":c.checklist.iter().map(|r|serde_json::json!({"item":r.item,"done":r.done})).collect::<Vec<_>>(),
+                "dependencies":c.dependencies.iter().map(|r|serde_json::json!({"id":r.id,"resolved":r.resolved})).collect::<Vec<_>>()});
+            if litshop_plugins::lifecycle_wire::parse("complete",&report).is_err(){return self.unexpected()}
+            // Optional actual timing is not inferred from a scheduler commit.
+            // New servers must carry an exact observed physical invocation.
+            if let Some(t)=&c.actual_timing{
+                if !id(&t.session_epoch)||v.session_epoch.as_ref()!=Some(&t.session_epoch)||t.turn==0||t.started_ms==0
+                    ||t.call_sha256.len()!=64||!t.call_sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
+                    ||t.ended_ms.is_none_or(|e|e<t.started_ms)||t.elapsed_ms.is_none()||t.outcome!="returned"{
+                    return self.unexpected()
+                }
+            }
+        }
         if !matches!(availability,Ok(ResearchArchiveAvailability::Available)){
             if v.session_epoch.is_some()||v.total_turns!=0||!v.chunks.is_empty()||v.next.is_some(){return self.unexpected()}
             return Ok(v)
