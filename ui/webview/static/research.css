@@ -300,3 +300,19 @@ button.handoff-endpoint{border-radius:3px}.handoff-endpoint .glyph,.handoff-arro
 
 .handoff-route{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0;margin:3px 0;color:var(--muted);font-size:11px}.handoff-route-ports{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;min-width:0}.handoff-route small{white-space:nowrap;flex:none}
 .research-view .task-graph-revision{flex:none;font-size:11px;font-weight:400;color:var(--muted);font-family:var(--mono,monospace);margin-left:auto}
+.research-evidence-dialog{border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink);padding:0;width:min(620px,90vw);max-height:min(510px,75vh);overflow:hidden;box-shadow:none}
+.research-evidence-dialog::backdrop{background:rgba(0,0,0,.15)}
+.research-evidence-dialog .graph-records-header,.research-evidence-dialog .graph-records-tabs{display:flex;align-items:center;gap:8px;padding:8px 14px}
+.research-evidence-dialog .graph-records-header{justify-content:space-between;font-size:14px}
+.research-evidence-dialog .graph-records-tab,.research-evidence-dialog .graph-records-close{border:0;background:transparent;color:inherit;padding:6px 10px;border-radius:4px;font:inherit;cursor:pointer}
+.research-evidence-dialog .graph-records-tab.selected,.research-evidence-dialog .graph-records-tab:hover,.research-evidence-dialog .graph-records-close:hover{background:var(--hover)}
+.research-evidence-dialog .graph-records-tab:disabled{opacity:.45;cursor:default}
+.research-evidence-dialog button:focus-visible{outline:1px solid var(--muted);outline-offset:2px}
+.research-evidence-dialog .evidence-records{padding:8px 14px;overflow:auto;max-height:min(340px,50vh)}
+.research-evidence-dialog .evidence-record{padding:8px 1px}
+.research-evidence-dialog .evidence-title,.research-evidence-dialog .evidence-reason{font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.research-evidence-dialog .evidence-meta{font-size:11px;color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
+.research-evidence-dialog .evidence-check{font-size:12px;margin-top:3px}
+.research-evidence-dialog .evidence-pager{display:flex;align-items:center;justify-content:space-between;padding:5px 14px;gap:8px}
+.research-evidence-dialog .evidence-meta{font-size:12px}
+.research-evidence-dialog .evidence-pager:empty{display:none}

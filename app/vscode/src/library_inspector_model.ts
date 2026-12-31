@@ -1,5 +1,6 @@
 import {decodeLibraryHostMessage,matchLibraryIntent,type LibrarySnapshot,type LibraryHostMessage,type LibraryCommand,type Locale} from '../../../ui/webview/src/library-contracts';
 import type {ItemDetail,ItemSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {projectVerification} from './research_evidence_model';
 import type {ApplicationClient} from './rpc';
 export type FieldReview=Extract<LibraryCommand,{kind:'review_field'}>;
 type Reader=Pick<ApplicationClient,'get'|'isClosed'|'canWrite'>;
@@ -13,7 +14,7 @@ export function librarySnapshot(detail:ItemDetail,revision:number,locale:Locale,
   }:undefined;
   const snapshot:LibrarySnapshot={viewRevision:revision,locale,mode:'detail',items:[],selectedItemId:s.id,detail:{
     summary:summary(s),creators:[...detail.creators],doi:detail.doi?.value,date:detail.date?.value,publication:detail.publication?.value,itemType:detail.itemType?.value,
-    attachments:detail.attachments,notes:detail.notes,annotations:detail.annotations,...(editable?{editable,manifestSha256:detail.manifestSha256}:{}),
+    attachments:detail.attachments,notes:detail.notes,annotations:detail.annotations,...(detail.verification?{verification:projectVerification(detail.verification,s.revision,true)}:{}),...(editable?{editable,manifestSha256:detail.manifestSha256}:{}),
   },canSelect:false,canSearch:false,hasMore:false,canReviewMetadata:!!editable&&canReview};
   if(!decodeLibraryHostMessage({version:1,type:'library.snapshot',snapshot}))throw Error('Library presentation is not an exact validated item');
   return snapshot;

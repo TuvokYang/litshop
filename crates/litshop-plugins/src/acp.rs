@@ -1196,9 +1196,13 @@ impl AcpClient {
     }
     fn send_prompt(&mut self,value:Value,release:Option<&(dyn Fn()->bool+Send+Sync)>)->Result<()>{
         let line=Self::encode_request(value)?;
-        // The optional exact XML read-result guard runs in the actual ACP
-        // worker after encoding, outside the short prompt admission mutex.
-        ensure!(release.is_none_or(|f|f()),"Reviewed read result became stale before ACP writer admission");
+        // The optional exact reviewed disclosure guard runs in the actual
+        // ACP worker after encoding, outside the short admission mutex.
+        if release.is_some()&&self.cancel.load(Ordering::Acquire){return Err(CancelledBeforeWriterAdmission.into());}
+        // An existing reviewed session/profile may have changed during a
+        // bounded full source proof. Recheck it too, still outside the
+        // prompt mutex; the mutex then fences the actual cancellation/enqueue.
+        ensure!(release.is_none_or(|f|f()&&self.session_setup.authorized()),"Reviewed disclosure became stale before ACP writer admission");
         let mut admission=self.prompt_enqueued.lock().map_err(|_|anyhow!("ACP prompt admission unavailable"))?;
         ensure!(!*admission,"ACP prompt generation already enqueued");
         if self.cancel.load(Ordering::Acquire){return Err(CancelledBeforeWriterAdmission.into());}
@@ -1438,7 +1442,7 @@ impl AcpClient {
         on_event: &mut dyn FnMut(AcpEvent),
         release:Option<&(dyn Fn()->bool+Send+Sync)>,
     ) -> Result<(Value, String)> {
-        ensure!(method=="session/prompt"||release.is_none(),"Read result guard applies only to reviewed prompt continuation");
+        ensure!(method=="session/prompt"||release.is_none(),"Reviewed disclosure guard applies only to a session prompt");
         ensure!(!self.terminated, "ACP transport closed; start a new agent");
         let id = self.next_id;
         self.next_id = self

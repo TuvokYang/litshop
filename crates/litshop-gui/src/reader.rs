@@ -284,6 +284,23 @@ mod sidebar_tests{
         assert_eq!(reader.annotation_kind,"square");
     }
     #[test]
+    fn claim_region_is_nonmutating_and_exclusive_of_ordinary_markup() {
+        let src=Source{unit_id:"u".into(),attachment_id:"a".into(),attachment_version:1,delta_id:None,path:PathBuf::new(),display_name:"PDF".into(),sha256:"x".into(),bytes:1};
+        let mut reader=Reader::new(src,1,1);
+        reader.toggle_markup(AnnotationStyle::Region);
+        reader.saved_markup=Some("existing annotation".into());
+        let token=reader.selection_token;
+        reader.toggle_claim_region();
+        assert!(reader.claim_region_mode&&reader.select_region&&!reader.markup_armed);
+        assert!(reader.saved_markup.is_none());assert_ne!(reader.selection_token,token);
+        reader.clear_selection();assert!(reader.claim_region_mode&&reader.select_region&&!reader.markup_armed);
+        reader.toggle_markup(AnnotationStyle::Region);
+        assert!(!reader.claim_region_mode&&reader.select_region&&reader.markup_armed);
+        reader.toggle_claim_region();reader.toggle_claim_region();
+        assert!(!reader.claim_region_mode&&!reader.select_region&&!reader.markup_armed);
+        reader.source.delta_id=Some("corrected".into());reader.toggle_claim_region();assert!(!reader.claim_region_mode&&!reader.select_region);
+    }
+    #[test]
     fn stale_reader_cannot_bind_annotation_to_replacement() {
         let mut source=Source{unit_id:"u".into(),attachment_id:"a".into(),attachment_version:2,delta_id:None,path:PathBuf::new(),display_name:"PDF".into(),sha256:"original".into(),bytes:42};
         let mut m:litshop_core::UnitManifest=serde_json::from_value(serde_json::json!({
@@ -561,6 +578,8 @@ pub struct Reader {
     pub selection: Option<Rect>,
     pub selection_rects: Vec<Rect>,
     pub select_region: bool,
+    /// Non-mutating selection specifically for an already reviewed verifier.
+    pub claim_region_mode:bool,
     pub tools_expanded: bool,
     pub search_open:bool,
     pub composer_open:bool,
@@ -598,6 +617,7 @@ pub struct Reader {
     pub page_bounds_map:std::collections::BTreeMap<u32,Rc<Cell<Option<Bounds<Pixels>>>>>,
 
     pub selection_token: u64,
+    pub(crate) claim_region:Option<crate::reader_assistant_selection::PdfClaimReceipt>,
     pub drag_start: Option<[f32; 2]>,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub loading: bool,
@@ -632,6 +652,7 @@ impl Reader {
             selection: None,
             selection_rects: vec![],
             select_region: false,
+            claim_region_mode:false,
             tools_expanded: false,
             search_open:false,composer_open:false,sidebar_open:false,sidebar_tab:ReaderSidebar::Annotations,right_open:false,restore_fraction:0,fit_pending:true,auto_fit:true,sidebar_ann_limit:100,sidebar_ann_page_only:false,sidebar_ann_filter:Default::default(),sidebar_ann_selected:Default::default(),
             list:ListState::new(0,ListAlignment::Top,px(240.)),
@@ -641,6 +662,7 @@ impl Reader {
             active_viewport_cancel:None,thumb_cancel:None,requested_thumb:None,open_serial:serial,viewport_request_serial:0,thumb_loading:false,thumb_request_serial:0,visible_page:page.max(1),requested_visible:None,page_bounds_map:Default::default(),
 
             selection_token: 0,
+            claim_region:None,
             drag_start: None,
             bounds: Rc::new(Cell::new(None)),
             loading: false,
@@ -671,15 +693,24 @@ impl Reader {
         (self.logical_width() * 1.5).round() as u32
     }
     pub fn source_matches(&self, source:&Source) -> bool { self.source==*source }
+    pub fn toggle_claim_region(&mut self) {
+        let enabled=!self.claim_region_mode&&self.source.delta_id.is_none();
+        self.clear_selection();
+        self.claim_region_mode=enabled;
+        self.markup_armed=false;
+        self.select_region=enabled;
+    }
     pub fn toggle_markup(&mut self, style: AnnotationStyle) {
         let armed = !(self.markup_armed && self.annotation_kind == style.kind());
         self.clear_selection();
+        self.claim_region_mode=false;
         self.markup_armed = armed;
         self.select_region = armed && style == AnnotationStyle::Region;
         self.annotation_kind = if armed { style.kind() } else { "highlight" }.into();
     }
     pub fn clear_selection(&mut self) {
         self.saved_markup = None;
+        self.claim_region=None;
         self.selection = None;
         self.selection_rects.clear();
         self.selection_token = self.selection_token.wrapping_add(1);

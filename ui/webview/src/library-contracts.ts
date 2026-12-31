@@ -1,11 +1,12 @@
 // Read-only presentation of existing ItemSummary / ItemDetail RPC messages.
 // UInt64 item revisions stay exact decimal strings across the Webview bridge.
+import {validVerification,type VerificationSummary} from './research-evidence-presentation.js';
 export type Locale='zh-CN'|'en-US';
 export interface LibraryItemSummary {id:string;title:string;revision:string}
 export const metadataFields=['title','creators','date','publication','itemType','doi','url','abstractText','tags','collections'] as const;
 export type MetadataField=typeof metadataFields[number];
 export interface EditableMetadata {title:string;creators:string[];tags:string[];collections:string[];doi?:string;date?:string;publication?:string;itemType?:string;url?:string;abstractText?:string}
-export interface LibraryItemDetail {summary:LibraryItemSummary;creators:string[];doi?:string;date?:string;publication?:string;itemType?:string;attachments:number;notes:number;annotations:number;editable?:EditableMetadata;manifestSha256?:string}
+export interface LibraryItemDetail {summary:LibraryItemSummary;creators:string[];doi?:string;date?:string;publication?:string;itemType?:string;attachments:number;notes:number;annotations:number;editable?:EditableMetadata;manifestSha256?:string;verification?:VerificationSummary}
 export interface LibrarySnapshot {
   viewRevision:number;locale:Locale;mode:'detail'|'list_detail';items:LibraryItemSummary[];
   selectedItemId?:string;detail?:LibraryItemDetail;canSelect:boolean;canSearch:boolean;hasMore:boolean;query?:string;canReviewMetadata:boolean;
@@ -34,8 +35,9 @@ const editable=(x:unknown):x is EditableMetadata=>record(x)&&Object.keys(x).ever
 const sameStrings=(a:string[],b:string[])=>a.length===b.length&&a.every((s,i)=>s===b[i]);
 const sameSummary=(a:LibraryItemSummary,b:LibraryItemSummary)=>a.id===b.id&&a.revision===b.revision&&a.title===b.title;
 function detail(x:unknown):x is LibraryItemDetail{
- if(!record(x)||!Object.keys(x).every(k=>['summary','creators',...scalarKeys,'attachments','notes','annotations','editable','manifestSha256'].includes(k))||!summary(x.summary)||!list(x.creators)||!scalarKeys.every(k=>optional(x[k],y=>text(y)))||!uint(x.attachments)||!uint(x.notes)||!uint(x.annotations)||!optional(x.editable,editable)||!optional(x.manifestSha256,digest))return false;
+ if(!record(x)||!Object.keys(x).every(k=>['summary','creators',...scalarKeys,'attachments','notes','annotations','editable','manifestSha256','verification'].includes(k))||!summary(x.summary)||!list(x.creators)||!scalarKeys.every(k=>optional(x[k],y=>text(y)))||!uint(x.attachments)||!uint(x.notes)||!uint(x.annotations)||!optional(x.editable,editable)||!optional(x.manifestSha256,digest))return false;
  const d=x as unknown as LibraryItemDetail;
+ if(d.verification!==undefined&&!validVerification(d.verification,d.summary.revision,true))return false;
  return !d.editable||(digest(d.manifestSha256)&&d.editable.title===d.summary.title&&sameStrings(d.editable.creators,d.creators)&&scalarKeys.every(k=>d.editable![k]===d[k]));
 }
 const isLocale=(x:unknown)=>x==='zh-CN'||x==='en-US';

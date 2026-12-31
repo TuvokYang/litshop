@@ -40,7 +40,7 @@ import path from 'node:path';
 test('actual packaged shared production component is loaded; fixture and separate visual are absent',async()=>{
   const root=path.join(__dirname,'webview');
   const assets=await readdir(root);
-  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','chat-history-assembly.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','gallery.css','handoff-card.js','handoff-client.js','handoff-presentation.js','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','native-research-contract.js','native-research-index.js','native-research.css','research-board-events.js','research-graph-records.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js']);
+  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','chat-history-assembly.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','evidence-client.js','gallery.css','handoff-card.js','handoff-client.js','handoff-presentation.js','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','native-research-contract.js','native-research-index.js','native-research.css','research-board-events.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js']);
   const real=await readFile(path.join(root,'index.html'),'utf8');
   assert(!real.includes('preview.js'));
   const rendered=productionWebviewHtml(real,base);
@@ -302,4 +302,14 @@ test('native Handoff row projection resolves both endpoint titles/icons from sam
  assert.equal(navs.length,1);assert.equal(bridge.receive(command),false);
  const snapshots=messages.filter((m):m is {type:string;history:HandoffHistory}=>!!m&&typeof m==='object'&&'type'in m&&(m as {type:string}).type==='research.handoff-history.snapshot');
  assert.deepEqual(snapshots.map(m=>[m.history.rows[0].eventId,m.history.rows[0].direction]),[[event,'outgoing'],[event,'incoming']]);
+});
+
+test('ordinary native research evidence only reads exact issued board scope and rejects arbitrary owner or task request',async()=>{
+ const P='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',U='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',R='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+ const s:ResearchSnapshot={projectId:P,taskId:P,revision:8,taskTitle:'Research',status:'pending',progress:{selection:'project',projectTitle:'Research',projectGeneration:'3',canReadEvidence:true,taskCounts:{done:0,total:0},todoCounts:{done:0,total:0},transcriptAvailable:false},todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]};
+ const q={projectId:P,generation:'3',viewRevision:8,selection:'references' as const,offset:0},responses:unknown[]=[];let calls=0;
+ const bridge=new SharedResearchBridge(()=>{},undefined,undefined,undefined,undefined,undefined,undefined,undefined,async query=>{calls++;return {...query,selection:'references',total:1,rows:[{referenceId:R,referenceGeneration:'3',unitId:U,unitRevision:'2',title:'Source',association:'attached_exact',claimCount:0}]}},r=>responses.push(r));
+ assert(bridge.publish(s));assert(bridge.receive({version:1,type:'research.ready'}));const request={version:1,type:'research.evidence.request',requestId:'evidence-1',query:q};
+ for(const bad of [{...request,query:{...q,projectId:U}},{...request,query:{...q,generation:'4'}},{...request,query:{...q,approval:true}}])assert(!bridge.receive(bad));
+ assert(bridge.receive(request));assert(!bridge.receive(request));await new Promise(r=>setTimeout(r,20));assert.equal(calls,1);assert.equal(responses.length,1);assert(!bridge.receive(request));bridge.clear();assert(!bridge.receive({...request,requestId:'evidence-2'}));bridge.dispose();
 });

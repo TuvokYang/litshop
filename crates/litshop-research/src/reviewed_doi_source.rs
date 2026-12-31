@@ -37,6 +37,8 @@ impl DoiSourceReview{
         ensure!(association.current(),"DOI scope changed during review");Ok(Self{project:project.clone(),snapshot:snapshot.clone(),association,actor:actor.clone(),route,provider,dois,deadline:Instant::now()+Duration::from_secs(300)})
     }
     pub fn provider(&self)->IdentifierProvider{self.provider}
+    pub fn actor(&self)->&ResearchValidationActor{&self.actor}
+    pub fn association_revision(&self)->&str{&self.association.revision().association_revision}
     pub fn route_summary(&self)->String{self.route.summary()}
     pub fn disclosure(&self)->&'static str{"Only the listed canonical DOI identifiers are disclosed to the selected registry; no file, title, author, project/task ID, API key or alternative provider is requested. The registry may record requests."}
     pub fn reviewed_dois(&self)->impl Iterator<Item=&str>{self.dois.values().map(String::as_str)}
@@ -51,6 +53,7 @@ impl DoiSourceReview{
 pub struct DoiSourceLease{project:StudyProject,snapshot:StudySnapshot,association:ResidentAssociationLease,actor:ResearchValidationActor,route:ResolvedRoute,provider:IdentifierProvider,dois:BTreeMap<Key,String>,expires:Instant,revoked:AtomicBool,active:Mutex<Option<Weak<AtomicBool>>>,cache:Mutex<BTreeMap<Key,Option<OfficialCitationEvidence>>>}
 impl DoiSourceLease{
     pub fn actor(&self)->&ResearchValidationActor{&self.actor}
+    pub fn provider(&self)->IdentifierProvider{self.provider}
     pub fn association_revision(&self)->&str{&self.association.revision().association_revision}
     pub fn current(&self)->bool{!self.revoked.load(Ordering::Acquire)&&Instant::now()<self.expires&&self.association.scope_current()&&self.project.try_snapshot().is_ok_and(|s|s==self.snapshot)&&resolve_literature_route().is_ok_and(|r|r==self.route)}
     pub fn revoke(&self){self.revoked.store(true,Ordering::Release);self.association.revoke();if let Ok(active)=self.active.lock(){if let Some(cancel)=active.as_ref().and_then(Weak::upgrade){cancel.store(true,Ordering::Release)}}}

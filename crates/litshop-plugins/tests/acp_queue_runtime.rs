@@ -191,6 +191,86 @@ fn close(m:&mut SessionManager,id:&str){
   assert_eq!(calls.load(Ordering::SeqCst),3);
  }
 }
+#[test]fn actual_guarded_task_evidence_uses_separate_source_proof_once_at_writer(){
+ use litshop_plugins::{acp::AcpSessionSetup,acp_sessions::ReviewedTaskEvidenceGuard,
+  agent_loop::TaskAttemptBinding,turn_telemetry::TurnOutcome,turn_transcript::{TranscriptScope,TurnTranscriptStore}};
+ use std::sync::{Arc,atomic::{AtomicUsize,AtomicBool,Ordering}};
+ for (cheap_worker,full_ok,revoke_after_full) in [(true,true,false),(true,false,false),(false,true,false),(true,true,true)]{
+  let mut m=SessionManager::new();
+  let id=uuid::Uuid::new_v4().to_string();let project=uuid::Uuid::new_v4().to_string();let task=uuid::Uuid::new_v4().to_string();
+  let scope=TranscriptScope{project_id:Some(project.clone()),project_revision:Some(1),task_id:Some(task.clone()),task_attempt_id:Some(id.clone())};
+  let authority=Arc::new(AtomicBool::new(true));let live=authority.clone();
+  let setup=AcpSessionSetup::default().for_task(TaskAttemptBinding{project_id:project,project_revision:1,task_id:task,task_revision:1,run_id:id.clone()}).unwrap()
+   .with_session_authority_guard(move||live.load(Ordering::Acquire));
+  m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+  wait(&m,&id,|s|s.phase==SessionPhase::Ready);let epoch=m.status(&id).unwrap().session_epoch;
+  let cheap=Arc::new(AtomicUsize::new(0));let full=Arc::new(AtomicUsize::new(0));
+  let make=||{
+   let c=cheap.clone();let f=full.clone();let live=authority.clone();
+   ReviewedTaskEvidenceGuard::new(Arc::new(move||c.fetch_add(1,Ordering::SeqCst)==0||cheap_worker),
+    Arc::new(move||{f.fetch_add(1,Ordering::SeqCst);if revoke_after_full{live.store(false,Ordering::Release);}full_ok}))
+  };
+  let prompt="selected original excerpt: test proof";
+  assert!(m.send_exact_task_visible_guarded(&id,"stale-epoch",&scope,prompt.into(),"reviewed excerpt".into(),make()).is_err());
+  let mut stale=scope.clone();stale.project_revision=Some(2);
+  assert!(m.send_exact_task_visible_guarded(&id,&epoch,&stale,prompt.into(),"reviewed excerpt".into(),make()).is_err());
+  assert_eq!(cheap.load(Ordering::SeqCst),0);assert_eq!(full.load(Ordering::SeqCst),0);
+  let turn=m.send_exact_task_visible_guarded(&id,&epoch,&scope,prompt.into(),"reviewed excerpt".into(),make()).unwrap();
+  if cheap_worker&&full_ok&&!revoke_after_full{
+   complete(&m,&id,turn);assert_eq!(m.last_turn(&id).unwrap().result.text,format!("ACK:{prompt}"));close(&mut m,&id);
+  }else{
+   wait(&m,&id,|s|s.phase==SessionPhase::Failed&&s.active_turn.is_none());
+   assert!(m.last_turn(&id).is_none(),"no provider response on refused disclosure");
+   let record=TurnTranscriptStore::default_device().unwrap().read(&epoch,turn);
+   if cheap_worker{
+    let terminal=record.unwrap().terminal.unwrap();assert_eq!(terminal.outcome,TurnOutcome::Failed);assert!(terminal.assistant_text.is_empty());
+   }else{assert!(record.is_err(),"cheap failure must precede journaling");}
+   assert!(m.send_exact_task_visible_guarded(&id,&epoch,&scope,prompt.into(),"reviewed excerpt".into(),make()).is_err(),"failed actor must not replay");
+   let deadline=Instant::now()+Duration::from_secs(10);
+   while m.forget_closed(&id).is_err(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));}
+  }
+  assert_eq!(cheap.load(Ordering::SeqCst),2);
+  assert_eq!(full.load(Ordering::SeqCst),usize::from(cheap_worker));
+ }
+ // Retrospective transcript scope association is not a reviewed launch.
+ let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();
+ let scope=TranscriptScope{project_id:Some(uuid::Uuid::new_v4().to_string()),project_revision:Some(1),
+  task_id:Some(uuid::Uuid::new_v4().to_string()),task_attempt_id:Some(id.clone())};
+ m.open_new(id.clone(),profile().review().unwrap(),vec![],true,|_|None).unwrap();m.bind_transcript_scope(&id,&scope).unwrap();
+ wait(&m,&id,|s|s.phase==SessionPhase::Ready);let epoch=m.status(&id).unwrap().session_epoch;
+ let no_call=ReviewedTaskEvidenceGuard::new(Arc::new(||panic!("ordinary actor cannot run reviewed evidence guard")),Arc::new(||panic!("ordinary actor cannot run source proof")));
+ assert!(m.send_exact_task_visible_guarded(&id,&epoch,&scope,"source".into(),"reviewed".into(),no_call).is_err());
+ assert_eq!(m.status(&id).unwrap().started_turn_count,Some(0));close(&mut m,&id);
+}
+
+#[test]fn actual_project_main_observer_is_exact_nonowning_and_cannot_reanimate(){
+ use litshop_plugins::acp::AcpSessionSetup;
+ use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+ let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();let project=uuid::Uuid::new_v4().to_string();
+ let current=Arc::new(AtomicBool::new(true));
+ let setup=||{let live=current.clone();AcpSessionSetup::default().for_project(&project,1).unwrap().with_session_authority_guard(move||live.load(Ordering::Acquire))};
+ m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup(),true,|_|None).unwrap();
+ wait(&m,&id,|s|s.phase==SessionPhase::Ready);let old_epoch=m.status(&id).unwrap().session_epoch;
+ assert!(m.live_project_main_actor_guard(&id,&project,2,&old_epoch).is_err());
+ assert!(m.live_project_main_actor_guard(&id,&project,1,"wrong-epoch").is_err());
+ let until=Instant::now()+Duration::from_secs(5);
+ let original=loop{if let Ok(g)=m.live_project_main_actor_guard(&id,&project,1,&old_epoch){break g}
+  assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));};
+ // Busy snapshots fail closed, so require an actual observable live instant.
+ let until=Instant::now()+Duration::from_secs(5);
+ while !original(){assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));}
+ current.store(false,Ordering::Release);assert!(!original(),"existing reviewed actor authority revoked");
+ m.close(&id).unwrap();assert!(!original());close(&mut m,&id);assert!(!original());
+ current.store(true,Ordering::Release);
+ m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup(),true,|_|None).unwrap();
+ wait(&m,&id,|s|s.phase==SessionPhase::Ready);let new_epoch=m.status(&id).unwrap().session_epoch;
+ assert_ne!(old_epoch,new_epoch);assert!(!original());
+ assert!(m.live_project_main_actor_guard(&id,&project,1,&old_epoch).is_err());
+ let until=Instant::now()+Duration::from_secs(5);
+ let new=loop{if let Ok(g)=m.live_project_main_actor_guard(&id,&project,1,&new_epoch){break g}
+  assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));};
+ close(&mut m,&id);assert!(!new());assert!(!original());
+}
 #[test]fn withholding_xml_call_stops_original_queued_claim_not_next(){
  use litshop_plugins::acp::AcpSessionSetup;
  let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="xml-denied";let scope=QueueScope::default();

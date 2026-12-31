@@ -227,6 +227,7 @@ impl ReadScope {
             native_research_owner:self.native_research_owner.as_ref().is_some_and(|r|r.active()),
             native_research_session:self.native_research_owner.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
             native_graph_control:self.native_research_owner.as_ref().is_some_and(|r|r.graph_enabled()),
+            native_resident_verification:self.native_research_owner.as_ref().is_some_and(|r|r.resident_enabled()),
             desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
@@ -246,6 +247,7 @@ impl ReadScope {
             research_task_history:self.progress.as_ref().is_some_and(|p|p.has_reviewed_archive()),
             research_handoff_history:self.progress.is_some(),
             research_board_signals:self.progress.is_some(),
+            research_evidence:self.progress.is_some(),
             research_progress_session: self.progress.as_ref().map(|p|p.session().to_owned()).unwrap_or_default(),
             research_progress_max_views: self.progress.as_ref().map(|_|crate::progress::MAX_VIEWS).unwrap_or(0),
             research_progress_max_page: self.progress.as_ref().map(|_|crate::progress::MAX_PROGRESS_PAGE).unwrap_or(0),
@@ -286,6 +288,8 @@ impl ReadScope {
             Method::NativeResearchControl(_)=>Err(RpcError::new(-32150,"Exact native Research owner review unavailable")),
             Method::NativeGraphView(req)=>self.native_research_owner.as_mut().filter(|o|o.graph_enabled()).ok_or_else(||RpcError::new(-32160,"Native GraphControl unavailable"))?.graph_view(req).map(Reply::NativeGraphView),
             Method::NativeGraphControl(_)=>Err(RpcError::new(-32160,"Exact native GraphControl owner review unavailable")),
+            Method::NativeResidentView(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_enabled()).ok_or_else(||RpcError::new(-32164,"Native resident verification unavailable"))?.resident_view(req).map(Reply::NativeResidentView),
+            Method::NativeResidentControl(_)=>Err(RpcError::new(-32164,"Exact native resident owner review unavailable")),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -350,6 +354,7 @@ impl ReadScope {
                     } else {
                         (None, String::new())
                     };
+                    let verification=litshop_research::research_evidence_view::library_verification(&self.reader,&m).ok().flatten().map(|v|crate::evidence_wire::verification(v,m.revision));
                     let summary = bounded_summary(litshop_core::ItemSummary {
                         id: m.id,
                         title: m.title,
@@ -381,6 +386,7 @@ impl ReadScope {
                         annotations: count(m.annotations.len())?,
                         editable,
                         manifest_sha256,
+                        verification,
                     }))
                 })
             }
@@ -430,6 +436,8 @@ impl ReadScope {
                 .read_coordinator(&self.library,self.studies.as_ref(),req).map(Reply::CoordinatorProgressPage),
             Method::ReadTaskHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .read_task_history(&self.library,self.studies.as_ref(),req).map(Reply::TaskHistoryPage),
+            Method::ReadResearchEvidence(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_research_evidence(&self.library,self.studies.as_ref(),req).map(Reply::ResearchEvidencePage),
             Method::ReadBoardSignals(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .read_board_signals(&self.library,self.studies.as_ref(),req).map(Reply::BoardSignalsPage),
             Method::ReadHandoffHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
@@ -626,6 +634,19 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         -32002,
                         "Initialize application protocol first",
                     )),
+                }
+            } else if let Method::NativeResidentControl(request)=method {
+                match scope.native_research_owner.as_mut().filter(|o|o.resident_enabled()){
+                    None=>Err(RpcError::new(-32164,"Native resident verification unavailable")),
+                    Some(owner)=>match owner.resident_prepare(request){
+                        Err(e)=>Err(e),Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewNativeResidentAction(prepared.challenge.clone()))}))})?;
+                            let frame=read_frame(&mut input)?.context("Host disconnected during native resident review")?;
+                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};ensure!(answer.request_id==host_id,"Mismatched reverse Host resident review ID");
+                            match answer.result{Some(HostReply::NativeResidentActionDecision(decision))=>owner.resident_finish(prepared,decision).map(Reply::NativeResidentControlResult),_=>Err(RpcError::new(-32166,"Exact native resident owner review denied or unavailable"))}
+                        }
+                    }
                 }
             } else if let Method::NativeGraphControl(request)=method {
                 match scope.native_research_owner.as_mut().filter(|o|o.graph_enabled()){

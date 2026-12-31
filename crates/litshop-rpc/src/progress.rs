@@ -560,6 +560,22 @@ impl ProgressViews{
         if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Board signal page exceeds budget"))}
         entry.touched=Instant::now();Ok(reply)
     }
+    pub(crate) fn read_research_evidence(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadResearchEvidence)->WireResult<ResearchEvidencePage>{
+        self.authorize(&req.progress_session)?;let studies=studies.ok_or_else(unavailable)?;let scope=scope_from_wire(req.scope)?;
+        let selection=ResearchEvidenceSelection::try_from(req.selection).map_err(|_|invalid())?;
+        if selection==ResearchEvidenceSelection::Unspecified||!(1..=16).contains(&req.limit){return Err(invalid())}
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;if entry.scope!=scope{return Err(stale())}
+        let current=||roots_current(library,studies,self.archive.as_ref());let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let page=entry.view.research_evidence(&scope,selection==ResearchEvidenceSelection::Claims,req.offset as usize,req.limit as usize,&guard,&current).map_err(|_|stale())?;
+        let rows=match page.rows{
+            domain::ResearchEvidenceRows::References(rows)=>research_evidence_page::Rows::References(ResearchEvidenceReferenceRows{rows:rows.into_iter().map(crate::evidence_wire::reference).collect()}),
+            domain::ResearchEvidenceRows::Claims(rows)=>research_evidence_page::Rows::Claims(ResearchEvidenceClaimRows{rows:rows.into_iter().map(crate::evidence_wire::claim).collect()}),
+        };
+        let wire_scope=scope_to_wire(page.scope);
+        let reply=ResearchEvidencePage{scope:Some(wire_scope.clone()),offset:req.offset,total:count(page.total)?,rows:Some(rows),next_offset:page.next_offset.map(count).transpose()?};
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES||!crate::evidence_wire::valid_page(&reply,&wire_scope,selection,req.offset,req.limit){return Err(RpcError::new(-32012,"Research evidence representation unavailable"))}
+        entry.touched=Instant::now();Ok(reply)
+    }
     pub(crate) fn release(&mut self,req:ReleaseResearchProgress)->WireResult<Empty>{
         self.authorize(&req.progress_session)?;
         let scope=scope_from_wire(req.scope)?;

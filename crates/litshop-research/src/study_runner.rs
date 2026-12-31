@@ -7,8 +7,8 @@
 //! This adapter owns the StudyStore lock until its direct children return.
 use anyhow::{anyhow, ensure, Context, Result};
 #[path="study_resident_verifier.rs"] mod resident_verifier;
-pub use resident_verifier::{ResidentValidationOffer,ResidentValidationPump,ResidentValidationEvent,NativeResidentReview,NativeResidentEvent};
-use resident_verifier::NativeResidentDriver;
+pub use resident_verifier::{ResidentValidationOffer,ResidentValidationPump,ResidentValidationEvent,NativeResidentReview,NativeResidentEvent,NativeResidentLaunchReview,NativeResidentRenewalReview,NativeResidentOwnerView,NativeResidentOwnerPhase,NativeResidentChoice,NativeResidentReferenceChoice,NativeResidentDoiProvider};
+use resident_verifier::{NativeResidentDriver,NativeResidentPendingStart};
 use resident_verifier::ResidentValidationRuntime;
 use litshop_plugins::{
     acp::{AcpNativeTools, AcpSessionSetup},
@@ -357,6 +357,7 @@ pub struct StudyAttemptReview {
     executor:Option<ReviewedExecutor>,
     lifecycle:Option<ReviewedLifecycle>,
     resident_verifier:bool,
+    resident_association:Option<crate::resident_associations::ResidentAssociationLease>,
     schedule_revision:u64,
     prompt_binding:Option<crate::prompt_framework::FrozenTaskBinding>,
     handoffs:Option<ReviewedHandoffs>,
@@ -692,6 +693,8 @@ fn observed_statistics(run:&str,status:&litshop_plugins::acp_sessions::SessionSt
 struct RunnerState {
     native_owner:Option<crate::native_research_owner::NativeResearchOwnerRuntime>,
     native_resident:Option<NativeResidentDriver>,
+    native_resident_start:Option<NativeResidentPendingStart>,
+    native_resident_start_failed:Option<String>,
     checkpoint_writer: Option<LiveCheckpointWriter>,
     store: StudyStore,
     summaries:crate::task_summary::SummaryWorker,
@@ -728,6 +731,9 @@ impl RunnerState {
         changed
     }
     fn close(&mut self, run: &str, terminal: Terminal) -> Result<()> {
+        if let Some(driver)=self.native_resident.as_mut().filter(|driver|driver.owns_run(run)){
+            if driver.revoke_pending(&mut self.store,terminal.status==TaskStatus::Cancelled).is_err(){self.faulted=true;}
+        }
         // The terminal decision is private until the actual worker has
         // finished and been joined. Closing kills the direct owned child
         // through the existing ACP worker's cancellation/Drop path.
@@ -1018,7 +1024,7 @@ impl RunnerState {
         Ok(true)
     }
     fn request_shutdown(&mut self, terminal: Terminal) -> Result<()> {
-        self.native_resident.take();self.summaries.cancel_all();
+        self.native_resident_start.take();if let Some(mut resident)=self.native_resident.take(){if resident.revoke_pending(&mut self.store,terminal.status==TaskStatus::Cancelled).is_err(){self.faulted=true;}}self.summaries.cancel_all();
         self.checkpoint_writer.take();
         for a in self.active.values_mut(){
             if !matches!(a.phase,Phase::Closing{..}){
@@ -1102,7 +1108,7 @@ impl StudyRunner {
         let mut sessions=SessionManager::new();sessions.set_result_guard(guard)?;
         let (signal_tx,signal_rx)=mpsc::sync_channel(16);
         Ok(Self { state: Some(RunnerState {
-            native_owner:None,native_resident:None,checkpoint_writer, store, summaries:Default::default(), sessions,signal_tx,signal_rx, active: BTreeMap::new(), statistics:BTreeMap::new(),security_archive:Default::default(),
+            native_owner:None,native_resident:None,native_resident_start:None,native_resident_start_failed:None,checkpoint_writer, store, summaries:Default::default(), sessions,signal_tx,signal_rx, active: BTreeMap::new(), statistics:BTreeMap::new(),security_archive:Default::default(),
             owner: Arc::new(()), max_active, faulted: false,
         }) })
     }
@@ -1335,7 +1341,7 @@ impl StudyRunner {
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
-            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false })
+            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false,resident_association:None })
     }
     /// Owner/coordinator adapter accepted event, not direct model arguments.
     /// Existing source attempt/project validators and the guard remain the
@@ -1432,6 +1438,7 @@ impl StudyRunner {
         ensure!(s.active.len() < s.max_active, "Scheduled ACP concurrency limit reached");
         approve_launch_scope(&review.launch, review.allows_profile_auth)?;
         let snapshot=s.store.snapshot()?;let (task, deps) = reviewed_task(&snapshot, &review.task.id)?;
+        ensure!(review.resident_verifier||!s.store.coordinator_progress()?.as_ref().and_then(|m|m.resident_verifier.as_ref()).is_some_and(|r|r.task_id==task.id),"Persistent Verifier requires explicit resident launch review, not ordinary task dispatch");
         if let Some(pin)=s.store.task_graph_pin(&task.id)?{
             ensure!(review.prompt_graph_receipt()==Some(&pin.graph)&&review.role.as_ref().is_some_and(|r|r.project_id==pin.project_id&&r.generation==pin.project_generation),
                 "Task requires its explicitly saved graph pin; review again");
@@ -1499,7 +1506,7 @@ impl StudyRunner {
             ensure!(main.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive,"Resident verifier requires this Coordinator's exact delegation");
             ensure!(!s.active.values().any(|a|a.resident.is_some()),"Only one resident verifier per research group");
             let snapshot=role.project.snapshot()?;
-            s.store.record_resident_verifier(&role.project,&snapshot,&task,&role.receipt(),&||role.profile_current())?;
+            s.store.record_resident_verifier(&role.project,&snapshot,&task,&role.receipt(),review.resident_association.as_ref(),&||role.profile_current())?;
             Some(actor.session_epoch.clone())
         }else{None};
         let xml_prompt=if review.resident_verifier{None}else{review.xml_system_prompt()?};
@@ -1759,6 +1766,7 @@ impl StudyRunner {
                 }
             }
         }
+        changed|=self.poll_native_resident_start();
         changed|=self.poll_native_resident_driver();
         let delegated=self.poll_delegated_runs()?;
         Ok(changed||delegated)

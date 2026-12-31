@@ -14,6 +14,7 @@ pub struct ReviewedAssociation {pub reference_id:String,pub key:ValidationKey}
 pub struct AssociationRevision{pub project_id:String,pub authority_generation:u64,pub association_revision:String,pub references:Vec<ReviewedAssociation>}
 /// Non-serializable local approval, not a tool authorization. No route/Agent
 /// token is disclosed; `current` strictly checks both generations today.
+#[derive(Clone)]
 pub struct ResidentAssociationLease{project:StudyProject,snapshot:StudySnapshot,revision:AssociationRevision,revoked:Arc<AtomicBool>}
 impl ResidentAssociationLease{
     pub fn prepare(project:&StudyProject,snapshot:&StudySnapshot,reference_ids:&[String],approved:bool)->Result<Self>{
@@ -28,9 +29,11 @@ impl ResidentAssociationLease{
     }
     pub fn revision(&self)->&AssociationRevision{&self.revision}
     pub fn approved_keys(&self)->Vec<ValidationKey>{let mut out=self.revision.references.iter().map(|r|r.key.clone()).collect::<Vec<_>>();out.sort_by(|a,b|a.unit_id.cmp(&b.unit_id));out.dedup();out}
-    pub(crate) fn scope_current(&self)->bool{!self.revoked.load(Ordering::Acquire)&&self.project.try_snapshot().is_ok_and(|s|s==self.snapshot)}
+    pub(crate) fn not_revoked(&self)->bool{!self.revoked.load(Ordering::Acquire)}
+    pub(crate) fn scope_current(&self)->bool{self.not_revoked()&&self.project.try_snapshot().is_ok_and(|s|s==self.snapshot)}
     pub(crate) fn belongs_to(&self,project:&StudyProject,snapshot:&StudySnapshot)->bool{self.project.root()==project.root()&&self.project.bound_library()==project.bound_library()&&self.snapshot==*snapshot}
-    pub fn current(&self)->bool{self.scope_current()&&self.revision.references.iter().all(|r|research_validation_key(self.project.bound_library(),&r.key.unit_id,r.key.revision).is_ok_and(|k|k==r.key))}
+    pub(crate) fn sources_current(&self)->bool{!self.revoked.load(Ordering::Acquire)&&self.revision.references.iter().all(|r|research_validation_key(self.project.bound_library(),&r.key.unit_id,r.key.revision).is_ok_and(|k|k==r.key))}
+    pub fn current(&self)->bool{self.scope_current()&&self.sources_current()}
     pub fn revoke(&self){self.revoked.store(true,Ordering::Release);}
     pub fn enqueue_pending(&self)->Result<usize>{enqueue_research_validation(self.project.bound_library(),&self.revision.project_id,&self.approved_keys(),&||self.scope_current())}
 }

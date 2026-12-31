@@ -2,7 +2,7 @@
   "name": "litshop-vscode",
   "displayName": "Litshop",
   "description": "Litshop library and research views with explicitly reviewed metadata edits over local application RPC.",
-  "version": "0.1.0-alpha.56",
+  "version": "0.1.0-alpha.57",
   "publisher": "litshop",
   "private": true,
   "engines": { "vscode": "^1.96.0" },
@@ -68,7 +68,7 @@
       ]
     }
   },
-  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js dist/library_inspector.test.js dist/agent_settings_native.test.js dist/inbound_mcp_native.test.js dist/native_independent_agent.test.js dist/native_research_agent.test.js dist/native_graph_model.test.js" },
+  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js dist/library_inspector.test.js dist/agent_settings_native.test.js dist/inbound_mcp_native.test.js dist/native_independent_agent.test.js dist/native_research_agent.test.js dist/native_graph_model.test.js dist/native_resident_model.test.js" },
   "dependencies": { "@bufbuild/protobuf": "2.2.5" },
   "devDependencies": { "@types/node": "22.10.0", "@types/vscode": "1.96.0", "esbuild": "0.24.2", "typescript": "5.7.3" }
 }

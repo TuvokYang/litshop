@@ -185,3 +185,11 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .graph-records-value{font-family:var(--mono,monospace);text-align:right}
 .graph-records-proposal{padding:7px 0}
 .graph-records-dialog button:focus-visible{outline:1px solid var(--muted);outline-offset:2px}
+.research-board-graph-records .research-evidence-icon{width:17px;height:17px}
+.research-evidence-dialog{width:min(620px,90vw);max-height:min(510px,75vh)}
+.evidence-records{max-height:min(340px,50vh)}
+.evidence-record{padding:8px 1px}
+.evidence-title,.evidence-reason{font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.evidence-meta{font-size:11px;color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
+.evidence-check{font-size:12px;margin-top:3px}
+.evidence-pager{display:flex;align-items:center;justify-content:space-between;padding:5px 14px;gap:8px}

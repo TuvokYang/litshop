@@ -3,6 +3,9 @@
 use super::*;
 #[path="resident_claim_lane.rs"] mod claim_lane;
 use claim_lane::ClaimLane;
+#[path="resident_owner_entry.rs"] mod owner_entry;
+pub use owner_entry::{NativeResidentLaunchReview,NativeResidentRenewalReview,NativeResidentOwnerView,NativeResidentOwnerPhase,NativeResidentChoice,NativeResidentReferenceChoice,NativeResidentDoiProvider};
+pub(super) use owner_entry::NativeResidentPendingStart;
 use anyhow::bail;
 use crate::literature_verifier_port::CoordinatorLiteratureVerifier;
 use crate::resident_associations::ResidentAssociationLease;
@@ -100,10 +103,18 @@ impl NativeResidentReview{
 }
 #[derive(Clone,Debug)]
 pub enum NativeResidentEvent{Progress(ResidentValidationEvent),Blocked}
-pub(super) struct NativeResidentDriver{pump:ResidentValidationPump,route:Arc<dyn Fn()->bool+Send+Sync>,events:std::collections::VecDeque<NativeResidentEvent>,blocked:bool,doi_source:Option<Arc<DoiSourceLease>>,doi_job:Option<DoiSourceJob>,claim_lane:Option<ClaimLane>}
-impl Drop for NativeResidentDriver{fn drop(&mut self){if let Some(source)=&self.doi_source{source.revoke();}if let Some(job)=&self.doi_job{job.cancel();}}}
+pub(super) struct NativeResidentDriver{pump:ResidentValidationPump,route:Arc<dyn Fn()->bool+Send+Sync>,events:std::collections::VecDeque<NativeResidentEvent>,blocked:bool,doi_source:Option<Arc<DoiSourceLease>>,doi_job:Option<DoiSourceJob>,claim_lane:Option<ClaimLane>,local_only:bool}
+impl Drop for NativeResidentDriver{fn drop(&mut self){self.pump.revoke_association();if let Some(source)=&self.doi_source{source.revoke();}if let Some(job)=&self.doi_job{job.cancel();}}}
 impl NativeResidentDriver{
     fn push(&mut self,event:NativeResidentEvent){if self.events.len()>=32{self.events.pop_front();}self.events.push_back(event);}
+    pub(super) fn owns_run(&self,run:&str)->bool{self.pump.run==run}
+    pub(super) fn revoke_pending(&mut self,store:&mut StudyStore,owner_cancelled:bool)->Result<()>{
+        // Revoke before touching journal or cancelling child. Even if a
+        // persistence failure occurs, the captured writer guard fails closed.
+        self.pump.revoke_association();self.blocked=true;
+        if let Some(source)=&self.doi_source{source.revoke();}if let Some(job)=self.doi_job.take(){job.cancel();}
+        if let Some(lane)=self.claim_lane.take(){store.retire_claim_if_open(lane.id(),owner_cancelled)?;}Ok(())
+    }
 }
 impl StudyRunner{
     pub fn prepare_native_resident_pump(&mut self,project:&StudyProject,task:&str,run:&str,references:Vec<String>)->Result<NativeResidentReview>{
@@ -121,14 +132,14 @@ impl StudyRunner{
         let coordinator=s.native_owner.as_ref().context("Native Coordinator unavailable")?.coordinator_sessions();
         let _=CoordinatorLiteratureVerifier::prepare(&review.project,&review.snapshot,&s.store,coordinator,&s.sessions,&review.task,&review.references,true)?;
         let pump=ResidentValidationPump::prepare(&review.project,&review.snapshot,review.task,review.run,review.references,true)?;
-        s.native_resident=Some(NativeResidentDriver{pump,route,events:Default::default(),blocked:false,doi_source:None,doi_job:None,claim_lane:None});Ok(())
+        s.native_resident=Some(NativeResidentDriver{pump,route,events:Default::default(),blocked:false,doi_source:None,doi_job:None,claim_lane:None,local_only:false});Ok(())
     }
     /// Only the host-side independently authorized source connector completes
     /// this ticket. A source callback receives a bounded exact offer through
     /// `native_resident_events` / `native_resident_pending_offer`.
     pub fn native_resident_sources_ready(&mut self,ticket:&str,evidence:Vec<OfficialCitationEvidence>)->Result<()> {
         let d=self.state_mut().native_resident.as_mut().context("Resident event driver unavailable")?;
-        ensure!(!d.blocked&&(d.route)()&&d.doi_source.is_none(),"Resident route revoked or approved automatic source owns the ticket");d.pump.sources_ready(ticket,evidence)
+        ensure!(!d.blocked&&(d.route)()&&d.doi_source.is_none()&&!d.local_only,"Resident route revoked or approved automatic source owns the ticket");d.pump.sources_ready(ticket,evidence)
     }
     /// Attach the independently reviewed fixed DOI source lease to the
     /// already-running native driver. This single owner action covers only
@@ -137,17 +148,24 @@ impl StudyRunner{
     pub fn attach_native_resident_doi_source(&mut self,source:Arc<DoiSourceLease>,approved:bool)->Result<()> {
         let d=self.state_mut().native_resident.as_mut().context("No native resident driver")?;
         let Some(PumpPending::Sources{offer,evidence:None})=d.pump.pending.as_ref()else{bail!("No current source offer to review")};
-        ensure!(approved&&!d.blocked&&(d.route)()&&source.current()&&source.actor()==&offer.actor&&source.association_revision()==d.pump.association.revision().association_revision&&d.doi_source.is_none()&&d.doi_job.is_none(),"DOI source scope or owner approval changed");
+        ensure!(approved&&!d.blocked&&(d.route)()&&source.current()&&source.actor()==&offer.actor&&source.association_revision()==d.pump.association.revision().association_revision&&d.doi_source.is_none()&&d.doi_job.is_none()&&!d.local_only,"DOI source scope or owner approval changed");
         d.doi_source=Some(source);Ok(())
     }
     pub fn native_resident_pending_offer(&self)->Option<ResidentValidationOffer> {
-        let d=self.state().native_resident.as_ref()?;match d.pump.pending.as_ref(){Some(PumpPending::Sources{offer,evidence:None}) if !d.blocked&&d.doi_source.is_none()&&(d.route)()&&d.pump.association.scope_current()=>Some(offer.clone()),_=>None}
+        let d=self.state().native_resident.as_ref()?;match d.pump.pending.as_ref(){Some(PumpPending::Sources{offer,evidence:None}) if !d.blocked&&d.doi_source.is_none()&&!d.local_only&&(d.route)()&&d.pump.association.scope_current()=>Some(offer.clone()),_=>None}
     }
     pub fn native_resident_events(&mut self)->Vec<NativeResidentEvent>{self.state_mut().native_resident.as_mut().map_or_else(Vec::new,|d|d.events.drain(..).collect())}
     pub fn native_resident_linked_revision(&mut self,unit:&str,revision:u64)->bool{self.state_mut().native_resident.as_mut().is_some_and(|d|!d.blocked&&d.pump.on_linked_revision(unit,revision))}
     pub fn stop_native_resident_pump(&mut self,approved:bool)->Result<()> {
-        ensure!(approved,"Resident cancellation requires owner approval");let Some(driver)=self.state_mut().native_resident.take()else{return Ok(())};driver.pump.revoke_association();
-        if self.state().active.contains_key(&driver.pump.run){self.cancel(&driver.pump.task,&driver.pump.run)?;}Ok(())
+        ensure!(approved,"Resident cancellation requires owner approval");let Some(mut driver)=self.state_mut().native_resident.take()else{return Ok(())};
+        // No more disclosure after the owner stop, even if the cancellation
+        // journal is uncertain. Keep the driver owned/blocked on failure.
+        let retirement=driver.revoke_pending(&mut self.state_mut().store,true);
+        if retirement.is_err(){self.state_mut().faulted=true;}
+        if self.state().active.contains_key(&driver.pump.run){
+            if let Err(e)=self.cancel(&driver.pump.task,&driver.pump.run){self.state_mut().native_resident=Some(driver);return Err(e)}
+        }
+        if retirement.is_err(){self.state_mut().native_resident=Some(driver);anyhow::bail!("Resident cancellation requested; claim retirement journal unavailable")}Ok(())
     }
     pub fn renew_native_resident_task(&mut self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,association:&ResidentAssociationLease,approved:bool,guard:&dyn Fn()->bool)->Result<String>{
         ensure!(approved&&guard()&&association.current()&&self.state().active.values().all(|a|a.resident.is_none()),"Scope renewal requires approval and an already reaped old resident");
@@ -162,8 +180,12 @@ impl StudyRunner{
     pub(super) fn poll_native_resident_driver(&mut self)->bool{
         let Some(mut d)=self.state_mut().native_resident.take()else{return false};
         if d.blocked{self.state_mut().native_resident=Some(d);return false}
-        let Some(owner)=self.state_mut().native_owner.take()else{d.blocked=true;d.pump.revoke_association();if self.state().active.contains_key(&d.pump.run){let _=self.cancel(&d.pump.task,&d.pump.run);}d.push(NativeResidentEvent::Blocked);self.state_mut().native_resident=Some(d);return true};
+        let Some(owner)=self.state_mut().native_owner.take()else{if d.revoke_pending(&mut self.state_mut().store,false).is_err(){self.state_mut().faulted=true;}if self.state().active.contains_key(&d.pump.run){let _=self.cancel(&d.pump.task,&d.pump.run);}d.push(NativeResidentEvent::Blocked);self.state_mut().native_resident=Some(d);return true};
+        let previous_claim=d.claim_lane.as_ref().map(|lane|lane.id().to_owned());
         let result=catch_unwind(AssertUnwindSafe(||->Result<ResidentValidationEvent>{
+            // Owner-selected local-only mode provides absence of official
+            // evidence, never a fabricated source or an external query.
+            if d.local_only{if let Some(PumpPending::Sources{offer,evidence:None})=d.pump.pending.as_ref(){let ticket=offer.ticket.clone();d.pump.sources_ready(&ticket,vec![])?;}}
             // No waiting on HTTP or provider inside this scheduler tick.
             if let Some(job)=d.doi_job.as_mut(){if let Some(evidence)=job.poll()?{let ticket=job.ticket().to_owned();d.doi_job.take();d.pump.sources_ready(&ticket,evidence)?;}}
             if let Some(source)=&d.doi_source{if d.doi_job.is_none(){if let Some(PumpPending::Sources{offer,evidence:None})=d.pump.pending.as_ref(){if self.resident_offer_current(&d.pump.run,&offer.ticket,owner.coordinator_sessions(),&||source.current()&&(d.route)()){d.doi_job=Some(source.start_batch(offer.clone())?);}}}}
@@ -172,7 +194,7 @@ impl StudyRunner{
             d.pump.tick(self,owner.coordinator_sessions(),&live,Instant::now())
         }));
         self.state_mut().native_owner=Some(owner);
-        let changed=match result{Ok(Ok(ResidentValidationEvent::Idle))=>false,Ok(Ok(event))=>{d.push(NativeResidentEvent::Progress(event));true},_=>{d.blocked=true;d.claim_lane.take();d.pump.revoke_association();if let Some(source)=&d.doi_source{source.revoke();}if let Some(job)=d.doi_job.take(){job.cancel();}if self.state().active.get(&d.pump.run).is_some_and(|a|!matches!(a.phase,Phase::Closing{..})){let _=self.cancel(&d.pump.task,&d.pump.run);}d.push(NativeResidentEvent::Blocked);true}};
+        let changed=match result{Ok(Ok(ResidentValidationEvent::Idle))=>false,Ok(Ok(event))=>{d.push(NativeResidentEvent::Progress(event));true},_=>{if d.revoke_pending(&mut self.state_mut().store,false).is_err(){self.state_mut().faulted=true;}if let Some(id)=previous_claim{if self.state_mut().store.retire_claim_if_open(&id,false).is_err(){self.state_mut().faulted=true;}}if self.state().active.get(&d.pump.run).is_some_and(|a|!matches!(a.phase,Phase::Closing{..})){let _=self.cancel(&d.pump.task,&d.pump.run);}d.push(NativeResidentEvent::Blocked);true}};
         self.state_mut().native_resident=Some(d);changed
     }
 }
@@ -384,6 +406,28 @@ mod tests{
         let history=reopened.claim_history(&p.id,0,16,&Default::default())?;
         assert_eq!(history.len(),3);assert_eq!(history.iter().find(|r|r.request.id==claim).unwrap().grade(),ClaimGrade::Supported);
         drop(reopened);
+        // The separate owner read projection uses the same verified journal,
+        // never a live actor guess or a duplicate assessment. No original
+        // quote, prompt or profile/session identity crosses this page.
+        let evidence_view=crate::research_progress_service::ResearchProgressView::open_reviewed_archive(&project,&p.id,p.generation,None,&||true)?;
+        let scope=evidence_view.header(&||true)?.scope;
+        let page=evidence_view.research_evidence(&scope,true,0,1,&Default::default(),&||true)?;
+        assert_eq!(page.total,3);assert_eq!(page.next_offset,Some(1));
+        let crate::research_progress_service::ResearchEvidenceRows::Claims(rows)=page.rows else{bail!("Claim evidence page unavailable")};
+        assert_eq!(rows.len(),1);assert_eq!(rows[0].grade,Some(ClaimGrade::Supported));
+        assert_eq!(rows[0].state,crate::claim_assessment::ClaimEffectiveStatus::Assessed);
+        assert_eq!(rows[0].claim_preview.as_deref(),Some("The measured value was 42."));
+        assert!(rows[0].observed_turn.is_some());
+        let page=evidence_view.research_evidence(&scope,true,1,16,&Default::default(),&||true)?;
+        let crate::research_progress_service::ResearchEvidenceRows::Claims(rows)=page.rows else{bail!("Claim history unavailable")};
+        assert_eq!(rows.len(),2);assert!(rows.iter().all(|r|r.state==crate::claim_assessment::ClaimEffectiveStatus::Unassessed&&r.grade.is_none()&&r.observed_turn.is_none()));
+        let all=evidence_view.research_evidence(&scope,false,0,16,&Default::default(),&||true)?;
+        let crate::research_progress_service::ResearchEvidenceRows::References(rows)=all.rows else{bail!("Reference evidence unavailable")};
+        let fresh=rows.iter().find(|r|r.unit_id==fresh_id).context("Exact linked evidence missing")?;
+        assert_eq!(fresh.claim_count,3);assert_eq!(fresh.association,crate::research_evidence_view::AssociationEvidenceState::AttachedExact);
+        assert_eq!(fresh.verification.as_ref().unwrap().bibliography,crate::research_evidence_view::BibliographicEvidenceState::MetadataMatch);
+        let mut foreign=scope.clone();foreign.project_generation+=1;assert!(evidence_view.research_evidence(&foreign,true,0,1,&Default::default(),&||true).is_err());
+        assert!(evidence_view.research_evidence(&scope,true,4,1,&Default::default(),&||true).is_err());
         // Actual portable .research round trip in unrelated local roots.
         // Scope-bound source metadata and immutable transcripts return
         // without starting a session or rebinding the original actor.
