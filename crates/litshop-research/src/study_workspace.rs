@@ -112,12 +112,44 @@ pub struct WorkspaceArchiveRead {
     pub sha256: String,
 }
 
+/// Metadata from the same pinned ordinary source handle as a snapshot hash.
+    /// Unix permission bits are portable but privileged/group-writable modes
+    /// are not accepted. Windows never projects a fabricated Unix ACL/mode.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotFileMetadata{
+    pub unix_mode:Option<u32>,
+    pub modified_unix_seconds:i64,
+    pub modified_nanoseconds:u32,
+}
+impl SnapshotFileMetadata{
+    pub fn validate(&self)->Result<()>{
+        ensure!(self.modified_nanoseconds<1_000_000_000,"invalid snapshot modification time");
+        if let Some(mode)=self.unix_mode{
+            ensure!(mode<=0o777&&mode&0o022==0,"unsafe snapshot file permissions");
+        }
+        Ok(())
+    }
+    pub fn supported_on_current_platform(&self)->bool{
+        self.validate().is_ok()&&
+        if cfg!(windows){self.unix_mode.is_none()&&self.modified_nanoseconds%100==0}
+        else{cfg!(target_os="linux")}
+    }
+    /// An absent Unix mode, e.g. a Windows-origin file, does not demand
+    /// that the host change or fabricate POSIX permissions.
+    pub fn matches_desired(&self,desired:&Self)->bool{
+        self.modified_unix_seconds==desired.modified_unix_seconds&&
+        self.modified_nanoseconds==desired.modified_nanoseconds&&
+        desired.unix_mode.is_none_or(|mode|self.unix_mode==Some(mode))
+    }
+}
 /// Owner-only stream of one authenticated snapshot file. Its final bytes are
 /// independently hashed inside the workspace transaction before publication.
 pub(crate) struct SnapshotFileSource<'a>{
     pub reader:&'a mut dyn std::io::Read,
     pub bytes:u64,
     pub sha256:&'a str,
+    pub metadata:Option<&'a SnapshotFileMetadata>,
 }
 /// Copy only the confirmed length, in bounded blocks, with no whole-file
 /// allocation. The platform still verifies pinned handle/path/parent identity
@@ -584,21 +616,41 @@ impl WorkspaceLease {
         }
     }
 
+    /// Snapshot-specific archive read returning the metadata bound to the
+    /// exact streamed file; ordinary archive/Agent behavior remains unchanged.
+    pub(crate) fn snapshot_file_stream(&self,path:&RelativePath,out:&mut dyn std::io::Write,guard:&dyn Fn()->bool)
+        ->Result<(WorkspaceArchiveRead,SnapshotFileMetadata)>{
+        self.allow(self.rights.read)?;
+        let current=||!self.is_revoked()&&guard();
+        ensure!(current(),"workspace snapshot read revoked");
+        #[cfg(any(target_os="linux",windows))]
+        {
+            let (read,metadata)=self.inner.archive_stream_metadata(self,path,out,&current)?;
+            metadata.validate()?;
+            Ok((read,metadata))
+        }
+        #[cfg(not(any(target_os="linux",windows)))]
+        {let _=(path,out);bail!("secure snapshot metadata unavailable")}
+    }
     /// Owner snapshot rollback; the Agent read/write/delete limits are not
     /// widened. The current hash/missing proof, approved recovery checkpoint,
     /// source size and digest are bound by the caller to this one mutation.
     /// Moves the prior file to the normal durable transaction directory.
-    pub(crate) fn apply_snapshot_file(&self,path:&RelativePath,expected:WriteExpectation,source:Option<SnapshotFileSource<'_>>,
-        current:&dyn Fn()->bool)->Result<MutationReceipt>{
+    pub(crate) fn apply_snapshot_file(&self,path:&RelativePath,expected:WriteExpectation,expected_metadata:Option<&SnapshotFileMetadata>,
+        source:Option<SnapshotFileSource<'_>>,current:&dyn Fn()->bool)->Result<MutationReceipt>{
         self.allow(if source.is_some(){self.rights.write}else{self.rights.delete})?;
         ensure!(current(),"snapshot restore authorization cancelled");
         if let WriteExpectation::Sha256(sha)=&expected{valid_sha(sha)?;}
-        if let Some(s)=&source{ensure!(s.bytes<=MAX_ARCHIVE_FILE_BYTES,"snapshot restore file too large");valid_sha(s.sha256)?;}
+        if let Some(m)=expected_metadata{m.validate()?;}
+        if let Some(s)=&source{
+            ensure!(s.bytes<=MAX_ARCHIVE_FILE_BYTES,"snapshot restore file too large");valid_sha(s.sha256)?;
+            if let Some(m)=s.metadata{ensure!(m.supported_on_current_platform(),"snapshot metadata cannot be restored on this platform");}
+        }
         else{ensure!(matches!(&expected,WriteExpectation::Sha256(_)),"snapshot deletion requires an exact current digest");}
         #[cfg(any(target_os="linux",windows))]
-        {self.inner.apply_snapshot_file(self,path,expected,source,&||!self.is_revoked()&&current())}
+        {self.inner.apply_snapshot_file(self,path,expected,expected_metadata,source,&||!self.is_revoked()&&current())}
         #[cfg(not(any(target_os="linux",windows)))]
-        {let _=(path,expected,source);bail!("secure snapshot restore unavailable")}
+        {let _=(path,expected,expected_metadata,source);bail!("secure snapshot restore unavailable")}
     }
 
     /// Owner-only exact committed artifact read. The same confined handle
@@ -1318,6 +1370,7 @@ mod linux {
         device: u64,
         inode: u64,
         size: u64,
+        mode:u32,
         mtime: i64,
         mtime_ns: i64,
         ctime: i64,
@@ -1397,6 +1450,7 @@ mod linux {
                 device: before.dev(),
                 inode: before.ino(),
                 size: pos,
+                mode:before.mode()&0o7777,
                 mtime: before.mtime(),
                 mtime_ns: before.mtime_nsec(),
                 ctime: before.ctime(),
@@ -1405,6 +1459,31 @@ mod linux {
             },
             selected,
         ))
+    }
+    fn metadata_from_stat(m:&Metadata)->Result<SnapshotFileMetadata>{
+        Ok(SnapshotFileMetadata{unix_mode:Some(m.mode()&0o7777),modified_unix_seconds:m.mtime(),
+            modified_nanoseconds:u32::try_from(m.mtime_nsec())?})
+    }
+    fn metadata_from_snapshot(s:&Snapshot)->Result<SnapshotFileMetadata>{
+        Ok(SnapshotFileMetadata{unix_mode:Some(s.mode),modified_unix_seconds:s.mtime,modified_nanoseconds:u32::try_from(s.mtime_ns)?})
+    }
+    fn apply_snapshot_metadata(file:&File,metadata:Option<&SnapshotFileMetadata>,old:Option<&Snapshot>)->Result<()>{
+        // Old snapshots had no metadata. Keep the currently reviewed safe
+        // mode on replacement; missing old files retain private 0600.
+        if let Some(m)=metadata{m.validate()?;}
+        let mode=metadata.and_then(|m|m.unix_mode).or_else(||old.map(|o|o.mode&0o777)).unwrap_or(0o600);
+        ensure!(mode<=0o777&&mode&0o022==0,"unsafe snapshot mode");
+        ensure!(unsafe{libc::fchmod(file.as_raw_fd(),mode as libc::mode_t)}==0,"unable to restore verified file mode");
+        if let Some(m)=metadata{
+            let times=[libc::timespec{tv_sec:0,tv_nsec:libc::UTIME_OMIT as _},
+                libc::timespec{tv_sec:m.modified_unix_seconds.try_into()?,tv_nsec:m.modified_nanoseconds as _}];
+            ensure!(unsafe{libc::futimens(file.as_raw_fd(),times.as_ptr())}==0,"unable to restore verified file time");
+        }
+        file.sync_all()?;
+        let stored=metadata_from_stat(&ordinary_file(file)?)?;
+        ensure!(stored.unix_mode==Some(mode)&&metadata.is_none_or(|m|stored.matches_desired(m)),
+            "filesystem did not preserve reviewed snapshot metadata");
+        Ok(())
     }
     fn same_moved(a: &Snapshot, b: &Snapshot) -> bool {
         a.device == b.device && a.inode == b.inode && a.size == b.size && a.sha256 == b.sha256
@@ -1769,13 +1848,12 @@ mod linux {
                 sha256: snapshot.sha256,
             })
         }
-        pub(super) fn archive_stream(
-            &self,
-            lease: &WorkspaceLease,
-            path: &RelativePath,
-            out: &mut dyn Write,
-            current: &dyn Fn() -> bool,
-        ) -> Result<WorkspaceArchiveRead> {
+        pub(super) fn archive_stream(&self,lease:&WorkspaceLease,path:&RelativePath,out:&mut dyn Write,current:&dyn Fn()->bool)->Result<WorkspaceArchiveRead>{
+            Ok(self.archive_stream_metadata(lease,path,out,current)?.0)
+        }
+        pub(super) fn archive_stream_metadata(
+            &self,lease:&WorkspaceLease,path:&RelativePath,out:&mut dyn Write,current:&dyn Fn()->bool,
+        )->Result<(WorkspaceArchiveRead,SnapshotFileMetadata)>{
             let _gate = self
                 .gate
                 .lock()
@@ -1797,7 +1875,7 @@ mod linux {
             self.verify_parent(path, &parent)?;
             self.verify(lease)?;
             ensure!(current(), "workspace archive read canceled or revoked");
-            Ok(read)
+            Ok((read,metadata_from_stat(&before)?))
         }
         pub(super) fn review_write(
             &self,
@@ -1964,7 +2042,7 @@ mod linux {
         }
         /// A separate 10 GiB owner rollback route. Ordinary Agent mutation
         /// entrypoints continue to use capture_guarded/MAX_FILE_BYTES.
-        pub(super) fn apply_snapshot_file(&self,lease:&WorkspaceLease,path:&RelativePath,expected:WriteExpectation,
+        pub(super) fn apply_snapshot_file(&self,lease:&WorkspaceLease,path:&RelativePath,expected:WriteExpectation,expected_metadata:Option<&SnapshotFileMetadata>,
             source:Option<SnapshotFileSource<'_>>,current:&dyn Fn()->bool)->Result<MutationReceipt>{
             let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
             self.verify(lease)?;
@@ -1973,7 +2051,8 @@ mod linux {
                 WriteExpectation::Missing=>{ensure_missing(&parent,&name)?;None}
                 WriteExpectation::Sha256(sha)=>{
                     let s=capture_bounded(&parent,&name,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
-                    ensure!(s.sha256==sha,"workspace snapshot restore conflict");Some(s)
+                    ensure!(s.sha256==sha&&expected_metadata.is_none_or(|m|metadata_from_snapshot(&s).is_ok_and(|now|now==*m)),
+                        "workspace snapshot restore conflict");Some(s)
                 }
             };
             let record=receipt(lease,match (&before,&source){
@@ -1986,7 +2065,7 @@ mod linux {
                 let mut file=new_file(&tx,CONTENT)?;
                 let result=copy_archive_bytes(s.reader,&mut file,s.bytes,current)?;
                 ensure!(result.sha256==s.sha256,"workspace snapshot source digest changed");
-                file.sync_all()?;tx.sync_all()?;
+                apply_snapshot_metadata(&file,s.metadata,before.as_ref())?;tx.sync_all()?;
                 let verified=capture_bounded(&tx,CONTENT,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
                 ensure!(verified.size==s.bytes&&verified.sha256==s.sha256,"workspace staged snapshot bytes changed");
                 Some(verified)
@@ -2000,15 +2079,16 @@ mod linux {
             // The workspace control dir and every parent are on the leased
             // volume. Only rename/exchange after the exact digest review.
             let verify=|parent:&File,name:&str|capture_bounded(parent,name,None,MAX_ARCHIVE_FILE_BYTES,&||true);
+            let same=|a:&Snapshot,b:&Snapshot|same_moved(a,b)&&a.mode==b.mode&&a.mtime==b.mtime&&a.mtime_ns==b.mtime_ns;
             match (&before,&prepared){
                 (Some(old),Some(new))=>{
                     rename(&tx,CONTENT,&parent,&name,libc::RENAME_EXCHANGE)?;
                     let retained=verify(&tx,CONTENT);let published=verify(&parent,&name);
-                    if !retained.as_ref().is_ok_and(|(s,_)|same_moved(s,old))||
-                        !published.as_ref().is_ok_and(|(s,_)|same_moved(s,new)){
+                    if !retained.as_ref().is_ok_and(|(s,_)|same(s,old))||
+                        !published.as_ref().is_ok_and(|(s,_)|same(s,new)){
                         if let (Ok((retained,_)),Ok((published,_)))=(&retained,&published){
-                            if same_moved(published,new)&&verify(&tx,CONTENT).is_ok_and(|(s,_)|same_moved(&s,retained))
-                                &&verify(&parent,&name).is_ok_and(|(s,_)|same_moved(&s,published)){
+                            if same(published,new)&&verify(&tx,CONTENT).is_ok_and(|(s,_)|same(&s,retained))
+                                &&verify(&parent,&name).is_ok_and(|(s,_)|same(&s,published)){
                                 let _=rename(&tx,CONTENT,&parent,&name,libc::RENAME_EXCHANGE);
                             }
                         }
@@ -2018,12 +2098,12 @@ mod linux {
                 }
                 (None,Some(new))=>{
                     rename(&tx,CONTENT,&parent,&name,libc::RENAME_NOREPLACE)?;
-                    ensure!(verify(&parent,&name).is_ok_and(|(s,_)|same_moved(&s,new)),
+                    ensure!(verify(&parent,&name).is_ok_and(|(s,_)|same(&s,new)),
                         "snapshot restore incomplete; inspect retained transaction {}",record.id);
                 }
                 (Some(old),None)=>{
                     rename(&parent,&name,&tx,CONTENT,libc::RENAME_NOREPLACE)?;
-                    if !verify(&tx,CONTENT).is_ok_and(|(s,_)|same_moved(&s,old)){
+                    if !verify(&tx,CONTENT).is_ok_and(|(s,_)|same(&s,old)){
                         let _=rename(&tx,CONTENT,&parent,&name,libc::RENAME_NOREPLACE);
                         let _=parent.sync_all();let _=tx.sync_all();
                         bail!("snapshot deletion incomplete; inspect retained transaction {}",record.id)

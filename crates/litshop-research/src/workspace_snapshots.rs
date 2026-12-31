@@ -4,6 +4,8 @@
 //! an atomic whole-tree replacement or task-specific writable filesystem.
 use crate::study_workspace::{EntryKind, RelativePath, WorkspaceLease, WorkspaceSnapshotStat, SnapshotFileSource, WriteExpectation, MAX_ARCHIVE_FILE_BYTES, MAX_LIST_ENTRIES};
 use crate::execution_secrets::SecretMatcher;
+pub use crate::study_workspace::SnapshotFileMetadata;
+use unicode_normalization::UnicodeNormalization;
 use anyhow::{bail, ensure, Context, Result};
 use litshop_sync::workspace_webdav::{WorkspaceDependencyLink};
 use rusqlite::{params, Connection, OpenFlags};
@@ -49,6 +51,10 @@ pub struct SnapshotEntry { pub path:String,pub kind:SnapshotEntryKind }
 #[serde(deny_unknown_fields)]
 pub struct SnapshotManifest {
     pub project_id:Uuid,pub snapshot_id:Uuid,pub scope:SnapshotScope,pub entries:Vec<SnapshotEntry>,
+    /// Metadata is host-owned; private payload files deliberately retain the
+    /// safe staging mode. Missing on v1 snapshots, preserving the old digest.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub file_metadata:BTreeMap<String,SnapshotFileMetadata>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,7 +99,7 @@ pub fn validate_manifest(m:&SnapshotManifest)->Result<()> {
     let mut files=Vec::new();let mut dirs=Vec::new();let mut links=Vec::new();
     for e in &m.entries {
         ensure!(snapshot_path_allowed(&e.path)&&prior.is_none_or(|p|p<e.path.as_str()),"invalid or duplicate snapshot entry");
-        ensure!(folds.insert(e.path.to_lowercase()),"portable snapshot path collision");
+        ensure!(folds.insert(e.path.nfkc().collect::<String>().to_lowercase()),"portable snapshot path collision");
         prior=Some(&e.path);
         if let SnapshotScope::Paths(paths)=&m.scope{
             ensure!(paths.iter().any(|p|is_below(&e.path,p)||matches!(&e.kind,SnapshotEntryKind::Directory)&&is_below(p,&e.path)),"snapshot entry outside reviewed scope");
@@ -118,6 +124,12 @@ pub fn validate_manifest(m:&SnapshotManifest)->Result<()> {
     }
     if let SnapshotScope::Paths(paths)=&m.scope {ensure!(paths.iter().all(|p|entries.contains_key(p.as_str())),"snapshot missing reviewed path")}
     litshop_sync::workspace_webdav::validate_dependency_links(&links,&dirs,&files)?;
+    ensure!(m.file_metadata.len()<=files.len(),"metadata inventory exceeds file inventory");
+    for (path,metadata) in &m.file_metadata{
+        ensure!(entries.get(path.as_str()).is_some_and(|k|matches!(**k,SnapshotEntryKind::File{..})),
+            "snapshot metadata references a non-file path");
+        metadata.validate()?;
+    }
     Ok(())
 }
 pub fn manifest_digest(m:&SnapshotManifest)->Result<String>{
@@ -411,6 +423,7 @@ fn normalize_links(entries:&mut BTreeMap<String,SnapshotEntryKind>)->Result<()>{
 fn snapshot_stage(lease:&WorkspaceLease,scope:SnapshotScope,dir:&Path,matcher:Option<&SecretMatcher>,policy:Option<&dyn SnapshotContentPolicy>,guard:&dyn Fn()->bool)->Result<SnapshotManifest>{
     lease.check_current()?;current(guard)?;
     let mut entries=gather(lease,&scope,guard)?;
+    let mut file_metadata=BTreeMap::new();
     let mut total=0u64;
     for (path,kind) in &mut entries{
         current(guard)?;
@@ -420,8 +433,9 @@ fn snapshot_stage(lease:&WorkspaceLease,scope:SnapshotScope,dir:&Path,matcher:Op
                 total=total.checked_add(*bytes).context("snapshot size overflow")?;
                 ensure!(total<=MAX_TOTAL&&*bytes<=MAX_ARCHIVE_FILE_BYTES,"snapshot too large");
                 let mut writer=FilteredWriter{dest:create_file(&dir.join(path))?,matcher,policy,tail:Zeroizing::new(Vec::new())};
-                let got=lease.archive_stream(&RelativePath::new(&*path)?,&mut writer,guard)?;
+                let (got,metadata)=lease.snapshot_file_stream(&RelativePath::new(&*path)?,&mut writer,guard)?;
                 ensure!(got.total_bytes==*bytes,"workspace changed during checkpoint");
+                file_metadata.insert(path.clone(),metadata);
                 *sha256=got.sha256;writer.dest.sync_all()?;
             }
             _=>{}
@@ -435,16 +449,21 @@ fn snapshot_stage(lease:&WorkspaceLease,scope:SnapshotScope,dir:&Path,matcher:Op
     for (path,k) in &entries{
         let mut found=again.remove(path).context("workspace inventory changed")?;
         if let SnapshotEntryKind::File{sha256,..}=&mut found{
-            *sha256=lease.archive_stream(&RelativePath::new(path)?,&mut std::io::sink(),guard)?.sha256;
+            let (read,metadata)=lease.snapshot_file_stream(&RelativePath::new(path)?,&mut std::io::sink(),guard)?;
+            ensure!(file_metadata.get(path)==Some(&metadata),"workspace metadata changed during checkpoint");
+            *sha256=read.sha256;
         }
         ensure!(&found==k,"workspace changed during checkpoint");
     }
-    let manifest=SnapshotManifest{project_id:lease.project_id(),snapshot_id:Uuid::new_v4(),scope,entries:entries.into_iter().map(|(path,kind)|SnapshotEntry{path,kind}).collect()};
+    let manifest=SnapshotManifest{project_id:lease.project_id(),snapshot_id:Uuid::new_v4(),scope,entries:entries.into_iter().map(|(path,kind)|SnapshotEntry{path,kind}).collect(),file_metadata};
     verify_materialized_tree(&manifest,dir,guard)?;
     Ok(manifest)
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
-pub struct RestoreChange{pub path:String,pub before:SnapshotEntryKind,pub after:SnapshotEntryKind}
+pub struct RestoreChange{
+    pub path:String,pub before:SnapshotEntryKind,pub after:SnapshotEntryKind,
+    pub before_metadata:Option<SnapshotFileMetadata>,pub after_metadata:Option<SnapshotFileMetadata>,
+}
 pub struct RestorePreview{
     store:Uuid, project:Uuid, snapshot:Uuid, current:Vec<RestoreChange>, unsupported:Vec<String>,
 }
@@ -625,13 +644,23 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
     }
     pub fn recent(&self,limit:usize)->Result<Vec<SnapshotSummary>>{self.root.verify()?;catalog_recent(&self.db,self.project,limit)}
     pub fn restore_operations(&self)->Result<Vec<RestoreOperation>>{self.root.verify()?;catalog_restore_operations(&self.db)}
-    fn live(&self,lease:&WorkspaceLease,path:&str,g:&dyn Fn()->bool)->Result<SnapshotEntryKind>{
+    fn live_with_metadata(&self,lease:&WorkspaceLease,path:&str,g:&dyn Fn()->bool)
+        ->Result<(SnapshotEntryKind,Option<SnapshotFileMetadata>)>{
         let (mut found,_)=observe(lease,path,g)?;
+        let mut metadata=None;
         if let SnapshotEntryKind::File{bytes,sha256}=&mut found{
-            let r=lease.archive_stream(&RelativePath::new(path)?,&mut std::io::sink(),g)?;
+            let (r,m)=lease.snapshot_file_stream(&RelativePath::new(path)?,&mut std::io::sink(),g)?;
             ensure!(r.total_bytes==*bytes,"current workspace file changed");*sha256=r.sha256;
+            metadata=Some(m);
         }
-        Ok(found)
+        Ok((found,metadata))
+    }
+    fn live(&self,lease:&WorkspaceLease,path:&str,g:&dyn Fn()->bool)->Result<SnapshotEntryKind>{
+        Ok(self.live_with_metadata(lease,path,g)?.0)
+    }
+    fn unchanged_review(&self,lease:&WorkspaceLease,change:&RestoreChange,g:&dyn Fn()->bool)->Result<bool>{
+        let (found,metadata)=self.live_with_metadata(lease,&change.path,g)?;
+        Ok(found==change.before&&metadata==change.before_metadata)
     }
     pub fn preview_restore(&self,lease:&WorkspaceLease,id:Uuid,paths:&[RelativePath],g:&dyn Fn()->bool)->Result<RestorePreview>{
         self.check(lease,g)?;
@@ -659,9 +688,11 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
         ensure!(selected.len()<=MAX_ENTRIES,"restore selection too large");
         for path in selected{
             let after=map.get(path).context("selected path not recorded in snapshot")?;
-            let before=self.live(lease,path,g)?;
-            if &before==*after{continue}
-            let supported=match (&before,*after){
+            let (before,before_metadata)=self.live_with_metadata(lease,path,g)?;
+            let after_metadata=v.manifest.file_metadata.get(path).cloned();
+            let metadata_matches=after_metadata.as_ref().is_none_or(|m|before_metadata.as_ref().is_some_and(|now|now.matches_desired(m)));
+            if &before==*after&&metadata_matches{continue}
+            let supported=after_metadata.as_ref().is_none_or(SnapshotFileMetadata::supported_on_current_platform)&&match (&before,*after){
                 (SnapshotEntryKind::Missing,SnapshotEntryKind::Directory)=>true,
                 (SnapshotEntryKind::Missing,SnapshotEntryKind::File{bytes,..})=>*bytes<=MAX_ARCHIVE_FILE_BYTES,
                 (SnapshotEntryKind::File{bytes:a,..},SnapshotEntryKind::File{bytes:b,..})=>*a<=MAX_ARCHIVE_FILE_BYTES&&*b<=MAX_ARCHIVE_FILE_BYTES,
@@ -679,7 +710,7 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
                 _=>false,
             };
             if !supported{unsupported.push(path.to_owned());}
-            changes.push(RestoreChange{path:path.into(),before,after:(*after).clone()});
+            changes.push(RestoreChange{path:path.into(),before,after:(*after).clone(),before_metadata,after_metadata});
         }
         changes.sort_by_key(|c|matches!(&c.after,SnapshotEntryKind::DependencyLink{..}));
         Ok(RestorePreview{store:self.identity,project:self.project,snapshot:id,current:changes,unsupported})
@@ -710,20 +741,21 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
         let paths:Vec<_>=preview.current.iter().map(|c|RelativePath::new(&c.path)).collect::<Result<_>>()?;
         // Verify every current value before storing recovery, and prove the
         // captured recovery state matches exactly what owner reviewed.
-        for c in &preview.current{ensure!(self.live(lease,&c.path,g)?==c.before,"workspace changed after restore preview")}
+        for c in &preview.current{ensure!(self.unchanged_review(lease,c,g)?,"workspace changed after restore preview")}
         let original_origin=std::mem::replace(&mut self.origin,SnapshotOrigin::RestoreSafety{snapshot_id:preview.snapshot});
         let recovery=self.capture_paths(lease,&paths,g);
         self.origin=original_origin;
         let recovery=recovery?;
         let recover:BTreeMap<_,_>=recovery.manifest.entries.iter().map(|e|(e.path.as_str(),&e.kind)).collect();
-        for c in &preview.current{ensure!(recover.get(c.path.as_str())==Some(&&c.before),"pre-restore snapshot changed");}
+        for c in &preview.current{ensure!(recover.get(c.path.as_str())==Some(&&c.before)
+            &&recovery.manifest.file_metadata.get(&c.path)==c.before_metadata.as_ref(),"pre-restore snapshot bytes or metadata changed");}
         let op=Uuid::new_v4();
         self.db.execute("INSERT INTO restores(id,target,recovery,state) VALUES(?1,?2,?3,'pending')",
             params![op.to_string(),v.manifest.snapshot_id.to_string(),recovery.manifest.snapshot_id.to_string()])?;
         let mut changed=Vec::new();
         for c in &preview.current{
             self.check(lease,g)?;
-            ensure!(self.live(lease,&c.path,g)?==c.before,"workspace changed during restore");
+            ensure!(self.unchanged_review(lease,c,g)?,"workspace changed during restore");
             let p=RelativePath::new(&c.path)?;
             let guarded=||g()&&self.policy.as_ref().is_none_or(|p|p.check_current().is_ok());
             match (&c.before,&c.after){
@@ -731,14 +763,15 @@ impl<B:SnapshotBackend> SnapshotStore<B>{
                     let r=lease.review_create_dir(&p)?;lease.apply_create_dir_guarded(r,true,&guarded)?;
                 }
                 (SnapshotEntryKind::File{sha256,..},SnapshotEntryKind::Missing)=>{
-                    lease.apply_snapshot_file(&p,WriteExpectation::Sha256(sha256.clone()),None,&guarded)?;
+                    lease.apply_snapshot_file(&p,WriteExpectation::Sha256(sha256.clone()),c.before_metadata.as_ref(),None,&guarded)?;
                 }
                 (SnapshotEntryKind::Missing,SnapshotEntryKind::DependencyLink{link})=>lease.restore_snapshot_link(link,&guarded)?,
                 (before,SnapshotEntryKind::File{bytes,sha256})=>{
                     let mut f=read_file(&stage.join(&c.path))?;
                     let expected=match before{SnapshotEntryKind::Missing=>WriteExpectation::Missing,
                         SnapshotEntryKind::File{sha256,..}=>WriteExpectation::Sha256(sha256.clone()),_=>bail!("unsupported restore kind")};
-                    lease.apply_snapshot_file(&p,expected,Some(SnapshotFileSource{reader:&mut f,bytes:*bytes,sha256}),&guarded)?;
+                    lease.apply_snapshot_file(&p,expected,c.before_metadata.as_ref(),
+                        Some(SnapshotFileSource{reader:&mut f,bytes:*bytes,sha256,metadata:c.after_metadata.as_ref()}),&guarded)?;
                 }
                 _=>bail!("unsupported restore kind")
             }
@@ -898,6 +931,64 @@ mod tests{
         assert_eq!(store.recent(10)?.into_iter().find(|s|s.snapshot_id==v.manifest.snapshot_id).unwrap().known_matcher,Some(true));
         policy.0.store(false,Ordering::Release);
         assert!(store.capture_paths(&f.lease,&[p("a")],&||true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn executable_and_mtime_roundtrip_using_pinned_snapshot_and_metadata_only_change()->Result<()>{
+        use std::os::unix::fs::{PermissionsExt,MetadataExt};
+        let f=fixture()?;fs::create_dir(f.workspace.join("node_modules"))?;
+        let path=f.workspace.join("node_modules/tool");
+        fs::write(&path,b"#!/bin/sh\nprintf litshop-snapshot-fixture\n")?;
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o755))?;
+        let time=std::time::UNIX_EPOCH+std::time::Duration::new(1_700_000_003,123_456_789);
+        File::open(&path)?.set_modified(time)?;
+        let mut store=SnapshotStore::open_native(&f.root,&f.lease)?;
+        let v=store.capture_paths(&f.lease,&[p("node_modules/tool")],&||true)?;
+        let metadata=v.manifest.file_metadata.get("node_modules/tool").unwrap();
+        assert_eq!(metadata.unix_mode,Some(0o755));
+        assert_eq!(metadata.modified_unix_seconds,1_700_000_003);
+        assert_eq!(metadata.modified_nanoseconds,123_456_789);
+        // Immutable native payload remains private, not executable.
+        assert_eq!(fs::metadata(f.root.join("native").join(&v.handle).join("node_modules/tool"))?.mode()&0o777,0o600);
+        fs::remove_file(&path)?;
+        let review=store.preview_restore(&f.lease,v.manifest.snapshot_id,&[p("node_modules/tool")],&||true)?;
+        store.apply_restore(&f.lease,review,true,&||true)?;
+        let m=fs::metadata(&path)?;assert_eq!(m.mode()&0o777,0o755);
+        assert_eq!((m.mtime(),m.mtime_nsec()),(1_700_000_003,123_456_789));
+        let output=std::process::Command::new(&path).output()?;
+        assert!(output.status.success());assert_eq!(output.stdout,b"litshop-snapshot-fixture");
+        // Same bytes, different metadata must still appear in restore preview.
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o600))?;
+        let review=store.preview_restore(&f.lease,v.manifest.snapshot_id,&[p("node_modules/tool")],&||true)?;
+        assert_eq!(review.changes().len(),1);
+        assert_eq!(review.changes()[0].before,review.changes()[0].after);
+        assert_eq!(review.changes()[0].before_metadata.as_ref().unwrap().unix_mode,Some(0o600));
+        // Concurrent chmod must invalidate the exact owner approval, even
+        // when its bytes have not changed.
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o700))?;
+        assert!(store.apply_restore(&f.lease,review,true,&||true).is_err());
+        assert_eq!(fs::metadata(&path)?.mode()&0o777,0o700);
+        let review=store.preview_restore(&f.lease,v.manifest.snapshot_id,&[p("node_modules/tool")],&||true)?;
+        store.apply_restore(&f.lease,review,true,&||true)?;
+        assert_eq!(fs::metadata(&path)?.mode()&0o777,0o755);
+        // Privileged mode cannot be inserted into a trusted manifest or
+        // snapshotted as a future executable privilege.
+        let mut invalid=v.manifest.clone();
+        invalid.file_metadata.get_mut("node_modules/tool").unwrap().unix_mode=Some(0o4755);
+        assert!(validate_manifest(&invalid).is_err());
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o4755))?;
+        assert!(store.capture_paths(&f.lease,&[p("node_modules/tool")],&||true).is_err());
+        Ok(())
+    }
+    #[test]
+    fn old_manifest_without_metadata_retains_its_exact_digest()->Result<()>{
+        let m=SnapshotManifest{project_id:Uuid::new_v4(),snapshot_id:Uuid::new_v4(),
+            scope:SnapshotScope::Paths(vec!["a".into()]),entries:vec![SnapshotEntry{path:"a".into(),kind:SnapshotEntryKind::Missing}],file_metadata:BTreeMap::new()};
+        let data=serde_json::to_vec(&m)?;
+        assert!(!String::from_utf8_lossy(&data).contains("file_metadata"));
+        let reopened:SnapshotManifest=serde_json::from_slice(&data)?;
+        assert!(reopened.file_metadata.is_empty());assert_eq!(manifest_digest(&reopened)?,format!("{:x}",Sha256::digest(data)));
         Ok(())
     }
 

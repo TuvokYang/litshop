@@ -878,6 +878,34 @@ fn attrs(file: &File) -> Result<(Identity, u64, i64, i64)> {
         b.ChangeTime,
     ))
 }
+fn metadata_from_filetime(ticks:i64)->Result<SnapshotFileMetadata>{
+    // NTFS LastWriteTime is signed 100ns ticks since 1601-01-01.
+    let unix=ticks as i128-116444736000000000i128;
+    Ok(SnapshotFileMetadata{
+        unix_mode:None,
+        modified_unix_seconds:i64::try_from(unix.div_euclid(10_000_000))?,
+        modified_nanoseconds:u32::try_from(unix.rem_euclid(10_000_000)*100)?,
+    })
+}
+fn apply_snapshot_metadata(file:&File,metadata:Option<&SnapshotFileMetadata>)->Result<()>{
+    // Preserve verified NTFS ACL ownership. Unix mode cannot be translated
+    // into DACLs; the caller refuses that incompatible metadata explicitly.
+    if let Some(m)=metadata{
+        ensure!(m.supported_on_current_platform(),"snapshot metadata cannot be restored on NTFS");
+        let ticks=(m.modified_unix_seconds as i128)*10_000_000+
+            (m.modified_nanoseconds as i128)/100+116444736000000000i128;
+        let ticks=u64::try_from(ticks)?;
+        ensure!(ticks<=i64::MAX as u64,"snapshot modification time out of NTFS range");
+        let time=windows_sys::Win32::Foundation::FILETIME{dwLowDateTime:ticks as u32,dwHighDateTime:(ticks>>32) as u32};
+        win_ok(unsafe{SetFileTime(raw(file),null(),null(),&time)})
+            .context("unable to restore verified snapshot modification time")?;
+        file.sync_all()?;
+        ensure!(metadata_from_filetime(attrs(file)?.2)?.matches_desired(m),
+            "NTFS did not preserve reviewed snapshot modification time");
+    }else{file.sync_all()?;}
+    checked_file(file)?;
+    Ok(())
+}
 fn capture_handle(file: &mut File, range: Option<(u64, usize)>) -> Result<(Snapshot, Vec<u8>)> {
     capture_handle_guarded(file, range, &|| true)
 }
@@ -1451,13 +1479,11 @@ impl Lease {
             sha256: snapshot.sha256,
         })
     }
-    pub(super) fn archive_stream(
-        &self,
-        lease: &WorkspaceLease,
-        path: &RelativePath,
-        out: &mut dyn Write,
-        current: &dyn Fn() -> bool,
-    ) -> Result<WorkspaceArchiveRead> {
+    pub(super) fn archive_stream(&self,lease:&WorkspaceLease,path:&RelativePath,out:&mut dyn Write,current:&dyn Fn()->bool)->Result<WorkspaceArchiveRead>{
+        Ok(self.archive_stream_metadata(lease,path,out,current)?.0)
+    }
+    pub(super) fn archive_stream_metadata(&self,lease:&WorkspaceLease,path:&RelativePath,out:&mut dyn Write,current:&dyn Fn()->bool)
+        ->Result<(WorkspaceArchiveRead,SnapshotFileMetadata)>{
         let _g = self.gate()?;
         ensure!(current(), "workspace archive read canceled or revoked");
         self.verify(lease)?;
@@ -1475,7 +1501,7 @@ impl Lease {
         );
         self.verify(lease)?;
         ensure!(current(), "workspace archive read canceled or revoked");
-        Ok(read)
+        Ok((read,metadata_from_filetime(before.2)?))
     }
     pub(super) fn review_write(
         &self,
@@ -1639,7 +1665,7 @@ impl Lease {
     }
     /// The native NTFS route uses the same exclusive handle-relative
     /// publication as ordinary mutations, but streams an owner snapshot.
-    pub(super) fn apply_snapshot_file(&self,lease:&WorkspaceLease,path:&RelativePath,expected:WriteExpectation,
+    pub(super) fn apply_snapshot_file(&self,lease:&WorkspaceLease,path:&RelativePath,expected:WriteExpectation,expected_metadata:Option<&SnapshotFileMetadata>,
         source:Option<SnapshotFileSource<'_>>,current:&dyn Fn()->bool)->Result<MutationReceipt>{
         let _g=self.gate()?;self.verify(lease)?;
         let (parent,name)=self.parent(path)?;parent.sync()?;
@@ -1648,7 +1674,8 @@ impl Lease {
             WriteExpectation::Sha256(sha)=>{
                 let mut file=open_file(&parent,&name,true)?;
                 let snap=capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
-                ensure!(snap.sha256==sha,"workspace snapshot restore conflict");Some((file,snap))
+                ensure!(snap.sha256==sha&&expected_metadata.is_none_or(|m|metadata_from_filetime(snap.mtime).is_ok_and(|now|now==*m)),
+                    "workspace snapshot restore conflict");Some((file,snap))
             }
         };
         let record=receipt(lease,match (&old,&source){
@@ -1661,7 +1688,7 @@ impl Lease {
             let mut file=new_file(&tx,STAGED)?;
             let result=copy_archive_bytes(s.reader,&mut file,s.bytes,current)?;
             ensure!(result.sha256==s.sha256,"workspace snapshot source digest changed");
-            file.sync_all()?;tx.sync()?;
+            apply_snapshot_metadata(&file,s.metadata)?;tx.sync()?;
             let snap=capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,current)?.0;
             ensure!(snap.size==s.bytes&&snap.sha256==s.sha256,"workspace staged snapshot bytes changed");
             Some((file,snap))
@@ -1678,14 +1705,16 @@ impl Lease {
                 old.sync_all()?;
                 rename_guarded(old,&tx,CONTENT,&||!lease.is_revoked()&&current())?;
                 old.sync_all()?;parent.sync()?;tx.sync()?;
-                ensure!(same_moved(&capture_handle_bounded(old,None,MAX_ARCHIVE_FILE_BYTES,&||true)?.0,snap),"retained original changed");
+                let retained=capture_handle_bounded(old,None,MAX_ARCHIVE_FILE_BYTES,&||true)?.0;
+                ensure!(same_moved(&retained,snap)&&retained.mtime==snap.mtime,"retained original changed");
             }
             if let Some((mut file,snap))=prepared{
                 ensure_missing(&parent,&name)?;
                 if old.is_some(){rename(&file,&parent,&name)?;}
                 else{rename_guarded(&file,&parent,&name,&||!lease.is_revoked()&&current())?;}
                 file.sync_all()?;
-                ensure!(same_moved(&capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,&||true)?.0,&snap),"published snapshot bytes changed");
+                let published=capture_handle_bounded(&mut file,None,MAX_ARCHIVE_FILE_BYTES,&||true)?.0;
+                ensure!(same_moved(&published,&snap)&&published.mtime==snap.mtime,"published snapshot bytes or time changed");
             }
             Ok(())
         })();
