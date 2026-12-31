@@ -4,9 +4,10 @@
 //! batches into that exact live session. Official receipts require a trusted
 //! source connector independently authorized by the host.
 use super::*;
-use crate::study_project::{StudyProject,StudySnapshot,StudyAgentRole,ReferenceStatus,LiteratureSnapshot};
+use crate::study_project::{StudyProject,StudySnapshot,StudyAgentRole};
+use crate::resident_associations::ResidentAssociationLease;
 use crate::study_scheduler::{StudyStore,TaskStatus,CoordinatorPhase,AttemptAgentReceipt};
-use litshop_core::literature_validation::{ResearchValidationActor,ValidationKey,ResearchValidationItem,ReviewedResearchBatchVerifier,CitationQuery,OfficialCitationEvidence,ResearchValidationClaim,claim_research_validation,drain_research_validation,research_validation_key,research_validation_status};
+use litshop_core::literature_validation::{ResearchValidationActor,ValidationKey,ResearchValidationItem,ReviewedResearchBatchVerifier,CitationQuery,OfficialCitationEvidence,ResearchValidationClaim,claim_research_validation,drain_research_validation,research_validation_status};
 use litshop_plugins::acp_sessions::{SessionManager,SessionPhase,SessionStatus};
 
 const MAX_KEYS:usize=256;
@@ -36,7 +37,7 @@ impl ReviewedResearchBatchVerifier for OneActorBatch<'_>{
 pub struct CoordinatorLiteratureVerifier {
     project:StudyProject,snapshot:StudySnapshot,actor:ResearchValidationActor,
     task_agent:AttemptAgentReceipt,coordinator_agent:AttemptAgentReceipt,
-    coordinator_conversation:String,keys:Vec<ValidationKey>,
+    coordinator_conversation:String,keys:Vec<ValidationKey>,association:ResidentAssociationLease,
 }
 fn matches_agent(status:&SessionStatus,receipt:&AttemptAgentReceipt,epoch:&str)->bool{
     status.session_epoch==epoch&&status.remote_id.is_some()
@@ -56,8 +57,8 @@ impl CoordinatorLiteratureVerifier {
         let main=store.coordinator_progress()?.context("No main Coordinator")?;
         let coord=main.actor.as_ref().context("No active Coordinator actor")?;
         ensure!(main.phase==CoordinatorPhase::RecordedActive&&coord.project_id==expected.id&&coord.project_generation==expected.generation,"Coordinator no longer active for project");
-        let delegation=main.delegations.get(task_id).context("Verifier not delegated by Coordinator")?;
-        ensure!(delegation.origin.actor==*coord&&delegation.target_role.role==StudyAgentRole::Verifier,"Not delegated by this Coordinator as Verifier");
+        let delegation=main.resident_verifier.as_ref().context("Resident verifier assignment missing")?;
+        ensure!(delegation.task_id==task_id&&delegation.coordinator==*coord&&delegation.target_role.role==StudyAgentRole::Verifier,"Not assigned by this Coordinator as resident Verifier");
         let dash=store.dashboard()?;let task=dash.schedule.tasks.iter().find(|t|t.id==task_id).context("Unknown verifier task")?;
         let timeline=dash.timelines.get(task_id).context("Missing verifier attempt history")?;
         let attempt=task.active_run.as_ref().context("Verifier task has no running attempt")?;
@@ -68,27 +69,25 @@ impl CoordinatorLiteratureVerifier {
         let coord_status=coordinator_sessions.project_main_status(&coord.conversation_id,&expected.id,expected.generation).context("No exact Coordinator session")?;
         ensure!(status.phase==SessionPhase::Ready&&matches_agent(&status,&agent,&status.session_epoch)&&matches_agent(&coord_status,&coord.agent,&coord.session_epoch),"Reviewed resident verifier is unavailable or busy");
         let actor=ResearchValidationActor{project_id:expected.id.clone(),project_generation:expected.generation,task_id:task_id.into(),attempt_id:attempt.clone(),session_epoch:status.session_epoch,coordinator_epoch:coord.session_epoch.clone()};
-        let reader=LibraryReader::open(project.bound_library())?;let mut seen=BTreeSet::new();let mut keys=vec![];
-        for reference in reference_ids{ensure!(seen.insert(reference),"Duplicate validation reference");let r=expected.references.iter().find(|r|r.id==*reference).and_then(|r|r.current()).context("Reference not in reviewed project")?;
-            ensure!(r.status==ReferenceStatus::Attached&&!r.literature.result_seal_sha256.is_some(),"Reference unavailable or research result");
-            let m=reader.load(&r.literature.unit_id)?;ensure!(r.literature.matches_retained(&LiteratureSnapshot::from_manifest(&m)?),"Linked literature changed; refresh and review first");
-            keys.push(research_validation_key(reader.root(),&m.id,m.revision)?);
-        }
-        keys.sort_by(|a,b|a.unit_id.cmp(&b.unit_id));keys.dedup();let port=Self{project:project.clone(),snapshot:expected.clone(),actor,task_agent:agent,coordinator_agent:coord.agent.clone(),coordinator_conversation:coord.conversation_id.clone(),keys};
+        let association=ResidentAssociationLease::prepare(project,expected,reference_ids,approved)?;
+        ensure!(delegation.association_revision.as_ref().is_none_or(|r|r==&association.revision().association_revision),"Approved renewal association scope differs");
+        association.enqueue_pending()?;
+        let keys=association.approved_keys();let port=Self{project:project.clone(),snapshot:expected.clone(),actor,task_agent:agent,coordinator_agent:coord.agent.clone(),coordinator_conversation:coord.conversation_id.clone(),keys,association};
         ensure!(port.current(store,coordinator_sessions,verifier_sessions),"Verifier scope changed during review");Ok(port)
     }
     pub fn actor(&self)->&ResearchValidationActor{&self.actor}
+    pub fn revoke_association(&self){self.association.revoke();}
     pub fn approved_keys(&self)->&[ValidationKey]{&self.keys}
     pub(crate) fn current(&self,store:&StudyStore,coordinator_sessions:&SessionManager,verifier_sessions:&SessionManager)->bool{
         let a=&self.actor;
-        (||->Result<bool>{self.project.revalidate()?;if self.project.snapshot()?!=self.snapshot||store.root()!=self.project.root().join("schedule"){return Ok(false)}
+        (||->Result<bool>{self.project.revalidate()?;if !self.association.scope_current()||store.root()!=self.project.root().join("schedule"){return Ok(false)}
             let routes=self.project.role_routing()?;
             for receipt in [&self.task_agent,&self.coordinator_agent]{let r=receipt.role.as_ref().context("Missing role")?;
                 if r.project_id!=a.project_id||r.project_generation!=a.project_generation||!routes.find(&self.snapshot,&r.binding_id).is_some_and(|b|b.role==r.role&&b.revision==r.binding_revision&&b.profile_id==receipt.profile_id){return Ok(false)}
             }
             let main=store.coordinator_progress()?.context("Coordinator unavailable")?;
             if main.phase!=CoordinatorPhase::RecordedActive||!main.actor.as_ref().is_some_and(|c|c.conversation_id==self.coordinator_conversation&&c.session_epoch==a.coordinator_epoch&&c.agent==self.coordinator_agent&&c.project_generation==a.project_generation&&c.project_id==a.project_id){return Ok(false)}
-            if !main.delegations.get(&a.task_id).is_some_and(|d|d.origin.actor.session_epoch==a.coordinator_epoch&&d.target_role.role==StudyAgentRole::Verifier){return Ok(false)}
+            if !main.resident_verifier.as_ref().is_some_and(|d|d.task_id==a.task_id&&d.coordinator.session_epoch==a.coordinator_epoch&&d.target_role.role==StudyAgentRole::Verifier&&d.association_revision.as_ref().is_none_or(|r|r==&self.association.revision().association_revision)){return Ok(false)}
             let d=store.dashboard()?;
             if !d.schedule.tasks.iter().any(|t|t.id==a.task_id&&t.status==TaskStatus::Running&&t.active_run.as_deref()==Some(&a.attempt_id)&&t.assigned_agent.as_ref().is_some_and(|c|c.matches(&self.task_agent)))||!d.timelines.get(&a.task_id).is_some_and(|t|t.last_run.as_deref()==Some(&a.attempt_id)&&t.last_agent.as_ref()==Some(&self.task_agent)&&t.ended_ms.is_none()){return Ok(false)}
             Ok(coordinator_sessions.project_main_status(&self.coordinator_conversation,&a.project_id,a.project_generation).is_some_and(|s|matches_agent(&s,&self.coordinator_agent,&a.coordinator_epoch))

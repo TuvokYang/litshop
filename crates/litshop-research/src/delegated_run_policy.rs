@@ -52,6 +52,10 @@ pub type DelegatedQuestionHandler=Arc<dyn Fn(crate::lifecycle_tools::QuestionRev
 pub(crate) struct DelegatedAdmissionFence{
     pub policy:Uuid,pub task_id:String,pub task_revision:u64,
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct DelegatedRunScopeStatus{
+    pub coordinator_epoch:String,pub max_parallel:usize,pub effective_parallel:usize,pub role_count:usize,
+}
 pub(crate) struct DelegatedRunPolicy{
     id:Uuid,scope:DelegatedScope,roles:BTreeMap<String,ReviewedDelegatedRole>,
     attempted:BTreeSet<(String,u64)>,questions:DelegatedQuestionHandler,
@@ -107,6 +111,11 @@ impl DelegatedRunPolicy{
                 "Approved delegated profile or role changed");
         }
         Ok(())
+    }
+    pub(crate) fn status(&self,actor:&CoordinatorActor,runner_limit:usize)->Result<DelegatedRunScopeStatus>{
+        self.current(actor)?;
+        Ok(DelegatedRunScopeStatus{coordinator_epoch:self.scope.actor.session_epoch.clone(),max_parallel:self.scope.max_parallel,
+            effective_parallel:self.scope.max_parallel.min(runner_limit),role_count:self.roles.len()})
     }
     /// Called immediately before and inside the existing scheduler Claim
     /// transaction. No scheduler read through another connection; the same

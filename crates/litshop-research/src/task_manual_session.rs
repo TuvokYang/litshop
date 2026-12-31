@@ -12,7 +12,7 @@ use crate::{
     study_scheduler::{StudyScheduleBinding,ProgressCapture,TaskStatus,StudyStore,MainCoordinatorSession,CoordinatorPhase,HandoffEndpoint,ReclaimRequest,ReclaimRecord,ReclaimState},
 };
 use litshop_plugins::{
-    acp::{AcpAuthMethod,AcpConnectFailure,AcpEvent,AcpSessionSetup},acp_sessions::{SessionManager,SessionPhase},
+    acp::{AcpAuthMethod,AcpEvent,AcpSessionSetup,AcpConnectFailure},acp_sessions::{SessionManager,SessionPhase},
     agent_profiles::{AgentLaunchReview,AgentRegistry,ProfileChoice,ProfileUseLease,default_registry_path},
     execution_result_guard::ResultGuard,
     turn_telemetry::TurnTelemetryStore,turn_transcript::TurnTranscriptStore,
@@ -147,18 +147,18 @@ pub enum ManualReclaimUpdate{
 }
 pub struct TaskManualRuntime{
     owner:Uuid,project:StudyProject,registry:PathBuf,sessions:SessionManager,
-    actor:Option<Actor>,ended:Option<Ended>,review:Option<Uuid>,view:Option<Uuid>,reclaim:Option<ReclaimPermit>,
+    actor:Option<Actor>,ended:Option<Ended>,review:Option<Uuid>,view:Option<Uuid>,reclaim:Option<ReclaimPermit>,closing:bool,
 }
 impl TaskManualRuntime{
     pub fn new(project:&StudyProject,guard:ResultGuard)->Result<Self>{
         project.revalidate()?;
         let mut sessions=SessionManager::new();sessions.set_result_guard(guard)?;
         Ok(Self{owner:Uuid::new_v4(),project:project.clone(),registry:default_registry_path()?,sessions,
-            actor:None,ended:None,review:None,view:None,reclaim:None})
+            actor:None,ended:None,review:None,view:None,reclaim:None,closing:false})
     }
     pub fn prepare(&mut self,task:&str,revision:u64,profile_id:&str,profile_revision:u64)->Result<TaskManualLaunchReview>{
         self.review=None;self.observe()?;
-        ensure!(self.actor.is_none(),"Manual ACP actor already open");
+        ensure!(!self.live(),"Manual ACP actor already open or not reaped");
         ensure!(default_registry_path()?==self.registry,"Agent settings location changed");
         let snapshot=self.project.try_snapshot()?;
         let binding=StudyScheduleBinding::open(&self.project.root().join("schedule"))?;
@@ -186,7 +186,7 @@ impl TaskManualRuntime{
         auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)->Result<String>{
         let nonce=self.review.take();self.view=None;
         ensure!(owner_approved&&review.owner==self.owner&&nonce==Some(review.nonce),"Exact native launch approval required");
-        self.observe()?;ensure!(self.actor.is_none()&&default_registry_path()?==self.registry,"Manual launch changed");
+        self.observe()?;ensure!(!self.live()&&default_registry_path()?==self.registry,"Manual launch changed or prior worker not reaped");
         let authority=Arc::new(Authority{project:self.project.clone(),snapshot:review.snapshot.clone(),binding:review.binding,
             source:review.source.clone(),head:Mutex::new(review.head),live:AtomicBool::new(true)});
         ensure!(authority.current(),"Terminal task changed");
@@ -216,11 +216,11 @@ impl TaskManualRuntime{
         })?;
         let epoch=self.sessions.status(&id).context("Manual ACP actor missing")?.session_epoch;
         let stored=db.begin(&presence,&header,&epoch,&launch_receipt);
-        self.ended=None;
+        self.ended=None;self.closing=false;
         self.actor=Some(Actor{header,epoch:epoch.clone(),presence,_profile:profile_lease,authority,bytes,
             pending:None,cancelling:false,preview:String::new(),truncated:false,failed:stored.is_err()});
         if let Err(error)=stored{
-            self.actor.as_ref().unwrap().authority.revoke();let _=self.sessions.close(&id);
+            self.actor.as_ref().unwrap().authority.revoke();let _=self.sessions.request_owned_worker_close(&id);
             return Err(error.context("Manual launch admitted but epoch archive failed; inspect"));
         }
         Ok(epoch)
@@ -232,10 +232,11 @@ impl TaskManualRuntime{
             if let Some(a)=self.actor.as_mut(){
                 a.failed=true;a.authority.revoke();
                 let id=a.header.chat.id.clone();
-                let _=self.sessions.close(&id);
+                let _=self.sessions.request_owned_worker_close(&id);
+                let failure=self.sessions.try_observed_status(&id).and_then(|s|s.connection_failure);
                 if self.sessions.worker_reaped(&id,&a.epoch)&&self.sessions.forget_closed(&id).is_ok(){
                     let a=self.actor.take().expect("observed actor");
-                    self.ended=Some(Ended{header:a.header,epoch:a.epoch,phase:SessionPhase::Failed,failed:true,connection_failure:None});
+                    self.ended=Some(Ended{header:a.header,epoch:a.epoch,phase:SessionPhase::Failed,failed:true,connection_failure:failure});
                 }
             }
         }
@@ -244,7 +245,7 @@ impl TaskManualRuntime{
     fn observe_inner(&mut self)->Result<()>{
         let Some(actor)=self.actor.as_mut()else{return Ok(())};
         let id=actor.header.chat.id.clone();
-        if !actor.authority.current(){actor.authority.revoke();let _=self.sessions.close(&id);}
+        if !actor.authority.current(){actor.authority.revoke();let _=self.sessions.request_owned_worker_close(&id);}
         // The archive remains source-bound after revocation, so an actual
         // admitted turn can finish even if the old task has since been reclaimed.
         let guard=self.sessions.result_guard();
@@ -282,7 +283,7 @@ impl TaskManualRuntime{
                 actor.pending=None;actor.preview.clear();actor.truncated=false;
             }
         }
-        if actor.failed{actor.authority.revoke();let _=self.sessions.close(&id);}
+        if actor.failed{actor.authority.revoke();let _=self.sessions.request_owned_worker_close(&id);}
         if actor.pending.is_none()&&self.sessions.worker_reaped(&id,&actor.epoch){
             let state=if actor.failed||status.phase==SessionPhase::Failed{"failed"}else if !actor.authority.current(){"interrupted"}else{"closed"};
             let marked=ManualCatalog::open_write(&self.project,&actor.authority.snapshot,false)
@@ -302,9 +303,9 @@ impl TaskManualRuntime{
             let safe=self.sessions.result_guard().check_bytes(a.preview.as_bytes()).is_ok();
             (a.header.clone(),a.epoch.clone(),status.phase,a.pending.filter(|t|status.active_turn==Some(*t)),
                 if safe{a.preview.clone()}else{String::new()},a.truncated||!safe,a.failed,false,
-                active&&!a.failed&&status.phase==SessionPhase::Ready&&a.pending.is_none()&&a.header.chat.message_count+2<=MAX_CHAT_RECORD_MESSAGES,
-                status.phase==SessionPhase::Running&&a.pending.is_some()&&!a.cancelling,
-                !matches!(status.phase,SessionPhase::Closing|SessionPhase::Closed|SessionPhase::Failed),status.connection_failure)
+                active&&!self.closing&&!a.failed&&status.phase==SessionPhase::Ready&&a.pending.is_none()&&a.header.chat.message_count+2<=MAX_CHAT_RECORD_MESSAGES,
+                !self.closing&&status.phase==SessionPhase::Running&&a.pending.is_some()&&!a.cancelling,
+                !self.closing&&!matches!(status.phase,SessionPhase::Closing|SessionPhase::Closed|SessionPhase::Failed),status.connection_failure)
         }else{
             let e=self.ended.as_ref().context("No manual ACP session")?;
             (e.header.clone(),e.epoch.clone(),e.phase,None,String::new(),false,e.failed,true,false,false,false,e.connection_failure)
@@ -342,10 +343,10 @@ impl TaskManualRuntime{
                     db.append(&actor.presence,&mut actor.header,&actor.epoch,turn,true,text,"admitted")?;
                     actor.bytes+=bytes;Ok(())
                 })();
-                if result.is_err(){actor.failed=true;actor.authority.revoke();receipt.history_persisted=false;let _=self.sessions.close(&id);}
+                if result.is_err(){actor.failed=true;actor.authority.revoke();receipt.history_persisted=false;let _=self.sessions.request_owned_worker_close(&id);}
             }
             ManualAction::Cancel if now.can_cancel()=>{self.sessions.cancel(&id,now.active_turn.context("No active turn")?)?;actor.cancelling=true;}
-            ManualAction::Close if now.can_close()=>{self.reclaim=None;self.sessions.close(&id)?;}
+            ManualAction::Close if now.can_close()=>{self.reclaim=None;self.closing=true;self.sessions.request_owned_workers_close();}
             _=>anyhow::bail!("Manual owner action unavailable"),
         }
         Ok(receipt)
@@ -438,40 +439,59 @@ impl TaskManualRuntime{
                 // Success or an uncertain commit cannot leave the retired old
                 // manual actor able to issue further API prompts.
                 if result.is_ok()||store.snapshot().is_err(){
-                    manual.authority.revoke();let _=self.sessions.close(&manual.header.chat.id);
+                    manual.authority.revoke();let _=self.sessions.request_owned_worker_close(&manual.header.chat.id);
                 }
                 result.map(|r|Some(ManualReclaimUpdate::Resolved(r)))
             }
             ReclaimState::Consumed{..}=>anyhow::bail!("Reclaim already consumed; inspect the scheduler"),
         }
     }
-    pub(crate) fn tick(&mut self)->Result<()> { self.observe() }
-    pub(crate) fn live(&self)->bool { self.actor.is_some() }
-    pub(crate) fn request_close(&mut self)->Result<()>{
-        self.review=None;self.view=None;self.reclaim=None;
-        if let Some(a)=&self.actor{self.sessions.close(&a.header.chat.id)?;}
-        Ok(())
+    pub(crate) fn tick(&mut self)->Result<()> {
+        if self.actor.is_none()&&self.sessions.owned_worker_count()!=0{
+            self.force_reap_tick();anyhow::bail!("Untracked manual worker closing; inspect launch receipt");
+        }
+        self.observe()
     }
-    pub fn shutdown(&mut self)->Result<()>{
-        self.review=None;self.view=None;self.reclaim=None;
-        let Some(a)=self.actor.as_ref()else{return Ok(())};
-        let id=a.header.chat.id.clone();self.sessions.close(&id)?;
-        let deadline=Instant::now()+Duration::from_secs(8);
-        while self.actor.is_some(){
-            if let Err(error)=self.observe(){
-                if let Some(a)=self.actor.as_ref(){a.authority.revoke();let _=self.sessions.close(&id);}
-                return Err(error);
-            }
-            if self.actor.is_some(){
-                ensure!(Instant::now()<deadline,"Manual ACP worker not yet reaped");
-                std::thread::sleep(Duration::from_millis(20));
+    pub(crate) fn live(&self)->bool { self.actor.is_some()||self.sessions.owned_worker_count()!=0 }
+    pub(crate) fn request_close(&mut self)->Result<()>{
+        self.review=None;self.view=None;self.reclaim=None;self.closing=true;
+        // Even a failed synchronous launch may have an owned worker without
+        // an exposed actor receipt. Always cancel all actually owned entries.
+        self.sessions.request_owned_workers_close();Ok(())
+    }
+    /// Journal unavailable or normal teardown failed. Only cancel and join
+    /// actual workers. Keep the project/manual presence until returned; no
+    /// synthetic complete/closed archive receipt. The next explicit open can
+    /// recover abandoned recorded epochs as Interrupted.
+    pub(crate) fn force_reap_tick(&mut self)->bool{
+        self.review=None;self.view=None;self.reclaim=None;self.closing=true;
+        let failure=self.actor.as_ref().and_then(|a|self.sessions.try_observed_status(&a.header.chat.id)).and_then(|s|s.connection_failure);
+        if let Some(a)=self.actor.as_mut(){a.failed=true;a.authority.revoke();}
+        self.sessions.request_owned_workers_close();
+        let mut changed=self.sessions.reap_returned_owned_workers()>0;
+        if self.sessions.owned_worker_count()==0{
+            if let Some(a)=self.actor.take(){
+                self.ended=Some(Ended{header:a.header,epoch:a.epoch,phase:SessionPhase::Failed,failed:true,connection_failure:failure});
+                changed=true;
             }
         }
-        ensure!(self.ended.as_ref().is_none_or(|e|!e.failed),"Manual archive failed; inspect local history");
+        changed
+    }
+    pub fn shutdown(&mut self)->Result<()>{
+        self.request_close()?;
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let mut failed=false;
+        while self.live(){
+            if failed||Instant::now()>=deadline{
+                failed=true;self.force_reap_tick();
+            }else if self.observe().is_err(){failed=true;}
+            if self.live(){std::thread::sleep(Duration::from_millis(20));}
+        }
+        ensure!(!failed&&self.ended.as_ref().is_none_or(|e|!e.failed),"Manual worker reaped; archive outcome needs inspection");
         Ok(())
     }
 }
-impl Drop for TaskManualRuntime{fn drop(&mut self){if self.shutdown().is_err(){if let Some(a)=&self.actor{a.authority.revoke();}}}}
+impl Drop for TaskManualRuntime{fn drop(&mut self){let _=self.shutdown();}}
 
 #[cfg(all(test,unix))]
 mod tests{

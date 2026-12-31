@@ -50,6 +50,15 @@ pub struct CoordinatorTodo {
 pub struct CoordinatorDelegation {
     pub task_id:String,pub sequence:u64,pub origin:CoordinatorControl,pub target_role:AttemptRoleReceipt,pub created_ms:u64,
 }
+/// Latest owner-reviewed assignment of the one persistent literature
+/// verifier. Earlier assignments remain immutable Coordinator journal events.
+/// This binds task/actor only, not a process launch or external permission.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentVerifierBinding{
+    pub task_id:String,pub coordinator:CoordinatorActor,pub target_role:AttemptRoleReceipt,
+    pub association_revision:Option<String>,pub sequence:u64,pub committed_ms:u64,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinatorProgress {
@@ -60,6 +69,8 @@ pub struct CoordinatorProgress {
     pub title:Option<CoordinatorText>,pub summary:Option<CoordinatorText>,
     pub checklist:BTreeMap<String,CoordinatorTodo>,pub delegations:BTreeMap<String,CoordinatorDelegation>,
     pub updated_ms:u64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub resident_verifier:Option<ResidentVerifierBinding>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub result_proposals:BTreeMap<String,ResultProposal>,
 }
@@ -81,6 +92,7 @@ pub(super) enum CoordinatorEvent {
     TodoStatus{expected:u64,source:Option<CoordinatorControl>,id:String,item_revision:u64,status:TodoStatus,reason:String},
     Delegate{expected:u64,source:CoordinatorControl,id:String,spec:TaskSpec,agent:TaskAgentChoice,target_role:AttemptRoleReceipt},
     ProposeResult{expected:u64,source:CoordinatorControl,id:String,request:ResultProposalRequest},
+    ResidentVerifier{expected:u64,previous:Option<u64>,actor:CoordinatorActor,task:String,task_revision:u64,target_role:AttemptRoleReceipt,association_revision:Option<String>},
 }
 fn nonblank(s:&str,max:usize)->bool {
     !s.is_empty()&&s.trim()==s&&s.chars().count()<=max&&!s.chars().any(char::is_control)
@@ -125,7 +137,7 @@ impl Projection {
                     self.coordinator.main=Some(CoordinatorProgress{project_id:project.clone(),
                         conversation_id:conversation.clone(),revision:seq,phase:CoordinatorPhase::Reserved,
                         agent:agent.clone(),actor:None,auxiliary_fingerprint:auxiliary_fingerprint.clone(),title:None,summary:None,checklist:BTreeMap::new(),
-                        delegations:BTreeMap::new(),updated_ms:0,result_proposals:BTreeMap::new()});
+                        delegations:BTreeMap::new(),updated_ms:0,resident_verifier:None,result_proposals:BTreeMap::new()});
                 }
             },
             Activate{expected,actor}=>{
@@ -173,6 +185,22 @@ impl Projection {
                 ensure!(request.expected_main_revision==*expected&&source.native.is_some()&&valid_id(id)&&main.result_proposals.len()<MAX_PROPOSALS&&!main.result_proposals.contains_key(id),"invalid/replayed result proposal");
                 main.result_proposals.insert(id.clone(),ResultProposal{id:id.clone(),request:request.clone(),origin:source.clone(),sequence:seq,created_ms:0});
             },
+            ResidentVerifier{expected,previous,actor,task,task_revision,target_role,association_revision}=>{
+                let main=self.coordinator.exact(*expected)?;
+                ensure!(main.phase==CoordinatorPhase::RecordedActive&&main.actor.as_ref()==Some(actor)&&target_role.project_id==actor.project_id&&target_role.project_generation==actor.project_generation&&target_role.role==StudyAgentRole::Verifier,"Resident verifier Coordinator/role mismatch");
+                let original=main.delegations.get(task).context("Missing original resident delegation")?;
+                ensure!(original.target_role.role==StudyAgentRole::Verifier,"Original task was not a Verifier");
+                let t=self.current(task,*task_revision)?;
+                ensure!(t.task.parent_id.is_none()&&t.task.dependencies.is_empty()&&t.task.assigned_agent.as_ref().is_some_and(|a|a.binding.as_ref()==Some(&(target_role.binding_id.clone(),target_role.binding_revision))),"Resident verifier task assignment changed");
+                if let Some(old)=&main.resident_verifier{
+                    ensure!(*previous==Some(old.sequence)&&old.task_id==*task&&matches!(t.task.status,TaskStatus::Interrupted|TaskStatus::Cancelled|TaskStatus::Failed|TaskStatus::Pending)
+                        &&association_revision.as_ref().is_some_and(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
+                        &&(old.coordinator!=*actor||old.association_revision!=*association_revision),"Stale resident scope renewal or different task");
+                }else{
+                    ensure!(previous.is_none()&&association_revision.is_none()&&t.task.status==TaskStatus::Pending&&original.origin.actor==*actor&&original.target_role==*target_role,"First resident assignment must be this Coordinator's original exact delegation");
+                }
+                self.coordinator.main.as_mut().unwrap().resident_verifier=Some(ResidentVerifierBinding{task_id:task.clone(),coordinator:actor.clone(),target_role:target_role.clone(),association_revision:association_revision.clone(),sequence:seq,committed_ms:0});
+            },
             Delegate{expected,source,id,spec,agent,target_role}=>{
                 self.coordinator.control(*expected,source)?;
                 let m=self.coordinator.main.as_ref().unwrap();
@@ -204,6 +232,7 @@ impl Projection {
             TodoStatus{id,status,..}=>{let i=m.checklist.get_mut(id).unwrap();i.updated_ms=time;
                 match status{crate::study_scheduler::TodoStatus::Pending=>{i.started_ms=None;i.ended_ms=None},crate::study_scheduler::TodoStatus::Running=>{i.started_ms=Some(time);i.ended_ms=None},crate::study_scheduler::TodoStatus::Done=>i.ended_ms=Some(time),crate::study_scheduler::TodoStatus::Invalidated=>i.invalidated_ms=Some(time)}},
             ProposeResult{id,..}=>m.result_proposals.get_mut(id).unwrap().created_ms=time,
+            ResidentVerifier{..}=>m.resident_verifier.as_mut().unwrap().committed_ms=time,
             Delegate{id,..}=>{m.delegations.get_mut(id).unwrap().created_ms=time;let t=&mut self.tasks.get_mut(id).unwrap().timeline;t.created_ms=time;t.updated_ms=time;},
             _=>{},
         }
@@ -327,6 +356,40 @@ impl StudyStore {
         let target_role=AttemptRoleReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,binding_id:binding.id.clone(),binding_revision:binding.revision,role:binding.role,name:binding.name.clone()};
         self.write_main(project,snapshot,CoordinatorEvent::Delegate{expected,source,id:id.clone(),spec,agent,target_role},guard)?;Ok(id)
     }
+    /// First persistent assignment recorded only after explicit task launch
+    /// approval. Does not authorize a provider or create a task.
+    pub(crate) fn record_resident_verifier(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,task:&StudyTask,role:&AttemptRoleReceipt,guard:&dyn Fn()->bool)->Result<()> {
+        let main=self.coordinator_progress()?.context("Coordinator unavailable")?;let actor=main.actor.as_ref().context("Coordinator inactive")?;
+        if let Some(old)=&main.resident_verifier{ensure!(old.task_id==task.id&&old.coordinator==*actor&&old.target_role==*role,"Resident verifier requires explicit same-task renewal");return Ok(())}
+        check_scope(project,snapshot,actor)?;
+        self.write_main(project,snapshot,CoordinatorEvent::ResidentVerifier{expected:main.revision,previous:None,actor:actor.clone(),task:task.id.clone(),task_revision:task.revision,target_role:role.clone(),association_revision:None},guard)
+    }
+    /// Explicit owner-reviewed scope renewal after the old attempt is
+    /// terminal. Existing task ID and historical delegation are preserved;
+    /// no model-origin receipt is fabricated. A genuinely active new main
+    /// Coordinator, current role binding and exact independently reviewed
+    /// association scope are required. Retrying the same task is atomic with
+    /// recording the renewal. The caller still reviews the next launch.
+    pub fn renew_resident_verifier(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,coordinator_sessions:&SessionManager,
+        association:&crate::resident_associations::ResidentAssociationLease,approved:bool,guard:&dyn Fn()->bool)->Result<String>{
+        ensure!(approved&&guard()&&association.belongs_to(project,snapshot)&&association.current()&&self.root==project.root().join("schedule"),"Resident scope renewal not approved");
+        let main=self.coordinator_progress()?.context("Coordinator unavailable")?;let actor=main.actor.as_ref().context("Coordinator inactive")?;
+        let prior=main.resident_verifier.as_ref().context("No persistent verifier to renew")?;check_scope(project,snapshot,actor)?;
+        ensure!(main.phase==CoordinatorPhase::RecordedActive&&coordinator_sessions.project_main_status(&actor.conversation_id,&snapshot.id,snapshot.generation).is_some_and(|s|s.phase==SessionPhase::Ready&&s.session_epoch==actor.session_epoch&&s.remote_id.is_some()&&s.binding.profile_id==actor.agent.profile_id&&s.binding.profile_revision==actor.agent.profile_revision&&s.binding.executable_sha256==actor.agent.executable_sha256),"No exact live Coordinator for renewal");
+        let task=self.state.task(&prior.task_id)?.task.clone();
+        ensure!(matches!(task.status,TaskStatus::Interrupted|TaskStatus::Cancelled|TaskStatus::Failed|TaskStatus::Pending)&&task.active_run.is_none(),"Old resident attempt must be reaped first");
+        let choice=task.assigned_agent.as_ref().context("Missing assigned verifier profile")?;let (id,rev)=choice.binding.as_ref().context("Missing assigned verifier role")?;
+        let routes=project.role_routing()?;let binding=routes.find(snapshot,id).context("Assigned verifier role unavailable")?;
+        ensure!(binding.role==StudyAgentRole::Verifier&&binding.revision==*rev&&binding.profile_id==choice.profile_id,"Verifier assignment changed; review task selection explicitly");
+        let role=AttemptRoleReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,binding_id:binding.id.clone(),binding_revision:binding.revision,role:StudyAgentRole::Verifier,name:binding.name.clone()};
+        // Local pending rows must survive waiting for the next reviewed ACP
+        // launch; this enqueue has no authority to disclose them.
+        association.enqueue_pending()?;
+        let mut actions=vec![Action::Coordinator{operation:CoordinatorEvent::ResidentVerifier{expected:main.revision,previous:Some(prior.sequence),actor:actor.clone(),task:task.id.clone(),task_revision:task.revision,target_role:role,association_revision:Some(association.revision().association_revision.clone())}}];
+        if task.status!=TaskStatus::Pending{actions.push(Action::Retry{id:task.id.clone(),expected:task.revision,reason:"Owner-reviewed resident association renewal".into()});}
+        project.try_with_reviewed_snapshot(snapshot,||self.append_guarded(actions,guard))?;Ok(task.id)
+    }
+
 }
 
 #[derive(Clone,Debug)]

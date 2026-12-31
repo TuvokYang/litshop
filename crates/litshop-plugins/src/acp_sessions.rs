@@ -1569,6 +1569,56 @@ impl SessionManager{
         s.cancel_requested=true;if let Some(handle)=&s.cancel{handle.cancel();}s.logical.stop();s.publish_logical();s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;
         let _=entry.tx.try_send(Command::Close);Ok(())
     }
+    /// Host-only actual worker ownership, independent of mutable/poisoned
+    /// session projection. Used by the sole scheduler lock's background
+    /// reaper. A returned worker is still counted until joined/forgotten.
+    pub fn owned_worker_count(&self)->usize{self.entries.len()}
+    pub fn owned_worker_present(&self,id:&str)->bool{self.entries.contains_key(id)}
+    pub fn try_observed_status(&self,id:&str)->Option<SessionStatus>{
+        self.entries.get(id)?.shared.try_lock().ok().map(|s|s.status.clone())
+    }
+    /// Best effort normal cancellation, then direct cancellation/mailbox
+    /// close even if an observer panicked while holding the status lock.
+    /// Does not assert completion or remove any running worker.
+    pub fn request_owned_workers_close(&self){
+        for id in self.entries.keys(){let _=self.request_owned_worker_close(id);}
+    }
+    pub fn request_owned_worker_close(&self,id:&str)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+            if entry.worker.is_finished(){return Ok(())}
+            // Never wait for a poisoned or occupied projection lock in the
+            // UI close tick. The mailbox signal is attempted regardless;
+            // a subsequent reap tick also reattempts direct cancellation.
+            let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                match entry.shared.try_lock(){
+                    Ok(mut s)=>{
+                        s.cancel_requested=true;
+                        if let Some(handle)=&s.cancel{handle.cancel();}
+                        #[cfg(target_os="linux")] if let Some(job)=&s.verification_job{job.cancel();}
+                        if !matches!(s.status.phase,SessionPhase::Closed|SessionPhase::Failed){
+                            s.logical.stop();s.publish_logical();s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;
+                        }
+                    },
+                    Err(std::sync::TryLockError::Poisoned(poisoned))=>{
+                        let mut s=poisoned.into_inner();s.cancel_requested=true;
+                        if let Some(handle)=&s.cancel{handle.cancel();}
+                        #[cfg(target_os="linux")] if let Some(job)=&s.verification_job{job.cancel();}
+                    },
+                    Err(std::sync::TryLockError::WouldBlock)=>{},
+                }
+            }));
+            let _=entry.tx.try_send(Command::Close);
+        Ok(())
+    }
+    /// Join only already returned actual owned worker handles, without
+    /// consulting their status lock or fabricating terminal receipts. Callers
+    /// must keep their project/sole scheduler lease until count reaches zero.
+    pub fn reap_returned_owned_workers(&mut self)->usize{
+        let returned=self.entries.iter().filter(|(_,e)|e.worker.is_finished()).map(|(id,_)|id.clone()).collect::<Vec<_>>();
+        let count=returned.len();
+        for id in returned{if let Some(e)=self.entries.remove(&id){let _=e.worker.join();}}
+        count
+    }
     /// Only remove a returned worker, never join a running child on UI thread.
     pub fn forget_closed(&mut self,id:&str)->Result<()>{
         let e=self.entries.get(id).context("unknown conversation")?;ensure!(e.worker.is_finished(),"conversation worker still active");
@@ -1748,7 +1798,15 @@ impl SessionManager{
         out.validate()?;Ok(out)
     }
 }
-impl Drop for SessionManager{fn drop(&mut self){for id in self.entries.keys(){let _=self.close(id);}}}
+impl Drop for SessionManager{
+    fn drop(&mut self){
+        // Retain legacy direct-manager cancellation behavior. Native research
+        // owners explicitly join all workers *before* releasing their lease;
+        // this last-resort Drop alone is not a proof of reaping.
+        for id in self.entries.keys(){let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||self.close(id)));}
+        self.request_owned_workers_close();
+    }
+}
 
 #[cfg(test)]
 mod negotiated_tests {

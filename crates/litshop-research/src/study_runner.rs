@@ -7,7 +7,8 @@
 //! This adapter owns the StudyStore lock until its direct children return.
 use anyhow::{anyhow, ensure, Context, Result};
 #[path="study_resident_verifier.rs"] mod resident_verifier;
-pub use resident_verifier::{ResidentValidationOffer,ResidentValidationPump,ResidentValidationEvent};
+pub use resident_verifier::{ResidentValidationOffer,ResidentValidationPump,ResidentValidationEvent,NativeResidentReview,NativeResidentEvent};
+use resident_verifier::NativeResidentDriver;
 use resident_verifier::ResidentValidationRuntime;
 use litshop_plugins::{
     acp::{AcpNativeTools, AcpSessionSetup},
@@ -584,7 +585,7 @@ impl Active {
     fn current(&self,store:&StudyStore,run:&str)->bool{
         if self.grant.as_ref().is_some_and(|g|!g.lease.authorized()) || self.role.as_ref().is_some_and(|role|!role.current()) || self.executor.as_ref().is_some_and(|executor|!executor.current()){return false;}
         if let Some(resident)=&self.resident{
-            if !store.coordinator_progress().is_ok_and(|main|main.is_some_and(|m|m.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive&&m.actor.as_ref().is_some_and(|a|a.session_epoch==resident.coordinator_epoch)&&m.delegations.get(&self.task_id).is_some_and(|d|d.origin.actor.session_epoch==resident.coordinator_epoch))){return false;}
+            if !store.coordinator_progress().is_ok_and(|main|main.is_some_and(|m|m.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive&&m.actor.as_ref().is_some_and(|a|a.session_epoch==resident.coordinator_epoch)&&m.resident_verifier.as_ref().is_some_and(|d|d.task_id==self.task_id&&d.coordinator.session_epoch==resident.coordinator_epoch))){return false;}
         }
         let Ok(snapshot)=store.snapshot()else{return false};
         let Some(task)=snapshot.tasks.iter().find(|t|t.id==self.task_id)else{return false};
@@ -642,6 +643,7 @@ fn observed_statistics(run:&str,status:&litshop_plugins::acp_sessions::SessionSt
 }
 struct RunnerState {
     native_owner:Option<crate::native_research_owner::NativeResearchOwnerRuntime>,
+    native_resident:Option<NativeResidentDriver>,
     checkpoint_writer: Option<LiveCheckpointWriter>,
     store: StudyStore,
     summaries:crate::task_summary::SummaryWorker,
@@ -912,19 +914,38 @@ impl RunnerState {
         Ok(true)
     }
     fn request_shutdown(&mut self, terminal: Terminal) -> Result<()> {
-        self.summaries.cancel_all();
+        self.native_resident.take();self.summaries.cancel_all();
         self.checkpoint_writer.take();
-        let running: Vec<_> = self.active.iter().filter_map(|(run, a)|
-            (!matches!(a.phase, Phase::Closing { .. })).then(|| run.clone())).collect();
-        let mut error = None;
-        for run in running {
-            if let Err(e) = self.close(&run, terminal.clone()) {
-                // A failed cancellation cannot prevent requesting shutdown
-                // for the other independently owned attempts.
-                if error.is_none() { error = Some(e); }
+        for a in self.active.values_mut(){
+            if !matches!(a.phase,Phase::Closing{..}){
+                if let Some(grant)=&a.grant{grant.stop();let _=grant.revoke();}
+                a.phase=Phase::Closing{terminal:terminal.clone(),joined:false};
             }
         }
-        if let Some(e) = error { Err(e) } else { Ok(()) }
+        // Nonblocking close requests for every owned worker, including one
+        // whose mutable projection is occupied/poisoned. Actual join stays in
+        // poll/background reaper, not UI close.
+        self.sessions.request_owned_workers_close();Ok(())
+    }
+    /// Faulted journal cannot safely accept terminal mutations. Continue
+    /// actual cancellation/reap ticks so the owner UI can finish closing,
+    /// never advertise succeeded/closed journal state or allow more launches.
+    fn poll_faulted_reap(&mut self)->bool{
+        let _=self.request_shutdown(Terminal::interrupted());
+        let mut changed=false;
+        if let Some(owner)=self.native_owner.as_mut(){changed|=owner.force_reap_tick();}
+        for a in self.active.values_mut(){
+            if let Some(grant)=&a.grant{grant.stop();let _=grant.revoke();}
+            if a.xml_job.as_ref().is_some_and(|job|job.is_finished()){
+                if let Some(job)=a.xml_job.take(){let _=job.join();changed=true;}
+            }
+        }
+        self.sessions.request_owned_workers_close();
+        changed|=self.sessions.reap_returned_owned_workers()>0;
+        let returned=self.active.iter().filter(|(run,a)|!self.sessions.owned_worker_present(run)&&a.xml_job.is_none())
+            .map(|(run,_)|run.clone()).collect::<Vec<_>>();
+        for run in returned{self.active.remove(&run);changed=true;}
+        changed
     }
     // Used by Drop only. All direct worker threads are joined before releasing
     // the scheduler's exclusive lock, even if the journal has faulted.
@@ -939,12 +960,10 @@ impl RunnerState {
                 _ => (Terminal::interrupted(), false),
             };
             if !joined {
-                let _ = catch_unwind(AssertUnwindSafe(|| self.sessions.close(&run)));
-                // Do not require a healthy SessionStatus mutex to join a
-                // returned worker (the failure may itself have poisoned it).
-                while self.sessions.forget_closed(&run).is_err() {
-                    if matches!(catch_unwind(AssertUnwindSafe(|| self.sessions.status(&run))), Ok(None)) { break }
-                    thread::sleep(Duration::from_millis(20));
+                while self.sessions.owned_worker_present(&run){
+                    self.sessions.request_owned_workers_close();
+                    self.sessions.reap_returned_owned_workers();
+                    if self.sessions.owned_worker_present(&run){thread::sleep(Duration::from_millis(20));}
                 }
             }
             if terminal.status==TaskStatus::Succeeded && !a.current(&self.store,&run){
@@ -957,6 +976,11 @@ impl RunnerState {
             // later open StudyStore records abandoned active attempts as
             // Interrupted. No prompt is replayed.
             let _ = finish_terminal(&mut self.store, a, &run, terminal);
+        }
+        while self.sessions.owned_worker_count()!=0{
+            self.sessions.request_owned_workers_close();
+            self.sessions.reap_returned_owned_workers();
+            if self.sessions.owned_worker_count()!=0{thread::sleep(Duration::from_millis(20));}
         }
     }
 }
@@ -973,7 +997,7 @@ impl StudyRunner {
         let checkpoint_writer = Some(LiveCheckpointWriter::register(&store)?);
         let mut sessions=SessionManager::new();sessions.set_result_guard(guard)?;
         Ok(Self { state: Some(RunnerState {
-            native_owner:None,checkpoint_writer, store, summaries:Default::default(), sessions, active: BTreeMap::new(), statistics:BTreeMap::new(),security_archive:Default::default(),
+            native_owner:None,native_resident:None,checkpoint_writer, store, summaries:Default::default(), sessions, active: BTreeMap::new(), statistics:BTreeMap::new(),security_archive:Default::default(),
             owner: Arc::new(()), max_active, faulted: false,
         }) })
     }
@@ -995,6 +1019,12 @@ impl StudyRunner {
         let s=self.state_mut();ensure!(!s.faulted,"Research scheduler unavailable");
         s.native_owner.as_mut().context("Native research owner unavailable")?.start_main(&mut s.store,review,approved)
     }
+    /// Actual bounded provider diagnostic survives actor reap; no raw peer
+    /// response or profile environment is returned.
+    pub fn native_coordinator_connection_failure(&self)->Option<litshop_plugins::acp::AcpConnectFailure>{
+        self.state().native_owner.as_ref().and_then(|owner|owner.coordinator_failure())
+    }
+    pub fn faulted(&self)->bool{self.state().faulted}
     pub fn native_coordinator_status(&mut self)->Result<Option<crate::native_research_owner::NativeMainView>>{
         let s=self.state_mut();
         match s.native_owner.as_mut(){Some(owner)=>owner.main_status(&s.store),None=>Ok(None)}
@@ -1023,6 +1053,14 @@ impl StudyRunner {
     /// Revoke future group launches only. Already admitted children retain
     /// their own exact independent scopes; explicit task cancellation is
     /// unchanged. Shutdown closes all actors.
+    /// Actual currently valid native group scope; never a UI latch. Revoked
+    /// or stale project/actor/profile scopes are cleared and return None.
+    pub fn native_delegated_runs_status(&mut self)->Option<crate::delegated_run_policy::DelegatedRunScopeStatus>{
+        let s=self.state_mut();
+        if s.faulted{if let Some(o)=&mut s.native_owner{o.revoke_delegated_scope();}return None}
+        s.native_owner.as_mut().and_then(|o|o.delegated_status(s.max_active))
+    }
+    pub fn native_delegated_runs_active(&mut self)->bool{self.native_delegated_runs_status().is_some()}
     pub fn revoke_native_delegated_runs(&mut self){
         if let Some(o)=self.state_mut().native_owner.as_mut(){o.revoke_delegated_scope();}
     }
@@ -1176,7 +1214,7 @@ impl StudyRunner {
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
-            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,resident_verifier:false,delegated_admission:None })
+            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false })
     }
     /// Owner/coordinator adapter accepted event, not direct model arguments.
     /// Existing source attempt/project validators and the guard remain the
@@ -1280,8 +1318,10 @@ impl StudyRunner {
             ensure!(role.binding.role==StudyAgentRole::Verifier&&review.research.is_none()&&review.lifecycle.is_none()&&grant.is_none()&&factory.is_none()&&task.dependencies.is_empty()&&task.parent_id.is_none()&&review.handoffs.is_none(),"Resident verifier is a dedicated tool-free task");
             let main=s.store.coordinator_progress()?.context("Resident verifier requires the main Coordinator")?;
             let actor=main.actor.as_ref().context("No active main Coordinator")?;
-            ensure!(main.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive&&main.delegations.get(&task.id).is_some_and(|d|d.origin.actor==*actor&&d.target_role==role.receipt()),"Resident verifier requires this Coordinator's exact delegation");
+            ensure!(main.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive,"Resident verifier requires this Coordinator's exact delegation");
             ensure!(!s.active.values().any(|a|a.resident.is_some()),"Only one resident verifier per research group");
+            let snapshot=role.project.snapshot()?;
+            s.store.record_resident_verifier(&role.project,&snapshot,&task,&role.receipt(),&||role.profile_current())?;
             Some(actor.session_epoch.clone())
         }else{None};
         let xml_prompt=if review.resident_verifier{None}else{review.xml_system_prompt()?};
@@ -1478,13 +1518,16 @@ impl StudyRunner {
     pub fn shutdown(&mut self) -> Result<()> {
         self.state_mut().summaries.cancel_all();
         let owner=self.state_mut().native_owner.as_mut().map_or(Ok(()),|o|o.request_close());
-        let child=self.state_mut().request_shutdown(Terminal::cancelled());owner.and(child)
+        let child=self.state_mut().request_shutdown(Terminal::cancelled());
+        let result=owner.and(child);
+        if result.is_err(){self.state_mut().faulted=true;let _=self.state_mut().poll_faulted_reap();}
+        result
     }
     /// Nonblocking event-loop poll. May perform a bounded SQLite journal
     /// append; UI calls this on its background scheduler worker.
     pub fn poll(&mut self) -> Result<bool> {
         let s = self.state_mut();
-        ensure!(!s.faulted, "Scheduler faulted; close and reopen to recover");
+        if s.faulted { return Ok(s.poll_faulted_reap()); }
         let mut changed = false;
         for run in s.active.keys().cloned().collect::<Vec<_>>() {
             let result = catch_unwind(AssertUnwindSafe(|| s.poll_one(&run)))
@@ -1499,9 +1542,11 @@ impl StudyRunner {
             }
         }
         if let Some(owner)=s.native_owner.as_mut(){
-            match owner.poll(&mut s.store){
+            let observed=catch_unwind(AssertUnwindSafe(||owner.poll(&mut s.store)))
+                .unwrap_or_else(|_|Err(anyhow!("Native research owner state became unavailable")));
+            match observed{
                 Ok(v)=>changed|=v,
-                Err(error)=>{s.faulted=true;let _=owner.request_close();let _=s.request_shutdown(Terminal::interrupted());return Err(error.context("Native research owner journal unavailable"));}
+                Err(error)=>{s.faulted=true;let _=owner.request_close();let _=s.request_shutdown(Terminal::interrupted());return Err(error.context("Native research owner journal unavailable; reaping continues"));}
             }
         }
         if let Some(writer) = &mut s.checkpoint_writer {
@@ -1514,6 +1559,7 @@ impl StudyRunner {
                 }
             }
         }
+        changed|=self.poll_native_resident_driver();
         let delegated=self.poll_delegated_runs()?;
         Ok(changed||delegated)
     }
@@ -1522,7 +1568,7 @@ impl Drop for StudyRunner {
     fn drop(&mut self) {
         let Some(mut state) = self.state.take() else { return };
         state.checkpoint_writer.take();
-        if state.active.is_empty()&&!state.native_owner.as_ref().is_some_and(|o|o.live()) { return }
+        if state.active.is_empty()&&state.sessions.owned_worker_count()==0&&!state.native_owner.as_ref().is_some_and(|o|o.live()) { return }
         // Do not release the Store lock merely because a GPUI entity was
         // closed. A background reaper owns the children and the journal.
         let cell = Arc::new(Mutex::new(Some(state)));
@@ -2905,6 +2951,170 @@ for line in sys.stdin:
         runner.shutdown()?;
         let deadline=Instant::now()+Duration::from_secs(15);
         while runner.native_owner_live(){runner.poll()?;ensure!(Instant::now()<deadline,"Native research owner not reaped");thread::sleep(Duration::from_millis(20));}
+        Ok(())
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_native_owner_reaps_before_releasing_faulted_scheduler()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().canonicalize()?.join(format!("litshop-native-reap-{}",uuid::Uuid::new_v4()));
+        for x in ["config/litshop","home","cache","data","tmp"]{fs::create_dir_all(root.join(x))?;}
+        let result=std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact","study_runner::actual_child_runtime::isolated_native_reaper_worker","--ignored","--nocapture"])
+            .env_clear().env("PATH","/usr/bin:/bin").env("HOME",root.join("home"))
+            .env("XDG_CONFIG_HOME",root.join("config")).env("XDG_CACHE_HOME",root.join("cache"))
+            .env("XDG_DATA_HOME",root.join("data")).env("TMPDIR",root.join("tmp"))
+            .env("LITSHOP_NATIVE_REAP_TEST",&root).output()?;
+        let stdout=String::from_utf8_lossy(&result.stdout);
+        ensure!(result.status.success()&&stdout.contains("test study_runner::actual_child_runtime::isolated_native_reaper_worker ... ok"),
+            "Native reaper fixture failed:
+{}
+{}",stdout,String::from_utf8_lossy(&result.stderr));
+        Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="isolated actual native ACP teardown fixture"]
+    fn isolated_native_reaper_worker()->Result<()>{
+        use crate::{native_research_owner::{NativeMainAction,NativeResearchNotice},
+            task_manual_session::{ManualAction,TaskManualHistory},study_scheduler::CoordinatorPhase};
+        use litshop_plugins::acp::AcpConnectFailure;
+        let base=PathBuf::from(std::env::var_os("LITSHOP_NATIVE_REAP_TEST").context("Isolated fixture root required")?);
+        let suffix=base.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("litshop-native-reap-")).context("Invalid fixture root")?;
+        ensure!(uuid::Uuid::parse_str(suffix)?.get_version_num()==4&&base.canonicalize()?==base&&!base.join("library").exists(),"Refusing nonfresh fixture");
+        let library=base.join("library");drop(litshop_core::Library::open(&library)?);
+        let project=StudyProject::create(&base.join("studies"),&library,"Native reaper","Actual local fixture")?;
+        let control=project.root().join("schedule");fs::create_dir(&control)?;
+        let mut store=StudyStore::create(&control,"Native reaper","Synthetic")?;
+        let task=store.add_task(crate::study_scheduler::TaskSpec{prompt_config:None,title:"Terminal task".into(),prompt:"Old history".into(),dependencies:vec![],parent_id:None})?;
+        let pending=store.snapshot()?.tasks[0].revision;
+        let claim=store.claim_ready(1,&BTreeMap::from([(task.clone(),pending)]))?.remove(0);
+        store.mark_running(&task,&claim.run_id)?;store.finish(&task,&claim.run_id,TaskStatus::Succeeded,"Original result")?;
+        let terminal=store.snapshot()?.tasks[0].revision;
+        let peer=base.join("peer.py");
+        fs::write(&peer,r#"import json,sys,os,time
+def emit(v): print(json.dumps(dict(jsonrpc="2.0",**v)),flush=True)
+def reply(r,result): emit(dict(id=r["id"],result=result))
+def marker(kind):
+ with open(sys.argv[1]+"."+kind,"w") as f: f.write(str(os.getpid()))
+marker("pid")
+for line in sys.stdin:
+ r=json.loads(line)
+ if r["method"]=="initialize": reply(r,{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}}},"authMethods":[]})
+ elif r["method"]=="session/new":
+  if sys.argv[2]=="auth": emit(dict(id=r["id"],error=dict(code=-32000,message="synthetic authentication required")))
+  else: reply(r,{"sessionId":"actual-reaper"})
+ elif r["method"]=="session/prompt":
+  marker("turn")
+  time.sleep(60)
+ elif r["method"]=="session/cancel": pass
+ else: raise ValueError(r["method"])
+"#)?;
+        let python=PathBuf::from("/usr/bin/python3").canonicalize()?;
+        let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
+        let mut registry=AgentRegistry::load(&registry_path)?;
+        let mut coordinator_profile=AgentProfile::new("Controlled Coordinator".into(),python.clone())?;
+        coordinator_profile.args=vec![peer.to_str().unwrap().into(),base.join("coord").to_str().unwrap().into(),"hold".into()];
+        coordinator_profile.roles=exact_roles(StudyAgentRole::Coordinator);coordinator_profile.timeout_seconds=15;
+        registry.insert(coordinator_profile.clone())?;
+        let mut manual_profile=AgentProfile::new("Controlled manual".into(),python.clone())?;
+        manual_profile.args=vec![peer.to_str().unwrap().into(),base.join("manual").to_str().unwrap().into(),"hold".into()];
+        manual_profile.timeout_seconds=15;registry.insert(manual_profile.clone())?;
+        let mut auth_profile=AgentProfile::new("Controlled login challenge".into(),python)?;
+        auth_profile.args=vec![peer.to_str().unwrap().into(),base.join("auth").to_str().unwrap().into(),"auth".into()];
+        auth_profile.roles=exact_roles(StudyAgentRole::Coordinator);auth_profile.timeout_seconds=15;registry.insert(auth_profile.clone())?;
+        registry.save(&registry_path)?;
+        let p=project.snapshot()?;
+        let p=project.declare_agent(p.generation,StudyAgentRole::Coordinator,"Coordinator",&coordinator_profile.id,&coordinator_profile.name)?;
+        let p=project.declare_agent(p.generation,StudyAgentRole::Coordinator,"Auth Coordinator",&auth_profile.id,&auth_profile.name)?;
+        let coord_binding=p.agent_bindings.iter().find(|b|b.profile_id==coordinator_profile.id).unwrap().id.clone();
+        let auth_binding=p.agent_bindings.iter().find(|b|b.profile_id==auth_profile.id).unwrap().id.clone();
+        let mut runner=StudyRunner::new_with_result_guard(store,2,Default::default())?;
+        // Test two separate terminal boundaries: an actual journal write
+        // failure and a forced zero normal grace (timeout fallback).
+        for journal_fault in [true,false]{
+            for path in ["coord.pid","coord.turn","manual.pid","manual.turn"]{
+                if base.join(path).exists(){fs::remove_file(base.join(path))?;}
+            }
+            let review=runner.prepare_native_coordinator(&project,&coord_binding,MainWorkflowSelection::none())?;
+            runner.start_native_coordinator(review,true)?;
+            let deadline=Instant::now()+Duration::from_secs(15);
+            let ready=loop{
+                runner.poll()?;
+                if let Some(v)=runner.native_coordinator_status()?.filter(|v|v.can_send()){break v}
+                ensure!(Instant::now()<deadline,"Fixture Coordinator not Ready");thread::sleep(Duration::from_millis(20));
+            };
+            runner.native_coordinator_control(ready,NativeMainAction::Send("hold actual Coordinator turn".into()),true)?;
+            let review=runner.prepare_native_manual(&project,&task,terminal,&manual_profile.id,manual_profile.revision)?;
+            runner.start_native_manual(review,true,|_|None)?;
+            let deadline=Instant::now()+Duration::from_secs(15);
+            let manual=loop{
+                runner.poll()?;let v=runner.native_manual_status()?;
+                if v.can_send(){break v}
+                ensure!(Instant::now()<deadline,"Fixture manual actor not Ready");thread::sleep(Duration::from_millis(20));
+            };
+            let receipt=runner.native_manual_control(manual,ManualAction::Send("hold actual manual turn".into()),true)?;
+            assert!(receipt.admitted_turn.is_some()&&receipt.history_persisted);
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while !base.join("coord.turn").exists()||!base.join("manual.turn").exists(){
+                runner.poll()?;ensure!(Instant::now()<deadline,"Both native peers not actually running");thread::sleep(Duration::from_millis(20));
+            }
+            let pids=["coord.pid","manual.pid"].into_iter().map(|n|fs::read_to_string(base.join(n))?.parse::<u32>().map_err(anyhow::Error::from)).collect::<Result<Vec<_>>>()?;
+            assert!(pids.iter().all(|p|*p>1&&PathBuf::from(format!("/proc/{p}")).exists()));
+            assert!(StudyStore::open(&control).is_err(),"Live owner must retain sole scheduler lease");
+            if journal_fault{
+                // Real SQLite error during the normal Coordinator close
+                // commit, not a synthetic success and not a scheduler unlock.
+                let db=rusqlite::Connection::open(control.join("study-scheduler.sqlite3"))?;
+                db.execute_batch("CREATE TRIGGER fixture_terminal_write_failure BEFORE INSERT ON scheduler_events BEGIN SELECT RAISE(ABORT,'fixture journal fault'); END;")?;drop(db);
+                runner.shutdown()?;
+                let deadline=Instant::now()+Duration::from_secs(20);
+                while runner.native_owner_live()||!runner.faulted(){
+                    let _=runner.poll();
+                    ensure!(Instant::now()<deadline,"Faulted native owner failed to physically reap");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                assert!(runner.faulted());
+                assert!(runner.poll().is_ok(),"Faulted cleanup poll must not block owner close");
+            }else{
+                let state=runner.state_mut();
+                let result=state.native_owner.as_mut().unwrap().shutdown_with_grace(&mut state.store,Duration::ZERO);
+                assert!(result.is_err(),"Forced fallback reports unresolved durable terminal result");
+                assert!(!state.native_owner.as_ref().unwrap().live());
+                assert_eq!(state.store.coordinator_progress()?.unwrap().phase,CoordinatorPhase::RecordedActive,
+                    "Physical timeout cleanup must not invent a closed journal observation");
+            }
+            assert!(!runner.native_owner_live());
+            assert!(pids.iter().all(|p|!PathBuf::from(format!("/proc/{p}")).exists()),"Actual local provider processes must be gone, not just dropped handles");
+            assert!(StudyStore::open(&control).is_err(),"Store cannot reopen while reaper still owns it");
+            drop(runner);
+            if journal_fault{
+                let db=rusqlite::Connection::open(control.join("study-scheduler.sqlite3"))?;
+                db.execute_batch("DROP TRIGGER fixture_terminal_write_failure;")?;drop(db);
+            }
+            let reopened=StudyStore::open(&control)?;
+            assert_eq!(reopened.coordinator_progress()?.unwrap().phase,CoordinatorPhase::Interrupted);
+            assert_eq!(reopened.snapshot()?.tasks[0].status,TaskStatus::Succeeded);
+            let history=TaskManualHistory::open(&project)?.list(&task,0,8)?;
+            assert_eq!(history.len(),1); // source retained across fresh epochs
+            runner=StudyRunner::new_with_result_guard(reopened,2,Default::default())?;
+        }
+        // Actual typed ACP login failure is retained even when actor is reaped.
+        let review=runner.prepare_native_coordinator(&project,&auth_binding,MainWorkflowSelection::none())?;
+        runner.start_native_coordinator(review,true)?;
+        let deadline=Instant::now()+Duration::from_secs(15);let mut auth_notice=false;
+        while runner.native_owner_live(){
+            runner.poll()?;
+            for n in runner.native_owner_notices(){if let NativeResearchNotice::CoordinatorAuthenticationRequired{failure}=n{
+                assert!(matches!(failure,AcpConnectFailure::AuthenticationRequired|AcpConnectFailure::AuthenticationUnavailable|
+                    AcpConnectFailure::AuthenticationDeclined|AcpConnectFailure::AuthenticationFailed));auth_notice=true;
+            }}
+            ensure!(Instant::now()<deadline,"Actual auth challenge actor not reaped");thread::sleep(Duration::from_millis(20));
+        }
+        assert!(auth_notice);
+        assert!(runner.native_coordinator_connection_failure().is_some());
+        assert!(runner.native_coordinator_status()?.is_none());
         Ok(())
     }
 

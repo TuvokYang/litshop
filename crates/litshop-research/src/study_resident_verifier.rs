@@ -3,6 +3,7 @@
 use super::*;
 use anyhow::bail;
 use crate::literature_verifier_port::CoordinatorLiteratureVerifier;
+use crate::resident_associations::ResidentAssociationLease;
 use litshop_core::literature_validation::{CitationQuery,OfficialCitationEvidence,ResearchValidationActor,ResearchValidationClaim};
 /// Host-only event returned after a durable batch claim. Official source
 /// resolution can run in an independently authorized background connector;
@@ -21,7 +22,7 @@ impl ResidentValidationRuntime{pub(super) fn new(base_prompt:String,coordinator_
 /// changes require independent re-review/rebind; no automatic new task.
 pub struct ResidentValidationPump{
     project:StudyProject,snapshot:crate::study_project::StudySnapshot,task:String,run:String,reference_ids:Vec<String>,
-    pending:Option<PumpPending>,wake:bool,next_reconcile:Instant,
+    pending:Option<PumpPending>,wake:bool,next_reconcile:Instant,association:ResidentAssociationLease,
 }
 enum PumpPending{Sources{offer:ResidentValidationOffer,evidence:Option<Vec<OfficialCitationEvidence>>},Turn{ticket:String}}
 #[derive(Clone,Debug)]
@@ -30,7 +31,8 @@ impl ResidentValidationPump{
     pub fn prepare(project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,task:String,run:String,reference_ids:Vec<String>,approved:bool)->Result<Self>{
         ensure!(approved&&project.snapshot()?==*snapshot&&reference_ids.len()<=256,"Resident event scope not reviewed");
         let mut ids=BTreeSet::new();for id in &reference_ids{ensure!(ids.insert(id)&&snapshot.references.iter().find(|r|r.id==*id).and_then(|r|r.current()).is_some_and(|r|r.status==crate::study_project::ReferenceStatus::Attached&&r.literature.result_seal_sha256.is_none()),"Not an exact attached reference");}
-        Ok(Self{project:project.clone(),snapshot:snapshot.clone(),task,run,reference_ids,pending:None,wake:true,next_reconcile:Instant::now()})
+        let association=ResidentAssociationLease::prepare(project,snapshot,&reference_ids,approved)?;association.enqueue_pending()?;
+        Ok(Self{project:project.clone(),snapshot:snapshot.clone(),task,run,reference_ids,pending:None,wake:true,next_reconcile:Instant::now(),association})
     }
     /// Accept a real host-side unit commit/link notification only if the
     /// exact unit revision is in the reviewed attached set. Duplicates merely
@@ -49,30 +51,119 @@ impl ResidentValidationPump{
     /// outside provider in this function except the reviewed asynchronous
     /// SessionManager send; all official lookups happen elsewhere.
     pub fn tick(&mut self,runner:&mut StudyRunner,coordinator_sessions:&SessionManager,route_current:&dyn Fn()->bool,now:Instant)->Result<ResidentValidationEvent>{
-        if !self.project.snapshot().is_ok_and(|s|s==self.snapshot)||!route_current(){
+        if !self.association.scope_current()||!route_current(){
             // An authority loss interrupts actual work, not just the local
             // pump. The normal scheduler owns and reaps the child.
             let _=runner.cancel(&self.task,&self.run);self.pending=None;bail!("Resident event scope changed or route revoked");
         }
         if let Some(pending)=self.pending.take(){match pending{
             PumpPending::Sources{offer,evidence:None}=>{
-                if !runner.resident_offer_current(&self.run,&offer.ticket,coordinator_sessions,route_current){let _=runner.cancel_resident_validation_offer(&self.run,&offer.ticket);self.wake=true;bail!("Resident source offer expired or was paused");}
+                if !runner.resident_offer_current(&self.run,&offer.ticket,coordinator_sessions,route_current){let _=runner.cancel_resident_validation_offer(&self.run,&offer.ticket);self.wake=true;return Ok(ResidentValidationEvent::Idle);}
                 self.pending=Some(PumpPending::Sources{offer,evidence:None});return Ok(ResidentValidationEvent::Idle)},
             PumpPending::Sources{offer,evidence:Some(evidence)}=>{match runner.dispatch_resident_validation(&self.run,&offer.ticket,coordinator_sessions,evidence,route_current){
                 Ok(turn)=>{self.pending=Some(PumpPending::Turn{ticket:offer.ticket});return Ok(ResidentValidationEvent::Dispatched{turn})},
                 Err(e)=>{let _=runner.cancel_resident_validation_offer(&self.run,&offer.ticket);return Err(e)}}},
-            PumpPending::Turn{ticket}=>{match runner.poll_resident_validation(&self.run,&ticket,coordinator_sessions,route_current)?{Some(count)=>{self.wake=true;return Ok(ResidentValidationEvent::Committed{count})},None=>{self.pending=Some(PumpPending::Turn{ticket});return Ok(ResidentValidationEvent::Idle)}}},
+            PumpPending::Turn{ticket}=>{
+                // System-wide pause or an expired claim may outlive its
+                // actual provider turn. Keep the actor but never commit that
+                // stale batch; the scheduler discards it once Ready.
+                if let Some(a)=runner.state().active.get(&self.run){
+                    if a.current(&runner.state().store,&self.run){
+                        if let Some(p)=a.resident.as_ref().and_then(|r|r.pending.as_ref()).filter(|p|p.ticket==ticket){
+                            if !p.claim.current(&||route_current()){self.pending=Some(PumpPending::Turn{ticket});return Ok(ResidentValidationEvent::Idle);}
+                        }else if matches!(a.phase,Phase::ResidentIdle){self.wake=true;return Ok(ResidentValidationEvent::Idle);}
+                    }
+                }
+                match runner.poll_resident_validation(&self.run,&ticket,coordinator_sessions,route_current)?{Some(count)=>{self.wake=true;return Ok(ResidentValidationEvent::Committed{count})},None=>{self.pending=Some(PumpPending::Turn{ticket});return Ok(ResidentValidationEvent::Idle)}}},
         }}
         if !self.wake&&now<self.next_reconcile{return Ok(ResidentValidationEvent::Idle)}
         self.wake=false;self.next_reconcile=now+Duration::from_secs(5);
         if let Some(offer)=runner.claim_resident_validation(&self.project,&self.snapshot,coordinator_sessions,&self.task,&self.run,&self.reference_ids,true,route_current)?{self.pending=Some(PumpPending::Sources{offer:offer.clone(),evidence:None});return Ok(ResidentValidationEvent::NeedSources(offer))}
         Ok(ResidentValidationEvent::Idle)
     }
+    pub fn revoke_association(&self){self.association.revoke();}
     /// Owner/source cancellation before dispatch; never drops an in-flight
     /// turn as if it had completed. Active turns use normal task cancellation.
     pub fn cancel_sources(&mut self,runner:&mut StudyRunner)->Result<()>{let Some(PumpPending::Sources{offer,..})=self.pending.as_ref()else{bail!("No cancellable source lookup")};runner.cancel_resident_validation_offer(&self.run,&offer.ticket)?;self.pending=None;Ok(())}
 }
+/// Inert owner-native review; the host displays the exact attachment scope
+/// and independently reviewed route before consuming it. No unrestricted
+/// model/remote boolean can construct one.
+pub struct NativeResidentReview{owner:Arc<()>,project:StudyProject,snapshot:crate::study_project::StudySnapshot,task:String,run:String,references:Vec<String>,association:ResidentAssociationLease}
+impl NativeResidentReview{
+    pub fn task_id(&self)->&str{&self.task}
+    pub fn reference_count(&self)->usize{self.association.revision().references.len()}
+    pub fn association_revision(&self)->&crate::resident_associations::AssociationRevision{self.association.revision()}
+}
+#[derive(Clone,Debug)]
+pub enum NativeResidentEvent{Progress(ResidentValidationEvent),Blocked}
+pub(super) struct NativeResidentDriver{pump:ResidentValidationPump,route:Arc<dyn Fn()->bool+Send+Sync>,events:std::collections::VecDeque<NativeResidentEvent>,blocked:bool}
+impl NativeResidentDriver{
+    fn push(&mut self,event:NativeResidentEvent){if self.events.len()>=32{self.events.pop_front();}self.events.push_back(event);}
+}
 impl StudyRunner{
+    pub fn prepare_native_resident_pump(&mut self,project:&StudyProject,task:&str,run:&str,references:Vec<String>)->Result<NativeResidentReview>{
+        let s=self.native_owner(project)?;ensure!(!s.faulted,"Research scheduler unavailable");
+        let a=s.active.get(run).context("No active resident verifier")?;ensure!(a.task_id==task&&a.resident.is_some()&&matches!(a.phase,Phase::ResidentIdle)&&a.current(&s.store,run),"Resident verifier not idle");
+        let snapshot=project.try_snapshot()?;let association=ResidentAssociationLease::prepare(project,&snapshot,&references,true)?;
+        Ok(NativeResidentReview{owner:s.owner.clone(),project:project.clone(),snapshot,task:task.into(),run:run.into(),references,association})
+    }
+    /// Owner-confirmed route and exact attached scope. The default source
+    /// state is a pending NeedSources event, not a network call or invented
+    /// source. Empty trusted connector reply means Unverifiable.
+    pub fn start_native_resident_pump(&mut self,review:NativeResidentReview,approved:bool,route:Arc<dyn Fn()->bool+Send+Sync>)->Result<()> {
+        let s=self.state_mut();ensure!(approved&&route()&&Arc::ptr_eq(&s.owner,&review.owner)&&review.association.current()&&s.native_resident.is_none(),"Resident pump approval unavailable or already active");
+        let a=s.active.get(&review.run).context("Resident attempt unavailable")?;ensure!(a.task_id==review.task&&a.resident.is_some()&&matches!(a.phase,Phase::ResidentIdle)&&a.current(&s.store,&review.run),"Resident attempt changed");
+        let coordinator=s.native_owner.as_ref().context("Native Coordinator unavailable")?.coordinator_sessions();
+        let _=CoordinatorLiteratureVerifier::prepare(&review.project,&review.snapshot,&s.store,coordinator,&s.sessions,&review.task,&review.references,true)?;
+        let pump=ResidentValidationPump::prepare(&review.project,&review.snapshot,review.task,review.run,review.references,true)?;
+        s.native_resident=Some(NativeResidentDriver{pump,route,events:Default::default(),blocked:false});Ok(())
+    }
+    /// Only the host-side independently authorized source connector completes
+    /// this ticket. A source callback receives a bounded exact offer through
+    /// `native_resident_events` / `native_resident_pending_offer`.
+    pub fn native_resident_sources_ready(&mut self,ticket:&str,evidence:Vec<OfficialCitationEvidence>)->Result<()> {
+        let d=self.state_mut().native_resident.as_mut().context("Resident event driver unavailable")?;
+        ensure!(!d.blocked&&(d.route)(),"Resident route revoked");d.pump.sources_ready(ticket,evidence)
+    }
+    pub fn native_resident_pending_offer(&self)->Option<ResidentValidationOffer> {
+        let d=self.state().native_resident.as_ref()?;match d.pump.pending.as_ref(){Some(PumpPending::Sources{offer,evidence:None}) if !d.blocked&&(d.route)()&&d.pump.association.scope_current()=>Some(offer.clone()),_=>None}
+    }
+    pub fn native_resident_events(&mut self)->Vec<NativeResidentEvent>{self.state_mut().native_resident.as_mut().map_or_else(Vec::new,|d|d.events.drain(..).collect())}
+    pub fn native_resident_linked_revision(&mut self,unit:&str,revision:u64)->bool{self.state_mut().native_resident.as_mut().is_some_and(|d|!d.blocked&&d.pump.on_linked_revision(unit,revision))}
+    pub fn stop_native_resident_pump(&mut self,approved:bool)->Result<()> {
+        ensure!(approved,"Resident cancellation requires owner approval");let Some(driver)=self.state_mut().native_resident.take()else{return Ok(())};driver.pump.revoke_association();
+        if self.state().active.contains_key(&driver.pump.run){self.cancel(&driver.pump.task,&driver.pump.run)?;}Ok(())
+    }
+    pub fn renew_native_resident_task(&mut self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,association:&ResidentAssociationLease,approved:bool,guard:&dyn Fn()->bool)->Result<String>{
+        ensure!(approved&&guard()&&association.current()&&self.state().active.values().all(|a|a.resident.is_none()),"Scope renewal requires approval and an already reaped old resident");
+        self.stop_native_resident_pump(true)?;let s=self.native_owner(project)?;
+        let coordinator=s.native_owner.as_ref().context("Native Coordinator unavailable")?.coordinator_sessions();s.store.renew_resident_verifier(project,snapshot,coordinator,association,approved,guard)
+    }
+    /// Called from the real StudyRunner background tick, not an independent
+    /// scheduler. Temporarily detach only the Rust-owned Coordinator handle
+    /// to avoid overlapping &mut borrows; restore it even on a caught panic.
+    /// No other operation observes this local state during the synchronous
+    /// bounded tick. Provider send remains asynchronous.
+    pub(super) fn poll_native_resident_driver(&mut self)->bool{
+        let Some(mut d)=self.state_mut().native_resident.take()else{return false};
+        if d.blocked{self.state_mut().native_resident=Some(d);return false}
+        let Some(owner)=self.state_mut().native_owner.take()else{d.blocked=true;d.pump.revoke_association();if self.state().active.contains_key(&d.pump.run){let _=self.cancel(&d.pump.task,&d.pump.run);}d.push(NativeResidentEvent::Blocked);self.state_mut().native_resident=Some(d);return true};
+        let result=catch_unwind(AssertUnwindSafe(||d.pump.tick(self,owner.coordinator_sessions(),d.route.as_ref(),Instant::now())));
+        self.state_mut().native_owner=Some(owner);
+        let changed=match result{Ok(Ok(ResidentValidationEvent::Idle))=>false,Ok(Ok(event))=>{d.push(NativeResidentEvent::Progress(event));true},_=>{d.blocked=true;d.pump.revoke_association();if self.state().active.get(&d.pump.run).is_some_and(|a|!matches!(a.phase,Phase::Closing{..})){let _=self.cancel(&d.pump.task,&d.pump.run);}d.push(NativeResidentEvent::Blocked);true}};
+        self.state_mut().native_resident=Some(d);changed
+    }
+}
+impl StudyRunner{
+    /// Owner action after an old resident has ended and the new Coordinator
+    /// is active. Journal records exact scope renewal and retries the SAME
+    /// task ID, without creating a replacement Task or launching a process.
+    pub fn renew_resident_validation_task(&mut self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,coordinator_sessions:&SessionManager,association:&ResidentAssociationLease,approved:bool,guard:&dyn Fn()->bool)->Result<String>{
+        let s=self.state_mut();ensure!(!s.faulted&&!s.active.values().any(|a|a.resident.is_some()),"Previous resident must be fully reaped");
+        s.store.renew_resident_verifier(project,snapshot,coordinator_sessions,association,approved,guard)
+    }
+
     /// Only the explicit resident mode uses this event. The host periodically
     /// calls at safe idle boundaries (e.g. after library commit); no network
     /// fetch, per-document process or provider turn is triggered here.
@@ -174,7 +265,7 @@ mod tests{
         let task=store.snapshot()?.tasks.into_iter().find(|t|t.title=="Verify analysis").context("No actual delegated Verifier")?;
         assert!(task.dependencies.is_empty());let binding=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Verifier).unwrap();
         let mut runner=StudyRunner::new(store,2)?;
-        let review=runner.review(&task.id,verifier_profile.review()?)?.with_agent_role(project.clone(),binding.clone(),config)?.with_resident_literature_verifier()?;
+        let review=runner.review(&task.id,verifier_profile.review()?)?.with_agent_role(project.clone(),binding.clone(),config.clone())?.with_resident_literature_verifier()?;
         let run=runner.approve(review,true)?;
         while !matches!(runner.state().active.get(&run).map(|a|&a.phase),Some(Phase::ResidentIdle)){runner.poll()?;ensure!(Instant::now()<deadline,"Resident not ready");thread::sleep(Duration::from_millis(5));}
         let epoch=runner.state().sessions.status(&run).unwrap().session_epoch;
@@ -200,6 +291,42 @@ mod tests{
         while runner.active_count()>0{runner.poll()?;ensure!(Instant::now()<deadline,"Resident not reaped");thread::sleep(Duration::from_millis(5));}
         assert_eq!(runner.snapshot()?.tasks.iter().find(|t|t.id==task.id).unwrap().status,TaskStatus::Cancelled);
         main.close(&main_sessions)?;while !main.finished(){main.poll(&mut runner.state_mut().store,&mut main_sessions)?;ensure!(Instant::now()<deadline,"Coordinator not reaped");thread::sleep(Duration::from_millis(5));}
+        // A real subsequent link commits while the old authority generation
+        // has no live verifier. The asynchronous domain hook must durably
+        // enqueue the exact new revision, not require timely provider events.
+        let fresh_id=lib.create_with_metadata("Linked while waiting",Metadata{doi:Some("10.1234/new".into()),creators:vec!["Test Author".into()],date:Some("2024".into()),publication:Some("Fixture Journal".into()),..Default::default()})?;
+        p=project.link(p.generation,LiteratureSnapshot::from_manifest(&lib.load(&fresh_id)?)?)?;
+        let fresh=litshop_core::literature_validation::research_validation_key(lib.root(),&fresh_id,lib.load(&fresh_id)?.revision)?;
+        loop{if research_validation_status(lib.root(),&p.id,&fresh).is_ok_and(|r|r.is_some_and(|r|r.state==ValidationState::Pending)){break;}ensure!(Instant::now()<deadline,"Committed association was not queued while awaiting renewal");thread::sleep(Duration::from_millis(20));}
+        let new_refs=p.references.iter().map(|r|r.id.clone()).collect::<Vec<_>>();let lease=ResidentAssociationLease::prepare(&project,&p,&new_refs,true)?;
+        // Renew through the production NativeResearchOwnerRuntime, which
+        // owns the actual Coordinator manager and ticks the registered pump.
+        // The ignored test harness must supply a fresh explicitly isolated
+        // device config root; never write a real user's registry.
+        let device=PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").context("isolated fixture XDG_CONFIG_HOME required")?);
+        ensure!(device.is_absolute()&&device.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("litshop-resident-fixture-")),"Native resident fixture requires a fresh litshop-resident-fixture-* root");
+        let device_config=litshop_plugins::agent_profiles::default_registry_path()?;ensure!(device_config.starts_with(&device)&&!device_config.exists(),"Native fixture registry already exists");
+        let mut device_registry=AgentRegistry::load(&device_config)?;for profile in &registry.profiles{device_registry.insert(profile.clone())?;}device_registry.save(&device_config)?;
+        let cb=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
+        let review=runner.prepare_native_coordinator(&project,&cb.id,MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:false})?;runner.start_native_coordinator(review,true)?;
+        while !runner.native_coordinator_status()?.is_some_and(|v|v.can_send()){runner.poll()?;ensure!(Instant::now()<deadline,"Renewed native Coordinator not ready");thread::sleep(Duration::from_millis(5));}
+        assert!(runner.renew_native_resident_task(&project,&p,&lease,false,&||true).is_err());
+        let same_task=runner.renew_native_resident_task(&project,&p,&lease,true,&||true).context("Renew native scope after durable Coordinator activation")?;assert_eq!(same_task,task.id);assert_eq!(runner.snapshot()?.tasks.len(),5,"Renewal must not create a task");
+        let binding=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Verifier).unwrap();let review=runner.review(&same_task,verifier_profile.review()?)?.with_agent_role(project.clone(),binding.clone(),device_config)?.with_resident_literature_verifier()?;
+        let run2=runner.approve(review,true)?;assert_ne!(run2,run);
+        while !matches!(runner.state().active.get(&run2).map(|a|&a.phase),Some(Phase::ResidentIdle)){runner.poll()?;ensure!(Instant::now()<deadline,"Renewed resident not ready");thread::sleep(Duration::from_millis(5));}
+        let epoch2=runner.state().sessions.status(&run2).unwrap().session_epoch;assert_ne!(epoch2,epoch);
+        let review=runner.prepare_native_resident_pump(&project,&same_task,&run2,new_refs)?;let route=Arc::new(AtomicBool::new(true));let guard=route.clone();runner.start_native_resident_pump(review,true,Arc::new(move||guard.load(Ordering::Acquire)))?;
+        assert!(runner.native_resident_linked_revision(&fresh_id,fresh.revision));assert!(runner.native_resident_linked_revision(&fresh_id,fresh.revision));
+        let offer=loop{runner.poll()?;if let Some(offer)=runner.native_resident_pending_offer(){break offer;}ensure!(Instant::now()<deadline,"New linked literature event was lost");thread::sleep(Duration::from_millis(5));};assert_eq!(offer.queries.len(),1);assert_eq!(offer.queries[0].key,fresh);assert_eq!(offer.actor.task_id,same_task);
+        let evidence=vec![OfficialCitationEvidence{key:fresh.clone(),provider:"trusted test connector".into(),url:"https://fixture.invalid/article".into(),receipt_sha256:"cd".repeat(32),retrieved_unix_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64,fields:offer.queries[0].fields.clone()}];
+        runner.native_resident_sources_ready(&offer.ticket,evidence)?;assert!(runner.native_resident_sources_ready(&offer.ticket,vec![]).is_err());
+        loop{runner.poll()?;if runner.native_resident_events().into_iter().any(|event|matches!(event,NativeResidentEvent::Progress(ResidentValidationEvent::Committed{count:1}))){break;}ensure!(Instant::now()<deadline,"Native resident event pump did not commit");thread::sleep(Duration::from_millis(5));}
+        let status=research_validation_status(lib.root(),&p.id,&fresh)?.unwrap();assert_eq!(status.state,ValidationState::Verified);assert_eq!(status.actor.unwrap().session_epoch,epoch2);
+        let progress=runner.state().store.coordinator_progress()?.unwrap();assert_eq!(progress.delegations.len(),5);assert_eq!(progress.resident_verifier.as_ref().unwrap().task_id,same_task);
+        route.store(false,Ordering::Release);while runner.active_count()>0{runner.poll()?;ensure!(Instant::now()<deadline,"Renewed resident not reaped");thread::sleep(Duration::from_millis(5));}
+        let v=runner.native_coordinator_status()?.context("Renewed Coordinator unavailable")?;runner.native_coordinator_control(v,crate::native_research_owner::NativeMainAction::Close,true)?;
+        while runner.native_owner_live(){runner.poll()?;ensure!(Instant::now()<deadline,"Renewed native Coordinator not reaped");thread::sleep(Duration::from_millis(5));}
         Ok(())
     }
 }

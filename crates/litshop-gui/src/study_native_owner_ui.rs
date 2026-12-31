@@ -3,6 +3,8 @@
 use super::*;
 use litshop_research::{
     native_research_owner::{NativeMainAction,NativeMainLaunchReview,NativeMainView,NativeResearchNotice},
+    delegated_run_policy::{DelegatedRoleSelection,DelegatedRunScopeReview,DelegatedRunScopeStatus},
+    study_project::StudyAgentBinding,
     study_scheduler::{CoordinatorProgress,MainWorkflowSelection,read_main_coordinator},
     task_manual_session::{ManualAction,ManualSessionView,TaskManualHistory,TaskManualLaunchReview},
     agent_chat_catalog::{ChatMessageCursor,ChatMessageChunk},
@@ -20,6 +22,8 @@ pub(super) struct NativeOwnerUi{
     manual:Option<ManualSessionView>,
     pending_main:bool,
     pending_manual:Option<(String,u64)>,
+    group_status:Option<DelegatedRunScopeStatus>,
+    group_reviewed_summary:Option<(String,Vec<String>)>,
     progress:Option<CoordinatorProgress>,
     history:Vec<HistoryChunk>,
     manual_history:Vec<ChatMessageChunk>,
@@ -47,6 +51,12 @@ pub(super) struct NativeOwnerUi{
 impl NativeOwnerUi{
     pub fn main_id(&self)->Option<&str>{self.progress.as_ref().map(|p|p.conversation_id.as_str())}
     pub(super) fn main_actor_epoch(&self)->Option<&str>{self.progress.as_ref()?.actor.as_ref().map(|a|a.session_epoch.as_str())}
+    fn group_epoch(&self)->Option<&str>{
+        let v=self.main.as_ref()?;
+        (v.progress.actor.as_ref().is_some_and(|a|a.session_epoch==v.epoch)
+            &&matches!(v.phase,SessionPhase::Ready|SessionPhase::Running)
+            &&v.progress.phase==litshop_research::study_scheduler::CoordinatorPhase::RecordedActive).then_some(v.epoch.as_str())
+    }
     pub fn main_title(&self)->Option<String>{self.progress.as_ref()?.title.as_ref().map(|v|approval_visible(&v.value))}
     fn ensure_main_input(&mut self,window:&mut Window,cx:&mut Context<AgentWindow>){
         let epoch=self.main.as_ref().map(|v|v.epoch.clone());
@@ -193,6 +203,132 @@ impl HistoryMove{
 fn push_back_cursor<T>(stack:&mut Vec<T>,cursor:T){if stack.len()>=128{stack.remove(0);}stack.push(cursor);}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum NativeComposerIntent{Send,Cancel}
+#[derive(Clone)]
+struct GroupRoleChoice{binding:StudyAgentBinding,profile:AgentProfile,selected:bool,allow_auth:bool}
+impl GroupRoleChoice{
+    fn needs_auth(&self)->bool{!self.profile.environment_refs.is_empty()||self.profile.persistent_auth_home}
+    fn selectable(&self)->bool{self.profile.enabled&&self.binding.role.is_delegatable()&&!self.binding.retired}
+}
+struct GroupScopeDialog{
+    owner:DialogOwner<AgentWindow>,selection:NativeSelectionStamp,epoch:String,
+    rows:Vec<GroupRoleChoice>,limit:usize,parallel:usize,
+    review:Option<DelegatedRunScopeReview>,details:Vec<String>,
+    active:Option<DelegatedRunScopeStatus>,error:Option<String>,settled:bool,
+}
+impl GroupScopeDialog{
+    fn ready(&self)->bool{
+        let selected=self.rows.iter().filter(|row|row.selected).collect::<Vec<_>>();
+        !self.settled&&!selected.is_empty()&&selected.len()<=64&&selected.iter().all(|row|row.selectable()&&(!row.needs_auth()||row.allow_auth))
+            &&(1..=self.limit).contains(&self.parallel)
+    }
+    fn close(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        // A successful approval is terminal even if native close fails.
+        if owned_dialog::prepare_child_close(window,cx){window.remove_window();}
+        else{self.error=Some(i18n::text("agent.settings.close-owner-unavailable").into());cx.notify();}
+    }
+    fn prepare(&mut self,cx:&mut Context<Self>){
+        if !self.ready()||self.review.is_some(){return;}
+        let selected=self.rows.iter().filter(|row|row.selected).cloned().collect::<Vec<_>>();
+        let selection=self.selection.clone();let epoch=self.epoch.clone();let parallel=self.parallel;
+        let result=self.owner.update_entity(cx,move|owner,_|{
+            let s=&mut owner.scheduler_ui;selection.check(s)?;anyhow::ensure!(s.native_owner.group_epoch()==Some(epoch.as_str()),"Coordinator actor changed");
+            let project=s.assert_project()?;
+            let requested=selected.iter().map(|r|DelegatedRoleSelection{binding_id:r.binding.id.clone(),allow_profile_auth:r.allow_auth}).collect();
+            let review=s.current_runner()?.prepare_native_delegated_runs(&project,requested,parallel)?;
+            anyhow::ensure!(review.project_id()==selection.project&&review.project_generation()==selection.generation&&review.coordinator_epoch()==epoch
+                &&review.max_parallel()==parallel&&review.lifecycle_only()&&review.roles().len()==selected.len(),"Group launch review changed");
+            anyhow::ensure!(review.roles().iter().all(|r|selected.iter().any(|p|r.binding()==&p.binding&&r.launch().profile()==&p.profile&&r.allows_profile_auth()==p.allow_auth)),
+                "Role or model profile changed; reopen this review");
+            let details=review.roles().iter().map(|r|{
+                let binding=r.binding();let launch=r.launch();
+                // Only names of auth references, never resolve secret values.
+                let auth=i18n::text(if r.allows_profile_auth(){"study.native.group-auth-allowed"}else{"study.native.group-auth-denied"});
+                let args=launch.profile().launch_args().ok().and_then(|a|serde_json::to_string(&a).ok()).and_then(|v|s.result_guard.project_prompt(&v).ok()).unwrap_or_else(||i18n::text("study.native.group-args-unavailable").into());
+                let auxiliary=launch.auxiliary_hashes().iter().map(|(p,sha)|format!("{}: {}",approval_visible(&p.to_string_lossy()),sha)).collect::<Vec<_>>().join("\n");
+                format!("{} · {}\n{}\n{}: {}\n{}\n{}: {}\n{}",i18n::text(study_agent_roles_ui::role_key(binding.role)),approval_visible(&binding.name),
+                    launch_summary(launch),i18n::text("study.native.group-argv"),approval_visible(&args),auth,i18n::text("study.native.group-auth-home"),i18n::text(if launch.profile().persistent_auth_home{"study.native.group-auth-allowed"}else{"study.native.group-auth-denied"}),auxiliary)
+            }).collect::<Vec<_>>();
+            Ok::<_,anyhow::Error>((review,details))
+        }).and_then(|r|r);
+        match result{
+            Ok((review,details))=>{self.review=Some(review);self.details=details;self.error=None;}
+            Err(_)=>self.error=Some(i18n::text("study.native.group-review-failed").into()),
+        }
+        cx.notify();
+    }
+    fn approve(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let Some(review)=self.review.take()else{return;};let selection=self.selection.clone();let epoch=self.epoch.clone();let details=self.details.clone();
+        let result=self.owner.update_entity(cx,move|owner,cx|{
+            selection.check(&owner.scheduler_ui)?;
+            anyhow::ensure!(owner.scheduler_ui.native_owner.group_epoch()==Some(epoch.as_str()),"Coordinator actor changed");
+            let question_handler=owner.lifecycle_questions.delegated_handler(selection.project.clone());
+            let s=&mut owner.scheduler_ui;
+            s.current_runner()?.approve_native_delegated_runs(review,true,Some(question_handler))?;
+            // Approval does not substitute for the verified live scope.
+            let status=s.current_runner()?.native_delegated_runs_status();
+            s.native_owner.group_reviewed_summary=status.as_ref().map(|v|(v.coordinator_epoch.clone(),details));
+            s.native_owner.group_status=status;
+            anyhow::ensure!(s.native_owner.group_status.as_ref().is_some_and(|v|v.coordinator_epoch==epoch),"Approved group policy unavailable");
+            cx.notify();Ok(())
+        }).and_then(|r|r);
+        match result{Ok(())=>{self.settled=true;self.close(window,cx);},Err(_)=>{self.error=Some(i18n::text("study.native.group-review-expired").into());cx.notify();}}
+    }
+    fn revoke(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let selection=self.selection.clone();let epoch=self.epoch.clone();let expected=self.active.clone();
+        let result=self.owner.update_entity(cx,move|owner,cx|{
+            let s=&mut owner.scheduler_ui;selection.check(s)?;
+            let current=s.current_runner()?.native_delegated_runs_status();
+            anyhow::ensure!(current==expected&&current.as_ref().is_some_and(|v|v.coordinator_epoch==epoch),"Group scope changed");
+            s.current_runner()?.revoke_native_delegated_runs();
+            let status=s.current_runner()?.native_delegated_runs_status();s.native_owner.group_status=status;
+            s.native_owner.group_reviewed_summary=None;
+            cx.notify();Ok(())
+        }).and_then(|r|r);
+        match result{Ok(())=>{self.settled=true;self.close(window,cx);},Err(_)=>{self.error=Some(i18n::text("study.native.group-review-expired").into());cx.notify();}}
+    }
+}
+impl Render for GroupScopeDialog{
+    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let choosing=self.review.is_none()&&self.active.is_none()&&!self.settled;
+        let ready=self.ready();let parallel=self.parallel;let limit=self.limit;
+        let header=if let Some(active)=&self.active{format!("{} · {} {} · {} {}/{}",i18n::text("study.native.group-enabled"),i18n::text("study.native.group-role-count"),active.role_count,i18n::text("study.native.group-parallel"),active.effective_parallel,active.max_parallel)}
+            else{format!("{} {}",i18n::text("study.native.group-parallel"),parallel)};
+        div().size_full().min_h_0().flex().flex_col().gap_3().p_4()
+            .child(div().text_sm().child(header))
+            .child(muted(i18n::text("study.native.group-scope")))
+            .child(muted(i18n::text("study.native.group-trusted-process")))
+            .children(choosing.then(||div().flex().items_center().gap_2()
+                .children((1..=limit).map(|value|{
+                    let chosen=value==parallel;
+                    div().id(("group-parallel",value)).h(px(30.)).min_w(px(36.)).rounded_md().border_1().border_color(rgb(ds::LINE)).flex().items_center().justify_center().cursor_pointer().hover(|d|d.bg(rgb(ds::HOVER))).when(chosen,|d|d.bg(rgb(ds::HOVER))).child(value.to_string())
+                        .on_click(cx.listener(move|this,_,_,cx|{if this.review.is_none()&&this.active.is_none()&&(1..=this.limit).contains(&value){this.parallel=value;cx.notify();}}))
+                }))))
+            .child(div().id("group-scope-rows").flex_1().min_h_0().min_w_0().overflow_y_scroll().flex().flex_col().gap_2()
+                .children(choosing.then(||self.rows.iter().enumerate().map(|(index,row)|{
+                    let selected=row.selected;let eligible=row.selectable();let auth=row.allow_auth;
+                    div().w_full().min_w_0().rounded_md().bg(rgb(ds::SURFACE)).p_2().flex().flex_col().gap_2()
+                        .child(div().flex().items_center().gap_2()
+                            .child(ds::neutral_checkbox(("group-role",index),selected,eligible,i18n::text("study.native.group-role-count").into(),cx)
+                                .when(eligible,|d|d.on_click(cx.listener(move|this,_,_,cx|{if this.review.is_none()&&this.active.is_none(){if let Some(r)=this.rows.get_mut(index).filter(|r|r.selectable()){r.selected=!r.selected;cx.notify();}}}))))
+                            .child(ds::icon(study_agent_roles_ui::role_icon_name(row.binding.role),ds::MUTED,22.))
+                            .child(div().flex_1().min_w_0().flex().flex_col()
+                                .child(div().text_sm().child(approval_visible(&row.binding.name)))
+                                .child(muted(format!("{} · {}",i18n::text(study_agent_roles_ui::role_key(row.binding.role)),approval_visible(&row.profile.name))))))
+                        .children((selected&&row.needs_auth()).then(||div().flex().items_center().gap_2()
+                            .child(ds::neutral_checkbox(("group-profile-auth",index),auth,true,i18n::text("study.native.group-auth-opt-in").into(),cx)
+                                .on_click(cx.listener(move|this,_,_,cx|{if this.review.is_none()&&this.active.is_none(){if let Some(r)=this.rows.get_mut(index).filter(|r|r.selected&&r.needs_auth()){r.allow_auth=!r.allow_auth;cx.notify();}}})))
+                            .child(div().flex_1().min_w_0().text_sm().child(i18n::text("study.native.group-auth-opt-in")))))
+                }).collect::<Vec<_>>()).into_iter().flatten())
+                .children((!choosing).then(||self.details.iter().map(|detail|div().w_full().min_w_0().p_2().rounded_md().bg(rgb(ds::SURFACE)).text_sm().whitespace_normal().child(detail.clone())).collect::<Vec<_>>()).into_iter().flatten())
+                .children((choosing&&self.rows.is_empty()).then(||muted(i18n::text("study.native.group-no-roles")))))
+            .children(self.error.as_ref().map(|s|div().text_sm().text_color(rgb(ds::DANGER)).child(s.clone())))
+            .child(div().flex().justify_end().gap_2()
+                .child(button("group-close",i18n::action("agent.cancel")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx))))
+                .children((choosing&&ready).then(||button("group-prepare",i18n::action("study.native.group-review")).on_click(cx.listener(|this,_,_,cx|this.prepare(cx)))))
+                .children((self.review.is_some()&&!self.settled).then(||button("group-approve",i18n::action("study.native.group-approve")).on_click(cx.listener(|this,_,w,cx|this.approve(w,cx)))))
+                .children((self.active.is_some()&&!self.settled).then(||button("group-revoke",i18n::action("study.native.group-revoke")).on_click(cx.listener(|this,_,w,cx|this.revoke(w,cx))))))
+    }
+}
 enum LaunchChoice{Main(NativeMainLaunchReview),Manual(TaskManualLaunchReview)}
 struct NativeLaunchDialog{
     owner:DialogOwner<AgentWindow>,
@@ -267,13 +403,21 @@ impl SchedulerUi{
                 },
                 Err(_)=>{if self.error.as_deref()!=Some(i18n::text("study.native.unavailable")){self.error=Some(i18n::text("study.native.unavailable").into());changed=true;}}
             }
+            let group=r.native_delegated_runs_status();
+            changed|=self.native_owner.group_status!=group;
+            if group.is_none(){self.native_owner.group_reviewed_summary=None;}
+            self.native_owner.group_status=group;
             for notice in r.native_owner_notices(){match notice{
-                NativeResearchNotice::Reclaim(_)=>{}, // durable decision appears in task list
+                NativeResearchNotice::Reclaim(_)=>{changed=true;}, // durable decision appears in task list
+                NativeResearchNotice::DelegatedRunStarted{..}=>{changed=true;}
+                NativeResearchNotice::DelegatedRunUnavailable{..}=>{self.error=Some(i18n::text("study.native.group-dispatch-unavailable").into());changed=true;}
+                NativeResearchNotice::CoordinatorAuthenticationRequired{..}=>{self.error=Some(i18n::text("study.native.login-required").into());changed=true;}
+                NativeResearchNotice::ResearchRecoveryRequired=>{self.error=Some(i18n::text("study.native.recovery-required").into());changed=true;}
                 NativeResearchNotice::ReclaimUnavailable|NativeResearchNotice::CoordinatorUnavailable|NativeResearchNotice::ManualUnavailable=>{
                     self.error=Some(i18n::text("study.native.unavailable").into());changed=true;
                 }
             }}
-        }else{self.native_owner.main=None;self.native_owner.manual=None;self.native_owner.pending_main=false;self.native_owner.pending_manual=None;self.native_owner.main_live=None;self.native_owner.main_live_human=None;}
+        }else{self.native_owner.main=None;self.native_owner.manual=None;self.native_owner.pending_main=false;self.native_owner.pending_manual=None;self.native_owner.group_status=None;self.native_owner.group_reviewed_summary=None;self.native_owner.main_live=None;self.native_owner.main_live_human=None;}
         let now=self.native_owner.main_stamp();
         if let Some(v)=self.native_owner.main.as_ref(){self.native_owner.progress=Some(v.progress.clone());}
         let manual_now=self.native_owner.manual.as_ref().map(|v|(v.epoch.clone(),v.header.chat.revision,v.active_turn,v.phase,v.archive_failed,v.worker_reaped,v.connection_failure));
@@ -321,6 +465,38 @@ impl AgentWindow{
         else if let Some(task)=self.scheduler_ui.selected_task().filter(|t|!t.status.is_active()&&t.status!=TaskStatus::Pending).cloned(){
             self.scheduler_ui.native_owner.ensure_manual_input(&task,window,cx);
         }
+    }
+    fn open_group_delegation(&mut self,selection:&NativeSelectionStamp,epoch:&str,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let s=&mut self.scheduler_ui;selection.check(s)?;
+        anyhow::ensure!(selection.main&&s.native_owner.group_epoch()==Some(epoch)&&s.input_action_available(),"Coordinator group scope unavailable");
+        let project=s.assert_project()?;let snapshot=project.snapshot()?;
+        let status=s.current_runner()?.native_delegated_runs_status();
+        let limit=s.current_runner()?.max_active();
+        let registry=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
+        let rows=project.role_routing()?.bindings(&snapshot).into_iter().filter_map(|binding|{
+            if binding.retired||!binding.role.is_delegatable(){return None}
+            let profile=registry.profiles.iter().find(|p|p.id==binding.profile_id&&p.enabled&&binding.role.allows_profile(p))?.clone();
+            Some(GroupRoleChoice{binding,profile,selected:false,allow_auth:false})
+        }).collect::<Vec<_>>();
+        let mut details=Vec::new();
+        if let Some(active)=status.as_ref(){if active.coordinator_epoch==epoch{
+            details=s.native_owner.group_reviewed_summary.as_ref().filter(|(e,_)|e==epoch).map(|(_,rows)|rows.clone()).unwrap_or_default();
+        }}
+        let selection=selection.clone();let epoch=epoch.to_owned();s.native_owner.group_status=status.clone();
+        owned_dialog::open(window,cx,DialogSpec::new(i18n::text("study.native.group-title"),680.,520.).min_size(440.,360.),
+            move|owner,_,_|GroupScopeDialog{owner,selection,epoch,rows,limit,parallel:limit,review:None,details,active:status,error:None,settled:false})?;
+        Ok(())
+    }
+    fn group_delegation_action(&self,cx:&mut Context<Self>)->Option<gpui::Stateful<Div>>{
+        let s=&self.scheduler_ui;let selection=NativeSelectionStamp::current(s,true)?;
+        let epoch=s.native_owner.group_epoch()?.to_owned();
+        let enabled=s.input_action_available();
+        let active=s.native_owner.group_status.as_ref().is_some_and(|g|g.coordinator_epoch==epoch);
+        let action=ds::chat_action("coordinator-group-delegation",if active{"shield"}else{"play"},
+            i18n::action(if active{"study.native.group-enabled"}else{"study.native.group-title"}),enabled);
+        Some(action.when(enabled,|d|d.on_click(cx.listener(move|this,_,window,cx|{
+            let result=this.open_group_delegation(&selection,&epoch,window,cx);this.report(result,cx);
+        }))))
     }
     fn open_native_launch(&mut self,expected:&NativeSelectionStamp,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let state=&mut self.scheduler_ui;expected.check(state)?;let main=expected.main;
@@ -460,6 +636,45 @@ impl AgentWindow{
         })).collect::<Vec<_>>();
         (!controls.is_empty()).then(||div().w_full().flex().items_center().justify_center().gap_2().children(controls))
     }
+    fn render_coordinator_checklist(&self,cx:&mut Context<Self>)->Option<Div>{
+        let s=&self.scheduler_ui;let selection=NativeSelectionStamp::current(s,true)?;
+        let main=s.native_owner.progress.as_ref()?;
+        if main.project_id!=selection.project||main.checklist.is_empty(){return None;}
+        let id=main.conversation_id.clone();let measure=self.study_column.clone();let weak=cx.weak_entity();
+        let mut items=main.checklist.values().collect::<Vec<_>>();
+        items.sort_by_key(|t|(t.created_ms,t.id.as_str()));
+        let current=items.iter().find(|t|t.status==TodoStatus::Running).or_else(||items.iter().find(|t|t.status==TodoStatus::Pending));
+        let label=current.map(|t|approval_visible(&t.title)).unwrap_or_else(||i18n::text(if items.iter().all(|t|t.status==TodoStatus::Done){"study.native.todos-complete"}else{"study.native.todos-ended"}).to_owned());
+        let trigger=Button::new("coordinator-todo-toggle").ghost().small().h(px(30.)).w_full()
+            .child(div().w_full().min_w_0().flex().items_center().gap_2()
+                .child(ds::icon("chevron-down",ds::MUTED,15.))
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(label))
+                .children(current.is_none().then(||ds::state_icon("check",if items.iter().all(|t|t.status==TodoStatus::Done){0x278757}else{ds::MUTED},14.))));
+        // The overlay uses the actual measured conversation column, not
+        // viewport width; expanding does not consume transcript/composer space.
+        Some(div().w_full().min_w_0().child(gpui_component::popover::Popover::new("coordinator-checklist-overlay").trigger(trigger)
+            .anchor(gpui::Corner::TopLeft).appearance(false).overlay_closable(true)
+            .content(move|_,window,pcx|{
+                let width=measure.width().min(CHAT_COLUMN_WIDTH);let height=(f32::from(window.viewport_size().height)-420.).clamp(48.,220.);
+                weak.update(pcx,|owner,_|{
+                    let progress=owner.scheduler_ui.native_owner.progress.as_ref().filter(|p|p.conversation_id==id&&p.project_id==selection.project&&selection.check(&owner.scheduler_ui).is_ok());
+                    let mut rows=progress.map(|p|p.checklist.values().collect::<Vec<_>>()).unwrap_or_default();rows.sort_by_key(|r|(r.created_ms,r.id.as_str()));
+                    div().id("coordinator-checklist-rows").w(px(width.max(0.))).max_h(px(height)).border_1().border_color(rgb(ds::LINE)).bg(rgb(ds::SURFACE)).rounded_lg().px_2().py_1().overflow_y_scroll().flex().flex_col()
+                        .children(rows.into_iter().map(|row|{
+                            let invalid=row.status==TodoStatus::Invalidated;
+                            let (color,key)=match row.status{TodoStatus::Pending=>(0xC99524,"study.task.pending"),TodoStatus::Running=>(ds::MUTED,"study.task.running"),TodoStatus::Done=>(0x278757,"study.task.succeeded"),TodoStatus::Invalidated=>(ds::MUTED,"study.task.invalidated")};
+                            let timing=[(row.started_ms,"study.task.started-at"),(row.ended_ms,"study.task.ended-at"),(row.invalidated_ms,"study.task.invalidated-at")].into_iter().filter_map(|(value,key)|value.and_then(|ms|chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(ms).ok()?)).map(|d|format!("{} {}",i18n::text(key),d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S")))).collect::<Vec<_>>();
+                            div().w_full().min_w_0().flex().flex_col().gap_1().py_1()
+                                .child(div().flex().items_center().gap_2().child(ds::state_icon(if row.status==TodoStatus::Done{"check"}else{"clock"},color,14.))
+                                    .child(div().flex_1().min_w_0().text_sm().when(invalid,|d|d.line_through().text_color(rgb(ds::MUTED))).child(approval_visible(&row.title)))
+                                    .child(div().text_xs().text_color(rgb(color)).child(i18n::compact(key))))
+                                // Exact start/end from journal; no estimated
+                                // work time or fabricated invalidation reason.
+                                .children((!timing.is_empty()).then(||muted(timing.join(" · "))))
+                        }))
+                }).unwrap_or_else(|_|div().id("coordinator-checklist-unavailable"))
+            })))
+    }
     pub(super) fn render_native_coordinator(&self,window:&Window,cx:&mut Context<Self>)->Div{
         let ui=&self.scheduler_ui.native_owner;
         let title=ui.main_title().unwrap_or_else(||i18n::text("study.agent.coordinator").to_string());
@@ -471,7 +686,8 @@ impl AgentWindow{
         let live=ui.main_live.as_ref().filter(|(epoch,turn,text)|follow&&!text.is_empty()&&ui.main.as_ref().is_some_and(|v|&v.epoch==epoch&&v.active_turn==Some(*turn))&&!ui.history.iter().any(|h|&h.session_epoch==epoch&&h.turn==*turn&&h.origin==HistoryOrigin::Assistant));
         div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().items_center()
             .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex().items_center().gap_2().py_2()
-                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().text_sm().child(title)))
+                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)))
+            .children(self.render_coordinator_checklist(cx))
             .children(ui.progress.as_ref().and_then(|p|p.summary.as_ref()).map(|v|div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).text_sm().text_color(rgb(ds::MUTED)).child(approval_visible(&v.value))))
             .child(div().id("native-coordinator-transcript").w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()
                 .children(self.main_history_controls(cx))

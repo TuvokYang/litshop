@@ -172,6 +172,7 @@ pub struct MainCoordinatorSession{
     project:StudyProject,snapshot:ProjectSnapshot,binding:StudyAgentBinding,registry:PathBuf,profile:AgentProfile,
     id:String,receiver:mpsc::Receiver<Request>,live:Arc<AtomicBool>,
     actor:Option<CoordinatorActor>,closing:bool,finished:bool,
+    connection_failure:Option<litshop_plugins::acp::AcpConnectFailure>,
     candidate_pool:Option<RoleCandidatePool>,
 }
 impl MainCoordinatorSession{
@@ -211,7 +212,7 @@ impl MainCoordinatorSession{
         let (id,launch)=AgentRegistry::with_reviewed_profiles(&registry,std::slice::from_ref(&profile),||{
             store.reserve_main_coordinator(&project,review,true,&||live.load(Ordering::Acquire))
         })?;
-        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,candidate_pool:None};
+        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None};
         let choices=this.profile.config_choices.iter().map(|c|c.acp()).collect();
         if let Err(e)=sessions.open_new_with_setup(id,launch,choices,setup,true,|_|None){
             this.live.store(false,Ordering::Release);this.closing=true;
@@ -232,6 +233,8 @@ impl MainCoordinatorSession{
     pub fn id(&self)->&str{&self.id}
     pub fn status(&self,sessions:&SessionManager)->Option<SessionStatus>{sessions.status(&self.id)}
     pub fn finished(&self)->bool{self.finished}
+    pub(crate) fn closing(&self)->bool{self.closing}
+    pub(crate) fn connection_failure(&self)->Option<litshop_plugins::acp::AcpConnectFailure>{self.connection_failure}
     /// Current native actor proof for terminal-task reclaim. A durable
     /// RecordedActive row alone is not proof the process is alive.
     pub(crate) fn live_reclaim_actor(&self,sessions:&SessionManager)->Result<CoordinatorActor>{
@@ -252,10 +255,16 @@ impl MainCoordinatorSession{
         ensure!(approved&&self.actor.is_some()&&!self.closing&&!self.finished&&self.current(),"Coordinator not ready or owner send not reviewed");
         sessions.send(&self.id,text,true)
     }
-    pub fn close(&mut self,sessions:&SessionManager)->Result<()>{
+    /// Scheduler host shutdown: revoke control mailbox authority without
+    /// depending on a mutable ACP status lock. Its owning SessionManager
+    /// separately cancels and joins every actual worker.
+    pub(crate) fn revoke_for_host_shutdown(&mut self){
         self.live.store(false,Ordering::Release);self.closing=true;
+    }
+    pub fn close(&mut self,sessions:&SessionManager)->Result<()>{
+        self.revoke_for_host_shutdown();
         if self.finished{return Ok(())}
-        sessions.close(&self.id)
+        sessions.request_owned_worker_close(&self.id)
     }
     /// Called by the sole scheduler actor. Does not open a writer or block on
     /// owner interaction. A native callback waits for this actual commit.
@@ -264,6 +273,7 @@ impl MainCoordinatorSession{
         ensure!(store.root()==self.project.root().join("schedule"),"Coordinator poll supplied wrong sole writer");
         if !self.closing&&!self.current(){self.close(sessions)?;}
         let status=sessions.status(&self.id).context("Coordinator actor disappeared before reap")?;
+        if let Some(failure)=status.connection_failure{self.connection_failure=Some(failure);}
         if matches!(status.phase,SessionPhase::Failed|SessionPhase::Closed){self.live.store(false,Ordering::Release);self.closing=true;}
         if self.closing{
             while let Ok(req)=self.receiver.try_recv(){let _=req.reply.try_send(Err(native_research_denied()));}

@@ -22,6 +22,7 @@ pub mod task_manual_session;
 pub mod native_research_owner;
 pub mod delegated_run_policy;
 pub mod literature_verifier_port;
+pub mod resident_associations;
 pub mod study_runner;
 pub mod environment_sources;
 pub mod python_environment;

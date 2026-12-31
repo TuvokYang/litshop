@@ -544,6 +544,20 @@ fn rename_new(_: &Path,_:&Path)->Result<()>{bail!("atomic no-replace research pu
 mod tests{
     use super::*;
     #[test]
+    fn refuse_incomplete_archive_before_touching_manual_or_graph_history()->Result<()>{
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let library_root=temp.path().join("library");let library=Library::open(&library_root)?;
+        let project=StudyProject::create(&temp.path().join("studies"),&library_root,"Archive", "Evidence")?;
+        let target=temp.path().join("incomplete.research");
+        for name in ["task-manual-chats.sqlite3","prompt-graphs.sqlite3"]{
+            let file=project.root().join(name);fs::write(&file,b"retained history witness")?;
+            assert!(export_research(&library,&project,&target,&||true).is_err());
+            assert!(!target.exists());assert_eq!(fs::read(&file)?,b"retained history witness");
+            fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+    #[test]
     fn old_research_archive_tmp_is_verified_then_discarded()->Result<()>{
         let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
         let source=temp.path().join("old.research");

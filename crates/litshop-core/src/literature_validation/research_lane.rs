@@ -44,6 +44,19 @@ fn release_batch(db:&mut Connection,a:&ResearchValidationActor,lease:&str,failed
         tx.execute("UPDATE research_validation_actors SET lease=NULL,until_ms=NULL WHERE project=?1 AND lease=?2",params![a.project_id,lease])?;
     }tx.commit()?;Ok(())
 }
+/// Durable local association work notification, independent of a live
+/// Verifier. Only a trusted research-domain caller may supply exact attached
+/// keys. This records pending work; it neither grants disclosure nor claims a
+/// provider turn. A later renewed actor receives only its approved keys.
+pub fn enqueue_research_validation(root:&Path,project:&str,keys:&[ValidationKey],current:&dyn Fn()->bool)->Result<usize>{
+    validate_id(project)?;ensure!(keys.len()<=MAX_ITEMS&&current(),"Association scope unavailable");
+    let root=LibraryReader::open(root)?.root().to_owned();let mut db=open_db(&root,true)?;
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;let t=now();let mut seen=BTreeSet::new();let mut inserted=0;
+    for k in keys{validate_id(&k.unit_id)?;ensure!(k.revision>0&&digest(&k.manifest_sha256)&&seen.insert(&k.unit_id),"Invalid association validation key");
+        ensure!(current(),"Association scope changed");if !current_key(&root,k){continue;}
+        inserted+=tx.execute("INSERT OR IGNORE INTO research_validation_jobs(project,unit,revision,sha,state,due_ms,updated_ms) VALUES(?1,?2,?3,?4,'pending',?5,?5)",params![project,k.unit_id,k.revision,k.manifest_sha256,t])?;}
+    ensure!(current(),"Association scope changed");tx.commit()?;Ok(inserted)
+}
 /// Trusted host port. Call only after an exact Coordinator/Verifier attempt
 /// check and explicit owner-approved disclosure/route review. `current`
 /// must revalidate that admission throughout; this core cannot grant it.

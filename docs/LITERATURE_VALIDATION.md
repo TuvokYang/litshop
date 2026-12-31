@@ -123,3 +123,42 @@ invalidate the old reviewed actor; the user must re-review the same task's
 scope/new epoch rather than silently transferring authority or creating a new
 per-literature task. A future independent reference revision can refine this
 boundary without weakening workspace or role revocation.
+
+### Association revision and same-task renewal
+
+`ResidentAssociationLease` freezes and hashes the selected **reference IDs +
+unit UUID/revision/manifest digest**, independently of unrelated project
+metadata. Revocation and exact project/root/current referenced bytes are
+checked before disclosure. The existing global project authority generation
+still fences live roles/workspaces/ACP sessions: association edits in this
+version do not silently mutate that authority. On successful link,
+refresh/replace, detach/missing transitions and reviewed reference edit,
+`StudyProject` posts a nonblocking bounded event to one local association
+worker; it reconciles current retained associations into durable pending rows
+with no actual provider, external network, or new task. The project manifest
+is the recovery source if hints overflow or the process exits; the reviewed
+lease reconciles again at the next pump. Superseded/detached work is not sent.
+
+The Coordinator journal now records the original resident assignment and
+later owner-approved scope renewal of the **same Task ID**, retaining its
+immutable original delegation. To advance across the current strict project
+generation boundary, stop/reap old actor, activate the current exact main
+Coordinator, review new `ResidentAssociationLease`, then explicitly approve
+renewal. The journal atomically records that scope and retries the same task
+when terminal. The next launch is independently reviewed; previously
+validated exact revisions are not replayed. A second resident Task ID,
+unsigned/stale renewal, different association hash or live old attempt is
+refused. This is the safe migration path until independently versioned
+project authority/association state can support in-session scope changes.
+
+The production native owner runtime now exposes inert review + start of the
+resident driver on the actual `StudyRunner`, which automatically ticks the
+pump against its real main Coordinator and scheduled Verifier managers.
+Official source lookups are explicit `NeedSources` events for a bounded,
+separately authorized host connector, with one matching `sources_ready`
+callback and a recoverable pending-offer view. No provider call is made until
+scope and route are approved, sources supplied (empty is unavailable), and
+the existing verifier is Ready. Route/scope revocation fences and cancels its
+actor; ordinary validation pause/expiration cannot publish stale reports.
+The native UI/source connector must still select the mode and bind its owner
+review; no arbitrary external or unlinked documentation is sent.

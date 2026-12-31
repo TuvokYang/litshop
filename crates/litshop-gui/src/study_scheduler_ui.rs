@@ -1479,7 +1479,10 @@ impl AgentWindow {
                 .child(ds::icon(icon,ds::MUTED,22.))
                 .child(div().flex_1().min_w_0().text_sm().truncate().child(title.clone()))
                 .child(muted(direction)).child(muted(status));
-            let row=div().id(SharedString::from(format!("task-handoff-{}",entry.id))).w_full().min_w_0().rounded_lg().border_1().border_color(rgb(ds::LINE)).px_3().py_2().flex().flex_col().gap_1()
+            let wide=entry.submission.summary.chars().count()>72||!detail.is_empty()||entry.submission.verification.is_some();
+            let column=self.study_column.width();let narrow=column>0.&&column<=560.;
+            let fraction=match (wide,narrow){(true,true)=>0.90,(true,false)=>0.70,(false,true)=>0.70,(false,false)=>0.40};
+            let row=div().id(SharedString::from(format!("task-handoff-{}",entry.id))).w_full().max_w(gpui::relative(fraction)).min_w_0().rounded_lg().border_1().border_color(rgb(ds::LINE)).px_3().py_2().flex().flex_col().gap_1()
                 .child(title_row)
                 .children(target.is_none().then(||muted(i18n::text("study.handoff.historical"))))
                 .child(div().text_sm().whitespace_normal().child(approval_visible(&entry.submission.summary)))
@@ -2715,6 +2718,25 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn handoff_navigation_never_substitutes_a_retry_or_new_epoch(){
+        use litshop_research::study_scheduler::{HandoffApiClaim,HandoffApiRecipient,HandoffKind,HandoffRecord,HandoffSubmission,TaskTimeline};
+        let endpoint=HandoffEndpoint::Task{task_id:"target".into(),revision:2,attempt_id:None};
+        let mut task=StudyTask{id:"target".into(),title:"Target".into(),prompt:"".into(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,revision:2,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None,prompt_config:None};
+        let mut timeline=TaskTimeline::default();
+        let mut record=HandoffRecord{id:"handoff".into(),project_id:"project".into(),project_generation:1,submission:HandoffSubmission{idempotency_key:"origin".into(),source:HandoffEndpoint::Task{task_id:"source".into(),revision:5,attempt_id:Some("source-run".into())},target:endpoint.clone(),kind:HandoffKind::Result,summary:"Evidence".into(),references:vec![],artifacts:vec![],remaining_todo_ids:vec![],verification:None},sequence:9,revision:9,created_ms:1,updated_ms:1,attempts:0,state:HandoffState::Queued};
+        assert!(handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
+        task.revision=3;assert!(!handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
+        let claim=HandoffApiClaim{claim_id:"claim".into(),request_id:"request".into(),event_id:"handoff".into(),payload_sha256:"x".into(),batch_sha256:"y".into(),recipient:HandoffApiRecipient{task_id:"target".into(),pending_revision:2,task_revision:3,attempt_id:"target-run".into(),session_epoch:"epoch".into()}};
+        record.state=HandoffState::ApiAdmitted{claim,turn:1};
+        task.status=TaskStatus::Running;task.active_run=Some("target-run".into());timeline.last_run=Some("target-run".into());
+        assert!(handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
+        task.revision=8;timeline.last_run=Some("target-retry".into());task.active_run=Some("target-retry".into());
+        assert!(!handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
+        let old=HandoffEndpoint::Task{task_id:"target".into(),revision:3,attempt_id:Some("target-run".into())};
+        assert!(!handoff_task_current(&old,&record,&task,Some(&timeline)));
+    }
+
     use super::*;
     #[test]
     fn semantic_attempt_summary_keeps_actual_scope_without_raw_schema() {
