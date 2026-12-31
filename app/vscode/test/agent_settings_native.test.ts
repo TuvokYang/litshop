@@ -38,13 +38,13 @@ assert.equal(s.capabilities.editRoles,true);assert.equal(s.capabilities.editReso
   bridge.dispose();assert.equal(await bridge.receive(intent(snapshot(),cmd,'request-3')),false);
  }finally{await client?.dispose();await rm(f.dir,{recursive:true,force:true})}
 });
-test('native reader role edits keep independent exact profile revision and research roles', {skip:process.platform==='win32'},async()=>{
+test('native reader and researcher role edits keep independent exact profile revisions', {skip:process.platform==='win32'},async()=>{
  const f=await synthetic('normal');let client:NativeAgentSettingsClient|undefined;
  try{
   const seen:string[]=[];
   client=await NativeAgentSettingsClient.connect(await canonicalAgentSettingsLaunch(f,f.configRoot,true),{confirm:async r=>{assert.equal(r.previous,true);assert.equal(r.enabled,false);seen.push(r.role);return true}});
   const rows=await client.list(),initial=settingsProjection(rows,rows.settingsSession,true,1,'zh-CN').profiles![0];
-  assert.deepEqual(initial.roles,['coordinator','executor','verifier','writer','reviewer','translator','assistant']);
+  assert.deepEqual(initial.roles,['coordinator','executor','verifier','writer','reviewer','translator','assistant','researcher']);
   const changed=await client.changeRole(rows,'synthetic',1,'translator',false);
   assert.equal(changed.applied,true);assert.equal(changed.snapshot!.profiles[0].revision,2n);
   const second=await client.list(),after=settingsProjection(second,second.settingsSession,true,2,'zh-CN').profiles![0];
@@ -52,8 +52,12 @@ test('native reader role edits keep independent exact profile revision and resea
   await assert.rejects(client.changeRole(second,'synthetic',1,'assistant',false));
   const result=await client.changeRole(second,'synthetic',2,'assistant',false);
   assert.equal(result.applied,true);
-  const final=await client.list(),profile=settingsProjection(final,final.settingsSession,true,3,'zh-CN').profiles![0];
-  assert.deepEqual(profile.roles,['coordinator','executor','verifier','writer','reviewer']);assert.deepEqual(seen,['translator','assistant']);
+  const held=await client.list(),profile=settingsProjection(held,held.settingsSession,true,3,'zh-CN').profiles![0];
+  assert.deepEqual(profile.roles,['coordinator','executor','verifier','writer','reviewer','researcher']);
+  await assert.rejects(client.changeRole(held,'synthetic',2,'researcher',false));
+  assert.equal((await client.changeRole(held,'synthetic',3,'researcher',false)).applied,true);
+  const final=await client.list(),finalProfile=settingsProjection(final,final.settingsSession,true,4,'zh-CN').profiles![0];
+  assert.deepEqual(finalProfile.roles,['coordinator','executor','verifier','writer','reviewer']);assert.deepEqual(seen,['translator','assistant','researcher']);
  }finally{await client?.dispose();await rm(f.dir,{recursive:true,force:true})}
 });
 test('ordinary connection rejects owner capability and forged native reverse role never asks or approves', {skip:process.platform==='win32'},async()=>{

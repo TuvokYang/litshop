@@ -10110,6 +10110,7 @@
     "compact": "Executor"
   },
   "study.agent.verifier": {"compact": "Verify", "full": "Verifier"},
+  "study.agent.researcher": {"compact": "Research", "full": "Researcher"},
   "study.agent.reviewer": {
     "full": "Reviewer",
     "compact": "Reviewer"

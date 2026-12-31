@@ -118,8 +118,8 @@ const metaRunning=create(ResearchTaskProjectionSchema,{
 });
 const metaSnapshot=(row:typeof metaPending,selected=false)=>projectSnapshot(metaHeader,{rows:[row],total:1},{rows:[],total:0},selected?row:undefined);
 const metaMessage=(snapshot:ResearchSnapshot)=>({version:1,type:'research.snapshot',snapshot});
-test('exact role projection: pending assignment is not an actual attempt, five roles and uint64 preserved',()=>{
-  for(const [role,display] of [[ResearchRole.COORDINATOR,'coordinator'],[ResearchRole.EXECUTOR,'executor'],[ResearchRole.REVIEWER,'reviewer'],[ResearchRole.VERIFIER,'verifier'],[ResearchRole.WRITER,'writer']] as const){
+test('exact role projection: pending assignment is not an actual attempt, six roles and uint64 preserved',()=>{
+  for(const [role,display] of [[ResearchRole.COORDINATOR,'coordinator'],[ResearchRole.EXECUTOR,'executor'],[ResearchRole.REVIEWER,'reviewer'],[ResearchRole.VERIFIER,'verifier'],[ResearchRole.WRITER,'writer'],[ResearchRole.RESEARCHER,'researcher']] as const){
     const row=create(ResearchTaskProjectionSchema,{...metaPending,assignedRole:{...metaPending.assignedRole!,role}});
     const snapshot=metaSnapshot(row);
     const view=snapshot.progress!.tasks![0];
@@ -138,7 +138,9 @@ test('exact role projection: pending assignment is not an actual attempt, five r
     {...metaPending.assignedRole!,projectGeneration:metaGeneration-1n},
     {...metaPending.assignedRole!,bindingRevision:3n},
     {...metaPending.assignedRole!,profileRevision:2n},
-    {...metaPending.assignedRole!,role:ResearchRole.UNSPECIFIED}
+    {...metaPending.assignedRole!,role:ResearchRole.UNSPECIFIED},
+    {...metaPending.assignedRole!,role:ResearchRole.CUSTOM},
+    {...metaPending.assignedRole!,role:999 as ResearchRole}
   ]){
     assert.equal(metaSnapshot(create(ResearchTaskProjectionSchema,{...metaPending,assignedRole:a})).progress!.tasks![0].assignedRole,undefined);
   }

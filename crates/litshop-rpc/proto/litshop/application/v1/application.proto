@@ -414,7 +414,8 @@ enum ResearchRole {
   RESEARCH_ROLE_VERIFIER = 3;
   RESEARCH_ROLE_WRITER = 4;
   RESEARCH_ROLE_REVIEWER = 5;
-  RESEARCH_ROLE_CUSTOM = 6;
+  RESEARCH_ROLE_CUSTOM = 6; // retained legacy wire identity
+  RESEARCH_ROLE_RESEARCHER = 7;
 }
 message ResearchRoleBinding { string id = 1; uint64 revision = 2; }
 message ResearchAgentChoice {
@@ -976,6 +977,7 @@ enum AgentSettingsRole {
   AGENT_SETTINGS_ROLE_REVIEWER = 5;
   AGENT_SETTINGS_ROLE_TRANSLATOR = 6;
   AGENT_SETTINGS_ROLE_ASSISTANT = 7;
+  AGENT_SETTINGS_ROLE_RESEARCHER = 8;
 }
 enum AgentSettingsApprovalMode {
   AGENT_SETTINGS_APPROVAL_MODE_UNSPECIFIED = 0;

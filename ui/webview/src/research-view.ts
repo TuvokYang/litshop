@@ -9,7 +9,7 @@ const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string):HTML
   const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;
 };
 const button=(text:string,cls='ghost',action?:()=>void)=>{const b=el('button',cls,text);b.type='button';if(action)b.onclick=action;return b};
-const roleNames:Record<Role,string>={coordinator:'协调',executor:'执行',verifier:'验证',writer:'写作',reviewer:'审查'};
+const roleNames:Record<Role,string>={coordinator:'协调',executor:'执行',verifier:'验证',writer:'写作',reviewer:'审查',researcher:'研究器'};
 const operations={read:'读取',edit:'编辑',delete:'删除',execute:'执行',external:'外部连接',network:'联网'} as const;
 const modeLabels={manual:'手动',scoped_auto:'自动授权',reviewer:'审查'} as const;
 const stateLabels={pending:'等待',running:'进行中',done:'完成',invalidated:'失效',failed:'失败'} as const;

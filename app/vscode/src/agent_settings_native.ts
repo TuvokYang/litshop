@@ -22,7 +22,7 @@ export async function canonicalAgentSettingsLaunch(scope:Scope,configRoot:string
 function demand(ok:unknown,message:string):asserts ok{if(!ok)throw new RpcProblem(message)}
 const uuid=(s:string)=>/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(s);
 const safe=(s:string,cap:number)=>s.trim().length>0&&s.length<=cap&&!/[\u0000-\u001f\u007f]/.test(s);
-const roleWire:Record<AgentRole,AgentSettingsRole>={coordinator:AgentSettingsRole.COORDINATOR,executor:AgentSettingsRole.EXECUTOR,verifier:AgentSettingsRole.VERIFIER,writer:AgentSettingsRole.WRITER,reviewer:AgentSettingsRole.REVIEWER,translator:AgentSettingsRole.TRANSLATOR,assistant:AgentSettingsRole.ASSISTANT};
+const roleWire:Record<AgentRole,AgentSettingsRole>={coordinator:AgentSettingsRole.COORDINATOR,executor:AgentSettingsRole.EXECUTOR,verifier:AgentSettingsRole.VERIFIER,writer:AgentSettingsRole.WRITER,reviewer:AgentSettingsRole.REVIEWER,translator:AgentSettingsRole.TRANSLATOR,assistant:AgentSettingsRole.ASSISTANT,researcher:AgentSettingsRole.RESEARCHER};
 const roleFromWire=(role:AgentSettingsRole)=>Object.entries(roleWire).find(([,v])=>v===role)?.[0] as AgentRole|undefined;
 const modeFromWire=(v:AgentSettingsApprovalMode):PolicyMode|undefined=>v===AgentSettingsApprovalMode.MANUAL?'manual':v===AgentSettingsApprovalMode.SCOPED_AUTO?'scoped_auto':v===AgentSettingsApprovalMode.REVIEWER?'reviewer':undefined;
 const transportFromWire=(v:AgentSettingsTransport)=>v===AgentSettingsTransport.NATIVE?'native':v===AgentSettingsTransport.XML?'xml':v===AgentSettingsTransport.BOTH?'both':undefined;
@@ -58,7 +58,7 @@ export function settingsProjection(value:AgentSettingsProfiles,session:string,ca
   demand(value.settingsSession===session&&uuid(session)&&uuid(value.viewId)&&value.roleReviewAvailable===canReview&&value.profiles.length<=64&&Number.isSafeInteger(revision)&&revision>0,'Invalid native settings scope');
   const ids=new Set<string>(),profiles:AgentProfileRow[]=[];
   for(const p of value.profiles){
-    demand(/^[A-Za-z0-9_-]{1,64}$/.test(p.id)&&!ids.has(p.id)&&p.revision>0n&&p.revision<=BigInt(Number.MAX_SAFE_INTEGER)&&safe(p.name,256)&&p.roles.length<=7&&new Set(p.roles).size===p.roles.length&&p.roles.every(r=>roleFromWire(r)),'Invalid actual agent profile');
+    demand(/^[A-Za-z0-9_-]{1,64}$/.test(p.id)&&!ids.has(p.id)&&p.revision>0n&&p.revision<=BigInt(Number.MAX_SAFE_INTEGER)&&safe(p.name,256)&&p.roles.length<=8&&new Set(p.roles).size===p.roles.length&&p.roles.every(r=>roleFromWire(r)),'Invalid actual agent profile');
     ids.add(p.id);
     const transport=transportFromWire(p.transport),edit=modeFromWire(p.edit),del=modeFromWire(p.delete),execute=modeFromWire(p.execute),external=modeFromWire(p.external);
     demand(transport&&edit&&del&&execute&&external&&Number.isSafeInteger(p.toolCount)&&p.toolCount>=0&&p.toolCount<=64&&(p.contextBudget===undefined||Number.isSafeInteger(p.contextBudget)&&p.contextBudget>0)&&(p.declaredProvider===undefined||['codex','antigravity','gemini','opencode'].includes(p.declaredProvider)),'Invalid actual agent settings');

@@ -180,7 +180,7 @@ impl Projection {
                 agent.validate()?;
                 ensure!(target_role.project_id==source.actor.project_id&&target_role.project_generation==source.actor.project_generation
                     &&agent.binding.as_ref()==Some(&(target_role.binding_id.clone(),target_role.binding_revision))
-                    &&matches!(target_role.role,StudyAgentRole::Executor|StudyAgentRole::Verifier|StudyAgentRole::Reviewer|StudyAgentRole::Writer)
+                    &&target_role.role.is_delegatable()
                     &&nonblank(&target_role.name,128),"Invalid child role provenance");
                 // Same canonical pending-task insertion and dependency checks.
                 self.apply(seq,&Action::Add{id:id.clone(),spec:spec.clone()},current)?;
@@ -316,7 +316,7 @@ impl StudyStore {
     pub fn delegate_main_task(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,expected:u64,source:CoordinatorControl,
         spec:TaskSpec,binding:&StudyAgentBinding,profile:&AgentProfile,guard:&dyn Fn()->bool)->Result<String>{
         check_scope(project,snapshot,&source.actor)?;
-        ensure!(matches!(binding.role,StudyAgentRole::Executor|StudyAgentRole::Verifier|StudyAgentRole::Reviewer|StudyAgentRole::Writer)
+        ensure!(binding.role.is_delegatable()
             &&!binding.retired&&project.role_routing()?.find(snapshot,&binding.id)==Some(binding)&&binding.profile_id==profile.id&&profile.enabled&&binding.role.allows_profile(profile),"Invalid child role/profile");
         profile.validate()?;
         let id=new_id();let agent=TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,binding:Some((binding.id.clone(),binding.revision))};

@@ -119,8 +119,8 @@ fn valid_agent_settings_view(view:&AgentSettingsProfiles,session:&str,can_review
             &&r.id.starts_with(&format!("builtin/{}/",r.module))&&safe(&r.id,128)
             &&r.id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'-'|b'/'))&&resources.insert(&r.id))
         &&view.profiles.iter().all(|p|safe(&p.id,64)&&p.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
-            &&ids.insert(&p.id)&&p.revision>0&&safe(&p.name,256)&&p.roles.len()<=7
-            &&p.roles.iter().all(|r|matches!(AgentSettingsRole::try_from(*r),Ok(AgentSettingsRole::Coordinator|AgentSettingsRole::Executor|AgentSettingsRole::Verifier|AgentSettingsRole::Writer|AgentSettingsRole::Reviewer|AgentSettingsRole::Translator|AgentSettingsRole::Assistant)))
+            &&ids.insert(&p.id)&&p.revision>0&&safe(&p.name,256)&&p.roles.len()<=8
+            &&p.roles.iter().all(|r|matches!(AgentSettingsRole::try_from(*r),Ok(AgentSettingsRole::Coordinator|AgentSettingsRole::Executor|AgentSettingsRole::Verifier|AgentSettingsRole::Writer|AgentSettingsRole::Reviewer|AgentSettingsRole::Translator|AgentSettingsRole::Assistant|AgentSettingsRole::Researcher)))
             &&p.roles.iter().collect::<BTreeSet<_>>().len()==p.roles.len()
             &&p.declared_provider.as_ref().is_none_or(|v|safe(v,64))
             &&p.context_budget.is_none_or(|n|n>0)
@@ -418,10 +418,15 @@ impl Client {
             scope:Some(scope.clone()),selection:Some(selection.clone()),cursor,limit}))?;
         let Reply::ResearchProgressPage(v)=reply else{return self.unexpected()};
         use research_progress_page::Rows;use research_progress_selection::Kind;
+        // Explicit known role numbers only. Custom is legacy wire6, never
+        // a new selectable/delegatable role; an unknown number must not
+        // be silently presented as a generic Researcher.
+        let known_role=|value:i32|ResearchRole::try_from(value).is_ok_and(|r|r!=ResearchRole::Unspecified);
+        let agent_role=|a:&ResearchAgentReceipt|a.role.as_ref().is_none_or(|r|known_role(r.role));
         let n=match (selection.kind.as_ref(),v.rows.as_ref()){
-            (Some(Kind::Tasks(_)),Some(Rows::Tasks(r)))=>r.rows.len(),
+            (Some(Kind::Tasks(_)),Some(Rows::Tasks(r))) if r.rows.iter().all(|t|t.assigned_role.as_ref().is_none_or(|a|known_role(a.role))&&t.actual_attempt_agent.as_ref().is_none_or(agent_role))=>r.rows.len(),
             (Some(Kind::Todos(_)),Some(Rows::Todos(r)))=>r.rows.len(),
-            (Some(Kind::Attempts(_)),Some(Rows::Attempts(r)))=>r.rows.len(),
+            (Some(Kind::Attempts(_)),Some(Rows::Attempts(r))) if r.rows.iter().all(|t|t.actual_agent.as_ref().is_none_or(agent_role))=>r.rows.len(),
             _=>return self.unexpected(),
         };
         let end=offset.checked_add(n as u32);
@@ -489,7 +494,7 @@ impl Client {
         let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|!u.is_nil()&&u.to_string()==s);
         let role=|r:&ResearchRoleReceipt,coordinator:bool|r.project_id==scope.project_id&&r.project_generation>0&&r.project_generation<=scope.project_generation
             &&id(&r.binding_id)&&r.binding_revision>0&&!r.name.trim().is_empty()&&r.name.len()<=128
-            &&if coordinator{r.role==ResearchRole::Coordinator as i32}else{[ResearchRole::Executor,ResearchRole::Verifier,ResearchRole::Reviewer,ResearchRole::Writer].iter().any(|k|*k as i32==r.role)};
+            &&if coordinator{r.role==ResearchRole::Coordinator as i32}else{[ResearchRole::Executor,ResearchRole::Verifier,ResearchRole::Reviewer,ResearchRole::Writer,ResearchRole::Researcher].iter().any(|k|*k as i32==r.role)};
         let profile=|s:&str|!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_');
         let text=|t:&CoordinatorRecordedText,max:usize,revision:u64|!t.value.is_empty()&&t.value.trim()==t.value&&t.value.chars().count()<=max
             &&!t.value.chars().any(char::is_control)&&t.sequence>0&&t.sequence<=revision&&t.committed_ms>0

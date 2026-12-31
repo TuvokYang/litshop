@@ -10110,6 +10110,7 @@
     "compact": "执行"
   },
   "study.agent.verifier": {"compact": "验证", "full": "验证器"},
+  "study.agent.researcher": {"compact": "研究", "full": "研究器"},
   "study.agent.reviewer": {
     "full": "审查代理",
     "compact": "审查"

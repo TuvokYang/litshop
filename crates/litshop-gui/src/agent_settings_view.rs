@@ -44,6 +44,7 @@ fn profile_role_key(role:AgentRoleKind)->&'static str{
         AgentRoleKind::Reviewer=>"study.agent.reviewer",
         AgentRoleKind::Translator=>"agent.role.translator",
         AgentRoleKind::Assistant=>"agent.role.assistant",
+        AgentRoleKind::Researcher=>"study.agent.researcher",
     }
 }
 fn role_label(role:AgentRoleKind)->&'static str{i18n::compact(profile_role_key(role))}

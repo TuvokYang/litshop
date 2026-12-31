@@ -9,7 +9,8 @@ const labels={
 } as const;
 const templateNames={ 'zh-CN':{none:'无',deep_read:'精读',review:'综述',evidence:'证据',methods:'方法',gaps:'研究缺口',verify:'验证',synthesis:'综合',reproduce:'复现'},'en-US':{none:'None',deep_read:'Deep read',review:'Review',evidence:'Evidence',methods:'Methods',gaps:'Research gaps',verify:'Verify',synthesis:'Synthesis',reproduce:'Reproduce'}} as const;
 const networkNames={'zh-CN':{direct:'直连',system:'系统',explicit:'指定',profile:'模型配置',agent_default:'Agent 默认',application_default:'应用默认',default:'默认'},'en-US':{direct:'Direct',system:'System',explicit:'Explicit',profile:'Profile',agent_default:'Agent default',application_default:'Application default',default:'Default'}} as const;
-const roleNames:Record<Lang,Record<AgentRole,string>>={'zh-CN':{coordinator:'协调',executor:'执行',verifier:'验证',writer:'写作',reviewer:'审查',translator:'翻译',assistant:'助手'},'en-US':{coordinator:'Coordinator',executor:'Executor',verifier:'Verifier',writer:'Writer',reviewer:'Reviewer',translator:'Translator',assistant:'Assistant'}};
+const roleNames:Record<Lang,Record<AgentRole,string>>={'zh-CN':{coordinator:'协调',executor:'执行',verifier:'验证',writer:'写作',reviewer:'审查',translator:'翻译',assistant:'助手',researcher:'研究'},'en-US':{coordinator:'Coordinator',executor:'Executor',verifier:'Verifier',writer:'Writer',reviewer:'Reviewer',translator:'Translator',assistant:'Assistant',researcher:'Researcher'}};
+const fullRoleName=(lang:Lang,role:AgentRole)=>lang==='zh-CN'&&role==='researcher'?'研究器':roleNames[lang][role];
 const operationNames:Record<Lang,Record<PolicyOperation,string>>={'zh-CN':{read:'读取',edit:'写入',delete:'删除',execute:'执行',external:'外部',network:'联网'},'en-US':{read:'Read',edit:'Write',delete:'Delete',execute:'Run',external:'External',network:'Network'}};
 const modeNames:Record<Lang,Record<PolicyMode,string>>={'zh-CN':{manual:'人工',scoped_auto:'范围内自动',reviewer:'审查器'},'en-US':{manual:'Manual',scoped_auto:'Scoped auto',reviewer:'Reviewer'}};
 function el<K extends keyof HTMLElementTagNameMap>(name:K,cls='',text?:string):HTMLElementTagNameMap[K]{const e=document.createElement(name);if(cls)e.className=cls;if(text!==undefined){e.textContent=text;if(/[A-Za-z0-9]/.test(text)&&/^[\x20-\x7e]+$/.test(text))e.classList.add('agent-settings-mono')}return e;}
@@ -170,7 +171,7 @@ export class AgentSettingsView {
           rows.push(metric(t.enabled,p.enabled?'✓':'—'));
           if(p.connection){const c=p.connection;rows.push(metric(t.installKind,c.kind==='managed'?t.managed:t.custom),metric(t.timeout,c.timeoutSeconds+' s'),metric(t.cwd,c.workingDirectory==='temporary'?t.temporary:t.configured),metric(t.env,String(c.environmentRefCount)),metric(t.persistentAuth,c.persistentAuth?'✓':'—'));}
           const roles=el('div','agent-settings-role-grid');
-          for(const r of agentRoles){const l=el('label','agent-settings-check',roleNames[lang][r]);l.prepend(checkbox(roleNames[lang][r],p.roles.includes(r),cap.editRoles&&!this.busy,()=>this.request({kind:'set_role',profileId:p.id,profileRevision:p.revision,role:r,enabled:!p.roles.includes(r)})));roles.append(l)}
+          for(const r of agentRoles){const name=fullRoleName(lang,r);const l=el('label','agent-settings-check',name);l.prepend(checkbox(name,p.roles.includes(r),cap.editRoles&&!this.busy,()=>this.request({kind:'set_role',profileId:p.id,profileRevision:p.revision,role:r,enabled:!p.roles.includes(r)})));roles.append(l)}
           rows.push(el('div','agent-setting-label',t.roles),roles);break;
         }
         case 'capabilities':
@@ -304,7 +305,7 @@ export class AgentSettingsView {
           this.search=input.value;const query=this.search.trim().toLocaleLowerCase(lang);
           let visible=0;
           for(const {profile,row} of entries){
-            const fields=[profile.name,profile.provider,profile.model,profile.thinking,...profile.roles.map(r=>roleNames[lang][r])];
+            const fields=[profile.name,profile.provider,profile.model,profile.thinking,...profile.roles.flatMap(r=>[roleNames[lang][r],fullRoleName(lang,r)])];
             row.hidden=!!query&&!fields.some(v=>v?.toLocaleLowerCase(lang).includes(query));if(!row.hidden)visible++;
           }
           empty.hidden=visible>0;empty.textContent=entries.length?t.noResults:t.unconfigured;
@@ -318,7 +319,7 @@ export class AgentSettingsView {
         // fixed/sticky footer or artificial spacer when a list is short.
         list.append(add);
       }
-      if(s?.roleBindings){const b=el('div','agent-binding-list');for(const r of s.roleBindings){const row=el('div','agent-binding-row');row.append(el('span','agent-role-tag',roleNames[lang][r.role]),el('span','',r.name));if(r.preferred)row.append(el('small','',t.preferred));if(!r.available)row.append(el('small','agent-settings-muted',t.unavailable));b.append(row)}list.append(section(t.roles,[b]))}
+      if(s?.roleBindings){const b=el('div','agent-binding-list');for(const r of s.roleBindings){const row=el('div','agent-binding-row');row.append(el('span','agent-role-tag',fullRoleName(lang,r.role)),el('span','',r.name));if(r.preferred)row.append(el('small','',t.preferred));if(!r.available)row.append(el('small','agent-settings-muted',t.unavailable));b.append(row)}list.append(section(t.roles,[b]))}
       if(s?.scope?.workspaceId)list.append(section(t.policy,[this.policy(s,lang)]));
     }else if(!s)list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
     else list.append(this.resources(s,lang,this.module));
