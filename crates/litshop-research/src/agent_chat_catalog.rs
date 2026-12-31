@@ -84,7 +84,7 @@ pub(crate) fn regular(path:&Path) -> Result<()> {
     Ok(())
 }
 pub struct ChatPresence { file: fs::File, id: String, db: PathBuf }
-pub struct ChatCatalog { db: Connection, path: PathBuf }
+pub struct ChatCatalog { db: Connection, path: PathBuf, writable:bool }
 impl ChatPresence {
     pub fn id(&self)->&str{&self.id}
     /// Revalidate the live owner-only lock and persisted scope without opening
@@ -117,6 +117,7 @@ impl ChatCatalog {
         Self::open(&root.join("research-chats.sqlite3"))
     }
     pub fn hold(&self,id:&str) -> Result<ChatPresence> {
+        ensure!(self.writable,"Read-only chat catalog");
         uuid(id)?;
         let path=self.path.with_extension(format!("chat-{id}.lock"));
         regular(&path)?;
@@ -169,7 +170,23 @@ impl ChatCatalog {
             }
         }
         tx.commit()?;
-        Ok(Self { db, path:fs::canonicalize(path)? })
+        Ok(Self { db, path:fs::canonicalize(path)?, writable:true })
+    }
+    /// Read-only owner inspection: no schema migration, directory creation
+    /// or lock publication. A legacy v1 catalog has no standalone chats.
+    pub fn open_readonly(path:&Path)->Result<Self>{
+        ensure!(path.is_absolute()&&path.parent().is_some_and(Path::is_dir),"Missing chat catalog directory");
+        regular(path)?;
+        for ext in ["-journal","-wal","-shm"]{
+            let mut side=path.as_os_str().to_os_string();side.push(ext);regular(Path::new(&side))?;
+        }
+        let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.busy_timeout(Duration::from_millis(350))?;
+        db.pragma_update(None,"trusted_schema","OFF")?;
+        let schema:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
+        let app:i64=db.pragma_query_value(None,"application_id",|r|r.get(0))?;
+        ensure!(matches!(schema,1|2)&&app==1280525123,"Unsupported chat catalog");
+        Ok(Self{db,path:fs::canonicalize(path)?,writable:false})
     }
     fn read(db:&Connection,id:&str)->Result<Option<ChatRecord>> {
         uuid(id)?;
@@ -210,7 +227,15 @@ impl ChatCatalog {
     pub fn insert_independent_in(&mut self,id:&str,b:&ChatBody,library:&Path)->Result<ChatRecord>{
         self.create_independent_at(id,b,&default_independent_chat_base()?,library)
     }
-    fn create_independent_at(&mut self,id:&str,b:&ChatBody,base:&Path,library:&Path)->Result<ChatRecord>{
+    /// Explicit owner-approved host location override. No RPC/model-provided
+    /// path is accepted by the dispatcher; the host must supply its previously
+    /// reviewed startup fixture or configured base and current library.
+    pub fn insert_independent_at(&mut self,id:&str,b:&ChatBody,base:&Path,library:&Path,approved:bool)->Result<ChatRecord>{
+        ensure!(approved,"Standalone workspace base approval required");
+        self.create_independent_at(id,b,base,library)
+    }
+    pub(crate) fn create_independent_at(&mut self,id:&str,b:&ChatBody,base:&Path,library:&Path)->Result<ChatRecord>{
+        ensure!(self.writable,"Read-only chat catalog");
         uuid(id)?;valid_body(b)?;
         let result=ChatRecord{id:id.into(),revision:1,project:None,readonly:false,body:b.clone()};
         let bytes=encode(&result)?;
@@ -374,6 +399,7 @@ impl ChatCatalog {
     }
     pub fn list_independent_page(&self,before:Option<i64>,limit:usize)->Result<(Vec<ChatRecord>,Option<i64>)>{
         ensure!((1..=MAX_ROWS).contains(&limit)&&before.is_none_or(|v|v>0),"Invalid page cursor");
+        if self.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==1{return Ok((vec![],None))}
         let mut q=self.db.prepare("SELECT chat.id,changed FROM chat JOIN independent_workspace w ON w.id=chat.id WHERE owner IS NULL AND (?1 IS NULL OR changed<?1) ORDER BY changed DESC,chat.id LIMIT ?2")?;
         let mut ids=q.query_map(params![before,limit+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let more=ids.len()>limit;
@@ -502,6 +528,13 @@ mod tests {
             db.db.execute_batch("DROP TABLE independent_workspace; PRAGMA user_version=1;")?;
         }
         assert_eq!(ChatCatalog::export_project_records(&path,&study)?.len(),1);
+        {let mut readonly=ChatCatalog::open_readonly(&path)?;
+            assert!(readonly.list_independent(10)?.is_empty());
+            assert_eq!(readonly.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?,1);
+            assert!(readonly.hold(&id).is_err());
+            assert!(readonly.insert_independent_at(&ChatCatalog::new_id(),&body,&base,&library,true).is_err());
+            assert!(!base.exists());
+        }
         let mut db=ChatCatalog::open(&path)?;
         let prior=db.get(&id)?.unwrap();assert!(prior.readonly&&!prior.is_independent());
         assert!(db.list_independent(10)?.is_empty());
