@@ -3,6 +3,10 @@
 //! selection and root selection are owner-reviewed; each mutation additionally
 //! needs a fresh explicit approval of its immutable low-level preview.
 //! No MCP, directory handle/host path disclosure, or program execution.
+#[path="independent_workspace_tools.rs"]
+mod independent;
+pub use independent::{IndependentWorkspaceToolReview,IndependentWorkspaceToolLease};
+
 use crate::{
     study_project::{StudyProject, StudySnapshot},
     study_workspace::{

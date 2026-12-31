@@ -1,4 +1,4 @@
-//! Device-local ownership of research conversations. This catalog is not an
+//! Device-local ownership of standalone and research-filed conversations. This catalog is not an
 //! Agent grant, an ACP session store, or a substitute for transcript archives.
 //! A cross-project drop is a CAS of the association; previous scope and body
 //! remain in the ownership history. No file in the original archive is touched.
@@ -37,6 +37,16 @@ pub struct ChatRecord {
     pub readonly: bool,
     pub body: ChatBody,
 }
+impl ChatRecord {
+    /// Writable ordinary conversation, not an unowned historical import.
+    /// This record classification alone is never filesystem authority.
+    pub fn is_independent(&self)->bool{self.project.is_none()&&!self.readonly}
+}
+
+/// Platform default only; no directories or grants are created by this call.
+pub fn default_independent_chat_base()->Result<PathBuf>{
+    Ok(crate::study_project::default_project_base()?.with_file_name("litshop-chats"))
+}
 fn uuid(id: &str) -> Result<()> {
     ensure!(Uuid::parse_str(id)?.hyphenated().to_string() == id, "Invalid chat or project identity");
     Ok(())
@@ -55,8 +65,8 @@ fn valid_body(body: &ChatBody) -> Result<()> {
 }
 fn encode(record: &ChatRecord) -> Result<Vec<u8>> {
     uuid(&record.id)?;
-    ensure!(record.revision > 0 && record.revision <= i64::MAX as u64 && (record.project.is_some() || record.readonly),
-        "Unsupported chat revision or unowned writable conversation");
+    ensure!(record.revision > 0 && record.revision <= i64::MAX as u64,
+        "Unsupported chat revision");
     if let Some(p)=&record.project { valid_project(p)?; }
     valid_body(&record.body)?;
     Ok(serde_json::to_vec(&record)?)
@@ -75,6 +85,25 @@ pub(crate) fn regular(path:&Path) -> Result<()> {
 }
 pub struct ChatPresence { file: fs::File, id: String, db: PathBuf }
 pub struct ChatCatalog { db: Connection, path: PathBuf }
+impl ChatPresence {
+    pub fn id(&self)->&str{&self.id}
+    /// Revalidate the live owner-only lock and persisted scope without opening
+    /// a writer transaction or reading/rewriting the conversation transcript.
+    pub(crate) fn verify_independent_workspace(&self,root:&Path)->Result<()>{
+        ensure!(self.file.metadata()?.is_file(),"Chat presence invalid");
+        regular(&self.db)?;
+        let db=Connection::open_with_flags(&self.db,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.busy_timeout(Duration::from_millis(350))?;
+        db.pragma_update(None,"trusted_schema","OFF")?;
+        ensure!(db.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0))?==1280525123
+            &&db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==2,"Invalid chat catalog");
+        let (bound,identity):(String,String)=db.query_row("SELECT root,identity FROM independent_workspace w JOIN chat c ON c.id=w.id WHERE c.id=? AND c.owner IS NULL",[&self.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        ensure!(Path::new(&bound)==root&&crate::study_project::independent_chat_workspace_identity(root,&self.id)?==identity,
+            "Independent workspace scope changed");
+        Ok(())
+    }
+}
+
 impl ChatCatalog {
     pub fn device() -> Result<Self> {
         let registry=litshop_plugins::agent_profiles::default_registry_path()?;
@@ -129,10 +158,15 @@ impl ChatCatalog {
             tx.execute_batch("CREATE TABLE chat(id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK(revision>0), owner TEXT, changed INTEGER NOT NULL, record BLOB NOT NULL);
                 CREATE INDEX chat_by_owner ON chat(owner,changed DESC);
                 CREATE TABLE association(seq INTEGER PRIMARY KEY, id TEXT NOT NULL, revision INTEGER NOT NULL, prior BLOB, next BLOB NOT NULL, UNIQUE(id,revision));
-                PRAGMA application_id=1280525123; PRAGMA user_version=1;")?;
+                CREATE TABLE independent_workspace(id TEXT PRIMARY KEY NOT NULL REFERENCES chat(id), root TEXT NOT NULL, identity TEXT NOT NULL);
+                PRAGMA application_id=1280525123; PRAGMA user_version=2;")?;
         } else {
             let app:i64=tx.pragma_query_value(None,"application_id",|r|r.get(0))?;
-            ensure!(schema==1 && app==1280525123,"Unsupported chat catalog");
+            ensure!(matches!(schema,1|2) && app==1280525123,"Unsupported chat catalog");
+            if schema==1{
+                tx.execute_batch("CREATE TABLE independent_workspace(id TEXT PRIMARY KEY NOT NULL REFERENCES chat(id), root TEXT NOT NULL, identity TEXT NOT NULL);
+                    PRAGMA user_version=2;")?;
+            }
         }
         tx.commit()?;
         Ok(Self { db, path:fs::canonicalize(path)? })
@@ -147,7 +181,11 @@ impl ChatCatalog {
             ensure!(record.id==id && record.revision==revision && record.project.as_ref().map(|p|p.id.as_str())==owner.as_deref(),
                 "Chat catalog projection mismatch");
             valid_body(&record.body)?;
-            if let Some(p)=&record.project {valid_project(p)?;} else {ensure!(record.readonly,"Invalid unowned chat");}
+            if let Some(p)=&record.project {valid_project(p)?;}
+            else if record.is_independent(){
+                let bound:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM independent_workspace WHERE id=?)",[id],|r|r.get(0))?;
+                ensure!(bound,"Independent conversation has no persisted workspace");
+            }
             Ok(record)
         }).transpose()
     }
@@ -162,6 +200,87 @@ impl ChatCatalog {
         tx.commit()?;Ok(result)
     }
     pub fn insert(&mut self,id:&str,p:&ChatProject,b:&ChatBody)->Result<ChatRecord> {self.create(id,Some(p),false,b)}
+    /// Create a standalone chat without requiring a study or a selected model.
+    /// Root layout follows the platform Documents default, independently of
+    /// literature and research storage. Creation does not confer any grant.
+    pub fn insert_independent(&mut self,id:&str,b:&ChatBody)->Result<ChatRecord>{
+        let library=litshop_core::default_library_root()?;
+        self.insert_independent_in(id,b,&library)
+    }
+    pub fn insert_independent_in(&mut self,id:&str,b:&ChatBody,library:&Path)->Result<ChatRecord>{
+        self.create_independent_at(id,b,&default_independent_chat_base()?,library)
+    }
+    fn create_independent_at(&mut self,id:&str,b:&ChatBody,base:&Path,library:&Path)->Result<ChatRecord>{
+        uuid(id)?;valid_body(b)?;
+        let result=ChatRecord{id:id.into(),revision:1,project:None,readonly:false,body:b.clone()};
+        let bytes=encode(&result)?;
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM chat WHERE id=?)",[id],|r|r.get(0))?;
+        ensure!(!exists,"Conversation already exists");
+        let (workspace,identity)=crate::study_project::create_independent_chat_workspace(base,id,library)?;
+        let root=workspace.to_str().context("Invalid independent workspace path")?;
+        tx.execute("INSERT INTO chat(id,revision,owner,changed,record) VALUES(?1,1,NULL,(SELECT coalesce(max(changed),0)+1 FROM chat),?2)",params![id,&bytes])?;
+        tx.execute("INSERT INTO independent_workspace(id,root,identity) VALUES(?1,?2,?3)",params![id,root,identity])?;
+        tx.execute("INSERT INTO association(id,revision,next) VALUES(?1,1,?2)",params![id,bytes])?;
+        tx.commit()?;Ok(result)
+    }
+
+    /// Explicit host action to make an unfiled legacy transcript writable in
+    /// a newly created standalone workspace. Text and provenance remain intact.
+    pub fn activate_legacy_independent(&mut self,id:&str,expected_revision:u64,library:&Path,approved:bool)->Result<ChatRecord>{
+        ensure!(approved,"Legacy conversation conversion requires approval");
+        let lease=self.hold(id)?;
+        self.activate_legacy_at(&lease,expected_revision,&default_independent_chat_base()?,library)
+    }
+    fn activate_legacy_at(&mut self,p:&ChatPresence,expected_revision:u64,base:&Path,library:&Path)->Result<ChatRecord>{
+        self.require_presence(p)?;
+        let id=&p.id;
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior=Self::read(&tx,id)?.context("Conversation no longer exists")?;
+        ensure!(prior.project.is_none()&&prior.readonly&&prior.revision==expected_revision,"Legacy conversation changed");
+        let (workspace,identity)=crate::study_project::create_independent_chat_workspace(base,id,library)?;
+        let root=workspace.to_str().context("Invalid independent workspace path")?;
+        let mut next=prior.clone();
+        next.readonly=false;
+        next.revision=next.revision.checked_add(1).context("Revision overflow")?;
+        // A persisted request does not automatically become a live grant.
+        next.body.workspace_policy=None;
+        let bytes=encode(&next)?;
+        tx.execute("INSERT INTO independent_workspace(id,root,identity) VALUES(?1,?2,?3)",params![id,root,identity])?;
+        let n=tx.execute("UPDATE chat SET revision=?1,changed=(SELECT max(changed)+1 FROM chat),record=?2 WHERE id=?3 AND revision=?4",params![next.revision,&bytes,id,expected_revision])?;
+        ensure!(n==1,"Legacy conversation changed");
+        tx.execute("INSERT INTO association(id,revision,prior,next) VALUES(?1,?2,?3,?4)",params![id,next.revision,encode(&prior)?,bytes])?;
+        tx.commit()?;Ok(next)
+    }
+
+    /// Stable host-only workspace locator. Do not recreate missing directories
+    /// or adopt replacements after restart. An independent record filed into
+    /// a study retains its original files but loses standalone root access.
+    pub fn independent_workspace(&self,id:&str)->Result<PathBuf>{
+        let record=self.get(id)?.context("Conversation no longer exists")?;
+        ensure!(record.is_independent(),"Not an independent conversation");
+        let (root,identity):(String,String)=self.db.query_row("SELECT root,identity FROM independent_workspace WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let root=PathBuf::from(root);
+        ensure!(root.is_absolute(),"Invalid independent workspace binding");
+        ensure!(crate::study_project::independent_chat_workspace_identity(&root,id)?==identity,
+            "Independent chat workspace changed; inspect before resuming");
+        Ok(root)
+    }
+    pub fn review_independent_workspace(&self,id:&str,library:&Path)->Result<crate::study_workspace::WorkspaceRootReview>{
+        let root=self.independent_workspace(id)?;
+        crate::study_project::validate_disjoint(&root,library)?;
+        crate::study_workspace::WorkspaceRootReview::new(Uuid::parse_str(id)?,&root,library)
+    }
+    /// The owner UI holds the per-chat presence for the full active session;
+    /// association cannot race the workspace approval/dispatch.
+    pub fn review_independent_workspace_held(&self,p:&ChatPresence,library:&Path)->Result<crate::study_workspace::WorkspaceRootReview>{
+        self.require_presence(p)?;
+        self.review_independent_workspace(&p.id,library)
+    }
+    pub fn approve_independent_workspace(&self,id:&str,library:&Path,approved:bool,rights:crate::study_workspace::WorkspaceRights)->Result<crate::study_workspace::WorkspaceLease>{
+        ensure!(approved,"Workspace root approval required");
+        self.review_independent_workspace(id,library)?.approve(true,rights)
+    }
     /// Only a read-only historical import may start without a project.
     pub fn import_legacy(&mut self,id:&str,b:&ChatBody)->Result<ChatRecord> {self.create(id,None,true,b)}
     pub fn save(&mut self,id:&str,expected_revision:u64,body:&ChatBody)->Result<ChatRecord> {
@@ -250,6 +369,19 @@ impl ChatCatalog {
         let ids=q.query_map([limit],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         ids.iter().map(|id|self.get(id)?.context("Missing chat")).collect()
     }
+    pub fn list_independent(&self,limit:usize)->Result<Vec<ChatRecord>> {
+        Ok(self.list_independent_page(None,limit)?.0)
+    }
+    pub fn list_independent_page(&self,before:Option<i64>,limit:usize)->Result<(Vec<ChatRecord>,Option<i64>)>{
+        ensure!((1..=MAX_ROWS).contains(&limit)&&before.is_none_or(|v|v>0),"Invalid page cursor");
+        let mut q=self.db.prepare("SELECT chat.id,changed FROM chat JOIN independent_workspace w ON w.id=chat.id WHERE owner IS NULL AND (?1 IS NULL OR changed<?1) ORDER BY changed DESC,chat.id LIMIT ?2")?;
+        let mut ids=q.query_map(params![before,limit+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more=ids.len()>limit;
+        ids.truncate(limit);
+        let next=if more{ids.last().map(|(_,stamp)|*stamp)}else{None};
+        let rows=ids.iter().map(|(id,_)|{let row=self.get(id)?.context("Missing chat")?;ensure!(row.is_independent(),"Invalid independent conversation");Ok(row)}).collect::<Result<Vec<_>>>()?;
+        Ok((rows,next))
+    }
     pub fn list_project(&self,p:&ChatProject)->Result<Vec<ChatRecord>> {
         Ok(self.list_project_page(p,None,MAX_ROWS)?.0)
     }
@@ -284,7 +416,7 @@ impl ChatCatalog {
         let mut db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         db.pragma_update(None,"trusted_schema","OFF")?;
         ensure!(db.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0))?==1280525123
-            &&db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==1,"Invalid local chat catalog");
+            &&matches!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?,1|2),"Invalid local chat catalog");
         let tx=db.transaction()?;
         let ids={let mut q=tx.prepare("SELECT id FROM chat WHERE owner=? LIMIT 1025")?;
             let rows=q.query_map([&project.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
@@ -322,6 +454,105 @@ impl ChatCatalog {
 mod tests {
     use super::*;
     fn project(root:&Path)->ChatProject { ChatProject{id:ChatCatalog::new_id(),root:root.into(),generation:1} }
+    #[test]
+    fn standalone_chat_persists_private_root_messages_and_catalog_scope()->Result<()> {
+        let d=tempfile::tempdir()?;let library=d.path().join("library");fs::create_dir(&library)?;
+        let base=d.path().join("Documents/litshop-chats");let path=d.path().join("catalog.db");
+        let id=ChatCatalog::new_id();let other=ChatCatalog::new_id();let historical=ChatCatalog::new_id();
+        let mut body=ChatBody{title:"Independent".into(),..Default::default()};
+        let workspace;
+        {
+            let mut db=ChatCatalog::open(&path)?;
+            let row=db.create_independent_at(&id,&body,&base,&library)?;
+            assert!(row.is_independent());
+            workspace=db.independent_workspace(&id)?;assert_eq!(workspace,base.join(&id).join("workspace"));
+            assert!(workspace.join("tmp").is_dir());
+            assert!(db.create_independent_at(&id,&body,&base,&library).is_err());
+            db.create_independent_at(&other,&ChatBody::default(),&base,&library)?;
+            db.import_legacy(&historical,&ChatBody::default())?;
+            assert_ne!(workspace,db.independent_workspace(&other)?);
+            assert!(db.independent_workspace(&historical).is_err());
+            assert!(db.list_independent(10)?.iter().all(ChatRecord::is_independent));
+            assert_eq!(db.list_independent(10)?.len(),2);
+            body.messages.push((true,"A standalone conversation".into()));
+            db.save(&id,row.revision,&body)?;
+        }
+        let mut db=ChatCatalog::open(&path)?;
+        assert_eq!(db.get(&id)?.unwrap().body,body);
+        assert_eq!(db.independent_workspace(&id)?,workspace);
+        assert!(db.list_project(&project(&d.path().join("study")))?.is_empty());
+        // Missing or replaced directory never silently resets a chat.
+        fs::rename(&workspace,workspace.with_file_name("preserved"))?;
+        fs::create_dir(&workspace)?;
+        assert!(db.independent_workspace(&id).is_err());
+        body.messages.push((false,"Still retained".into()));
+        assert_eq!(db.save(&id,2,&body)?.body,body);
+        Ok(())
+    }
+    #[test]
+    fn v1_migration_and_explicit_legacy_conversion_preserve_history()->Result<()> {
+        let d=tempfile::tempdir()?;let library=d.path().join("library");fs::create_dir(&library)?;
+        let base=d.path().join("chats");let path=d.path().join("catalog.db");let id=ChatCatalog::new_id();
+        let body=ChatBody{title:"Archived".into(),messages:vec![(true,"Original".into())],..Default::default()};
+        let study=project(&d.path().join("study"));
+        {
+            let mut db=ChatCatalog::open(&path)?;
+            db.import_legacy(&id,&body)?;
+            db.insert(&ChatCatalog::new_id(),&study,&body)?;
+            db.db.execute_batch("DROP TABLE independent_workspace; PRAGMA user_version=1;")?;
+        }
+        assert_eq!(ChatCatalog::export_project_records(&path,&study)?.len(),1);
+        let mut db=ChatCatalog::open(&path)?;
+        let prior=db.get(&id)?.unwrap();assert!(prior.readonly&&!prior.is_independent());
+        assert!(db.list_independent(10)?.is_empty());
+        assert!(db.activate_legacy_independent(&id,prior.revision,&library,false).is_err());
+        let lease=db.hold(&id)?;
+        let now=db.activate_legacy_at(&lease,prior.revision,&base,&library)?;
+        assert!(now.is_independent());assert_eq!(now.body,prior.body);
+        assert!(db.activate_legacy_at(&lease,prior.revision,&base,&library).is_err());
+        drop(lease);
+        let stored:Vec<u8>=db.db.query_row("SELECT prior FROM association WHERE id=? AND revision=2",[&id],|r|r.get(0))?;
+        assert_eq!(serde_json::from_slice::<ChatRecord>(&stored)?,prior);
+        assert_eq!(ChatCatalog::export_project_records(&path,&study)?.len(),1);
+        Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn standalone_provider_uses_exact_relative_tools_and_presence_fences()->Result<()>{
+        use crate::study_workspace_tools::IndependentWorkspaceToolReview;
+        use std::{collections::BTreeSet,sync::Arc};
+        use serde_json::json;
+        let d=tempfile::tempdir()?;let library=d.path().join("library");fs::create_dir(&library)?;
+        let base=d.path().join("chats");let path=d.path().join("catalog.db");let id=ChatCatalog::new_id();
+        let mut db=ChatCatalog::open(&path)?;
+        db.create_independent_at(&id,&ChatBody::default(),&base,&library)?;
+        let root=db.independent_workspace(&id)?;
+        fs::write(root.join("source.txt"),b"hello")?;
+        fs::write(root.join(".env"),b"SECRET=not visible")?;
+        let held=Arc::new(db.hold(&id)?);
+        let names=BTreeSet::from(["read_workspace_file".into(),"list_workspace".into()]);
+        let review=IndependentWorkspaceToolReview::prepare(&db,held.clone(),&library,"Chat",&names)?;
+        assert!(review.tool_names().iter().all(|n|names.contains(n)));
+        let lease=review.approve(true,|_|Ok(false))?;
+        let answer=lease.call_tool("read_workspace_file",&json!({"path":"source.txt","encoding":"utf8"}))?;
+        assert_eq!(answer["data"],"hello");
+        assert_eq!(answer["source"],"reviewed_chat_workspace");
+        assert!(answer.get("project_id").is_none());
+        assert!(lease.call_tool("read_workspace_file",&json!({"path":".env"})).is_err());
+        assert!(lease.call_tool("read_workspace_file",&json!({"path":"../source.txt"})).is_err());
+        assert!(lease.call_tool("write_workspace_file",&json!({})).is_err());
+        assert!(lease.call_tool("create_study_task",&json!({})).is_err());
+        assert!(lease.call_tool_guarded("list_workspace",&json!({}),&||false).is_err());
+        let mut second=ChatCatalog::open(&path)?;
+        assert!(second.associate(&id,1,None,&project(&d.path().join("study")),false,&ChatBody::default()).is_err());
+        lease.revoke()?;
+        assert!(lease.call_tool("list_workspace",&json!({})).is_err());
+        drop(lease);drop(held);
+        second.associate(&id,1,None,&project(&d.path().join("study")),false,&ChatBody::default())?;
+        assert!(second.independent_workspace(&id).is_err());
+        assert_eq!(fs::read(root.join("source.txt"))?,b"hello");
+        Ok(())
+    }
     #[test]
     fn legacy_body_does_not_gain_new_session_policy_and_preferences_roundtrip()->Result<()>{
         use litshop_plugins::approval_policy::WorkspaceAccessPolicy;
