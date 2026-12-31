@@ -1125,6 +1125,8 @@ impl Lease {
         )?;
         let mut entries = Vec::new();
         let mut skipped = 0;
+        let mut skipped_sensitive=0;
+        let mut sensitive_before_page_end=0;
         for name in names(&directory, MAX_SCAN)? {
             if name.eq_ignore_ascii_case(CONTROL) {
                 continue;
@@ -1132,11 +1134,15 @@ impl Lease {
             let path = dir
                 .map(|p| format!("{}/{name}", p.as_str()))
                 .unwrap_or_else(|| name.clone());
-            if RelativePath::new(&path).is_err() {
-                skipped += 1;
+            if after.is_some_and(|p| path.as_str() <= p.as_str()) {
                 continue;
             }
-            if after.is_some_and(|p| path.as_str() <= p.as_str()) {
+            use litshop_plugins::sensitive_locator::{classify,SensitiveLocatorKind};
+            if classify(&path).is_some_and(|v|v.kind()!=SensitiveLocatorKind::InvalidLocator){
+                skipped_sensitive+=1;continue;
+            }
+            if RelativePath::new(&path).is_err() {
+                skipped += 1;
                 continue;
             }
             let Ok(entry) = entry_at(&directory, &name) else {
@@ -1163,6 +1169,7 @@ impl Lease {
                 continue;
             };
             entries.push(WorkspaceEntry { path, kind, size });
+            if entries.len()<=limit{sensitive_before_page_end=skipped_sensitive;}
             if entries.len() > limit {
                 break;
             }
@@ -1183,6 +1190,7 @@ impl Lease {
             entries,
             truncated,
             skipped_unsafe: skipped,
+            skipped_sensitive:if truncated{sensitive_before_page_end}else{skipped_sensitive},
         })
     }
     pub(super) fn read(

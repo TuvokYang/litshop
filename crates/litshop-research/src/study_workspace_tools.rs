@@ -805,7 +805,7 @@ impl StudyWorkspaceToolLease {
                 };
                 value["entries"] = json!(page.entries);
                 value["truncated"] = json!(page.truncated);
-                value["skipped_unsafe"] = json!(page.skipped_unsafe);
+                value["skipped_unsafe"] = json!(page.skipped_unsafe.saturating_add(page.skipped_sensitive));
                 value["next_after"] = json!(next);
             }
             Invocation::Read {

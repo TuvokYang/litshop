@@ -4082,6 +4082,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "litshop-path-policy"
+version = "0.1.0"
+dependencies = [
+ "unicode-normalization",
+]
+
+[[package]]
 name = "litshop-plugins"
 version = "0.1.0"
 dependencies = [
@@ -4091,6 +4098,7 @@ dependencies = [
  "fs2",
  "libc",
  "litshop-network",
+ "litshop-path-policy",
  "reqwest",
  "serde",
  "serde_json",
@@ -4176,6 +4184,7 @@ dependencies = [
  "hex",
  "libc",
  "litshop-network",
+ "litshop-path-policy",
  "reqwest",
  "roxmltree 0.20.0",
  "serde",

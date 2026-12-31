@@ -59,6 +59,16 @@ fn allow_workspace(rel:&str)->bool{
     }else{rel};
     litshop_sync::workspace_webdav::validate_workspace_snapshot_path(rest).is_ok()
 }
+fn legacy_tmp_payload(name:&str)->bool{
+    name.strip_prefix("workspace/").is_some_and(|p|
+        litshop_sync::workspace_webdav::is_root_temporary_path(p)
+        &&RelativePath::new(p).is_ok()
+        &&litshop_sync::workspace_webdav::validate_workspace_snapshot_path_for_read(p).is_ok())
+}
+fn valid_payload_read(name:&str)->Result<()>{
+    if legacy_tmp_payload(name){return Ok(())}
+    valid_payload(name)
+}
 fn valid_payload(name:&str)->Result<()>{
     if [STATE,SCHED,HISTORY].contains(&name){return Ok(())}
     if let Some(path)=name.strip_prefix("workspace/"){
@@ -105,6 +115,10 @@ impl Builder<'_>{
             current(self.guard)?;
             let page=lease.list_after(dir,after.as_ref(),MAX_LIST_ENTRIES)?;
             ensure!(page.skipped_unsafe==0,"workspace contains unsafe or unreadable entries");
+            if capture&&page.skipped_sensitive>0{
+                let notice="敏感位置已排除，须通过授权凭据别名访问。";
+                if !self.manifest.limitations.iter().any(|v|v==notice){self.manifest.limitations.push(notice.into());}
+            }
             let more=page.truncated;
             ensure!(!more||!page.entries.is_empty(),"workspace listing did not advance");
             for e in page.entries {
@@ -146,10 +160,16 @@ impl Builder<'_>{
 }
 fn review_from(m:&Manifest,sha:String)->ArchiveReview{
     let mut limitations=m.limitations.clone();
+    if m.excluded.iter().any(|p|litshop_plugins::sensitive_locator::is_sensitive_locator(p)){
+        limitations.push("旧包中的敏感位置标记已隐藏。".into());
+    }
+    if m.items.keys().chain(m.directories.iter()).any(|name|legacy_tmp_payload(name)){
+        limitations.push("旧包中的临时工作目录将被校验但不恢复。".into());
+    }
     if !m.missing_literature.is_empty(){limitations.push(format!("{} 篇关联文献缺少原件，仍保留文献索引以供定位。",m.missing_literature.len()));}
     ArchiveReview{project_id:m.project_id.clone(),name:m.name.clone(),sha256:sha,files:m.items.len() as u64,bytes:m.items.values().map(|r|r.bytes).sum(),
         linked_literature:m.items.keys().filter_map(|n|n.strip_prefix("literature/")?.strip_suffix(".lit").map(str::to_owned)).collect(),
-        excluded:m.excluded.clone(),limitations}
+        excluded:m.excluded.iter().filter(|p|!litshop_plugins::sensitive_locator::is_sensitive_locator(p)).cloned().collect(),limitations}
 }
 pub fn export_research(library:&Library,project:&StudyProject,destination:&Path,guard:&dyn Fn()->bool)->Result<ArchiveReview>{
     export_research_with_progress(library,project,destination,guard,&mut |_|{})
@@ -262,7 +282,7 @@ fn inspect(source:&Path,stage:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut 
     for snap in m.results.iter().chain(&m.result_references){snap.validate()?;}
     crate::archive_collections::validate(&m.collections)?;
     ensure!(m.items.contains_key(STATE)&&m.items.contains_key(HISTORY),"incomplete research archive");
-    ensure!(m.excluded.len()<=MAX_ENTRIES&&m.excluded.iter().all(|p|RelativePath::new(p).is_ok()&&!allow_workspace(p))&&m.missing_literature.iter().all(|s|uuid(s).is_ok())&&m.limitations.len()<=20&&m.limitations.iter().all(|s|s.len()<=2048),"invalid archive metadata");
+    ensure!(m.excluded.len()<=MAX_ENTRIES&&m.excluded.iter().all(|p|litshop_plugins::validate_workspace_path_shape(p).is_ok()&&!allow_workspace(p))&&m.missing_literature.iter().all(|s|uuid(s).is_ok())&&m.limitations.len()<=20&&m.limitations.iter().all(|s|s.len()<=2048),"invalid archive metadata");
     let total=m.items.values().try_fold(0u64,|a,b|a.checked_add(b.bytes)).context("archive size overflow")?;
     ensure!(total<=MAX_TOTAL&&m.items.len()+1==z.len(),"archive inventory mismatch");
     for name in m.items.keys().chain(m.directories.iter()){
@@ -275,16 +295,17 @@ fn inspect(source:&Path,stage:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut 
     let mut folded=BTreeSet::new();let mut done=0u64;let mut files=0usize;
     for dir in &m.directories{
         let path=dir.strip_prefix("workspace/").context("invalid directory")?;
-        ensure!(allow_workspace(path)&&folded.insert(dir.to_lowercase()),"invalid or duplicate archive directory");
-        if let Some(base)=stage{fs::create_dir_all(base.join(dir))?;}
+        let legacy_tmp=legacy_tmp_payload(dir);
+        ensure!((allow_workspace(path)||legacy_tmp)&&folded.insert(dir.to_lowercase()),"invalid or duplicate archive directory");
+        if let Some(base)=stage.filter(|_|!legacy_tmp){fs::create_dir_all(base.join(dir))?;}
     }
     for i in 0..z.len(){
         current(guard)?;let mut input=z.by_index(i)?;let name=input.name().to_owned();
         ensure!(folded.insert(name.to_lowercase())&&!input.is_dir()&&input.unix_mode().is_none_or(|v|v&0o170000==0||v&0o170000==0o100000),"unsafe archive member");
         if name==MANIFEST{continue}
-        valid_payload(&name)?;let expected=m.items.get(&name).context("undeclared archive member")?;
+        valid_payload_read(&name)?;let expected=m.items.get(&name).context("undeclared archive member")?;
         ensure!(input.size()==expected.bytes,"archive file size mismatch");
-        let actual=if let Some(base)=stage{
+        let actual=if let Some(base)=stage.filter(|_|!legacy_tmp_payload(&name)){
             let dest=base.join(&name);fs::create_dir_all(dest.parent().unwrap())?;let mut opts=fs::OpenOptions::new();opts.create_new(true).write(true);#[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}let mut out=opts.open(dest)?;
             let got=digest_copy(&mut input,&mut out,expected.bytes,guard)?;out.sync_all()?;got
         }else{digest_copy(&mut input,&mut std::io::sink(),expected.bytes,guard)?};
@@ -321,6 +342,7 @@ fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,e
     fs::rename(extracted.join(STATE),root.join(STATE))?;
     if extracted.join(SCHED).exists(){private_dir(&root.join("schedule"))?;fs::rename(extracted.join(SCHED),root.join(SCHED))?;File::create_new(root.join("schedule/.study-scheduler.lock"))?.sync_all()?;}
     if extracted.join("workspace").exists(){fs::rename(extracted.join("workspace"),root.join("workspace"))?;#[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(root.join("workspace"),fs::Permissions::from_mode(0o700))?;}}else{private_dir(&root.join("workspace"))?;}
+    private_dir(&root.join("workspace/tmp"))?;
     let project=StudyProject::archive_bind(&root,library.root())?;
     let s=project.snapshot()?;
     ensure!(s.id==m.project_id&&s.name==m.name&&s.generation==m.generation,"archive project metadata mismatch");
@@ -475,6 +497,30 @@ fn rename_new(_: &Path,_:&Path)->Result<()>{bail!("atomic no-replace research pu
 mod tests{
     use super::*;
     #[test]
+    fn old_research_archive_tmp_is_verified_then_discarded()->Result<()>{
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let source=temp.path().join("old.research");
+        let bytes=b"old temporary data";
+        let final_bytes=b"keep nested tmp";
+        let mut manifest=Manifest{version:1,project_id:Uuid::new_v4().to_string(),name:"Legacy".into(),
+            generation:1,items:BTreeMap::new(),directories:BTreeSet::from(["workspace/tmp".into(),"workspace/results".into(),"workspace/results/tmp".into()]),
+            excluded:vec![],missing_literature:vec![],limitations:vec![],results:vec![],result_references:vec![],collections:vec![]};
+        let mut zip=ZipWriter::new(File::create_new(&source)?);
+        for (name,data) in [(STATE,b"state".as_slice()),(HISTORY,b"history".as_slice()),
+            ("workspace/tmp/cache.bin",bytes.as_slice()),("workspace/results/tmp/final.txt",final_bytes.as_slice())]{
+            zip.start_file(name,SimpleFileOptions::default())?;zip.write_all(data)?;
+            manifest.items.insert(name.into(),Item{bytes:data.len()as u64,sha256:format!("{:x}",Sha256::digest(data))});
+        }
+        zip.start_file(MANIFEST,SimpleFileOptions::default())?;serde_json::to_writer(&mut zip,&manifest)?;zip.finish()?.sync_all()?;
+        let review=review_research(&source)?;
+        assert!(review.limitations.iter().any(|v|v.contains("不恢复")));
+        let extraction=temp.path().join("extraction");private_dir(&extraction)?;
+        inspect(&source,Some(&extraction),&||true,&mut |_|{})?;
+        assert!(!extraction.join("workspace/tmp").exists());
+        assert_eq!(fs::read(extraction.join("workspace/results/tmp/final.txt"))?,final_bytes);
+        Ok(())
+    }
+    #[test]
     fn export_restore_external_workspace_preserves_identity_and_refuses_overwrite()->Result<()>{
         let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
         let source=temp.path().join("source-lib");let mut lib=Library::open(&source)?;
@@ -482,6 +528,11 @@ mod tests{
         fs::write(workspace.join("code.py"),b"print(42)")?;
         fs::write(workspace.join(".env"),b"SECRET_SHOULD_NOT_BE_EXPORTED")?;
         fs::create_dir(workspace.join("empty"))?;
+        private_dir(&workspace.join("tmp"))?;
+        fs::write(workspace.join("tmp/ephemeral.txt"),b"temporary")?;
+        private_dir(&workspace.join("results"))?;
+        private_dir(&workspace.join("results/tmp"))?;
+        fs::write(workspace.join("results/tmp/final.txt"),b"keep this result")?;
         let source_studies=temp.path().join("studies");let project=StudyProject::create_with_workspace(&source_studies,&source,"Test archive","Stable metadata",Some(&workspace))?;
         let parent=lib.create_collection(lib.organization()?.revision,"Source",None)?;
         let subgroup=lib.create_collection(lib.organization()?.revision,"Papers",Some(&parent))?;
@@ -496,7 +547,7 @@ mod tests{
         drop(store);
         let target=temp.path().join("export.research");
         let expected=export_research(&lib,&project,&target,&||true)?;
-        assert_eq!(expected.project_id,p.id);assert!(expected.excluded.contains(&".env".into()));assert_eq!(expected.linked_literature,[id.clone()]);
+        assert_eq!(expected.project_id,p.id);assert!(!expected.excluded.contains(&".env".into()));assert!(expected.limitations.iter().any(|v|v.contains("敏感位置已排除")));assert!(expected.excluded.contains(&"tmp".into()));assert_eq!(expected.linked_literature,[id.clone()]);
         assert!(export_research(&lib,&project,&target,&||true).is_err());
         let read=review_research(&target)?;assert_eq!(read.sha256,expected.sha256);
         let target_lib=temp.path().join("target-lib");let mut other=Library::open(&target_lib)?;
@@ -507,6 +558,9 @@ mod tests{
         assert_eq!(restored.snapshot()?,p);assert_eq!(restored.root(),destination.join(&p.id));
         assert_eq!(fs::read(restored.workspace().join("code.py"))?,b"print(42)");
         assert!(!restored.workspace().join(".env").exists());assert!(restored.workspace().join("empty").is_dir());
+        assert!(restored.workspace().join("tmp").is_dir());assert!(!restored.workspace().join("tmp/ephemeral.txt").exists());
+        assert_eq!(fs::read(restored.workspace().join("results/tmp/final.txt"))?,b"keep this result");
+        assert_eq!(fs::read(workspace.join("tmp/ephemeral.txt"))?,b"temporary");
         assert!(restored.root().join(HISTORY).is_file());assert!(restored.root().join(SCHED).is_file());assert!(!history_retry_pending_at(restored.root()));assert!(retry_history(&restored,&||true).is_err());
         let saved=StudyStore::open(&restored.root().join("schedule"))?.snapshot()?;
         assert_eq!(saved,schedule);assert!(saved.tasks.iter().any(|t|t.id==task));

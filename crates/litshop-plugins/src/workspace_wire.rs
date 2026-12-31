@@ -39,6 +39,14 @@ pub(crate) fn allowed_keys(name:&str)->Option<&'static [&'static str]>{
 /// Never resolves a path or grants authority: callers must still check the
 /// reviewed root identity, links, mounts and handle-relative filesystem access.
 pub fn validate_workspace_relative_path(path:&str)->Result<()> {
+    crate::sensitive_locator::reject_sensitive_locator(path)?;
+    validate_workspace_path_shape(path)
+}
+/// Metadata-only compatibility validator. It does not authorize a path to be
+/// opened, enumerated, or transferred: use validate_workspace_relative_path
+/// for all actual tool/storage paths. Older archive exclusion names can be
+/// verified structurally and omitted without exposing their original text.
+pub fn validate_workspace_path_shape(path:&str)->Result<()> {
     ensure!(!path.is_empty() && path.len()<=1024 && !path.contains(['\\',':','\0']) && !path.chars().any(char::is_control),
         "invalid workspace path");
     let parts:Vec<_>=path.split('/').collect();
@@ -339,6 +347,22 @@ mod tests{
         for (key,value) in [("receipt_id",json!(uuid::Uuid::nil().to_string())),("path",json!("../output.csv")),("expected_sha256",json!("missing")),
             ("expected_previous_sha256",json!("B".repeat(64))),("expected_previous_sha256",Value::Null),("root",json!("/tmp"))]{
             let mut invalid=args.clone();invalid[key]=value;assert!(validate("verify_workspace_artifact",&invalid).is_err(),"{key}");
+        }
+    }
+    #[test]
+    fn sensitive_wire_returns_only_broker_routing_signal(){
+        use crate::sensitive_locator::DeniedSensitiveLocator;
+        for path in [".env.example",".ssh/id_ed25519","nested/.ＡＷＳ/credentials","C:\\Users\\A\\.SSH\\config","safe.txt:secret"]{
+            let error=validate("read_workspace_file",&json!({"path":path})).unwrap_err();
+            assert!(error.downcast_ref::<DeniedSensitiveLocator>().is_some());
+            assert!(!error.to_string().contains(path));
+            let args=json!({"directory":"data"});
+            let result=scoped(json!({"entries":[{"path":format!("data/{path}"),"kind":"file","size":1}],
+                "truncated":false,"skipped_unsafe":0,"next_after":null}));
+            assert!(validate_result("list_workspace",&args,&result).is_err());
+        }
+        for path in [".agents/tools/run/main.ts","src/credentials.rs","results/final.txt","data/tmp/result.csv"]{
+            assert!(validate("read_workspace_file",&json!({"path":path})).is_ok());
         }
     }
     #[test]
