@@ -32,7 +32,7 @@ impl IndependentWorkspaceToolReview{
         let root=self.root_review.path().to_owned();
         let library=self.root_review.literature_root().to_owned();
         let lease=self.root_review.approve(true,crate::workspace_snapshot_runtime::grant_capture_rights(self.selection.rights))?;
-        let out=IndependentWorkspaceToolLease{presence:self.presence,root,library,selection:self.selection,label:self.label,lease,callback:Box::new(callback),deadline:Instant::now()+LEASE_LIFETIME,read_reviewer:None,gate:Mutex::new(())};
+        let out=IndependentWorkspaceToolLease{presence:self.presence,root,library,selection:self.selection,label:self.label,lease,callback:Box::new(callback),deadline:Instant::now()+LEASE_LIFETIME,read_reviewer:None,snapshot_guard:Default::default(),gate:Mutex::new(())};
         out.current()?;
         ensure!(Instant::now()<self.deadline,"Workspace review expired");
         Ok(out)
@@ -48,6 +48,7 @@ pub struct IndependentWorkspaceToolLease{
     deadline:Instant,
     callback:Box<dyn Fn(WorkspaceMutationReview)->Result<bool>+Send+Sync>,
     read_reviewer:Option<Box<dyn Fn(Value,Instant)->Result<bool>+Send+Sync>>,
+    snapshot_guard:std::sync::OnceLock<litshop_plugins::execution_result_guard::ResultGuard>,
     gate:Mutex<()>,
 }
 impl IndependentWorkspaceToolLease{
@@ -71,6 +72,11 @@ impl IndependentWorkspaceToolLease{
     }
     pub fn is_live(&self)->bool{self.current().is_ok()}
     pub fn scope_details(&self)->Value{json!({"chat_id":self.chat_id(),"workspace_root":self.root,"rights":self.rights(),"tools":self.tool_names()})}
+    /// Host-only disclosure filter for automatic workspace checkpoints.
+    pub fn bind_snapshot_guard(&self,guard:litshop_plugins::execution_result_guard::ResultGuard)->Result<()>{
+        ensure!(self.is_live(), "Workspace authority unavailable");
+        self.snapshot_guard.set(guard).map_err(|_|anyhow!("Workspace snapshot guard already bound"))
+    }
     pub fn with_read_reviewer(mut self,reviewer:impl Fn(Value,Instant)->Result<bool>+Send+Sync+'static)->Result<Self>{
         ensure!(self.read_reviewer.is_none()&&self.is_live(),"Workspace read review not current");
         self.read_reviewer=Some(Box::new(reviewer));Ok(self)
@@ -231,7 +237,7 @@ impl IndependentWorkspaceToolLease{
                 let receipt = crate::effective_work::measure(crate::effective_work::WorkKind::WorkspaceCommit,||{
                     self.current()?;
                     ensure!(Instant::now()<deadline&&grant()&&session(),"Workspace mutation approval expired");
-                    crate::workspace_snapshot_runtime::checkpoint_mutation(&self.lease,&self.root,&self.library,mutation.receipt(),&||Instant::now()<deadline&&grant()&&session()&&self.is_locally_live())?;
+                    crate::workspace_snapshot_runtime::checkpoint_mutation_scoped(&self.lease,&self.root,&self.library,mutation.receipt(),&||Instant::now()<deadline&&grant()&&session()&&self.is_locally_live(),None,self.snapshot_guard.get())?;
                     self.current()?;
                     mutation.apply(&self.lease,&||Instant::now()<deadline&&grant()&&session()&&self.is_locally_live())
                 })?;
