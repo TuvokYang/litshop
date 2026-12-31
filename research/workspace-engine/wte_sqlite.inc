@@ -86,13 +86,20 @@ FrameMeta frame_meta(const Wire& source) {
             static_cast<void>(w.path());index_ref(w,m);static_cast<void>(get_optional_stamp(w));
         }
         m.state="initial";
-    } else if(record==Record::Prepared) {
+    } else if(record==Record::Prepared||record==Record::PreparedRebase) {
         m.operation=w.get();m.generation=w.get();static_cast<void>(w.get());
         m.actor=w.str();m.action=w.str();m.reversal=w.get();m.at=w.get();m.state="prepared";
         auto count=w.get();require(count>0&&count<=4096,"receipt index bound");
         for(U64 i=0;i<count;++i) {
             static_cast<void>(w.path());index_ref(w,m);index_ref(w,m);
             static_cast<void>(get_optional_stamp(w));static_cast<void>(w.path());static_cast<void>(get_stamp(w));
+        }
+        if(record==Record::PreparedRebase) {
+            static_cast<void>(w.get());auto dependencies=w.get();
+            require(dependencies>0&&dependencies<=4096,"rebase dependency bound");
+            for(U64 i=0;i<dependencies;++i){
+                static_cast<void>(w.path());index_ref(w,m);static_cast<void>(get_optional_stamp(w));static_cast<void>(w.get());
+            }
         }
     } else if(record==Record::Committed) {
         m.operation=w.get();m.generation=w.get();m.at=w.get();m.state="committed";
@@ -115,6 +122,7 @@ struct SqlState {
         switch(static_cast<Record>(m.kind)) {
         case Record::Init: require(seq==0,"duplicate sqlite init");break;
         case Record::Prepared:
+        case Record::PreparedRebase:
             require(seq>0&&!pending&&m.operation>last&&m.generation==generation,"sqlite prepared CAS mismatch");
             n.pending=n.last=m.operation;break;
         case Record::Committed:

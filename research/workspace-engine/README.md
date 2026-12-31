@@ -165,6 +165,32 @@ GCC 14.2.0 Debian，C++20，-O2/-Wall/-Wextra/-Wpedantic/-Werror。工作区 sta
 - 实际 Linux 私有 fixture：普通物化 FICLONE 成功 0、stream 1，强制 stream 1；改目标不影响源，打开源后另加 hardlink 直接拒绝且无创建目标、已存在目标/符号链接冲突不覆盖。两次小 lazy 模式均通过（54次自动尝试均不支持/54次 forced stream，590,573 流复制 bytes、10代25事件），binary 13/13 和 SQLite 15/15 原 crash-recovery/cas/reader/ordinary event 回归均通过。全部小 fixture 清理完毕。
 - 真机验收阶段必须在各自平台重复：两视图隔离、完整 file ID、symlink/junction/ADS/稀疏/ACL/mtime/Unicode/文件锁、同卷/跨卷、被换 inode 与内容冲突、真实写/flush/断电恢复、原 journal 与回滚/重做测试。没有这些证据，不增加原生 provider admission、不加入 dev，更不能将 clone 能力作为 exec 隔离或安全权限。
 
+## 同 base 多 actor 并行逻辑视图：显式 reviewed rebase
+
+默认提交仍严格检查 base generation，陈旧 view 原样拒绝，**没有自动强制覆盖、字符/行三方合并或无条件 last-writer-wins**。新增可选 host 内部 review_rebase/commit_rebase，用于两个或多个逻辑 view 同时从 immutable base 工作、但各自只访问独立受保护文件的情形。保留单一序列化发表者和现有事务、版本、撤销模型。
+
+1. Typed View 的实际 read/exists/metadata、replace/create/delete、rename 的两个端点均记录依赖；即使最终变更抵消，也不丢弃曾经读取或写过的依赖。保护对象的 typed rename 到新名称自动纳入目的端与源端，不把普通新产物 rename 误当全部保护资产。已知受保护文件的 mode/mtime 可由 typed set_metadata 编辑，与字节更改走同一 Delta。所有 Head 追加最后变更的 path revision（定为该路径最后一次成功发表的 generation），缺失状态亦保留 tombstone revision，避免“原缺失→其他 actor 创建→其他 actor 删除”悄悄回到同样缺失状态（ABA）。
+2. Host 显式提出 reviewed rebase：必须 stale 且 Intent::Typed、来源与 Engine 绑定；未知程序的读写集 ExecNet 不在准入范围。收集原 base 的完整依赖 witness（path + version ref + exact live stamp + path revision），检查当前 **所有已知受保护 Head** 与真实本地文件未发生未知外部漂移；每个读取/写入依赖必须仍为原基线同一 head/revision、同一文件身份/metadata/内容或确切缺失。任何重叠路径、读取别人已改的路径、rename 交叉/目标冲突、ABA 或外部不明修改都会拒绝并冻结旧 view，记录冲突事件。
+3. review 成功后才封存改变的 upper 后像，返回不可复制的 review receipt，绑定 actor、原 base、当前有效 generation、精确依赖和 Delta；view 冻结不能继续改变。commit_rebase 必须显式消费 receipt，同一 Engine、有效 generation 不可变化，再复查全部 witness 与 before-image。如果另一个无关 actor 在 review 和 commit 间前进一代，也需要重新审查；不自动滚动接受旧 review。
+4. 仍调用原 apply/finish_prepared，使用同一 SQLite/Binary journal、op_id、Actor、Versions、原像/后像及 forward/revert。新增 PreparedRebase frame（kind 6），增量追加 original_base 与依赖证明，其他既有 frame 保持原编码，SQLite 的 CAS/版本索引也在同一事务上理解该记录。Operation/Event 持有 merged_from_base（0 是合法原代）；重启从 journal 复核该 witness 与历史账本。若 crash 在部分发表之后，已发表的路径沿用原 staged inode receipt，未受此操作改变的依赖和已知保护路径仍须通过校验；证据不足时停止，不擅自完成剩余路径。
+5. 普通 typed undo 另外检查每个受影响 path revision 仍为该原操作最后发表代，防止悄悄撤销别人后来改过/复原过的同路径。无关后续 actor 的成果可以保留；未知读取的模拟 exec 仍须严格同代。Undo/Redo 只物化已保存版本，不能再次运行生成器，Redo 仍拒绝新代分叉。
+
+这是供未来 host 工具调用的研究接口，review 中没有模型自行授权或 UI 同意流程。没有任意进程/dependency scan/原生 overlay 的完整读取集合就无法安全论证 rebase；不得将这种 typed trace 的证明泛化为跨任意 exec、符号链接、目录树 rename、外部普通未登记文件的同步合并或多个非合作 writer 同时发表。普通新产物不进入此可逆 merge Delta，既有单 view 普通发布流程保留；未实现多个 actor 的普通产物自动合并。失败前封存的未引用私有版本后续需要 GC。保存的 view manifest 现在也记录依赖与 path revision，未引入跨进程未提交 view 自动恢复。
+
+### 并行合并实测
+
+自建小夹具入口：--parallel-merge-binary / --parallel-merge-sqlite（后者显式链接现有锁定 SQLite 3.46.0）。GCC C++20 strict 编译；每个同时存在的 view 都独立读取同一 immutable base，在各自 upper 写入，实际提交由单发布者依次进行；不称测试过多个 shell 或内核挂载并发。
+
+| 案例 | Binary | SQLite WAL/FULL |
+|---|---|---|
+| actor A 先修改 a；actor B 持原代、独立修改 b mode/mtime 和 c 内容；review/commit B 保存原 base=0、actor/op_id | PASS | PASS |
+| 同路径、读依赖、rename 交叉目标、ExecNet 未知读集、缺失-创建-删除 ABA、review 过期、未知外部 writer 的冲突 | PASS，冻结不覆盖 | 同左 |
+| 旧 actor A 的撤销保留 B 新内容和确切 mode/mtime，后续 actor 再改 A 时旧撤销拒绝；受保护 rename 新名称双端发布 | PASS | PASS |
+| 真实 fork 后 child 在 rebased 部分发表处 _exit；新 Engine 恢复 witness、actor B origBase0/op2，再跨重启 undo/redo A | PASS，最终 generation 4 | 同左 |
+| 同一部分发表故障后，外部编辑 B 的只读 guard 依赖 | PASS，待恢复停止且未发表 c | 同左 |
+
+两种 port 各 3 个集成夹具全通过，主夹具终态 9 generations、26 events、9,067 logical journal bytes（两者相同）。原 binary 13/13、SQLite 15/15 恢复/事务测试全部通过，小型 lazy auto/forced 与平台契约也通过。未测真实机器断电、多进程/多主机非合作写者、Windows/macOS backend 或任意 exec 的自动读写归因；未改 Litshop 生产依赖、RPC、dev/main。所有测试目录清理。
+
 ## 明确尚未验收
 
 - **非生产事务引擎**：一条进程内、受控、单发布者 fixture，外部编辑只在确定的测试时点注入。路径验证和 FD 比对不是原子 compare-and-swap，不能保证外部 VS Code、旧句柄或不合作 writer 在核验与 rename 之间不会竞争；多个路径发布不是瞬时原子。出错后保留 recovery_required；本次只验收进程终止且已 fsync 的 journal/stage 恢复。尚未实测真实断电/存储控制器持久性、fsync/ENOSPC 的任意时点和文件系统重启；已验证可选 SQLite 研究事务适配器，尚未接入生产、版本回收或大规模阈值管理。相同 inode 的不合作写者如果复原完全相同内容与 mtime，不能靠 rename 后 ctime 模糊窗口证明确切来源；需要生产独立不可写 stage 与 OS 级独占/授权边界。

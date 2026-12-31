@@ -87,8 +87,9 @@ struct Publication {
     std::string actor, action;
     std::optional<U64> reversal_of;
     std::vector<PathReceipt> receipts;
+    std::optional<RebaseWitness> rebase;
 };
-enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5 };
+enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6 };
 enum class Fault { None, AfterPrepare, AfterFirstPublish, AfterSecondPublish, AfterAllPublish, AfterCommit, BeforeSqliteCommit };
 enum class JournalKind { Binary, Sqlite };
 class JournalPort {
