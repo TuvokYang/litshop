@@ -638,6 +638,106 @@ fn actual_native_resident_owner_scope_local_only_doi_claim_stop_and_same_task_re
     Ok(())
 }
 
+/// Drive a real local Coordinator and resident Verifier to their terminal
+/// receipts, publish only the reviewed files, export/import the sealed .lit,
+/// then exercise the exact ItemDetail wire on both native and optional TS
+/// clients. The archived service must not become a completed deliverable.
+#[test]
+fn actual_imported_resident_result_detail_and_full_seal_projection()->Result<()>{
+    use native_resident_control_request::Action as A;
+    use native_resident_control_result::Outcome as O;
+    use litshop_core::{Metadata,RESEARCH_RESULT_ITEM_TYPE,RESEARCH_RESULT_MANIFEST_KEY,RESEARCH_RESULT_DIGEST_KEY};
+    use litshop_research::{research_result::{ResearchResultManifest,ArchivePreview,ResultFileRole},
+        research_result_controller::{ArchiveProject,ArchiveLifetime},
+        research_result_service::{ArchiveRequest,ArchiveFileRequest,ArchiveConfirmation,ArchiveCommitOutcome}};
+    use sha2::{Digest,Sha256};
+    let (f,_source,_quote,reference)=resident_fixture()?;
+    let mut client=Client::connect_with_native_research_owner(SpawnOptions::new(daemon(),f.library.clone(),"actual archived resident result"),
+        Box::new(ResidentHost{approve:Arc::new(AtomicBool::new(true)),reviews:Arc::new(AtomicUsize::new(0)),doi_reviews:Arc::new(AtomicUsize::new(0))}),
+        f.root.clone(),f.config.clone(),f.project_id.clone(),f.generation)?;
+    let main=scope(&f,&client,false);
+    let mut profiles=client.native_research_profiles(main.clone())?;
+    profiles.profiles.retain(|p|p.name=="Resident fixture Coordinator");assert_eq!(profiles.profiles.len(),1);
+    let st=client.native_research_status(main.clone())?;
+    client.native_research_control(ctl(&st,NativeResearchOperation::Start,None,Some(selected(&profiles)),Some(NativeResearchWorkflow{delegate:true,..Default::default()})))?;
+    let st=wait(&mut client,&main,|s|s.can_send)?;
+    client.native_research_control(ctl(&st,NativeResearchOperation::Send,Some("Delegate verifier".into()),None,None))?;
+    wait(&mut client,&main,|s|s.can_send)?;
+    let v=resident_view(&mut client,&main)?;let selection=resident_selection(&v,&reference,false);
+    let O::Launched(launched)=client.native_resident_control(resident_ctl(&v,A::Launch(NativeResidentLaunch{selection:Some(selection),allow_profile_auth:false})))?.outcome.context("Actual resident launch")? else{anyhow::bail!("No launched receipt")};
+    let v=resident_wait(&mut client,&main,|v|v.live.as_ref().is_some_and(|l|l.phase==NativeResidentPhase::NeedsSourceReview as i32&&l.actor.is_some()))?;
+    let l=v.live.as_ref().unwrap();assert_eq!(l.task_id,launched.task_id);assert_eq!(l.attempt_id.as_deref(),Some(launched.attempt_id.as_str()));
+    // Deliberately no approved network/source route. Stop the actual actor.
+    assert!(matches!(client.native_resident_control(resident_ctl(&v,A::Stop(NativeResidentStop{task_id:l.task_id.clone(),expected_task_revision:l.task_revision,attempt_id:l.attempt_id.clone(),actor:l.actor.clone()})))?.outcome,Some(O::StopAccepted(_))));
+    resident_wait(&mut client,&main,|v|v.live.as_ref().is_some_and(|l|l.phase==NativeResidentPhase::Stopped as i32&&l.actor.is_none()))?;
+    let st=wait(&mut client,&main,|s|s.can_close)?;
+    client.native_research_control(ctl(&st,NativeResearchOperation::Close,None,None,None))?;
+    wait(&mut client,&main,|s|s.worker_reaped)?;client.stop();drop(client);
+    let project=StudyProject::open(&f.root,&f.library)?;let store=StudyStore::open(&f.root.join("schedule"))?;
+    let board=store.snapshot()?;let progress=store.coordinator_progress()?.context("Actual Coordinator journal")?;
+    let saved_reservation=progress.resident_reservation.context("Actual durable reservation")?;
+    let saved_binding=progress.resident_verifier.context("Actual resident binding")?;
+    assert_eq!(saved_reservation.task_id,launched.task_id);assert_eq!(saved_binding.task_id,launched.task_id);
+    let terminal=board.tasks.iter().find(|t|t.id==launched.task_id).context("Actual stopped task")?;
+    assert_eq!(terminal.status,TaskStatus::Cancelled);assert!(board.tasks.iter().all(|t|t.active_run.is_none()));
+    assert_eq!(store.dashboard()?.timelines[&launched.task_id].attempt_count,1);let terminal_revision=terminal.revision;drop(store);
+    let sentinel="private-archive-file-sentinel";
+    let report=project.workspace().join("report.md");let evidence_name=format!("{sentinel}.txt");let evidence=project.workspace().join(&evidence_name);
+    std::fs::write(&report,b"# Actual completed ordinary work")?;std::fs::write(&evidence,b"Retained exact evidence")?;
+    let life=ArchiveLifetime::default();let guard=life.guard();let mut library=Library::open(&f.library)?;
+    let inspected=ArchiveProject::inspect(library.root(),project.root(),&guard)?;
+    let review=inspected.prepare(&library,ArchiveRequest{title:"Actual imported resident result".into(),selected:vec![ArchiveFileRequest{path:"report.md".into(),role:ResultFileRole::FinalReport},ArchiveFileRequest{path:evidence_name.clone(),role:ResultFileRole::Evidence}],remote_snapshot:None},true,&guard,&||true)?;
+    let proof=review.view().preview.contents.resident_service.clone().context("Actual quiescent resident witness")?;
+    assert_eq!(proof.task_id,launched.task_id);assert_eq!(proof.task_revision,terminal_revision);assert_eq!(proof.status,TaskStatus::Cancelled);assert_eq!(proof.attempt_count,1);
+    assert_eq!(proof.reservation_sequence,Some(saved_reservation.sequence));assert!(proof.assignment_sequence.is_some());
+    let confirmation=ArchiveConfirmation{candidate_unit_id:review.view().preview.unit_id.clone(),review_sha256:review.view().review_sha256.clone(),approved:true};
+    let ArchiveCommitOutcome::Published{selection}=review.confirm(&mut library,confirmation,&||true)? else{anyhow::bail!("Missing actual archive commit")};
+    let published=library.load(&selection.selected_unit_id)?;let sealed=ResearchResultManifest::from_unit(&published)?;
+    assert_eq!(sealed.contents.resident_service.as_ref(),Some(&proof));
+    assert_eq!(sealed.contents.tasks.iter().filter(|t|t.status==TaskStatus::Succeeded).count(),1);
+    assert!(sealed.contents.todos.is_empty());assert_eq!(sealed.contents.references.len(),1);assert_eq!(sealed.contents.references[0].id,reference);
+    assert_eq!(sealed.contents.references[0].history.len(),1);assert_eq!(sealed.contents.references[0].current().unwrap().status,litshop_research::study_project::ReferenceStatus::Attached);
+    let package=f._temp.path().join("resident-result.lit");library.export_lit(&published.id,&package)?;drop(library);
+    let import_root=f._temp.path().join("imported-resident-result");let mut imported=Library::open(&import_root)?;
+    let id=imported.import_lit(&package)?;let before=imported.load(&id)?;assert_eq!(ResearchResultManifest::from_unit(&before)?,sealed);drop(imported);
+    let expected=ResearchResultSummary{item_revision:before.revision,completed_tasks:1,attached_refs:1,reference_versions:1,
+        file_roles:vec![ResearchResultFileCount{role:ResearchResultFileRole::FinalReport as i32,count:1},ResearchResultFileCount{role:ResearchResultFileRole::Evidence as i32,count:1}],
+        resident_service:Some(ResearchResultResidentSummary{status:ResearchTaskStatus::Cancelled as i32,attempt_count:1,reserved_before_first_launch:false}),..Default::default()};
+    for (root,id) in [(&f.library,&published.id),(&import_root,&id)]{
+        let mut read=Client::connect(SpawnOptions::new(daemon(),root.clone(),"actual sealed result projection"))?;
+        let detail=read.get(GetItem{id:id.clone()})?;
+        assert_eq!(detail.research_result.as_ref(),Some(&expected));assert!(detail.editable.is_none()&&detail.manifest_sha256.is_empty());assert!(detail.verification.is_none());
+        let projected=format!("{:?}",detail.research_result);for hidden in [sentinel,reference.as_str(),launched.task_id.as_str(),f.project_id.as_str()]{assert!(!projected.contains(hidden));}read.stop();
+    }
+    if let Some(entry)=std::env::var_os("LITSHOP_TEST_VSCODE_SEALED_RESULT_ENTRY"){
+        let entry=PathBuf::from(entry).canonicalize()?;
+        // Golden scalar expectation originates in the independently verified
+        // sealed domain fixture above, not the RPC projection under test.
+        let golden=serde_json::json!({"itemRevision":before.revision.to_string(),"completedTasks":1,"invalidatedTasks":0,"doneTodos":0,"invalidatedTodos":0,"pendingTodos":0,"runningTodos":0,"fileRoles":[{"role":"final_report","count":1},{"role":"evidence","count":1}],"attachedRefs":1,"missingRefs":0,"detachedRefs":0,"referenceVersions":1,"remoteWorkspaceSnapshotRecorded":false,"residentService":{"status":"cancelled","attemptCount":"1","reservedBeforeFirstLaunch":false}});
+        let status=Command::new("node").arg("--test").arg("--test-name-pattern=actual sealed imported Rust result").arg(entry)
+            .env("LITSHOP_TEST_INSPECTOR_SEALED_DAEMON",daemon()).env("LITSHOP_TEST_INSPECTOR_SEALED_LIBRARY",&import_root).env("LITSHOP_TEST_INSPECTOR_SEALED_ITEM",&id)
+            .env("LITSHOP_TEST_INSPECTOR_SEALED_EXPECTED_JSON",golden.to_string()).env("LITSHOP_TEST_INSPECTOR_SEALED_PRIVATE_SENTINEL",sentinel).env("LITSHOP_TEST_INSPECTOR_SEALED_RESIDENT","1").status()?;
+        assert!(status.success(),"Actual compiled native TypeScript sealed-result inspector failed");
+    }
+    assert_eq!(litshop_core::LibraryReader::open(&import_root)?.load(&id)?,before);
+    // Create a separate synthetic unit through the real Core staging API.
+    // Its shallow seal and exact attachment identities are valid but its
+    // historical resident task revision is forged. Real GetItem must deny.
+    let bad_root=f._temp.path().join("forged-resident-result");let mut bad=Library::open(&bad_root)?;
+    let mut stage=bad.begin_import_unit(&sealed.contents.title)?;stage.add_attachment(&report)?;stage.add_attachment(&evidence)?;let staged=stage.load()?;
+    let mut contents=sealed.contents.clone();contents.resident_service.as_mut().unwrap().task_revision+=1;
+    for file in &mut contents.files{let a=staged.attachments.iter().find(|a|a.file_name==file.path).context("Forged fixture attachment")?;file.attachment_id=a.id.clone();assert_eq!((file.size,&file.sha256),(a.size,&a.sha256));}
+    let preview=ArchivePreview{schema:sealed.schema,unit_id:staged.id,unit_revision:staged.revision+1,contents};let review_sha=preview.review_sha256()?;
+    let forgery=ResearchResultManifest{schema:preview.schema,unit_id:preview.unit_id,unit_revision:preview.unit_revision,contents:preview.contents,reviewed_sha256:review_sha.clone(),owner_confirmed_ms:sealed.owner_confirmed_ms};
+    let raw=serde_json::to_string(&forgery)?;let digest=format!("{:x}",Sha256::digest(raw.as_bytes()));
+    let metadata=Metadata{item_type:Some(RESEARCH_RESULT_ITEM_TYPE.into()),extra:BTreeMap::from([(RESEARCH_RESULT_MANIFEST_KEY.into(),raw),(RESEARCH_RESULT_DIGEST_KEY.into(),digest)]),..Default::default()};
+    let bad_id=bad.publish_reviewed_research_result_checked(stage,metadata,&review_sha,true,&||Ok(()))?;
+    let bad_manifest=bad.load(&bad_id)?;assert!(litshop_core::is_sealed_research_result(&bad_manifest));assert!(ResearchResultManifest::from_unit(&bad_manifest).is_err());drop(bad);
+    let mut read=Client::connect(SpawnOptions::new(daemon(),bad_root,"forged full-seal actual denial"))?;
+    assert!(read.get(GetItem{id:bad_id}).is_err());read.stop();
+    Ok(())
+}
+
 #[test]
 fn actual_native_reserved_verifier_rebind_is_actor_only_and_keeps_same_task()->Result<()>{
     use native_resident_control_request::Action as A;use native_resident_control_result::Outcome as O;

@@ -14,6 +14,7 @@ mod synthetic_acp_peer;
 mod mutation;
 mod progress;
 mod evidence_wire;
+mod result_wire;
 mod research_archive_owner;
 mod independent_chat_owner;
 mod independent_agent_runtime;

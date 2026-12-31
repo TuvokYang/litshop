@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import {projectEvidencePage,projectVerification} from './research_evidence_model';
+import {projectResearchResult} from './research_result_model';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
   ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchEvidenceSelection, ResearchHandoffDirection, ResearchHandoffEndpointKind, ResearchHandoffKind, ResearchHandoffState, ResearchHandoffReferenceStatus, ResearchHandoffVerificationCategory, ResearchHandoffVerificationOutcome, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryCursorSchema, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTurnOutcome, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
@@ -377,7 +378,7 @@ export class ApplicationClient {
     return this.expected(r,'itemPage');
   }
   async get(id:string, signal?:AbortSignal) {
-    const r = await this.request({case:'getItem',value:{id}},signal); const detail=this.expected(r,'itemDetail');if(detail.verification){demand(detail.summary?.id===id,'Verification item changed');projectVerification(detail.verification,detail.summary!.revision,true);}return detail;
+    const r = await this.request({case:'getItem',value:{id}},signal); const detail=this.expected(r,'itemDetail');if(detail.verification){demand(detail.summary?.id===id,'Verification item changed');projectVerification(detail.verification,detail.summary!.revision,true);}if(detail.researchResult){demand(detail.summary?.id===id,'Sealed result item changed');projectResearchResult(detail);}return detail;
   }
   async studies(after?:string, signal?:AbortSignal) {
     demand(this.capabilities.researchRead,'No reviewed research root');
