@@ -78,15 +78,39 @@
   },
   "agent.compact.candidate": {
     "compact": "摘要",
-    "full": "摘要调用 {passes} 次。请审核以下文本，应用仅保存摘要回执。"
+    "full": "摘要调用 {passes} 次。审核后应用，随后确认重新组装的提示词。"
   },
   "agent.compact.saved": {
-    "compact": "已存",
-    "full": "已生成压缩摘要，尚未切换。"
+    "compact": "完成",
+    "full": "压缩完成，新会话已就绪。"
   },
   "agent.compact.handoff": {
-    "compact": "切换",
-    "full": "原对话和上下文保持不变。当前界面尚不能切换到新的会话；未实际减少上下文占用。"
+    "compact": "续接",
+    "full": "原对话与历史记录完整保留。下次发送时仅一次带入审核后的摘要，不自动发送；上下文使用量以模型后续实际报告为准。"
+  },
+  "agent.compact.prepare-continuation": {
+    "compact": "准备",
+    "full": "正在准备重新组装的提示词…"
+  },
+  "agent.compact.review-continuation": {
+    "compact": "审核",
+    "full": "摘要已保存。审核新会话的模型配置和提示词，点击应用后切换。"
+  },
+  "agent.compact.scope-unchanged": {
+    "compact": "权限",
+    "full": "继续使用当前有效授权，不扩大文献、工作区、工具或外部连接范围。"
+  },
+  "agent.compact.connecting": {
+    "compact": "连接",
+    "full": "正在初始化新会话。取消或连接失败时保留原会话。"
+  },
+  "agent.compact.connect-failed": {
+    "compact": "失败",
+    "full": "新会话初始化失败，原会话未切换。"
+  },
+  "agent.compact.continue-apply": {
+    "compact": "应用",
+    "full": "应用审核后的提示词并切换会话"
   },
   "agent.compact.failed": {
     "compact": "失败",

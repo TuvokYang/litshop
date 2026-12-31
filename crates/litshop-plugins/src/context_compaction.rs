@@ -23,6 +23,7 @@ fn hash(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
 pub struct ManualCompactionPlan {
     local:String, epoch:String, scope:TranscriptScope, frozen:Vec<FrozenTranscriptTurn>,
     keep:usize, through:u64, source_sha:String, pub(crate) config_revision:u64,
+    prior_context:Option<String>,
 }
 #[derive(Serialize,Deserialize,Clone)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +38,10 @@ fn row(store:&TurnTranscriptStore,t:&FrozenTranscriptTurn)->Result<ArchiveTurn>{
 }
 impl ManualCompactionPlan {
     pub(crate) fn capture(store:&TurnTranscriptStore,local:&str,epoch:&str,scope:&TranscriptScope,last_turn:u64,keep_recent:usize)->Result<Self>{
+        Self::capture_with_prior(store,local,epoch,scope,last_turn,keep_recent,None)
+    }
+    pub(crate) fn capture_with_prior(store:&TurnTranscriptStore,local:&str,epoch:&str,scope:&TranscriptScope,last_turn:u64,keep_recent:usize,prior_context:Option<String>)->Result<Self>{
+        ensure!(prior_context.as_ref().is_none_or(|s|s.len()<=MAX_TAIL+SUMMARY_LIMIT+4096),"Prior compaction context exceeds bound");
         scope.validate()?;
         let project=scope.project_id.as_deref().context("Research scope required")?;
         let generation=scope.project_revision.context("Research generation required")?;
@@ -50,7 +55,8 @@ impl ManualCompactionPlan {
             "Incomplete epoch, restored prefix or stale conversation boundary");
         let mut h=Sha256::new();h.update(b"litshop.manual.compaction.v1\0");h.update(epoch.as_bytes());
         for f in &frozen{let bytes=serde_json::to_vec(&row(store,f)?)?;h.update((bytes.len() as u64).to_le_bytes());h.update(bytes);}
-        let p=Self{local:local.into(),epoch:epoch.into(),scope:scope.clone(),through:last_turn,frozen,keep:keep_recent,config_revision:0,source_sha:format!("{:x}",h.finalize())};
+        if let Some(prior)=&prior_context{h.update(b"\0litshop.compaction.prior\0");h.update((prior.len() as u64).to_le_bytes());h.update(prior.as_bytes());}
+        let p=Self{local:local.into(),epoch:epoch.into(),scope:scope.clone(),through:last_turn,frozen,keep:keep_recent,config_revision:0,prior_context,source_sha:format!("{:x}",h.finalize())};
         p.tail(store)?;Ok(p)
     }
     pub fn source_sha256(&self)->&str{&self.source_sha}
@@ -66,7 +72,7 @@ impl ManualCompactionPlan {
         }Ok(rows)
     }
     fn recheck(&self,s:&TurnTranscriptStore)->Result<()>{
-        let now=Self::capture(s,&self.local,&self.epoch,&self.scope,self.through,self.keep)?;
+        let now=Self::capture_with_prior(s,&self.local,&self.epoch,&self.scope,self.through,self.keep,self.prior_context.clone())?;
         ensure!(now.frozen==self.frozen&&now.source_sha==self.source_sha,"Compaction source changed");Ok(())
     }
     /// Runs outside UI locks. Each pass uses a NEW, separately reviewed, private
@@ -78,10 +84,16 @@ impl ManualCompactionPlan {
     /// Dropping the native dialog signals this flag. Cancellation interrupts the
     /// exact helper process/turn and never publishes a receipt or partial result.
     pub fn run_cancellable(&self,store:&TurnTranscriptStore,review:&AgentLaunchReview,approved:bool,cancel:Arc<AtomicBool>)->Result<SummaryProposal>{
+        self.run_cancellable_guarded(store,review,approved,cancel,crate::execution_result_guard::ResultGuard::default())
+    }
+    /// The native owner uses its existing live secret guard during both the
+    /// summary pass and the final continuation. A temporary helper must not
+    /// expose archive text which became sensitive after the original turn.
+    pub fn run_cancellable_guarded(&self,store:&TurnTranscriptStore,review:&AgentLaunchReview,approved:bool,cancel:Arc<AtomicBool>,guard:crate::execution_result_guard::ResultGuard)->Result<SummaryProposal>{
         ensure!(!cancel.load(Ordering::Acquire),"Compaction cancelled");
         ensure!(approved&&review.cwd().is_none(),"Approve a dedicated summarizer with a disposable workspace");
         self.recheck(store)?;
-        let mut summary=String::new();let mut cursor=0;let mut passes=vec![];
+        let mut summary=self.prior_context.clone().unwrap_or_default();let mut cursor=0;let mut passes=vec![];
         while cursor<self.covered_turns(){
             ensure!(!cancel.load(Ordering::Acquire),"Compaction cancelled");
             ensure!(passes.len()<MAX_PASSES,"Compaction pass limit; no summary committed");
@@ -100,9 +112,9 @@ impl ManualCompactionPlan {
             }
             ensure!(cursor>start,"Single archived turn exceeds pass budget; nothing truncated");
             let request=format!("{prefix}{}]}}",batch.join(","));
-            review.profile().context_budget.admit(None,request.len())?;
+            review.profile().context_budget.admit(None,request.len())?;guard.check_bytes(request.as_bytes())?;
             ensure!(!cancel.load(Ordering::Acquire),"Compaction cancelled");
-            let mut peer=AcpClient::spawn_reviewed(review,true)?;
+            let mut peer=AcpClient::spawn_reviewed(review,true)?;peer.set_result_guard(guard.clone());
             // The transport retires its cancellation handle after a prompt.
             // A fresh peer is spun up for each pass, so this guard covers
             // exactly its setup and one summary request.
@@ -124,6 +136,7 @@ impl ManualCompactionPlan {
             ensure!(!cancel.load(Ordering::Acquire),"Compaction cancelled");
             ensure!(!tool&&result.stop_reason=="end_turn"&&!result.text.trim().is_empty()&&result.text.len()<=SUMMARY_LIMIT&&result.text.chars().all(|c|(!c.is_control()||matches!(c,'\n'|'\r'|'\t'))&&!matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')),
                 "Summarization did not finish cleanly; source unchanged");
+            guard.check_bytes(result.text.as_bytes())?;
             passes.push(PassReceipt{first:self.frozen[start].turn,last:self.frozen[cursor-1].turn,request_bytes:request.len(),
                 request_sha256:hash(request.as_bytes()),summary_sha256:hash(result.text.as_bytes()),reported_context:reported});
             summary=result.text;
@@ -132,7 +145,7 @@ impl ManualCompactionPlan {
         self.recheck(store)?;
         Ok(SummaryProposal{plan:self.clone(),record:AcceptedSummary{version:1,id:uuid::Uuid::new_v4().to_string(),source_sha:self.source_sha.clone(),
             local:self.local.clone(),epoch:self.epoch.clone(),scope:self.scope.clone(),through:self.through,covered:self.covered_turns(),keep:self.keep,
-            summarizer_profile:review.profile().id.clone(),summarizer_revision:review.profile().revision,executable_sha256:review.sha256().to_owned(),passes,summary}})
+            summarizer_profile:review.profile().id.clone(),summarizer_revision:review.profile().revision,executable_sha256:review.sha256().to_owned(),passes,summary,prior_context:self.prior_context.clone()}})
     }
 }
 struct CancelWatch{
@@ -167,6 +180,7 @@ pub struct PassReceipt{
 pub(crate) struct AcceptedSummary{
     version:u8,id:String,source_sha:String,local:String,epoch:String,scope:TranscriptScope,through:u64,
     covered:usize,keep:usize,summarizer_profile:String,summarizer_revision:u64,executable_sha256:String,passes:Vec<PassReceipt>,summary:String,
+    #[serde(default,skip_serializing_if="Option::is_none")] prior_context:Option<String>,
 }
 pub struct SummaryProposal{plan:ManualCompactionPlan,record:AcceptedSummary}
 impl SummaryProposal{
@@ -192,6 +206,7 @@ impl AcceptedCompaction{
         build:impl FnOnce()->Result<crate::acp::AcpSessionSetup>)->Result<crate::acp::AcpSessionSetup>{
         ensure!(approved&&expected_receipt==self.receipt,"Explicit receipt-bound reassembly required");
         let _=self.handoff_text(store)?;let mut setup=build()?;
+        ensure!(setup.project_launch.as_ref().is_none_or(|scope|scope==self.plan.scope()),"Fresh capability scope differs from reviewed compaction");
         if let Some(ticket)=self.preload.lock().map_err(|_|anyhow::anyhow!("handoff unavailable"))?.take(){
             if setup.lazy_view().is_some(){setup.restore_preload(ticket)?;}
         }
@@ -202,7 +217,7 @@ impl AcceptedCompaction{
     pub fn reopen(store:&TurnTranscriptStore,epoch:&str,receipt:&str)->Result<Self>{
         let r=store.read_compaction(epoch,receipt)?;
         ensure!(r.version==1&&r.id==receipt&&r.epoch==epoch,"Invalid compact receipt");
-        let plan=ManualCompactionPlan::capture(store,&r.local,epoch,&r.scope,r.through,r.keep)?;
+        let plan=ManualCompactionPlan::capture_with_prior(store,&r.local,epoch,&r.scope,r.through,r.keep,r.prior_context)?;
         ensure!(plan.source_sha==r.source_sha&&plan.covered_turns()==r.covered,"Stale compaction receipt");
         Ok(Self{plan,receipt:receipt.into(),preload:Default::default()})
     }
