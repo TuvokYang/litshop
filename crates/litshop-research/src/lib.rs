@@ -23,6 +23,7 @@ pub mod study_tools;
 pub mod study_todo_tools;
 mod study_dependency_inspection;
 pub mod study_reference_tools;
+pub mod reference_reconciliation;
 mod research_session;
 pub mod lifecycle_tools;
 pub mod lifecycle_archive;
