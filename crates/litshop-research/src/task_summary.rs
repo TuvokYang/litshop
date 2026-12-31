@@ -1,7 +1,7 @@
 //! Temporary task-specific summary scheduling. The UI/host owns timers and
 //! a reviewed one-shot provider. This module does not launch a commercial
 //! model, grant tools, perform I/O, or silently select a profile.
-use crate::study_scheduler::{TaskStatus, TodoStatus};
+use crate::study_scheduler::{SummaryDispatchRecord, SummaryDispatchStatus, TaskStatus, TodoStatus};
 use anyhow::{ensure, Result};
 use litshop_plugins::agent_profiles::AgentRegistry;
 use serde::{Deserialize, Serialize};
@@ -154,7 +154,10 @@ pub(crate) fn eligible(status: TaskStatus) -> bool {
 
 /// Explicitly selected and consented summary profile and exact source only.
 /// Host transport should launch an independent one-shot, with no data tools;
-/// the port never receives a tool handler or filesystem path.
+/// the port never receives a tool handler or filesystem path. A production
+/// implementation must own, cancel and reap every underlying provider worker
+/// before returning, including on failure; returning only an HTTP/ACP result
+/// while a detached process stays live is not an eligible port.
 pub trait TaskSummaryPort: Send + Sync + 'static {
     fn summarize(
         &self,
@@ -442,6 +445,8 @@ pub struct SummaryTick {
 }
 struct WorkerJob {
     work: SummaryWork,
+    dispatch: SummaryDispatchRecord,
+    handle: std::thread::JoinHandle<()>,
     rx: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
 }
 #[derive(Default)]
@@ -455,6 +460,23 @@ pub struct SummaryWorker {
 impl SummaryWorker {
     pub fn cancel_all(&mut self) {
         self.scheduler.cancel_all();
+    }
+    pub(crate) fn owned_worker_count(&self)->usize{self.jobs.len()}
+    /// Sole runner shutdown/fault reaper: request cancellation, join only
+    /// workers that have returned, and (if the writer still healthy) retire
+    /// their exact receipts as uncertain. Do not publish any response here.
+    /// A blocked worker remains owned and keeps the scheduler lease alive.
+    pub(crate) fn reap_cancelled_owned(&mut self,store:&mut crate::study_scheduler::StudyStore,settle:bool)->Result<bool>{
+        self.cancel_all();
+        let returned=self.jobs.iter().filter(|(_,j)|j.handle.is_finished()).map(|(id,_)|*id).collect::<Vec<_>>();
+        let changed=!returned.is_empty();let mut failed=false;
+        for id in returned{
+            let job=self.jobs.remove(&id).expect("checked returned summary worker");
+            let _=job.handle.join();
+            if settle&&!failed&&store.retire_joined_summary_dispatch(&job.dispatch).is_err(){failed=true;}
+        }
+        ensure!(!failed,"Summary shutdown settlement unavailable; exclusive reopen will recover uncertain intents");
+        Ok(changed)
     }
     /// Called on the existing authoritative task worker, not from UI render.
     /// Port is injected by the host only after reviewed isolation; it has
@@ -520,14 +542,13 @@ impl SummaryWorker {
             {
                 job.work.cancelled.store(true, Ordering::Release);
             }
-            let response = match job.rx.try_recv() {
-                Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err(anyhow::anyhow!("summary worker unavailable"))
-                }
-            };
+            // Receipt alone is not ownership termination: only join a
+            // returned worker before consuming its response/candidate.
+            if !job.handle.is_finished(){continue;}
             let job = self.jobs.remove(&nonce).expect("checked worker");
+            let joined=job.handle.join().is_ok();
+            let response=if joined{job.rx.try_recv().unwrap_or_else(|_|Err(anyhow::anyhow!("summary worker unavailable")))}
+                else{Err(anyhow::anyhow!("summary worker failed"))};
             let original = job.work.input.source.clone();
             let profile = job.work.profile.clone();
             let source = current.as_ref().unwrap_or(&original);
@@ -536,19 +557,26 @@ impl SummaryWorker {
                     .finish(job.work, response, source, registry, now, |p, s| {
                         guard(p, s) && current.is_some()
                     });
-            match result {
+            let committed=match result {
                 Ok(Some(candidate)) => {
-                    // A newly committed source record or revoked profile
-                    // between receipt and the SQLite fence cannot publish.
-                    match store.commit_task_summary(project, snapshot, candidate, &|| {
+                    // Success consumes this exact durable dispatch in the
+                    // same summary event. A stale source/profile cannot publish.
+                    match store.commit_dispatched_task_summary(project, snapshot, candidate, &job.dispatch, &|| {
                         guard(&profile, source)
                     }) {
-                        Ok(()) => tick.committed += 1,
-                        Err(_) => tick.failed += 1,
+                        Ok(()) => {tick.committed += 1;true},
+                        Err(_) => {tick.failed += 1;false},
                     }
                 }
-                Ok(None) => {}
-                Err(_) => tick.failed += 1,
+                Ok(None) => false,
+                Err(_) => {tick.failed += 1;false},
+            };
+            if !committed&&job.dispatch.source.project_id==snapshot.id {
+                // Contact may have happened even when the port failed,
+                // cancellation raced, or the valid output became stale.
+                // A failed commit/settlement leaves the intent unresolved
+                // for exclusive owner recovery, never causes another send.
+                store.settle_summary_dispatch(project,snapshot,&job.dispatch,SummaryDispatchStatus::Uncertain)?;
             }
         }
         if let Some((port, _)) = port.zip(selected) {
@@ -588,17 +616,30 @@ impl SummaryWorker {
                 else {
                     continue;
                 };
+                // Journal an inert dispatch intent BEFORE the only worker
+                // launch. Reopen/other profile selection cannot replay the
+                // same consumed source, even if nothing was committed.
+                let dispatch=match store.reserve_summary_dispatch(project,snapshot,&work.nonce.to_string(),work.input(),work.profile(),
+                    &||guard(work.profile(),&work.input().source)) {
+                    Ok(Some(dispatch))=>dispatch,
+                    result=>{
+                        let current=work.input.source.clone();
+                        let _=self.scheduler.finish(work,Err(anyhow::anyhow!("summary dispatch not reserved")),&current,registry,now,&guard);
+                        if result.is_err(){tick.failed+=1;store.snapshot()?;}
+                        continue;
+                    }
+                };
                 let worker = work.clone();
                 let port = port.clone();
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                if std::thread::Builder::new()
+                match std::thread::Builder::new()
                     .name("task-summary".into())
                     .spawn(move || {
                         let result = worker.run(port.as_ref());
                         let _ = tx.send(result);
                     })
-                    .is_err()
                 {
+                    Err(_)=>{
                     let current = work.input.source.clone();
                     let _ = self.scheduler.finish(
                         work,
@@ -608,9 +649,10 @@ impl SummaryWorker {
                         now,
                         &guard,
                     );
+                    store.settle_summary_dispatch(project,snapshot,&dispatch,SummaryDispatchStatus::NotStarted)?;
                     tick.failed += 1;
-                } else {
-                    self.jobs.insert(work.nonce, WorkerJob { work, rx });
+                    }
+                    Ok(handle)=>{self.jobs.insert(work.nonce, WorkerJob { work, dispatch, handle, rx });}
                 }
             }
             if count > 0 {
@@ -624,6 +666,10 @@ impl SummaryWorker {
 impl Drop for SummaryWorker {
     fn drop(&mut self) {
         self.cancel_all();
+        // RunnerState retains the exclusive journal and normally drains these
+        // on its background reaper. A standalone test/host must never detach
+        // an actual provider worker simply by dropping this owner.
+        for (_,job) in std::mem::take(&mut self.jobs){let _=job.handle.join();}
     }
 }
 
@@ -976,6 +1022,118 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn sole_runner_drop_holds_scheduler_until_summary_worker_returns()->Result<()>{
+        use crate::study_runner::StudyRunner;
+        struct SlowRetire { entered:AtomicBool, release:AtomicBool }
+        impl TaskSummaryPort for SlowRetire {
+            fn summarize(&self,_:&SummaryInput,_:&TaskSummaryProfile,cancelled:&AtomicBool)->Result<Vec<u8>>{
+                self.entered.store(true,Ordering::Release);
+                // Deliberately delay cancellation acknowledgement. The
+                // scheduler must retain the exclusive lock, not detach us.
+                let deadline=Instant::now()+Duration::from_secs(5);
+                while !self.release.load(Ordering::Acquire)&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(5));}
+                ensure!(cancelled.load(Ordering::Acquire),"Controlled shutdown did not revoke summary work");
+                anyhow::bail!("Controlled worker returned after cancellation")
+            }
+        }
+        let temp=tempfile::tempdir()?;let library=litshop_core::Library::open(temp.path().join("library"))?;
+        let base=temp.path().join("projects");fs::create_dir(&base)?;let project=StudyProject::create(&base,library.root(),"Study","Goal")?;
+        let (profile,registry)=profile();let ps=project.save_summary_settings(project.snapshot()?.generation,Some(TaskSummarySettings{profile,interval_seconds:180}))?;
+        let control=project.root().join("schedule");fs::create_dir(&control)?;let mut store=StudyStore::create(&control,"Study","Goal")?;
+        let task=store.add_task(TaskSpec{prompt_config:None,title:"Evidence".into(),prompt:"Authored".into(),dependencies:vec![],parent_id:None})?;
+        let claim=store.claim_ready(1,&BTreeMap::from([(task.clone(),store.snapshot()?.tasks[0].revision)]))?.remove(0);
+        store.mark_running(&task,&claim.run_id)?;store.finish(&task,&claim.run_id,TaskStatus::Succeeded,"Observed milestone")?;
+        let mut runner=StudyRunner::new(store,1)?;
+        let peer=Arc::new(SlowRetire{entered:AtomicBool::new(false),release:AtomicBool::new(false)});
+        assert_eq!(runner.poll_task_summaries(&project,&ps,&registry,Some(peer.clone()),Instant::now(),|_,_|true)?.pending,1);
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while !peer.entered.load(Ordering::Acquire){ensure!(Instant::now()<deadline,"Summary worker did not enter controlled provider");std::thread::sleep(Duration::from_millis(5));}
+        drop(runner); // nonblocking close hands actual worker+Store to reaper
+        assert!(StudyStore::open(&control).is_err(),"Writer lease released before summary worker returned");
+        peer.release.store(true,Ordering::Release);
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let store=loop{match StudyStore::open(&control){Ok(s)=>break s,Err(_)=>{ensure!(Instant::now()<deadline,"Summary worker did not release writer after return");std::thread::sleep(Duration::from_millis(10));}}};
+        let receipts=store.summary_dispatch_history(&project,&ps,&task,0,10)?;assert_eq!(receipts.len(),1);
+        assert_eq!(receipts[0].status,SummaryDispatchStatus::Uncertain);assert!(store.task_summary(&task)?.is_none());
+        Ok(())
+    }
+    #[test]
+    fn orphaned_summary_intent_is_terminal_uncertain_and_never_replayed_after_reopen()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let library=litshop_core::Library::open(temp.path().join("library"))?;
+        let base=temp.path().join("projects");fs::create_dir(&base)?;
+        let project=StudyProject::create(&base,library.root(),"Study","Goal")?;
+        let (profile,registry)=profile();
+        let ps=project.save_summary_settings(project.snapshot()?.generation,Some(TaskSummarySettings{profile:profile.clone(),interval_seconds:180}))?;
+        let control=project.root().join("schedule");fs::create_dir(&control)?;
+        let mut store=StudyStore::create(&control,"Study","Goal")?;
+        let task=store.add_task(TaskSpec{prompt_config:None,title:"Evidence".into(),prompt:"Exact authored task".into(),dependencies:vec![],parent_id:None})?;
+        let revision=store.snapshot()?.tasks[0].revision;
+        let claim=store.claim_ready(1,&BTreeMap::from([(task.clone(),revision)]))?.remove(0);
+        store.mark_running(&task,&claim.run_id)?;store.finish(&task,&claim.run_id,TaskStatus::Succeeded,"Observed milestone")?;
+        let input=store.summary_input(&project,&ps,&task)?.unwrap();
+        assert!(store.reserve_summary_dispatch(&project,&ps,&id(),&input,&profile,&||false).is_err());
+        let dispatch=store.reserve_summary_dispatch(&project,&ps,&id(),&input,&profile,&||true)?.unwrap();
+        assert_eq!(dispatch.status,SummaryDispatchStatus::Intent);assert_eq!(dispatch.input_sha256.len(),64);
+        assert!(store.reserve_summary_dispatch(&project,&ps,&id(),&input,&profile,&||true)?.is_none());
+        // A candidate obtained outside the managed worker cannot consume a
+        // reserved source; no successful summary exists at crash time.
+        let now=Instant::now();let mut scheduler=SummaryScheduler::default();scheduler.configure(Duration::from_secs(180),Some(profile.clone()))?;
+        let work=scheduler.prepare(input.clone(),None,&registry,now,Duration::from_secs(20),|_,_|true)?.unwrap();
+        let raw=work.run(&Peer(AtomicUsize::new(0)));
+        let candidate=scheduler.finish(work,raw,&input.source,&registry,now,|_,_|true)?.unwrap();
+        assert!(store.commit_task_summary(&project,&ps,candidate,&||true).is_err());
+        drop(store);
+        // An archive copy/inspection retains the original unresolved intent
+        // and must not synthesize a recovery event by reading.
+        let archive=StudyStore::archive_quiescent(&control)?;
+        assert_eq!(archive.summary_dispatch_history(&project,&ps,&task,0,10)?,vec![dispatch.clone()]);drop(archive);
+        let mut store=StudyStore::open(&control)?;
+        let terminal=store.summary_dispatch_history(&project,&ps,&task,0,10)?.remove(0);
+        assert_eq!(terminal.status,SummaryDispatchStatus::Uncertain);assert_eq!(terminal.id,dispatch.id);
+        assert!(terminal.updated_sequence>dispatch.updated_sequence);
+        assert!(store.settle_summary_dispatch(&project,&ps,&dispatch,SummaryDispatchStatus::NotStarted).is_err());
+        assert!(store.reserve_summary_dispatch(&project,&ps,&id(),&input,&profile,&||true)?.is_none());
+        let peer=Arc::new(Peer(AtomicUsize::new(0)));let mut worker=SummaryWorker::default();
+        let before=store.snapshot()?.revision;
+        let tick=worker.tick(&mut store,&project,&ps,&registry,Some(peer.clone()),now,|_,_|true)?;
+        assert_eq!(tick.pending,0);assert_eq!(peer.0.load(Ordering::Acquire),0);assert_eq!(store.snapshot()?.revision,before);
+        assert!(store.task_summary(&task)?.is_none());
+        // No second recovery settlement on the next reopen. Explicit profile
+        // reconfiguration does not make this same source safe to replay.
+        drop(store);let mut store=StudyStore::open(&control)?;
+        assert_eq!(store.summary_dispatch_history(&project,&ps,&task,0,10)?,vec![terminal.clone()]);
+        let (second_profile,second_registry)=self::profile();
+        let ps2=project.save_summary_settings(ps.generation,Some(TaskSummarySettings{profile:second_profile.clone(),interval_seconds:180}))?;
+        let source2=store.summary_input(&project,&ps2,&task)?.unwrap();
+        assert_eq!(source2.source.source_revision,input.source.source_revision);
+        assert!(store.reserve_summary_dispatch(&project,&ps2,&id(),&source2,&second_profile,&||true)?.is_none());
+        // A genuinely new attempt yields a different source. Actual port
+        // failure settles the new intent as uncertain, not as a fake result.
+        struct FailPeer(AtomicUsize);
+        impl TaskSummaryPort for FailPeer {
+            fn summarize(&self,_:&SummaryInput,_:&TaskSummaryProfile,_:&AtomicBool)->Result<Vec<u8>>{
+                self.0.fetch_add(1,Ordering::AcqRel);anyhow::bail!("Controlled provider failure")
+            }
+        }
+        store.retry(&task,store.snapshot()?.tasks[0].revision,"Explicit retry")?;
+        let claim=store.claim_ready(1,&BTreeMap::from([(task.clone(),store.snapshot()?.tasks[0].revision)]))?.remove(0);
+        store.mark_running(&task,&claim.run_id)?;store.finish(&task,&claim.run_id,TaskStatus::Succeeded,"New observed milestone")?;
+        let fail=Arc::new(FailPeer(AtomicUsize::new(0)));let mut worker=SummaryWorker::default();
+        assert_eq!(worker.tick(&mut store,&project,&ps2,&second_registry,Some(fail.clone()),Instant::now(),|_,_|true)?.pending,1);
+        let mut settled=false;
+        for _ in 0..200 {
+            let tick=worker.tick(&mut store,&project,&ps2,&second_registry,Some(fail.clone()),Instant::now(),|_,_|true)?;
+            if tick.failed==1 {settled=true;break;}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(settled);assert_eq!(fail.0.load(Ordering::Acquire),1);
+        let history=store.summary_dispatch_history(&project,&ps2,&task,0,10)?;
+        assert_eq!(history.len(),2);assert_eq!(history[0],terminal);assert_eq!(history[1].status,SummaryDispatchStatus::Uncertain);
+        assert!(history[1].source.source_revision>history[0].source.source_revision);assert!(store.task_summary(&task)?.is_none());
+        Ok(())
+    }
+    #[test]
     fn existing_tick_with_reviewed_worker_commits_and_persists_settings() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let library = litshop_core::Library::open(temp.path().join("library"))?;
@@ -1028,6 +1186,7 @@ mod tests {
             SummaryAvailability::ProviderUnavailable
         );
         assert_eq!(report.pending, 0);
+        assert!(store.summary_dispatch_history(&project,&ps,&task,0,10)?.is_empty());
         assert!(store.task_summary(&task)?.is_none());
         let peer = Arc::new(Peer(AtomicUsize::new(0)));
         let selected =
@@ -1071,6 +1230,10 @@ mod tests {
         let result = store.task_summary(&task)?.unwrap();
         assert_eq!(result.title, "Literature check");
         assert_eq!(result.overview, "Reviewed task milestones");
+        let dispatches=store.summary_dispatch_history(&project,&ps,&task,0,10)?;
+        assert_eq!(dispatches.len(),1);assert_eq!(dispatches[0].status,SummaryDispatchStatus::Committed);
+        assert_eq!(dispatches[0].source,result.source);assert_eq!(dispatches[0].profile,result.profile);
+        assert!(dispatches[0].updated_sequence>dispatches[0].intent_sequence);
         worker.tick(
             &mut store,
             &project,

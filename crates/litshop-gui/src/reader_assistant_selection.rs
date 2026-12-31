@@ -73,21 +73,44 @@ fn original_current(root:&std::path::Path,manifest:&litshop_core::UnitManifest,s
                 &&source.path==root.join("units").join(&manifest.id).join(&a.relative_path)
         })
 }
-pub(crate) fn prepare_pdf_claim_region(r:&crate::reader::Reader,root:&std::path::Path)->Result<PdfClaimRegion>{
-    ensure!(claim_region_eligible(r),"Select an unsaved region of the original PDF");
-    let reader=litshop_core::LibraryReader::open(root)?;
-    let manifest=reader.load(&r.source.unit_id)?;
-    ensure!(original_current(reader.root(),&manifest,&r.source,manifest.revision),"Original PDF revision changed");
-    let selection=r.selection.ok_or_else(||anyhow::anyhow!("Missing claim region"))?;
-    let rect=rect_ppm(selection).ok_or_else(||anyhow::anyhow!("Invalid claim region"))?;
-    ensure!(Some(selection)==quantized_pdf_claim_region(selection),"Claim region was not quantized before extraction");
-    let args=litshop_plugins::pdf_region_wire::PdfRegionArgs{
-        id:r.source.unit_id.clone(),expected_revision:manifest.revision,
-        attachment_id:r.source.attachment_id.clone(),version:r.source.attachment_version,
-        sha256:r.source.sha256.clone(),page:r.page,rect_ppm:rect,
-    };
-    ensure!(litshop_plugins::pdf_region_wire::parse(&serde_json::to_value(&args)?)?==args,"Invalid exact PDF source");
-    Ok(PdfClaimRegion{root:reader.root().to_path_buf(),source:r.source.clone(),open_serial:r.open_serial,selection_token:r.selection_token,args})
+/// Owned unverified request, captured from already displayed metadata only.
+/// It cannot be used as claim evidence, and carries no GPUI entities or
+/// native document handles across the reader worker boundary.
+pub(crate) struct PdfClaimRegionRequest {
+    pending:PdfClaimRegion,
+}
+impl PdfClaimRegionRequest {
+    pub(crate) fn capture(r:&crate::reader::Reader,root:&std::path::Path,
+        displayed:&litshop_core::UnitManifest)->Result<Self>{
+        ensure!(claim_region_eligible(r),"Select an unsaved region of the original PDF");
+        ensure!(original_current(root,displayed,&r.source,displayed.revision),"Original PDF revision changed");
+        let selection=r.selection.ok_or_else(||anyhow::anyhow!("Missing claim region"))?;
+        let rect=rect_ppm(selection).ok_or_else(||anyhow::anyhow!("Invalid claim region"))?;
+        ensure!(Some(selection)==quantized_pdf_claim_region(selection),"Claim region was not quantized before extraction");
+        let args=litshop_plugins::pdf_region_wire::PdfRegionArgs{
+            id:r.source.unit_id.clone(),expected_revision:displayed.revision,
+            attachment_id:r.source.attachment_id.clone(),version:r.source.attachment_version,
+            sha256:r.source.sha256.clone(),page:r.page,rect_ppm:rect,
+        };
+        Ok(Self{pending:PdfClaimRegion{root:root.to_path_buf(),source:r.source.clone(),
+            open_serial:r.open_serial,selection_token:r.selection_token,args}})
+    }
+    /// Called by the existing PDF reader worker before glyph extraction. The
+    /// displayed revision is pinned at capture; a queued request cannot bind
+    /// itself to a newer record. Full PDF bytes are verified independently by
+    /// VerifiedSelectionPage before geometry is used.
+    pub(crate) fn prepare(self,source:&crate::reader::Source,page:u32,rect:crate::reader::Rect,region:bool)->Result<PdfClaimRegion>{
+        let pending=self.pending;
+        ensure!(region&&source==&pending.source&&page==pending.args.page
+            &&rect==pending.args.rect_ppm.map(|v|(v as f64/1_000_000.0) as f32),
+            "PDF claim does not match the queued selection");
+        ensure!(litshop_plugins::pdf_region_wire::parse(&serde_json::to_value(&pending.args)?)?==pending.args,"Invalid exact PDF source");
+        let reader=litshop_core::LibraryReader::open(&pending.root)?;
+        ensure!(reader.root()==pending.root.as_path(),"Claim source library changed");
+        let manifest=reader.load(&pending.args.id)?;
+        ensure!(original_current(reader.root(),&manifest,&pending.source,pending.args.expected_revision),"Original PDF revision changed");
+        Ok(pending)
+    }
 }
 impl PdfClaimRegion {
     fn matches(&self,r:&crate::reader::Reader)->bool{
@@ -163,9 +186,29 @@ mod tests {
             path:lib.verified_attachment_path(&unit,&a.id)?,display_name:"fixture.pdf".into(),sha256:a.sha256.clone(),bytes:a.size};
         let mut r=crate::reader::Reader::new(source,1,9);r.pages=1;r.select_region=true;
         r.selection=quantized_pdf_claim_region([0.12345678,0.2,0.7,0.9]);r.selection_rects=r.selection.into_iter().collect();r.selected_text=" A precise quote\n".into();
-        let pending=prepare_pdf_claim_region(&r,lib.root())?;
+        // Capture must only consult the displayed metadata. A synthetic exact
+        // source underneath an absent library root can be captured, but the
+        // real queued worker preflight must reject it without creating files.
+        let absent=temp.path().join("not-created");
+        let mut absent_source=r.source.clone();
+        absent_source.path=absent.join("units").join(&original.id).join(&a.relative_path);
+        let mut absent_reader=crate::reader::Reader::new(absent_source,1,9);
+        absent_reader.pages=1;absent_reader.select_region=true;
+        absent_reader.selection=r.selection;absent_reader.selection_rects=r.selection_rects.clone();
+        let absent_request=PdfClaimRegionRequest::capture(&absent_reader,&absent,&original)?;
+        assert!(absent_request.prepare(&absent_reader.source,1,absent_reader.selection.unwrap(),true).is_err());
+        assert!(!absent.exists());
+        let request=||PdfClaimRegionRequest::capture(&r,lib.root(),&original);
+        let rect=r.selection.unwrap();
+        assert!(request()?.prepare(&r.source,2,rect,true).is_err());
+        assert!(request()?.prepare(&r.source,1,[0.1,0.1,0.2,0.2],true).is_err());
+        assert!(request()?.prepare(&r.source,1,rect,false).is_err());
+        let mut wrong_source=r.source.clone();wrong_source.attachment_version+=1;
+        assert!(request()?.prepare(&wrong_source,1,rect,true).is_err());
+        let pending=request()?.prepare(&r.source,1,rect,true)?;
         assert!(pending.finish(&r,2).is_none());
-        let pending=prepare_pdf_claim_region(&r,lib.root())?;
+        let pending=PdfClaimRegionRequest::capture(&r,lib.root(),&original)?
+            .prepare(&r.source,r.page,r.selection.unwrap(),true)?;
         r.claim_region=pending.finish(&r,1);assert!(has_pdf_claim_seed(&r));
         assert_eq!(pdf_claim_identity(&r),Some((unit.as_str(),original.revision)));
         r.selection_rects.push([0.1,0.1,0.2,0.2]);assert!(pdf_claim_identity(&r).is_none());r.selection_rects.pop();
@@ -183,8 +226,10 @@ mod tests {
         r.page=2;assert!(!has_pdf_claim_seed(&r));r.page=1;
         let other=litshop_core::Library::open(temp.path().join("other"))?;
         assert!(pdf_claim_seed(&r,other.root()).is_err());
+        let request=PdfClaimRegionRequest::capture(&r,lib.root(),&original)?;
         lib.set_metadata(&unit,litshop_core::Metadata{publication:Some("Changed metadata".into()),..Default::default()})?;
         assert_ne!(lib.load(&unit)?.revision,original.revision);
+        assert!(request.prepare(&r.source,r.page,r.selection.unwrap(),true).is_err());
         assert!(pdf_claim_seed(&r,lib.root()).is_err());
         r.clear_selection();assert!(!has_pdf_claim_seed(&r)&&r.claim_region.is_none());
         Ok(())

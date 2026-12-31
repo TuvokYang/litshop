@@ -36,12 +36,16 @@ export interface GraphControlSummary {savedRevision?:string;savedGeneration?:str
 export interface AssignedRole {projectId:string;projectGeneration:string;taskId:string;taskRevision:string;bindingId:string;bindingRevision:string;profileId:string;profileRevision:string;role:Role;name:string}
 export interface CommittedSummarySource {projectId:string;projectGeneration:string;taskId:string;taskRevision:string;sourceRevision:string;attemptId:string}
 export interface CommittedSummary {source:CommittedSummarySource;profile:{profileId:string;profileRevision:string};title:string;overview:string;committedAtMs:number;legacyText:boolean}
-/** A validated non-legacy agent title is the compact persistent display
- * title. The original authored instruction/title remains unchanged. */
-export function taskDisplayTitle(authored:string,summary?:CommittedSummary):string{
-  const title=summary?.title;return summary?.legacyText===false&&typeof title==='string'&&title.trim()===title&&Array.from(title).length>0&&Array.from(title).length<=16&&!/[\u0000-\u001f\u007f]/u.test(title)?title:authored;
+/** Only a replay-proven first committed descriptor establishes a permanent
+ * display title. A fresh or legacy overview alone is never that receipt.
+ * The authored task title remains intact even across retries. */
+export function validPermanentTaskTitle(title:unknown):title is string{
+  return typeof title==='string'&&title.trim()===title&&Array.from(title).length>0&&Array.from(title).length<=16&&!/[\p{Cc}\p{Cs}]/u.test(title);
 }
-interface TaskMetadata {graphPin?:GraphPinSummary;taskRevision?:string;lastAttemptId?:string;assignedRole?:AssignedRole;committedSummary?:CommittedSummary}
+export function taskDisplayTitle(authored:string,permanentTitle?:string):string{
+  return validPermanentTaskTitle(permanentTitle)?permanentTitle:authored;
+}
+interface TaskMetadata {permanentTitle?:string;graphPin?:GraphPinSummary;taskRevision?:string;lastAttemptId?:string;assignedRole?:AssignedRole;committedSummary?:CommittedSummary}
 
 export interface ProgressTaskRow extends TaskMetadata {id:string;title:string;status:TaskState;parentId?:string;todoCounts:ProgressCounts;times?:ProgressTimes;effectiveWork?:EffectiveWork;execution?:ObservedExecution;latestTurn?:RecordedTurn;actualAgent?:ActualAgent;dependencies?:string[];blockedBy?:string[];resultUsable?:boolean}
 export interface ProgressAttemptRow {id:string;status:TaskState;times:ProgressTimes;actualAgent?:ActualAgent;effectiveWork?:EffectiveWork;execution?:ObservedExecution;latestTurn?:RecordedTurn}
@@ -180,7 +184,7 @@ const graphControl=(x:unknown)=>isRecord(x)&&metadataOnly(x,['savedRevision','sa
   &&[x.savedGrant,x.topology,x.taskRules,x.roleTemplate].every(boolean)&&array(x.childRoles,32,r=>enums(roles.filter(v=>v!=='coordinator'),r))
   &&array(x.pendingProposals,128,graphProposal)
   &&(x.savedGrant===true?x.savedRevision!==undefined&&x.childRoles.length>0&&uint(x.maxPins)&&Number(x.maxPins)>0&&Number(x.maxPins)<=32&&(x.topology===true||x.taskRules===true||x.roleTemplate===true):!x.topology&&!x.taskRules&&!x.roleTemplate&&x.maxPins===undefined&&x.childRoles.length===0);
-const taskMetadata=(x:Record<string,unknown>)=>opt(x.graphPin,graphPin)&&opt(x.taskRevision,metadataRevision)&&opt(x.lastAttemptId,metadataUuid)
+const taskMetadata=(x:Record<string,unknown>)=>opt(x.permanentTitle,validPermanentTaskTitle)&&opt(x.graphPin,graphPin)&&opt(x.taskRevision,metadataRevision)&&opt(x.lastAttemptId,metadataUuid)
   &&opt(x.assignedRole,assignedRole)&&opt(x.committedSummary,committedSummary);
 
 const executionCounters=['read','write','readCache','writeCache','inputTotal','observedModelCalls','providerToolCalls','nativeToolCalls','distinctObservedToolCalls','toolRounds','linkedWallMs'] as const;
@@ -226,7 +230,7 @@ function isReadOnlyProgressShape(s:ResearchSnapshot):boolean{
   const metadataShape=(v:Pick<ReadProgress,'times'|'effectiveWork'|'latestTurn'|'actualAgent'|'execution'>)=>
     opt(v.times,timeShape)&&opt(v.effectiveWork,workShape)
     &&opt(v.execution,observedExecution)&&(v.latestTurn===undefined||turnShape(v.latestTurn))&&opt(v.actualAgent,agentShape);
-  const taskShape=(v:ProgressTaskRow)=>only(v,['id','title','status','parentId','todoCounts','times','effectiveWork','execution','latestTurn','actualAgent','dependencies','blockedBy','resultUsable','taskRevision','lastAttemptId','assignedRole','committedSummary','graphPin'])
+  const taskShape=(v:ProgressTaskRow)=>only(v,['id','title','status','parentId','todoCounts','times','effectiveWork','execution','latestTurn','actualAgent','dependencies','blockedBy','resultUsable','taskRevision','lastAttemptId','assignedRole','committedSummary','graphPin','permanentTitle'])
     &&countShape(v.todoCounts)&&metadataShape(v);
   const attemptShape=(v:ProgressAttemptRow)=>only(v,['id','status','times','actualAgent','effectiveWork','execution','latestTurn'])&&metadataShape(v);
   // TODO invalidation reason is an explicit field of the existing authorized
@@ -235,7 +239,7 @@ function isReadOnlyProgressShape(s:ResearchSnapshot):boolean{
     &&opt(v.effectiveWork,workShape);
   const p=s.progress;
   return !!p&&only(s,['projectId','taskId','revision','locale','taskTitle','role','status','progress','todos','messages','canSend','canStop','canAttach','canVoice','voiceActive','queueModes','queue','attachments'])
-    &&only(p,['selection','projectTitle','taskCounts','todoCounts','transcriptAvailable','tasks','attempts','canSelectTask','canReadEvidence','hasMoreTodos','hasMoreTasks','hasMoreAttempts','times','effectiveWork','execution','latestTurn','actualAgent','projectGeneration','taskRevision','lastAttemptId','assignedRole','committedSummary','graphPin','graphControl'])
+    &&only(p,['selection','projectTitle','taskCounts','todoCounts','transcriptAvailable','tasks','attempts','canSelectTask','canReadEvidence','hasMoreTodos','hasMoreTasks','hasMoreAttempts','times','effectiveWork','execution','latestTurn','actualAgent','projectGeneration','taskRevision','lastAttemptId','assignedRole','committedSummary','graphPin','graphControl','permanentTitle'])
     &&countShape(p.taskCounts)&&countShape(p.todoCounts)&&metadataShape(p)
     &&(p.tasks===undefined||p.tasks.every(taskShape))&&(p.attempts===undefined||p.attempts.every(attemptShape))
     &&s.todos.every(todoShape);
@@ -251,7 +255,7 @@ function exactProgressMetadata(s:ResearchSnapshot):boolean{
   const check=(row:TaskMetadata,taskId:string,status:TaskState)=>{
     if(row.graphPin&&(!p.projectGeneration||BigInt(row.graphPin.projectGeneration)>BigInt(p.projectGeneration)))return false;
     if(row.taskRevision!==undefined&&BigInt(row.taskRevision)>head)return false;
-    if(!row.assignedRole&&!row.committedSummary)return true;
+    if(!row.assignedRole&&!row.committedSummary&&row.permanentTitle===undefined)return true;
     if(!metadataUuid(s.projectId)||!metadataUuid(taskId)||!p.projectGeneration||!row.taskRevision||head<=0n)return false;
     const exact=(source:{projectId:string;projectGeneration:string;taskId:string;taskRevision:string})=>
       source.projectId===s.projectId&&source.projectGeneration===p.projectGeneration&&source.taskId===taskId&&source.taskRevision===row.taskRevision;
@@ -265,7 +269,7 @@ function exactProgressMetadata(s:ResearchSnapshot):boolean{
     return true;
   };
   if(p.canReadEvidence===true&&p.selection!=='project')return false;
-  if(p.selection==='project'&&(p.graphPin!==undefined||p.assignedRole!==undefined||p.committedSummary!==undefined||p.taskRevision!==undefined||p.lastAttemptId!==undefined))return false;
+  if(p.selection==='project'&&(p.permanentTitle!==undefined||p.graphPin!==undefined||p.assignedRole!==undefined||p.committedSummary!==undefined||p.taskRevision!==undefined||p.lastAttemptId!==undefined))return false;
   if(p.selection==='task'&&!check(p,s.taskId,s.status))return false;
   return p.tasks===undefined||p.tasks.every(row=>check(row,row.id,row.status));
 }

@@ -4,7 +4,7 @@ import {
   ResearchTaskStatus,ResearchTodoStatus,ResearchRole,ResearchWorkCoverage,ResearchTurnOutcome,ResearchTokenBasis,
   type ResearchProgressHeader,type ResearchProgressPage,type ResearchTaskProjection,type ResearchTodoProjection,type ResearchAttemptProjection,type ResearchSummary,type ResearchTaskTimes,type ResearchMeasuredWork,type ResearchRecordedTurn,type ResearchObservedExecution,type ResearchToolCounts,type ResearchAgentReceipt,type ResearchProgressScope,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
-import {metadataUuid,metadataProfileId,metadataRevision,metadataText,legacySummaryText,observedExecution,type ObservedExecution,type ResearchSnapshot,type ProgressTaskRow,type TodoRow,type ProgressAttemptRow,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type AssignedRole,type CommittedSummary,type ToolCounts,type TaskState,type Role,type Statistics,type GraphPinSummary,type GraphControlSummary} from '../../../ui/webview/src/contracts';
+import {metadataUuid,metadataProfileId,metadataRevision,metadataText,legacySummaryText,validPermanentTaskTitle,observedExecution,type ObservedExecution,type ResearchSnapshot,type ProgressTaskRow,type TodoRow,type ProgressAttemptRow,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type AssignedRole,type CommittedSummary,type ToolCounts,type TaskState,type Role,type Statistics,type GraphPinSummary,type GraphControlSummary} from '../../../ui/webview/src/contracts';
 import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery} from '../../../ui/webview/src/task-card-details';
 import type {ProgressSelectionInput,ApplicationClient} from './rpc';
 import {decodeHandoffQuery,type HandoffQuery} from '../../../ui/webview/src/handoff-presentation';
@@ -91,7 +91,8 @@ function committedSummary(scope:ResearchProgressScope,row:ResearchTaskProjection
 }
 function taskMetadata(scope:ResearchProgressScope,row:ResearchTaskProjection){
   const identity=taskIdentity(scope,row);
-  return identity?{...identity,assignedRole:assignedRole(scope,row),committedSummary:committedSummary(scope,row)}:{};
+  if(row.permanentTitle!==undefined&&(!identity||!validPermanentTaskTitle(row.permanentTitle)))throw Error('Invalid permanent task title scope');
+  return identity?{...identity,...(row.permanentTitle!==undefined?{permanentTitle:row.permanentTitle}:{}),assignedRole:assignedRole(scope,row),committedSummary:committedSummary(scope,row)}:{};
 }
 function times(t?:ResearchTaskTimes):ProgressTimes|undefined{
   return t?{createdMs:millis(t.createdMs),updatedMs:millis(t.updatedMs),attemptCount:number(t.attemptCount),claimedMs:millis(t.claimedMs),startedMs:millis(t.startedMs),endedMs:millis(t.endedMs),invalidatedMs:millis(t.invalidatedMs)}:undefined;

@@ -11,6 +11,12 @@ use uuid::Uuid;
 mod message_storage;
 #[path="task_manual_chat_storage.rs"]
 mod manual_storage;
+// Inert owner journal foundation. No production caller until an independent
+// summary receipt, private staged actor and physical input admission witness
+// are wired to this existing catalog writer.
+#[path="independent_compaction_journal.rs"]
+#[allow(dead_code)]
+mod independent_compaction_journal;
 pub use manual_storage::{ManualTaskSource,ManualChatHeader,ManualEpochReceipt,ManualTurnReceipt};
 pub(crate) use manual_storage::{ManualCatalog,ManualActivityLease,ManualArchiveLease,hold_manual_activity,export_manual_history,restore_manual_history,MAX_PORTABLE_MANUAL_BYTES};
 

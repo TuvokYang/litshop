@@ -9,6 +9,9 @@ use litshop_plugins::{acp_sessions::{IndependentCompactionSource,SessionManager}
     turn_transcript::{FrozenIndependentEpoch,TurnTranscriptStore},execution_result_guard::ResultGuard};
 use sha2::{Digest,Sha256};
 use std::{path::{Path,PathBuf},sync::Arc};
+#[path="independent_compaction_summary.rs"]
+mod summary_plan;
+pub use summary_plan::{IndependentSummaryPlan,PreparedIndependentSummaryBatch};
 
 struct IndependentChatBinding{
     presence:Arc<ChatPresence>,header:ChatHeader,workspace:PathBuf,library:PathBuf,
@@ -31,6 +34,10 @@ impl IndependentChatBinding{
     /// guarded text to the independently captured provider epoch. No rows
     /// are retained in the compaction receipt or rewritten.
     fn prefix(&self,catalog:&ChatCatalog,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<NormalizedPrefix>{
+        self.visit_prefix(catalog,guard,current,&mut |_,_,_|Ok(()))
+    }
+    fn visit_prefix(&self,catalog:&ChatCatalog,guard:&ResultGuard,current:&dyn Fn()->bool,
+        visitor:&mut dyn FnMut(usize,bool,&str)->Result<()>)->Result<NormalizedPrefix>{
         ensure!(current(),"Independent history capture cancelled");
         let mut next=0usize;let mut has_owner_message=false;
         let mut h=Sha256::new();h.update(b"litshop.independent.compaction.chat-prefix.v1\0");
@@ -40,7 +47,7 @@ impl IndependentChatBinding{
             guard.check_bytes(text.as_bytes())?;
             h.update((seq as u64).to_le_bytes());h.update([u8::from(human)]);
             h.update((text.len() as u64).to_le_bytes());h.update(text.as_bytes());
-            next+=1;has_owner_message|=human;Ok(())
+            visitor(seq,human,text)?;next+=1;has_owner_message|=human;Ok(())
         })?.context("Independent history revision changed")?;
         ensure!(header==self.header&&next==header.message_count&&next>0&&has_owner_message&&current(),"Independent normalized prefix unavailable or changed");
         Ok(NormalizedPrefix{revision:header.revision,count:next,sha256:format!("{:x}",h.finalize())})

@@ -141,6 +141,9 @@ pub struct RecordedTurnStatistics{
 #[derive(Clone,Debug,PartialEq,Serialize)]
 pub struct TaskProjection{
     pub id:String,pub revision:u64,pub title:String,pub parent_id:Option<String>,
+    /// Actual first committed generated title (never replaces authored title).
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub permanent_title:Option<String>,
     pub dependencies:Vec<String>,pub blocked_by:Vec<String>,pub status:TaskStatus,pub result_usable:bool,
     pub active_run:Option<String>,pub times:TaskTimes,pub todo_progress:ProgressCounts,
     pub assigned_agent:Option<TaskAgentChoice>,pub actual_attempt_agent:Option<AgentReceipt>,
@@ -416,6 +419,7 @@ impl ResearchProgressView{
             for t in &dashboard.schedule.tasks{
                 let timeline=dashboard.timelines.get(&t.id).context("Canonical attempt timeline unavailable")?;
                 view.tasks.push(TaskProjection{id:t.id.clone(),revision:t.revision,title:t.title.clone(),parent_id:t.parent_id.clone(),
+                    permanent_title:dashboard.permanent_task_titles.get(&t.id).cloned(),
                     dependencies:t.dependencies.clone(),blocked_by:t.blocked_by.clone(),status:t.status,result_usable:t.result_usable,
                     active_run:t.active_run.clone(),times:timeline.into(),todo_progress:progress.get(t.id.as_str()).copied().unwrap_or_default().into(),
                     assigned_agent:t.assigned_agent.clone(),actual_attempt_agent:timeline.last_agent.as_ref().map(|a|agent_receipt(a,&project_state.id)),

@@ -223,8 +223,12 @@ fn execution(p:domain::ObservedExecution)->ResearchObservedExecution{
         tool_rounds:p.tool_rounds,linked_wall_ms:p.linked_wall_ms,average_wall_tps:p.average_wall_tps,
         peak_reported_tps:p.peak_reported_tps,observed_wall_rpm:p.observed_wall_rpm,cache_hit_percent:p.cache_hit_percent}
 }
+pub(crate) fn valid_permanent_task_title(title:&str)->bool{
+    !title.is_empty()&&title.trim()==title&&title.chars().count()<=16&&!title.chars().any(char::is_control)
+}
 fn task(p:domain::TaskProjection)->WireResult<ResearchTaskProjection>{
-    Ok(ResearchTaskProjection{id:p.id,revision:p.revision,title:p.title,parent_id:p.parent_id,
+    if p.permanent_title.as_deref().is_some_and(|t|!valid_permanent_task_title(t)){return Err(stale())}
+    Ok(ResearchTaskProjection{id:p.id,revision:p.revision,title:p.title,permanent_title:p.permanent_title,parent_id:p.parent_id,
         dependencies:p.dependencies,blocked_by:p.blocked_by,status:task_status(p.status),result_usable:p.result_usable,
         active_run:p.active_run,times:Some(times(p.times)),todo_progress:Some(counts(p.todo_progress)?),
         assigned_agent:p.assigned_agent.map(choice),actual_attempt_agent:p.actual_attempt_agent.map(agent),

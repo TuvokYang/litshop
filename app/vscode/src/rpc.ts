@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import {projectEvidencePage,projectVerification} from './research_evidence_model';
 import {projectResearchResult} from './research_result_model';
+import {validPermanentTaskTitle} from '../../../ui/webview/src/contracts';
 import {validSealedResultPage,RESULT_CANDIDATE_LIMIT} from './sealed_result_list';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
@@ -258,6 +259,7 @@ function validateProgressPage(page:ResearchProgressPage,header:ResearchProgressH
       if(row.parentId!==undefined)demand(canonicalUuid(row.parentId),'Invalid task parent');
       if(row.activeRun!==undefined)demand(canonicalUuid(row.activeRun),'Invalid active attempt');
       demand((!row.assignedRole||knownResearchRole(row.assignedRole.role))&&(!row.actualAttemptAgent?.role||knownResearchRole(row.actualAttemptAgent.role.role)),'Unknown research role');
+      demand(row.permanentTitle===undefined||validPermanentTaskTitle(row.permanentTitle),'Invalid permanent task title');
     }
   }
   if(selection.kind.case==='todos'){

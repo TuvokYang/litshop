@@ -31,6 +31,8 @@ pub use progress_events::{ProgressEvent,ProgressEventKind};
 pub use coordinator::*;
 #[path="study_claim_journal.rs"] mod claim_journal;
 #[path="study_claim_settlement.rs"] mod claim_settlement;
+#[path="study_summary_dispatch.rs"] mod summary_dispatch;
+pub use summary_dispatch::{SummaryDispatchPurpose,SummaryDispatchRecord,SummaryDispatchStatus};
 pub use claim_settlement::{ClaimSettlementItem,QuiescentClaimSettlementReview};
 #[path="study_result_completion.rs"] mod result_completion;
 pub use result_completion::ResidentResultWitness;
@@ -289,8 +291,15 @@ pub struct StudyDashboard {
     pub todos: Vec<StudyTodo>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub task_summaries: BTreeMap<String,crate::task_summary::TaskSummary>,
+    /// Stable replay-proven generated title, separate from authored title
+    /// and independent of whether the current progress overview is fresh.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub permanent_task_titles:BTreeMap<String,String>,
 }
 impl StudyDashboard {
+    pub fn display_task_title<'a>(&'a self,task:&'a StudyTask)->&'a str{
+        self.permanent_task_titles.get(&task.id).map(String::as_str).unwrap_or(task.title.as_str())
+    }
     /// Exact active checklist fraction; no organizational child/task substitutes.
     pub fn progress(&self) -> (usize, usize) { self.todo_progress(None) }
     pub fn todo_progress(&self,task:Option<&str>)->(usize,usize){
@@ -529,6 +538,7 @@ enum Action {
         id:String, task:String, expected_task:u64, run:Option<String>,
         expected:u64, title:String, reason:String,
     },
+    SummaryDispatch{operation:summary_dispatch::SummaryDispatchEvent},
     SummaryCommit {
         id:String,
         summary:crate::task_summary::TaskSummary,
@@ -536,6 +546,8 @@ enum Action {
         // bytes; only new typed commits establish the permanent title.
         #[serde(default,skip_serializing_if="is_false")]
         permanent_title:bool,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        dispatch_id:Option<String>,
     },
     Checkpoint {
         id: String,
@@ -571,6 +583,7 @@ impl Action {
             Self::TodoStatus{task,..}=>(Some(task),"todo_status"),
             Self::TodoRename{task,..}=>(Some(task),"todo_rename"),
             Self::Checkpoint { id, .. } => (Some(id), "checkpoint"),
+            Self::SummaryDispatch{operation}=>(Some(operation.task()),"summary_dispatch"),
             Self::SummaryCommit{id,..}=>(Some(id),"summary_commit"),
         }
     }
@@ -622,6 +635,7 @@ struct Projection {
     claims:BTreeMap<String,crate::claim_assessment::ClaimAssessmentRecord>,
     graph_proposals:BTreeMap<String,GraphProposalRecord>,
     graph_control_scope:Option<GraphControlScopeRecord>,
+    summary_dispatch:summary_dispatch::SummaryDispatchProjection,
 }
 
 fn is_false(v:&bool)->bool{!*v}
@@ -851,14 +865,16 @@ impl Projection {
         StudyDashboard { schedule:self.snapshot(), timelines:self.tasks.iter().map(|(id,record)|(id.clone(),record.timeline.clone())).collect(),
             todos:{let mut v=self.todos.values().cloned().collect::<Vec<_>>();v.sort_by_key(|t|(t.created_ms,t.id.clone()));v},
             task_summaries:self.tasks.iter().filter_map(|(id,r)|r.summary.as_ref().filter(|summary|
-                summary.source.attempt_id==r.timeline.last_run&&r.task.status!=TaskStatus::Invalidated).map(|s|(id.clone(),s.clone()))).collect() }
+                summary.source.attempt_id==r.timeline.last_run&&summary.source.task_revision==r.task.revision
+                &&summary.source.source_revision==r.summary_source_revision&&crate::task_summary::eligible(r.task.status)).map(|s|(id.clone(),s.clone()))).collect(),
+            permanent_task_titles:self.tasks.iter().filter_map(|(id,r)|r.permanent_descriptor_title.as_ref().map(|title|(id.clone(),title.clone()))).collect() }
 
     }
     fn observe_time(&mut self, action:&Action,time:u64) {
         match action{
             Action::Coordinator { operation } => { self.observe_coordinator(operation,time); return; },
             Action::Handoff { operation } => { self.observe_handoff(operation,time); return; },
-            Action::PromptGraphPin{..}=>return, // configuration, not work time
+            Action::PromptGraphPin{..}|Action::SummaryDispatch{..}=>return, // configuration/derived work, not task execution time
             Action::GraphProposal{operation}=>{self.observe_graph_proposal(operation,time);return;}
             Action::OwnerTaskInput{message_id,..}=>{
                 if let Some(input)=self.owner_task_inputs.get_mut(message_id){input.created_ms=time;}
@@ -1269,7 +1285,8 @@ impl Projection {
                     .context("checkpoint count overflow")?;
                 record.last_checkpoint = Some(seq);
             }
-            Action::SummaryCommit{id,summary,permanent_title}=>{
+            Action::SummaryDispatch{operation}=>self.apply_summary_dispatch(seq,operation)?,
+            Action::SummaryCommit{id,summary,permanent_title,dispatch_id}=>{
                 summary.validate()?;
                 let record=self.task(id)?;
                 if *permanent_title{
@@ -1288,6 +1305,7 @@ impl Projection {
                     "task summary source changed");
                 ensure!(record.summary.as_ref().is_none_or(|s|s.source.source_revision<summary.source.source_revision),
                     "duplicate or obsolete task summary");
+                self.settle_summary_commit(seq,summary,dispatch_id.as_deref(),*permanent_title)?;
                 let record=self.tasks.get_mut(id).expect("checked task");
                 if *permanent_title{record.permanent_descriptor_title.get_or_insert_with(||summary.title.clone());}
                 record.summary=Some(summary.clone());
@@ -1302,7 +1320,7 @@ impl Projection {
         }
         // Summary commits are derived output, not a new summary signal
         // and not a dependency/result or task-revision mutation.
-        if !matches!(action,Action::OwnerTaskInput{..}|Action::SummaryCommit{..}|Action::PromptGraphPin{..}|Action::Lifecycle{event:
+        if !matches!(action,Action::OwnerTaskInput{..}|Action::SummaryCommit{..}|Action::SummaryDispatch{..}|Action::PromptGraphPin{..}|Action::Lifecycle{event:
             crate::lifecycle_tools::LifecycleEvent::Question{..}|crate::lifecycle_tools::LifecycleEvent::Answer{..}
             |crate::lifecycle_tools::LifecycleEvent::QuestionDenied{..}|crate::lifecycle_tools::LifecycleEvent::QuestionInterrupted{..},..}) {
             if let Some(record)=action.parts().0.and_then(|id|self.tasks.get_mut(id)){
@@ -1567,6 +1585,10 @@ impl StudyStore {
         if let Some(main)=store.state.coordinator.main.as_ref().filter(|m|m.phase.is_open()) {
             actions.push(Action::Coordinator {operation: coordinator::CoordinatorEvent::Recover {expected:main.revision} });
         }
+        // Exclusive owner recovery records any unresolved summary intent as
+        // uncertain. It never resends the original model request. Read-only
+        // inspection and archive copy do not run this recovery.
+        actions.extend(store.state.recover_summary_dispatches());
         store.append(actions)?;
         Ok(store)
     }
@@ -1756,9 +1778,11 @@ impl StudyStore {
             .filter(|r| r.task.status.is_active())
             .count() as u64 + u64::from(next.coordinator.main.as_ref().is_some_and(|m|m.phase.is_open()));
         let open_claims=next.open_claim_count();
+        let open_summaries=next.open_summary_dispatches();
         ensure!(
-            head.seq + active + open_claims <= MAX_STUDY_EVENTS
-                && head.bytes + active * MAX_EVENT as u64 + open_claims * claim_settlement::CLAIM_RETIRE_EVENT_BYTES <= MAX_JOURNAL,
+            head.seq + active + open_claims + open_summaries <= MAX_STUDY_EVENTS
+                && head.bytes + active * MAX_EVENT as u64 + open_claims * claim_settlement::CLAIM_RETIRE_EVENT_BYTES
+                    + open_summaries * summary_dispatch::SUMMARY_SETTLE_EVENT_BYTES <= MAX_JOURNAL,
             "Research journal capacity reserved for attempt completion"
         );
         let mut denied = false;
@@ -2135,10 +2159,20 @@ impl StudyStore {
     /// selected profile, consent and session authority at the transaction fence.
     pub fn commit_task_summary(&mut self,project:&StudyProject,expected:&ProjectSnapshot,candidate:crate::task_summary::SummaryCandidate,
         guard:&dyn Fn()->bool)->Result<()>{
+        // Existing owner-reviewed candidate import seam (not the managed
+        // provider dispatch path). A reserved source cannot bypass its receipt.
+        self.commit_summary_candidate(project,expected,candidate,None,guard)
+    }
+    pub(crate) fn commit_dispatched_task_summary(&mut self,project:&StudyProject,expected:&ProjectSnapshot,candidate:crate::task_summary::SummaryCandidate,
+        dispatch:&SummaryDispatchRecord,guard:&dyn Fn()->bool)->Result<()>{
+        self.commit_summary_candidate(project,expected,candidate,Some(dispatch.id.clone()),guard)
+    }
+    fn commit_summary_candidate(&mut self,project:&StudyProject,expected:&ProjectSnapshot,candidate:crate::task_summary::SummaryCandidate,
+        dispatch_id:Option<String>,guard:&dyn Fn()->bool)->Result<()>{
         let summary=candidate.into_summary();
         ensure!(self.root==project.root().join("schedule")&&summary.source.project_id==expected.id
             &&summary.source.project_generation==expected.generation,"summary project changed");
-        project.try_with_reviewed_snapshot(expected,||self.append_guarded(vec![Action::SummaryCommit{id:summary.source.task_id.clone(),summary,permanent_title:true}],guard))
+        project.try_with_reviewed_snapshot(expected,||self.append_guarded(vec![Action::SummaryCommit{id:summary.source.task_id.clone(),summary,permanent_title:true,dispatch_id}],guard))
     }
 
     pub fn history(&self, after: u64, limit: usize) -> Result<Vec<StudyEvent>> {
@@ -3374,7 +3408,7 @@ mod tests {
             Action::SummaryCommit{id:id.clone(),summary:TaskSummary{
                 source:SummarySource{project_id:project.clone(),project_generation:1,task_id:id.clone(),
                     task_revision:record.task.revision,source_revision:record.summary_source_revision,attempt_id:record.timeline.last_run.clone()},
-                profile:profile.clone(),title,overview,committed_at_ms:0},permanent_title}
+                profile:profile.clone(),title,overview,committed_at_ms:0},permanent_title,dispatch_id:None}
         };
         let run=study.claim_ready(1,&BTreeMap::from([(id.clone(),task(&study,&id).revision)]))?.remove(0);
         succeed(&mut study,&run,"old summary source");

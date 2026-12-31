@@ -1,6 +1,6 @@
 [package]
 name = "litshop"
-version = "0.1.0-alpha.62"
+version = "0.1.0-alpha.63"
 edition = "2021"
 description = "Local-first literature workbench"
 publish = false
