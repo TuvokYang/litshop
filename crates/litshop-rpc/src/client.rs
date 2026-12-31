@@ -520,7 +520,7 @@ impl Client {
         let known_role=|value:i32|ResearchRole::try_from(value).is_ok_and(|r|r!=ResearchRole::Unspecified);
         let agent_role=|a:&ResearchAgentReceipt|a.role.as_ref().is_none_or(|r|known_role(r.role));
         let n=match (selection.kind.as_ref(),v.rows.as_ref()){
-            (Some(Kind::Tasks(_)),Some(Rows::Tasks(r))) if r.rows.iter().all(|t|t.assigned_role.as_ref().is_none_or(|a|known_role(a.role))&&t.actual_attempt_agent.as_ref().is_none_or(agent_role))=>r.rows.len(),
+            (Some(Kind::Tasks(_)),Some(Rows::Tasks(r))) if r.rows.iter().all(|t|t.assigned_role.as_ref().is_none_or(|a|known_role(a.role))&&t.actual_attempt_agent.as_ref().is_none_or(agent_role)&&t.permanent_title.as_deref().is_none_or(|title|crate::progress::valid_permanent_task_title(title)&&t.revision>0&&scope.schedule_revision.is_some_and(|head|t.revision<=head)&&uuid::Uuid::parse_str(&t.id).is_ok_and(|id|id.get_version_num()==4&&id.to_string()==t.id)))=>r.rows.len(),
             (Some(Kind::Todos(_)),Some(Rows::Todos(r)))=>r.rows.len(),
             (Some(Kind::Attempts(_)),Some(Rows::Attempts(r))) if r.rows.iter().all(|t|t.actual_agent.as_ref().is_none_or(agent_role))=>r.rows.len(),
             _=>return self.unexpected(),

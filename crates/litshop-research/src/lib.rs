@@ -13,6 +13,7 @@ pub mod recent_studies;
 pub mod study_extensions;
 pub mod study_ptc_compiler;
 pub mod task_summary;
+pub mod task_summary_provider;
 pub mod reader_assistant_runtime;
 pub mod environment_awareness;
 pub mod workspace_resources;

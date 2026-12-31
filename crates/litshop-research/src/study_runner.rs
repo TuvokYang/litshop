@@ -705,8 +705,11 @@ struct RunnerState {
     native_resident_start:Option<NativeResidentPendingStart>,
     native_resident_start_failed:Option<String>,
     checkpoint_writer: Option<LiveCheckpointWriter>,
-    store: StudyStore,
+    // Rust drops fields in declaration order. Even during unexpected reaper
+    // unwind, SummaryWorker must join its remaining owned workers before the
+    // exclusive scheduler Store lease can be released.
     summaries:crate::task_summary::SummaryWorker,
+    store: StudyStore,
     sessions: SessionManager,
     signal_tx:mpsc::SyncSender<crate::study_signal_runtime::PendingSignal>,
     signal_rx:mpsc::Receiver<crate::study_signal_runtime::PendingSignal>,
@@ -1051,7 +1054,7 @@ impl RunnerState {
     /// never advertise succeeded/closed journal state or allow more launches.
     fn poll_faulted_reap(&mut self)->bool{
         let _=self.request_shutdown(Terminal::interrupted());
-        let mut changed=false;
+        let mut changed=self.summaries.reap_cancelled_owned(&mut self.store,false).unwrap_or(false);
         if let Some(owner)=self.native_owner.as_mut(){changed|=owner.force_reap_tick();}
         for a in self.active.values_mut(){
             if let Some(grant)=&a.grant{grant.stop();let _=grant.revoke();}
@@ -1100,6 +1103,13 @@ impl RunnerState {
             self.sessions.request_owned_workers_close();
             self.sessions.reap_returned_owned_workers();
             if self.sessions.owned_worker_count()!=0{thread::sleep(Duration::from_millis(20));}
+        }
+        // Summary threads are independent of scheduled ACP task actors but
+        // are still owned by this journal. Never release the sole Store
+        // lease while a summary provider may be running.
+        while self.summaries.owned_worker_count()!=0{
+            if self.summaries.reap_cancelled_owned(&mut self.store,!self.faulted).is_err(){self.faulted=true;}
+            if self.summaries.owned_worker_count()!=0{thread::sleep(Duration::from_millis(20));}
         }
     }
 }
@@ -1160,7 +1170,7 @@ impl StudyRunner {
     fn historical_claim_repair_idle(&self,project:&StudyProject)->bool{
         let s=self.state();
         !s.faulted&&s.checkpoint_writer.is_some()&&s.store.root()==project.root().join("schedule")
-            &&s.active.is_empty()&&s.sessions.owned_worker_count()==0
+            &&s.active.is_empty()&&s.sessions.owned_worker_count()==0&&s.summaries.owned_worker_count()==0
             &&s.native_owner.as_ref().is_none_or(|o|!o.live())
             &&s.native_resident_start.is_none()&&s.native_resident.is_none()
     }
@@ -1791,6 +1801,12 @@ impl StudyRunner {
         let s = self.state_mut();
         if s.faulted { return Ok(s.poll_faulted_reap()); }
         let mut changed = s.poll_signals();
+        if s.checkpoint_writer.is_none(){
+            match s.summaries.reap_cancelled_owned(&mut s.store,true){
+                Ok(c)=>changed|=c,
+                Err(error)=>{s.faulted=true;let _=s.request_shutdown(Terminal::interrupted());return Err(error);}
+            }
+        }
         for run in s.active.keys().cloned().collect::<Vec<_>>() {
             let result = catch_unwind(AssertUnwindSafe(|| s.poll_one(&run)))
                 .unwrap_or_else(|_| Err(anyhow!("ACP worker state became unavailable")));
@@ -1831,7 +1847,7 @@ impl Drop for StudyRunner {
     fn drop(&mut self) {
         let Some(mut state) = self.state.take() else { return };
         state.checkpoint_writer.take();
-        if state.active.is_empty()&&state.sessions.owned_worker_count()==0&&!state.native_owner.as_ref().is_some_and(|o|o.live()) { return }
+        if state.active.is_empty()&&state.sessions.owned_worker_count()==0&&state.summaries.owned_worker_count()==0&&!state.native_owner.as_ref().is_some_and(|o|o.live()) { return }
         // Do not release the Store lock merely because a GPUI entity was
         // closed. A background reaper owns the children and the journal.
         let cell = Arc::new(Mutex::new(Some(state)));

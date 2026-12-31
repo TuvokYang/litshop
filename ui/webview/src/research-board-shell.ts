@@ -17,7 +17,7 @@ export function projectBoardProjection(project:ResearchProject,snapshot:Research
  const progress=snapshot.progress;
  if(snapshot.projectId!==project.id||snapshot.taskId!==project.id||progress?.selection!=='project'||!Number.isSafeInteger(snapshot.revision)||snapshot.revision<=0||!progress.tasks)return;
  const rows=progress.tasks;if(rows.length>256||new Set(rows.map(row=>row.id)).size!==rows.length)return;
- const ids=new Set(rows.map(row=>row.id));const nodes:BoardNodeInput[]=rows.map(task=>({id:nodeKey(task.id),title:taskDisplayTitle(task.title,task.committedSummary),task}));
+ const ids=new Set(rows.map(row=>row.id));const nodes:BoardNodeInput[]=rows.map(task=>({id:nodeKey(task.id),title:taskDisplayTitle(task.title,task.permanentTitle),task}));
  const edges:BoardEdgeInput[]=[],seen=new Set<string>();let partial=progress.hasMoreTasks===true;
  for(const task of rows)for(const from of task.dependencies??[]){if(from===task.id||!ids.has(from)){partial=true;continue}const edgeId='dep:'+from+':'+task.id;if(seen.has(edgeId))continue;seen.add(edgeId);edges.push({id:edgeId,from:nodeKey(from),to:nodeKey(task.id),kind:'dependency'});}
  const main=coordinator?.projectId===project.id&&coordinator.generation===project.generation&&coordinator.viewRevision===snapshot.revision?coordinator.main:undefined;
@@ -61,7 +61,7 @@ export class ResearchBoardShell<Row extends {id:string;signal?:BoardSignalVisual
   this.graphHost=graphMount(this.graph,projection,navigate);
   if(trackMount){this.trackHost=trackMount(this.trackContent);this.resize=new ResizeObserver(()=>{if(this.closed||!this.hasRecords||this.root.hasAttribute('data-board-reservation'))return;const stable=this.measure(true);this.writeHeight(stable.trackHeight,stable.bottomGap);this.reserved=stable.trackHeight>0});this.resize.observe(this.root);this.resize.observe(this.header)}
  }
- update(projection:BoardGraphProjection){if(this.closed||projection.projectId!==this.projection.projectId||projection.generation!==this.projection.generation||projection.revision<this.projection.revision)return false;const key=(p:BoardGraphProjection)=>JSON.stringify([p.title,p.graphControl,p.nodes.flatMap(n=>n.task?[n.task.title,n.task.graphPin,n.task.actualAgent?.graphRevision]:[])]);const changed=key(projection)!==key(this.projection);if(projection.revision!==this.projection.revision)this.evidenceDialog?.invalidate();this.projection=projection;if(changed)this.renderHeader();this.history.update(projection);this.graphHost.update(projection);return true}
+ update(projection:BoardGraphProjection){if(this.closed||projection.projectId!==this.projection.projectId||projection.generation!==this.projection.generation||projection.revision<this.projection.revision)return false;const key=(p:BoardGraphProjection)=>JSON.stringify([p.title,p.graphControl,p.nodes.flatMap(n=>n.task?[n.task.title,n.task.permanentTitle,n.task.graphPin,n.task.actualAgent?.graphRevision]:[])]);const changed=key(projection)!==key(this.projection);if(projection.revision!==this.projection.revision)this.evidenceDialog?.invalidate();this.projection=projection;if(changed)this.renderHeader();this.history.update(projection);this.graphHost.update(projection);return true}
  private renderHeader(){
   const doc=this.root.ownerDocument;this.recordsDialog?.close();this.recordsDialog?.remove();this.recordsDialog=undefined;
   const label=node(doc,'span','research-board-title');label.textContent=this.projection.title;this.header.replaceChildren(label);

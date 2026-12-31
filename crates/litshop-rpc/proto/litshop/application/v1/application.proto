@@ -744,6 +744,7 @@ message ResearchTaskProjection {
   ResearchCommittedTaskSummary committed_summary = 18; // absent if stale/unrecorded
   ResearchObservedExecution execution = 19; // observed history across all actual task attempts
   ResearchTaskGraphPinSummary graph_pin = 20; // saved task pin, separate from actual attempt
+  optional string permanent_title = 21; // first replay-proven generated title, independent of fresh overview; authored title unchanged
 }
 message ResearchTodoProjection {
   string id = 1;

@@ -343,3 +343,24 @@ test('ordinary native research evidence only reads exact issued board scope and 
  for(const bad of [{...request,query:{...q,projectId:U}},{...request,query:{...q,generation:'4'}},{...request,query:{...q,approval:true}}])assert(!bridge.receive(bad));
  assert(bridge.receive(request));assert(!bridge.receive(request));await new Promise(r=>setTimeout(r,20));assert.equal(calls,1);assert.equal(responses.length,1);assert(!bridge.receive(request));bridge.clear();assert(!bridge.receive({...request,requestId:'evidence-2'}));bridge.dispose();
 });
+
+ test('permanent title is independent of fresh overview and exact scope; survives pending retry without invented summary',async()=>{
+ const {taskDisplayTitle}=await import('../../../ui/webview/src/contracts');
+ const fresh=create(ResearchTaskProjectionSchema,{...metaRunning,permanentTitle:'首次固定标题'});
+ const retry=create(ResearchTaskProjectionSchema,{...metaPending,revision:13n,permanentTitle:'首次固定标题'});
+ for(const [source,hasOverview] of [[fresh,true],[retry,false]] as const){
+   for(const selected of [false,true]){
+     const snap=metaSnapshot(source,selected), row=selected?snap.progress!:snap.progress!.tasks![0];
+     assert.equal(row.permanentTitle,'首次固定标题');assert.equal(Boolean(row.committedSummary),hasOverview);assert.equal(snap.taskTitle,selected?'Authored task title':metaHeader.projectName);
+     assert.equal(taskDisplayTitle(source.title,row.permanentTitle),'首次固定标题');assert(decodeHostMessage(metaMessage(snap)));
+   }
+ }
+ const astral=create(ResearchTaskProjectionSchema,{...metaPending,permanentTitle:'𐀀'.repeat(16)});assert.equal(metaSnapshot(astral).progress!.tasks![0].permanentTitle,'𐀀'.repeat(16));
+ for(const malformed of ['',' '.concat('标题'),'研'.repeat(17),'含\u0085控制','含\u0000控制','\ud800']){
+   const row=create(ResearchTaskProjectionSchema,{...metaPending,permanentTitle:malformed});assert.throws(()=>metaSnapshot(row),/permanent task title/);
+ }
+ const old=metaSnapshot(metaRunning);assert(old.progress!.tasks![0].committedSummary);assert.equal(old.progress!.tasks![0].permanentTitle,undefined);
+ assert.equal(taskDisplayTitle(metaRunning.title,old.progress!.tasks![0].permanentTitle),metaRunning.title);
+ const wrongRevision=metaSnapshot(retry);delete wrongRevision.progress!.tasks![0].taskRevision;assert.equal(decodeHostMessage(metaMessage(wrongRevision)),undefined);
+ const wrongProject=metaSnapshot(retry);wrongProject.progress!.permanentTitle='错误作用域';assert.equal(decodeHostMessage(metaMessage(wrongProject)),undefined);
+});

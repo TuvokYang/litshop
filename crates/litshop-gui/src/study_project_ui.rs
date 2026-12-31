@@ -1154,7 +1154,8 @@ impl AgentWindow {
                                             let target=TreeTaskTarget{root:root.clone(),project_id:row.id.clone(),task_id:task_id.clone(),from_graph:false};
                                             let chosen=active&&(state.selected_tree_task.as_ref()==Some(&task_id)||self.scheduler_ui.tree_selection(&root)==Some(task_id.as_str()));
                                             let (done,total)=data.as_ref().map(|d|d.todo_progress(Some(&task_id))).unwrap_or_default();
-                                            let tip:SharedString=format!("{} · {}",approval_visible(&t.title),i18n::compact(dashboard::task_status_key(t))).into();
+                                            let title=approval_visible(data.as_ref().map(|d|d.display_task_title(t)).unwrap_or(t.title.as_str()));
+                                            let tip:SharedString=format!("{} · {}",title,i18n::compact(dashboard::task_status_key(t))).into();
                                             div().id(SharedString::from(format!("study-tree-task-{}",task_id)))
                                                 .h(px(27.)).min_w_0().flex().items_center().gap_1().pl_1().rounded_md().cursor_pointer().tab_index(0)
                                                 .when(chosen,|d|d.bg(rgb(0xE6E7E9)))
@@ -1164,7 +1165,7 @@ impl AgentWindow {
                                                     state.current.as_ref().filter(|p|p.root==row.root&&p.snapshot.id==row.id)
                                                         .map(|p|p.snapshot.agent_bindings.as_slice()).unwrap_or_default())
                                                     .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
-                                                .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(approval_visible(&t.title)))
+                                                .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(title))
                                                 .child(muted(format!("{done}/{total}")))
                                                 .on_click(cx.listener(move|this,_,_,cx|{
                                                     let r=this.select_tree_target(target.clone());
@@ -1261,7 +1262,7 @@ impl AgentWindow {
                     .child(self.study_column.observe(cx))
                     .child(dashboard::render_task_todo(self.study_column.clone(),project.dashboard.as_ref().unwrap(),Some(&task_id),state.todo_collapsed,false,Some(project_review::ProjectBinding::from_snapshot(&project.root,&project.snapshot)),cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();}))
                     .child(div().w_full().min_w_0().flex().items_center().gap_2()
-                        .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title)))
+                        .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(project.dashboard.as_ref().unwrap().display_task_title(task))))
                         .child(dashboard::render_task_prompt_header(task,project.dashboard.as_ref().unwrap(),self.scheduler_ui.statistics_for(&project.root).get(&task.id),work,self.study_column.clone())))
                     // This read-only view has no composer/transcript paging:
                     // show the retained instruction once, with neutral origin.
@@ -2103,7 +2104,7 @@ mod tests {
         assert!(target.matches_project(Path::new("a"),"project-a"));
         assert!(!target.matches_project(Path::new("a"),"project-b"));
         assert!(!target.matches_project(other,"project-a"));
-        let mut data=StudyDashboard{task_summaries:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
+        let mut data=StudyDashboard{task_summaries:Default::default(),permanent_task_titles:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{prompt_config:None, id:"task-a".into(),title:"Evidence".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,
                 revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None}
         ]},timelines:Default::default(),todos:vec![]};
@@ -2137,7 +2138,7 @@ mod tests {
     #[test]
     fn graph_metrics_never_reuse_previous_run_during_retry_or_active_unreported(){
         use litshop_research::study_scheduler::{StudySnapshot,StudyTask,TaskTimeline};
-        let mut data=StudyDashboard{task_summaries:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
+        let mut data=StudyDashboard{task_summaries:Default::default(),permanent_task_titles:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{prompt_config:None, id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
                 revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:true,assigned_agent:None}
         ]},timelines:BTreeMap::from([("task".into(),TaskTimeline{last_run:Some("old".into()),..Default::default()})]),todos:vec![]};

@@ -340,7 +340,7 @@ class BrowserWorkbench{
     const tasks=this.projectSnapshot.progress.tasks,ids=new Map(tasks.map(t=>[t.id,t]));const emitted=new Set<string>();
     const emit=(id:string,depth:number)=>{const task=ids.get(id);if(!task||emitted.has(id))return;emitted.add(id);
      const item=this.projectSnapshot?.progress?.canSelectTask?button('',()=>void this.selectTask(p,task.id),'browser-tree-row task'):el('div','browser-tree-row task static');
-     const display=taskDisplayTitle(task.title,task.committedSummary);item.style.paddingInlineStart=(32+Math.min(depth,6)*10)+'px';item.setAttribute('aria-label',display);if(display!==task.title)this.bindRowTooltip(item,'原始任务：'+task.title);item.classList.toggle('selected',!this.coordinatorSelected&&this.researchSnapshot?.taskId===task.id);
+     const display=taskDisplayTitle(task.title,task.permanentTitle);item.style.paddingInlineStart=(32+Math.min(depth,6)*10)+'px';item.setAttribute('aria-label',display);if(display!==task.title)this.bindRowTooltip(item,'原始任务：'+task.title);item.classList.toggle('selected',!this.coordinatorSelected&&this.researchSnapshot?.taskId===task.id);
      // Role is drawn only from independently recorded actual actor data.
      const role=task.actualAgent?.role??task.assignedRole?.role;item.append(this.glyph(role?'agent-'+role:'list'));if(!task.actualAgent?.role&&task.assignedRole)item.setAttribute('aria-description','已分派 '+task.assignedRole.name);
      item.dataset.taskStatus=task.status;

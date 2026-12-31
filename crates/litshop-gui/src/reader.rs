@@ -398,6 +398,8 @@ pub enum Job {
         start: [f32; 2],
         end: [f32; 2],
         region: bool,
+        claim:Option<crate::reader_assistant_selection::PdfClaimRegionRequest>,
+        claim_required:bool,
     },
     Export {
         source:Source,
@@ -415,7 +417,7 @@ pub enum Reply {
     Outline(litshop_pdf::PdfOutline),
     OutlineNavigation(litshop_pdf::ViewportSource,u32),
     Viewport(ViewportReply),
-    Region(litshop_pdf::PdfAnchor),
+    Region{anchor:litshop_pdf::PdfAnchor,claim:Option<crate::reader_assistant_selection::PdfClaimRegion>},
     Search(Vec<litshop_pdf::SearchHit>),
     Exported(litshop_pdf::AnnotationExportReport),
 }
@@ -496,11 +498,19 @@ impl Worker {
                             };
                             Ok(Reply::Viewport(ViewportReply{source:identity,geometry,batch,focus,thumbnails}))
                         }
-                        Job::Select{source,page,rect,start,end,region}=>{
+                        Job::Select{source,page,rect,start,end,region,claim,claim_required}=>{
+                            let claim=match claim{
+                                Some(request)=>match request.prepare(&source,page,rect,region){
+                                    Ok(prepared)=>Some(prepared),
+                                    Err(error) if claim_required=>return Err(error),
+                                    Err(_)=>None, // ordinary selection can still render without an evidence receipt
+                                },
+                                None=>{ensure!(!claim_required,"Missing exact PDF claim preflight");None}
+                            };
                             let geometry = if region { litshop_pdf::SelectionGeometry::Region(rect) }
                                 else { litshop_pdf::SelectionGeometry::Between(start, end) };
                             let anchor = selection_page.select(engine, &source.path, &source.sha256, source.bytes, page, geometry)?;
-                            Ok(Reply::Region(anchor))
+                            Ok(Reply::Region{anchor,claim})
                         },
                         Job::Export{source,library_root,readonly_view,output,annotations}=>{
                             let output=crate::pdf_external_ui::export_target(&library_root,output,readonly_view)?;

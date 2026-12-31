@@ -1444,7 +1444,7 @@ impl AgentWindow {
                 .children(selected.and_then(|t|super::study_agent_roles_ui::task_role_icon(t,task_dashboard.as_ref(),&state.role_bindings))
                     .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
                 .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_default()))
+                    .child(state.selected_task().map(|t|approval_visible(task_dashboard.as_ref().map(|d|d.display_task_title(t)).unwrap_or(t.title.as_str()))).unwrap_or_default()))
                 .children(prompt_overlay)
                 .children(selected.is_some().then_some(menu)).child(settings))
             .children(task_dashboard.as_ref().map(|d|super::study_project_ui::dashboard::render_task_todo(

@@ -50,7 +50,7 @@ export function handoffRow(row:ResearchHandoffRow,tasks:readonly ProgressTaskRow
    // Current assigned role or AI summary is not the role/title of an earlier
    // attempt. Keep only the authored task name for orientation if known.
    const role=exact?(physical?task?.actualAgent?.role:task?.assignedRole?.role):undefined;
-   return {kind:'task',id:e.participantId,location:exact?'exact':task?'historical':'unavailable',...(task?{title:exact?taskDisplayTitle(task.title,task.committedSummary):task.title}:{}),...(role&&role!=='coordinator'?{role}:{})};
+   return {kind:'task',id:e.participantId,location:exact?'exact':task?'historical':'unavailable',...(task?{title:exact?taskDisplayTitle(task.title,task.permanentTitle):task.title}:{}),...(role&&role!=='coordinator'?{role}:{})};
   }
   if(e.kind!==ResearchHandoffEndpointKind.COORDINATOR)throw Error('Unknown endpoint');
   const main=coordinator?.main,same=main?.conversationId===e.participantId;

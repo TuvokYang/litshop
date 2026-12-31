@@ -374,7 +374,7 @@ fn render_graph_task_history(data:&StudyDashboard,root:&std::path::Path,project_
             .children(rows.into_iter().map(|task|{
                 let created=data.timelines.get(&task.id).map(|t|t.created_ms).filter(|v|*v>0);
                 let ended=data.timelines.get(&task.id).and_then(|t|t.ended_ms.or(t.invalidated_ms));
-                let title=approval_visible(&task.title);
+                let title=approval_visible(data.display_task_title(task));
                 let status=i18n::compact(task_status_key(task));
                 let tip:SharedString=format!("{} · {}\n{} {}\n{} {}",title,status,i18n::text("study.todo.history.created"),created.map(stamp).unwrap_or_else(||"—".into()),i18n::text("study.task.ended-at"),ended.map(stamp).unwrap_or_else(||"—".into())).into();
                 let target=super::TreeTaskTarget{root:root.to_path_buf(),project_id:project_id.to_owned(),task_id:task.id.clone(),from_graph:true};
@@ -470,7 +470,7 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                     }}
                     detail
                 }).collect::<Vec<_>>().join("\n");
-                let tip:SharedString=format!("{} · {} · {}\n{}\n{}\n{}\n{}",task.id,approval_visible(&task.title),i18n::compact(task_status_key(task)),approval_visible(&task.prompt),timeline(data,task,work),stats.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").to_owned()),todos).into();
+                let tip:SharedString=format!("{} · {} · {}\n{}\n{}\n{}\n{}",task.id,approval_visible(data.display_task_title(task)),i18n::compact(task_status_key(task)),approval_visible(&task.prompt),timeline(data,task,work),stats.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").to_owned()),todos).into();
                 let (done,total)=data.todo_progress(Some(&task.id));
                 let current=data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Running)
                     .or_else(||data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Pending))
@@ -496,7 +496,7 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                     }))
                     .child(div().h(px(TITLE_H)).line_height(px(TITLE_H)).flex_shrink_0().flex().items_center().gap_1()
                         .children(super::super::study_agent_roles_ui::task_role_icon(task,Some(data),bindings).map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
-                        .child(div().flex_1().min_w_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title))))
+                        .child(div().flex_1().min_w_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(data.display_task_title(task)))))
                     .child(div().h(px(STATUS_H)).flex_shrink_0().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}"))).child(div().text_xs().text_color(rgb(color)).child(i18n::compact(task_status_key(task)))))
                     .child(card_timing(data,task,work))
                     .children(current.map(|todo|div().h(px(TODO_H)).line_height(px(TODO_H)).flex_shrink_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(todo)))
@@ -518,7 +518,7 @@ mod tests{
         use litshop_research::study_scheduler::{StudySnapshot,TaskTimeline};
         let mut old=task("old",&[]);old.status=TaskStatus::Succeeded;
         let mut stopped=task("stopped",&[]);stopped.status=TaskStatus::Invalidated;
-        let data=StudyDashboard{schedule:StudySnapshot{title:String::new(),goal:String::new(),revision:3,tasks:vec![old,task("unknown",&[]),stopped]},timelines:BTreeMap::from([("old".to_owned(),TaskTimeline{created_ms:5,..Default::default()}),("stopped".to_owned(),TaskTimeline{created_ms:10,..Default::default()})]),todos:vec![],task_summaries:Default::default()};
+        let data=StudyDashboard{schedule:StudySnapshot{title:String::new(),goal:String::new(),revision:3,tasks:vec![old,task("unknown",&[]),stopped]},timelines:BTreeMap::from([("old".to_owned(),TaskTimeline{created_ms:5,..Default::default()}),("stopped".to_owned(),TaskTimeline{created_ms:10,..Default::default()})]),todos:vec![],task_summaries:Default::default(),permanent_task_titles:Default::default()};
         assert_eq!(history_order(&data).iter().map(|t|t.id.as_str()).collect::<Vec<_>>(),vec!["stopped","old","unknown"]);
     }
     #[test]
@@ -539,7 +539,7 @@ mod tests{
         accepted.status=TaskStatus::Succeeded;
         accepted.result_usable=true;
         let mut d=StudyDashboard{schedule:StudySnapshot{title:"Study".into(),goal:"Research".into(),revision:1,tasks:vec![accepted]},
-            timelines:Default::default(),todos:vec![],task_summaries:Default::default()};
+            timelines:Default::default(),todos:vec![],task_summaries:Default::default(),permanent_task_titles:Default::default()};
         assert!(publication_ready(&d));
         d.schedule.tasks[0].result_usable=false;
         assert!(!publication_ready(&d));

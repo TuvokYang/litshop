@@ -603,9 +603,15 @@ impl Workbench {
             r.selected_text.clear();
             rect
         }else{rect};
-        let claim_region=claim_root.as_ref().and_then(|root|crate::reader_assistant_selection::prepare_pdf_claim_region(r,root).ok());
+        // Capture only the already displayed immutable manifest. Any I/O,
+        // including opening/loading the current manifest, is on the reader
+        // worker and cannot retarget this queued request to a newer revision.
+        let claim=claim_root.as_ref().zip(self.item.as_ref()).and_then(|(root,item)|
+            crate::reader_assistant_selection::PdfClaimRegionRequest::capture(r,root,item).ok());
         let dedicated_claim=r.claim_region_mode&&region;
-        anyhow::ensure!(!dedicated_claim||claim_region.is_some(),"{}",crate::i18n::text("study.resident.claim-region-failed"));
+        anyhow::ensure!(!dedicated_claim||claim.is_some(),"{}",crate::i18n::text("study.resident.claim-region-failed"));
+        let source=r.source.clone();
+        let open_serial=r.open_serial;
         let serial = r.serial;
         let token = r.selection_token;
         let selected_page = r.page;
@@ -617,6 +623,8 @@ impl Workbench {
             start,
             end,
             region,
+            claim,
+            claim_required:dedicated_claim,
         };
         let result = self
             .reader_worker
@@ -635,18 +643,19 @@ impl Workbench {
                         if let Some(r) = this
                             .reader
                             .as_mut()
-                            .filter(|r| r.serial == serial && r.selection_token == token && r.page == selected_page)
+                            .filter(|r| r.open_serial==open_serial&&r.source_matches(&source)
+                                &&r.serial == serial && r.selection_token == token && r.page == selected_page)
                         {
                             r.region_loading = false;
                             match outcome {
-                                Ok(reader::Reply::Region(anchor)) => {
+                                Ok(reader::Reply::Region{anchor,claim}) => {
                                     if !region {
                                         r.selection = Some(anchor.rect);
                                         r.selection_rects = anchor.effective_rects().to_vec();
                                     }
                                     let observed_page=anchor.page;
                                     r.selected_text = anchor.quote.unwrap_or_default();
-                                    r.claim_region=claim_region.and_then(|claim|claim.finish(r,observed_page));
+                                    r.claim_region=claim.and_then(|claim|claim.finish(r,observed_page));
                                     if dedicated_claim&&r.claim_region.is_none(){this.notifications.warn_from(crate::notify::Source::Research,crate::i18n::text("study.resident.claim-region-failed"),std::time::Instant::now());}
                                     if automatic && !r.selected_text.trim().is_empty() {
                                         if let Err(error)=this.persist_reader_annotation("",cx){this.report(Err(error),"");}
