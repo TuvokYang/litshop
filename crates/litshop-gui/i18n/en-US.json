@@ -2,6 +2,12 @@
   "notify.history": { "compact": "Notifications", "full": "Notifications" },
   "notify.clear-all": { "compact": "Clear", "full": "Clear all notifications" },
   "notify.remove": { "compact": "Clear", "full": "Clear this notification" },
+  "notify.mute": { "compact": "Mute", "full": "Mute notifications" },
+  "notify.unmute": { "compact": "Unmute", "full": "Unmute notifications" },
+  "notify.source-library": { "compact": "Library", "full": "Library" },
+  "notify.source-research": { "compact": "Research", "full": "Research" },
+  "notify.source-index": { "compact": "Index", "full": "Index" },
+  "notify.source-workbench": { "compact": "Workbench", "full": "Workbench" },
   "notify.empty": { "compact": "Empty", "full": "No notifications" },
   "feedback.dismiss": {
     "compact": "Close",

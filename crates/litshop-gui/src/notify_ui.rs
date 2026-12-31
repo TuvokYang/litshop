@@ -1,9 +1,12 @@
 use super::*;
-use crate::notify::Severity;
+use crate::notify::{Severity, Source};
 
 const FOOTER_HEIGHT: f32 = 30.;
 const BELL_WIDTH: f32 = 28.;
 const INSET: f32 = 4.;
+const INBOX_WIDTH: f32 = 420.;
+const INBOX_HEIGHT: f32 = 196.;
+const INBOX_HEADER_HEIGHT: f32 = 34.;
 
 fn color(severity: Severity) -> u32 {
     // All three are semantic chrome keys, including for dark appearance.
@@ -12,6 +15,15 @@ fn color(severity: Severity) -> u32 {
         Severity::Warning => 0x905a14,
         Severity::Error => 0xb83f36,
     }
+}
+
+fn source_label(source: Source) -> &'static str {
+    i18n::text(match source {
+        Source::Workbench => "notify.source-workbench",
+        Source::Library => "notify.source-library",
+        Source::Research => "notify.source-research",
+        Source::Index => "notify.source-index",
+    })
 }
 
 impl Workbench {
@@ -54,7 +66,7 @@ impl Workbench {
                 })));
         }
         let badge = self.notifications.badge().unwrap_or(Severity::Normal);
-        let bell = design_system::action("notify-bell", "bell",
+        let bell = design_system::action("notify-bell", if self.notifications.muted { "bell-off" } else { "bell" },
             i18n::selected(i18n::action("notify.history"), self.notifications.open), false)
             .size(px(BELL_WIDTH)).min_w(px(BELL_WIDTH)).p_0().relative().flex_shrink_0()
             .child(div().absolute().top(px(2.)).right(px(2.)).size(px(8.)).rounded_full()
@@ -71,28 +83,49 @@ impl Workbench {
     pub(super) fn notification_history(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         if !self.notifications.open { return None; }
         let history = self.notifications.history();
-        let empty = history.len() == 0;
-        let rows = div().id("notify-history-list").min_h_0().overflow_y_scroll()
+        let count = history.len();
+        let empty = count == 0;
+        let mute_label = i18n::selected(i18n::action(
+            if self.notifications.muted { "notify.unmute" } else { "notify.mute" }),
+            self.notifications.muted);
+        let rows = div().id("notify-history-list").flex().flex_col().flex_1().min_h_0().min_w_0().w_full()
+            .overflow_y_scroll()
             .children(empty.then(|| div().p_2().text_color(rgb(MUTED)).child(i18n::text("notify.empty"))))
             .children(history.map(|n| {
                 let id = n.id;
-                div().id(("notify-row", id)).px_2().py_1().flex().items_start().gap_2()
-                    .child(div().mt(px(8.)).size(px(6.)).flex_shrink_0().rounded_full()
+                let timestamp: chrono::DateTime<chrono::Local> = n.timestamp.into();
+                div().id(("notify-row", id)).w_full().min_w_0().flex_shrink_0().px_2().py_2()
+                    .border_b_1().border_color(rgb(BORDER)).flex().items_start().gap_2()
+                    .child(div().mt(px(6.)).size(px(7.)).flex_shrink_0().rounded_full()
                         .bg(rgb(color(n.severity))))
-                    .child(div().flex_1().min_w_0().child(n.message.clone()))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                        .child(div().w_full().min_w_0().whitespace_normal().line_height(px(18.))
+                            .child(n.message.clone()))
+                        .child(div().flex().items_center().min_w_0().gap_2().text_xs().text_color(rgb(MUTED))
+                            .child(div().flex_1().min_w_0().truncate().child(source_label(n.source)))
+                            .child(div().flex_shrink_0().font_family("monospace")
+                                .child(timestamp.format("%m-%d %H:%M:%S").to_string()))))
                     .child(design_system::action(("notify-remove", id), "close", i18n::action("notify.remove"), false)
                         .size(px(24.)).min_w(px(24.)).p_0().flex_shrink_0()
                         .on_click(cx.listener(move |this, _, _, cx| { this.notifications.remove(id); cx.notify(); })))
             }));
         Some(div().id("notify-history").absolute().bottom(px(0.)).right(px(INSET))
-            .w(px(380.)).max_w(gpui::relative(0.95)).max_h(gpui::relative(0.8))
-            .flex().flex_col().border_1().border_color(rgb(BORDER)).rounded_md()
+            .w(px(INBOX_WIDTH)).h(px(INBOX_HEIGHT)).max_w(gpui::relative(0.95)).max_h(gpui::relative(0.8))
+            .overflow_hidden().flex().flex_col().border_1().border_color(rgb(BORDER)).rounded_md()
             .bg(rgb(0xffffff)).block_mouse_except_scroll().text_sm()
-            .child(div().px_2().flex_shrink_0().flex().items_center().child(i18n::text("notify.history"))
-                .child(div().flex_1())
+            .child(div().px_2().h(px(INBOX_HEADER_HEIGHT)).flex_shrink_0().flex().items_center().gap_1()
+                .border_b_1().border_color(rgb(BORDER))
+                .child(design_system::icon("bell", MUTED, 16.))
+                .child(div().flex_1().min_w_0().truncate()
+                    .child(format!("{} ({count})", i18n::text("notify.history"))))
+                .child(design_system::action("notify-mute", "bell-off", mute_label, false)
+                    .size(px(26.)).min_w(px(26.)).p_0().flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| { this.notifications.toggle_mute(); cx.notify(); })))
                 .children((!empty).then(|| design_system::action("notify-clear", "trash", i18n::action("notify.clear-all"), false)
+                    .size(px(26.)).min_w(px(26.)).p_0().flex_shrink_0()
                     .on_click(cx.listener(|this, _, _, cx| { this.notifications.clear(); cx.notify(); }))))
                 .child(design_system::action("notify-history-close", "close", i18n::action("feedback.dismiss"), false)
+                    .size(px(26.)).min_w(px(26.)).p_0().flex_shrink_0()
                     .on_click(cx.listener(|this, _, _, cx| { this.notifications.open = false; cx.notify(); }))))
             .child(rows))
     }

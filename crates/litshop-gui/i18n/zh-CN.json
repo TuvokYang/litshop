@@ -2,6 +2,12 @@
   "notify.history": { "compact": "通知", "full": "通知" },
   "notify.clear-all": { "compact": "全部", "full": "清空全部通知" },
   "notify.remove": { "compact": "清除", "full": "清除此条通知" },
+  "notify.mute": { "compact": "静音", "full": "静音通知" },
+  "notify.unmute": { "compact": "恢复", "full": "取消通知静音" },
+  "notify.source-library": { "compact": "文献库", "full": "文献库" },
+  "notify.source-research": { "compact": "研究", "full": "研究" },
+  "notify.source-index": { "compact": "索引", "full": "索引" },
+  "notify.source-workbench": { "compact": "工作台", "full": "工作台" },
   "notify.empty": { "compact": "暂无", "full": "暂无通知" },
   "feedback.dismiss": {
     "compact": "关闭",
