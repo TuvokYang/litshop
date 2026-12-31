@@ -586,6 +586,7 @@ impl SchedulerUi {
                     }else{
                         review=review.with_saved_executor(project.clone(),registry_path)?;
                     }
+                    review=self.runner.as_ref().context("Study unavailable")?.review_saved_graph_binding(review)?;
                     {
                         let checklist=self.runner.as_ref().context("Study unavailable")?.dashboard()?.todos.into_iter()
                             .filter(|t|t.task_id==p.task_id&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
@@ -2724,7 +2725,7 @@ mod tests {
         let endpoint=HandoffEndpoint::Task{task_id:"target".into(),revision:2,attempt_id:None};
         let mut task=StudyTask{id:"target".into(),title:"Target".into(),prompt:"".into(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,revision:2,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None,prompt_config:None};
         let mut timeline=TaskTimeline::default();
-        let mut record=HandoffRecord{id:"handoff".into(),project_id:"project".into(),project_generation:1,submission:HandoffSubmission{idempotency_key:"origin".into(),source:HandoffEndpoint::Task{task_id:"source".into(),revision:5,attempt_id:Some("source-run".into())},target:endpoint.clone(),kind:HandoffKind::Result,summary:"Evidence".into(),references:vec![],artifacts:vec![],remaining_todo_ids:vec![],verification:None},sequence:9,revision:9,created_ms:1,updated_ms:1,attempts:0,state:HandoffState::Queued};
+        let mut record=HandoffRecord{id:"handoff".into(),project_id:"project".into(),project_generation:1,submission:HandoffSubmission{idempotency_key:"origin".into(),source:HandoffEndpoint::Task{task_id:"source".into(),revision:5,attempt_id:Some("source-run".into())},target:endpoint.clone(),kind:HandoffKind::Result,summary:"Evidence".into(),references:vec![],artifacts:vec![],remaining_todo_ids:vec![],verification:None},sequence:9,revision:9,created_ms:1,updated_ms:1,attempts:0,state:HandoffState::Queued,route:None};
         assert!(handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
         task.revision=3;assert!(!handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
         let claim=HandoffApiClaim{claim_id:"claim".into(),request_id:"request".into(),event_id:"handoff".into(),payload_sha256:"x".into(),batch_sha256:"y".into(),recipient:HandoffApiRecipient{task_id:"target".into(),pending_revision:2,task_revision:3,attempt_id:"target-run".into(),session_epoch:"epoch".into()}};

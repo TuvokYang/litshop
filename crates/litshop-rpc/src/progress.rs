@@ -78,7 +78,11 @@ fn header(p:domain::ProgressHeader)->WireResult<ResearchProgressHeader>{
         total_tasks:count(p.total_tasks)?,total_todos:count(p.total_todos)?,total_attempts:count(p.total_attempts)?,
         task_progress:Some(counts(p.task_progress)?),todo_progress:Some(counts(p.todo_progress)?),
         effective_work_archive:archive(p.effective_work_archive),telemetry_archive:archive(p.telemetry_archive),
-        transcript_text_available:p.transcript_text_available})
+        transcript_text_available:p.transcript_text_available,
+        graph_control:p.graph_control.map(|g|ResearchGraphControlSummary{
+            saved_revision:g.saved_revision,saved_generation:g.saved_generation,saved_grant:g.saved_grant,topology:g.topology,
+            task_rules:g.task_rules,role_template:g.role_template,max_pins:g.max_pins.map(u32::from),
+            child_roles:g.child_roles.into_iter().map(role).collect(),pending_proposals:g.pending_proposals.into_iter().map(|p|ResearchGraphProposalSummary{sequence:p.sequence,source_turn:p.source_turn,base_revision:p.base_revision,edit_count:p.edit_count as u32,pin_count:p.pin_count as u32}).collect()})})
 }
 fn task_status(p:TaskStatus)->i32{
     (match p{
@@ -108,7 +112,7 @@ fn choice(p:TaskAgentChoice)->ResearchAgentChoice{
 }
 fn agent(p:domain::AgentReceipt)->ResearchAgentReceipt{
     ResearchAgentReceipt{profile_id:p.profile_id,profile_revision:p.profile_revision,profile_name:p.profile_name,
-        executable_sha256:p.executable_sha256,prompt_sha256:p.prompt_sha256,
+        executable_sha256:p.executable_sha256,prompt_sha256:p.prompt_sha256,graph_revision:p.graph_revision,
         role:p.role.map(|r|ResearchRoleReceipt{project_id:r.project_id,project_generation:r.project_generation,
             binding_id:r.binding_id,binding_revision:r.binding_revision,role:role(r.role),name:r.name})}
 }
@@ -226,7 +230,8 @@ fn task(p:domain::TaskProjection)->WireResult<ResearchTaskProjection>{
         assigned_agent:p.assigned_agent.map(choice),actual_attempt_agent:p.actual_attempt_agent.map(agent),
         assigned_role:p.assigned_role.map(assigned_role),committed_summary:p.committed_summary.map(committed_summary),
         delegation:p.delegation.map(|d|ResearchDelegationReceipt{event_revision:d.event_revision,parent_task_id:d.parent_task_id,parent_attempt_id:d.parent_attempt_id}),
-        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn),execution:p.execution.map(execution)})
+        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn),execution:p.execution.map(execution),
+        graph_pin:p.graph_pin.map(|g|ResearchTaskGraphPinSummary{project_generation:g.project_generation,graph_revision:g.graph_revision})})
 }
 fn todo(p:domain::TodoProjection)->ResearchTodoProjection{
     ResearchTodoProjection{id:p.id,task_id:p.task_id,title:p.title,revision:p.revision,status:todo_status(p.status),
@@ -322,7 +327,15 @@ fn handoff_row(value:domain::ResearchHandoffRow)->ResearchHandoffRow{
         kind:kind as i32,summary:r.summary,state:state as i32,created_ms:r.created_ms,updated_ms:r.updated_ms,attempts:u32::from(r.attempts),
         reference_count:r.reference_count,artifact_count:r.artifact_count,todo_count:r.todo_count,
         receive_attempt_id:recipient.as_ref().map(|a|a.attempt_id.clone()),receive_session_epoch:recipient.map(|a|a.session_epoch),admitted_turn:turn,
-        detail:value.payload.map(handoff_detail)}
+        detail:value.payload.map(handoff_detail),route:r.route.map(|r|{
+            use litshop_research::{prompt_framework::SignalKind as K,study_scheduler::SignalProtocol as P};
+            ResearchHandoffRoute{output_port:r.route.output_port,input_slot:r.route.input_slot,graph_revision:r.route.graph_revision,
+                schema_kind:match r.route.schema.kind{K::ExperimentPlan=>ResearchSignalKind::ExperimentPlan,K::Result=>ResearchSignalKind::Result,
+                    K::Verification=>ResearchSignalKind::Verification,K::Note=>ResearchSignalKind::Note,K::VerificationFailed=>ResearchSignalKind::VerificationFailed,
+                    K::VerificationSupported=>ResearchSignalKind::VerificationSupported,K::VerificationInconclusive=>ResearchSignalKind::VerificationInconclusive} as i32,
+                schema_version:u32::from(r.route.schema.version),source_turn:r.origin.turn,source_session_epoch:r.origin.session_epoch,
+                origin_protocol:match r.origin.protocol{P::Native=>ResearchSignalProtocol::Native,P::Xml=>ResearchSignalProtocol::Xml} as i32}
+        })}
 }
 struct Entry{
     scope:domain::ProgressScope,
@@ -535,6 +548,16 @@ impl ProgressViews{
         let reply=HandoffHistoryPage{scope:Some(scope_to_wire(page.scope)),participant_id:page.participant,
             rows:page.rows.into_iter().map(handoff_row).collect(),next_after_sequence:page.next_after_sequence};
         if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Handoff history page exceeds budget"))}
+        entry.touched=Instant::now();Ok(reply)
+    }
+    pub(crate) fn read_board_signals(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadBoardSignals)->WireResult<BoardSignalsPage>{
+        self.authorize(&req.progress_session)?;let studies=studies.ok_or_else(unavailable)?;let scope=scope_from_wire(req.scope)?;
+        if !(1..=32).contains(&req.limit)||scope.schedule_revision.is_none_or(|head|req.after_sequence>head){return Err(invalid())}
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;if entry.scope!=scope{return Err(stale())}
+        let current=||roots_current(library,studies,self.archive.as_ref());let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let page=entry.view.board_signals(&scope,req.after_sequence,req.limit as usize,&guard,&current).map_err(|_|stale())?;
+        let reply=BoardSignalsPage{scope:Some(scope_to_wire(page.scope)),after_sequence:page.after_sequence,high_water_sequence:page.high_water_sequence,rows:page.rows.into_iter().map(handoff_row).collect(),next_after_sequence:page.next_after_sequence};
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Board signal page exceeds budget"))}
         entry.touched=Instant::now();Ok(reply)
     }
     pub(crate) fn release(&mut self,req:ReleaseResearchProgress)->WireResult<Empty>{

@@ -204,6 +204,9 @@ impl Control {
 pub struct Outcome {
     pub message: String,
     pub import_index_warning_count: usize,
+    /// The converter returned committed results, but the supplementary
+    /// report could not be durably published. This is not a failed import.
+    pub import_report_unverified: bool,
     pub selected: Option<String>,
     pub trash_page: Option<crate::trash_ui::PageUpdate>,
     pub trash_target: Option<crate::trash_ui::TrashTarget>,

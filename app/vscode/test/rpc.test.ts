@@ -530,3 +530,8 @@ test('actual framed native handoff RPC checks held view, same event, cursor and 
   }finally{await c.dispose()}
  });
 });
+
+test('actual framed project board signal RPC85 pages one frozen route receipt per target, rejects forged endpoint and stale view',async()=>{
+ await fixture('progress-board-signal',async scope=>{const c=await ApplicationClient.connect(scope,noPdf);try{assert(c.canReadBoardSignals);const v=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readBoardSignals({...v}),/Board signal scope changed/);const a=await c.readBoardSignals(v,0n,1);assert.equal(a.rows.length,1);assert.equal(a.nextAfterSequence,10n);assert.equal(a.rows[0].route?.outputPort,'result_ready');assert.equal(a.rows[0].detail,undefined);const b=await c.readBoardSignals(v,a.nextAfterSequence!,1);assert.equal(b.rows.length,1);assert.notEqual(b.rows[0].eventId,a.rows[0].eventId);assert.equal(b.highWaterSequence,12n);assert.equal(b.nextAfterSequence,undefined);assert.equal((await c.readBoardSignals(v,11n)).rows.length,0);await c.releaseResearchProgress(v);await assert.rejects(c.readBoardSignals(v),/Board signal scope changed/)}finally{await c.dispose()}});
+ await fixture('progress-board-signal-malformed',async scope=>{const c=await ApplicationClient.connect(scope,noPdf);try{const v=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readBoardSignals(v),/Invalid board signal receipt/);assert(c.isClosed)}finally{await c.dispose()}});
+});

@@ -5,6 +5,19 @@ use rusqlite::OptionalExtension;
 use crate::{study_project::{StudyProject,StudySnapshot},study_scheduler::TaskStatus};
 
 const MANUAL_DB:&str="task-manual-chats.sqlite3";
+#[path="manual_history_portable.rs"] mod portable;
+pub(crate) use portable::{export_manual_history,restore_manual_history,ManualArchiveLease,MAX_PORTABLE_MANUAL_BYTES};
+
+/// Actual live manual worker retains a shared project-private lease. A
+/// portable export takes the exclusive lease even when no catalog exists,
+/// so new manual actors cannot enter while the research is frozen.
+pub(crate) struct ManualActivityLease{_file:fs::File}
+fn activity_file(project:&StudyProject,exclusive:bool)->Result<fs::File>{
+    project.lock_manual_activity(exclusive)
+}
+pub(crate) fn hold_manual_activity(project:&StudyProject)->Result<ManualActivityLease>{
+    Ok(ManualActivityLease{_file:activity_file(project,false)?})
+}
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct ManualTaskSource {
@@ -65,7 +78,7 @@ impl ManualCatalog {
         ensure!(inner.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==3,
             "Invalid manual chat schema");
         let (project,version):(String,u32)=inner.db.query_row("SELECT project_id,version FROM manual_catalog WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        ensure!(project==project_id&&version==1,"Manual chat catalog scope changed");
+        ensure!(project==project_id&&matches!(version,1|2),"Manual chat catalog scope changed");
         let invalid:bool=inner.db.query_row("SELECT EXISTS(SELECT 1 FROM chat c LEFT JOIN manual_source s ON s.id=c.id WHERE s.id IS NULL OR c.owner IS NULL OR c.owner!=s.project_id OR s.project_id!=?1) OR EXISTS(SELECT 1 FROM manual_source s LEFT JOIN chat c ON c.id=s.id WHERE c.id IS NULL) OR EXISTS(SELECT 1 FROM independent_workspace)",[project_id],|r|r.get(0))?;
         ensure!(!invalid,"Manual chat catalog contains unbound records");
         Ok(())
@@ -107,12 +120,12 @@ impl ManualCatalog {
             tx.execute_batch("
               CREATE TABLE manual_catalog(singleton INTEGER PRIMARY KEY CHECK(singleton=1),project_id TEXT NOT NULL,version INTEGER NOT NULL);
               CREATE TABLE manual_source(id TEXT PRIMARY KEY REFERENCES chat(id),project_id TEXT NOT NULL,project_generation INTEGER NOT NULL,task_id TEXT NOT NULL,task_revision INTEGER NOT NULL,status TEXT NOT NULL,attempt_id TEXT,claim_revision INTEGER,source_epoch TEXT,UNIQUE(project_id,project_generation,task_id,task_revision));
-              CREATE TABLE manual_epoch(id TEXT NOT NULL REFERENCES manual_source(id),epoch TEXT NOT NULL,state TEXT NOT NULL,opened_ms INTEGER NOT NULL,ended_ms INTEGER,profile_id TEXT NOT NULL,profile_revision INTEGER NOT NULL,executable_digest TEXT NOT NULL,PRIMARY KEY(id,epoch));
+              CREATE TABLE manual_epoch(id TEXT NOT NULL REFERENCES manual_source(id),epoch TEXT NOT NULL,state TEXT NOT NULL,opened_ms INTEGER NOT NULL,ended_ms INTEGER,profile_id TEXT,profile_revision INTEGER,executable_digest TEXT,PRIMARY KEY(id,epoch),CHECK((profile_id IS NULL AND profile_revision IS NULL AND executable_digest IS NULL) OR (profile_id IS NOT NULL AND profile_revision IS NOT NULL AND executable_digest IS NOT NULL)));
               CREATE UNIQUE INDEX one_manual_active_epoch ON manual_epoch(id) WHERE state='open';
               CREATE TABLE manual_turn(id TEXT NOT NULL,epoch TEXT NOT NULL,turn INTEGER NOT NULL,human_index INTEGER NOT NULL,assistant_index INTEGER,outcome TEXT NOT NULL,PRIMARY KEY(id,epoch,turn),UNIQUE(id,human_index),UNIQUE(id,assistant_index),FOREIGN KEY(id,epoch) REFERENCES manual_epoch(id,epoch));
               CREATE INDEX manual_by_task ON manual_source(task_id,task_revision,project_generation);
             ")?;
-            tx.execute("INSERT INTO manual_catalog VALUES(1,?1,1)",[&expected.id])?;
+            tx.execute("INSERT INTO manual_catalog VALUES(1,?1,2)",[&expected.id])?;
             tx.commit()?;
         }
         Self::check_marker(&inner,&expected.id)?;

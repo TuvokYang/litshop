@@ -162,3 +162,69 @@ the existing verifier is Ready. Route/scope revocation fences and cancels its
 actor; ordinary validation pause/expiration cannot publish stale reports.
 The native UI/source connector must still select the mode and bind its owner
 review; no arbitrary external or unlinked documentation is sent.
+
+### Independently reviewed DOI source connector
+
+The optional host source adapter uses `DoiSourceReview` → owner-approved
+`DoiSourceLease`, binding the exact resident actor, selected attachment
+revision set, one selected official registry (Crossref **or** DataCite),
+canonical DOI list, and immutable current Literature ProxyManager route.
+Only the DOI is sent to that fixed HTTPS endpoint. No implicit provider
+fallback, redirect, retry, authentication, file, query/title/author disclosure
+or attachment download. The actual response is bounded to 2 MiB and a 20-second
+HTTP timeout inside a 25-second budget; cancellation is checked at admission
+and between read chunks, crossref shares the existing rate-limiter, DataCite
+uses an independently serialized slot. The exact response DOI must match the
+reviewed canonical identifier and the receipt retains raw SHA-256, source URL,
+provider and retrieval time. No raw network response or credential enters a
+model prompt or changes original literature. Unavailable/malformed/mismatched
+source cannot become Verified.
+
+After independent approval, the native host can attach this exact source lease
+to its current resident `NeedSources` event. One background lookup job drains
+at most four approved DOI work items and supplies exact projected receipts to
+the native pump; the existing verifier still performs **one actual ACP turn
+per batch**, not per document. No repeated model/session spawn. Duplicate
+source replies and stale scope or route are rejected, revocation cancels the
+lookup and closes the reviewed actor. A completed response is cached by exact
+unit revision for the reviewed lease. With no explicit source connector the
+native pump remains in NeedSources; it does not silently use another provider.
+Offline fixture tests exercise exact response parsing/raw digest, wrong DOI,
+provider mismatch, pre-network cancellation and denied/foreign scope. No live
+external registry request is made without owner authorization.
+
+### Evidence extent and claim support (separate review)
+
+A `Verified` state here means **bibliography/registry fields agree**, never
+"the article is authentic", "experiment reproduced", "citation supports
+claim", or "scientific conclusion is true". Crossref/DataCite are the
+selected official registration-metadata authority for that DOI; their
+metadata response is not a publisher full-text record, and matching fields
+cannot rule out corrections or retractions. UI should label a matched
+bibliography `题录一致`, an unresolved result `题录待核实`, and conflicting
+fields `题录存在差异（待复核）`. A difference does not prove fraud; edition,
+translation, transliteration, cataloging conventions and source errors may
+require owner review. The source record retains the actual provider, safe
+fixed source URL, retrieval time and raw response digest.
+
+Original-file integrity and content support are separate dimensions. A
+verified local original HTML checksum means the actual stored attachment
+version was checked; it does not establish publisher provenance or scientific
+validity. PDF/other formats without a verified original-content extraction
+remain explicitly unavailable for this local bibliography checker. The
+resident source-batch prompt supplies no original passages, so the claim
+support scope is **not assessed** in every report, even when DOI, title,
+authors, year and venue all match exactly.
+
+A later scientific claim assessment should bind one authored claim ID and
+text hash to its exact artifact/version/position; each supporting or opposing
+source must carry literature UUID/revision/manifest digest, immutable
+attachment SHA, exact page/region or verified original-text locator and quote
+digest. Existing `verify_evidence_note` and original-excerpt receipts verify
+content identity, not semantic entailment. Only a separately reviewed
+verifier's actual assessment of that exact claim/passage may record
+Supported / Partial / Contradicted / Insufficient / Unassessed, with scope,
+conditions and reason; it remains an attributed, reviewable interpretation,
+not a generic truth guarantee. Store these judgments and subsequent owner
+corrections append-only, separate from registry metadata and original files.
+There is no automatic promotion from bibliography match to claim support.

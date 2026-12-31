@@ -52,6 +52,7 @@ impl EventCapture {
         let mut row=ProgressEvent{sequence,time_ms,kind:K::TaskAdded,task_id:task.into(),attempt_id:None,
             parent_task_id:None,parent_attempt_id:None,todo_id:None,task_status:None,todo_status:None,coordinator_conversation_id:None,child_task_id:None,coordinator_owner:None};
         row.kind=match action{
+            Action::PromptGraphPin{..}|Action::GraphProposal{..}=>return Ok(()),
             Action::Add{..}=>{row.task_status=Some(TaskStatus::Pending);K::TaskAdded},
             Action::Delegate{spec,parent_run,..}=>{
                 row.parent_task_id=Some(spec.parent_id.clone().context("Verified delegate parent missing")?);

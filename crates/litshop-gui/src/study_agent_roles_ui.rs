@@ -100,6 +100,13 @@ struct StudyAgentsDialog {
     error: Option<String>,
 }
 impl StudyAgentsDialog {
+    fn close(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let weak=cx.weak_entity();
+        window.defer(cx,move|w,cx|{
+            if owned_dialog::prepare_child_close(w,cx){w.remove_window();}
+            else{let _=weak.update(cx,|this,cx|{this.error=Some(i18n::text("agent.settings.close-owner-unavailable").into());cx.notify();});}
+        });
+    }
     fn new(
         owner: DialogOwner<AgentWindow>,
         root: PathBuf,
@@ -683,7 +690,7 @@ impl Render for StudyAgentsDialog {
                             i18n::action("study.agent.close"),
                             true,
                         )
-                        .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                        .on_click(cx.listener(|this, _, window, cx| this.close(window,cx))),
                     ),
             )
     }
@@ -708,7 +715,12 @@ impl AgentWindow {
             window,
             cx,
             DialogSpec::new(i18n::text("study.agent.title"), 590., 440.).min_size(480., 340.),
-            move |owner, _, cx| StudyAgentsDialog::new(owner, root, snapshot, cx),
+            move |owner, window, cx| {
+                // WM_CLOSE (X/Alt-F4) must restore the same native owner
+                // before its modal HWND is removed, just like the footer.
+                window.on_window_should_close(cx,|w,cx|owned_dialog::prepare_child_close(w,cx));
+                StudyAgentsDialog::new(owner, root, snapshot, cx)
+            },
         )?;
         Ok(())
     }

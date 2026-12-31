@@ -74,7 +74,19 @@ pub struct OfficialCitationEvidence{pub key:ValidationKey,pub provider:String,pu
 fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).map(|d|i64::try_from(d.as_millis()).unwrap_or(i64::MAX)).unwrap_or(0)}
 fn digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
 fn bounded(s:&str)->Option<String>{let s=s.trim();(!s.is_empty()&&s.len()<=MAX_METADATA_FIELD&&!s.chars().any(char::is_control)).then(||s.to_owned())}
-fn year(s:&str)->Option<u16>{let y=s.trim().get(..4)?;if !y.bytes().all(|b|b.is_ascii_digit()){return None;}let n=y.parse().ok()?;(1000..=2999).contains(&n).then_some(n)}
+/// Only a definite bibliographic year, not a prefix of a range, approximate
+/// statement or malformed date. Unsupported date syntax stays unknown.
+fn year(s:&str)->Option<u16>{
+    let s=s.trim();if !matches!(s.len(),4|7|10){return None}
+    let p=s.split('-').collect::<Vec<_>>();
+    if !(1..=3).contains(&p.len())||p[0].len()!=4||p.iter().any(|x|!x.bytes().all(|b|b.is_ascii_digit()))||p.iter().skip(1).any(|x|x.len()!=2){return None}
+    let y=p[0].parse::<u16>().ok().filter(|v|(1000..=2999).contains(v))?;
+    if p.len()>=2{let m=p[1].parse::<u8>().ok().filter(|v|(1..=12).contains(v))?;if p.len()==3{
+        let max=match m{2 if y%4==0&&(y%100!=0||y%400==0)=>29,2=>28,4|6|9|11=>30,_=>31};
+        p[2].parse::<u8>().ok().filter(|v|(1..=max).contains(v))?;
+    }}
+    Some(y)
+}
 fn clean(s:&str)->String{s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()}
 fn authors(a:&[String])->Vec<String>{
     // A shortened list is not the article's complete authorship evidence.
@@ -363,6 +375,12 @@ mod tests{
         lib.set_metadata(&id,metadata("10.1234/new"))?;q.reconcile_id(&id)?;
         let newer=lib.validation_status(&id)?.unwrap();assert_eq!(newer.state,ValidationState::Pending);assert!(newer.key.revision>first.key.revision);
         Ok(())
+    }
+    #[test]
+    fn bibliographic_year_and_authors_never_infer_incomplete_evidence(){
+        for (raw,expected) in [("2024",Some(2024)),("2024-02",Some(2024)),("2024-02-29",Some(2024)),("2023-02-29",None),("2024/2025",None),("2024?",None),("2024abc",None),("2024-13",None),("2024-01-40",None),("2024-2025",None)]{assert_eq!(year(raw),expected,"{raw}");}
+        assert!(authors(&["Author".into(),"".into()]).is_empty());
+        assert!(authors(&vec!["Author".into();33]).is_empty());
     }
     #[test]
     fn reviewed_fixture_only_official_fields_match_can_produce_verified()->Result<()>{

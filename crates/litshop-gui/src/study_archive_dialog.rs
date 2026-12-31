@@ -3,7 +3,7 @@
 use super::*;
 use crate::{owned_dialog::{self,DialogOwner,DialogSpec},file_picker,jobs};
 use litshop_research::research_archive::{
-    ArchiveProgress,ArchiveReview,export_research_with_progress,review_research_guarded_with_progress,restore_research_with_progress,
+    ArchiveProgress,ArchiveReview,export_research_with_result_guard,review_research_guarded_with_progress,restore_research_with_result_guard,
 };
 use gpui_component::button::{Button,ButtonVariants};
 use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
@@ -18,7 +18,59 @@ enum Operation {
     Export(project_review::ProjectBinding),
     Import,
 }
-enum Finished{Reviewed(ArchiveReview),Exported,Imported(PathBuf,usize)}
+enum Finished{Reviewed(ArchiveReview),Exported,Imported(PathBuf,ImportCompletion)}
+/// Once restore has returned a project, every subsequent lookup is a
+/// diagnostic. A failed warning/role metadata read cannot undo publication.
+struct ImportCompletion{
+    warnings:Option<Vec<String>>,
+    roles:ImportedRoleReview,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ImportedRoleReview{None,Review{unavailable:Option<usize>},Unknown}
+fn imported_role_review(project:&StudyProject)->ImportedRoleReview{
+    let Ok(snapshot)=project.snapshot()else{return ImportedRoleReview::Unknown};
+    let routes=match project.role_routing(){Ok(r)=>r,Err(_)=>return ImportedRoleReview::Unknown};
+    let bindings=routes.bindings(&snapshot);
+    let active=bindings.iter().filter(|b|!b.retired&&b.role.profile_role().is_some()).collect::<Vec<_>>();
+    if active.is_empty(){return ImportedRoleReview::None}
+    let registry=litshop_plugins::agent_profiles::default_registry_path().and_then(|path|AgentRegistry::load(&path));
+    let unavailable=registry.ok().map(|r|active.iter().filter(|b|{
+        !r.profiles.iter().any(|p|p.id==b.profile_id&&b.role.allows_profile(p))
+    }).count());
+    // Matching IDs do not revive session/tool/graph authority on recovery.
+    ImportedRoleReview::Review{unavailable}
+}
+fn import_completion_message(report:&ImportCompletion)->String{
+    let mut lines=vec![i18n::text("study.archive.imported").to_owned()];
+    match &report.warnings{
+        Some(warnings) if !warnings.is_empty()=>{
+            lines.push(i18n::format_text("study.archive.restore-warnings",&[("count",warnings.len().to_string())]));
+        }
+        None=>lines.push(i18n::text("study.archive.warnings-unavailable").into()),
+        _=>{}
+    }
+    // Keep the actionable role notice before any optional detail; the
+    // global notification inbox has a bounded display length.
+    match report.roles{
+        ImportedRoleReview::None=>{},
+        ImportedRoleReview::Review{unavailable:Some(n)}=>{
+            lines.push(i18n::text("study.archive.role-review").into());
+            if n>0{
+                lines.push(i18n::format_text("study.archive.roles-unavailable",&[("count",n.to_string())]));
+            }
+        }
+        ImportedRoleReview::Review{unavailable:None}|ImportedRoleReview::Unknown=>{
+            lines.push(i18n::text("study.archive.role-status-unavailable").into());
+        }
+    }
+    if let Some(warnings)=report.warnings.as_ref(){
+        lines.extend(warnings.iter().take(3).map(|w|crate::display_untrusted(w,160)));
+        if warnings.len()>3{
+            lines.push(i18n::format_text("study.archive.more-warnings",&[("count",(warnings.len()-3).to_string())]));
+        }
+    }
+    lines.join("\n")
+}
 #[derive(Clone)]
 struct Worker {
     cancel:Arc<AtomicBool>,
@@ -155,6 +207,7 @@ impl Dialog {
             }).and_then(|r|r);
             if let Err(e)=ready{self.fail(e,cx);return}
         }
+        let result_guard=match self.owner.update_entity(cx,|agent,_|agent.manager.result_guard()){Ok(v)=>v,Err(e)=>{self.fail(e,cx);return}};
         let op=self.op.clone();let library=self.library.clone();let base=self.base.clone();
         let digest=self.preview.as_ref().filter(|(p,_)|p==&path).map(|(_,r)|r.sha256.clone());
         let review_only=matches!(op,Operation::Import)&&digest.is_none();
@@ -189,23 +242,27 @@ impl Dialog {
                                 let p=StudyProject::open(&binding.root,lib.root())?;
                                 let s=p.snapshot()?;
                                 anyhow::ensure!(s.id.to_string()==binding.id&&s.generation==binding.generation,"{}",i18n::text("study.stale"));
-                                export_research_with_progress(lib,&p,&path,&guard,&mut report)?;
+                                export_research_with_result_guard(lib,&p,&path,&result_guard,&guard,&mut report)?;
                                 Ok(Finished::Exported)
                             }
                             Operation::Import=>{
                                 let digest=digest.ok_or_else(||anyhow!(i18n::text("study.archive.review-first")))?;
-                                let p=restore_research_with_progress(lib,&path,&base,&digest,&guard,&mut report)?;
-                                let warnings=litshop_research::research_archive::restore_warnings(&p)?.len();
-                                Ok(Finished::Imported(p.root().to_path_buf(),warnings))
+                                let p=restore_research_with_result_guard(lib,&path,&base,&digest,&result_guard,&guard,&mut report)?;
+                                // Root and history are already committed. Do
+                                // not convert non-authoritative diagnostic
+                                // failures into a request to restore again.
+                                let report=ImportCompletion{
+                                    warnings:litshop_research::research_archive::restore_warnings(&p).ok(),
+                                    roles:imported_role_review(&p),
+                                };
+                                Ok(Finished::Imported(p.root().to_path_buf(),report))
                             }
                         }
                     })();
                     // Send detailed local error to modal and the existing notify inbox.
                     let outcome=match &result{
                         Ok(Finished::Exported)=>Ok(jobs::Outcome{message:i18n::text("study.archive.exported").into(),skip_refresh:true,..Default::default()}),
-                        Ok(Finished::Imported(_,warnings))=>Ok(jobs::Outcome::message(if *warnings==0 {i18n::text("study.archive.imported").to_string()} else {
-                            i18n::format_text("study.archive.collection-conflicts",&[("count",warnings.to_string())])
-                        })),
+                        Ok(Finished::Imported(_,report))=>Ok(jobs::Outcome::message(import_completion_message(report))),
                         Ok(Finished::Reviewed(_))=>Err(anyhow!("Unexpected archive state")),
                         Err(e)=>Err(anyhow!("{e:#}")),
                     };
@@ -308,5 +365,35 @@ impl Render for Dialog {
                 .child(Button::new("archive-cancel").small().outline().label(i18n::compact("study.cancel")).on_click(cx.listener(|d,_,w,cx|d.finish_or_cancel(w,cx))))
                 .child(Button::new("archive-confirm").small().outline().disabled(busy||!path_valid||file_picker::active(window))
                     .label(i18n::compact(if confirm{"study.archive.apply"}else{"study.archive.review"})).on_click(cx.listener(|d,_,w,cx|d.start(w,cx)))))
+    }
+}
+
+#[cfg(test)]
+mod completion_tests{
+    use super::*;
+
+    #[test]
+    fn durable_restore_with_unavailable_diagnostics_still_reports_imported(){
+        let report=ImportCompletion{warnings:None,roles:ImportedRoleReview::Unknown};
+        let message=import_completion_message(&report);
+        assert!(message.starts_with(i18n::text("study.archive.imported")));
+        assert!(message.contains(i18n::text("study.archive.warnings-unavailable")));
+        assert!(message.contains(i18n::text("study.archive.role-status-unavailable")));
+    }
+
+    #[test]
+    fn actual_mixed_warnings_and_rebind_requirement_remain_distinct(){
+        let report=ImportCompletion{
+            warnings:Some(vec!["Collection name conflict: Example".into(),"Dependency link unresolved".into(),"Another warning".into(),"Fourth warning".into()]),
+            roles:ImportedRoleReview::Review{unavailable:Some(2)},
+        };
+        let message=import_completion_message(&report);
+        assert!(message.starts_with(i18n::text("study.archive.imported")));
+        assert!(message.contains(&i18n::format_text("study.archive.restore-warnings",&[("count","4".into())])));
+        assert!(message.contains("Dependency link unresolved"));
+        assert!(message.contains(&i18n::format_text("study.archive.roles-unavailable",&[("count","2".into())])));
+        assert!(message.contains(&i18n::format_text("study.archive.more-warnings",&[("count","1".into())])));
+        assert!(!message.contains("Fourth warning"));
+        assert!(!message.contains(&i18n::format_text("study.archive.collection-conflicts",&[("count","4".into())])));
     }
 }

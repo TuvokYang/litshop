@@ -289,7 +289,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn service_slot(
+pub(crate) fn service_slot(
     provider: SearchProvider,
     cancel: &AtomicBool,
     deadline: Instant,

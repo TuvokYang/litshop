@@ -297,3 +297,6 @@ button.handoff-endpoint{border-radius:3px}.handoff-endpoint .glyph,.handoff-arro
 @media(max-width:560px){.research-view .handoff-card{width:70%;max-width:90%;min-width:0}.research-view .handoff-card.handoff-wide{width:90%}.handoff-heading{flex-wrap:wrap}.handoff-meta{flex-wrap:wrap}}
 
 .handoff-historical{color:var(--muted);font-size:10px;font-weight:400;white-space:nowrap;flex:none}
+
+.handoff-route{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0;margin:3px 0;color:var(--muted);font-size:11px}.handoff-route-ports{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;min-width:0}.handoff-route small{white-space:nowrap;flex:none}
+.research-view .task-graph-revision{flex:none;font-size:11px;font-weight:400;color:var(--muted);font-family:var(--mono,monospace);margin-left:auto}

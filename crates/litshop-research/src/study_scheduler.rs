@@ -29,8 +29,11 @@ use uuid::Uuid;
 pub use progress_events::{ProgressEvent,ProgressEventKind};
 #[path="project_coordinator.rs"] mod coordinator;
 pub use coordinator::*;
+#[path="study_claim_journal.rs"] mod claim_journal;
 #[path="study_handoff.rs"] mod handoff;
 pub use handoff::*;
+#[path="study_prompt_graph_controls.rs"] mod graph_controls;
+pub use graph_controls::*;
 #[path="coordinator_runtime.rs"] mod coordinator_runtime;
 pub use coordinator_runtime::*;
 #[cfg(test)] pub(crate) use coordinator_runtime::tests::PEER as COORDINATOR_TEST_PEER;
@@ -406,6 +409,8 @@ pub struct AttemptAgentReceipt{
     pub prompt_sha256:String,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub role:Option<AttemptRoleReceipt>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub prompt_graph:Option<crate::prompt_framework::PromptGraphAttemptReceipt>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -425,6 +430,7 @@ impl AttemptAgentReceipt{
             ensure!(valid_id(&role.project_id)&&valid_id(&role.binding_id)&&role.project_generation>0&&role.binding_revision>0,"invalid reviewed study role identity");
             bounded(&role.name,128,false,"study role name")?;
         }
+        if let Some(graph)=&self.prompt_graph{ensure!(self.role.is_some(),"Prompt graph attempt requires registered role");graph.validate()?;}
         Ok(())
     }
 }
@@ -437,8 +443,11 @@ struct DependencyFence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    ClaimAssessment { operation: claim_journal::ClaimEvent },
     Coordinator { operation: coordinator::CoordinatorEvent },
     Handoff { operation: handoff::HandoffEvent },
+    PromptGraphPin{id:String,expected:u64,pin:SavedTaskGraphPin},
+    GraphProposal{operation:graph_controls::GraphProposalEvent},
     Create {
         title: String,
         goal: String,
@@ -525,7 +534,10 @@ impl Action {
     fn parts(&self) -> (Option<&str>, &'static str) {
         match self {
             Self::Coordinator { .. } => (None, "coordinator"),
+            Self::ClaimAssessment {..}=>(None,"claim_assessment"),
             Self::Handoff { .. } => (None, "handoff"),
+            Self::PromptGraphPin{id,..}=>(Some(id),"prompt_graph_pin"),
+            Self::GraphProposal{..}=>(None,"graph_proposal"),
             Self::Create { .. } => (None, "create"),
             Self::Add { id, .. } => (Some(id), "add"),
             Self::Edit { id, .. } => (Some(id), "edit"),
@@ -554,6 +566,7 @@ struct TaskRecord {
     task: StudyTask,
     /// Pending revision consumed by the current attempt; replay-derived.
     claim_from_revision:Option<u64>,
+    graph_pin:Option<SavedTaskGraphPin>,
     /// The exact dependency results consumed by the latest attempt. Preserved
     /// when it succeeds; reset on explicit retry. Prior fences live in history.
     consumed: Vec<DependencyFence>,
@@ -584,6 +597,9 @@ struct Projection {
     owner_task_inputs:BTreeMap<String,OwnerTaskInput>,
     coordinator: coordinator::CoordinatorProjection,
     handoffs: handoff::HandoffProjection,
+    claims:BTreeMap<String,crate::claim_assessment::ClaimAssessmentRecord>,
+    graph_proposals:BTreeMap<String,GraphProposalRecord>,
+    graph_control_scope:Option<GraphControlScopeRecord>,
 }
 
 fn is_false(v:&bool)->bool{!*v}
@@ -805,6 +821,8 @@ impl Projection {
         match action{
             Action::Coordinator { operation } => { self.observe_coordinator(operation,time); return; },
             Action::Handoff { operation } => { self.observe_handoff(operation,time); return; },
+            Action::PromptGraphPin{..}=>return, // configuration, not work time
+            Action::GraphProposal{operation}=>{self.observe_graph_proposal(operation,time);return;}
             Action::OwnerTaskInput{message_id,..}=>{
                 if let Some(input)=self.owner_task_inputs.get_mut(message_id){input.created_ms=time;}
                 return; // no fake work time/task activity or model delivery
@@ -884,6 +902,9 @@ impl Projection {
         match action {
             Action::Coordinator { operation } => self.apply_coordinator(seq, operation, current)?,
             Action::Handoff { operation } => self.apply_handoff(seq, operation)?,
+            Action::ClaimAssessment {operation}=>self.apply_claim(seq,operation)?,
+            Action::PromptGraphPin{id,expected,pin}=>self.apply_graph_pin(seq,id,*expected,pin)?,
+            Action::GraphProposal{operation}=>self.apply_graph_proposal(seq,operation)?,
             Action::Create { title, goal } => {
                 bounded(title, MAX_TITLE, false, "study title")?;
                 bounded(goal, MAX_TEXT, true, "study goal")?;
@@ -931,6 +952,7 @@ impl Projection {
                             result_usable:false, assigned_agent:assigned,
                         },
                         claim_from_revision:None,
+                        graph_pin:None,
                         consumed: vec![],
                         created: seq,
                         checkpoints: 0,
@@ -1218,7 +1240,7 @@ impl Projection {
         }
         // Summary commits are derived output, not a new summary signal
         // and not a dependency/result or task-revision mutation.
-        if !matches!(action,Action::OwnerTaskInput{..}|Action::SummaryCommit{..}|Action::Lifecycle{event:
+        if !matches!(action,Action::OwnerTaskInput{..}|Action::SummaryCommit{..}|Action::PromptGraphPin{..}|Action::Lifecycle{event:
             crate::lifecycle_tools::LifecycleEvent::Question{..}|crate::lifecycle_tools::LifecycleEvent::Answer{..}
             |crate::lifecycle_tools::LifecycleEvent::QuestionDenied{..}|crate::lifecycle_tools::LifecycleEvent::QuestionInterrupted{..},..}) {
             if let Some(record)=action.parts().0.and_then(|id|self.tasks.get_mut(id)){
@@ -1367,7 +1389,7 @@ fn file_identity(file: &File) -> Result<(u64, u64)> {
     #[cfg(not(any(unix, windows)))]
     anyhow::bail!("Scheduler file identity is unavailable")
 }
-fn path_identity(path: &Path) -> Result<(u64, u64)> {
+pub(crate) fn path_identity(path: &Path) -> Result<(u64, u64)> {
     safe_file(path, true)?;
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -1428,6 +1450,9 @@ pub struct StudyStore {
     state: Projection,
     head: Head,
     faulted: bool,
+    // Journal is portable history; a copied/reopened scope is not a live
+    // local owner grant. The selected scope is activated only by Apply.
+    active_graph_scope_revision:Option<u64>,
 }
 impl StudyStore {
     pub fn create(control_dir: &Path, title: &str, goal: &str) -> Result<Self> {
@@ -1592,6 +1617,7 @@ impl StudyStore {
             state: Projection::default(),
             head: Head::default(),
             faulted: false,
+            active_graph_scope_revision:None,
         };
         store.load()?;
         Ok(store)
@@ -2738,7 +2764,7 @@ mod tests {
             let rev = task(&store, task_id).revision;
             store.assign_agent(task_id, rev, a.clone())?;
             assert!(store.assign_agent(task_id, rev, a.clone()).is_err(), "stale menu");
-            let receipt = AttemptAgentReceipt { profile_id:name.into(), profile_revision:2, profile_name:name.into(),
+            let receipt = AttemptAgentReceipt { prompt_graph:None, profile_id:name.into(), profile_revision:2, profile_name:name.into(),
                 executable_sha256:"a".repeat(64), prompt_sha256:"b".repeat(64), role:Some(AttemptRoleReceipt {
                     project_id:project_id.clone(), project_generation:1, binding_id, binding_revision:3, role, name:name.into()
                 })};
@@ -2934,7 +2960,7 @@ mod tests {
         let run=store.claim_ready(2,&BTreeMap::from([(parallel.clone(),parallel_saved.revision)]))?.remove(0);
         assert_eq!(run.task.prompt,"Owner direct input");
         store.mark_running_with_agent(&parallel,&run.run_id,Some(AttemptAgentReceipt{
-            profile_id:"executor".into(),profile_revision:1,profile_name:"Synthetic executor".into(),
+            prompt_graph:None, profile_id:"executor".into(),profile_revision:1,profile_name:"Synthetic executor".into(),
             executable_sha256:"01".repeat(32),prompt_sha256:"ab".repeat(32),role:None,
         }))?;
         let before=task(&store,&parallel);
@@ -3001,7 +3027,7 @@ mod tests {
         let claim=study.claim_ready(1,&approve(&study)).unwrap().pop().unwrap();
         let legacy=serde_json::to_value(Action::Running{id:id.clone(),run:claim.run_id.clone(),agent:None,descriptor_reviewed:false}).unwrap();
         assert!(legacy.get("agent").is_none());
-        let receipt=AttemptAgentReceipt{profile_id:"profile-1".into(),profile_revision:3,profile_name:"Codex:2".into(),executable_sha256:"01".repeat(32),prompt_sha256:"ab".repeat(32),role:Some(AttemptRoleReceipt{
+        let receipt=AttemptAgentReceipt{prompt_graph:None, profile_id:"profile-1".into(),profile_revision:3,profile_name:"Codex:2".into(),executable_sha256:"01".repeat(32),prompt_sha256:"ab".repeat(32),role:Some(AttemptRoleReceipt{
             project_id:uuid::Uuid::new_v4().to_string(),project_generation:7,binding_id:uuid::Uuid::new_v4().to_string(),binding_revision:2,role:crate::study_project::StudyAgentRole::Verifier,name:"Verify".into()})};
         study.mark_running_with_agent(&id,&claim.run_id,Some(receipt.clone())).unwrap();
         assert!(study.mark_running_with_agent(&id,&claim.run_id,Some(receipt.clone())).is_err());

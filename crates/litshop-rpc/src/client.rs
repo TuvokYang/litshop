@@ -1,5 +1,7 @@
 //! Actual application client; run off the UI event loop. Timeout or cancel
-//! kills the private owned daemon. No automatic reconnect/replay.
+//! closes the private native Research owner stream and preserves its writer
+//! until children are joined. Other daemon modes retain their existing
+//! process termination behavior. No automatic reconnect/replay.
 use crate::{
     application_request::Method, application_response::Result as Reply, frame::Direction,
     host_request::Method as HostMethod, host_response::Result as HostReply, *,
@@ -148,6 +150,8 @@ pub struct Client {
     last_reverse_id:u64,
     host: Box<dyn HostBridge>,
     caps: Option<Capabilities>,
+    native_research_startup:bool,
+    research_shutdown_pending:Arc<AtomicBool>,
 }
 impl Client {
     pub fn connect(options: SpawnOptions) -> Result<Self> {
@@ -162,19 +166,19 @@ impl Client {
         Self::connect_with_host_and_progress_archive(options,Box::new(NoHost),Some(archive_base))
     }
     pub fn connect_with_host_and_progress_archive(options: SpawnOptions, host: Box<dyn HostBridge>,archive_base:Option<PathBuf>) -> Result<Self> {
-        Self::connect_reviewed(options,host,archive_base,None,None,None)
+        Self::connect_reviewed(options,host,archive_base,None,None,None,None)
     }
     /// Native local host call only, after explicit owner selection of the
     /// configuration directory and optional exact role review capability.
     /// Ordinary/default clients always pass None and cannot advertise owner
     /// settings. No provider launch or program permissions are implied.
     pub fn connect_with_agent_settings(options:SpawnOptions,host:Box<dyn HostBridge>,settings_root:PathBuf,allow_role_writes:bool)->Result<Self>{
-        Self::connect_reviewed(options,host,None,Some((settings_root,allow_role_writes)),None,None)
+        Self::connect_reviewed(options,host,None,Some((settings_root,allow_role_writes)),None,None,None)
     }
     /// Explicit local owner directory for .research import/export, independent
     /// from the read-only task history archive.
     pub fn connect_with_research_archive(options:SpawnOptions,base:PathBuf,history_root:PathBuf)->Result<Self>{
-        Self::connect_reviewed(options,Box::new(NoHost),None,None,Some((base,history_root)),None)
+        Self::connect_reviewed(options,Box::new(NoHost),None,None,Some((base,history_root)),None,None)
     }
     /// Explicit reviewed native owner application only; never use this from
     /// a browser preview adapter. The daemon does not inherit credentials or
@@ -182,13 +186,19 @@ impl Client {
     /// is a separately reviewed advertised method, not a credential input.
     pub fn connect_with_native_independent_agent(options:SpawnOptions,host:Box<dyn HostBridge>,
         config_root:PathBuf,workspace_base:Option<PathBuf>)->Result<Self>{
-        Self::connect_reviewed(options,host,None,None,None,Some((config_root,workspace_base)))
+        Self::connect_reviewed(options,host,None,None,None,Some((config_root,workspace_base)),None)
+    }
+    /// Native owner explicitly selects the one project and device config
+    /// roots. No ordinary browser/read-only client can request this startup.
+    pub fn connect_with_native_research_owner(options:SpawnOptions,host:Box<dyn HostBridge>,project_root:PathBuf,config_root:PathBuf,project_id:String,project_generation:u64)->Result<Self>{
+        Self::connect_reviewed(options,host,None,None,None,None,Some((project_root,config_root,project_id,project_generation)))
     }
     fn connect_reviewed(options:SpawnOptions,host:Box<dyn HostBridge>,archive_base:Option<PathBuf>,settings:Option<(PathBuf,bool)>,research_archive:Option<(PathBuf,PathBuf)>,
-        native:Option<(PathBuf,Option<PathBuf>)>)->Result<Self>{
+        native:Option<(PathBuf,Option<PathBuf>)>,native_research:Option<(PathBuf,PathBuf,String,u64)>)->Result<Self>{
         ensure!(research_archive.as_ref().is_none_or(|(p,h)|p.is_absolute()&&h.is_absolute()&&options.research_base.is_some()&&!options.metadata_writes&&settings.is_none()),"Explicit local research archive owner roots required");
         ensure!(archive_base.as_ref().is_none_or(|p|p.is_absolute()&&options.research_base.is_some()),"Explicit reviewed research and archive bases required");
         let declared=host.capabilities();
+        ensure!(native_research.as_ref().is_none_or(|(project,config,id,generation)|crate::native_independent_agent::uuid(id)&&*generation>0&&project.is_absolute()&&config.is_absolute()&&config.file_name().is_some_and(|x|x=="litshop")&&declared.native_research_review&&!options.metadata_writes&&options.research_base.is_none()&&settings.is_none()&&native.is_none()&&research_archive.is_none()&&archive_base.is_none()),"Explicit reviewed native Research owner startup required");
         ensure!(native.as_ref().is_none_or(|(root,base)|root.is_absolute()&&root.file_name().is_some_and(|s|s=="litshop")
             &&base.as_ref().is_none_or(|b|b.is_absolute())&&declared.independent_chat_owner&&declared.native_independent_agent_review
             &&!options.metadata_writes&&options.research_base.is_none()&&settings.is_none()&&research_archive.is_none()&&archive_base.is_none()),
@@ -245,6 +255,11 @@ impl Client {
             command.arg("--native-independent-agent-root").arg(root);
             if let Some(base)=base{command.arg("--independent-chat-workspace-base").arg(base);}
         }
+        if let Some((project,config,id,generation))=&native_research{
+            let p=crate::roots::RootBinding::open(project)?;let c=crate::roots::RootBinding::open(config)?;
+            ensure!(p.path()==project&&c.path()==config,"Canonical native Research owner roots required");
+            command.arg("--native-research-root").arg(project).arg("--native-research-config-root").arg(config).arg("--native-research-project-id").arg(id).arg("--native-research-project-generation").arg(generation.to_string());
+        }
         if options.metadata_writes {
             command.args(["--metadata-writes", "allow"]);
         }
@@ -272,6 +287,12 @@ impl Client {
             for key in ["PATH","COMSPEC","TMPDIR"]{
                 if let Some(value)=std::env::var_os(key){command.env(key,value);}
             }
+        }
+        if let Some((_,config,_,_))=&native_research{
+            let parent=config.parent().context("Missing native Research config parent")?;
+            #[cfg(windows)] command.env("LOCALAPPDATA",parent);
+            #[cfg(not(windows))] command.env("XDG_CONFIG_HOME",parent);
+            for key in ["PATH","COMSPEC","TMPDIR"]{if let Some(value)=std::env::var_os(key){command.env(key,value);}}
         }
         let mut child = command
             .spawn()
@@ -319,6 +340,10 @@ impl Client {
             last_reverse_id:0,
             host,
             caps: None,
+            // Set before initialize: the daemon may have obtained a writer
+            // even if its capability reply is lost or rejected.
+            native_research_startup:native_research.is_some(),
+            research_shutdown_pending:Arc::new(AtomicBool::new(false)),
         };
         // Native owner settings explicitly selected by the local startup
         // method only. Other active Host methods remain unavailable.
@@ -329,6 +354,8 @@ impl Client {
             independent_chat_owner:native.is_some()&&declared.independent_chat_owner,
             native_independent_agent_review:native.is_some()&&declared.native_independent_agent_review,
             native_independent_agent_auth:native.is_some()&&declared.native_independent_agent_auth,
+            native_research_review:native_research.is_some()&&declared.native_research_review,
+            native_graph_review:native_research.is_some()&&declared.native_research_review&&declared.native_graph_review,
             ..Default::default()
         };
         let caps = match client.request(Method::Initialize(Initialize {
@@ -339,6 +366,8 @@ impl Client {
             Reply::Capabilities(c) => c,
             _ => bail!("Expected application capabilities"),
         };
+        ensure!(caps.native_graph_control==(native_research.is_some()&&declared.native_research_review&&declared.native_graph_review),"Unexpected native GraphControl scope");
+        ensure!(caps.native_research_owner==native_research.is_some()&&(if caps.native_research_owner{crate::native_independent_agent::uuid(&caps.native_research_session)}else{caps.native_research_session.is_empty()}),"Unexpected native Research owner scope");
         ensure!(!caps.independent_agent_runtime&&caps.independent_agent_session.is_empty()
             &&caps.independent_chat_read==native.is_some()
             &&caps.independent_chat_create==native.as_ref().is_some_and(|(_,base)|base.is_some())
@@ -373,6 +402,7 @@ impl Client {
                 && (!caps.research_coordinator_history||(caps.research_coordinator_progress&&archive_base.is_some()))
                 && (!caps.research_task_history||(caps.research_progress&&archive_base.is_some()))
                 && (!caps.research_handoff_history||caps.research_progress)
+                && (!caps.research_board_signals||caps.research_progress&&caps.research_handoff_history)
                 && (if caps.research_progress {
                     caps.research_read&&options.research_base.is_some()
                         && uuid::Uuid::parse_str(&caps.research_progress_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.research_progress_session)
@@ -655,6 +685,18 @@ impl Client {
                 ||row.reference_count>16||row.artifact_count>16||row.todo_count>32||claimed!=row.receive_attempt_id.is_some()||claimed!=row.receive_session_epoch.is_some()
                 ||row.receive_attempt_id.as_ref().is_some_and(|v|!id(v))||row.receive_session_epoch.as_ref().is_some_and(|v|!id(v))
                 ||admitted!=row.admitted_turn.is_some()||row.admitted_turn==Some(0)||event_id.is_some()!=row.detail.is_some(){return self.unexpected()}
+            if let Some(route)=&row.route{
+                let port=|v:&str|!v.is_empty()&&v.len()<=64&&v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
+                let kind=match ResearchSignalKind::try_from(route.schema_kind){
+                    Ok(ResearchSignalKind::ExperimentPlan)=>ResearchHandoffKind::ExperimentPlan,
+                    Ok(ResearchSignalKind::Result)=>ResearchHandoffKind::Result,Ok(ResearchSignalKind::Note)=>ResearchHandoffKind::Evidence,
+                    Ok(ResearchSignalKind::Verification|ResearchSignalKind::VerificationFailed|ResearchSignalKind::VerificationSupported|ResearchSignalKind::VerificationInconclusive)=>ResearchHandoffKind::Verification,
+                    _=>return self.unexpected(),
+                };
+                if kind as i32!=row.kind||!port(&route.output_port)||!port(&route.input_slot)||route.graph_revision==0||route.schema_version!=1||route.source_turn==0||!id(&route.source_session_epoch)
+                    ||!matches!(ResearchSignalProtocol::try_from(route.origin_protocol),Ok(ResearchSignalProtocol::Native|ResearchSignalProtocol::Xml))
+                    ||source.kind!=ResearchHandoffEndpointKind::Task as i32||source.attempt_id.is_none()||target.kind!=ResearchHandoffEndpointKind::Task as i32||target.attempt_id.is_some(){return self.unexpected()}
+            }
             if let Some(detail)=&row.detail{
                 if detail.references.len()!=row.reference_count as usize||detail.artifacts.len()!=row.artifact_count as usize||detail.remaining_todo_ids.len()!=row.todo_count as usize
                     ||detail.references.iter().any(|r|!id(&r.reference_id)||!id(&r.unit_id)||r.reference_generation==0||r.unit_revision==0
@@ -671,6 +713,30 @@ impl Client {
             prior=row.sequence;
         }
         if v.next_after_sequence.is_some_and(|next|next!=prior||event_id.is_some()) {return self.unexpected()}
+        Ok(v)
+    }
+    pub fn read_board_signals(&mut self,scope:ResearchProgressScope,after_sequence:u64,limit:u32)->Result<BoardSignalsPage>{
+        let high=scope.schedule_revision.context("Board signal journal unavailable")?;
+        ensure!(self.capabilities().research_board_signals&&(1..=32).contains(&limit)&&after_sequence<=high,"Board signal read unavailable or invalid");
+        let session=self.progress_session()?;
+        let reply=self.request(Method::ReadBoardSignals(ReadBoardSignals{progress_session:session,scope:Some(scope.clone()),after_sequence,limit}))?;
+        let Reply::BoardSignalsPage(v)=reply else{return self.unexpected()};
+        if v.scope.as_ref()!=Some(&scope)||v.after_sequence!=after_sequence||v.high_water_sequence!=high||v.rows.len()>limit as usize||v.next_after_sequence.is_some()&&v.rows.len()!=limit as usize{return self.unexpected()}
+        let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==s);
+        let port=|s:&str|!s.is_empty()&&s.len()<=64&&s.as_bytes()[0].is_ascii_lowercase()&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_');
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();let mut prior=after_sequence;let mut seen=std::collections::BTreeSet::new();
+        for row in &v.rows{
+            let (Some(source),Some(target),Some(route))=(&row.source,&row.target,&row.route)else{return self.unexpected()};
+            let kind=match ResearchSignalKind::try_from(route.schema_kind){Ok(ResearchSignalKind::ExperimentPlan)=>ResearchHandoffKind::ExperimentPlan,Ok(ResearchSignalKind::Result)=>ResearchHandoffKind::Result,Ok(ResearchSignalKind::Note)=>ResearchHandoffKind::Evidence,Ok(ResearchSignalKind::Verification|ResearchSignalKind::VerificationFailed|ResearchSignalKind::VerificationSupported|ResearchSignalKind::VerificationInconclusive)=>ResearchHandoffKind::Verification,_=>return self.unexpected()};
+            if !id(&row.event_id)||!seen.insert(&row.event_id)||row.project_generation!=scope.project_generation||row.sequence<=prior||row.revision<row.sequence||row.revision>high||row.direction!=ResearchHandoffDirection::Outgoing as i32||row.detail.is_some()||row.kind!=kind as i32
+                ||!id(&source.participant_id)||!id(&target.participant_id)||source.participant_id==target.participant_id||source.kind!=ResearchHandoffEndpointKind::Task as i32||target.kind!=ResearchHandoffEndpointKind::Task as i32||source.revision==0||target.revision==0||source.session_epoch.is_some()||target.session_epoch.is_some()||!source.attempt_id.as_ref().is_some_and(|x|id(x))||target.attempt_id.is_some()
+                ||!port(&route.output_port)||!port(&route.input_slot)||route.graph_revision==0||route.schema_version!=1||route.source_turn==0||!id(&route.source_session_epoch)||!matches!(ResearchSignalProtocol::try_from(route.origin_protocol),Ok(ResearchSignalProtocol::Native|ResearchSignalProtocol::Xml))
+                ||row.summary.trim().is_empty()||row.summary.chars().count()>128||row.summary.chars().any(char::is_control)||guard.check_bytes(row.summary.as_bytes()).is_err()||row.created_ms==0||row.updated_ms<row.created_ms||row.state==0||ResearchHandoffState::try_from(row.state).is_err()||row.attempts>3||row.reference_count>16||row.artifact_count>16||row.todo_count>32{return self.unexpected()}
+            let claimed=matches!(ResearchHandoffState::try_from(row.state),Ok(ResearchHandoffState::ApiClaimed|ResearchHandoffState::ApiAdmitted|ResearchHandoffState::ApiUncertain));let admitted=row.state==ResearchHandoffState::ApiAdmitted as i32;
+            if claimed!=row.receive_attempt_id.is_some()||claimed!=row.receive_session_epoch.is_some()||row.receive_attempt_id.as_ref().is_some_and(|x|!id(x))||row.receive_session_epoch.as_ref().is_some_and(|x|!id(x))||admitted!=row.admitted_turn.is_some()||row.admitted_turn==Some(0){return self.unexpected()}
+            prior=row.sequence;
+        }
+        if v.next_after_sequence.is_some_and(|next|next!=prior){return self.unexpected()}
         Ok(v)
     }
     pub fn read_task_history(&mut self,scope:ResearchProgressScope,task_id:String,attempt_id:String,expected_claim_revision:u64,
@@ -833,6 +899,27 @@ impl Client {
             _=>self.unexpected(),
         }
     }
+    fn require_research_scope(&self,scope:&NativeResearchScope)->Result<()>{ensure!(self.capabilities().native_research_owner&&scope.owner_session==self.capabilities().native_research_session,"Native Research owner unavailable");Ok(())}
+    pub fn native_research_profiles(&mut self,scope:NativeResearchScope)->Result<NativeResearchProfiles>{
+        self.require_research_scope(&scope)?;match self.request(Method::NativeResearchProfiles(NativeResearchProfilesRequest{scope:Some(scope.clone())}))?{Reply::NativeResearchProfiles(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&crate::native_independent_agent::uuid(&v.list_id)&&v.profiles.len()<=64,"Invalid native research profile response");let mut ids=std::collections::BTreeSet::new();ensure!(v.profiles.iter().all(|p|crate::native_independent_agent::uuid(&p.selection_id)&&ids.insert(&p.selection_id)&&p.profile_revision>0&&p.name.len()<=256&&!p.name.trim().is_empty()),"Invalid native research profile choices");Ok(v)},_=>self.unexpected()}
+    }
+    pub fn native_research_status(&mut self,scope:NativeResearchScope)->Result<NativeResearchStatus>{
+        self.require_research_scope(&scope)?;match self.request(Method::NativeResearchStatus(NativeResearchStatusRequest{scope:Some(scope.clone())}))?{Reply::NativeResearchStatus(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&crate::native_independent_agent::uuid(&v.view_id)&&v.revision>0&&v.session_epoch.as_ref().is_none_or(|e|crate::native_independent_agent::uuid(e))&&IndependentAgentPhase::try_from(v.phase).is_ok_and(|p|p!=IndependentAgentPhase::Unspecified)&&NativeResearchConnectionFailure::try_from(v.connection_failure).is_ok_and(|f|f==NativeResearchConnectionFailure::Unspecified||v.phase==IndependentAgentPhase::Failed as i32)&&v.preview_text.as_ref().is_none_or(|s|s.len()<=128*1024&&v.phase==IndependentAgentPhase::Running as i32)&&(!v.can_start||v.worker_reaped&&!v.archive_failed)&&(!v.worker_reaped||!v.can_send&&!v.can_stop&&!v.can_close&&v.active_turn.is_none()),"Invalid native research status response");Ok(v)},_=>self.unexpected()}
+    }
+    pub fn native_research_control(&mut self,req:NativeResearchControlRequest)->Result<NativeResearchControlResult>{
+        self.require_research_scope(req.scope.as_ref().context("Native research scope required")?)?;match self.request(Method::NativeResearchControl(req))?{Reply::NativeResearchControlResult(v)=>Ok(v),_=>self.unexpected()}
+    }
+    pub fn native_research_history(&mut self,req:NativeResearchHistoryRequest)->Result<NativeResearchHistory>{
+        let scope=req.scope.clone().context("Native research scope required")?;self.require_research_scope(&scope)?;let id=req.conversation_id.clone();let revision=req.expected_revision;match self.request(Method::NativeResearchHistory(req))?{Reply::NativeResearchHistory(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&v.history.as_ref().and_then(|h|h.summary.as_ref()).is_some_and(|h|h.chat_id==id&&h.revision==revision),"Invalid native research history scope");Ok(v)},_=>self.unexpected()}
+    }
+    pub fn native_graph_view(&mut self,req:NativeGraphViewRequest)->Result<NativeGraphView>{
+        ensure!(self.capabilities().native_graph_control,"Native GraphControl unavailable");self.require_research_scope(req.scope.as_ref().context("Native graph scope required")?)?;
+        match self.request(Method::NativeGraphView(req.clone()))?{Reply::NativeGraphView(v)=>{ensure!(crate::native_graph_control::valid_view(&req,&v),"Invalid native graph view");Ok(v)},_=>self.unexpected()}
+    }
+    pub fn native_graph_control(&mut self,req:NativeGraphControlRequest)->Result<NativeGraphControlResult>{
+        ensure!(self.capabilities().native_graph_control,"Native GraphControl unavailable");self.require_research_scope(req.scope.as_ref().context("Native graph scope required")?)?;
+        match self.request(Method::NativeGraphControl(req))?{Reply::NativeGraphControlResult(v)=>Ok(v),_=>self.unexpected()}
+    }
     pub fn native_independent_profiles(&mut self)->Result<NativeIndependentProfiles>{
         ensure!(self.capabilities().native_independent_agent_owner,"Native independent Agent owner unavailable");
         let session=self.capabilities().native_independent_agent_session.clone();
@@ -927,6 +1014,8 @@ impl Client {
         let initializing = matches!(method, Method::Initialize(_));
         let role_request=match &method{Method::ChangeAgentSettingsRole(request)=>Some(request.clone()),_=>None};
         let native_request=match &method{Method::NativeIndependentControl(request)=>Some(request.clone()),_=>None};
+        let native_research_request=match &method{Method::NativeResearchControl(request)=>Some(request.clone()),_=>None};
+        let graph_request=match &method{Method::NativeGraphControl(request)=>Some(request.clone()),_=>None};
         let native_status_request=match &method{Method::NativeIndependentStatus(request)=>Some(request.clone()),_=>None};
         let request = Frame {
             direction: Some(Direction::ApplicationRequest(ApplicationRequest {
@@ -943,6 +1032,8 @@ impl Client {
         let mut reverse_seen = false;
         let mut role_approved=None;
         let mut native_approved=None;
+        let mut research_approved=None;
+        let mut graph_approved=None;let mut graph_review=None;
         loop {
             ensure!(
                 !self.abort.0.load(Ordering::Acquire),
@@ -992,6 +1083,16 @@ impl Client {
                             role_approved=Some(approved);
                             HostReply::AgentSettingsRoleDecision(AgentSettingsRoleDecision{review_id:review.review_id,requested:review.requested,approved})
                         }
+                        Some(HostMethod::ReviewNativeGraphAction(review)) if graph_approved.is_none()&&self.caps.as_ref().is_some_and(|c|c.native_graph_control)&&graph_request.as_ref().is_some_and(|req|crate::native_graph_control::valid_review(req,&review))=>{
+                            let approved=self.host.review_native_graph_action(&review);graph_approved=Some(approved);graph_review=Some(review.clone());
+                            HostReply::NativeGraphActionDecision(NativeGraphActionDecision{review_id:review.review_id,request_sha256:review.request_sha256,review_sha256:review.review_sha256,approved})
+                        }
+                        Some(HostMethod::ReviewNativeResearchAction(review))
+                            if research_approved.is_none()&&self.caps.as_ref().is_some_and(|c|c.native_research_owner)
+                            &&native_research_request.as_ref().is_some_and(|req|crate::native_research_owner::valid_review(req,&review))=>{
+                            let approved=self.host.review_native_research_action(&review);research_approved=Some(approved);
+                            HostReply::NativeResearchActionDecision(NativeResearchActionDecision{review_id:review.review_id,request_sha256:review.request_sha256,review_sha256:review.review_sha256,approved})
+                        }
                         Some(HostMethod::ReviewNativeIndependentAction(review))
                             if self.caps.as_ref().is_some_and(|c|c.native_independent_agent_owner)
                             &&native_request.as_ref().is_some_and(|req|crate::native_independent_agent::valid_action_review(req,&review))=>{
@@ -1040,6 +1141,19 @@ impl Client {
                             ensure!(role_approved.is_some()&&(!result.applied||role_approved==Some(true)),"Role result without exact native review");
                             Ok(Reply::AgentSettingsRoleResult(result))
                         },
+                        Some(Reply::NativeGraphControlResult(result)) if graph_request.is_some()=>{
+                            ensure!(graph_approved==Some(true)&&graph_review.as_ref().is_some_and(|r|crate::native_graph_control::valid_result_review(graph_request.as_ref().unwrap(),&result,r)),"Invalid or unreviewed native graph outcome");Ok(Reply::NativeGraphControlResult(result))
+                        },
+                        Some(Reply::NativeResearchControlResult(result)) if native_research_request.is_some()=>{
+                            ensure!(research_approved==Some(true)&&result.applied,"Native research effect missing exact Host approval");
+                            let req=native_research_request.as_ref().unwrap();match NativeResearchOperation::try_from(req.operation)?{
+                                NativeResearchOperation::Start=>ensure!(result.session_epoch.as_ref().is_some_and(|e|crate::native_independent_agent::uuid(e))&&result.admitted_turn.is_none()&&result.reclaim_id.is_none(),"Invalid Research start receipt"),
+                                NativeResearchOperation::Send=>ensure!(result.admitted_turn.is_some_and(|t|t>0)&&result.session_epoch.is_none()&&result.reclaim_id.is_none(),"Invalid Research send receipt"),
+                                NativeResearchOperation::Reclaim=>ensure!(result.reclaim_id.as_ref().is_some_and(|i|crate::native_independent_agent::uuid(i))&&result.admitted_turn.is_none()&&result.session_epoch.is_none(),"Invalid Research reclaim receipt"),
+                                NativeResearchOperation::Stop|NativeResearchOperation::Close=>ensure!(result.admitted_turn.is_none()&&result.reclaim_id.is_none()&&result.session_epoch.is_none(),"Invalid Research control receipt"),
+                                _=>bail!("Unknown native Research operation"),
+                            }Ok(Reply::NativeResearchControlResult(result))
+                        }
                         Some(Reply::NativeIndependentControlResult(result)) if native_request.is_some()=>{
                             let req=native_request.as_ref().unwrap();
                             ensure!(native_approved==Some(true)&&result.applied,
@@ -1053,6 +1167,7 @@ impl Client {
                             }
                             Ok(Reply::NativeIndependentControlResult(result))
                         }
+                        Some(Reply::NativeGraphControlResult(_))=>bail!("Unexpected native graph mutation outcome"),
                         Some(result) => Ok(result),
                         None => Err(anyhow::anyhow!("Missing application RPC result")),
                     };
@@ -1061,32 +1176,53 @@ impl Client {
             }
         }
     }
+    /// If a native Research daemon did not exit inside the UI close budget,
+    /// its reviewed process is still cooperatively reaping. This flag clears
+    /// only once the actual daemon exit is observed. No second writer may be
+    /// started on the assumption that closing its UI released the lease.
+    pub fn native_research_shutdown_pending(&self)->bool{self.research_shutdown_pending.load(Ordering::Acquire)}
     pub fn stop(&mut self) {
         self.abort.cancel();
         self.writer.take();
-        if let Some(mut child) = self.child.take() {
-            // Native owner daemon owns real ACP children. Give inherited
-            // stdio EOF its bounded shutdown/reap path before kill fallback.
-            let native=self.caps.as_ref().is_some_and(|c|c.native_independent_agent_owner);
+        // Also release the bounded reply receiver: the read worker must not
+        // keep a shutting-down daemon blocked on a full response channel.
+        let (_,replacement)=mpsc::sync_channel(1);
+        drop(std::mem::replace(&mut self.reader,replacement));
+        if let Some(mut child)=self.child.take(){
+            let native_independent=self.caps.as_ref().is_some_and(|c|c.native_independent_agent_owner);
             let mut exited=false;
-            if native{
-                let deadline=Instant::now()+Duration::from_secs(9);
+            if native_independent||self.native_research_startup{
+                let deadline=Instant::now()+Duration::from_secs(if self.native_research_startup{15}else{9});
                 while Instant::now()<deadline{
                     if child.try_wait().ok().flatten().is_some(){exited=true;break;}
                     thread::sleep(Duration::from_millis(20));
                 }
             }
+            if !exited&&self.native_research_startup{
+                // A SIGKILL here would drop the sole scheduler lock before
+                // native children have necessarily exited. Keep the handle
+                // under an owned background waiter; stdin EOF is the only
+                // requested shutdown. Failure to spawn the waiter falls
+                // back to synchronous waiting, never forcible termination.
+                let pending=self.research_shutdown_pending.clone();pending.store(true,Ordering::Release);
+                type ReapJob=(Child,Option<JoinHandle<()>>,Option<JoinHandle<()>>);
+                let job=Arc::new(std::sync::Mutex::new(Some((child,self.write_worker.take(),self.read_worker.take()))));
+                let run=|job:&std::sync::Mutex<Option<ReapJob>>,pending:&AtomicBool|{
+                    if let Some((mut child,writer,reader))=job.lock().expect("Native research reaper ownership").take(){
+                        if child.wait().is_ok(){pending.store(false,Ordering::Release);}
+                        if let Some(w)=writer{let _=w.join();}if let Some(w)=reader{let _=w.join();}
+                    }
+                };
+                let worker=job.clone();let flag=pending.clone();
+                if thread::Builder::new().name("lit-native-research-daemon-reaper".into()).spawn(move||run(&worker,&flag)).is_err(){run(&job,&pending);}
+                return
+            }
             if !exited{let _=child.kill();let _=child.wait();}
         }
-        let (_, replacement) = mpsc::sync_channel(1);
-        drop(std::mem::replace(&mut self.reader, replacement));
-        if let Some(worker) = self.write_worker.take() {
-            let _ = worker.join();
-        }
-        if let Some(worker) = self.read_worker.take() {
-            let _ = worker.join();
-        }
+        if let Some(worker)=self.write_worker.take(){let _=worker.join();}
+        if let Some(worker)=self.read_worker.take(){let _=worker.join();}
     }
+
 }
 impl Drop for Client {
     fn drop(&mut self) {

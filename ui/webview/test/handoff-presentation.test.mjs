@@ -32,3 +32,10 @@ test('lazy detail carries display-safe actual refs and relative files only with 
  assert.equal(decodeHandoffDetail({...d,references:[{...d.references[0],unitId:'not-for-render'}]},q,row),undefined);
  assert.equal(decodeHandoffDetail({...d,verification:{...d.verification,referenceCount:2}},q,row),undefined);
 });
+
+test('routed signal card preserves only precise port, schema, graph revision and actual turn, never raw epoch',()=>{
+ const route={outputPort:'verification_failed',inputSlot:'correction_input',graphRevision:'3',schemaKind:5,schemaVersion:1,sourceTurn:'8',protocol:'xml'};
+ assert.ok(decodeHandoffHistory({...outgoing,rows:[{...row,route}]}));
+ assert.equal(decodeHandoffHistory({...outgoing,rows:[{...row,route:{...route,sourceSessionEpoch:source.id}}]}),undefined);
+ assert.equal(decodeHandoffHistory({...outgoing,rows:[{...row,route:{...route,schemaKind:2}}]}),undefined);
+});

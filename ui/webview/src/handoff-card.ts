@@ -21,7 +21,7 @@ export function renderHandoffCard(row:HandoffRow,locale:'zh-CN'|'en-US',icons:UR
  const badge=el('span','handoff-state '+row.state,state[row.state][en]);head.append(badge);card.append(head);
  const body=el(options.toggle?'button':'div','handoff-summary');if(body instanceof HTMLButtonElement){body.type='button';body.setAttribute('aria-expanded',String(options.expanded));body.onclick=options.toggle!;}
  const label=el('div','handoff-kind',(row.direction==='incoming'?t('传入','Incoming'):t('传出','Outgoing'))+' · '+kind[row.kind][en]);if(options.toggle){const chevron=el('img','glyph handoff-chevron');chevron.src=new URL('chevron-down.svg',icons).href;chevron.alt='';label.append(chevron)}
- body.append(label,el('div','handoff-text',row.summary));card.append(body);
+ body.append(label);if(row.route){const route=el('div','handoff-route'),ports=el('span','handoff-route-ports',row.route.outputPort+' → '+row.route.inputSlot);route.append(ports,el('small','muted',t('轮次 ','Turn ')+row.route.sourceTurn));route.title=t('已记录的冻结图版本 ','Recorded frozen graph revision ')+row.route.graphRevision+' · '+row.route.protocol.toUpperCase();body.append(route)}body.append(el('div','handoff-text',row.summary));card.append(body);
  if(options.expanded){const content=el('div','handoff-detail');
   if(options.loading)content.append(el('small','muted',t('读取中','Loading')));else if(options.failed)content.append(el('small','muted',t('交接详情不可用','Handoff details unavailable')));
   const d=options.detail;if(d){

@@ -18,6 +18,7 @@ pub struct HandoffHistoryPage { pub records:Vec<HandoffHistoryItem>,pub next_aft
 #[serde(deny_unknown_fields)]
 pub struct HandoffDeliveryItem {
     pub event_id:String,pub record_revision:u64,pub payload_sha256:String,pub payload:HandoffSubmission,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub route:Option<RoutedHandoffReceipt>,
 }
 /// Non-serializable, immutable owner-side preparation of exact pending work.
 pub struct ReviewedHandoffBatch {
@@ -27,6 +28,9 @@ pub struct ReviewedHandoffBatch {
 impl ReviewedHandoffBatch {
     pub fn items(&self)->&[HandoffDeliveryItem]{&self.items}
     pub fn digest(&self)->&str{&self.digest}
+    pub fn validate_target_graph(&self,receipt:Option<&crate::prompt_framework::PromptGraphAttemptReceipt>)->Result<()>{
+        for item in &self.items{if let Some(route)=&item.route{route.route.validate_target_config(receipt.context("Routed handoff requires exact reviewed target graph")?)?;}}Ok(())
+    }
 }
 /// These fields must come from the active host SessionManager and reviewed
 /// attempt, never model arguments. This journal checks scheduler identity;
@@ -125,9 +129,10 @@ impl Projection{
                 let record=self.handoffs.records.get(id).context("Handoff missing")?;
                 ensure!(record.revision==*expected&&matches!(record.state,HandoffState::Queued|HandoffState::RetryPending)&&record.attempts<MAX_HANDOFF_ATTEMPTS
                     &&claim.event_id==id&&handoff_id(&claim.claim_id)&&handoff_id(&claim.request_id)&&digest(&claim.batch_sha256)
-                    &&claim.payload_sha256==body_digest(&record.submission)?&&!self.handoffs.offers.contains(&claim.claim_id),"Invalid/replayed API delivery claim");
+                    &&claim.payload_sha256==signal::handoff_payload_digest(&record.submission,record.route.as_ref())?&&!self.handoffs.offers.contains(&claim.claim_id),"Invalid/replayed API delivery claim");
                 self.validate_handoff_endpoint(&record.submission.source,&record.project_id,record.project_generation,true,false)?;
                 self.validate_delivery_recipient(record,&claim.recipient,true)?;
+                if let Some(route)=&record.route{self.validate_routed_signal(&record.project_id,record.project_generation,&record.submission,route,true)?;}
                 let batch=self.handoffs.delivery_requests.entry(claim.request_id.clone()).or_insert_with(||DeliveryRequest{
                     recipient:claim.recipient.clone(),batch_sha256:claim.batch_sha256.clone(),events:BTreeSet::new()});
                 ensure!(batch.recipient==claim.recipient&&batch.batch_sha256==claim.batch_sha256&&batch.events.len()<MAX_BATCH&&batch.events.insert(id.into()),"API request ID reused");
@@ -259,10 +264,11 @@ impl StudyStore{
                 ensure!(matches!(&r.submission.target,HandoffEndpoint::Task{task_id,revision,attempt_id:None} if task_id==target&&*revision==expected)
                     &&matches!(r.state,HandoffState::Queued|HandoffState::RetryPending)&&r.attempts<MAX_HANDOFF_ATTEMPTS,"Handoff target unavailable");
                 self.state.validate_handoff_endpoint(&r.submission.source,&r.project_id,r.project_generation,true,false)?;
-                r.submission.validate_references(snapshot)?;result_guard.check_json(&serde_json::to_value(&r.submission)?)?;records.push(r);
+                r.submission.validate_references(snapshot)?;if let Some(route)=&r.route{self.state.validate_routed_signal(&r.project_id,r.project_generation,&r.submission,route,false)?;}
+                result_guard.check_json(&serde_json::to_value(r)?)?;records.push(r);
             }
             records.sort_by_key(|r|r.sequence);
-            let items=records.into_iter().map(|r|Ok(HandoffDeliveryItem{event_id:r.id.clone(),record_revision:r.revision,payload_sha256:body_digest(&r.submission)?,payload:r.submission.clone()})).collect::<Result<Vec<_>>>()?;
+            let items=records.into_iter().map(|r|Ok(HandoffDeliveryItem{event_id:r.id.clone(),record_revision:r.revision,payload_sha256:signal::handoff_payload_digest(&r.submission,r.route.as_ref())?,payload:r.submission.clone(),route:r.route.clone()})).collect::<Result<Vec<_>>>()?;
             ensure!(serde_json::to_vec(&items)?.len()<=MAX_BATCH_BYTES&&guard(),"Handoff delivery preparation revoked or oversized");
             let digest=body_digest(&items)?;
             Ok(ReviewedHandoffBatch{project_id:snapshot.id.clone(),generation:snapshot.generation,task_id:target.into(),pending_revision:expected,items,digest})
@@ -281,7 +287,7 @@ impl StudyStore{
             let mut actions=Vec::new();let mut claims=Vec::new();
             for item in &batch.items{
                 let r=self.current_handoff(snapshot,&item.event_id)?;r.submission.validate_references(snapshot)?;
-                ensure!(r.submission==item.payload&&r.revision==item.record_revision,"Frozen handoff payload changed");
+                ensure!(r.submission==item.payload&&r.route==item.route&&r.revision==item.record_revision,"Frozen handoff payload changed");
                 let c=HandoffApiClaim{claim_id:new_id(),request_id:request_id.clone(),event_id:item.event_id.clone(),payload_sha256:item.payload_sha256.clone(),
                     batch_sha256:batch.digest.clone(),recipient:recipient.clone()};
                 actions.push(Action::Handoff{operation:HandoffEvent::Delivery{id:item.event_id.clone(),step:DeliveryEvent::Claim{expected:item.record_revision,claim:c.clone()}}});claims.push(c);

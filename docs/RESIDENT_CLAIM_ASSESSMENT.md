@@ -1,0 +1,20 @@
+# Resident citation-claim assessment
+
+Bibliographic identity (Crossref/DataCite), original attachment integrity, and the semantic support of a particular statement are separate observations. A matched DOI cannot certify a paper, its conclusions, or its suitability as evidence for a particular claim.
+
+The host prepares an inert review with the exact user-provided claim, reference ID, current unit and manifest revision, original attachment ID/version/SHA-256, and selected original quote SHA-256. UTF-8 original ranges use byte offsets and lengths; PDF uses the existing native original glyph-region selection and normalized page coordinates. Unsupported formats, missing glyph text, invalid ranges, and different quote hashes cannot become a positive assessment. A selected excerpt alone may be insufficient for assessing study design or conclusions.
+
+The owner reviews the claim and original selection separately from metadata-source approval. The selected claim request is bound to the exact resident verifier task, attempt and session epoch and the current Coordinator epoch, research revision and association set. It contains no path, API key, or tool privilege. A second actor does not inherit approval.
+
+`StudyRunner::prepare_native_claim_review` and `enqueue_native_claim_review` are host entry points; they do not spawn agents and no model directly grants itself excerpt disclosure. The normal native driver prioritizes an already-admitted bibliographic batch, then picks a queued claim for the same actor. One bounded asynchronous original-source worker verifies the selected bytes; no fabricated model source can replace these bytes. Source failure, cancellation, scope expiry, and revocation prevent dispatch. Neither worker nor queue starts a separate provider session. The model receives a bounded original excerpt and claim, not the library root.
+
+The existing scheduler SQLite append-only journal records the queued request, the exact task actor and prompt digest before admission, and the observed actual turn, reply digest, grade and reason after verified provider completion. The actual session transcript archives the approved claim and excerpt; the source remains an immutable library attachment. A crash after admission is unassessed and never auto-replayed. No model-supplied digest or generated locator is trusted. The host rejects a prompt requiring credential masking rather than pretending that altered bytes are the exact selected source. An explicit owner supersession creates another linked assessment, preserving history.
+
+Grades describe semantic support in the supplied excerpt only: supported, partial, contradicted, insufficient, unassessed. A judgment is model assessment, not independently established scientific truth. No article-wide, visualization or OCR claims are made. Initial API is native host only; editor-specific manuscript location binding, HTML semantic range support and GPUI/WebView/RPC presentation are separate integration work.
+
+
+## Archive and disclosure
+
+The original reference-ID/history and immutable source locator survive in the existing scheduler SQLite file in a .research archive; the exact session output and owner-approved excerpt travel in the existing scoped transcript export. The import does not re-register an old actor or re-run claims. A distinct UUID with a similar DOI does not substitute for the historical attachment. The owner-side evidence availability projection distinguishes current exact manifest, historical locator metadata only, and unresolved; it never upgrades prior assessments, authenticates unverified historical bytes or grants new access.
+
+Current managed-secret and heuristic disclosure checks run both before and during durable journal commits and before provider dispatch. Incidental Debug avoids raw claim/reason text. This protects the existing known-secret boundary, not arbitrary unknown secrets retroactively registered after legitimate text was saved. The portable package is the user's explicit private archive, not a model/tool result.

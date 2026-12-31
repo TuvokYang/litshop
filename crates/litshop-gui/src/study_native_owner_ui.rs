@@ -1,6 +1,7 @@
 //! Native owner controls, borrowed from the existing scheduler (one writer).
 //! Selecting a coordinator or historical task never launches it automatically.
 use super::*;
+#[path="native_graph_control_ui.rs"] mod graph_control_ui;
 use litshop_research::{
     native_research_owner::{NativeMainAction,NativeMainLaunchReview,NativeMainView,NativeResearchNotice},
     delegated_run_policy::{DelegatedRoleSelection,DelegatedRunScopeReview,DelegatedRunScopeStatus},
@@ -223,8 +224,12 @@ impl GroupScopeDialog{
     }
     fn close(&mut self,window:&mut Window,cx:&mut Context<Self>){
         // A successful approval is terminal even if native close fails.
-        if owned_dialog::prepare_child_close(window,cx){window.remove_window();}
-        else{self.error=Some(i18n::text("agent.settings.close-owner-unavailable").into());cx.notify();}
+        // Restore the exact Win32 owner outside the button's event dispatch.
+        let weak=cx.weak_entity();
+        window.defer(cx,move|w,cx|{
+            if owned_dialog::prepare_child_close(w,cx){w.remove_window();}
+            else{let _=weak.update(cx,|this,cx|{this.error=Some(i18n::text("agent.settings.close-owner-unavailable").into());cx.notify();});}
+        });
     }
     fn prepare(&mut self,cx:&mut Context<Self>){
         if !self.ready()||self.review.is_some(){return;}
@@ -337,6 +342,17 @@ struct NativeLaunchDialog{
     title:String,summary:String,
     error:Option<String>,
 }
+impl NativeLaunchDialog{
+    fn close(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        // A consumed launch review remains consumed even if closing the
+        // exact owned window must be retried.
+        let weak=cx.weak_entity();
+        window.defer(cx,move|w,cx|{
+            if owned_dialog::prepare_child_close(w,cx){w.remove_window();}
+            else{let _=weak.update(cx,|this,cx|{this.error=Some(i18n::text("agent.settings.close-owner-unavailable").into());cx.notify();});}
+        });
+    }
+}
 impl Render for NativeLaunchDialog{
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         div().size_full().flex().flex_col().min_h_0().gap_3().p_4()
@@ -345,7 +361,7 @@ impl Render for NativeLaunchDialog{
             .child(div().id("native-owner-launch-exact").flex_1().min_h_0().overflow_y_scroll().whitespace_normal().text_sm().child(self.summary.clone()))
             .children(self.error.as_ref().map(|e|div().text_sm().text_color(rgb(ds::DANGER)).child(approval_visible(e))))
             .child(div().flex().justify_end().gap_2()
-                .child(button("native-owner-launch-cancel",i18n::action("agent.cancel")).on_click(cx.listener(|_,_,w,_|w.remove_window())))
+                .child(button("native-owner-launch-cancel",i18n::action("agent.cancel")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx))))
                 .child(button("native-owner-launch-confirm",i18n::action("study.native.connect")).on_click(cx.listener(|this,_,w,cx|{
                     let Some(review)=this.review.take()else{return};
                     let root=this.root.clone();let project_id=this.project_id.clone();let generation=this.generation;
@@ -359,7 +375,7 @@ impl Render for NativeLaunchDialog{
                         }
                         cx.notify();Ok(())
                     }).and_then(|r|r);
-                    match result{Ok(())=>w.remove_window(),Err(e)=>{this.error=Some(format!("{e:#}"));cx.notify();}}
+                    match result{Ok(())=>this.close(w,cx),Err(e)=>{this.error=Some(format!("{e:#}"));cx.notify();}}
                 }))))
     }
 }
@@ -484,7 +500,10 @@ impl AgentWindow{
         }}
         let selection=selection.clone();let epoch=epoch.to_owned();s.native_owner.group_status=status.clone();
         owned_dialog::open(window,cx,DialogSpec::new(i18n::text("study.native.group-title"),680.,520.).min_size(440.,360.),
-            move|owner,_,_|GroupScopeDialog{owner,selection,epoch,rows,limit,parallel:limit,review:None,details,active:status,error:None,settled:false})?;
+            move|owner,window,cx|{
+                window.on_window_should_close(cx,|w,cx|owned_dialog::prepare_child_close(w,cx));
+                GroupScopeDialog{owner,selection,epoch,rows,limit,parallel:limit,review:None,details,active:status,error:None,settled:false}
+            })?;
         Ok(())
     }
     fn group_delegation_action(&self,cx:&mut Context<Self>)->Option<gpui::Stateful<Div>>{
@@ -517,7 +536,10 @@ impl AgentWindow{
             (LaunchChoice::Manual(r),approval_visible(&task.title),detail)
         };
         let root=p.root().to_owned();let project_id=snapshot.id;let generation=snapshot.generation;
-        owned_dialog::open(window,cx,DialogSpec::new(i18n::text("study.task.launch-review"),560.,420.).min_size(420.,340.),move|owner,_,_|NativeLaunchDialog{owner,root,project_id,generation,review:Some(review),title,summary,error:None})?;
+        owned_dialog::open(window,cx,DialogSpec::new(i18n::text("study.task.launch-review"),560.,420.).min_size(420.,340.),move|owner,window,cx|{
+            window.on_window_should_close(cx,|w,cx|owned_dialog::prepare_child_close(w,cx));
+            NativeLaunchDialog{owner,root,project_id,generation,review:Some(review),title,summary,error:None}
+        })?;
         Ok(())
     }
     fn native_owner_submit(&mut self,expected:&NativeControlStamp,intent:NativeComposerIntent,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
@@ -686,7 +708,7 @@ impl AgentWindow{
         let live=ui.main_live.as_ref().filter(|(epoch,turn,text)|follow&&!text.is_empty()&&ui.main.as_ref().is_some_and(|v|&v.epoch==epoch&&v.active_turn==Some(*turn))&&!ui.history.iter().any(|h|&h.session_epoch==epoch&&h.turn==*turn&&h.origin==HistoryOrigin::Assistant));
         div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().items_center()
             .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex().items_center().gap_2().py_2()
-                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)))
+                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)).children(self.graph_control_action(cx)))
             .children(self.render_coordinator_checklist(cx))
             .children(ui.progress.as_ref().and_then(|p|p.summary.as_ref()).map(|v|div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).text_sm().text_color(rgb(ds::MUTED)).child(approval_visible(&v.value))))
             .child(div().id("native-coordinator-transcript").w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()

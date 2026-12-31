@@ -1073,6 +1073,31 @@ impl StudyProject {
         Ok(())
     }
 
+    /// Cooperating project-local manual actor/archive lease, independent of
+    /// the scheduler lock. Always pin the actual regular lock file identity.
+    pub(crate) fn lock_manual_activity(&self,exclusive:bool)->Result<File>{
+        self.revalidate()?;
+        let path=self.root.join("task-manual-activity.lock");
+        match fs::symlink_metadata(&path){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                // Both contenders can attempt atomic creation; only the
+                // checked final file is eligible for the advisory lock.
+                if let Err(e)=new_lock(&path){
+                    ensure!(fs::symlink_metadata(&path).is_ok(),"Manual activity lock unavailable: {e}");
+                }
+            },
+            Err(e)=>return Err(e.into()),Ok(_)=>{}
+        }
+        let (file,id)=open_checked_file(&path,true)?;
+        if exclusive{file.try_lock().context("Manual Task actor active; close it before archiving")?;}
+        else{file.try_lock_shared().context("Research archive is freezing manual sessions")?;}
+        ensure!(path_identity(&path,false)?==id,"Manual activity lock changed");
+        self.revalidate()?;Ok(file)
+    }
+    pub(crate) fn manual_activity_current(&self,file:&File)->bool{
+        self.revalidate().is_ok()&&file_identity(file,false).is_ok_and(|id|path_identity(&self.root.join("task-manual-activity.lock"),false).is_ok_and(|current|current==id))
+    }
+
     fn lock(&self) -> Result<File> {
         self.lock_mode(false)
     }
@@ -1259,6 +1284,14 @@ impl StudyProject {
         let result=f()?;
         ensure!(self.load_locked()?.0==*expected,"checkpoint may have committed; inspect journal");
         Ok(result)
+    }
+
+    /// Native owner startup is selected by canonical project path AND the
+    /// exact visible project incarnation. Opening a StudyStore may recover
+    /// abandoned attempts; hold the same generation fence across that commit.
+    /// The caller already owns the explicit local native startup review.
+    pub fn open_reviewed_native_schedule(&self,expected:&StudySnapshot)->Result<crate::study_scheduler::StudyStore>{
+        self.try_with_reviewed_snapshot(expected,||crate::study_scheduler::StudyStore::open(&self.root.join("schedule")))
     }
 
     fn mutate(

@@ -24,6 +24,7 @@ pub use workspace_wire::{validate_workspace_relative_path, validate_workspace_pa
 pub use litshop_path_policy as sensitive_locator;
 pub mod execution_result_guard;
 pub mod todo_wire;
+pub mod signal_wire;
 pub mod reference_wire;
 pub mod acquisition_wire;
 pub mod execution_secret_wire;
