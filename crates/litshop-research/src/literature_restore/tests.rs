@@ -174,8 +174,45 @@ fn sealed_result_must_be_from_the_source_research() -> Result<()> {
     let results=BTreeSet::from([id.clone()]);
     assert!(restore_literature_checked_for_project(&mut target,&packages,&expected,&results,&Uuid::new_v4().to_string(),&||true).is_err());
     assert!(target.list()?.is_empty());
+    let unrelated=Uuid::new_v4().to_string();
+    let unrelated_snapshot=unit(&unrelated,"Unrelated package",&mut source,dir.path())?;
+    let unrelated_path=dir.path().join("unrelated.lit");source.export_lit(&unrelated,&unrelated_path)?;
+    let mut smuggled_packages=packages.clone();smuggled_packages.insert(unrelated.clone(),unrelated_path);
+    let mut smuggled_expected=expected.clone();smuggled_expected.insert(unrelated,vec![unrelated_snapshot]);
+    assert!(restore_literature_checked_for_project_closure(&mut target,&smuggled_packages,&smuggled_expected,
+        &results,&project_id,&BTreeSet::new(),&||true).is_err());
+    assert!(target.list()?.is_empty());
     let mapping=restore_literature_checked_for_project(&mut target,&packages,&expected,&results,&project_id,&||true)?;
     assert_eq!(mapping.get(&id),Some(&id));
     assert_eq!(ResearchResultManifest::from_unit(&target.load(&id)?)?,seal);
+    Ok(())
+}
+
+#[test]
+fn mid_commit_revocation_retains_only_complete_units_and_retry_reuses_them()->Result<()>{
+    let sandbox=tempfile::tempdir()?;
+    let mut source=Library::open(sandbox.path().join("source"))?;
+    let mut target=Library::open(sandbox.path().join("target"))?;
+    let mut ids=[Uuid::new_v4().to_string(),Uuid::new_v4().to_string()];ids.sort();
+    let mut packages=BTreeMap::new();
+    let mut expected=BTreeMap::new();
+    for id in &ids{
+        let snapshot=unit(id,"Portable literature",&mut source,sandbox.path())?;
+        let path=sandbox.path().join(format!("{id}.lit"));
+        source.export_lit(id,&path)?;
+        packages.insert(id.clone(),path);
+        expected.insert(id.clone(),vec![snapshot]);
+    }
+    let first=target.root().join("units").join(&ids[0]);
+    // The owner revokes after the first canonical directory publication,
+    // not during private staging. The next unit must not become visible.
+    assert!(restore_literature_checked(&mut target,&packages,&expected,&||!first.exists()).is_err());
+    target.verify_unit(&ids[0])?;
+    assert!(target.load(&ids[1]).is_err());
+    let exact=inspect_unit_directory(&target.unit_path(&ids[0])?)?;
+    let mapping=restore_literature_checked(&mut target,&packages,&expected,&||true)?;
+    assert_eq!(mapping.len(),2);
+    assert_eq!(inspect_unit_directory(&target.unit_path(&ids[0])?)?,exact);
+    target.verify_unit(&ids[1])?;
     Ok(())
 }

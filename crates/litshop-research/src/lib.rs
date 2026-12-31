@@ -36,6 +36,7 @@ pub mod workspace_artifact;
 pub mod artifact_preview;
 pub mod research_result;
 pub mod literature_restore;
+pub mod literature_identity;
 pub mod research_result_service;
 pub mod research_result_controller;
 pub mod effective_work;
