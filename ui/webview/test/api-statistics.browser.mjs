@@ -9,17 +9,19 @@ import {join} from 'node:path';
 import {once} from 'node:events';
 const dir=await mkdtemp(join(tmpdir(),'litshop-api-chart-'));
 const moduleScript=`
-import {createApiStatisticsPanel} from './api-statistics.js';
+import {anchorApiStatistics,createApiStatisticsPanel} from './api-statistics.js';
 const at=Date.UTC(2026,11,31,8),m={observedModelCalls:2,rpm:4,inputTotal:10000,write:240,readCache:8000,writeCache:0,tokenBasis:'provider_turn'};
 const turns=Array.from({length:4},(_,i)=>({index:i,startedMs:at+i*3600000-30000,endedMs:at+i*3600000,metrics:m}));
 try{
-const root=createApiStatisticsPanel({turns,hasMore:true,onClose(){root.close();root.remove()},summaryRows:[{label:'工具',value:'7'}]});
-document.querySelector('#trigger').focus();document.querySelector('main').append(root);root.showModal();await new Promise(r=>setTimeout(r,0));
+const root=createApiStatisticsPanel({turns,hasMore:true,onClose(){unbind();root.close();root.remove()},summaryRows:[{label:'工具',value:'7'}]});
+document.querySelector('#trigger').focus();document.querySelector('main').append(root);root.showModal();const pane=document.querySelector('main');const unbind=anchorApiStatistics(root,pane);await new Promise(r=>setTimeout(r,0));
 const find=(s)=>{const n=root.querySelector(s);if(!n)throw Error('missing '+s);return n};
 const check=(v,e)=>{if(!v)throw Error(e)};
 check(root.contains(document.activeElement),'initial focus');
 check(root.matches(':modal'),'native top layer');const bounds=root.getBoundingClientRect();
-check(Math.abs(bounds.left+bounds.width/2-innerWidth/2)<=1&&Math.abs(bounds.top+bounds.height/2-innerHeight/2)<=1,'centered in viewport, not in offset narrow mount');
+const isCentered=()=>{const a=pane.getBoundingClientRect(),b=root.getBoundingClientRect();return Math.abs(b.x+b.width/2-a.x-a.width/2)<=1&&Math.abs(b.y+b.height/2-a.y-a.height/2)<=1};
+check(isCentered(),'center in offset conversation');check(Math.abs(bounds.x+bounds.width/2-innerWidth/2)>10,'not centered in viewport');
+pane.style.width='52%';await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));check(isCentered(),'follows resized conversation');
 document.querySelector('#trigger').focus();check(root.contains(document.activeElement),'background is inert');
 check(getComputedStyle(root,'::backdrop').backgroundColor!=='rgba(0, 0, 0, 0)','backdrop');check(root.offsetHeight>180,'plot height');
 const points=root.querySelectorAll('.aps-series[data-series=input] circle');check(points.length===4,'retained input points');
@@ -35,7 +37,7 @@ check(!!empty.querySelector('.aps-empty')&&!empty.querySelector('.aps-chart svg'
 document.body.dataset.result='passed';document.body.append('PASS: API rate history interactions');
 }catch(e){document.body.dataset.result='failed';document.body.append(String(e));}
 `;
-const html='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/api-statistics.css"><button id="trigger">open</button><main style="position:relative;margin-left:8px;width:200px;height:32px"></main><script type="module" src="/check.js"></script>';
+const html='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/api-statistics.css"><button id="trigger">open</button><main style="position:relative;margin-left:27%;width:60%;height:80vh"></main><script type="module" src="/check.js"></script>';
 const files=new Set(['/api-statistics.js','/contracts.js','/api-statistics.css']);
 const server=createServer(async(req,res)=>{const p=req.url;
   if(p==='/'){res.writeHead(200,{'content-type':'text/html; charset=utf-8'}).end(html);return}
