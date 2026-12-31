@@ -1367,6 +1367,17 @@ impl SessionManager{
         let e=self.entries.get(id).context("unknown conversation")?;ensure!(e.worker.is_finished(),"conversation worker still active");
         let e=self.entries.remove(id).unwrap();let _=e.worker.join();Ok(())
     }
+    /// Cheap UI projection; actual preparation freezes and validates the
+    /// durable rows again. Restrict native entry to an ordinary coordinator
+    /// session, not a test or an independently owned child attempt.
+    pub fn ordinary_compaction_available(&self,local:&str)->bool{
+        let Some(entry)=self.entries.get(local)else{return false;};
+        let Ok(s)=entry.shared.lock()else{return false;};
+        s.runtime_idle()&&!s.status.transcript_persist_failed
+            &&s.status.completed_turn.is_some_and(|n|n>=2&&s.next_turn==n+1)
+            &&s.transcript_scope.as_ref().is_some_and(|scope|scope.project_id.is_some()&&scope.task_id.is_none())
+            &&s.queue.as_ref().is_none_or(QueueStore::permits_manual)
+    }
     /// UI/RPC owner action: phase 1, freeze an exact idle task for a manual
     /// summary. Never called by a low-context notification or resource change.
     pub fn prepare_context_compaction(&self,local:&str,epoch:&str,keep_recent:usize)->Result<crate::context_compaction::ManualCompactionPlan>{

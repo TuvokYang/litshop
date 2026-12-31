@@ -1732,6 +1732,8 @@ impl AgentWindow{
              .children((c.connected||c.busy).then(||session_controls::composer_action_themed("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true,true,cx).on_click(cx.listener(|this,_,_,cx|{
                  let r=this.disconnect();this.report(r,cx);
              }))))
+             .children(self.can_open_context_compaction().then(||session_controls::composer_action_themed("agent-context-compact","document",i18n::action("agent.compact.title"),true,true,cx)
+                 .on_click(cx.listener(|this,_,window,cx|{let result=this.open_context_compaction(window,cx);this.report(result,cx);}))))
              .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx));
         let telemetry_controls=div().flex_shrink_0().flex().items_center().gap_1().h(px(34.))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
@@ -2187,6 +2189,8 @@ mod project_review;
 mod tool_presentation;
 #[path="agent_session_controls.rs"]
 mod session_controls;
+#[path="agent_context_compaction_ui.rs"]
+mod context_compaction_ui;
 #[path="agent_mcp_grant_ui.rs"]
 mod mcp_grant_ui;
 #[path="agent_browser_review.rs"]

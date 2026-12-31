@@ -1,4 +1,80 @@
 {
+  "agent.compact.title": {
+    "compact": "压缩",
+    "full": "压缩研究上下文"
+  },
+  "agent.compact.unavailable": {
+    "compact": "不可",
+    "full": "当前会话无法压缩。需要至少两轮完整归档对话，且会话空闲。"
+  },
+  "agent.compact.changed": {
+    "compact": "变更",
+    "full": "源会话或配置已变更，请重新打开压缩窗口。"
+  },
+  "agent.compact.coverage": {
+    "compact": "范围",
+    "full": "摘要 {covered} 轮，保留原文 {retained} 轮"
+  },
+  "agent.compact.reviewing": {
+    "compact": "检查",
+    "full": "正在检查摘要模型配置…"
+  },
+  "agent.compact.running": {
+    "compact": "压缩",
+    "full": "正在生成摘要…"
+  },
+  "agent.compact.candidate": {
+    "compact": "摘要",
+    "full": "摘要调用 {passes} 次。请审核以下文本，应用仅保存摘要回执。"
+  },
+  "agent.compact.saved": {
+    "compact": "已存",
+    "full": "已生成压缩摘要，尚未切换。"
+  },
+  "agent.compact.handoff": {
+    "compact": "切换",
+    "full": "原对话和上下文保持不变。当前界面尚不能切换到新的会话；未实际减少上下文占用。"
+  },
+  "agent.compact.failed": {
+    "compact": "失败",
+    "full": "压缩未完成，原对话不变。"
+  },
+  "agent.compact.apply": {
+    "compact": "应用",
+    "full": "应用并保存审核后的摘要"
+  },
+  "agent.compact.retry": {
+    "compact": "重试",
+    "full": "重新检查摘要配置"
+  },
+  "agent.compact.executable": {
+    "compact": "程序",
+    "full": "程序"
+  },
+  "agent.compact.args": {
+    "compact": "参数",
+    "full": "启动参数"
+  },
+  "agent.compact.environment": {
+    "compact": "环境",
+    "full": "环境变量引用"
+  },
+  "agent.compact.network": {
+    "compact": "网络",
+    "full": "网络路由"
+  },
+  "agent.compact.budget": {
+    "compact": "预算",
+    "full": "摘要请求预算"
+  },
+  "agent.compact.options": {
+    "compact": "选项",
+    "full": "模型配置选项"
+  },
+  "agent.compact.warning": {
+    "compact": "确认",
+    "full": "仅发送较早轮次的可见对话与结果状态，不发送原始附件或工具载荷。不授予研究工具或工作区。请确认受信任模型及其网络访问。"
+  },
   "notify.history": { "compact": "通知", "full": "通知" },
   "notify.empty": { "compact": "暂无", "full": "暂无通知" },
   "feedback.dismiss": {
