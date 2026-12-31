@@ -780,7 +780,7 @@ impl AgentWindow{
         self.reference_refresh_pending=Some(project);cx.notify();
     }
     /// Embedded errors are routed into the workbench notification inbox.
-    pub(super) fn notification_error(&self)->Option<&str>{self.error.as_deref()}
+    pub(super) fn notification_error(&self)->Option<&str>{self.scheduler_ui.notification_error().or(self.error.as_deref())}
     fn report(&mut self,result:Result<()>,cx:&mut Context<Self>){
         self.error=result.err().map(|e|format!("{e:#}"));cx.notify();
     }

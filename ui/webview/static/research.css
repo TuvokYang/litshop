@@ -274,3 +274,26 @@ body{display:flex;flex-direction:column}
 .research-view .api-card-time,.research-view .api-card-outcome{white-space:nowrap}
 .research-view .api-card-statistics{color:var(--muted);font-size:11px;line-height:1.45;font-family:ResearchLatin,system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin-top:2px}
 .research-view .api-card-content{width:100%;min-width:0;box-sizing:border-box;padding:0 11px 8px;overflow-wrap:anywhere;text-align:left;font-size:14px;line-height:1.65}
+/* Handoff is one recorded journal event, not an API response/completion card.
+   Keep both participants left anchored within the established task width. */
+.research-view .conversation>.message{flex-shrink:0}
+.research-view .handoff-card{flex:none;width:40%;max-width:70%;align-self:flex-start;min-width:min(240px,100%);padding:0;overflow:hidden;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink)}
+.research-view .handoff-card.handoff-wide{width:70%}
+.handoff-heading{padding:6px 8px;display:flex;align-items:center;gap:4px;background:var(--com-bg);min-width:0;font-size:12px}
+.handoff-endpoint{display:inline-flex;align-items:center;min-width:0;gap:4px;padding:3px 4px;font:inherit;text-align:left;line-height:1.35}
+button.handoff-endpoint{border-radius:3px}.handoff-endpoint .glyph,.handoff-arrow{width:14px;height:14px;flex:none}.handoff-name{overflow-wrap:anywhere;min-width:0}
+.handoff-arrow{opacity:.65}.handoff-state{font-size:11px;color:var(--muted);white-space:nowrap}
+.handoff-state.exhausted,.handoff-state.uncertain,.handoff-state.api_uncertain{color:var(--danger)}
+.handoff-state.queued,.handoff-state.retry_pending{color:var(--warn)}
+.handoff-summary{display:block;text-align:left;width:100%;padding:8px 10px;color:inherit;background:transparent;line-height:1.5}
+.handoff-kind{display:flex;align-items:center;justify-content:space-between;color:var(--muted);font-size:11px;margin-bottom:3px}
+.handoff-chevron{width:13px;height:13px;transition:transform .15s}.handoff-summary[aria-expanded=true] .handoff-chevron{transform:rotate(180deg)}
+.handoff-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+.handoff-detail{padding:0 10px 8px;display:flex;flex-direction:column;gap:4px}
+.handoff-detail-row{display:flex;align-items:center;gap:8px;font-size:12px;overflow-wrap:anywhere;flex-wrap:wrap}
+.handoff-detail-row small{margin-left:auto}.handoff-file{font:12px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.handoff-verification{font-size:12px;color:var(--muted)}.handoff-verification .handoff-text{color:var(--ink)}
+.handoff-meta{display:flex;align-items:center;gap:8px;padding:0 10px 6px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+@media(max-width:560px){.research-view .handoff-card{width:70%;max-width:90%;min-width:0}.research-view .handoff-card.handoff-wide{width:90%}.handoff-heading{flex-wrap:wrap}.handoff-meta{flex-wrap:wrap}}
+
+.handoff-historical{color:var(--muted);font-size:10px;font-weight:400;white-space:nowrap;flex:none}

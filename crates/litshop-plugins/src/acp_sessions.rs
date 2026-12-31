@@ -1465,6 +1465,34 @@ impl SessionManager{
         ensure!(s.queue.as_ref().is_none_or(QueueStore::permits_manual),"queued research work is waiting; pause the queue before sending another prompt");
         Self::send_locked(entry,&mut s,text,visible,attachments,None,None,true)
     }
+    /// Host-only exact first-turn scheduler actor fence. The journal owner
+    /// checks its durable attempt independently. This is never a tool grant.
+    pub fn task_handoff_ready(&self,id:&str,epoch:&str,scope:&TranscriptScope)->bool{
+        self.entries.get(id).is_some_and(|entry|entry.shared.lock().is_ok_and(|s|
+            scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)
+            &&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch
+            &&s.runtime_idle()&&s.next_turn==1&&s.status.started_turn_count==Some(0)&&s.queue.is_none()))
+    }
+    /// Only the scheduler owner may call after consuming the durable claim.
+    /// Atomically recheck the exact actor under the same lock as send admission.
+    pub fn send_task_handoff_visible(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String)->Result<u64>{
+        ensure!(!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Invalid reviewed handoff prompt");
+        let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        ensure!(scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)
+            &&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch
+            &&s.runtime_idle()&&s.next_turn==1&&s.status.started_turn_count==Some(0)&&s.queue.is_none(),"Stale handoff actor");
+        // Unlike ordinary pasted input, the approved immutable handoff must
+        // not silently change its data after review.
+        s.result_guard.check_bytes(text.as_bytes())?;
+        Self::send_locked(entry,&mut s,text,visible,vec![],None,None,true)
+    }
+    /// Exact host admission watermark. A fast peer may have already returned;
+    /// this does not assert delivery or successful completion.
+    pub fn task_handoff_admitted(&self,id:&str,epoch:&str,scope:&TranscriptScope,turn:u64)->bool{
+        self.entries.get(id).is_some_and(|entry|entry.shared.lock().is_ok_and(|s|
+            turn==1&&scope.task_attempt_id.as_deref()==Some(id)&&s.transcript_scope.as_ref()==Some(scope)
+            &&s.status.session_epoch==epoch&&s.next_turn==2&&s.status.started_turn_count==Some(1)))
+    }
     /// A local archive label, never a tool grant. Explicitly frozen before
     /// the first send; no retroactive reclassification of old turns.
     pub fn bind_transcript_scope(&self,id:&str,scope:&TranscriptScope)->Result<()>{
@@ -1540,6 +1568,56 @@ impl SessionManager{
         #[cfg(target_os="linux")] if let Some(job)=&s.verification_job{job.cancel();}
         s.cancel_requested=true;if let Some(handle)=&s.cancel{handle.cancel();}s.logical.stop();s.publish_logical();s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;
         let _=entry.tx.try_send(Command::Close);Ok(())
+    }
+    /// Host-only actual worker ownership, independent of mutable/poisoned
+    /// session projection. Used by the sole scheduler lock's background
+    /// reaper. A returned worker is still counted until joined/forgotten.
+    pub fn owned_worker_count(&self)->usize{self.entries.len()}
+    pub fn owned_worker_present(&self,id:&str)->bool{self.entries.contains_key(id)}
+    pub fn try_observed_status(&self,id:&str)->Option<SessionStatus>{
+        self.entries.get(id)?.shared.try_lock().ok().map(|s|s.status.clone())
+    }
+    /// Best effort normal cancellation, then direct cancellation/mailbox
+    /// close even if an observer panicked while holding the status lock.
+    /// Does not assert completion or remove any running worker.
+    pub fn request_owned_workers_close(&self){
+        for id in self.entries.keys(){let _=self.request_owned_worker_close(id);}
+    }
+    pub fn request_owned_worker_close(&self,id:&str)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+            if entry.worker.is_finished(){return Ok(())}
+            // Never wait for a poisoned or occupied projection lock in the
+            // UI close tick. The mailbox signal is attempted regardless;
+            // a subsequent reap tick also reattempts direct cancellation.
+            let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                match entry.shared.try_lock(){
+                    Ok(mut s)=>{
+                        s.cancel_requested=true;
+                        if let Some(handle)=&s.cancel{handle.cancel();}
+                        #[cfg(target_os="linux")] if let Some(job)=&s.verification_job{job.cancel();}
+                        if !matches!(s.status.phase,SessionPhase::Closed|SessionPhase::Failed){
+                            s.logical.stop();s.publish_logical();s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;
+                        }
+                    },
+                    Err(std::sync::TryLockError::Poisoned(poisoned))=>{
+                        let mut s=poisoned.into_inner();s.cancel_requested=true;
+                        if let Some(handle)=&s.cancel{handle.cancel();}
+                        #[cfg(target_os="linux")] if let Some(job)=&s.verification_job{job.cancel();}
+                    },
+                    Err(std::sync::TryLockError::WouldBlock)=>{},
+                }
+            }));
+            let _=entry.tx.try_send(Command::Close);
+        Ok(())
+    }
+    /// Join only already returned actual owned worker handles, without
+    /// consulting their status lock or fabricating terminal receipts. Callers
+    /// must keep their project/sole scheduler lease until count reaches zero.
+    pub fn reap_returned_owned_workers(&mut self)->usize{
+        let returned=self.entries.iter().filter(|(_,e)|e.worker.is_finished()).map(|(id,_)|id.clone()).collect::<Vec<_>>();
+        let count=returned.len();
+        for id in returned{if let Some(e)=self.entries.remove(&id){let _=e.worker.join();}}
+        count
     }
     /// Only remove a returned worker, never join a running child on UI thread.
     pub fn forget_closed(&mut self,id:&str)->Result<()>{
@@ -1690,6 +1768,15 @@ impl SessionManager{
             ||scope.task_id.is_some()||scope.task_attempt_id.is_some(){return None}
         Some(s.status.clone())
     }
+    /// Host-only exact scheduled actor observation. Ordinary sessions and
+    /// another task/attempt cannot be mistaken for this verifier.
+    pub fn project_task_status(&self,project:&str,generation:u64,task:&str,attempt:&str)->Option<SessionStatus>{
+        let entry=self.entries.get(attempt)?;let s=entry.shared.lock().ok()?;
+        let scope=s.transcript_scope.as_ref()?;
+        if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)
+            ||scope.task_id.as_deref()!=Some(task)||scope.task_attempt_id.as_deref()!=Some(attempt){return None}
+        Some(s.status.clone())
+    }
     pub fn worker_reaped(&self,id:&str,epoch:&str)->bool{
         self.entries.get(id).is_some_and(|e|e.worker.is_finished()&&e.shared.lock().is_ok_and(|s|s.status.session_epoch==epoch))
     }
@@ -1711,7 +1798,15 @@ impl SessionManager{
         out.validate()?;Ok(out)
     }
 }
-impl Drop for SessionManager{fn drop(&mut self){for id in self.entries.keys(){let _=self.close(id);}}}
+impl Drop for SessionManager{
+    fn drop(&mut self){
+        // Retain legacy direct-manager cancellation behavior. Native research
+        // owners explicitly join all workers *before* releasing their lease;
+        // this last-resort Drop alone is not a proof of reaping.
+        for id in self.entries.keys(){let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||self.close(id)));}
+        self.request_owned_workers_close();
+    }
+}
 
 #[cfg(test)]
 mod negotiated_tests {

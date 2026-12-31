@@ -40,7 +40,7 @@ import path from 'node:path';
 test('actual packaged shared production component is loaded; fixture and separate visual are absent',async()=>{
   const root=path.join(__dirname,'webview');
   const assets=await readdir(root);
-  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','gallery.css','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','research-board-events.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js']);
+  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','gallery.css','handoff-card.js','handoff-client.js','handoff-presentation.js','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','research-board-events.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js']);
   const real=await readFile(path.join(root,'index.html'),'utf8');
   assert(!real.includes('preview.js'));
   const rendered=productionWebviewHtml(real,base);
@@ -266,4 +266,35 @@ test('native task history accepts only the exact current issued last attempt and
  const out:unknown[]=[];const bridge=new SharedResearchBridge(()=>{},()=>{},undefined,undefined,undefined,m=>out.push(m));assert(bridge.publish(s));assert(bridge.receive({version:1,type:'research.ready'}));
  for(const forged of [{...archive,attemptId:B},{...archive,taskId:P},{...archive,viewRevision:6},{...archive,generation:'4'}])assert(!bridge.publishTaskHistory(forged));
  assert(bridge.publishTaskHistory(archive));assert.deepEqual(out,[{version:1,type:'research.task-history.snapshot',history:archive}]);bridge.clear();assert(!bridge.publishTaskHistory(archive));bridge.dispose();
+});
+
+import {decodeHandoffHistory,type HandoffHistory,type HandoffNavigation} from '../../../ui/webview/src/handoff-presentation';
+import {handoffRow} from '../src/handoff_history_model';
+import {create as createProto} from '@bufbuild/protobuf';
+import {ResearchHandoffRowSchema,ResearchHandoffEndpointKind,ResearchHandoffDirection,ResearchHandoffKind,ResearchHandoffState} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+test('native Handoff row projection resolves both endpoint titles/icons from same verified tasks and navigation cannot select arbitrary id',async()=>{
+ const src='11111111-1111-4111-8111-111111111111',dst='22222222-2222-4222-8222-222222222222',project='33333333-3333-4333-8333-333333333333',event='44444444-4444-4444-8444-444444444444';
+ const raw=createProto(ResearchHandoffRowSchema,{eventId:event,projectGeneration:3n,sequence:10n,revision:11n,source:{kind:ResearchHandoffEndpointKind.TASK,participantId:src,revision:3n},target:{kind:ResearchHandoffEndpointKind.TASK,participantId:dst,revision:4n},direction:ResearchHandoffDirection.OUTGOING,kind:ResearchHandoffKind.RESULT,state:ResearchHandoffState.API_ADMITTED,summary:'真实交接',createdMs:1700000000000n,updatedMs:1700000001000n});
+ const tasks=[{id:src,title:'旧任务',taskRevision:'3',status:'completed' as const,todoCounts:{done:0,total:0}},{id:dst,title:'新任务',taskRevision:'4',status:'running' as const,todoCounts:{done:0,total:0}}];
+ const row=handoffRow(raw,tasks);assert.equal(row.source.title,'旧任务');assert.equal(row.target.title,'新任务');assert.equal(row.target.location,'exact');
+ const epoch='55555555-5555-4555-8555-555555555555',attempt='66666666-6666-4666-8666-666666666666';
+ const physical=createProto(ResearchHandoffRowSchema,{...raw,target:{...raw.target!,attemptId:attempt,sessionEpoch:epoch}}),physicalTasks=[tasks[0],{...tasks[1],lastAttemptId:attempt,actualAgent:{name:'Current',role:'verifier' as const}}];
+ assert.equal(handoffRow(physical,physicalTasks).target.location,'historical');assert.equal(handoffRow(physical,physicalTasks).target.role,undefined);
+ const verified=handoffRow(physical,physicalTasks,undefined,'3',new Map([[dst+':'+attempt,epoch]]));assert.equal(verified.target.location,'exact');assert.equal(verified.target.role,'verifier');
+ assert.equal(handoffRow(physical,physicalTasks,undefined,'3',new Map([[dst+':'+attempt,src]])).target.location,'historical');
+ assert.equal(handoffRow(physical,[tasks[0],{...physicalTasks[1],taskRevision:'6'}],undefined,'3',new Map([[dst+':'+attempt,epoch]])).target.location,'historical');assert.equal(handoffRow(physical,physicalTasks,undefined,'4',new Map([[dst+':'+attempt,epoch]])).target.location,'historical');assert.notEqual(row.endpointWitness,verified.endpointWitness);
+ const task=(id:string,title:string):ResearchSnapshot=>({projectId:project,taskId:id,revision:34,taskTitle:title,status:'completed',progress:{selection:'task',projectTitle:'测试研究',projectGeneration:'3',taskCounts:{done:1,total:2},todoCounts:{done:0,total:0},transcriptAvailable:false},todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]});
+ const source=task(src,'旧任务'),target=task(dst,'新任务'),history=decodeHandoffHistory({projectId:project,generation:'3',viewRevision:34,participant:{kind:'task',id:src},rows:[row],hasMore:false})!;
+ const other=decodeHandoffHistory({...history,participant:{kind:'task',id:dst},rows:[{...row,direction:'incoming'}]})!;
+ const messages:unknown[]=[],navs:HandoffNavigation[]=[];
+ const bridge=new SharedResearchBridge(m=>messages.push(m),undefined,undefined,undefined,undefined,m=>messages.push(m),undefined,async q=>{navs.push(q);return {task:target,handoffs:other}});
+ assert.equal(bridge.publish(source),true);assert.ok(bridge.receive({version:1,type:'research.ready'}));assert.equal(bridge.publishHandoffHistory(history),true);
+ const query={projectId:project,generation:'3',viewRevision:34,participant:{kind:'task',id:src},eventId:event,target:{kind:'task',id:dst}};
+ const command={version:1,type:'research.handoff.navigate',requestId:'native-handoff-1',query};
+ assert.equal(bridge.receive({...command,requestId:'forged',query:{...query,target:{kind:'task',id:src}}}),false);
+ assert.equal(bridge.receive({...command,requestId:'stale',query:{...query,viewRevision:33}}),false);
+ assert.equal(bridge.receive(command),true);await new Promise(r=>setTimeout(r,20));
+ assert.equal(navs.length,1);assert.equal(bridge.receive(command),false);
+ const snapshots=messages.filter((m):m is {type:string;history:HandoffHistory}=>!!m&&typeof m==='object'&&'type'in m&&(m as {type:string}).type==='research.handoff-history.snapshot');
+ assert.deepEqual(snapshots.map(m=>[m.history.rows[0].eventId,m.history.rows[0].direction]),[[event,'outgoing'],[event,'incoming']]);
 });

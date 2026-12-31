@@ -159,6 +159,7 @@ fn schedule(library: &Path, path: &Path) -> Result<StudyStore> {
 
 fn spec(title: &str, prompt: &str, dependencies: &[String], parent: &Option<String>) -> TaskSpec {
     TaskSpec {
+        prompt_config: None,
         title: title.to_owned(),
         prompt: prompt.to_owned(),
         dependencies: dependencies.iter().cloned().collect(),

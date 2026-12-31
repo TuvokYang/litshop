@@ -722,6 +722,27 @@ impl Library {
         );
         Ok(path)
     }
+    /// Exact manifest/version/path check for an already verified reader. This
+    /// is NOT a content-digest receipt. The streaming reader verifies the
+    /// pinned source on initial open and the requested group SHA on navigation.
+    pub fn check_html_reader_binding(&self,id:&str,attachment_id:&str,version:u64,sha:&str,bytes:u64)->Result<PathBuf>{
+        let m=self.load(id)?;ensure!(!m.deleted,"HTML reader unit deleted");
+        let a=m.attachments.iter().find(|a|a.id==attachment_id&&a.version==version&&a.sha256==sha&&a.size==bytes).context("HTML reader original attachment changed")?;
+        let mime=a.media_type.split(';').next().unwrap_or("").trim();
+        ensure!(mime.eq_ignore_ascii_case("text/html")||mime.eq_ignore_ascii_case("application/xhtml+xml")||
+            Path::new(&a.file_name).extension().and_then(|e|e.to_str()).is_some_and(|e|["html","htm","xhtml","xht"].iter().any(|x|e.eq_ignore_ascii_case(x))),"Stored attachment is not HTML");
+        let path=checked_file(&self.unit_path(id)?,&a.relative_path)?;
+        ensure!(fs::metadata(&path)?.len()==bytes,"HTML reader source length changed");Ok(path)
+    }
+    /// Authoritative library-reader entry: one cancellable full checksum/parse
+    /// (not a second unbounded raw file read), followed by a version fence.
+    /// Stream fallback publishes no viewport until the complete source passes.
+    pub fn read_html_publication(&self,id:&str,attachment_id:&str,version:u64,sha:&str,bytes:u64,current:&dyn Fn()->bool)->Result<(PathBuf,litshop_publication::HtmlReaderLayout)>{
+        let path=self.check_html_reader_binding(id,attachment_id,version,sha,bytes)?;
+        let reader=litshop_publication::read_html_for_reader(&path,bytes,sha,current)?;
+        ensure!(current()&&self.check_html_reader_binding(id,attachment_id,version,sha,bytes)?==path,"HTML reader source binding changed or cancelled");
+        Ok((path,reader))
+    }
     pub fn verified_delta_path(&self, id: &str, delta_id: &str) -> Result<PathBuf> {
         let m = self.load(id)?;
         let d = m

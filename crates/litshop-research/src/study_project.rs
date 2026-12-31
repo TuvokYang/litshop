@@ -1360,7 +1360,7 @@ impl StudyProject {
         literature: LiteratureSnapshot,
     ) -> Result<StudySnapshot> {
         literature.validate()?;
-        self.mutate(expected_generation, |state, generation| {
+        let state=self.mutate(expected_generation, |state, generation| {
             ensure!(
                 state.references.len() < MAX_PROJECT_REFERENCES,
                 "reference limit reached"
@@ -1375,7 +1375,7 @@ impl StudyProject {
                 }],
             });
             Ok(())
-        })
+        })?;crate::resident_associations::note_committed_association(self);Ok(state)
     }
 
     fn version(
@@ -1390,7 +1390,7 @@ impl StudyProject {
         if let Some(lit) = &replacement {
             lit.validate()?;
         }
-        self.mutate(expected_generation, |state, generation| {
+        let state=self.mutate(expected_generation, |state, generation| {
             let reference = state
                 .references
                 .iter_mut()
@@ -1407,7 +1407,7 @@ impl StudyProject {
             check_transition(Some(previous), &version)?;
             reference.history.push(version);
             Ok(())
-        })
+        })?;crate::resident_associations::note_committed_association(self);Ok(state)
     }
 
     /// Missing is an explicit observation from a caller, not inferred from a
@@ -1514,7 +1514,7 @@ impl StudyProject{
         let(current,previous)=self.load_locked()?;
         ensure!(current==edit.before,"Reviewed project changed before reference commit");
         self.publish_guarded(&edit.after,Some(previous),guard)?;
-        Ok(edit.after)
+        drop(_lock);crate::resident_associations::note_committed_association(self);Ok(edit.after)
     }
 }
 
@@ -1748,7 +1748,7 @@ mod tests {
         let two=AgentProfile::new("Second".into(),lib.join("peer"))?;
         registry.insert(one.clone())?;registry.insert(two.clone())?;registry.save(&path)?;
         let root=project.root().join("schedule");fs::create_dir(&root)?;let mut store=StudyStore::create(&root,"Roles","Test")?;
-        let spec=|n:&str|TaskSpec{title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
+        let spec=|n:&str|TaskSpec{prompt_config:None, title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
         let legacy=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("Legacy"))?;
         let changes=StudyAgentRole::SELECTABLE.map(|r|(r,Some(one.clone())));
         let r=project.save_role_routing(&snapshot,0,&changes,&path)?;

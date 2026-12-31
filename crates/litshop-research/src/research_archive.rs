@@ -208,6 +208,13 @@ fn export_research_inner(library:&Library,project:&StudyProject,destination:&Pat
     let parent=plain_dir(destination.parent().context("missing destination")?)?;
     ensure!(![project.root(),project.workspace(),library.root()].iter().any(|p|parent.starts_with(p)),"destination inside source data");
     ensure!(!destination.exists(),"archive already exists");
+    // An older archive schema has no normalized manual-task ledger yet.
+    // Refuse an incomplete whole-research export rather than silently losing
+    // handoff/reclaim provenance or copying device-local profile/root data.
+    ensure!(!project.root().join("task-manual-chats.sqlite3").try_exists()?,
+        "Manual task conversation archive support is pending; no incomplete research package was created");
+    ensure!(!project.root().join("prompt-graphs.sqlite3").try_exists()?,
+        "Prompt graph archive support is pending; no incomplete research package was created");
     let stage=tempfile::tempdir_in(&parent)?;
     let tmp=stage.path().join("package");
     let snapshot=project.snapshot()?;
@@ -537,6 +544,20 @@ fn rename_new(_: &Path,_:&Path)->Result<()>{bail!("atomic no-replace research pu
 mod tests{
     use super::*;
     #[test]
+    fn refuse_incomplete_archive_before_touching_manual_or_graph_history()->Result<()>{
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let library_root=temp.path().join("library");let library=Library::open(&library_root)?;
+        let project=StudyProject::create(&temp.path().join("studies"),&library_root,"Archive", "Evidence")?;
+        let target=temp.path().join("incomplete.research");
+        for name in ["task-manual-chats.sqlite3","prompt-graphs.sqlite3"]{
+            let file=project.root().join(name);fs::write(&file,b"retained history witness")?;
+            assert!(export_research(&library,&project,&target,&||true).is_err());
+            assert!(!target.exists());assert_eq!(fs::read(&file)?,b"retained history witness");
+            fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+    #[test]
     fn old_research_archive_tmp_is_verified_then_discarded()->Result<()>{
         let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
         let source=temp.path().join("old.research");
@@ -598,7 +619,7 @@ mod tests{
         let p=project.link(project.snapshot()?.generation,LiteratureSnapshot::from_manifest(&lib.load(&id)?)?)?;
         private_dir(&project.root().join("schedule"))?;
         let mut store=StudyStore::create(&project.root().join("schedule"),"Test archive","Stable metadata")?;
-        let task=store.add_task(crate::study_scheduler::TaskSpec{title:"Read paper".into(),prompt:"Study source".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(crate::study_scheduler::TaskSpec{prompt_config:None, title:"Read paper".into(),prompt:"Study source".into(),dependencies:vec![],parent_id:None})?;
         let schedule=store.snapshot()?;
         drop(store);
         let target=temp.path().join("export.research");

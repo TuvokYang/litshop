@@ -88,7 +88,7 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
         let binding = snapshot.agent_bindings.iter().find(|b| b.role == role && b.profile_id == profile.id)
             .context("Actual role binding missing")?.clone();
         let id = store.add_task(TaskSpec {
-            title: format!("Authored {}", profile.name), prompt: "PRIVATE_TASK_PROMPT".into(),
+            prompt_config:None, title: format!("Authored {}", profile.name), prompt: "PRIVATE_TASK_PROMPT".into(),
             dependencies: vec![], parent_id: None,
         })?;
         store.assign_agent(&id, revision(&store, &id)?, TaskAgentChoice {

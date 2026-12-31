@@ -5,6 +5,8 @@ import {decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapsh
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from './coordinator-presentation.js';
 import {ArtifactTabPanel,validateArtifactDocument} from './artifact-tab-panel.js';
 import {TaskCardHover,type TaskCardDetailLoader} from './task-card-hover.js';
+import {decodeHandoffHistory,decodeHandoffDetail,counterpart,type HandoffHistory,type HandoffRow,type HandoffDetail,type HandoffDetailQuery,type HandoffNavigation} from './handoff-presentation.js';
+import {renderHandoffCard} from './handoff-card.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string):HTMLElementTagNameMap[K]=>{
   const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;
 };
@@ -178,6 +180,7 @@ export class ResearchView {
   private coordinator?:CoordinatorSnapshot;
   private coordinatorHistory?:CoordinatorHistorySnapshot;
   private taskHistory?:TaskHistorySnapshot;
+  private handoffs?:HandoffHistory;private handoffExpanded=new Set<string>();private handoffDetails=new Map<string,HandoffDetail>();private handoffPending=new Set<string>();private handoffFailed=new Set<string>();
   private offeredCoordinator?:CoordinatorSnapshot;
   private documentPanel?:ArtifactTabPanel;
   private overlay?:'progress';
@@ -190,13 +193,13 @@ export class ResearchView {
   private request=0;
   private pendingSubmissions=new Map<string,{requestId:string;text:string}>();
   private cardDetails?:TaskCardHover;
-  constructor(private readonly root:HTMLElement,private readonly host:ResearchHost,private readonly iconBase=new URL('icons/',import.meta.url),loadDetails?:TaskCardDetailLoader,private readonly selectMain?:(projectId:string,viewRevision:number,conversationId:string,mainRevision:string)=>void){if(loadDetails)this.cardDetails=new TaskCardHover(root.ownerDocument,loadDetails,()=>this.snapshot?.locale??'zh-CN')}
+  constructor(private readonly root:HTMLElement,private readonly host:ResearchHost,private readonly iconBase=new URL('icons/',import.meta.url),loadDetails?:TaskCardDetailLoader,private readonly selectMain?:(projectId:string,viewRevision:number,conversationId:string,mainRevision:string)=>void,private readonly navigateHandoff?:(query:HandoffNavigation)=>void,private readonly loadHandoffDetail?:(query:HandoffDetailQuery)=>Promise<unknown>){if(loadDetails)this.cardDetails=new TaskCardHover(root.ownerDocument,loadDetails,()=>this.snapshot?.locale??'zh-CN')}
   applyHostMessage(raw:unknown):boolean {
     const m=decodeHostMessage(raw);if(!m)return false;
-    if(m.type==='research.clear'){this.cardDetails?.invalidate();this.documentPanel?.clear();this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.offeredCoordinator=undefined;this.snapshot=undefined;this.overlay=undefined;this.panel=undefined;this.closeStatistics(false);this.root.replaceChildren();return true}
+    if(m.type==='research.clear'){this.cardDetails?.invalidate();this.documentPanel?.clear();this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;this.snapshot=undefined;this.overlay=undefined;this.panel=undefined;this.closeStatistics(false);this.root.replaceChildren();return true}
     const old=this.snapshot,s=m.snapshot;
     if(old&&old.projectId===s.projectId&&old.taskId===s.taskId&&s.revision<=old.revision)return false;
-    this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.offeredCoordinator=undefined;
+    this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;
     if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId){this.overlay=undefined;this.panel=undefined;this.headerExpanded=true;this.closeStatistics(false);this.activeTab='work'}
     const key=this.key(s),pending=this.pendingSubmissions.get(key);
     if(pending&&s.submissionResult?.requestId===pending.requestId){
@@ -210,6 +213,31 @@ export class ResearchView {
     if(!history||!s||p?.selection!=='task'||history.projectId!==s.projectId||history.generation!==p.projectGeneration||history.viewRevision!==s.revision||history.taskId!==s.taskId||history.attemptId!==p.lastAttemptId||!p.attempts?.some(a=>a.id===history.attemptId))return false;
     this.taskHistory=history;this.render();return true;
   }
+  private resetHandoffs(){this.handoffs=undefined;this.handoffExpanded.clear();this.handoffDetails.clear();this.handoffPending.clear();this.handoffFailed.clear()}
+  applyHandoffHistory(value:unknown):boolean{
+    const h=decodeHandoffHistory(value),s=this.snapshot,c=this.coordinator;
+    if(!h)return false;
+    const matching=s?.progress?.selection==='task'?h.projectId===s.projectId&&h.generation===s.progress.projectGeneration&&h.viewRevision===s.revision&&h.participant.kind==='task'&&h.participant.id===s.taskId:c?.main?h.projectId===c.projectId&&h.generation===c.generation&&h.viewRevision===c.viewRevision&&h.participant.kind==='coordinator'&&h.participant.id===c.main.conversationId:false;
+    if(!matching)return false;this.resetHandoffs();this.handoffs=h;this.render();return true;
+  }
+  private handoffCard(row:HandoffRow){
+    const history=this.handoffs!,query:HandoffDetailQuery={projectId:history.projectId,generation:history.generation,viewRevision:history.viewRevision,participant:history.participant,eventId:row.eventId};
+    const expanded=this.handoffExpanded.has(row.eventId);
+    return renderHandoffCard(row,this.snapshot?.locale??(document.documentElement.lang==='en-US'?'en-US':'zh-CN'),this.iconBase,{
+      expanded,detail:this.handoffDetails.get(row.eventId),loading:this.handoffPending.has(row.eventId),failed:this.handoffFailed.has(row.eventId),
+      navigate:this.navigateHandoff?e=>{if(this.handoffs===history&&e.id===counterpart(row).id)this.navigateHandoff!({...query,target:{kind:e.kind,id:e.id}})}:undefined,
+      toggle:this.loadHandoffDetail?()=>{
+        if(this.handoffs!==history)return;
+        if(this.handoffExpanded.has(row.eventId)){this.handoffExpanded.delete(row.eventId);this.render();return}
+        this.handoffExpanded.add(row.eventId);
+        if(!this.handoffDetails.has(row.eventId)&&!this.handoffPending.has(row.eventId)){
+          this.handoffPending.add(row.eventId);this.handoffFailed.delete(row.eventId);
+          void this.loadHandoffDetail!(query).then(raw=>{if(this.handoffs!==history)return;const detail=decodeHandoffDetail(raw,query,row);if(detail)this.handoffDetails.set(row.eventId,detail);else this.handoffFailed.add(row.eventId)}).catch(()=>{if(this.handoffs===history)this.handoffFailed.add(row.eventId)}).finally(()=>{if(this.handoffs===history){this.handoffPending.delete(row.eventId);this.render()}});
+        }this.render();
+      }:undefined
+    });
+  }
+  private handoffRows(conversation:HTMLElement){for(const row of this.handoffs?.rows??[])conversation.append(this.handoffCard(row));if(this.handoffs?.hasMore)conversation.append(el('small','projection-more','仅显示已完整读取的交接记录'))}
   offerCoordinator(value:unknown):boolean{
     const next=decodeCoordinatorSnapshot(value),snapshot=this.snapshot;if(!next?.main||!snapshot||snapshot.progress?.selection!=='project'||next.projectId!==snapshot.projectId||next.viewRevision!==snapshot.revision||snapshot.progress.projectGeneration!==next.generation)return false;
     this.offeredCoordinator=next;this.activeTab='activity';this.render();return true;
@@ -218,7 +246,7 @@ export class ResearchView {
     const next=decodeCoordinatorSnapshot(value);if(!next?.main)return false;const history=historyValue===undefined?undefined:decodeCoordinatorHistory(historyValue);
     if(historyValue!==undefined&&(!history||history.projectId!==next.projectId||history.generation!==next.generation||history.viewRevision!==next.viewRevision||history.conversationId!==next.main.conversationId||history.mainRevision!==next.main.revision))return false;
     if(!this.coordinator||this.coordinator.main?.conversationId!==next.main.conversationId){this.overlay=undefined;this.panel=undefined;this.headerExpanded=true;this.closeStatistics(false);this.activeTab='work'}
-    this.cardDetails?.invalidate();this.snapshot=undefined;this.documentPanel?.clear();this.coordinator=next;this.coordinatorHistory=history;this.taskHistory=undefined;this.render();return true;
+    this.cardDetails?.invalidate();this.snapshot=undefined;this.documentPanel?.clear();this.coordinator=next;this.coordinatorHistory=history;this.taskHistory=undefined;this.resetHandoffs();this.render();return true;
   }
   // Native artifact owners can publish a bounded, verified document through
   // this separately scoped seam. The ordinary read-only HTTP adapter never
@@ -465,10 +493,13 @@ export class ResearchView {
   }
   private mountRecordedHistory(pane:HTMLElement,conversation:HTMLElement,history:CoordinatorHistorySnapshot|TaskHistorySnapshot,child:boolean){
     const completion=child&&'completion'in history?history.completion:undefined;
-    const label=recordedHistoryAvailabilityLabel(history.availability);if(label){conversation.append(el('div','history-availability',label));if(completion)conversation.append(renderApiCard('complete',completion.report,undefined,completion).card);return}
+    const rows=this.handoffs?.rows??[];let next=0;
+    const handoffsBefore=(ms:number)=>{while(next<rows.length&&rows[next]!.createdMs<=ms)conversation.append(this.handoffCard(rows[next++]!))};
+    const label=recordedHistoryAvailabilityLabel(history.availability);if(label){conversation.append(el('div','history-availability',label));if(completion)conversation.append(renderApiCard('complete',completion.report,undefined,completion).card);this.handoffRows(conversation);return}
     if(history.availability==='available'){
       let completionRendered=false;const rail=el('div','coordinator-history-rail');rail.setAttribute('aria-label','执行轨迹');
       for(const turn of history.turns){
+        handoffsBefore(turn.startedMs??0);
         const instruction=child;const human=el('article',instruction?'message agent task-instruction':'message human');human.dataset.historyTurn=String(turn.index);const humanBody=el('div','message-body');if(instruction){human.classList.add(turn.userText.length<=30?'preset-small':turn.userText.length<=100?'preset-medium':'preset-large');humanBody.append(el('div','task-instruction-caption','任务指令'))}humanBody.append(el('div','message-text',turn.userText));human.append(humanBody);conversation.append(human);
         if(turn.assistantText!==undefined){if(completion?.duplicateTurnIndex===turn.index&&turn.assistantText===completion.report&&!turn.sourceTruncated){conversation.append(renderApiCard('complete',completion.report,turn,completion).card);completionRendered=true}else conversation.append(renderApiCard('assistant',turn.assistantText,turn).card)}
         const m=turn.metrics,parts=[turn.profileName,turn.model,fullTime(turn.startedMs),turn.endedMs===undefined?undefined:'结束 '+fullTime(turn.endedMs),turn.endedMs===undefined?undefined:'历时 '+duration(turn.endedMs-turn.startedMs),m?.inputTotal===undefined?(m?.read===undefined?undefined:'读取 '+formatTokens(m.read)):'输入 '+formatTokens(m.inputTotal),m?.write===undefined?undefined:'输出 '+formatTokens(m.write),m?.cacheHitPercent===undefined?undefined:'缓存 '+m.cacheHitPercent.toFixed(2)+'%',m?.rpm===undefined?undefined:'RPM '+formatTokens(m.rpm),m?.observedModelCalls===undefined?undefined:'实际模型调用 '+m.observedModelCalls,turn.sourceTruncated?'原记录已截断':undefined].filter(Boolean);
@@ -476,6 +507,7 @@ export class ResearchView {
       }
       if(history.turns.length){pane.classList.add('has-history-rail');pane.append(rail)}if(history.hasMore)conversation.append(el('small','projection-more','仅显示已完整读取的历史记录'));
       if(completion&&!completionRendered)conversation.append(renderApiCard('complete',completion.report,undefined,completion).card);
+      handoffsBefore(Infinity);if(this.handoffs?.hasMore)conversation.append(el('small','projection-more','仅显示已完整读取的交接记录'));
     }
   }
   private coordinatorRender(c:CoordinatorSnapshot){
@@ -489,7 +521,7 @@ export class ResearchView {
     const tabs=el('div','research-work-tabs');tabs.setAttribute('role','tablist');for(const [key,label] of [['work','工作'],['activity','活动']] as const){const tab=button(label,'research-work-tab',()=>{this.activeTab=key;this.overlay=undefined;this.closeStatistics(false);this.render()});tab.setAttribute('role','tab');tab.setAttribute('aria-selected',String(this.activeTab===key));tabs.append(tab)}v.append(tabs);
     const pane=el('div','conversation-pane'),conversation=el('div','conversation');conversation.setAttribute('role','log');
     if(this.activeTab==='activity'){const entry=el('section','recorded-progress');const phase={reserved:'已保留',active:'已记录活动',closed:'已关闭',interrupted:'已中断'}[main.phase];entry.append(el('span','projection-label',phase));if(main.todos.length)entry.append(this.todoOverlay(presentation,true,main.todoCounts));conversation.append(entry)}
-    if(this.activeTab==='work'&&this.coordinatorHistory)this.mountRecordedHistory(pane,conversation,this.coordinatorHistory,false);
+    if(this.activeTab==='work'){if(this.coordinatorHistory)this.mountRecordedHistory(pane,conversation,this.coordinatorHistory,false);else this.handoffRows(conversation)}
     pane.prepend(conversation);if(this.overlay==='progress'&&main.todos.length)pane.append(this.todoOverlay(presentation,false,main.todoCounts));v.append(pane,this.composer(presentation));this.replaceView(v);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(focused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}});
   }
   private render(){
@@ -510,7 +542,7 @@ export class ResearchView {
       }
       if(m.file&&isWorkspaceFileRef(m.file)&&!m.artifacts?.some(a=>a.file.relativePath===m.file!.relativePath&&a.file.workspaceId===m.file!.workspaceId&&a.file.generation===m.file!.generation)){const path=el('span','artifact-legacy',m.file.relativePath);path.title=m.file.relativePath;body.append(path)}for(const artifact of m.artifacts??[])body.append(this.artifactRow(s,artifact));conversation.append(bubble)}
     if(this.activeTab==='work'){const artifacts=this.artifacts(s);if(artifacts)conversation.append(artifacts);const permission=this.permissionCard(s);if(permission)conversation.append(permission)}
-    if(this.activeTab==='work'&&this.taskHistory)this.mountRecordedHistory(pane,conversation,this.taskHistory,true);pane.prepend(conversation);if(this.overlay==='progress'&&(s.todos.length||counts.total>0))pane.append(this.todoOverlay(s));view.append(pane);
+    if(this.activeTab==='work'){if(this.taskHistory)this.mountRecordedHistory(pane,conversation,this.taskHistory,true);else this.handoffRows(conversation)}pane.prepend(conversation);if(this.overlay==='progress'&&(s.todos.length||counts.total>0))pane.append(this.todoOverlay(s));view.append(pane);
     if(s.queue.length){const queue=el('div','queuepanel');for(const q of s.queue){const row=el('div','queue-row');row.append(el('small','',q.when==='next_turn'?'下一轮':'完成后'),el('span','queued-text',q.text),this.iconButton('close','移除排队',()=>this.intent({kind:'remove_queue',entryId:q.id})));queue.append(row)}view.append(queue)}
     view.append(this.composer(s));if(this.documentPanel?.available){const workspace=el('div','research-with-artifact-panel');workspace.append(view,this.documentPanel.element);this.replaceView(workspace)}else this.replaceView(view);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(wasFocused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}})
   }

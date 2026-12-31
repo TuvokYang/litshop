@@ -475,7 +475,7 @@ mod tests {
             binding_id:b.id.clone(),binding_revision:b.revision,role:b.role,name:b.name.clone()});
         let schedule=project.root().join("schedule");std::fs::create_dir(&schedule)?;
         let mut store=StudyStore::create(&schedule,"Security fixture","")?;
-        let task=store.add_task(TaskSpec{title:"Check alert".into(),prompt:"Fixture job".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(TaskSpec{prompt_config:None, title:"Check alert".into(),prompt:"Fixture job".into(),dependencies:vec![],parent_id:None})?;
         let revision=store.snapshot()?.tasks.into_iter().find(|t|t.id==task).unwrap().revision;
         let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),revision)]))?.remove(0).run_id;
         store.mark_running_with_agent(&task,&run,Some(s.requester.clone()))?;

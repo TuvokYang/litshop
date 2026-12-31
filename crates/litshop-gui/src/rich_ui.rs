@@ -803,10 +803,10 @@ impl Workbench {
             10 | 12 | 13 => {
                 let (source, quote) = if let Some(p) = self.publication.as_ref() {
                     let mut source =
-                        SourceLink::new(p.unit_id.clone(), format!("{} / 章节 {}", p.name, p.page));
+                        SourceLink::new(p.unit_id.clone(), if p.is_streamed(){p.name.clone()}else{format!("{} / 章节 {}", p.name, p.page)});
                     source.attachment_id = Some(p.attachment_id.clone());
                     source.attachment_version = Some(p.version);
-                    source.chapter = Some(p.page);
+                    source.chapter = (!p.is_streamed()).then_some(p.page);
                     source.fragment = p.current_fragment();
                     (source, String::new())
                 } else if let Some(media) = self.media.as_ref() {
@@ -1565,7 +1565,7 @@ impl Workbench {
             let epub = a.file_name.to_ascii_lowercase().ends_with(".epub")
                 || a.media_type == "application/epub+zip";
             reader_tabs::Cursor::Publication {
-                epub,
+                epub,streamed:false,
                 chapter: source.chapter.unwrap_or(1),
                 offset: 0,
                 fragment: source.fragment.clone(),
