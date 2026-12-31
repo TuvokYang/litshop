@@ -63,9 +63,9 @@ export function renderApiCard(kind:ApiCardKind,text:string,turn?:Pick<Coordinato
   if(turn||completion){
     const times=el('div','api-card-times');
     const item=(label:string,ms:number)=>{const t=el('time','api-card-time',label+' '+time(ms));t.title=fullTime(ms);t.setAttribute('datetime',new Date(ms).toISOString());return t};
-    if(completion?.actualTiming){times.append(item('开始',completion.actualTiming.startedMs),item('结束',completion.actualTiming.endedMs));times.title='已观测的原生工具调用区间（含审批和传输）'}
+    if(completion?.actualTiming){times.append(item('开始',completion.actualTiming.startedMs),item('结束',completion.actualTiming.endedMs));times.title='已观测的原生工具调用区间（含审批和传输）；记录时间 '+fullTime(completion.committedMs)}
     else if(turn){times.append(item('轮次开始',turn.startedMs));if(turn.endedMs!==undefined)times.append(item('轮次结束',turn.endedMs));if(turn.outcome&&!completion)times.append(el('span','api-card-outcome',turnOutcomes[turn.outcome]))}
-    if(completion){times.append(item('记录时间',completion.committedMs));if(completion.outcome!=='completed')times.append(el('span','api-card-outcome',completion.outcome==='blocked'?'阻塞':'失败'))}
+    if(completion){if(!completion.actualTiming)times.append(item('记录时间',completion.committedMs));if(completion.outcome!=='completed')times.append(el('span','api-card-outcome',completion.outcome==='blocked'?'阻塞':'失败'))}
     heading.append(times);
   }
   header.append(heading);
@@ -74,10 +74,8 @@ export function renderApiCard(kind:ApiCardKind,text:string,turn?:Pick<Coordinato
   if(stats.length){const row=el('div','api-card-statistics',stats.join('  ·  '));row.title='关联的本轮实际记录；工具数为完成/开始，供应商与 Native 分列，不按单次工具归属';header.append(row)}
   if(turn?.sourceTruncated)card.setAttribute('aria-description','原记录已截断');
   const body=el('div','message-body api-card-content');renderConversationBody(body,text);
-  // Checklist lines are exact structured tool result data, not new Agent
-  // messages. Dependency UUIDs are not exposed as user-facing text.
-  if(completion?.checklist.length){const checklist=el('ul','api-completion-checklist');for(const item of completion.checklist){const row=el('li','api-completion-checkitem',item.item);row.setAttribute('aria-label',(item.done?'完成：':'未完成：')+item.item);row.dataset.done=String(item.done);checklist.append(row)}body.append(checklist)}
-  if(completion?.dependencies.length){const counts=el('div','api-completion-dependencies','依赖 '+completion.dependencies.filter(d=>d.resolved).length+'/'+completion.dependencies.length);body.append(counts)}
+  // Checklist and dependency receipts are already available in the task progress and board.
+  // Render only the report body here: no repeated progress or raw internal UUIDs.
   card.append(header,body);return {card,body};
 }
 
@@ -431,7 +429,7 @@ export class ResearchView {
     stat.title=compact.join('  ')+(observed.coverage?' · '+observed.coverage:'')+(compact[4]!=='TPM:—'?' · TPM = 已报告轮次输入及输出 Token / 关联实际历时（分钟）':'');stat.setAttribute('aria-label','查看 API 速率历史');stat.setAttribute('aria-expanded',String(this.headerStatsExpanded));stat.append(this.glyph('chart'),el('span','task-header-usage',compact.join('  ')));
     toolbar.append(stat);head.append(toolbar,feedback);
     if(this.headerStatsExpanded){
-      head.append(createApiStatisticsPanel({turns:history?.availability==='available'?history.turns:[],hasMore:history?.hasMore,summaryRows:[...(observed.coverage?[{label:'统计范围',value:observed.coverage}]:[]),...observed.metrics],onClose:()=>{this.headerStatsExpanded=false;this.render()}}));
+      head.append(createApiStatisticsPanel({turns:history?.availability==='available'?history.turns:[],hasMore:history?.hasMore,onClose:()=>{this.headerStatsExpanded=false;this.render()}}));
     }
     const title=el('div','task-title');const role=s.progress?.actualAgent?.role??s.role??s.progress?.assignedRole?.role;if(role){const g=this.glyph('agent-'+role);g.title=roleNames[role]+(!s.progress?.actualAgent?.role&&!s.role&&s.progress?.assignedRole?'（已分派）':'');title.append(g)}
     const display=taskDisplayTitle(s.taskTitle,s.progress?.committedSummary);const titleText=el('span','task-title-text',display);if(display!==s.taskTitle){title.dataset.authored='原始任务：'+s.taskTitle;titleText.setAttribute('aria-description','原始任务：'+s.taskTitle)}title.append(titleText);head.append(title);

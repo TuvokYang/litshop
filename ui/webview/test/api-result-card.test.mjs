@@ -52,9 +52,9 @@ test('actual complete receipt appears exactly once only with exact archived dupl
 
 test('only an actual observed completion invocation shows call start and end, not turn timestamps',()=>dom(()=>{
  const completion={toolName:'complete',journalSequence:'20',committedMs:1100,outcome:'completed',report:turn.assistantText,checklist:[],dependencies:[],duplicateTurnIndex:0,actualTiming:{startedMs:1003,endedMs:1008,elapsedMs:5}};
- assert(decodeTaskHistory({...history,completion}));const {card}=renderApiCard('complete',completion.report,turn,completion);
+ assert(decodeTaskHistory({...history,completion}));const {card}=renderApiCard('complete',completion.report,turn,{...completion,checklist:[{item:id(999),done:true}],dependencies:[{id:id(998),resolved:true}]});assert(!bodyText(card.children[1]).includes(id(999)));assert(!bodyText(card.children[1]).includes(id(998)));
  const fields=card.children[0].children[0].children[1].children;
- assert.deepEqual(fields.map(n=>n.textContent.split(' ')[0]),['开始','结束','记录时间']);assert.equal(fields[0].attributes.datetime,new Date(1003).toISOString());assert.match(card.children[0].children[1].textContent,/调用历时 5ms/);
+ assert.deepEqual(fields.map(n=>n.textContent.split(' ')[0]),['开始','结束']);assert.equal(fields[0].attributes.datetime,new Date(1003).toISOString());assert.match(card.children[0].children[1].textContent,/调用历时 5ms/);
  assert.equal(decodeTaskHistory({...history,completion:{...completion,actualTiming:{startedMs:1008,endedMs:1003,elapsedMs:5}}}),undefined);
 }));
 
