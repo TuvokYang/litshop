@@ -675,6 +675,7 @@ pub(super) struct AgentWindow{
     profile_list_viewport:settings_view::ProfileListViewport,
     _profile_search_subscription:gpui::Subscription,
     profile_probes:BTreeMap<String,ProfileProbe>,
+    model_overviews:settings_view::NativeModelOverviewCache,
     settings_notice:Option<String>,
     floating:bool,
     embedded:bool,
@@ -742,7 +743,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -1643,6 +1644,7 @@ impl AgentWindow{
     }
     fn poll(&mut self)->bool{
         let mut changed=self.catalog.poll();
+        changed|=self.model_overviews.poll(&self.registry.profiles,self.config_open&&!self.add_profile_dialog);
         for c in self.conversations.values_mut(){if let Some(r)=c.prompt_draft.poll_receipts(){changed=true;if let Err(e)=r{self.error=Some(format!("{e:#}"));}}}
         // The durable receipt arrives independently of stale project grants
         // or a cancelled ACP/XML transport. Never silently rebind an agent.
@@ -1738,6 +1740,9 @@ impl AgentWindow{
             if c.test_only&&matches!(status.phase,SessionPhase::Ready|SessionPhase::Failed|SessionPhase::Closed){
                 if let (Some(id),Some(revision))=(&c.profile_id,c.profile_revision){
                     self.profile_probes.insert(id.clone(),ProfileProbe{revision,phase:status.phase,capabilities:status.negotiated.clone(),failure:status.connection_failure});
+                    if let Some(profile)=self.registry.profiles.iter().find(|p|&p.id==id&&p.revision==revision){
+                        changed|=self.model_overviews.observe(profile,&status);
+                    }
                 }
             }
             if c.test_only&&status.phase==SessionPhase::Ready{

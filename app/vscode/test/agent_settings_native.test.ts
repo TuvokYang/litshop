@@ -23,7 +23,11 @@ test('native owner panel bridge issues exact reviewed role request, rejects stal
   const bridge=new NativeAgentSettingsBridge(client,'zh-CN',m=>messages.push(m),m=>notices.push(m));
   assert.equal(await bridge.receive({version:1,type:'agent.settings.ready'}),true);
   const snapshot=()=>messages.filter((m):m is Extract<AgentSettingsPanelMessage,{type:'agent.settings.snapshot'}>=>m.type==='agent.settings.snapshot').at(-1)!.snapshot;
-  let s=snapshot();assert.equal(s.profiles![0].contextBudget,128000);assert.equal(s.capabilities.editRoles,true);assert.equal(s.capabilities.editResource,false);
+  let s=snapshot();assert.equal(s.profiles![0].contextBudget,128000);
+  const o=s.profiles![0].modelOverview!;assert.equal(o.source,'catalog_reference');assert.equal(o.contextWindow,200000);assert.equal(o.maxOutputTokens,32000);
+  assert.equal(o.capabilities.image_input,true);assert.equal(o.capabilities.audio_input,false);assert.equal(o.capabilities.web_search,true);assert.equal(o.capabilities.video_output,false);
+  assert.equal(o.acpPromptCapabilities,undefined);assert.equal(o.offerId,undefined);assert.deepEqual(o.priceInfo,[]);
+assert.equal(s.capabilities.editRoles,true);assert.equal(s.capabilities.editResource,false);
   const cmd:SettingsCommand={kind:'set_role',profileId:'synthetic',profileRevision:1,role:'writer',enabled:false},first=intent(s,cmd);
   assert.equal(await bridge.receive(intent(s,{kind:'set_workspace_policy',operation:'execute',scope:'inside',enabled:true})),false);
   assert.equal(await bridge.receive({...first,expectedRevision:s.revision+1}),false);

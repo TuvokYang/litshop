@@ -29,7 +29,8 @@ fn owner(calls:&Arc<AtomicUsize>,approve:&Arc<AtomicBool>)->Box<dyn HostBridge>{
     Box::new(LocalOwner{calls:calls.clone(),approve:approve.clone()})
 }
 fn opts(lib:&Path)->SpawnOptions{SpawnOptions::new(daemon(),lib.to_owned(),"test-native-owner")}
-fn fixture()->Result<(tempfile::TempDir,PathBuf,PathBuf,AgentProfile)>{
+fn fixture()->Result<(tempfile::TempDir,PathBuf,PathBuf,AgentProfile)>{fixture_with_model("gpt-5.2-codex")}
+fn fixture_with_model(model:&str)->Result<(tempfile::TempDir,PathBuf,PathBuf,AgentProfile)>{
     let tmp=tempfile::tempdir()?;let lib=tmp.path().join("library");drop(litshop_core::Library::open(&lib)?);
     let config=tmp.path().join("config");std::fs::create_dir(&config)?;
     let path=config.join("agent-profiles.json");
@@ -40,7 +41,7 @@ fn fixture()->Result<(tempfile::TempDir,PathBuf,PathBuf,AgentProfile)>{
     profile.research_template=ResearchTemplate::Verify;
     profile.environment_refs=vec!["PRIVATE_TOKEN_ENV".into()];
     profile.config_choices=vec![
-        ProfileChoice{id:"model".into(),value:ConfigValue::Select("gpt-5.2-codex".into())},
+        ProfileChoice{id:"model".into(),value:ConfigValue::Select(model.into())},
         ProfileChoice{id:"thinking".into(),value:ConfigValue::Select("high".into())},
         ProfileChoice{id:"other".into(),value:ConfigValue::Select("PRIVATE_CONFIG_VALUE".into())},
     ];
@@ -174,4 +175,71 @@ fn unavailable_optional_categories_do_not_create_or_repair_settings()->Result<()
     assert_eq!(std::fs::read(config.join("study-extensions.sqlite3"))?,b"bad extension catalog");
     assert_eq!(std::fs::read(config.join("network-routes.json"))?,b"bad private routes");
     c.stop();Ok(())
+}
+
+#[test]
+fn reviewed_catalog_model_projection_is_intrinsic_reference_not_an_offer()->Result<()>{
+    use litshop_plugins::agent_settings_projection::Catalog;
+    let (_tmp,lib,config,_profile)=fixture()?;
+    let catalog_path=config.join("model-catalog.sqlite3");
+    let calls=Arc::new(AtomicUsize::new(0));let approve=Arc::new(AtomicBool::new(false));
+    let mut owner_client=Client::connect_with_agent_settings(opts(&lib),owner(&calls,&approve),config.clone(),false)?;
+    let empty=owner_client.list_agent_settings_profiles()?;
+    assert!(empty.profiles[0].model_overview.is_none()&&!catalog_path.exists());
+    // The explicit setup fixture creates a local catalog; listing itself
+    // never opens a provider or initializes missing database/schema.
+    let mut catalog=Catalog::open(&catalog_path)?;
+    let doc=serde_json::from_value(serde_json::json!({
+       "meta":{"schema_version":1,"catalog_version":1,"generated_at_ms":1},
+       "models":[{"id":"gpt-5.2-codex","vendor":"fixture","name":"Fixture model","context_window":200000,"max_input":180000,"max_output":32000,
+          "capabilities":{"image_input":true,"audio_input":false,"pdf_input":null,"web_search":true,"internal_label":"PRIVATE_CATALOG_MARKER"}}],
+       "providers":[{"id":"test-provider","name":"Fixture provider","protocol":"test","currency":"USD","read_basis":"fresh","base_url":"https://example.invalid/v1"}],
+       "offers":[{"provider_id":"test-provider","api_model_id":"gpt-5.2-codex","model_id":"gpt-5.2-codex","context_override":190000}],
+       "prices":[{"id":"test-price","provider_id":"test-provider","api_model_id":"gpt-5.2-codex","meter":"input","rate_micros_per_million_tokens":1230000,"source_url":"https://example.invalid/pricing"}]
+    }))?;
+    assert!(catalog.initialize_if_empty(&doc)?);
+    drop(catalog);
+    let rows=owner_client.list_agent_settings_profiles()?;
+    let p=&rows.profiles[0];let o=p.model_overview.as_ref().expect("exact unique catalog hit");
+    assert_eq!(o.source,AgentModelInformationSource::CatalogReference as i32);
+    assert_eq!(o.context_window,Some(200000)); // intrinsic, never offer override
+    assert_eq!(o.context_source,Some(AgentModelInformationSource::CatalogReference as i32));
+    assert_eq!(o.max_input_tokens,Some(180000));assert_eq!(o.max_output_tokens,Some(32000));
+    assert_eq!(o.capabilities.get("image_input"),Some(&true));assert_eq!(o.capabilities.get("audio_input"),Some(&false));
+    assert_eq!(o.capabilities.get("web_search"),Some(&true));assert!(!o.capabilities.contains_key("pdf_input"));
+    assert!(o.acp_prompt_capabilities.is_none()&&o.offer_id.is_none()&&o.price_info.is_empty());
+    assert_eq!(p.context_budget,Some(128000)); // independent host estimate
+    let printed=format!("{rows:?}");
+    assert!(!printed.contains("PRIVATE_CATALOG_MARKER")&&!printed.contains("example.invalid")&&!printed.contains("test-provider"));
+    owner_client.stop();assert_eq!(calls.load(Ordering::SeqCst),0);
+    Ok(())
+}
+
+#[test]
+fn missing_catalog_uses_bundled_reference_without_disk_writes_and_corruption_hides_metadata()->Result<()>{
+    use litshop_plugins::agent_settings_projection::Catalog;
+    let model="gpt-6.3-astra";
+    let (_tmp,lib,config,_)=fixture_with_model(model)?;
+    let path=config.join("model-catalog.sqlite3");
+    let bundled=Catalog::bundled_reference()?.resolve_unique_model(model)?.expect("Known packaged model");
+    assert!(bundled.context_window.is_some());
+    let calls=Arc::new(AtomicUsize::new(0));let approve=Arc::new(AtomicBool::new(false));
+    let mut client=Client::connect_with_agent_settings(opts(&lib),owner(&calls,&approve),config.clone(),false)?;
+    let rows=client.list_agent_settings_profiles()?;
+    let o=rows.profiles[0].model_overview.as_ref().expect("Read-only first-run reference");
+    assert_eq!(o.context_window,bundled.context_window);
+    assert_eq!(o.source,AgentModelInformationSource::CatalogReference as i32);
+    assert!(o.offer_id.is_none()&&o.price_info.is_empty()&&o.acp_prompt_capabilities.is_none());
+    for f in ["model-catalog.sqlite3","model-catalog.sqlite3-wal","model-catalog.sqlite3-shm","model-catalog.sqlite3-journal"]{
+        assert!(!config.join(f).exists());
+    }
+    // Corrupt existing data is NOT first run; do not silently substitute seed
+    // or modify the store. Unrelated agent settings remain usable.
+    std::fs::write(&path,b"invalid fixture catalog")?;
+    let after=client.list_agent_settings_profiles()?;
+    assert_eq!(after.profiles[0].model.as_deref(),Some(model));
+    assert!(after.profiles[0].model_overview.is_none());
+    assert_eq!(std::fs::read(&path)?,b"invalid fixture catalog");
+    client.stop();assert_eq!(calls.load(Ordering::SeqCst),0);
+    Ok(())
 }

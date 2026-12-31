@@ -184,6 +184,10 @@ pub struct NegotiatedCapabilities {
     pub options:Vec<AgentOptionView>,
     pub current_model:Option<String>,
     pub current_mode:Option<String>,
+    /// A historical legacy value may remain as a read-only label after
+    /// config-option replacement. Only a fresh report can identify the
+    /// current model for model-specific reference metadata.
+    current_model_reported:bool,
 }
 fn bounded_label(v:&Value)->Option<String>{
     v.as_str().filter(|s|!s.is_empty()&&s.len()<=256&&!s.chars().any(char::is_control)).map(str::to_owned)
@@ -250,7 +254,7 @@ fn parse_config_options(value:&Value)->Vec<AgentOptionView>{
     options
 }
 impl NegotiatedCapabilities {
-    fn from_attach(caps:&Value,state:&Value,auth_method_count:usize)->Self{
+    pub(crate) fn from_attach(caps:&Value,state:&Value,auth_method_count:usize)->Self{
         let enabled=|path:&str|caps.pointer(path).is_some_and(|x|x.is_object()||x==true);
         let mut out=Self{protocol_version:1,prompt_capabilities:PromptCapabilities::from_agent(caps),
             native_research:caps.get("_meta").and_then(|m|m.get(crate::acp::RESEARCH_EXTENSION))==Some(&serde_json::json!({"version":1})),
@@ -259,10 +263,14 @@ impl NegotiatedCapabilities {
             option_defaults:enabled("/sessionCapabilities/options"),auth_method_count,
             options:parse_config_options(&state["configOptions"]),
             current_model:bounded_label(&state["models"]["currentModelId"]),
-            current_mode:bounded_label(&state["modes"]["currentModeId"])};
+            current_mode:bounded_label(&state["modes"]["currentModeId"]),
+            current_model_reported:bounded_label(&state["models"]["currentModelId"]).is_some()};
         out.project_legacy(state);
         out.suppress_duplicate_legacy();
         out
+    }
+    pub(crate) fn reported_current_model(&self)->Option<&str>{
+        self.current_model_reported.then_some(self.current_model.as_deref()).flatten()
     }
     fn project_legacy(&mut self,state:&Value){
         for selector in [LegacySelector::Model,LegacySelector::Mode]{
@@ -282,6 +290,7 @@ impl NegotiatedCapabilities {
         let mut next=self.clone();
         next.options=parse_config_options(&state["configOptions"]);
         next.current_model=bounded_label(&state["models"]["currentModelId"]);
+        next.current_model_reported=next.current_model.is_some();
         next.current_mode=bounded_label(&state["modes"]["currentModeId"]);
         next.project_legacy(state);
         next.suppress_duplicate_legacy();
@@ -306,11 +315,14 @@ impl NegotiatedCapabilities {
     fn suppress_duplicate_legacy(&mut self){
         // Display each actual selection once; legacy choices are explicitly
         // typed and never forwarded as modern config IDs.
-        if self.options.iter().any(|o|o.category.as_deref()==Some("model")){self.current_model=None;}
+        if self.options.iter().any(|o|o.category.as_deref()==Some("model")){self.current_model=None;self.current_model_reported=false;}
         if self.options.iter().any(|o|o.category.as_deref()==Some("mode")){self.current_mode=None;}
     }
     fn with_options(&self,options:&Value)->Self{
         let mut next=self.clone();
+        // The notification contains only the new option list. It does not
+        // report a fresh legacy model ID, even if the old label survives.
+        next.current_model_reported=false;
         // Remember read-only last reported legacy selection when the
         // provider supersedes the legacy list with modern options.
         for option in &self.options{
@@ -455,7 +467,7 @@ impl State{
     fn config_changed(&mut self,next:NegotiatedCapabilities){
         if self.status.negotiated.as_deref()==Some(&next){return;}
         let selection_changed=self.status.negotiated.as_deref().is_none_or(|previous|{
-            previous.current_model!=next.current_model||previous.current_mode!=next.current_mode
+            previous.current_model!=next.current_model||previous.current_model_reported!=next.current_model_reported||previous.current_mode!=next.current_mode
                 ||previous.options.len()!=next.options.len()
                 ||previous.options.iter().any(|old|!next.options.iter().any(|new|new.id==old.id&&new.current==old.current&&new.legacy==old.legacy))
         });
@@ -1590,6 +1602,7 @@ mod negotiated_tests {
         assert_eq!(detached.current_mode.as_deref(),Some("unknown"));
         let removed=caps.with_options(&serde_json::json!([]));assert!(removed.options.is_empty());
         assert_eq!(removed.current_model.as_deref(),Some("a"));
+        assert_eq!(removed.reported_current_model(),None,"historical label is not a current model identity");
         state["models"]["availableModels"][1]["modelId"]=serde_json::json!("a");
         let invalid=NegotiatedCapabilities::from_attach(&Value::Null,&state,0);
         assert_eq!(invalid.options.len(),1);assert_eq!(invalid.current_model.as_deref(),Some("a"));

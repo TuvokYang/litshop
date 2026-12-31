@@ -1014,6 +1014,65 @@ message AgentSettingsGlobalResource {
   string module = 3; // skills | workflows
   bool selected = 4; // global eligibility only, not active session grant
 }
+// Model information is owner-only display metadata, not a provider credential,
+// permission, model selection command or proof that a catalog limit was
+// negotiated. Absent values remain unknown.
+enum AgentModelInformationSource {
+  AGENT_MODEL_INFORMATION_SOURCE_UNSPECIFIED = 0;
+  AGENT_MODEL_INFORMATION_SOURCE_ACP = 1;
+  AGENT_MODEL_INFORMATION_SOURCE_CATALOG_REFERENCE = 2;
+  AGENT_MODEL_INFORMATION_SOURCE_ACP_WITH_CATALOG_REFERENCE = 3;
+}
+enum AgentModelPriceMeter {
+  AGENT_MODEL_PRICE_METER_UNSPECIFIED = 0;
+  AGENT_MODEL_PRICE_METER_INPUT = 1;
+  AGENT_MODEL_PRICE_METER_OUTPUT = 2;
+  AGENT_MODEL_PRICE_METER_CACHE_READ = 3;
+  AGENT_MODEL_PRICE_METER_CACHE_WRITE = 4;
+}
+enum AgentModelReadTokenBasis {
+  AGENT_MODEL_READ_TOKEN_BASIS_UNSPECIFIED = 0;
+  AGENT_MODEL_READ_TOKEN_BASIS_FRESH = 1;
+  AGENT_MODEL_READ_TOKEN_BASIS_INCLUSIVE = 2;
+}
+message AgentModelPromptCapabilities {
+  bool text = 1;
+  bool image = 2;
+  bool audio = 3;
+  bool embedded_context = 4;
+}
+message AgentModelOfferIdentity {
+  string provider_id = 1; // exact catalog offer, never inferred from profile name
+  string api_model_id = 2;
+}
+message AgentModelPriceInfo {
+  AgentModelPriceMeter meter = 1;
+  optional uint64 rate_micros_per_million_tokens = 2;
+  optional string currency = 3;
+  optional AgentModelReadTokenBasis read_basis = 4;
+  optional uint64 context_min_tokens = 5;
+  optional uint64 context_max_tokens_exclusive = 6;
+  optional uint32 time_start_minute = 7;
+  optional uint32 time_end_minute = 8;
+  optional uint32 weekday_mask = 9;
+  AgentModelInformationSource source = 10;
+  optional string timezone = 11;
+}
+message AgentModelOverview {
+  optional string model = 1;
+  optional uint64 context_window = 2; // tokens, unlike host context_budget
+  optional AgentModelInformationSource context_source = 3;
+  optional uint64 max_input_tokens = 4;
+  optional AgentModelInformationSource max_input_source = 5;
+  optional uint64 max_output_tokens = 6;
+  optional AgentModelInformationSource max_output_source = 7;
+  AgentModelInformationSource source = 8;
+  map<string,bool> capabilities = 9; // only fixed known intrinsic catalog keys
+  optional AgentModelInformationSource capability_source = 10;
+  AgentModelPromptCapabilities acp_prompt_capabilities = 11;
+  repeated AgentModelPriceInfo price_info = 12;
+  AgentModelOfferIdentity offer_id = 13;
+}
 message AgentSettingsProfile {
   string id = 1;
   uint64 revision = 2;
@@ -1021,7 +1080,7 @@ message AgentSettingsProfile {
   bool enabled = 4;
   repeated AgentSettingsRole roles = 5;
   optional string declared_provider = 6;
-  optional uint32 context_budget = 7;
+  optional uint32 context_budget = 7; // host conservative admission estimate, not model tokens
   AgentSettingsTransport transport = 8;
   uint32 tool_count = 9;
   AgentSettingsApprovalMode edit = 10;
@@ -1035,6 +1094,7 @@ message AgentSettingsProfile {
   AgentSettingsConnection connection = 18;
   AgentSettingsPrompt prompt = 19;
   AgentSettingsNetwork network = 20;
+  AgentModelOverview model_overview = 21;
 
 }
 message ListAgentSettingsProfiles { string settings_session = 1; }

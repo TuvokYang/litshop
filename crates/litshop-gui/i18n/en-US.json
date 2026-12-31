@@ -7000,13 +7000,49 @@
     "compact": "Provider",
     "full": "Provider"
   },
+  "agent.model.overview": {"compact": "Model overview", "full": "Model overview"},
+  "agent.model.source-acp": {"compact": "ACP", "full": "Reported by ACP"},
+  "agent.model.source-reference": {"compact": "Reference", "full": "Model catalogue reference"},
+  "agent.model.source-mixed": {"compact": "ACP + reference", "full": "ACP report and catalogue reference"},
+  "agent.model.context-window": {"compact": "Context", "full": "Context window (tokens)"},
+  "agent.model.max-input": {"compact": "Input limit", "full": "Max input tokens"},
+  "agent.model.max-output": {"compact": "Output limit", "full": "Max output tokens"},
+  "agent.model.acp-transport": {"compact": "ACP input", "full": "ACP input transport"},
+  "agent.model.reference-capabilities": {"compact": "Reference capabilities", "full": "Model capabilities (reference)"},
+  "agent.model.text-input": {"compact": "Text input", "full": "Text input"},
+  "agent.model.text-output": {"compact": "Text output", "full": "Text output"},
+  "agent.model.image-input": {"compact": "Image input", "full": "Image input"},
+  "agent.model.image-output": {"compact": "Image output", "full": "Image output"},
+  "agent.model.audio-input": {"compact": "Audio input", "full": "Audio input"},
+  "agent.model.audio-output": {"compact": "Audio output", "full": "Audio output"},
+  "agent.model.video-input": {"compact": "Video input", "full": "Video input"},
+  "agent.model.pdf-input": {"compact": "PDF input", "full": "PDF input"},
+  "agent.model.tool-calling": {"compact": "Tool calling", "full": "Tool calling"},
+  "agent.model.structured-output": {"compact": "Structured output", "full": "Structured output"},
+  "agent.model.reasoning": {"compact": "Reasoning", "full": "Reasoning"},
+  "agent.model.prompt-cache": {"compact": "Prompt cache", "full": "Prompt cache"},
+  "agent.model.streaming": {"compact": "Streaming", "full": "Streaming"},
+  "agent.model.web-search": {"compact": "Web search", "full": "Web search"},
+  "agent.model.web-fetch": {"compact": "Web fetch", "full": "Web fetch"},
+  "agent.model.code-execution": {"compact": "Code execution", "full": "Code execution"},
+  "agent.model.asr": {"compact": "Speech recognition", "full": "Speech recognition"},
+  "agent.model.tts": {"compact": "Speech synthesis", "full": "Speech synthesis"},
+  "agent.model.realtime": {"compact": "Realtime", "full": "Realtime"},
+  "agent.model.parallel-tool-calling": {"compact": "Parallel tools", "full": "Parallel tools"},
+  "agent.model.cache-read": {"compact": "Cache read", "full": "Cache read"},
+  "agent.model.cache-write": {"compact": "Cache write", "full": "Cache write"},
+  "agent.model.embedding": {"compact": "Embedding", "full": "Embedding"},
+  "agent.model.rerank": {"compact": "Reranking", "full": "Reranking"},
+  "agent.model.video-output": {"compact": "Video output", "full": "Video output"},
+  "agent.model.pdf-output": {"compact": "PDF output", "full": "PDF output"},
+  "agent.model.embedded-context": {"compact": "Embedded context", "full": "Embedded context"},
   "agent.budget.heading": {
-    "compact": "Context",
-    "full": "Context"
+    "compact": "Host budget",
+    "full": "Host budget (estimate)"
   },
   "agent.budget.label": {
     "compact": "Budget",
-    "full": "Host budget"
+    "full": "Send budget"
   },
   "agent.budget.hint": {
     "compact": "Example",
@@ -7018,7 +7054,7 @@
   },
   "agent.budget.note": {
     "compact": "Details",
-    "full": "Blank: no host cap. Before sending, Litshop estimates new text from UTF-8 bytes and adds last reported usage when available. This does not resize the model."
+    "full": "Blank: no host cap. Pending text is conservatively estimated from UTF-8 bytes and combined with reported token usage. This does not change model context or output limits."
   },
   "agent.agy.heading": {
     "compact": "Antigravity",

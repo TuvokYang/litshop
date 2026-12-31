@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {settingsModules,agentRoles,researchAgentRoles,decodeAgentSettings,matchSettingsIntent} from '../dist/agent-settings-contract.js';
+import {settingsModules,agentRoles,researchAgentRoles,modelCapabilityKeys,publicModelLabel,validAgentModelOverview,decodeAgentSettings,matchSettingsIntent} from '../dist/agent-settings-contract.js';
 const caps={editRoles:true,editWorkspacePolicy:true,editResource:true,reviewPending:false,addProfile:true,editProfile:true,deleteProfile:true};
 const snapshot=()=>({version:1,viewId:'owned-view',revision:5,locale:'zh-CN',scope:{projectId:'p',generation:4,workspaceId:'w',taskId:'t',taskRevision:7},capabilities:{...caps},profiles:[{id:'profile',revision:2,name:'Configured profile',enabled:true,roles:['coordinator','executor','verifier','writer','reviewer'],contextBudget:128000,transport:'native',toolCount:4,policies:{edit:'reviewer'}}],resources:[{id:'s-g',revision:1,name:'Evidence',module:'skills',level:'global',selected:true,effective:true,editable:true},{id:'s-w',revision:3,name:'Evidence',module:'skills',level:'workspace',selected:true,effective:false,editable:true},{id:'s-t',revision:7,name:'Evidence',module:'skills',level:'task',selected:false,effective:false,editable:true}],workspacePolicy:[{operation:'read',inside:true,outside:false,insideEditable:true,outsideEditable:false,effectiveInside:false},{operation:'edit',inside:true,outside:false,insideEditable:true,outsideEditable:false,mode:'scoped_auto',allowedModes:['manual','scoped_auto','reviewer'],reviewerAvailable:false},{operation:'execute',inside:true,outside:false,insideEditable:false,outsideEditable:false,effectiveInside:false},{operation:'delete',inside:false,outside:false,insideEditable:false,outsideEditable:false}]});
 const intent=(s,command)=>({version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,scope:s.scope,requestId:'r-1',command});
@@ -68,4 +68,24 @@ test('reader roles are real profile eligibility and never research routing roles
   }
   const old=snapshot();assert.equal(decodeAgentSettings(old,true),old);
   assert.equal(matchSettingsIntent(old,intent(old,{kind:'set_role',profileId:'profile',profileRevision:2,role:'translator',enabled:true}),true)?.role,'translator');
+});
+
+test('owner model overview is bounded typed reference, with explicit live ACP provenance',()=>{
+ const s=snapshot(),p=s.profiles[0];p.modelOverview={model:'gpt-5',contextWindow:200000,contextSource:'acp',maxOutputTokens:32000,maxOutputSource:'catalog_reference',source:'acp_with_catalog_reference',capabilities:{image_input:true,image_output:false,web_fetch:true,tool_calling:true,parallel_tool_calling:true},capabilitySource:'catalog_reference',acpPromptCapabilities:{text:true,image:false,audio:true,embeddedContext:false},priceInfo:[]};
+ assert.equal(validAgentModelOverview(p.modelOverview),true);assert.equal(decodeAgentSettings(s,true),s);assert.equal(decodeAgentSettings(s,false),undefined);
+ assert.ok(modelCapabilityKeys.includes('web_search')&&modelCapabilityKeys.includes('rerank')&&modelCapabilityKeys.includes('asr'));
+ for(const model of ['gpt-6.2-sol','gemini-4-carbon','gemini-helium','gpt-transcribe','gpt-realtime-2.1-mini','claude-fable-5-2','gemini-3.8-flash-tts','claude-opus-5-6-20261231'])assert.ok(publicModelLabel(model),model);
+ assert.equal(publicModelLabel('gpt-unknown-private-marker'),false);assert.equal(publicModelLabel('gpt-5-20269999'),false);
+ for(const mutate of [
+  o=>{o.contextSource=undefined},o=>{o.contextWindow=0},o=>{o.maxOutputSource='acp_with_catalog_reference'},o=>{o.source='catalog_reference'},
+  o=>{o.model='private-secret-xyz'},o=>{o.capabilities={raw:'EXPLICIT_PRIVATE'}},o=>{o.capabilities={image_input:null}},o=>{o.capabilitySource='acp'},
+  o=>{o.acpPromptCapabilities.raw='/private/path'},o=>{o.offerId={providerId:'/private',apiModelId:'gpt-5'}},
+  o=>{o.priceInfo=[{meter:'input',currency:'USD',rateMicrosPerMillionTokens:123,source:'catalog_reference'}]},
+ ]){
+  const f=structuredClone(s);mutate(f.profiles[0].modelOverview);assert.equal(decodeAgentSettings(f,true),undefined);
+ }
+ const reference={model:'gpt-5',source:'catalog_reference',contextWindow:128000,contextSource:'catalog_reference',capabilities:{realtime:false,reasoning:true},capabilitySource:'catalog_reference',priceInfo:[]};
+ assert.ok(validAgentModelOverview(reference));
+ const priced={...reference,offerId:{providerId:'official',apiModelId:'gpt-5'},priceInfo:[{meter:'input',rateMicrosPerMillionTokens:0,currency:'USD',contextMinTokens:0,contextMaxTokensExclusive:100000,timeStartMinute:0,timeEndMinute:1440,weekdayMask:31,source:'catalog_reference',timezone:'America/New_York'}]};
+ assert.ok(validAgentModelOverview(priced));assert.equal(validAgentModelOverview({...priced,priceInfo:[{...priced.priceInfo[0],source:'acp'}]}),false);
 });

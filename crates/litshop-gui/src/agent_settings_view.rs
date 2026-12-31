@@ -4,6 +4,8 @@
 use super::*;
 use gpui_component::Disableable;
 use gpui::IntoElement;
+use litshop_plugins::agent_settings_projection::{AgentModelOverview,ModelInformationSource,model_overview,model_overview_with_catalog};
+use litshop_plugins::acp_sessions::SessionStatus;
 
 fn section(title:&'static str,icon:&'static str,body:Div)->Div{
     div().flex().flex_col().min_w_0().border_1().border_color(rgb(ds::LINE)).rounded_md().bg(rgb(ds::SURFACE))
@@ -45,20 +47,174 @@ fn profile_role_key(role:AgentRoleKind)->&'static str{
     }
 }
 fn role_label(role:AgentRoleKind)->&'static str{i18n::compact(profile_role_key(role))}
-fn profile_option_display(profile:&AgentProfile,caps:Option<&NegotiatedCapabilities>,category:&str)->String{
+fn profile_option_display(profile:&AgentProfile,caps:Option<&NegotiatedCapabilities>,category:&str)->Option<String>{
+    use litshop_plugins::agent_settings_projection::{saved_model_choice,saved_thinking_choice,public_model_label,public_thinking_label};
+    let valid=if category=="model"{public_model_label as fn(&str)->bool}else{public_thinking_label};
     let Some(caps)=caps else{
-        use litshop_plugins::agent_settings_projection::{saved_model_choice,saved_thinking_choice};
-        let (configured,label)=if category=="model"{saved_model_choice(profile)}else{saved_thinking_choice(profile)};
-        return label.unwrap_or_else(||i18n::compact(if configured{"agent.settings.saved-choice"}else{"agent.settings.not-tested"}).to_owned());
+        return if category=="model"{saved_model_choice(profile).1}else{saved_thinking_choice(profile).1};
     };
     if let Some(option)=caps.options.iter().find(|o|o.category.as_deref()==Some(category)&&o.research_control_allowed()){
-        let selected=profile.config_choices.iter().find(|c|c.id==option.id).and_then(|c|option.values.iter().find(|(v,_)|v==&c.value));
-        let current=option.values.iter().find(|(v,_)|v==&option.current);
-        if let Some((_,label))=selected.or(current){return approval_visible(label);}
-        return config_label(&option.current);
+        return match &option.current{ConfigValue::Select(value) if valid(value)=>Some(approval_visible(value)),_=>None};
     }
-    if category=="model"{if let Some(model)=&caps.current_model{return approval_visible(model)}}
-    i18n::compact("agent.settings.unsupported").to_owned()
+    if category=="model"{return caps.current_model.as_ref().filter(|v|valid(v)).map(|v|approval_visible(v));}
+    None
+}
+// Only the owned settings window reads the local model catalogue. One
+// bounded batch runs in the background on opening, profile revisions or
+// a new actual probe. No periodic database reads and no model/API calls.
+type OverviewKey=(String,u64,Option<(String,u64)>);
+type OverviewRows=BTreeMap<String,(AgentProfile,AgentModelOverview)>;
+#[derive(Default)]
+pub(super) struct NativeModelOverviewCache{
+    observed:BTreeMap<String,(AgentProfile,SessionStatus)>,
+    probes:BTreeMap<String,(u64,String,SessionPhase,u64)>,
+    rows:OverviewRows,
+    requested:Option<Vec<OverviewKey>>,
+    pending:Option<(Vec<OverviewKey>,mpsc::Receiver<OverviewRows>)>,
+}
+impl NativeModelOverviewCache{
+    pub(super) fn observe(&mut self,profile:&AgentProfile,status:&SessionStatus)->bool{
+        // A failed/closed retest cannot continue advertising the old live
+        // model. Preserve only exact Ready observations, not transcripts.
+        if status.binding.profile_id!=profile.id||status.binding.profile_revision!=profile.revision{return false;}
+        let probe=(profile.revision,status.session_epoch.clone(),status.phase,status.runtime_revision);
+        if self.probes.get(&profile.id)==Some(&probe){return false;}
+        self.probes.insert(profile.id.clone(),probe);
+        self.rows.remove(&profile.id);
+        self.observed.remove(&profile.id);
+        if status.phase==SessionPhase::Ready{
+            if let Some(overview)=model_overview(profile,Some(status)){
+                self.rows.insert(profile.id.clone(),(profile.clone(),overview));
+            }
+            // Even an opaque current model is an observed state. Passing
+            // it to the catalogue adapter prevents guessing a saved model.
+            self.observed.insert(profile.id.clone(),(profile.clone(),status.clone()));
+        }
+        self.requested=None;true
+    }
+    fn key(&self,profiles:&[AgentProfile])->Vec<OverviewKey>{
+        profiles.iter().map(|p|{
+            let observation=self.observed.get(&p.id).filter(|(observed,_)|observed==p)
+                .map(|(_,status)|(status.session_epoch.clone(),status.runtime_revision));
+            (p.id.clone(),p.revision,observation)
+        }).collect()
+    }
+    fn get(&self,profile:&AgentProfile)->Option<&AgentModelOverview>{
+        self.rows.get(&profile.id).filter(|(saved,_)|saved==profile).map(|(_,view)|view)
+    }
+    pub(super) fn poll(&mut self,profiles:&[AgentProfile],active:bool)->bool{
+        if !active{return false;}
+        self.observed.retain(|id,(p,_)|profiles.iter().any(|current|&current.id==id&&current==&*p));
+        self.probes.retain(|id,(revision,_,_,_)|profiles.iter().any(|p|&p.id==id&&p.revision==*revision));
+        let key=self.key(profiles);let mut changed=false;
+        let finished=self.pending.as_ref().and_then(|(request,rx)|match rx.try_recv(){
+            Ok(rows)=>Some((request.clone(),Some(rows))),
+            Err(mpsc::TryRecvError::Disconnected)=>Some((request.clone(),None)),
+            Err(mpsc::TryRecvError::Empty)=>None,
+        });
+        if let Some((request,rows))=finished{
+            self.pending=None;
+            // On changed or invalidated profile/probe, discard an in-flight
+            // earlier lookup even if the model id happens to be the same.
+            if request==key&&self.requested.as_ref()==Some(&request){
+                if let Some(rows)=rows{changed=self.rows!=rows;self.rows=rows;}
+            }
+        }
+        if self.pending.is_some()||self.requested.as_ref()==Some(&key){return changed;}
+        if profiles.is_empty(){self.requested=Some(key);let had=!self.rows.is_empty();self.rows.clear();return changed||had;}
+        let inputs=profiles.iter().map(|p|(p.clone(),self.observed.get(&p.id).filter(|(prior,_)|prior==p).map(|(_,s)|s.clone()))).collect::<Vec<_>>();
+        let request=key.clone();self.requested=Some(key);
+        let(tx,rx)=mpsc::sync_channel(1);
+        if std::thread::Builder::new().name("agent-model-catalog-overview".into()).spawn(move||{
+            let catalog=litshop_plugins::agent_settings_projection::open_default_model_catalog().ok();
+            let rows=inputs.into_iter().filter_map(|(profile,status)|{
+                let view=model_overview_with_catalog(&profile,status.as_ref(),catalog.as_ref()).ok().flatten()
+                    .or_else(||model_overview(&profile,status.as_ref()))?;
+                Some((profile.id.clone(),(profile,view)))
+            }).collect::<OverviewRows>();
+            let _=tx.send(rows);
+        }).is_ok(){self.pending=Some((request,rx));}
+        changed
+    }
+}
+fn source_label(source:&ModelInformationSource)->&'static str{
+    i18n::compact(match source{
+        ModelInformationSource::Acp=>"agent.model.source-acp",
+        ModelInformationSource::CatalogReference=>"agent.model.source-reference",
+        ModelInformationSource::AcpWithCatalogReference=>"agent.model.source-mixed",
+    })
+}
+fn model_count(n:u64)->String{
+    if n>=999_995_000{format!("{:.2}B",n as f64/1_000_000_000.)}
+    else{litshop_plugins::agent_telemetry::format_token_count(n)}
+}
+fn limit_display(value:Option<u64>,source:Option<&ModelInformationSource>)->Option<String>{
+    let count=value.filter(|n|*n>0)?;
+    Some(format!("{} ({})",model_count(count),source_label(source?)))
+}
+fn model_overview_limits(view:&AgentModelOverview)->[(&'static str,Option<String>);3]{
+    [
+        ("agent.model.context-window",limit_display(view.context_window,view.context_source.as_ref())),
+        ("agent.model.max-input",limit_display(view.max_input_tokens,view.max_input_source.as_ref())),
+        ("agent.model.max-output",limit_display(view.max_output_tokens,view.max_output_source.as_ref())),
+    ]
+}
+fn compact_limits(view:&AgentModelOverview)->Vec<String>{
+    [("agent.model.context-window",view.context_window,view.context_source.as_ref()),
+        ("agent.model.max-output",view.max_output_tokens,view.max_output_source.as_ref())]
+        .into_iter().filter_map(|(key,count,source)|{
+            Some(format!("{} {}",i18n::compact(key),limit_display(count,source)?))
+        }).collect()
+}
+fn catalog_capability_key(key:&str)->Option<&'static str>{
+    Some(match key{
+        "text_input"=>"agent.model.text-input","text_output"=>"agent.model.text-output",
+        "image_input"=>"agent.model.image-input","image_output"=>"agent.model.image-output",
+        "audio_input"=>"agent.model.audio-input","audio_output"=>"agent.model.audio-output",
+        "video_input"=>"agent.model.video-input","pdf_input"=>"agent.model.pdf-input",
+        "tool_calling"=>"agent.model.tool-calling","structured_output"=>"agent.model.structured-output",
+        "reasoning"=>"agent.model.reasoning","prompt_cache"=>"agent.model.prompt-cache","streaming"=>"agent.model.streaming",
+        "web_search"=>"agent.model.web-search",
+        "web_fetch"=>"agent.model.web-fetch",
+        "code_execution"=>"agent.model.code-execution",
+        "asr"=>"agent.model.asr",
+        "tts"=>"agent.model.tts",
+        "realtime"=>"agent.model.realtime",
+        "parallel_tool_calling"=>"agent.model.parallel-tool-calling",
+        "cache_read"=>"agent.model.cache-read",
+        "cache_write"=>"agent.model.cache-write",
+        "embedding"=>"agent.model.embedding",
+        "rerank"=>"agent.model.rerank",
+        "video_output"=>"agent.model.video-output",
+        "pdf_output"=>"agent.model.pdf-output",
+        _=>return None,
+    })
+}
+fn render_overview(view:&AgentModelOverview,compact:bool)->Option<Div>{
+    let mut body=div().flex().flex_col().min_w_0();
+    let mut present=false;
+    if let Some(model)=view.model.as_ref().filter(|m|!m.is_empty()){
+        present=true;body=body.child(row("agent.settings.model",
+            muted(format!("{} ({})",approval_visible(model),source_label(&view.source))),compact));
+    }
+    for (key,value) in model_overview_limits(view){
+        if let Some(value)=value{present=true;body=body.child(row(key,
+            div().text_sm().child(value),compact));}
+    }
+    if let Some(p)=view.acp_prompt_capabilities.as_ref(){
+        let offered=[("agent.model.text-input",p.text),("agent.model.image-input",p.image),
+            ("agent.model.audio-input",p.audio),("agent.model.embedded-context",p.embedded_context)]
+            .into_iter().map(|(key,yes)|format!("{}: {}",i18n::compact(key),i18n::compact(if yes{"agent.settings.supported"}else{"agent.settings.unsupported"})))
+            .collect::<Vec<_>>().join(" / ");
+        present=true;body=body.child(row("agent.model.acp-transport",muted(offered),compact));
+    }
+    if view.capability_source.is_some(){
+        let intrinsic=view.capabilities.iter().filter_map(|(key,yes)|catalog_capability_key(key).map(|label|
+            format!("{}: {}",i18n::compact(label),i18n::compact(if *yes{"agent.settings.supported"}else{"agent.settings.unsupported"}))))
+            .collect::<Vec<_>>().join(" / ");
+        if !intrinsic.is_empty(){present=true;body=body.child(row("agent.model.reference-capabilities",muted(intrinsic),compact));}
+    }
+    present.then(||section("agent.model.overview","layout",body))
 }
 // The unexpanded catalogue is a whole-row viewport, not a pixel-scrolled
 // stack that can leave half a profile at either edge. Expanded details scroll
@@ -236,10 +392,17 @@ impl AgentWindow{
             let active=active_index==Some(position);
             let id=profile.id.clone();
             let role_labels=AgentRoles::ALL.into_iter().filter(|role|profile.roles.allows(*role)).map(role_label).collect::<Vec<_>>().join(" / ");
-            let caps=self.profile_probes.get(&profile.id).filter(|p|p.revision==profile.revision).and_then(|p|p.capabilities.as_deref());
-            let model=profile_option_display(profile,caps,"model");
+            let caps=self.profile_probes.get(&profile.id).filter(|p|p.revision==profile.revision&&p.phase==SessionPhase::Ready).and_then(|p|p.capabilities.as_deref());
+            let overview=self.model_overviews.get(profile);
+            let model=if let Some(view)=overview{
+                view.model.as_ref().map(|m|format!("{} ({})",approval_visible(m),source_label(&view.source)))
+            }else{profile_option_display(profile,caps,"model")};
             let thinking=profile_option_display(profile,caps,"thought_level");
-            let tip=format!("{}\n{}\n{}: {}\n{}: {}",approval_visible(&profile.name),role_labels,i18n::compact("agent.settings.model"),model,i18n::compact("agent.settings.thinking"),thinking);
+            let limits=overview.map(compact_limits).unwrap_or_default().join("  ");
+            let mut tip=format!("{}\n{}",approval_visible(&profile.name),role_labels);
+            if let Some(model)=&model{tip.push_str(&format!("\n{}: {}",i18n::compact("agent.settings.model"),model));}
+            if let Some(thinking)=&thinking{tip.push_str(&format!("\n{}: {}",i18n::compact("agent.settings.thinking"),thinking));}
+            if !limits.is_empty(){tip.push_str(&format!("\n{limits}"));}
             let mut card=profile_card_surface(if active{expanded_height.unwrap_or(PROFILE_ROW_HEIGHT)}else{PROFILE_ROW_HEIGHT});
             card=card.child(div().id(("agent-profile-select",i)).tab_index(0).w_full().h(px(PROFILE_ROW_HEIGHT)).flex_shrink_0().px_3().py_1().flex().items_center().gap_2().cursor_pointer()
                 .hover(|s|s.bg(rgb(ds::HOVER)))
@@ -250,13 +413,14 @@ impl AgentWindow{
                         .children((!profile.enabled).then(||muted(i18n::compact("agent.settings.off")))))
                     .child(div().h(px(18.)).min_w_0().flex_shrink_0().flex().items_center().truncate().text_xs().text_color(rgb(ds::MUTED)).child(if role_labels.is_empty(){i18n::compact("agent.settings.none").to_owned()}else{role_labels}))
                     .child(div().h(px(18.)).flex_shrink_0().flex().items_center().min_w_0().gap_2().text_xs().text_color(rgb(ds::MUTED))
-                        .child(div().min_w_0().flex_1().truncate().child(format!("{}: {}",i18n::compact("agent.settings.model"),model)))
-                        .child(div().min_w_0().flex_shrink_0().truncate().max_w(px(120.)).child(format!("{}: {}",i18n::compact("agent.settings.thinking"),thinking)))))
-                .children(caps.map(|c|div().h(px(54.)).flex_shrink_0().flex().flex_col().items_end().justify_start().text_xs().text_color(rgb(ds::MUTED))
-                    .child(div().h(px(18.)).flex_shrink_0().flex().items_center().font_family("monospace").child(format!("ACP v{}",c.protocol_version)))
-                    .child(div().h(px(18.)).flex_shrink_0().flex().items_center().gap_2().children([
+                        .children(model.map(|model|div().min_w_0().flex_1().truncate().child(format!("{}: {}",i18n::compact("agent.settings.model"),model))))
+                        .children(thinking.map(|thinking|div().min_w_0().flex_shrink_0().truncate().max_w(px(120.)).child(format!("{}: {}",i18n::compact("agent.settings.thinking"),thinking))))))
+                .children((caps.is_some()||(!compact&&!limits.is_empty())).then(||div().h(px(54.)).min_w_0().max_w(px(if compact{104.}else{230.})).flex_shrink_0().flex().flex_col().items_end().justify_start().text_xs().text_color(rgb(ds::MUTED))
+                    .children(caps.map(|c|div().h(px(18.)).flex_shrink_0().flex().items_center().font_family("monospace").child(format!("ACP v{}",c.protocol_version))))
+                    .children(caps.map(|c|div().h(px(18.)).flex_shrink_0().flex().items_center().gap_2().children([
                         ("region",c.prompt_capabilities.image),("document",c.prompt_capabilities.embedded_resource),("mic",c.prompt_capabilities.audio),("plug",c.native_research)
-                    ].into_iter().filter(|(_,on)|*on).map(|(name,_)|ds::icon(name,ds::MUTED,14.))))))
+                    ].into_iter().filter(|(_,on)|*on).map(|(name,_)|ds::icon(name,ds::MUTED,14.)))))
+                    .children((!compact&&!limits.is_empty()).then(||div().h(px(18.)).flex_shrink_0().min_w_0().truncate().text_xs().child(limits)))))
                 .on_click(cx.listener(move|this,_,window,cx|{let result=this.toggle_settings_profile(id.clone(),window,cx);this.report(result,cx);})));
             if active{card=card.child(div().id("agent-profile-expanded-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll()
                     .child(self.render_profile_detail(rules_only,compact,cx)));}
@@ -367,6 +531,13 @@ impl AgentWindow{
                     .child(ds::action("agent-save-profile","check",i18n::action("agent.save"),true).bg(rgb(0xE3ECFC)).on_click(cx.listener(|this,_,_,cx|{let r=this.save_profile(cx);this.report(r,cx);}))))
     }
 
+    fn current_model_overview(&self,cx:&Context<Self>)->Option<&AgentModelOverview>{
+        let (id,revision)=self.form.edit.as_ref()?;
+        let profile=self.registry.profiles.iter().find(|p|&p.id==id&&p.revision==*revision)?;
+        // Don't carry a previous model's limits into a changed connection or choice.
+        if self.settings_dirty(cx){return None;}
+        self.model_overviews.get(profile)
+    }
     fn render_connection(&self,compact:bool,cx:&mut Context<Self>)->Div{
         let args=div().flex().flex_col().min_w_0().gap_1().px_3().py_2()
             .children(self.form.args.iter().enumerate().map(|(i,field)|{
@@ -418,6 +589,7 @@ impl AgentWindow{
                         .on_click(cx.listener(move|this,_,_,cx|{let next=!this.form.roles.allows(role);this.form.roles.set(role,next);cx.notify();}))
                 })),compact))
                 .child(row("agent.settings.protocol",div().flex().child(status_chip("agent.settings.stdio")),compact))))
+            .children(self.current_model_overview(cx).and_then(|view|render_overview(view,compact)))
             .child(section("agent.settings.launch","plug",div().flex().flex_col()
                 .children(self.form.managed_pin.as_ref().map(|pin|div().flex().flex_col().gap_1().px_3().py_2()
                     .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} · {}",i18n::text("agent.catalog.managed"),approval_visible(&pin.version))))
@@ -467,7 +639,7 @@ impl AgentWindow{
     }
 
     fn render_capabilities(&self,compact:bool,cx:&mut Context<Self>)->Div{
-        let snapshot=self.current_probe().and_then(|p|p.capabilities.as_deref());
+        let snapshot=self.current_probe().filter(|p|p.phase==SessionPhase::Ready).and_then(|p|p.capabilities.as_deref());
         let mut body=div().flex().flex_col().min_w_0();
         let no_probe=snapshot.is_none();
         if let Some(view)=snapshot{
@@ -478,7 +650,6 @@ impl AgentWindow{
                 .child(row("agent.settings.load-capability",cap(view.load),compact))
                 .child(row("agent.settings.resume-capability",cap(view.resume),compact))
                 .child(row("agent.settings.auth-methods",muted(view.auth_method_count.to_string()),compact));
-            if let Some(model)=&view.current_model{body=body.child(row("agent.settings.model",muted(approval_visible(model)),compact));}
         }else{body=body.child(div().p_3().child(muted(i18n::text("agent.settings.probe-hint"))));}
         let mut defaults=div().flex().flex_col().min_w_0();
         let advertised=snapshot;
@@ -532,11 +703,12 @@ impl AgentWindow{
         if snapshot.is_none_or(|s|!s.options.iter().any(|o|o.research_control_allowed()))&&self.form.choices.is_empty(){defaults=defaults.child(div().p_3().child(muted(i18n::text(if no_probe{"agent.settings.probe-hint"}else{"agent.settings.options-none"}))));}
         if snapshot.is_some_and(|s|s.options.iter().any(|o|o.research_control_allowed()&&o.legacy.is_some())){defaults=defaults.child(div().p_3().child(muted(i18n::text("agent.settings.options-readonly"))));}
         div().flex().flex_col().gap_3().min_w_0()
+            .children(self.current_model_overview(cx).and_then(|view|render_overview(view,compact)))
+            .child(section("agent.settings.negotiated","plug",body))
+            .child(section("agent.settings.config-options","layout",defaults))
             .child(section("agent.budget.heading","layout",div().flex().flex_col()
                 .child(input_row("agent.budget.label",&self.form.context_budget,compact))
                 .child(div().px_3().py_1().child(muted(i18n::text("agent.budget.note"))))))
-            .child(section("agent.settings.negotiated","plug",body))
-            .child(section("agent.settings.config-options","layout",defaults))
     }
 
     fn render_tool_policy(&self,compact:bool,cx:&mut Context<Self>)->Div{
@@ -761,5 +933,36 @@ mod profile_viewport_tests{
         assert!(viewport.scroll(400.,10,1));
         assert_eq!(viewport.start,10);
         assert!(!viewport.scroll(24.,10,10));
+    }
+}
+
+#[cfg(test)]
+mod native_model_overview_tests{
+    use super::*;
+    #[test]
+    fn limits_require_positive_observed_values_and_explicit_sources(){
+        assert!(limit_display(None,Some(&ModelInformationSource::Acp)).is_none());
+        assert!(limit_display(Some(200_000),None).is_none());
+        assert!(limit_display(Some(0),Some(&ModelInformationSource::CatalogReference)).is_none());
+        let actual=limit_display(Some(200_000),Some(&ModelInformationSource::Acp)).unwrap();
+        let reference=limit_display(Some(200_000),Some(&ModelInformationSource::CatalogReference)).unwrap();
+        assert!(actual.starts_with("200.00k")&&reference.starts_with("200.00k"));
+        assert_ne!(actual,reference);
+        assert_eq!(model_count(1_000_000),"1.00M");
+        assert_eq!(model_count(1_000_000_000),"1.00B");
+    }
+    #[test]
+    fn only_exact_public_catalog_capabilities_are_presented(){
+        assert_eq!(catalog_capability_key("tool_calling"),Some("agent.model.tool-calling"));
+        assert_eq!(catalog_capability_key("image_input"),Some("agent.model.image-input"));
+        assert_eq!(catalog_capability_key("arbitrary_provider_field"),None);
+    }
+    #[test]
+    fn profile_has_no_model_or_limit_without_a_real_declared_model(){
+        let profile=AgentProfile::new("Example profile".into(),std::env::current_dir().unwrap().join("agent")).unwrap();
+        assert!(profile_option_display(&profile,None,"model").is_none());
+        assert!(profile_option_display(&profile,None,"thought_level").is_none());
+        let cache=NativeModelOverviewCache::default();
+        assert!(cache.get(&profile).is_none());
     }
 }
