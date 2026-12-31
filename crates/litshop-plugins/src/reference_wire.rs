@@ -98,7 +98,12 @@ pub struct ReferenceCommitReceipt {
     pub requires_fresh_scope: bool,
 }
 pub fn terminal_receipt(name: &str, args: &Value, value: &Value) -> Option<ReferenceCommitReceipt> {
-    let expected = match parse(name, args).ok()? {
+    let expected = if name==crate::acquisition_wire::COMMIT {
+        match crate::acquisition_wire::parse(name,args).ok()?{
+            crate::acquisition_wire::Invocation::Commit{generation,reference_id,..}=>(generation,Some(reference_id)),
+            _=>return None,
+        }
+    }else{match parse(name, args).ok()? {
         ReferenceInvocation::Link { generation, .. } => (generation, None),
         ReferenceInvocation::Replace {
             generation,
@@ -106,7 +111,7 @@ pub fn terminal_receipt(name: &str, args: &Value, value: &Value) -> Option<Refer
             ..
         } => (generation, Some(reference_id)),
         _ => return None,
-    };
+    }};
     let receipt: ReferenceCommitReceipt = serde_json::from_value(value.clone()).ok()?;
     if !receipt.committed
         || !receipt.terminal

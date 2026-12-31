@@ -9687,6 +9687,11 @@
     "compact": "范围",
     "full": "只为本次任务授予精确审查的原生工具。文献只读；工作区变更和检查点需单独授权。禁止 ACP 直接文件、终端和 MCP；临时工作目录不是操作系统沙箱。"
   },
+  "research.acquisition.search": {"compact": "检索缺失文献", "full": "检索缺失文献"},
+  "research.acquisition.stage": {"compact": "暂存 PDF", "full": "暂存公开 PDF"},
+  "research.acquisition.commit": {"compact": "重关联", "full": "导入并重关联文献"},
+  "research.acquisition.committed":{"compact":"文献已导入并重关联","full":"文献已导入并重关联"},
+  "research.acquisition.action": {"compact": "文献获取", "full": "确认文献获取操作"},
   "research.public.scope": {
     "full": "公共检索",
     "compact": "检索"

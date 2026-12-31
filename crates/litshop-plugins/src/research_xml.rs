@@ -38,6 +38,7 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "list_workspace", "read_workspace_file", "create_workspace_directory",
     "write_workspace_file", "delete_workspace_file", "list_workspace_transactions", "verify_workspace_artifact",
     "restore_workspace_file", "search_public_literature",
+    "search_missing_reference","stage_reference_pdf","commit_reference_acquisition",
     "call_reviewed_mcp_tool","read_reviewed_mcp_resource",
     "list_selected_browser_page","read_selected_browser_page","find_selected_browser_identifiers","list_selected_browser_links","request_selected_browser_navigation",
     "get_citation_metadata","export_bibliography",
@@ -226,7 +227,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "list_selected_browser_page"|"list_selected_browser_links"|"find_selected_browser_identifiers"=>&[],
         "read_selected_browser_page"=>&["offset","max_bytes"],
         "request_selected_browser_navigation"=>&["link_id"],
-        _=>crate::lifecycle_wire::allowed_keys(name).or_else(||crate::reference_wire::allowed_keys(name)).or_else(||crate::todo_wire::allowed_keys(name)).or_else(||crate::workspace_wire::allowed_keys(name)).context("unsupported XML tool")?,
+        _=>crate::lifecycle_wire::allowed_keys(name).or_else(||crate::acquisition_wire::allowed_keys(name)).or_else(||crate::reference_wire::allowed_keys(name)).or_else(||crate::todo_wire::allowed_keys(name)).or_else(||crate::workspace_wire::allowed_keys(name)).context("unsupported XML tool")?,
     };
     ensure!(obj.keys().all(|key|allowed_keys.contains(&key.as_str())), "unknown XML tool argument property");
     if name=="load" {ensure!(obj.len()==1 && obj["name"].as_str().is_some_and(|n|!n.is_empty() && n.len()<=192 && n.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'/'|b'_'|b'-'|b'.'|b':'))),"invalid capability name");}
@@ -257,6 +258,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     if crate::public_search_wire::is_public_search_tool(name) {
         crate::public_search_wire::validate(&arguments)?;
     }
+    if crate::acquisition_wire::is_tool(name){crate::acquisition_wire::parse(name,&arguments)?;}
     if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,&arguments)?;}
     if crate::todo_wire::is_todo_tool(name){crate::todo_wire::parse(name,&arguments)?;}
     if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,&arguments)?;}

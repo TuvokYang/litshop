@@ -9687,6 +9687,11 @@
     "compact": "Scope",
     "full": "Only these exact reviewed native tools are granted for one attempt. Literature is read-only; workspace mutations and checkpoints require separate approval. Direct ACP filesystem, terminal and MCP are disabled. Temporary working directory is not an OS sandbox."
   },
+  "research.acquisition.search": {"compact": "Find missing", "full": "Find missing reference"},
+  "research.acquisition.stage": {"compact": "Stage PDF", "full": "Stage public PDF"},
+  "research.acquisition.commit": {"compact": "Reconnect", "full": "Publish and reconnect reference"},
+  "research.acquisition.committed":{"compact":"Reference acquired and reconnected","full":"Reference acquired and reconnected"},
+  "research.acquisition.action": {"compact": "Acquisition", "full": "Review reference acquisition"},
   "research.public.scope": {
     "full": "Public literature search",
     "compact": "Public"

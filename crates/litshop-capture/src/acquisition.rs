@@ -409,6 +409,7 @@ fn final_duplicate_check(
     library: &Library,
     keys: &BTreeSet<Key>,
     cancel: &AtomicBool,
+    pdf_sha256: Option<&str>,
 ) -> Result<()> {
     // Do not rely on a disposable SQLite projection to establish absence.
     let ids = library.list_authoritative_unit_ids_for_recovery()?;
@@ -419,8 +420,9 @@ fn final_duplicate_check(
     for id in ids {
         check_cancel(cancel)?;
         let unit = library.load(&id)?;
-        if !keys.is_disjoint(&metadata_keys(&unit.metadata)) {
-            bail!("matching literature identity already exists (including deleted units); no new unit created");
+        if !keys.is_disjoint(&metadata_keys(&unit.metadata))
+            || pdf_sha256.is_some_and(|sha|unit.attachments.iter().any(|a|a.sha256==sha)) {
+            bail!("matching literature identity or PDF digest already exists (including deleted units); no new unit created");
         }
     }
     Ok(())
@@ -851,10 +853,18 @@ impl AcquisitionFinalReview {
         approved: bool,
         cancel: &AtomicBool,
     ) -> Result<AcquisitionReceipt> {
+        self.publish_guarded(library,approved,cancel,&||true)
+    }
+    /// Shared sole-writer authority additionally checks its exact operation
+    /// fence right at the library publication, not only a polled cancel flag.
+    pub fn publish_guarded(
+        self,library:&mut Library,approved:bool,cancel:&AtomicBool,authority:&dyn Fn()->bool
+    )->Result<AcquisitionReceipt>{
         check_review(approved, self.deadline, cancel)?;
+        ensure!(authority(),"acquisition authority changed");
         self.binding.verify(library.root())?;
         verify_target(&library.organization()?, &self.target)?;
-        final_duplicate_check(library, &self.keys, cancel)?;
+        final_duplicate_check(library, &self.keys, cancel,self.preview.pdf.as_ref().map(|p|p.sha256.as_str()))?;
         let mut stage = library.begin_import_unit(&self.preview.record.title)?;
         let unit_id = stage.id().to_owned();
         if let Some(pdf) = self.staged_pdf.as_ref() {
@@ -891,7 +901,7 @@ impl AcquisitionFinalReview {
         }
         self.binding.verify(library.root())?;
         verify_target(&library.organization()?, &self.target)?;
-        let guard = || current(cancel) && Instant::now() < self.deadline;
+        let guard = || current(cancel) && Instant::now() < self.deadline && authority();
         // The sole destination writer guarantees no competing acquisition or
         // organization mutation during this operation. The core checks the
         // guard at the authority rename; after commit starts never claim a
@@ -1067,6 +1077,14 @@ mod tests {
             b"%PDF-1.4\nmodified\n%%EOF\n",
         )?;
         assert!(tampered.publish(&mut lib, true, &cancel).is_err());
+        let denied = prepare()?.stage_with(true,&cancel,|url,_,c|stream_pdf(PDF,None,url,c))?;
+        assert!(denied.publish_guarded(&mut lib,true,&cancel,&||false).is_err());
+        assert!(lib.list_authoritative_unit_ids_for_recovery()?.is_empty());
+        // Gate may change after entry, at the actual authoritative rename.
+        let stale = prepare()?.stage_with(true,&cancel,|url,_,c|stream_pdf(PDF,None,url,c))?;
+        let calls=std::sync::atomic::AtomicUsize::new(0);
+        assert!(stale.publish_guarded(&mut lib,true,&cancel,&||calls.fetch_add(1,Ordering::SeqCst)==0).is_err());
+        assert!(lib.list_authoritative_unit_ids_for_recovery()?.is_empty());
         let staged = prepare()?.stage_with(true, &cancel, |url, _, c| {
             stream_pdf(PDF, Some(PDF.len() as u64), url, c)
         })?;
@@ -1083,6 +1101,14 @@ mod tests {
         );
         let info: Value = serde_json::from_str(&m.metadata.extra[SOURCE_PDF])?;
         assert_eq!(info["sha256"], digest(PDF));
+        // The same PDF under a different provider ID is not a new literature
+        // unit. Final authoritative writer checks attachment digest too.
+        let mut lib=lib;
+        let other=std::str::from_utf8(ARXIV_FIXTURE)?.replace("2401.01234v2","2401.01235v2");
+        let another=parse_search_fixture(&LiteratureQuery::new(SearchProvider::Arxiv,"fixture",1)?,other.as_bytes())?.hits.remove(0);
+        let review=AcquisitionReview::prepare_unclassified(&LibraryReader::open(lib.root())?,another,lib.organization()?.revision,AcquisitionMode::PublicPdf)?;
+        let same=review.stage_with(true,&cancel,|url,_,c|stream_pdf(PDF,None,url,c))?;
+        assert!(same.publish(&mut lib,true,&cancel).is_err());
         assert_eq!(lib.list()?.len(), 1);
         Ok(())
     }

@@ -41,6 +41,7 @@ pub(super) struct SessionReview{
     workspace:Option<StudyWorkspaceToolReview>,
     todo:Option<StudyTodoReview>,
     references:Option<StudyReferenceReview>,
+    acquisition:Option<(litshop_research::study_acquisition::AcquisitionReview,String)>,
     public:Option<litshop_research::public_search::PublicSearchReview>,
     mcp:Option<litshop_research::outbound_mcp::OutboundMcpReview>,
     browser:Option<litshop_research::browser_tools::BrowserToolReview>,
@@ -53,11 +54,12 @@ impl SessionReview{
         let mut defs=self.literature.as_ref().map(ResearchGrantReview::tool_definitions).unwrap_or_default();
         if let Some(project)=&self.project {defs.extend_from_slice(project.tool_definitions());}
         if let Some(workspace)=&self.workspace {defs.extend_from_slice(workspace.tool_definitions());}
-        if let Some(todo)=&self.todo {defs.extend_from_slice(todo.tool_definitions());}
-        if let Some(references)=&self.references{defs.extend_from_slice(references.tool_definitions());}
         if self.public.is_some(){defs.push(litshop_research::public_search::definition());}
         if let Some(g)=&self.mcp{defs.extend_from_slice(g.tool_definitions());}
         if let Some(g)=&self.browser{defs.extend_from_slice(g.tool_definitions());}
+        if let Some(todo)=&self.todo {defs.extend_from_slice(todo.tool_definitions());}
+        if let Some(references)=&self.references{defs.extend_from_slice(references.tool_definitions());}
+        if let Some((review,_))=&self.acquisition{defs.extend(review.tool_definitions());}
         if let Some(s)=&self.ptc {defs.extend(s.definitions().cloned());}
         defs
     }
@@ -85,8 +87,17 @@ impl SessionReview{
             "tools":g.tool_names()
         }))
     }
-    pub(super) fn public_provider(&self)->Option<litshop_capture::literature_search::SearchProvider>{self.public.as_ref().map(|p|p.provider())}
-    pub(super) fn owner_public(&self)->Option<Value>{self.public.as_ref().map(|p|json!({"provider":p.provider().label(),"endpoint":p.endpoint(),"network_route":p.route_summary(),"max_calls":p.max_calls(),"per_query_confirmation":true,"lease_minutes":30,"query_limit":512,"result_limit":10}))}
+    pub(super) fn public_provider(&self)->Option<litshop_capture::literature_search::SearchProvider>{self.public.as_ref().map(|p|p.provider()).or_else(||self.acquisition.as_ref().map(|(g,_)|g.provider()))}
+    pub(super) fn owner_public(&self)->Option<Value>{
+        let mut value=if let Some(p)=&self.public{
+            json!({"provider":p.provider().label(),"endpoint":p.endpoint(),"network_route":p.route_summary(),"max_calls":p.max_calls(),"per_query_confirmation":true,"lease_minutes":30,"query_limit":512,"result_limit":10})
+        }else if let Some((g,_))=&self.acquisition{
+            json!({"provider":g.provider().label(),"endpoint":g.provider().endpoint(),"network_route":g.route_summary(),"missing_reference_queries_only":true})
+        }else{return None};
+        if let Some((g,_))=&self.acquisition{value["missing_reference_recovery"]=json!({"provider":g.provider().label(),"route":g.route_summary(),"public_pdf_provider":g.tool_names().iter().any(|n|n==litshop_plugins::acquisition_wire::STAGE).then_some("arXiv"),"other_sources":"manual browser capture","explicit_public_pdf_review":g.tool_names().iter().any(|n|n==litshop_plugins::acquisition_wire::STAGE),"explicit_library_commit":g.tool_names().iter().any(|n|n==litshop_plugins::acquisition_wire::COMMIT),"tools":g.tool_names()});}
+        Some(value)
+    }
+    pub(super) fn has_acquisition(&self)->bool{self.acquisition.is_some()}
     pub(super) fn has_mcp(&self)->bool{self.mcp.is_some()}
     pub(super) fn owner_mcp(&self)->Option<Value>{self.mcp.as_ref().map(|g|g.owner_scope().clone())}
     pub(super) fn has_browser(&self)->bool{self.browser.is_some()}
@@ -116,6 +127,9 @@ impl SessionReview{
         self.approve_with_reference_reviewers(host,reviewer,public_reviewer,mcp_reviewer,browser_reviewer,todo_reviewer,None,None)
     }
     pub(super) fn approve_with_reference_reviewers(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>,public_reviewer:Option<workspace_review_ui::PublicReviewer>,mcp_reviewer:Option<workspace_review_ui::McpReviewer>,browser_reviewer:Option<browser_review::BrowserReviewer>,todo_reviewer:Option<workspace_review_ui::ExternalReviewer>,reference_reviewer:Option<workspace_review_ui::ExternalReviewer>,commit_observer:Option<mpsc::Sender<StudyReferenceCommitNotice>>)->Result<ResearchSessionLease>{
+        self.approve_with_acquisition_reviewers(host,reviewer,public_reviewer,mcp_reviewer,browser_reviewer,todo_reviewer,reference_reviewer,commit_observer,None)
+    }
+    pub(super) fn approve_with_acquisition_reviewers(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>,public_reviewer:Option<workspace_review_ui::PublicReviewer>,mcp_reviewer:Option<workspace_review_ui::McpReviewer>,browser_reviewer:Option<browser_review::BrowserReviewer>,todo_reviewer:Option<workspace_review_ui::ExternalReviewer>,reference_reviewer:Option<workspace_review_ui::ExternalReviewer>,commit_observer:Option<mpsc::Sender<StudyReferenceCommitNotice>>,acquisition_reviewer:Option<workspace_review_ui::ExternalReviewer>)->Result<ResearchSessionLease>{
 
 
         // Consume each exact review before constructing one dispatch
@@ -136,13 +150,41 @@ impl SessionReview{
             anyhow::ensure!(!writes||todo_reviewer.is_some(),"TODO write review unavailable");
             g.approve(true,move|r|match &todo_reviewer{Some(callback)=>callback(r.session_label(),r.payload().clone(),r.deadline()),None=>Ok(false)})
         }).transpose()?;
+        let acquisition=self.acquisition.map(|(review,label)|{
+            let callback=acquisition_reviewer.context("Acquisition review unavailable")?;
+            let writer=host.filter(|host|host.can_commit_acquisition()).cloned();
+            if review.tool_names().iter().any(|n|n==litshop_plugins::acquisition_wire::COMMIT){anyhow::ensure!(writer.is_some(),"Acquisition writer unavailable");}
+            let project_id=self.binding.as_ref().context("Acquisition project unavailable")?.id.clone();
+            let notice=commit_observer.as_ref().context("Acquisition commit observer unavailable")?.clone();
+            let review_label=label.clone();
+            review.approve(true,move|tool,payload,deadline|{
+                if !litshop_plugins::acquisition_wire::is_tool(tool){return Ok(false)}
+                callback(&review_label,payload,deadline)
+            },move|request|{
+                let project_id=project_id.clone();let label=label.clone();let notice=notice.clone();
+                writer.as_ref().context("Acquisition publication unavailable")?.commit_acquisition(request,move|value|{
+                    if let Ok(receipt)=serde_json::from_value::<litshop_plugins::reference_wire::ReferenceCommitReceipt>(value.clone()){
+                        if receipt.committed&&receipt.terminal&&receipt.requires_fresh_scope{
+                            let _=notice.send(StudyReferenceCommitNotice{session_label:label.clone(),project_id:project_id.clone(),operation:litshop_plugins::acquisition_wire::COMMIT.into(),receipt});
+                        }
+                    }
+                })
+            })
+        }).transpose()?;
         let references=self.references.map(|g|{
             let writes=g.tool_names().iter().any(|n|litshop_plugins::agent_profiles::REFERENCE_WRITE_TOOLS.contains(&n.as_str()));
             anyhow::ensure!(!writes||(reference_reviewer.is_some()&&commit_observer.is_some()),"Reference write review unavailable");
             g.approve(true,move|r|match &reference_reviewer{Some(callback)=>callback(r.session_label(),r.payload().clone(),r.deadline()),None=>Ok(false)},
                 move|notice|{if let Some(tx)=&commit_observer{let _=tx.send(notice);}})
         }).transpose()?;
-        let session=ResearchSessionLease::with_references(literature,project,workspace,public,mcp,browser,todo,references)?;
+        let session=if let Some(a)=acquisition{
+            if project.as_ref().is_some_and(|p|p.tool_names().is_empty())&&literature.is_none()&&workspace.is_none()
+                &&public.is_none()&&mcp.is_none()&&browser.is_none()&&todo.is_none()&&references.is_none(){
+                ResearchSessionLease::acquisition_only(project.context("Missing project")?,a)?
+            }else{
+                ResearchSessionLease::with_references(literature,project,workspace,public,mcp,browser,todo,references)?.with_acquisition(a)?
+            }
+        }else{ResearchSessionLease::with_references(literature,project,workspace,public,mcp,browser,todo,references)?};
         if let Some(pins)=self.ptc{session.with_ptc_tools(pins)}else{Ok(session)}
     }
 }
@@ -225,10 +267,16 @@ impl GrantPreparation {
         let scope=self.binding.scope;
         let context=&self.binding.context;
         let label=format!("Research {}",self.binding.local_id);
-        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),public_context:self.binding.public_context.clone(),mcp_selections:self.binding.mcp_selections.clone(),mcp_context:self.binding.mcp_context.clone(),browser_share:self.binding.browser_share.clone(),browser_context:self.binding.browser_context.clone(),ptc:None,literature:None,project:None,workspace:None,todo:None,references:None,public:None,mcp:None,browser:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
+        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),public_context:self.binding.public_context.clone(),mcp_selections:self.binding.mcp_selections.clone(),mcp_context:self.binding.mcp_context.clone(),browser_share:self.binding.browser_share.clone(),browser_context:self.binding.browser_context.clone(),ptc:None,literature:None,project:None,workspace:None,todo:None,references:None,acquisition:None,public:None,mcp:None,browser:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
         if let Some(provider)=self.binding.public_search{
-            anyhow::ensure!(profile.allows_research(mode.write(),mode.xml(),false)&&profile.tool_ceiling().contains(litshop_research::public_search::TOOL_NAME),i18n::text("agent.settings.policy-denied"));
-            combined.public=Some(litshop_research::public_search::PublicSearchReview::prepare(provider,&label)?);
+            anyhow::ensure!(profile.allows_research(mode.write(),mode.xml(),false),i18n::text("agent.settings.policy-denied"));
+            let ceiling=profile.tool_ceiling();
+            if ceiling.contains(litshop_research::public_search::TOOL_NAME){
+                combined.public=Some(litshop_research::public_search::PublicSearchReview::prepare(provider,&label)?);
+            }else{
+                anyhow::ensure!(interactive_ptc&&mode.write()&&self.binding.project.is_some()&&ceiling.contains(litshop_plugins::acquisition_wire::SEARCH),
+                    i18n::text("agent.settings.policy-denied"));
+            }
         }
         if !self.binding.mcp_selections.is_empty(){
             use litshop_research::outbound_mcp::{CALL_TOOL,READ_RESOURCE,OutboundMcpReview};
@@ -250,13 +298,37 @@ impl GrantPreparation {
                 else{StudyToolReview::prepare(&project,&label,&names)?};
             anyhow::ensure!(review.snapshot()==snapshot,i18n::text("research.project.stale"));
             anyhow::ensure!(scope!=ResearchScopeChoice::PublicOnly&&scope!=ResearchScopeChoice::ExternalOnly,i18n::text("research.public.required"));
+            // Only a selected, actually available provider and explicit
+            // profile ceiling can advertise acquisition. Outside arXiv the
+            // session obtains metadata search only, never download/commit.
+            if interactive_ptc && mode.write()
+                && let Some(provider)=self.binding.public_search
+                && snapshot.references.iter().any(|r|r.current().is_some_and(|x|matches!(x.status,ReferenceStatus::Missing|ReferenceStatus::Detached)))
+            {
+                use litshop_plugins::acquisition_wire::{SEARCH,STAGE,COMMIT};
+                let ceiling=profile.tool_ceiling();let mut selected=BTreeSet::new();
+                if ceiling.contains(SEARCH){
+                    selected.insert(SEARCH.to_owned());
+                    if provider==litshop_capture::literature_search::SearchProvider::Arxiv
+                        &&ceiling.contains(STAGE)&&ceiling.contains(COMMIT)&&self.host.as_ref().is_some_and(ResearchHost::can_commit_acquisition){
+                        selected.insert(STAGE.to_owned());selected.insert(COMMIT.to_owned());
+                    }
+                    combined.acquisition=Some((litshop_research::study_acquisition::AcquisitionReview::prepare(&project,snapshot,provider,&label)?.restrict(&selected)?,label.clone()));
+                }
+            }
             if scope!=ResearchScopeChoice::ProjectOnly{
                 let literature_names=allowed_literature_tools(profile,mode,false)?;
                 if !literature_names.is_empty(){
                     let ids=attached_ids(review.snapshot());
-                    anyhow::ensure!(!ids.is_empty(),i18n::text("research.project.no-active"));
-                    let host=self.host.as_ref().context(i18n::text("research.service-required"))?;
-                    combined.literature=Some(host.prepare_project_intersection(mode.write(),&label,scope.request(context)?,&ids,&literature_names)?);
+                    if ids.is_empty(){
+                        // A missing-only project has no attached literature
+                        // grant. Recovery is still available, separately
+                        // reviewed and visible in this exact launch catalog.
+                        anyhow::ensure!(combined.acquisition.is_some(),i18n::text("research.project.no-active"));
+                    }else{
+                        let host=self.host.as_ref().context(i18n::text("research.service-required"))?;
+                        combined.literature=Some(host.prepare_project_intersection(mode.write(),&label,scope.request(context)?,&ids,&literature_names)?);
+                    }
                 }
             }
             if self.binding.workspace{
@@ -286,7 +358,7 @@ impl GrantPreparation {
             let reference_names=litshop_research::study_reference_tools::study_reference_tool_registry().iter()
                 .filter(|d|(!d.requires_write||mode.write())&&profile.tool_ceiling().contains(d.name)&&(!mode.xml()||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(&d.name)))
                 .map(|d|d.name.to_owned()).collect::<BTreeSet<_>>();
-            if !reference_names.is_empty(){
+            if !reference_names.is_empty()&&!(combined.acquisition.is_some()&&context.selected_ids.is_empty()){
                 // Explicit owner-selected library candidates are independent
                 // of the project-intersected attached-literature grant.
                 let candidates=StudyReferenceReview::prepare(&project,&label,&context.selected_ids,&reference_names)?;
@@ -309,6 +381,7 @@ impl GrantPreparation {
                 combined.literature=Some(host.prepare_restricted(mode.write(),&label,scope.request(context)?,&names)?);
             }
         }
+        if self.binding.public_search.is_some(){anyhow::ensure!(combined.public_provider()==self.binding.public_search,i18n::text("agent.settings.policy-denied"));}
         anyhow::ensure!(!combined.definitions().is_empty(),i18n::text("agent.settings.tool-empty"));
         // Reject excessively large disclosures before the foreground begins
         // constructing a native review. Keep the exact document cached.

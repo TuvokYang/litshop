@@ -10,7 +10,7 @@ const MAX_DOCUMENT_ROWS:usize=32768;
 const REVIEW_COLUMNS:usize=70;
 
 pub(super) struct PendingWrite {
-    request: litshop_research::ResearchWriteRequest,
+    request: litshop_research::NativeWriteRequest,
     reply: mpsc::SyncSender<Result<serde_json::Value>>,
     deadline: Instant,
     token: Arc<()>,
@@ -217,7 +217,7 @@ impl Workbench {
             return None;
         }
         let (tx, rx) = mpsc::sync_channel::<PendingWrite>(MAX_PENDING);
-        let host = match litshop_research::ResearchHost::new(self.root.clone(), move |request| {
+        let host = match litshop_research::ResearchHost::new_with_native_writes(self.root.clone(), move |request| {
             let (reply, response) = mpsc::sync_channel(1);
             let live=Arc::new(AtomicBool::new(true));
             let document=Arc::new(ReviewDocument::prepare(request.review()).map_err(|_|litshop_plugins::acp::native_research_denied())?);

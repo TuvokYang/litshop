@@ -1075,8 +1075,9 @@ impl AgentWindow{
             let browser=grant.has_browser().then(||{let callback=self.workspace_reviews.external_reviewer_for_session(&label,"research.browser.action"); browser_review::reviewer(callback)});
             let todo=grant.has_todo().then(||self.workspace_reviews.external_reviewer_for_session(&label,"research.todo.action"));
             let references=grant.has_references().then(||self.workspace_reviews.external_reviewer_for_session(&label,"research.references.action"));
-            let commit_observer=grant.has_references().then(||self.reference_commit_tx.clone());
-            let lease=match grant.approve_with_reference_reviewers(self.research_control.as_ref(),workspace,public,mcp,browser,todo,references,commit_observer){
+            let acquisition=grant.has_acquisition().then(||self.workspace_reviews.external_reviewer_for_session(&label,"research.acquisition.action"));
+            let commit_observer=(grant.has_references()||grant.has_acquisition()).then(||self.reference_commit_tx.clone());
+            let lease=match grant.approve_with_acquisition_reviewers(self.research_control.as_ref(),workspace,public,mcp,browser,todo,references,commit_observer,acquisition){
                 Ok(lease)=>lease,Err(error)=>{self.workspace_reviews.deny_session(&label);return Err(error);}
             };
             let lease=if let Some(read_review)=read_review{
@@ -1382,7 +1383,8 @@ impl AgentWindow{
                 }
             }
             self.reference_refresh_pending=Some(notice.project_id);
-            self.settings_notice=Some(format!("{} · {} · {}",i18n::text("research.references.committed"),notice.receipt.reference_id,notice.receipt.generation));
+            self.settings_notice=Some(if notice.operation==litshop_plugins::acquisition_wire::COMMIT{i18n::text("research.acquisition.committed").into()}
+                else{format!("{} · {} · {}",i18n::text("research.references.committed"),notice.receipt.reference_id,notice.receipt.generation)});
             changed=true;
         }
         if let Some(project)=self.reference_refresh_pending.as_ref().filter(|_|!self.project_ui.busy()){
