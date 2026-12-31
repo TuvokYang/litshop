@@ -589,6 +589,7 @@ impl SchedulerUi {
                         )?;
                         self.grant_review = Some(grant);
                     }
+                    review=self.runner.as_ref().context("Study unavailable")?.review_pending_handoffs(review)?;
                     self.review = Some(review);
                     self.review_token = Some(Arc::new(()));
                     Ok(())
