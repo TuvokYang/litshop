@@ -706,6 +706,42 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn archive_create_base(path:&Path,library:&Path)->Result<PathBuf>{create_base(path,library)}
+
+/// Ordinary chats do not instantiate a research project or scheduling
+/// state. Reuse the same private directory construction and physical
+/// separation checks for their independent storage.
+pub(crate) fn create_independent_chat_workspace(base:&Path,id:&str,library:&Path)->Result<(PathBuf,String)>{
+    check_uuid(id)?;
+    let base=create_base(base,library)?;
+    let root=base.join(id);
+    validate_disjoint(&root,library)?;
+    // Never adopt a pre-existing directory (including an interrupted create).
+    private_dir(&root)?;
+    sync_directory(&base)?;
+    let workspace=root.join("workspace");
+    private_dir(&workspace)?;
+    private_dir(&workspace.join("tmp"))?;
+    sync_directory(&workspace)?;
+    sync_directory(&root)?;
+    let identity=independent_chat_workspace_identity(&workspace,id)?;
+    validate_disjoint(&workspace,library)?;
+    Ok((workspace,identity))
+}
+
+/// Handle-backed identity, not a path-string comparison. Persist both the
+/// conversation container and workspace identity so replacement does not
+/// silently rebind a resumed conversation to different local files.
+pub(crate) fn independent_chat_workspace_identity(workspace:&Path,id:&str)->Result<String>{
+    check_uuid(id)?;
+    let parent=workspace.parent().context("missing chat directory")?;
+    ensure!(workspace.file_name().and_then(|s|s.to_str())==Some("workspace")
+        &&parent.file_name().and_then(|s|s.to_str())==Some(id),"invalid independent chat workspace");
+    directory_chain(workspace,false)?;
+    let Identity(a,b)=path_identity(parent,true)?;
+    let Identity(c,d)=path_identity(workspace,true)?;
+    Ok(format!("{a:016x}:{b:016x}:{c:016x}:{d:016x}"))
+}
+
 fn create_base(path: &Path, library: &Path) -> Result<PathBuf> {
     validate_disjoint(path, library)?;
     let mut prefix = PathBuf::new();

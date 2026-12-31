@@ -221,6 +221,15 @@ fn listed_target(value:&Value,args:&Value)->Result<()>{
 /// Reject rather than redact a malformed result so no misleading/replayable
 /// receipt is constructed after a possibly successful mutation.
 pub(crate) fn validate_result(name:&str,args:&Value,value:&Value)->Result<()>{
+    validate_result_scoped(name,args,value,None)
+}
+/// Independent workspace identity comes only from the host's launch binding,
+/// never from the model's request or the returned JSON. Existing low-level
+/// mutation receipts retain their historical project_id field (owner UUID).
+pub(crate) fn validate_independent_result(name:&str,args:&Value,value:&Value,chat_id:&str)->Result<()>{
+    validate_result_scoped(name,args,value,Some(chat_id))
+}
+fn validate_result_scoped(name:&str,args:&Value,value:&Value,chat:Option<&str>)->Result<()>{
     let extra:&[&str]=match name{
         "list_workspace"=>&["entries","truncated","skipped_unsafe","next_after"],
         "read_workspace_file"=>&["path","offset","total_bytes","sha256","encoding","data","next_offset"],
@@ -232,11 +241,19 @@ pub(crate) fn validate_result(name:&str,args:&Value,value:&Value)->Result<()>{
         "write_workspace_file"|"create_workspace_directory"|"delete_workspace_file"|"restore_workspace_file"=>&["receipt","committed"],
         _=>bail!("unknown workspace result"),
     };
-    let mut fields=vec!["project_id","generation","source","data_is_untrusted"];
+    let mut fields=if chat.is_some(){vec!["chat_id","source","data_is_untrusted"]}
+        else{vec!["project_id","generation","source","data_is_untrusted"]};
     fields.extend_from_slice(extra);closed_object(value,&fields)?;
-    ensure!(value["source"]=="reviewed_study_workspace"&&value["data_is_untrusted"]==true
-        &&value["generation"].as_u64().is_some_and(|g|g>0),"invalid workspace result scope");
-    canonical_uuid(&value["project_id"])?;
+    let identity=if let Some(chat_id)=chat{
+        ensure!(value["source"]=="reviewed_chat_workspace"&&value["data_is_untrusted"]==true
+            &&value["chat_id"]==chat_id,"invalid independent workspace result scope");
+        &value["chat_id"]
+    }else{
+        ensure!(value["source"]=="reviewed_study_workspace"&&value["data_is_untrusted"]==true
+            &&value["generation"].as_u64().is_some_and(|g|g>0),"invalid workspace result scope");
+        &value["project_id"]
+    };
+    canonical_uuid(identity)?;
     match name{
         "list_workspace"=>{
             let entries=value["entries"].as_array().context("invalid workspace entries")?;
@@ -278,14 +295,14 @@ pub(crate) fn validate_result(name:&str,args:&Value,value:&Value)->Result<()>{
             ensure!(entries.len()<=MAX_PAGE as usize,"workspace result page exceeds bound");
             for entry in entries{
                 closed_object(entry,&["receipt","committed","retained_content"])?;
-                receipt(&entry["receipt"],&value["project_id"])?;
+                receipt(&entry["receipt"],identity)?;
                 boolean(&entry["committed"])?;boolean(&entry["retained_content"])?;
             }
             boolean(&value["truncated"])?;uint(&value["skipped_invalid"])?;
             nullable(&value["next_after"],canonical_uuid)?;
         }
         _=>{
-            receipt(&value["receipt"],&value["project_id"])?;
+            receipt(&value["receipt"],identity)?;
             exact_target(&value["receipt"]["target"],args)?;
             ensure!(value["committed"]==true,"invalid workspace commit metadata");
             let kinds:&[&str]=match name{"write_workspace_file"=>&["create","replace"],
@@ -306,6 +323,22 @@ mod tests{
     fn scoped(mut value:Value)->Value{
         value["project_id"]=json!(PROJECT);value["generation"]=json!(1);
         value["source"]=json!("reviewed_study_workspace");value["data_is_untrusted"]=json!(true);value
+    }
+    #[test]
+    fn independent_workspace_wire_cannot_impersonate_study_or_other_chat(){
+        let args=json!({"path":"notes.txt","encoding":"utf8"});
+        let mut independent=json!({"chat_id":PROJECT,"source":"reviewed_chat_workspace","data_is_untrusted":true,
+            "path":"notes.txt","offset":0,"total_bytes":1,"sha256":"a".repeat(64),"encoding":"utf8","data":"x","next_offset":null});
+        assert!(validate_independent_result("read_workspace_file",&args,&independent,PROJECT).is_ok());
+        assert!(validate_result("read_workspace_file",&args,&independent).is_err());
+        assert!(validate_independent_result("read_workspace_file",&args,&independent,RECEIPT).is_err());
+        independent["project_id"]=json!(PROJECT);
+        assert!(validate_independent_result("read_workspace_file",&args,&independent,PROJECT).is_err());
+        let mut write=json!({"chat_id":PROJECT,"source":"reviewed_chat_workspace","data_is_untrusted":true,
+            "receipt":{"project_id":PROJECT,"id":RECEIPT,"kind":"create","target":"notes.txt","before_sha256":null,"after_sha256":"a".repeat(64),"restore_of":null,"source_was_pending":false},"committed":true});
+        assert!(validate_independent_result("write_workspace_file",&json!({"path":"notes.txt"}),&write,PROJECT).is_ok());
+        write["receipt"]["project_id"]=json!(RECEIPT);
+        assert!(validate_independent_result("write_workspace_file",&json!({"path":"notes.txt"}),&write,PROJECT).is_err());
     }
     #[test]
     fn temporary_candidate_wire_enforces_exact_tmp_relative_path_and_no_cleanup_claim(){

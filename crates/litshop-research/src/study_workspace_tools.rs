@@ -3,6 +3,10 @@
 //! selection and root selection are owner-reviewed; each mutation additionally
 //! needs a fresh explicit approval of its immutable low-level preview.
 //! No MCP, directory handle/host path disclosure, or program execution.
+#[path="independent_workspace_tools.rs"]
+mod independent;
+pub use independent::{IndependentWorkspaceToolReview,IndependentWorkspaceToolLease};
+
 use crate::{
     study_project::{StudyProject, StudySnapshot},
     study_workspace::{
@@ -441,6 +445,7 @@ pub struct StudyWorkspaceToolReview {
     selection: Selection,
     label: String,
     deadline: Instant,
+    #[cfg(test)] snapshot_test_root:Option<PathBuf>,
 }
 impl StudyWorkspaceToolReview {
     pub fn prepare(
@@ -473,6 +478,7 @@ impl StudyWorkspaceToolReview {
             selection,
             label: session_label.into(),
             deadline: Instant::now() + REVIEW_LIFETIME,
+            #[cfg(test)] snapshot_test_root:None,
         })
     }
     pub fn snapshot(&self) -> &StudySnapshot {
@@ -515,11 +521,12 @@ impl StudyWorkspaceToolReview {
             selection,
             label,
             deadline,
+            #[cfg(test)] snapshot_test_root,
         } = self;
         let root = root_review.path().to_owned();
         let lease = project.with_reviewed_snapshot(&snapshot, || {
             ensure!(Instant::now() < deadline, "workspace review expired");
-            root_review.approve(true, selection.rights)
+            root_review.approve(true, crate::workspace_snapshot_runtime::grant_capture_rights(selection.rights))
         })?;
         ensure!(Instant::now() < deadline, "workspace review expired");
         let result = StudyWorkspaceToolLease {
@@ -532,7 +539,9 @@ impl StudyWorkspaceToolReview {
             deadline: Instant::now() + LEASE_LIFETIME,
             callback: Box::new(callback),
             environment_writer:Default::default(),read_reviewer:None,
+            snapshot_guard:Default::default(),
             gate: Mutex::new(()),
+            #[cfg(test)] snapshot_test_root,
         };
         ensure!(result.is_live(), "workspace review no longer current");
         Ok(result)
@@ -592,6 +601,7 @@ impl WorkspaceMutationReview {
 
 pub struct StudyWorkspaceToolLease {
     environment_writer:std::sync::OnceLock<Uuid>,
+    snapshot_guard:std::sync::OnceLock<litshop_plugins::execution_result_guard::ResultGuard>,
     project: StudyProject,
     snapshot: StudySnapshot,
     root: PathBuf,
@@ -605,6 +615,7 @@ pub struct StudyWorkspaceToolLease {
     // and revoke never take this gate. No lock used by revoke is held across
     // the external callback.
     gate: Mutex<()>,
+    #[cfg(test)] snapshot_test_root:Option<PathBuf>,
 }
 enum Mutation {
     CreateDirectory(DirectoryReview),
@@ -637,6 +648,10 @@ impl Mutation {
     }
 }
 impl StudyWorkspaceToolLease {
+    pub(crate) fn bind_snapshot_guard(&self,guard:litshop_plugins::execution_result_guard::ResultGuard)->Result<()>{
+        ensure!(self.is_live(),"Workspace snapshot authority unavailable");
+        self.snapshot_guard.set(guard).map_err(|_|anyhow!("Workspace snapshot guard already bound"))
+    }
     pub(crate) fn bind_environment_writer(&self,task:Uuid)->Result<()>{
         ensure!(*self.environment_writer.get_or_init(||task)==task,"workspace actor changed");Ok(())
     }
@@ -813,7 +828,7 @@ impl StudyWorkspaceToolLease {
         // Neither OS errors nor callbacks may disclose host path/error details.
         // An unavailable result may follow a committed action; never encourage
         // an automatic retry, retained transaction history is the authority.
-        let value=result.map_err(|e|if e.is::<litshop_plugins::acp::NativeResearchDenied>(){e}else{anyhow!("workspace tool failed or denied; inspect current state and retained transactions before retrying")})?;
+        let value=result.map_err(|e|if litshop_plugins::acp::is_definite_precommit_denial(&e){e}else{anyhow!("workspace tool failed or denied; inspect current state and retained transactions before retrying")})?;
         ensure!(
             serde_json::to_vec(&value)?.len() <= MAX_WORKSPACE_TOOL_RESULT_BYTES,
             "workspace result exceeds transport budget"
@@ -960,6 +975,25 @@ impl StudyWorkspaceToolLease {
                     return Err(litshop_plugins::acp::native_research_denied());
                 }
                 self.current()?;
+                // One exact reviewed mutation is the risk batch. Capture
+                // only its target's verified before-state, never the whole
+                // workspace on ordinary read or on each tool turn. The
+                // checkpoint must be durable before low-level apply starts.
+                let checkpoint_current=||Instant::now()<deadline&&grant()&&session()&&self.is_locally_live();
+                #[cfg(test)] let checkpoint_override=self.snapshot_test_root.as_deref();
+                #[cfg(not(test))] let checkpoint_override:Option<&Path>=None;
+                if let Some(store)=checkpoint_override{
+                    crate::workspace_snapshot_runtime::checkpoint_mutation_at(
+                        &self.lease,&self.root,self.project.bound_library(),mutation.receipt(),
+                        &checkpoint_current,store,self.environment_writer.get().copied(),self.snapshot_guard.get()
+                    ).map_err(|_|litshop_plugins::acp::WorkspaceCheckpointBlocked)?;
+                }else{
+                    crate::workspace_snapshot_runtime::checkpoint_mutation_scoped(
+                        &self.lease,&self.root,self.project.bound_library(),mutation.receipt(),&checkpoint_current,
+                        self.environment_writer.get().copied(),self.snapshot_guard.get()
+                    )?;
+                }
+                self.current()?;
                 let receipt = crate::effective_work::measure(crate::effective_work::WorkKind::WorkspaceCommit,||self.project.with_reviewed_snapshot(&self.snapshot, || {
                     ensure!(
                         Instant::now() < deadline && grant() && self.is_locally_live(),
@@ -1097,11 +1131,13 @@ mod tests {
                 })
             }
             fn tool_review(&self, names: &[&str]) -> Result<StudyWorkspaceToolReview> {
-                StudyWorkspaceToolReview::prepare(
+                let mut review=StudyWorkspaceToolReview::prepare(
                     &self.project,
                     "reviewed test",
                     &names.iter().map(|n| n.to_string()).collect(),
-                )
+                )?;
+                review.snapshot_test_root=Some(self._temp.path().canonicalize()?.join("snapshots"));
+                Ok(review)
             }
             fn all(&self) -> Result<StudyWorkspaceToolReview> {
                 self.tool_review(&REGISTRY.iter().map(|d| d.name).collect::<Vec<_>>())
@@ -1141,6 +1177,76 @@ mod tests {
         }
         fn write_args(path: &str, expect: &str, encoding: &str, data: &str) -> Value {
             json!({"path":path,"expected_sha256":expect,"encoding":encoding,"data":data})
+        }
+        #[test]
+        fn actual_agent_mutation_captures_only_target_and_blocks_without_snapshot()->Result<()>{
+            use crate::workspace_snapshots::{SnapshotStore,NativeSnapshotBackend,SnapshotEntryKind,SnapshotScope};
+            let f=Fixture::new()?;
+            let store_path=f._temp.path().canonicalize()?.join("snapshots");
+            let target=f.project.workspace().join("evidence.txt");
+            fs::write(&target,b"before")?;
+            fs::write(f.project.workspace().join("unrelated.txt"),b"unrelated")?;
+            let lease=f.tool_review(&["write_workspace_file","delete_workspace_file","read_workspace_file"])?.approve(true,|_|Ok(true))?;
+            // A read-only request and denied malformed mutation create no store.
+            lease.call_tool("read_workspace_file",&json!({"path":"evidence.txt","encoding":"utf8"}))?;
+            assert!(!store_path.exists());
+            assert!(lease.call_tool("write_workspace_file",&write_args("evidence.txt","missing","utf8","unexpected")).is_err());
+            assert!(!store_path.exists());
+            // A damaged or inaccessible snapshot store must not permit an
+            // already-approved mutation or misclassify it as committed.
+            fs::write(&store_path,b"not a snapshot catalog")?;
+            let error=lease.call_tool("write_workspace_file",&write_args("evidence.txt",&sha_bytes(b"before"),"utf8","after")).unwrap_err();
+            assert!(error.is::<litshop_plugins::acp::WorkspaceCheckpointBlocked>());
+            assert_eq!(fs::read(&target)?,b"before");
+            fs::remove_file(&store_path)?;
+            lease.call_tool("write_workspace_file",&write_args("evidence.txt",&sha_bytes(b"before"),"utf8","after"))?;
+            assert_eq!(fs::read(&target)?,b"after");
+            {
+                let store=SnapshotStore::<NativeSnapshotBackend>::open_native(&store_path,&lease.lease)?;
+                let versions=store.versions(None,8)?;
+                assert_eq!(versions.len(),1);
+                let version=store.version(versions[0])?;
+                assert_eq!(version.manifest.scope,SnapshotScope::Paths(vec!["evidence.txt".into()]));
+                assert_eq!(version.manifest.entries.len(),1);
+                assert!(matches!(&version.manifest.entries[0].kind,SnapshotEntryKind::File{sha256,..} if sha256==&sha_bytes(b"before")));
+            }
+            let delete=lease.call_tool("delete_workspace_file",&json!({"path":"evidence.txt","expected_sha256":sha_bytes(b"after")}))?;
+            assert_eq!(delete["committed"],true);
+            assert!(!target.exists());
+            let store=SnapshotStore::<NativeSnapshotBackend>::open_native(&store_path,&lease.lease)?;
+            assert_eq!(store.versions(None,8)?.len(),2);
+            assert_eq!(fs::read(f.project.workspace().join("unrelated.txt"))?,b"unrelated");
+            Ok(())
+        }
+        #[test]
+        fn actual_agent_checkpoint_rejects_registered_secret_before_any_mutation()->Result<()>{
+            use crate::workspace_snapshots::{SnapshotStore,NativeSnapshotBackend};
+            let f=Fixture::new()?;
+            let store_path=f._temp.path().canonicalize()?.join("snapshots");
+            let target=f.project.workspace().join("scientific-input.txt");
+            // This deliberately does not look like a conventional key and
+            // crosses an ordinary 64 KiB stream read boundary.
+            const KNOWN:&[u8]=b"owner-specific-secret-42";
+            let mut previous=vec![b'x';64*1024-4];
+            previous.extend_from_slice(KNOWN);previous.extend_from_slice(b"tail");
+            fs::write(&target,&previous)?;
+            let owner_guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+            owner_guard.replace_matcher_and_projector_with_bound(
+                Arc::new(|bytes:&[u8]|bytes.windows(KNOWN.len()).any(|v|v==KNOWN)),
+                Arc::new(|_,_|None),KNOWN.len()
+            );
+            let lease=f.tool_review(&["delete_workspace_file"])?.approve(true,|_|Ok(true))?;
+            lease.bind_snapshot_guard(owner_guard)?;
+            // Internal read/list rights did not add any model-visible reader.
+            assert!(!lease.rights().read);
+            assert!(lease.call_tool("read_workspace_file",&json!({"path":"scientific-input.txt","encoding":"utf8"})).is_err());
+            let err=lease.call_tool("delete_workspace_file",&json!({"path":"scientific-input.txt","expected_sha256":sha_bytes(&previous)})).unwrap_err();
+            assert!(err.is::<litshop_plugins::acp::WorkspaceCheckpointBlocked>());
+            assert!(!err.to_string().contains(std::str::from_utf8(KNOWN)?));
+            assert_eq!(fs::read(&target)?,previous);
+            let store=SnapshotStore::<NativeSnapshotBackend>::open_native(&store_path,&lease.lease)?;
+            assert!(store.versions(None,8)?.is_empty(),"secret-containing capture never published");
+            Ok(())
         }
         #[test]
         fn workspace_artifact_actual_receipt_scope_revision_and_revoke() -> Result<()> {
