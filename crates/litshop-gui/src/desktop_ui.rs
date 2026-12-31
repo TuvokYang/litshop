@@ -382,7 +382,7 @@ mod note_filter_tests {
         litshop_core::Note {
             id: id.to_string(), text: text.to_owned(), relative_path: String::new(),
             sha256: String::new(), size: text.len() as u64, document: None,
-            resources: Vec::new(), evidence: None,
+            resources: Vec::new(), evidence: None, reader_assistant:None,
         }
     }
 
