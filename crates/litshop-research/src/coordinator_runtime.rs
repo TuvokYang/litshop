@@ -23,11 +23,11 @@ const MAX_QUEUE:usize=8;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct MainWorkflowSelection{
-    pub metadata:bool,pub checklist:bool,pub delegate:bool,
+    pub metadata:bool,pub checklist:bool,pub delegate:bool,pub result_proposal:bool,
 }
 impl MainWorkflowSelection{
-    pub fn none()->Self{Self{metadata:false,checklist:false,delegate:false}}
-    fn enabled(self)->bool{self.metadata||self.checklist||self.delegate}
+    pub fn none()->Self{Self{metadata:false,checklist:false,delegate:false,result_proposal:false}}
+    fn enabled(self)->bool{self.metadata||self.checklist||self.delegate||self.result_proposal}
     pub(crate) fn definitions(self)->Vec<Value>{
         fn d(name:&str,description:&str,properties:Value,required:&[&str])->Value{
             json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
@@ -47,6 +47,7 @@ impl MainWorkflowSelection{
         if self.delegate{
             out.push(d(todo_wire::DELEGATE,"Create a pending child assigned to an exact reviewed project role candidate; never launches or grants tools.",json!({"expected_schedule_revision":rev,"title":{"type":"string","maxLength":128},"prompt":{"type":"string","maxLength":16384},"dependencies":{"type":"array","items":id,"maxItems":64},"candidate_id":id}),&["expected_schedule_revision","title","prompt","dependencies","candidate_id"]));
         }
+        if self.result_proposal{out.push(crate::research_result_tools::proposal_definition());}
         out
     }
 }
@@ -60,7 +61,7 @@ struct SummaryInput {expected_main_revision:u64,summary:String}
 #[serde(deny_unknown_fields)]
 struct StatusInput {expected_main_revision:u64,id:String,expected_item_revision:u64,status:TodoStatus,reason:String}
 enum Operation{
-    Read,Title(TitleInput),Summary(SummaryInput),Add(TitleInput),Status(StatusInput),Delegate(TodoInvocation),
+    Read,Title(TitleInput),Summary(SummaryInput),Add(TitleInput),Status(StatusInput),Delegate(TodoInvocation),ProposeResult(crate::research_result_tools::ResultProposalRequest),
 }
 fn parse(selection:MainWorkflowSelection,name:&str,args:&Value)->Result<Operation>{
     let result=(||->Result<Operation>{Ok(match name{
@@ -74,6 +75,7 @@ fn parse(selection:MainWorkflowSelection,name:&str,args:&Value)->Result<Operatio
         STATUS if selection.checklist=>{let i:StatusInput=serde_json::from_value(args.clone())?;
             ensure!(i.expected_main_revision>0&&i.expected_item_revision>0&&valid_id(&i.id)&&i.reason.len()<=1024&&!i.reason.contains('\0')
                 &&(i.status!=TodoStatus::Invalidated||!i.reason.trim().is_empty()),"Invalid status");Operation::Status(i)},
+        crate::research_result_tools::PROPOSE_TOOL if selection.result_proposal=>{let p:crate::research_result_tools::ResultProposalRequest=serde_json::from_value(args.clone())?;p.validate()?;Operation::ProposeResult(p)},
         todo_wire::DELEGATE if selection.delegate=>Operation::Delegate(todo_wire::parse(name,args)?),
         _=>anyhow::bail!("Coordinator tool not selected"),
     })})();result.map_err(|_|native_research_denied())
@@ -120,6 +122,7 @@ impl MainSessionReview{
         if selection.enabled(){
             ensure!(profile.allows_research(true,false,false),"Native project workflow not enabled for this profile");
         }
+        if selection.result_proposal{ensure!(profile.allows_research(true,false,false)&&profile.tool_ceiling().contains(crate::research_result_tools::PROPOSE_TOOL),"Result proposal outside profile ceiling");}
         if selection.delegate{ensure!(profile.tool_ceiling().contains(todo_wire::DELEGATE),"Delegation outside profile ceiling");}
         // A specific main workflow is separately reviewed by the owner; it
         // does not imply any of the ordinary project/library write tools.
@@ -304,6 +307,11 @@ impl MainCoordinatorSession{
                 Operation::Status(i)=>{expected(i.expected_main_revision)?;
                     let item=main.checklist.get(&i.id).filter(|x|x.revision==i.expected_item_revision&&x.status!=TodoStatus::Invalidated&&x.status!=i.status).ok_or_else(native_research_denied)?;
                     store.set_main_todo(&self.project,&self.snapshot,main.revision,Some(source()),false,item.id.clone(),item.revision,i.status,i.reason.clone(),&guard)?;json!({"item_id":item.id,"status":i.status})},
+                Operation::ProposeResult(proposal)=>{
+                    expected(proposal.expected_main_revision)?;
+                    let id=store.propose_main_result(&self.project,&self.snapshot,source(),proposal.clone(),&guard)?;
+                    json!({"proposal_id":id,"status":"pending_owner_review","published":false})
+                },
                 Operation::Delegate(TodoInvocation::Delegate{spec,..})=>{
                     let (b,p)=candidate.context("Missing exact child candidate")?;
                     if spec.parent_id.is_some(){return Err(native_research_denied())}
@@ -377,6 +385,18 @@ for line in sys.stdin:
         assert all(e['source']!='cleanup_advice' and (e['source']!='resources' or e.get('disk') is None) for e in entries)
         if prompt=='Direct question':
             reply='Direct answer without child'
+        elif prompt=='Prepare result':
+            import hashlib
+            call(t,'load-progress','load',{'name':'read_coordinator_progress'})
+            call(t,'load-prep','load',{'name':'prepare_research_result'})
+            current=call(t,'proposal-progress','read_coordinator_progress',{})
+            args={'expected_main_revision':current['main_revision'],'title':'Fixture sealed result','selected':[{'path':'report.md','role':'final_report','expected_sha256':hashlib.sha256(b'# Verified fixture').hexdigest()}]}
+            call(t,'forged-sha','prepare_research_result',{**args,'selected':[dict(args['selected'][0],expected_sha256='0'*64)]},False)
+            call(t,'bad-path','prepare_research_result',{**args,'selected':[dict(args['selected'][0],path='../outside')]},False)
+            result=call(t,'good-proposal','prepare_research_result',args)
+            assert result['published'] is False and result['status']=='pending_owner_review'
+            call(t,'stale-proposal','prepare_research_result',args,False)
+            reply='Proposal pending'
         elif prompt=='Organize research':
             call(t,'cold-read','read_coordinator_progress',{},False)
             tools=[call(t,'load-'+op,'load',{'name':op})['tool'] for op in ('read_coordinator_progress','set_coordinator_title','report_coordinator_progress','add_coordinator_todo','set_coordinator_todo','delegate_study_task')]
@@ -425,10 +445,74 @@ for line in sys.stdin:
     fn until(actor:&mut MainCoordinatorSession,store:&mut StudyStore,sessions:&mut SessionManager,check:impl Fn(&MainCoordinatorSession,&SessionManager)->bool)->Result<()>{
         let deadline=Instant::now()+Duration::from_secs(20);
         while !check(actor,sessions){
+            let previous=actor.status(sessions);
             actor.poll(store,sessions)?;
+            ensure!(!actor.finished()||check(actor,sessions),"Controlled Coordinator closed unexpectedly; prior status {:?}",previous.map(|s|(s.phase,s.error)));
             ensure!(Instant::now()<deadline,"Controlled Coordinator deadline; status {:?}",actor.status(sessions).map(|s|(s.phase,s.error)));
             thread::sleep(Duration::from_millis(5));
         }Ok(())
+    }
+    #[test]
+    #[ignore="Requires explicit verified local fixture root and controlled Python ACP"]
+    fn actual_coordinator_proposal_journal_then_owner_review_after_close()->Result<()>{
+        use crate::research_result_service::{ArchiveConfirmation,ArchiveCommitOutcome};
+        use crate::research_result_tools::prepare_proposed_archive;
+        let base=PathBuf::from(std::env::var_os("LITSHOP_TEST_ARCHIVE_EXT_ROOT").context("explicit archive fixture root required")?);
+        let td=tempfile::tempdir_in(base)?;
+        let mut library=litshop_core::Library::open(td.path().join("library"))?;
+        let project=StudyProject::create(&td.path().join("studies"),library.root(),"Fixture proposal","")?;
+        fs::write(project.workspace().join("report.md"),b"# Verified fixture")?;
+        let schedule=project.root().join("schedule");fs::create_dir(&schedule)?;
+        let mut store=StudyStore::create(&schedule,"Fixture","")?;
+        let task=store.add_task(TaskSpec{title:"Verify report".into(),prompt:"synthetic".into(),dependencies:vec![],parent_id:None})?;
+        let initial=store.snapshot()?.tasks.into_iter().find(|t|t.id==task).unwrap();
+        let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),initial.revision)]))?.remove(0).run_id;
+        store.mark_running(&task,&run)?;store.finish(&task,&run,TaskStatus::Succeeded,"Verified synthetic report")?;
+        let script=td.path().join("peer.py");fs::write(&script,PEER)?;
+        let mut profile=AgentProfile::new("Proposal fixture".into(),PathBuf::from("/usr/bin/python3").canonicalize()?)?;
+        profile.args=vec![script.to_str().unwrap().into()];profile.timeout_seconds=15;
+        profile.research_access=ResearchAccess::ReadWrite;profile.research_transport=ResearchTransport::Native;
+        profile.research_tools=Some(BTreeSet::from([crate::research_result_tools::PROPOSE_TOOL.into()]));
+        let config=td.path().join("registry.json");let mut registry=AgentRegistry::load(&config)?;
+        registry.insert(profile.clone())?;registry.save(&config)?;
+        let p=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Coordinator,"Coordinator",&profile.id,&profile.name)?;
+        let binding=p.agent_bindings.iter().find(|r|r.role==StudyAgentRole::Coordinator).unwrap();
+        let selection=MainWorkflowSelection{metadata:true,checklist:false,delegate:false,result_proposal:true};
+        let review=MainSessionReview::prepare(&store,&project,&p,&config,&binding.id,selection)?;
+        let mut sessions=SessionManager::new();
+        let mut actor=MainCoordinatorSession::start(&mut store,&mut sessions,review,true)?;
+        until(&mut actor,&mut store,&mut sessions,|a,_|a.actor.is_some())?;
+        let turn=actor.send(&sessions,"Prepare result".into(),true)?;
+        until(&mut actor,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready&&v.completed_turn==Some(turn)))?;
+        let main=store.coordinator_progress()?.unwrap();
+        assert_eq!(main.result_proposals.len(),1);
+        let id=main.result_proposals.keys().next().unwrap().clone();
+        assert!(library.list()?.is_empty());
+        assert!(prepare_proposed_archive(&library,&project,&store,&id,true,&||true).is_err(),"active main cannot publish");
+        actor.close(&sessions)?;until(&mut actor,&mut store,&mut sessions,|a,_|a.finished())?;
+        drop(actor);drop(store);
+        let store=StudyStore::open(&schedule)?;
+        let recovered=store.coordinator_progress()?.unwrap();assert_eq!(recovered.result_proposals.len(),1);
+        assert!(prepare_proposed_archive(&library,&project,&store,&id,false,&||true).is_err());
+        let other=StudyProject::create(&td.path().join("studies"),library.root(),"Foreign","")?;
+        assert!(prepare_proposed_archive(&library,&other,&store,&id,true,&||true).is_err());
+        fs::write(project.workspace().join("report.md"),b"changed")?;
+        assert!(prepare_proposed_archive(&library,&project,&store,&id,true,&||true).is_err());
+        assert!(library.list()?.is_empty());
+        fs::write(project.workspace().join("report.md"),b"# Verified fixture")?;
+        let pending=prepare_proposed_archive(&library,&project,&store,&id,true,&||true)?;
+        assert!(library.list()?.is_empty());
+        let view=pending.view();
+        let confirmation=ArchiveConfirmation{candidate_unit_id:view.preview.unit_id.clone(),review_sha256:view.review_sha256.clone(),approved:true};
+        let published=pending.confirm(&mut library,&project,&store,confirmation,&||true)?;
+        assert!(matches!(published,ArchiveCommitOutcome::Published{..}));assert_eq!(library.list()?.len(),1);
+        // Same proposal identity is part of the canonical immutable seal,
+        // preventing another owner stage, including after ordinary reopen.
+        let unit=library.load(&library.list()?[0].id)?;
+        let manifest=crate::research_result::ResearchResultManifest::from_unit(&unit)?;
+        assert_eq!(manifest.contents.proposal_id.as_deref(),Some(id.as_str()));
+        assert!(prepare_proposed_archive(&library,&project,&store,&id,true,&||true).err().unwrap().to_string().contains("already published"));
+        Ok(())
     }
     #[test]
     #[ignore="actual local controlled Python ACP peer; run with isolated XDG_CONFIG_HOME"]
@@ -461,7 +545,7 @@ for line in sys.stdin:
         let p=project.snapshot()?;let p=project.declare_agent(p.generation,StudyAgentRole::Coordinator,"Coordinator",&profile.id,&profile.name)?;
         let mut p=p;for (role,child) in &child_profiles{p=project.declare_agent(p.generation,*role,&format!("{role:?}"),&child.id,&child.name)?;}
         let binding=p.agent_bindings.iter().find(|r|r.role==StudyAgentRole::Coordinator).unwrap();
-        let selection=MainWorkflowSelection{metadata:true,checklist:true,delegate:true};
+        let selection=MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:false};
         let mut sessions=SessionManager::new();
         let denied=MainSessionReview::prepare(&store,&project,&p,&config,&binding.id,selection)?;
         assert!(MainCoordinatorSession::start(&mut store,&mut sessions,denied,false).is_err());

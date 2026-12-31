@@ -114,7 +114,7 @@ fn status(reader:Option<&LibraryReader>,reference:&LiteratureSnapshot,marked:boo
     // historical evidence; without it do not mark this reference resolved.
     if current.revision>reference.revision{
         let exact=reader.historical_manifest(&reference.unit_id,reference.revision).ok()
-            .and_then(|m|LiteratureSnapshot::from_manifest(&m).ok()).is_some_and(|old|old==*reference);
+            .and_then(|m|LiteratureSnapshot::from_manifest(&m).ok()).is_some_and(|old|reference.matches_retained(&old));
         if !exact{return Some(Status::RetainedRevisionUnverified)}
     }else if current!=*reference{return Some(Status::IdentityAmbiguous)}
     if marked{Some(Status::ReferenceMarkedMissing)}else{None}

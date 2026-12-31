@@ -44,6 +44,8 @@ pub struct LiteratureSnapshot {
     pub date: Option<String>,
     pub publication: Option<String>,
     pub item_type: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub result_seal_sha256: Option<String>,
 }
 
 impl LiteratureSnapshot {
@@ -62,9 +64,20 @@ impl LiteratureSnapshot {
             date: m.date.clone(),
             publication: m.publication.clone(),
             item_type: m.item_type.clone(),
+            result_seal_sha256: if m.item_type.as_deref()==Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE){
+                crate::research_result::ResearchResultManifest::from_unit(manifest)?;
+                Some(m.extra.get(litshop_core::RESEARCH_RESULT_DIGEST_KEY).context("result seal missing")?.clone())
+            }else{None},
         };
         snapshot.validate()?;
         Ok(snapshot)
+    }
+
+    /// Older reference history did not retain a result seal. This comparison
+    /// accepts that missing legacy field only; a recorded seal must match.
+    pub fn matches_retained(&self,actual:&Self)->bool{
+        if self.result_seal_sha256.is_some(){return self==actual;}
+        let mut legacy=actual.clone();legacy.result_seal_sha256=None;self==&legacy
     }
 
     /// Strict bounded DTO validation. DOI/URL are data for later reviewed
@@ -72,6 +85,9 @@ impl LiteratureSnapshot {
     pub fn validate(&self) -> Result<()> {
         check_uuid(&self.unit_id)?;
         ensure!(self.revision > 0, "invalid literature revision");
+        if let Some(seal)=&self.result_seal_sha256 {
+            ensure!(self.item_type.as_deref()==Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE)&&seal.len()==64&&seal.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),"invalid retained result seal");
+        }
         text(&self.title, 8192, false, false)?;
         if let Some(doi) = &self.doi {
             text(doi, 2048, false, false)?;
@@ -1750,7 +1766,7 @@ mod tests {
         let legacy=snapshot.agent_bindings[0].clone();
         assert!(legacy.role.allows_profile(&profile));
         assert_eq!(StudyAgentRole::SELECTABLE,[StudyAgentRole::Coordinator,StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Writer,StudyAgentRole::Reviewer]);
-        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:true};
+        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:true,translator:false,assistant:false};
         assert!(!StudyAgentRole::Verifier.allows_profile(&profile)&&StudyAgentRole::Reviewer.allows_profile(&profile));
         assert!(!StudyAgentRole::Writer.allows_profile(&profile));
         profile.roles.verifier=true;profile.roles.reviewer=false;
@@ -1850,6 +1866,7 @@ mod tests {
             date: Some("2026-12-29".into()),
             publication: Some("Example".into()),
             item_type: Some("journalArticle".into()),
+            result_seal_sha256: None,
         }
     }
 

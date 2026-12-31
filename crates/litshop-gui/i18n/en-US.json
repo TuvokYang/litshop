@@ -22,6 +22,7 @@
   "secret.empty": {"compact": "Empty", "full": "Empty"},
   "secret.existing": {"compact": "Existing", "full": "Existing"},
   "secret.input": {"compact": "Credential", "full": "Credential"},
+  "secret.session-private": {"compact": "This session only", "full": "Held in memory for this session only, cleared when it ends"},
   "secret.session": {"compact": "Session", "full": "Session"},
   "secret.vault": {"compact": "OS vault", "full": "OS vault"},
   "secret.invalid": {"compact": "Invalid credential", "full": "Invalid credential"},
@@ -8268,6 +8269,22 @@
     "compact": "Comment",
     "full": "Edit annotation comment only"
   },
+  "agent.tool.result-prepare": {
+    "compact": "Propose result",
+    "full": "Prepare a pending research result"
+  },
+  "agent.tool.result-search": {
+    "compact": "Search results",
+    "full": "Search selected research results"
+  },
+  "agent.tool.result-read": {
+    "compact": "Read result",
+    "full": "Read selected research result"
+  },
+  "agent.tool.result-link": {
+    "compact": "Link result",
+    "full": "Link sealed research result"
+  },
   "agent.tool.reference-candidates": {
     "compact": "Candidates",
     "full": "Read selected reference candidates"
@@ -10044,6 +10061,8 @@
     "full": "Study Agents",
     "compact": "Agents"
   },
+  "agent.role.translator": {"compact":"Translator","full":"Translator (one-shot)"},
+  "agent.role.assistant": {"compact":"Assistant","full":"Assistant (persistent)"},
   "study.agent.writer": {"compact": "Writer", "full": "Writer"},
   "agent.settings.roles": {"compact": "Roles", "full": "Roles"},
   "study.agent.coordinator": {
@@ -10838,6 +10857,7 @@
   "sync.reason.unknown": {"compact": "Unknown", "full": "Unrecognized diagnostic; open Details to review the original."},
   "agent.attachment.add": {"compact": "Attach", "full": "Attach an image, PDF, TXT or WAV"},
   "agent.attachment.unsupported": {"compact": "Unsupported", "full": "The Agent has not declared support for this attachment type. The file is retained."},
+  "agent.attachment.credential-denied": {"compact": "Sensitive content", "full": "The attachment may contain a credential and was not saved. The original file and clipboard are unchanged; use the session’s dedicated secret input."},
   "agent.attachment.limit": {"compact": "Oversize", "full": "ACP attachment limit exceeded (2 MiB per file, about 3 MiB total). Local originals are retained; choose smaller files."},
   "agent.attachment.retained": {"compact": "Retained", "full": "Retained attachments (not linked to a sent message)"},
   "agent.composer.hint": {"compact": "Input", "full": "Type @ for context, or drop files and images"},
@@ -11159,5 +11179,8 @@
   "result.publish-action": {
     "full": "Publish research results",
     "compact": "Publish"
-  }
+  },
+  "result.proposals": {"compact": "Proposals", "full": "Research result proposals"},
+  "result.manual-files": {"compact": "Select files", "full": "Select result files manually"},
+  "result.proposal-check-existing": {"compact": "Check published results", "full": "Publication was attempted; check published results before retrying"}
 }

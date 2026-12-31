@@ -153,11 +153,38 @@ impl Filing {
 fn stamp(c:&Conversation,cx:&App)->Stamp{
     Stamp{draft:c.composer.read(cx).value().to_string(),count:c.messages.len(),last_len:c.messages.last().map_or(0,|m|m.1.len()),workspace_policy:Some(c.workspace_policy)}
 }
-fn body_title(c:&Conversation,marker:&Stamp)->String{
-    c.messages.first().map(|_|conversation_title(c)).or_else(||marker.draft.split_whitespace().next().map(|t|t.chars().take(32).collect())).unwrap_or_else(||i18n::compact("agent.chat").to_string())
+/// Project the full candidate before shortening a title. Truncating a raw
+/// key first could defeat prefix/known-value matching. Keep the editor and
+/// immutable transcript untouched; only this projected copy enters SQLite.
+fn filing_metadata(guard:&litshop_plugins::execution_result_guard::ResultGuard,raw_draft:&str,first_human:Option<&str>,has_messages:bool)->Result<(String,String)>{
+    let draft=guard.project_prompt(raw_draft)?;
+    let title=if let Some(first)=first_human{
+        let safe=guard.project_prompt(first)?;
+        let prompt=safe.split("\n\n[S1]\n").next().unwrap_or("");
+        let one=prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.is_empty(){i18n::compact("agent.chat").to_owned()}else{
+            let mut title=one.chars().take(48).collect::<String>();
+            if one.chars().nth(48).is_some(){title.push('…');}
+            approval_visible(&title)
+        }
+    }else if !has_messages{
+        draft.split_whitespace().next().map(|t|t.chars().take(32).collect()).unwrap_or_else(||i18n::compact("agent.chat").to_string())
+    }else{i18n::compact("agent.chat").to_owned()};
+    // A complete safe alias may become syntactically invalid when a UI
+    // title is shortened (e.g. API_KEY=secret:...). Use a plain title rather
+    // than rejecting an otherwise safe draft/history or exposing a fragment.
+    let title=if guard.check_bytes(title.as_bytes()).is_ok(){title}else{i18n::compact("agent.chat").to_owned()};
+    guard.check_bytes(title.as_bytes())?;guard.check_bytes(draft.as_bytes())?;
+    Ok((title,draft))
 }
-fn body(c:&Conversation,marker:&Stamp)->ChatBody{
-    ChatBody{title:body_title(c,marker),draft:marker.draft.clone(),messages:c.messages.clone(),workspace_policy:Some(c.workspace_policy)}
+fn filing_metadata_for(c:&Conversation,marker:&Stamp,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<(String,String)>{
+    filing_metadata(guard,&marker.draft,c.messages.iter().find(|(human,_)|*human).map(|(_,s)|s.as_str()),!c.messages.is_empty())
+}
+fn filing_safe_messages(guard:&litshop_plugins::execution_result_guard::ResultGuard,messages:&[(bool,String)])->Result<()>{
+    // Never silently rewrite an immutable append prefix. A newly attempted
+    // raw value must be withheld before persistence instead.
+    for (_,text) in messages{guard.check_bytes(text.as_bytes())?;}
+    Ok(())
 }
 impl AgentWindow{
     /// Poll independently of paint. An in-flight read is not a new frame:
@@ -279,16 +306,22 @@ impl AgentWindow{
             let cursor=saved.map(|r|(r.header.revision,r.header.message_count,r.prefix,r.last_len));
             let count=cursor.map_or(0,|(_,count,_,_)|count);
             let tail=c.messages[count..].to_vec();
-            let p=owner.map(project);let mut title=body_title(c,&marker);let mut draft=marker.draft.clone();
+            let p=owner.map(project);
             let policy=Some(c.workspace_policy);let key=id.clone();let library=self.library_root.clone();
-            // Drafts remain unmodified in the editor. Persist only a projected
-            // copy, never an unregistered raw key while the owner is typing.
-            if c.independent{
-                let guard=self.manager.result_guard();
-                let safe=guard.project_prompt(&draft).and_then(|safe_draft|guard.project_prompt(&title).map(|safe_title|(safe_draft,safe_title)));
-                match safe{Ok((safe_draft,safe_title))=>{draft=safe_draft;title=safe_title;},Err(_)=>{if self.chat_filing.force_flush{self.chat_filing.failed.insert(id.clone());}else{self.chat_filing.dirty.insert(id.clone(),now);}continue;}}
+            let guard=self.manager.result_guard();
+            let (title,draft)=match filing_metadata_for(c,&marker,&guard){
+                Ok(v)=>v,
+                Err(_)=>{if self.chat_filing.force_flush{self.chat_filing.failed.insert(id.clone());}else{self.chat_filing.dirty.insert(id.clone(),now);}continue;}
+            };
+            if filing_safe_messages(&guard,&tail).is_err(){
+                changed=true;self.chat_filing.failed.insert(id.clone());self.error=Some(i18n::text("secret.save-failed").into());continue;
             }
             if let Err(e)=self.chat_filing.start(id,marker,None,move||{
+                // The owner can add or revoke secrets while the worker waits.
+                // Recheck exactly the safe metadata and the unsaved suffix
+                // at the storage boundary; no registration or policy change.
+                guard.check_bytes(title.as_bytes())?;guard.check_bytes(draft.as_bytes())?;
+                filing_safe_messages(&guard,&tail)?;
                 let mut db=ChatCatalog::device()?;
                 let lease=match existing{Some(lease)=>lease,None=>Arc::new(db.hold(&key)?)};
                 let row=if let Some((rev,count,previous,last_len))=cursor{
@@ -354,10 +387,21 @@ impl AgentWindow{
         let current=self.chat_filing.saved.get(id).cloned();
         anyhow::ensure!(current.is_some()||c.local_history.is_some(),i18n::text("study.busy"));
         let marker=current.as_ref().map(SavedChat::stamp).unwrap_or_default();
-        let payload=if let Some(saved)=current.as_ref(){saved.association_body(&c.messages)?}else{body(c,&marker)};
+        let guard=self.manager.result_guard();
+        let payload=if let Some(saved)=current.as_ref(){saved.association_body(&c.messages)?}else{
+            let(title,draft)=filing_metadata_for(c,&marker,&guard)?;
+            ChatBody{title,draft,messages:c.messages.clone(),workspace_policy:Some(c.workspace_policy)}
+        };
+        // Never clone a known unsafe old record into another project. Its
+        // already-persisted source remains untouched for explicit owner
+        // inspection rather than silently rewriting the historic body.
+        guard.check_bytes(payload.title.as_bytes())?;guard.check_bytes(payload.draft.as_bytes())?;
+        filing_safe_messages(&guard,&payload.messages)?;
         let readonly=c.catalog_readonly||c.local_history.is_some()||c.profile_id.is_some()||!c.messages.is_empty();
         let existing=self.chat_filing.leases.get(id).cloned();let to=project(&target);let library=self.library_root.clone();let key=id.to_owned();
         self.chat_filing.start(id,marker,Some(target),move||{
+            guard.check_bytes(payload.title.as_bytes())?;guard.check_bytes(payload.draft.as_bytes())?;
+            filing_safe_messages(&guard,&payload.messages)?;
             let store=StudyProject::open(&to.root,&library)?;
             let snapshot=store.snapshot()?;
             anyhow::ensure!(snapshot.id==to.id&&snapshot.generation==to.generation,i18n::text("study.stale"));
@@ -558,4 +602,19 @@ mod tests{
         assert_eq!(archived.record.body,changed);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn filing_full_draft_projected_before_title_truncation()->Result<()>{
+    let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+    let raw="sk-proj-FixtureSuperLongCredential0123456789SyntheticXYZ";
+    let (title,draft)=filing_metadata(&guard,raw,None,false)?;
+    assert!(!title.contains("FixtureSuperLongCredential")&&!draft.contains("FixtureSuperLongCredential"));
+    assert!(filing_safe_messages(&guard,&[(true,raw.into())]).is_err());
+    filing_safe_messages(&guard,&[(true,draft)])?;
+    let alias=format!("API_KEY=secret:{}",uuid::Uuid::new_v4());
+    let (safe_title,safe_text)=filing_metadata(&guard,&alias,None,false)?;
+    assert_eq!(safe_text,alias);guard.check_bytes(safe_title.as_bytes())?;
+    Ok(())
 }

@@ -57,8 +57,8 @@ fn valid_agent_settings_view(view:&AgentSettingsProfiles,session:&str,can_review
             &&r.id.starts_with(&format!("builtin/{}/",r.module))&&safe(&r.id,128)
             &&r.id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'-'|b'/'))&&resources.insert(&r.id))
         &&view.profiles.iter().all(|p|safe(&p.id,64)&&p.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
-            &&ids.insert(&p.id)&&p.revision>0&&safe(&p.name,256)&&p.roles.len()<=5
-            &&p.roles.iter().all(|r|matches!(AgentSettingsRole::try_from(*r),Ok(AgentSettingsRole::Coordinator|AgentSettingsRole::Executor|AgentSettingsRole::Verifier|AgentSettingsRole::Writer|AgentSettingsRole::Reviewer)))
+            &&ids.insert(&p.id)&&p.revision>0&&safe(&p.name,256)&&p.roles.len()<=7
+            &&p.roles.iter().all(|r|matches!(AgentSettingsRole::try_from(*r),Ok(AgentSettingsRole::Coordinator|AgentSettingsRole::Executor|AgentSettingsRole::Verifier|AgentSettingsRole::Writer|AgentSettingsRole::Reviewer|AgentSettingsRole::Translator|AgentSettingsRole::Assistant)))
             &&p.roles.iter().collect::<BTreeSet<_>>().len()==p.roles.len()
             &&p.declared_provider.as_ref().is_none_or(|v|safe(v,64))
             &&p.context_budget.is_none_or(|n|n>0)

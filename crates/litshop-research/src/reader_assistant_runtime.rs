@@ -9,7 +9,7 @@ use litshop_core::reader_assistant::{ReaderAssistantAnchor, ReaderAssistantKey, 
 use litshop_plugins::{
     acp::{AcpEvent, AcpSessionSetup, LegacySelector},
     acp_sessions::{NegotiatedCapabilities, SessionManager, SessionPhase},
-    agent_profiles::{AgentLaunchReview, AgentProfile, AgentRegistry, ConfigValue, ProfileUseLease},
+    agent_profiles::{AgentLaunchReview, AgentProfile, AgentRegistry, AgentRoleKind, ConfigValue, ProfileUseLease},
     execution_result_guard::ResultGuard,
 };
 use serde_json::json;
@@ -44,8 +44,14 @@ fn provider_key(review: &AgentLaunchReview, model: &str, unique: Option<Uuid>) -
         review.sha256(), review.auxiliary_fingerprint(), &review.profile().config_choices, model, unique))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
-fn eligible(profile: &AgentProfile) -> bool {
-    profile.enabled && profile.cwd.is_none() && !profile.require_os_isolation
+/// Reader roles are profile eligibility only. They do not change research
+/// task roles, native-tool grants, provider model settings, or launch consent.
+pub fn reader_profile_eligible(profile: &AgentProfile, purpose: ReaderAssistantKind) -> bool {
+    let role=match purpose{
+        ReaderAssistantKind::Translation=>AgentRoleKind::Translator,
+        ReaderAssistantKind::Conversation=>AgentRoleKind::Assistant,
+    };
+    profile.allows_role(role) && profile.cwd.is_none() && !profile.require_os_isolation
         && profile.environment_refs.iter().all(|n| n.eq_ignore_ascii_case("CODEX_PATH"))
 }
 /// Native owner-only review. Not a serializable credential or an RPC input.
@@ -57,15 +63,16 @@ pub struct ReaderAssistantLaunch {
     anchor: ReaderAssistantAnchor,
     selected: String,
     expected_model: Option<String>,
+    purpose: ReaderAssistantKind,
 }
 impl ReaderAssistantLaunch {
     pub fn prepare(registry: &Path, profile_id: &str, source: ReaderAssistantSource,
-        anchor: ReaderAssistantAnchor, selected_text: String, expected_model: Option<&str>) -> Result<Self> {
+        anchor: ReaderAssistantAnchor, selected_text: String, purpose: ReaderAssistantKind, expected_model: Option<&str>) -> Result<Self> {
         ensure!(registry.is_absolute() && valid_text(&selected_text, MAX_SELECTION), "Invalid reading assistant selection");
         ensure!(expected_model.is_none_or(|v| valid_text(v, 256) && !v.chars().any(char::is_control)), "Invalid selected model");
         let saved = AgentRegistry::load(registry)?;
         let profile = saved.profiles.iter().find(|v| v.id == profile_id).context("Reading assistant profile unavailable")?;
-        ensure!(eligible(profile), "Reading assistant requires a reviewed text-only ACP profile without fixed workspace or secret environment references");
+        ensure!(reader_profile_eligible(profile,purpose), "Selected ACP profile is not eligible for this reader role or requires an unsupported workspace/environment");
         let launch = profile.review()?;
         let exe = launch.program().file_stem().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
         ensure!(!matches!(exe.as_str(), "sh" | "bash" | "dash" | "zsh" | "fish" | "cmd" | "powershell" | "pwsh" | "python" | "ruby" | "perl")
@@ -74,16 +81,21 @@ impl ReaderAssistantLaunch {
         let _ = ReaderAssistantKey::new(source.clone(), anchor.clone(), &selected_text, None,
             provider_key(&launch, expected_model.unwrap_or("unresolved"), None)?, ReaderAssistantKind::Conversation)?;
         Ok(Self { registry: registry.into(), launch, source, anchor, selected: selected_text,
-            expected_model: expected_model.map(str::to_owned) })
+            expected_model: expected_model.map(str::to_owned), purpose })
     }
     pub fn launch(&self) -> &AgentLaunchReview { &self.launch }
     pub fn source(&self) -> &ReaderAssistantSource { &self.source }
     pub fn anchor(&self) -> &ReaderAssistantAnchor { &self.anchor }
     pub fn selected_text(&self) -> &str { &self.selected }
     pub fn expected_model(&self) -> Option<&str> { self.expected_model.as_deref() }
+    pub fn purpose(&self) -> ReaderAssistantKind {self.purpose}
     /// Local cache lookup before starting a provider process. No guess about
     /// unadvertised default models: such sessions use an unshared identity.
     pub fn cache_key(&self, target_language: &str) -> Result<Option<ReaderAssistantKey>> {
+        ensure!(self.purpose==ReaderAssistantKind::Translation
+            &&reader_profile_eligible(self.launch.profile(),self.purpose),"Translation requires a translator role");
+        // The existing provider_key format is intentionally unchanged: a
+        // legacy profile that still enables translation retains cache identity.
         let Some(model) = self.expected_model.as_deref() else { return Ok(None) };
         Ok(Some(ReaderAssistantKey::new(self.source.clone(), self.anchor.clone(), &self.selected,
             Some(target_language.to_owned()), provider_key(&self.launch, model, None)?, ReaderAssistantKind::Translation)?))
@@ -92,6 +104,11 @@ impl ReaderAssistantLaunch {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReaderAction { Translate { target_language: String }, Chat { question: String } }
+impl ReaderAction{
+    pub fn purpose(&self)->ReaderAssistantKind{
+        match self{Self::Translate{..}=>ReaderAssistantKind::Translation,Self::Chat{..}=>ReaderAssistantKind::Conversation}
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReaderRequestId { pub session: Uuid, pub request: Uuid, pub turn: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +193,7 @@ impl ReaderAssistantRuntime {
         ensure!(approved && authority() && self.entries.len() < MAX_SESSIONS, "Reading assistant launch not approved or unavailable");
         self.guard.check_bytes(review.selected.as_bytes())?;
         let profile = review.launch.profile();
-        ensure!(eligible(profile), "Reading assistant profile unavailable");
+        ensure!(reader_profile_eligible(profile,review.purpose), "Reader profile role unavailable");
         let lease = ProfileUseLease::shared_at(&review.registry, &profile.id)?;
         let id = Uuid::new_v4();
         let current = authority.clone();
@@ -193,6 +210,10 @@ impl ReaderAssistantRuntime {
     pub fn prepare_request(&self, session: Uuid, action: ReaderAction) -> Result<ReaderPromptReview> {
         let e = self.entries.get(&session).context("Reading assistant unavailable")?;
         let s = self.manager.status(&session.to_string()).context("Reading assistant unavailable")?;
+        ensure!(action.purpose()==e.launch.purpose
+            &&reader_profile_eligible(e.launch.launch.profile(),e.launch.purpose)
+            &&(e.launch.purpose!=ReaderAssistantKind::Translation||e.sequence==0),
+            "Reader action does not match the reviewed role or single-use translation was already dispatched");
         ensure!((e.authority)() && e.sequence < MAX_REQUESTS && e.active.is_none() && s.phase == SessionPhase::Ready
             && s.session_epoch == e.epoch && !s.config_pending && !s.transcript_persist_failed, "Reading assistant not ready or selection changed");
         let caps = s.negotiated.as_ref().context("Provider capabilities unavailable")?;
@@ -234,6 +255,9 @@ impl ReaderAssistantRuntime {
         let id = review.session.to_string();
         let e = self.entries.get_mut(&review.session).context("Reading assistant unavailable")?;
         let s = self.manager.status(&id).context("Reading assistant unavailable")?;
+        ensure!(review.key.kind==e.launch.purpose&&reader_profile_eligible(e.launch.launch.profile(),e.launch.purpose)
+            &&(e.launch.purpose!=ReaderAssistantKind::Translation||e.sequence==0),
+            "Reader request role differs or translation was already used");
         ensure!(approved && (e.authority)() && e.active.is_none() && e.sequence == review.sequence
             && s.phase == SessionPhase::Ready && s.session_epoch == review.epoch && s.session_epoch == e.epoch
             && s.config_revision == review.config_revision && !s.transcript_persist_failed, "Reading assistant request was denied or became stale");
@@ -261,7 +285,7 @@ impl ReaderAssistantRuntime {
         if !live { self.manager.close(&id)?; }
         let s = self.manager.status(&id).context("Reading assistant unavailable")?;
         ensure!(s.session_epoch == e.epoch, "Reading assistant session changed");
-        let phase = match s.phase { SessionPhase::Opening => ReaderPhase::Opening, SessionPhase::Ready => ReaderPhase::Ready,
+        let mut phase = match s.phase { SessionPhase::Opening => ReaderPhase::Opening, SessionPhase::Ready => ReaderPhase::Ready,
             SessionPhase::Running => ReaderPhase::Running, SessionPhase::Closing => ReaderPhase::Closing,
             SessionPhase::Closed => ReaderPhase::Closed, SessionPhase::Failed => ReaderPhase::Failed };
         let request = e.active.as_ref().map(|a| a.request);
@@ -299,6 +323,15 @@ impl ReaderAssistantRuntime {
                 user_text: active.review.user_text, answer, disposition, cache_reusable: completed && active.review.cache_reusable,
                 admitted_at_ms: active.admitted_at_ms, finished_at_ms: now_ms().max(active.admitted_at_ms) })
         } else { None };
+        if terminal.is_some()&&e.launch.purpose==ReaderAssistantKind::Translation
+            &&!matches!(phase,ReaderPhase::Closed|ReaderPhase::Failed|ReaderPhase::Closing){
+            // One physical translation request is the full lifetime of a
+            // translator actor, including failure/cancellation. Close without
+            // losing its terminal result; retain the profile lease until the
+            // actual worker has returned and reap_closed is called.
+            self.manager.close(&id)?;
+            phase=ReaderPhase::Closing;
+        }
         Ok(ReaderPoll { phase, request, text_chunks, stream_incomplete, terminal, worker_reaped: self.manager.worker_reaped(&id, &e.epoch) })
     }
     /// Closed is not process teardown. Hold the profile lease until actual

@@ -9,10 +9,10 @@ const labels={
 } as const;
 const templateNames={ 'zh-CN':{none:'无',deep_read:'精读',review:'综述',evidence:'证据',methods:'方法',gaps:'研究缺口',verify:'验证',synthesis:'综合',reproduce:'复现'},'en-US':{none:'None',deep_read:'Deep read',review:'Review',evidence:'Evidence',methods:'Methods',gaps:'Research gaps',verify:'Verify',synthesis:'Synthesis',reproduce:'Reproduce'}} as const;
 const networkNames={'zh-CN':{direct:'直连',system:'系统',explicit:'指定',profile:'模型配置',agent_default:'Agent 默认',application_default:'应用默认',default:'默认'},'en-US':{direct:'Direct',system:'System',explicit:'Explicit',profile:'Profile',agent_default:'Agent default',application_default:'Application default',default:'Default'}} as const;
-const roleNames:Record<Lang,Record<AgentRole,string>>={'zh-CN':{coordinator:'协调',executor:'执行',verifier:'验证',writer:'写作',reviewer:'审查'},'en-US':{coordinator:'Coordinator',executor:'Executor',verifier:'Verifier',writer:'Writer',reviewer:'Reviewer'}};
+const roleNames:Record<Lang,Record<AgentRole,string>>={'zh-CN':{coordinator:'协调',executor:'执行',verifier:'验证',writer:'写作',reviewer:'审查',translator:'翻译',assistant:'助手'},'en-US':{coordinator:'Coordinator',executor:'Executor',verifier:'Verifier',writer:'Writer',reviewer:'Reviewer',translator:'Translator',assistant:'Assistant'}};
 const operationNames:Record<Lang,Record<PolicyOperation,string>>={'zh-CN':{read:'读取',edit:'写入',delete:'删除',execute:'执行',external:'外部',network:'联网'},'en-US':{read:'Read',edit:'Write',delete:'Delete',execute:'Run',external:'External',network:'Network'}};
 const modeNames:Record<Lang,Record<PolicyMode,string>>={'zh-CN':{manual:'人工',scoped_auto:'范围内自动',reviewer:'审查器'},'en-US':{manual:'Manual',scoped_auto:'Scoped auto',reviewer:'Reviewer'}};
-function el<K extends keyof HTMLElementTagNameMap>(name:K,cls='',text?:string):HTMLElementTagNameMap[K]{const e=document.createElement(name);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;}
+function el<K extends keyof HTMLElementTagNameMap>(name:K,cls='',text?:string):HTMLElementTagNameMap[K]{const e=document.createElement(name);if(cls)e.className=cls;if(text!==undefined){e.textContent=text;if(/[A-Za-z0-9]/.test(text)&&/^[\x20-\x7e]+$/.test(text))e.classList.add('agent-settings-mono')}return e;}
 function btn(text:string,fn:()=>void,disabled=false):HTMLButtonElement{const b=el('button','agent-settings-button',text);b.type='button';b.disabled=disabled;b.addEventListener('click',fn);return b;}
 const compact=(n:number)=>n>=1000000000?(n/1e9).toFixed(2)+'B':n>=1000000?(n/1e6).toFixed(2)+'M':n>=1000?(n/1e3).toFixed(2)+'k':String(n);
 function metric(label:string,value:string){const row=el('div','agent-setting-metric');row.append(el('span','',label),el('span','',value));return row}
@@ -32,6 +32,7 @@ export class AgentSettingsView {
   private profileTabs=new Map<string,ProfileTab>();
   private search='';
   private busy=false;
+  private releaseRowViewport?:()=>void;
   constructor(private readonly root:HTMLElement,private readonly host?:AgentSettingsHost,private readonly ownerChannel=false){this.render()}
   update(value:unknown):boolean {
     const next=decodeAgentSettings(value,this.ownerChannel&&!!this.host);
@@ -142,10 +143,62 @@ export class AgentSettingsView {
     if(p.description)card.append(el('div','agent-review-description',p.description));
     const actions=el('div','agent-settings-actions');for(const option of p.options)actions.append(btn(option.label,()=>this.request({kind:'answer_permission',reviewId:p.id,reviewRevision:p.revision,optionId:option.id}),!s.capabilities.reviewPending||this.busy));card.append(actions);return card;
   }
+  /** Closed profile headings should never appear as a clipped half-row.
+   * Keep the scroll track and layout stable while suppressing only incomplete
+   * rows. Expanded details remain normally scrollable even on short screens.
+   * Opacity keeps keyboard/assistive traversal intact; focus reveals and
+   * scrolls the full row into the actual viewport. */
+  private bindWholeRows(list:HTMLElement){
+    const rows=Array.from(list.querySelectorAll<HTMLElement>('.agent-profile-row,.agent-settings-add'));
+    if(!rows.length)return ()=>{};
+    const update=()=>{
+      // At the natural bottom of a long collapsed list, leave only the
+      // fractional row's remainder as scrollable bottom padding. This lets
+      // the first complete row line up at the viewport top without hiding
+      // a partial top row and leaving a gap there. No extra element, scroll
+      // command, or fixed action; short lists and tall details get no padding.
+      const visible=rows.filter(row=>!row.hidden&&row.getBoundingClientRect().height>0);
+      const end=visible.at(-1);let tail=0;
+      if(end===list.lastElementChild&&end?.classList.contains('agent-settings-add')&&visible.every(row=>!row.hasAttribute('open'))){
+        const last=end.getBoundingClientRect().bottom,first=visible[0]!.getBoundingClientRect().top,capacity=list.clientHeight;
+        if(last-first>capacity+.5){
+          let i=visible.length-1;
+          while(i>0&&last-visible[i-1]!.getBoundingClientRect().top<=capacity+.1)i--;
+          tail=Math.max(0,capacity-(last-visible[i]!.getBoundingClientRect().top));
+        }
+      }
+      const padding=tail.toFixed(2)+'px';
+      if(list.style.getPropertyValue('--agent-list-tail')!==padding)list.style.setProperty('--agent-list-tail',padding);
+      const bounds=list.getBoundingClientRect(),top=bounds.top+list.clientTop,bottom=top+list.clientHeight;
+      const clipped=rows.map(row=>{
+        if(row.hidden||row.hasAttribute('open')||row.contains(document.activeElement))return false;
+        const r=row.getBoundingClientRect();
+        return r.height>0&&r.height<=list.clientHeight+1&&(r.top<top-0.5||r.bottom>bottom+0.5);
+      });
+      rows.forEach((row,i)=>row.toggleAttribute('data-clipped',clipped[i]!));
+    };
+    const focus=(event:FocusEvent)=>{
+      const row=(event.target as HTMLElement|null)?.closest<HTMLElement>('.agent-profile-row,.agent-settings-add');
+      if(row&&!row.hasAttribute('open')&&row.hasAttribute('data-clipped'))row.scrollIntoView({block:'nearest'});
+      update();
+    };
+    // Recheck scrolling/filter/expansion and viewport resizes. The observer
+    // only changes paint state, never heights or scroll geometry.
+    list.addEventListener('scroll',update,{passive:true});
+    list.addEventListener('toggle',update,true);
+    list.addEventListener('focusin',focus);
+    list.addEventListener('focusout',update);
+    const observer=new ResizeObserver(update);observer.observe(list);rows.forEach(row=>observer.observe(row));
+    update();
+    return ()=>{observer.disconnect();list.removeEventListener('scroll',update);list.removeEventListener('toggle',update,true);
+      list.removeEventListener('focusin',focus);list.removeEventListener('focusout',update);};
+  }
   private render(){
     const s=this.snapshot,lang=s?.locale??'zh-CN',t=labels[lang],surface=el('section','agent-settings-surface');
+    surface.lang=lang;
     const previousList=this.root.querySelector<HTMLElement>('.agent-settings-list');
     const previousScroll=previousList?.dataset.module===this.module?previousList.scrollTop:0;
+    this.releaseRowViewport?.();this.releaseRowViewport=undefined;
     const hadSearchFocus=this.root.querySelector('.agent-settings-search input')===document.activeElement;
     const nav=el('nav','agent-settings-nav');nav.setAttribute('aria-label',t.profile);
     for(const name of settingsModules){const b=btn(t[name],()=>{this.module=name;this.render()});b.classList.toggle('selected',this.module===name);b.setAttribute('aria-current',this.module===name?'page':'false');nav.append(b)}
@@ -166,20 +219,24 @@ export class AgentSettingsView {
             row.hidden=!!query&&!fields.some(v=>v?.toLocaleLowerCase(lang).includes(query));if(!row.hidden)visible++;
           }
           empty.hidden=visible>0;empty.textContent=entries.length?t.noResults:t.unconfigured;
-        };input.addEventListener('input',filter);list.append(empty);filter();
+        };input.addEventListener('input',()=>{filter();list.scrollTop=0;});list.append(empty);filter();
       }else list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
+      if(s?.capabilities.addProfile){
+        const add=btn('',()=>this.request({kind:'add_profile'}),this.busy);
+        add.classList.add('agent-settings-add');add.setAttribute('aria-label',t.add);add.title=t.add;
+        const icon=el('img','agent-settings-icon');icon.src=new URL('icons/add.svg',import.meta.url).href;icon.alt='';icon.setAttribute('aria-hidden','true');add.append(icon);
+        // A normal last model row. It scrolls with its profiles, with no
+        // fixed/sticky footer or artificial spacer when a list is short.
+        list.append(add);
+      }
       if(s?.roleBindings){const b=el('div','agent-binding-list');for(const r of s.roleBindings){const row=el('div','agent-binding-row');row.append(el('span','agent-role-tag',roleNames[lang][r.role]),el('span','',r.name));if(r.preferred)row.append(el('small','',t.preferred));if(!r.available)row.append(el('small','agent-settings-muted',t.unavailable));b.append(row)}list.append(section(t.roles,[b]))}
       if(s?.scope?.workspaceId)list.append(section(t.policy,[this.policy(s,lang)]));
     }else if(!s)list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
     else list.append(this.resources(s,lang,this.module));
     if(s){const card=this.pending(s,lang);if(card)list.append(card)}
     detail.append(list);
-    if(this.module==='models'&&s?.capabilities.addProfile){
-      const footer=el('div','agent-settings-footer'),add=btn('',()=>this.request({kind:'add_profile'}),this.busy);
-      add.classList.add('agent-settings-add');add.setAttribute('aria-label',t.add);add.title=t.add;
-      const icon=el('img','agent-settings-icon');icon.src=new URL('icons/add.svg',import.meta.url).href;icon.alt='';icon.setAttribute('aria-hidden','true');add.append(icon);footer.append(add);detail.append(footer);
-    }
     surface.append(nav,detail);this.root.replaceChildren(surface);list.scrollTop=previousScroll;
+    if(this.module==='models')this.releaseRowViewport=this.bindWholeRows(list);
     if(hadSearchFocus)searchInput?.focus({preventScroll:true});
   }
 }

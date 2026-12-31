@@ -12,6 +12,7 @@ use litshop_research::{
     research_result_controller::{
         ArchiveLifetime, ArchiveProject, ArchiveReview, ArchiveSelection,
     },
+    research_result_tools::ResultProposal,
     research_result_service::{
         self as service, ArchiveCommitOutcome, ArchiveConfirmation, ResultPage, ResultRestorePlan,
         ResultSelection,
@@ -93,6 +94,7 @@ struct ProjectChoice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Projects,
+    Proposals,
     Files,
     Review,
     Results,
@@ -101,6 +103,7 @@ enum Screen {
 enum Reply {
     Projects(Vec<ProjectChoice>, usize),
     Opened(ArchiveProject, WorkspaceList),
+    ProposalChoices(ArchiveProject,Vec<ResultProposal>),
     Folder(Option<String>, WorkspaceList),
     Review(ArchiveReview),
     Preview(ArchiveReview, String, Result<Vec<u8>>),
@@ -171,6 +174,9 @@ pub(super) struct Dialog {
     projects: Vec<ProjectChoice>,
     unavailable: usize,
     project: Option<ArchiveProject>,
+    proposals: Vec<ResultProposal>,
+    review_proposal:Option<String>,
+    attempted_proposals:std::collections::BTreeSet<String>,
     dir: Option<String>,
     files: Option<WorkspaceList>,
     selection: ArchiveSelection,
@@ -219,6 +225,9 @@ impl Dialog {
             projects: vec![],
             unavailable: 0,
             project: None,
+            proposals:vec![],
+            review_proposal:None,
+            attempted_proposals:Default::default(),
             dir: None,
             files: None,
             selection: Default::default(),
@@ -335,6 +344,8 @@ impl Dialog {
         self.discard_review();
         self.screen = Screen::Projects;
         self.project = None;
+        self.proposals.clear();
+        self.review_proposal=None;
         self.files = None;
         self.selection = Default::default();
         self.projects.clear();
@@ -351,8 +362,7 @@ impl Dialog {
                     let p=ArchiveProject::inspect(&root,&target.root,&guard)?;
                     anyhow::ensure!(p.project_root==target.root&&p.snapshot.id==target.id&&p.snapshot.generation==target.generation&&p.dashboard.schedule.revision==target.schedule_revision,
                         "Research changed; reopen the current publish action");
-                    let files=p.list(None,None,true,&guard)?;
-                    return Ok(Reply::Opened(p,files));
+                    return Self::publication_entry(p,&guard);
                 }
                 let base = default_project_base()?;
                 let mut rows = Vec::new();
@@ -402,11 +412,44 @@ impl Dialog {
                         && p.dashboard.schedule.revision == row.schedule_revision,
                     "Research changed; refresh"
                 );
-                let files = p.list(None, None, true, &guard)?;
-                Ok(Reply::Opened(p, files))
+                Self::publication_entry(p,&guard)
             },
             cx,
         );
+    }
+    fn publication_entry(p:ArchiveProject,guard:&litshop_research::research_result_controller::ArchiveGuard)->Result<Reply>{
+        // Discovery is a read-only journal projection. Stage creation is a
+        // different, explicit owner gesture and revalidates all evidence.
+        let proposals=p.completed_proposals(guard)?;
+        if !proposals.is_empty(){return Ok(Reply::ProposalChoices(p,proposals));}
+        let files=p.list(None,None,true,guard)?;
+        Ok(Reply::Opened(p,files))
+    }
+    fn manual_files(&mut self,cx:&mut Context<Self>){
+        if self.owner.embedded()||self.busy()||self.screen!=Screen::Proposals{return;}
+        let Some(p)=self.project.clone()else{return;};
+        let guard=self.lifetime.guard();
+        self.background("result-manual-files",move||{
+            Ok(Reply::Folder(None,p.list(None,None,true,&guard)?))
+        },cx);
+    }
+    fn prepare_proposal(&mut self,proposal:ResultProposal,cx:&mut Context<Self>){
+        if self.owner.embedded()||self.busy()||self.screen!=Screen::Proposals||
+            self.attempted_proposals.contains(&proposal.id)||!self.proposals.contains(&proposal){return;}
+        let Some(project)=self.project.clone()else{return;};
+        let guard=self.lifetime.guard();
+        let id=proposal.id.clone();
+        if self.writer("result.preparing",move|lib,control|{
+            // Pass the entire displayed immutable proposal, not solely an ID.
+            // The controller verifies the closed coordinator, exact journal,
+            // source identities, and every selected file SHA before returning
+            // the ordinary opaque ArchiveReview.
+            let stage=project.prepare_proposal(lib,&proposal,true,&guard,&||!control.cancelled())?;
+            Ok((Reply::Review(stage),jobs::Outcome::message(label("result.review"))))
+        },cx){self.review_proposal=Some(id);}
+    }
+    fn review_back(&self)->Screen{
+        if self.review_proposal.is_some(){Screen::Proposals}else{Screen::Files}
     }
     fn folder(&mut self, dir: Option<String>, after: Option<String>, cx: &mut Context<Self>) {
         if self.screen != Screen::Files || self.busy() {
@@ -445,6 +488,7 @@ impl Dialog {
         let Some(project) = self.project.clone() else {
             return;
         };
+        self.review_proposal=None;
         let request = match self.selection.request(&project.snapshot.name) {
             Ok(r) => r,
             Err(e) => {
@@ -483,7 +527,7 @@ impl Dialog {
             cx,
         );
         if !self.busy() {
-            self.screen = Screen::Files;
+            self.screen = self.review_back();
         }
     }
     fn confirm(&mut self, expected: ArchiveConfirmation, cx: &mut Context<Self>) {
@@ -496,9 +540,13 @@ impl Dialog {
         if stage.view().preview.unit_id != expected.candidate_unit_id
             || stage.view().review_sha256 != expected.review_sha256
         {
+            self.screen=self.review_back();
             self.fail("Archive review changed", cx);
             return;
         }
+        // Once confirmation is attempted, do not automatically resubmit the
+        // same journal proposal in this dialog even if outcome is uncertain.
+        if let Some(id)=self.review_proposal.as_ref(){self.attempted_proposals.insert(id.clone());}
         self.publishing.store(true, Ordering::Release);
         if !self.writer(
             "result.publishing",
@@ -525,7 +573,7 @@ impl Dialog {
             cx,
         ) {
             self.publishing.store(false, Ordering::Release);
-            self.screen = Screen::Files;
+            self.screen = self.review_back();
         }
     }
     fn list_results(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -690,9 +738,14 @@ impl Dialog {
                 self.dir = None;
                 self.screen = Screen::Files;
             }
+            Ok(Reply::ProposalChoices(p,proposals))=>{
+                self.project=Some(p);self.proposals=proposals;self.review_proposal=None;
+                self.selection=Default::default();self.files=None;self.dir=None;self.screen=Screen::Proposals;
+            }
             Ok(Reply::Folder(dir, page)) => {
                 self.dir = dir;
                 self.files = Some(page);
+                if self.screen==Screen::Proposals{self.screen=Screen::Files;}
             }
             Ok(Reply::Review(stage)) => {
                 self.reference_page = 0;
@@ -732,7 +785,7 @@ impl Dialog {
                 self.screen = Screen::Detail;
             }
             Ok(Reply::Committed(ArchiveCommitOutcome::Denied { .. })) => {
-                self.screen = Screen::Files;
+                self.screen = self.review_back();
                 self.error = Some(label("result.cancelled").into());
             }
             Ok(Reply::Committed(ArchiveCommitOutcome::NeedsInspection {
@@ -776,7 +829,7 @@ impl Dialog {
             Err(err) => {
                 self.error = Some(err);
                 if self.screen == Screen::Review && self.review.is_none() {
-                    self.screen = Screen::Files;
+                    self.screen = self.review_back();
                 }
             }
         }
@@ -844,6 +897,27 @@ impl Dialog {
                 ))
             }))
     }
+    fn proposals_view(&self,cx:&mut Context<Self>)->Div{
+        let Some(project)=self.project.as_ref()else{return div();};
+        let busy=self.busy();
+        div().flex().flex_col().gap_2()
+            .child(heading(safe(&project.snapshot.name)))
+            .child(div().flex().items_center().justify_between()
+                .child(format!("{} · {}",label("result.proposals"),self.proposals.len()))
+                .child(small("result-manual-files","result.manual-files",!busy).on_click(cx.listener(|this,_,_,cx|this.manual_files(cx)))))
+            .children(self.proposals.iter().enumerate().map(|(i,p)|{
+                let item=p.clone();
+                let attempted=self.attempted_proposals.contains(&p.id);
+                div().flex().items_center().gap_2().py_2().border_b_1().border_color(rgb(BORDER))
+                    .child(design_system::icon("document",INK,16.))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                        .child(safe(&p.request.title))
+                        .child(muted(format!("{} {}",label("result.selected"),p.request.selected.len())))
+                        .children(attempted.then(||muted(label("result.proposal-check-existing")))))
+                    .child(small(("result-proposal-review",i),"result.review",!busy&&!attempted)
+                        .on_click(cx.listener(move|this,_,_,cx|this.prepare_proposal(item.clone(),cx))))
+            }))
+    }
     fn files_view(&self, cx: &mut Context<Self>) -> Div {
         let Some(project) = &self.project else {
             return div();
@@ -867,7 +941,10 @@ impl Dialog {
             .flex()
             .flex_col()
             .gap_2()
-            .child(heading(safe(&project.snapshot.name)))
+            .child(div().flex().items_center().justify_between()
+                .child(heading(safe(&project.snapshot.name)))
+                .children((!self.proposals.is_empty()).then(||small("result-back-proposals","result.proposals",!busy)
+                    .on_click(cx.listener(|this,_,_,cx|if !this.busy(){this.screen=Screen::Proposals;cx.notify();})))))
             .child(field(
                 "result.workspace",
                 crate::path_display::visible_path(&project.workspace_path),
@@ -1202,7 +1279,7 @@ impl Dialog {
                             cx.listener(|this, _, _, cx| {
                                 if !this.busy() {
                                     this.discard_review();
-                                    this.screen = Screen::Files;
+                                    this.screen = this.review_back();
                                     cx.notify();
                                 }
                             }),
@@ -1376,9 +1453,10 @@ impl Render for Dialog {
         let embedded=self.owner.embedded();
         let main = match self.screen {
             Screen::Projects if !embedded => self.projects_view(cx),
+            Screen::Proposals if !embedded => self.proposals_view(cx),
             Screen::Files if !embedded => self.files_view(cx),
             Screen::Review if !embedded => self.review_view(cx),
-            Screen::Projects|Screen::Files|Screen::Review=>div(),
+            Screen::Projects|Screen::Proposals|Screen::Files|Screen::Review=>div(),
             Screen::Results => self.results_view(cx),
             Screen::Detail => self.detail_view(cx),
         };

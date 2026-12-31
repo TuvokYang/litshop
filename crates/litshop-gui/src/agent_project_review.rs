@@ -499,7 +499,7 @@ mod tests{
         let reference=|id:&str,status:ReferenceStatus,title:&str|StudyReference{
             id:id.into(),history:vec![ReferenceVersion{generation:1,status,event:ReferenceEvent::Link,literature:LiteratureSnapshot{
                 unit_id:id.into(),revision:2,title:title.into(),doi:Some("10.1234/evidence".into()),url:Some("https://example.test/retained".into()),
-                creators:vec!["Author".into()],date:None,publication:None,item_type:None
+                creators:vec!["Author".into()],date:None,publication:None,item_type:None,result_seal_sha256:None
             }}]
         };
         StudySnapshot{id:"study".into(),name:"exact owner project".into(),description:"confidential metadata".into(),generation:3,

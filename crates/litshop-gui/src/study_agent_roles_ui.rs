@@ -24,7 +24,7 @@ pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
 /// grants a role or changes whether a selected profile can dispatch work.
 pub(super) fn profile_role_icon_name(role:litshop_plugins::agent_profiles::AgentRoleKind)->&'static str {
     use litshop_plugins::agent_profiles::AgentRoleKind::*;
-    match role {Coordinator=>"agent-coordinator",Executor=>"agent-executor",Verifier=>"agent-verifier",Writer=>"agent-writer",Reviewer=>"agent-reviewer"}
+    match role {Coordinator=>"agent-coordinator",Executor=>"agent-executor",Verifier=>"agent-verifier",Writer=>"agent-writer",Reviewer=>"agent-reviewer",Translator=>"agent-translator",Assistant=>"agent-assistant"}
 }
 pub(super) fn role_icon_name(role:StudyAgentRole)->&'static str{
     role.profile_role().map(profile_role_icon_name).unwrap_or("agent")
@@ -68,11 +68,30 @@ struct Draft {
     preferred:bool,
     profile: Option<AgentProfile>,
 }
+// A single background reader per dialog. App-local commits trigger immediate
+// refresh; periodic bounded reads also cover separate Litshop processes. The
+// existing checked mutation still revalidates against the registry on disk.
+const REGISTRY_POLL:Duration=Duration::from_secs(4);
+struct ProfileRefresh {
+    epoch:u64,
+    requested:bool,
+    ready:bool,
+    next:Instant,
+    job:Option<(u64,mpsc::Receiver<Result<AgentRegistry>>)>,
+    failed:bool,
+}
+impl ProfileRefresh {
+    fn new()->Self{Self{epoch:0,requested:true,ready:false,next:Instant::now(),job:None,failed:false}}
+    fn invalidate(&mut self){self.epoch=self.epoch.wrapping_add(1);self.requested=true;self.ready=false;}
+    fn accepts(&self,epoch:u64)->bool{self.epoch==epoch}
+    fn due(&self,now:Instant)->bool{self.job.is_none()&&(self.requested||now>=self.next)}
+}
 struct StudyAgentsDialog {
     owner: DialogOwner<AgentWindow>,
     root: PathBuf,
     snapshot: StudySnapshot,
     registry: AgentRegistry,
+    refresh: ProfileRefresh,
     draft: Option<Draft>,
     draft_subscription: Option<gpui::Subscription>,
     retire: Option<String>,
@@ -84,13 +103,14 @@ impl StudyAgentsDialog {
         owner: DialogOwner<AgentWindow>,
         root: PathBuf,
         snapshot: StudySnapshot,
-        registry: Result<AgentRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (registry, error) = match registry {
-            Ok(r) => (r, None),
-            Err(e) => (AgentRegistry::default(), Some(format!("{e:#}"))),
-        };
+        cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
+            // Invalidate in-flight old generations, but do not replace a
+            // draft name/purpose/role or retarget the selected profile.
+            this.refresh.invalidate();
+            cx.notify();
+        }).detach();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |weak, cx| {
             loop {
@@ -105,15 +125,17 @@ impl StudyAgentsDialog {
             owner,
             root,
             snapshot,
-            registry,
+            registry:AgentRegistry::default(),
+            refresh:ProfileRefresh::new(),
             draft: None,
             draft_subscription: None,
             retire: None,
             pending: false,
-            error,
+            error:None,
         }
     }
     fn poll(&mut self, cx: &mut Context<Self>) {
+        self.poll_profiles(cx);
         if !self.pending {
             return;
         }
@@ -147,31 +169,42 @@ impl StudyAgentsDialog {
         }
         cx.notify();
     }
-    fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
-        if self.pending {
-            return;
-        }
-        match litshop_plugins::agent_profiles::default_registry_path()
-            .and_then(|path| AgentRegistry::load(&path))
-        {
-            Ok(r) => {
-                self.registry = r;
-                self.error = None;
-                if let Some(d) = self.draft.as_mut() {
-                    if let Some(p) = d.profile.as_ref() {
-                        if !retained_profile(&self.registry,d.role,p) {
-                            d.profile = None;
-                        }
+    fn poll_profiles(&mut self,cx:&mut Context<Self>){
+        let result=self.refresh.job.as_ref().and_then(|(epoch,rx)|match rx.try_recv(){
+            Ok(result)=>Some((*epoch,result)),
+            Err(mpsc::TryRecvError::Empty)=>None,
+            Err(mpsc::TryRecvError::Disconnected)=>Some((*epoch,Err(anyhow!("Profile registry reader unavailable")))),
+        });
+        if let Some((epoch,result))=result{
+            self.refresh.job=None;
+            if self.refresh.accepts(epoch){
+                let was_ready=self.refresh.ready;let was_failed=self.refresh.failed;
+                match result{
+                    Ok(registry)=>{
+                        // Compare exact revisions/content. Do not notify the
+                        // window on unchanged background polls.
+                        let changed=self.registry.profiles!=registry.profiles||self.registry.default_id!=registry.default_id;
+                        self.registry=registry;self.refresh.ready=true;self.refresh.failed=false;
+                        if changed||!was_ready||was_failed{cx.notify();}
+                    }
+                    Err(_)=>{
+                        self.registry=AgentRegistry::default();self.refresh.ready=false;self.refresh.failed=true;
+                        if was_ready||!was_failed{cx.notify();}
                     }
                 }
-            }
-            Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                self.registry = AgentRegistry::default();
-                if let Some(d)=self.draft.as_mut(){d.profile=None;}
+                self.refresh.next=Instant::now()+REGISTRY_POLL;
             }
         }
-        cx.notify();
+        if self.refresh.due(Instant::now()){
+            self.refresh.requested=false;
+            let epoch=self.refresh.epoch;
+            let(tx,rx)=mpsc::sync_channel(1);
+            self.refresh.job=Some((epoch,rx));
+            cx.background_executor().spawn(async move{
+                let result=litshop_plugins::agent_profiles::default_registry_path().and_then(|path|AgentRegistry::load(&path));
+                let _=tx.send(result);
+            }).detach();
+        }
     }
     fn edit(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending {
@@ -265,7 +298,7 @@ impl StudyAgentsDialog {
             }
             base
         }else{name};
-        if !retained_profile(&self.registry,Some(role),&profile){
+        if !self.refresh.ready||!retained_profile(&self.registry,Some(role),&profile){
             self.error=Some(i18n::text("study.agent.ineligible").into());cx.notify();return;
         }
         let operation = if let Some(id) = d.id.clone() {
@@ -289,7 +322,7 @@ impl StudyAgentsDialog {
     // The three operational roles are always discoverable. Selecting a saved
     // profile declares only the missing role; no process, access or run.
     fn pool_header(&self, role:StudyAgentRole, cx:&mut Context<Self>) -> Div {
-        let can_add= !self.pending && self.draft.is_none() && self.retire.is_none();
+        let can_add= self.refresh.ready && !self.pending && self.draft.is_none() && self.retire.is_none();
         div().w_full().h(px(30.)).px_1().flex().items_center().gap_2()
             .child(ds::icon(role_icon_name(role),ds::MUTED,22.))
             .child(div().flex_1().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text(role_key(role))))
@@ -331,15 +364,15 @@ impl StudyAgentsDialog {
                 m
             });
         let weak = cx.weak_entity();
-        let candidates=eligible_profiles(&self.registry,d.role);
+        let candidates=if self.refresh.ready{eligible_profiles(&self.registry,d.role)}else{vec![]};
         let have_candidates=!candidates.is_empty();
         let profile_menu = Button::new("study-role-profile")
             .small()
             .disabled(!have_candidates||self.pending)
             .label(
-                d.profile.as_ref().filter(|p|retained_profile(&self.registry,d.role,p))
+                d.profile.as_ref().filter(|p|self.refresh.ready&&retained_profile(&self.registry,d.role,p))
                     .map(profile_label)
-                    .unwrap_or_else(||i18n::compact(if expected_role.is_some()&&!have_candidates{"study.agent.no-eligible-profiles"}else{"study.agent.choose-profile"}).into()),
+                    .unwrap_or_else(||i18n::compact(if d.profile.is_some(){"study.agent.profile-stale"}else if expected_role.is_some()&&!have_candidates{"study.agent.no-eligible-profiles"}else{"study.agent.choose-profile"}).into()),
             )
             .dropdown_menu(move |menu, _, _| {
                 let mut m=menu;
@@ -347,7 +380,7 @@ impl StudyAgentsDialog {
                     let w=weak.clone();
                     m=m.item(PopupMenuItem::new(profile_label(&profile)).on_click(move|_,_,cx|{
                         let _=w.update(cx,|this,cx|{
-                            if this.pending{return;}
+                            if this.pending||!this.refresh.ready{return;}
                             if let Some(d)=this.draft.as_mut().filter(|d|d.name.entity_id()==draft_id&&d.role==expected_role){
                                 if retained_profile(&this.registry,d.role,&profile){d.profile=Some(profile.clone());}
                             }
@@ -357,7 +390,7 @@ impl StudyAgentsDialog {
                 }
                 m
             });
-        let ready = !self.pending
+        let ready = self.refresh.ready && !self.pending
             && d.profile.as_ref().is_some_and(|p|retained_profile(&self.registry,d.role,p));
         div()
             .flex()
@@ -423,6 +456,8 @@ impl StudyAgentsDialog {
 }
 impl Render for StudyAgentsDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Retiring an existing membership does not depend on the registry.
+        // Keep that action available even if the catalog reader fails.
         let editable = !self.pending && self.draft.is_none() && self.retire.is_none();
         div()
             .size_full()
@@ -445,22 +480,13 @@ impl Render for StudyAgentsDialog {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(approval_visible(&self.snapshot.name)),
                     )
-                    .child(
-                        ds::action(
-                            "study-role-refresh",
-                            "refresh",
-                            i18n::action("agent.refresh"),
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_profiles(cx))),
-                    )
             )
             .children(
                 self.registry
                     .profiles
                     .iter()
                     .all(|p| !p.enabled)
-                    .then(|| muted(i18n::text("study.agent.no-profiles"))),
+                    .then(|| muted(i18n::text(if self.refresh.failed{"agent.catalog.scan-failed"}else if !self.refresh.ready{"study.busy"}else{"study.agent.no-profiles"}))),
             )
             .children(self.draft.as_ref().map(|d| self.render_draft(d, cx)))
             .children(
@@ -677,13 +703,11 @@ impl AgentWindow {
             .context(i18n::text("study.stale"))?;
         let root = root.to_owned();
         let snapshot = snapshot.clone();
-        let registry = litshop_plugins::agent_profiles::default_registry_path()
-            .and_then(|p| AgentRegistry::load(&p));
         owned_dialog::open(
             window,
             cx,
             DialogSpec::new(i18n::text("study.agent.title"), 590., 440.).min_size(480., 340.),
-            move |owner, _, cx| StudyAgentsDialog::new(owner, root, snapshot, registry, cx),
+            move |owner, _, cx| StudyAgentsDialog::new(owner, root, snapshot, cx),
         )?;
         Ok(())
     }
@@ -707,6 +731,25 @@ mod eligibility_tests{
         }
     }
     #[test]
+    fn registry_refresh_discards_older_worker_and_retries_automatic_poll(){
+        let mut refresh=ProfileRefresh::new();
+        assert!(refresh.due(Instant::now()));
+        let initial=refresh.epoch;
+        let(_tx,rx)=mpsc::sync_channel(1);
+        refresh.job=Some((initial,rx));
+        refresh.invalidate();
+        assert!(!refresh.accepts(initial));
+        assert!(!refresh.ready);
+        assert!(!refresh.due(Instant::now()),"at most one reader");
+        refresh.job=None;
+        assert!(refresh.due(Instant::now()),"new generation starts automatically");
+        assert!(refresh.accepts(refresh.epoch));
+        refresh.requested=false;
+        refresh.next=Instant::now()+REGISTRY_POLL;
+        assert!(!refresh.due(Instant::now()));
+        assert!(refresh.due(refresh.next));
+    }
+    #[test]
     fn role_picker_uses_only_exact_enabled_matching_profiles(){
         let dir=tempfile::tempdir().unwrap();
         let mut coordinator=AgentProfile::new("Coordinator only".into(),dir.path().join("coordinator")).unwrap();
@@ -717,9 +760,9 @@ mod eligibility_tests{
         disabled.enabled=false;
         let reviewer=AgentProfile::new("All roles".into(),dir.path().join("reviewer")).unwrap();
         let mut verifier=AgentProfile::new("Only verifier".into(),dir.path().join("verifier")).unwrap();
-        for role in AgentRoles::ALL{verifier.roles.set(role,role==AgentRoleKind::Verifier);}
+        for role in AgentRoles::RESEARCH{verifier.roles.set(role,role==AgentRoleKind::Verifier);}
         let mut writer=AgentProfile::new("Only writer".into(),dir.path().join("writer")).unwrap();
-        for role in AgentRoles::ALL{writer.roles.set(role,role==AgentRoleKind::Writer);}
+        for role in AgentRoles::RESEARCH{writer.roles.set(role,role==AgentRoleKind::Writer);}
         let mut registry=AgentRegistry::default();registry.profiles.extend([coordinator.clone(),executor.clone(),disabled.clone(),reviewer.clone(),verifier.clone(),writer.clone()]);
         assert!(eligible_profiles(&registry,None).is_empty());
         assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Coordinator)),vec![coordinator.clone(),reviewer.clone()]);

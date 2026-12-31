@@ -22,6 +22,7 @@
   "secret.empty": {"compact": "空值", "full": "空值"},
   "secret.existing": {"compact": "已存在", "full": "已存在"},
   "secret.input": {"compact": "密钥", "full": "密钥"},
+  "secret.session-private": {"compact": "仅此会话", "full": "只在当前会话内存中保留，结束后清除"},
   "secret.session": {"compact": "会话", "full": "会话"},
   "secret.vault": {"compact": "系统库", "full": "系统库"},
   "secret.invalid": {"compact": "密钥无效", "full": "密钥无效"},
@@ -8268,6 +8269,22 @@
     "compact": "批注",
     "full": "仅修改批注评论"
   },
+  "agent.tool.result-prepare": {
+    "compact": "成果提案",
+    "full": "准备待审查的研究成果"
+  },
+  "agent.tool.result-search": {
+    "compact": "搜索成果",
+    "full": "搜索选定的研究成果"
+  },
+  "agent.tool.result-read": {
+    "compact": "读取成果",
+    "full": "读取选定的研究成果"
+  },
+  "agent.tool.result-link": {
+    "compact": "关联成果",
+    "full": "关联已封存的研究成果"
+  },
   "agent.tool.reference-candidates": {
     "compact": "候选",
     "full": "读取选定的文献候选"
@@ -10044,6 +10061,8 @@
     "full": "研究代理",
     "compact": "代理"
   },
+  "agent.role.translator": {"compact":"翻译","full":"翻译（一次性）"},
+  "agent.role.assistant": {"compact":"助手","full":"助手（持续）"},
   "study.agent.writer": {"compact": "写作", "full": "写作者"},
   "agent.settings.roles": {"compact": "角色", "full": "角色"},
   "study.agent.coordinator": {
@@ -10838,6 +10857,7 @@
   "sync.reason.unknown": {"compact": "未知", "full": "诊断类型未知；通过详情查看原文。"},
   "agent.attachment.add": {"compact": "附件", "full": "添加图片、PDF、TXT 或 WAV"},
   "agent.attachment.unsupported": {"compact": "不符", "full": "当前 Agent 未声明支持该附件类型。文件仍保留。"},
+  "agent.attachment.credential-denied": {"compact": "敏感内容", "full": "附件可能包含密钥或凭据，未保存。原文件及剪贴板未修改；如需密钥，请通过会话的专用密钥输入提供。"},
   "agent.attachment.limit": {"compact": "超限", "full": "发送附件超过 ACP 传输限制（单项 2 MiB，总量约 3 MiB）。本地文件仍保留，请选用更小文件。"},
   "agent.attachment.retained": {"compact": "留存", "full": "留存附件（未绑定到已发送消息）"},
   "agent.composer.hint": {"compact": "输入", "full": "输入 @ 添加上下文，拖入文件或图片"},
@@ -11159,5 +11179,8 @@
   "result.publish-action": {
     "full": "发布研究成果",
     "compact": "发布"
-  }
+  },
+  "result.proposals": {"compact": "成果提案", "full": "成果提案"},
+  "result.manual-files": {"compact": "手动选择文件", "full": "手动选择成果文件"},
+  "result.proposal-check-existing": {"compact": "请核对已发布成果", "full": "已尝试提交，请核对已发布成果后再操作"}
 }

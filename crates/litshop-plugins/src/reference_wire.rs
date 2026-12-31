@@ -3,14 +3,17 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-pub const READ_TOOLS: &[&str] = &["list_study_reference_candidates"];
-pub const WRITE_TOOLS: &[&str] = &["link_study_reference", "replace_study_reference"];
+pub const READ_TOOLS: &[&str] = &["list_study_reference_candidates", "search_research_results", "read_research_result"];
+pub const WRITE_TOOLS: &[&str] = &["link_study_reference", "replace_study_reference", "link_research_result"];
 pub fn is_reference_tool(n: &str) -> bool {
     READ_TOOLS.contains(&n) || WRITE_TOOLS.contains(&n)
 }
 pub fn allowed_keys(n: &str) -> Option<&'static [&'static str]> {
     Some(match n {
         "list_study_reference_candidates" => &["offset", "limit"],
+        "search_research_results" => &["query", "offset", "limit"],
+        "read_research_result" => &["unit_id", "expected_literature_revision", "seal_sha256", "section", "attachment_id", "offset", "limit"],
+        "link_research_result" => &["expected_project_generation", "unit_id", "expected_literature_revision", "seal_sha256"],
         "link_study_reference" => &[
             "expected_project_generation",
             "unit_id",
@@ -27,6 +30,9 @@ pub fn allowed_keys(n: &str) -> Option<&'static [&'static str]> {
 }
 #[derive(Debug)]
 pub enum ReferenceInvocation {
+    SearchResults { query:String, offset:usize, limit:usize },
+    ReadResult { unit_id:String, revision:u64, seal:String, section:String, attachment_id:Option<String>, offset:u64, limit:u32 },
+    LinkResult { generation:u64, unit_id:String, revision:u64, seal:String },
     List {
         offset: usize,
         limit: usize,
@@ -56,6 +62,11 @@ fn number(v: &Value, min: u64, max: u64) -> Result<u64> {
     ensure!((min..=max).contains(&n), "reference integer outside bound");
     Ok(n)
 }
+fn seal(v:&Value)->Result<String>{
+    let s=v.as_str().context("result seal required")?;
+    ensure!(s.len()==64&&s.bytes().all(|b| b.is_ascii_digit()||matches!(b,b'a'..=b'f')),"invalid result seal");
+    Ok(s.into())
+}
 pub fn parse(n: &str, v: &Value) -> Result<ReferenceInvocation> {
     let keys = allowed_keys(n).context("unknown reference tool")?;
     let obj = v
@@ -72,6 +83,22 @@ pub fn parse(n: &str, v: &Value) -> Result<ReferenceInvocation> {
             offset: number(&v["offset"], 0, 16)? as usize,
             limit: number(&v["limit"], 1, 16)? as usize,
         },
+        "search_research_results" => {
+            let query=v["query"].as_str().context("result query required")?;
+            ensure!(query.len()<=512&&!query.chars().any(char::is_control),"invalid result query");
+            ReferenceInvocation::SearchResults{query:query.into(),offset:number(&v["offset"],0,16)? as usize,limit:number(&v["limit"],1,16)? as usize}
+        },
+        "read_research_result" => {
+            let section=v["section"].as_str().context("result section required")?;
+            ensure!(matches!(section,"manifest"|"references"|"tasks"|"todos"|"file"),"unknown result section");
+            let attachment_id=if section=="file"{Some(uuid(&v["attachment_id"])?)}else{
+                ensure!(v["attachment_id"].is_null(),"attachment only for file section");None
+            };
+            ReferenceInvocation::ReadResult{unit_id:uuid(&v["unit_id"])?,revision:number(&v["expected_literature_revision"],1,u64::MAX)?,seal:seal(&v["seal_sha256"])?,section:section.into(),attachment_id,
+                offset:number(&v["offset"],0,if section=="file"{512*1024*1024}else{16384})?,
+                limit:number(&v["limit"],1,if section=="file"{32768}else{64})? as u32}
+        },
+        "link_research_result" => ReferenceInvocation::LinkResult{generation:number(&v["expected_project_generation"],1,u64::MAX-1)?,unit_id:uuid(&v["unit_id"])?,revision:number(&v["expected_literature_revision"],1,u64::MAX)?,seal:seal(&v["seal_sha256"])?},
         "link_study_reference" => ReferenceInvocation::Link {
             generation: number(&v["expected_project_generation"], 1, u64::MAX - 1)?,
             unit_id: uuid(&v["unit_id"])?,
@@ -104,7 +131,7 @@ pub fn terminal_receipt(name: &str, args: &Value, value: &Value) -> Option<Refer
             _=>return None,
         }
     }else{match parse(name, args).ok()? {
-        ReferenceInvocation::Link { generation, .. } => (generation, None),
+        ReferenceInvocation::Link { generation, .. } | ReferenceInvocation::LinkResult {generation,..} => (generation, None),
         ReferenceInvocation::Replace {
             generation,
             reference_id,

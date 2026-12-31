@@ -112,7 +112,7 @@ fn scheduler_profile_choices(registry: &AgentRegistry, bindings: &[StudyAgentBin
             .map(|p| choice(p, None)).collect();
     }
     let mut pool:Vec<_>=bindings.iter().filter(|r|!r.retired).collect();
-    pool.sort_by_key(|b|(match b.role.profile_role(){Some(AgentRoleKind::Coordinator)=>0,Some(AgentRoleKind::Executor)=>1,Some(AgentRoleKind::Verifier)=>2,Some(AgentRoleKind::Writer)=>3,Some(AgentRoleKind::Reviewer)=>4,None=>5}, !b.preferred, b.name.to_lowercase()));
+    pool.sort_by_key(|b|(match b.role.profile_role(){Some(AgentRoleKind::Coordinator)=>0,Some(AgentRoleKind::Executor)=>1,Some(AgentRoleKind::Verifier)=>2,Some(AgentRoleKind::Writer)=>3,Some(AgentRoleKind::Reviewer)=>4,Some(AgentRoleKind::Translator|AgentRoleKind::Assistant)|None=>5}, !b.preferred, b.name.to_lowercase()));
     pool.into_iter().filter_map(|r| registry.profiles.iter().find(|p| eligible_task_profile(p, Some(r)))
         .map(|p|{
             let mut c=choice(p, Some(r)); if r.preferred { c.label=format!("★ {}",c.label); } c

@@ -118,7 +118,7 @@ fn doi(s:&LiteratureSnapshot)->Option<String>{s.doi.as_deref().and_then(normaliz
 /// Compare two bibliographic snapshots only. It conveys no authority to
 /// rewrite a reference, download a file, or replace an existing unit.
 pub fn bibliographic_identity_match(original:&LiteratureSnapshot,candidate:&LiteratureSnapshot)->Option<IdentityBasis>{
-    if original.validate().is_err()||candidate.validate().is_err(){return None;}
+    if original.validate().is_err()||candidate.validate().is_err()||[original,candidate].iter().any(|s|s.item_type.as_deref()==Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE)){return None;}
     if let (Some(a),Some(b))=(doi(original),doi(candidate)){
         return (a==b).then_some(IdentityBasis::NormalizedDoi);
     }
@@ -140,7 +140,7 @@ fn direct(library:&LibraryReader,snapshot:&LiteratureSnapshot)->Option<IdentityR
         return Some(IdentityResolution::state(IdentityStatus::UnitUnavailable));
     };
     let exact=library.historical_manifest(&snapshot.unit_id,snapshot.revision).ok()
-        .and_then(|m|LiteratureSnapshot::from_manifest(&m).ok()).is_some_and(|old|old==*snapshot);
+        .and_then(|m|LiteratureSnapshot::from_manifest(&m).ok()).is_some_and(|old|snapshot.matches_retained(&old));
     if exact{
         let status=if m.revision==snapshot.revision{IdentityStatus::ExactVersion}else{IdentityStatus::SameUuidNewer};
         Some(IdentityResolution::local(status,&current,IdentityBasis::OriginalUuid))
@@ -189,9 +189,10 @@ fn lookup(library:&LibraryReader, wanted:&BTreeSet<Key>, generation:&str,guard:&
             ensure!(!m.deleted&&m.revision==row.revision&&m.title==row.title,"Indexed reference identity changed");
             // An invalid optional DOI or date must not falsely match. Core
             // metadata is not automatically a valid research reference.
+            if m.metadata.item_type.as_deref()==Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE){continue;}
             let s=LiteratureSnapshot{
                 unit_id:m.id,revision:m.revision,title:m.title,doi:m.metadata.doi,url:m.metadata.url,
-                creators:m.metadata.creators,date:m.metadata.date,publication:m.metadata.publication,item_type:m.metadata.item_type,
+                creators:m.metadata.creators,date:m.metadata.date,publication:m.metadata.publication,item_type:m.metadata.item_type,result_seal_sha256:None,
             };
             for k in candidate_keys(&s).into_iter().filter(|k|wanted.contains(k)){
                 let found=matches.entry(k).or_default();
@@ -232,6 +233,10 @@ pub fn resolve_reference_identities(root:&Path,snapshots:&[LiteratureSnapshot],g
     };
     for (i,slot) in outcomes.iter_mut().enumerate(){
         check(guard)?;
+        if snapshots[i].item_type.as_deref()==Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE){
+            if slot.is_none(){*slot=Some(IdentityResolution::state(IdentityStatus::Missing));}
+            continue;
+        }
         if slot.is_none(){
             let k=key(&snapshots[i]);
             *slot=Some(match &matches{

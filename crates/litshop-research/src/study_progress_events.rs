@@ -97,6 +97,9 @@ impl EventCapture {
             C::TodoAdd{id,..}=>{row.todo_id=Some(id.clone());row.todo_status=Some(TodoStatus::Pending);K::CoordinatorTodoAdded}
             C::TodoStatus{id,status,source,..}=>{row.todo_id=Some(id.clone());row.todo_status=Some(*status);row.coordinator_owner=Some(source.is_none());K::CoordinatorTodoStatus}
             C::Delegate{id,..}=>{row.child_task_id=Some(id.clone());K::CoordinatorDelegated}
+            // The full proposal is retained in the owner-only coordinator journal.
+            // The generic progress projection has no proposal capability.
+            C::ProposeResult{..}=>return Ok(()),
             C::Close{..}=>K::CoordinatorClosed,
             C::Recover{..}=>K::CoordinatorRecovered,
         };

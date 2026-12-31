@@ -9,10 +9,11 @@ const session='11111111-1111-4111-8111-111111111111',reviewId='22222222-2222-422
 const configIndex=process.argv.indexOf('--agent-settings-root'),root=configIndex>=0?process.argv[configIndex+1]:undefined;
 const mode=root?readFileSync(path.join(root,'fixture-mode'),'utf8'):'ordinary';
 const allow=process.argv.includes('--agent-role-writes');
-let view=0,revision=1n,writer=true,hostId=0n;
+let view=0,revision=1n,hostId=0n;
+const roles=new Set([AgentSettingsRole.COORDINATOR,AgentSettingsRole.EXECUTOR,AgentSettingsRole.VERIFIER,AgentSettingsRole.WRITER,AgentSettingsRole.REVIEWER,AgentSettingsRole.TRANSLATOR,AgentSettingsRole.ASSISTANT]);
 let pending:{id:bigint;request:ChangeAgentSettingsRole}|undefined;
 const same=(a:ChangeAgentSettingsRole,b:ChangeAgentSettingsRole)=>Buffer.from(toBinary(ChangeAgentSettingsRoleSchema,a)).equals(Buffer.from(toBinary(ChangeAgentSettingsRoleSchema,b)));
-const rows=()=>create(AgentSettingsProfilesSchema,{settingsSession:session,viewId:'33333333-3333-4333-8333-'+String(++view).padStart(12,'0'),roleReviewAvailable:allow,profiles:[{id:'synthetic',revision,name:'Synthetic native profile',enabled:true,roles:[AgentSettingsRole.COORDINATOR,AgentSettingsRole.EXECUTOR,AgentSettingsRole.VERIFIER,...(writer?[AgentSettingsRole.WRITER]:[]),AgentSettingsRole.REVIEWER],contextBudget:128000,transport:AgentSettingsTransport.NATIVE,toolCount:0,edit:AgentSettingsApprovalMode.MANUAL,delete:AgentSettingsApprovalMode.MANUAL,execute:AgentSettingsApprovalMode.MANUAL,external:AgentSettingsApprovalMode.MANUAL}]});
+const rows=()=>create(AgentSettingsProfilesSchema,{settingsSession:session,viewId:'33333333-3333-4333-8333-'+String(++view).padStart(12,'0'),roleReviewAvailable:allow,profiles:[{id:'synthetic',revision,name:'Synthetic native profile',enabled:true,roles:[...roles],contextBudget:128000,transport:AgentSettingsTransport.NATIVE,toolCount:0,edit:AgentSettingsApprovalMode.MANUAL,delete:AgentSettingsApprovalMode.MANUAL,execute:AgentSettingsApprovalMode.MANUAL,external:AgentSettingsApprovalMode.MANUAL}]});
 let current=rows();
 function handle(frame:Frame){
  if(frame.direction.case==='applicationRequest'){
@@ -22,12 +23,12 @@ function handle(frame:Frame){
   else if(method.case==='changeAgentSettingsRole'){
    pending={id:requestId,request:method.value};
    const echoed=mode==='forged'?{...method.value,role:AgentSettingsRole.REVIEWER}:method.value;
-   process.stdout.write(encode({direction:{case:'hostRequest',value:{requestId:++hostId,method:{case:'reviewAgentSettingsRole',value:{reviewId,requested:echoed,profileName:'Synthetic native profile',oldEnabled:writer}}}}}));
+   process.stdout.write(encode({direction:{case:'hostRequest',value:{requestId:++hostId,method:{case:'reviewAgentSettingsRole',value:{reviewId,requested:echoed,profileName:'Synthetic native profile',oldEnabled:roles.has(method.value.role)}}}}}));
   }else throw Error('Unexpected synthetic request');
  } else if(frame.direction.case==='hostResponse'&&pending){
   const value=frame.direction.value.result;
   if(value.case!=='agentSettingsRoleDecision'||!value.value.requested||value.value.reviewId!==reviewId||!same(value.value.requested,pending.request))throw Error('Wrong synthetic owner decision');
-  if(value.value.approved){revision++;writer=pending.request.enabled}
+  if(value.value.approved){revision++;if(pending.request.enabled)roles.add(pending.request.role);else roles.delete(pending.request.role)}
   current=rows();process.stdout.write(encode({direction:{case:'applicationResponse',value:{requestId:pending.id,result:{case:'agentSettingsRoleResult',value:{applied:value.value.approved,snapshot:current}}}}}));pending=undefined;
  }else throw Error('Unexpected synthetic direction');
 }

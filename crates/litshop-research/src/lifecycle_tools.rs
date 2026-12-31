@@ -26,11 +26,22 @@ pub struct QuestionReview{pub binding:LifecycleBinding,pub review_id:String,pub 
 #[derive(Clone,Debug)]
 pub struct SecretRequestReview{
     pub binding:LifecycleBinding,pub review_id:String,pub request:litshop_plugins::execution_secret_wire::Request,pub deadline:Instant,
+    ticket:crate::execution_secrets::SessionSecretTicket,
+}
+impl SecretRequestReview{
+    /// Owner-only exact input path. No shared catalog or vault involved.
+    pub fn accept_value(&self,value:crate::execution_secrets::SecretValue,approved:bool,current:&dyn Fn()->bool)->Result<litshop_plugins::execution_secret_wire::Receipt>{
+        self.ticket.accept(value,approved,current)
+    }
+    pub fn prepare_file(&self,path:&std::path::Path)->Result<crate::execution_secrets::SessionSecretFile>{self.ticket.prepare_file(path)}
+    pub fn accept_file(&self,file:crate::execution_secrets::SessionSecretFile,approved:bool,current:&dyn Fn()->bool)->Result<litshop_plugins::execution_secret_wire::Receipt>{
+        self.ticket.accept_file(file,approved,current)
+    }
 }
 type SecretReviewer=dyn Fn(SecretRequestReview,&dyn Fn()->bool)->Result<Option<litshop_plugins::execution_secret_wire::Receipt>>+Send+Sync;
 type Reviewer=dyn Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync;
 struct State{journal:Option<crate::lifecycle_archive::AttemptJournal>,binding:LifecycleBinding,archived:Vec<LifecycleSnapshot>,events:Vec<LifecycleEvent>,completion:Option<CompletionReport>,pending:Option<String>,last_phase:bool,secret_calls:u8}
-struct Shared{descriptor_title:Option<Option<String>>,archive:Option<crate::lifecycle_archive::LifecycleArchive>,binding:LifecycleBinding,names:Vec<String>,definitions:Vec<Value>,revoked:AtomicBool,dispatch:Mutex<()>,state:Mutex<State>,review:Arc<Reviewer>,secret_review:Option<Arc<SecretReviewer>>}
+struct Shared{descriptor_title:Option<Option<String>>,archive:Option<crate::lifecycle_archive::LifecycleArchive>,binding:LifecycleBinding,names:Vec<String>,definitions:Vec<Value>,revoked:AtomicBool,dispatch:Mutex<()>,state:Mutex<State>,review:Arc<Reviewer>,secret_review:Option<Arc<SecretReviewer>>,secret_scope:Option<Arc<crate::execution_secrets::SessionSecretScope>>}
 #[derive(Clone)]
 pub struct LifecycleLease(Arc<Shared>);
 impl LifecycleLease{
@@ -54,7 +65,7 @@ impl LifecycleLease{
         ensure!(names.contains(lifecycle_wire::TASK_DESCRIPTOR)==descriptor_title.is_some()&&(descriptor_title.is_none()||binding.task.is_some()),"Task descriptor requires explicit scheduled attempt review");
         let definitions=names.iter().map(|n|lifecycle_wire::definition(n).expect("known tool")).collect();
         let journal=archive.as_ref().map(|a|a.begin(binding.clone())).transpose()?;
-        Ok(Self(Arc::new(Shared{descriptor_title,archive,binding:binding.clone(),names:names.iter().cloned().collect(),definitions,revoked:AtomicBool::new(false),dispatch:Mutex::new(()),state:Mutex::new(State{journal,binding,archived:Vec::new(),events:Vec::new(),completion:None,pending:None,last_phase:false,secret_calls:0}),review:Arc::new(reviewer),secret_review:None})))
+        Ok(Self(Arc::new(Shared{descriptor_title,archive,binding:binding.clone(),names:names.iter().cloned().collect(),definitions,revoked:AtomicBool::new(false),dispatch:Mutex::new(()),state:Mutex::new(State{journal,binding,archived:Vec::new(),events:Vec::new(),completion:None,pending:None,last_phase:false,secret_calls:0}),review:Arc::new(reviewer),secret_review:None,secret_scope:None})))
     }
     /// Attach the owner-only modal callback to an already selected project
     /// attempt before sharing the lease. Requesting or storing a secret is
@@ -62,11 +73,29 @@ impl LifecycleLease{
     pub fn with_secret_requests(mut self,reviewer:impl Fn(SecretRequestReview,&dyn Fn()->bool)->Result<Option<litshop_plugins::execution_secret_wire::Receipt>>+Send+Sync+'static)->Result<Self>{
         let shared=Arc::get_mut(&mut self.0).ok_or_else(native_research_denied)?;
         ensure!(shared.binding.project.is_some()&&shared.secret_review.is_none(),"Project-scoped secret request unavailable");
+        shared.secret_scope=Some(crate::execution_secrets::SessionSecretScope::new(shared.binding.clone()));
         shared.secret_review=Some(Arc::new(reviewer));
         shared.names.push(litshop_plugins::execution_secret_wire::TOOL.into());shared.names.sort();
         shared.definitions.push(litshop_plugins::execution_secret_wire::definition());
         shared.definitions.sort_by(|a,b|a["name"].as_str().cmp(&b["name"].as_str()));
         Ok(self)
+    }
+    /// Weak redaction registration only. The registry cannot resolve aliases,
+    /// recover values or grant another lifecycle any credential access.
+    pub fn register_secret_redaction(&self,registry:&crate::execution_secrets::SessionSecretRegistry)->Result<()>{
+        registry.attach(self.0.secret_scope.as_ref().ok_or_else(native_research_denied)?)
+    }
+    /// The owner presses Send on an already-bound ordinary active actor.
+    /// A terminal attempt is not reused: the next launch/renewal will have
+    /// its own scope. A standalone or asynchronous queue/attachment path
+    /// uses masked text rather than inventing a reusable binding.
+    pub fn stage_owner_secret_input(&self,conversation:&str,project:Option<&str>,text:&str,approved:bool)->Result<Option<crate::execution_secrets::OwnerSecretInput>>{
+        ensure!(approved,"Explicit owner Send required");
+        let Some(scope)=&self.0.secret_scope else{return Ok(None)};
+        if !self.is_live(){return Ok(None)}
+        let s=self.0.state.lock().map_err(|_|native_research_denied())?;
+        if s.binding.conversation!=conversation||s.binding.project.as_deref()!=project||s.binding.task.is_some()||s.completion.is_some()||s.pending.is_some(){return Ok(None)}
+        scope.stage_owner_input(&s.binding,text)
     }
     pub fn binding(&self)->&LifecycleBinding{&self.0.binding}
     pub fn current_binding(&self)->Result<LifecycleBinding>{Ok(self.0.state.lock().map_err(|_|native_research_denied())?.binding.clone())}
@@ -76,7 +105,7 @@ impl LifecycleLease{
     pub(crate) fn try_dispatch(&self)->Result<std::sync::MutexGuard<'_,()>>{self.0.dispatch.try_lock().map_err(|_|native_research_denied())}
     pub(crate) fn may_dispatch(&self)->bool{self.0.state.lock().map(|s|s.completion.is_none()&&s.pending.is_none()).unwrap_or(false)}
     pub fn is_terminal(&self)->bool{self.0.state.lock().map(|s|s.completion.is_some()).unwrap_or(true)}
-    pub fn revoke(&self){self.0.revoked.store(true,Ordering::Release);}
+    pub fn revoke(&self){self.0.revoked.store(true,Ordering::Release);if let Some(scope)=&self.0.secret_scope{scope.clear();}}
     fn snapshot_state(&self,s:&State)->LifecycleSnapshot{LifecycleSnapshot{binding:s.binding.clone(),events:s.events.clone(),completion:s.completion.clone(),pending_question:s.pending.clone(),revoked:!self.is_live()}}
     fn persist(&self,s:&mut State)->Result<()>{if s.journal.is_some(){let next=self.snapshot_state(s);if let Err(e)=s.journal.as_mut().unwrap().persist(next){self.revoke();return Err(e);}}Ok(())}
     pub fn snapshot(&self)->Result<LifecycleSnapshot>{let s=self.0.state.lock().map_err(|_|native_research_denied())?;Ok(self.snapshot_state(&s))}
@@ -89,6 +118,7 @@ impl LifecycleLease{
         let mut next=s.binding.clone();next.attempt=new_attempt;
         ensure!(self.is_live()&&s.binding.task.is_none()&&s.completion.is_some()&&s.pending.is_none()&&next.valid()&&next!=s.binding&&s.archived.len()<128&&!s.archived.iter().any(|a|a.binding==next),"attempt renewal denied");
         let journal=self.0.archive.as_ref().map(|a|a.begin(next.clone())).transpose()?;
+        if let Some(scope)=&self.0.secret_scope{scope.reset(next.clone())?;}
         let snapshot=LifecycleSnapshot{binding:s.binding.clone(),events:std::mem::take(&mut s.events),completion:s.completion.take(),pending_question:None,revoked:false};s.archived.push(snapshot);s.binding=next;s.journal=journal;s.last_phase=false;s.secret_calls=0;Ok(())
     }
     /// Interrupted question remains pending for local owner review/recovery.
@@ -107,18 +137,23 @@ impl LifecycleLease{
             let review=self.0.secret_review.as_ref().ok_or_else(native_research_denied)?;
             let request=litshop_plugins::execution_secret_wire::parse(args).map_err(|_|native_research_denied())?;
             let mut state=self.0.state.lock().map_err(|_|native_research_denied())?;
-            ensure!(live()&&state.binding.project.is_some()&&state.completion.is_none()&&state.pending.is_none()&&state.secret_calls<4,"Secret request unavailable");
+            ensure!(live()&&state.binding.project.is_some()&&state.completion.is_none()&&state.pending.is_none()&&state.secret_calls<crate::execution_secrets::MAX_SESSION_SECRET_REQUESTS,"Secret request unavailable");
             state.secret_calls+=1;
             let binding=state.binding.clone();
             drop(state);
             let deadline=Instant::now()+Duration::from_secs(120);
             let current=||live()&&Instant::now()<deadline;
-            let context=SecretRequestReview{binding,review_id:uuid::Uuid::new_v4().to_string(),request:request.clone(),deadline};
-            let answer=review(context,&current).map_err(|_|native_research_denied())?;
-            ensure!(current(),"Secret request expired");
+            let review_id=uuid::Uuid::new_v4().to_string();
+            let ticket=self.0.secret_scope.as_ref().ok_or_else(native_research_denied)?
+                .ticket(binding.clone(),review_id.clone(),request.clone(),deadline).map_err(|_|native_research_denied())?;
+            let context=SecretRequestReview{binding,review_id,request:request.clone(),deadline,ticket:ticket.clone()};
+            let answer=review(context,&current);
+            let live_now=current();
+            let accepted=ticket.finish(answer.as_ref().ok().and_then(|r|r.as_ref()),live_now);
             return match answer{
-                Some(receipt)=>{receipt.validate(&request).map_err(|_|native_research_denied())?;Ok(serde_json::to_value(receipt)?)}
-                None=>Ok(json!({"status":"cancelled","available":false})),
+                Ok(Some(receipt)) if accepted=>Ok(serde_json::to_value(receipt)?),
+                Ok(None) if live_now=>Ok(json!({"status":"cancelled","available":false})),
+                _=>Err(native_research_denied()),
             };
         }
         let call=lifecycle_wire::parse(name,args).map_err(|_|native_research_denied())?;
@@ -167,22 +202,127 @@ impl LifecycleLease{
     let report=json!({"outcome":"blocked","report":"blocked","checklist":[{"item":"check","done":false}],"dependencies":[]});assert!(lease.call("complete",&report,&||true).is_ok());assert!(lease.is_terminal());assert!(lease.call("complete",&report,&||true).is_err());let s=lease.snapshot().unwrap();assert_eq!(s.binding,binding);assert!(!s.completion.unwrap().claimed_ready());
 }
 #[test]fn secret_request_is_private_scoped_bounded_and_metadata_only(){
-    use litshop_plugins::execution_secret_wire::{TOOL,Receipt};
+    use litshop_plugins::execution_secret_wire::TOOL;
     let names=BTreeSet::from(["phase_report".into()]);
     let project=uuid::Uuid::new_v4().to_string();let binding=LifecycleBinding::ordinary("chat".into(),Some(project));
     let count=Arc::new(std::sync::atomic::AtomicUsize::new(0));let observed=count.clone();let expected=binding.clone();
     let lease=LifecycleLease::new(binding,&names,|_,_|Ok(None)).unwrap().with_secret_requests(move|r,current|{
         assert!(current());assert_eq!(r.binding,expected);let count=observed.fetch_add(1,Ordering::AcqRel);
         if count==1{return Ok(None)}
-        Ok(Some(Receipt{alias:format!("secret:{}",uuid::Uuid::new_v4()),name:r.request.name,purpose:r.request.purpose,variable:r.request.variable,status:"available".into(),available:true}))
+        Ok(Some(r.accept_value(crate::execution_secrets::SecretValue::from_owned(format!("fixture-secret-{count}"))?,true,current)?))
     }).unwrap();
     let args=json!({"name":"Fixture service","purpose":"Read papers","variable":"FIXTURE_API_KEY"});
     let mut wrong=args.clone();wrong["value"]=json!("raw not permitted");
     assert!(lease.call(TOOL,&wrong,&||true).is_err());assert_eq!(count.load(Ordering::Acquire),0);
     let receipt=lease.call(TOOL,&args,&||true).unwrap();assert!(receipt["alias"].as_str().unwrap().starts_with("secret:"));assert!(receipt.get("value").is_none());
-    assert_eq!(lease.call(TOOL,&args,&||true).unwrap()["status"],"cancelled");
-    for _ in 0..2{assert!(lease.call(TOOL,&args,&||true).is_ok())}
+    let second=json!({"name":"Second service","purpose":"Read papers","variable":"SECOND_API_KEY"});
+    assert_eq!(lease.call(TOOL,&second,&||true).unwrap()["status"],"cancelled");
+    for i in 2..4{
+        let args=json!({"name":format!("Fixture service {i}"),"purpose":"Read papers","variable":format!("FIXTURE_{i}_API_KEY")});
+        assert!(lease.call(TOOL,&args,&||true).is_ok());
+    }
     assert!(lease.call(TOOL,&args,&||true).is_err());assert!(lease.snapshot().unwrap().events.is_empty());
     lease.revoke();assert!(lease.call(TOOL,&args,&||true).is_err());
 }
+#[test]fn actual_secret_scope_isolated_receipt_cancel_renew_and_revoke()->Result<()>{
+    use crate::execution_secrets::{SessionSecretRegistry,SecretValue};
+    use litshop_plugins::execution_secret_wire::{TOOL,Receipt};
+    let project=uuid::Uuid::new_v4().to_string();
+    let binding=LifecycleBinding::ordinary("conversation_a".into(),Some(project.clone()));
+    let names=BTreeSet::from(["phase_report".into(),"complete".into()]);
+    let first=Arc::new(Mutex::new(None::<SecretRequestReview>));let retained=first.clone();
+    let a=LifecycleLease::new(binding,&names,|_,_|Ok(None))?.with_secret_requests(move|r,c|{
+        // Keep a copy of the modal ticket to prove it cannot accept another
+        // value after the actual request has returned.
+        *retained.lock().unwrap()=Some(r.clone());
+        Ok(Some(r.accept_value(SecretValue::from_owned("first-fixture-password".into())?,true,c)?))
+    })?;
+    let task=LifecycleBinding{project:Some(project.clone()),task:Some("task_b".into()),conversation:"task_run_b".into(),attempt:"task_run_b".into()};
+    let b=LifecycleLease::new(task,&names,|_,_|Ok(None))?.with_secret_requests(|r,c|Ok(Some(r.accept_value(SecretValue::from_owned("second-fixture-password".into())?,true,c)?)))?;
+    let registry=SessionSecretRegistry::default();a.register_secret_redaction(&registry)?;b.register_secret_redaction(&registry)?;
+    let args=json!({"name":"Service","purpose":"Read papers","variable":"SERVICE_KEY"});
+    let ra=a.call(TOOL,&args,&||true)?;let rb=b.call(TOOL,&args,&||true)?;
+    assert_ne!(ra["alias"],rb["alias"]);assert!(ra.get("value").is_none()&&rb.get("value").is_none());
+    assert!(registry.contains_bytes(b"first-fixture-password")&&registry.contains_bytes(b"second-fixture-password"));
+    assert!(!registry.project_text("first-fixture-password").unwrap().contains("secret:"));
+    assert!(!registry.project_text("second-fixture-password").unwrap().contains("second-fixture-password"));
+    let t=first.lock().unwrap().as_ref().unwrap().clone();
+    assert!(t.accept_value(SecretValue::from_owned("late-fixture-password".into())?,true,&||true).is_err());
+    // Attempt to return another session's receipt, even after registering a
+    // tentative new value: the mismatched receipt is rejected and wiped.
+    let foreign:Receipt=serde_json::from_value(ra.clone())?;
+    let c=LifecycleLease::new(LifecycleBinding::ordinary("conversation_c".into(),Some(project)),&names,|_,_|Ok(None))?.with_secret_requests(move|r,c|{
+        r.accept_value(SecretValue::from_owned("forged-fixture-password".into())?,true,c)?;
+        Ok(Some(foreign.clone()))
+    })?;
+    c.register_secret_redaction(&registry)?;
+    assert!(c.call(TOOL,&args,&||true).is_err());assert!(!registry.contains_bytes(b"forged-fixture-password"));
+    // Normal attempt renewal retains its historic alias only as metadata,
+    // never as access to the old value. Same-project sibling remains separate.
+    a.call("complete",&json!({"outcome":"blocked","report":"done","checklist":[{"item":"check","done":false}],"dependencies":[]}),&||true)?;
+    a.renew_ordinary_attempt()?;
+    assert!(!registry.contains_bytes(b"first-fixture-password")&&registry.contains_bytes(b"second-fixture-password"));
+    let next=a.call(TOOL,&args,&||true)?;assert_ne!(next["alias"],ra["alias"]);
+    assert!(registry.contains_bytes(b"first-fixture-password"));
+    a.revoke();assert!(!registry.contains_bytes(b"first-fixture-password")&&registry.contains_bytes(b"second-fixture-password"));
+    b.revoke();assert!(!registry.contains_bytes(b"second-fixture-password"));
+    assert!(a.call(TOOL,&args,&||true).is_err());
+    Ok(())
+}
+
+#[test]fn immediate_owner_input_enrollment_is_provisional_and_exact_scope()->Result<()>{
+    use crate::execution_secrets::SessionSecretRegistry;
+    let project=uuid::Uuid::new_v4().to_string();
+    let names=BTreeSet::from(["phase_report".into(),"complete".into()]);
+    let a=LifecycleLease::new(LifecycleBinding::ordinary("owner_a".into(),Some(project.clone())),&names,|_,_|Ok(None))?.with_secret_requests(|_,_|Ok(None))?;
+    let b=LifecycleLease::new(LifecycleBinding::ordinary("owner_b".into(),Some(project.clone())),&names,|_,_|Ok(None))?.with_secret_requests(|_,_|Ok(None))?;
+    let registry=SessionSecretRegistry::default();a.register_secret_redaction(&registry)?;b.register_secret_redaction(&registry)?;
+    let raw="sk-proj-FixtureNewSecret0123456789ABCDE";
+    let text=format!("Use {raw}");
+    assert!(a.stage_owner_secret_input("owner_b",Some(&project),&text,true)?.is_none());
+    assert!(a.stage_owner_secret_input("owner_a",Some(&project),&text,false).is_err());
+    let provisional=a.stage_owner_secret_input("owner_a",Some(&project),&text,true)?.unwrap();
+    assert!(provisional.projected().contains("secret:")&&!provisional.projected().contains(raw));assert!(registry.contains_bytes(raw.as_bytes()));
+    drop(provisional);assert!(!registry.contains_bytes(raw.as_bytes()));
+    let accepted=a.stage_owner_secret_input("owner_a",Some(&project),&text,true)?.unwrap();
+    let alias=accepted.projected().to_owned();accepted.commit();
+    let again=a.stage_owner_secret_input("owner_a",Some(&project),&text,true)?.unwrap();
+    assert_eq!(again.projected(),alias);drop(again);
+    assert!(registry.contains_bytes(raw.as_bytes()));assert!(!registry.project_text(raw).unwrap().contains("secret:"));
+    // Explicitly entering the same value in a different actor is a new
+    // owner input, never automatic alias transfer or an inherited grant.
+    let second=b.stage_owner_secret_input("owner_b",Some(&project),&text,true)?.unwrap();
+    assert_ne!(second.projected(),alias);drop(second);
+    assert!(registry.contains_bytes(raw.as_bytes()));
+    a.revoke();assert!(!registry.contains_bytes(raw.as_bytes()));
+    Ok(())
+}
+
+#[test]fn session_secret_capacity_supports_many_services_without_global_catalog()->Result<()>{
+    use crate::execution_secrets::{SecretValue,SessionSecretRegistry};
+    use litshop_plugins::execution_secret_wire::TOOL;
+    let names=BTreeSet::from(["phase_report".into()]);
+    let binding=LifecycleBinding::ordinary("many_services".into(),Some(uuid::Uuid::new_v4().to_string()));
+    let next=Arc::new(std::sync::atomic::AtomicUsize::new(0));let n=next.clone();
+    let lease=LifecycleLease::new(binding,&names,|_,_|Ok(None))?.with_secret_requests(move|r,c|{
+        let serial=n.fetch_add(1,Ordering::AcqRel);
+        Ok(Some(r.accept_value(SecretValue::from_owned(format!("credential-fixture-value-{serial}"))?,true,c)?))
+    })?;
+    let registry=SessionSecretRegistry::default();lease.register_secret_redaction(&registry)?;
+    let mut ids=BTreeSet::new();
+    for i in 0..32{
+        let arg=json!({"name":format!("Provider {i}"),"purpose":"Research service access","variable":format!("PROVIDER_{i}_API_KEY")});
+        let receipt=lease.call(TOOL,&arg,&||true)?;
+        ids.insert(receipt["alias"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(ids.len(),32);
+    let extra=json!({"name":"Extra provider","purpose":"Research service access","variable":"EXTRA_API_KEY"});
+    assert!(lease.call(TOOL,&extra,&||true).is_err());
+    assert_eq!(next.load(Ordering::Acquire),32);
+    assert!(registry.contains_bytes(b"credential-fixture-value-31"));
+    lease.revoke();assert!(!registry.contains_bytes(b"credential-fixture-value-31"));
+    assert!(lease.snapshot()?.events.is_empty());
+    Ok(())
+}
+
 }

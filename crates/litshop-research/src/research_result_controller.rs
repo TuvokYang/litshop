@@ -86,6 +86,38 @@ impl ArchiveProject{
         self.checked_project(guard)?;
         Ok(page)
     }
+    /// Owner-only candidates from the exact closed main Coordinator's
+    /// verified journal. No pending proposal is executable authority.
+    pub fn completed_proposals(&self,guard:&ArchiveGuard)->Result<Vec<crate::research_result_tools::ResultProposal>>{
+        use crate::study_scheduler::{read_main_coordinator,CoordinatorPhase,TodoStatus};
+        let p=self.checked_project(guard)?;
+        let view=read_main_coordinator(&p,&self.snapshot)?;
+        ensure!(view.schedule_revision==self.dashboard.schedule.revision&&guard.current(),"Research changed; inspect again");
+        let Some(main)=view.main else{return Ok(vec![])};
+        if main.phase!=CoordinatorPhase::Closed||!main.checklist.values().all(|t|matches!(t.status,TodoStatus::Done|TodoStatus::Invalidated)){return Ok(vec![]);}
+        let mut proposals=main.result_proposals.into_values().filter(|proposal|
+            main.actor.as_ref()==Some(&proposal.origin.actor)&&proposal.origin.actor.project_id==self.snapshot.id&&proposal.origin.actor.project_generation==self.snapshot.generation
+        ).collect::<Vec<_>>();
+        proposals.sort_by(|a,b|b.sequence.cmp(&a.sequence));
+        self.checked_project(guard)?;
+        Ok(proposals)
+    }
+    /// Consume no model proof as consent. The application's ordinary review
+    /// modal receives exactly the staged candidate and the existing one-shot
+    /// confirmation pathway. Never automatically retry this operation.
+    pub fn prepare_proposal(&self,library:&Library,proposal:&crate::research_result_tools::ResultProposal,owner_approved:bool,guard:&ArchiveGuard,job_current:&dyn Fn()->bool)->Result<ArchiveReview>{
+        ensure!(owner_approved&&guard.current()&&job_current()&&library.root()==self.library_root,"Archive proposal approval/scope unavailable");
+        ensure!(self.completed_proposals(guard)?.iter().any(|p|p==proposal),"Selected proposal changed; inspect again");
+        let p=self.checked_project(guard)?;
+        let store=StudyScheduleBinding::open(&p.root().join("schedule"))?.open_idle_for_review()?;
+        ensure!(store.dashboard()?==self.dashboard&&p.snapshot()?==self.snapshot&&store.coordinator_progress()?.and_then(|m|m.result_proposals.get(&proposal.id).cloned()).as_ref()==Some(proposal),"Research proposal changed; inspect again");
+        let current=||guard.current()&&job_current();
+        let pending=crate::research_result_tools::prepare_proposed_archive(library,&p,&store,&proposal.id,true,&current)?;
+        ensure!(current()&&pending.view().preview.contents.project_id==self.snapshot.id&&
+            pending.view().preview.contents.project_generation==self.snapshot.generation&&
+            pending.view().preview.contents.schedule_revision==self.dashboard.schedule.revision,"Archive scope changed");
+        Ok(ArchiveReview{project:self.clone(),pending,guard:guard.clone()})
+    }
     /// Stage exact explicit file selections using current, exclusive idle
     /// scheduler authority. No open() recovery, claim, or task execution.
     pub fn prepare(&self,library:&Library,request:ArchiveRequest,owner_approved:bool,guard:&ArchiveGuard,job_current:&dyn Fn()->bool)->Result<ArchiveReview>{

@@ -373,9 +373,10 @@ mod tests{
         cat.insert(&chat,&p,&b)?;cat.insert(&foreign,&other,&ChatBody{title:"Other research secret".into(),..Default::default()})?;
         let a=AttachmentStore::open(&origin.path().join("prompt-attachments"))?;
         let payload=b"original attachment";
-        let item=a.import_bytes(&chat,"data.txt",payload)?;
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let item=a.import_bytes(&chat,"data.txt",payload,&guard)?;
         let turn_id=uuid();a.mark_sent(&chat,&[item.clone()],&turn_id)?;a.bind_attempt_message(&chat,&turn_id,0)?;
-        a.import_bytes(&foreign,"private.txt",b"foreign attachment")?;
+        a.import_bytes(&foreign,"private.txt",b"foreign attachment",&guard)?;
         let source=TurnTranscriptStore::open(origin.path())?;
         let epoch=uuid();
         let start=TranscriptStart{local_id:chat.clone(),session_epoch:epoch.clone(),turn:1,

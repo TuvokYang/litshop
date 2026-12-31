@@ -33,7 +33,7 @@ export class NativeAgentSettingsPanel implements vscode.Disposable{
       const confirm=await vscode.window.showInformationMessage(label('打开本地 Agent 配置？','Open local Agent settings?'),{modal:true,detail:
         label('配置目录：','Configuration: ')+reviewed.configRoot+'\n'+label('程序：','Executable: ')+reviewed.executable+'\n'+label('文献库（只读）：','Library (read-only): ')+reviewed.library+'\n'+(access.write?label('角色变更逐次确认。','Every role change is separately confirmed.'):label('只读。','Read only.'))+'\n'+label('不运行 Agent，不联网。','No Agent launch or network access.')},action);
       if(confirm!==action||cancel.signal.aborted||this.disposed)return;
-      const roleNames={coordinator:label('协调','Coordinator'),executor:label('执行','Executor'),verifier:label('验证','Verifier'),writer:label('写作','Writer'),reviewer:label('审查','Reviewer')};
+      const roleNames={coordinator:label('协调','Coordinator'),executor:label('执行','Executor'),verifier:label('验证','Verifier'),writer:label('写作','Writer'),reviewer:label('审查','Reviewer'),translator:label('翻译','Translator'),assistant:label('助手','Assistant')};
       ownedClient=await NativeAgentSettingsClient.connect(reviewed,{confirm:async r=>{
         if(cancel.signal.aborted||this.disposed||!this.current||this.current.client!==ownedClient)return false;
         const approve=label('批准','Approve');

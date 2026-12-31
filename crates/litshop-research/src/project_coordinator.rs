@@ -4,6 +4,7 @@
 //! project-bound SessionManager actor can activate it. No tool grant, process
 //! launch, permission or claim is implied by any of these persistent rows.
 use super::*;
+use crate::research_result_tools::{ResultProposal,ResultProposalRequest,MAX_PROPOSALS};
 use crate::study_project::{StudyAgentBinding,StudyAgentRole};
 use litshop_plugins::{acp_sessions::{SessionManager,SessionPhase},agent_profiles::{AgentLaunchReview,AgentProfile}};
 const MAX_MAIN_TODOS:usize=256;
@@ -59,6 +60,8 @@ pub struct CoordinatorProgress {
     pub title:Option<CoordinatorText>,pub summary:Option<CoordinatorText>,
     pub checklist:BTreeMap<String,CoordinatorTodo>,pub delegations:BTreeMap<String,CoordinatorDelegation>,
     pub updated_ms:u64,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub result_proposals:BTreeMap<String,ResultProposal>,
 }
 #[derive(Clone,Default)]
 pub(super) struct CoordinatorProjection {
@@ -77,6 +80,7 @@ pub(super) enum CoordinatorEvent {
     TodoAdd{expected:u64,source:CoordinatorControl,id:String,title:String},
     TodoStatus{expected:u64,source:Option<CoordinatorControl>,id:String,item_revision:u64,status:TodoStatus,reason:String},
     Delegate{expected:u64,source:CoordinatorControl,id:String,spec:TaskSpec,agent:TaskAgentChoice,target_role:AttemptRoleReceipt},
+    ProposeResult{expected:u64,source:CoordinatorControl,id:String,request:ResultProposalRequest},
 }
 fn nonblank(s:&str,max:usize)->bool {
     !s.is_empty()&&s.trim()==s&&s.chars().count()<=max&&!s.chars().any(char::is_control)
@@ -121,7 +125,7 @@ impl Projection {
                     self.coordinator.main=Some(CoordinatorProgress{project_id:project.clone(),
                         conversation_id:conversation.clone(),revision:seq,phase:CoordinatorPhase::Reserved,
                         agent:agent.clone(),actor:None,auxiliary_fingerprint:auxiliary_fingerprint.clone(),title:None,summary:None,checklist:BTreeMap::new(),
-                        delegations:BTreeMap::new(),updated_ms:0});
+                        delegations:BTreeMap::new(),updated_ms:0,result_proposals:BTreeMap::new()});
                 }
             },
             Activate{expected,actor}=>{
@@ -162,6 +166,13 @@ impl Projection {
                 if *status==crate::study_scheduler::TodoStatus::Invalidated {ensure!(!reason.trim().is_empty(),"Invalidation reason required");}
                 item.status=*status;item.revision=seq;
             },
+            ProposeResult{expected,source,id,request}=>{
+                self.coordinator.control(*expected,source)?;
+                request.validate()?;
+                let main=self.coordinator.main.as_mut().unwrap();
+                ensure!(request.expected_main_revision==*expected&&source.native.is_some()&&valid_id(id)&&main.result_proposals.len()<MAX_PROPOSALS&&!main.result_proposals.contains_key(id),"invalid/replayed result proposal");
+                main.result_proposals.insert(id.clone(),ResultProposal{id:id.clone(),request:request.clone(),origin:source.clone(),sequence:seq,created_ms:0});
+            },
             Delegate{expected,source,id,spec,agent,target_role}=>{
                 self.coordinator.control(*expected,source)?;
                 let m=self.coordinator.main.as_ref().unwrap();
@@ -190,6 +201,7 @@ impl Projection {
             TodoAdd{id,..}=>{let i=m.checklist.get_mut(id).unwrap();i.created_ms=time;i.updated_ms=time;},
             TodoStatus{id,status,..}=>{let i=m.checklist.get_mut(id).unwrap();i.updated_ms=time;
                 match status{crate::study_scheduler::TodoStatus::Pending=>{i.started_ms=None;i.ended_ms=None},crate::study_scheduler::TodoStatus::Running=>{i.started_ms=Some(time);i.ended_ms=None},crate::study_scheduler::TodoStatus::Done=>i.ended_ms=Some(time),crate::study_scheduler::TodoStatus::Invalidated=>i.invalidated_ms=Some(time)}},
+            ProposeResult{id,..}=>m.result_proposals.get_mut(id).unwrap().created_ms=time,
             Delegate{id,..}=>{m.delegations.get_mut(id).unwrap().created_ms=time;let t=&mut self.tasks.get_mut(id).unwrap().timeline;t.created_ms=time;t.updated_ms=time;},
             _=>{},
         }
@@ -278,6 +290,25 @@ impl StudyStore {
     pub fn set_main_todo(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,expected:u64,source:Option<CoordinatorControl>,owner_approved:bool,id:String,item_revision:u64,status:TodoStatus,reason:String,guard:&dyn Fn()->bool)->Result<()>{
         if let Some(source)=&source{check_scope(project,snapshot,&source.actor)?;}else{ensure!(owner_approved,"Owner checkbox not approved");}
         self.write_main(project,snapshot,CoordinatorEvent::TodoStatus{expected,source,id,item_revision,status,reason},guard)
+    }
+    /// An admitted main Coordinator may record an exact selected result
+    /// candidate. No publication or workspace mutation occurs.
+    pub(crate) fn propose_main_result(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,source:CoordinatorControl,request:ResultProposalRequest,guard:&dyn Fn()->bool)->Result<String>{
+        // Everything in this block is a read-only preflight. A bad hash,
+        // stale actor or revoked lease proves no proposal was appended, so
+        // report a definite denial and permit a corrected later tool call.
+        // Do not classify errors from the actual journal append this way:
+        // a failed post-commit observation may have recorded the proposal.
+        let preflight=(||->Result<u64>{
+            check_scope(project,snapshot,&source.actor)?;
+            let main=self.coordinator_progress()?.context("Coordinator unavailable")?;
+            ensure!(main.phase==CoordinatorPhase::RecordedActive&&main.actor.as_ref()==Some(&source.actor)&&main.revision==request.expected_main_revision&&main.result_proposals.len()<MAX_PROPOSALS&&source.native.is_some(),"proposal actor or revision unavailable");
+            crate::research_result_tools::verify_proposal(project,&request,guard)?;
+            Ok(main.revision)
+        })().map_err(|_|litshop_plugins::acp::native_research_denied())?;
+        let id=new_id();
+        self.write_main(project,snapshot,CoordinatorEvent::ProposeResult{expected:preflight,source,id:id.clone(),request},guard)?;
+        Ok(id)
     }
     /// Pending child creation only. Caller independently authorizes this
     /// native/XML invocation and pins the exact candidate profile/revision.

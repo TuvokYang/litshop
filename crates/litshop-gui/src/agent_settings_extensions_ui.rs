@@ -77,7 +77,7 @@ impl AgentWindow{
             .child(div().flex().items_center().gap_2().px_3().py_2().child(div().flex_1().text_sm().child(i18n::text("study.extensions.global")))
                 .children(state.busy.then(||muted(i18n::text("agent.catalog.scanning")))))
             .children(state.failed.then(||div().px_3().flex().items_center().gap_2().child(div().flex_1().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("study.extensions.retry")))
-                .child(Button::new("agent-global-extension-reload").small().label(i18n::compact("agent.refresh")).on_click(cx.listener(|this,_,_,cx|{if this.confirm_discard_settings(cx){this.load_global_extensions(cx);}})))) )
+                .child(Button::new("agent-global-extension-reload").small().label(i18n::compact("agent.catalog.retry")).on_click(cx.listener(|this,_,_,cx|{if this.confirm_discard_settings(cx){this.load_global_extensions(cx);}})))) )
             .child(rows)
             .child(div().flex().flex_shrink_0().justify_end().gap_2().px_3().py_2().border_t_1().border_color(rgb(ds::LINE))
                 .child(Button::new("agent-global-extension-cancel").small().ghost().label(i18n::compact("agent.cancel")).disabled(state.busy||!state.dirty())

@@ -89,6 +89,11 @@ pub fn prepare_archive(library:&Library,project:&StudyProject,store:&StudyStore,
 }
 impl PendingArchive{
     pub fn view(&self)->&ArchiveReviewView{&self.view}
+    pub(crate) fn bind_proposal(self,id:&str)->Result<Self>{
+        let review=self.review.bind_proposal(id)?;
+        let view=ArchiveReviewView{preview:review.preview().clone(),review_sha256:review.preview().review_sha256()?};
+        Ok(Self{review,view})
+    }
     /// Optional owner-only evidence preview. Only previously selected bytes
     /// matching the same review digest can be shown; not an arbitrary read.
     pub fn read_selected_file(&self,relative:&str,owner_approved:bool,current:&dyn Fn()->bool)->Result<Vec<u8>>{
@@ -103,6 +108,14 @@ impl PendingArchive{
         let id=self.view.preview.unit_id.clone();let hash=self.view.review_sha256.clone();
         if !confirmation.approved||!current(){return Ok(self.cancel());}
         ensure!(confirmation.candidate_unit_id==id&&confirmation.review_sha256==hash,"Confirmation does not match the exact archive preview");
+        if let Some(proposal_id)=&self.view.preview.contents.proposal_id{
+            // Return a definite AlreadyPublished denial (with the actual
+            // canonical result ID) before any attempt to publish this
+            // candidate. The archive core repeats the guard at commit.
+            crate::research_result_tools::ensure_proposal_unpublished(library,&self.view.preview.contents.project_id,proposal_id,current)?;
+            let p=crate::research_result_tools::proposal_current(project,store,proposal_id)?;
+            ensure!(crate::research_result_tools::proposal_matches(&p,&self.view.preview),"Result proposal changed after review");
+        }
         let result=self.review.archive(library,project,store,&hash,true,current);
         // If the canonical unit exists despite a late failure, only return a
         // usable selection after verifying it and the exact reviewed seal.

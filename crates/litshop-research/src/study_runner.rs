@@ -1531,7 +1531,7 @@ mod tests {
         // This fixture must never spawn: every attempted mismatched
         // launch is rejected before any durable claim.
         let mut profile=executable_fixture(tmp.path(),b"#!/bin/sh\nexit 93\n");
-        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:true,writer:false,reviewer:false};
+        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:true,writer:false,reviewer:false,translator:false,assistant:false};
         let registry_path=tmp.path().join("profiles.json");
         let mut registry=AgentRegistry::default();registry.insert(profile).unwrap();registry.save(&registry_path).unwrap();
         let profile=AgentRegistry::load(&registry_path).unwrap().profiles[0].clone();
@@ -2201,7 +2201,7 @@ for line in sys.stdin:
     }
     fn exact_roles(role:StudyAgentRole)->AgentRoles{AgentRoles{
         coordinator:role==StudyAgentRole::Coordinator,executor:role==StudyAgentRole::Executor,
-        verifier:role==StudyAgentRole::Verifier,reviewer:role==StudyAgentRole::Reviewer,writer:role==StudyAgentRole::Writer,
+        verifier:role==StudyAgentRole::Verifier,reviewer:role==StudyAgentRole::Reviewer,writer:role==StudyAgentRole::Writer,translator:false,assistant:false,
     }}
     struct Question{
         review:QuestionReview,answer:mpsc::SyncSender<Option<OwnerAnswer>>,
@@ -2424,7 +2424,7 @@ for line in sys.stdin:
         }
         registry.save(&registry_path)?;
         let main_binding=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
-        let review=MainSessionReview::prepare(&store,&project,&p,&registry_path,&main_binding.id,MainWorkflowSelection{metadata:true,checklist:true,delegate:true})?;
+        let review=MainSessionReview::prepare(&store,&project,&p,&registry_path,&main_binding.id,MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:false})?;
         let mut sessions=SessionManager::new();
         let mut coordinator=MainCoordinatorSession::start(&mut store,&mut sessions,review,true)?;
         wait_main(&mut coordinator,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready))?;

@@ -625,7 +625,7 @@ impl StudyTodoLease {
             );
             for (manifest, literature) in manifests.iter().zip(current) {
                 ensure!(
-                    LiteratureSnapshot::from_manifest(manifest)? == *literature,
+                    literature.matches_retained(&LiteratureSnapshot::from_manifest(manifest)?),
                     "checkpoint current reference metadata differs; refresh project reference"
                 );
             }
