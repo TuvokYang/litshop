@@ -522,7 +522,7 @@ impl StudyWorkspaceToolReview {
             lease,
             deadline: Instant::now() + LEASE_LIFETIME,
             callback: Box::new(callback),
-            read_reviewer:None,
+            environment_writer:Default::default(),read_reviewer:None,
             gate: Mutex::new(()),
         };
         ensure!(result.is_live(), "workspace review no longer current");
@@ -582,6 +582,7 @@ impl WorkspaceMutationReview {
 }
 
 pub struct StudyWorkspaceToolLease {
+    environment_writer:std::sync::OnceLock<Uuid>,
     project: StudyProject,
     snapshot: StudySnapshot,
     root: PathBuf,
@@ -627,6 +628,9 @@ impl Mutation {
     }
 }
 impl StudyWorkspaceToolLease {
+    pub(crate) fn bind_environment_writer(&self,task:Uuid)->Result<()>{
+        ensure!(*self.environment_writer.get_or_init(||task)==task,"workspace actor changed");Ok(())
+    }
     pub fn tool_names(&self) -> &[String] {
         &self.selection.names
     }
@@ -910,6 +914,9 @@ impl StudyWorkspaceToolLease {
                         Instant::now() < deadline && grant() && self.is_locally_live()
                     })
                 }))?;
+                if let Some(task)=self.environment_writer.get(){
+                    crate::environment_sources::committed_file(self.project.root(),self.generation(),*task,&receipt);
+                }
                 value["receipt"] = json!(receipt);
                 value["committed"] = json!(true);
             }

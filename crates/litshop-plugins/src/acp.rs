@@ -2018,7 +2018,7 @@ impl AcpClient {
         text: &str,
         mut on_chunk: impl FnMut(&str),
     ) -> Result<PromptResult> {
-        self.prompt_inner(session_id, text, &[], &mut on_chunk, &mut |_| {})
+        self.prompt_inner(session_id, text, &[], None, &mut on_chunk, &mut |_| {})
     }
 
     pub fn prompt_with_events(
@@ -2027,11 +2027,14 @@ impl AcpClient {
         text: &str,
         mut on_event: impl FnMut(AcpEvent),
     ) -> Result<PromptResult> {
-        self.prompt_inner(session_id, text, &[], &mut |_| {}, &mut on_event)
+        self.prompt_inner(session_id, text, &[], None, &mut |_| {}, &mut on_event)
     }
 
     pub fn prompt_with_attachments(&mut self,session_id:&str,text:&str,attachments:&[crate::prompt_content::PromptAttachment],mut on_event:impl FnMut(AcpEvent))->Result<PromptResult>{
-        self.prompt_inner(session_id,text,attachments,&mut |_|{},&mut on_event)
+        self.prompt_inner(session_id,text,attachments,None,&mut |_|{},&mut on_event)
+    }
+    pub(crate) fn prompt_with_environment(&mut self,session_id:&str,text:&str,attachments:&[crate::prompt_content::PromptAttachment],environment:Option<&str>,mut on_event:impl FnMut(AcpEvent))->Result<PromptResult>{
+        self.prompt_inner(session_id,text,attachments,environment,&mut |_|{},&mut on_event)
     }
     pub fn prompt_capabilities(&self)->crate::prompt_content::PromptCapabilities{
         crate::prompt_content::PromptCapabilities::from_agent(&self.capabilities)
@@ -2042,6 +2045,7 @@ impl AcpClient {
         session_id: &str,
         text: &str,
         attachments:&[crate::prompt_content::PromptAttachment],
+        environment:Option<&str>,
         on_chunk: &mut dyn FnMut(&str),
         on_event: &mut dyn FnMut(AcpEvent),
     ) -> Result<PromptResult> {
@@ -2063,7 +2067,7 @@ impl AcpClient {
             });
         }
         ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
-        let prompt=if attachments.is_empty(){json!([{"type":"text","text":text}])}else{crate::prompt_content::blocks(text,attachments,self.prompt_capabilities())?};
+        let prompt=crate::prompt_content::scoped_blocks(text,attachments,self.prompt_capabilities(),environment)?;
         // No cancellation can admit a prompt while it is still being encoded.
         if self.cancel.load(Ordering::Acquire){self.cancel=Arc::new(AtomicBool::new(false));return Ok(PromptResult{text:String::new(),stop_reason:"cancelled".into()});}
         ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");

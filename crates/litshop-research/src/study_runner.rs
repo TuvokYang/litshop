@@ -1012,7 +1012,15 @@ impl StudyRunner {
         };
         // Legacy unsaved test fixtures have no project; production always
         // carries an exact saved role/executor project binding.
-        let bound=if scope.project_id.is_some(){s.sessions.bind_transcript_scope(&run,&scope)}else{Ok(())};
+        let bound=if let Some(project_id)=scope.project_id.as_deref(){
+            s.sessions.bind_transcript_scope(&run,&scope).and_then(|()|{
+                let root=s.store.root().parent().context("no project parent")?;
+                // Scheduled attempts never implicitly grant workspace automatic reads.
+                let env=crate::environment_sources::HostEnvironment::bind(&s.sessions,&run,root,&scope,grant.as_ref().map(|g|&g.lease),false)?;
+                if env.wants_peers(){env.observe_schedule(root,project_id,scope.project_revision.unwrap(),&s.store.snapshot()?);}
+                Ok(())
+            })
+        }else{Ok(())};
         s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
             phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),xml,xml_job:None });
         if bound.is_err(){s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
