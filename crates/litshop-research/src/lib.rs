@@ -1005,6 +1005,7 @@ mod tests{
 }
 
 pub mod agent_chat_catalog;
+pub mod archive_history;
 
 pub mod prompt_attachments;
 pub mod study_ptc;

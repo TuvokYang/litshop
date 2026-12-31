@@ -232,6 +232,53 @@ impl ChatCatalog {
     }
 }
 
+pub(crate) fn validate_archived_chat(row:&ChatRecord)->Result<()>{
+    ensure!(row.project.is_none()&&row.readonly&&row.body.workspace_policy.is_none(),"Invalid archived chat");encode(row)?;Ok(())
+}
+impl ChatCatalog {
+    /// Read-only exact project export; ownership paths never leave this function.
+    pub(crate) fn export_project_records(path:&Path, project:&ChatProject)->Result<Vec<ChatRecord>> {
+        valid_project(project)?;
+        if !path.try_exists()? {return Ok(vec![])}
+        regular(path)?;
+        for ext in ["-journal","-wal","-shm"]{let mut side=path.as_os_str().to_os_string();side.push(ext);regular(Path::new(&side))?;}
+        let mut db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.pragma_update(None,"trusted_schema","OFF")?;
+        ensure!(db.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0))?==1280525123
+            &&db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==1,"Invalid local chat catalog");
+        let tx=db.transaction()?;
+        let ids={let mut q=tx.prepare("SELECT id FROM chat WHERE owner=? LIMIT 1025")?;
+            let rows=q.query_map([&project.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+        ensure!(ids.len()<=1024,"Research chat export exceeds limit");
+        let mut records=Vec::new();let mut bytes=0usize;
+        for id in ids{
+            let mut row=Self::read(&tx,&id)?.context("Chat export changed")?;
+            ensure!(row.project.as_ref().is_some_and(|p|p.id==project.id&&p.root==project.root),"Chat ownership changed");
+            row.project=None;row.readonly=true;row.body.workspace_policy=None;
+            bytes+=encode(&row)?.len();ensure!(bytes<=128*1024*1024,"Research chat export exceeds byte limit");
+            records.push(row);
+        }Ok(records)
+    }
+    /// Preserve stable imported IDs and text, but no prior execution grants. All
+    /// new rows commit together; already identical rows make retries harmless.
+    pub(crate) fn restore_archived_records(&mut self,target:&ChatProject,rows:&[ChatRecord],apply:bool)->Result<()>{
+        valid_project(target)?;let mut seen=std::collections::BTreeSet::new();
+        for row in rows {ensure!(row.project.is_none()&&row.readonly&&row.body.workspace_policy.is_none()&&seen.insert(&row.id),"Invalid archived chat");encode(row)?;}
+        let held=rows.iter().map(|r|self.hold(&r.id)).collect::<Result<Vec<_>>>()?;
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for row in rows {
+            let mut next=row.clone();next.project=Some(target.clone());
+            if let Some(existing)=Self::read(&tx,&row.id)?{ensure!(existing==next,"Existing conversation conflicts with archive");continue}
+            let bytes=encode(&next)?;
+            if apply{
+                tx.execute("INSERT INTO chat(id,revision,owner,changed,record) VALUES(?1,?2,?3,(SELECT coalesce(max(changed),0)+1 FROM chat),?4)",params![next.id,next.revision,target.id,&bytes])?;
+                tx.execute("INSERT INTO association(id,revision,next) VALUES(?1,?2,?3)",params![next.id,next.revision,bytes])?;
+            }
+        }
+        tx.commit()?;drop(held);Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
