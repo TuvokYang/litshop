@@ -19,3 +19,23 @@ The source can also run its same-process HTTP + genuine daemon verification usin
 ## Live local asset reload
 
 The dev process watches only the official shared `ui/webview/src`, `static` and icon source directories plus `tsconfig.json`, `build.mjs` and `package-lock.json`. CSS-only edits atomically replace the validated static snapshot; TypeScript edits are compiled and bundled by the locked local builder into a temporary output directory and published as one successful bounded production closure. A failed compile preserves the previous bundle without touching the real daemon. The same-origin `GET /api/preview/assets-version` requires the normal preview header and reports only two opaque SHA-256 versions. Fixed CSS assets accept only the `?v=<64hex>` cache-busting query; arbitrary query, path and fixture assets remain denied. The browser checks for these revisions and refreshes CSS or reloads the real page as appropriate; no WebSocket, network listener or daemon restart is involved.
+
+### Standalone conversation preview
+
+Ordinary chat history is separate from the research DAG. For an explicitly
+marked development fixture, set `LITSHOP_PREVIEW_INDEPENDENT_CHATS=read`
+to inspect the real `config/litshop/research-chats.sqlite3` catalog. A
+missing catalog is empty and is not created. For a fixture-only writable
+creation scope, prepare an empty real `chats/` directory beside the
+fixture library and set `LITSHOP_PREVIEW_INDEPENDENT_CHATS=create`.
+The daemon creates the actual standalone record and its independent
+`workspace/tmp/` under that reviewed directory. It never accepts a
+workspace path from the browser.
+
+The ordinary conversation pane pages durable text by exact revision
+and UTF-8 cursor. It does not show research task controls or fabricated
+assistant history. The preview does not attach a live ACP process,
+send prompts, load provider profiles, approve helper execution, or edit
+drafts. Those operations remain in the desktop owner-reviewed runtime.
+Temporary helper activity is live desktop activity; no historical
+helper cards are invented from saved text.

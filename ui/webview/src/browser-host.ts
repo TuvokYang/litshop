@@ -6,13 +6,18 @@ import {decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapsh
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from './coordinator-presentation.js';
 import {boardSequence,decodeBoardEventBatch,type BoardEventBatch} from './research-board-events.js';
 import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery} from './task-card-details.js';
-export interface BrowserCapabilities {version:1;readOnly:true;library:true;researchProgress:boolean;researchProgressEvents?:true;researchTaskDetails?:true;researchCoordinatorProgress?:true;researchCoordinatorHistory?:true;researchTaskHistory?:true;researchProgressCoordinatorEvents?:true}
+export interface BrowserCapabilities {version:1;readOnly:true;library:true;researchProgress:boolean;independentChatRead?:true;independentChatCreate?:true;researchProgressEvents?:true;researchTaskDetails?:true;researchCoordinatorProgress?:true;researchCoordinatorHistory?:true;researchTaskHistory?:true;researchProgressCoordinatorEvents?:true}
 export interface LibraryPage {items:LibraryItemSummary[];hasMore:boolean}
 export interface ResearchProject {id:string;name:string;generation:string}
 export interface ProjectPage {projects:ResearchProject[];hasMore:boolean}
+export interface IndependentChatSummary {id:string;title:string;revision:string;messageCount:number;workspaceReady:boolean}
+export interface IndependentChatPage {chats:IndependentChatSummary[];hasMore:boolean;nextBefore?:string}
+export interface IndependentChatCursor {messageIndex:number;byteOffset:number}
+export interface IndependentChatChunk extends IndependentChatCursor {human:boolean;text:string;messageComplete:boolean}
+export interface IndependentChatHistory {summary:IndependentChatSummary;chunks:IndependentChatChunk[];next?:IndependentChatCursor}
 export interface AssetsVersion {version:1;cssRevision:string;jsRevision:string}
-export type PreviewSelection={mode:'library';itemId?:string}|{mode:'research';projectId?:string;taskId?:string;coordinatorId?:string};
-type Route='capabilities'|'library'|'library/select'|'research'|'research/select'|'research/task'|'research/task-details'|'research/events'|'research/coordinator'|'research/coordinator-history'|'research/task-history'|'clear'|'assets-version';
+export type PreviewSelection={mode:'library';itemId?:string}|{mode:'research';projectId?:string;taskId?:string;coordinatorId?:string;chatId?:string};
+type Route='capabilities'|'library'|'library/select'|'research'|'research/select'|'research/task'|'research/task-details'|'research/events'|'research/coordinator'|'research/coordinator-history'|'research/task-history'|'chats'|'chats/page'|'chats/read'|'chats/create'|'clear'|'assets-version';
 const record=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const text=(x:unknown):x is string=>typeof x==='string'&&x.length<=8192&&!x.includes('\0');
 const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(x)&&x!=='00000000-0000-0000-0000-000000000000';
@@ -22,6 +27,7 @@ const hash=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x
 export function parsePreviewSelection(raw:unknown):PreviewSelection|undefined{
  if(!record(raw))return undefined;
  if(raw.mode==='library'&&Object.keys(raw).every(k=>k==='mode'||k==='itemId')&&(raw.itemId===undefined||uuid(raw.itemId)))return raw.itemId?{mode:'library',itemId:raw.itemId}:{mode:'library'};
+ if(raw.mode==='research'&&Object.keys(raw).every(k=>k==='mode'||k==='chatId')&&uuid(raw.chatId))return {mode:'research',chatId:raw.chatId};
  if(raw.mode==='research'&&Object.keys(raw).every(k=>k==='mode'||k==='projectId'||k==='taskId'||k==='coordinatorId')&&(raw.projectId===undefined||uuid(raw.projectId))&&(raw.taskId===undefined||(uuid(raw.projectId)&&uuid(raw.taskId)))&&(raw.coordinatorId===undefined||(raw.taskId===undefined&&uuid(raw.projectId)&&uuid(raw.coordinatorId)&&raw.coordinatorId!==raw.projectId)))return {mode:'research',...(raw.projectId?{projectId:raw.projectId}:{}),...(raw.taskId?{taskId:raw.taskId}:{}),...(raw.coordinatorId?{coordinatorId:raw.coordinatorId}:{})};
  return undefined;
 }
@@ -39,6 +45,35 @@ type PreviewErrorCode='transport'|'http-stale'|'http-unavailable'|'projection'|'
 class PreviewError extends Error {constructor(readonly code:PreviewErrorCode){super(code)}}
 export function previewErrorCategory(error:unknown):PreviewErrorCode|'unexpected'{return error instanceof PreviewError?error.code:'unexpected'}
 function demand(ok:unknown):asserts ok {if(!ok)throw new PreviewError('projection')}
+const exactKeys=(v:Record<string,unknown>,required:string[],optional:string[]=[])=>required.every(k=>Object.hasOwn(v,k))&&Object.keys(v).every(k=>required.includes(k)||optional.includes(k));
+const u32=(v:unknown,max:number):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0&&v<=max;
+const bytes=(s:string)=>new TextEncoder().encode(s).length;
+function standaloneSummary(v:unknown):IndependentChatSummary{
+ demand(record(v)&&exactKeys(v,['id','title','revision','messageCount','workspaceReady'])&&uuid(v.id)&&typeof v.title==='string'&&bytes(v.title)<=4096&&!/[\u0000-\u001f\u007f]/.test(v.title)&&isItemRevision(v.revision)&&u32(v.messageCount,8192)&&typeof v.workspaceReady==='boolean');
+ return {id:v.id,title:v.title,revision:v.revision,messageCount:v.messageCount,workspaceReady:v.workspaceReady};
+}
+function standaloneCursor(v:unknown):IndependentChatCursor{
+ demand(record(v)&&exactKeys(v,['messageIndex','byteOffset'])&&u32(v.messageIndex,8192)&&u32(v.byteOffset,2*1024*1024));return {messageIndex:v.messageIndex,byteOffset:v.byteOffset};
+}
+export function decodeIndependentPage(raw:unknown,before?:string):IndependentChatPage{
+ demand(record(raw)&&exactKeys(raw,['chats','hasMore'],['nextBefore'])&&Array.isArray(raw.chats)&&raw.chats.length<=32&&typeof raw.hasMore==='boolean'&&(raw.nextBefore===undefined||raw.hasMore&&isItemRevision(raw.nextBefore)&&(!before||BigInt(raw.nextBefore)<BigInt(before))));
+ const chats=raw.chats.map(standaloneSummary);demand(new Set(chats.map(r=>r.id)).size===chats.length);return {chats,hasMore:raw.hasMore,...(raw.nextBefore?{nextBefore:raw.nextBefore}:{})};
+}
+export function decodeIndependentHistory(raw:unknown,row:IndependentChatSummary,cursor:IndependentChatCursor):IndependentChatHistory{
+ demand(record(raw)&&exactKeys(raw,['summary','chunks'],['next'])&&Array.isArray(raw.chunks)&&raw.chunks.length<=32);
+ const summary=standaloneSummary(raw.summary);demand(summary.id===row.id&&summary.revision===row.revision&&summary.title===row.title&&summary.messageCount===row.messageCount);
+ let index=cursor.messageIndex,offset=cursor.byteOffset,total=0;
+ const chunks:IndependentChatChunk[]=raw.chunks.map((v:unknown)=>{
+   demand(record(v)&&exactKeys(v,['messageIndex','byteOffset','human','text','messageComplete'])&&v.messageIndex===index&&v.byteOffset===offset&&index<summary.messageCount&&typeof v.human==='boolean'&&typeof v.text==='string'&&typeof v.messageComplete==='boolean');
+   const size=bytes(v.text);demand(size<=32*1024&&Boolean(size||v.messageComplete));total+=size;demand(total<=224*1024);
+   const part={messageIndex:index,byteOffset:offset,human:v.human,text:v.text,messageComplete:v.messageComplete};
+   if(v.messageComplete){index++;offset=0;}else offset+=size;
+   return part;
+ });
+ const next=raw.next===undefined?undefined:standaloneCursor(raw.next);
+ demand(next?chunks.length>0&&next.messageIndex===index&&next.byteOffset===offset&&index<summary.messageCount:index===summary.messageCount&&offset===0);
+ return {summary,chunks,...(next?{next}:{})};
+}
 export class BrowserReadHost {
  private capabilitiesValue?:BrowserCapabilities;
  // Window.fetch requires the Window receiver in Chromium. Never capture it
@@ -55,7 +90,7 @@ export class BrowserReadHost {
   const bytes=new Uint8Array(count);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))}catch{throw new PreviewError('invalid-json')}
  }
  async capabilities(signal?:AbortSignal):Promise<BrowserCapabilities>{
-  const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean');demand(value.researchProgressEvents===undefined||value.researchProgressEvents===true&&value.researchProgress===true);demand(value.researchCoordinatorProgress===undefined||value.researchCoordinatorProgress===true&&value.researchProgress===true);demand(value.researchTaskDetails===undefined||value.researchTaskDetails===true&&value.researchProgress===true);demand(value.researchCoordinatorHistory===undefined||value.researchCoordinatorHistory===true&&value.researchCoordinatorProgress===true);demand(value.researchProgressCoordinatorEvents===undefined||value.researchProgressCoordinatorEvents===true&&value.researchCoordinatorProgress===true&&value.researchProgressEvents===true);demand(value.researchTaskHistory===undefined||value.researchTaskHistory===true&&value.researchProgress===true);return this.capabilitiesValue={version:1,readOnly:true,library:true,researchProgress:value.researchProgress,...(value.researchProgressEvents===true?{researchProgressEvents:true as const}:{}),...(value.researchTaskDetails===true?{researchTaskDetails:true as const}:{}),...(value.researchCoordinatorProgress===true?{researchCoordinatorProgress:true as const}:{}),...(value.researchCoordinatorHistory===true?{researchCoordinatorHistory:true as const}:{}),...(value.researchTaskHistory===true?{researchTaskHistory:true as const}:{}),...(value.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true as const}:{})};
+  const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean');demand(value.researchProgressEvents===undefined||value.researchProgressEvents===true&&value.researchProgress===true);demand(value.researchCoordinatorProgress===undefined||value.researchCoordinatorProgress===true&&value.researchProgress===true);demand(value.researchTaskDetails===undefined||value.researchTaskDetails===true&&value.researchProgress===true);demand(value.researchCoordinatorHistory===undefined||value.researchCoordinatorHistory===true&&value.researchCoordinatorProgress===true);demand(value.researchProgressCoordinatorEvents===undefined||value.researchProgressCoordinatorEvents===true&&value.researchCoordinatorProgress===true&&value.researchProgressEvents===true);demand(value.researchTaskHistory===undefined||value.researchTaskHistory===true&&value.researchProgress===true);demand(value.independentChatRead===undefined||value.independentChatRead===true);demand(value.independentChatCreate===undefined||value.independentChatCreate===true&&value.independentChatRead===true);return this.capabilitiesValue={version:1,readOnly:true,library:true,researchProgress:value.researchProgress,...(value.independentChatRead===true?{independentChatRead:true as const}:{}),...(value.independentChatCreate===true?{independentChatCreate:true as const}:{}),...(value.researchProgressEvents===true?{researchProgressEvents:true as const}:{}),...(value.researchTaskDetails===true?{researchTaskDetails:true as const}:{}),...(value.researchCoordinatorProgress===true?{researchCoordinatorProgress:true as const}:{}),...(value.researchCoordinatorHistory===true?{researchCoordinatorHistory:true as const}:{}),...(value.researchTaskHistory===true?{researchTaskHistory:true as const}:{}),...(value.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true as const}:{})};
  }
  async library(signal?:AbortSignal):Promise<LibraryPage>{
   const raw=await this.request('library',undefined,signal);demand(record(raw)&&Array.isArray(raw.items)&&raw.items.length<=256&&typeof raw.hasMore==='boolean');
@@ -67,6 +102,18 @@ export class BrowserReadHost {
   const decoded=decodeLibraryHostMessage(await this.request('library/select',{itemId:item.id,revision:item.revision},signal));
   demand(decoded?.type==='library.snapshot'&&decoded.snapshot.detail?.summary.id===item.id&&decoded.snapshot.detail.summary.revision===item.revision&&decoded.snapshot.detail.summary.title===item.title&&!decoded.snapshot.canReviewMetadata&&!decoded.snapshot.detail.editable&&!decoded.snapshot.detail.manifestSha256);
   return decoded;
+ }
+ async independentChats(before?:string,signal?:AbortSignal):Promise<IndependentChatPage>{
+  demand(this.capabilitiesValue?.independentChatRead===true&&(before===undefined||isItemRevision(before)));
+  return decodeIndependentPage(await this.request(before?'chats/page':'chats',before?{before}:undefined,signal),before);
+ }
+ async independentHistory(row:IndependentChatSummary,cursor:IndependentChatCursor={messageIndex:0,byteOffset:0},signal?:AbortSignal):Promise<IndependentChatHistory>{
+  demand(this.capabilitiesValue?.independentChatRead===true);standaloneSummary(row);standaloneCursor(cursor);
+  return decodeIndependentHistory(await this.request('chats/read',{chatId:row.id,revision:row.revision,...cursor},signal),row,cursor);
+ }
+ async createIndependentChat(id:string,signal?:AbortSignal):Promise<IndependentChatSummary>{
+  demand(this.capabilitiesValue?.independentChatCreate===true&&uuid(id)&&id[14]==='4'&&/[89ab]/.test(id[19]!));
+  const row=standaloneSummary(await this.request('chats/create',{chatId:id},signal));demand(row.id===id&&row.workspaceReady&&row.messageCount===0);return row;
  }
  async projects(signal?:AbortSignal):Promise<ProjectPage>{
   const raw=await this.request('research',undefined,signal);demand(record(raw)&&Array.isArray(raw.projects)&&raw.projects.length<=256&&typeof raw.hasMore==='boolean');
