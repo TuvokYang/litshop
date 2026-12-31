@@ -119,6 +119,7 @@ impl ReviewView{
     fn is_public(&self)->bool{self.public}
     fn is_browser(&self)->bool{self.external_action==Some("research.browser.action")}
     fn is_workspace_read(&self)->bool{self.external_action==Some("workspace.review.read")}
+    fn is_subagent(&self)->bool{self.external_action==Some("agent.subagent.review")}
     fn action_key(&self)->&'static str{if let Some(key)=self.external_action{return key;}if self.is_public(){"research.public.action"}else{"workspace.review.action"}}
     fn current(&self)->bool{
         self.gate.load(Ordering::Acquire)&&self.request_live.load(Ordering::Acquire)&&Instant::now()<self.deadline
@@ -329,12 +330,27 @@ impl WorkspaceMutationDialog{
             Some("create_directory")=>("folder-add","agent.tool.workspace-mkdir"),
             _=>("shield","workspace.review.action")
         }};
-        let target=if review.is_workspace_read(){parsed["arguments"]["path"].as_str().or_else(||parsed["arguments"]["directory"].as_str()).map(approval_visible).unwrap_or_else(||parsed["tool"].as_str().map(approval_visible).unwrap_or_default())}else{agent_review_view::exact_json(if review.is_browser(){&parsed["page_title"]}else if review.external_action.is_some(){&parsed["identity"]}else if is_public{&parsed["query"]}else{&receipt["target"]})};
+        let target=if review.is_subagent(){parsed["helper"].as_str().map(approval_visible).unwrap_or_default()}else if review.is_workspace_read(){parsed["arguments"]["path"].as_str().or_else(||parsed["arguments"]["directory"].as_str()).map(approval_visible).unwrap_or_else(||parsed["tool"].as_str().map(approval_visible).unwrap_or_default())}else{agent_review_view::exact_json(if review.is_browser(){&parsed["page_title"]}else if review.external_action.is_some(){&parsed["identity"]}else if is_public{&parsed["query"]}else{&receipt["target"]})};
         let before=if review.is_browser(){parsed["tool"].as_str().unwrap_or("—").to_owned()}else if review.external_action.is_some(){parsed["method"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["provider"].as_str().unwrap_or("").to_owned()}else{receipt["before_sha256"].as_str().unwrap_or("—").to_owned()};
         let after=if review.is_browser(){parsed["page_origin"].as_str().unwrap_or("—").to_owned()}else if review.external_action.is_some(){parsed["endpoint"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["endpoint"].as_str().unwrap_or("").to_owned()}else{receipt["after_sha256"].as_str().unwrap_or("—").to_owned()};
         // 62 ASCII characters fit the minimum 560px dialog at small text
         // size with a conservative CJK double-width calculation.
-        let rows=if review.is_workspace_read(){
+        let rows=if review.is_subagent(){
+            let fields=[
+                ("agent.subagent.profile","identity"),("agent.subagent.program","program"),
+                ("agent.subagent.hash","sha256"),("agent.subagent.args","arguments"),
+                ("agent.subagent.route","endpoint"),("agent.subagent.instruction","instruction"),
+                ("agent.subagent.workspace","workspace_authority"),("agent.subagent.project","project_authority"),
+                ("agent.subagent.recursion","recursive_tools"),("agent.subagent.trusted","trusted_external_os_permissions"),
+            ];
+            fields.into_iter().flat_map(|(key,field)|{
+                let value=match &parsed[field]{
+                    Value::String(s)=>super::semantic_tool::prose(s),
+                    value=>super::agent_review_view::exact_json(value)
+                };
+                visual_lines(&format!("{}: {value}",i18n::text(key)),62)
+            }).collect()
+        }else if review.is_workspace_read(){
             super::semantic_tool::semantic_rows(&parsed).into_iter().flat_map(|(label,value)|visual_lines(&format!("{label}: {value}"),62)).collect()
         }else{visual_lines(&review.exact,62)};
         let seen=vec![false;rows.len()];
@@ -374,7 +390,7 @@ impl Render for WorkspaceMutationDialog{
                     .child(div().id("review-workspace-path").min_w_0().flex_1().truncate().child(path.clone())
                         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)))
             }))
-            .children((!self.review.is_workspace_read()).then(||div().flex().flex_col().gap_1().text_xs().text_color(rgb(ds::MUTED))
+            .children((!self.review.is_workspace_read()&&!self.review.is_subagent()).then(||div().flex().flex_col().gap_1().text_xs().text_color(rgb(ds::MUTED))
                 .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_browser(){"research.browser.tool"}else if self.review.external_action.is_some(){"research.external.method"}else if self.review.is_public(){"research.public.provider"}else{"workspace.review.before"})).child(self.before.clone()))
                 .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_browser(){"research.browser.origin"}else if self.review.external_action.is_some()||self.review.is_public(){"research.public.destination"}else{"workspace.review.after"})).child(self.after.clone()))))
             .children((!available).then(||muted(i18n::text("workspace.review.expired"))))
@@ -392,7 +408,7 @@ impl Render for WorkspaceMutationDialog{
                     .on_click(cx.listener(|this,_,window,cx|this.decide(false,window,cx))))
                 .children((available&&!all_seen).then(||muted(i18n::text("workspace.review.remaining"))))
                 .children(available.then(||{
-                    let action=ds::action("workspace-review-approve","check",i18n::action(if self.review.external_action.is_some(){"research.write.confirm"}else if self.review.is_public(){"research.public.action"}else{"research.write.confirm"}),true);
+                    let action=ds::action("workspace-review-approve","check",i18n::action(if self.review.is_subagent(){"agent.subagent.approve"}else if self.review.external_action.is_some(){"research.write.confirm"}else if self.review.is_public(){"research.public.action"}else{"research.write.confirm"}),true);
                     if all_seen{action.bg(rgb(ds::SELECTED)).on_click(cx.listener(|this,_,window,cx|this.decide(true,window,cx)))}else{action.opacity(0.45)}
                 })))
     }

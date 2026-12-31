@@ -47,7 +47,7 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "add_study_task","update_study_task","invalidate_study_task",
     "list_study_reference_candidates","link_study_reference","replace_study_reference",
     "list_study_task_checkpoints","append_study_task_checkpoint","inspect_study_task_dependencies",
-    "complete","ask_question","phase_report","load","request_execution_secret",
+    "complete","ask_question","phase_report","load","request_execution_secret","run_subagent",
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) || crate::ptc_wire::is_name(name) }
 /// Launch-reviewed local disclosure policy shared by interactive cards and
@@ -223,6 +223,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "get_study_reference"=>&["id","offset","limit"],
         "search_public_literature"=>&["query","limit"],
         "request_execution_secret"=>&["name","purpose","variable"],
+        crate::subagent_wire::TOOL=>&["candidate_id","instruction"],
         "call_reviewed_mcp_tool"=>&["selection_id","arguments"],
         "read_reviewed_mcp_resource"=>&["selection_id"],
         "list_selected_browser_page"|"list_selected_browser_links"|"find_selected_browser_identifiers"=>&[],
@@ -265,15 +266,27 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     if crate::todo_wire::is_todo_tool(name){crate::todo_wire::parse(name,&arguments)?;}
     if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,&arguments)?;}
     if crate::lifecycle_wire::is_tool(name){crate::lifecycle_wire::parse(name,&arguments)?;}
+    if name==crate::subagent_wire::TOOL{crate::subagent_wire::parse(&arguments)?;}
     Ok(Some(XmlToolCall{name:name.into(),id:id.into(),arguments}))
 }
 
 /// An explicit result for exactly the reviewed request. No result is
 /// interpreted as executable markup; every data character is escaped.
 pub fn encode_tool_result(call: &XmlToolCall, result: &Value) -> Result<String> {
+    encode_scoped_tool_result(call,result,None)
+}
+pub(crate) fn encode_scoped_tool_result(call:&XmlToolCall,result:&Value,chat_id:Option<&str>)->Result<String>{
     ensure!(ident(&call.name)&&ident(&call.id)&&is_xml_research_tool(&call.name),"invalid XML tool identity");
     if crate::workspace_wire::is_workspace_tool(&call.name){
-        crate::workspace_wire::validate_result(&call.name,&call.arguments,result)?;
+        if let Some(id)=chat_id{
+            crate::workspace_wire::validate_independent_result(&call.name,&call.arguments,result,id)?;
+        }else{
+            crate::workspace_wire::validate_result(&call.name,&call.arguments,result)?;
+        }
+    }
+
+    if call.name==crate::subagent_wire::TOOL{
+        crate::subagent_wire::validate_result(&call.arguments,result,chat_id.context("Independent parent unavailable")?)?;
     }
     let json=serde_json::to_string(result)?;
     ensure!(json.len()<=MAX_XML_RESULT_BYTES,"XML result exceeds budget");

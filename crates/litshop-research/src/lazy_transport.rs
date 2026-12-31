@@ -51,6 +51,7 @@ fn public_description(name:&str)->String{
         "list_study_tasks"=>"List research tasks and their states.",
         "get_study_task"=>"Read a task, its status, and dependencies.",
         "list_study_task_history"=>"Read the recorded history of a research task.",
+        "run_subagent"=>"Ask a temporary helper to independently examine a bounded problem and return its report.",
         "complete"=>"Submit the final task report.",
         "phase_report"=>"Record a progress report.",
         "ask_question"=>"Ask a question and wait for an answer.",
