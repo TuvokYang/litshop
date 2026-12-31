@@ -39,6 +39,7 @@ fn public_description(name:&str)->String{
         "list_workspace"=>"List entries in a workspace directory.",
         "write_workspace_file"=>"Write content to a workspace-relative file.",
         "delete_workspace_file"=>"Remove a workspace file.",
+        "inspect_workspace_cleanup_candidate"=>"Inspect one named temporary file.",
         "restore_workspace_file"=>"Restore a workspace file from an earlier operation.",
         "list_workspace_transactions"=>"List recorded changes to workspace files.",
         "verify_workspace_artifact"=>"Check the identity of a generated workspace artifact.",

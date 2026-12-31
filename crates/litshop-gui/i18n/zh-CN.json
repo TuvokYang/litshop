@@ -815,6 +815,7 @@
     "compact": "删除",
     "full": "删除工作区文件"
   },
+  "agent.tool.workspace-cleanup-inspect": {"compact":"检查","full":"检查一个工作区临时文件"},
   "agent.tool.workspace-verify": {"compact": "核验", "full": "核验工作区产物的提交凭证和摘要"},
   "agent.tool.workspace-history": {
     "compact": "记录",

@@ -1110,6 +1110,25 @@ impl Lease {
         );
         Ok(())
     }
+    pub(super) fn temporary_identity(&self,lease:&WorkspaceLease)->Result<Option<Identity>>{
+        let _g=self.gate()?;
+        self.verify(lease)?;
+        let entry=match entry_at(&self.binding.root,"tmp"){
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{self.verify(lease)?;return Ok(None)}
+            Err(e)=>return Err(e.into()),
+            Ok(entry)=>entry,
+        };
+        check_name(&entry,"tmp")?;
+        private_directory(&entry)?;
+        let expected=identity(&entry)?;
+        ensure!(expected.volume==self.binding.root.id.volume,"workspace/tmp volume changed");
+        let dir=dir_at(&self.binding.root,"tmp")?;
+        ensure!(dir.id==expected,"workspace/tmp identity changed");
+        self.verify(lease)?;
+        let reopened=dir_at(&self.binding.root,"tmp")?;
+        ensure!(reopened.id==expected&&ids(&dir)?==ids(&reopened)?,"workspace/tmp identity changed");
+        Ok(Some(expected))
+    }
     pub(super) fn list(
         &self,
         lease: &WorkspaceLease,
@@ -1888,6 +1907,26 @@ mod tests {
     }
     fn p(s: &str) -> RelativePath {
         RelativePath::new(s).unwrap()
+    }
+
+    #[test]
+    fn ntfs_tmp_preparation_preserves_existing_file_and_refuses_replacement()->Result<()>{
+        let f=Fixture::new()?;
+        let lease=f.lease()?;
+        assert!(lease.prepare_temporary_directory(false,&||true).is_err());
+        assert!(!f.root.join("tmp").exists());
+        let proof=lease.prepare_temporary_directory(true,&||true)?;
+        lease.revalidate_temporary_directory(&proof)?;
+        fs::write(f.root.join("tmp/output.log"),b"retained temporary bytes")?;
+        lease.prepare_temporary_directory(true,&||true)?;
+        assert_eq!(fs::read(f.root.join("tmp/output.log"))?,b"retained temporary bytes");
+        fs::rename(f.root.join("tmp"),f.root.join("retained-tmp"))?;
+        fs::write(f.root.join("tmp"),b"do not overwrite")?;
+        assert!(lease.prepare_temporary_directory(true,&||true).is_err());
+        assert!(lease.revalidate_temporary_directory(&proof).is_err());
+        assert_eq!(fs::read(f.root.join("tmp"))?,b"do not overwrite");
+        assert_eq!(fs::read(f.root.join("retained-tmp/output.log"))?,b"retained temporary bytes");
+        Ok(())
     }
 
     // Must be executed on real Windows NTFS, not inferred from a cross-link.

@@ -379,6 +379,17 @@ impl ResearchSessionLease {
         Some((project,task,generation))
     }
 
+    /// Reuse the exact reviewed session scope for low-disk advice. Without
+    /// an admitted read lease the observer obtains no candidate details.
+    pub(crate) fn cleanup_advice(&self,paths:&[String],guard:&dyn Fn()->bool)
+        ->Result<Vec<crate::workspace_cleanup::CleanupCandidate>>{
+        ensure!(self.authorized()&&guard(),"cleanup observation unavailable");
+        let Some(workspace)=&self.workspace else{return Ok(Vec::new())};
+        let result=workspace.cleanup_advice(paths,&||guard()&&self.authorized())?;
+        ensure!(self.authorized()&&guard(),"cleanup observation authority changed");
+        Ok(result)
+    }
+
     /// Owner-only: no new registered tool or raw filesystem path. A stale
     /// receipt cannot select another revision or widen the reviewed scope.
     pub fn read_workspace_artifact(&self,receipt:litshop_plugins::acp::WorkspaceArtifactReceipt)
