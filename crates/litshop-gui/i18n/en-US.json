@@ -1517,6 +1517,13 @@
     "compact": "Back",
     "full": "Return to the literature item"
   },
+  "reader.tabs.link-research": {"compact": "Add to research", "full": "Add to research"},
+  "reader.tabs.more": {"compact": "More", "full": "More"},
+  "reader.tabs.close": {"compact": "Close", "full": "Close"},
+  "reader.tabs.close-others": {"compact": "Close others", "full": "Close others"},
+  "reader.tabs.close-all": {"compact": "Close all", "full": "Close all"},
+  "reader.tabs.close-left": {"compact": "Close to the left", "full": "Close to the left"},
+  "reader.tabs.close-right": {"compact": "Close to the right", "full": "Close to the right"},
   "close-reader-tab": {
     "compact": "Close",
     "full": "Close this tab"

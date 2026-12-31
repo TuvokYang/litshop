@@ -2,6 +2,9 @@
 //! PDF bitmaps or live media decoders. Every activation revalidates immutable
 //! version and runs the same native viewer path as ordinary attachment opening.
 use super::*;
+#[path = "reader_tab_actions.rs"]
+mod actions;
+use actions::CloseScope;
 const MAX_TABS: usize = 32;
 const MAX_HISTORY: usize = 128;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +53,7 @@ enum HistoryMode {
 pub struct Tabs {
     pub items: Vec<Location>,
     pub active: Option<String>,
+    strip_scroll: gpui::ScrollHandle,
     back: Vec<Location>,
     forward: Vec<Location>,
     pending_previous: Option<Location>,
@@ -99,6 +103,9 @@ impl Tabs {
         }
         self.pending_location = None;
         self.record(location);
+        if let Some(index) = self.items.iter().position(|t| self.active.as_deref() == Some(t.key().as_str())) {
+            self.strip_scroll.scroll_to_item(index);
+        }
     }
     pub fn abort(&mut self) {
         self.pending_previous = None;
@@ -244,12 +251,26 @@ impl Workbench {
         }
         res
     }
-    pub fn close_reader_tab(&mut self, key: &str, cx: &mut Context<Self>) -> Result<()> {
-        if self.tabs.active.as_deref() == Some(key) {
-            anyhow::ensure!(self.guard_switch(cx), "先处理当前草稿");
+    fn close_reader_tabs(&mut self, key: &str, scope: CloseScope, cx: &mut Context<Self>) -> Result<()> {
+        let Some(clicked) = self.tabs.items.iter().position(|t| t.key() == key) else {
+            return Ok(()); // A stale menu cannot close a different tab.
+        };
+        if !scope.enabled(clicked,self.tabs.items.len()) { return Ok(()); }
+        anyhow::ensure!(self.tabs.pending_mode.is_none() && self.tabs.pending_location.is_none(),
+            "正在打开附件，请稍后关闭标签");
+        let closes_active = self.tabs.items.iter().enumerate().any(|(i,t)|
+            scope.includes(clicked,i) && self.tabs.active.as_deref()==Some(t.key().as_str()));
+        if closes_active {
+            // Check once, before removing even an inactive tab in the range.
+            if !self.guard_switch(cx) { return Ok(()); }
             self.close_active_view();
         }
-        self.tabs.items.retain(|l| l.key() != key);
+        let mut i = 0;
+        self.tabs.items.retain(|_| {
+            let keep = !scope.includes(clicked,i);
+            i += 1;
+            keep
+        });
         Ok(())
     }
     pub fn cycle_reader_tab(&mut self, reverse: bool, cx: &mut Context<Self>) -> Result<()> {
@@ -280,25 +301,89 @@ impl Workbench {
         };
         self.navigate_location(self.tabs.items[next].clone(), cx)
     }
-    pub fn render_reader_tabs(&self,cx:&mut Context<Self>)->Option<Div>{
+    pub fn render_reader_tabs(&self, cx: &mut Context<Self>) -> Option<Div> {
         use crate::design_system as ds;
-        if self.tabs.items.is_empty(){return None;}
+        use gpui_component::{
+            menu::{ContextMenuExt, PopupMenuItem},
+            scroll::{Scrollbar, ScrollbarShow},
+        };
+        if self.tabs.items.is_empty() { return None; }
+        let n = self.tabs.items.len();
+        let history = |back, id, icon| {
+            ds::action(id, icon, crate::i18n::action(id), false)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e) = this.tab_history(back,cx) { this.report(Err(e),""); }
+                    cx.notify();
+                }))
+        };
+        let strip = div().id("reader-tabs-scroll").size_full().min_w_0().overflow_x_scroll()
+            .track_scroll(&self.tabs.strip_scroll).flex().items_center().gap_1()
+            .children(self.tabs.items.iter().enumerate().map(|(i,loc)| {
+                let key = loc.key();
+                let active = self.tabs.active.as_deref() == Some(&key);
+                let icon = match &loc.cursor { Cursor::Pdf{..}=>"pdf", Cursor::Publication{..}=>"book", Cursor::Media{..}=>"document" };
+                let title = loc.title.clone();
+                let open = loc.clone();
+                let reference = loc.clone();
+                let weak = cx.weak_entity();
+                // Stable per-tab parent id also scopes gpui-component's context menu state.
+                div().id(gpui::SharedString::from(format!("reader-tab-host:{key}"))).w(px(200.)).h(px(29.)).flex_shrink_0()
+                    .child(div().id(("reader-tab",i)).size_full().flex().items_center().gap_1().px_1().rounded_sm()
+                        .cursor_pointer().text_sm().bg(rgb(if active{0xffffff}else{ds::SIDEBAR}))
+                        .border_1().border_color(rgb(if active{ds::LINE}else{ds::SIDEBAR}))
+                        .hover(|s|s.bg(rgb(ds::HOVER)))
+                        .child(ds::icon(icon,ds::ACCENT,14.))
+                        .child(div().flex_1().min_w_0().truncate().child(display_untrusted(&title,120)))
+                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(window,cx))
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            if !active { if let Err(e)=this.navigate_location(open.clone(),cx){this.report(Err(e),"");} }
+                            cx.notify();
+                        }))
+                        .context_menu(move|menu,window,menu_cx| {
+                            let w = weak.clone();
+                            let doc = reference.clone();
+                            let mut menu=menu.submenu(crate::i18n::text("reader.tabs.link-research"), window,menu_cx,move |mut sub,_,cx| {
+                                // Resolve cached recents when the menu is opened, not while laying out tabs.
+                                let recents=w.upgrade().map(|v|v.read(cx).recent_reader_studies()).unwrap_or_default();
+                                let has_recent=!recents.is_empty();
+                                for (study,title) in recents.into_iter().take(5) {
+                                    let w=w.clone(); let doc=doc.clone();
+                                    sub=sub.item(PopupMenuItem::new(display_untrusted(&title,120)).on_click(move|_,_,cx|{
+                                        let _=w.update(cx,|this,cx|{
+                                            if let Err(e)=this.link_reader_tab_to_study(&doc,&study,cx){this.report(Err(e),"");}
+                                            cx.notify();
+                                        });
+                                    }));
+                                }
+                                if has_recent { sub=sub.separator(); }
+                                let w=w.clone(); let doc=doc.clone();
+                                sub.item(PopupMenuItem::new(crate::i18n::text("reader.tabs.more")).on_click(move|_,window,cx|{
+                                    let _=w.update(cx,|this,cx|{
+                                        if let Err(e)=this.add_reader_tab_to_research(&doc,window,cx){this.report(Err(e),"");}
+                                        cx.notify();
+                                    });
+                                }))
+                            }).separator();
+                            for (scope,label) in CloseScope::MENU {
+                                if scope == CloseScope::Others { menu=menu.separator(); }
+                                let w=weak.clone();
+                                let key=key.clone();
+                                menu=menu.item(PopupMenuItem::new(crate::i18n::text(label)).disabled(!scope.enabled(i,n))
+                                    .on_click(move|_,_,cx|{ let _=w.update(cx,|this,cx|{
+                                        if let Err(e)=this.close_reader_tabs(&key,scope,cx){this.report(Err(e),"");}
+                                        cx.notify();
+                                    }); }));
+                            }
+                            menu
+                        }))
+            }));
         Some(div().flex().items_center().gap_1().flex_1().min_w_0().h(px(32.))
-            .children((!self.tabs.back.is_empty()).then(||ds::action("read-history-back","chevron-left",crate::i18n::action("read-history-back"),false).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.tab_history(true,cx){this.report(Err(e),"");}cx.notify();}))))
-            .children((!self.tabs.forward.is_empty()).then(||ds::action("read-history-forward","chevron-right",crate::i18n::action("read-history-forward"),false).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.tab_history(false,cx){this.report(Err(e),"");}cx.notify();}))))
-            .child(div().id("reader-tabs-scroll").h_full().flex_1().min_w_0().overflow_x_scroll().flex().items_center().gap_1()
-                .children(self.tabs.items.iter().enumerate().map(|(i,loc)|{
-                    let key=loc.key();let close=key.clone();let open=loc.clone();let active=self.tabs.active.as_deref()==Some(&key);
-                    let icon=match &loc.cursor{Cursor::Pdf{..}=>"pdf",Cursor::Publication{..}=>"book",Cursor::Media{..}=>"document"};
-                    let title=loc.title.clone();
-                    div().w(px(200.)).h(px(29.)).flex_shrink_0().flex().items_center().gap_1().px_1().rounded_sm()
-                        .bg(rgb(if active{0xffffff}else{ds::SIDEBAR})).border_1().border_color(rgb(if active{ds::LINE}else{ds::SIDEBAR}))
-                        .child(div().id(("reader-tab",i)).flex_1().min_w_0().flex().items_center().gap_1().cursor_pointer().text_sm()
-                            .child(ds::icon(icon,ds::ACCENT,14.)).child(div().flex_1().min_w_0().truncate().child(display_untrusted(&title,120)))
-                            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(window,cx))
-                            .on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.navigate_location(open.clone(),cx){this.report(Err(e),"");}cx.notify();})))
-                        .child(ds::action(("close-reader-tab",i),"close",crate::i18n::action("close-reader-tab"),false).w(px(24.)).min_w(px(24.)).px_1().on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.close_reader_tab(&close,cx){this.report(Err(e),"");}cx.notify();})))
-                }))))
+            .children((!self.tabs.back.is_empty()).then(||history(true,"read-history-back","chevron-left")))
+            .children((!self.tabs.forward.is_empty()).then(||history(false,"read-history-forward","chevron-right")))
+            .child(div().relative().group("reader-tab-strip").flex_1().min_w_0().h_full().child(strip)
+                .child(div().absolute().inset_0().invisible().group_hover("reader-tab-strip",|s|s.visible())
+                    .child(Scrollbar::horizontal(&self.tabs.strip_scroll).id("reader-tab-scrollbar")
+                        .scrollbar_show(ScrollbarShow::Always)))))
     }
 
 }

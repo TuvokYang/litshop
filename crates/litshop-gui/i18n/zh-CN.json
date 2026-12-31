@@ -1517,6 +1517,13 @@
     "compact": "返回",
     "full": "返回文献"
   },
+  "reader.tabs.link-research": {"compact": "添加到研究", "full": "添加到研究"},
+  "reader.tabs.more": {"compact": "更多", "full": "更多"},
+  "reader.tabs.close": {"compact": "关闭", "full": "关闭"},
+  "reader.tabs.close-others": {"compact": "关闭其它", "full": "关闭其它"},
+  "reader.tabs.close-all": {"compact": "全部关闭", "full": "全部关闭"},
+  "reader.tabs.close-left": {"compact": "关闭左侧", "full": "关闭左侧"},
+  "reader.tabs.close-right": {"compact": "关闭右侧", "full": "关闭右侧"},
   "close-reader-tab": {
     "compact": "关闭",
     "full": "×"

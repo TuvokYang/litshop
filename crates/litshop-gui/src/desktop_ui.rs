@@ -894,8 +894,7 @@ impl Workbench {
         div().flex().flex_col().flex_shrink_0()
             .child(div().h(px(36.)).bg(rgb(0xF0F0F0)).border_b_1().border_color(rgb(ds::LINE)).flex().items_center().px_2().gap_1()
                 .child(ds::action("desktop-library","library",crate::i18n::action("desktop-library"),true).w(px(200.)).justify_start().bg(rgb(if reading{ds::SIDEBAR}else{ds::SURFACE})).border_1().border_color(rgb(ds::LINE)).on_click(cx.listener(|this,_,_,cx|{let r=this.desktop_show_library(cx);if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
-                .children(self.render_reader_tabs(cx))
-                .child(div().flex_1())
+                .child(self.render_reader_tabs(cx).unwrap_or_else(||div().flex_1()))
                 .child(ds::action("desktop-services","sync",crate::i18n::action("desktop-services"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_service_dialog(ServiceTab::Sync,window,cx){this.report(Err(e),"");}cx.notify();}))))
             .children((!reading).then_some(bar))
     }
