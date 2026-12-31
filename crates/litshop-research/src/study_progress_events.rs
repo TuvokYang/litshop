@@ -99,7 +99,7 @@ impl EventCapture {
             C::Delegate{id,..}=>{row.child_task_id=Some(id.clone());K::CoordinatorDelegated}
             // The full proposal is retained in the owner-only coordinator journal.
             // The generic progress projection has no proposal capability.
-            C::ProposeResult{..}=>return Ok(()),
+            C::ProposeResult{..}|C::ResidentVerifier{..}=>return Ok(()), // owner-only journal; never fake a new delegation
             C::Close{..}=>K::CoordinatorClosed,
             C::Recover{..}=>K::CoordinatorRecovered,
         };

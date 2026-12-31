@@ -120,7 +120,11 @@ mod tests{
     fn actual_provider_descriptions_unique_by_surface_and_no_schema_collapsing()->Result<()>{
         let combined=ToolCatalog::for_surface(ToolSurface::CombinedResearch)?;let main=ToolCatalog::for_surface(ToolSurface::MainCoordinator)?;
         assert_eq!(combined.descriptors().len(),crate::tool_runtime::tool_registry().len()+crate::study_tools::study_tool_registry().len()+crate::study_workspace_tools::study_workspace_tool_registry().len()+1+litshop_plugins::acquisition_wire::TOOLS.len()+2+crate::browser_tools::definitions().len()+crate::study_todo_tools::study_todo_tool_registry().len()+crate::study_reference_tools::study_reference_tool_registry().len()+lifecycle_wire::TOOLS.len()+2);
-        assert_eq!(main.descriptors().len(),7);
+        assert_eq!(main.descriptors().len(),9);
+        assert!(main.get("list_task_reclaims").is_some()&&main.get("decide_task_reclaim").is_some());
+        assert!(combined.get("list_task_reclaims").is_none()&&combined.get("decide_task_reclaim").is_none());
+        let reclaim=vec![main.get("decide_task_reclaim").unwrap().definition().clone()];
+        assert!(litshop_plugins::acp::AcpNativeTools::new_owned_guarded(reclaim,|_,_,_|Ok(json!({}))).is_err());
         for d in combined.descriptors(){assert_eq!(combined.get(d.name()).unwrap().owner(),d.owner());assert_eq!(d.profile_permission(),permission_class(d.name()));assert!(!d.definition().to_string().contains("reviewed_catalog\":"));}
         let delegation=litshop_plugins::todo_wire::DELEGATE;let old=combined.get(delegation).unwrap();let new=main.get(delegation).unwrap();
         assert_eq!(old.owner(),ToolOwner::Scheduler);assert_eq!(new.owner(),ToolOwner::MainCoordinator);assert_ne!(old.definition(),new.definition());

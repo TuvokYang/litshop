@@ -223,7 +223,7 @@ mod tests {
         let m=lib.load(&unit)?;let a=&m.attachments[0];
         let loc=Location{unit:unit.clone(),attachment:a.id.clone(),version:a.version,
             title:"not the authoritative title".into(),cursor:crate::reader_tabs::Cursor::Publication{
-                epub:false,chapter:1,offset:0,fragment:None}};
+                epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
         let p=StudyProject::create(&studies,&libroot,"Selected","")?;
         let other=StudyProject::create(&studies,&libroot,"Not selected","")?;
         let row=candidates(&studies,&libroot)?.into_iter().find(|r|r.root==p.root()).unwrap();

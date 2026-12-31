@@ -1,8 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,realpath,readdir,cp,statfs} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {randomUUID} from 'node:crypto';
 import {canonicalNativeIndependentLaunch,NativeIndependentAgentClient} from '../src/native_independent_agent';
 import {NativeIndependentBridge} from '../src/native_independent_bridge';
 import {ApplicationClient,canonicalScope,PreviewAvailability} from '../src/rpc';
@@ -99,4 +100,82 @@ test('explicit reviewed distinct workspace base permits new independent chat; re
   c=await NativeIndependentAgentClient.connect(launch,{confirmLaunch:async()=>false,selectAuth:async()=>undefined});
   assert.equal(c.canCreate,true);await c.createChat();const status=await c.status();assert.equal(status.state.canStart,true);assert.equal(status.history[0].summary.messageCount,0);
  }finally{await c?.dispose();await rm(f.dir,{recursive:true,force:true})}
+});
+
+// Actual cross-language acceptance: the same owner client and NativeBridge
+// used by the VS Code command drive the real Rust daemon, real ACP peer and
+// persistent independent SQLite catalog. Only an explicitly supplied local
+// test binary with compiled synthetic ACP peer support; no commercial model,
+// actual account, ambient credentials or fixture browser routes.
+test('actual native TS HostBridge drives Rust ACP owner and reopens SQLite history',{skip:!process.env.LITSHOP_TEST_NATIVE_INDEPENDENT_DAEMON||!process.env.LITSHOP_TEST_NATIVE_INDEPENDENT_LIBRARY||process.platform!=='linux',timeout:120000},async()=>{
+ const executable=await realpath(process.env.LITSHOP_TEST_NATIVE_INDEPENDENT_DAEMON!);
+ assert.equal(path.basename(executable),'litshopd');
+ // The production Linux workspace review intentionally rejects tmpfs,
+ // NFS, and unverified mounts. Supply a supported local fixture TMPDIR.
+ assert.ok([0xef53,0x58465342,0x9123683e].includes((await statfs(os.tmpdir())).type>>>0),'native ACP test TMPDIR must be verified ext/XFS/Btrfs');
+ const dir=await mkdtemp(path.join(os.tmpdir(),'litshop-native-wire-test-')),library=path.join(dir,'library'),configRoot=path.join(dir,'config','litshop'),workspaceBase=path.join(dir,'chats');
+ const emptyLibrary=await realpath(process.env.LITSHOP_TEST_NATIVE_INDEPENDENT_LIBRARY!);
+ // Copy only an explicitly supplied EMPTY, Core-initialized test library.
+ assert.deepEqual(await readdir(path.join(emptyLibrary,'units')),[]);
+ assert.deepEqual(await readdir(path.join(emptyLibrary,'staging')),[]);
+ assert.ok((await readdir(emptyLibrary)).every(f=>['units','staging','.writer.lock','index-projection.json','library.sqlite'].includes(f)),'only a fresh empty Core test library may be copied');
+ await cp(emptyLibrary,library,{recursive:true});await mkdir(configRoot,{recursive:true});await mkdir(workspaceBase);
+ const savedProfileIds:string[]=[randomUUID(),randomUUID()];
+ await writeFile(path.join(configRoot,'agent-profiles.json'),JSON.stringify({format_version:4,profiles:['--synthetic-acp-peer-v1','--synthetic-acp-auth-peer-v1'].map((arg,i)=>({
+  id:savedProfileIds[i],revision:1,name:i?'Selected auth ACP':'Selected plain ACP',program:executable,args:[arg],cwd:null,environment_refs:[],timeout_seconds:10,context_budget:128000,enabled:true,research_access:'off',allow_library_scope:false,research_tools:[]
+ })),default_id:null}),{mode:0o600});
+ // AgentRegistry::save maintains this publication lock. Match the real
+ // saved-profile fixture without bypassing registry lease checks.
+ await writeFile(path.join(configRoot,'agent-profiles.json.lock'),'',{mode:0o600});
+ let client:NativeIndependentAgentClient|undefined,bridge:NativeIndependentBridge|undefined,reopened:NativeIndependentAgentClient|undefined;
+ try{
+  const approved=await canonicalNativeIndependentLaunch({executable,library},configRoot,workspaceBase);
+  let launches=0,authReviews=0,allowStart=false,allowAuth=false,selectedName='Selected plain ACP';
+  const launchDetails:string[]=[];
+  client=await NativeIndependentAgentClient.connect(approved,{confirmLaunch:async review=>{
+   launches++;assert.equal(review.program,executable);assert.match(review.executableSha256,/^[a-f0-9]{64}$/);assert.ok(review.workspace.startsWith(workspaceBase+path.sep)&&review.workspace.endsWith(path.sep+'workspace'));
+   assert.equal(review.workingDirectory,undefined);assert.equal(review.osContained,false);assert.deepEqual(review.environmentRefs,[]);assert.equal(review.argv.length,1);assert.ok(review.argv[0].startsWith('--synthetic-acp-'));assert.ok(review.networkSummary);
+   launchDetails.push(review.profileName);return allowStart;
+  },selectAuth:async choices=>{authReviews++;assert.equal(choices.length,1);assert.equal(choices[0].name,'Synthetic owner authentication');assert.notEqual(choices[0].selectionId,'fixture-native-auth-method');return allowAuth?choices[0].selectionId:undefined}});
+  await client.createChat();
+  const snapshots:NativeIndependentView[]=[],warnings:string[]=[];
+  bridge=new NativeIndependentBridge(client,'zh-CN',async choices=>{
+   assert.equal(choices.length,2,'actual registry available');
+   assert.ok(choices.every(c=>!savedProfileIds.includes(c.selectionId)));
+   return choices.find(c=>c.name===selectedName);
+  },s=>snapshots.push(s),w=>warnings.push(w));
+  const latest=()=>snapshots.at(-1)!;
+  const click=(operation:string,text?:string)=>bridge!.receive({version:1,type:'nativeChat.intent',revision:latest().revision,operation,...(text!==undefined?{text}:{})});
+  // Polling/refresh is deliberately bounded and no control click gets
+  // rebound or replayed. Wait for the current actual visible snapshot.
+  const waitFor=async(fn:()=>boolean)=>{for(let i=0;i<1200;i++){if(fn())return;assert.equal(warnings.length,0,JSON.stringify({warnings,state:latest().state,count:latest().history[0].summary.messageCount}));await delay(25)}throw Error('actual native ACP lifecycle deadline')};
+  await bridge.receive({version:1,type:'nativeChat.ready'});const chatId=latest().history[0].summary.id;
+  assert.equal(latest().state.canStart,true);assert.equal(latest().history[0].summary.messageCount,0);
+  await click('start');assert.equal(launches,1,'first real launch review: '+JSON.stringify({warnings,phase:latest().state.phase,closed:client.isClosed}));assert.equal(latest().state.canStart,true);assert.equal(latest().history[0].summary.messageCount,0);
+  allowStart=true;await click('start');await waitFor(()=>latest().state.canSend);
+  const secret='sk-proj-SyntheticCode0123456789Example',prompt='native TS owner '+secret;
+  await click('send',prompt);await waitFor(()=>latest().state.canSend&&latest().state.outcome==='completed'&&latest().history[0].summary.messageCount===2);
+  assert.ok(latest().history[0].chunks.some(c=>c.human&&c.text.includes('******')));assert.ok(latest().history[0].chunks.some(c=>!c.human));
+  assert.ok(latest().history[0].chunks.every(c=>!c.text.includes(secret)));
+  await click('send','cancel real TS wire turn');await waitFor(()=>latest().state.canStop);
+  await click('stop');await waitFor(()=>latest().state.canSend&&latest().state.outcome==='cancelled');
+  const count=latest().history[0].summary.messageCount;assert.ok(count>=3);
+  await click('close');await waitFor(()=>latest().state.workerReaped&&latest().state.canStart);
+  selectedName='Selected auth ACP';allowAuth=false;await click('start');await waitFor(()=>latest().state.workerReaped&&latest().state.phase==='failed');assert.equal(authReviews,1);
+  allowAuth=true;await click('start');await waitFor(()=>latest().state.canSend);assert.equal(authReviews,2);
+  assert.equal(latest().history[0].summary.messageCount,count);
+  await click('close');await waitFor(()=>latest().state.workerReaped&&latest().state.canStart);
+  assert.deepEqual(warnings,[]);
+  assert.deepEqual(launchDetails,['Selected plain ACP','Selected plain ACP','Selected auth ACP','Selected auth ACP']);
+  bridge.dispose();bridge=undefined;await client.dispose();client=undefined;
+  // The actual native catalog SQLite is durable after daemon exit. Reopen
+  // read-only creation scope and select the exact persisted catalog row.
+  assert.ok((await readdir(configRoot)).includes('research-chats.sqlite3'));
+  const readOnly=await canonicalNativeIndependentLaunch({executable,library},configRoot);
+  reopened=await NativeIndependentAgentClient.connect(readOnly,{confirmLaunch:async()=>false,selectAuth:async()=>undefined});
+  assert.equal(reopened.canCreate,false);const rows=await reopened.chats(),row=rows.chats.find(r=>r.id===chatId)!;
+  assert.ok(row.workspaceReady&&row.messageCount===count);await reopened.selectChat(row);
+  const saved=await reopened.status();assert.equal(saved.history[0].summary.messageCount,count);
+  assert.ok(saved.history[0].chunks.every(c=>!c.text.includes(secret)));assert.equal(saved.state.canStart,true);
+ }finally{bridge?.dispose();await client?.dispose();await reopened?.dispose();await rm(dir,{recursive:true,force:true})}
 });

@@ -40,3 +40,27 @@ operation. An approved Coordinator reclaim receipt must be consumed once in
 the scheduler transaction with exact terminal revision/attempt/epoch and
 fresh dispatch later through the normal reviewed runner. Manual dialogue never
 authorizes a Retry, Claim or provider tool.
+
+## Explicit reclaim consumption
+
+The native manual actor can request reclaim from the current actual Coordinator
+actor. Request alone does not resume work. Consumption validates the exact
+approved journal record, source terminal attempt/revision, live manual epoch,
+actual current Coordinator process/epoch, the in-memory permit from the initial
+owner request, and a five-minute approval lifetime. A stale, changed, rejected, already consumed or expired
+decision cannot be applied. The scheduler commits the Consume event and its
+normal Retry action in one SQLite journal transaction. If the existing Retry
+policy rejects (e.g. an active dependent), neither event commits. The resulting
+Pending revision still requires the existing reviewed scheduler dispatch and
+fresh attempt; no old runtime/tool/secret is resurrected. The manual actor is
+revoked after success or uncertain commit and its history remains visible.
+
+The sole existing StudyRunner hosts NativeResearchOwnerRuntime alongside
+scheduled child attempts. Its reviewed native owner methods create the actual
+Coordinator and manual actors. The initial owner request authorizes one prompt
+to the exact current Coordinator, when idle; its scoped native list/decide
+tools validate the real admitted invocation. On approval, the runner consumes
+once without a second owner modal. No automatic retry after uncertainty or
+restart. GPUI/VSCode still must mount the native actions; no browser approval
+endpoint is introduced. Invalidated tasks remain manual-history-only, not
+reclaimable.

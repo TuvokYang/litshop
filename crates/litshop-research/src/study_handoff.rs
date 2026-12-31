@@ -503,6 +503,65 @@ mod tests{
         assert_eq!(task(&reopened,&target).status,TaskStatus::Interrupted);Ok(())
     }
     #[test]
+    fn reclaim_consume_once_expiry_live_actor_and_retry_atomic()->Result<()>{
+        let mut f=fixture()?;let guard=ResultGuard::default();
+        f.store.finish(&f.source,&f.run,TaskStatus::Succeeded,"Archived work")?;
+        let old=task(&f.store,&f.source);
+        let agent=AttemptAgentReceipt{profile_id:"synthetic".into(),profile_revision:1,profile_name:"Synthetic".into(),executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
+            role:Some(AttemptRoleReceipt{project_id:f.snapshot.id.clone(),project_generation:f.snapshot.generation,binding_id:new_id(),binding_revision:1,role:crate::study_project::StudyAgentRole::Coordinator,name:"Coordinator".into()})};
+        let actor=CoordinatorActor{project_id:f.snapshot.id.clone(),project_generation:f.snapshot.generation,conversation_id:new_id(),session_epoch:new_id(),agent:agent.clone()};
+        f.store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Reserve{project:f.snapshot.id.clone(),conversation:actor.conversation_id.clone(),expected:None,agent,auxiliary_fingerprint:None}}])?;
+        let m=f.store.coordinator_progress()?.unwrap();
+        f.store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Activate{expected:m.revision,actor:actor.clone()}}])?;
+        let m=f.store.coordinator_progress()?.unwrap();
+        let request=ReclaimRequest{request_id:new_id(),task_id:f.source.clone(),terminal_revision:old.revision,terminal_attempt_id:f.run.clone(),
+            manual_session_epoch:new_id(),coordinator:HandoffEndpoint::Coordinator{conversation_id:actor.conversation_id.clone(),revision:m.revision,session_epoch:actor.session_epoch.clone()},reason:"Review prior result".into()};
+        let requested=f.store.request_task_reclaim(&f.project,&f.snapshot,request.clone(),&guard,&||true)?;
+        let accepted=CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None};
+        let approved=f.store.decide_task_reclaim(&f.project,&f.snapshot,&request.request_id,requested.revision,m.revision,accepted,true,"Allow new review".into(),&guard,&||true)?;
+        let source=crate::agent_chat_catalog::ManualTaskSource{project_id:f.snapshot.id.clone(),project_generation:f.snapshot.generation,task_id:f.source.clone(),task_revision:old.revision,status:old.status,
+            attempt_id:Some(f.run.clone()),attempt_claim_revision:Some(old.revision-2),source_epoch:None};
+        // Synthetic journal fixture: native wrapper separately verifies a
+        // real manual epoch and live Coordinator SessionManager.
+        let mut other=actor.clone();other.session_epoch=new_id();
+        let mut substituted=approved.clone();substituted.updated_ms+=1;
+        let before=f.store.snapshot()?;
+        assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&approved,&source,&new_id(),&actor,&guard,&||true).is_err());
+        assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&approved,&source,&request.manual_session_epoch,&other,&guard,&||true).is_err());
+        assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&substituted,&source,&request.manual_session_epoch,&actor,&guard,&||true).is_err());
+        assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&approved,&source,&request.manual_session_epoch,&actor,&guard,&||false).is_err());
+        assert_eq!(f.store.snapshot()?,before);
+        let expired=ReclaimEvent::Consume{expected:approved.revision,coordinator_revision:m.revision,coordinator_epoch:actor.session_epoch.clone(),
+            manual_session_epoch:request.manual_session_epoch.clone(),consumed_ms:approved.updated_ms+300_001,pending_revision:before.revision+2};
+        assert!(f.store.append(vec![Action::Handoff{operation:HandoffEvent::Reclaim{id:request.request_id.clone(),step:expired}}]).is_err());
+        assert_eq!(f.store.snapshot()?,before);
+        // Existing Retry policy rejects an active downstream consumer. The
+        // Consume action must roll back too; approval remains untouched.
+        let dependent=f.store.add_task(TaskSpec{prompt_config:None,title:"Dependent".into(),prompt:"Existing work".into(),dependencies:vec![f.source.clone()],parent_id:None})?;
+        let d=task(&f.store,&dependent);
+        let claimed=f.store.claim_ready(1,&BTreeMap::from([(dependent.clone(),d.revision)]))?.remove(0);
+        f.store.mark_running(&dependent,&claimed.run_id)?;
+        let blocked=f.store.snapshot()?;
+        assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&approved,&source,&request.manual_session_epoch,&actor,&guard,&||true).is_err());
+        assert_eq!(f.store.snapshot()?,blocked);
+        assert_eq!(f.store.task_reclaim_history(&f.project,&f.snapshot,&f.source,&guard,&||true)?,vec![approved.clone()]);
+        f.store.finish(&dependent,&claimed.run_id,TaskStatus::Succeeded,"Dependent complete")?;
+        let consumed=f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&approved,&source,&request.manual_session_epoch,&actor,&guard,&||true)?;
+        let pending=task(&f.store,&f.source);
+        assert_eq!(pending.status,TaskStatus::Pending);assert!(pending.active_run.is_none());
+        assert!(matches!(consumed.state,ReclaimState::Consumed{approval_revision,pending_revision,..} if approval_revision==approved.revision&&pending_revision==pending.revision));
+        let stable=f.store.snapshot()?;
+        assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&approved,&source,&request.manual_session_epoch,&actor,&guard,&||true).is_err());
+        assert_eq!(f.store.snapshot()?,stable);
+        let live=f.store.coordinator_progress()?.unwrap();
+        f.store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Close{expected:live.revision}}])?;
+        let control=f.project.root().join("schedule");let Fixture{_temp,project,snapshot,store,source,target:_,run:_}=f;drop(store);
+        let reopened=StudyStore::open(&control)?;
+        assert_eq!(reopened.task_reclaim_history(&project,&snapshot,&source,&guard,&||true)?,vec![consumed]);
+        assert_eq!(task(&reopened,&source),pending);
+        Ok(())
+    }
+    #[test]
     fn handoff_sqlite_terminal_reclaim_records_exact_coordinator_without_restart()->Result<()>{
         let mut f=fixture()?;let guard=ResultGuard::default();
         f.store.finish(&f.source,&f.run,TaskStatus::Succeeded,"Archived work")?;
@@ -537,6 +596,11 @@ mod tests{
         f.store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Activate{expected:reserved.revision,actor:next.clone()}}])?;
         let live=f.store.coordinator_progress()?.unwrap();
         again.coordinator=HandoffEndpoint::Coordinator{conversation_id:next.conversation_id.clone(),revision:live.revision,session_epoch:next.session_epoch.clone()};
+        let source=crate::agent_chat_catalog::ManualTaskSource{project_id:f.snapshot.id.clone(),project_generation:f.snapshot.generation,task_id:f.source.clone(),task_revision:old.revision,status:old.status,
+            attempt_id:Some(f.run.clone()),attempt_claim_revision:Some(old.revision-2),source_epoch:None};
+        let unchanged=f.store.snapshot()?;
+        assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&approved,&source,&request.manual_session_epoch,&next,&guard,&||true).is_err());
+        assert_eq!(f.store.snapshot()?,unchanged);
         let requested_again=f.store.request_task_reclaim(&f.project,&f.snapshot,again,&guard,&||true)?;
         assert_eq!(requested_again.state,ReclaimState::Requested);
         let history=f.store.reclaim_history_page(&f.project,&f.snapshot,&next.conversation_id,0,1,&guard,&||true)?;

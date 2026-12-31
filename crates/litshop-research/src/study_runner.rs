@@ -7,7 +7,8 @@
 //! This adapter owns the StudyStore lock until its direct children return.
 use anyhow::{anyhow, ensure, Context, Result};
 #[path="study_resident_verifier.rs"] mod resident_verifier;
-pub use resident_verifier::{ResidentValidationOffer,ResidentValidationPump,ResidentValidationEvent};
+pub use resident_verifier::{ResidentValidationOffer,ResidentValidationPump,ResidentValidationEvent,NativeResidentReview,NativeResidentEvent};
+use resident_verifier::NativeResidentDriver;
 use resident_verifier::ResidentValidationRuntime;
 use litshop_plugins::{
     acp::{AcpNativeTools, AcpSessionSetup},
@@ -583,7 +584,7 @@ impl Active {
     fn current(&self,store:&StudyStore,run:&str)->bool{
         if self.grant.as_ref().is_some_and(|g|!g.lease.authorized()) || self.role.as_ref().is_some_and(|role|!role.current()) || self.executor.as_ref().is_some_and(|executor|!executor.current()){return false;}
         if let Some(resident)=&self.resident{
-            if !store.coordinator_progress().is_ok_and(|main|main.is_some_and(|m|m.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive&&m.actor.as_ref().is_some_and(|a|a.session_epoch==resident.coordinator_epoch)&&m.delegations.get(&self.task_id).is_some_and(|d|d.origin.actor.session_epoch==resident.coordinator_epoch))){return false;}
+            if !store.coordinator_progress().is_ok_and(|main|main.is_some_and(|m|m.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive&&m.actor.as_ref().is_some_and(|a|a.session_epoch==resident.coordinator_epoch)&&m.resident_verifier.as_ref().is_some_and(|d|d.task_id==self.task_id&&d.coordinator.session_epoch==resident.coordinator_epoch))){return false;}
         }
         let Ok(snapshot)=store.snapshot()else{return false};
         let Some(task)=snapshot.tasks.iter().find(|t|t.id==self.task_id)else{return false};
@@ -640,6 +641,8 @@ fn observed_statistics(run:&str,status:&litshop_plugins::acp_sessions::SessionSt
     (turn>0).then(||TaskRunStatistics{run:run.into(),epoch:status.session_epoch.clone(),turn,terminal:status.active_turn.is_none(),live_elapsed_ms:None,statistics})
 }
 struct RunnerState {
+    native_owner:Option<crate::native_research_owner::NativeResearchOwnerRuntime>,
+    native_resident:Option<NativeResidentDriver>,
     checkpoint_writer: Option<LiveCheckpointWriter>,
     store: StudyStore,
     summaries:crate::task_summary::SummaryWorker,
@@ -910,7 +913,7 @@ impl RunnerState {
         Ok(true)
     }
     fn request_shutdown(&mut self, terminal: Terminal) -> Result<()> {
-        self.summaries.cancel_all();
+        self.native_resident.take();self.summaries.cancel_all();
         self.checkpoint_writer.take();
         let running: Vec<_> = self.active.iter().filter_map(|(run, a)|
             (!matches!(a.phase, Phase::Closing { .. })).then(|| run.clone())).collect();
@@ -928,6 +931,7 @@ impl RunnerState {
     // the scheduler's exclusive lock, even if the journal has faulted.
     fn reap(mut self) {
         let _ = self.request_shutdown(Terminal::interrupted());
+        if let Some(owner)=self.native_owner.as_mut(){let _=owner.shutdown(&mut self.store);}
         for run in self.active.keys().cloned().collect::<Vec<_>>() {
             if let Some(job)=self.active.get_mut(&run).and_then(|a|a.xml_job.take()){let _=job.join();}
             let Some(a) = self.active.get(&run) else { continue };
@@ -970,12 +974,62 @@ impl StudyRunner {
         let checkpoint_writer = Some(LiveCheckpointWriter::register(&store)?);
         let mut sessions=SessionManager::new();sessions.set_result_guard(guard)?;
         Ok(Self { state: Some(RunnerState {
-            checkpoint_writer, store, summaries:Default::default(), sessions, active: BTreeMap::new(), statistics:BTreeMap::new(),security_archive:Default::default(),
+            native_owner:None,native_resident:None,checkpoint_writer, store, summaries:Default::default(), sessions, active: BTreeMap::new(), statistics:BTreeMap::new(),security_archive:Default::default(),
             owner: Arc::new(()), max_active, faulted: false,
         }) })
     }
     fn state(&self) -> &RunnerState { self.state.as_ref().expect("live StudyRunner") }
     fn state_mut(&mut self) -> &mut RunnerState { self.state.as_mut().expect("live StudyRunner") }
+    /// Native owner session orchestration uses this exact StudyRunner's
+    /// writer, even while independently scheduled child attempts are active.
+    /// No browser capability or model message authorizes these Rust methods.
+    fn native_owner(&mut self,project:&crate::study_project::StudyProject)->Result<&mut RunnerState>{
+        let s=self.state_mut();ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Research scheduler unavailable");
+        if let Some(owner)=s.native_owner.as_ref(){owner.check(project,&s.store)?;}
+        else{s.native_owner=Some(crate::native_research_owner::NativeResearchOwnerRuntime::new(project,&s.store,s.sessions.result_guard())?);}
+        Ok(s)
+    }
+    pub fn prepare_native_coordinator(&mut self,project:&crate::study_project::StudyProject,binding_id:&str,selection:crate::study_scheduler::MainWorkflowSelection)->Result<crate::native_research_owner::NativeMainLaunchReview>{
+        let s=self.native_owner(project)?;s.native_owner.as_mut().unwrap().prepare_main(&s.store,binding_id,selection)
+    }
+    pub fn start_native_coordinator(&mut self,review:crate::native_research_owner::NativeMainLaunchReview,approved:bool)->Result<()>{
+        let s=self.state_mut();ensure!(!s.faulted,"Research scheduler unavailable");
+        s.native_owner.as_mut().context("Native research owner unavailable")?.start_main(&mut s.store,review,approved)
+    }
+    pub fn native_coordinator_status(&mut self)->Result<Option<crate::native_research_owner::NativeMainView>>{
+        let s=self.state_mut();
+        match s.native_owner.as_mut(){Some(owner)=>owner.main_status(&s.store),None=>Ok(None)}
+    }
+    pub fn native_coordinator_control(&mut self,view:crate::native_research_owner::NativeMainView,action:crate::native_research_owner::NativeMainAction,approved:bool)->Result<Option<u64>>{
+        let s=self.state_mut();ensure!(!s.faulted,"Research scheduler unavailable");
+        s.native_owner.as_mut().context("Native research owner unavailable")?.main_control(&s.store,view,action,approved)
+    }
+    pub fn native_coordinator_updates(&mut self)->Result<Vec<litshop_plugins::acp_sessions::SessionUpdate>>{
+        match &mut self.state_mut().native_owner{Some(owner)=>owner.main_updates(),None=>Ok(vec![])}
+    }
+    pub fn prepare_native_manual(&mut self,project:&crate::study_project::StudyProject,task:&str,rev:u64,profile:&str,profile_rev:u64)->Result<crate::task_manual_session::TaskManualLaunchReview>{
+        self.native_owner(project)?.native_owner.as_mut().unwrap().prepare_manual(task,rev,profile,profile_rev)
+    }
+    pub fn start_native_manual(&mut self,review:crate::task_manual_session::TaskManualLaunchReview,approved:bool,
+        auth:impl FnOnce(&[litshop_plugins::acp::AcpAuthMethod])->Option<String>+Send+'static)->Result<String>{
+        let s=self.state_mut();ensure!(!s.faulted,"Research scheduler unavailable");
+        s.native_owner.as_mut().context("Native research owner unavailable")?.start_manual(review,approved,auth)
+    }
+    pub fn native_manual_status(&mut self)->Result<crate::task_manual_session::ManualSessionView>{
+        self.state_mut().native_owner.as_mut().context("Native research owner unavailable")?.manual_status()
+    }
+    pub fn native_manual_control(&mut self,view:crate::task_manual_session::ManualSessionView,action:crate::task_manual_session::ManualAction,approved:bool)->Result<crate::task_manual_session::ManualControlReceipt>{
+        let s=self.state_mut();ensure!(!s.faulted,"Research scheduler unavailable");
+        s.native_owner.as_mut().context("Native research owner unavailable")?.manual_control(view,action,approved)
+    }
+    pub fn native_manual_request_reclaim(&mut self,view:crate::task_manual_session::ManualSessionView,reason:String,approved:bool)->Result<crate::study_scheduler::ReclaimRecord>{
+        let s=self.state_mut();ensure!(!s.faulted,"Research scheduler unavailable");
+        s.native_owner.as_mut().context("Native research owner unavailable")?.request_reclaim(&mut s.store,view,reason,approved)
+    }
+    pub fn native_owner_notices(&mut self)->Vec<crate::native_research_owner::NativeResearchNotice>{
+        self.state_mut().native_owner.as_mut().map_or_else(Vec::new,|o|o.notices())
+    }
+    pub fn native_owner_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.live())}
     pub fn root(&self) -> &Path { self.state().store.root() }
     pub fn permanent_task_descriptor_title(&self,id:&str)->Result<Option<String>>{self.state().store.permanent_task_descriptor_title(id)}
     pub fn snapshot(&self) -> Result<StudySnapshot> { self.state().store.snapshot() }
@@ -1207,8 +1261,10 @@ impl StudyRunner {
             ensure!(role.binding.role==StudyAgentRole::Verifier&&review.research.is_none()&&review.lifecycle.is_none()&&grant.is_none()&&factory.is_none()&&task.dependencies.is_empty()&&task.parent_id.is_none()&&review.handoffs.is_none(),"Resident verifier is a dedicated tool-free task");
             let main=s.store.coordinator_progress()?.context("Resident verifier requires the main Coordinator")?;
             let actor=main.actor.as_ref().context("No active main Coordinator")?;
-            ensure!(main.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive&&main.delegations.get(&task.id).is_some_and(|d|d.origin.actor==*actor&&d.target_role==role.receipt()),"Resident verifier requires this Coordinator's exact delegation");
+            ensure!(main.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive,"Resident verifier requires this Coordinator's exact delegation");
             ensure!(!s.active.values().any(|a|a.resident.is_some()),"Only one resident verifier per research group");
+            let snapshot=role.project.snapshot()?;
+            s.store.record_resident_verifier(&role.project,&snapshot,&task,&role.receipt(),&||role.profile_current())?;
             Some(actor.session_epoch.clone())
         }else{None};
         let xml_prompt=if review.resident_verifier{None}else{review.xml_system_prompt()?};
@@ -1340,7 +1396,8 @@ impl StudyRunner {
     }
     pub fn shutdown(&mut self) -> Result<()> {
         self.state_mut().summaries.cancel_all();
-        self.state_mut().request_shutdown(Terminal::cancelled())
+        let owner=self.state_mut().native_owner.as_mut().map_or(Ok(()),|o|o.request_close());
+        let child=self.state_mut().request_shutdown(Terminal::cancelled());owner.and(child)
     }
     /// Nonblocking event-loop poll. May perform a bounded SQLite journal
     /// append; UI calls this on its background scheduler worker.
@@ -1360,6 +1417,12 @@ impl StudyRunner {
                 }
             }
         }
+        if let Some(owner)=s.native_owner.as_mut(){
+            match owner.poll(&mut s.store){
+                Ok(v)=>changed|=v,
+                Err(error)=>{s.faulted=true;let _=owner.request_close();let _=s.request_shutdown(Terminal::interrupted());return Err(error.context("Native research owner journal unavailable"));}
+            }
+        }
         if let Some(writer) = &mut s.checkpoint_writer {
             match writer.poll(&mut s.store) {
                 Ok(committed) => changed |= committed,
@@ -1370,6 +1433,7 @@ impl StudyRunner {
                 }
             }
         }
+        changed|=self.poll_native_resident_driver();
         Ok(changed)
     }
 }
@@ -1377,7 +1441,7 @@ impl Drop for StudyRunner {
     fn drop(&mut self) {
         let Some(mut state) = self.state.take() else { return };
         state.checkpoint_writer.take();
-        if state.active.is_empty() { return }
+        if state.active.is_empty()&&!state.native_owner.as_ref().is_some_and(|o|o.live()) { return }
         // Do not release the Store lock merely because a GPUI entity was
         // closed. A background reaper owns the children and the journal.
         let cell = Arc::new(Mutex::new(Some(state)));

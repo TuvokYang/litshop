@@ -2,7 +2,7 @@
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {create,toBinary} from '@bufbuild/protobuf';
-import {ReviewMetadataMutationSchema, ResearchProgressEventKind, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis, TaskCompletionOutcome} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ReviewMetadataMutationSchema, ResearchProgressEventKind, ResearchHandoffEndpointKind, ResearchHandoffDirection, ResearchHandoffKind, ResearchHandoffState, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis, TaskCompletionOutcome} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import { FrameDecoder, encode, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction } from '../src/rpc';
 const args=process.argv.slice(2);
 if(args.length<2||args[0]!=='--library'||!path.isAbsolute(args[1]))process.exit(91);
@@ -18,7 +18,7 @@ const reply=(case_: string,value:object,forcedId=id)=>{
 };
 const owner='e0f8d148-203a-4077-8f65-0e7b652e5315';
 let activeWriter=writer;
-const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events")||mode.startsWith("progress-coordinator-events"),researchCoordinatorProgress:mode.startsWith("progress-coordinator"),researchProgressCoordinatorEvents:mode.startsWith("progress-coordinator-events"),researchTaskHistory:archive&&mode.startsWith("progress-task-history")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...(mode==='unsolicited-inbound-mcp'?{inboundMcpOwner:true,inboundMcpSession:owner}:mode==='unsolicited-inbound-mcp-session'?{inboundMcpSession:owner}:{}),...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
+const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events")||mode.startsWith("progress-coordinator-events"),researchCoordinatorProgress:mode.startsWith("progress-coordinator"),researchProgressCoordinatorEvents:mode.startsWith("progress-coordinator-events"),researchHandoffHistory:mode.startsWith('progress-handoff'),researchTaskHistory:archive&&mode.startsWith("progress-task-history")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...(mode==='unsolicited-inbound-mcp'?{inboundMcpOwner:true,inboundMcpSession:owner}:mode==='unsolicited-inbound-mcp-session'?{inboundMcpSession:owner}:{}),...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
 let pending:any;let recoveryPending:any;let recoveryStatus:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
 const fixedItem={id:'00000000-0000-0000-0000-000000000001',title:'Synthetic item',revision:7n};
 const editable={title:fixedItem.title,creators:['Synthetic author'],tags:[],collections:[]};
@@ -62,6 +62,12 @@ const decoder=new FrameDecoder(frame=>{
   if(method.case==='openResearchProgress'){
     if(!research||!mode.startsWith('progress')||mode==='progress-legacy'||method.value.progressSession!==progressSession||method.value.projectId!==projectId||method.value.expectedProjectGeneration!==5n||progressOpen)process.exit(114);
     progressOpen=true;reply('researchProgressOpened',{scope,projectName:projectSummary.name,scheduleInitialized:true,totalTasks:2,totalTodos:2,totalAttempts:1,taskProgress:counts(0,2),todoProgress:counts(1,2)});return;
+  }
+  if(method.case==='readHandoffHistory'){
+    const v=method.value,eventId='00000000-0000-4000-8000-000000000071';
+    if(!progressOpen||!mode.startsWith('progress-handoff')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256||!([taskA,taskB].includes(v.participantId))||v.limit<1||v.limit>32||v.eventId!==undefined&&(v.eventId!==eventId||v.limit!==1||v.afterSequence!==0n))process.exit(123);
+    const row={eventId,projectGeneration:5n,sequence:10n,revision:11n,source:{kind:ResearchHandoffEndpointKind.TASK,participantId:taskA,revision:3n},target:{kind:ResearchHandoffEndpointKind.TASK,participantId:mode==='progress-handoff-malformed'?taskA:taskB,revision:4n},direction:v.participantId===taskA?ResearchHandoffDirection.OUTGOING:ResearchHandoffDirection.INCOMING,kind:ResearchHandoffKind.RESULT,state:ResearchHandoffState.HOST_ACKNOWLEDGED,summary:'Synthetic typed handoff',createdMs:times.createdMs,updatedMs:times.updatedMs,attempts:1,referenceCount:0,artifactCount:1,todoCount:0,...(v.eventId?{detail:{references:[],artifacts:[{relativePath:'results/data.csv',sha256:'a'.repeat(64)}],remainingTodoIds:[]}}:{})};
+    reply('handoffHistoryPage',{scope,participantId:v.participantId,rows:v.afterSequence>=10n?[]:[row]});return;
   }
   if(method.case==='readCoordinatorProgress'){
     const v=method.value;

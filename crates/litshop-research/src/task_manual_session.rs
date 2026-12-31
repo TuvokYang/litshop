@@ -9,7 +9,7 @@ use crate::{
         ManualChatHeader,ManualEpochReceipt,ManualTaskSource,ManualTurnReceipt,
         MAX_CHAT_RECORD_BYTES,MAX_CHAT_RECORD_MESSAGES,MAX_CHAT_MESSAGE_BYTES},
     study_project::{StudyProject,StudySnapshot},
-    study_scheduler::{StudyScheduleBinding,ProgressCapture,TaskStatus},
+    study_scheduler::{StudyScheduleBinding,ProgressCapture,TaskStatus,StudyStore,MainCoordinatorSession,CoordinatorPhase,HandoffEndpoint,ReclaimRequest,ReclaimRecord,ReclaimState},
 };
 use litshop_plugins::{
     acp::{AcpAuthMethod,AcpEvent,AcpSessionSetup},acp_sessions::{SessionManager,SessionPhase},
@@ -126,16 +126,23 @@ struct Actor{
     truncated:bool,failed:bool,
 }
 struct Ended{header:ManualChatHeader,epoch:String,phase:SessionPhase,failed:bool}
+struct ReclaimPermit{request:ReclaimRequest,attempted_delivery:bool}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum ManualReclaimUpdate{
+    /// Actual transport admission, not provider decision or new dispatch.
+    Sent{request_id:String,turn:u64},
+    Resolved(ReclaimRecord),
+}
 pub struct TaskManualRuntime{
     owner:Uuid,project:StudyProject,registry:PathBuf,sessions:SessionManager,
-    actor:Option<Actor>,ended:Option<Ended>,review:Option<Uuid>,view:Option<Uuid>,
+    actor:Option<Actor>,ended:Option<Ended>,review:Option<Uuid>,view:Option<Uuid>,reclaim:Option<ReclaimPermit>,
 }
 impl TaskManualRuntime{
     pub fn new(project:&StudyProject,guard:ResultGuard)->Result<Self>{
         project.revalidate()?;
         let mut sessions=SessionManager::new();sessions.set_result_guard(guard)?;
         Ok(Self{owner:Uuid::new_v4(),project:project.clone(),registry:default_registry_path()?,sessions,
-            actor:None,ended:None,review:None,view:None})
+            actor:None,ended:None,review:None,view:None,reclaim:None})
     }
     pub fn prepare(&mut self,task:&str,revision:u64,profile_id:&str,profile_revision:u64)->Result<TaskManualLaunchReview>{
         self.review=None;self.observe()?;
@@ -209,7 +216,7 @@ impl TaskManualRuntime{
     fn observe(&mut self)->Result<()>{
         let result=self.observe_inner();
         if result.is_err(){
-            self.review=None;self.view=None;
+            self.review=None;self.view=None;self.reclaim=None;
             if let Some(a)=self.actor.as_mut(){
                 a.failed=true;a.authority.revoke();
                 let id=a.header.chat.id.clone();
@@ -270,7 +277,7 @@ impl TaskManualRuntime{
                 .and_then(|mut db|db.end(&actor.presence,&actor.epoch,state));
             actor.failed|=marked.is_err();
             self.sessions.forget_closed(&id)?;
-            let actor=self.actor.take().unwrap();actor.authority.revoke();
+            let actor=self.actor.take().unwrap();actor.authority.revoke();self.reclaim=None;
             self.ended=Some(Ended{header:actor.header,epoch:actor.epoch,phase:status.phase,failed:actor.failed});
         }
         Ok(())
@@ -331,8 +338,109 @@ impl TaskManualRuntime{
         }
         Ok(receipt)
     }
+    /// Native owner can request the running Coordinator to decide whether
+    /// this exact terminal task should be made eligible for a new attempt.
+    /// No model-supplied fake manual epoch and no direct task reactivation.
+    /// The request remains a journal item for delivery to the Coordinator.
+    pub fn request_reclaim(&mut self,view:ManualSessionView,store:&mut StudyStore,
+        coordinator:&MainCoordinatorSession,coordinator_sessions:&SessionManager,reason:String,owner_approved:bool)->Result<ReclaimRecord>{
+        let nonce=self.view.take();
+        ensure!(owner_approved&&view.owner==self.owner&&nonce==Some(view.nonce)&&self.reclaim.is_none(),"Exact native owner reclaim action required or request already pending");
+        self.observe()?;
+        ensure!(self.projection(view.nonce)?.fence==view.fence&&view.can_send(),"Manual actor changed or not idle");
+        let manual=self.actor.as_ref().context("Manual ACP actor unavailable")?;
+        let actor=coordinator.live_reclaim_actor(coordinator_sessions)?;
+        let snapshot=&manual.authority.snapshot;
+        let m=store.coordinator_progress()?.context("Current Coordinator missing")?;
+        ensure!(m.actor.as_ref()==Some(&actor)&&m.phase==CoordinatorPhase::RecordedActive
+            &&actor.project_id==snapshot.id&&actor.project_generation==snapshot.generation,"Coordinator authority changed");
+        let source=&manual.header.source;
+        ensure!(matches!(source.status,TaskStatus::Succeeded|TaskStatus::Failed|TaskStatus::Cancelled|TaskStatus::Interrupted),
+            "Invalidated task cannot be reclaimed");
+        let request=ReclaimRequest{request_id:Uuid::new_v4().to_string(),task_id:source.task_id.clone(),terminal_revision:source.task_revision,
+            terminal_attempt_id:source.attempt_id.clone().context("No actual terminal attempt to reclaim")?,
+            manual_session_epoch:manual.epoch.clone(),coordinator:HandoffEndpoint::Coordinator{conversation_id:actor.conversation_id.clone(),
+                revision:m.revision,session_epoch:actor.session_epoch.clone()},reason};
+        // Do not probe scheduler via a second reader inside its own write
+        // transaction. Its projection checks the exact terminal revision.
+        let live=||self.reclaim_live(manual,&actor,coordinator,coordinator_sessions);
+        let record=store.request_task_reclaim(&self.project,snapshot,request.clone(),&self.sessions.result_guard(),&live)?;
+        // The user's explicit request authorizes a one-time prompt to this
+        // exact actual Coordinator and consumption if approved. Never inherit
+        // this in-memory permission on restart or silently resend on failure.
+        self.reclaim=Some(ReclaimPermit{request,attempted_delivery:false});
+        Ok(record)
+    }
+    fn reclaim_live(&self,manual:&Actor,actor:&crate::study_scheduler::CoordinatorActor,
+        coordinator:&MainCoordinatorSession,coordinator_sessions:&SessionManager)->bool{
+        manual.authority.live.load(Ordering::Acquire)&&!manual.failed&&manual.pending.is_none()
+            &&self.sessions.status(&manual.header.chat.id).is_some_and(|s|s.session_epoch==manual.epoch&&s.phase==SessionPhase::Ready)
+            &&coordinator.live_reclaim_actor(coordinator_sessions).is_ok_and(|a|a==*actor)
+            &&ManualCatalog::open_existing(&self.project,&manual.authority.snapshot).ok().flatten().is_some_and(|db|
+                db.get(&manual.header.chat.id).is_ok_and(|h|h==manual.header)
+                &&db.is_open_epoch(&manual.header.chat.id,&manual.epoch).unwrap_or(false))
+    }
+    /// Native owner host tick: send the explicitly requested review once to
+    /// the actual selected Coordinator when idle. Its native decision tool
+    /// writes the exact receipt. Consume that decision without a second
+    /// owner modal; the initial request only allowed fresh *pending* work.
+    /// No replay on restart, transport uncertainty or scope change.
+    pub fn poll_reclaim(&mut self,store:&mut StudyStore,coordinator:&MainCoordinatorSession,
+        coordinator_sessions:&SessionManager)->Result<Option<ManualReclaimUpdate>>{
+        self.observe()?;
+        let Some(mut permit)=self.reclaim.take()else{return Ok(None)};
+        let manual=self.actor.as_ref().context("Manual reclaim actor unavailable")?;
+        let actor=coordinator.live_reclaim_actor(coordinator_sessions)?;
+        ensure!(matches!(&permit.request.coordinator,HandoffEndpoint::Coordinator{conversation_id,session_epoch,..}
+            if conversation_id==&actor.conversation_id&&session_epoch==&actor.session_epoch),"Coordinator epoch changed; request revoked");
+        ensure!(permit.request.manual_session_epoch==manual.epoch&&manual.authority.current(),"Manual source no longer current");
+        let record=store.exact_reclaim(&self.project,&manual.authority.snapshot,&permit.request.request_id)?;
+        ensure!(record.request==permit.request,"Reclaim request changed");
+        match &record.state{
+            ReclaimState::Requested=>{
+                if !permit.attempted_delivery&&manual.pending.is_none()&&!manual.failed
+                    &&coordinator.status(coordinator_sessions).is_some_and(|s|s.phase==SessionPhase::Ready){
+                    // The task message, title and reason are read from the
+                    // scoped list tool. Send only the host-generated request
+                    // ID; no arbitrary user data or secret in the reminder.
+                    permit.attempted_delivery=true;
+                    let text=format!("Terminal task reclaim request {}. Call list_task_reclaims to inspect this request, then decide_task_reclaim. Approval does not launch a new attempt.",record.request.request_id);
+                    let turn=coordinator.send(coordinator_sessions,text,true)?;
+                    self.reclaim=Some(permit);
+                    return Ok(Some(ManualReclaimUpdate::Sent{request_id:record.request.request_id,turn}));
+                }
+                self.reclaim=Some(permit);Ok(None)
+            }
+            ReclaimState::Rejected{..}=>Ok(Some(ManualReclaimUpdate::Resolved(record))),
+            ReclaimState::Approved{..}=>{
+                // A manual owner may still converse while the review is
+                // pending; wait for its admitted turn to settle before
+                // retiring it. The original approval's expiry still applies.
+                if manual.pending.is_some()||!self.sessions.status(&manual.header.chat.id).is_some_and(|s|s.phase==SessionPhase::Ready){
+                    self.reclaim=Some(permit);return Ok(None)
+                }
+                let live=||self.reclaim_live(manual,&actor,coordinator,coordinator_sessions);
+                let result=store.consume_reviewed_task_reclaim(&self.project,&manual.authority.snapshot,&record,
+                    &manual.header.source,&manual.epoch,&actor,&self.sessions.result_guard(),&live);
+                // Success or an uncertain commit cannot leave the retired old
+                // manual actor able to issue further API prompts.
+                if result.is_ok()||store.snapshot().is_err(){
+                    manual.authority.revoke();let _=self.sessions.close(&manual.header.chat.id);
+                }
+                result.map(|r|Some(ManualReclaimUpdate::Resolved(r)))
+            }
+            ReclaimState::Consumed{..}=>anyhow::bail!("Reclaim already consumed; inspect the scheduler"),
+        }
+    }
+    pub(crate) fn tick(&mut self)->Result<()> { self.observe() }
+    pub(crate) fn live(&self)->bool { self.actor.is_some() }
+    pub(crate) fn request_close(&mut self)->Result<()>{
+        self.review=None;self.view=None;self.reclaim=None;
+        if let Some(a)=&self.actor{self.sessions.close(&a.header.chat.id)?;}
+        Ok(())
+    }
     pub fn shutdown(&mut self)->Result<()>{
-        self.review=None;self.view=None;
+        self.review=None;self.view=None;self.reclaim=None;
         let Some(a)=self.actor.as_ref()else{return Ok(())};
         let id=a.header.chat.id.clone();self.sessions.close(&id)?;
         let deadline=Instant::now()+Duration::from_secs(8);
@@ -401,17 +509,42 @@ mod tests{
         let revision=old.schedule.tasks.iter().find(|t|t.id==task).unwrap().revision;
         let peer=root.join("peer.py");
         fs::write(&peer,r#"import json,sys
+ext="litshop.researchTools"
 def emit(payload): print(json.dumps(dict(jsonrpc="2.0",**payload)),flush=True)
 def reply(r,result): emit(dict(id=r["id"],result=result))
-r=json.loads(sys.stdin.readline());assert r["method"]=="initialize";reply(r,{"protocolVersion":1,"agentCapabilities":{}})
+def call(turn,number,name,args,ok=True):
+ emit(dict(id=1000+number,method="_litshop/research/call",params=dict(sessionId="manual-fixture",turnId=turn,callId="reclaim-"+str(number),name=name,arguments=args)))
+ answer=json.loads(sys.stdin.readline());assert answer["id"]==1000+number
+ if not ok: assert "error" in answer;return None
+ assert "result" in answer,answer
+ return answer["result"]["value"]
+r=json.loads(sys.stdin.readline());assert r["method"]=="initialize";reply(r,{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}},"_meta":{ext:{"version":1}}}})
 r=json.loads(sys.stdin.readline());assert r["method"]=="session/new"
-assert "litshop.researchTools" not in r["params"].get("_meta",{})
+is_coordinator=ext in r["params"].get("_meta",{})
+if is_coordinator:
+ assert {x["name"] for x in r["params"]["_meta"][ext]["tools"]}=={"load","call_loaded"}
+else:
+ assert "systemPrompt" not in r["params"]
 reply(r,{"sessionId":"manual-fixture"})
 for line in sys.stdin:
  r=json.loads(line)
  if r["method"]=="session/prompt":
   text="".join(x.get("text","") for x in r["params"]["prompt"])
-  assert "NEVER_REPLAY_OLD_TASK" not in text and "Original result" not in text
+  if is_coordinator:
+   turn=r["params"]["_meta"][ext]["turnId"]
+   call(turn,1,"load",{"name":"list_task_reclaims"})
+   call(turn,2,"load",{"name":"decide_task_reclaim"})
+   page=call(turn,3,"list_task_reclaims",{"after":0,"limit":8})
+   assert len(page["requests"])==1,page
+   item=page["requests"][0]
+   args={"request_id":item["request_id"],"expected_request_revision":item["request_revision"],"expected_main_revision":page["main_revision"],"approved":True,"reason":"Re-review before new dispatch"}
+   decision=call(turn,4,"decide_task_reclaim",{**args,"expected_request_revision":0},False)
+   decision=call(turn,5,"decide_task_reclaim",args)
+   assert decision["status"]=="approved" and not decision["dispatched"],decision
+   call(turn,6,"decide_task_reclaim",args,False)
+   text="actual Coordinator tool decision"
+  else:
+   assert "NEVER_REPLAY_OLD_TASK" not in text and "Original result" not in text
   emit(dict(method="session/update",params=dict(sessionId="manual-fixture",update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text="actual response "+text)))))
   reply(r,{"stopReason":"end_turn"})
  elif r["method"]=="session/cancel": pass
@@ -419,6 +552,9 @@ for line in sys.stdin:
 "#)?;
         let mut profile=AgentProfile::new("Manual fixture".into(),Path::new("/usr/bin/python3").canonicalize()?)?;
         profile.args=vec![peer.to_str().unwrap().into()];profile.timeout_seconds=10;
+        profile.research_access=litshop_plugins::agent_profiles::ResearchAccess::ReadWrite;
+        profile.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Native;
+        profile.research_tools=Some(std::collections::BTreeSet::from([litshop_plugins::todo_wire::DELEGATE.into()]));
         let registry=default_registry_path()?;let mut profiles=AgentRegistry::load(&registry)?;
         profiles.insert(profile.clone())?;profiles.save(&registry)?;
         let history=TaskManualHistory::open(&project)?;
@@ -462,6 +598,74 @@ for line in sys.stdin:
         wait(&mut runtime,|v|v.worker_reaped)?;
         assert_eq!(history.list(&task,0,10)?[0].chat.message_count,4);
         assert_eq!(store.snapshot()?.tasks[0].status,TaskStatus::Invalidated);
+
+        // A distinct eligible terminal task and actual live Coordinator.
+        // The fixture now drives actual native ACP load/list/decision calls
+        // and consumes the resulting accepted model receipt without a second
+        // owner approval.
+        use crate::{study_project::StudyAgentRole,study_scheduler::MainWorkflowSelection};
+        let p=project.snapshot()?;
+        let p=project.declare_agent(p.generation,StudyAgentRole::Coordinator,"Coordinator",&profile.id,&profile.name)?;
+        let binding=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap().id.clone();
+        let task=store.add_task(TaskSpec{prompt_config:None,title:"Reclaimable".into(),prompt:"Original task".into(),dependencies:vec![],parent_id:None})?;
+        let pending=store.snapshot()?.tasks.iter().find(|t|t.id==task).unwrap().revision;
+        let claim=store.claim_ready(1,&[(task.clone(),pending)].into_iter().collect())?.remove(0);
+        store.mark_running(&task,&claim.run_id)?;store.finish(&task,&claim.run_id,TaskStatus::Succeeded,"Old output")?;
+        let revision=store.snapshot()?.tasks.iter().find(|t|t.id==task).unwrap().revision;
+        // Native owner entry point shares the existing sole StudyRunner.
+        use crate::{study_runner::StudyRunner,native_research_owner::NativeResearchNotice};
+        let mut runner=StudyRunner::new_with_result_guard(store,2,ResultGuard::default())?;
+        let review=runner.prepare_native_coordinator(&project,&binding,MainWorkflowSelection{metadata:false,checklist:false,delegate:true,result_proposal:false})?;
+        runner.start_native_coordinator(review,true)?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        loop{
+            runner.poll()?;
+            if runner.native_coordinator_status()?.is_some_and(|v|v.can_send()){break}
+            ensure!(Instant::now()<deadline,"Fixture Coordinator not Ready");std::thread::sleep(Duration::from_millis(20));
+        }
+        let review=runner.prepare_native_manual(&project,&task,revision,&profile.id,profile.revision)?;
+        let manual_epoch=runner.start_native_manual(review,true,|_|None)?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        let manual=loop{
+            runner.poll()?;let view=runner.native_manual_status()?;
+            if view.can_send(){break view}
+            ensure!(Instant::now()<deadline,"Fixture manual actor not Ready");std::thread::sleep(Duration::from_millis(20));
+        };
+        let requested=runner.native_manual_request_reclaim(manual,"Revisit prior task".into(),true)?;
+        assert_eq!(requested.request.manual_session_epoch,manual_epoch);
+        let deadline=Instant::now()+Duration::from_secs(15);
+        let mut admitted=false;
+        let consumed=loop{
+            runner.poll()?;
+            let mut decision=None;
+            for notice in runner.native_owner_notices(){
+                match notice{
+                    NativeResearchNotice::Reclaim(ManualReclaimUpdate::Sent{request_id,turn})=>{
+                        assert_eq!(request_id,requested.request.request_id);assert!(turn>0);admitted=true;
+                    },
+                    NativeResearchNotice::Reclaim(ManualReclaimUpdate::Resolved(record))=>decision=Some(record),
+                    _=>anyhow::bail!("Native owner runtime reported failure"),
+                }
+            }
+            if let Some(record)=decision{break record}
+            ensure!(Instant::now()<deadline,"Actual Coordinator decision/consume not complete");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(admitted);
+        let pending=runner.snapshot()?.tasks.into_iter().find(|t|t.id==task).unwrap();
+        assert_eq!(pending.status,TaskStatus::Pending);assert!(pending.active_run.is_none());
+        assert!(matches!(consumed.state,ReclaimState::Consumed{pending_revision,..} if pending_revision==pending.revision));
+        let deadline=Instant::now()+Duration::from_secs(15);
+        loop{
+            runner.poll()?;if runner.native_manual_status()?.worker_reaped{break}
+            ensure!(Instant::now()<deadline,"Manual actor not reaped");std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(history.list(&task,0,10)?.len(),1);
+        assert!(runner.native_owner_notices().is_empty());
+        runner.shutdown()?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        while runner.native_owner_live(){runner.poll()?;
+            ensure!(Instant::now()<deadline,"Fixture native research owner not reaped");std::thread::sleep(Duration::from_millis(20));}
         Ok(())
     }
 }

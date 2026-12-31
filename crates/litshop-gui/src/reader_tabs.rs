@@ -17,6 +17,7 @@ pub enum Cursor {
     },
     Publication {
         epub: bool,
+        streamed:bool,
         chapter: u32,
         offset: usize,
         fragment: Option<String>,
@@ -139,7 +140,7 @@ impl Workbench {
                 version: p.version,
                 title: p.name.clone(),
                 cursor: Cursor::Publication {
-                    epub: p.epub,
+                    epub: p.epub,streamed:p.is_streamed(),
                     chapter: p.page,
                     offset: p.offset,
                     fragment: p.current_fragment(),

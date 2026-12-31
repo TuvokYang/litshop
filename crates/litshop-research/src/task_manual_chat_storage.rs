@@ -151,6 +151,10 @@ impl ManualCatalog {
     pub(crate) fn page(&self,id:&str,revision:u64,cursor:ChatMessageCursor,limit:usize)->Result<Option<ChatMessagePage>>{
         self.get(id)?;self.inner.read_message_page(id,revision,cursor,limit)
     }
+    pub(crate) fn is_open_epoch(&self,id:&str,epoch:&str)->Result<bool>{
+        self.get(id)?;
+        Ok(self.inner.db.query_row("SELECT EXISTS(SELECT 1 FROM manual_epoch WHERE id=?1 AND epoch=?2 AND state='open')",params![id,epoch],|r|r.get(0))?)
+    }
     pub(crate) fn message_bytes(&self,header:&ManualChatHeader)->Result<usize>{
         let mut bytes=0usize;
         let found=self.inner.visit_messages(&header.chat.id,header.chat.revision,&||true,&mut |_,_,text|{
