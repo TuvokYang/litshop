@@ -72,7 +72,6 @@ mod window_chrome;
 #[cfg(windows)]
 mod windows_identity;
 mod owned_dialog;
-mod workspace_snapshot_settings_ui;
 mod i18n;
 
 use anyhow::{Context as _, Result, anyhow};

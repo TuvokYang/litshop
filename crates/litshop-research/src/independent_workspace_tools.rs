@@ -30,9 +30,8 @@ impl IndependentWorkspaceToolReview{
         ensure!(approved&&Instant::now()<self.deadline,"Current explicit workspace approval required");
         self.presence.verify_independent_workspace(self.root_review.path())?;
         let root=self.root_review.path().to_owned();
-        let library=self.root_review.literature_root().to_owned();
-        let lease=self.root_review.approve(true,crate::workspace_snapshot_runtime::grant_capture_rights(self.selection.rights))?;
-        let out=IndependentWorkspaceToolLease{presence:self.presence,root,library,selection:self.selection,label:self.label,lease,callback:Box::new(callback),deadline:Instant::now()+LEASE_LIFETIME,read_reviewer:None,snapshot_guard:Default::default(),gate:Mutex::new(())};
+        let lease=self.root_review.approve(true,self.selection.rights)?;
+        let out=IndependentWorkspaceToolLease{presence:self.presence,root,selection:self.selection,label:self.label,lease,callback:Box::new(callback),deadline:Instant::now()+LEASE_LIFETIME,read_reviewer:None,gate:Mutex::new(())};
         out.current()?;
         ensure!(Instant::now()<self.deadline,"Workspace review expired");
         Ok(out)
@@ -41,14 +40,12 @@ impl IndependentWorkspaceToolReview{
 pub struct IndependentWorkspaceToolLease{
     presence:Arc<ChatPresence>,
     root:PathBuf,
-    library:PathBuf,
     selection:Selection,
     label:String,
     lease:WorkspaceLease,
     deadline:Instant,
     callback:Box<dyn Fn(WorkspaceMutationReview)->Result<bool>+Send+Sync>,
     read_reviewer:Option<Box<dyn Fn(Value,Instant)->Result<bool>+Send+Sync>>,
-    snapshot_guard:std::sync::OnceLock<litshop_plugins::execution_result_guard::ResultGuard>,
     gate:Mutex<()>,
 }
 impl IndependentWorkspaceToolLease{
@@ -72,11 +69,6 @@ impl IndependentWorkspaceToolLease{
     }
     pub fn is_live(&self)->bool{self.current().is_ok()}
     pub fn scope_details(&self)->Value{json!({"chat_id":self.chat_id(),"workspace_root":self.root,"rights":self.rights(),"tools":self.tool_names()})}
-    /// Host-only disclosure filter for automatic workspace checkpoints.
-    pub fn bind_snapshot_guard(&self,guard:litshop_plugins::execution_result_guard::ResultGuard)->Result<()>{
-        ensure!(self.is_live(), "Workspace authority unavailable");
-        self.snapshot_guard.set(guard).map_err(|_|anyhow!("Workspace snapshot guard already bound"))
-    }
     pub fn with_read_reviewer(mut self,reviewer:impl Fn(Value,Instant)->Result<bool>+Send+Sync+'static)->Result<Self>{
         ensure!(self.read_reviewer.is_none()&&self.is_live(),"Workspace read review not current");
         self.read_reviewer=Some(Box::new(reviewer));Ok(self)
@@ -98,7 +90,7 @@ impl IndependentWorkspaceToolLease{
             }
         }
         let result=if !id.descriptor().requires_write{crate::effective_work::measure(crate::effective_work::WorkKind::WorkspaceRead,||self.dispatch(id,call,guard,&||true))}else{self.dispatch(id,call,guard,&||true)};
-        let value=result.map_err(|e|if e.is::<litshop_plugins::acp::NativeResearchDenied>()||e.is::<crate::workspace_snapshot_runtime::WorkspaceCheckpointBlocked>(){e}else{anyhow!("Workspace tool failed or denied; inspect current state and retained transactions before retrying")})?;
+        let value=result.map_err(|e|if e.is::<litshop_plugins::acp::NativeResearchDenied>(){e}else{anyhow!("Workspace tool failed or denied; inspect current state and retained transactions before retrying")})?;
         ensure!(serde_json::to_vec(&value)?.len()<=MAX_WORKSPACE_TOOL_RESULT_BYTES,"Workspace result exceeds transport budget");
         self.current()?;ensure!(guard(),"Workspace authority changed before result release; inspect state before retrying");Ok(value)
     }
@@ -237,7 +229,6 @@ impl IndependentWorkspaceToolLease{
                 let receipt = crate::effective_work::measure(crate::effective_work::WorkKind::WorkspaceCommit,||{
                     self.current()?;
                     ensure!(Instant::now()<deadline&&grant()&&session(),"Workspace mutation approval expired");
-                    crate::workspace_snapshot_runtime::checkpoint_independent_mutation(&self.lease,&self.root,&self.library,mutation.receipt(),&||Instant::now()<deadline&&grant()&&session()&&self.is_locally_live(),self.snapshot_guard.get())?;
                     self.current()?;
                     mutation.apply(&self.lease,&||Instant::now()<deadline&&grant()&&session()&&self.is_locally_live())
                 })?;

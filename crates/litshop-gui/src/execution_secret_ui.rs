@@ -118,12 +118,6 @@ fn refresh_guard(manager:&SecretManager,guard:&ResultGuard)->Result<()>{
     let projector=matcher.clone();let max_pattern_bytes=matcher.max_pattern_bytes();
     guard.replace_matcher_and_projector_with_bound(Arc::new(move|bytes:&[u8]|matcher.contains_bytes(bytes)),Arc::new(move|text:&str,scope|projector.project_text_for_scope(text,scope)),max_pattern_bytes);Ok(())
 }
-/// Owner snapshot worker shares the same live manager as execution. A second
-/// manager would miss session-only aliases. No secret value leaves the matcher.
-pub(super) fn snapshot_matcher_factory(cx:&mut App)->impl Fn()->Result<Arc<litshop_research::execution_secrets::SecretMatcher>>+Send+Sync+'static{
-    let shared=SharedSecrets::global(cx);
-    move || shared.read(|m|m.matcher_for_host().map(Arc::new))
-}
 impl SharedSecrets{
     fn global(cx:&mut App)->Self{
         if !cx.has_global::<SecretGlobal>(){

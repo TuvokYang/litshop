@@ -1199,7 +1199,6 @@ impl AgentWindow{
                 let read_label=label.clone();
                 lease.with_read_reviewer(move|payload,deadline|read_review(&read_label,payload,deadline))?
             }else{lease};
-            lease.bind_snapshot_guard(self.manager.result_guard())?;
             let lease=Arc::new(lease);
             let children=self.independent_children.take();
             anyhow::ensure!(children.as_ref().is_none_or(|p|p.is_live()),"Temporary helper scope expired");
@@ -1259,7 +1258,6 @@ impl AgentWindow{
             let lease=Arc::new(if let (Some(control),Some(lifecycle))=(control.clone(),lifecycle.take()){
                 lease.with_filed_lifecycle(lifecycle.filing_review.approve(true)?,control)?
             }else{lease});
-            lease.bind_snapshot_guard(self.manager.result_guard())?;
             anyhow::ensure!(compose_research_prompt(mode,lease.tool_definitions(),profile_prompt.as_deref())?==prompt,"reviewed research prompt changed");
             let lazy=litshop_research::lazy_transport::LazyTransport::new(uuid::Uuid::parse_str(&archive_project.as_ref().context("project")?.id)?,None,lease.tool_definitions(),extensions)?;
             let setup=if mode.xml(){
@@ -1276,7 +1274,6 @@ impl AgentWindow{
             Some((lease,setup,lazy))
         }else if let (Some(lifecycle),Some(control))=(lifecycle,control){
             let lease=Arc::new(litshop_research::ResearchSessionLease::filed_lifecycle_only(lifecycle.filing_review.approve(true)?,control.clone())?);
-            lease.bind_snapshot_guard(self.manager.result_guard())?;
             anyhow::ensure!(compose_research_prompt(lifecycle.mode,lease.tool_definitions(),profile_prompt.as_deref())?==lifecycle.prompt,"lifecycle prompt changed");
             let lazy=litshop_research::lazy_transport::LazyTransport::new(uuid::Uuid::parse_str(&lifecycle.filing.id)?,None,lease.tool_definitions(),extensions)?;
             let native=if lifecycle.mode.xml(){None}else{let dispatch=lease.clone();Some(lazy.native(litshop_plugins::acp::AcpNativeTools::new_guarded(lease.tool_definitions().to_vec(),move|n,a,g|dispatch.call_tool_guarded(n,a,g))?)?)};
@@ -1625,7 +1622,7 @@ impl AgentWindow{
                                     c.activity.change(c.active_xml_card.take(),Phase::Returned);
                                     c.last_completed_normal_turn=c.xml_complete_candidate_turn.take();
                                 }else if let Some(wire)=wire{c.xml_result=Some(XmlResultReview{token:result.token,wire,data,show_wire:false});}},
-                            Err(error)=>{c.xml_complete_candidate_turn=None;let denied=litshop_plugins::acp::is_definite_precommit_denial(&error);c.activity.change(c.active_xml_card.take(),if denied{Phase::Denied}else{Phase::Uncertain});self.error=Some(if error.is::<litshop_research::workspace_snapshot_runtime::WorkspaceCheckpointBlocked>(){i18n::text("workspace.snapshot.blocked").into()}else{i18n::text(if denied{"research.card.denied"}else{"research.call-failed"}).into()});}
+                            Err(error)=>{c.xml_complete_candidate_turn=None;let denied=litshop_plugins::acp::is_definite_precommit_denial(&error);c.activity.change(c.active_xml_card.take(),if denied{Phase::Denied}else{Phase::Uncertain});self.error=Some(i18n::text(if denied{"research.card.denied"}else{"research.call-failed"}).into());}
                         }
                     }c.xml_worker=None;changed=true;},
                     Err(mpsc::TryRecvError::Disconnected)=>{c.xml_worker=None;c.xml_complete_candidate_turn=None;c.activity.change(c.active_xml_card.take(),Phase::Uncertain);changed=true;},
@@ -2101,7 +2098,6 @@ impl AgentWindow{
                  .child(c.owner_project.as_ref().map(|p|approval_visible(&p.name)).unwrap_or_else(||conversation_title(c))))
              .children((!c.independent).then(||self.verification_button(c,cx)).flatten())
              .children(c.independent_workspace.is_some().then(||div().flex().items_center().gap_1().text_xs().text_color(rgb(ds::MUTED)).child(ds::icon("folder",ds::MUTED,15.)).child("workspace/")))
-             .children((c.independent&&c.independent_workspace.is_some()&&self.writable_chat(c)).then(||{let id=c.id.clone();ds::chat_action("chat-workspace-snapshots","history",i18n::action("snapshot.history.title"),true).on_click(cx.listener(move|this,_,window,cx|{let result=this.open_chat_snapshot_history(&id,window,cx);this.report(result,cx);}))}))
              .children(((c.local_history.is_some()||self.manager.status(&c.id).is_some_and(|s|s.remote_id.is_some()))&&!c.busy).then(||ds::chat_action("agent-history-save","export",i18n::action("agent.history-save"),true).on_click(cx.listener(|this,_,window,cx|{
                  let r=this.save_history(window,cx);this.report(r,cx);
              }))))

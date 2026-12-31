@@ -21,8 +21,6 @@ mod todo_history_ui;
 mod extension_ui;
 #[path="study_workspace_sync_ui.rs"]
 mod workspace_sync_ui;
-#[path="study_snapshot_history_ui.rs"]
-mod snapshot_history_ui;
 #[path="study_work_cache.rs"]
 pub(super) mod work_cache;
 use work_cache::{WorkCache,WorkLookup,WorkOwner,WorkRequest};
@@ -1507,10 +1505,6 @@ impl AgentWindow {
                             .child(compact(enabled,"study-workspace-sync","sync","workspace.sync.title")
                                 .when(enabled,|el|el.on_click(cx.listener(|this,_,window,cx|{
                                     let result=this.open_workspace_sync(window,cx);this.report(result,cx);
-                                }))))
-                            .child(compact(enabled,"study-workspace-snapshots","history","snapshot.history.title")
-                                .when(enabled,|el|el.on_click(cx.listener(|this,_,window,cx|{
-                                    let result=this.open_snapshot_history(window,cx);this.report(result,cx);
                                 }))))
                             .child(
                                 compact(true, "study-copy-workspace", "copy", "study.copy")

@@ -321,12 +321,6 @@ impl ResearchSessionLease {
         ensure!(self.names.len()<=64 && serde_json::to_vec(&self.definitions)?.len()<=128*1024,"PTC catalog exceeds session limits");
         self.ptc=Some(pins);self.tool_registrations()?;Ok(self)
     }
-    /// Called by the actual owner/session host before exposing workspace tools.
-    /// Uses the same live credential policy as provider input/output, not a
-    /// second SecretManager or a stale exported list of values.
-    pub fn bind_snapshot_guard(&self,guard:litshop_plugins::execution_result_guard::ResultGuard)->Result<()>{
-        if let Some(w)=&self.workspace{w.bind_snapshot_guard(guard)?;}Ok(())
-    }
     pub(crate) fn bind_environment_writer(&self,task:uuid::Uuid)->Result<()>{
         if let Some(w)=&self.workspace{w.bind_environment_writer(task)?;}Ok(())
     }
