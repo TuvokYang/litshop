@@ -1069,6 +1069,7 @@ mod tests{
 }
 
 pub mod agent_chat_catalog;
+pub mod independent_subagents;
 pub mod archive_history;
 
 pub mod prompt_attachments;

@@ -114,3 +114,27 @@ fn actual_setup_and_first_turn_compatibility_only_once()->anyhow::Result<()>{
     assert_eq!(calls.load(Ordering::SeqCst),2);
     Ok(())
 }
+
+#[test]
+fn independent_session_rejects_scheduler_ceiling_before_process_launch()->anyhow::Result<()>{
+    let dir=tempfile::tempdir()?;
+    let marker=dir.path().join("launched");
+    let script=dir.path().join("must_not_launch.py");
+    fs::write(&script,"import pathlib,sys\npathlib.Path(sys.argv[1]).write_text('launched')\n")?;
+    let mut profile=AgentProfile::new("Independent chat",PathBuf::from("/usr/bin/python3").canonicalize()?)?;
+    profile.args=vec![script.to_str().unwrap().to_owned(),marker.to_str().unwrap().to_owned()];
+    let mut manager=SessionManager::new();
+    for name in ["list_study_tasks","delegate_study_task","read_coordinator_progress","task_descriptor"] {
+        let tools=AcpNativeTools::new_guarded(vec![json!({"name":name,"inputSchema":{"type":"object"}})],|_,_,_|panic!("scheduler dispatcher invoked in an independent chat"))?;
+        let bad=AcpSessionSetup::new(Some(tools),None)?;
+        let err=manager.open_new_with_setup(uuid::Uuid::new_v4().to_string(),profile.review()?,vec![],bad,true,|_|None)
+            .expect_err("research-only native catalog must be rejected before launching");
+        assert!(err.to_string().contains("Independent conversation"));
+    }
+    let bad=AcpSessionSetup::default().with_xml_loop(&["list_study_tasks".into(),"phase_report".into()],false)?;
+    let err=manager.open_new_with_setup(uuid::Uuid::new_v4().to_string(),profile.review()?,vec![],bad,true,|_|None)
+        .expect_err("research-only XML catalog must be rejected before launching");
+    assert!(err.to_string().contains("Independent conversation"));
+    assert!(!marker.exists());
+    Ok(())
+}

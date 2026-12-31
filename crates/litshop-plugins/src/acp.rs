@@ -269,6 +269,24 @@ impl AcpSessionSetup {
         }
         Ok(())
     }
+    /// Research-only control never belongs to a stand-alone conversation.
+    /// Use the host-owned launch scope, NOT the user/model's prompt or a
+    /// profile capability flag. Both raw and lazy native names are checked
+    /// against the full immutable ceiling; XML checks its full reviewed list.
+    pub(crate) fn validate_workload_catalog(&self)->Result<()> {
+        if self.project_launch.is_some(){return Ok(())}
+        let is_research_control=|name:&str|{
+            crate::todo_wire::is_todo_tool(name)
+                || name==crate::lifecycle_wire::TASK_DESCRIPTOR
+                || matches!(name,"read_coordinator_progress"|"set_coordinator_title"|
+                    "report_coordinator_progress"|"add_coordinator_todo"|"set_coordinator_todo")
+        };
+        ensure!(self.task_attempt.is_none()
+            &&self.native.as_ref().is_none_or(|n| !n.names.iter().any(|name|is_research_control(name)))
+            &&self.xml_catalog.as_ref().is_none_or(|(names,_)|!names.iter().any(|name|is_research_control(name))),
+            "Independent conversation cannot use research scheduler tools");
+        Ok(())
+    }
     pub(crate) fn native_loop_names(&self)->Option<std::collections::BTreeSet<String>>{self.native.as_ref().map(|n|n.names.iter().cloned().collect())}
     pub(crate) fn xml_guard(&self)->Option<Arc<dyn Fn()->bool+Send+Sync>>{self.session_guard.clone()}
     /// Compose guards instead of replacing an existing host revocation check.
@@ -1609,6 +1627,7 @@ impl AcpClient {
     /// Install a freshly reviewed setup after initialization, before any
     /// attach. Unsupported direct tools fail closed.
     pub fn set_session_setup(&mut self, mut setup: AcpSessionSetup) -> Result<()> {
+        setup.validate_workload_catalog()?;
         // A direct client cannot attach a stale/unscoped observation channel.
         ensure!(setup.security_alerts.as_ref().map(|c|c.scope())==self.result_guard.alert_scope(),
             "Security observation boundary unavailable");
