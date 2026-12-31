@@ -4,9 +4,67 @@
 use crate::{environment_awareness::{DisplayMode,EnvManager,EnvScope,Observation,SourceKind},research_session::ResearchSessionLease,study_scheduler::{StudySnapshot,TaskStatus},study_workspace::{MutationKind,MutationReceipt}};
 use anyhow::{ensure,Context,Result};
 use litshop_plugins::{acp_sessions::{EnvironmentDelivery,SessionManager,SessionUsageSnapshot,TurnEnvironment},agent_telemetry::{CanonicalTokens,CumulativeUsage},turn_transcript::TranscriptScope};
-use std::{path::{Path,PathBuf},sync::{Arc,Mutex,OnceLock,Weak},time::{SystemTime,UNIX_EPOCH}};
+use std::{path::{Path,PathBuf},sync::{Arc,Mutex,OnceLock,Weak},time::{SystemTime,UNIX_EPOCH,Instant,Duration},sync::atomic::{AtomicUsize,Ordering}};
 use uuid::Uuid;
 
+// Reconciliation owns an optional device-cache SQLite writer and can scan a
+// bounded publication index when it changes. Keep that work off the ACP/UI
+// thread, one pending job per session and at most two globally. A stale,
+// canceled, or busy observation never blocks the Agent or grants access.
+struct ReferenceRefresh {
+    state:Arc<Mutex<RefreshState>>,
+    enabled:bool,
+}
+#[derive(Default)]
+struct RefreshState {
+    running:bool,
+    last_attempt:Option<Instant>,
+    latest:Option<Arc<crate::reference_reconciliation::ReferenceSyncReceipt>>,
+}
+static REFRESH_ACTIVE:AtomicUsize=AtomicUsize::new(0);
+struct RefreshPermit(Arc<Mutex<RefreshState>>);
+impl Drop for RefreshPermit{
+    fn drop(&mut self){
+        if let Ok(mut s)=self.0.lock(){s.running=false;}
+        REFRESH_ACTIVE.fetch_sub(1,Ordering::AcqRel);
+    }
+}
+impl ReferenceRefresh {
+    fn new()->Self{Self{state:Arc::new(Mutex::new(RefreshState::default())),enabled:true}}
+    #[cfg(test)]
+    fn disabled()->Self{Self{state:Arc::new(Mutex::new(RefreshState::default())),enabled:false}}
+    fn latest(&self)->Option<Arc<crate::reference_reconciliation::ReferenceSyncReceipt>>{
+        self.state.lock().ok()?.latest.clone()
+    }
+    fn schedule(&self,lease:&Arc<ResearchSessionLease>){
+        if !self.enabled{return}
+        let Ok(mut s)=self.state.lock()else{return};
+        if s.running || s.last_attempt.is_some_and(|t|t.elapsed()<Duration::from_secs(1)){return}
+        let mut active=REFRESH_ACTIVE.load(Ordering::Acquire);
+        loop {
+            if active>=2{return}
+            match REFRESH_ACTIVE.compare_exchange_weak(active,active+1,Ordering::AcqRel,Ordering::Acquire){
+                Ok(_)=>break,Err(actual)=>active=actual,
+            }
+        }
+        s.running=true;s.last_attempt=Some(Instant::now());
+        drop(s);
+        let permit=RefreshPermit(self.state.clone());
+        let weak=Arc::downgrade(lease);
+        // If spawning fails the closure is dropped, releasing the permit.
+        let _=std::thread::Builder::new().name("litshop-reference-observation".into()).spawn(move||{
+            let _permit=permit;
+            let deadline=Instant::now()+Duration::from_secs(20);
+            let Some(lease)=weak.upgrade()else{return};
+            let guard=||Instant::now()<deadline;
+            if let Ok(receipt)=lease.refresh_missing_literature_observation(&guard){
+                if guard()&&lease.is_live(){
+                    if let Ok(mut s)=_permit.0.lock(){s.latest=Some(Arc::new(receipt));}
+                }
+            }
+        });
+    }
+}
 struct Sources {
     manager: EnvManager,
     peer_revision: Option<u64>,
@@ -16,8 +74,9 @@ struct Sources {
 pub struct HostEnvironment {
     root:PathBuf, project_revision:u64, group:Uuid, task:Uuid, scheduled:bool,
     /// File metadata requires a reviewed transaction-list ceiling AND workspace automatic read.
-    files:bool, peers:bool, lease:Option<Weak<ResearchSessionLease>>,
+    files:bool, peers:bool, literature:bool, lease:Option<Weak<ResearchSessionLease>>,
     inner:Arc<Mutex<Sources>>,
+    reference_refresh:ReferenceRefresh,
 }
 static RECEIPT_READERS:OnceLock<Mutex<Vec<Weak<HostEnvironment>>>>=OnceLock::new();
 
@@ -36,19 +95,23 @@ impl HostEnvironment {
         let has=|name:&str|project_matches && lease.is_some_and(|l|l.tool_names().iter().any(|n|n==name));
         let files=allow_workspace_read&&has("list_workspace_transactions");
         let peers=has("list_study_tasks");
+        let literature=has("list_study_references")||has("get_study_reference");
         let mut manager=EnvManager::new(EnvScope::new(group,task,epoch));
         manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
         manager.register(SourceKind::Usage,DisplayMode::Delta)?;
+        if literature{manager.register(SourceKind::MissingLiterature,DisplayMode::Delta)?;}
         if files{manager.register(SourceKind::FileChange,DisplayMode::Delta)?;}
         if peers{manager.register(SourceKind::PeerTask,DisplayMode::Delta)?;}
-        // Reserve both channel slots before a high-fanout schedule can fill the bounded projection.
+        // Reserve fixed channel slots before a high-fanout schedule can fill the bounded projection.
         let env_scope=manager.scope().clone();
         manager.observe(&env_scope,Observation::Clock{unix_seconds:i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?})?;
         manager.observe(&env_scope,Observation::Usage{context_used:None,context_limit:None,read:None,write:None,cache_read:None,cache_write:None})?;
-        let env=Arc::new(Self{root:root.to_owned(),project_revision:generation,group,task,scheduled:scope.task_id.is_some(),files,peers,
-            lease:lease.map(Arc::downgrade),inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false}))});
+        if literature {manager.observe(&env_scope,Observation::MissingLiterature{group,summary:lease.context("missing research lease")?.missing_literature_context(None)?})?;}
+        let env=Arc::new(Self{root:root.to_owned(),project_revision:generation,group,task,scheduled:scope.task_id.is_some(),files,peers,literature,
+            lease:lease.map(Arc::downgrade),reference_refresh:ReferenceRefresh::new(),inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false}))});
         if project_matches{if let Some(l)=lease{l.bind_environment_writer(task)?;}}
         sessions.bind_turn_environment(local,&status.session_epoch,scope,env.clone())?;
+        if literature{if let Some(l)=lease{env.reference_refresh.schedule(l);}}
         if files{
             let mut readers=RECEIPT_READERS.get_or_init(Default::default).lock().map_err(|_|anyhow::anyhow!("environment readers unavailable"))?;
             readers.retain(|r|r.strong_count()>0);readers.push(Arc::downgrade(&env));
@@ -102,9 +165,16 @@ pub(crate) fn committed_file(root:&Path,generation:u64,author:Uuid,r:&MutationRe
 impl TurnEnvironment for HostEnvironment{
     fn prepare(&self,usage:&SessionUsageSnapshot)->Result<EnvironmentDelivery>{
         // The ACP transport separately checks its exact live authority immediately before send.
-        if self.files||self.peers{ensure!(self.lease.as_ref().and_then(Weak::upgrade).is_some_and(|l|l.is_live()),"environment grant expired");}
+        if self.files||self.peers||self.literature{ensure!(self.lease.as_ref().and_then(Weak::upgrade).is_some_and(|l|l.is_live()),"environment grant expired");}
+        let literature=if self.literature{
+            let lease=self.lease.as_ref().and_then(Weak::upgrade).context("research environment unavailable")?;
+            self.reference_refresh.schedule(&lease);
+            let receipt=self.reference_refresh.latest();
+            Some(lease.missing_literature_context(receipt.as_deref())?)
+        }else{None};
         let mut s=self.inner.lock().map_err(|_|anyhow::anyhow!("environment unavailable"))?;
         let scope=s.manager.scope().clone();
+        if let Some(summary)=literature{s.manager.observe(&scope,Observation::MissingLiterature{group:self.group,summary})?;}
         let now=i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
         s.manager.observe(&scope,Observation::Clock{unix_seconds:now})?;
         let c=usage.context.as_ref();
@@ -114,5 +184,71 @@ impl TurnEnvironment for HostEnvironment{
         let data=if s.limited{let mut v:serde_json::Value=serde_json::from_str(frame.text())?;v["observations_limited"]=true.into();v.to_string()}else{frame.text().into()};
         let inner=self.inner.clone();
         Ok(EnvironmentDelivery{data,acknowledge:Box::new(move||{if let Ok(mut s)=inner.lock(){let _=s.manager.commit(&frame);}})})
+    }
+}
+
+#[cfg(test)]
+mod missing_literature_tests {
+    use super::*;
+    use crate::{study_project::{LiteratureSnapshot,StudyProject},study_tools::StudyToolReview};
+    use std::{collections::BTreeSet,fs};
+    use serde_json::Value;
+    fn data(delivery:&EnvironmentDelivery)->Value{serde_json::from_str(&delivery.data).unwrap()}
+    fn missing(d:&Value)->Option<&Value>{d["entries"].as_array()?.iter().find(|v|v["source"]=="missing_literature")}
+    #[test]
+    fn real_bound_reference_observation_delta_restore_and_compaction()->Result<()>{
+        let t=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root=t.path().canonicalize()?;
+        let library=root.join("library");let mut lib=litshop_core::Library::open(&library)?;
+        let absent=lib.create_with_metadata("Original retained paper",litshop_core::Metadata{doi:Some("10.1234/test".into()),url:Some("https://example.org/paper?token=SECRET".into()),date:Some("2024-02-03".into()),creators:vec!["A. Researcher".into()],..Default::default()})?;
+        let deleted=lib.create("Deleted reference")?;
+        let foreign=lib.create("Foreign private reference")?;
+        let reader=litshop_core::LibraryReader::open(&library)?;
+        let p=StudyProject::create(&root.join("studies"),&library,"Research","")?;
+        let s=p.link(p.snapshot()?.generation,LiteratureSnapshot::from_manifest(&reader.load(&absent)?)?)?;
+        let s=p.link(s.generation,LiteratureSnapshot::from_manifest(&reader.load(&deleted)?)?)?;
+        let other=StudyProject::create(&root.join("studies"),&library,"Other","")?;
+        other.link(other.snapshot()?.generation,LiteratureSnapshot::from_manifest(&reader.load(&foreign)?)?)?;
+        // Real finalized units cease to be accessible or become tombstoned.
+        let hold=root.join("held-unit");fs::rename(library.join("units").join(&absent),&hold)?;
+        lib.delete(&deleted)?;
+        let names=BTreeSet::from(["list_study_references".into(),"get_study_reference".into()]);
+        let lease=Arc::new(ResearchSessionLease::new(None,Some(StudyToolReview::prepare(&p,"fixture",&names)?.approve(true)?))?);
+        let group=Uuid::parse_str(&s.id)?;
+        let task=Uuid::new_v4();
+        let mut manager=EnvManager::new(EnvScope::new(group,task,Uuid::new_v4()));
+        manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
+        manager.register(SourceKind::Usage,DisplayMode::Delta)?;
+        manager.register(SourceKind::MissingLiterature,DisplayMode::Delta)?;
+        let env=HostEnvironment{root:p.root().into(),project_revision:s.generation,group,task,scheduled:false,files:false,peers:false,literature:true,lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),
+            inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false}))};
+        let usage=SessionUsageSnapshot::default();
+        let a=env.prepare(&usage)?;let v=data(&a);let row=missing(&v).unwrap();
+        assert_eq!(row["snapshot"]["issue_count"],2);
+        assert_eq!(row["snapshot"]["issues"][0]["status"],"original_uuid_absent_unresolved");
+        assert_eq!(row["snapshot"]["issues"][0]["retained"]["doi"],"10.1234/test");
+        assert_eq!(row["snapshot"]["issues"][0]["retained"]["year"],"2024");
+        assert_eq!(row["snapshot"]["issues"][0]["retained"]["first_author"],"A. Researcher");
+        assert_eq!(row["snapshot"]["issues"][0]["retained"]["url"],"https://example.org/paper");
+        assert_eq!(row["snapshot"]["issues"][1]["status"],"deleted");
+        assert!(!a.data.contains("Foreign private reference")&&!a.data.contains("SECRET")&&!a.data.contains(&root.to_string_lossy().to_string()));
+        let retry=env.prepare(&usage)?;
+        assert_eq!(retry.data,a.data);(a.acknowledge)();
+        let same=env.prepare(&usage)?;assert!(missing(&data(&same)).is_none());(same.acknowledge)();
+        fs::rename(&hold,library.join("units").join(&absent))?;
+        let b=env.prepare(&usage)?;
+        let v=data(&b);let updated=missing(&v).unwrap();
+        assert_eq!(updated["snapshot"]["issue_count"],1);
+        assert_eq!(updated["snapshot"]["issues"],serde_json::json!([]));
+        assert_eq!(updated["removed_from_projection"],serde_json::json!([s.references[0].id]));
+        (b.acknowledge)();
+        {
+            let mut inner=env.inner.lock().unwrap();let old=inner.manager.scope().clone();
+            inner.manager.after_compaction(&old,Uuid::new_v4())?;
+        }
+        let full=env.prepare(&usage)?;
+        let v=data(&full);assert_eq!(v["mode"],"full");assert_eq!(missing(&v).unwrap()["snapshot"]["issue_count"],1);(full.acknowledge)();
+        let delta=env.prepare(&usage)?;assert!(missing(&data(&delta)).is_none());(delta.acknowledge)();
+        lease.revoke()?;assert!(env.prepare(&usage).is_err());Ok(())
     }
 }

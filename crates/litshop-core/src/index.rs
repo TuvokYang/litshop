@@ -471,11 +471,14 @@ pub(crate) fn begin_mutation(db: &mut Connection, root: &Path) -> Result<()> {
     Ok(())
 }
 fn read_only_db(root: &Path) -> Result<Connection> {
+    read_only_db_with_timeout(root,std::time::Duration::from_secs(3))
+}
+fn read_only_db_with_timeout(root:&Path,timeout:std::time::Duration)->Result<Connection>{
     let db = Connection::open_with_flags(
         root.join("library.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    db.busy_timeout(timeout)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         version == INDEX_SCHEMA_VERSION,
@@ -4025,6 +4028,54 @@ impl Library {
         Ok(pages)
     }
 }
+impl LibraryReader {
+    /// Host-side immutable historical metadata projection. This does not
+    /// prove identical attachments, nor authorize agent source access.
+    pub fn historical_manifest(&self,id:&str,revision:u64)->Result<UnitManifest>{
+        validate_id(id)?;
+        import_recovery::guard_unit(&self.root,id)?;
+        let current=self.load(id)?;
+        ensure!(revision>0&&revision<=current.revision,"Reference revision is absent");
+        let unit=self.root.join("units").join(id);
+        let m:UnitManifest=read_unit_json(&unit,&revision_path(revision))?;
+        ensure!(m.id==id&&m.revision==revision,"Reference revision identity differs");
+        validate_manifest(&m)?;
+        Ok(m)
+    }
+    /// A missing direct UUID is not equivalent to an unavailable recovery
+    /// unit or lost library volume. Canonical root and guard are checked first.
+    pub fn reference_unit(&self,id:&str)->Result<Option<UnitManifest>>{
+        validate_id(id)?;
+        checked_dir(&self.root)?;
+        checked_dir(&self.root.join("units"))?;
+        import_recovery::guard_unit(&self.root,id)?;
+        match fs::symlink_metadata(self.root.join("units").join(id)){
+            Ok(_)=>{checked_dir(&self.root.join("units").join(id))?;Ok(Some(self.load(id)?))},
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+            Err(e)=>Err(e.into()),
+        }
+    }
+    /// Bind an indexed candidate pass to an exact clean library generation.
+    /// Never implicitly reconstruct the entire library or claim absence from
+    /// stale/missing SQLite metadata. This is a derived index, not authority.
+    pub fn reference_lookup_generation(&self)->Result<String>{
+        self.reference_lookup_generation_with_timeout(std::time::Duration::from_secs(3))
+    }
+    /// Actor environment may check a known background observation without
+    /// waiting on the library SQLite writer. Busy or unclean means unknown.
+    pub fn try_reference_lookup_generation(&self)->Result<String>{
+        self.reference_lookup_generation_with_timeout(std::time::Duration::ZERO)
+    }
+    fn reference_lookup_generation_with_timeout(&self,timeout:std::time::Duration)->Result<String>{
+        let db=read_only_db_with_timeout(&self.root,timeout)?;
+        import_recovery::guard_sync(&self.root)?;
+        let g=generation(&db)?;
+        ensure!(g.pending==0&&!g.dirty&&g.warnings.is_empty()&&!import_retry_needs_reconciliation(&db,&self.root)?,
+            "Library reference lookup index is unavailable or requires reconciliation");
+        Ok(g.generation)
+    }
+}
+
 impl LibraryReader {
     pub fn list_page(&self, after: Option<&ListCursor>, limit: usize) -> Result<ItemPage> {
         self.search_page("", after, limit)

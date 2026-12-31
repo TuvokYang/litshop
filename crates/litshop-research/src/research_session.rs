@@ -302,6 +302,26 @@ impl ResearchSessionLease {
     pub(crate) fn bind_environment_writer(&self,task:uuid::Uuid)->Result<()>{
         if let Some(w)=&self.workspace{w.bind_environment_writer(task)?;}Ok(())
     }
+    pub(crate) fn missing_literature_context(&self,receipt:Option<&crate::reference_reconciliation::ReferenceSyncReceipt>)->Result<crate::missing_literature_context::MissingLiteratureContext>{
+        ensure!(self.names.iter().any(|n|n=="list_study_references"||n=="get_study_reference")
+            &&self.authorized(),"missing literature observation unavailable");
+        let project=self.project.as_ref().context("missing reviewed research")?;
+        let data=crate::missing_literature_context::collect_receipt(project.bound_snapshot(),project.bound_library(),&self.names,receipt)?;
+        ensure!(self.authorized(),"research scope changed during literature observation");
+        Ok(data)
+    }
+    /// Background-only refresh: the derived receipt writes a private device
+    /// cache, never a library, study, permissions or transcript. Caller must
+    /// be bounded/cancellable; do not run under the ACP session mutex.
+    pub(crate) fn refresh_missing_literature_observation(&self,guard:&dyn Fn()->bool)->Result<crate::reference_reconciliation::ReferenceSyncReceipt>{
+        ensure!(guard()&&self.names.iter().any(|n|n=="list_study_references"||n=="get_study_reference")
+            &&self.authorized(),"missing literature observation unavailable");
+        let project=self.project.as_ref().context("missing reviewed research")?;
+        let receipt=crate::reference_reconciliation::observe_reference_sync(project.bound_project_root(),project.bound_library(),&||guard()&&self.is_live())?;
+        ensure!(guard()&&self.authorized()&&receipt.project_id==project.project_id()&&receipt.project_generation==project.generation(),
+            "research scope changed during reference reconciliation");
+        Ok(receipt)
+    }
     pub fn has_project(&self) -> bool {
         self.project.is_some()
     }

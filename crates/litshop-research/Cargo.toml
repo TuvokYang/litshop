@@ -12,6 +12,7 @@ litshop-network = { path = "../litshop-network" }
 litshop-core = { path = "../litshop-core" }
 litshop-citations = { path = "../litshop-citations" }
 url = "2"
+unicode-normalization = "=0.1.26"
 litshop-pdf = { path = "../litshop-pdf" }
 litshop-publication = { path = "../litshop-publication" }
 litshop-sync = { path = "../litshop-sync" }
