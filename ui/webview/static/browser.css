@@ -102,13 +102,32 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .browser-notification{width:24px;height:22px;min-height:22px;padding:0;display:grid;place-items:center;border:0;position:relative;background:none;border-radius:4px}
 .browser-notification:hover{background:var(--com-hover)}
 .browser-notification .browser-glyph{width:15px;height:15px}
-.browser-notification.unread::after{content:'';position:absolute;width:6px;height:6px;right:2px;top:1px;border-radius:50%;background:var(--danger)}
-.browser-status{position:absolute;right:14px;bottom:8px;max-width:min(280px,90%);padding:8px 13px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--danger);z-index:10;box-shadow:var(--shadow)}
-.browser-notification-history{position:absolute;bottom:26px;right:12px;min-width:220px;max-width:min(320px,90vw);max-height:min(420px,60vh);overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:6px;box-shadow:var(--shadow)}
-.browser-notification-row{display:flex;justify-content:space-between;gap:9px;padding:6px 8px;line-height:20px;white-space:nowrap}
-.browser-notification-row:hover{background:var(--com-hover);border-radius:4px}
-.browser-notification-row time,.browser-notification-empty{color:var(--muted);font-size:12px}
-.browser-notification-empty{display:block;padding:6px 8px}
+/* Same single compact footer/inbox as native GPUI. Green is the neutral
+   no-unread badge, not a fabricated successful operation. */
+.browser-notification::after{content:'';position:absolute;width:6px;height:6px;right:2px;top:1px;border-radius:50%;background:#177245;border:1px solid var(--app)}
+.browser-notification[data-severity=error]::after,.browser-notification-severity[data-severity=error]{background:#b83f36}
+.browser-notification[data-severity=warning]::after,.browser-notification-severity[data-severity=warning]{background:#905a14}
+.browser-status{min-width:0;max-width:56%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--danger)}
+.browser-status[data-severity=warning]{color:#905a14}
+.browser-notification-history{position:absolute;bottom:26px;right:4px;width:min(420px,calc(100vw - 16px));height:min(196px,60vh);box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden;background:var(--surface);border:1px solid var(--line);border-radius:6px;box-shadow:var(--shadow);color:var(--ink);font-size:13px}
+.browser-notification-header{height:34px;flex:none;display:flex;align-items:center;gap:4px;padding:0 8px;border-bottom:1px solid var(--line);box-sizing:border-box}
+.browser-notification-header>.browser-glyph{width:16px;height:16px}
+.browser-notification-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.browser-notification-action{width:26px;height:26px;min-height:26px;flex:none;display:grid;place-items:center;padding:0;border:0;border-radius:4px;background:none}
+.browser-notification-action:hover:not(:disabled),.browser-notification-action[aria-pressed=true]{background:var(--com-hover)}
+.browser-notification-action:disabled{opacity:.4}
+.browser-notification-action>.browser-glyph{width:15px;height:15px}
+.browser-notification-list{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden}
+.browser-notification-row{min-width:0;box-sizing:border-box;display:flex;align-items:flex-start;gap:8px;padding:7px 8px;border-bottom:1px solid var(--line);line-height:18px}
+.browser-notification-severity{flex:none;width:7px;height:7px;border-radius:50%;margin-top:6px}
+.browser-notification-details{min-width:0;flex:1}
+.browser-notification-message{overflow-wrap:anywhere;white-space:normal}
+.browser-notification-meta{min-width:0;display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted);font-size:11px}
+.browser-notification-meta time{white-space:nowrap;font-family:monospace}
+.browser-notification-empty{display:block;padding:8px;color:var(--muted)}
+:root[data-theme=dark] .browser-status[data-severity=warning]{color:#e1ad64}
+:root[data-theme=dark] .browser-notification[data-severity=warning]::after,:root[data-theme=dark] .browser-notification-severity[data-severity=warning]{background:#e1ad64}
+:root[data-theme=dark] .browser-notification[data-severity=error]::after,:root[data-theme=dark] .browser-notification-severity[data-severity=error]{background:#e28578}
 @media(max-width:700px){.browser-workbench-body,.browser-shell[data-mode=research] .browser-workbench-body{grid-template-columns:52px minmax(0,min(var(--browser-sidebar-width,228px),35vw)) 5px minmax(0,1fr)}.browser-nav{width:52px}.browser-nav .browser-nav-item{width:44px}.browser-shell[data-sidebar-collapsed=true] .browser-workbench-body{grid-template-columns:52px 0 5px minmax(0,1fr)}}
 .browser-settings-dialog{width:min(730px,calc(100% - 36px));height:min(620px,calc(100% - 64px));box-sizing:border-box;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:0;box-shadow:var(--shadow);overflow:hidden}
 .browser-settings-dialog::backdrop{background:rgba(0,0,0,.18)}
