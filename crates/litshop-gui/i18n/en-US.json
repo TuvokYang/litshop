@@ -3913,7 +3913,7 @@
     "full": "Browse for a file or folder"
   },
   "package-path-cancel": {
-    "compact": "Close",
+    "compact": "Cancel",
     "full": "Close the panel"
   },
   "palette-excerpt": {
@@ -9013,6 +9013,10 @@
   "package.dialog.attachments": {
     "compact": "Files",
     "full": "Committed attachments"
+  },
+  "package.dialog.background": {
+    "compact": "Background",
+    "full": "Run in background"
   },
   "package.dialog.running": {
     "compact": "Working",
