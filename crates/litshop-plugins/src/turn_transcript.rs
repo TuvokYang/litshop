@@ -334,6 +334,57 @@ impl TurnTranscriptStore{
         ensure!(valid_id(project_id)&&valid_id(task_id),"invalid transcript task");
         self.summaries(limit,|s|s.scope.project_id.as_deref()==Some(project_id)&&s.scope.task_id.as_deref()==Some(task_id))
     }
+    /// Refuses truncation; an empty archive is distinguishable from a failed scan.
+    pub fn export_project_exact(&self,project_id:&str)->Result<Vec<TranscriptRecord>>{
+        ensure!(valid_id(project_id),"invalid transcript project");
+        let mut count=0usize;
+        let summaries=self.summaries(1024,|s|{let yes=s.scope.project_id.as_deref()==Some(project_id);if yes{count+=1;}yes})?;
+        ensure!(summaries.len()==count,"research transcript export exceeds limit");
+        let mut out=Vec::new();let mut bytes=0usize;
+        for summary in summaries{
+            let r=self.read(&summary.session_epoch,summary.turn)?;
+            ensure!(r.summary()==summary,"transcript archive changed");
+            bytes+=r.start.user_text.len()+r.terminal.as_ref().map_or(0,|x|x.assistant_text.len());
+            ensure!(bytes<=128*1024*1024,"research transcript byte budget");out.push(r);
+        }
+        Ok(out)
+    }
+    pub fn check_archived_record(project_id:&str,r:&TranscriptRecord)->Result<()>{
+        validate_start(&r.start)?;
+        ensure!(r.start.scope.project_id.as_deref()==Some(project_id),"wrong transcript project");
+        if let Some(t)=&r.terminal{ensure!(t.start_sha256==hash(&serde_json::to_vec(&r.start)?)&&t.assistant_text.len()<=MAX_OUTPUT&&t.telemetry_id.as_deref().is_none_or(uuid),"invalid transcript terminal");}
+        Ok(())
+    }
+    /// Exact immutable historical records. Never resumes or creates a live ACP session.
+    pub fn restore_archived_record(&self,project_id:&str,r:&TranscriptRecord,apply:bool)->Result<()>{
+        Self::check_archived_record(project_id,r)?;
+        let path=self.root.join(&r.start.session_epoch);
+        if path.try_exists()?{
+            self.epoch_dir(&r.start.session_epoch,false)?;
+            // Every existing start in the epoch must belong to the same study;
+            // avoid turning a foreign epoch into mixed ownership.
+            for e in fs::read_dir(&path)?{
+                let e=e?;
+                if e.file_name().to_string_lossy().ends_with(".start.json"){
+                    let old:TranscriptStart=read(&e.path())?;
+                    ensure!(old.scope.project_id.as_deref()==Some(project_id)&&old.local_id==r.start.local_id,"foreign transcript epoch");
+                }
+            }
+            if path.join(format!("{}.start.json",r.start.turn)).try_exists()?{
+                let old=self.read(&r.start.session_epoch,r.start.turn)?;
+                ensure!(serde_json::to_vec(&old.start)?==serde_json::to_vec(&r.start)?
+                    &&(old.terminal.is_none()||serde_json::to_vec(&old.terminal)?==serde_json::to_vec(&r.terminal)?),"existing transcript conflicts");
+                if apply&&old.terminal.is_none(){if let Some(t)=&r.terminal {publish(&path.join(format!("{}.end.json",r.start.turn)),t)?;}}
+                return Ok(())
+            }
+        }
+        ensure!(!path.join(format!("{}.end.json",r.start.turn)).try_exists()?,"orphan transcript terminal conflicts");
+        if apply{
+            let dir=self.epoch_dir(&r.start.session_epoch,true)?;
+            publish(&dir.join(format!("{}.start.json",r.start.turn)),&r.start)?;
+            if let Some(t)=&r.terminal{publish(&dir.join(format!("{}.end.json",r.start.turn)),t)?;}
+        }Ok(())
+    }
     pub fn list_project(&self,project_id:&str,limit:usize)->Result<Vec<TranscriptSummary>>{
         ensure!(valid_id(project_id),"invalid transcript project");
         self.summaries(limit,|s|s.scope.project_id.as_deref()==Some(project_id))

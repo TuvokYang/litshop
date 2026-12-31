@@ -3,7 +3,7 @@ use std::{
     fs::{self, Metadata},
     path::{Component, Path, PathBuf},
 };
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Identity(u64, u64);
 fn plain(m: &Metadata) -> bool {
     if m.file_type().is_symlink() {
@@ -101,6 +101,7 @@ fn clear_ancestors(path: &Path) -> Result<()> {
 /// Retain identity for this owner-reviewed directory for the connection. No
 /// dynamic root strings are accepted from a remote method. Revalidate before
 /// and after dispatch. This is not a hostile concurrent-filesystem sandbox.
+#[derive(Clone)]
 pub(crate) struct RootBinding {
     path: PathBuf,
     id: Identity,

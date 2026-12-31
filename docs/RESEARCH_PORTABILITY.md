@@ -59,3 +59,35 @@ new binding are actually verified.
 This is an acceptance contract, not a claim that all implementation paths
 are shipped. Test native restore on clean installations and interrupted
 operations before releasing.
+
+## Literature identity and reassociation
+
+The bibliographic identity is independent of collections, filesystem paths,
+and the local unit UUID. Prefer a normalized DOI. If no DOI exists, derive a
+versioned SHA-256 composite from Unicode-normalized, case-folded,
+whitespace-stripped title, publication year, and normalized first author.
+Use unambiguous field framing to prevent concatenation collisions. Missing
+fields or competing candidates remain candidates: they are not safe automatic
+identity matches. Exact unit/revision integrity is stronger than bibliographic
+identity. Never treat a DOI match as authorization to replace a PDF, annotation,
+note or historical revision. Collection moves do not change identity.
+
+Keep a project-scoped reference mapping beside the immutable original
+reference lineage, recording verified current unit/revision, candidate
+identities, status (including missing, unavailable or ambiguous) and
+last observation. Local library generation changes trigger reconciliation;
+directories are not an authoritative index. New local imports may resolve a
+previous missing reference without rewriting the archived conversation.
+Retain DOI, title, date/year, first author and URL for unresolved citations.
+
+At agent launch, the environment manager reports visible missing references
+within the current research, once and thereafter on changes; after context
+compaction reestablish the full baseline. The agent can load typed literature
+search, acquisition, ingestion and reassociation capabilities when available.
+Use existing public metadata providers, supported browser capture plugins,
+browser/CUA with human verification when required, or authorized open copies.
+Do not bypass paywalls or bot checks. Network/acquisition/import must use the
+host dispatch/control path; downloaded data is staged and identity-verified
+before the library writer imports it and a reference mapping is advanced.
+No tool claims browser, CUA, downloading or association capabilities which
+are not actually connected.

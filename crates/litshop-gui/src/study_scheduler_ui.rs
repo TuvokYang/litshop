@@ -625,6 +625,13 @@ impl SchedulerUi {
             let _ = r.shutdown();
         }
     }
+    /// Export needs the real durable scheduler closed while taking its
+    /// quiescent snapshot. Never terminate running work to make an export fit.
+    pub(super) fn release_idle_for_archive(&mut self,root:&std::path::Path)->Result<()> {
+        if !self.owns_project(root){return Ok(())}
+        anyhow::ensure!(self.idle_edit() && self.workspace_sessions.is_empty(),i18n::text("study.task.close-busy"));
+        self.close()
+    }
     fn close(&mut self) -> Result<()> {
         anyhow::ensure!(
             self.active_count() == 0 && self.pending.is_none(),

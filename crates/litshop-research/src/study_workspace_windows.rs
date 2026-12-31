@@ -1212,6 +1212,32 @@ impl Lease {
             sha256: snapshot.sha256,
         })
     }
+    pub(super) fn archive_stream(
+        &self,
+        lease: &WorkspaceLease,
+        path: &RelativePath,
+        out: &mut dyn Write,
+        current: &dyn Fn() -> bool,
+    ) -> Result<WorkspaceArchiveRead> {
+        let _g = self.gate()?;
+        ensure!(current(), "workspace archive read canceled or revoked");
+        self.verify(lease)?;
+        let (parent, name) = self.parent(path)?;
+        // open_file pins the exact NTFS name and denies write/delete sharing.
+        let mut file = open_file(&parent, &name, false)?;
+        let before = attrs(&file)?;
+        let read = copy_archive_bytes(&mut file, out, before.1, current)?;
+        self.verify_parent(path, &parent)?;
+        check_name(&file, &name)?;
+        let reopened = open_file(&parent, &name, false)?;
+        ensure!(
+            before == attrs(&file)? && before == attrs(&reopened)?,
+            "workspace archive file changed during verification"
+        );
+        self.verify(lease)?;
+        ensure!(current(), "workspace archive read canceled or revoked");
+        Ok(read)
+    }
     pub(super) fn review_write(
         &self,
         lease: &WorkspaceLease,
