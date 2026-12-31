@@ -1,0 +1,258 @@
+// Included only when explicitly linked against an existing sqlite3.
+// This is the same Wire/Delta journal, now stored transactionally and indexed.
+// No production schema/dependency, arbitrary paths, SQL from agents, or network.
+class Statement {
+    sqlite3_stmt* stmt_{};
+public:
+    Statement(sqlite3* db,const char* sql) {
+        auto rc=sqlite3_prepare_v2(db,sql,-1,&stmt_,nullptr);
+        if(rc!=SQLITE_OK){sqlite3_finalize(stmt_);stmt_=nullptr;throw std::runtime_error("sqlite prepare failed");}
+    }
+    ~Statement(){sqlite3_finalize(stmt_);}
+    Statement(const Statement&)=delete; Statement& operator=(const Statement&)=delete;
+    void integer(int i,U64 value) {
+        require(value<=static_cast<U64>(std::numeric_limits<sqlite3_int64>::max()),"sqlite integer bound");
+        require(sqlite3_bind_int64(stmt_,i,static_cast<sqlite3_int64>(value))==SQLITE_OK,"sqlite bind int");
+    }
+    void text(int i,const std::string& value) {
+        require(sqlite3_bind_text(stmt_,i,value.data(),static_cast<int>(value.size()),SQLITE_TRANSIENT)==SQLITE_OK,"sqlite bind text");
+    }
+    void blob(int i,const std::string& value) {
+        require(sqlite3_bind_blob(stmt_,i,value.data(),static_cast<int>(value.size()),SQLITE_TRANSIENT)==SQLITE_OK,"sqlite bind blob");
+    }
+    bool row() { auto n=sqlite3_step(stmt_);require(n==SQLITE_ROW||n==SQLITE_DONE,"sqlite step failed");return n==SQLITE_ROW; }
+    void done(){require(!row(),"unexpected sqlite row");}
+    U64 number(int i) const {
+        require(sqlite3_column_type(stmt_,i)==SQLITE_INTEGER && sqlite3_column_int64(stmt_,i)>=0,"sqlite non-integer/negative value");
+        return static_cast<U64>(sqlite3_column_int64(stmt_,i));
+    }
+    std::string string(int i,bool binary=false) const {
+        require(sqlite3_column_type(stmt_,i)==(binary?SQLITE_BLOB:SQLITE_TEXT),"sqlite value type mismatch");
+        auto n=sqlite3_column_bytes(stmt_,i);require(n>=0&&static_cast<U64>(n)<=JOURNAL_FRAME_LIMIT,"sqlite cell bound");
+        const auto* p=static_cast<const char*>(binary?sqlite3_column_blob(stmt_,i):
+            static_cast<const void*>(sqlite3_column_text(stmt_,i)));
+        return n?std::string(p,static_cast<std::size_t>(n)):std::string();
+    }
+};
+class Db {
+    sqlite3* db_{};
+public:
+    Db(const Root& r,bool readonly=false) {
+        auto path=r.fixture_sqlite_path();
+        auto rc=sqlite3_open_v2(path.c_str(),&db_,(readonly?SQLITE_OPEN_READONLY:SQLITE_OPEN_READWRITE)
+                                 |SQLITE_OPEN_NOFOLLOW|SQLITE_OPEN_FULLMUTEX,nullptr);
+        if(rc!=SQLITE_OK){if(db_)sqlite3_close(db_);db_=nullptr;throw std::runtime_error("sqlite open failed code="+std::to_string(rc));}
+        sqlite3_busy_timeout(db_,150);
+        sqlite3_limit(db_,SQLITE_LIMIT_LENGTH,static_cast<int>(JOURNAL_FRAME_LIMIT+16384));
+        try{exec("PRAGMA trusted_schema=OFF");}catch(...){sqlite3_close(db_);db_=nullptr;throw;}
+    }
+    ~Db(){if(db_)sqlite3_close(db_);}
+    Db(const Db&)=delete;Db& operator=(const Db&)=delete;
+    sqlite3* get() const{return db_;}
+    void exec(const char* sql) {
+        require(sqlite3_exec(db_,sql,nullptr,nullptr,nullptr)==SQLITE_OK,"sqlite transaction/pragma failed");
+    }
+    U64 scalar(const char* sql) {
+        Statement q(db_,sql);require(q.row(),"sqlite scalar missing");auto value=q.number(0);require(!q.row(),"sqlite scalar extra");return value;
+    }
+};
+struct IndexedVersion {
+    U64 id,mode,bytes,mtime_s,mtime_ns;
+    std::string descriptor;
+    bool operator==(const IndexedVersion&)const=default;
+};
+struct FrameMeta {
+    U64 kind{},operation{},generation{},reversal{},at{};
+    std::string actor,action,state;
+    std::map<U64,IndexedVersion> versions;
+};
+void index_ref(Wire& w,FrameMeta& m) {
+    auto begin=w.cursor;
+    auto id=w.get();if(!id)return;
+    auto mode=w.get();auto time=get_time(w);auto size=w.get();auto sealed=get_stamp(w);
+    require(id<(1ULL<<63)&&mode<=0777&&size<=FILE_LIMIT&&size==static_cast<U64>(sealed.size),"invalid version index");
+    IndexedVersion v{id,mode,size,static_cast<U64>(time.tv_sec),static_cast<U64>(time.tv_nsec),
+        w.bytes.substr(begin,w.cursor-begin)};
+    auto [it,inserted]=m.versions.emplace(id,v);require(inserted||it->second==v,"version descriptor mismatch");
+}
+FrameMeta frame_meta(const Wire& source) {
+    Wire w{source.bytes};FrameMeta m;
+    m.kind=w.get();
+    auto record=static_cast<Record>(m.kind);
+    if(record==Record::Init) {
+        for(int i=0;i<6;++i)static_cast<void>(w.get()); // root identities
+        auto count=w.get();require(count>0&&count<=4096,"init index bound");
+        for(U64 i=0;i<count;++i) {
+            static_cast<void>(w.path());index_ref(w,m);static_cast<void>(get_optional_stamp(w));
+        }
+        m.state="initial";
+    } else if(record==Record::Prepared) {
+        m.operation=w.get();m.generation=w.get();static_cast<void>(w.get());
+        m.actor=w.str();m.action=w.str();m.reversal=w.get();m.at=w.get();m.state="prepared";
+        auto count=w.get();require(count>0&&count<=4096,"receipt index bound");
+        for(U64 i=0;i<count;++i) {
+            static_cast<void>(w.path());index_ref(w,m);index_ref(w,m);
+            static_cast<void>(get_optional_stamp(w));static_cast<void>(w.path());static_cast<void>(get_stamp(w));
+        }
+    } else if(record==Record::Committed) {
+        m.operation=w.get();m.generation=w.get();m.at=w.get();m.state="committed";
+        auto count=w.get();require(count>0&&count<=4096,"terminal index bound");
+        for(U64 i=0;i<count;++i) {
+            static_cast<void>(w.path());static_cast<void>(w.get());static_cast<void>(get_optional_stamp(w));
+        }
+    } else if(record==Record::SimpleEvent) {
+        m.operation=w.get();m.generation=w.get();m.actor=w.str();m.action=w.str();m.state=w.str();
+        m.reversal=w.get();m.at=w.get();
+    } else throw std::runtime_error("sqlite unknown frame kind");
+    w.end();return m;
+}
+struct SqlState {
+    U64 seq{},generation{},pending{},last{},bytes{};
+    bool operator==(const SqlState&)const=default;
+    SqlState next(const FrameMeta& m,U64 payload_bytes) const {
+        SqlState n=*this;++n.seq;n.bytes+=payload_bytes+24;
+        require(n.bytes<=FILE_LIMIT,"sqlite journal bound");
+        switch(static_cast<Record>(m.kind)) {
+        case Record::Init: require(seq==0,"duplicate sqlite init");break;
+        case Record::Prepared:
+            require(seq>0&&!pending&&m.operation>last&&m.generation==generation,"sqlite prepared CAS mismatch");
+            n.pending=n.last=m.operation;break;
+        case Record::Committed:
+            require(seq>0&&pending==m.operation&&pending&&m.generation==generation+1,"sqlite terminal CAS mismatch");
+            n.generation=m.generation;n.pending=0;break;
+        case Record::SimpleEvent:
+            require(seq>0&&m.generation==generation&&(m.operation>last
+                ||(pending==m.operation&&m.state=="recovery_required")),"sqlite event CAS mismatch");
+            n.last=std::max(last,m.operation);break;
+        default: throw std::runtime_error("sqlite invalid record");
+        }
+        return n;
+    }
+};
+SqlState read_sql_state(Db& db) {
+    Statement q(db.get(),"SELECT seq,generation,pending,last_operation,logical_bytes FROM journal_state WHERE id=1");
+    require(q.row(),"sqlite journal state missing");
+    SqlState result{q.number(0),q.number(1),q.number(2),q.number(3),q.number(4)};
+    require(!q.row(),"sqlite journal state extra");return result;
+}
+void bind_state(Statement& q,int i,const SqlState& s) {
+    q.integer(i,s.seq);q.integer(i+1,s.generation);q.integer(i+2,s.pending);
+    q.integer(i+3,s.last);q.integer(i+4,s.bytes);
+}
+class SqliteJournal final : public JournalPort {
+    Root root_;
+    Fd lock_;
+    std::unique_ptr<Db> db_;
+    SqlState state_;
+    bool poisoned_{},abort_next_{};
+    static Fd acquire_file(const Root& root,std::string_view name,bool reopen) {
+        if(!reopen)return root.create(std::string(name));
+        auto f=root.open(std::string(name),true);require(f.has_value(),"sqlite fixture file missing");return std::move(*f);
+    }
+    void create_schema() {
+        db_->exec("BEGIN IMMEDIATE");
+        db_->exec("CREATE TABLE journal_state(id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL,"
+                  "generation INTEGER NOT NULL,pending INTEGER NOT NULL,last_operation INTEGER NOT NULL,"
+                  "logical_bytes INTEGER NOT NULL) STRICT;"
+                  "INSERT INTO journal_state VALUES(1,0,0,0,0,0);"
+                  "CREATE TABLE frames(seq INTEGER PRIMARY KEY,kind INTEGER NOT NULL,operation INTEGER NOT NULL,"
+                  "generation INTEGER NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,state TEXT NOT NULL,"
+                  "reversal INTEGER NOT NULL,event_at INTEGER NOT NULL,payload BLOB NOT NULL,crc INTEGER NOT NULL) STRICT;"
+                  "CREATE INDEX frame_operation ON frames(operation,seq);"
+                  "CREATE INDEX frame_reversal ON frames(reversal,seq);"
+                  "CREATE TABLE versions(id INTEGER PRIMARY KEY,mode INTEGER NOT NULL,bytes INTEGER NOT NULL,"
+                  "mtime_s INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,descriptor BLOB NOT NULL) STRICT;");
+        db_->exec("COMMIT");
+    }
+public:
+    SqliteJournal(Root root,bool reopen):root_(std::move(root)),lock_(acquire_file(root_,"writer.lock",reopen)) {
+        checked(::flock(lock_.get(),LOCK_EX|LOCK_NB),"exclusive sqlite writer/FS lease");
+        checked(::fsync(lock_.get()),"sqlite lease sync");root_.flush_parent("writer.lock");
+        auto pinned=acquire_file(root_,"journal.sqlite3",reopen);
+        auto identity=stamp(pinned);
+        // Refuse preexisting redirected SQLite sidecars before library open.
+        static_cast<void>(root_.open("journal.sqlite3-wal"));
+        static_cast<void>(root_.open("journal.sqlite3-shm"));
+        db_=std::make_unique<Db>(root_);
+        auto now=root_.open("journal.sqlite3");
+        require(now && stamp(*now).dev==identity.dev && stamp(*now).ino==identity.ino,"sqlite DB identity changed");
+        {
+            Statement mode(db_->get(),"PRAGMA journal_mode=WAL");
+            require(mode.row()&&mode.string(0)=="wal"&&!mode.row(),"WAL unsupported");
+        }
+        db_->exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
+        require(db_->scalar("PRAGMA synchronous")==2&&db_->scalar("PRAGMA foreign_keys")==1,"FULL synchronous unavailable");
+        if(!reopen){create_schema();root_.flush_parent("journal.sqlite3");}
+        require(sqlite3_db_config(db_->get(),SQLITE_DBCONFIG_DEFENSIVE,1,nullptr)==SQLITE_OK,"sqlite defensive mode");
+        state_=read_sql_state(*db_);
+    }
+    const Root& storage() const override{return root_;}
+    std::vector<Wire> load() override {
+        db_->exec("BEGIN");SqlState derived{};std::vector<Wire> frames;std::map<U64,IndexedVersion> versions;
+        try {
+            auto persisted=read_sql_state(*db_);
+            Statement q(db_->get(),"SELECT seq,kind,operation,generation,actor,action,state,reversal,event_at,payload,crc FROM frames ORDER BY seq");
+            while(q.row()) {
+                Wire w{q.string(9,true)};require(crc32(w.bytes)==q.number(10),"sqlite frame CRC mismatch");
+                auto meta=frame_meta(w);derived=derived.next(meta,w.bytes.size());
+                require(derived.seq==q.number(0)&&meta.kind==q.number(1)&&meta.operation==q.number(2)
+                    &&meta.generation==q.number(3)&&meta.actor==q.string(4)&&meta.action==q.string(5)
+                    &&meta.state==q.string(6)&&meta.reversal==q.number(7)&&meta.at==q.number(8),"sqlite frame index mismatch");
+                for(const auto& [id,v]:meta.versions) {
+                    auto [it,ok]=versions.emplace(id,v);require(ok||it->second==v,"sqlite version history mismatch");
+                }
+                frames.push_back(std::move(w));
+            }
+            require(derived==persisted&&derived.seq>0,"sqlite generation/sequence state mismatch");
+            Statement vi(db_->get(),"SELECT id,mode,bytes,mtime_s,mtime_ns,descriptor FROM versions ORDER BY id");
+            while(vi.row()) {
+                IndexedVersion dbv{vi.number(0),vi.number(1),vi.number(2),vi.number(3),vi.number(4),vi.string(5,true)};
+                auto hit=versions.find(dbv.id);
+                require(hit!=versions.end()&&hit->second==dbv,"sqlite version index inconsistent");
+                versions.erase(hit);
+            }
+            require(versions.empty(),"sqlite version index missing");
+            db_->exec("COMMIT");state_=derived;return frames;
+        }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
+    }
+    void append(Wire&& w) override {
+        require(!poisoned_&&!w.bytes.empty()&&w.bytes.size()<=JOURNAL_FRAME_LIMIT,"sqlite journal blocked or frame too large");
+        auto m=frame_meta(w);auto next=state_.next(m,w.bytes.size());poisoned_=true;
+        db_->exec("BEGIN IMMEDIATE");
+        try {
+            Statement cas(db_->get(),"UPDATE journal_state SET seq=?,generation=?,pending=?,last_operation=?,logical_bytes=?"
+                " WHERE id=1 AND seq=? AND generation=? AND pending=? AND last_operation=? AND logical_bytes=?");
+            bind_state(cas,1,next);bind_state(cas,6,state_);cas.done();
+            require(sqlite3_changes(db_->get())==1,"sqlite journal CAS failed");
+            Statement frame(db_->get(),"INSERT INTO frames VALUES(?,?,?,?,?,?,?,?,?,?,?)");
+            frame.integer(1,next.seq);frame.integer(2,m.kind);frame.integer(3,m.operation);
+            frame.integer(4,m.generation);frame.text(5,m.actor);frame.text(6,m.action);frame.text(7,m.state);
+            frame.integer(8,m.reversal);frame.integer(9,m.at);frame.blob(10,w.bytes);frame.integer(11,crc32(w.bytes));frame.done();
+            for(const auto& [id,v]:m.versions) {
+                Statement put(db_->get(),"INSERT INTO versions VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING");
+                put.integer(1,id);put.integer(2,v.mode);put.integer(3,v.bytes);put.integer(4,v.mtime_s);
+                put.integer(5,v.mtime_ns);put.blob(6,v.descriptor);put.done();
+                Statement verify(db_->get(),"SELECT mode,bytes,mtime_s,mtime_ns,descriptor FROM versions WHERE id=?");
+                verify.integer(1,id);
+                require(verify.row()&&verify.number(0)==v.mode&&verify.number(1)==v.bytes
+                    &&verify.number(2)==v.mtime_s&&verify.number(3)==v.mtime_ns&&verify.string(4,true)==v.descriptor
+                    &&!verify.row(),"sqlite immutable version index collision");
+            }
+            if(abort_next_) ::_exit(77); // real uncommitted SQLite transaction crash injection
+            db_->exec("COMMIT");
+            // SQLite WAL/FULL syncs the transaction; also persist the
+            // private directory namespace before acknowledging to Engine.
+            root_.flush_parent("journal.sqlite3");
+            state_=next;poisoned_=false;
+        }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
+    }
+    U64 size() const override{return state_.bytes;}
+    U64 file_bytes() const override{
+        U64 result=0;
+        for(const char* name:{"journal.sqlite3","journal.sqlite3-wal","journal.sqlite3-shm"}) {
+            auto f=root_.open(name);if(f) result+=metadata(*f).size;
+        }
+        return result;
+    }
+    void fixture_abort_next_append() override{abort_next_=true;}
+};

@@ -69,7 +69,7 @@ GCC 14.2.0 Debian，C++20，-O2/-Wall/-Wextra/-Wpedantic/-Werror。工作区 sta
 4. 进程重启从 journal 与独立 immutable version 文件重建 Head、Prepared、Operation、Event、generation、undo/redo 状态，持有独占 journal lease。只读校验整个待恢复批次：仍在 before 的路径必须拥有确切原 stamp+原像和可用 staged image；已到 after 的替换/创建必须证明是指定 staged inode 且确切内容/元数据，删除必须证明原 inode 已移到 receipt 位置。不存在目标本身、相同 bytes 但不同 inode，都不算足够证据。
 5. 需显式 host 调用 recover_pending() 才从保存的 after image 继续；不自动启任务、不运行命令、不重新执行 producer。如果任一路径证据不成立，保留已发生的部分和竞争者文件，标记 recovery_required；不猜测、不盲目 undo/replay，不追加新操作。损坏/截断的 journal 被拒绝打开，不擅自截尾当作成功。已 durable terminal 不再重做。
 
-这是私有研究日志（64-bit little-endian 字段、有界文本、每 frame 至多 1 MiB、整个文件至多 32 MiB、CRC32 非认证）。无 sqlite3/第三方依赖，绝不是新产品日志格式。跨进程恢复的范围仅为已写 durable prepared publication，不是任意被关闭的未提交 View。journal append 在写入/fsync 失败后禁止继续追加；不能据空白/torn 记录自动回滚。版本原像、意图和终态只增量追加；老 journal 不重写，尚无索引/租约跨机/GC/日志修复策略。
+这是私有研究日志（64-bit little-endian 字段、有界文本、每 frame 至多 1 MiB、整个文件至多 32 MiB、CRC32 非认证）。默认 binary port 不需要 sqlite3/第三方依赖，绝不是新产品日志格式。可选 SQLite port 见下一节。跨进程恢复的范围仅为已写 durable prepared publication，不是任意被关闭的未提交 View。journal append 在写入/fsync 失败后禁止继续追加；不能据空白/torn 记录自动回滚。版本原像、意图和终态只增量追加；老 journal 不重写，尚无索引/租约跨机/GC/日志修复策略。
 
 ### 实际进程级 fault fixture
 
@@ -86,9 +86,46 @@ GCC 14.2.0 Debian，C++20，-O2/-Wall/-Wextra/-Wpedantic/-Werror。工作区 sta
 
 共 **12/12 PASS**。模拟 producer 普通输出只保存一次，恢复与 Undo/Redo 不再执行它。保留 exact mode/mtime 验证。另以 --small 和 --small-force-copy 跑过旧 lazy 原型全部断言：13 views、140 次 metadata checks、65,743 bytes copy-up、全流程 590,573 bytes userspace copy、25 events/10 generations/18 versions、模拟 producer 仅运行 1 次；自动模式 54 次 FICLONE 均未成功，强制模式 54 次 stream copy，两个退出码均为 0。所有新建 fixture/构建临时目录在测试后清除，未对用户文件、外部路径或生产 Agent 运行历史进行任何操作。
 
+## 可选 SQLite 持久 journal adapter（独立研究）
+
+已实际使用项目已有锁定 libsqlite3-sys 0.30.1 的头文件和静态库，运行时 SQLite **3.46.0**，无需安装/下载/复制依赖到仓库。默认构建仍不链接 SQLite；可选构建仅接受明确存在的现有 sqlite3.h 目录和库文件：
+
+    cmake -S research/workspace-engine -B <new-build-dir> -DWTE_SQLITE_INCLUDE_DIR=<existing-include-dir> -DWTE_SQLITE_LIBRARY=<existing-libsqlite3.a>
+    cmake --build <new-build-dir>
+    ctest --test-dir <new-build-dir> --output-on-failure
+
+实际环境没有 cmake，已使用等价直接 C++20 GCC strict 编译（加 -DWTE_WITH_SQLITE=1 -I<existing-include-dir>，在源码后链接 <existing-libsqlite3.a> -lpthread -ldl -lm），执行：
+
+    ./wte_fixture --recovery-sqlite
+    ./wte_fixture --recovery-only
+
+两种 port 通过同一个 JournalPort 接口使用同一 Engine、Wire frames、Delta/Operation/Event 和恢复状态机；SQLite 不重复实现文件操作、撤销、重做、模型授权或 task 调度。只变更 journal 持久层：
+
+- 固定私有数据库名 journal.sqlite3，WAL 模式 + synchronous=FULL 实际设置并核验，独占的 host writer/FS lease 与事务 CAS 同时保留。独立只读连接可以在写入时保持此前快照；不是多个进程能同时发表 workspace 文件。
+- journal_state 单行保存 seq、generation、pending operation、last operation、logical bytes。每 frame 在一条 BEGIN IMMEDIATE/COMMIT 内 CAS 更新全部旧值，追加 frame，校验/补充 immutable versions 索引；CAS 行数不为 1 时拒绝发表。
+- frames 表保留增量 payload 及 CRC32，明确列保存 kind/operation/generation/actor/action/state/reversal/time，并以 operation/reversal 建索引。versions 表按 version ID 保存 size/mode/mtime/immutable stamp descriptor，实际文件内容仍在独立 sealed version store，不把大文件重复写进 SQLite。Reopen 逐一核对 frame payload、索引、CRC、version descriptor、state，再交原 Engine 重放；不是 JSON 整历史重复保存。
+- SQLite commit 需成功后再 fsync 私有目录并交给 Engine。fixture 封存数据、物化文件、删除 receipt 和父目录仍按原协议 fsync，故数据库事务无法替代文件系统 publication receipt。日志/COMMIT 失败使实例禁止后续追加。
+- SQLite unix VFS 的 NOFOLLOW 不接受 procfs magic link；因此只解析自建、已由 private FD 固定的 fixture 目录，核验目录/main DB inode，检查 WAL/SHM 不是链接。此处只验证合作进程/私有夹具，不宣称是可在恶意目录替换时安全的生产 FD-relative SQLite VFS。不可直接移入 arbitrary workspace、网络盘或非合作进程场景。
+
+### 实测对照
+
+两种端口在同一个带 SQLite 的测试可执行文件上运行原来的 12 个恢复用例，加上独立输出-only事件用例，另 SQLite 特有 2 个实验。未带 SQLite 的可执行文件也独立编译并通过 binary recovery 与小型 lazy 回归。
+
+| 观测项 | Binary | SQLite WAL/FULL |
+|---|---:|---:|
+| 共用恢复故障用例 | 12/12 PASS | 12/12 PASS |
+| 输出-only event 跨重启且版本数/代不变，下一操作 ID=2 | PASS | PASS |
+| 共用 5 个正向故障用例的每案终态 | 3 generations / 6 events / 5 versions | 同左 |
+| 每案逻辑 frame 记录字节（含等价帧头） | 5,995 | 5,995 |
+| 每案第3代 journal 表观文件长度（SQLite DB+WAL+SHM 打开时；不含独立版本/暂存文件） | 5,995 B | 98,528 B |
+| 独立 SQL 事务尚未 COMMIT 时子进程 _exit | 不适用 | PASS，无原命令重放；可继续新操作 |
+| WAL reader 保持旧快照，writer 提交后 reader 更新；重复 host writer 拒绝；SQL 元数据与版本索引及 CAS 竞争测试 | 不适用 | PASS |
+
+同一轮 12 cases 单次 wall clock：SQLite 955 ms；带 SQLite 的程序走 binary 1,708 ms；独立无 SQLite 构建走 binary 941 ms。包含 fork/fixture 创建/销毁/fsync，非吞吐基准，不从一次测时推断快慢结论。比较的是逻辑记录量与文件表观长度，不是物理磁盘分配、总 I/O 或大规模 DB 性能。SQLite 两个“日志损坏”场景为已提交 SQL 内对 application frame 的缺行/CRC破坏，拒绝恢复；不假称实测物理 torn SQLite 页。另真实 SQLite COMMIT 前子进程退出，事务被 WAL 丢弃，live 未发表，已存无关普通产物不受影响。全部小夹具结束清理。
+
 ## 明确尚未验收
 
-- **非生产事务引擎**：一条进程内、受控、单发布者 fixture，外部编辑只在确定的测试时点注入。路径验证和 FD 比对不是原子 compare-and-swap，不能保证外部 VS Code、旧句柄或不合作 writer 在核验与 rename 之间不会竞争；多个路径发布不是瞬时原子。出错后保留 recovery_required；本次只验收进程终止且已 fsync 的 journal/stage 恢复。尚未实测真实断电/存储控制器持久性、fsync/ENOSPC 的任意时点和文件系统重启；尚未接入 SQLite 生产事务、版本回收或大规模阈值管理。相同 inode 的不合作写者如果复原完全相同内容与 mtime，不能靠 rename 后 ctime 模糊窗口证明确切来源；需要生产独立不可写 stage 与 OS 级独占/授权边界。
+- **非生产事务引擎**：一条进程内、受控、单发布者 fixture，外部编辑只在确定的测试时点注入。路径验证和 FD 比对不是原子 compare-and-swap，不能保证外部 VS Code、旧句柄或不合作 writer 在核验与 rename 之间不会竞争；多个路径发布不是瞬时原子。出错后保留 recovery_required；本次只验收进程终止且已 fsync 的 journal/stage 恢复。尚未实测真实断电/存储控制器持久性、fsync/ENOSPC 的任意时点和文件系统重启；已验证可选 SQLite 研究事务适配器，尚未接入生产、版本回收或大规模阈值管理。相同 inode 的不合作写者如果复原完全相同内容与 mtime，不能靠 rename 后 ctime 模糊窗口证明确切来源；需要生产独立不可写 stage 与 OS 级独占/授权边界。
 - **不执行任意 exec**：验证的是明确标记的 simulated producer 及其净变更语义，尚未接入 MXC、PID/cgroup、隔离命名空间、进程树回收或文件来源归因。没有 scope 外权限/密钥、WebDAV 或外部服务回滚的承诺。
 - **尚非通用增量 worktree**：惰性逻辑 view 已实测，不依赖 reflink 也可避免反复复制未修改文件，但仅提供受控的 typed read/replace/create/delete/rename，不为 shell 或任意 exec 虚拟真实路径。任意程序须在可信、经独立验收的隔离/文件系统后端中使用相同 immutable lower、私有 upper、tombstone/opaque/redirect 语义，冻结完整进程树并产生同一 Delta 记录。没有后端证明则只能显式 typed operation，不能回退到假 CoW 或绕过 MXC。本阶段文件上限 32 MiB、路径语法简化、固定父目录、目录结构/Unicode/特殊节点/稀疏、xattr、ACL、硬链接保真均未实现。
 - **无远端快照、无安装、无生产接入**：不动现有 WorkspaceOperationBackend 和 WorkspaceLease。以后可通过独立 Host IPC adapter 用现有相对路径、immutable review、live authority fence 与 receipt，但须先独立审查版本后端、恢复、隔离过程与确切授权。
@@ -101,4 +138,4 @@ GCC 14.2.0 Debian，C++20，-O2/-Wall/-Wextra/-Wpedantic/-Werror。工作区 sta
 | Windows NTFS / ReFS | 无原生编译、执行或驱动测试 | C++20 MSVC 原生夹具；Win32 路径、精确句柄、防 junction/reparse point、ADS、ACL、时间和文件锁；ReFS 实测 block clone 与 NTFS 的真实复制回退。无 WSL/管理员默认要求。 |
 | macOS APFS | 无原生编译、执行或驱动测试 | Clang 原生夹具；fclonefileat/fcopyfile、case sensitivity/Unicode、资源叉、ACL/xattr、mtime；隔离与进程树能力另行审查。 |
 
-下一阶段优先共享持久 metadata index/增量版本索引，细化日志 fsync 失败/ENOSPC、终态垃圾识别与可信 lease，独立平台 backend 及真实存储崩溃故障注入；跨进程恢复不得仅凭 view manifest 推定活跃 lease、当前代、权限或事务已提交。当前环境没有可用 sqlite3 pkg-config，未引入依赖或另造第二套产品事务协议。不先扩展生产执行工具或设计新内核驱动。
+下一阶段优先共享持久 metadata index/增量版本索引，细化日志 fsync 失败/ENOSPC、终态垃圾识别与可信 lease，独立平台 backend 及真实存储崩溃故障注入；跨进程恢复不得仅凭 view manifest 推定活跃 lease、当前代、权限或事务已提交。当前已验证通过显式路径使用已有锁定 SQLite 头文件/静态库；不重复引入依赖或另造第二套产品事务协议。不先扩展生产执行工具或设计新内核驱动。

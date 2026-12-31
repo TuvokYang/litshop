@@ -90,15 +90,26 @@ struct Publication {
     std::vector<PathReceipt> receipts;
 };
 enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5 };
-enum class Fault { None, AfterPrepare, AfterFirstPublish, AfterSecondPublish, AfterAllPublish, AfterCommit };
-class Journal {
+enum class Fault { None, AfterPrepare, AfterFirstPublish, AfterSecondPublish, AfterAllPublish, AfterCommit, BeforeSqliteCommit };
+enum class JournalKind { Binary, Sqlite };
+class JournalPort {
+public:
+    virtual ~JournalPort()=default;
+    virtual const Root& storage() const=0;
+    virtual std::vector<Wire> load()=0;
+    virtual void append(Wire&&)=0;
+    virtual U64 size() const=0; // logical frame bytes, same metric for both stores
+    virtual U64 file_bytes() const=0; // apparent file data bytes, not disk allocation
+    virtual void fixture_abort_next_append() { throw std::runtime_error("no SQL transaction in binary journal"); }
+};
+class BinaryJournal final : public JournalPort {
     Root root_;
     Fd file_;
     off_t valid_size_{};
     U64 sequence_{};
     bool poisoned_{};
 public:
-    Journal(Root dir,bool reopen):root_(std::move(dir)),
+    BinaryJournal(Root dir,bool reopen):root_(std::move(dir)),
         file_(reopen ? ([&] {
             auto f=root_.open("journal",true); require(f.has_value(),"journal missing"); return std::move(*f);
         })() : root_.create("journal")) {
@@ -108,8 +119,8 @@ public:
             root_.flush_parent("journal");
         }
     }
-    const Root& storage() const { return root_; }
-    std::vector<Wire> load() {
+    const Root& storage() const override { return root_; }
+    std::vector<Wire> load() override {
         auto before=stamp(file_);
         require(before.size > 0 && static_cast<U64>(before.size)<=FILE_LIMIT,"journal missing or bound exceeded");
         std::vector<Wire> frames;
@@ -133,7 +144,7 @@ public:
         valid_size_=offset;
         return frames;
     }
-    void append(Wire&& w) {
+    void append(Wire&& w) override {
         require(!poisoned_ && !w.bytes.empty() && w.bytes.size()<=JOURNAL_FRAME_LIMIT
                 && valid_size_+24+static_cast<off_t>(w.bytes.size()) <= static_cast<off_t>(FILE_LIMIT),
                 "bounded journal full");
@@ -148,5 +159,18 @@ public:
         valid_size_+=24+static_cast<off_t>(w.bytes.size());
         ++sequence_;
     }
-    U64 size() const { return static_cast<U64>(valid_size_); }
+    U64 size() const override { return static_cast<U64>(valid_size_); }
+    U64 file_bytes() const override { return size(); }
 };
+
+#ifdef WTE_WITH_SQLITE
+#include "wte_sqlite.inc"
+#endif
+std::unique_ptr<JournalPort> make_journal(Root root,bool reopen,JournalKind kind) {
+    if(kind==JournalKind::Binary) return std::make_unique<BinaryJournal>(std::move(root),reopen);
+#ifdef WTE_WITH_SQLITE
+    return std::make_unique<SqliteJournal>(std::move(root),reopen);
+#else
+    throw std::runtime_error("SQLite research journal not compiled; provide explicit headers/library");
+#endif
+}

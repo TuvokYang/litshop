@@ -10,6 +10,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <limits.h>
 #include <map>
 #include <memory>
 #include <optional>
@@ -32,6 +33,9 @@
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
+#ifdef WTE_WITH_SQLITE
+#include <sqlite3.h>
+#endif
 
 namespace wte {
 using U64 = std::uint64_t;
@@ -167,6 +171,23 @@ public:
         auto p = parent(name);
         return Root(Fd(checked(::openat(p.dir.get(), p.name.c_str(),
             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), "reopen fixture directory")));
+    }
+    std::string fixture_sqlite_path() const {
+        // SQLite's unix NOFOLLOW VFS rejects procfs magic links. Resolve
+        // only our existing pinned private fixture directory, then verify
+        // directory identity and use its fixed internal filename. This is
+        // not a production FD-relative SQLite VFS or adversarial race proof.
+        auto proc="/proc/self/fd/"+std::to_string(fd_.get());
+        std::array<char,PATH_MAX> path{};
+        auto count=::readlink(proc.c_str(),path.data(),path.size());
+        require(count>0&&static_cast<std::size_t>(count)<path.size(),"resolve fixture directory");
+        auto resolved=std::string(path.data(),static_cast<std::size_t>(count));
+        require(resolved.front()=='/',"fixture directory path not absolute");
+        struct stat st{};checked(::lstat(resolved.c_str(),&st),"verify sqlite fixture path");
+        auto pinned=stat_fd(fd_);
+        require(S_ISDIR(st.st_mode)&&st.st_dev==pinned.st_dev&&st.st_ino==pinned.st_ino
+            &&st.st_uid==::geteuid()&&(st.st_mode&0077)==0,"sqlite fixture identity changed");
+        return resolved+"/journal.sqlite3";
     }
     std::pair<dev_t, ino_t> identity() const {
         auto s = stat_fd(fd_);
@@ -610,7 +631,7 @@ class Engine {
     std::vector<Event> events_;
     U64 generation_ = 0, next_view_ = 0, next_operation_ = 0, next_stage_ = 0;
     bool recovery_required_ = false;
-    std::unique_ptr<Journal> journal_;
+    std::unique_ptr<JournalPort> journal_;
     std::optional<Publication> prepared_;
     Fault fault_ = Fault::None;
     const Root& stage_root() const { return journal_ ? journal_->storage() : live_; }
@@ -933,10 +954,11 @@ class Engine {
     }
 public:
     Engine(Root live, Root views, Root versions, Copier& copier, const std::vector<Path>& initial,
-            std::optional<Root> durable_root=std::nullopt, bool reopen_journal=false)
+            std::optional<Root> durable_root=std::nullopt, bool reopen_journal=false,
+            JournalKind journal_kind=JournalKind::Binary)
         : live_(std::move(live)), views_(std::move(views)),
           versions_(std::move(versions), copier), copy_(copier) {
-        if(durable_root) journal_=std::make_unique<Journal>(std::move(*durable_root),reopen_journal);
+        if(durable_root) journal_=make_journal(std::move(*durable_root),reopen_journal,journal_kind);
         if(reopen_journal) {
             require(journal_ && initial.empty(),"restart must use durable recorded initial state");
             replay();return;
@@ -948,13 +970,18 @@ public:
         }
         write_init();
     }
-    void fixture_fault(Fault f) { require(journal_!=nullptr,"fault requires durable journal");fault_=f; }
+    void fixture_fault(Fault f) {
+        require(journal_!=nullptr,"fault requires durable journal");
+        if(f==Fault::BeforeSqliteCommit) journal_->fixture_abort_next_append();
+        else fault_=f;
+    }
     bool needs_recovery() const { return recovery_required_; }
     bool recover_pending() {
         require(journal_ && prepared_ && recovery_required_,"no durable pending publication");
         return finish_prepared(); // explicit host recovery, no producer or user command
     }
     U64 journal_bytes() const { return journal_ ? journal_->size() : 0; }
+    U64 journal_file_bytes() const { return journal_ ? journal_->file_bytes() : 0; }
     const Root& live() const { return live_; }
     U64 generation() const { return generation_; }
     U64 version_count() const { return versions_.count(); }
@@ -1131,7 +1158,7 @@ public:
 
 namespace {
 using namespace wte;
-void crash_recovery_case(Fault point, std::string_view corruption) {
+void crash_recovery_case(Fault point, std::string_view corruption,JournalKind kind) {
     Fixture fixture;
     auto root=fixture.get();
     auto live=root.child("live");
@@ -1150,7 +1177,7 @@ void crash_recovery_case(Fault point, std::string_view corruption) {
         try {
             Copier copy(true);
             Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
-                {"a.txt","b.txt","c.txt","d.txt"},root.reopen_child("journal-storage"));
+                {"a.txt","b.txt","c.txt","d.txt"},root.reopen_child("journal-storage"),false,kind);
             // The only producer invocation. This ordinary generated product
             // witnesses that recovery and Undo/Redo do not invoke it again.
             write_new(engine.live(),"producer-count.txt","one invocation");
@@ -1170,7 +1197,7 @@ void crash_recovery_case(Fault point, std::string_view corruption) {
     int status{};
     while(::waitpid(child,&status,0)<0) { if(errno!=EINTR) sysfail("waitpid"); }
     require(WIFEXITED(status) && WEXITSTATUS(status)==77,"fault injection did not terminate at designated boundary");
-    if(point==Fault::AfterPrepare) {
+    if(point==Fault::AfterPrepare || point==Fault::BeforeSqliteCommit) {
         require(stamp(*live.open("a.txt")).ino==expected_a_inode && read_text(live,"a.txt")=="before-a"
             && read_text(live,"b.txt")=="before-b","prepare mutated live bytes");
     }
@@ -1192,20 +1219,33 @@ void crash_recovery_case(Fault point, std::string_view corruption) {
     }
     if(corruption=="torn_log" || corruption=="bad_crc") {
         auto store=root.reopen_child("journal-storage");
-        auto f=store.open("journal",true);require(f.has_value(),"fault journal missing");
-        if(corruption=="torn_log") {
-            require(::lseek(f->get(),0,SEEK_END)>=0,"seek journal tail");
-            write_all(*f,"x",1);
+        if(kind==JournalKind::Binary) {
+            auto f=store.open("journal",true);require(f.has_value(),"fault journal missing");
+            if(corruption=="torn_log") {
+                require(::lseek(f->get(),0,SEEK_END)>=0,"seek journal tail");
+                write_all(*f,"x",1);
+            } else {
+                char value{};require(read_at(*f,&value,1,24)==1,"read CRC test byte");
+                value^=1;require(::pwrite(f->get(),&value,1,24)==1,"mutate CRC test byte");
+            }
+            checked(::fsync(f->get()),"sync fixture journal damage");
         } else {
-            char value{};require(read_at(*f,&value,1,24)==1,"read CRC test byte");
-            value^=1;require(::pwrite(f->get(),&value,1,24)==1,"mutate CRC test byte");
+#ifdef WTE_WITH_SQLITE
+            // Structurally valid DB with a missing/corrupted application
+            // frame, not a fake claim of physically torn SQLite pages.
+            Db sabotage(store);
+            sabotage.exec("PRAGMA synchronous=FULL");
+            if(corruption=="torn_log") sabotage.exec("DELETE FROM frames WHERE seq=(SELECT max(seq) FROM frames)");
+            else sabotage.exec("UPDATE frames SET payload=zeroblob(length(payload)) WHERE seq=1");
+#else
+            throw std::runtime_error("SQLite unavailable");
+#endif
         }
-        checked(::fsync(f->get()),"sync fixture journal damage");
     }
     Copier copy(true);
     auto reopen=[&] {
         return Engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
-                      {},root.reopen_child("journal-storage"),true);
+                      {},root.reopen_child("journal-storage"),true,kind);
     };
     if(corruption=="torn_log" || corruption=="bad_crc") {
         bool refused=false;
@@ -1216,6 +1256,17 @@ void crash_recovery_case(Fault point, std::string_view corruption) {
     }
     {
         auto engine=reopen();
+        if(point==Fault::BeforeSqliteCommit) {
+            require(engine.generation()==0&&!engine.needs_recovery()
+                && read_text(live,"a.txt")=="before-a"&&read_text(live,"b.txt")=="before-b",
+                "uncommitted sqlite frame appeared durable");
+            auto view=engine.begin(Intent::Typed);view.replace("d.txt","new independent operation");
+            require(engine.commit(engine.seal(view),"executor-after-abort").has_value()&&engine.generation()==1
+                &&read_text(live,"a.txt")=="before-a"&&read_text(live,"d.txt")=="new independent operation",
+                "fresh action after abandoned sqlite intent failed");
+            std::cout<<"PASS SQLite uncommitted WAL transaction discarded, no original producer replay\n";
+            return;
+        }
         if(corruption!="") {
             require(engine.needs_recovery() && engine.generation()==0,"conflicted transaction incorrectly committed");
             require(!engine.recover_pending() && engine.needs_recovery() && engine.generation()==0,
@@ -1251,13 +1302,13 @@ void crash_recovery_case(Fault point, std::string_view corruption) {
             && read_text(live,"a.txt")=="after-a" && !live.open("b.txt") && !live.open("c.txt")
             && read_text(live,"d.txt")=="before-c" && read_text(live,"producer-count.txt")=="one invocation",
             "durable redo differed or touched ordinary product");
-        std::cout<<"PASS recovery fault="<<static_cast<int>(point)
+        std::cout<<"PASS recovery backend="<<(kind==JournalKind::Sqlite?"sqlite":"binary")<<" fault="<<static_cast<int>(point)
                  <<" generation="<<engine.generation()<<" events="<<engine.events().size()
-                 <<" journal_bytes="<<engine.journal_bytes()
+                 <<" journal_bytes="<<engine.journal_bytes()<<" journal_file_bytes="<<engine.journal_file_bytes()
                  <<" reopened_versions="<<engine.version_count()<<'\n';
     }
 }
-void reversal_crash_case(bool redo) {
+void reversal_crash_case(bool redo,JournalKind kind) {
     Fixture fixture;auto root=fixture.get();auto live=root.child("live");
     static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
     static_cast<void>(root.child("journal-storage"));
@@ -1267,7 +1318,7 @@ void reversal_crash_case(bool redo) {
         try {
             Copier copy(true);
             Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
-                {"a.txt","b.txt"},root.reopen_child("journal-storage"));
+                {"a.txt","b.txt"},root.reopen_child("journal-storage"),false,kind);
             auto v=engine.begin(Intent::Typed);v.replace("a.txt","after-a");v.erase("b.txt");
             require(engine.commit(engine.seal(v),"executor").value_or(0)==1,"original commit");
             if(redo) require(engine.undo(1,"owner"),"initial undo");
@@ -1281,7 +1332,7 @@ void reversal_crash_case(bool redo) {
     require(WIFEXITED(status)&&WEXITSTATUS(status)==77,"reversal fault missed");
     Copier copy(true);
     Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
-                  {},root.reopen_child("journal-storage"),true);
+                  {},root.reopen_child("journal-storage"),true,kind);
     require(engine.needs_recovery()&&engine.recover_pending()&&engine.events().back().reversal_of==1,
             "reversal intent did not recover");
     require(redo?(read_text(live,"a.txt")=="after-a"&&!live.open("b.txt"))
@@ -1298,20 +1349,92 @@ void reversal_crash_case(bool redo) {
     std::cout<<"PASS recovery crash_during_"<<(redo?"redo":"undo")
              <<": original link retained, new operation after restart\n";
 }
-void run_recovery() {
-    crash_recovery_case(Fault::AfterPrepare,"");
-    crash_recovery_case(Fault::AfterFirstPublish,"");
-    crash_recovery_case(Fault::AfterSecondPublish,"");
-    crash_recovery_case(Fault::AfterAllPublish,"");
-    crash_recovery_case(Fault::AfterCommit,"");
-    crash_recovery_case(Fault::AfterFirstPublish,"competing_before");
-    crash_recovery_case(Fault::AfterFirstPublish,"missing_delete");
-    crash_recovery_case(Fault::AfterFirstPublish,"competing_after");
-    crash_recovery_case(Fault::AfterFirstPublish,"torn_log");
-    crash_recovery_case(Fault::AfterFirstPublish,"bad_crc");
-    reversal_crash_case(false);
-    reversal_crash_case(true);
+void conversation_only_reopen_case(JournalKind kind) {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
+    static_cast<void>(root.child("journal-storage"));
+    write_new(live,"a.txt","unchanged");
+    Copier copy(true);
+    {
+        Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),
+            copy,{"a.txt"},root.reopen_child("journal-storage"),false,kind);
+        auto v=engine.begin(Intent::ExecNet);v.create("ordinary.txt","ordinary");
+        require(!engine.commit(engine.seal(v),"output-only")&&engine.generation()==0
+            &&engine.version_count()==1,"output-only incorrectly generated version");
+        engine.ordinary_output(v,"ordinary.txt");
+    }
+    {
+        Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),
+            copy,{},root.reopen_child("journal-storage"),true,kind);
+        require(engine.generation()==0&&engine.version_count()==1&&engine.events().size()==1
+            &&engine.events().front().state=="conversation_only"&&engine.events().front().operation==1
+            &&read_text(live,"ordinary.txt")=="ordinary","conversation-only event not durable");
+        auto v=engine.begin(Intent::Typed);v.replace("a.txt","next real action");
+        require(engine.commit(engine.seal(v),"executor").value_or(0)==2&&engine.generation()==1
+            &&engine.version_count()==2,"next operation after non-generating event");
+    }
+    std::cout<<"PASS durable conversation-only event, no filesystem version or generation; next ID=2\n";
 }
+void run_recovery(JournalKind kind=JournalKind::Binary) {
+    auto start=std::chrono::steady_clock::now();
+    crash_recovery_case(Fault::AfterPrepare,"",kind);
+    crash_recovery_case(Fault::AfterFirstPublish,"",kind);
+    crash_recovery_case(Fault::AfterSecondPublish,"",kind);
+    crash_recovery_case(Fault::AfterAllPublish,"",kind);
+    crash_recovery_case(Fault::AfterCommit,"",kind);
+    crash_recovery_case(Fault::AfterFirstPublish,"competing_before",kind);
+    crash_recovery_case(Fault::AfterFirstPublish,"missing_delete",kind);
+    crash_recovery_case(Fault::AfterFirstPublish,"competing_after",kind);
+    crash_recovery_case(Fault::AfterFirstPublish,"torn_log",kind);
+    crash_recovery_case(Fault::AfterFirstPublish,"bad_crc",kind);
+    reversal_crash_case(false,kind);
+    reversal_crash_case(true,kind);
+    auto took=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+    std::cout<<"12 shared recovery cases backend="<<(kind==JournalKind::Sqlite?"sqlite":"binary")
+             <<" elapsed_ms="<<took<<'\n';
+    conversation_only_reopen_case(kind);
+}
+#ifdef WTE_WITH_SQLITE
+void sqlite_read_concurrency_case() {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
+    static_cast<void>(root.child("journal-storage"));
+    write_new(live,"a.txt","before-a");
+    Copier copy(true);
+    Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),
+        copy,{"a.txt"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+    auto store=root.reopen_child("journal-storage");
+    Db reader(store,true);
+    reader.exec("BEGIN");auto before=read_sql_state(reader);
+    require(before.seq==1 && before.generation==0 && before.pending==0,"reader baseline");
+    bool writer_refused=false;
+    try {
+        Engine duplicate(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),
+            copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+    }catch(const std::exception&){writer_refused=true;}
+    require(writer_refused,"duplicate host FS publisher admitted");
+    auto view=engine.begin(Intent::Typed);view.replace("a.txt","after-a");
+    require(engine.commit(engine.seal(view),"executor")==1,"WAL writer blocked by read snapshot");
+    require(read_sql_state(reader)==before,"WAL reader snapshot changed");
+    reader.exec("COMMIT");
+    auto current=read_sql_state(reader);
+    require(current.seq==3&&current.generation==1&&!current.pending,"reader didn't observe committed state");
+    require(reader.scalar("SELECT count(*) FROM frames")==3&&reader.scalar("SELECT count(*) FROM versions")==2,
+            "indexed SQL rows missing");
+    // Test-only noncooperating writer bypassing lock changes database CAS
+    // seed. Engine must reject intent before first live rename.
+    auto v=engine.begin(Intent::Typed);v.replace("a.txt","must not publish");
+    auto pending=engine.seal(v);
+    Db competitor(store);
+    competitor.exec("UPDATE journal_state SET generation=generation+1 WHERE id=1");
+    bool blocked=false;
+    try{static_cast<void>(engine.commit(std::move(pending),"stale"));}
+    catch(const std::exception&){blocked=true;}
+    require(blocked&&engine.needs_recovery()&&read_text(live,"a.txt")=="after-a",
+            "sqlite generation CAS did not fence publication");
+    std::cout<<"PASS SQLite WAL snapshot overlapping writer, exclusive host lease, indexed version rows, stale CAS blocked\n";
+}
+#endif
 void run(bool force_copy, bool small=false) {
     auto started = std::chrono::steady_clock::now();
     Fixture fixture;
@@ -1572,6 +1695,16 @@ int main(int argc, char** argv) {
     try {
         // No path, process, script or network arguments are accepted. Only a
         // deterministic test mode for the copy fallback can be selected.
+        if(argc==2 && std::string_view(argv[1])=="--recovery-sqlite") {
+#ifdef WTE_WITH_SQLITE
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';
+            run_recovery(JournalKind::Sqlite);
+            crash_recovery_case(Fault::BeforeSqliteCommit,"",JournalKind::Sqlite);
+            sqlite_read_concurrency_case();return 0;
+#else
+            std::cerr<<"SQLite journal not compiled; supply explicit headers and library\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--recovery-only") {
             run_recovery();return 0;
         }
@@ -1579,7 +1712,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;
