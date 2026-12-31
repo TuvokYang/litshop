@@ -9763,6 +9763,8 @@
   "study.chat.move": { "full": "Associate conversation", "compact": "Associate" },
   "study.chat.move-detail": { "full": "Associate “{chat}” with “{project}”? No tool access is granted and the original record stays unchanged.", "compact": "Associate" },
   "study.agent.purpose": { "full": "Capability and scope", "compact": "Scope" },
+  "study.agent.routing": { "full": "Role profiles", "compact": "Role profiles" },
+  "study.agent.routing.manual": { "full": "Manual", "compact": "Manual" },
   "study.agent.preferred": { "full": "Preferred for this role", "compact": "Preferred" },
   "study.task.delegate": { "full": "Delegate child task", "compact": "Delegate" },
   "study.agent.role": {

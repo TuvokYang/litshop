@@ -635,7 +635,7 @@ impl StudyTodoLease {
             else{anyhow::bail!("Invalid delegation")};
         let selected=candidates.iter().find(|b|b.binding_id==binding_id && b.binding_revision==binding_revision && b.profile_id==profile_id && b.profile_revision==profile_revision)
             .context("Candidate is not in the reviewed role pool")?;
-        let exact=||litshop_plugins::agent_profiles::AgentRegistry::load(registry_path).is_ok_and(|r|crate::study_project::delegation_candidates(&self.snapshot,&r).contains(selected));
+        let exact=||litshop_plugins::agent_profiles::AgentRegistry::load(registry_path).is_ok_and(|r|self.project.role_routing().is_ok_and(|routes|routes.candidates(&self.snapshot,&r).contains(selected)));
         ensure!(exact(),"Delegation target changed");
         let mut spec=to_spec(spec);spec.parent_id=Some(task.into());
         self.edit(expected_schedule,TodoEdit::Delegate{spec,parent_run:run.into(),agent:crate::study_scheduler::TaskAgentChoice{

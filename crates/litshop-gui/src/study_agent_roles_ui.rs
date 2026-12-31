@@ -734,3 +734,5 @@ mod eligibility_tests{
         assert!(!retained_profile(&registry,Some(StudyAgentRole::Coordinator),&coordinator));
     }
 }
+
+#[path="study_board_role_dialog.rs"] mod board_role_dialog;

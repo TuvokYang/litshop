@@ -5,7 +5,7 @@
 //! Current scope deliberately supports native ACP only (or plain direct
 //! answer). No filesystem, shell, MCP, network, or implicit child launch.
 use super::*;
-use crate::study_project::{StudyAgentBinding,StudyAgentRole,delegation_candidates};
+use crate::study_project::{StudyAgentBinding,StudyAgentRole};
 use litshop_plugins::{
     acp::{AcpNativeTools,AcpSessionSetup,NativeInvocation,OwnedTurnGuard,native_research_denied},
     acp_sessions::{SessionManager,SessionPhase,SessionStatus},
@@ -103,9 +103,18 @@ impl MainSessionReview{
         crate::tool_registry::ToolCatalog::for_surface(crate::tool_registry::ToolSurface::MainCoordinator)?.inspect_registration(crate::tool_registry::ToolOwner::MainCoordinator,&names,&defs)
     }
     /// No file read or network permission follows from this local preview.
+    pub fn prepare_default(store:&StudyStore,project:&StudyProject,snapshot:&ProjectSnapshot,registry_path:&Path,selection:MainWorkflowSelection)->Result<Self>{
+        let routes=project.role_routing()?;
+        let id=routes.selected(snapshot,StudyAgentRole::Coordinator).context("No available default Coordinator profile")?.id.clone();
+        let review=Self::prepare(store,project,snapshot,registry_path,&id,selection)?;
+        ensure!(project.role_routing()?.revision==routes.revision,"Coordinator settings changed; review again");
+        Ok(review)
+    }
     pub fn prepare(store:&StudyStore,project:&StudyProject,snapshot:&ProjectSnapshot,registry_path:&Path,binding_id:&str,selection:MainWorkflowSelection)->Result<Self>{
         let registry=AgentRegistry::load(registry_path)?;
-        let binding=snapshot.agent_bindings.iter().find(|r|r.id==binding_id&&!r.retired&&r.role==StudyAgentRole::Coordinator).context("Coordinator binding unavailable")?.clone();
+        let routes=project.role_routing()?;
+        let binding=routes.find(snapshot,binding_id);
+        let binding=binding.filter(|r|r.role==StudyAgentRole::Coordinator).context("Coordinator binding unavailable")?.clone();
         let profile=registry.profiles.iter().find(|p|p.id==binding.profile_id&&p.enabled&&binding.role.allows_profile(p)).context("Exact Coordinator profile unavailable")?.clone();
         ensure!(profile.cwd.is_none(),"Coordinator uses isolated provider working directory");
         if selection.enabled(){
@@ -240,15 +249,17 @@ impl MainCoordinatorSession{
         if matches!(&req.operation,Operation::Read){
             let snap=store.snapshot()?;
             let tasks=snap.tasks.iter().take(32).map(|t|json!({"id":t.id,"title":t.title,"status":t.status,"revision":t.revision})).collect::<Vec<_>>();
-            let roles=delegation_candidates(&self.snapshot,&registry);
+            let roles=self.project.role_routing()?.candidates(&self.snapshot,&registry);
             return Ok(json!({"main_revision":main.revision,"schedule_revision":snap.revision,"title":main.title.as_ref().map(|t|&t.value),"summary":main.summary.as_ref().map(|t|&t.value),
                 "items":main.checklist.values().collect::<Vec<_>>(),"tasks":tasks,"task_count":snap.tasks.len(),"candidates":roles,"data_is_untrusted":true}))
         }
+        let routes=self.project.role_routing()?;
         let mut profiles=vec![self.profile.clone()];
         let mut candidate=None;
         if let Operation::Delegate(TodoInvocation::Delegate{expected_schedule,binding_id,binding_revision,profile_id,profile_revision,..})=&req.operation{
             if store.snapshot()?.revision!=*expected_schedule{return Err(native_research_denied())}
-            let b=self.snapshot.agent_bindings.iter().find(|b|b.id==*binding_id&&b.revision==*binding_revision&&!b.retired&&b.profile_id==*profile_id&&matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Verifier|StudyAgentRole::Reviewer|StudyAgentRole::Writer)).ok_or_else(native_research_denied)?;
+            if !routes.candidates(&self.snapshot,&registry).iter().any(|c|c.binding_id==*binding_id && c.binding_revision==*binding_revision && c.profile_id==*profile_id && c.profile_revision==*profile_revision){return Err(native_research_denied())}
+            let b=routes.find(&self.snapshot,binding_id).filter(|b|b.revision==*binding_revision&&!b.retired&&b.profile_id==*profile_id&&matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Verifier|StudyAgentRole::Reviewer|StudyAgentRole::Writer)).ok_or_else(native_research_denied)?;
             let p=registry.profiles.iter().find(|p|p.id==*profile_id&&p.revision==*profile_revision&&p.enabled&&b.role.allows_profile(p)).ok_or_else(native_research_denied)?;
             profiles.push(p.clone());candidate=Some((b,p));
         }
@@ -264,7 +275,7 @@ impl MainCoordinatorSession{
                 Operation::Delegate(TodoInvocation::Delegate{spec,..})=>{
                     let (b,p)=candidate.context("Missing exact child candidate")?;
                     if spec.parent_id.is_some(){return Err(native_research_denied())}
-                    let child=store.delegate_main_task(&self.project,&self.snapshot,main.revision,source(),TaskSpec{title:spec.title.clone(),prompt:spec.prompt.clone(),dependencies:spec.dependencies.clone(),parent_id:None},b,p,&guard)?;
+                    let child=store.delegate_main_task(&self.project,&self.snapshot,main.revision,source(),TaskSpec{title:spec.title.clone(),prompt:spec.prompt.clone(),dependencies:spec.dependencies.clone(),parent_id:None},b,p,&||guard()&&self.project.role_routing().is_ok_and(|now|now.revision==routes.revision))?;
                     json!({"task_id":child,"status":"pending","dispatched":false})
                 },
                 _=>return Err(native_research_denied()),
@@ -307,6 +318,12 @@ for line in sys.stdin:
     v=json.loads(line);m=v.get('method');p=v.get('params',{});i=v.get('id')
     if m=='initialize':
         r={'protocolVersion':1,'agentCapabilities':{'sessionCapabilities':{'systemPrompt':{}},'_meta':{ext:{'version':1}}},'authMethods':[]}
+    elif len(sys.argv)>1 and m=='session/new':
+        assert p.get('mcpServers',[])==[]
+        r={'sessionId':session}
+    elif len(sys.argv)>1 and m=='session/prompt':
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':session,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':sys.argv[1]}}}})
+        r={'stopReason':'end_turn'}
     elif m=='session/new':
         assert os.path.isabs(p['cwd'])
         assert not os.listdir(p['cwd']),p['cwd']
@@ -342,6 +359,11 @@ for line in sys.stdin:
             review=delegate('reviewer','delegate4','Review analysis',[serial['task_id']],verify['schedule_revision'])
             writer=delegate('writer','delegate5','Synthesize report',[verify['task_id'],review['task_id']],review['schedule_revision'])
             reply='Child pending independent review'
+        elif prompt=='Delegate again':
+            a=call(t,'listnew','read_coordinator_progress',{})
+            c=next(c for c in a['candidates'] if c['role']=='executor')
+            call(t,'dnew','delegate_study_task',{'expected_schedule_revision':a['schedule_revision'],'title':'New route','prompt':'Check new assignment','dependencies':[],'binding_id':c['binding_id'],'binding_revision':c['binding_revision'],'profile_id':c['profile_id'],'profile_revision':c['profile_revision']})
+            reply='New child pending'
         else: raise ValueError('unexpected prompt')
         emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':session,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':reply}}}})
         r={'stopReason':'end_turn'}
@@ -377,8 +399,12 @@ for line in sys.stdin:
         profile.args=vec![script.to_str().unwrap().into()];
         profile.timeout_seconds=10;profile.research_access=ResearchAccess::ReadWrite;profile.research_transport=ResearchTransport::Native;
         profile.research_tools=Some(BTreeSet::from([todo_wire::DELEGATE.to_owned()]));
-        let child_profiles=[StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Reviewer,StudyAgentRole::Writer].into_iter().map(|role|
+        let mut child_profiles=[StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Reviewer,StudyAgentRole::Writer].into_iter().map(|role|
             Ok((role,AgentProfile::new(format!("Controlled {role:?} (never launched)"),python.clone())?))).collect::<Result<Vec<_>>>()?;
+        if fixture.is_none(){
+            child_profiles[0].1.name="Original executor".into();
+            child_profiles[0].1.args=vec![script.to_str().unwrap().into(),"original peer".into()];
+        }
         let config=base.join("registry.json");let mut registry=AgentRegistry::load(&config)?;
         registry.insert(profile.clone())?;for (_,child) in &child_profiles{registry.insert(child.clone())?;}registry.save(&config)?;
         let p=project.snapshot()?;let p=project.declare_agent(p.generation,StudyAgentRole::Coordinator,"Coordinator",&profile.id,&profile.name)?;
@@ -418,13 +444,71 @@ for line in sys.stdin:
         let v=crate::research_progress_service::ResearchProgressView::open_reviewed_archive(&project,&p.id,p.generation,None,&||true)?;
         let h=v.header(&||true)?;let projected=v.coordinator(&h.scope,&||true)?.unwrap();
         assert_eq!(projected.conversation_id,id);assert_eq!(projected.checklist.len(),1);assert_eq!(projected.delegations.len(),5);
+        // Exercise the actual native actor while its project-level defaults
+        // change. Existing five pending assignments remain pinned. The exact
+        // same session and epoch delegate to a newly selected executor.
+        if fixture.is_none(){
+            let old_epoch=actor.status(&sessions).unwrap().session_epoch;
+            let mut next=AgentProfile::new("Alternate executor".into(),python.clone())?;
+            next.args=vec![script.to_str().unwrap().into(),"alternate peer".into()];
+            let mut next_main=profile.clone();next_main.id=AgentProfile::new_id();next_main.name="Alternate coordinator".into();
+            registry.insert(next.clone())?;registry.insert(next_main.clone())?;registry.save(&config)?;
+            let changed=project.save_role_routing(&p,0,&[(StudyAgentRole::Executor,Some(next.clone())),(StudyAgentRole::Coordinator,Some(next_main.clone()))],&config)?;
+            assert_eq!(project.snapshot()?,p);assert!(actor.current());
+            assert!(project.save_role_routing(&p,0,&[],&config).is_err());
+            assert_eq!(project.role_routing()?.revision,changed.revision);
+            let new_turn=actor.send(&sessions,"Delegate again".into(),true)?;
+            until(&mut actor,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready && v.completed_turn==Some(new_turn)))?;
+            assert_eq!(actor.status(&sessions).unwrap().session_epoch,old_epoch);
+            assert_eq!(actor.profile.id,profile.id);
+            let updated=store.snapshot()?;assert_eq!(updated.tasks.len(),6);
+            for old in &snap.tasks {assert_eq!(updated.tasks.iter().find(|t|t.id==old.id).unwrap().assigned_agent,old.assigned_agent);}
+            let new_child=updated.tasks.iter().find(|t|t.title=="New route").unwrap().assigned_agent.as_ref().unwrap();
+            assert_eq!(new_child.profile_id,next.id);
+            let saved=changed.find(&p,&new_child.binding.as_ref().unwrap().0).unwrap();
+            assert!(project.is_agent_binding_current(&p.id,p.generation,saved));
+            let mut forged=saved.clone();forged.name="Unreviewed".into();assert!(!project.is_agent_binding_current(&p.id,p.generation,&forged));
+        }
         actor.close(&sessions)?;until(&mut actor,&mut store,&mut sessions,|a,_|a.finished())?;
+        if fixture.is_none(){
+            let new_main=MainSessionReview::prepare_default(&store,&project,&p,&config,selection)?;
+            assert_ne!(new_main.profile().id,profile.id);
+            let mut switched=MainCoordinatorSession::start(&mut store,&mut sessions,new_main,true)?;
+            until(&mut switched,&mut store,&mut sessions,|a,_|a.actor.is_some())?;
+            let q=switched.send(&sessions,"Direct question".into(),true)?;
+            until(&mut switched,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready&&v.completed_turn==Some(q)))?;
+            assert_eq!(sessions.last_turn(switched.id()).unwrap().result.text,"Direct answer without child");
+            switched.close(&sessions)?;until(&mut switched,&mut store,&mut sessions,|a,_|a.finished())?;
+        }
         assert!(sessions.status(&id).is_none());
         assert_eq!(store.coordinator_progress()?.unwrap().phase,CoordinatorPhase::Closed);
         assert!(v.coordinator(&h.scope,&||true).is_err());
         drop(store);let store=StudyStore::open(&root)?;
         assert_eq!(store.coordinator_progress()?.unwrap().conversation_id,id);
         assert_eq!(store.coordinator_progress()?.unwrap().phase,CoordinatorPhase::Closed);
+        if fixture.is_none(){
+            // Run the pre-edit queued child as well as the post-edit child.
+            // Both independently approved attempts open real subprocesses;
+            // different replies prove which profile each actually ran.
+            let mut runner=crate::study_runner::StudyRunner::new(store,2)?;
+            let routes=project.role_routing()?;
+            let targets=runner.snapshot()?.tasks.into_iter().filter(|t|matches!(t.title.as_str(),"Extract evidence"|"New route")).collect::<Vec<_>>();
+            assert_eq!(targets.len(),2);
+            for task in &targets{
+                let a=task.assigned_agent.as_ref().unwrap();
+                let b=routes.find(&p,&a.binding.as_ref().unwrap().0).unwrap();
+                let profile=registry.profiles.iter().find(|e|e.id==a.profile_id&&e.revision==a.profile_revision).unwrap();
+                let reviewed=runner.review(&task.id,profile.review()?)?.with_agent_role(project.clone(),b.clone(),config.clone())?;
+                runner.approve(reviewed,true)?;
+            }
+            let deadline=Instant::now()+Duration::from_secs(25);
+            while runner.active_count()>0{runner.poll()?;ensure!(Instant::now()<deadline,"Executor timeout");thread::sleep(Duration::from_millis(5));}
+            for t in runner.snapshot()?.tasks.into_iter().filter(|t|targets.iter().any(|v|v.id==t.id)){
+                assert_eq!(t.status,TaskStatus::Succeeded,"{:?}",t.last_output);
+                assert_eq!(t.last_output.as_deref(),Some(if t.title=="New route"{"alternate peer"}else{"original peer"}));
+            }
+            return Ok(())
+        }
         if fixture.is_some(){
             // Only after actual native peer, durable readback, and reap pass:
             // marker authorizes isolated read-only preview, not tool execution.

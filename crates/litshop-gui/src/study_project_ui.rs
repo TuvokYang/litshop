@@ -1396,9 +1396,11 @@ impl AgentWindow {
                                         },
                                     )),
                             )
-                            .child(label_action(enabled,"study-agent-roles","agent","study.agent.title").on_click(cx.listener(move|this,_,window,cx|{
-                                if enabled {let r=this.open_study_agents(window,cx);this.report(r,cx);}
-                            })))
+                             .child({let root=project.root.clone();let id=snapshot.id.clone();
+                                label_action(enabled,"study-agent-roles","settings","study.agent.routing").on_click(cx.listener(move|this,_,window,cx|{
+                                    if enabled {let r=this.open_board_role_routing(&root,&id,window,cx);this.report(r,cx);}
+                                }))
+                            })
                             .child({let root=project.root.clone();let name=snapshot.name.clone();
                                 label_action(enabled,"study-task-board","check","study.task.board").on_click(cx.listener(move |this,_,window,cx| {
                                     if enabled {this.open_scheduler_board(root.clone(),name.clone(),generation,window,cx);}

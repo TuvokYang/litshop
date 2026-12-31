@@ -189,6 +189,8 @@ struct Conversation{
     profile_id:Option<String>,
     profile_revision:Option<u64>,
     profile_name:Option<String>,
+    // Frozen at explicit draft creation; a preference is never a launch receipt.
+    suggested_coordinator:Option<(String,u64)>,
     test_only:bool,
     composer:Entity<InputState>,
     source:Entity<InputState>,
@@ -275,7 +277,7 @@ impl Conversation{
         let subscriptions=[&composer,&source_input].map(|input|cx.subscribe(input,|_,_,event,cx|{
             if matches!(event,gpui_component::input::InputEvent::Change|gpui_component::input::InputEvent::Focus|gpui_component::input::InputEvent::Blur){cx.notify();}
         }));
-        Self{id,profile_id:None,profile_revision:None,profile_name:None,test_only:false,composer,
+        Self{id,profile_id:None,profile_revision:None,profile_name:None,suggested_coordinator:None,test_only:false,composer,
             source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),prompt_draft:Default::default(),voice:Default::default(),messages:vec![],scroll:ChatScroll::default(),local_history:None,catalog_readonly:false,response:String::new(),
             status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,workspace_auto:None,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session(),xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
@@ -666,7 +668,14 @@ impl AgentWindow{
     }
     fn new_conversation(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let owner=self.project_ui.current_binding().context(i18n::text("study.choose"))?;
-        self.new_conversation_in(Some(owner),window,cx)
+        use litshop_research::study_project::{StudyProject,StudyAgentRole};
+        let project=StudyProject::open(&owner.root,&self.library_root)?;
+        let snapshot=project.snapshot()?;
+        anyhow::ensure!(snapshot.id==owner.id&&snapshot.generation==owner.generation,i18n::text("study.stale"));
+        let choice=project.role_routing()?.new_assignment(&snapshot,&self.registry,StudyAgentRole::Coordinator)?;
+        self.new_conversation_in(Some(owner),window,cx)?;
+        self.conversations.get_mut(&self.active).context("Conversation missing")?.suggested_coordinator=choice.map(|p|(p.profile_id,p.profile_revision));
+        Ok(())
     }
     fn new_conversation_in(&mut self,owner:Option<project_review::ProjectBinding>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         // Consume the nonpersistent window placeholder, including source material
@@ -1642,9 +1651,12 @@ impl AgentWindow{
         let composer_focused=c.composer.read(cx).focus_handle(cx).is_focused(window)||c.source.read(cx).focus_handle(cx).is_focused(window);
         let compact_composer=session_controls::composer_is_compact(f32::from(viewport.width)-self.research_dock_width(f32::from(viewport.width)).unwrap_or(0.),self.embedded,self.floating,self.sidebar_collapsed);
         let weak=cx.weak_entity();
-        let picker=agent_picker_choices(&self.registry);
+        let suggested=c.suggested_coordinator.as_ref().and_then(|(id,revision)|self.registry.profiles.iter().find(|p| &p.id==id&&p.revision==*revision&&litshop_research::study_project::StudyAgentRole::Coordinator.allows_profile(p)));
+        let mut picker=agent_picker_choices(&self.registry);
+        if let Some(p)=suggested{picker.sort_by_key(|v|!matches!(v,AgentPickerChoice::Profile{id,..} if id==&p.id));}
+        let suggested_id=suggested.map(|p|p.id.clone());
         let picker_chat=c.id.clone();
-        let profile_title=c.profile_name.clone().unwrap_or_else(||"Agent".to_owned());
+        let profile_title=c.profile_name.clone().or_else(||suggested.map(|p|p.name.clone())).unwrap_or_else(||"Agent".to_owned());
         let owner_current=self.writable_chat(c)&&same_project(c.owner_project.as_ref(),self.project_ui.current_binding().as_ref());
         let can_queue=owner_current&&c.busy&&c.connected&&c.turn.is_some()&&c.local_history.is_none();
         let editable=owner_current&&(!c.busy||can_queue)&&c.local_history.is_none()&&!c.prompt_draft.busy&&c.voice.state()==agent_voice_ui::VoiceState::Idle;
@@ -1714,7 +1726,7 @@ impl AgentWindow{
                         }));
                     }
                     let weak=weak.clone();let chat=picker_chat.clone();
-                    menu=menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{
+                    menu=menu.item(PopupMenuItem::new(name).checked(suggested_id.as_ref()==Some(&id)).on_click(move|_,_,cx|{
                         let _=weak.update(cx,|this,cx|{if this.active==chat{let r=this.review_profile(&id);this.report(r,cx);}});
                     }));
                 }

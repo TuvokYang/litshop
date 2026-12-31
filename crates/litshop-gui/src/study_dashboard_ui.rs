@@ -353,7 +353,15 @@ fn speed_color(tps:Option<f64>)->u32{
 }
 pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,bindings:&[litshop_research::study_project::StudyAgentBinding],work_cache:&WorkCache,work_owner:&WorkOwner,selected:Option<&str>,enabled:bool,cx:&mut Context<AgentWindow>)->Div{
     let mut shell=div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col()
-        .children(data.map(|d|{let(done,total)=d.progress();div().flex().justify_end().items_center().gap_1().p_2().child(ring(done,total)).child(muted(format!("{done}/{total}")))}));
+        .child({
+            let root=root.to_owned();let id=project_id.to_owned();
+            div().flex().flex_shrink_0().justify_end().items_center().gap_1().p_2()
+                .children(data.map(|d|{let(done,total)=d.progress();div().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}")))}))
+                .child(ds::chat_action("board-role-settings","settings",i18n::action("study.agent.routing"),enabled)
+                    .on_click(cx.listener(move|this,_,window,cx|{
+                        if enabled {let result=this.open_board_role_routing(&root,&id,window,cx);this.report(result,cx);}
+                    })))
+        });
     let Some(data)=data else{return shell.child(div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint")));};
     let card_heights=data.schedule.tasks.iter().map(|task|{
         let has_todo=data.todos.iter().any(|item|item.task_id==task.id&&matches!(item.status,TodoStatus::Running|TodoStatus::Pending));

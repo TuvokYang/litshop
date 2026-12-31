@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+#[path="study_role_routing.rs"] mod role_routing;
+pub use role_routing::StudyRoleRouting;
 
 const STATE_FILE: &str = "study.json";
 const LOCK_FILE: &str = ".study.lock";
@@ -216,7 +218,10 @@ pub struct RoleCandidate {
     pub role:StudyAgentRole, pub name:String, pub purpose:String, pub preferred:bool,
 }
 pub fn delegation_candidates(snapshot:&StudySnapshot,registry:&litshop_plugins::agent_profiles::AgentRegistry)->Vec<RoleCandidate> {
-    let mut members=snapshot.agent_bindings.iter().filter(|b|!b.retired && matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier|StudyAgentRole::Writer))
+    candidates_from_bindings(snapshot.agent_bindings.iter(),registry)
+}
+fn candidates_from_bindings<'a>(bindings:impl Iterator<Item=&'a StudyAgentBinding>,registry:&litshop_plugins::agent_profiles::AgentRegistry)->Vec<RoleCandidate>{
+    let mut members=bindings.filter(|b|!b.retired && matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier|StudyAgentRole::Writer))
         .filter_map(|b|registry.profiles.iter().find(|p|p.id==b.profile_id && b.role.allows_profile(p))
             .map(|p|RoleCandidate{binding_id:b.id.clone(),binding_revision:b.revision,profile_id:p.id.clone(),profile_revision:p.revision,
                 role:b.role,name:b.name.clone(),purpose:b.purpose.clone(),preferred:b.preferred})).collect::<Vec<_>>();
@@ -1052,7 +1057,7 @@ impl StudyProject {
     /// Local run guard; fail closed immediately on busy storage, deleted or
     /// altered role, or any mismatch of the exact reviewed project generation.
     pub fn is_agent_binding_current(&self,project_id:&str,generation:u64,binding:&StudyAgentBinding)->bool{
-        !binding.retired&&self.try_snapshot().is_ok_and(|s|s.id==project_id&&s.generation==generation&&s.agent_bindings.iter().any(|b|b==binding&&!b.retired))
+        !binding.retired&&self.try_snapshot().is_ok_and(|s|s.id==project_id&&s.generation==generation&&(s.agent_bindings.iter().any(|b|b==binding&&!b.retired)||self.role_routing().is_ok_and(|r|r.find(&s,&binding.id)==Some(binding))))
     }
 
     /// Legacy project without named declarations may use an explicitly
@@ -1571,6 +1576,52 @@ mod tests {
         assert!(project.try_snapshot().is_err(),"writer must exclude guard");
         drop(exclusive);
         assert_eq!(project.try_snapshot()?,expected);
+        Ok(())
+    }
+    #[test]
+    fn project_role_defaults_survive_reopen_and_only_assign_future_tasks()->Result<()>{
+        use crate::study_scheduler::{StudyStore,TaskSpec};
+        use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry};
+        let(td,lib,base)=setup()?;let project=StudyProject::create(&base,&lib,"Roles","")?;
+        let snapshot=project.snapshot()?;assert!(snapshot.agent_bindings.is_empty());
+        let path=td.path().join("registry.json");let mut registry=AgentRegistry::load(&path)?;
+        let one=AgentProfile::new("First".into(),lib.join("peer"))?;
+        let two=AgentProfile::new("Second".into(),lib.join("peer"))?;
+        registry.insert(one.clone())?;registry.insert(two.clone())?;registry.save(&path)?;
+        let root=project.root().join("schedule");fs::create_dir(&root)?;let mut store=StudyStore::create(&root,"Roles","Test")?;
+        let spec=|n:&str|TaskSpec{title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
+        let legacy=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("Legacy"))?;
+        let changes=StudyAgentRole::SELECTABLE.map(|r|(r,Some(one.clone())));
+        let r=project.save_role_routing(&snapshot,0,&changes,&path)?;
+        let original=r.selected(&snapshot,StudyAgentRole::Executor).unwrap();
+        let old=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("Before"))?;
+        let r2=project.save_role_routing(&snapshot,r.revision,&[(StudyAgentRole::Executor,Some(two.clone()))],&path)?;
+        let new=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("After"))?;
+        assert!(project.is_agent_binding_current(&snapshot.id,snapshot.generation,original));
+        drop(store);let store=StudyStore::open(&root)?;let tasks=store.snapshot()?.tasks;
+        assert!(tasks.iter().find(|t|t.id==legacy).unwrap().assigned_agent.is_none());
+        let previous=tasks.iter().find(|t|t.id==old).unwrap().assigned_agent.as_ref().unwrap();
+        assert_eq!(previous.profile_id,one.id);assert_eq!(previous.binding.as_ref().unwrap().0,original.id);
+        assert_eq!(tasks.iter().find(|t|t.id==new).unwrap().assigned_agent.as_ref().unwrap().profile_id,two.id);
+        let fresh=StudyProject::open(project.root(),&lib)?;assert_eq!(fresh.snapshot()?,snapshot);
+        let read=fresh.role_routing()?;assert_eq!(read.revision,r2.revision);
+        assert!(StudyAgentRole::SELECTABLE.into_iter().all(|role|read.new_assignment(&snapshot,&registry,role).unwrap().is_some()));
+        let mut unavailable=registry.clone();unavailable.profiles.retain(|p|p.id!=two.id);
+        assert!(read.new_assignment(&snapshot,&unavailable,StudyAgentRole::Executor).is_err());
+        assert!(!read.candidates(&snapshot,&unavailable).iter().any(|p|p.role==StudyAgentRole::Executor));
+        assert!(project.save_role_routing(&snapshot,r.revision,&[],&path).is_err());
+        let mut next_revision=r2.revision;
+        let start=std::sync::Barrier::new(2);
+        std::thread::scope(|scope|->Result<()>{
+            let reader=scope.spawn(|| {start.wait();for _ in 0..120{
+                assert!(project.is_agent_binding_current(&snapshot.id,snapshot.generation,original));
+            }});
+            start.wait();for n in 0..12{
+                let p=if n%2==0{&one}else{&two};
+                next_revision=project.save_role_routing(&snapshot,next_revision,&[(StudyAgentRole::Executor,Some(p.clone()))],&path)?.revision;
+            }
+            reader.join().unwrap();Ok(())
+        })?;
         Ok(())
     }
     #[test]
