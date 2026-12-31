@@ -39,12 +39,9 @@ try{
 
   const rect=await evaluate("document.querySelector('.composer-shell').getBoundingClientRect().y");
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
-  await wait("!!document.querySelector('.progress-overlay .progress-table')");
-  const overlay=await evaluate("({y:document.querySelector('.composer-shell').getBoundingClientRect().y,rows:document.querySelectorAll('.progress-table tbody tr').length})");
-  const readCells=()=>evaluate("(()=>{const row=document.querySelector('.progress-table tbody tr'),cells=[...row.querySelectorAll('td.active-time')];return cells.map(c=>({display:getComputedStyle(c).display,margin:getComputedStyle(c).marginLeft,minWidth:getComputedStyle(c).minWidth,top:c.getBoundingClientRect().top,rowTop:row.getBoundingClientRect().top,left:c.getBoundingClientRect().left}))})()");
-  const checkCells=cells=>{assert.ok(cells.length>1);assert.ok(cells.every((c,i)=>c.display==='table-cell'&&c.margin==='0px'&&c.minWidth==='0px'&&Math.abs(c.top-c.rowTop)<1&&(!i||c.left>cells[i-1].left)),JSON.stringify(cells))};
-  const checkGrid=async()=>{const grid=await evaluate("(()=>{const heads=[...document.querySelectorAll('.progress-table thead th')],cells=[...document.querySelectorAll('.progress-table tbody tr:first-child td')];return {width:document.documentElement.clientWidth,scrollWidth:document.documentElement.scrollWidth,columns:heads.map((h,i)=>{const c=cells[i],hr=h.getBoundingClientRect(),cr=c.getBoundingClientRect();return {head:getComputedStyle(h).textAlign,body:getComputedStyle(c).textAlign,center:Math.abs(hr.left+hr.width/2-cr.left-cr.width/2)}})}})()");assert.ok(grid.scrollWidth<=grid.width&&grid.columns[0].head==='left'&&grid.columns[0].body==='left'&&grid.columns.slice(1).every(c=>c.head==='center'&&c.body==='center'&&c.center<1),JSON.stringify(grid))};
-  checkCells(await readCells());await checkGrid();
+  await wait("!!document.querySelector('.progress-overlay [role=list]')");
+  const overlay=await evaluate("(()=>{const panel=document.querySelector('.progress-overlay'),rows=[...panel.querySelectorAll('[role=listitem]')],head=rows[0].querySelector('.todo-record-head').getBoundingClientRect(),times=rows[0].querySelector('.todo-time').getBoundingClientRect();return {y:document.querySelector('.composer-shell').getBoundingClientRect().y,rows:rows.length,timesBelow:times.top>=head.bottom-1,text:panel.innerText,overflow:panel.scrollWidth-panel.clientWidth}})()");
+  assert.ok(overlay.timesBelow && overlay.overflow<=1 && overlay.text.includes('轮次 2') && overlay.text.includes('工具 4') && overlay.text.includes('已替换为核验过的版本'),JSON.stringify(overlay));
   assert.ok(Math.abs(overlay.y-rect)<1&&overlay.rows===5,JSON.stringify(overlay));await capture('progress.png');
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
   await evaluate("(()=>{const i=document.querySelector('textarea');i.value='受控验收输入';i.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[aria-label=发送]').click()})()");
@@ -63,10 +60,14 @@ try{
   // Actual production class, explicit synthetic host injection in this test only.
   const readonlySnapshot={projectId:'test-project',taskId:'test-project',revision:1,taskTitle:'研究',status:'pending',todos:[{id:'todo-a',title:'核对方法',status:'invalidated',invalidatedMs:2000,effectiveWork:{coverage:'partial',measuredMs:1000,observedIntervals:1,clockEpochs:1,agentTimeUnknown:true}}],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'project',projectTitle:'研究',taskCounts:{done:1,total:2},todoCounts:{done:1,total:4},transcriptAvailable:false,canSelectTask:true,tasks:[{id:'x',title:'子任务',status:'interrupted',todoCounts:{done:1,total:2}}]}};
   assert.equal(await evaluate(`(async()=>{const {ResearchView}=await import('./research-view.js');const root=document.getElementById('workspace');window.testIntents=[];const v=new ResearchView(root,{send:i=>window.testIntents.push(i)});return v.applyHostMessage({version:1,type:'research.snapshot',snapshot:${JSON.stringify(readonlySnapshot)}})})()`),true);
-  checkCells(await readCells());await checkGrid();
-  const read=await evaluate("({content:document.querySelector('.recorded-progress').textContent,composer:!!document.querySelector('.composer-shell'),messages:document.querySelectorAll('.message').length})");
+  // Read-only opens on Work with a disabled composer. History is under Activity;
+  // opening it must not send an agent command or reveal writable controls.
   assert.equal(await evaluate("document.querySelectorAll('.artifact-receipt-row button').length"),0);
-  assert.ok(read.content.includes('进度表')&&read.content.includes('历时')&&read.content.includes('工作时间')&&read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
+  assert.equal(await evaluate("document.querySelector('.composer textarea')?.readOnly"),true);
+  await evaluate("[...document.querySelectorAll('[role=tab]')].find(t=>t.textContent==='活动').click()");
+  await wait("!!document.querySelector('.recorded-progress')");
+  const read=await evaluate("({content:document.querySelector('.recorded-progress').innerText,messages:document.querySelectorAll('.message').length})");
+  assert.ok(read.content.includes('中断') && read.content.includes('失效') && read.content.includes('核对方法') && read.content.includes('（部分）') && !read.messages,JSON.stringify(read));
   await evaluate("document.querySelector('.projection-task-tree button').click()");assert.equal(await evaluate("window.testIntents[0].command.taskId"),'x');await capture('readonly-progress.png');
 
   await call('Page.navigate',{url:base+'/library-preview.html'});await wait("document.querySelectorAll('.lit-row').length===3");
@@ -97,6 +98,8 @@ try{
   // Static fixture has no backend API; this deliberately checks that actual
   // browser default fetch sends an HTTP request and gets a non-success HTTP
   // classification, not Chromium's Illegal invocation before network.
+  // The gallery previously selected its narrow (480px) fixture. Measure the desktop rail at the desktop viewport.
+  await call('Emulation.setDeviceMetricsOverride',{width:1140,height:780,deviceScaleFactor:1,mobile:false});
   await call('Page.navigate',{url:base+'/browser.html'});await wait("!!document.querySelector('.browser-nav-item')");
   const rail=await evaluate("({header:document.querySelector('.browser-header').getBoundingClientRect().height,rail:document.querySelector('.browser-nav').getBoundingClientRect().width,button:document.querySelector('.browser-nav-item').getBoundingClientRect().width,height:document.querySelector('.browser-nav-item').getBoundingClientRect().height,glyph:document.querySelector('.browser-nav-item img').getBoundingClientRect().width,caption:document.querySelector('.browser-nav-item').textContent})");
   assert.deepEqual(rail,{header:34,rail:64,button:56,height:52,glyph:20,caption:''});
