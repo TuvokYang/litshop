@@ -59,6 +59,18 @@ fn encode(value: &Value, remaining: &mut usize) -> Result<Vec<u8>> {
     *remaining -= dest.0.len(); dest.0.push(b'\n'); Ok(dest.0)
 }
 
+/// Validate an immutable executable package's dependency declaration at
+/// compilation as well as invocation. This checks only the fixed protocol
+/// contract; it neither establishes that the host sandbox is available nor
+/// supplies the actor-specific reviewed lease required by Broker::start.
+pub fn validate_manifest_dependencies(manifest: &[String]) -> Result<()> {
+    ensure!(manifest.len() <= MAX_CALLS as usize, "invalid PTC dependency declaration");
+    let unique:BTreeSet<_>=manifest.iter().map(String::as_str).collect();
+    ensure!(unique.len()==manifest.len() && unique.iter().all(|name|READS.contains(name)),
+        "invalid PTC dependency declaration");
+    Ok(())
+}
+
 /// Wire-level allowlist is an additional ceiling, not authentication.
 /// 'leased' must be the current host's reviewed tool names, not a claim
 /// made in the manifest. Invocation must still enter the guarded dispatcher.
@@ -71,10 +83,10 @@ pub struct Broker {
 }
 impl Broker {
     pub fn start(manifest: &[String], leased: &[String], input: &Value, now: Instant) -> Result<(Self,Vec<u8>)> {
-        ensure!(input.is_object() && manifest.len() <= MAX_CALLS as usize, "invalid PTC request");
+        ensure!(input.is_object(), "invalid PTC request");
+        validate_manifest_dependencies(manifest)?;
         let allowed:BTreeSet<_> = manifest.iter().cloned().collect();
-        ensure!(allowed.len() == manifest.len()
-            && allowed.iter().all(|n| READS.contains(&n.as_str()) && leased.contains(n)), "PTC dependency unavailable");
+        ensure!(allowed.iter().all(|n| leased.contains(n)), "PTC dependency unavailable");
         let mut remaining = TOTAL_BYTES;
         // Serialize by reference; never clone an unbounded input to build the envelope.
         let mut w = Limited(Vec::new(), FRAME_BYTES);
@@ -221,6 +233,26 @@ mod tests {
         }
         let name="get_item".to_string();
         assert!(Broker::start(&[name],&[],&json!({}),Instant::now()).is_err());
+    }
+    #[test]
+    fn declaration_and_broker_contract_are_identical_but_lease_still_required(){
+        let allowed:Vec<_>=READS.iter().take(MAX_CALLS as usize).map(|n|n.to_string()).collect();
+        assert!(validate_manifest_dependencies(&allowed).is_ok());
+        assert!(Broker::start(&allowed,&allowed,&json!({}),Instant::now()).is_ok());
+        assert!(Broker::start(&allowed,&allowed[..allowed.len()-1],&json!({}),Instant::now()).is_err());
+        for invalid in [
+            vec!["write_workspace_file".into()],
+            vec!["unknown_tool".into()],
+            vec!["ptc_nested".into()],
+            vec!["get_item".into(),"get_item".into()],
+            READS.iter().take(MAX_CALLS as usize+1).map(|n|n.to_string()).collect(),
+        ]{
+            assert!(validate_manifest_dependencies(&invalid).is_err());
+            // Even an incorrect broad host list cannot turn an invalid
+            // declaration into an allowed worker call.
+            assert!(Broker::start(&invalid,&invalid,&json!({}),Instant::now()).is_err());
+        }
+        assert!(Broker::start(&[],&[],&json!({}),Instant::now()).is_ok());
     }
     #[test]
     fn cancellation_expiry_and_bounds_checked_before_release(){
