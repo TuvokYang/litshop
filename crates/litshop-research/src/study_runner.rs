@@ -67,6 +67,13 @@ fn scheduled_operation_writes(name:&str)->Option<bool>{
     }
 }
 
+fn role_allows_catalog(role:Option<StudyAgentRole>,definitions:&[Value])->Result<()>{
+    if let Some(role)=role{
+        ensure!(definitions.iter().all(|d|d["name"].as_str().is_some_and(|name|role.allows_scheduled_tool(name))),
+            "Requested tool is not available to this research role");
+    }
+    Ok(())
+}
 fn profile_allows_catalog(launch:&AgentLaunchReview, definitions:&[Value]) -> Result<()> {
     ensure!(!definitions.is_empty() && definitions.len() <= 64 &&
         serde_json::to_vec(definitions)?.len() <= 128*1024, "Empty or oversized reviewed native tools");
@@ -132,6 +139,7 @@ impl ActiveGrant {
     fn stop(&self) { self.gate.store(false,Ordering::Release); }
     fn revoke(&self)->Result<()> { self.stop(); self.lease.revoke() }
     fn setup(&self, xml_prompt:Option<String>, native_prompt:Option<String>, role:Option<ReviewedStudyRole>, executor:Option<ReviewedExecutor>, task:String, run:String)->Result<AcpSessionSetup>{
+        role_allows_catalog(role.as_ref().map(|r|r.binding.role),self.lease.tool_definitions())?;
         if let Some(prompt)=xml_prompt{
             ensure!(self.lease.tool_names().iter().all(|n|scheduled_xml_tool(n))&&self.lease.lifecycle().is_some(),"Scheduled XML catalogue not reviewed");
             let live=self.lease.clone();let gate=self.gate.clone();
@@ -148,7 +156,8 @@ impl ActiveGrant {
             // provider itself checks the exact project generation.
             let guard=||call_gate.load(Ordering::Acquire)&&turn_guard()
                 &&role.as_ref().is_none_or(ReviewedStudyRole::profile_current)
-                &&executor.as_ref().is_none_or(ReviewedExecutor::profile_current);
+                &&executor.as_ref().is_none_or(ReviewedExecutor::profile_current)
+                &&role.as_ref().is_none_or(|r|r.binding.role.allows_scheduled_tool(name));
             ensure!(guard(),"Scheduled native tool authority revoked");
             let result=if name==litshop_plugins::todo_wire::DELEGATE {
                 let r=role.as_ref().filter(|r|r.binding.role==StudyAgentRole::Coordinator).context("Only a reviewed coordinator can delegate")?;
@@ -222,7 +231,7 @@ pub(crate) fn subagent_directory(pool:&crate::study_project::RoleCandidatePool, 
         let xml=scheduled_xml(profile);
         let names=profile.tool_ceiling().into_iter().filter(|n|
             scheduled_operation_writes(n).is_some_and(|writes|profile.allows_research(writes,xml,false))
-            &&(!xml||scheduled_xml_tool(n))&&(n!=litshop_plugins::todo_wire::DELEGATE||candidate.role==StudyAgentRole::Coordinator)
+            &&(!xml||scheduled_xml_tool(n))&&candidate.role.allows_scheduled_tool(n)&&(n!=litshop_plugins::todo_wire::DELEGATE||candidate.role==StudyAgentRole::Coordinator)
         ).collect::<Vec<_>>();
         row["tools"]=serde_json::to_value(names)?;
     }
@@ -232,9 +241,10 @@ fn role_instruction(binding:&StudyAgentBinding)->String{
     let instruction=match binding.role{
         StudyAgentRole::Coordinator=>"Coordinate the assigned research plan, dependencies and evidence.",
         StudyAgentRole::Executor=>"Carry out the assigned research task with reproducible methods and report evidence and limitations.",
-        StudyAgentRole::Verifier=>"Independently reproduce experiments and verify citations, claims, methods and results. Record evidence, discrepancies and unchecked assumptions.",
+        StudyAgentRole::Verifier=>"Independently verify literature authenticity, DOI/source identity and citation fitness against the original passage; determine whether it really supports each stated claim. Distinguish verified, unconfirmed, incorrect and insufficient evidence without inventing citations or DOIs. Independently reproduce experiments and verify methods, metrics and results where actual inputs and execution are available. Record evidence, discrepancies and unchecked claims.",
         StudyAgentRole::Writer=>"Draft research reports, papers and deliverables from verified evidence and actual study results. Cite sources, distinguish findings from interpretation and disclose limitations. Keep findings distinct from recommendations.",
         StudyAgentRole::Reviewer=>"Critically review assumptions, evidence quality, methods and limitations; distinguish verified evidence from interpretation.",
+        StudyAgentRole::Researcher=>"Organize and compare reviewed literature, formulate testable hypotheses, and design experimental or analytical plans with exact sources and expected checks. Do not directly execute programs or experiments; hand execution to the appropriate role and label proposed runs unrun.",
         StudyAgentRole::Custom=>"Perform the owner-defined research role and the assigned task.",
     };
     format!("\n\nOwner-assigned study role: {:?}. {instruction}",binding.role)
@@ -243,6 +253,7 @@ fn reviewed_workspace_role(role:Option<&ReviewedStudyRole>,executor:Option<&Revi
     role.map(|r|r.binding.role).or_else(||executor.map(|_|StudyAgentRole::Executor))
 }
 fn scheduled_directory(defs:&[Value],role:Option<&ReviewedStudyRole>,executor:Option<&ReviewedExecutor>)->Result<String>{
+    role_allows_catalog(reviewed_workspace_role(role,executor),defs)?;
     let mut text=tool_directory(defs)?;
     if let Some(role)=reviewed_workspace_role(role,executor){
         crate::role_workspace_guidance::append(&mut text,role);
@@ -310,6 +321,9 @@ impl StudyAttemptReview {
     /// An actual application owner secure-input callback may be included in
     /// the exact scheduled lifecycle review. This does not grant execution.
     pub fn with_execution_secret_request(mut self)->Result<Self>{
+        ensure!(reviewed_workspace_role(self.role.as_ref(),self.executor.as_ref()).is_none_or(
+            |role|role.allows_scheduled_tool(litshop_plugins::execution_secret_wire::TOOL)),
+            "Execution secret requests are not available to this research role");
         let control=self.lifecycle.as_mut().context("Reviewed lifecycle required")?;
         ensure!(!control.definitions.iter().any(|d|d["name"]==litshop_plugins::execution_secret_wire::TOOL),"Secret request already reviewed");
         control.definitions.push(litshop_plugins::execution_secret_wire::definition());
@@ -357,6 +371,7 @@ impl StudyAttemptReview {
     pub fn agent_role(&self)->Option<&StudyAgentBinding>{self.role.as_ref().map(|r|&r.binding)}
     pub fn with_agent_role(mut self,project:StudyProject,binding:StudyAgentBinding,registry_path:PathBuf)->Result<Self>{
         ensure!(self.role.is_none()&&self.executor.is_none()&&!binding.retired&&binding.profile_id==self.launch.profile().id&&binding.role.allows_profile(self.launch.profile()),"Invalid study Agent role binding");
+        if let Some(research)=&self.research {role_allows_catalog(Some(binding.role),&research.definitions)?;}
         let snapshot=project.snapshot()?;
         ensure!(project.role_routing()?.find(&snapshot,&binding.id)==Some(&binding),"Study Agent role changed; review again");
         let candidates=if binding.role==StudyAgentRole::Coordinator {
@@ -390,6 +405,7 @@ impl StudyAttemptReview {
         ensure!(self.research.is_none() && project_root.is_absolute() &&
             !project_id.is_empty() && project_generation>0,"Invalid scheduled project binding");
         profile_allows_catalog(&self.launch,&definitions)?;
+        role_allows_catalog(reviewed_workspace_role(self.role.as_ref(),self.executor.as_ref()),&definitions)?;
         ensure!(owner_scope.is_object() && owner_scope.get("library_scope").is_some() &&
             owner_scope.get("workspace_scope").is_some(),"Exact local scope disclosure required");
         let names=definitions.iter().map(|d|d["name"].clone()).collect::<Vec<_>>();
@@ -1021,6 +1037,7 @@ impl StudyRunner {
         }
         ensure!(review.lifecycle.is_some()==factory.is_some(),"Lifecycle requires exact reviewed factory");
         if let Some(control)=&review.lifecycle{
+            role_allows_catalog(reviewed_workspace_role(review.role.as_ref(),review.executor.as_ref()),&control.definitions)?;
             let snapshot=control.project.snapshot()?;
             ensure!(snapshot.id==control.project_id&&snapshot.generation==control.generation&&s.store.root().parent()==Some(control.project.root()),"Lifecycle project changed");
             let now=s.store.dashboard()?.todos.into_iter().filter(|t|t.task_id==task.id&&t.status!=crate::study_scheduler::TodoStatus::Invalidated).collect::<Vec<_>>();
@@ -1031,6 +1048,7 @@ impl StudyRunner {
             (None,None)=>{},
             (Some(binding),Some(grant))=>{
                 profile_allows_catalog(&review.launch,&binding.definitions)?;
+                role_allows_catalog(reviewed_workspace_role(review.role.as_ref(),review.executor.as_ref()),&binding.definitions)?;
                 ensure!(s.store.root().parent()==Some(binding.project_root.as_path())&&s.store.root().file_name().is_some_and(|name|name=="schedule")&&grant.project_root()==Some(binding.project_root.as_path())&&grant.project_binding()==Some((binding.project_id.as_str(),binding.project_generation)),"Research grant does not match exact scheduled project");
                 ensure!(grant.tool_definitions()==binding.definitions.as_slice()&&grant.literature_scope_details().unwrap_or(Value::Null)==binding.owner_scope["library_scope"]&&grant.workspace_scope_details().unwrap_or(Value::Null)==binding.owner_scope["workspace_scope"]&&grant.todo_scope_details().unwrap_or(Value::Null)==binding.owner_scope["todo_scope"]&&grant.authorized()&&grant.lifecycle().is_none(),"Reviewed research definitions, scope or project changed");
             }
@@ -1531,7 +1549,7 @@ mod tests {
         // This fixture must never spawn: every attempted mismatched
         // launch is rejected before any durable claim.
         let mut profile=executable_fixture(tmp.path(),b"#!/bin/sh\nexit 93\n");
-        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:true,writer:false,reviewer:false,translator:false,assistant:false};
+        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:true,writer:false,reviewer:false,translator:false,assistant:false,researcher:false};
         let registry_path=tmp.path().join("profiles.json");
         let mut registry=AgentRegistry::default();registry.insert(profile).unwrap();registry.save(&registry_path).unwrap();
         let profile=AgentRegistry::load(&registry_path).unwrap().profiles[0].clone();
@@ -2043,7 +2061,7 @@ reply(r,{"stopReason":"end_turn"})
 mod actual_child_runtime {
     use super::*;
     use crate::{study_scheduler::{MainCoordinatorSession,MainSessionReview,MainWorkflowSelection,StudyTodoEdit,TodoStatus},study_project::StudyAgentRole};
-    use litshop_plugins::{agent_profiles::{AgentProfile,AgentRegistry,AgentRoles,ResearchAccess,ResearchTransport},lifecycle_wire::{self,OwnerAnswer},
+    use litshop_plugins::{agent_profiles::{AgentProfile,AgentRegistry,AgentRoles,ResearchAccess,ResearchTransport},lifecycle_wire::OwnerAnswer,
         turn_telemetry::{TurnTelemetryStore,TokenBasis,TurnOutcome},turn_transcript::TurnTranscriptStore};
     use crate::lifecycle_tools::QuestionReview;
     use serde_json::json;
@@ -2086,6 +2104,9 @@ for line in sys.stdin:
             assert 'numerical tolerances' in guidance and 'writing/main.tex' not in guidance
         elif role=='Reviewer':
             assert 'statistical validity' in guidance and 'writing/main.tex' not in guidance
+        elif role=='Researcher':
+            assert 'testable hypotheses' in guidance and 'research/plans/' in guidance and 'unrun' in guidance
+            assert 'pyproject.toml' not in guidance and 'writing/main.tex' not in guidance
         assert '/home/' not in guidance and 'profile_id' not in guidance and 'run_program' not in guidance
         r={'sessionId':session}
     elif m=='session/prompt':
@@ -2110,6 +2131,10 @@ for line in sys.stdin:
             assert prior=={'SYNTHETIC-RESULT-analyze'};stage='review';title='审查分析'
         elif role=='Writer':
             assert prior=={'SYNTHETIC-RESULT-verify','SYNTHETIC-RESULT-review'};stage='write';title='综合报告'
+        elif role=='Researcher':
+            assert not deps;stage='research';title='研究方案'
+            for tool in ('run_program','background_exec','request_execution_secret','run_subagent','delegate_study_task','ptc_fixture','call_reviewed_mcp_tool'):
+                call(t,'forbidden-'+tool,'load',{'name':tool},False)
         else:raise ValueError(role)
         assert 'Reviewed same-attempt descriptor' in text
         # Actual native tool calls. No invented token_usage from this non-model peer.
@@ -2201,7 +2226,7 @@ for line in sys.stdin:
     }
     fn exact_roles(role:StudyAgentRole)->AgentRoles{AgentRoles{
         coordinator:role==StudyAgentRole::Coordinator,executor:role==StudyAgentRole::Executor,
-        verifier:role==StudyAgentRole::Verifier,reviewer:role==StudyAgentRole::Reviewer,writer:role==StudyAgentRole::Writer,translator:false,assistant:false,
+        verifier:role==StudyAgentRole::Verifier,reviewer:role==StudyAgentRole::Reviewer,writer:role==StudyAgentRole::Writer,translator:false,assistant:false,researcher:role==StudyAgentRole::Researcher,
     }}
     struct Question{
         review:QuestionReview,answer:mpsc::SyncSender<Option<OwnerAnswer>>,
@@ -2290,6 +2315,79 @@ for line in sys.stdin:
             ensure!(Instant::now()<end,"Actual child wave deadline");
             thread::sleep(Duration::from_millis(5));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn actual_coordinator_delegates_two_independent_researchers_without_execution_tools()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let base=temp.path();let library=base.join("library");drop(litshop_core::Library::open(&library)?);
+        let project=StudyProject::create(&base.join("studies"),&library,"Parallel research plans","Synthetic local ACP")?;
+        let root=project.root().join("schedule");fs::create_dir(&root)?;
+        let mut store=StudyStore::create(&root,"Parallel researchers","Synthetic validation")?;
+        let main_script=base.join("coordinator.py");fs::write(&main_script,crate::study_scheduler::COORDINATOR_TEST_PEER)?;
+        let child_script=base.join("researcher.py");fs::write(&child_script,CHILD_PEER)?;
+        let python=PathBuf::from("/usr/bin/python3").canonicalize()?;
+        let registry_path=base.join("registry.json");let mut registry=AgentRegistry::load(&registry_path)?;
+        let mut main=AgentProfile::new("Synthetic Coordinator".into(),python.clone())?;
+        main.args=vec![main_script.to_str().context("Fixture path")?.into()];main.roles=exact_roles(StudyAgentRole::Coordinator);
+        main.research_access=ResearchAccess::ReadWrite;main.research_transport=ResearchTransport::Native;
+        main.research_tools=Some(BTreeSet::from([litshop_plugins::todo_wire::DELEGATE.into()]));main.timeout_seconds=15;
+        registry.insert(main.clone())?;
+        let mut p=project.snapshot()?;p=project.declare_agent(p.generation,StudyAgentRole::Coordinator,"Coordinator",&main.id,&main.name)?;
+        for n in 1..=2{
+            let mut profile=AgentProfile::new(format!("Synthetic researcher {n}"),python.clone())?;
+            profile.args=vec![child_script.to_str().context("Fixture path")?.into(),"Researcher".into(),"0".into()];
+            profile.roles=exact_roles(StudyAgentRole::Researcher);
+            profile.research_access=ResearchAccess::Off;profile.research_transport=ResearchTransport::Native;
+            profile.timeout_seconds=15;registry.insert(profile.clone())?;
+            p=project.declare_agent(p.generation,StudyAgentRole::Researcher,&format!("Researcher {n}"),&profile.id,&profile.name)?;
+        }
+        registry.save(&registry_path)?;
+        let main_binding=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
+        let selection=MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:false};
+        let review=MainSessionReview::prepare(&store,&project,&p,&registry_path,&main_binding.id,selection)?;
+        let mut sessions=SessionManager::new();let mut coordinator=MainCoordinatorSession::start(&mut store,&mut sessions,review,true)?;
+        wait_main(&mut coordinator,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready))?;
+        coordinator.poll(&mut store,&mut sessions)?;
+        assert!(MainSessionReview::prepare(&store,&project,&p,&registry_path,&main_binding.id,selection).is_err(),"Only one active main Coordinator");
+        let turn=coordinator.send(&sessions,"Organize researchers".into(),true)?;
+        wait_main(&mut coordinator,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.completed_turn==Some(turn)&&v.phase==SessionPhase::Ready))?;
+        let initial=store.snapshot()?;assert_eq!(initial.tasks.len(),2);
+        let mut distinct=BTreeSet::new();
+        for task in &initial.tasks{
+            assert!(task.dependencies.is_empty()&&task.status==TaskStatus::Pending&&task.active_run.is_none());
+            let assignment=task.assigned_agent.as_ref().context("Unassigned researcher")?;
+            let (binding_id,_)=assignment.binding.as_ref().context("Unbound researcher")?;
+            let binding=p.agent_bindings.iter().find(|b|&b.id==binding_id).context("Missing researcher")?;
+            assert_eq!(binding.role,StudyAgentRole::Researcher);assert!(distinct.insert(assignment.profile_id.clone()));
+            let current=store.snapshot()?;
+            store.add_todo(current.revision,&task.id,task.revision,None,"Verify actual local planning phase",&||true)?;
+        }
+        assert_eq!(store.coordinator_progress()?.unwrap().delegations.len(),2);
+        coordinator.close(&sessions)?;wait_main(&mut coordinator,&mut store,&mut sessions,|a,_|a.finished())?;
+        drop(coordinator);drop(sessions);
+        let mut runner=StudyRunner::new(store,2)?;
+        let (tx,rx)=mpsc::sync_channel(4);let mut runs=BTreeMap::new();let mut checked=BTreeSet::new();let mut peak=0;
+        // The exact reviewed researcher scope never enables the private
+        // execution-secret request, even if the owner otherwise approves a
+        // researcher task and has a working secret manager.
+        let task=&initial.tasks[0];let assignment=task.assigned_agent.as_ref().unwrap();
+        let binding=p.agent_bindings.iter().find(|b|Some(&b.id)==assignment.binding.as_ref().map(|(id,_)|id)).unwrap();
+        let profile=registry.profiles.iter().find(|p|p.id==assignment.profile_id).unwrap();
+        let checklist=runner.dashboard()?.todos.into_iter().filter(|i|i.task_id==task.id).collect();
+        let review=runner.review(&task.id,profile.review()?)?.with_agent_role(project.clone(),binding.clone(),registry_path.clone())?
+            .with_lifecycle(project.clone(),checklist)?;
+        assert!(review.with_execution_secret_request().is_err());
+        for task in &initial.tasks{
+            let run=approve_child(&mut runner,&project,&p,&registry_path,&task.id,&tx)?;
+            assert!(runs.insert(task.id.clone(),run).is_none());
+        }
+        wait_wave(&mut runner,&project,&p,&rx,&runs,&mut checked,&mut peak,2)?;
+        assert_eq!(peak,2,"Both real ACP researcher processes reached the concurrent owner review boundary");
+        assert_eq!(checked.len(),2);assert_eq!(runner.active_count(),0);
+        let final_tasks=runner.snapshot()?.tasks;
+        assert!(final_tasks.iter().all(|t|t.status==TaskStatus::Succeeded));
         Ok(())
     }
 

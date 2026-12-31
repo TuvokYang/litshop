@@ -40,7 +40,7 @@ import path from 'node:path';
 test('actual packaged shared production component is loaded; fixture and separate visual are absent',async()=>{
   const root=path.join(__dirname,'webview');
   const assets=await readdir(root);
-  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','gallery.css','icons','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js']);
+  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','gallery.css','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','research-board-events.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js']);
   const real=await readFile(path.join(root,'index.html'),'utf8');
   assert(!real.includes('preview.js'));
   const rendered=productionWebviewHtml(real,base);
@@ -118,8 +118,8 @@ const metaRunning=create(ResearchTaskProjectionSchema,{
 });
 const metaSnapshot=(row:typeof metaPending,selected=false)=>projectSnapshot(metaHeader,{rows:[row],total:1},{rows:[],total:0},selected?row:undefined);
 const metaMessage=(snapshot:ResearchSnapshot)=>({version:1,type:'research.snapshot',snapshot});
-test('exact role projection: pending assignment is not an actual attempt, five roles and uint64 preserved',()=>{
-  for(const [role,display] of [[ResearchRole.COORDINATOR,'coordinator'],[ResearchRole.EXECUTOR,'executor'],[ResearchRole.REVIEWER,'reviewer'],[ResearchRole.VERIFIER,'verifier'],[ResearchRole.WRITER,'writer']] as const){
+test('exact role projection: pending assignment is not an actual attempt, six roles and uint64 preserved',()=>{
+  for(const [role,display] of [[ResearchRole.COORDINATOR,'coordinator'],[ResearchRole.EXECUTOR,'executor'],[ResearchRole.REVIEWER,'reviewer'],[ResearchRole.VERIFIER,'verifier'],[ResearchRole.WRITER,'writer'],[ResearchRole.RESEARCHER,'researcher']] as const){
     const row=create(ResearchTaskProjectionSchema,{...metaPending,assignedRole:{...metaPending.assignedRole!,role}});
     const snapshot=metaSnapshot(row);
     const view=snapshot.progress!.tasks![0];
@@ -138,7 +138,9 @@ test('exact role projection: pending assignment is not an actual attempt, five r
     {...metaPending.assignedRole!,projectGeneration:metaGeneration-1n},
     {...metaPending.assignedRole!,bindingRevision:3n},
     {...metaPending.assignedRole!,profileRevision:2n},
-    {...metaPending.assignedRole!,role:ResearchRole.UNSPECIFIED}
+    {...metaPending.assignedRole!,role:ResearchRole.UNSPECIFIED},
+    {...metaPending.assignedRole!,role:ResearchRole.CUSTOM},
+    {...metaPending.assignedRole!,role:999 as ResearchRole}
   ]){
     assert.equal(metaSnapshot(create(ResearchTaskProjectionSchema,{...metaPending,assignedRole:a})).progress!.tasks![0].assignedRole,undefined);
   }

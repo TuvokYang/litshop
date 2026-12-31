@@ -148,3 +148,19 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .independent-chat-unavailable .composer{position:relative;min-height:100px;border:1px solid var(--line);border-radius:14px;background:var(--com-bg);margin:0}
 .independent-chat-unavailable textarea{opacity:.35;pointer-events:none}
 .independent-chat-connect{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:16px;text-align:center;padding:8px}
+
+/* Project history is inside the board, not another global task list. Preserve
+   the real graph and bounded event conveyor in one flex column. */
+.research-board-body{display:flex;flex:1;min-width:0;min-height:0;overflow:hidden}
+.research-board-canvas-area{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;overflow:hidden}
+.research-board-history{width:clamp(128px,23%,218px);flex:none;min-width:0;min-height:0;display:flex;flex-direction:column;padding:3px 6px 6px 8px;gap:4px;color:var(--ink);font-family:"Segoe UI","Microsoft YaHei UI",system-ui,"Noto Sans CJK SC",sans-serif}
+.research-board-history-heading{font-size:13px;font-weight:400;padding:4px 5px;min-height:24px;color:var(--muted);display:flex;align-items:center}
+.research-board-history-list{flex:1;min-height:0;overflow:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:3px}
+.research-board-history-row{display:flex;flex:none;flex-direction:column;gap:3px;align-items:stretch;min-width:0;padding:5px 6px;text-align:left;border-radius:5px;background:transparent}
+.research-board-history-title{display:flex;min-width:0;align-items:center;gap:5px;font-size:13px;font-weight:400}
+.research-board-history-name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.research-board-history-icon{width:15px;height:15px;flex:none;opacity:.85}
+:root[data-theme=dark] .research-board-history-icon{filter:invert(1)}
+.research-board-history-meta{display:flex;align-items:center;justify-content:space-between;gap:4px;min-width:0;font-size:11px;color:var(--muted);white-space:nowrap;line-height:14px}
+.research-board-history-state{font-size:11px;min-width:0;overflow:hidden;text-overflow:ellipsis}.research-board-history-state.completed{color:#39805b}.research-board-history-state.failed{color:var(--danger)}
+@media(max-width:560px){.research-board-history{width:104px;padding-inline:3px}.research-board-history-meta{flex-wrap:wrap;gap:1px}.research-board-history-row{padding-inline:3px}}

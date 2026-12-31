@@ -239,6 +239,10 @@ function validateProgressHeader(header:ResearchProgressHeader,project:ResearchSu
   // claim as permission to load or fabricate unsupported data.
   demand(!header.transcriptTextAvailable,'Unexpected transcript capability on read-only progress protocol');
 }
+// CUSTOM remains a recognized historical wire role, never a selectable
+// research role or Coordinator target. Reject absent/unknown numeric roles
+// whenever an explicit role receipt is present.
+const knownResearchRole=(r:ResearchRole)=>[ResearchRole.COORDINATOR,ResearchRole.EXECUTOR,ResearchRole.VERIFIER,ResearchRole.WRITER,ResearchRole.REVIEWER,ResearchRole.CUSTOM,ResearchRole.RESEARCHER].includes(r);
 function validateProgressPage(page:ResearchProgressPage,header:ResearchProgressHeader,scopeWire:Uint8Array,selection:ResearchProgressSelection,offset:number,limit:number){
   demand(page.scope&&exactBytes(scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.rows.case===selection.kind.case,'Research progress response scope or selection changed');
   const rows=page.rows.value?.rows;
@@ -250,6 +254,7 @@ function validateProgressPage(page:ResearchProgressPage,header:ResearchProgressH
       demand([ResearchTaskStatus.PENDING,ResearchTaskStatus.CLAIMED,ResearchTaskStatus.RUNNING,ResearchTaskStatus.SUCCEEDED,ResearchTaskStatus.FAILED,ResearchTaskStatus.CANCELLED,ResearchTaskStatus.INTERRUPTED,ResearchTaskStatus.INVALIDATED].includes(row.status),'Invalid task status');
       if(row.parentId!==undefined)demand(canonicalUuid(row.parentId),'Invalid task parent');
       if(row.activeRun!==undefined)demand(canonicalUuid(row.activeRun),'Invalid active attempt');
+      demand((!row.assignedRole||knownResearchRole(row.assignedRole.role))&&(!row.actualAttemptAgent?.role||knownResearchRole(row.actualAttemptAgent.role.role)),'Unknown research role');
     }
   }
   if(selection.kind.case==='todos'){
@@ -263,7 +268,7 @@ function validateProgressPage(page:ResearchProgressPage,header:ResearchProgressH
   if(selection.kind.case==='attempts'){
     const task=selection.kind.value.taskId;
     demand(page.total<=header.totalAttempts,'Attempt total differs from reviewed header');
-    for(const row of page.rows.case==='attempts'?page.rows.value.rows:[])demand(row.taskId===task&&canonicalUuid(row.attemptId)&&row.claimRevision>0n,'Invalid attempt projection');
+    for(const row of page.rows.case==='attempts'?page.rows.value.rows:[])demand(row.taskId===task&&canonicalUuid(row.attemptId)&&row.claimRevision>0n&&(!row.actualAgent?.role||knownResearchRole(row.actualAgent.role.role)),'Invalid attempt projection');
   }
   if(page.next){
     demand(page.next.viewId===header.scope!.viewId&&page.next.selection&&exactBytes(toBinary(ResearchProgressSelectionSchema,selection),toBinary(ResearchProgressSelectionSchema,page.next.selection))&&page.next.nextOffset===offset+rows.length&&page.next.nextOffset>offset&&page.next.nextOffset<page.total,'Invalid research progress cursor');
@@ -330,7 +335,7 @@ export class ApplicationClient {
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
       demand(!c.agentSettingsOwner&&!c.agentSettingsSession&&!c.agentRoleReview,'Owner settings unavailable on ordinary connection');
-      demand(!c.independentAgentRuntime&&!c.independentAgentSession,"Unexpected standalone ACP runtime");
+      demand(!c.independentAgentRuntime&&!c.independentAgentSession&&!c.nativeIndependentAgentOwner&&!c.nativeIndependentAgentSession&&!c.nativeIndependentAgentAuth,"Unexpected standalone ACP runtime");
       demand(c.independentChatRead===!!scope.independentChatRoot&&c.independentChatCreate===!!scope.independentChatWorkspaceBase&&(c.independentChatRead?canonicalUuid(c.independentChatSession):!c.independentChatSession),'Unexpected standalone catalog scope');
       demand(!c.inboundMcpOwner&&!c.inboundMcpSession,'Inbound MCP owner unavailable on ordinary connection');
       demand(!c.syntheticAgentRuntime&&!c.syntheticAgentSession,'Synthetic ACP acceptance unavailable on ordinary connection');
@@ -618,7 +623,7 @@ export class ApplicationClient {
       const profile=(v:string)=>/^[a-zA-Z0-9_-]{1,64}$/.test(v);
       const role=(r:ResearchRoleReceipt|undefined,coordinator:boolean)=>!!r&&r.projectId===held.scope.projectId&&r.projectGeneration>0n&&r.projectGeneration<=held.scope.projectGeneration
         &&canonicalUuid(r.bindingId)&&r.bindingRevision>0n&&r.name.trim().length>0&&Array.from(r.name).length<=128
-        &&(coordinator?r.role===ResearchRole.COORDINATOR:[ResearchRole.EXECUTOR,ResearchRole.VERIFIER,ResearchRole.REVIEWER,ResearchRole.WRITER].includes(r.role));
+        &&(coordinator?r.role===ResearchRole.COORDINATOR:[ResearchRole.EXECUTOR,ResearchRole.VERIFIER,ResearchRole.REVIEWER,ResearchRole.WRITER,ResearchRole.RESEARCHER].includes(r.role));
       const bounded=(v:string,max:number)=>v.length>0&&v.trim()===v&&Array.from(v).length<=max&&!/[\u0000-\u001f\u007f-\u009f]/u.test(v);
       const text=(r:CoordinatorRecordedText|undefined,max:number,revision:bigint)=>r===undefined||bounded(r.value,max)&&r.sequence>0n&&r.sequence<=revision&&r.committedMs>0n
         &&profile(r.sourceProfileId)&&r.sourceProfileRevision>0n&&role(r.sourceRole,true)&&r.sourceRole?.projectGeneration===r.sourceProjectGeneration;

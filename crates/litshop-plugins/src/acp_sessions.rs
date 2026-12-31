@@ -418,6 +418,10 @@ struct State{
     transcript_scope:Option<TranscriptScope>,transcript_scope_frozen:bool,
     // Only in-memory, not included in SessionStatus, saved history or updates.
     fallback_prompt:Option<String>,
+    // Owner-reviewed compacted context, not an automatically dispatched turn.
+    // Keep it as ancestry for the next explicit compaction, even after the
+    // first owner message consumes the one-shot continuation.
+    compacted_context:Option<String>,compacted_pending:bool,
     history:VecDeque<SavedTurn>,history_truncated:bool,last_turn:Option<SavedTurn>,
     updates:VecDeque<SessionUpdate>,update_bytes:usize,
     #[cfg(target_os="linux")] verification_job:Option<Arc<VerificationJobState>>,
@@ -667,6 +671,51 @@ enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,v
 struct Entry{shared:Arc<Mutex<State>>,tx:mpsc::SyncSender<Command>,worker:thread::JoinHandle<()>,
     #[cfg(target_os="linux")] guard:std::sync::Weak<LaunchGuard>,
 }
+/// Host-private staged continuation. No public send/config/queue methods: the
+/// fresh child may initialize, but cannot execute a task or replay old turns.
+/// Dropping it closes only the candidate. Owner commits the exact live epoch.
+pub struct CompactionContinuation{
+    staged:SessionManager,
+    source:crate::context_compaction::ManualCompactionPlan,
+    receipt:String,
+    source_binding:SessionBinding,
+    source_caps:Arc<NegotiatedCapabilities>,
+    context:String,
+}
+impl CompactionContinuation{
+    pub fn status(&self)->Option<SessionStatus>{self.staged.status(self.source.source_actor().0)}
+    pub fn receipt(&self)->&str{&self.receipt}
+    /// Bind a fresh environment to the private candidate, not the old actor.
+    /// No model message or tool authority is created by this registration.
+    pub fn bind_environment(&self,environment:Arc<dyn TurnEnvironment>)->Result<()>{
+        let local=self.source.source_actor().0;
+        let status=self.status().context("Missing continuation actor")?;
+        self.staged.bind_turn_environment(local,&status.session_epoch,self.source.scope(),environment)
+    }
+}
+fn compaction_model(c:&NegotiatedCapabilities)->Option<&str>{
+    let mut models=c.options.iter().filter(|o|o.category.as_deref()==Some("model"));
+    if let Some(first)=models.next(){
+        if models.next().is_some(){return None;}
+        let ConfigValue::Select(id)=&first.current else{return None;};
+        return Some(id);
+    }
+    c.reported_current_model()
+}
+fn same_compaction_selection(old:&NegotiatedCapabilities,new:&NegotiatedCapabilities)->bool{
+    compaction_model(old).is_some()&&compaction_model(old)==compaction_model(new)
+        &&old.current_mode==new.current_mode&&old.options.len()==new.options.len()
+        &&old.options.iter().all(|o|new.options.iter().any(|n|o.id==n.id&&o.legacy==n.legacy&&o.current==n.current))
+}
+fn compaction_source_current(s:&State,p:&crate::context_compaction::ManualCompactionPlan)->bool{
+    let (local,epoch)=p.source_actor();
+    s.runtime_idle()&&s.status.local_id==local&&s.status.session_epoch==epoch&&s.transcript_scope.as_ref()==Some(p.scope())
+        &&p.scope().project_id.is_some()&&p.scope().task_id.is_none()&&p.scope().task_attempt_id.is_none()
+        &&s.status.binding.managed.is_none()&&s.status.config_revision==p.config_revision
+        &&s.status.completed_turn==Some(p.through_turn())&&s.next_turn==p.through_turn()+1&&!s.status.transcript_persist_failed
+        &&s.queue.as_ref().is_none_or(|q|q.snapshot().entries.is_empty()&&q.permits_manual())&&!s.compacted_pending&&s.logical.permits_new_attempt()
+        &&{#[cfg(target_os="linux")] {s.verification_job.is_none()} #[cfg(not(target_os="linux"))] {true}}
+}
 #[derive(Default)]
 pub struct SessionManager{entries:BTreeMap<String,Entry>,result_guard:crate::execution_result_guard::ResultGuard}
 impl SessionManager{
@@ -796,7 +845,7 @@ impl SessionManager{
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
         let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
-            supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
+            supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,compacted_context:None,compacted_pending:false,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_state=shared.clone();
@@ -1443,12 +1492,20 @@ impl SessionManager{
         let (text,visible)=if fresh{(s.result_guard.project_prompt_for_scope(&text,project)?,s.result_guard.project_prompt_for_scope(&visible,project)?)}else{
             s.result_guard.check_bytes(text.as_bytes())?;s.result_guard.check_bytes(visible.as_bytes())?;(text,visible)
         };
+        let use_compacted=s.compacted_pending;
+        let compacted_wire=if use_compacted{
+            ensure!(fresh&&queue_claim.is_none()&&continuation.is_none()&&s.next_turn==1,"Compacted context requires an explicit new owner message");
+            let prior=s.compacted_context.as_ref().context("Reviewed compacted context missing")?;
+            s.result_guard.check_bytes(prior.as_bytes())?;
+            let wire=serde_json::to_string(&serde_json::json!({"reviewed_historical_context":prior,"explicit_user_request":text}))?;
+            ensure!(wire.len()<=MAX_PROMPT,"Compacted context plus new request exceeds ACP limit");Some(wire)
+        }else{None};
         s.result_guard.check_json(&serde_json::to_value(&attachments)?)?;
         #[cfg(target_os="linux")] ensure!(s.verification_job.is_none(),"verification in progress");
         let turn=s.next_turn;ensure!(turn<u64::MAX,"conversation turn limit");
         let delivery = if fresh { s.environment.as_ref().map(|e|e.prepare(&s.status.usage)).transpose()? }else{None};
         let environment_data=delivery.as_ref().filter(|d|!d.data.is_empty()).map(|d|d.data.as_str());
-        let wire=s.fallback_prompt.as_deref().map(|p|fallback_wire(p,&text)).transpose()?;
+        let wire=s.fallback_prompt.as_deref().map(|p|fallback_wire(p,compacted_wire.as_deref().unwrap_or(&text))).transpose()?.or(compacted_wire);
         let caps=s.status.negotiated.as_ref().context("Session capabilities unavailable")?.prompt_capabilities;
         ensure!(continuation.is_none()||attachments.is_empty(),"Tool continuation cannot inject attachments");
         let bound=prompt_content::scoped_binding(wire.as_deref().unwrap_or(&text),&attachments,caps,environment_data)?;
@@ -1467,6 +1524,7 @@ impl SessionManager{
         // staging, config refusal and idle provider/tool events never do.
         s.status.started_turn_count=s.status.started_turn_count.and_then(|n|n.checked_add(1));
         s.runtime_changed();
+        if use_compacted{s.compacted_pending=false;}
         s.fallback_prompt=None;Ok(turn)
     }
     pub fn cancel(&self,id:&str,turn:u64)->Result<()>{
@@ -1491,6 +1549,15 @@ impl SessionManager{
     /// Cheap UI projection; actual preparation freezes and validates the
     /// durable rows again. Restrict native entry to an ordinary coordinator
     /// session, not a test or an independently owned child attempt.
+    /// Fresh model/config projection for explicit native continuation review.
+    /// Do not try to send legacy synthetic selectors or disabled controls.
+    pub fn compaction_choices(&self,local:&str)->Result<Vec<AcpConfigChoice>>{
+        let s=self.status(local).context("Unknown source actor")?;
+        let caps=s.negotiated.context("Source capabilities unavailable")?;
+        ensure!(compaction_model(&caps).is_some(),"Source model identity unavailable");
+        Ok(caps.options.iter().filter(|o|o.legacy.is_none()&&o.research_control_allowed())
+            .map(|o|crate::agent_profiles::ProfileChoice{id:o.id.clone(),value:o.current.clone()}.acp()).collect())
+    }
     pub fn ordinary_compaction_available(&self,local:&str)->bool{
         let Some(entry)=self.entries.get(local)else{return false;};
         let Ok(s)=entry.shared.lock()else{return false;};
@@ -1506,9 +1573,9 @@ impl SessionManager{
         ensure!(s.runtime_idle()&&s.status.session_epoch==epoch&&!s.status.transcript_persist_failed,"Stale or busy session");
         let n=s.status.completed_turn.context("No completed turn")?;
         ensure!(s.next_turn==n+1,"Uncommitted turn boundary");
-        let cfg=s.status.config_revision;let scope=s.transcript_scope.clone().context("Research session required")?;drop(s);
+        let cfg=s.status.config_revision;let scope=s.transcript_scope.clone().context("Research session required")?;let prior=s.compacted_context.clone();drop(s);
         let store=TurnTranscriptStore::device_existing()?.context("No transcript archive")?;
-        let mut p=crate::context_compaction::ManualCompactionPlan::capture(&store,local,epoch,&scope,n,keep_recent)?;p.config_revision=cfg;Ok(p)
+        let mut p=crate::context_compaction::ManualCompactionPlan::capture_with_prior(&store,local,epoch,&scope,n,keep_recent,prior)?;p.config_revision=cfg;Ok(p)
     }
     /// Summarization runs outside this actor. Before persisting its reviewed
     /// result compare the ORIGINAL epoch and cursor, under the admission lock.
@@ -1523,6 +1590,79 @@ impl SessionManager{
         let mut accepted=proposal.accept(&store,reviewed_digest,approved)?;
         if let Some(view)=&s.lazy_view{accepted.bind_preload(view.make_preload()?);}
         Ok(accepted)
+    }
+    /// Stage an ordinary coordinator's reviewed compaction without disturbing
+    /// the active actor. This is not arbitrary task replacement or provider
+    /// compaction. The host builds a fresh reviewed prompt/capability set here,
+    /// never on a registry edit or provider notification. No prompt is sent.
+    pub fn stage_compacted_continuation(&self,accepted:&crate::context_compaction::AcceptedCompaction,
+        expected_receipt:&str,review:AgentLaunchReview,choices:Vec<AcpConfigChoice>,approved:bool,
+        build:impl FnOnce()->Result<AcpSessionSetup>,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)
+        ->Result<CompactionContinuation>{
+        ensure!(approved&&expected_receipt==accepted.receipt(),"Explicit receipt-bound continuation approval required");
+        let p=accepted.plan();let (local,_)=p.source_actor();
+        let source=self.entries.get(local).context("Unknown source actor")?;
+        let (binding,caps,preload)={let s=source.shared.lock().unwrap();
+            ensure!(!source.worker.is_finished()&&compaction_source_current(&s,p),"Source changed or has pending work");
+            let caps=s.status.negotiated.clone().context("Source capabilities unavailable")?;
+            ensure!(compaction_model(&caps).is_some(),"Source model identity not freshly reported; cannot verify continuation model");
+            // Configuration/launch identity (including cwd and auxiliary
+            // executable inputs) cannot change silently across this handoff.
+            ensure!(s.status.binding==SessionBinding::from_review(&review),"Continuation launch does not match original reviewed profile");
+            (s.status.binding.clone(),caps,s.lazy_view.as_ref().map(|v|v.make_preload()).transpose()?)
+        };
+        let store=TurnTranscriptStore::device_existing()?.context("No transcript archive")?;
+        let context=accepted.handoff_text(&store)?;
+        ensure!(context.len()<=MAX_PROMPT,"Reviewed compaction context exceeds ACP limit");
+        self.result_guard.check_bytes(context.as_bytes())?;
+        let mut setup=build()?;
+        ensure!(setup.project_launch.as_ref()==Some(p.scope())&&setup.task_attempt.is_none()&&setup.independent_workspace_id.is_none(),"Continuation scope differs from reviewed compaction");
+        // One restore into this specific fresh setup. A rejected or abandoned
+        // stage never changes the source and a retry obtains a new bounded
+        // ticket only from the still-current source. Revoked tools are omitted
+        // by the host adapter; no stale schema or grant is promoted.
+        if let Some(ticket)=preload{if setup.lazy_view().is_some(){setup.restore_preload(ticket)?;}}
+        let mut staged=Self::new();staged.set_result_guard(self.result_guard.clone())?;
+        staged.open_new_with_setup(local.to_owned(),review,choices,setup,true,auth)?;
+        Ok(CompactionContinuation{staged,source:p.clone(),receipt:expected_receipt.into(),source_binding:binding,source_caps:caps,context})
+    }
+    /// Compare-and-set publication of the ready staged actor. A failed check
+    /// drops the candidate; the old actor remains the active entry. The old
+    /// turn archive and compact receipt are immutable. The first subsequently
+    /// approved owner message carries the context once, as quoted data only.
+    pub fn commit_compacted_continuation(&mut self,mut candidate:CompactionContinuation,
+        expected_receipt:&str,target_epoch:&str,approved:bool)->Result<()> {
+        ensure!(approved&&expected_receipt==candidate.receipt,"Explicit exact continuation approval required");
+        let p=&candidate.source;let (local,epoch)=p.source_actor();let local=local.to_owned();
+        let store=TurnTranscriptStore::device_existing()?.context("No transcript archive")?;
+        let accepted=crate::context_compaction::AcceptedCompaction::reopen(&store,epoch,expected_receipt)?;
+        ensure!(accepted.plan().source_sha256()==p.source_sha256()&&accepted.handoff_text(&store)?==candidate.context,"Compaction receipt changed before publication");
+        self.result_guard.check_bytes(candidate.context.as_bytes())?;
+        let source=self.entries.get(&local).context("Unknown source actor")?;
+        let target=candidate.staged.entries.get(&local).context("Missing continuation actor")?;
+        let mut old=source.shared.lock().unwrap();let mut new=target.shared.lock().unwrap();
+        ensure!(!source.worker.is_finished()&&compaction_source_current(&old,p)&&old.status.binding==candidate.source_binding
+            &&old.status.negotiated.as_ref()==Some(&candidate.source_caps),"Source changed before continuation publication");
+        ensure!(!target.worker.is_finished()&&new.runtime_idle()&&new.logical.authorized()&&!new.cancel_requested
+            &&new.status.session_epoch==target_epoch&&target_epoch!=epoch&&new.status.binding==candidate.source_binding
+            &&new.transcript_scope.as_ref()==Some(p.scope())&&new.next_turn==1&&new.status.started_turn_count==Some(0)&&new.status.completed_turn.is_none()
+            &&new.status.runtime_error.is_none()&&new.status.negotiated.as_ref().is_some_and(|c|same_compaction_selection(&candidate.source_caps,c)),
+            "Continuation not ready or negotiated model/configuration differs");
+        let reported=new.status.usage.context.as_ref().map(|v|(v.used,v.size));
+        new.status.host_context_budget.admit(reported,candidate.context.len())?;
+        // All fallible checks are complete. Fence old authority under the
+        // admission lock before moving the map entry; never expose two active
+        // coordinator entries. The closing worker can retire asynchronously.
+        new.compacted_context=Some(std::mem::take(&mut candidate.context));new.compacted_pending=true;
+        old.cancel_requested=true;old.logical.stop();old.publish_logical();old.queue_pause("Session compacted; queue paused");old.status.phase=SessionPhase::Closing;
+        // No unresolved queue entries are allowed at this boundary. Release
+        // the old epoch's file lock before the fresh actor opens its queue.
+        drop(old.queue.take());
+        if let Some(handle)=&old.cancel{handle.cancel();}let _=source.tx.try_send(Command::Close);
+        drop(new);drop(old);
+        let staged=candidate.staged.entries.remove(&local).expect("checked staged entry");
+        let _retired=self.entries.insert(local,staged).expect("checked source entry");
+        Ok(())
     }
     /// Owner explicitly selects a *fresh* replacement epoch, already opened by
     /// the normal research coordinator/attempt owner with fresh prompt and

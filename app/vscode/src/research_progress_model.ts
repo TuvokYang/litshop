@@ -24,7 +24,7 @@ const todoStatus=(status:ResearchTodoStatus):TodoRow['status']=>{
   switch(status){case ResearchTodoStatus.PENDING:return 'pending';case ResearchTodoStatus.RUNNING:return 'running';case ResearchTodoStatus.DONE:return 'done';case ResearchTodoStatus.INVALIDATED:return 'invalidated';default:throw Error('Unknown research TODO status');}
 };
 const actualRole=(r?:ResearchRole):Role|undefined=>{
-  switch(r){case ResearchRole.COORDINATOR:return 'coordinator';case ResearchRole.EXECUTOR:return 'executor';case ResearchRole.VERIFIER:return 'verifier';case ResearchRole.WRITER:return 'writer';case ResearchRole.REVIEWER:return 'reviewer';default:return undefined;}
+  switch(r){case ResearchRole.COORDINATOR:return 'coordinator';case ResearchRole.EXECUTOR:return 'executor';case ResearchRole.VERIFIER:return 'verifier';case ResearchRole.WRITER:return 'writer';case ResearchRole.REVIEWER:return 'reviewer';case ResearchRole.RESEARCHER:return 'researcher';default:return undefined;}
 };
 const revisionText=(n?:bigint)=>typeof n==='bigint'&&metadataRevision(n.toString())?n.toString():undefined;
 function actualAgent(scope:ResearchProgressScope,a?:ResearchAgentReceipt):ActualAgent|undefined{

@@ -10,6 +10,7 @@ pub fn guidance(role:StudyAgentRole)->&'static str{
         StudyAgentRole::Verifier=>include_str!("role_workspace_guidance/verifier.md"),
         StudyAgentRole::Writer=>include_str!("role_workspace_guidance/writer.md"),
         StudyAgentRole::Reviewer=>include_str!("role_workspace_guidance/reviewer.md"),
+        StudyAgentRole::Researcher=>include_str!("role_workspace_guidance/researcher.md"),
         StudyAgentRole::Custom=>include_str!("role_workspace_guidance/custom.md"),
     }.trim_end()
 }
@@ -36,7 +37,9 @@ mod tests{
         }
         assert!(!exec.contains("writing/main.tex")&&!writer.contains("scikit-build-core"));
         assert!(guidance(Verifier).contains("numerical tolerances")&&guidance(Reviewer).contains("statistical validity"));
+        for needle in ["literature authenticity","DOI","original passage","supports the particular claim","unconfirmed","incorrect","insufficient evidence"]{assert!(guidance(Verifier).contains(needle),"{needle}");}
         assert!(guidance(Coordinator).contains("shared evidence lineage"));
+        assert!(guidance(Researcher).contains("testable hypotheses")&&guidance(Researcher).contains("unrun")&&guidance(Researcher).contains("research/plans/"));
         let mut variants=std::collections::BTreeSet::new();
         for role in StudyAgentRole::ALL{
             let value=guidance(role);

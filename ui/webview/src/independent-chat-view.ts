@@ -3,7 +3,7 @@
 // ACP provider or speculative historical helper status.
 import type {IndependentChatCursor,IndependentChatHistory,IndependentChatSummary} from './browser-host.js';
 import {renderConversationBody} from './research-view.js';
-import type {IndependentFixtureView} from './independent-agent-contract.js';
+import {validNativeInput,type NativeIndependentState} from './native-independent-contract.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 export type StandaloneMessage={messageIndex:number;human:boolean;text:string;complete:boolean};
 export interface StandaloneHistory {summary:IndependentChatSummary;messages:StandaloneMessage[];next?:IndependentChatCursor;byteLength:number}
@@ -25,13 +25,19 @@ export function appendStandaloneHistory(previous:StandaloneHistory|undefined,pag
  }
  return {summary:page.summary,messages,byteLength,...(page.next?{next:page.next}:{})};
 }
-export interface StandaloneLiveControls {state:IndependentFixtureView;busy:boolean;dispatch:(operation:'start'|'send'|'stop'|'close',text?:string)=>void}
+export interface StandaloneLiveControls {state:NativeIndependentState;native?:boolean;busy:boolean;dispatch:(operation:'start'|'send'|'stop'|'close',text?:string)=>void}
 export class IndependentChatView{
  private draft='';
  clearDraft(exact:string){if(this.draft===exact)this.draft='';}
  private root=el('section','research-view mock-chat independent-chat');
  constructor(mount:HTMLElement,private readonly locale:'zh-CN'|'en-US',private readonly callbacks:{more:()=>void;refresh:()=>void}){mount.replaceChildren(this.root);}
  private label(zh:string,en:string){return this.locale==='en-US'?en:zh}
+ private nativePhase(s:NativeIndependentState){
+  if(s.archiveFailed)return this.label('记录失败，请勿重发','History write failed; do not resend');
+  if(s.outcome==='cancelled'||s.outcome==='cancelled_before_dispatch')return this.label('已暂停','Paused');
+  const labels={disconnected:['未连接','Disconnected'],opening:['连接中','Connecting'],ready:['就绪','Ready'],running:['运行中','Running'],closing:['关闭中','Closing'],closed:['已关闭','Closed'],failed:['失败','Failed']} as const;
+  const [zh,en]=labels[s.phase];return this.label(zh,en);
+ }
  private icon(name:string){const image=el('img','glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
  render(history:StandaloneHistory,keepScroll=false,live?:StandaloneLiveControls){
   const oldScroll=this.root.querySelector<HTMLElement>('.conversation'),scroll=oldScroll?.scrollTop??0,nearBottom=!oldScroll||oldScroll.scrollHeight-oldScroll.clientHeight-scroll<48;
@@ -54,21 +60,22 @@ export class IndependentChatView{
    if(!message.complete)card.append(el('small','independent-chat-partial',this.label('此消息尚未加载完整','Message continues in the next page')));
    conversation.append(card);
   }
-  if(live?.state.activeText){const card=el('article','message api-result');card.setAttribute('aria-label',this.label('正在回复','Live response'));const body=el('div','message-body');renderConversationBody(body,live.state.activeText);card.append(body);conversation.append(card);}
+  if(live?.state.activeText){const card=el('article','message api-result');card.setAttribute('aria-label',this.label('正在回复','Live response'));const body=el('div','message-body');renderConversationBody(body,live.state.activeText);card.append(body);if(live.state.previewTruncated)card.append(el('small','independent-chat-partial',this.label('预览部分内容，完整记录完成后查看','Partial live preview; full record after completion')));conversation.append(card);}
   if(next){const more=el('button','ghost independent-chat-more',this.label('加载后续记录','Load more history'));more.type='button';more.onclick=this.callbacks.more;conversation.append(more);}
   pane.append(conversation);
   const shell=el('div','composer-shell'+(live?'':' independent-chat-unavailable')),composer=el('div','composer');
   const input=el('textarea');input.rows=3;input.setAttribute('aria-label',live?this.label('对话输入','Conversation input'):this.label('在桌面端连接 Agent 后输入','Connect an Agent in the desktop app to enter a message'));
   if(live){
-   input.value=this.draft;input.maxLength=4096;input.placeholder=this.label('输入消息','Enter message');input.readOnly=live.state.archiveFailed;
+   input.value=this.draft;input.maxLength=live.native?448*1024:4096;input.placeholder=this.label('输入消息','Enter message');input.readOnly=live.state.archiveFailed;
    const actions=el('div','composer-input-actions'),hint=el('span','composer-hint',live.state.canSend?'Ctrl+Enter '+this.label('发送','Send'):''),spacer=el('span','spacer');
    const send=el('button','iconbtn ghost');send.type='button';send.title=live.state.canStop?this.label('暂停','Stop'):this.label('发送','Send');send.setAttribute('aria-label',send.title);send.append(this.icon(live.state.canStop?'stop':'send'));
-   const update=()=>{send.disabled=live.busy||(live.state.canStop?false:!live.state.canSend||!validFixtureInput(input.value));};
-   const submit=()=>{if(!live.busy&&live.state.canSend&&validFixtureInput(input.value))live.dispatch('send',input.value)};
+   const valid=live.native?validNativeInput:validFixtureInput;
+   const update=()=>{send.disabled=live.busy||(live.state.canStop?false:!live.state.canSend||!valid(input.value));};
+   const submit=()=>{if(!live.busy&&live.state.canSend&&valid(input.value))live.dispatch('send',input.value)};
    input.oninput=()=>{this.draft=input.value;update()};input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();submit()}};
    send.onclick=()=>live.state.canStop&&!live.busy?live.dispatch('stop'):submit();update();
    actions.append(hint,spacer,send);composer.append(input,actions);
-   const toolbar=el('div','composer-toolbar');toolbar.append(el('span','toolbar-stats',this.label('固定 ACP 验收 · 非真实模型','Fixed ACP fixture · not a real model')));shell.append(composer,toolbar);
+   const toolbar=el('div','composer-toolbar');toolbar.append(el('span','toolbar-stats',live.native?this.nativePhase(live.state):this.label('固定 ACP 验收 · 非真实模型','Fixed ACP fixture · not a real model')));shell.append(composer,toolbar);
   }else{
    input.disabled=true;const caption=el('div','independent-chat-connect',this.label('在桌面端连接 Agent','Connect an Agent in the desktop app'));composer.append(input,caption);shell.append(composer);
   }

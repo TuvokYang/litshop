@@ -90,10 +90,21 @@ impl HostEnvironment {
     pub fn bind(sessions:&SessionManager,local:&str,root:&Path,scope:&TranscriptScope,
         lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool)->Result<Arc<Self>> {
         let status=sessions.status(local).context("research actor missing")?;
+        Self::bind_epoch(local,&status.session_epoch,root,scope,lease,allow_workspace_read,|env|sessions.bind_turn_environment(local,&status.session_epoch,scope,env))
+    }
+    /// Same observation policy, bound before the private staged actor can be
+    /// committed. Initial sampling failure leaves the source untouched.
+    pub fn bind_compaction(candidate:&litshop_plugins::acp_sessions::CompactionContinuation,root:&Path,scope:&TranscriptScope,
+        lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool)->Result<Arc<Self>> {
+        let status=candidate.status().context("staged research actor missing")?;
+        Self::bind_epoch(&status.local_id,&status.session_epoch,root,scope,lease,allow_workspace_read,|env|candidate.bind_environment(env))
+    }
+    fn bind_epoch(local:&str,session_epoch:&str,root:&Path,scope:&TranscriptScope,lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool,
+        bind:impl FnOnce(Arc<Self>)->Result<()>)->Result<Arc<Self>> {
         let group=Uuid::parse_str(scope.project_id.as_deref().context("missing research group")?)?;
         let task=Uuid::parse_str(scope.task_id.as_deref().unwrap_or(local))?;
         let generation=scope.project_revision.context("missing project revision")?;
-        let epoch=Uuid::parse_str(&status.session_epoch)?;
+        let epoch=Uuid::parse_str(session_epoch)?;
         let project_matches=lease.is_some_and(|l|l.project_root()==Some(root)&&
             l.project_binding()==scope.project_id.as_deref().map(|p|(p,generation)));
         let has=|name:&str|project_matches && lease.is_some_and(|l|l.tool_names().iter().any(|n|n==name));
@@ -119,7 +130,7 @@ impl HostEnvironment {
         let env=Arc::new(Self{root:root.to_owned(),project_revision:generation,group,task,scheduled:scope.task_id.is_some(),files,peers,literature,
             lease:lease.map(Arc::downgrade),reference_refresh:ReferenceRefresh::new(),platform,inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))});
         if project_matches{if let Some(l)=lease{l.bind_environment_writer(task)?;}}
-        sessions.bind_turn_environment(local,&status.session_epoch,scope,env.clone())?;
+        bind(env.clone())?;
         if literature{if let Some(l)=lease{env.reference_refresh.schedule(l);}}
         if let (Some(p),Some(l))=(&env.platform,lease){p.schedule(l,vec![]);}
         if files||workspace_metadata{

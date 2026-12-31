@@ -21,7 +21,7 @@ fn role_to_wire(role:AgentRoleKind)->i32{
     (match role{AgentRoleKind::Coordinator=>AgentSettingsRole::Coordinator,AgentRoleKind::Executor=>AgentSettingsRole::Executor,
         AgentRoleKind::Verifier=>AgentSettingsRole::Verifier,AgentRoleKind::Writer=>AgentSettingsRole::Writer,
         AgentRoleKind::Reviewer=>AgentSettingsRole::Reviewer,AgentRoleKind::Translator=>AgentSettingsRole::Translator,
-        AgentRoleKind::Assistant=>AgentSettingsRole::Assistant}) as i32
+        AgentRoleKind::Assistant=>AgentSettingsRole::Assistant,AgentRoleKind::Researcher=>AgentSettingsRole::Researcher}) as i32
 }
 fn wire_to_role(role:i32)->Wire<AgentRoleKind>{
     Ok(match AgentSettingsRole::try_from(role).map_err(|_|invalid())?{
@@ -32,6 +32,7 @@ fn wire_to_role(role:i32)->Wire<AgentRoleKind>{
         AgentSettingsRole::Reviewer=>AgentRoleKind::Reviewer,
         AgentSettingsRole::Translator=>AgentRoleKind::Translator,
         AgentSettingsRole::Assistant=>AgentRoleKind::Assistant,
+        AgentSettingsRole::Researcher=>AgentRoleKind::Researcher,
         AgentSettingsRole::Unspecified=>return Err(invalid()),
     })
 }

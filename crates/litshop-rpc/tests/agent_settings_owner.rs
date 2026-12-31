@@ -19,7 +19,7 @@ impl HostBridge for LocalOwner{
     fn review_agent_settings_role(&mut self,review:&ReviewAgentSettingsRole)->bool{
         let requested=review.requested.as_ref().expect("review request");
         assert_eq!(review.profile_name,"Synthetic owner profile");
-        assert!(matches!(AgentSettingsRole::try_from(requested.role),Ok(AgentSettingsRole::Writer|AgentSettingsRole::Translator|AgentSettingsRole::Assistant)));
+        assert!(matches!(AgentSettingsRole::try_from(requested.role),Ok(AgentSettingsRole::Writer|AgentSettingsRole::Translator|AgentSettingsRole::Assistant|AgentSettingsRole::Researcher)));
         assert!(review.old_enabled&&!requested.enabled);
         self.calls.fetch_add(1,Ordering::SeqCst);
         self.approve.load(Ordering::SeqCst)
@@ -68,7 +68,7 @@ fn native_owner_read_role_review_deny_approve_and_stale_view()->Result<()>{
     let rows=read.list_agent_settings_profiles()?;
     assert_eq!(rows.profiles.len(),1);let row=&rows.profiles[0];
     assert_eq!(row.id,profile.id);assert_eq!(row.revision,1);assert_eq!(row.context_budget,Some(128000));
-    assert_eq!(row.roles.len(),7);assert!(row.declared_provider.is_none());
+    assert_eq!(row.roles.len(),8);assert!(row.declared_provider.is_none());
     assert_eq!(row.model.as_deref(),Some("gpt-5.2-codex"));assert_eq!(row.thinking.as_deref(),Some("high"));
     assert_eq!(row.connection.as_ref().unwrap().environment_ref_count,1);
     assert_eq!(row.prompt.as_ref().unwrap().template,"verify");
@@ -111,8 +111,16 @@ fn native_owner_read_role_review_deny_approve_and_stale_view()->Result<()>{
     assert!(!rows.profiles[0].roles.contains(&(AgentSettingsRole::Assistant as i32)));
     assert!(rows.profiles[0].roles.contains(&(AgentSettingsRole::Coordinator as i32)));
     assert_eq!(calls.load(Ordering::SeqCst),4);
+    assert!(rows.profiles[0].roles.contains(&(AgentSettingsRole::Researcher as i32)));
+    let mut researcher=change(&rows);researcher.role=AgentSettingsRole::Researcher as i32;
+    let researched=writer.change_agent_settings_role(researcher)?;assert!(researched.applied);
+    let rows=researched.snapshot.expect("fresh researcher role snapshot");
+    assert_eq!(rows.profiles[0].revision,5);
+    assert!(!rows.profiles[0].roles.contains(&(AgentSettingsRole::Researcher as i32)));
+    assert!(rows.profiles[0].roles.contains(&(AgentSettingsRole::Coordinator as i32)));
+    assert_eq!(calls.load(Ordering::SeqCst),5);
     let actual=AgentRegistry::load(&registry)?;
-    assert!(!actual.profiles[0].roles.translator&&!actual.profiles[0].roles.assistant);
+    assert!(!actual.profiles[0].roles.translator&&!actual.profiles[0].roles.assistant&&!actual.profiles[0].roles.researcher);
     assert_eq!(actual.profiles[0].config_choices,profile.config_choices);
     assert!(!actual.profiles[0].roles.writer);assert_eq!(actual.profiles[0].research_tools,profile.research_tools);
     assert_eq!(actual.profiles[0].custom_prompt,profile.custom_prompt);
