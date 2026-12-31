@@ -8620,6 +8620,11 @@
     "compact": "Missing",
     "full": "Literature source unavailable or no longer current"
   },
+  "study.create.default-workspace": { "compact": "Default", "full": "Automatic · {base}" },
+  "study.create.no-assignment": { "compact": "Unset", "full": "Not assigned" },
+  "study.create.bad-workspace": { "compact": "Path", "full": "Enter an absolute workspace path" },
+  "study.create.workspace-text": { "compact": "Path", "full": "This directory path cannot be displayed without loss" },
+  "study.create.apply": { "compact": "Apply", "full": "Create research project" },
   "study.create": {
     "compact": "Create",
     "full": "Create research project"

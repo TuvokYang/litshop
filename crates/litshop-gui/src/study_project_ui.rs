@@ -9,6 +9,8 @@ use litshop_research::study_scheduler::{StudyDashboard, read_study_dashboard};
 use litshop_plugins::turn_telemetry::{TurnStatistics,TurnTelemetryRecord,TurnTelemetryStore};
 use litshop_plugins::turn_transcript::{TranscriptRecord,TurnTranscriptStore};
 use litshop_research::study_scheduler::TaskStatus;
+#[path="study_create_dialog.rs"]
+mod create_dialog;
 #[path="study_dashboard_ui.rs"]
 pub(super) mod dashboard;
 #[path="study_todo_history_ui.rs"]
@@ -91,7 +93,6 @@ struct Pending {
     rx: mpsc::Receiver<Result<ProjectReply>>,
 }
 enum FormTarget {
-    New,
     Edit { root: PathBuf, generation: u64 },
 }
 struct ProjectForm {
@@ -359,14 +360,6 @@ impl ProjectUi {
         let description = form.description.read(cx).value().to_string();
         anyhow::ensure!(!name.is_empty(), i18n::text("study.name-required"));
         match &form.target {
-            FormTarget::New => self.launch(true, move || {
-                let base = default_project_base()?;
-                let store = StudyProject::create(&base, &library, &name, &description)?;
-                Ok(ProjectReply::Written {
-                    project: opened(&store)?,
-                    notice: None,
-                })
-            }),
             FormTarget::Edit { root, generation } => {
                 let root = root.clone();
                 let expected = *generation;
@@ -727,21 +720,15 @@ impl AgentWindow {
         {
             return;
         }
-        let (target, name, description) = if edit {
-            let Some(p) = self.project_ui.current.as_ref() else {
-                return;
-            };
-            (
-                FormTarget::Edit {
-                    root: p.root.clone(),
-                    generation: p.snapshot.generation,
-                },
-                p.snapshot.name.clone(),
-                p.snapshot.description.clone(),
-            )
-        } else {
-            (FormTarget::New, String::new(), String::new())
-        };
+        if !edit {
+            let result = create_dialog::open(self, window, cx);
+            self.report(result, cx);
+            return;
+        }
+        let Some(p) = self.project_ui.current.as_ref() else { return };
+        let target = FormTarget::Edit {root:p.root.clone(), generation:p.snapshot.generation};
+        let name = p.snapshot.name.clone();
+        let description = p.snapshot.description.clone();
         self.project_ui.open = true;
         self.project_ui.form = Some(ProjectForm {
             target,
@@ -786,10 +773,7 @@ impl AgentWindow {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(heading(i18n::text(match &form.target {
-                        FormTarget::New => "study.create",
-                        FormTarget::Edit { .. } => "study.edit",
-                    })))
+                    .child(heading(i18n::text("study.edit")))
                     .child(
                         div()
                             .flex()
