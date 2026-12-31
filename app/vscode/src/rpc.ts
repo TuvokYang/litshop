@@ -338,7 +338,7 @@ export class ApplicationClient {
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
       demand(!c.agentSettingsOwner&&!c.agentSettingsSession&&!c.agentRoleReview,'Owner settings unavailable on ordinary connection');
-      demand(!c.nativeResearchOwner&&!c.nativeResearchSession&&!c.independentAgentRuntime&&!c.independentAgentSession&&!c.nativeIndependentAgentOwner&&!c.nativeIndependentAgentSession&&!c.nativeIndependentAgentAuth,"Unexpected standalone ACP runtime");
+      demand(!c.nativeGraphControl&&!c.nativeResearchOwner&&!c.nativeResearchSession&&!c.independentAgentRuntime&&!c.independentAgentSession&&!c.nativeIndependentAgentOwner&&!c.nativeIndependentAgentSession&&!c.nativeIndependentAgentAuth,"Unexpected standalone ACP runtime");
       demand(c.independentChatRead===!!scope.independentChatRoot&&c.independentChatCreate===!!scope.independentChatWorkspaceBase&&(c.independentChatRead?canonicalUuid(c.independentChatSession):!c.independentChatSession),'Unexpected standalone catalog scope');
       demand(!c.inboundMcpOwner&&!c.inboundMcpSession,'Inbound MCP owner unavailable on ordinary connection');
       demand(!c.syntheticAgentRuntime&&!c.syntheticAgentSession,'Synthetic ACP acceptance unavailable on ordinary connection');

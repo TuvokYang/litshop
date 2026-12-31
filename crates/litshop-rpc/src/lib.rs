@@ -19,6 +19,7 @@ mod independent_agent_runtime;
 pub mod independent_agent_owner_runtime;
 mod native_independent_agent;
 mod native_research_owner;
+mod native_graph_control;
 #[doc(hidden)] pub use independent_agent_runtime::serve_independent_agent_fixture;
 mod roots;
 mod server;
@@ -64,6 +65,8 @@ pub trait HostBridge: Send + 'static {
     fn review_native_independent_auth(&mut self,_review:&ReviewNativeIndependentAgentAuth)->Option<String>{None}
     /// Explicit exact native Research owner gesture; default deny.
     fn review_native_research_action(&mut self,_review:&ReviewNativeResearchAction)->bool{false}
+    /// Separate exact native graph owner consent; not a provider/task grant.
+    fn review_native_graph_action(&mut self,_review:&ReviewNativeGraphAction)->bool{false}
 }
 pub struct NoHost;
 impl HostBridge for NoHost {

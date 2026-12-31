@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import {randomBytes} from 'node:crypto';
 import {create} from '@bufbuild/protobuf';
 import {canonicalNativeResearchLaunch,NativeResearchAgentClient,type NativeResearchSelection,type MainHistoryRead} from './native_research_agent';
+import {confirmNativeGraph,showNativeGraphConfiguration} from './native_graph_panel';
 import {NativeResearchBridge} from './native_research_bridge';
 import {RpcProblem,type ApplicationClient,type Scope} from './rpc';
 import {NativeResearchWorkflowSchema,ResearchRole,ResearchTaskStatus,type NativeResearchProfileChoice,type ResearchSummary,type ResearchProgressCursor,type NativeResearchStatus,type ReviewNativeResearchAction} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
@@ -76,7 +77,7 @@ export class NativeResearchPanel implements vscode.Disposable{
      if(!alive()||this.current?.client!==client)return false;const start=t('启动','Start');
      const choice=await vscode.window.showWarningMessage(t('审核研究 Agent 启动','Review research Agent launch'),{modal:true,detail:this.reviewText(review,zh)},start);
      return choice===start&&alive()&&this.current?.client===client;
-    },readMainHistory:s=>this.mainHistory(read,project,s)
+    },confirmGraph:(review,view)=>confirmNativeGraph(review,view,zh,()=>alive()&&this.current?.client===client),readMainHistory:s=>this.mainHistory(read,project,s)
    },abort.signal);
    if(!alive())return;
    const root=vscode.Uri.joinPath(this.extensionUri,'dist','webview');panel=vscode.window.createWebviewPanel('litshop.nativeResearch',project.name,vscode.ViewColumn.Active,{enableScripts:true,enableCommandUris:false,localResourceRoots:[root],retainContextWhenHidden:true});
@@ -97,7 +98,7 @@ export class NativeResearchPanel implements vscode.Disposable{
    if(!live())return;const text=await vscode.window.showInputBox({title:t('向协调器请求收回任务','Request Coordinator to reclaim task'),prompt:t('简述原因（协调器将决定是否恢复待分派）','Reason (Coordinator decides whether task returns to pending)'),validateInput:v=>!v.trim()||Buffer.byteLength(v)>1024||Array.from(v).length>128?t('请输入简短原因','Enter a short reason'):undefined});return live()?text:undefined;
   },s=>{if(live())void current.panel.webview.postMessage(s)},kind=>{
    if(!live())return;const msg={stale:t('操作未执行，状态已刷新。','Action not admitted; state refreshed.'),unavailable:t('研究状态不可用。','Research state unavailable.'),uncertain:t('操作结果未确认，请勿重发。','Action outcome unconfirmed; do not resend.'),'archive-failed':t('操作已受理，记录失败。请勿重发。','Action admitted; history write failed. Do not resend.')}[kind];void vscode.window.showWarningMessage(msg);if(kind!=='stale')void current.client.dispose();
-  });current.bridge=bridge;
+  },async()=>{try{await showNativeGraphConfiguration(current.client,zh,live)}catch(error){if(live())void vscode.window.showWarningMessage(error instanceof RpcProblem&&error.code===-32163?t('图可能已提交；请检查记录，勿重复操作。','Graph may have committed; inspect records, do not replay.'):t('图操作未确认，请刷新后检查。','Graph action unconfirmed; refresh and inspect records.'))}});current.bridge=bridge;
   // One subscription for the current view; older callback generations are
   // inert on a typed actor switch. No command is sourced from the WebView.
   current.messageSub=current.panel.webview.onDidReceiveMessage(raw=>{if(live()&&current.bridge===bridge)void bridge.receive(raw)});

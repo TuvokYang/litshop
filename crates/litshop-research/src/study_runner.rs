@@ -1313,6 +1313,7 @@ impl StudyRunner {
         ensure!(binding.durable_receipt()==Some(&pin.graph),"Saved task graph binding changed");
         review.with_prompt_binding(binding)
     }
+    pub fn native_saved_task_graph_pin(&self,task_id:&str)->Result<Option<crate::study_scheduler::SavedTaskGraphPin>>{self.state().store.task_graph_pin(task_id)}
     pub fn review_graph_pins(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,revision:u64,requests:Vec<crate::study_scheduler::GraphPinRequest>)->Result<crate::study_scheduler::ReviewedTaskGraphPins>{
         let s=self.state();s.store.review_graph_pins(project,snapshot,revision,requests,&s.sessions.result_guard(),&||!s.faulted)
     }
@@ -2120,6 +2121,20 @@ mod tests {
             assert_eq!(first.origin.protocol,if mode=="native"{SignalProtocol::Native}else{SignalProtocol::Xml});
             assert_eq!(first.origin,outgoing.records[1].record.route.as_ref().unwrap().origin);
             assert_ne!(outgoing.records[0].record.id,outgoing.records[1].record.id);
+            // Actual native and XML accepted signal fanout appears once per
+            // target in one project page; no participant iteration or detail.
+            let board=crate::research_progress_service::ResearchProgressView::open_reviewed_archive(&project,&p.id,p.generation,None,&||true)?;
+            let scope=board.header(&||true)?.scope;
+            let first_page=board.board_signals(&scope,0,1,&guard,&||true)?;
+            assert_eq!(first_page.rows.len(),1);assert_eq!(first_page.rows[0].summary.event_id,outgoing.records[0].record.id);
+            assert!(first_page.rows[0].payload.is_none());assert_eq!(first_page.high_water_sequence,scope.schedule_revision.unwrap());
+            let cursor=first_page.next_after_sequence.context("Second signal expected")?;
+            let second_page=board.board_signals(&scope,cursor,1,&guard,&||true)?;
+            assert_eq!(second_page.rows.len(),1);assert_eq!(second_page.rows[0].summary.event_id,outgoing.records[1].record.id);
+            assert!(second_page.rows[0].payload.is_none()&&second_page.next_after_sequence.is_none());
+            let mut wrong=scope.clone();wrong.project_generation+=1;assert!(board.board_signals(&wrong,0,1,&guard,&||true).is_err());
+            assert!(board.board_signals(&scope,scope.schedule_revision.unwrap()+1,1,&guard,&||true).is_err());
+
             if failed{assert!(outgoing.records.iter().all(|v|v.record.submission.verification.as_ref().is_some_and(|f|f.outcome==crate::study_scheduler::VerificationFindingOutcome::NotSupported)));}
             // A new independently reviewed configuration is not a replacement
             // for the route's exact old pinned destination graph.

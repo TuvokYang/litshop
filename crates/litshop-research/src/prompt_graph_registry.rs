@@ -635,7 +635,7 @@ impl PromptGraphRegistry{
             let db=open(project,false)?.context("Prompt graph registry missing")?;
             let doc=read(&db,&snapshot.id,revision)?;let requires_role_rebind=unresolved(&db,revision)?||doc.scope.project_generation!=snapshot.generation;db.verify()?;
             ensure!(doc.scope.project_generation<=snapshot.generation,"Foreign graph generation");
-            let view=PromptGraphInspection{revision,digest:doc.semantic_digest()?,project_id:snapshot.id.clone(),project_generation:doc.scope.project_generation,requires_role_rebind,
+            let view=PromptGraphInspection{revision,digest:doc.semantic_digest()?,project_id:snapshot.id.clone(),project_generation:doc.scope.project_generation,requires_role_rebind:requires_role_rebind||doc.scope.project_generation!=snapshot.generation,
                 tasks:doc.contracts.values().map(|c|PromptGraphTaskSummary{task_id:c.task_id.to_string(),role:c.role,inputs:c.inputs.clone(),outputs:c.outputs.clone(),task_rule_count:c.rules.task.len(),coordinator_rule_count:c.coordinator_rules.len(),role_overridden:c.role_prompt_override.is_some()}).collect(),links:doc.links};
             result_guard.check_json(&serde_json::to_value(&view)?)?;Ok(view)
         })

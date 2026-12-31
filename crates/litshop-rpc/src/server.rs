@@ -226,6 +226,7 @@ impl ReadScope {
             native_independent_agent_auth:self.native_independent_agent.as_ref().is_some_and(|r|r.auth_enabled()),
             native_research_owner:self.native_research_owner.as_ref().is_some_and(|r|r.active()),
             native_research_session:self.native_research_owner.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
+            native_graph_control:self.native_research_owner.as_ref().is_some_and(|r|r.graph_enabled()),
             desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
@@ -283,6 +284,8 @@ impl ReadScope {
             Method::NativeResearchStatus(req)=>self.native_research_owner.as_mut().filter(|o|o.active()).ok_or_else(||RpcError::new(-32150,"Native Research owner unavailable"))?.status(req).map(Reply::NativeResearchStatus),
             Method::NativeResearchHistory(req)=>self.native_research_owner.as_ref().filter(|o|o.active()).ok_or_else(||RpcError::new(-32150,"Native Research owner unavailable"))?.history(req).map(Reply::NativeResearchHistory),
             Method::NativeResearchControl(_)=>Err(RpcError::new(-32150,"Exact native Research owner review unavailable")),
+            Method::NativeGraphView(req)=>self.native_research_owner.as_mut().filter(|o|o.graph_enabled()).ok_or_else(||RpcError::new(-32160,"Native GraphControl unavailable"))?.graph_view(req).map(Reply::NativeGraphView),
+            Method::NativeGraphControl(_)=>Err(RpcError::new(-32160,"Exact native GraphControl owner review unavailable")),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -623,6 +626,19 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         -32002,
                         "Initialize application protocol first",
                     )),
+                }
+            } else if let Method::NativeGraphControl(request)=method {
+                match scope.native_research_owner.as_mut().filter(|o|o.graph_enabled()){
+                    None=>Err(RpcError::new(-32160,"Native GraphControl unavailable")),
+                    Some(owner)=>match owner.graph_prepare(request){
+                        Err(e)=>Err(e),Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewNativeGraphAction(prepared.challenge.clone()))}))})?;
+                            let frame=read_frame(&mut input)?.context("Host disconnected during native graph review")?;
+                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};ensure!(answer.request_id==host_id,"Mismatched reverse Host graph review ID");
+                            match answer.result{Some(HostReply::NativeGraphActionDecision(decision))=>owner.graph_finish(prepared,decision).map(Reply::NativeGraphControlResult),_=>Err(RpcError::new(-32162,"Exact native graph owner review denied or unavailable"))}
+                        }
+                    }
                 }
             } else if let Method::NativeResearchControl(request)=method {
                 match scope.native_research_owner.as_mut().filter(|o|o.active()){

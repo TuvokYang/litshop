@@ -1523,10 +1523,26 @@ impl SessionManager{
             "stale turn environment");
         s.environment=Some(environment);Ok(())
     }
+    /// Host-only reviewed evidence admission; an ordinary prompt may mask
+    /// credentials, but a selected exact source cannot silently change.
+    /// This is not a permission grant or a model wire method.
+    pub fn send_exact_task_visible(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String)->Result<u64>{
+        ensure!(!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Invalid reviewed evidence prompt");
+        let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        ensure!(scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)&&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch&&s.runtime_idle()&&s.queue.is_none()&&!s.compacted_pending,"Reviewed evidence actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true)
+    }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
+        Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false)
+    }
+    fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool)->Result<u64>{
         ensure!(s.runtime_idle(),"conversation is not idle and ready");
         let project=s.transcript_scope.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
-        let (text,visible)=if fresh{(s.result_guard.project_prompt_for_scope(&text,project)?,s.result_guard.project_prompt_for_scope(&visible,project)?)}else{
+        let (text,visible)=if fresh{
+            let t=s.result_guard.project_prompt_for_scope(&text,project)?;let v=s.result_guard.project_prompt_for_scope(&visible,project)?;
+            ensure!(!exact||(t==text&&v==visible),"Reviewed evidence changed under disclosure policy");
+            (t,v)
+        }else{
             s.result_guard.check_bytes(text.as_bytes())?;s.result_guard.check_bytes(visible.as_bytes())?;(text,visible)
         };
         let use_compacted=s.compacted_pending;

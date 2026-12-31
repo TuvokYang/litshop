@@ -13,6 +13,7 @@ type Wire<T>=std::result::Result<T,RpcError>;
 fn unavailable()->RpcError{RpcError::new(-32150,"Native Research Owner unavailable")}
 fn stale()->RpcError{RpcError::new(-32151,"Research scope, task, profile or session changed; reload")}
 fn denied()->RpcError{RpcError::new(-32152,"Exact native research owner review denied or unavailable")}
+fn graph_scope_error(error:RpcError)->RpcError{match error.code{-32150=>RpcError::new(-32160,"Native GraphControl unavailable"),-32602=>error,_=>RpcError::new(-32161,"Native graph project or scheduler changed; reload")}}
 fn invalid()->RpcError{RpcError::new(-32602,"Invalid native research request")}
 fn id()->String{Uuid::new_v4().to_string()}
 fn uuid(v:&str)->bool{Uuid::parse_str(v).is_ok_and(|u|!u.is_nil()&&u.to_string()==v)}
@@ -68,6 +69,7 @@ pub(crate) struct Prepared{pub challenge:ReviewNativeResearchAction,effect:Effec
 pub(crate) struct NativeResearchOwner{
     root:RootBinding,config:RootBinding,project:StudyProject,reviewed_project:StudySnapshot,session:String,runner:Option<StudyRunner>,profiles:Option<Profiles>,view:Option<View>,guard:ResultGuard,
     preview_epoch:Option<String>,preview_turn:Option<u64>,preview:String,truncated:bool,
+    graph:crate::native_graph_control::GraphLane,
 }
 impl NativeResearchOwner{
     pub(crate) fn open(root:&Path,config:&Path,library:&Path,expected_project:&str,expected_generation:u64)->Result<Self>{
@@ -77,13 +79,14 @@ impl NativeResearchOwner{
         litshop_research::study_project::validate_disjoint(root.path(),config.path())?;litshop_research::study_project::validate_disjoint(config.path(),library)?;
         config.verify_optional_plain_file("agent-profiles.json")?;let project=StudyProject::open(root.path(),library)?;
         let reviewed_project=project.snapshot()?;ensure!(reviewed_project.id==expected_project&&reviewed_project.generation==expected_generation,"Selected research identity differs from reviewed root");
-        Ok(Self{root,config,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false})
+        Ok(Self{root,config,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default()})
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>)->Result<()>{
         if host.is_some_and(|h|h.native_research_review){self.root.verify()?;self.config.verify()?;self.project.revalidate()?;
             // Explicit local owner stdio admission obtains the sole writer;
             // ordinary read clients never open/recover a scheduler.
             self.runner=Some(StudyRunner::new_with_result_guard(self.project.open_reviewed_native_schedule(&self.reviewed_project)?,8,self.guard.clone())?);
+            self.graph.enable(host.is_some_and(|h|h.native_graph_review));
         }Ok(())
     }
     pub(crate) fn active(&self)->bool{self.runner.is_some()}
@@ -176,6 +179,22 @@ impl NativeResearchOwner{
             Effect::Reclaim(v,reason)=>{let r=self.runner_mut()?.native_manual_request_reclaim(v,reason,true).map_err(|_|stale())?;out.reclaim_id=Some(r.request.request_id);}
         }Ok(out)
     }
-    pub(crate) fn shutdown(&mut self)->Result<()>{self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
+    pub(crate) fn graph_enabled(&self)->bool{self.active()&&self.graph.enabled()}
+    pub(crate) fn graph_view(&mut self,request:NativeGraphViewRequest)->Wire<NativeGraphView>{
+        if !self.graph_enabled(){return Err(RpcError::new(-32160,"Native GraphControl unavailable"))}let scope=request.scope.as_ref().ok_or_else(invalid)?;if target(scope)?!=NativeResearchTarget::Main{return Err(invalid())}
+        let snapshot=self.authorize(scope).map_err(graph_scope_error)?;self.poll().map_err(graph_scope_error)?;let runner=self.runner.as_ref().ok_or_else(unavailable)?;
+        self.graph.view(&self.project,&snapshot,runner,request,&self.guard)
+    }
+    pub(crate) fn graph_prepare(&mut self,request:NativeGraphControlRequest)->Wire<crate::native_graph_control::PreparedGraph>{
+        if !self.graph_enabled(){return Err(RpcError::new(-32160,"Native GraphControl unavailable"))}let scope=request.scope.as_ref().ok_or_else(invalid)?;if target(scope)?!=NativeResearchTarget::Main{return Err(invalid())}
+        let snapshot=self.authorize(scope).map_err(graph_scope_error)?;self.poll().map_err(graph_scope_error)?;let runner=self.runner.as_ref().ok_or_else(unavailable)?;
+        self.graph.prepare(&self.project,&snapshot,runner,request,&self.guard)
+    }
+    pub(crate) fn graph_finish(&mut self,prepared:crate::native_graph_control::PreparedGraph,decision:NativeGraphActionDecision)->Wire<NativeGraphControlResult>{
+        if !self.graph_enabled(){return Err(RpcError::new(-32160,"Native GraphControl unavailable"))}let scope=prepared.challenge.request.as_ref().and_then(|r|r.scope.as_ref()).ok_or_else(invalid)?;
+        let snapshot=self.authorize(scope).map_err(graph_scope_error)?;self.poll().map_err(graph_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
+        self.graph.finish(&self.project,&snapshot,runner,prepared,decision)
+    }
+    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
 }
 impl Drop for NativeResearchOwner{fn drop(&mut self){let _=self.shutdown();}}

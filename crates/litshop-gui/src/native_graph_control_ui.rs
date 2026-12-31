@@ -163,7 +163,15 @@ impl GraphControlDialog{
         cx.notify();
     }
     fn close(&mut self,w:&mut Window,cx:&mut Context<Self>){
-        if owned_dialog::prepare_child_close(w,cx){w.remove_window()}else{self.error=Some(i18n::text("agent.settings.close-owner-unavailable").into());cx.notify();}
+        // Match the native titlebar close path. Restore only the exact live
+        // owner while both HWNDs exist, outside the button's event dispatch.
+        let weak=cx.weak_entity();
+        w.defer(cx,move|w,cx|{
+            if owned_dialog::prepare_child_close(w,cx){w.remove_window();}
+            else{let _=weak.update(cx,|this,cx|{
+                this.error=Some(i18n::text("agent.settings.close-owner-unavailable").into());cx.notify();
+            });}
+        });
     }
     fn prepare_scope(&mut self,revoke:bool,cx:&mut Context<Self>){
         if !self.projection_known||self.decision.is_some()||(!revoke&&!self.draft.ready(&self.projection)){return}
@@ -362,8 +370,9 @@ impl GraphControlDialog{
         let mut page=div().w_full().min_w_0().flex().flex_col().gap_2()
             .child(muted(i18n::text("study.graph.pin-note")))
             .child(muted(format!("{} {}",i18n::text("study.graph.latest-version"),self.projection.latest.map(|r|r.to_string()).unwrap_or_else(||"—".into()))))
-            .child(div().flex().items_center().gap_2().child(Input::new(&self.version_input).w_full())
-                .child(button("graph-inspect-version",i18n::action("study.graph.inspect")).on_click(cx.listener(|this,_,_,cx|this.inspect_version(cx)))));
+            .child(div().w_full().min_w_0().flex().items_center().gap_2()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.version_input).w_full()))
+                .child(button("graph-inspect-version",i18n::action("study.graph.inspect")).flex_shrink_0().on_click(cx.listener(|this,_,_,cx|this.inspect_version(cx)))));
         if let Some(graph)=self.pin_graph.as_ref().filter(|g|self.version_input.read(cx).value().trim().parse::<u64>().ok()==Some(g.revision)){
             page=page.child(div().text_sm().child(format!("{} {}",i18n::text("study.graph.version"),graph.revision)))
                 .children(self.projection.tasks.iter().filter(|t|t.status==TaskStatus::Pending&&graph.tasks.iter().any(|g|g.task_id==t.id)).enumerate().map(|(i,t)|{
@@ -402,6 +411,9 @@ impl AgentWindow{
         anyhow::ensure!(selection.main&&self.scheduler_ui.input_action_available(),"Research graph unavailable");
         let projection=graph_projection(self,selection)?;let draft=ScopeDraft::from_projection(&projection);let selection=selection.clone();
         owned_dialog::open(window,cx,DialogSpec::new(i18n::text("study.graph.title"),720.,540.).min_size(460.,360.),move|owner,window,cx|{
+            // The native caption X / Alt-F4 posts WM_CLOSE, not footer
+            // Cancel. Both paths must prepare the exact parent before close.
+            window.on_window_should_close(cx,|w,cx|owned_dialog::prepare_child_close(w,cx));
             let version_input=cx.new(|cx|InputState::new(window,cx).placeholder(i18n::text("study.graph.version")));
             let page=if projection.proposals.iter().any(|r|r.state==GraphProposalState::Pending){GraphPage::Proposals}else{GraphPage::Scope};
             let executor=cx.background_executor().clone();

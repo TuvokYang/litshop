@@ -29,6 +29,7 @@ use uuid::Uuid;
 pub use progress_events::{ProgressEvent,ProgressEventKind};
 #[path="project_coordinator.rs"] mod coordinator;
 pub use coordinator::*;
+#[path="study_claim_journal.rs"] mod claim_journal;
 #[path="study_handoff.rs"] mod handoff;
 pub use handoff::*;
 #[path="study_prompt_graph_controls.rs"] mod graph_controls;
@@ -442,6 +443,7 @@ struct DependencyFence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    ClaimAssessment { operation: claim_journal::ClaimEvent },
     Coordinator { operation: coordinator::CoordinatorEvent },
     Handoff { operation: handoff::HandoffEvent },
     PromptGraphPin{id:String,expected:u64,pin:SavedTaskGraphPin},
@@ -532,6 +534,7 @@ impl Action {
     fn parts(&self) -> (Option<&str>, &'static str) {
         match self {
             Self::Coordinator { .. } => (None, "coordinator"),
+            Self::ClaimAssessment {..}=>(None,"claim_assessment"),
             Self::Handoff { .. } => (None, "handoff"),
             Self::PromptGraphPin{id,..}=>(Some(id),"prompt_graph_pin"),
             Self::GraphProposal{..}=>(None,"graph_proposal"),
@@ -594,6 +597,7 @@ struct Projection {
     owner_task_inputs:BTreeMap<String,OwnerTaskInput>,
     coordinator: coordinator::CoordinatorProjection,
     handoffs: handoff::HandoffProjection,
+    claims:BTreeMap<String,crate::claim_assessment::ClaimAssessmentRecord>,
     graph_proposals:BTreeMap<String,GraphProposalRecord>,
     graph_control_scope:Option<GraphControlScopeRecord>,
 }
@@ -898,6 +902,7 @@ impl Projection {
         match action {
             Action::Coordinator { operation } => self.apply_coordinator(seq, operation, current)?,
             Action::Handoff { operation } => self.apply_handoff(seq, operation)?,
+            Action::ClaimAssessment {operation}=>self.apply_claim(seq,operation)?,
             Action::PromptGraphPin{id,expected,pin}=>self.apply_graph_pin(seq,id,*expected,pin)?,
             Action::GraphProposal{operation}=>self.apply_graph_proposal(seq,operation)?,
             Action::Create { title, goal } => {

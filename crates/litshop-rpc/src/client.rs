@@ -355,6 +355,7 @@ impl Client {
             native_independent_agent_review:native.is_some()&&declared.native_independent_agent_review,
             native_independent_agent_auth:native.is_some()&&declared.native_independent_agent_auth,
             native_research_review:native_research.is_some()&&declared.native_research_review,
+            native_graph_review:native_research.is_some()&&declared.native_research_review&&declared.native_graph_review,
             ..Default::default()
         };
         let caps = match client.request(Method::Initialize(Initialize {
@@ -365,6 +366,7 @@ impl Client {
             Reply::Capabilities(c) => c,
             _ => bail!("Expected application capabilities"),
         };
+        ensure!(caps.native_graph_control==(native_research.is_some()&&declared.native_research_review&&declared.native_graph_review),"Unexpected native GraphControl scope");
         ensure!(caps.native_research_owner==native_research.is_some()&&(if caps.native_research_owner{crate::native_independent_agent::uuid(&caps.native_research_session)}else{caps.native_research_session.is_empty()}),"Unexpected native Research owner scope");
         ensure!(!caps.independent_agent_runtime&&caps.independent_agent_session.is_empty()
             &&caps.independent_chat_read==native.is_some()
@@ -910,6 +912,14 @@ impl Client {
     pub fn native_research_history(&mut self,req:NativeResearchHistoryRequest)->Result<NativeResearchHistory>{
         let scope=req.scope.clone().context("Native research scope required")?;self.require_research_scope(&scope)?;let id=req.conversation_id.clone();let revision=req.expected_revision;match self.request(Method::NativeResearchHistory(req))?{Reply::NativeResearchHistory(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&v.history.as_ref().and_then(|h|h.summary.as_ref()).is_some_and(|h|h.chat_id==id&&h.revision==revision),"Invalid native research history scope");Ok(v)},_=>self.unexpected()}
     }
+    pub fn native_graph_view(&mut self,req:NativeGraphViewRequest)->Result<NativeGraphView>{
+        ensure!(self.capabilities().native_graph_control,"Native GraphControl unavailable");self.require_research_scope(req.scope.as_ref().context("Native graph scope required")?)?;
+        match self.request(Method::NativeGraphView(req.clone()))?{Reply::NativeGraphView(v)=>{ensure!(crate::native_graph_control::valid_view(&req,&v),"Invalid native graph view");Ok(v)},_=>self.unexpected()}
+    }
+    pub fn native_graph_control(&mut self,req:NativeGraphControlRequest)->Result<NativeGraphControlResult>{
+        ensure!(self.capabilities().native_graph_control,"Native GraphControl unavailable");self.require_research_scope(req.scope.as_ref().context("Native graph scope required")?)?;
+        match self.request(Method::NativeGraphControl(req))?{Reply::NativeGraphControlResult(v)=>Ok(v),_=>self.unexpected()}
+    }
     pub fn native_independent_profiles(&mut self)->Result<NativeIndependentProfiles>{
         ensure!(self.capabilities().native_independent_agent_owner,"Native independent Agent owner unavailable");
         let session=self.capabilities().native_independent_agent_session.clone();
@@ -1005,6 +1015,7 @@ impl Client {
         let role_request=match &method{Method::ChangeAgentSettingsRole(request)=>Some(request.clone()),_=>None};
         let native_request=match &method{Method::NativeIndependentControl(request)=>Some(request.clone()),_=>None};
         let native_research_request=match &method{Method::NativeResearchControl(request)=>Some(request.clone()),_=>None};
+        let graph_request=match &method{Method::NativeGraphControl(request)=>Some(request.clone()),_=>None};
         let native_status_request=match &method{Method::NativeIndependentStatus(request)=>Some(request.clone()),_=>None};
         let request = Frame {
             direction: Some(Direction::ApplicationRequest(ApplicationRequest {
@@ -1022,6 +1033,7 @@ impl Client {
         let mut role_approved=None;
         let mut native_approved=None;
         let mut research_approved=None;
+        let mut graph_approved=None;let mut graph_review=None;
         loop {
             ensure!(
                 !self.abort.0.load(Ordering::Acquire),
@@ -1070,6 +1082,10 @@ impl Client {
                             let approved=self.host.review_agent_settings_role(&review);
                             role_approved=Some(approved);
                             HostReply::AgentSettingsRoleDecision(AgentSettingsRoleDecision{review_id:review.review_id,requested:review.requested,approved})
+                        }
+                        Some(HostMethod::ReviewNativeGraphAction(review)) if graph_approved.is_none()&&self.caps.as_ref().is_some_and(|c|c.native_graph_control)&&graph_request.as_ref().is_some_and(|req|crate::native_graph_control::valid_review(req,&review))=>{
+                            let approved=self.host.review_native_graph_action(&review);graph_approved=Some(approved);graph_review=Some(review.clone());
+                            HostReply::NativeGraphActionDecision(NativeGraphActionDecision{review_id:review.review_id,request_sha256:review.request_sha256,review_sha256:review.review_sha256,approved})
                         }
                         Some(HostMethod::ReviewNativeResearchAction(review))
                             if research_approved.is_none()&&self.caps.as_ref().is_some_and(|c|c.native_research_owner)
@@ -1125,6 +1141,9 @@ impl Client {
                             ensure!(role_approved.is_some()&&(!result.applied||role_approved==Some(true)),"Role result without exact native review");
                             Ok(Reply::AgentSettingsRoleResult(result))
                         },
+                        Some(Reply::NativeGraphControlResult(result)) if graph_request.is_some()=>{
+                            ensure!(graph_approved==Some(true)&&graph_review.as_ref().is_some_and(|r|crate::native_graph_control::valid_result_review(graph_request.as_ref().unwrap(),&result,r)),"Invalid or unreviewed native graph outcome");Ok(Reply::NativeGraphControlResult(result))
+                        },
                         Some(Reply::NativeResearchControlResult(result)) if native_research_request.is_some()=>{
                             ensure!(research_approved==Some(true)&&result.applied,"Native research effect missing exact Host approval");
                             let req=native_research_request.as_ref().unwrap();match NativeResearchOperation::try_from(req.operation)?{
@@ -1148,6 +1167,7 @@ impl Client {
                             }
                             Ok(Reply::NativeIndependentControlResult(result))
                         }
+                        Some(Reply::NativeGraphControlResult(_))=>bail!("Unexpected native graph mutation outcome"),
                         Some(result) => Ok(result),
                         None => Err(anyhow::anyhow!("Missing application RPC result")),
                     };

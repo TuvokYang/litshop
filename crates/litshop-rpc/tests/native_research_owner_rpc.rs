@@ -58,7 +58,7 @@ fn native_research_owner_one_writer_review_main_and_manual_actual_actors()->Resu
 #[test]
 fn research_owner_startup_or_claim_alone_does_not_open_writer()->Result<()>{
     let f=fixture()?;for (startup,claim) in [(false,true),(true,false)]{let mut command=Command::new(daemon());command.arg("--library").arg(&f.library);if startup{command.arg("--native-research-root").arg(&f.root).arg("--native-research-config-root").arg(&f.config).arg("--native-research-project-id").arg(&f.project_id).arg("--native-research-project-generation").arg(f.generation.to_string());}let mut child=command.env_clear().env("XDG_CONFIG_HOME",f.config.parent().unwrap()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();let mut exchange=|id,method|->Result<Reply>{write_frame(&mut input,&Frame{direction:Some(Direction::ApplicationRequest(ApplicationRequest{request_id:id,method:Some(method)}))})?;let frame=read_frame(&mut output)?.context("missing response")?;let Some(Direction::ApplicationResponse(r))=frame.direction else{panic!("Unexpected reverse review")};assert_eq!(r.request_id,id);r.result.context("Missing RPC result")};
-        let Reply::Capabilities(v)=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged native research claim".into(),host:Some(HostCapabilities{native_research_review:claim,..Default::default()})}))? else{panic!("Capabilities missing")};assert!(!v.native_research_owner&&v.native_research_session.is_empty());assert!(StudyStore::open(&f.root.join("schedule")).is_ok());for (id,method) in [(2,Method::NativeResearchProfiles(NativeResearchProfilesRequest{scope:None})),(3,Method::NativeResearchStatus(NativeResearchStatusRequest{scope:None})),(4,Method::NativeResearchHistory(NativeResearchHistoryRequest::default())),(5,Method::NativeResearchControl(NativeResearchControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32150),"Native capability gate must deny before parsing or reverse review");}drop(exchange);drop(input);assert!(child.wait()?.success());}
+        let Reply::Capabilities(v)=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged native research claim".into(),host:Some(HostCapabilities{native_research_review:claim,native_graph_review:true,..Default::default()})}))? else{panic!("Capabilities missing")};assert!(!v.native_research_owner&&!v.native_graph_control&&v.native_research_session.is_empty());assert!(StudyStore::open(&f.root.join("schedule")).is_ok());for (id,method) in [(2,Method::NativeResearchProfiles(NativeResearchProfilesRequest{scope:None})),(3,Method::NativeResearchStatus(NativeResearchStatusRequest{scope:None})),(4,Method::NativeResearchHistory(NativeResearchHistoryRequest::default())),(5,Method::NativeResearchControl(NativeResearchControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32150),"Native capability gate must deny before parsing or reverse review");}for (id,method) in [(6,Method::NativeGraphView(NativeGraphViewRequest::default())),(7,Method::NativeGraphControl(NativeGraphControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32160));}drop(exchange);drop(input);assert!(child.wait()?.success());}
     Ok(())
 }
 
@@ -193,17 +193,124 @@ fn native_research_mismatched_startup_identity_cannot_recover_other_project()->R
 #[ignore = "requires explicitly prepared compiled VS Code native Research test entry"]
 fn native_research_vscode_cross_language()->Result<()>{
     let entry=PathBuf::from(std::env::var_os("LITSHOP_TEST_VSCODE_NATIVE_RESEARCH_ENTRY").context("Actual VS Code test entry required")?).canonicalize()?;
-    for reclaim in [false,true]{let f=if reclaim{reclaim_fixture()?}else{fixture()?};
+    for (reclaim,graph) in [(false,0),(true,0),(false,1),(false,2)]{let f=if reclaim{reclaim_fixture()?}else if graph==1{graph_roles(fixture()?)?.0}else if graph==2{graph_fixture()?}else{fixture()?};
         let status=Command::new("node").arg("--test").arg("--test-name-pattern=actual native research daemon").arg(&entry)
             .env("LITSHOP_TEST_NATIVE_RESEARCH_DAEMON",daemon()).env("LITSHOP_TEST_NATIVE_RESEARCH_LIBRARY",&f.library)
             .env("LITSHOP_TEST_NATIVE_RESEARCH_BASE",f.root.parent().unwrap()).env("LITSHOP_TEST_NATIVE_RESEARCH_ROOT",&f.root)
             .env("LITSHOP_TEST_NATIVE_RESEARCH_CONFIG",&f.config).env("LITSHOP_TEST_NATIVE_RESEARCH_PROJECT",&f.project_id)
             .env("LITSHOP_TEST_NATIVE_RESEARCH_GENERATION",f.generation.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_TASK",&f.task_id)
-            .env("LITSHOP_TEST_NATIVE_RESEARCH_TASK_REVISION",f.task_revision.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM",if reclaim{"1"}else{"0"}).status()?;
+            .env("LITSHOP_TEST_NATIVE_RESEARCH_TASK_REVISION",f.task_revision.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM",if reclaim{"1"}else{"0"}).env("LITSHOP_TEST_NATIVE_RESEARCH_GRAPH",graph.to_string()).status()?;
         assert!(status.success(),"Actual VS Code native Research client fixture failed");
         let store=StudyStore::open(&f.root.join("schedule"))?;
+        if graph==1{let project=StudyProject::open(&f.root,&f.library)?;let p=project.snapshot()?;let scope=store.graph_control_scope(&project,&p)?.context("Expected actual revoked GraphControl receipt")?;assert!(scope.policy.is_none()&&!store.graph_control_scope_active(&project,&p)?);}
+        if graph==2{let project=StudyProject::open(&f.root,&f.library)?;let p=project.snapshot()?;let guard=litshop_plugins::execution_result_guard::ResultGuard::default();let proposals=store.graph_proposals(&project,&p,0,8,&guard,&||true)?;
+            assert_eq!(proposals.len(),1);assert!(matches!(proposals[0].state,litshop_research::study_scheduler::GraphProposalState::Applied{graph_revision:1,pins_complete:true,..}));
+            let tasks=store.snapshot()?.tasks.into_iter().filter(|t|t.title.starts_with("Graph ")).collect::<Vec<_>>();assert_eq!(tasks.len(),2);assert!(tasks.iter().all(|t|t.status==TaskStatus::Pending&&t.active_run.is_none()&&store.task_graph_pin(&t.id).unwrap().unwrap().graph.revision==1));}
         if reclaim{assert_eq!(store.snapshot()?.tasks[0].status,TaskStatus::Pending);assert_eq!(store.dashboard()?.timelines[&f.task_id].attempt_count,1);}
         else{assert_eq!(store.snapshot()?.tasks[0].status,TaskStatus::Succeeded);assert_eq!(store.snapshot()?.tasks[0].revision,f.task_revision);}
     }
     Ok(())
+}
+
+// Same private owner lane; local registered roles, no added execution grant.
+fn graph_roles(mut f:Fixture)->Result<(Fixture,Vec<litshop_research::study_project::StudyAgentBinding>)>{
+    let registry=AgentRegistry::load(&f.config.join("agent-profiles.json"))?;let child=registry.profiles.iter().find(|p|p.name=="Native synthetic ACP").context("Synthetic child profile")?;
+    let project=StudyProject::open(&f.root,&f.library)?;let mut snapshot=project.snapshot()?;
+    for (role,name) in [(StudyAgentRole::Researcher,"Graph Researcher"),(StudyAgentRole::Executor,"Graph Executor")]{snapshot=project.declare_agent(snapshot.generation,role,name,&child.id,&child.name)?;}
+    f.generation=snapshot.generation;let roles=snapshot.agent_bindings.iter().filter(|b|matches!(b.role,StudyAgentRole::Researcher|StudyAgentRole::Executor)).cloned().collect();Ok((f,roles))
+}
+fn graph_fixture()->Result<Fixture>{
+    use litshop_plugins::agent_profiles::{ResearchAccess,ResearchTransport};use litshop_research::study_scheduler::TaskAgentChoice;
+    let (mut f,roles)=graph_roles(fixture()?)?;let peer=f._temp.path().join("graph.py");
+    std::fs::write(&peer,r#"import json,sys
+ext='litshop.researchTools';session='native-graph-peer';n=800
+loaded=False
+def emit(v):print(json.dumps({'jsonrpc':'2.0',**v}),flush=True)
+def call(turn,name,args):
+ global n
+ n+=1;emit({'id':n,'method':'_litshop/research/call','params':{'sessionId':session,'turnId':turn,'callId':'graph-'+str(n),'name':name,'arguments':args}});r=json.loads(sys.stdin.readline());assert r['id']==n and 'result' in r,r;return r['result']['value']
+for line in sys.stdin:
+ r=json.loads(line);m=r['method'];p=r.get('params',{})
+ if m=='initialize':v={'protocolVersion':1,'agentCapabilities':{'sessionCapabilities':{'systemPrompt':{}},'_meta':{ext:{'version':1}}}}
+ elif m=='session/new':assert ext in p['_meta'];v={'sessionId':session}
+ elif m=='session/prompt':
+  turn=p['_meta'][ext]['turnId'];prompt=p['prompt'][-1]['text']
+  if not loaded:
+   for name in ('read_coordinator_progress','propose_prompt_graph'):call(turn,'load',{'name':name})
+   loaded=True
+  current=call(turn,'read_coordinator_progress',{});tasks={t['title']:t['id'] for t in current['tasks']};a=tasks['Graph source'];b=tasks['Graph target']
+  if prompt=='Propose graph':
+   edits=[{'operation':'include_task','task_id':a},{'operation':'include_task','task_id':b},{'operation':'declare_output','task_id':a,'port_id':'plan_ready','kind':'experiment_plan'},{'operation':'declare_input','task_id':b,'slot_id':'plan_input','kind':'experiment_plan'},{'operation':'link','source_task':a,'output_port':'plan_ready','target_task':b,'input_slot':'plan_input'}];base=0
+  elif prompt=='Configure auto':
+   edits=[{'operation':'set_task_rules','task_id':a,'rules':['Actual scoped graph rule']}];base=1
+  else:raise AssertionError(prompt)
+  out=call(turn,'propose_prompt_graph',{'expected_main_revision':current['main_revision'],'request':{'base_revision':base,'edits':edits,'pin_task_ids':[]}})
+  assert out['status']==('pending_owner_review' if base==0 else 'applied'),out;v={'stopReason':'end_turn'}
+ elif m=='session/cancel':continue
+ elif m=='session/close':break
+ else:raise AssertionError(m)
+ emit({'id':r['id'],'result':v})
+"#)?;
+    let mut registry=AgentRegistry::load(&f.config.join("agent-profiles.json"))?;let mut coordinator=AgentProfile::new("Graph fixture Coordinator".into(),PathBuf::from("/usr/bin/python3").canonicalize()?)?;coordinator.args=vec![peer.to_str().unwrap().into()];coordinator.timeout_seconds=10;coordinator.research_access=ResearchAccess::ReadWrite;coordinator.research_transport=ResearchTransport::Native;coordinator.research_tools=Some(std::collections::BTreeSet::from([litshop_plugins::todo_wire::DELEGATE.into()]));registry.insert(coordinator.clone())?;registry.save(&f.config.join("agent-profiles.json"))?;
+    let project=StudyProject::open(&f.root,&f.library)?;let snapshot=project.snapshot()?;let snapshot=project.declare_agent(snapshot.generation,StudyAgentRole::Coordinator,"Graph Coordinator",&coordinator.id,&coordinator.name)?;f.generation=snapshot.generation;
+    let mut store=StudyStore::open(&f.root.join("schedule"))?;let source=store.add_task(TaskSpec{title:"Graph source".into(),prompt:"Synthetic graph source".into(),dependencies:vec![],parent_id:None,prompt_config:None})?;let target=store.add_task(TaskSpec{title:"Graph target".into(),prompt:"Synthetic graph target".into(),dependencies:vec![source.clone()],parent_id:None,prompt_config:None})?;
+    for (id,role) in [(source,StudyAgentRole::Researcher),(target,StudyAgentRole::Executor)]{let b=roles.iter().find(|b|b.role==role).unwrap();let profile=registry.profiles.iter().find(|p|p.id==b.profile_id).unwrap();let rev=store.snapshot()?.tasks.iter().find(|t|t.id==id).unwrap().revision;store.assign_agent(&id,rev,TaskAgentChoice{profile_id:b.profile_id.clone(),profile_revision:profile.revision,binding:Some((b.id.clone(),b.revision))})?;}
+    drop(store);Ok(f)
+}
+struct GraphHost{approve:Arc<AtomicBool>,graph_reviews:Arc<AtomicUsize>}
+impl HostBridge for GraphHost{
+    fn capabilities(&self)->HostCapabilities{HostCapabilities{native_research_review:true,native_graph_review:true,..Default::default()}}
+    fn preview_capability(&mut self,_:DocumentKind)->PreviewAvailability{PreviewAvailability::Unsupported}
+    fn review_native_research_action(&mut self,_:&ReviewNativeResearchAction)->bool{true}
+    fn review_native_graph_action(&mut self,v:&ReviewNativeGraphAction)->bool{assert_eq!(v.review_sha256.len(),64);assert_eq!(v.request_sha256.len(),64);assert!(v.preview.is_some());self.graph_reviews.fetch_add(1,Ordering::AcqRel);self.approve.load(Ordering::Acquire)}
+}
+fn graph_view(c:&mut Client,s:&NativeResearchScope,rev:Option<u64>)->Result<NativeGraphView>{c.native_graph_view(NativeGraphViewRequest{scope:Some(s.clone()),proposal_after:0,proposal_limit:16,graph_revision:rev})}
+fn graph_ctl(v:&NativeGraphView,action:native_graph_control_request::Action)->NativeGraphControlRequest{NativeGraphControlRequest{scope:v.scope.clone(),view_id:v.view_id.clone(),action:Some(action)}}
+#[test]
+fn actual_native_graph_control_owner_proposal_pin_scope_revoke_and_reopen()->Result<()>{
+    use native_graph_control_request::Action as A;use native_graph_control_result::Outcome as O;
+    let f=graph_fixture()?;let approve=Arc::new(AtomicBool::new(false));let reviews=Arc::new(AtomicUsize::new(0));let connect=||Client::connect_with_native_research_owner(SpawnOptions::new(daemon(),f.library.clone(),"native graph owner actual"),Box::new(GraphHost{approve:approve.clone(),graph_reviews:reviews.clone()}),f.root.clone(),f.config.clone(),f.project_id.clone(),f.generation);
+    let mut c=connect()?;assert!(c.capabilities().native_graph_control);let main=scope(&f,&c,false);
+    let manual=scope(&f,&c,true);assert!(graph_view(&mut c,&manual,None).is_err());let v=graph_view(&mut c,&main,None)?;assert_eq!(v.latest_revision,0);assert!(v.scope_state.is_none()&&v.proposals.is_empty());
+    let mut list=c.native_research_profiles(main.clone())?;list.profiles.retain(|p|p.name=="Graph fixture Coordinator");assert_eq!(list.profiles.len(),1);let status=c.native_research_status(main.clone())?;
+    c.native_research_control(ctl(&status,NativeResearchOperation::Start,None,Some(selected(&list)),Some(NativeResearchWorkflow{delegate:true,..Default::default()})))?;let status=wait(&mut c,&main,|x|x.can_send)?;
+    c.native_research_control(ctl(&status,NativeResearchOperation::Send,Some("Propose graph".into()),None,None))?;wait(&mut c,&main,|x|x.can_send)?;
+    let v=graph_view(&mut c,&main,None)?;assert_eq!(v.latest_revision,0);let proposal=v.proposals.last().context("Actual pending graph proposal")?.clone();assert_eq!(proposal.state,NativeGraphProposalState::Pending as i32);assert_eq!(proposal.edits.len(),5);assert_eq!(v.task_labels.len(),2);
+    let decide=A::ProposalDecision(NativeGraphProposalDecision{proposal_id:proposal.proposal_id.clone(),expected_proposal_revision:proposal.revision,apply:true});let request=graph_ctl(&v,decide.clone());assert!(c.native_graph_control(request.clone()).is_err());assert!(c.native_graph_control(request).is_err());assert_eq!(reviews.load(Ordering::Acquire),1);
+    approve.store(true,Ordering::Release);let v=graph_view(&mut c,&main,None)?;let result=c.native_graph_control(graph_ctl(&v,decide))?.outcome.unwrap();let O::Proposal(result)=result else{panic!("Typed graph outcome missing")};assert_eq!(result.state,NativeGraphProposalState::Applied as i32);assert_eq!(result.graph_revision,Some(1));assert!(result.pinned_task_ids.is_empty());assert_eq!(result.graph_digest.as_deref(),Some(proposal.draft_digest.as_str()));
+    let v=graph_view(&mut c,&main,Some(1))?;let graph=v.graph.as_ref().unwrap();assert_eq!(graph.tasks.len(),2);assert_eq!(graph.links.len(),1);
+    let pins=graph.tasks.iter().map(|t|NativeGraphPinTask{task_id:t.task_id.clone(),expected_task_revision:t.task_revision}).collect::<Vec<_>>();let action=A::PinTasks(NativeGraphPinTasks{graph_revision:1,items:pins.clone()});let O::Pins(receipt)=c.native_graph_control(graph_ctl(&v,action))?.outcome.unwrap() else{panic!("Typed graph pins missing")};assert!(receipt.items.iter().all(|p|p.changed&&p.graph_revision==1));assert_eq!(receipt.items.len(),2);
+    let v=graph_view(&mut c,&main,Some(1))?;let prior=reviews.load(Ordering::Acquire);assert!(c.native_graph_control(graph_ctl(&v,A::PinTasks(NativeGraphPinTasks{graph_revision:1,items:pins}))).is_err());assert_eq!(reviews.load(Ordering::Acquire),prior,"Stale task revision denied before reverse review");
+    let v=graph_view(&mut c,&main,None)?;let coordinator=v.role_choices.iter().find(|r|r.name.as_deref()==Some("Graph Coordinator")).unwrap().selection_id.clone().unwrap();let children=v.role_choices.iter().filter(|r|matches!(ResearchRole::try_from(r.role),Ok(ResearchRole::Researcher|ResearchRole::Executor))).filter_map(|r|r.selection_id.clone()).collect::<Vec<_>>();assert_eq!(children.len(),2);
+    let O::ScopeState(active)=c.native_graph_control(graph_ctl(&v,A::SetScope(NativeGraphSetScope{expected_scope_revision:None,coordinator_selection_id:coordinator,child_selection_ids:children,topology:true,task_rules:true,role_template:true,max_pins:2})))?.outcome.unwrap() else{panic!("Typed graph scope missing")};assert!(active.active&&active.policy.is_some());
+    let status=c.native_research_status(main.clone())?;c.native_research_control(ctl(&status,NativeResearchOperation::Send,Some("Configure auto".into()),None,None))?;wait(&mut c,&main,|x|x.can_send)?;
+    let v=graph_view(&mut c,&main,Some(2))?;assert_eq!(v.latest_revision,2);assert!(v.scope_state.as_ref().unwrap().active);assert!(v.proposals.iter().any(|p|p.auto_scope_revision==Some(active.revision)&&p.applied_graph_revision==Some(2)));
+    assert!(v.graph.unwrap().tasks.iter().all(|t|t.saved_graph_revision==Some(1)),"New revision does not silently replace explicit pins");
+    let s=c.native_research_status(main.clone())?;c.native_research_control(ctl(&s,NativeResearchOperation::Close,None,None,None))?;wait(&mut c,&main,|x|x.worker_reaped)?;c.stop();
+    let mut c=connect()?;let main=scope(&f,&c,false);let v=graph_view(&mut c,&main,None)?;let saved=v.scope_state.as_ref().unwrap();assert!(saved.policy.is_some()&&!saved.active&&saved.revision==active.revision,"Saved scope replay never activates live authority");
+    let O::ScopeState(revoked)=c.native_graph_control(graph_ctl(&v,A::RevokeScope(NativeGraphRevokeScope{expected_scope_revision:active.revision})))?.outcome.unwrap() else{panic!("Typed revoke missing")};assert!(!revoked.active&&revoked.policy.is_none());c.stop();
+    let store=StudyStore::open(&f.root.join("schedule"))?;let project=StudyProject::open(&f.root,&f.library)?;let snapshot=project.snapshot()?;assert!(store.graph_control_scope(&project,&snapshot)?.unwrap().policy.is_none());assert!(store.snapshot()?.tasks.iter().filter(|t|t.title.starts_with("Graph ")).all(|t|t.status==TaskStatus::Pending&&t.active_run.is_none()&&store.task_graph_pin(&t.id).unwrap().unwrap().graph.revision==1));Ok(())
+}
+
+#[test]
+fn forged_graph_reverse_and_superseded_view_cannot_activate_scope()->Result<()>{
+    use native_graph_control_request::Action as A;
+    let (f,_)=graph_roles(fixture()?)?;
+    let mut child=Command::new(daemon()).arg("--library").arg(&f.library).arg("--native-research-root").arg(&f.root).arg("--native-research-config-root").arg(&f.config).arg("--native-research-project-id").arg(&f.project_id).arg("--native-research-project-generation").arg(f.generation.to_string()).env_clear().env("XDG_CONFIG_HOME",f.config.parent().unwrap()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();
+    fn send(w:&mut impl std::io::Write,id:u64,method:Method)->Result<()>{write_frame(w,&Frame{direction:Some(Direction::ApplicationRequest(ApplicationRequest{request_id:id,method:Some(method)}))})}
+    fn response(r:&mut impl std::io::Read,id:u64)->Result<Reply>{let v=read_frame(r)?.context("Graph response missing")?;let Some(Direction::ApplicationResponse(v))=v.direction else{panic!("Unexpected reverse review")};assert_eq!(v.request_id,id);v.result.context("Graph result missing")}
+    send(&mut input,1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged graph review fixture".into(),host:Some(HostCapabilities{native_research_review:true,native_graph_review:true,..Default::default()})}))?;let Reply::Capabilities(c)=response(&mut output,1)? else{panic!("Native graph capability missing")};assert!(c.native_graph_control);
+    let scope=NativeResearchScope{owner_session:c.native_research_session,project_id:f.project_id.clone(),project_generation:f.generation,target:NativeResearchTarget::Main as i32,task_id:None,task_revision:None};
+    let read=NativeGraphViewRequest{scope:Some(scope),proposal_after:0,proposal_limit:8,graph_revision:None};
+    send(&mut input,2,Method::NativeGraphView(read.clone()))?;let Reply::NativeGraphView(old)=response(&mut output,2)? else{panic!("Graph view absent")};
+    send(&mut input,3,Method::NativeGraphView(read))?;let Reply::NativeGraphView(current)=response(&mut output,3)? else{panic!("Current graph view absent")};
+    let action=|v:&NativeGraphView|A::SetScope(NativeGraphSetScope{expected_scope_revision:None,coordinator_selection_id:v.role_choices.iter().find(|r|r.role==ResearchRole::Coordinator as i32).unwrap().selection_id.clone().unwrap(),child_selection_ids:vec![v.role_choices.iter().find(|r|r.role==ResearchRole::Researcher as i32).unwrap().selection_id.clone().unwrap()],topology:true,task_rules:true,role_template:false,max_pins:1});
+    send(&mut input,4,Method::NativeGraphControl(graph_ctl(&old,action(&old))))?;assert!(matches!(response(&mut output,4)?,Reply::Error(e) if e.code==-32161));
+    // Stale consumed the witness. Refresh to obtain actual one-use state.
+    let read=NativeGraphViewRequest{scope:current.scope.clone(),proposal_after:0,proposal_limit:8,graph_revision:None};send(&mut input,5,Method::NativeGraphView(read))?;let Reply::NativeGraphView(v)=response(&mut output,5)? else{panic!("Fresh graph view absent")};let req=graph_ctl(&v,action(&v));send(&mut input,6,Method::NativeGraphControl(req.clone()))?;
+    let frame=read_frame(&mut output)?.context("Reverse graph review missing")?;let Some(Direction::HostRequest(r))=frame.direction else{panic!("Missing graph Host request")};let Some(host_request::Method::ReviewNativeGraphAction(challenge))=r.method else{panic!("Wrong graph reverse operation")};
+    write_frame(&mut input,&Frame{direction:Some(Direction::HostResponse(HostResponse{request_id:r.request_id,result:Some(host_response::Result::NativeGraphActionDecision(NativeGraphActionDecision{review_id:challenge.review_id,request_sha256:challenge.request_sha256,review_sha256:"0".repeat(64),approved:true}))}))})?;
+    assert!(matches!(response(&mut output,6)?,Reply::Error(e) if e.code==-32162));send(&mut input,7,Method::NativeGraphControl(req))?;assert!(matches!(response(&mut output,7)?,Reply::Error(e) if e.code==-32161));drop(input);assert!(child.wait()?.success());
+    let store=StudyStore::open(&f.root.join("schedule"))?;let project=StudyProject::open(&f.root,&f.library)?;let p=project.snapshot()?;assert!(store.graph_control_scope(&project,&p)?.is_none());Ok(())
 }
