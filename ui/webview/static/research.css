@@ -242,3 +242,24 @@ body{display:flex;flex-direction:column}
 .research-view .task-header-statistics dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .research-view .task-header-coverage{display:block;color:var(--muted);line-height:1.4}
 .research-view .task-header-feedback{position:absolute;z-index:14;top:29px;left:37px;padding:3px 7px;border:1px solid var(--line);border-radius:5px;background:var(--surface);color:var(--muted);font-size:12px}
+
+/* Composer: preserve the approved controls in an unconnected/read-only view
+   without creating model choices, permission grants or synthetic quota. */
+.research-view .composer-shell .composer textarea{height:78px;min-height:78px;max-height:150px;line-height:24px;padding-block:3px}
+.research-view .composer-toolbar,.research-view .composer-authority{min-width:0}
+.research-view .composer-authority .meta-control{height:30px;min-height:30px}
+.research-view .composer-authority .meta-control .wide-value{display:inline!important}
+.research-view .composer-authority .meta-control .narrow-value{display:none!important}
+.research-view .composer-toolbar .toolbar-left{display:flex;align-items:center;gap:2px;flex:none;min-width:0}
+.research-view .composer-toolbar .toolbar-stats{margin-inline-start:auto;flex:1 1 auto;text-align:right;min-width:0;padding-inline:4px}
+.research-view .composer-toolbar .context-unknown{display:block;width:18px;height:18px;border:1.5px dashed currentColor;border-radius:50%;flex:none}
+.research-view .composer-shell button:disabled:hover,.research-view .composer-shell button:disabled:active{background:transparent!important;color:var(--muted)}
+.research-view .composer-input-actions .composer-hint{font-size:11px;color:var(--muted);padding:0 4px;line-height:24px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@container(max-width:700px){
+ .research-view .composer-authority .meta-control{width:28px;min-width:28px;padding:0}
+ .research-view .composer-authority .meta-control .wide-value{display:none!important}
+ .research-view .composer-authority .meta-control .narrow-value{display:inline-flex!important}
+}
+.research-view .composer-toolbar [data-field="agent"] .wide-value{max-width:105px}
+.research-view .composer-toolbar [data-field="model"] .wide-value{max-width:140px}
+.research-view .composer-toolbar [data-field="thinking"] .wide-value{max-width:72px}
