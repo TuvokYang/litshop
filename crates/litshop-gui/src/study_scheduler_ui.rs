@@ -2547,12 +2547,12 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
         "agent.settings.on"
     } else { "agent.settings.off" }));
     if let Some(scope) = r.research() {
-        if !study_runner::scheduled_xml(profile) {
-            review_field(rows, "study.task.system-instructions", &scope.system_prompt);
-        }
         if let Ok(definitions) = serde_json::to_value(&scope.definitions) {
             review_value(rows, i18n::text("study.task.tool-definitions"), &definitions);
         }
+    }
+    if let Ok(Some(prompt)) = r.native_system_prompt() {
+        review_field(rows, "study.task.system-instructions", &prompt);
     }
     if let Ok(Some(prompt)) = r.xml_system_prompt() {
         review_field(rows, "study.task.system-instructions", &prompt);
