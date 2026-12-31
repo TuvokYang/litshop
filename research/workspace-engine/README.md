@@ -2,7 +2,7 @@
 
 仅供 feature/reversible-operations 长期研究。此目录不是 Litshop 的 Cargo crate、运行时依赖、RPC 服务、Agent 工具或安装目标；不加入 dev。它验证 [可逆工作区选择方案](../../docs/research/REVERSIBLE_WORKSPACE_OPERATIONS.md) 中的第一批语义，而非宣告产品具有可逆 exec。
 
-跨平台生产候选的模块边界、native interception 最小路线及不含时变结果的 benchmark/验收协议见 [生产候选验收方案](PRODUCTION_ACCEPTANCE.md)。
+跨平台生产候选的模块边界、native interception 最小路线及不含时变结果的 benchmark/验收协议见 [生产候选验收方案](PRODUCTION_ACCEPTANCE.md)。 当前真实本地宿主/typed view 集成的对抗源码审查、正确性阻断项与分阶段平台验收见 [Host/View 验收门槛](HOST_VIEW_ACCEPTANCE.md)。
 
 ## 可重复运行
 
