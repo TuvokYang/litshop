@@ -1,6 +1,17 @@
 use litshop_rpc::{serve, ReadScope};
 use std::{ffi::OsStr, io, path::PathBuf};
 fn run() -> anyhow::Result<()> {
+    // Exact internal peer command. Never accepts a user program or extra
+    // arguments. Dedicated synthetic daemon startup is mutually exclusive
+    // with all ordinary library, owner, mutation and MCP flags.
+    let all=std::env::args_os().skip(1).collect::<Vec<_>>();
+    if all.len()==1&&all[0]==OsStr::new("--synthetic-acp-peer-v1"){
+        return litshop_rpc::run_synthetic_acp_peer();
+    }
+    if all.len()==4&&all[0]==OsStr::new("--synthetic-agent-owner")&&all[1]==OsStr::new("allow")&&all[2]==OsStr::new("--synthetic-agent-rpc-root"){
+        return litshop_rpc::serve_synthetic_agent_fixture(&PathBuf::from(&all[3]),io::stdin().lock(),io::stdout().lock());
+    }
+
     let mut library = None;
     let mut research = None;
     let mut archive = None;

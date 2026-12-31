@@ -57,6 +57,9 @@ message Capabilities {
   // Separate owner-only private stdio mode; no default listener or writer.
   bool inbound_mcp_owner = 90;
   string inbound_mcp_session = 91;
+  // Only a freshly created, isolated synthetic ACP acceptance fixture.
+  bool synthetic_agent_runtime = 100;
+  string synthetic_agent_session = 101;
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -68,6 +71,7 @@ message HostCapabilities {
   bool agent_settings_owner = 80;
   bool agent_role_review = 81;
   bool inbound_mcp_review = 90;
+  bool synthetic_agent_owner = 100;
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -128,6 +132,8 @@ message ApplicationRequest {
     ChangeAgentSettingsRole change_agent_settings_role = 81;
     InboundMcpStatusRequest inbound_mcp_status = 90;
     InboundMcpControlRequest inbound_mcp_control = 91;
+    SyntheticAgentStatusRequest synthetic_agent_status = 100;
+    SyntheticAgentControlRequest synthetic_agent_control = 101;
   }
 }
 message ApplicationResponse {
@@ -155,6 +161,8 @@ message ApplicationResponse {
     AgentSettingsRoleResult agent_settings_role_result = 81;
     InboundMcpStatus inbound_mcp_status = 90;
     InboundMcpControlResult inbound_mcp_control_result = 91;
+    SyntheticAgentStatus synthetic_agent_status = 100;
+    SyntheticAgentControlResult synthetic_agent_control_result = 101;
   }
 }
 
@@ -1048,4 +1056,70 @@ message InboundMcpControlResult {
   // True means owner operation accepted (not token issuance; OAuth separately
   // audits and commits consent, validates PKCE and exact client/resource).
   bool accepted = 1;
+}
+
+
+// Synthetic-only interactive ACP acceptance peer. Never an ordinary
+// application/Agent activation, provider login, workspace or tool grant.
+enum SyntheticAgentPhase {
+  SYNTHETIC_AGENT_PHASE_UNSPECIFIED = 0;
+  SYNTHETIC_AGENT_PHASE_DISCONNECTED = 1;
+  SYNTHETIC_AGENT_PHASE_OPENING = 2;
+  SYNTHETIC_AGENT_PHASE_READY = 3;
+  SYNTHETIC_AGENT_PHASE_RUNNING = 4;
+  SYNTHETIC_AGENT_PHASE_CLOSING = 5;
+  SYNTHETIC_AGENT_PHASE_CLOSED = 6;
+  SYNTHETIC_AGENT_PHASE_FAILED = 7;
+}
+enum SyntheticAgentOperation {
+  SYNTHETIC_AGENT_OPERATION_UNSPECIFIED = 0;
+  SYNTHETIC_AGENT_OPERATION_CONNECT = 1;
+  SYNTHETIC_AGENT_OPERATION_SEND = 2;
+  SYNTHETIC_AGENT_OPERATION_STOP = 3;
+  SYNTHETIC_AGENT_OPERATION_CLOSE = 4;
+}
+message SyntheticAgentStatusRequest { string owner_session = 1; }
+message SyntheticAgentTurn {
+  uint64 turn = 1;
+  string user_text = 2;
+  string agent_text = 3;
+  string stop_reason = 4; // actual terminal peer response
+}
+message SyntheticAgentStatus {
+  string owner_session = 1;
+  string view_id = 2;
+  string project_id = 3;
+  uint64 project_generation = 4;
+  string profile_id = 5; // fixed synthetic profile; not a selection
+  string profile_name = 6;
+  SyntheticAgentPhase phase = 7;
+  optional string conversation_id = 8;
+  optional string session_epoch = 9;
+  uint64 runtime_revision = 10;
+  optional uint64 active_turn = 11;
+  optional uint64 completed_turn = 12;
+  repeated SyntheticAgentTurn history = 13; // at most 16 actual terminal turns
+  optional string active_user_text = 14; // actual admitted current turn only
+  optional string active_agent_text = 15; // actual received ACP chunks only
+  bool can_send = 16;
+  bool can_stop = 17;
+  bool history_truncated = 18;
+  bool archive_failed = 19;
+  bool worker_reaped = 20;
+}
+message SyntheticAgentControlRequest {
+  string owner_session = 1;
+  string view_id = 2;
+  string project_id = 3;
+  uint64 project_generation = 4;
+  optional string conversation_id = 5;
+  optional string session_epoch = 6;
+  uint64 runtime_revision = 7;
+  optional uint64 active_turn = 8;
+  SyntheticAgentOperation operation = 9;
+  optional string text = 10; // SEND only; bounded literal text, no tool calls
+}
+message SyntheticAgentControlResult {
+  bool accepted = 1;
+  optional uint64 admitted_turn = 2; // returned only by actual SessionManager.send
 }

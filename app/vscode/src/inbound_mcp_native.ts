@@ -135,7 +135,7 @@ export class NativeInboundMcpClient {
       const v=reply.value;
       demand(v.protocolVersion===1&&v.libraryRead&&!v.mutation&&!v.researchRead&&!v.ownerSession&&!v.committedEventPoll&&!v.metadataRecovery&&
         !v.eventSubscription&&!v.workspaceBridge&&!v.agentRuntimeBridge&&!v.researchProgress&&!v.researchProgressEvents&&!v.researchCoordinatorProgress&&!v.researchCoordinatorHistory&&!v.researchTaskHistory&&
-        !v.agentSettingsOwner&&!v.agentSettingsSession&&!v.agentRoleReview&&v.inboundMcpOwner&&uuid(v.inboundMcpSession)&&v.maxFrameBytes===MAX_FRAME&&v.maxPage===64&&!signal?.aborted,
+        !v.syntheticAgentRuntime&&!v.syntheticAgentSession&&!v.agentSettingsOwner&&!v.agentSettingsSession&&!v.agentRoleReview&&v.inboundMcpOwner&&uuid(v.inboundMcpSession)&&v.maxFrameBytes===MAX_FRAME&&v.maxPage===64&&!signal?.aborted,
         'Native MCP owner capability differs from reviewed startup');
       client.session=v.inboundMcpSession;return client;
     }catch(e){await client.dispose();throw e}finally{signal?.removeEventListener('abort',abort)}

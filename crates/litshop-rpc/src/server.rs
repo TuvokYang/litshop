@@ -94,6 +94,7 @@ pub struct ReadScope {
     progress: Option<crate::progress::ProgressViews>,
     agent_settings:Option<crate::agent_settings_owner::AgentSettingsOwner>,
     inbound_mcp:Option<crate::inbound_mcp_owner::InboundMcpOwner>,
+    pub(crate) synthetic_agent:Option<crate::synthetic_agent_runtime::SyntheticAgentRuntime>,
 }
 impl ReadScope {
     pub fn open(library: &Path, research_base: Option<&Path>) -> Result<Self> {
@@ -124,6 +125,7 @@ impl ReadScope {
             progress,
             agent_settings:None,
             inbound_mcp:None,
+            synthetic_agent:None,
         })
     }
     /// Optional explicitly reviewed configuration/archive base supplied by
@@ -171,6 +173,8 @@ impl ReadScope {
             agent_role_review:self.agent_settings.as_ref().is_some_and(|s|s.can_review()),
             inbound_mcp_owner:self.inbound_mcp.as_ref().is_some_and(|s|s.active()),
             inbound_mcp_session:self.inbound_mcp.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
+            synthetic_agent_runtime:self.synthetic_agent.as_ref().is_some_and(|s|s.active()),
+            synthetic_agent_session:self.synthetic_agent.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
             host_pdf_preview: preview as i32,
@@ -208,6 +212,8 @@ impl ReadScope {
             Method::ChangeAgentSettingsRole(_)=>Err(RpcError::new(-32070,"Exact native owner role review unavailable")),
             Method::InboundMcpStatus(request)=>self.inbound_mcp.as_mut().ok_or_else(||RpcError::new(-32090,"Owner inbound MCP not enabled"))?.status(request).map(Reply::InboundMcpStatus),
             Method::InboundMcpControl(_)=>Err(RpcError::new(-32090,"Exact native inbound MCP owner review unavailable")),
+            Method::SyntheticAgentStatus(request)=>self.synthetic_agent.as_mut().ok_or_else(||RpcError::new(-32100,"Synthetic ACP acceptance mode unavailable"))?.status(request).map(Reply::SyntheticAgentStatus),
+            Method::SyntheticAgentControl(request)=>self.synthetic_agent.as_mut().ok_or_else(||RpcError::new(-32100,"Synthetic ACP acceptance mode unavailable"))?.control(request).map(Reply::SyntheticAgentControlResult),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -478,6 +484,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                     Method::Initialize(p) => {
                         if let Some(settings)=scope.agent_settings.as_mut(){settings.activate(p.host.as_ref());}
                         if let Some(mcp)=scope.inbound_mcp.as_mut(){mcp.activate(p.host.as_ref());}
+                        if let Some(agent)=scope.synthetic_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if p.host.as_ref().is_some_and(|h| h.preview_capability) {
                             host_id+=1;
                             // This is a daemon-originated Host request, not a
