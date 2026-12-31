@@ -27,6 +27,7 @@ mod research_session;
 pub mod lifecycle_tools;
 pub mod lifecycle_archive;
 pub mod public_search;
+pub mod study_acquisition;
 pub mod outbound_mcp;
 pub mod browser_tools;
 mod browser_identifiers;
