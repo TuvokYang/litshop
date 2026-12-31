@@ -94,6 +94,7 @@ pub struct ReadScope {
     progress: Option<crate::progress::ProgressViews>,
     agent_settings:Option<crate::agent_settings_owner::AgentSettingsOwner>,
     research_archive:Option<crate::research_archive_owner::Owner>,
+    independent_chat:Option<crate::independent_chat_owner::Owner>,
     inbound_mcp:Option<crate::inbound_mcp_owner::InboundMcpOwner>,
     pub(crate) synthetic_agent:Option<crate::synthetic_agent_runtime::SyntheticAgentRuntime>,
 }
@@ -127,6 +128,7 @@ impl ReadScope {
             agent_settings:None,
             inbound_mcp:None,
             research_archive:None,
+            independent_chat:None,
             synthetic_agent:None,
         })
     }
@@ -168,6 +170,13 @@ impl ReadScope {
         self.inbound_mcp=Some(owner);
         Ok(self)
     }
+    /// Explicit owner-approved catalog and optional creation workspace root.
+    /// No default home/Documents discovery by the application RPC daemon.
+    pub fn with_reviewed_independent_chat_root(mut self,root:&Path,workspace_base:Option<&Path>)->Result<Self>{
+        ensure!(self.writer.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none()&&self.research_archive.is_none()&&self.synthetic_agent.is_none()&&self.independent_chat.is_none(),"Standalone owner mode requires a separate daemon");
+        self.independent_chat=Some(crate::independent_chat_owner::Owner::new(root,workspace_base,&self.library,self.studies.as_ref())?);
+        Ok(self)
+    }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,
@@ -186,6 +195,9 @@ impl ReadScope {
             synthetic_agent_session:self.synthetic_agent.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
             research_archive_owner:self.research_archive.is_some(),
             research_archive_session:self.research_archive.as_ref().map(|w|w.session().to_owned()).unwrap_or_default(),
+            independent_chat_read:self.independent_chat.as_ref().is_some_and(|c|c.active()),
+            independent_chat_create:self.independent_chat.as_ref().is_some_and(|c|c.writable()),
+            independent_chat_session:self.independent_chat.as_ref().map(|c|c.session().to_owned()).unwrap_or_default(),
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
             host_pdf_preview: preview as i32,
@@ -229,6 +241,9 @@ impl ReadScope {
                 .start(&self.library,self.studies.as_ref().ok_or_else(research)?,req).map(Reply::ResearchArchiveStatus),
             Method::ReadResearchArchive(req)=>self.research_archive.as_ref().ok_or_else(||RpcError::new(-32110,"Research archive owner mode unavailable"))?.poll(req,false).map(Reply::ResearchArchiveStatus),
             Method::CancelResearchArchive(req)=>self.research_archive.as_ref().ok_or_else(||RpcError::new(-32110,"Research archive owner mode unavailable"))?.poll(req,true).map(Reply::ResearchArchiveStatus),
+            Method::ListIndependentChats(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.list(req).map(Reply::IndependentChatPage),
+            Method::ReadIndependentChat(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.read(req).map(Reply::IndependentChatHistory),
+            Method::CreateIndependentChat(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.create(&self.library,req).map(Reply::IndependentChatCreated),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -500,6 +515,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         if let Some(settings)=scope.agent_settings.as_mut(){settings.activate(p.host.as_ref());}
                         if let Some(mcp)=scope.inbound_mcp.as_mut(){mcp.activate(p.host.as_ref());}
                         if let Some(agent)=scope.synthetic_agent.as_mut(){agent.activate(p.host.as_ref());}
+                        if let Some(chat)=scope.independent_chat.as_mut(){chat.activate(p.host.as_ref());}
                         if p.host.as_ref().is_some_and(|h| h.preview_capability) {
                             host_id+=1;
                             // This is a daemon-originated Host request, not a

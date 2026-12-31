@@ -2,11 +2,10 @@
 use crate::study_workspace::{EntryKind, RelativePath, WorkspaceLease, WriteExpectation};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use litshop_plugins::ptc_wire::{decode_manifest, identifier, is_name};
+use litshop_plugins::{ptc_program_wire::validate_manifest_dependencies,ptc_wire::{decode_manifest, is_name}};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -83,8 +82,6 @@ fn snapshot(ws:&WorkspaceLease,id:&str)->Result<Snapshot> {
     let m:Manifest=serde_json::from_value(decode_manifest(&metadata)?)?;
     ensure!(m.schema==1&&m.id==id&&!m.version.is_empty()&&m.version.len()<=48
         &&m.version.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'+')),"invalid tool identity");
-    ensure!(m.allowed_tools.len()<=16&&m.allowed_tools.iter().all(|n| identifier(n)&&!is_name(n))
-        &&m.allowed_tools.iter().collect::<BTreeSet<_>>().len()==m.allowed_tools.len(),"invalid tool dependencies");
     let entry=match m.language {PtcLanguage::TypeScript=>"index.ts",PtcLanguage::Python=>"main.py"};
     ensure!(m.entry==entry,"invalid tool entry");
     let src=read(entry,SOURCE_MAX)?;
@@ -139,6 +136,12 @@ impl PtcCompiler {
         let mut log=String::from("INVALID_PACKAGE\n");
         let result=(|| {
             let snap=snapshot(ws,id).map_err(|_|anyhow!("invalid workspace PTC package"))?;
+            log="INVALID_DEPENDENCIES\n".into();
+            // Use the same fixed protocol declaration contract as runtime.
+            // Compiler success must not produce a manifest the broker always
+            // refuses. The live session still grants nothing at compile time.
+            validate_manifest_dependencies(&snap.manifest.allowed_tools)
+                .map_err(|_|anyhow!("invalid executable PTC dependencies"))?;
             log="COMPILER_UNAVAILABLE\n".into();
             let r=self.check(&snap)?;
             if !r.issues.is_empty() {
@@ -244,6 +247,31 @@ mod tests {
         assert!(c.compile(&s.ws,"ptc_example",true).is_err());
         assert_eq!(fs::read(s.base.join("log/compile.log"))?,b"COMPILER_UNAVAILABLE\n");
         assert_eq!(fs::read(s.base.join("main.py"))?,src);
+        Ok(())
+    }
+    #[test] fn compiler_rejects_permanently_unusable_dependency_declarations_before_starting_runtime()->Result<()>{
+        let src=b"def run(input,ctx): return input";
+        let sample=Sample::make(PtcLanguage::Python,src)?;
+        let compiler=PtcCompiler::from_trusted_installation(None,None,None)?;
+        let file=sample.base.join("manifest.json");
+        let mut manifest:serde_json::Value=serde_json::from_slice(&fs::read(&file)?)?;
+        for invalid in [
+            serde_json::json!(["write_workspace_file"]),
+            serde_json::json!(["get_item","get_item"]),
+            serde_json::json!(["unknown_tool"]),
+            serde_json::json!(["get_item","search_library","get_citation_metadata","list_item_children","get_verified_excerpt","get_study_project","list_study_references","get_study_reference","get_study_task"]),
+        ]{
+            manifest["allowed_tools"]=invalid;
+            fs::write(&file,serde_json::to_vec(&manifest)?)?;
+            let err=compiler.compile(&sample.ws,"ptc_example",true).err().context("invalid dependency was accepted")?;
+            assert!(err.to_string().contains("invalid executable PTC dependencies"));
+            assert_eq!(fs::read(sample.base.join("log/compile.log"))?,b"INVALID_DEPENDENCIES\n");
+            assert_eq!(fs::read(sample.base.join("main.py"))?,src);
+        }
+        manifest["allowed_tools"]=serde_json::json!(["get_item"]);
+        fs::write(&file,serde_json::to_vec(&manifest)?)?;
+        assert!(compiler.compile(&sample.ws,"ptc_example",true).is_err());
+        assert_eq!(fs::read(sample.base.join("log/compile.log"))?,b"COMPILER_UNAVAILABLE\n");
         Ok(())
     }
     #[test] fn linked_entry_and_traversal_rejected()->Result<()>{

@@ -3,6 +3,7 @@
 import {LibraryView} from './library-view.js';
 import {matchLibraryIntent,type LibrarySnapshot,type LibraryIntent,type LibraryItemSummary} from './library-contracts.js';
 import {ResearchView} from './research-view.js';
+import {IndependentChatView,appendStandaloneHistory,type StandaloneHistory} from './independent-chat-view.js';
 import type {CoordinatorHistorySnapshot} from './coordinator-history-presentation.js';
 import type {CoordinatorSnapshot} from './coordinator-presentation.js';
 import {AgentSettingsView} from './agent-settings-view.js';
@@ -11,7 +12,7 @@ import {createBoardGraphMount} from './research-board-graph.js';
 import {layoutTopologyForViewport,topologyFitScale} from './topology-layout.js';
 import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from './research-board-events.js';
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
-import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject} from './browser-host.js';
+import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
 type Mode='library'|'research';
 // Exact native desktop_app_menu order and full i18n labels; no invented
 // command labels. Only the currently wired read-only navigation can execute.
@@ -60,6 +61,9 @@ class BrowserWorkbench{
  private libraryPage?:LibraryPage;
  private librarySnapshot?:LibrarySnapshot;
  private projectPage?:ProjectPage;
+ private chatPage?:IndependentChatPage;
+ private chatHistory?:StandaloneHistory;
+ private chatView?:IndependentChatView;
  private project?:ResearchProject;
  private projectSnapshot?:ResearchSnapshot;
  private coordinatorSnapshot?:CoordinatorSnapshot;
@@ -146,7 +150,7 @@ class BrowserWorkbench{
  }
  private rememberSelection(){
   try{
-   const actual=this.mode==='research'?{mode:'research' as const,projectId:this.project?.id,taskId:!this.coordinatorSelected&&this.researchSnapshot?.taskId!==this.project?.id?this.researchSnapshot?.taskId:undefined,coordinatorId:this.coordinatorSelected?this.coordinatorSnapshot?.main?.conversationId:undefined}:{mode:'library' as const,itemId:this.librarySnapshot?.detail?.summary.id};
+   const actual=this.mode==='research'?(this.chatHistory?{mode:'research' as const,chatId:this.chatHistory.summary.id}:{mode:'research' as const,projectId:this.project?.id,taskId:!this.coordinatorSelected&&this.researchSnapshot?.taskId!==this.project?.id?this.researchSnapshot?.taskId:undefined,coordinatorId:this.coordinatorSelected?this.coordinatorSnapshot?.main?.conversationId:undefined}):{mode:'library' as const,itemId:this.librarySnapshot?.detail?.summary.id};
    const value=parsePreviewSelection(actual);if(value)sessionStorage.setItem(BrowserWorkbench.selectionKey,JSON.stringify(value));else sessionStorage.removeItem(BrowserWorkbench.selectionKey);
   }catch{/* storage unavailable: no persistent fallback */}
  }
@@ -191,7 +195,7 @@ class BrowserWorkbench{
   const previous=this.mode;
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
-  this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.libraryPage=undefined;this.projectPage=undefined;
+  this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.libraryPage=undefined;this.projectPage=undefined;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
   this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)}):undefined;
   await this.work(async(signal,c)=>{
@@ -202,7 +206,11 @@ class BrowserWorkbench{
     const item=restore?.mode==='library'&&restore.itemId?page.items.find(x=>x.id===restore.itemId):page.items[0];
     if(item)await this.fetchLibraryItem(item,signal,c);
    }else{
-    const page=await this.backend.projects(signal);if(!this.current(c))return;this.projectPage=page;this.renderResearchTree();
+    const page=await this.backend.projects(signal);if(!this.current(c))return;this.projectPage=page;
+    if(caps.independentChatRead){this.chatPage=await this.backend.independentChats(undefined,signal);if(!this.current(c))return;}
+    this.renderResearchTree();
+    const restoredChat=restore?.mode==='research'&&restore.chatId?this.chatPage?.chats.find(r=>r.id===restore.chatId):undefined;
+    if(restoredChat){await this.loadIndependentChat(restoredChat,signal,c);return;}
     const selected=restore?.mode==='research'&&restore.projectId&&caps.researchProgress?page.projects.find(p=>p.id===restore.projectId):undefined;
     if(selected){const scoped=await this.backend.selectProject(selected,signal);if(!this.current(c))return;
      this.project=selected;this.projectSnapshot=scoped;await this.loadCoordinator(selected,scoped,signal);if(!this.current(c))return;this.publishResearch(scoped);
@@ -271,6 +279,59 @@ class BrowserWorkbench{
    }
   }
   if(this.projectPage.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载研究';this.tree.append(note)}
+  if(this.caps?.independentChatRead&&this.chatPage){
+   const title=el('div','browser-research-heading browser-chat-heading',this.locale==='en-US'?'Chats':'对话');
+   if(this.caps.independentChatCreate){const add=button('',()=>void this.createChat(),'browser-tree-toggle');add.append(this.glyph('add'));add.title=this.locale==='en-US'?'New conversation':'新建对话';add.setAttribute('aria-label',add.title);title.append(add);}
+   this.tree.append(title);
+   for(const chat of this.chatPage.chats){const label=chat.title||(this.locale==='en-US'?'New conversation':'新对话');
+    const row=button('',()=>void this.selectChat(chat),'browser-tree-row task');row.append(this.glyph('chat'),el('span','browser-row-title',label));row.classList.toggle('selected',this.chatHistory?.summary.id===chat.id);row.setAttribute('aria-label',label);this.tree.append(row);
+   }
+   if(this.chatPage.hasMore){if(this.chatPage.nextBefore){const more=button(this.locale==='en-US'?'More conversations':'更多对话',()=>void this.loadMoreChats(),'browser-more-chats ghost');this.tree.append(more);}
+    else this.tree.append(el('small','browser-truncated',this.locale==='en-US'?'More conversations exist':'还有更多记录'));}
+  }
+ }
+ private async loadIndependentChat(row:IndependentChatSummary,signal:AbortSignal,c:AbortController){
+  const page=await this.backend.independentHistory(row,undefined,signal);if(!this.current(c))return;
+  // All scope changes happen only after the new exact history is verified.
+  this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
+  this.researchView?.applyHostMessage({version:1,type:'research.clear'});this.researchView=undefined;
+  this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;
+  this.chatHistory=appendStandaloneHistory(undefined,page);
+  this.chatView=new IndependentChatView(this.content,this.locale,{more:()=>void this.loadMoreHistory(),refresh:()=>void this.refreshChat()});
+  this.chatView.render(this.chatHistory);this.renderResearchTree();this.rememberSelection();
+ }
+ private async selectChat(row:IndependentChatSummary){
+  if(this.mode!=='research'||!this.caps?.independentChatRead||!this.chatPage?.chats.some(r=>r.id===row.id&&r.revision===row.revision))return;
+  this.stopBoardPoll();await this.work((signal,c)=>this.loadIndependentChat(row,signal,c));
+ }
+ private async loadMoreChats(){
+  const cursor=this.chatPage?.nextBefore;if(this.mode!=='research'||!cursor)return;
+  await this.work(async(signal,c)=>{const page=await this.backend.independentChats(cursor,signal);if(!this.current(c)||!this.chatPage)return;const chats=[...this.chatPage.chats,...page.chats];if(new Set(chats.map(r=>r.id)).size!==chats.length||chats.length>256)throw Error('Invalid conversation page');this.chatPage={...page,chats};this.renderResearchTree()});
+ }
+ private async loadMoreHistory(){
+  const history=this.chatHistory;if(!history?.next||!this.chatView)return;
+  await this.work(async(signal,c)=>{const page=await this.backend.independentHistory(history.summary,history.next,signal);if(!this.current(c)||this.chatHistory!==history)return;this.chatHistory=appendStandaloneHistory(history,page);this.chatView?.render(this.chatHistory,true)});
+ }
+ private async refreshChat(){
+  const id=this.chatHistory?.summary.id;if(!id)return;
+  await this.work(async(signal,c)=>{
+   let page=await this.backend.independentChats(undefined,signal);if(!this.current(c))return;const all=[...page.chats];
+   while(!all.some(r=>r.id===id)&&page.nextBefore&&all.length<256){page=await this.backend.independentChats(page.nextBefore,signal);if(!this.current(c))return;all.push(...page.chats);}
+   this.chatPage={...page,chats:all};const row=all.find(r=>r.id===id);if(!row)throw Error('Conversation no longer available');await this.loadIndependentChat(row,signal,c);
+  });
+ }
+ private async createChat(){
+  if(this.mode!=='research'||!this.caps?.independentChatCreate||!this.chatPage||this.busy)return;
+  const id=crypto.randomUUID();
+  await this.work(async(signal,c)=>{
+   const row=await this.backend.createIndependentChat(id,signal);if(!this.current(c)||!this.chatPage)return;
+   const chats=[row,...this.chatPage.chats];this.chatPage={...this.chatPage,chats};await this.loadIndependentChat(row,signal,c);
+  });
+ }
+ private leaveIndependent(){
+  if(!this.chatHistory)return;
+  this.chatHistory=undefined;this.chatView=undefined;this.content.replaceChildren();
+  this.researchView=new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)});
  }
  private publishResearch(snapshot:ResearchSnapshot,animateArchive=false){
   if(!this.researchView)return;this.coordinatorSelected=false;
@@ -337,7 +398,7 @@ class BrowserWorkbench{
   if(this.mode!=='research'||!this.caps?.researchProgress||!this.projectPage?.projects.some(p=>p.id===project.id&&p.generation===project.generation))return;
   this.stopBoardPoll();await this.work(async(signal,c)=>{
    const snapshot=await this.backend.selectProject(project,signal);if(!this.current(c))return;
-   this.project=project;this.expanded=true;this.projectSnapshot=snapshot;await this.loadCoordinator(project,snapshot,signal);if(!this.current(c))return;this.publishResearch(snapshot,true);
+   this.leaveIndependent();this.project=project;this.expanded=true;this.projectSnapshot=snapshot;await this.loadCoordinator(project,snapshot,signal);if(!this.current(c))return;this.publishResearch(snapshot,true);
   });
  }
  private async selectTask(project:ResearchProject,taskId:string){

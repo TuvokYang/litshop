@@ -1,5 +1,6 @@
 import {test} from 'node:test';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
+import {spawn} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath,symlink} from 'node:fs/promises';
 import path from 'node:path';
@@ -201,4 +202,38 @@ test('actual reaped child title metadata becomes the visible graph title without
   }
 
  }finally{await server.close()}
+});
+
+test('actual marked standalone preview creates one real catalog row, exposes no live send, survives daemon reopen',{skip:!daemon||process.platform==='win32'},async()=>{
+  const base=await realpath(await mkdtemp(path.join(os.tmpdir(),'litshop-standalone-preview-')));
+  const fixture=path.join(base,'litshop-agent-session-fixture-'+randomUUID()), id=randomUUID();
+  let preview:Awaited<ReturnType<typeof openPreview>>|undefined;
+  try{
+    // The compiled-in fixture builder creates isolated storage and never
+    // connects to a real provider. No existing library is copied or modified.
+    await new Promise<void>((resolve,reject)=>{
+      const child=spawn(daemon!,['--synthetic-agent-owner','allow','--synthetic-agent-rpc-root',fixture],{stdio:['ignore','ignore','ignore'],shell:false});
+      const timer=setTimeout(()=>child.kill(),20_000);
+      child.once('error',e=>{clearTimeout(timer);reject(e)});
+      child.once('exit',code=>{clearTimeout(timer);code===0?resolve():reject(Error('Synthetic fixture creation failed'))});
+    });
+    await writeFile(path.join(fixture,'.litshop-preview.json'),JSON.stringify({version:1,purpose:'litshop-dev-preview'}));await mkdir(path.join(fixture,'chats'));
+    preview=await openPreview({root:fixture,daemon:daemon!,assets,port:0,independent:'create'});
+    const get=(route:string)=>request(preview!.port,'/api/preview/'+route,'GET',{'X-Litshop-Preview':'1'});
+    const post=(route:string,data:unknown)=>request(preview!.port,'/api/preview/'+route,'POST',{'X-Litshop-Preview':'1',Origin:'http://127.0.0.1:'+preview!.port,'Content-Type':'application/json'},JSON.stringify(data));
+    let result=await get('capabilities');assert.equal(result.status,200);const caps=JSON.parse(result.body);assert.equal(caps.independentChatRead,true);assert.equal(caps.independentChatCreate,true);
+    assert.equal((await request(preview.port,'/independent-chat-view.js')).status,200);assert.equal((await request(preview.port,'/icons/chat.svg')).status,200);
+    assert.deepEqual(JSON.parse((await get('chats')).body),{chats:[],hasMore:false});
+    assert.equal((await post('chats/create',{chatId:id,path:'/forbidden'})).status,400);
+    result=await post('chats/create',{chatId:id});assert.equal(result.status,200,result.body);const row=JSON.parse(result.body);assert.deepEqual(row,{id,title:'',revision:'1',messageCount:0,workspaceReady:true});
+    assert.equal((await post('chats/create',{chatId:id})).body,result.body);
+    const query={chatId:id,revision:row.revision,messageIndex:0,byteOffset:0};
+    const history=await post('chats/read',query);assert.equal(history.status,200,history.body);assert.deepEqual(JSON.parse(history.body),{summary:row,chunks:[]});
+    assert.equal((await post('chats/read',{...query,revision:'2'})).status,409);
+    assert.equal((await post('chats/send',{chatId:id,text:'not admitted'})).status,404);
+    await preview.close();preview=await openPreview({root:fixture,daemon:daemon!,assets,port:0,independent:'read'});
+    assert.deepEqual(JSON.parse((await get('chats')).body),{chats:[row],hasMore:false});
+    const readCaps=JSON.parse((await get('capabilities')).body);assert.equal(readCaps.independentChatRead,true);assert.equal(readCaps.independentChatCreate,undefined);
+    assert.equal((await post('chats/create',{chatId:randomUUID()})).status,503);
+  }finally{await preview?.close();await rm(base,{recursive:true,force:true});}
 });
