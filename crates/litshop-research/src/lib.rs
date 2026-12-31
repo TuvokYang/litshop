@@ -2,6 +2,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 pub mod tool_runtime;
 pub mod tool_registry;
+pub mod lazy_capabilities;
 pub mod study_project;
 pub mod recent_studies;
 pub mod study_extensions;

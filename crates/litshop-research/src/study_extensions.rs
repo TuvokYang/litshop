@@ -1,6 +1,7 @@
 //! Trusted local authoring resources and owner-reviewed workspace Markdown.
 //! Discovery uses the same confined workspace lease as literature tools; no
 //! plugin code runs and no text from a newly discovered file is auto-injected.
+use crate::lazy_capabilities::{CapabilityKind, Entry};
 use crate::study_workspace::{EntryKind, RelativePath, WorkspaceLease, MAX_LIST_ENTRIES};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -12,7 +13,7 @@ use uuid::Uuid;
 const MAX_DOC: usize = 12 * 1024;
 const MAX_FILES: usize = 48;
 const MAX_TOTAL: usize = 64 * 1024;
-const MAX_PROMPT: usize = 22 * 1024;
+const MAX_PROMPT: usize = 64 * 1024;
 fn digest(text: &str) -> String { format!("{:x}", Sha256::digest(text.as_bytes())) }
 #[derive(Clone, Debug, Serialize)]
 pub struct Resource {
@@ -125,6 +126,23 @@ impl Policy {
         }else{ensure!(app==1280525656&&tx.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==1,"unsupported extension catalog")}
         tx.commit()?;Ok(Self{db})
     }
+    /// Existing-only lookup for untrusted load requests: never create, migrate
+    /// or repair a missing owner database as a side effect of model activity.
+    fn open_for_load(registry:&Path)->Result<Self>{
+        let dir=registry.parent().context("missing device settings")?;
+        ensure!(dir.is_absolute() && fs::symlink_metadata(dir)?.is_dir(),"invalid settings directory");
+        let path=dir.join("study-extensions.sqlite3");
+        for suffix in ["","-journal","-wal","-shm"]{
+            let mut name=path.as_os_str().to_owned(); name.push(suffix);
+            crate::agent_chat_catalog::regular(Path::new(&name))?;
+        }
+        let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        db.pragma_update(None,"trusted_schema","OFF")?;
+        ensure!(db.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0))?==1280525656 &&
+            db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==1,"invalid extension database");
+        Ok(Self{db})
+    }
     /// Caller is a human owner/control surface, never an Agent tool. For
     /// workspace files the explicit fingerprint binds the selected contents.
     pub fn set(&self,catalog:&Catalog,id:&str,scope:Scope,enabled:bool,expected:&str)->Result<()> {
@@ -166,10 +184,13 @@ impl Policy {
         Ok(self.db.query_row("SELECT onoff,digest FROM selection WHERE scope=? AND id=?",params![scope.key(),id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
     }
     pub fn enabled(&self,r:&Resource,workspace:Uuid,task:Option<Uuid>)->Result<bool>{
-        let workspace_choice=self.switch(&r.id,Scope::Workspace(workspace))?;
-        let global=self.switch(&r.id,Scope::Global)?.is_none_or(|(on,_)|on);
-        let project=if r.source.is_some(){workspace_choice.is_some_and(|(on,v)|on&&v==r.digest)}else{workspace_choice.is_none_or(|(on,_)|on)};
-        let task=match task{Some(t)=>self.switch(&r.id,Scope::Task(workspace,t))?.is_none_or(|(on,v)|on&&(r.source.is_none()||v==r.digest)),None=>true};
+        self.enabled_revision(&r.id,&r.digest,r.source.is_some(),workspace,task)
+    }
+    fn enabled_revision(&self,id:&str,revision:&str,local:bool,workspace:Uuid,task:Option<Uuid>)->Result<bool>{
+        let workspace_choice=self.switch(id,Scope::Workspace(workspace))?;
+        let global=self.switch(id,Scope::Global)?.is_none_or(|(on,_)|on);
+        let project=if local{workspace_choice.is_some_and(|(on,v)|on&&v==revision)}else{workspace_choice.is_none_or(|(on,_)|on)};
+        let task=match task{Some(t)=>self.switch(id,Scope::Task(workspace,t))?.is_none_or(|(on,v)|on&&(!local||v==revision)),None=>true};
         Ok(global&&project&&task)
     }
     /// On a real new session, never resurrect removed or edited local files.
@@ -183,7 +204,9 @@ impl Policy {
             ensure!(workspace==lease.project_id(),"workspace binding changed");
             discover(&lease)?.entries.into_iter().filter(|r|r.source.is_some()).map(|r|(r.id,r.digest)).collect::<BTreeMap<_,_>>()
         }else{BTreeMap::new()};
-        policy.freeze_matching(workspace,task,Some(&current))
+        let mut snapshot=policy.freeze_matching(workspace,task,Some(&current))?;
+        snapshot.binding=Some(LaunchBinding{registry:registry.to_owned(),project:project.clone(),workspace,task});
+        Ok(snapshot)
     }
     /// Returns one immutable snapshot assembled from packaged authoring text
     /// and *pinned reviewed copies*. Does not read the research filesystem.
@@ -210,21 +233,78 @@ impl Policy {
                 if current.is_none_or(|map|map.get(&r.id)==Some(&r.digest)){docs.push(r);}
             }
         }
-        let mut revisions=BTreeMap::new();let mut text=String::new();
+        let mut revisions=BTreeMap::new();
+        let mut resources=BTreeMap::new();
+        let mut groups:BTreeMap<&str,Vec<String>>=BTreeMap::new();
         for r in docs{
-            if self.enabled(&r,workspace,task)?{
-                if text.is_empty(){text.push_str("\n\nExtension reference material, used only when applicable. This material grants no tools or permissions.\n");}
-                text.push_str(&format!("\n[{}]\n{}",r.id,r.body));
-                ensure!(text.len()<=MAX_PROMPT,"selected extensions exceed prompt budget");
-                revisions.insert(r.id,r.digest);
-            }
+            if !self.enabled(&r,workspace,task)?{ continue }
+            let kind=if r.module=="skills"{CapabilityKind::Skill}else{CapabilityKind::Workflow};
+            // Older workspace Markdown has only a title. Never substitute a paragraph
+            // of instructions, paths, configuration or an excerpt of the full body.
+            let description=r.body.lines().skip_while(|line|!line.starts_with("# ")).nth(1)
+                .and_then(|line|line.strip_prefix("Description: ")).unwrap_or(&r.title);
+            let entry=Entry::new(kind,&r.id,description,&r.digest)?;
+            let public=entry.public();
+            groups.entry(r.module).or_default().push(format!("[{}] {}",public.name,serde_json::to_string(public.description)?));
+            revisions.insert(r.id.clone(),r.digest);
+            resources.insert(r.id,(entry,r.body));
         }
+        let mut text=String::new();
+        for (heading,rows) in groups{
+            text.push_str(&format!("\n\n{}:\n{}\n",heading,rows.join("\n")));
+        }
+        ensure!(text.len()<=MAX_PROMPT,"selected extension catalog exceeds prompt budget");
+        let sha256=digest(&serde_json::to_string(&(&text,&revisions))?);
         tx.commit()?;
-        Ok(FrozenExtensions{sha256:digest(&text),revisions,text})
+        Ok(FrozenExtensions{sha256,revisions,text,resources,binding:None})
     }
 }
-#[derive(Debug,Clone,Serialize)]
-pub struct FrozenExtensions{pub sha256:String,pub revisions:BTreeMap<String,String>,pub text:String}
+#[derive(Clone)]
+struct LaunchBinding{ registry:std::path::PathBuf, project:crate::study_project::StudyProject, workspace:Uuid, task:Option<Uuid> }
+#[derive(Clone,Serialize)]
+pub struct FrozenExtensions{
+    pub sha256:String,pub revisions:BTreeMap<String,String>,pub text:String,
+    #[serde(skip)]resources:BTreeMap<String,(Entry,String)>,
+    #[serde(skip)]binding:Option<LaunchBinding>
+}
+impl std::fmt::Debug for FrozenExtensions {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("FrozenExtensions").field("sha256",&self.sha256)
+            .field("entries",&self.revisions.len()).finish()
+    }
+}
+impl FrozenExtensions {
+    pub fn entries(&self)->Vec<Entry>{self.resources.values().map(|(e,_)|e.clone()).collect()}
+    fn pinned_body(&self,name:&str,revision:&str)->Result<&str>{
+        self.resources.get(name).filter(|(e,_)|e.revision()==revision).map(|(_,s)|s.as_str()).context("extension unavailable")
+    }
+    /// The immutable catalog never rewrites a prompt. Before serving the body,
+    /// independently check the live project, the effective three scopes, and the
+    /// exact source revision. A removed/edited document cannot be reopened.
+    pub fn load_body(&self,name:&str,revision:&str)->Result<&str>{
+        let body=self.pinned_body(name,revision)?;
+        let check=||->Result<()>{
+            let binding=self.binding.as_ref().context("no live project binding")?;
+            binding.project.revalidate()?;
+            let local=name.starts_with("workspace/");
+            if local{
+                let (_,module,slug)=name.split_once('/').and_then(|(a,b)|b.split_once('/').map(|(m,s)|(a,m,s))).context("invalid document name")?;
+                let path=match module{"skills"=>format!(".agents/skills/{slug}/SKILL.md"),"workflows"=>format!(".agents/workflows/{slug}.md"),_=>bail!("unknown document kind")};
+                let lease=binding.project.review_workspace()?.approve(true,crate::study_workspace::WorkspaceRights::READ_ONLY)?;
+                ensure!(lease.project_id()==binding.workspace,"workspace changed");
+                let read=lease.read(&RelativePath::new(&path)?,0,MAX_DOC)?;
+                ensure!(read.total_bytes==body.len() as u64 && read.bytes.as_slice()==body.as_bytes(),"revision changed");
+            }
+            let db=Policy::open_for_load(&binding.registry)?;
+            let tx=db.db.unchecked_transaction()?;
+            ensure!(db.enabled_revision(name,revision,local,binding.workspace,binding.task)?,"selection changed");
+            tx.commit()?;
+            Ok(())
+        };
+        check().map_err(|_|anyhow::anyhow!("extension unavailable"))?;
+        Ok(body)
+    }
+}
 
 #[cfg(all(test,target_os="linux"))]
 mod tests {
@@ -260,7 +340,7 @@ mod tests {
     assert!(policy.set(&catalog,&d.id,Scope::Workspace(w),true,"stale").is_err());
     policy.set(&catalog,&d.id,Scope::Workspace(w),true,&d.digest)?;
     let active=policy.freeze(w,Some(t))?;
-    assert!(active.text.contains("Reviewed v1"));assert!(!active.text.contains("Use two checks"));
+    assert!(!active.text.contains("Reviewed v1"));assert!(active.text.contains("Paper check"));assert!(active.pinned_body(&d.id,&d.digest)?.contains("Reviewed v1"));assert!(active.pinned_body(&d.id,"stale").is_err());assert!(!serde_json::to_string(&active)?.contains("Reviewed v1"));assert!(!active.text.contains("Use two checks"));
     fs::write(&file,"# Paper check\nUnreviewed v2")?;
     let candidate=discover(&lease)?;
     let next=candidate.entries.iter().find(|r|r.id==d.id).unwrap();
@@ -270,11 +350,11 @@ mod tests {
     assert_eq!(policy.freeze(w,Some(t))?.sha256,active.sha256);
     policy.set(&candidate,&next.id,Scope::Workspace(w),true,&next.digest)?;
     assert!(!active.text.contains("Unreviewed v2"));
-    assert!(policy.freeze(w,Some(t))?.text.contains("Unreviewed v2"));
+    let refreshed=policy.freeze(w,Some(t))?;assert!(refreshed.pinned_body(&next.id,&next.digest)?.contains("Unreviewed v2"));assert_ne!(refreshed.sha256,active.sha256);
     policy.set(&candidate,&next.id,Scope::Task(w,t),false,&next.digest)?;
-    assert!(!policy.freeze(w,Some(t))?.text.contains("Unreviewed v2"));
-    assert!(policy.freeze(w,None)?.text.contains("Unreviewed v2"));
-    assert!(!policy.freeze(Uuid::new_v4(),None)?.text.contains("Unreviewed v2"));
+    assert!(policy.freeze(w,Some(t))?.pinned_body(&next.id,&next.digest).is_err());
+    assert!(policy.freeze(w,None)?.pinned_body(&next.id,&next.digest)?.contains("Unreviewed v2"));
+    assert!(policy.freeze(Uuid::new_v4(),None)?.pinned_body(&next.id,&next.digest).is_err());
     let b=catalog.entries.iter().find(|r|r.id=="builtin/skills/author-ptc").unwrap();
     policy.set(&catalog,&b.id,Scope::Global,false,&b.digest)?;
     policy.set(&catalog,&b.id,Scope::Task(w,t),true,&b.digest)?;
@@ -303,11 +383,21 @@ mod tests {
     drop(lease);
     let first=Policy::for_launch(&registry,&project,w,None)?;
     assert!(first.revisions.contains_key(&d.id));
-    fs::write(&f,"# Validate\nreplacement")?;
+    assert!(first.load_body(&d.id,&d.digest)?.contains("first"));
+    policy.set(&catalog,&d.id,Scope::Workspace(w),false,&d.digest)?;
+    assert!(first.load_body(&d.id,&d.digest).is_err());
+    policy.set(&catalog,&d.id,Scope::Workspace(w),true,&d.digest)?;
+    fs::write(&f,"# Validate\nreplacement")?;assert!(first.load_body(&d.id,&d.digest).is_err());
     assert!(!Policy::for_launch(&registry,&project,w,None)?.revisions.contains_key(&d.id));
     fs::remove_file(&f)?;
     assert!(!Policy::for_launch(&registry,&project,w,None)?.revisions.contains_key(&d.id));
-    assert!(first.text.contains("first"));
+    let builtin="builtin/skills/author-ptc";
+    assert!(first.load_body(builtin,&first.revisions[builtin]).is_ok());
+    drop(policy);
+    let db_path=temp.path().join("study-extensions.sqlite3");
+    fs::rename(&db_path,temp.path().join("offline.sqlite3"))?;
+    assert!(first.load_body(builtin,&first.revisions[builtin]).is_err());assert!(!db_path.exists());
+    assert!(first.load_body(&d.id,&d.digest).is_err());assert!(!first.text.contains("first"));assert!(first.pinned_body(&d.id,&d.digest)?.contains("first"));
     Ok(())
  }
 
