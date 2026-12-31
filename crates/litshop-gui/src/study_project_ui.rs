@@ -188,6 +188,12 @@ impl ProjectUi {
         let (root,snapshot)=self.current_for_grant()?;
         Some(project_review::ProjectBinding::from_snapshot(root,snapshot))
     }
+    pub(super) fn observe_environment(&self,env:&litshop_research::environment_sources::HostEnvironment){
+        if !env.wants_peers()||self.busy()||self.form.is_some(){return;}
+        if let Some(p)=&self.current{if let Some(d)=&p.dashboard{
+            env.observe_schedule(&p.root,&p.snapshot.id,p.snapshot.generation,&d.schedule);
+        }}
+    }
     pub(super) fn current_for_grant(&self) -> Option<(&Path,&StudySnapshot)> {
         if self.busy() || self.form.is_some() { return None; }
         let current=self.current.as_ref()?;
@@ -2062,7 +2068,7 @@ mod tests {
     fn graph_persisted_metrics_require_exact_transcript_epoch_turn_run_and_receipt(){
         use litshop_plugins::turn_telemetry::{TurnConfigSnapshot,TurnOutcome};
         use litshop_plugins::turn_transcript::{TranscriptScope,TranscriptStart,TranscriptTerminal};
-        let r=TurnTelemetryRecord{id:"receipt".into(),local_session_id:"run".into(),session_epoch:Some("epoch".into()),profile_id:"profile".into(),
+        let r=TurnTelemetryRecord{environment:None,id:"receipt".into(),local_session_id:"run".into(),session_epoch:Some("epoch".into()),profile_id:"profile".into(),
             profile_revision:1,executable_sha256:"hash".into(),turn:2,started_at_unix_ms:1,ended_at_unix_ms:2,outcome:TurnOutcome::Completed,
             config_before:TurnConfigSnapshot::default(),config_after:TurnConfigSnapshot::default(),context_before:None,context_after:None,cumulative_before:None,
             cumulative_after:None,cost_before:None,cost_after:None,quota_before:None,quota_after:None,quota_after_observed:false,reported_turn:None,

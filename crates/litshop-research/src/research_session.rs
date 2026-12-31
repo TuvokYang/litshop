@@ -299,6 +299,9 @@ impl ResearchSessionLease {
         ensure!(self.names.len()<=64 && serde_json::to_vec(&self.definitions)?.len()<=128*1024,"PTC catalog exceeds session limits");
         self.ptc=Some(pins);self.tool_registrations()?;Ok(self)
     }
+    pub(crate) fn bind_environment_writer(&self,task:uuid::Uuid)->Result<()>{
+        if let Some(w)=&self.workspace{w.bind_environment_writer(task)?;}Ok(())
+    }
     pub fn has_project(&self) -> bool {
         self.project.is_some()
     }

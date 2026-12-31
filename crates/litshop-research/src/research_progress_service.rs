@@ -729,7 +729,7 @@ mod tests{
         let stats=TurnStatistics{tokens:CanonicalTokens{write:Some(9),..Default::default()},token_basis:TokenBasis::ObservedModelCalls,
             observed_model_calls:1,tools:ToolObservation::default(),elapsed_ms:400,average_tps:Some(22.5),
             max_tps:None,rpm:None,cache_hit_percent:None};
-        let record=TurnTelemetryRecord{id:id.clone(),local_session_id:run.clone(),session_epoch:Some(epoch.clone()),
+        let record=TurnTelemetryRecord{environment:None,id:id.clone(),local_session_id:run.clone(),session_epoch:Some(epoch.clone()),
             profile_id:agent.profile_id.clone(),profile_revision:agent.profile_revision,executable_sha256:agent.executable_sha256.clone(),
             turn:1,started_at_unix_ms:100,ended_at_unix_ms:500,outcome:TurnOutcome::Completed,config_before:TurnConfigSnapshot::default(),
             config_after:TurnConfigSnapshot::default(),context_before:None,context_after:None,cumulative_before:None,cumulative_after:None,

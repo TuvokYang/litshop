@@ -1,0 +1,365 @@
+//! Host-side, session-private projection of observed environment facts. This is not a
+//! tool endpoint. Callers establish group membership and authorized filesystem scope
+//! before observation. Raw process environments, model profiles and commands are not inputs.
+//! The runtime owns one instance per conversation: replay after process loss is safer than
+//! silently acknowledging a prompt whose transport receipt was lost. The durable task and
+//! execution stores remain authoritative; this projection does not duplicate their journals.
+//! File entries are the latest known state per (task,path), not an audit of every write.
+//! Background entries retain the ordered tail and signal gaps explicitly.
+use anyhow::{bail, ensure, Result};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use uuid::Uuid;
+
+// Containing both bounded tails, even with maximally JSON-escaped values, must fit
+// inside one frame. Refuse excess observations instead of advancing past unsent data.
+const MAX_ENTITIES: usize = 32;
+const MAX_EVENTS: usize = 20;
+const MAX_JOBS: usize = 16;
+const MAX_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvScope { pub group: Uuid, pub task: Uuid, pub epoch: Uuid }
+impl EnvScope {
+    pub fn new(group: Uuid, task: Uuid, epoch: Uuid) -> Self { Self { group, task, epoch } }
+    fn valid(&self)->bool { !self.group.is_nil() && !self.task.is_nil() && !self.epoch.is_nil() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SourceKind { Clock, Shell, Usage, FileChange, BackgroundExec, PeerTask }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayMode { Continuous, Delta }
+
+#[derive(Clone, Debug)]
+pub enum Observation {
+    Clock { unix_seconds: i64 },
+    Shell { name: String },
+    Usage { context_used: Option<u64>, context_limit: Option<u64>, read: Option<u64>,
+            write: Option<u64>, cache_read: Option<u64>, cache_write: Option<u64> },
+    FileChange { group: Uuid, task: Uuid, path: String, operation: String },
+    /// Preferred where the host has a durable change receipt. Separate writes to one path
+    /// are observable even if both operations have the same label.
+    FileChangeAt { group: Uuid, task: Uuid, path: String, operation: String, revision:u64 },
+    /// An authorized, display-safe execution message, NOT raw stdout/stderr or an argv.
+    BackgroundExec { job: Uuid, offset: u64, message: String },
+    PeerTask { group: Uuid, task: Uuid, status: String },
+    /// Bounded, untrusted task display title from the authorized scheduler projection.
+    PeerTaskNamed { group: Uuid, task: Uuid, title: String, status: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct EnvFrame { token: Uuid, through: u64, text: String, full: bool }
+impl EnvFrame {
+    pub fn text(&self) -> &str { &self.text }
+    pub fn is_full(&self) -> bool { self.full }
+}
+
+#[derive(Debug)]
+pub struct EnvManager {
+    scope: EnvScope,
+    modes: BTreeMap<SourceKind, DisplayMode>,
+    latest: BTreeMap<(SourceKind, String), (u64, Value)>,
+    events: VecDeque<(u64, Value)>,
+    offsets: BTreeMap<Uuid, (u64, String)>,
+    evicted_through: u64,
+    seq: u64, ack: u64, full: bool, pending: Option<EnvFrame>,
+}
+impl EnvManager {
+    pub fn new(scope: EnvScope) -> Self {
+        Self {scope, modes: Default::default(), latest: Default::default(), events: Default::default(),
+            offsets: Default::default(), evicted_through: 0, seq: 0, ack: 0, full: true, pending: None}
+    }
+    pub fn scope(&self) -> &EnvScope { &self.scope }
+    /// Host settings may inspect modes; registration changes never invalidate a frame
+    /// that might already be at the transport boundary.
+    pub fn registrations(&self) -> impl Iterator<Item=(SourceKind,DisplayMode)> + '_ {
+        self.modes.iter().map(|(kind,mode)| (*kind,*mode))
+    }
+    pub fn register(&mut self, kind: SourceKind, mode: DisplayMode) -> Result<()> {
+        if self.modes.get(&kind) == Some(&mode) {return Ok(())}
+        ensure!(self.pending.is_none(), "await or cancel pending delivery before changing registration");
+        self.modes.insert(kind,mode); Ok(())
+    }
+    pub fn unregister(&mut self, kind: SourceKind) -> Result<()> {
+        if !self.modes.contains_key(&kind){return Ok(())}
+        ensure!(self.pending.is_none(), "await or cancel pending delivery before disabling source");
+        self.modes.remove(&kind);
+        self.latest.retain(|(k,_),_| *k != kind);
+        if kind == SourceKind::BackgroundExec {
+            self.events.clear(); self.offsets.clear(); self.evicted_through = 0;
+        }
+        Ok(())
+    }
+    /// Withdraw an unsent/definitively failed transport frame before changing source policy.
+    /// Do not call this for an in-flight send of unknown outcome.
+    pub fn cancel_unsent(&mut self, frame:&EnvFrame) -> Result<()> {
+        ensure!(self.pending.as_ref().is_some_and(|p| p.token == frame.token), "stale environment frame");
+        self.pending=None; Ok(())
+    }
+    pub fn observe(&mut self, scope: &EnvScope, observation: Observation) -> Result<()> {
+        ensure!(scope.valid() && &self.scope == scope, "environment scope mismatch");
+        let (kind,id,data) = match observation {
+            Observation::Clock{unix_seconds} => (SourceKind::Clock, String::new(), json!({"source":"clock","unix_seconds":unix_seconds})),
+            Observation::Shell{name} => {
+                ensure!(name.len() <= 48 && !name.is_empty() && name.as_bytes()[0].is_ascii_alphanumeric() &&
+                    name.bytes().all(|c|c.is_ascii_alphanumeric() || b"._-".contains(&c)), "expected shell basename");
+                (SourceKind::Shell, String::new(), json!({"source":"shell","name":name}))
+            },
+            Observation::Usage{context_used,context_limit,read,write,cache_read,cache_write} => {
+                let mut data = json!({"source":"usage"});
+                for (key,v) in [("context_used",context_used),("context_limit",context_limit),("read",read),("write",write),("cache_read",cache_read),("cache_write",cache_write)] {
+                    if let Some(v)=v { data[key]=json!(v); }
+                }
+                // A blank observation clears stale usage instead of inventing a zero.
+                (SourceKind::Usage, String::new(), data)
+            },
+            ob @ (Observation::FileChange{..} | Observation::FileChangeAt{..}) => {
+                let (group,task,path,operation,revision)=match ob {
+                    Observation::FileChange{group,task,path,operation} => (group,task,path,operation,None),
+                    Observation::FileChangeAt{group,task,path,operation,revision} => (group,task,path,operation,Some(revision)),
+                    _=>unreachable!()
+                };
+                ensure!(group == scope.group && !task.is_nil(), "foreign task change");
+                ensure!(safe_relative(&path), "workspace-relative path required");
+                ensure!(matches!(operation.as_str(),"created"|"modified"|"deleted"|"renamed"|"added"|"updated"|"removed"|"write"|"delete"|"restore"),"unknown change kind");
+                let key=format!("{task}:{path}");
+                let mut data=json!({"source":"file_change","task":task.to_string(),"path":path,"operation":operation});
+                if let Some(rev)=revision { data["revision"]=json!(rev); }
+                if let Some((_,previous))=self.latest.get(&(SourceKind::FileChange,key.clone())) {
+                    if let Some(prev)=previous["revision"].as_u64() {
+                        if revision.is_some_and(|r| r < prev){return Ok(())}
+                        ensure!(revision.is_some() && (revision != Some(prev) || data==*previous),"conflicting file receipt");
+                    }
+                }
+                (SourceKind::FileChange, key, data)
+            },
+            ob @ (Observation::PeerTask{..}|Observation::PeerTaskNamed{..}) => {
+                let (group,task,status,title)=match ob {
+                    Observation::PeerTask{group,task,status}=>(group,task,status,None),
+                    Observation::PeerTaskNamed{group,task,status,title}=>(group,task,status,Some(title)),
+                    _=>unreachable!()
+                };
+                ensure!(group==scope.group && !task.is_nil() && task!=scope.task,"not a peer in this research group");
+                ensure!(matches!(status.as_str(),"pending"|"claimed"|"running"|"succeeded"|"failed"|"cancelled"|"interrupted"|"invalidated"|"waiting"|"completed"|"blocked"|"skipped"),"unknown task state");
+                let mut data=json!({"source":"peer_task","task":task.to_string(),"status":status});
+                if let Some(title)=title {
+                    ensure!(title.chars().count() <= 128 && !title.chars().any(char::is_control),
+                        "invalid peer display title");
+                    // Titles are untrusted display data, not filesystem references. Omit
+                    // path-like text rather than distributing a host path between actors.
+                    if !title.trim().is_empty() && !title.contains(['/', '\\']) {
+                        data["title"]=json!(title);
+                    }
+                }
+                (SourceKind::PeerTask, task.to_string(), data)
+            },
+            Observation::BackgroundExec{job,offset,message} => {
+                ensure!(self.modes.contains_key(&SourceKind::BackgroundExec),"source not registered");
+                ensure!(!job.is_nil() && safe_message(&message),"invalid background job message");
+                if let Some((last,old))=self.offsets.get(&job) {
+                    // A producer may replay its old tail after reconnect; do not emit it again.
+                    if offset < *last || (offset == *last && *old == message) {return Ok(())}
+                    ensure!(offset > *last,"conflicting message at same background offset");
+                } else { ensure!(self.offsets.len()<MAX_JOBS,"background job capacity reached"); }
+                let seq=self.bump()?;
+                let row=json!({"source":"background_exec","job":job.to_string(),"offset":offset,"message":message});
+                self.offsets.insert(job,(offset,message));
+                if self.events.len()==MAX_EVENTS {
+                    if let Some((lost,_))=self.events.pop_front(){self.evicted_through=lost;}
+                }
+                self.events.push_back((seq,row));
+                return Ok(())
+            }
+        };
+        ensure!(self.modes.contains_key(&kind),"source not registered");
+        let key=(kind,id);
+        if let Some((_,old))=self.latest.get(&key) {if *old==data {return Ok(())}}
+        else {ensure!(self.latest.len()<MAX_ENTITIES,"environment entity capacity reached");}
+        let seq=self.bump()?;
+        self.latest.insert(key,(seq,data));
+        Ok(())
+    }
+    fn bump(&mut self)->Result<u64>{self.seq=self.seq.checked_add(1).ok_or_else(|| anyhow::anyhow!("environment sequence exhausted"))?;Ok(self.seq)}
+    /// Freeze a frame. A retry returns identical bytes until acknowledged. Later observations are
+    /// not swallowed by an acknowledgement of the earlier watermark.
+    pub fn prepare(&mut self)->Result<EnvFrame>{
+        ensure!(self.scope.valid(),"invalid environment scope");
+        if let Some(p)=&self.pending{return Ok(p.clone())}
+        let mut rows=Vec::new();
+        for ((k,_),(seq,row)) in &self.latest {
+            if self.full || *seq>self.ack || self.modes.get(k)==Some(&DisplayMode::Continuous){rows.push(row);}
+        }
+        let event_full=self.full || self.modes.get(&SourceKind::BackgroundExec)==Some(&DisplayMode::Continuous);
+        for (seq,row) in &self.events {if event_full || *seq>self.ack {rows.push(row);}}
+        let gap=self.evicted_through>0 && (event_full || self.evicted_through>self.ack);
+        let text=if rows.is_empty() && !gap {String::new()} else {
+            serde_json::to_string(&json!({"type":"litshop.environment","version":1,"mode":if self.full{"full"}else{"delta"},
+                "background_tail_truncated":gap,"entries":rows}))?
+        };
+        ensure!(text.len()<=MAX_BYTES,"environment frame budget exceeded");
+        let frame=EnvFrame{token:Uuid::new_v4(),through:self.seq,text,full:self.full};
+        self.pending=Some(frame.clone()); Ok(frame)
+    }
+    /// Commit only once transport has accepted this exact prompt, never when merely queued.
+    pub fn commit(&mut self, frame:&EnvFrame)->Result<()> {
+        let Some(p)=&self.pending else{bail!("no prepared environment frame")};
+        ensure!(p.token==frame.token,"stale environment frame");
+        self.ack=p.through; self.full=false; self.pending=None; Ok(())
+    }
+    /// Called by the compression handoff owner AFTER the replacement session becomes active.
+    /// Changes of skills, rules, tools, or receiving a textual summary do not call this hook.
+    pub fn after_compaction(&mut self, old:&EnvScope,new_epoch:Uuid)->Result<()> {
+        ensure!(self.scope.valid() && old==&self.scope && !new_epoch.is_nil() && new_epoch!=old.epoch,"invalid compaction handoff");
+        self.scope.epoch=new_epoch; self.pending=None; self.full=true; Ok(())
+    }
+}
+fn safe_relative(path:&str)->bool{
+    !path.is_empty() && path.len()<=240 && !path.starts_with('~') && !path.contains(['\\',':']) &&
+        !path.chars().any(char::is_control) && path.split('/').all(|part| !matches!(part,""|"."|".."))
+}
+// Display-only summaries. Raw command lines, paths, environment dumps and keyed credentials
+// are not an accepted producer format. In particular do not emit an entire shell transcript.
+fn safe_message(s:&str)->bool{
+    let lower=s.to_ascii_lowercase();
+    !s.trim().is_empty() && s.len()<=192 && !s.chars().any(char::is_control) &&
+        !s.contains(['/', '\\', '=']) && !["bearer ","password","api_key","access_token","private key","sk-"].iter().any(|v|lower.contains(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn scope()->EnvScope{ EnvScope::new(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4()) }
+    fn val(f:&EnvFrame)->Value{serde_json::from_str(f.text()).unwrap()}
+    #[test]
+    fn registration_delta_continuous_and_retry_receipts()->Result<()>{
+        let s=scope();let mut m=EnvManager::new(s.clone());
+        assert!(m.observe(&s,Observation::Clock{unix_seconds:1}).is_err());
+        m.register(SourceKind::Clock,DisplayMode::Continuous)?;
+        m.register(SourceKind::Shell,DisplayMode::Delta)?;
+        m.observe(&s,Observation::Clock{unix_seconds:1})?;
+        m.observe(&s,Observation::Shell{name:"pwsh.exe".into()})?;
+        let first=m.prepare()?;assert!(first.is_full());
+        m.observe(&s,Observation::Shell{name:"bash".into()})?;
+        // Transport fails: identical bytes at retry, with the later mutation still pending.
+        assert_eq!(first.text(),m.prepare()?.text());
+        m.commit(&first)?;assert!(m.commit(&first).is_err());
+        let second=m.prepare()?;assert!(!second.is_full());
+        assert_eq!(val(&second)["entries"].as_array().unwrap().len(),2);
+        assert!(second.text().contains("bash"));m.commit(&second)?;
+        m.observe(&s,Observation::Shell{name:"bash".into()})?;
+        let third=m.prepare()?;assert_eq!(val(&third)["entries"],json!([{"source":"clock","unix_seconds":1}]));Ok(())
+    }
+    #[test]
+    fn compaction_cancels_old_receipt_and_sends_full_exactly_once()->Result<()>{
+        let s=scope();let mut m=EnvManager::new(s.clone());m.register(SourceKind::Shell,DisplayMode::Delta)?;
+        m.observe(&s,Observation::Shell{name:"zsh".into()})?;let a=m.prepare()?;m.commit(&a)?;
+        let stale=m.prepare()?;assert!(stale.text().is_empty());
+        let next=Uuid::new_v4();m.after_compaction(&s,next)?;assert!(m.commit(&stale).is_err());
+        assert!(m.after_compaction(&s,Uuid::new_v4()).is_err());
+        assert!(m.observe(&s,Observation::Shell{name:"sh".into()}).is_err());
+        let f=m.prepare()?;assert!(f.is_full() && f.text().contains("zsh"));
+        assert!(m.prepare()?.is_full());m.commit(&f)?;
+        let f=m.prepare()?;assert!(f.text().is_empty() && !f.is_full());Ok(())
+    }
+    #[test]
+    fn background_cursor_retention_and_gaps()->Result<()>{
+        let s=scope();let mut m=EnvManager::new(s.clone());m.register(SourceKind::BackgroundExec,DisplayMode::Delta)?;
+        let job=Uuid::new_v4();let event=|offset|Observation::BackgroundExec{job,offset,message:format!("completed step {offset}")};
+        m.observe(&s,event(0))?;let a=m.prepare()?;
+        for n in 1..=40{m.observe(&s,event(n))?;}m.commit(&a)?;
+        let tail=m.prepare()?;let data=val(&tail);let entries=data["entries"].as_array().unwrap();
+        assert_eq!(entries.len(),MAX_EVENTS);assert_eq!(entries.last().unwrap()["offset"],40);
+        assert_eq!(data["background_tail_truncated"],true);m.commit(&tail)?;
+        m.observe(&s,event(40))?;m.observe(&s,event(12))?;
+        assert!(m.observe(&s,Observation::BackgroundExec{job,offset:40,message:"conflict".into()}).is_err());
+        assert!(m.prepare()?.text().is_empty());Ok(())
+    }
+    #[test]
+    fn scoped_public_projection_and_missing_usage_not_zero()->Result<()>{
+        let s=scope();let other=scope();let mut m=EnvManager::new(s.clone());
+        for k in [SourceKind::FileChange,SourceKind::Shell,SourceKind::PeerTask,SourceKind::Usage,SourceKind::BackgroundExec]{m.register(k,DisplayMode::Delta)?;}
+        let ch=|path:&str|Observation::FileChange{group:s.group,task:other.task,path:path.into(),operation:"modified".into()};
+        for path in ["/usr/bin","a/../../secret","C:/secret",r"C:\Users\a","//server/share","~/.ssh","a//b"]{assert!(m.observe(&s,ch(path)).is_err());}
+        assert!(m.observe(&other,ch("src/main.rs")).is_err());
+        assert!(m.observe(&s,Observation::Shell{name:"/bin/bash".into()}).is_err());
+        assert!(m.observe(&s,Observation::PeerTask{group:other.group,task:other.task,status:"running".into()}).is_err());
+        assert!(m.observe(&s,Observation::PeerTask{group:s.group,task:s.task,status:"running".into()}).is_err());
+        assert!(m.observe(&s,Observation::BackgroundExec{job:Uuid::new_v4(),offset:1,message:"cwd=/home/u".into()}).is_err());
+        m.observe(&s,Observation::PeerTask{group:s.group,task:other.task,status:"running".into()})?;
+        m.observe(&s,Observation::Usage{context_used:Some(0),context_limit:None,read:Some(5),write:None,cache_read:None,cache_write:None})?;
+        let f=m.prepare()?;let rendered=f.text();assert!(rendered.contains("running"));assert!(rendered.contains("context_used"));
+        for k in ["model","profile","context_limit","cache_read", "cache_write", "proxy","shell"]{assert!(!rendered.contains(k));}
+        assert!(m.unregister(SourceKind::PeerTask).is_err());
+        assert!(m.register(SourceKind::Usage,DisplayMode::Continuous).is_err());
+        assert_eq!(m.registrations().count(),5);
+        m.commit(&f)?;m.unregister(SourceKind::PeerTask)?;
+        let mut next=m.prepare()?;assert!(!next.text().contains("running"));
+        m.cancel_unsent(&next)?;assert!(m.commit(&next).is_err());
+        m.register(SourceKind::Usage,DisplayMode::Continuous)?;
+        next=m.prepare()?;assert!(next.text().contains("context_used"));Ok(())
+    }
+    #[test]
+    fn worst_case_full_projection_fits_and_foreign_receipt_cannot_advance()->Result<()>{
+        let s=scope();let mut m=EnvManager::new(s.clone());
+        m.register(SourceKind::FileChange,DisplayMode::Delta)?;m.register(SourceKind::BackgroundExec,DisplayMode::Delta)?;
+        for i in 0..MAX_ENTITIES{
+            m.observe(&s,Observation::FileChange{group:s.group,task:s.task,path:format!("{i:02}{}", "\"".repeat(238)),operation:"modified".into()})?;
+        }
+        let job=Uuid::new_v4();
+        for n in 0..MAX_EVENTS{
+            m.observe(&s,Observation::BackgroundExec{job,offset:n as u64,message:"\"".repeat(192)})?;
+        }
+        let f=m.prepare()?;assert!(f.text().len()<MAX_BYTES);
+        let mut second=EnvManager::new(s);let other=second.prepare()?;
+        assert!(m.commit(&other).is_err());assert!(second.commit(&f).is_err());m.commit(&f)?;Ok(())
+    }
+    #[test]
+    fn named_peer_replays_status_only_changes_and_scope_isolation()->Result<()>{
+        let s=scope(); let other=scope(); let mut m=EnvManager::new(s.clone());
+        m.register(SourceKind::PeerTask,DisplayMode::Delta)?;
+        let ob=|group,task,title:&str,status:&str|Observation::PeerTaskNamed{group,task,title:title.into(),status:status.into()};
+        for bad in [ob(other.group,other.task,"外部任务","running"),
+            ob(s.group,s.task,"本任务","running"),
+            ob(s.group,other.task,"bad\ncontrol","running"),
+            ob(s.group,other.task,&"界".repeat(129),"running")]{
+            assert!(m.observe(&s,bad).is_err());
+        }
+        m.observe(&s,ob(s.group,other.task,"文献复核","pending"))?;
+        let f=m.prepare()?;assert_eq!(val(&f)["entries"][0]["title"],"文献复核");m.commit(&f)?;
+        m.observe(&s,ob(s.group,other.task,"文献复核","pending"))?;
+        let f=m.prepare()?;assert!(f.text().is_empty());m.commit(&f)?;
+        m.observe(&s,ob(s.group,other.task,"文献复核","running"))?;
+        let f=m.prepare()?;assert_eq!(val(&f)["entries"][0]["status"],"running");m.commit(&f)?;
+        m.observe(&s,ob(s.group,other.task,"/home/u/private","running"))?;
+        let f=m.prepare()?;assert!(val(&f)["entries"][0].get("title").is_none());m.commit(&f)?;
+        m.observe(&s,Observation::PeerTask{group:s.group,task:other.task,status:"succeeded".into()})?;
+        let f=m.prepare()?;assert_eq!(val(&f)["entries"].as_array().unwrap().len(),1);
+        assert_eq!(val(&f)["entries"][0]["status"],"succeeded");
+        assert!(!f.text().contains("/home"));Ok(())
+    }
+    #[test]
+    fn unicode_named_peers_fit_full_frame()->Result<()>{
+        let s=scope();let mut m=EnvManager::new(s.clone());
+        m.register(SourceKind::PeerTask,DisplayMode::Delta)?;
+        m.register(SourceKind::BackgroundExec,DisplayMode::Delta)?;
+        for _ in 0..MAX_ENTITIES{
+            m.observe(&s,Observation::PeerTaskNamed{group:s.group,task:Uuid::new_v4(),
+                title:"𠀀".repeat(128),status:"interrupted".into()})?;
+        }
+        let job=Uuid::new_v4();
+        for n in 0..MAX_EVENTS{
+            m.observe(&s,Observation::BackgroundExec{job,offset:n as u64,message:"\"".repeat(192)})?;
+        }
+        let f=m.prepare()?;assert!(f.text().len()<MAX_BYTES);
+        assert_eq!(val(&f)["entries"].as_array().unwrap().len(),MAX_ENTITIES+MAX_EVENTS);
+        Ok(())
+    }
+    #[test]
+    fn file_receipts_distinguish_repeated_writes_and_replay()->Result<()>{
+        let s=scope();let mut m=EnvManager::new(s.clone());m.register(SourceKind::FileChange,DisplayMode::Delta)?;
+        let obs=|rev| Observation::FileChangeAt{group:s.group,task:s.task,path:"资料/论文.md".into(),operation:"modified".into(),revision:rev};
+        m.observe(&s,obs(2))?; let f=m.prepare()?;m.commit(&f)?;
+        m.observe(&s,obs(2))?;m.observe(&s,obs(1))?;let f=m.prepare()?;assert!(f.text().is_empty());m.commit(&f)?;
+        m.observe(&s,obs(3))?; let f=m.prepare()?;assert_eq!(val(&f)["entries"][0]["revision"],3);Ok(())
+    }
+}

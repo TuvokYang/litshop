@@ -227,6 +227,7 @@ struct Conversation{
     browser_share:Option<litshop_capture::browser_session::BrowserSelection>,
     browser_context:Option<project_review::ProjectBinding>,
     research_lease:Option<Arc<litshop_research::ResearchSessionLease>>,
+    environment:Option<Arc<litshop_research::environment_sources::HostEnvironment>>,
     workspace_auto:Option<workspace_review_ui::WorkspaceAuto>,
     workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy,
     xml_pending:Option<XmlPending>,
@@ -284,13 +285,14 @@ impl Conversation{
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,suggested_coordinator:None,test_only:false,composer,
             source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),prompt_draft:Default::default(),voice:Default::default(),messages:vec![],scroll:ChatScroll::default(),local_history:None,catalog_readonly:false,response:String::new(),
-            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,workspace_auto:None,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session(),xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,environment:None,research_lease:None,workspace_auto:None,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session(),xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
     pub(super) fn stable_id(&self)->&str{&self.id}
     fn sidebar_project(&self)->Option<&project_review::ProjectBinding>{
         self.owner_project.as_ref()
     }
     fn revoke_research(&mut self){
+        self.environment=None;
         self.workspace_auto=None;
         if let Some((_,_,gate))=&self.xml_worker{gate.store(false,Ordering::Release);}
         if let Some(lease)=self.research_lease.take(){let _=lease.revoke();}
@@ -1146,7 +1148,14 @@ impl AgentWindow{
             // Archive classification is an exact owner-approved label, not a
             // tool grant. Do not attach an unrelated selected project.
             let archive_scope=litshop_plugins::turn_transcript::TranscriptScope{project_id:archive_project.as_ref().map(|p|p.id.clone()),project_revision:archive_project.as_ref().map(|p|p.generation),task_id:None,task_attempt_id:None};
-            if let Err(error)=self.manager.bind_transcript_scope(&id,&archive_scope){
+            let bound=self.manager.bind_transcript_scope(&id,&archive_scope).and_then(|()|{
+                if let Some(project)=archive_project.as_ref(){
+                    let env=litshop_research::environment_sources::HostEnvironment::bind(&self.manager,&id,&project.root,&archive_scope,c.research_lease.as_ref(),c.workspace_policy.inside.read)?;
+                    self.project_ui.observe_environment(&env);
+                    c.environment=Some(env);
+                }Ok(())
+            });
+            if let Err(error)=bound{
                 c.revoke_research();self.lifecycle_questions.cancel(&id);let _=self.manager.close(&id);return Err(error);
             }
 
@@ -1396,6 +1405,7 @@ impl AgentWindow{
         self.auth_pending.retain(|r|self.manager.status(&r.local_id).is_some_and(|s|s.phase==SessionPhase::Opening));
         changed|=pending!=self.auth_pending.len();
         for c in self.conversations.values_mut(){
+            if let Some(env)=&c.environment{self.project_ui.observe_environment(env);}
             if c.research_mode!=ResearchMode::None&&c.research_lease.is_none()&&self.manager.queue_status(&c.id).is_some_and(|q|!q.paused){
                 let _=self.manager.pause_queue(&c.id);changed=true;
             }
