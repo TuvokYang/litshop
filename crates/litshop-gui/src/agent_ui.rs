@@ -893,7 +893,7 @@ impl AgentWindow{
     fn launch_review_binding(&self,p:&AgentProfile)->Result<LaunchReviewBinding>{
         let c=self.conversations.get(&self.active).context("conversation lost")?;
         if self.test_review{anyhow::ensure!(self.config_open,"test must belong to settings");}
-        else{anyhow::ensure!(self.writable_chat(c)&&c.chat_scope_current(self.project_ui.current_binding().as_ref()),i18n::text("study.choose"));}
+        else{anyhow::ensure!(!c.catalog_readonly&&c.chat_scope_current(self.project_ui.current_binding().as_ref())&&(!c.independent||self.writable_chat(c)),i18n::text("study.choose"));}
         anyhow::ensure!(!c.busy&&!c.connected&&(c.messages.is_empty()||c.independent)&&c.local_history.is_none(),i18n::text("agent.close-first"));
         if c.research_mode!=ResearchMode::None&&!c.independent {
             if c.research_scope==ResearchScopeChoice::ExternalOnly{anyhow::ensure!((!c.mcp_selections.is_empty()||c.browser_share.is_some())&&c.project_binding.is_none()&&!c.workspace_grant,i18n::text("research.mcp.required"));}
@@ -1280,6 +1280,7 @@ impl AgentWindow{
 
         }
         c.archive_failure_seen=false;c.archive_notice_until=None;
+        if independent{c.queue_config_attempted=false;c.last_completed_normal_turn=None;c.xml_seen.clear();}
         c.profile_id=Some(profile_id);c.profile_revision=Some(revision);c.profile_name=Some(profile_name);c.test_only=self.test_review;self.test_review=false;c.busy=true;
         c.status=i18n::text("agent.opening").into();self.reveal_active_conversation();Ok(())
     }
