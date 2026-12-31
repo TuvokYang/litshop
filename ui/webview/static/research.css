@@ -224,3 +224,21 @@ body{display:flex;flex-direction:column}
 .research-view .task-title[data-authored]:hover::after{content:attr(data-authored);position:absolute;z-index:10;top:100%;left:4px;max-width:min(360px,90%);padding:5px 8px;border-radius:5px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:12px;line-height:1.4;font-weight:400;white-space:normal;overflow-wrap:anywhere;pointer-events:none}
 
 .research-view .history-availability{font-size:12px;color:var(--muted);align-self:flex-start;padding:4px 0}
+
+/* Task-header controls share the confirmed title/summary column; statistics
+   open independently of the TODO drawer and never resize the conversation. */
+.research-view .task-head{position:relative}
+.research-view .task-header-tools{gap:2px;color:var(--muted)}
+.research-view .task-header-tools .iconbtn:hover:not(:disabled),.research-view .task-header-stat-button:hover:not(:disabled){background:var(--com-hover)}
+.research-view .task-header-tools .iconbtn:disabled,.research-view .task-header-stat-button:disabled{opacity:.42}
+.research-view .task-header-stat-button{display:flex;align-items:center;justify-content:flex-end;gap:5px;min-width:24px;max-width:calc(100% - 110px);height:24px;padding:0 4px;border-radius:5px;color:var(--muted);overflow:hidden;flex:0 1 auto}
+.research-view .task-header-stat-button .glyph{width:13px;height:13px}
+.research-view .task-header-stat-button .task-header-usage{font-size:12px;text-align:right}
+.research-view .task-header-statistics{position:absolute;z-index:13;right:11px;top:31px;width:min(350px,calc(100% - 22px));max-height:min(320px,50vh);overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:7px 10px;color:var(--ink);font-size:12px;font-weight:400;box-shadow:var(--shadow)}
+.research-view .task-header-stat-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.research-view .task-header-stat-heading .iconbtn{width:22px;height:22px;min-height:22px;padding:0}
+.research-view .task-header-statistics dl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;margin:8px 0 0}
+.research-view .task-header-statistics dt{color:var(--muted);font-weight:400}
+.research-view .task-header-statistics dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.research-view .task-header-coverage{display:block;color:var(--muted);line-height:1.4}
+.research-view .task-header-feedback{position:absolute;z-index:14;top:29px;left:37px;padding:3px 7px;border:1px solid var(--line);border-radius:5px;background:var(--surface);color:var(--muted);font-size:12px}
