@@ -336,7 +336,7 @@ mod tests {
     use crate::{study_project::StudyAgentBinding, study_scheduler::AttemptRoleReceipt};
     use litshop_plugins::agent_profiles::AgentProfile;
     use std::path::PathBuf;
-    fn fixture() -> (
+    pub(super) fn fixture() -> (
         ReviewSubject,
         AttemptAgentReceipt,
         StudySnapshot,
@@ -618,3 +618,6 @@ mod tests {
         );
     }
 }
+
+/// Project-scoped requester-side routing for independent reviewer decisions.
+pub mod project_gate;

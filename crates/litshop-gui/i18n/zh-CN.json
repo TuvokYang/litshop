@@ -8728,7 +8728,7 @@
     "compact": "缺失",
     "full": "文献源不可用或不再是当前版本"
   },
-  "study.create.default-workspace": { "compact": "默认", "full": "自动创建 · {base}" },
+  "study.create.default-workspace": { "compact": "默认", "full": "研究目录 · {base}" },
   "study.create.no-assignment": { "compact": "未指定", "full": "未指定" },
   "study.create.bad-workspace": { "compact": "路径", "full": "请输入工作区的绝对路径" },
   "study.create.workspace-text": { "compact": "路径", "full": "无法无损显示此目录的路径" },

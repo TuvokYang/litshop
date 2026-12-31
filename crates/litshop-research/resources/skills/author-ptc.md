@@ -1,6 +1,7 @@
 # 编写组合工具
-需要复用多次只读调用时，在 .agents/tools/ptc_<slug>.json 编写 v1 声明式程序。每个 steps 项只调用已注册且当前任务获准的工具，用 bind 命名结果；result 选择一个已绑定值。先对照运行时列出的工具和输入，不创造不存在的工具。示例：
-{"version":1,"name":"ptc_project_brief","description":"读取研究基本信息","inputs":[],"steps":[{"bind":"project","call":"get_study_project","args":{}}],"result":{"ref":"project","pointer":""}}
-使用只读样本测试输入、输出与拒绝路径。保存清单不授予文件、命令或网络权限；不要将凭据写进清单。
+Description: 编写可复用的组合工具，定义其输入、步骤和结果。
 
-所有者可用 litshop study ptc-list 查看候选，通过 ptc-enable 将精确摘要绑定到本研究和指定配置，ptc-disable 可撤销。只展示待审内容，不代替所有者批准。
+需要整合多次只读查询时，可在 .agents/tools/ptc_<slug>.json 写 v1 声明式组合。每个步骤调用一个已注册的函数，用 bind 命名结果；result 引用一个绑定值。先查看运行时的输入定义，不要虚构函数。示例：
+{"version":1,"name":"ptc_project_brief","description":"读取研究基本信息","inputs":[],"steps":[{"bind":"project","call":"get_study_project","args":{}}],"result":{"ref":"project","pointer":""}}
+
+用最小研究样本测试成功与输入缺失两条路径，核对结果后再扩大样本。

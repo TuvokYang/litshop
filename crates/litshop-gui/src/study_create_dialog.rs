@@ -63,7 +63,7 @@ pub(super) fn open(owner: &AgentWindow, window: &mut Window, cx: &mut Context<Ag
     let registry_error = owner.registry_error.clone();
     owned_dialog::open(window, cx, DialogSpec::new(i18n::text("study.create"), 536., 454.)
         .min_size(370., 314.).icon("research"), move |owner, window, cx| {
-        let hint = i18n::format_text("study.create.default-workspace", &[("base", crate::path_display::visible_path(&base.join("…").join("workspace")))]);
+        let hint = i18n::format_text("study.create.default-workspace", &[("base", crate::path_display::visible_path(&base.join("…")))]);
         let name = cx.new(|cx| InputState::new(window, cx));
         let description = cx.new(|cx| InputState::new(window,cx).multi_line(true).rows(2));
         let workspace = cx.new(|cx| InputState::new(window,cx).placeholder(hint));
