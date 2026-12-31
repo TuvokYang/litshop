@@ -60,7 +60,8 @@ impl IndependentWorkspaceToolLease{
     pub fn tool_definitions(&self)->&[Value]{&self.selection.defs}
     pub fn rights(&self)->WorkspaceRights{self.selection.rights}
     pub fn revoke(&self)->Result<()>{self.lease.revoke();Ok(())}
-    fn is_locally_live(&self)->bool{!self.lease.is_revoked()&&Instant::now()<self.deadline}
+    /// Cheap status only; never use instead of full call-time revalidation.
+    pub fn is_locally_live(&self)->bool{!self.lease.is_revoked()&&Instant::now()<self.deadline}
     fn current(&self)->Result<()>{
         ensure!(self.is_locally_live(),"Workspace authority expired or revoked");
         if self.presence.verify_independent_workspace(&self.root).is_err()||self.lease.check_current().is_err(){
