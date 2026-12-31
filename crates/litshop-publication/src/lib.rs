@@ -1169,5 +1169,8 @@ pub use navigation::*;
 mod html_index;
 pub use html_index::*;
 
+mod html_semantic_stream;
+pub use html_semantic_stream::*;
+
 mod caption_index;
 pub use caption_index::*;
