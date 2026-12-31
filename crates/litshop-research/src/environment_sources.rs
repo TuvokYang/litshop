@@ -14,7 +14,7 @@ struct Sources {
     limited:bool,
 }
 pub struct HostEnvironment {
-    root:PathBuf, project_revision:u64, group:Uuid, task:Uuid,
+    root:PathBuf, project_revision:u64, group:Uuid, task:Uuid, scheduled:bool,
     /// File metadata requires a reviewed transaction-list ceiling AND workspace automatic read.
     files:bool, peers:bool, lease:Option<Weak<ResearchSessionLease>>,
     inner:Arc<Mutex<Sources>>,
@@ -42,10 +42,10 @@ impl HostEnvironment {
         if files{manager.register(SourceKind::FileChange,DisplayMode::Delta)?;}
         if peers{manager.register(SourceKind::PeerTask,DisplayMode::Delta)?;}
         // Reserve both channel slots before a high-fanout schedule can fill the bounded projection.
-        let scope=manager.scope().clone();
-        manager.observe(&scope,Observation::Clock{unix_seconds:i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?})?;
-        manager.observe(&scope,Observation::Usage{context_used:None,context_limit:None,read:None,write:None,cache_read:None,cache_write:None})?;
-        let env=Arc::new(Self{root:root.to_owned(),project_revision:generation,group,task,files,peers,
+        let env_scope=manager.scope().clone();
+        manager.observe(&env_scope,Observation::Clock{unix_seconds:i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?})?;
+        manager.observe(&env_scope,Observation::Usage{context_used:None,context_limit:None,read:None,write:None,cache_read:None,cache_write:None})?;
+        let env=Arc::new(Self{root:root.to_owned(),project_revision:generation,group,task,scheduled:scope.task_id.is_some(),files,peers,
             lease:lease.map(Arc::downgrade),inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false}))});
         if project_matches{if let Some(l)=lease{l.bind_environment_writer(task)?;}}
         sessions.bind_turn_environment(local,&status.session_epoch,scope,env.clone())?;
@@ -65,7 +65,10 @@ impl HostEnvironment {
         let scope=s.manager.scope().clone();
         // A normal coordinator conversation is anchored at the project root; a scheduled
         // task receives only its siblings. Never expose child/uncle outputs or prompts.
-        let parent=snapshot.tasks.iter().find(|t|Uuid::parse_str(&t.id).ok()==Some(self.task)).and_then(|t|t.parent_id.as_deref());
+        let parent=if self.scheduled{
+            let Some(current)=snapshot.tasks.iter().find(|t|Uuid::parse_str(&t.id).ok()==Some(self.task))else{return};
+            current.parent_id.as_deref()
+        }else{None};
         for t in snapshot.tasks.iter().filter(|t|t.parent_id.as_deref()==parent){
             let Ok(id)=Uuid::parse_str(&t.id)else{continue};if id==self.task{continue}
             let status=match t.status{
