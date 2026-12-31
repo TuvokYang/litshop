@@ -164,6 +164,9 @@ impl ProjectUi {
         if self.open&&!self.busy()&&self.form.is_none()&&self.current.as_ref().is_some_and(|p|p.root==root&&p.snapshot.id==id&&p.snapshot.generation==generation){&self.work_current}else{&self.work_graph}
     }
     pub(super) fn entry(research:bool)->Self{Self{open:research,..Self::default()}}
+    pub(super) fn chat_open_view_identity(&self)->(bool,Option<String>,Option<String>,Option<PathBuf>){
+        (self.open,self.selected_tree_task.clone(),self.open_task_requested.as_ref().map(|t|t.task_id.clone()),self.graph_project.clone())
+    }
     pub(super) fn select_chat_parent(&mut self,library:&Path,owner:&project_review::ProjectBinding)->Result<()>{
         anyhow::ensure!(self.contains_sidebar_project(owner),i18n::text("study.not-found"));
         self.select(library.to_path_buf(),owner.root.clone())
@@ -746,6 +749,7 @@ impl AgentWindow {
             && !self.project_ui.busy() && self.project_ui.form.is_none()
     }
     pub(super) fn leave_project_view(&mut self) {
+        self.chat_filing.cancel_open();
         self.project_ui.open = false;
         self.project_ui.selected_tree_task=None;
         self.project_ui.open_task_requested=None;
@@ -757,6 +761,7 @@ impl AgentWindow {
         {
             return;
         }
+        self.chat_filing.cancel_open();
         if !edit {
             let result = create_dialog::open(self, window, cx);
             self.report(result, cx);
@@ -907,6 +912,7 @@ impl AgentWindow {
     /// a task, or overrides the existing project-switch revocation policy.
     fn select_tree_target(&mut self,target:TreeTaskTarget)->Result<()>{
         if !self.conversation_navigation_enabled(){return Ok(());}
+        self.chat_filing.cancel_open();
         anyhow::ensure!(target.graph_matches(self.project_ui.graph_project.as_deref()),i18n::text("study.stale"));
         let (index,row)=self.project_ui.rows.iter().enumerate().find(|(_,row)|target.matches_project(&row.root,&row.id)).context(i18n::text("study.not-found"))?;
         let data=self.project_dashboard(row);
@@ -1086,6 +1092,7 @@ impl AgentWindow {
                                             .children(data.as_ref().map(|d|{let (done,total)=d.progress();muted(format!("{done}/{total}"))}))
                                             .on_click(cx.listener(move|this,_,_,cx|{
                                                 if !this.conversation_navigation_enabled(){return;}
+                                                this.chat_filing.cancel_open();
                                                 let r=this.project_ui.select(this.library_root.clone(),root_select.clone());
                                                 if r.is_ok(){this.project_ui.open=true;this.project_ui.selected_tree_task=None;this.project_ui.open_task_requested=None;}
                                                 this.project_ui.report(r);cx.notify();
@@ -1093,6 +1100,7 @@ impl AgentWindow {
                                         .child(compact(true,("study-tree-graph",index),"grid","study.task.board")
                                             .when(graph,|el|el.bg(rgb(0xE4EDFA)))
                                             .on_click(cx.listener(move|this,_,_,cx|{
+                                                this.chat_filing.cancel_open();
                                                 this.project_ui.graph_project=Some(root_graph.clone());
                                                 this.select_research_graph_tab();
                                                 cx.notify();

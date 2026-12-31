@@ -751,6 +751,7 @@ impl AgentWindow{
     }
     fn select_conversation(&mut self,id:&str){
         if !self.conversations.contains_key(id)||self.closing_conversations.contains(id){return;}
+        self.chat_filing.cancel_open();
         if let Some(owner)=self.conversations.get(id).and_then(|c|c.owner_project.clone()){
             if !same_project(Some(&owner),self.project_ui.current_binding().as_ref()){
                 if let Err(error)=self.project_ui.select_chat_parent(&self.library_root,&owner){self.error=Some(format!("{error:#}"));return;}
@@ -811,6 +812,7 @@ impl AgentWindow{
     }
     fn open_settings(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         if self.config_open{return Ok(());}
+        self.chat_filing.cancel_open();
         open_agent_config_owned(self.library_root.clone(),window,cx)
     }
     fn prepare_profile(&mut self,id:Option<String>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
@@ -936,6 +938,7 @@ impl AgentWindow{
                 (h.local_id.clone(),h.remote_id.clone(),h.binding.clone(),*resume))})
     }
     fn review_profile_inner(&mut self,id:&str,managed_root:Option<PathBuf>)->Result<()>{
+        self.chat_filing.cancel_open();
         anyhow::ensure!(self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
         self.review=None;self.grant_review=None;self.reviewed_workspace_policy=None;self.independent_review=None;self.independent_prompt=None;self.independent_children=None;self.lifecycle_launch=None;
         #[cfg(target_os="linux")] {self.managed_preview=None;self.managed_restore_preview=None;}
@@ -1442,6 +1445,7 @@ impl AgentWindow{
         if c.local_history.is_none()&&(c.busy||!c.messages.is_empty())&&MessageDialog::new()
             .set_title(i18n::text("agent.close-chat")).set_description(i18n::text("agent.close-warning"))
             .set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(())}
+        self.chat_filing.cancel_open();
         self.clear_review();
         self.workspace_reviews.deny_session(&format!("Research {}",id));
         self.lifecycle_questions.cancel(&id);
