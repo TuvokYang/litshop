@@ -121,7 +121,7 @@ fn actual_compiled_acp_peer_send_stream_stop_history_and_eof_reap()->Result<()>{
     assert_eq!(done.history[0].user_text,text);assert_eq!(done.history[0].agent_text,format!("[Synthetic ACP fixture] {text}"));
     assert_eq!(done.history[0].stop_reason,"end_turn");assert!(!done.archive_failed);
     let second=ctrl(&mut p,&done,SyntheticAgentOperation::Send,Some("cancel this exact physical turn"))?.admitted_turn.unwrap();
-    let running=p.await_status(|s|s.active_turn==Some(second)&&s.active_agent_text.is_some())?;
+    let running=p.await_status(|s|s.active_turn==Some(second)&&s.active_agent_text.as_deref()==Some("[Synthetic ACP fixture] "))?;
     let mut wrong=op(&running,SyntheticAgentOperation::Stop,None);wrong.active_turn=Some(first);
     error(p.call(Method::SyntheticAgentControl(wrong))?,-32101);
     let actual=p.status()?;assert_eq!(actual.active_turn,Some(second));assert!(actual.can_stop);
@@ -129,7 +129,7 @@ fn actual_compiled_acp_peer_send_stream_stop_history_and_eof_reap()->Result<()>{
     let stopped=p.await_status(|s|phase(s,SyntheticAgentPhase::Ready)&&s.completed_turn==Some(second))?;
     assert_eq!(stopped.history.len(),2);assert_eq!(stopped.history[1].stop_reason,"cancelled");assert!(!stopped.archive_failed);
     let third=ctrl(&mut p,&stopped,SyntheticAgentOperation::Send,Some("EOF must cancel and reap"))?.admitted_turn.unwrap();
-    let active=p.await_status(|s|s.active_turn==Some(third)&&s.active_agent_text.is_some())?;
+    let active=p.await_status(|s|s.active_turn==Some(third)&&s.active_agent_text.as_deref()==Some("[Synthetic ACP fixture] "))?;
     assert_eq!(active.session_epoch.as_deref(),Some(epoch.as_str()));
     // EOF while an actual physical ACP turn is running must close the sole
     // actor and permit reopening the scheduler after its worker is reaped.
@@ -145,5 +145,25 @@ fn actual_compiled_acp_peer_send_stream_stop_history_and_eof_reap()->Result<()>{
     assert_eq!(coordinator.phase,CoordinatorPhase::Closed);assert_eq!(coordinator.conversation_id,conversation);
     assert!(store.snapshot()?.tasks.is_empty());assert_eq!(std::fs::read_dir(root.join("library/units"))?.count(),0);
     assert!(!root.join("config/litshop/network-routes.json").exists());
+    Ok(())
+}
+
+#[test]
+fn explicit_close_observes_real_worker_reap_without_second_actor()->Result<()>{
+    let td=tempfile::tempdir()?;let root=create_root(td.path());
+    let mut p=Peer::spawn(&fixture_args(&root),true,true)?;
+    let initial=p.status()?;ctrl(&mut p,&initial,SyntheticAgentOperation::Connect,None)?;
+    let ready=p.await_status(|s|phase(s,SyntheticAgentPhase::Ready)&&s.can_send)?;
+    assert!(ready.active_agent_text.is_none());
+    let admitted=ctrl(&mut p,&ready,SyntheticAgentOperation::Send,Some("close after actual stream"))?.admitted_turn.unwrap();
+    let active=p.await_status(|s|s.active_turn==Some(admitted)&&s.active_agent_text.as_deref()==Some("[Synthetic ACP fixture] "))?;
+    ctrl(&mut p,&active,SyntheticAgentOperation::Close,None)?;
+    let closed=p.await_status(|s|phase(s,SyntheticAgentPhase::Closed)&&s.worker_reaped)?;
+    assert!(!closed.can_send&&!closed.can_stop&&closed.active_turn.is_none()&&closed.active_agent_text.is_none());
+    assert_eq!(closed.conversation_id,ready.conversation_id);assert_eq!(closed.session_epoch,ready.session_epoch);
+    error(p.call(Method::SyntheticAgentControl(op(&closed,SyntheticAgentOperation::Connect,None)))?,-32602);
+    p.close()?;
+    let store=StudyStore::open(&root.join("studies").join(&initial.project_id).join("schedule"))?;
+    assert_eq!(store.coordinator_progress()?.context("actual Coordinator")?.phase,CoordinatorPhase::Closed);
     Ok(())
 }

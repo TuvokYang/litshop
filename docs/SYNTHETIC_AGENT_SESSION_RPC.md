@@ -46,7 +46,7 @@ agent_runtime_bridge remains false.
 
 - RPC 100: status, precise project/generation, fixed profile, exact actor
   conversation/epoch/revision/turn, state, current admitted user text,
-  actually received ACP chunks, bounded (16 turns) terminal history,
+  actually received nonempty ACP chunks (absent before any wire text), bounded (16 turns) terminal history,
   can_send/can_stop, reaping and archive failure. No raw provider ID/path.
 - RPC 101: connect/send/stop/close, exact one-use view and all identity
   fields echoed. SEND literal UTF-8 text is bounded to 4096 bytes. Accepted
@@ -63,8 +63,8 @@ outside this test mode.
 
     cargo test --locked -p litshop-rpc --test synthetic_agent_runtime
 
-Three actual local subprocess regressions exercise ordinary/forged/unclaimed
+Four actual local subprocess regressions exercise ordinary/forged/unclaimed
 mode denial, physical non-adoption of existing or mixed-startup roots, and
 real initialize/stream/completion/cancel/EOF with exact persisted transcript
-and scheduler closure. The test does not imply commercial model or native
+and scheduler closure, plus explicit Close with observed worker reap and denied second actor. The test does not imply commercial model or native
 browser UI acceptance.
