@@ -101,7 +101,7 @@ impl AgentWindow{
 
 }
 
-pub(super) struct LifecycleLaunch{pub binding:LifecycleBinding,pub mode:ResearchMode,pub prompt:String,pub filing:project_review::ProjectBinding,pub filing_review:litshop_research::study_tools::StudyToolReview}
+pub(super) struct LifecycleLaunch{pub binding:LifecycleBinding,pub mode:ResearchMode,pub prompt:String,pub custom_prompt:Option<String>,pub filing:project_review::ProjectBinding,pub filing_review:litshop_research::study_tools::StudyToolReview}
 pub(super) fn definitions()->Vec<serde_json::Value>{let mut names=lifecycle_wire::TOOLS.to_vec();names.sort_unstable();names.into_iter().filter_map(lifecycle_wire::definition).collect()}
 
 fn receipt_rows(snapshot:LifecycleSnapshot)->Vec<String>{

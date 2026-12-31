@@ -1,0 +1,250 @@
+//! Owner-reviewed, declarative, bounded workspace tools. No process, script engine,
+//! filesystem primitive, loop or network client exists inside a recipe.
+use crate::{study_project::StudyProject,study_workspace::{RelativePath, WorkspaceRights, EntryKind}};
+use anyhow::{ensure, Context, Result};
+use litshop_plugins::ptc_wire::{decode_manifest,identifier,is_name,validate_args};
+use serde::Deserialize;
+use serde_json::{json,Map,Value};
+use std::collections::{BTreeMap,BTreeSet};
+
+const DIR:&str=".agents/tools";
+const MAX_FILES:usize=16;
+const MAX_STEPS:usize=8;
+const BYTES:usize=65536;
+/// Intentionally explicit local read-only subset. Never resolve call targets from input.
+const CALLS:&[&str]=&["get_study_project","list_study_references","get_study_reference",
+    "get_item","search_library","get_citation_metadata","list_item_children",
+    "get_verified_excerpt","get_study_task","list_study_tasks"];
+
+#[derive(Clone,Deserialize,serde::Serialize)]
+#[serde(untagged,deny_unknown_fields)]
+enum Expr {
+    Literal { literal: Value },
+    Reference { #[serde(rename="ref")] source:String, pointer:String },
+}
+impl Expr {
+    fn check(&self, names:&BTreeSet<String>)->Result<()>{
+        match self {
+            Self::Literal{literal}=>ensure!(serde_json::to_vec(literal)?.len()<=4096,"literal too large"),
+            Self::Reference{source,pointer}=>ensure!(names.contains(source)&&pointer.len()<=256
+                && (pointer.is_empty()||pointer.starts_with('/'))
+                && pointer.split('~').skip(1).all(|p|p.starts_with(['0','1'])), "invalid PTC reference"),
+        }
+        Ok(())
+    }
+    fn value<'a>(&'a self,env:&'a BTreeMap<String,Value>)->Result<&'a Value>{
+        match self{Self::Literal{literal}=>Ok(literal),Self::Reference{source,pointer}=>env.get(source)
+            .and_then(|v|v.pointer(pointer)).context("PTC reference not present")}
+    }
+}
+
+#[derive(Clone,Deserialize,serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    bind:String, call:String, args:BTreeMap<String,Expr>,
+    #[serde(default)] when:Option<Expr>,
+}
+#[derive(Clone,Deserialize,serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Recipe {
+    version:u8,name:String,description:String,inputs:Vec<String>,steps:Vec<Step>,result:Expr,
+}
+impl Recipe {
+    fn parse(bytes:&[u8],file_stem:&str)->Result<Self>{
+        let x:Self=serde_json::from_value(decode_manifest(bytes)?)?;
+        ensure!(x.version==1 && x.name==file_stem && is_name(&x.name),"unsupported PTC version or identity");
+        ensure!(!x.description.trim().is_empty()&&x.description.len()<=512&&!x.description.chars().any(char::is_control),"invalid PTC description");
+        ensure!(x.inputs.len()<=12&&x.inputs.iter().all(|s|identifier(s))&&x.inputs.iter().collect::<BTreeSet<_>>().len()==x.inputs.len(),"invalid PTC inputs");
+        ensure!((1..=MAX_STEPS).contains(&x.steps.len()),"invalid number of PTC steps");
+        let mut env=BTreeSet::from(["input".into()]);
+        for s in &x.steps{
+            ensure!(identifier(&s.bind)&&CALLS.contains(&s.call.as_str())&&!env.contains(&s.bind)&&s.args.len()<=12,"invalid PTC step");
+            for(k,v) in &s.args{ensure!(identifier(k),"invalid PTC argument");v.check(&env)?;}
+            if let Some(c)=&s.when { c.check(&env)?; } env.insert(s.bind.clone());
+        }
+        x.result.check(&env)?;Ok(x)
+    }
+    fn run(&self,input:&Value,mut dispatch:impl FnMut(&str,&Value)->Result<Value>)->Result<Value>{
+        validate_args(input)?;
+        let args=input.as_object().unwrap();
+        ensure!(args.len()==self.inputs.len()&&self.inputs.iter().all(|k|args.contains_key(k)),"PTC input schema mismatch");
+        let mut env=BTreeMap::from([("input".into(),input.clone())]);
+        let mut budget=0;
+        for s in &self.steps{
+            if let Some(c)=&s.when { if !c.value(&env)?.as_bool().context("PTC condition is not boolean")? {
+                env.insert(s.bind.clone(),Value::Null); continue;
+            }}
+            let mut args=Map::new();let mut bytes=0;
+            for(k,v) in &s.args{let v=v.value(&env)?;bytes+=serde_json::to_vec(v)?.len()+k.len()+4;
+                ensure!(bytes<=8192,"PTC child argument budget exceeded");args.insert(k.clone(),v.clone());}
+            let output=dispatch(&s.call,&Value::Object(args))?;
+            let size=serde_json::to_vec(&output)?.len();budget+=size;
+            ensure!(size<=BYTES&&budget<=BYTES*2,"PTC result budget exceeded");
+            env.insert(s.bind.clone(),output);
+        }
+        let data=self.result.value(&env)?;
+        ensure!(serde_json::to_vec(data)?.len()<=BYTES,"PTC result budget exceeded");
+        Ok(json!({"data_is_untrusted":true,"data":data}))
+    }
+    fn definition(&self)->Value{
+        let props:Map<String,Value>=self.inputs.iter().map(|i|(i.clone(),json!({"type":"string","maxLength":4096}))).collect();
+        json!({"name":self.name,"description":self.description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":self.inputs}})
+    }
+}
+#[derive(Clone)]
+struct Entry { recipe:Recipe, digest:String, definition:Value }
+/// Actual project & library witnesses and generation reviewed (never supplied by model).
+pub struct PtcReview { project:StudyProject,generation:u64,entries:BTreeMap<String,Entry> }
+impl PtcReview {
+    pub fn discover(project:&StudyProject)->Result<Self>{
+        let generation=project.snapshot()?.generation;
+        let mut result=Self{project:project.clone(),generation,entries:BTreeMap::new()};
+        let ws=project.review_workspace()?.approve(true,WorkspaceRights::READ_ONLY)?;
+        // Only the owner initiates this discovery; no workspace lease escapes to a tool.
+        // Probe specific directory, including real case, rather than scanning project data.
+        let checked=|path:&str|->Result<bool>{
+            let meta=std::fs::symlink_metadata(project.workspace().join(path));
+            match meta {Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),
+                Err(e)=>Err(e.into()),Ok(m)=>{ensure!(m.is_dir()&&!m.is_symlink(),"invalid PTC directory");Ok(true)}}
+        };
+        if checked(".agents")? && checked(DIR)?{
+            let ls=ws.list(Some(&RelativePath::new(DIR)?),MAX_FILES+1)?;
+            ensure!(!ls.truncated&&ls.skipped_unsafe==0&&ls.entries.len()<=MAX_FILES,"invalid or oversized PTC directory");
+            for entry in ls.entries{
+                let Some(stem)=entry.path.strip_prefix(".agents/tools/").and_then(|s|s.strip_suffix(".json")) else {continue};
+                ensure!(matches!(entry.kind,EntryKind::File)&&entry.size.is_some_and(|n|n<=32768)&&is_name(stem),"invalid PTC file");
+                let read=ws.read(&RelativePath::new(&entry.path)?,0,32768)?;
+                ensure!(read.bytes.len() as u64==read.total_bytes,"truncated PTC manifest");
+                let recipe=Recipe::parse(&read.bytes,stem)?;
+                let definition=recipe.definition();
+                ensure!(result.entries.insert(stem.into(),Entry{recipe,definition,digest:read.sha256}).is_none(),"duplicate PTC name");
+            }
+        }
+        project.revalidate()?;ensure!(project.snapshot()?.generation==generation,"project changed during discovery");Ok(result)
+    }
+    /// Review the complete dataflow as inert JSON, not just the advertised text.
+    pub fn descriptors(&self)->Vec<Value>{self.entries.values().map(|e|json!({
+        "name":e.recipe.name,"sha256":e.digest,"definition":e.definition,"manifest":e.recipe
+    })).collect()}
+    pub fn approve(self, selected:&BTreeMap<String,String>)->Result<PtcSnapshot>{
+        self.project.revalidate()?;
+        ensure!(self.project.snapshot()?.generation==self.generation&&!selected.is_empty()&&selected.len()<=MAX_FILES,"empty or stale PTC approval");
+        let mut entries=vec![];
+        for (name,digest) in selected{
+            let e=self.entries.get(name).filter(|e|e.digest==*digest).context("unreviewed PTC identity or digest")?;
+            entries.push(e.clone());
+        }
+        Ok(PtcSnapshot{entries,project:self.project,generation:self.generation})
+    }
+}
+/// Pinned bytes. A later scan creates a distinct snapshot; it cannot mutate a live session.
+pub struct PtcSnapshot { entries:Vec<Entry>,pub(crate) project:StudyProject,pub(crate) generation:u64 }
+impl PtcSnapshot {
+    pub fn definitions(&self)->impl Iterator<Item=&Value>{self.entries.iter().map(|e|&e.definition)}
+    pub(crate) fn dependencies(&self)->impl Iterator<Item=&str>{self.entries.iter().flat_map(|e|e.recipe.steps.iter().map(|s|s.call.as_str()))}
+    pub(crate) fn run(&self,name:&str,input:&Value,dispatch:impl FnMut(&str,&Value)->Result<Value>)->Result<Value>{
+        self.entries.iter().find(|e|e.recipe.name==name).context("PTC tool not registered")?.recipe.run(input,dispatch)
+    }
+}
+
+#[cfg(all(test, any(target_os="linux",windows)))]
+mod tests {
+    use super::*;
+    use crate::{study_tools::StudyToolReview,ResearchSessionLease};
+    use litshop_core::Library;
+    use std::fs;
+    fn source()->Value{json!({"version":1,"name":"ptc_project_brief","description":"Project title","inputs":[],"steps":[{"bind":"p","call":"get_study_project","args":{}},{"bind":"q","when":{"ref":"p","pointer":"/data_is_untrusted"},"call":"get_study_project","args":{}}],"result":{"ref":"q","pointer":"/name"}})}
+    fn setup()->Result<(tempfile::TempDir,StudyProject)>{
+        let t=tempfile::tempdir_in(std::env::current_dir()?)?;let lib=t.path().join("lib");Library::open(&lib)?;
+        let p=StudyProject::create(&t.path().join("projects"),&lib,"Study literature","")?;
+        fs::create_dir_all(p.workspace().join(DIR))?;
+        fs::write(p.workspace().join(DIR).join("ptc_project_brief.json"),serde_json::to_vec(&source())?)?;
+        Ok((t,p))
+    }
+    fn session(p:&StudyProject,name:&str)->Result<ResearchSessionLease>{
+        ResearchSessionLease::new(None,Some(StudyToolReview::prepare(p,"test",&BTreeSet::from([name.to_owned()]))?.approve(true)?))
+    }
+    fn recipe_hashes(r:&PtcReview)->BTreeMap<String,String>{
+        r.entries.iter().map(|(k,v)|(k.clone(),v.digest.clone())).collect()
+    }
+    #[test]
+    fn real_project_dispatch_same_under_reviewed_native_and_xml_after_file_change()->Result<()>{
+        let (_t,p)=setup()?;let r=PtcReview::discover(&p)?;let selected=recipe_hashes(&r);let s=session(&p,"get_study_project")?.with_ptc_tools(r.approve(&selected)?)?;
+        assert_eq!(s.tool_registrations()?.last().unwrap().name,"ptc_project_brief");
+        let name="ptc_project_brief";let xml=format!("<tool_call name=\"{name}\" id=\"q\"><arguments>{{}}</arguments></tool_call>");
+        let names=s.tool_names().iter().map(String::as_str).collect::<Vec<_>>();
+        let frame=litshop_plugins::research_xml::parse_tool_call(&xml,&names)?.unwrap();
+        assert!(litshop_plugins::research_xml::parse_tool_call(&xml,&["get_study_project"]).is_err());
+        let mut changed=source();changed["result"]=json!({"literal":"unapproved"});fs::write(p.workspace().join(DIR).join("ptc_project_brief.json"),serde_json::to_vec(&changed)?)?;
+        assert!(PtcReview::discover(&p)?.approve(&selected).is_err());
+        let native=s.call_tool(name,&json!({}))?;
+        let from_xml=s.call_tool_guarded(&frame.name,&frame.arguments,&||true)?;
+        assert_eq!(native,from_xml);assert_eq!(native["data"],"Study literature");
+        assert!(litshop_plugins::research_xml::encode_tool_result(&frame,&from_xml)?.contains("Study literature"));
+        assert!(s.call_tool(name,&json!({"unexpected":"value"})).is_err());assert!(s.call_tool_guarded(name,&json!({}),&||false).is_err());
+        s.revoke()?;assert!(s.call_tool(name,&json!({})).is_err());Ok(())
+    }
+    #[test]
+    fn foreign_project_or_ungranted_dependency_not_executable()->Result<()>{
+        let (_t,p)=setup()?;let (_t2,p2)=setup()?;
+        let r=PtcReview::discover(&p)?;let selected=recipe_hashes(&r);
+        assert!(session(&p2,"get_study_project")?.with_ptc_tools(r.approve(&selected)?).is_err());
+        let r=PtcReview::discover(&p)?;
+        assert!(session(&p,"list_study_references")?.with_ptc_tools(r.approve(&selected)?).is_err());Ok(())
+    }
+    #[test]
+    fn no_recursion_external_shell_unbounded_or_ambiguous_recipes(){
+        for call in ["ptc_project_brief","call_reviewed_mcp_tool","delete_item","write_workspace_file","shell","run_program"]{
+            let mut v=source();v["steps"][0]["call"]=json!(call);assert!(Recipe::parse(&serde_json::to_vec(&v).unwrap(),"ptc_project_brief").is_err());
+        }
+        let bytes=source().to_string().replace("\"version\":1","\"version\":1,\"version\":1");
+        assert!(Recipe::parse(bytes.as_bytes(),"ptc_project_brief").is_err());
+        let mut v=source();v["result"]=json!({"literal":"x","ref":"input","pointer":""});assert!(Recipe::parse(&serde_json::to_vec(&v).unwrap(),"ptc_project_brief").is_err());
+    }
+    #[test]
+    fn device_pin_toggles_do_not_change_active_snapshot_or_profile_revision()->Result<()>{
+        use crate::study_ptc_pins as pins;
+        let (tmp,p)=setup()?;let (_tmp2,p2)=setup()?;
+        let path=tmp.path().join("owner.sqlite3");
+        let profile=litshop_plugins::agent_profiles::AgentProfile::new("Test".into(),tmp.path().join("mock_agent"))?;
+        let initial=serde_json::to_vec(&profile)?;
+        let r=PtcReview::discover(&p)?;let selection=recipe_hashes(&r);
+        let name="ptc_project_brief";let hash=&selection[name];
+        assert!(pins::review(&path,&p,&profile.id)?.is_none());
+        assert!(pins::set(&path,&p,&profile.id,name,Some(&"0".repeat(64))).is_err());
+        pins::set(&path,&p,&profile.id,name,Some(hash))?;
+        let active=session(&p,"get_study_project")?.with_ptc_tools(pins::review(&path,&p,&profile.id)?.unwrap())?;
+        assert!(pins::review(&path,&p2,&profile.id)?.is_none());
+        assert!(pins::review(&path,&p,"other")?.is_none());
+        pins::set(&path,&p,&profile.id,name,None)?;
+        assert!(pins::review(&path,&p,&profile.id)?.is_none());
+        assert_eq!(active.call_tool(name,&json!({}))?["data"],"Study literature");
+        let mut changed=source();changed["result"]=json!({"literal":"next version"});
+        fs::write(p.workspace().join(DIR).join("ptc_project_brief.json"),serde_json::to_vec(&changed)?)?;
+        assert!(pins::set(&path,&p,&profile.id,name,Some(hash)).is_err());
+        let next_review=PtcReview::discover(&p)?;
+        let next_hash=recipe_hashes(&next_review).remove(name).unwrap();
+        pins::set(&path,&p,&profile.id,name,Some(&next_hash))?;
+        let next=session(&p,"get_study_project")?.with_ptc_tools(pins::review(&path,&p,&profile.id)?.unwrap())?;
+        assert_eq!(next.call_tool(name,&json!({}))?["data"],"next version");
+        assert_eq!(active.call_tool(name,&json!({}))?["data"],"Study literature");
+        assert_eq!(serde_json::to_vec(&profile)?,initial);
+        Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn local_acp_peer_negotiates_and_invokes_pinned_recipe()->Result<()>{
+        use litshop_plugins::acp::{AcpClient,AcpConfig,AcpNativeTools,AcpSessionSetup};
+        use std::{path::PathBuf,sync::Arc,time::Duration};
+        let (_t,p)=setup()?;let r=PtcReview::discover(&p)?;let selected=recipe_hashes(&r);
+        let s=Arc::new(session(&p,"get_study_project")?.with_ptc_tools(r.approve(&selected)?)?);
+        let dispatcher=s.clone();let guard=s.clone();
+        let native=AcpNativeTools::new_guarded(s.tool_definitions().to_vec(),move|n,a,g|dispatcher.call_tool_guarded(n,a,g))?;
+        let peer=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/owned_ptc_agent.py");
+        let py=std::env::var_os("LIT_ACP_REFERENCE_PYTHON").map(PathBuf::from).unwrap_or_else(||PathBuf::from("/usr/bin/python3"));
+        let mut cfg=AcpConfig::new(py,vec!["-B".into(),peer.to_string_lossy().into_owned()]);cfg.trusted_external_process=true;cfg.timeout=Duration::from_secs(20);
+        let mut c=AcpClient::spawn(cfg)?;c.initialize()?;
+        c.set_session_setup(AcpSessionSetup::new(Some(native),Some("Use reviewed project tools".into()))?.with_session_authority_guard(move||guard.authorized()))?;
+        let id=c.new_session()?;assert!(c.prompt(&id,"Return the project title")?.text.contains("PTC_NATIVE_VERIFIED"));Ok(())
+    }
+}

@@ -22,6 +22,7 @@ pub struct ResearchSessionLease {
     todo: Option<StudyTodoLease>,
     references: Option<StudyReferenceLease>,
     lifecycle: Option<crate::lifecycle_tools::LifecycleLease>,
+    ptc: Option<crate::study_ptc::PtcSnapshot>,
     definitions: Vec<Value>,
     names: Vec<String>,
     work_item:Mutex<Option<ReviewedWorkItem>>,
@@ -157,7 +158,7 @@ impl ResearchSessionLease {
             filing:None,
             workspace,
             public_search,
-            outbound_mcp,browser,todo,references,lifecycle:None,
+            outbound_mcp,browser,todo,references,lifecycle:None,ptc:None,
             definitions,
             names,work_item:Mutex::new(None),work_recorder:Mutex::new(None),
         };
@@ -189,12 +190,13 @@ impl ResearchSessionLease {
         self.attach_lifecycle(lease)
     }
     pub fn filed_lifecycle_only(filing:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
-        Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:vec![],definitions:vec![],lifecycle:None,work_item:Mutex::new(None),work_recorder:Mutex::new(None)}
+        Self{ptc:None,literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:vec![],definitions:vec![],lifecycle:None,work_item:Mutex::new(None),work_recorder:Mutex::new(None)}
             .with_filed_lifecycle(filing,lease)
     }
     fn attach_lifecycle(mut self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(self.lifecycle.is_none()&&lease.is_live(),"invalid lifecycle lease");
-        self.definitions.extend_from_slice(lease.tool_definitions());self.names.extend_from_slice(lease.tool_names());
+        let pos=self.names.iter().position(|name|litshop_plugins::ptc_wire::is_name(name)).unwrap_or(self.names.len());
+        self.definitions.splice(pos..pos,lease.tool_definitions().iter().cloned());self.names.splice(pos..pos,lease.tool_names().iter().cloned());
         ensure!(self.names.len()<=64&&self.names.iter().collect::<BTreeSet<_>>().len()==self.names.len()&&serde_json::to_vec(&self.definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
         self.lifecycle=Some(lease);
         self.tool_registrations()?;
@@ -202,7 +204,7 @@ impl ResearchSessionLease {
     }
     pub fn lifecycle_only(lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(lease.binding().project.is_none()&&lease.is_live(),"project-bound lifecycle requires reviewed project scope");
-        let result=Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
+        let result=Self{ptc:None,literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
         result.tool_registrations()?;Ok(result)
     }
     pub fn project_lifecycle_only(project:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
@@ -210,7 +212,7 @@ impl ResearchSessionLease {
         let mut names=project.tool_names().to_vec();names.extend_from_slice(lease.tool_names());
         let mut definitions=project.tool_definitions().to_vec();definitions.extend_from_slice(lease.tool_definitions());
         ensure!(names.len()<=64&&names.iter().collect::<BTreeSet<_>>().len()==names.len()&&serde_json::to_vec(&definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
-        let result=Self{literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
+        let result=Self{ptc:None,literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
         result.tool_registrations()?;Ok(result)
     }
     /// An item is attributed only by an explicit scheduler-owned review,
@@ -272,10 +274,30 @@ impl ResearchSessionLease {
         }}}
         inspect!(literature,Literature);inspect!(project,Project);inspect!(workspace,Workspace);inspect!(public_search,PublicSearch);
         inspect!(outbound_mcp,OutboundMcp);inspect!(browser,Browser);inspect!(todo,Scheduler);inspect!(references,References);inspect!(lifecycle,Lifecycle);
+        if let Some(pins)=&self.ptc{for d in pins.definitions(){let name=d["name"].as_str().context("invalid PTC definition")?;
+            ensure!(litshop_plugins::ptc_wire::is_name(name)&&c.get(name).is_none(),"PTC catalog collision");
+            out.push(crate::tool_registry::RegisteredTool{surface:ToolSurface::CombinedResearch,owner:ToolOwner::WorkspacePtc,name:name.into(),profile_permission:None});
+            definitions.push(d);
+        }}
         ensure!(!out.is_empty()&&out.len()<=64&&out.iter().map(|d|d.name.as_str()).eq(self.names.iter().map(String::as_str))
             &&out.iter().map(|d|d.name.as_str()).collect::<BTreeSet<_>>().len()==out.len()
             &&definitions.into_iter().eq(self.definitions.iter()),"Combined tool catalogue ownership changed");
         Ok(out)
+    }
+    /// Consume an owner-pinned recipe catalog. No base tool or capability is added.
+    pub fn with_ptc_tools(mut self,pins:crate::study_ptc::PtcSnapshot)->Result<Self>{
+        let project=self.project.as_ref().context("PTC requires a reviewed project")?;
+        pins.project.revalidate()?;
+        ensure!(self.ptc.is_none() && project.bound_project_root()==pins.project.root() && project.bound_library()==pins.project.bound_library() && pins.project.snapshot()?.id==project.project_id()
+            && project.generation()==pins.generation && self.authorized(),"invalid PTC project binding");
+        ensure!(pins.dependencies().all(|dep|self.names.iter().any(|n|n==dep)),"PTC dependency not in reviewed session");
+        for d in pins.definitions(){
+            let n=d["name"].as_str().context("missing PTC identity")?;
+            ensure!(!self.names.iter().any(|s|s==n),"PTC tool name collision");
+            self.names.push(n.to_owned());self.definitions.push(d.clone());
+        }
+        ensure!(self.names.len()<=64 && serde_json::to_vec(&self.definitions)?.len()<=128*1024,"PTC catalog exceeds session limits");
+        self.ptc=Some(pins);self.tool_registrations()?;Ok(self)
     }
     pub fn has_project(&self) -> bool {
         self.project.is_some()
@@ -430,6 +452,16 @@ impl ResearchSessionLease {
     }
 
     fn call_tool_inner(&self,name:&str,args:&Value,grant_current:&dyn Fn()->bool,owned_guard:Option<litshop_plugins::acp::OwnedTurnGuard>)->Result<Value>{
+        if litshop_plugins::ptc_wire::is_name(name) {
+            // Child calls each acquire the genuine provider/lifecycle guard. Do not
+            // hold a lifecycle dispatch lock while requesting a nested read.
+            let live=||grant_current()&&self.authorized()&&self.lifecycle.as_ref().is_none_or(|l|l.may_dispatch());
+            ensure!(live(),"inactive PTC session");
+            let data=self.ptc.as_ref().context("PTC tool not enabled")?.run(name,args,|dep,argv|{
+                self.call_tool_inner(dep,argv,grant_current,owned_guard.clone())
+            })?;
+            ensure!(live(),"PTC grant retired before result release");return Ok(data);
+        }
         let _dispatch=self.lifecycle.as_ref().map(|l|l.try_dispatch()).transpose()?;
         if !grant_current() || self.lifecycle.as_ref().is_some_and(|l|!l.may_dispatch()) || !self.names.iter().any(|n|n==name) || !self.authorized(){
             return Err(litshop_plugins::acp::native_research_denied());

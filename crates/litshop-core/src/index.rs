@@ -13,12 +13,12 @@ static REUSE_REPLACED: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static TEST_REUSE_SETTING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
-fn reuse_unchanged_enabled() -> bool {
+fn reuse_unchanged_enabled(annotation_edit: bool) -> bool {
     #[cfg(test)]
     if let Some(value) = TEST_REUSE_SETTING.with(|v| v.get()) {
         return value;
     }
-    std::env::var("LIT_INDEX_REUSE_UNCHANGED").is_ok_and(|v| v == "1")
+    std::env::var("LIT_INDEX_REUSE_UNCHANGED").map_or(annotation_edit, |v| v == "1")
 }
 
 mod desktop;
@@ -1832,8 +1832,9 @@ fn prior_reuse_manifest(
     m: &UnitManifest,
     old: &ProjectionState,
     previous: &Generation,
+    annotation_edit: bool,
 ) -> Option<UnitManifest> {
-    if !reuse_unchanged_enabled()
+    if !reuse_unchanged_enabled(annotation_edit)
         || m.deleted
         || !old.complete
         || old.signature.is_empty()
@@ -2416,12 +2417,18 @@ pub(crate) fn project_new_metadata_batch(
 }
 
 pub(crate) fn project(db: &Connection, m: &UnitManifest, root: &Path) -> Result<Vec<String>> {
-    project_inner(db,m,root,None)
+    project_inner(db,m,root,None,false)
+}
+/// A changed annotation should not rewrite identical PDF page postings. The
+/// prior generation, source digest, row contents and FTS closure are still
+/// checked; uncertain, pending or incomplete projections take the full route.
+pub(crate) fn project_annotation(db: &Connection, m: &UnitManifest, root: &Path) -> Result<Vec<String>> {
+    project_inner(db,m,root,None,true)
 }
 pub(crate) fn project_import(db: &Connection, m: &UnitManifest, root: &Path, proof: &sparse::ImportSourceProof<'_>) -> Result<Vec<String>> {
-    project_inner(db,m,root,Some(proof))
+    project_inner(db,m,root,Some(proof),false)
 }
-fn project_inner(db: &Connection, m: &UnitManifest, root: &Path, import_proof:Option<&sparse::ImportSourceProof<'_>>) -> Result<Vec<String>> {
+fn project_inner(db: &Connection, m: &UnitManifest, root: &Path, import_proof:Option<&sparse::ImportSourceProof<'_>>, annotation_edit: bool) -> Result<Vec<String>> {
     import_recovery::guard_unit(root,&m.id)?;
     let tx = db.unchecked_transaction()?;
     let public_seal = public_metadata::begin(&tx, false)?;
@@ -2447,7 +2454,7 @@ fn project_inner(db: &Connection, m: &UnitManifest, root: &Path, import_proof:Op
         .saturating_sub(usize::from(old.as_ref().is_some_and(|o| !o.complete)));
     let prior = old
         .as_ref()
-        .and_then(|old| prior_reuse_manifest(root, &disk, old, &previous));
+        .and_then(|old| prior_reuse_manifest(root, &disk, old, &previous, annotation_edit));
     let reuse = old.as_ref().zip(prior.as_ref());
     let retained_sources = resumable::plan_rebind(&tx, root, &disk, old.as_ref(), &previous)?;
     let (warnings, negative) = project_row(

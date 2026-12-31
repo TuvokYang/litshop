@@ -15,6 +15,8 @@ mod create_dialog;
 pub(super) mod dashboard;
 #[path="study_todo_history_ui.rs"]
 mod todo_history_ui;
+#[path="study_extension_ui.rs"]
+mod extension_ui;
 #[path="study_workspace_sync_ui.rs"]
 mod workspace_sync_ui;
 #[path="study_work_cache.rs"]
@@ -1395,7 +1397,20 @@ impl AgentWindow {
                                         },
                                     )),
                             )
-                             .child({let root=project.root.clone();let id=snapshot.id.clone();
+                            .child({
+                                let owner=cx.weak_entity();
+                                Button::new("study-extension-menu").ghost().small().w(px(34.)).h(px(34.)).disabled(!enabled)
+                                    .child(ds::icon("list",ds::MUTED,17.)).tooltip(i18n::compact("study.extensions"))
+                                    .dropdown_menu(move|menu,_,_|{
+                                        let ext=owner.clone();let ptc=owner.clone();
+                                        menu.item(PopupMenuItem::new(i18n::text("study.extensions")).on_click(move|_,w,cx|{
+                                            let _=ext.update(cx,|this,cx|{let r=this.open_study_extensions(w,cx);this.report(r,cx);});
+                                        })).item(PopupMenuItem::new(i18n::text("ptc.title")).on_click(move|_,w,cx|{
+                                            let _=ptc.update(cx,|this,cx|{let r=this.open_ptc_tools(w,cx);this.report(r,cx);});
+                                        }))
+                                    })
+                            })
+                            .child({let root=project.root.clone();let id=snapshot.id.clone();
                                 label_action(enabled,"study-agent-roles","settings","study.agent.routing").on_click(cx.listener(move|this,_,window,cx|{
                                     if enabled {let r=this.open_board_role_routing(&root,&id,window,cx);this.report(r,cx);}
                                 }))

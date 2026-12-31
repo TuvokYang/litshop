@@ -36,6 +36,7 @@ mod publication_ui;
 mod reader;
 mod reader_tabs;
 mod reader_ui;
+mod pdf_view_history;
 mod reader_annotation_note;
 mod pdf_external_ui;
 mod records_ui;
@@ -352,6 +353,8 @@ struct Workbench {
     reader_serial: u64,
     jump_anchor: Option<(String, String, litshop_pdf::PdfAnchor)>,
     reader_page_input: Entity<InputState>,
+    _reader_page_subscription: gpui::Subscription,
+    reset_reader_page_input: bool,
     reader_search_input: Entity<InputState>,
     reader_annotation_search_input: Entity<InputState>,
     _reader_annotation_search_subscription: gpui::Subscription,
@@ -463,6 +466,13 @@ impl Workbench {
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.pdf-page-or-media-time-seconds")));
         let revision_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.historical-revision-number")));
         let reader_page_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.page-number")));
+        let reader_page_subscription=cx.subscribe(&reader_page_input,|this,_entity,event,cx|{
+            if matches!(event,gpui_component::input::InputEvent::PressEnter{..}){
+                let res=this.submit_reader_page(cx);
+                if let Err(error)=res{this.report(Err(error),"");}
+                this.reset_reader_page_input=true;cx.notify();
+            }
+        });
         let reader_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.find-in-pdf")));
         let reader_annotation_search_input = cx.new(|cx| InputState::new(window,cx).placeholder(crate::i18n::text("reader.annotation-search")));
@@ -565,6 +575,8 @@ impl Workbench {
             reader_serial: 0,
             jump_anchor: None,
             reader_page_input,
+            _reader_page_subscription:reader_page_subscription,
+            reset_reader_page_input:true,
             reader_search_input,
             reader_annotation_search_input,
             _reader_annotation_search_subscription:reader_annotation_search_subscription,

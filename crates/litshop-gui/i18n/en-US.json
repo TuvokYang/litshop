@@ -1,4 +1,89 @@
 {
+  "study.extensions": {"compact": "Extensions", "full": "Extensions"},
+  "study.extensions.apply": {"compact": "Apply", "full": "Apply"},
+  "study.extensions.builtin": {"compact": "Built-in", "full": "Built-in"},
+  "study.extensions.global": {"compact": "Global", "full": "Global"},
+  "study.extensions.workspace": {"compact": "Workspace", "full": "Workspace"},
+  "study.extensions.task": {"compact": "Task", "full": "Task"},
+  "study.extensions.retry": {"compact": "Extensions changed or are unavailable. Reopen to review.", "full": "Extensions changed or are unavailable. Reopen to review."},
+  "reader-view-back": {"compact":"Previous view","full":"Previous view"},
+  "reader-view-forward": {"compact":"Next view","full":"Next view"},
+  "agent.compact.title": {
+    "compact": "Compact",
+    "full": "Compact research context"
+  },
+  "agent.compact.unavailable": {
+    "compact": "Unavailable",
+    "full": "This operation requires an idle session with at least two complete archived turns."
+  },
+  "agent.compact.changed": {
+    "compact": "Changed",
+    "full": "Source session or profile changed. Open compaction again."
+  },
+  "agent.compact.coverage": {
+    "compact": "Scope",
+    "full": "Summarize {covered} turns; retain {retained} verbatim"
+  },
+  "agent.compact.reviewing": {
+    "compact": "Review",
+    "full": "Checking summarizer configuration…"
+  },
+  "agent.compact.running": {
+    "compact": "Running",
+    "full": "Generating summary…"
+  },
+  "agent.compact.candidate": {
+    "compact": "Summary",
+    "full": "{passes} summary requests. Review the text below; applying only saves a receipt."
+  },
+  "agent.compact.saved": {
+    "compact": "Saved",
+    "full": "Summary saved; active session unchanged."
+  },
+  "agent.compact.handoff": {
+    "compact": "Handoff",
+    "full": "Original conversation and active context remain unchanged. Fresh-session handoff is not yet available in this interface; context usage has not been reduced."
+  },
+  "agent.compact.failed": {
+    "compact": "Failed",
+    "full": "Compaction incomplete; original conversation unchanged."
+  },
+  "agent.compact.apply": {
+    "compact": "Apply",
+    "full": "Save the reviewed summary"
+  },
+  "agent.compact.retry": {
+    "compact": "Retry",
+    "full": "Review summarizer configuration again"
+  },
+  "agent.compact.executable": {
+    "compact": "Program",
+    "full": "Executable"
+  },
+  "agent.compact.args": {
+    "compact": "Args",
+    "full": "Launch arguments"
+  },
+  "agent.compact.environment": {
+    "compact": "Environment",
+    "full": "Environment variable names"
+  },
+  "agent.compact.network": {
+    "compact": "Network",
+    "full": "Network route"
+  },
+  "agent.compact.budget": {
+    "compact": "Budget",
+    "full": "Summary request budget"
+  },
+  "agent.compact.options": {
+    "compact": "Options",
+    "full": "Model configuration choices"
+  },
+  "agent.compact.warning": {
+    "compact": "Review",
+    "full": "Only earlier visible dialogue and outcome metadata are sent, not original attachments or tool payloads. No research tools or workspace are granted. Confirm the trusted model and its network access."
+  },
   "notify.history": { "compact": "Notifications", "full": "Notifications" },
   "notify.clear-all": { "compact": "Clear", "full": "Clear all notifications" },
   "notify.remove": { "compact": "Clear", "full": "Clear this notification" },
@@ -10726,5 +10811,12 @@
   "study.task.review-summary": {"compact": "Summary", "full": "Task authorization summary"},
   "study.task.review-schedule-live": {"compact": "Schedule", "full": "Current project schedule, including future appended tasks. Changes require separate approval."},
   "study.task.review-retained": {"compact": "Retained", "full": "Only the reviewed retained project data; exact contents in Details."},
-  "study.task.review-workspace-rights": {"compact": "Workspace", "full": "Workspace rights"}
+  "study.task.review-workspace-rights": {"compact": "Workspace", "full": "Workspace rights"},
+  "ptc.title": {"compact": "PTC tools", "full": "Research tool plugins"},
+  "ptc.future": {"compact": "Future", "full": "Changes apply only to new sessions; current tasks keep their loaded tools."},
+  "ptc.changed": {"compact": "Changed", "full": "Source changed; review required"},
+  "ptc.unavailable": {"compact": "Missing", "full": "Tool source unavailable. Disable the selection if necessary."},
+  "ptc.enable": {"compact": "Enable", "full": "Enable this reviewed version"},
+  "ptc.disable": {"compact": "Disable", "full": "Disable this tool"},
+  "ptc.apply": {"compact": "Apply", "full": "Apply selection"}
 }

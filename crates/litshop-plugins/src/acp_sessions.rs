@@ -1367,6 +1367,57 @@ impl SessionManager{
         let e=self.entries.get(id).context("unknown conversation")?;ensure!(e.worker.is_finished(),"conversation worker still active");
         let e=self.entries.remove(id).unwrap();let _=e.worker.join();Ok(())
     }
+    /// Cheap UI projection; actual preparation freezes and validates the
+    /// durable rows again. Restrict native entry to an ordinary coordinator
+    /// session, not a test or an independently owned child attempt.
+    pub fn ordinary_compaction_available(&self,local:&str)->bool{
+        let Some(entry)=self.entries.get(local)else{return false;};
+        let Ok(s)=entry.shared.lock()else{return false;};
+        s.runtime_idle()&&!s.status.transcript_persist_failed
+            &&s.status.completed_turn.is_some_and(|n|n>=2&&s.next_turn==n+1)
+            &&s.transcript_scope.as_ref().is_some_and(|scope|scope.project_id.is_some()&&scope.task_id.is_none())
+            &&s.queue.as_ref().is_none_or(QueueStore::permits_manual)
+    }
+    /// UI/RPC owner action: phase 1, freeze an exact idle task for a manual
+    /// summary. Never called by a low-context notification or resource change.
+    pub fn prepare_context_compaction(&self,local:&str,epoch:&str,keep_recent:usize)->Result<crate::context_compaction::ManualCompactionPlan>{
+        let s=self.entries.get(local).context("Unknown session")?.shared.lock().unwrap();
+        ensure!(s.runtime_idle()&&s.status.session_epoch==epoch&&!s.status.transcript_persist_failed,"Stale or busy session");
+        let n=s.status.completed_turn.context("No completed turn")?;
+        ensure!(s.next_turn==n+1,"Uncommitted turn boundary");
+        let cfg=s.status.config_revision;let scope=s.transcript_scope.clone().context("Research session required")?;drop(s);
+        let store=TurnTranscriptStore::device_existing()?.context("No transcript archive")?;
+        let mut p=crate::context_compaction::ManualCompactionPlan::capture(&store,local,epoch,&scope,n,keep_recent)?;p.config_revision=cfg;Ok(p)
+    }
+    /// Summarization runs outside this actor. Before persisting its reviewed
+    /// result compare the ORIGINAL epoch and cursor, under the admission lock.
+    pub fn accept_context_compaction(&self,proposal:crate::context_compaction::SummaryProposal,reviewed_digest:&str,approved:bool)
+        ->Result<crate::context_compaction::AcceptedCompaction>{
+        let p=proposal.plan();let (local,epoch)=p.source_actor();
+        let s=self.entries.get(local).context("Unknown source actor")?.shared.lock().unwrap();
+        ensure!(s.runtime_idle()&&s.status.session_epoch==epoch&&s.transcript_scope.as_ref()==Some(p.scope())
+            &&s.status.config_revision==p.config_revision&&s.next_turn==p.through_turn()+1&&s.status.completed_turn==Some(p.through_turn())&&!s.status.transcript_persist_failed,
+            "Source actor changed before summary approval");
+        let store=TurnTranscriptStore::device_existing()?.context("No transcript archive")?;
+        proposal.accept(&store,reviewed_digest,approved)
+    }
+    /// Owner explicitly selects a *fresh* replacement epoch, already opened by
+    /// the normal research coordinator/attempt owner with fresh prompt and
+    /// reviewed grants. Do not open a second coordinator or replay old tools.
+    pub fn send_compacted_context(&self,accepted:&crate::context_compaction::AcceptedCompaction,target:&str,target_epoch:&str,approved:bool)->Result<u64>{
+        ensure!(approved,"Explicit handoff approval required");
+        let p=accepted.plan();let (source_local,source_epoch)=p.source_actor();
+        let entry=self.entries.get(target).context("Unknown continuation actor")?;
+        let mut s=entry.shared.lock().unwrap();let dst=s.transcript_scope.as_ref().context("Research session required")?;
+        ensure!(s.runtime_idle()&&s.status.session_epoch==target_epoch&&source_epoch!=target_epoch
+            &&s.next_turn==1&&s.status.started_turn_count==Some(0)&&s.status.completed_turn.is_none()
+            &&dst.project_id==p.scope().project_id&&dst.project_revision==p.scope().project_revision
+            &&(dst.task_id.is_some()||source_local==target)&&dst.task_id==p.scope().task_id&&s.queue.as_ref().is_none_or(QueueStore::permits_manual),
+            "Handoff requires fresh epoch of the same research task and workspace generation");
+        let store=TurnTranscriptStore::device_existing()?.context("No transcript archive")?;
+        let text=accepted.handoff_text(&store)?;
+        Self::send_locked(entry,&mut s,text.clone(),text,vec![],None,None)
+    }
     /// Host-only exact project session observation; no remote ID, paths,
     /// tool grants or mutation. Main Coordinator is not a scheduler child.
     pub fn project_main_status(&self,id:&str,project:&str,generation:u64)->Option<SessionStatus>{

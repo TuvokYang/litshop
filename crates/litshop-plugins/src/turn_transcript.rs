@@ -188,6 +188,15 @@ impl TurnTranscriptStore{
         let dir=self.root.join(epoch);private_dir(&dir,create,true)?;
         if create{sync_dir(&self.root)?;} Ok(dir)
     }
+    // Small immutable receipt only; never rewrite a conversation to store a summary.
+    pub(crate) fn persist_compaction(&self,epoch:&str,id:&str,r:&crate::context_compaction::AcceptedSummary)->Result<()>{
+        ensure!(uuid(id),"Invalid compaction receipt ID");
+        publish(&self.epoch_dir(epoch,false)?.join(format!("{id}.compact")),r)
+    }
+    pub(crate) fn read_compaction(&self,epoch:&str,id:&str)->Result<crate::context_compaction::AcceptedSummary>{
+        ensure!(uuid(id),"Invalid compaction receipt ID");
+        read(&self.epoch_dir(epoch,false)?.join(format!("{id}.compact")))
+    }
     pub(crate) fn begin(&self,local_id:String,session_epoch:String,turn:u64,scope:TranscriptScope,user_text:String)->Result<TranscriptStart>{
         let s=TranscriptStart{local_id,session_epoch,turn,scope,started_at_unix_ms:time(),user_text};validate_start(&s)?;
         let dir=self.epoch_dir(&s.session_epoch,true)?;
