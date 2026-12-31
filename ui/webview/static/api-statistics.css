@@ -1,5 +1,6 @@
 /* Load after the shared theme. No globals, inline styles or third-party assets. */
-.api-statistics{position:absolute;z-index:16;inset:100% 0 auto auto;box-sizing:border-box;width:min(590px,100%);max-height:min(72vh,530px);overflow:auto;padding:14px 16px 12px;background:var(--surface,#fff);color:var(--ink,#26282b);border:1px solid var(--line,#d8dade);border-radius:7px;outline:none;text-align:left;line-height:1.4;font-family:ui-monospace,SFMono-Regular,Consolas,monospace,system-ui;font-size:13px;font-weight:400;font-variant-numeric:tabular-nums}
+.api-statistics::backdrop{background:rgb(20 22 26 / 26%)}
+dialog.api-statistics{position:fixed;inset:0;margin:auto;box-sizing:border-box;width:min(590px,calc(100vw - 24px));max-height:min(530px,calc(100dvh - 24px));height:fit-content;overflow:auto;overscroll-behavior:contain;box-shadow:none;padding:14px 16px 12px;background:var(--surface,#fff);color:var(--ink,#26282b);border:1px solid var(--line,#d8dade);border-radius:7px;outline:none;text-align:left;line-height:1.4;font-family:ui-monospace,SFMono-Regular,Consolas,monospace,system-ui;font-size:13px;font-weight:400;font-variant-numeric:tabular-nums}
 .api-statistics *{box-sizing:border-box}
 .api-statistics .aps-heading,.api-statistics .aps-controls,.api-statistics .aps-group,.api-statistics .aps-legend,.api-statistics .aps-key{display:flex;align-items:center}
 .api-statistics .aps-heading{justify-content:space-between;gap:8px}

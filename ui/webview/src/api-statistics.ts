@@ -71,14 +71,14 @@ const svg=<K extends keyof SVGElementTagNameMap>(tag:K,attrs:Record<string,strin
 const icon=(d:string)=>{
  const s=svg('svg',{viewBox:'0 0 18 18',width:16,height:16,'aria-hidden':'true'});s.append(svg('path',{d,fill:'none',stroke:'currentColor','stroke-width':1.5,'stroke-linecap':'round','stroke-linejoin':'round'}));return s
 };
-export function createApiStatisticsPanel(opts:ApiStatisticsOptions):HTMLElement{
+export function createApiStatisticsPanel(opts:ApiStatisticsOptions){
   const en=opts.locale==='en-US',l=(zh:string,english:string)=>en?english:zh;
   const label=(k:Series)=>series[k][en?1:0];
-  const root=make('section','api-statistics');root.setAttribute('role','dialog');root.setAttribute('aria-label',l('API 速率历史','API rate history'));root.tabIndex=-1;
+  const root=make('dialog','api-statistics');root.setAttribute('aria-modal','true');root.setAttribute('aria-label',l('API 速率历史','API rate history'));
   const head=make('div','aps-heading'),title=make('h3','',root.getAttribute('aria-label')!);
   const controls=make('div','aps-controls'),legend=make('div','aps-legend'),chart=make('div','aps-chart');
   const hint=make('p','aps-point');hint.setAttribute('aria-live','polite');
-  const close=make('button','aps-icon');close.type='button';close.title=l('关闭','Close');close.setAttribute('aria-label',close.title);close.append(icon('M4 4l10 10M14 4L4 14'));close.onclick=opts.onClose;
+  const close=make('button','aps-icon');close.type='button';close.title=l('关闭','Close');close.setAttribute('aria-label',close.title);close.append(icon('M4 4l10 10M14 4L4 14'));close.onclick=opts.onClose;close.autofocus=true;
   head.append(title,close);
   const select=make('select');select.setAttribute('aria-label',l('时间粒度','Time grouping'));
   for(const [key,txt] of [['hour',l('小时','Hour')],['day',l('天','Day')]] as const){const o=make('option','',txt);o.value=key;select.append(o)}
@@ -97,10 +97,23 @@ export function createApiStatisticsPanel(opts:ApiStatisticsOptions):HTMLElement{
   select.onchange=()=>{range=select.value==='day'?'day':'hour';render()};
   const note=make('p','aps-caption',l('当前任务的 Token、缓存和执行速率。','Token, cache and execution rates for this task.'));
   root.append(head,note,controls,legend,chart,hint);
-  if(opts.hasMore)root.append(make('small','aps-partial',l('部分历史：仅显示已加载轮次。','Partial history: loaded turns only.')));
+  const partial=make('small','aps-partial',l('部分历史：仅显示已加载轮次。','Partial history: loaded turns only.'));partial.hidden=!opts.hasMore;root.append(partial);
   if(opts.summaryRows?.length){const dl=make('dl','aps-summary');for(const x of opts.summaryRows){dl.append(make('dt','',x.label),make('dd','',x.value))}root.append(dl)}
-  root.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();e.stopPropagation();opts.onClose()}});
-  queueMicrotask(()=>{if(root.isConnected)root.focus({preventScroll:true})});
+  // showModal supplies native top-layer stacking and background inertness.
+  root.addEventListener('cancel',e=>{e.preventDefault();opts.onClose()});
+  root.addEventListener('keydown',e=>{
+    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();opts.onClose();return}
+    if(e.key!=='Tab')return;
+    const focusables=root.querySelectorAll<HTMLElement|SVGElement>('button:not(:disabled), select:not(:disabled), [tabindex="0"]');
+    const first=focusables[0],last=focusables[focusables.length-1],at=root.ownerDocument.activeElement;
+    if(e.shiftKey&&at===first){e.preventDefault();last?.focus()}
+    if(!e.shiftKey&&at===last){e.preventDefault();first?.focus()}
+  });
+  const outside=(e:MouseEvent)=>{const r=root.getBoundingClientRect();return e.target===root&&(e.clientX<r.left||e.clientX>=r.right||e.clientY<r.top||e.clientY>=r.bottom)};
+  let pressedBackdrop=false;
+  root.addEventListener('pointerdown',e=>{pressedBackdrop=outside(e)});
+  root.addEventListener('pointercancel',()=>{pressedBackdrop=false});
+  root.addEventListener('click',e=>{if(pressedBackdrop&&outside(e))opts.onClose();pressedBackdrop=false});
   function render(){
     for(const [el,on] of [[tokenButton,!speed],[rateButton,speed],[line,!bars],[bar,bars]] as const)el.setAttribute('aria-pressed',String(on));
     const keys=speed?rates:tokens,visible=keys.filter(k=>!hidden.has(k));
@@ -146,5 +159,13 @@ export function createApiStatisticsPanel(opts:ApiStatisticsOptions):HTMLElement{
     const foot=speed?l('按结束时间归档；速率按该轮执行时间计算。','Grouped by end time; rates use observed turn duration.'):l('按结束时间归档；缺失记录不计作零。','Grouped by end time; missing values are not zero.');
     hint.textContent=foot;graph.addEventListener('pointerleave',()=>{hint.textContent=foot});chart.append(graph)
   }
-  render();return root;
+  render();return Object.assign(root,{updateHistory(turns:ApiStatisticsOptions['turns'],hasMore?:boolean){
+    if(turns===opts.turns&&hasMore===opts.hasMore)return;
+    opts={...opts,turns,hasMore};partial.hidden=!hasMore;
+    const active=root.ownerDocument.activeElement;
+    const key=active?.closest('.aps-key')?.getAttribute('data-series');
+    render();
+    if(key)legend.querySelector<HTMLButtonElement>('[data-series="'+key+'"]')?.focus();
+    else if(active&&!active.isConnected)close.focus({preventScroll:true})
+  }});
 }
