@@ -11,6 +11,10 @@ use crate::{application_response::Result as Reply,
 use serde_json::{json,Map,Value};
 use std::cell::Cell;
 
+mod task_selection;
+pub use task_selection::{NativeWebviewTaskSelection,NativeWebviewTaskSelectionReceipt,AdmittedNativeWebviewTaskSelection};
+use task_selection::{TaskSelections,CatalogPin};
+
 const MAX_BODY:usize=2048;
 const MAX_RESPONSE:usize=1024*1024;
 
@@ -149,6 +153,7 @@ struct Owned{
     library:NativeWebviewLibrary,
     research:NativeWebviewResearch,
     chat:NativeWebviewChat,
+    task_selection:TaskSelections,
 }
 
 /// Opaque physical roots of an already reviewed ordinary native read
@@ -187,7 +192,7 @@ impl NativeWebviewReadDispatcher{
         let library=NativeWebviewLibrary::new(&scope,locale);
         let research=NativeWebviewResearch::new(&scope);
         let chat=NativeWebviewChat::new(&scope);
-        Self{owned:Some(Owned{scope,library,research,chat})}
+        Self{owned:Some(Owned{scope,library,research,chat,task_selection:TaskSelections::default()})}
     }
     /// Capture exact physical root identities before retirement, only from
     /// the same currently reviewed ordinary scope. Callers must preserve
@@ -216,6 +221,21 @@ impl NativeWebviewReadDispatcher{
     pub fn take_library_selection(&mut self,current:&dyn Fn()->bool)->Option<crate::native_webview_library::NativeLibrarySelectionReceipt>{
         self.owned.as_mut()?.library.take_selection(current)
     }
+    /// Trusted native worker opt-in only. No WebView capability or action
+    /// changes, and re-opening a read scope always requires a new opt-in.
+    pub fn enable_task_selection_receipts(&mut self,current:&dyn Fn()->bool)->Result<()>{
+        if !current(){return Err(E::Stale)}
+        let owned=self.owned.as_mut().ok_or(E::Retired)?;
+        owned.scope.native_webview_physical_roots().map_err(|_|E::Unavailable)?;
+        owned.task_selection.revoke();
+        if !current(){return Err(E::Stale)}
+        owned.task_selection.enabled=true;Ok(())
+    }
+    /// Only transfer on the matching actual successful read completion;
+    /// the host must present that exact response and actual read serial.
+    pub fn take_task_selection(&mut self,current:&dyn Fn()->bool)->Option<NativeWebviewTaskSelectionReceipt>{
+        self.owned.as_mut()?.task_selection.take(current)
+    }
     pub fn retired(&self)->bool{self.owned.is_none()}
     pub fn retire(&mut self){drop(self.owned.take());}
     /// Body bytes must be the exact originally admitted WebView request,
@@ -225,7 +245,7 @@ impl NativeWebviewReadDispatcher{
     pub fn dispatch(&mut self,current:&dyn Fn()->bool,method:NativeWebviewMethod,route:&str,raw_body:Option<&[u8]>)->Result<Value>{
         if self.retired(){return Err(E::Retired)}
         let (route,body)=Route::parse(method,route,raw_body)?;
-        if !current(){if let Some(owned)=self.owned.as_mut(){owned.library.revoke_selection();}return Err(E::Stale)} // no admitted state change
+        if !current(){if let Some(owned)=self.owned.as_mut(){owned.library.revoke_selection();owned.task_selection.revoke();}return Err(E::Stale)} // no admitted state change
         let revoked=Cell::new(false);
         // Latch actual mid-dispatch revocation even if a misbehaving caller
         // later reports true. A cancelled admitted selection cannot survive.
@@ -235,14 +255,28 @@ impl NativeWebviewReadDispatcher{
             // Any later admitted request other than capabilities is a new
             // view action. Retire old document authority before dispatch;
             // only an actual successful select can replace it.
-            if !matches!(route,Route::Capabilities){owned.library.revoke_selection();}
-            match route{
+            if !matches!(route,Route::Capabilities){owned.library.revoke_selection();owned.task_selection.revoke();}
+            let catalog=if owned.task_selection.enabled&&matches!(route,Route::Chat("chats/read")){
+                CatalogPin::prepare(&owned.scope).ok()
+            }else{None};
+            let result=match route{
                 Route::Capabilities=>owned.capabilities(&live),
                 Route::Library(route)=>owned.library.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
                 Route::Research(route)=>owned.research.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
                 Route::Chat(route)=>owned.chat.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
                 Route::Clear=>owned.clear(&live,body.as_ref()),
+            };
+            if result.is_ok()&&owned.task_selection.enabled&&live(){
+                let receipt=match route{
+                    Route::Research(route)=>owned.research.native_task_selection(&owned.scope,&live,route).ok().flatten()
+                        .and_then(|(target,root)|NativeWebviewTaskSelectionReceipt::capture_project(&owned.scope,target,root,&live).ok()),
+                    Route::Chat("chats/read")=>catalog.and_then(|pin|owned.chat.native_task_selection()
+                        .and_then(|row|pin.capture(&owned.scope,row,&live).ok())),
+                    _=>None,
+                };
+                if let Some(receipt)=receipt{owned.task_selection.offer(receipt)}
             }
+            result
         };
         // If an admitted job lost its lifetime at any observed point, drop
         // the one owned scope (and all held progress views/cursors) instead of
@@ -252,7 +286,7 @@ impl NativeWebviewReadDispatcher{
             if serde_json::to_vec(&value).map_err(|_|E::Unavailable)?.len()>MAX_RESPONSE{Err(E::Unavailable)}else{Ok(value)}
         });
         if !live(){self.retire();return Err(E::Retired)}
-        if outcome.is_err(){if let Some(owned)=self.owned.as_mut(){owned.library.revoke_selection();}}
+        if outcome.is_err(){if let Some(owned)=self.owned.as_mut(){owned.library.revoke_selection();owned.task_selection.revoke();}}
         outcome
     }
 }
@@ -561,6 +595,78 @@ mod tests{
         };
         assert!(matches!(witness.reopen(&replace,NativeWebviewLocale::EnUs),Err(E::Stale)));
         assert!(!catalog.join("research-chats.sqlite3").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn native_webview_dispatch_task_receipt_actual_project_selection_one_use_and_retirement()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let studies=base.join("studies");
+        drop(Library::open(&library)?);
+        let project=StudyProject::create(&studies,&library,"Receipt study","Private goal")?;
+        let snapshot=project.snapshot()?;let schedule=project.root().join("schedule");std::fs::create_dir(&schedule)?;
+        let mut store=StudyStore::create(&schedule,"Actual tasks","Private prompt")?;
+        let task=store.add_task(TaskSpec{title:"Actual task".into(),prompt:"Private task prompt".into(),dependencies:vec![],parent_id:None,prompt_config:None})?;
+        let head=store.snapshot()?;let rev=head.tasks.iter().find(|row|row.id==task).unwrap().revision;
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&library,Some(&studies))?,NativeWebviewLocale::EnUs);
+        let select=json!({"projectId":snapshot.id,"generation":snapshot.generation.to_string()});
+        let actor=json!({"projectId":snapshot.id,"taskId":task,"revision":head.revision});
+        let expected=json!({"kind":"task","projectId":snapshot.id,"generation":snapshot.generation.to_string(),"viewRevision":head.revision,"taskId":task,"taskRevision":rev.to_string()});
+        get(&mut d,"research")?;post(&mut d,"research/select",select.clone())?;post(&mut d,"research/task",actor.clone())?;
+        assert!(d.take_task_selection(&||true).is_none(),"Default read scope has no actor receipt");
+        d.enable_task_selection_receipts(&||true)?;
+        post(&mut d,"research/select",select.clone())?;
+        assert!(d.take_task_selection(&||true).is_none());
+        let main=post(&mut d,"research/coordinator",json!({"projectId":snapshot.id,"generation":snapshot.generation.to_string(),"revision":head.revision}))?;
+        assert!(main.get("main").is_none()&&d.take_task_selection(&||true).is_none(),"No fabricated Coordinator");
+        let actual=post(&mut d,"research/task",actor.clone())?;
+        assert_eq!(actual["snapshot"]["taskId"],task);
+        let receipt=d.take_task_selection(&||true).unwrap();assert_eq!(receipt.public_selection(),expected);
+        assert!(d.take_task_selection(&||true).is_none());
+        assert!(matches!(receipt.target(),NativeWebviewTaskSelection::Task{root,..} if root==project.root()));
+        assert!(get(&mut d,"capabilities").is_ok()); // harmless capability observation
+        let admitted=receipt.claim(&library,&||true)?;admitted.verify_current(&library)?;
+        post(&mut d,"research/select",select.clone())?;
+        assert_eq!(admitted.verify_current(&library),Err(E::Stale));
+        assert!(d.take_task_selection(&||true).is_none());
+        post(&mut d,"research/task",actor.clone())?;
+        let receipt=d.take_task_selection(&||true).unwrap();
+        assert_eq!(receipt.public_selection(),expected);
+        assert!(matches!(receipt.claim(&library,&||false),Err(E::Stale)));
+        post(&mut d,"research/select",select.clone())?;post(&mut d,"research/task",actor.clone())?;
+        let receipt=d.take_task_selection(&||true).unwrap();d.retire();
+        assert!(matches!(receipt.claim(&library,&||true),Err(E::Stale)));
+        assert_eq!(store.snapshot()?.revision,head.revision);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn native_webview_dispatch_task_receipt_catalog_physical_identity_and_read_refresh()->anyhow::Result<()>{
+        use litshop_research::agent_chat_catalog::{ChatBody,ChatCatalog};
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let catalog=base.join("catalog");let workspace=base.join("workspace");
+        drop(Library::open(&library)?);std::fs::create_dir(&catalog)?;std::fs::create_dir(&workspace)?;
+        let db_path=catalog.join("research-chats.sqlite3");let id=uuid::Uuid::new_v4().to_string();
+        let mut db=ChatCatalog::open(&db_path)?;
+        let row=db.insert_independent_at(&id,&ChatBody{title:"Real chat".into(),messages:vec![(true,"Actual question".into())],..Default::default()},&workspace,&library,true)?;drop(db);
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&catalog)?,NativeWebviewLocale::EnUs);
+        d.enable_task_selection_receipts(&||true)?;
+        get(&mut d,"chats")?;assert!(d.take_task_selection(&||true).is_none());
+        let request=json!({"chatId":id,"revision":row.revision.to_string(),"messageIndex":0,"byteOffset":0});
+        post(&mut d,"chats/read",request.clone())?;
+        let receipt=d.take_task_selection(&||true).unwrap();
+        assert_eq!(receipt.public_selection(),json!({"kind":"independent","chatId":id,"catalogRevision":row.revision.to_string()}));
+        assert!(matches!(receipt.target(),NativeWebviewTaskSelection::Independent{catalog,..} if catalog==&db_path));
+        let first=receipt.claim(&library,&||true)?;
+        post(&mut d,"chats/read",request.clone())?;assert_eq!(first.verify_current(&library),Err(E::Stale));
+        let fresh=d.take_task_selection(&||true).unwrap();assert_eq!(fresh.public_selection(),first.public_selection());
+        // Replacing the DB leaf inside the same reviewed directory must not
+        // let an old exact actor selection bind another physical catalog.
+        assert_eq!(ChatCatalog::open_readonly(&db_path)?.get(&id)?.unwrap(),row);
+        std::fs::rename(&db_path,catalog.join("old-catalog.sqlite3"))?;
+        std::fs::copy(catalog.join("old-catalog.sqlite3"),&db_path)?;
+        assert_eq!(fresh.verify_current(&library),Err(E::Stale));
+        assert!(matches!(fresh.claim(&library,&||true),Err(E::Stale)));
         Ok(())
     }
 

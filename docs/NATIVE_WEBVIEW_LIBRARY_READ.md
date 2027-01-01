@@ -234,3 +234,49 @@ scope acceptance, independent of the earlier 16/16 passed on the
 pre-witness integration. Native Workbench physical view recovery and
 Windows actual runtime/GUI are separate forthcoming checks; no claim of
 physical native visual acceptance follows from this test.
+
+### Native host-only selected conversation/actor receipt
+
+The serial read worker may explicitly call `enable_task_selection_receipts`
+for its ordinary reviewed native scope. After the matching successful
+actor-bound read and final lifetime/response checks, it may transfer exactly
+one `take_task_selection(current)` receipt to the physical native owner.
+The project actor comes from the actual retained progress view, held typed
+selected task or actual Coordinator row; the catalog actor comes from the
+successful typed SQLite history page. A project index, card detail, or
+board with no actual Coordinator cannot issue an actor receipt. The exact
+selected project directory binding is retained by ProgressViews from actual
+open; the receipt holds a read-only identity pin to it and to the reviewed
+root directory bindings. The independent catalog DB handle is captured
+before the opt-in history read and verified after it and again at physical
+admission. No new catalog, scheduler writer, runtime, prompt or mutation is
+created by this lane.
+
+`public_selection()` contains just the existing strict task/Coordinator/
+independent coordinate DTO, with exact revision values and no local path.
+`target()` is a host-private typed value (actual canonical project root or
+catalog DB path). It is not itself authority; callers must match exact
+physical delivered response/read serial, current Workbench root/epoch and
+consume `claim(library_root,current)` move-only. The resulting admitted
+route remains revocable, `verify_current` checks all retained physical roots
+and exact project/catalog identity; the native owner independently checks
+actual live selected actor and current revision/rights before navigation or
+send. Dropping the receipt, any subsequent admitted non-capability read,
+failed/cancelled observation or dispatcher retirement revokes the prior
+receipt/admitted route. A successful exact same-actor history observation
+may issue a new receipt, never revive the prior token. The physical native
+owner must hold its explicit async-navigation admission only for the
+bounded settle interval and avoid overlapping polling during it, then
+refresh the actual selected actor. No browser action can self-authorize
+from copied coordinates. No uninitialized Coordinator identity is invented.
+
+New source regression tests use an actual pending scheduler/task and real
+SQLite saved independent history (default opt-in off, actual coordinates,
+move-only take, same-scope refresh, mode/retire/guard denial, same-path DB
+replacement). The existing separately ignored real reaped five-child DAG
+fixture now also exercises the unified receipt path for actual Coordinator
+and task and rechecks original file hashes. Select
+`native_webview_dispatch_task_receipt` and separately the existing exact
+retained fixture command above. These tests are source-only pending the
+coordinated locked check; no physical native send or production owner
+permission is enabled by this read-side feature.

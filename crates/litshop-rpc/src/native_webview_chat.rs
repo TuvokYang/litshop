@@ -73,12 +73,13 @@ struct Continuation{
 /// cursors are host-private and cleared when navigation retires the view.
 pub struct NativeWebviewChat{
     epoch:Uuid,issued:BTreeMap<String,IndependentChatSummary>,
-    next_before:Option<u64>,history_next:Option<Continuation>,
+    next_before:Option<u64>,history_next:Option<Continuation>,selected:Option<IndependentChatSummary>,
 }
 impl NativeWebviewChat{
     pub fn new(scope:&ReadScope)->Self{
-        Self{epoch:scope.native_webview_epoch(),issued:BTreeMap::new(),next_before:None,history_next:None}
+        Self{epoch:scope.native_webview_epoch(),issued:BTreeMap::new(),next_before:None,history_next:None,selected:None}
     }
+    pub(crate) fn native_task_selection(&self)->Option<&IndependentChatSummary>{self.selected.as_ref()}
     fn session(&self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Option<String>>{
         let Reply::Capabilities(c)=rpc(scope,self.epoch,current,Op::Capabilities)?else{return Err(unavailable())};
         if c.independent_chat_create||c.independent_agent_runtime||c.native_independent_agent_owner||c.synthetic_agent_runtime||c.native_research_owner||c.mutation||c.agent_settings_owner||c.inbound_mcp_owner||c.research_archive_owner||c.workspace_bridge||c.agent_runtime_bridge{return Err(unavailable())}
@@ -90,7 +91,7 @@ impl NativeWebviewChat{
         Ok(if self.session(scope,current)?.is_some(){json!({"independentChatRead":true})}else{json!({})})
     }
     pub fn clear(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Value>{
-        self.issued.clear();self.next_before=None;self.history_next=None;
+        self.issued.clear();self.next_before=None;self.history_next=None;self.selected=None;
         if scope.native_webview_epoch()!=self.epoch||!current(){return Err(stale())}
         Ok(json!({"ok":true}))
     }
@@ -101,7 +102,7 @@ impl NativeWebviewChat{
             // cursor, even when they fall inside the owner catalog.
             if self.next_before!=Some(n)||self.issued.len()>=MAX_ROWS{return Err(stale())}
             self.next_before=None;
-        }else{self.issued.clear();self.next_before=None;self.history_next=None;}
+        }else{self.issued.clear();self.next_before=None;self.history_next=None;self.selected=None;}
         let owner_session=self.session(scope,current)?.ok_or_else(unavailable)?;
         let Reply::IndependentChatPage(page)=rpc(scope,self.epoch,current,Op::ListIndependentChats(ListIndependentChats{owner_session,before,limit:PAGE}))?else{return Err(unavailable())};
         if page.chats.len()>PAGE as usize||self.issued.len()+page.chats.len()>MAX_ROWS||
@@ -133,7 +134,7 @@ impl NativeWebviewChat{
         // A newly chosen chat or explicit initial page retires the prior
         // continuation. Any failed/stale read must restart at an exact index
         // selection, never silently advance an old cursor.
-        self.history_next=None;
+        self.history_next=None;self.selected=None;
         let owner_session=self.session(scope,current)?.ok_or_else(unavailable)?;
         let Reply::IndependentChatHistory(page)=rpc(scope,self.epoch,current,Op::ReadIndependentChat(ReadIndependentChat{owner_session,chat_id:chat_id.to_owned(),expected_revision:revision,cursor:Some(cursor.clone()),limit:PAGE}))?else{return Err(unavailable())};
         let actual=page.summary.as_ref().filter(|s|same_history(&row,s)).ok_or_else(stale)?;
@@ -156,6 +157,7 @@ impl NativeWebviewChat{
             result["next"]=json!({"messageIndex":index,"byteOffset":offset});
         }else if index!=actual.message_count||offset!=0{return Err(unavailable())}
         let result=bounded(result)?;
+        self.selected=Some(actual.clone());
         if let Some(next)=page.next{self.history_next=Some(Continuation{chat_id:chat_id.to_owned(),revision,cursor:next,human:partial_human});}
         Ok(result)
     }

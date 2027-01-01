@@ -311,6 +311,15 @@ impl ReadScope {
         Ok(roots)
     }
 
+    pub(crate) fn native_webview_selected_project_root(&self,session:&str,wire:&ResearchProgressScope,current:&dyn Fn()->bool)->Result<RootBinding>{
+        ensure!(self.native_webview_scope_current(),"Ordinary reviewed native WebView scope required");
+        self.progress.as_ref().context("Research progress unavailable")?.native_selected_root(&self.library,
+            self.studies.as_ref().context("Research scope unavailable")?,session,wire,current)
+    }
+    pub(crate) fn native_webview_selected_chat_root(&self)->Result<RootBinding>{
+        ensure!(self.native_webview_chat&&self.native_webview_scope_current(),"Native chat read scope unavailable");
+        Ok(self.independent_chat.as_ref().context("Native chat read scope unavailable")?.native_webview_root_binding().clone())
+    }
     fn native_webview_scope_current(&self)->bool{
         self.writer.is_none()&&self.agent_settings.is_none()&&self.research_archive.is_none()
             &&self.quick_assistant_history.is_none()&&self.independent_agent.is_none()

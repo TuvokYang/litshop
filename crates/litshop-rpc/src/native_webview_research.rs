@@ -193,6 +193,34 @@ pub struct NativeWebviewResearch{
 }
 impl NativeWebviewResearch{
     pub fn new(scope:&ReadScope)->Self{Self{epoch:scope.native_webview_epoch(),projects:BTreeMap::new(),held:None,session:None,journal:None,handoffs:None}}
+    /// Exact retained typed selected actor, freshly checked against the
+    /// actual held progress view. Only actor-bound successful dispatches
+    /// can call this port; the project board/card index alone is not an actor.
+    pub(crate) fn native_task_selection(&self,scope:&ReadScope,current:&dyn Fn()->bool,route:&str)->Result<Option<(crate::native_webview_read::NativeWebviewTaskSelection,crate::roots::RootBinding)>>{
+        use crate::native_webview_read::NativeWebviewTaskSelection as S;
+        let Some(h)=self.held.as_ref()else{return Ok(None)};
+        let actor=match route{
+            "research/task"|"research/task-history"=>{
+                let Some(id)=h.selected.as_deref()else{return Ok(None)};
+                let row=h.tasks.iter().find(|t|t.id==id).ok_or_else(stale)?;
+                (Some((row.id.clone(),row.revision)),None)
+            },
+            "research/coordinator"|"research/coordinator-history"|"research/events" if h.selected.is_none()=>{
+                let Some(main)=h.main.as_ref()else{return Ok(None)};
+                (None,Some((main.conversation_id.clone(),main.revision)))
+            },
+            _=>return Ok(None),
+        };
+        let wire=h.scope()?;let revision=h.revision()?;
+        let session=self.session.as_deref().ok_or_else(stale)?;
+        let root=scope.native_webview_selected_project_root(session,wire,current)?;
+        let selected=match actor{
+            (Some((task_id,task_revision)),None)=>S::Task{root:root.path().to_owned(),project_id:wire.project_id.clone(),generation:wire.project_generation,view_revision:revision,task_id,task_revision},
+            (None,Some((conversation_id,main_revision)))=>S::Coordinator{root:root.path().to_owned(),project_id:wire.project_id.clone(),generation:wire.project_generation,view_revision:revision,conversation_id,main_revision},
+            _=>return Ok(None),
+        };
+        Ok(Some((selected,root)))
+    }
     fn cap(&self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Capabilities>{capabilities(scope,current,self.epoch)}
     pub fn capabilities(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Value>{
         let c=self.cap(scope,current)?;
@@ -639,6 +667,28 @@ mod tests{
             state.dispatch(&mut scope,&current,"research/select",Some(&select))?;
         }
         state.clear(&mut scope,&current)?;drop(scope);
+        // The same genuine reaped Coordinator and task, through the actual
+        // unified serial dispatcher and optional host-only receipt lane.
+        use crate::native_webview_read::{NativeWebviewReadDispatcher,NativeWebviewMethod,NativeWebviewTaskSelection};
+        use crate::native_webview_library::NativeWebviewLocale;
+        let mut dispatcher=NativeWebviewReadDispatcher::new(ReadScope::open(&root.join("library"),Some(&root.join("studies")))?
+            .with_reviewed_progress_archive_base(&root.join("config/litshop"))?,NativeWebviewLocale::EnUs);
+        dispatcher.enable_task_selection_receipts(&current)?;
+        dispatcher.dispatch(&current,NativeWebviewMethod::Get,"research",None)?;
+        dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/select",Some(&serde_json::to_vec(&select)?))?;
+        assert!(dispatcher.take_task_selection(&current).is_none());
+        dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/coordinator",Some(&serde_json::to_vec(&q)?))?;
+        let main_selection=dispatcher.take_task_selection(&current).context("Actual Coordinator receipt")?;
+        assert_eq!(main_selection.public_selection(),json!({"kind":"coordinator","projectId":project,"generation":generation.to_string(),"viewRevision":rev,"conversationId":main_id,"mainRevision":coordinator["main"]["revision"]}));
+        assert!(matches!(main_selection.target(),NativeWebviewTaskSelection::Coordinator{root:project_root,..} if project_root==&root.join("studies").join(project)));
+        let admitted=main_selection.claim(&root.join("library"),&current)?;
+        let task=children[0]["id"].as_str().context("Actual task")?;
+        dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/task",Some(&serde_json::to_vec(&json!({"projectId":project,"taskId":task,"revision":rev}))?))?;
+        assert!(admitted.verify_current(&root.join("library")).is_err());
+        let task_selection=dispatcher.take_task_selection(&current).context("Actual task receipt")?;
+        assert_eq!(task_selection.public_selection()["taskId"],task);
+        dispatcher.retire();assert!(task_selection.verify_current(&root.join("library")).is_err());
+        drop(dispatcher);
         let (_,after_receipt,after)=retained_fixture("LITSHOP_APPROVED_DAG_FIXTURE_ROOT","litshop-task-runtime-fixture-approved")?;
         assert_eq!(receipt,after_receipt);assert_eq!(before,after,"Native read must not mutate actual fixture archive or scheduler");Ok(())
     }
