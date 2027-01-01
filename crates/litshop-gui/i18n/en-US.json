@@ -11371,6 +11371,22 @@
     "full": "Use configured isolated authentication home",
     "compact": "Auth"
   },
+  "reader.assistant.continue": {
+    "full": "Continue saved conversation",
+    "compact": "Continue"
+  },
+  "reader.assistant.continue-policy": {
+    "full": "Continue only with the same identified model and unchanged saved profile. A different or unknown model needs a new conversation; oversized or changed history cannot continue.",
+    "compact": "Same model required"
+  },
+  "reader.assistant.history-current-config": {
+    "full": "Current reported model and options. Historic unrecorded provider defaults are not proven identical; approve only if this current configuration is suitable.",
+    "compact": "Review current configuration"
+  },
+  "reader.assistant.history-egress-review": {
+    "full": "Review the exact complete history and new question to be sent to the selected provider. Escapes make invisible characters explicit.",
+    "compact": "Review history disclosure"
+  },
   "reader.assistant.prompt-review": {
     "full": "Review the exact selected text and prompt sent to the provider",
     "compact": "Review"
