@@ -13,6 +13,46 @@ use std::collections::BTreeMap;
 pub(super) mod library_section_layout;
 use library_section_layout as sections;
 
+/// The visible pane is already measured by library_split. GPUI may measure
+/// percentage-only children at min-content inside a nested scroll/flex
+/// subtree; bind the actual cross-axis width for both layout and text shaping.
+pub(super) fn measured_width<T:Styled>(element:T,width:f32)->T{
+    let width=if width.is_finite(){width.max(0.)}else{0.};
+    element.w(px(width)).min_w(px(width)).max_w(px(width))
+}
+pub(super) fn inner_width(width:f32,horizontal_inset:f32)->f32{
+    (width-horizontal_inset).max(1.)
+}
+#[derive(Clone,Copy)]
+pub(super) struct MeasuredInputRow{pub field:f32,pub control:f32,pub gap:f32}
+pub(super) fn measured_input_row(width:f32,controls:usize)->MeasuredInputRow{
+    let width=width.max(1.);
+    if controls==0{return MeasuredInputRow{field:width,control:0.,gap:0.};}
+    let n=controls as f32;
+    let gap=4f32.min(((width-1.)/(n+1.)).max(0.));
+    let reserve=(width*0.35).clamp(1.,48.);
+    let control=((width-reserve-gap*n)/n).clamp(0.,ds::CONTROL_HEIGHT);
+    let field=(width-(control+gap)*n).max(1.);
+    MeasuredInputRow{field,control,gap}
+}
+#[cfg(test)]
+mod measured_sidebar_width_tests{
+    use super::*;
+    #[test]
+    fn input_controls_fit_measured_narrow_and_wide_sidebar(){
+        for width in [1.,40.,80.,104.,128.,160.,200.,280.,480.]{
+            for controls in 0..4{
+                let row=measured_input_row(width,controls);
+                assert!(row.field>=1.&&row.control>=0.&&row.control<=ds::CONTROL_HEIGHT&&row.gap<=4.);
+                assert!((row.field+(row.control+row.gap)*controls as f32)<=width+0.001);
+                if controls==0{assert_eq!(row.field,width);}
+            }
+        }
+        assert_eq!(measured_input_row(272.,1).field,240.);
+        assert_eq!(measured_input_row(151.,1).field,119.);
+    }
+}
+
 struct SectionDrag{
     root:std::path::PathBuf,epoch:Arc<()>,compact:bool,open:[bool;3],
     layout:sections::Layout,edge:usize,initial_y:f32,top:f32,
@@ -1187,13 +1227,13 @@ impl Workbench {
         // Flex basis is the exact header plus minimum usable body; grow
         // weights divide only additional measured height. A very short window
         // scrolls this stack rather than overlapping headers or controls.
-        let mut stack=div().relative().w_full().min_w_0().min_h(px(layout.minimum)).flex_1().flex_shrink_0()
+        let mut stack=measured_width(div().relative(),width).min_h(px(layout.minimum)).flex_1().flex_shrink_0()
             .flex().flex_col().child(self.library_section_capture(compact,cx));
         for i in 0..3{
             if !layout.present[i]{continue;}
             let content=match i{
                 sections::TREE=>self.render_library_tree_section(compact,width,open[i],cx),
-                sections::TAGS=>self.render_tag_facets(open[i],cx),
+                sections::TAGS=>self.render_tag_facets(width,open[i],cx),
                 sections::ITEMS=>div().min_w_0().h_full().flex().flex_col().overflow_hidden()
                      .child(div().h(px(sections::HEADER)).min_w_0().flex_shrink_0().flex().items_center().px_1()
                         .child(ds::section_title("library-section-items",crate::i18n::action("library.panel.items"),open[i],true)
@@ -1201,7 +1241,7 @@ impl Workbench {
                     .children(open[i].then(||div().flex_1().min_h_0().min_w_0().flex().overflow_hidden().child(self.render_desktop_table_mode(cx,true)))),
                 _=>unreachable!(),
             };
-            let mut panel=div().w_full().min_w_0().min_h(px(layout.basis(i))).flex_basis(px(layout.basis(i))).flex_shrink_0()
+            let mut panel=measured_width(div(),width).min_h(px(layout.basis(i))).flex_basis(px(layout.basis(i))).flex_shrink_0()
                 .flex().flex_col().overflow_hidden().child(content);
             panel.style().flex_grow=Some(layout.grow(i));
             stack=stack.child(panel);
@@ -1213,9 +1253,11 @@ impl Workbench {
                     .child(div().w_full().h(px(1.)).bg(rgb(ds::LINE)).group_hover(id,|s|s.bg(rgb(ds::MUTED)))));
             }
         }
-        div().id("library-section-scroll").size_full().min_h_0().min_w_0().overflow_y_scroll().flex().flex_col().child(stack)
+        measured_width(div().id("library-section-scroll"),width).h_full().min_h_0().overflow_y_scroll().flex().flex_col().child(stack)
     }
     fn render_library_tree_section(&self,compact:bool,width:f32,open:bool,cx:&mut Context<Self>)->Div{
+        let body_width=inner_width(width,8.);
+        let search=measured_input_row(body_width,1);
         let root_scope=self.reference_collection_add_scope(None);
         let header_scope=root_scope.clone();let plus_scope=root_scope.clone();let header_owner=cx.weak_entity();
         let header=div().id("library-tree-root-context").h(px(sections::HEADER)).flex_shrink_0().min_w_0().flex().items_center().px_1()
@@ -1240,14 +1282,14 @@ impl Workbench {
                 }))
             });
         let root_menu_owner=cx.weak_entity();
-        div().w_full().flex_1().min_w_0().min_h_0().flex().flex_col().overflow_hidden().child(header)
-            .children(open.then(||div().w_full().flex_1().min_h_0().min_w_0().flex().flex_col().px_1().overflow_hidden()
-                .children(compact.then(||div().w_full().h(px(32.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).appearance(true).w_full()))
-                    .child(ds::action("reader-library-search","search",crate::i18n::action("desktop-search"),false)
+        measured_width(div(),width).flex_1().min_h_0().flex().flex_col().overflow_hidden().child(header)
+            .children(open.then(||measured_width(div(),width).flex_1().min_h_0().flex().flex_col().px(px(4.)).overflow_hidden()
+                .children(compact.then(||measured_width(div(),body_width).h(px(32.)).flex_shrink_0().flex().items_center().gap(px(search.gap))
+                    .child(measured_width(div(),search.field).flex_shrink_0().child(measured_width(Input::new(&self.filter_input).appearance(true),search.field)))
+                    .child(measured_width(ds::action("reader-library-search","search",crate::i18n::action("desktop-search"),false).px_0(),search.control).flex_shrink_0().overflow_hidden()
                         .on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.run_search(cx){this.report(Err(e),"");}cx.notify();})))))
                 .child(
-div().id("desktop-collection-scroll").w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
+measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
                     // The root is the actual all-literature filter. Its
                     // collection descendants live INSIDE this tree, not
                     // in a separate "Collections" section.

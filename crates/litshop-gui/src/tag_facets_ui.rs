@@ -152,55 +152,66 @@ impl Workbench {
         cx.notify();
         result
     }
-    pub(super) fn render_tag_facets(&self,open:bool,cx:&mut Context<Self>)->Div{
-        use crate::desktop_ui::library_section_layout as sections;
+    pub(super) fn render_tag_facets(&self,width:f32,open:bool,cx:&mut Context<Self>)->Div{
+        use crate::desktop_ui::{library_section_layout as sections,inner_width,measured_width,measured_input_row};
+        let body_width=inner_width(width,8.);
+        let status_width=inner_width(body_width,8.);
+        let status_row=|text:&'static str,color:u32|{
+            measured_width(div(),body_width).px(px(4.)).flex_shrink_0().flex().flex_col()
+                .child(measured_width(div(),status_width).flex_shrink_0().flex().flex_col().whitespace_normal().text_xs().line_height(px(18.)).text_color(rgb(color)).child(text))
+        };
         let available=self.library.is_some()&&self.job.is_none()&&!self.search_pending&&!self.trash.open;
         let binding=self.tag_binding(cx);
         let current=self.tag_facets.binding.as_ref()==binding.as_ref()&&binding.is_some();
         let page=self.tag_facets.page.as_ref().filter(|_|current);
         let selected=&self.tag_facets.selected;
         let shown=self.search_hits.is_some();
-        let header=div().w_full().h(px(sections::HEADER)).min_w_0().flex_shrink_0().flex().items_center().gap_1().px_1()
+        let has_first=current&&self.tag_facets.paged&&available&&!self.tag_facets.pending;
+        let next_page=page.and_then(|p|p.next.clone()).filter(|_|available&&!self.tag_facets.pending);
+        let has_retry=current&&self.tag_facets.error&&available;
+        let lookup=measured_input_row(body_width,usize::from(has_first)+usize::from(next_page.is_some())+usize::from(has_retry));
+        let header=measured_width(div(),width).h(px(sections::HEADER)).flex_shrink_0().flex().items_center().gap_1().px(px(4.))
             .child(ds::section_title("library-section-tags",crate::i18n::action("tag.filter.title"),open,true)
                 .on_click(cx.listener(|this,_,_,cx|this.toggle_library_section(sections::TAGS,cx))))
             .children((!selected.is_empty()).then(||div().rounded_sm().bg(rgb(ds::SELECTED)).px_1().text_xs().child(selected.len().to_string())))
             .children(open.then_some(page).flatten().map(|p|div().id("tag-facet-count").text_xs().text_color(rgb(ds::MUTED)).child(format!("{} {}",p.matching_units,crate::i18n::compact(if self.search_hits.is_some(){"tag.filter.shown"}else{"tag.filter.units"}))).tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(SharedString::from(crate::i18n::text(if shown{"tag.filter.shown"}else{"tag.filter.units"}))).build(window,cx))))
             .children((available&&!selected.is_empty()).then(||ds::action("tag-facet-reset","close",crate::i18n::action("tag.filter.reset"),false).on_click(cx.listener(|this,_,_,cx|{let result=this.set_sidebar_tag(None,cx);this.report(result,"");cx.notify();}))));
-        let selected_rows=div().id("tag-selected-chips").w_full().min_w_0().max_h(px(48.)).flex_shrink_0().overflow_y_scroll().flex().flex_wrap().gap_1().px_1()
+        let selected_rows=measured_width(div().id("tag-selected-chips"),body_width).max_h(px(48.)).flex_shrink_0().overflow_y_scroll().flex().flex_wrap().gap_1().px(px(4.))
             .children(selected.iter().enumerate().map(|(i,(_,tag))|{
                 let tag=tag.clone();
-                div().id(("tag-selected-chip",i)).tab_index(0).h(px(21.)).min_w_0().max_w(gpui::relative(1.)).flex().items_center().gap_1().bg(rgb(ds::ACCENT_HOVER)).rounded_sm().px_1().text_xs().cursor_pointer()
+                div().id(("tag-selected-chip",i)).tab_index(0).h(px(21.)).min_w_0().max_w(px(status_width)).flex().items_center().gap_1().bg(rgb(ds::ACCENT_HOVER)).rounded_sm().px_1().text_xs().cursor_pointer()
                     .child(div().min_w_0().truncate().child(display_untrusted(&tag,80)))
                     .child(ds::icon("close",ds::ACCENT,12.))
                     .when(available,|d|d.on_click(cx.listener(move|this,_,_,cx|{let result=this.set_sidebar_tag(Some(tag.clone()),cx);this.report(result,"");cx.notify();})))
             }));
-        // The resizable section owns the available width and height. In
-        // GPUI a nested flex/overflow column without an explicit relative
-        // width can shrink to a single CJK glyph even in a 200px sidebar.
-        // Fill the allocated width, not an assumed pixel width. The body
-        // grows inside the section and keeps its lookup/footer reachable.
-        div().w_full().min_h_0().min_w_0().flex_1().flex().flex_col().overflow_hidden()
+        // The measured split width is definitive in every nested scroll
+        // column, including the text leaf, not only on its parent. GPUI
+        // caches min-content glyph wraps when percentages remain unresolved.
+        measured_width(div(),width).min_h_0().flex_1().flex().flex_col().overflow_hidden()
             .child(header)
-            .children(open.then(||div().w_full().flex_1().min_h_0().min_w_0().flex().flex_col().gap_1().px_1().overflow_hidden()
+            .children(open.then(||measured_width(div(),width).flex_1().min_h_0().flex().flex_col().gap_1().px(px(4.)).overflow_hidden()
             .children((!selected.is_empty()).then_some(selected_rows))
-            .child(div().id("scoped-tags-scroll").w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(1.))
+            .child(measured_width(div().id("scoped-tags-scroll"),body_width).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(1.))
                 .children(page.into_iter().flat_map(|p|p.values.iter()).enumerate().map(|(i,t)|{
                     let tag=t.value.clone();let active=selected.contains_key(&folded(&tag));
-                    div().id(("scoped-tag-row",i)).tab_index(0).w_full().min_w_0().h(px(23.)).px_1().flex_shrink_0().flex().items_center().gap_1().rounded_sm().cursor_pointer()
+                    let show_columns=status_width>=40.;
+                    let count_width=(status_width*0.28).min(44.);
+                    let label_width=if show_columns{(status_width-13.-8.-count_width).max(1.)}else{status_width};
+                    measured_width(div().id(("scoped-tag-row",i)),body_width).tab_index(0).h(px(23.)).px(px(4.)).flex_shrink_0().flex().items_center().gap(px(4.)).rounded_sm().cursor_pointer()
                         .bg(rgb(if active{ds::SELECTED}else{ds::SIDEBAR})).hover(|s|s.bg(rgb(ds::HOVER))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
-                        .child(ds::icon(if active{"check"}else{"bookmark"},if active{ds::ACCENT}else{ds::MUTED},13.))
-                        .child(div().flex_1().min_w_0().truncate().text_xs().child(display_untrusted(&tag,150)))
-                        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(t.count.to_string()))
+                        .children(show_columns.then(||ds::icon(if active{"check"}else{"bookmark"},if active{ds::ACCENT}else{ds::MUTED},13.)))
+                        .child(measured_width(div(),label_width).flex_shrink_0().truncate().text_xs().child(display_untrusted(&tag,150)))
+                        .children(show_columns.then(||measured_width(div(),count_width).flex_shrink_0().text_right().truncate().text_xs().text_color(rgb(ds::MUTED)).child(t.count.to_string())))
                         .when(available,|d|d.on_click(cx.listener(move|this,_,_,cx|{let result=this.set_sidebar_tag(Some(tag.clone()),cx);this.report(result,"");cx.notify();})))
                 }))
-                .children((current&&self.tag_facets.error).then(||div().w_full().min_w_0().flex_shrink_0().text_xs().px_1().text_color(rgb(ds::DANGER)).child(crate::i18n::text("tag.filter.unavailable"))))
-                .children((available&&page.is_none()&&!self.tag_facets.error).then(||div().w_full().min_w_0().flex_shrink_0().text_xs().px_1().text_color(rgb(ds::MUTED)).child(crate::i18n::compact("tag.filter.loading"))))
-                .children(page.filter(|p|p.values.is_empty()).map(|_|div().w_full().min_w_0().flex_shrink_0().text_xs().px_1().text_color(rgb(ds::MUTED)).child(crate::i18n::text("tag.filter.empty")))))
-            .child(div().id("tag-facet-lookup-row").w_full().min_w_0().h(px(32.)).flex_shrink_0().flex().items_center().gap_1()
-                .child(div().flex_1().min_w_0().child(Input::new(&self.tag_facets.lookup).appearance(true).w_full()))
-                .children((current&&self.tag_facets.paged&&available&&!self.tag_facets.pending).then(||ds::action("tag-facet-first","chevron-left",crate::i18n::action("tag.filter.first"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(binding)=this.tag_binding(cx){this.begin_tag_facet_page(binding,None,cx);}cx.notify();}))))
-                .children(page.and_then(|p|p.next.clone()).filter(|_|available&&!self.tag_facets.pending).map(|cursor|ds::action("tag-facet-next","chevron-right",crate::i18n::action("tag.filter.next"),false).on_click(cx.listener(move|this,_,_,cx|{if let Some(binding)=this.tag_binding(cx){this.begin_tag_facet_page(binding,Some(cursor.clone()),cx);}cx.notify();}))))
-                .children((current&&self.tag_facets.error&&available).then(||ds::action("tag-facet-retry","refresh",crate::i18n::action("tag.filter.retry"),false).on_click(cx.listener(|this,_,_,cx|{this.tag_facets.invalidate();cx.notify();})))))))
+                .children((current&&self.tag_facets.error).then(||status_row(crate::i18n::text("tag.filter.unavailable"),ds::DANGER)))
+                .children((available&&page.is_none()&&!self.tag_facets.error).then(||status_row(crate::i18n::compact("tag.filter.loading"),ds::MUTED)))
+                .children(page.filter(|p|p.values.is_empty()).map(|_|status_row(crate::i18n::text("tag.filter.empty"),ds::MUTED))))
+            .child(measured_width(div().id("tag-facet-lookup-row"),body_width).h(px(32.)).flex_shrink_0().flex().items_center().gap(px(lookup.gap))
+                .child(measured_width(div(),lookup.field).flex_shrink_0().child(measured_width(Input::new(&self.tag_facets.lookup).appearance(true),lookup.field)))
+                .children(has_first.then(||measured_width(ds::action("tag-facet-first","chevron-left",crate::i18n::action("tag.filter.first"),false).px_0(),lookup.control).flex_shrink_0().overflow_hidden().on_click(cx.listener(|this,_,_,cx|{if let Some(binding)=this.tag_binding(cx){this.begin_tag_facet_page(binding,None,cx);}cx.notify();}))))
+                .children(next_page.map(|cursor|measured_width(ds::action("tag-facet-next","chevron-right",crate::i18n::action("tag.filter.next"),false).px_0(),lookup.control).flex_shrink_0().overflow_hidden().on_click(cx.listener(move|this,_,_,cx|{if let Some(binding)=this.tag_binding(cx){this.begin_tag_facet_page(binding,Some(cursor.clone()),cx);}cx.notify();}))))
+                .children(has_retry.then(||measured_width(ds::action("tag-facet-retry","refresh",crate::i18n::action("tag.filter.retry"),false).px_0(),lookup.control).flex_shrink_0().overflow_hidden().on_click(cx.listener(|this,_,_,cx|{this.tag_facets.invalidate();cx.notify();})))))))
     }
 }
 

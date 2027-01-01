@@ -1262,8 +1262,14 @@ impl Workbench {
     }
     pub(super) fn render_reader_sidebar(&self,width:f32,cx:&mut Context<Self>)->gpui::Stateful<Div>{
         use crate::design_system as ds;
+        use crate::desktop_ui::{inner_width,measured_width,measured_input_row};
         let Some(r)=self.reader.as_ref()else{return div().id("pdf-page-navigation-empty");};
-        let mut panel=div().id("pdf-page-navigation").w(px(width)).h_full().min_w_0().min_h_0().flex_shrink_0().overflow_hidden().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
+        // The actual inner page-navigation width is independent of the
+        // outer library pane. Reserve only its real 1px border and padding.
+        let body_width=inner_width(width,1.);
+        let inner=inner_width(body_width,8.);
+        let search=measured_input_row(inner,1);
+        let mut panel=measured_width(div().id("pdf-page-navigation"),width).h_full().min_h_0().flex_shrink_0().overflow_hidden().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
             .child(div().flex().items_center().gap_1().h(px(40.)).px_1()
                 .child(ds::action("pdf-thumbs","grid",crate::i18n::action("pdf-thumbs"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Thumbnails{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Thumbnails,cx))))
                 .child(ds::action("pdf-annotations","note",crate::i18n::action("pdf-annotations"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Annotations{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Annotations,cx))))
@@ -1282,13 +1288,13 @@ impl Workbench {
             let can_step = !r.sidebar_ann_page_only && !r.loading && !self.ocr_editing
                 && self.reader_comment_input.read(cx).value().trim().is_empty();
             let serial = r.open_serial;
-            panel=panel.child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().gap_1().px_1()
-                .child(div().flex_1().min_w_0().child(Input::new(&self.reader_annotation_search_input).appearance(true).w_full()))
-                .child(ds::action("reader-ann-clear","close",crate::i18n::action("reader-ann-clear"),false).on_click(cx.listener(|this,_,window,cx|{
+            panel=panel.child(measured_width(div(),body_width).flex_shrink_0().flex().items_center().gap(px(search.gap)).px(px(4.))
+                .child(measured_width(div(),search.field).flex_shrink_0().child(measured_width(Input::new(&self.reader_annotation_search_input).appearance(true),search.field)))
+                .child(measured_width(ds::action("reader-ann-clear","close",crate::i18n::action("reader-ann-clear"),false).px_0(),search.control).flex_shrink_0().overflow_hidden().on_click(cx.listener(|this,_,window,cx|{
                     this.reader_annotation_search_input.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
                 }))))
-                .child(div().w_full().min_w_0().flex_shrink_0().px_1().child(ds::dialog_button("reader-clear-saved-annotations",crate::i18n::action("reader.annotation.clear-saved"))
-                    .w_full().min_w_0().px_1().when(saved_total==0||r.markup_pending||r.markup_reopen_required||self.job.is_some(),|d|d.opacity(0.45))
+                .child(measured_width(div(),body_width).flex_shrink_0().px(px(4.)).child(measured_width(ds::dialog_button("reader-clear-saved-annotations",crate::i18n::action("reader.annotation.clear-saved")).px_1(),inner)
+                    .flex_shrink_0().justify_center().overflow_hidden().when(saved_total==0||r.markup_pending||r.markup_reopen_required||self.job.is_some(),|d|d.opacity(0.45))
                      .when(saved_total>0&&!r.markup_pending&&!r.markup_reopen_required&&self.job.is_none(),|d|d.on_click(cx.listener(move|this,_,window,cx|{
                         if let Err(e)=this.review_clear_reader_annotations(serial,window,cx){this.report(Err(e),"");}cx.notify();
                     })))))
