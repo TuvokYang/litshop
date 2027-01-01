@@ -94,3 +94,42 @@ test('owner model overview is bounded typed reference, with explicit live ACP pr
  const priced={...reference,offerId:{providerId:'official',apiModelId:'gpt-5'},priceInfo:[{meter:'input',rateMicrosPerMillionTokens:0,currency:'USD',contextMinTokens:0,contextMaxTokensExclusive:100000,timeStartMinute:0,timeEndMinute:1440,weekdayMask:31,source:'catalog_reference',timezone:'America/New_York'}]};
  assert.ok(validAgentModelOverview(priced));assert.equal(validAgentModelOverview({...priced,priceInfo:[{...priced.priceInfo[0],source:'acp'}]}),false);
 });
+
+test('exact catalog offer candidates are separate from selected ACP and enforce public URL, both axes, ambiguity and cap',()=>{
+ const price={meter:'input',rateMicrosPerMillionTokens:1234567,currency:'CNY',contextMinTokens:100000,contextMaxTokensExclusive:200000,timeStartMinute:1320,timeEndMinute:360,weekdayMask:31,timezone:'UTC',source:'catalog_reference'};
+ const offer={providerId:'deepseek',providerName:'DeepSeek API',publicBaseUrl:'https://api.deepseek.com',apiModelId:'deepseek-v4-pro',contextWindow:200000,maxOutputTokens:32000,capabilityOverrides:{tool_calling:true},priceInfo:[price],pricesTruncated:false};
+ const ref={modelVendor:'DeepSeek',modelName:'DeepSeek V4 Pro',ambiguous:false,truncated:false,offers:[offer]};
+ const view={model:'deepseek-v4-pro',source:'acp_with_catalog_reference',contextWindow:300000,contextSource:'acp',capabilities:{},priceInfo:[],catalogReference:ref};
+ assert.ok(validAgentModelOverview(view));
+ assert.ok(validAgentModelOverview({...view,catalogReference:{...ref,modelVendor:'公开模型 Café カタカナ',offers:[{...offer,priceInfo:[{...price,timezone:'Region/'+'A'.repeat(80)}]}]}}));
+ assert.equal(validAgentModelOverview({...view,catalogReference:{...ref,modelVendor:'e\u0301'}}),false);
+ assert.equal(validAgentModelOverview({...view,catalogReference:{...ref,modelVendor:'foo\u202e'}}),false);
+ assert.equal(view.offerId,undefined);
+ const invalid=(change)=>assert.equal(validAgentModelOverview({...view,catalogReference:{...ref,...change}}),false);
+ invalid({offers:[{...offer,publicBaseUrl:'https://localhost/api'}]});
+ invalid({offers:[{...offer,publicBaseUrl:'https://api.deepseek.com/private?token=secret'}]});
+ invalid({offers:[{...offer,apiModelId:'deepseek-flash'}]});
+ invalid({offers:[offer,offer]});
+ invalid({offers:[{...offer,priceInfo:Array(64).fill(price)}]});
+ invalid({ambiguous:true});
+ invalid({offers:[{...offer,pricesTruncated:true}]});
+ invalid({offers:[{...offer,priceInfo:[{...price,timeEndMinute:1320}]}]});
+ assert.ok(validAgentModelOverview({...view,catalogReference:{ambiguous:true,truncated:false,offers:[]}}));
+ assert.ok(validAgentModelOverview({...view,catalogReference:{...ref,truncated:true,offers:[{...offer,pricesTruncated:true}]}}));
+ assert.ok(validAgentModelOverview({...view,catalogReference:{...ref,offers:[{...offer,priceInfo:[{...price,rateMicrosPerMillionTokens:undefined}]}]}}));
+ assert.equal(validAgentModelOverview({...view,source:'acp'}),false);
+});
+
+test('every exact Gemini catalog identity separates ordinary max output from long-decode and live ACP facts',()=>{
+ for(const model of ['gemini-4-carbon','gemini-4-neon','gemini-helium']){
+  const qualifier={defaultMaxOutputTokens:65536,conditionalMaxOutputTokens:1048576,sharedContextTokens:1048576};
+  const offer={providerId:'google',apiModelId:model,contextWindow:1048576,maxOutputTokens:65536,capabilityOverrides:{},priceInfo:[],pricesTruncated:false,catalogLongDecode:qualifier};
+  const ref={model,source:'catalog_reference',contextWindow:1048576,contextSource:'catalog_reference',maxOutputTokens:65536,maxOutputSource:'catalog_reference',capabilities:{},priceInfo:[],catalogLongDecode:qualifier,catalogReference:{ambiguous:false,truncated:false,offers:[offer]}};
+  assert.ok(validAgentModelOverview(ref));assert.equal(ref.offerId,undefined);
+  assert.equal(validAgentModelOverview({...ref,maxOutputTokens:1048576}),false);
+  assert.equal(validAgentModelOverview({...ref,catalogLongDecode:{...qualifier,sharedContextTokens:100000}}),false);
+  assert.equal(validAgentModelOverview({...ref,catalogReference:{...ref.catalogReference,offers:[{...offer,maxOutputTokens:1048576}]}}),false);
+  assert.ok(validAgentModelOverview({...ref,source:'acp_with_catalog_reference',maxOutputTokens:4096,maxOutputSource:'acp',contextWindow:128000,contextSource:'acp'}));
+  assert.equal(validAgentModelOverview({...ref,source:'acp'}),false);
+ }
+});

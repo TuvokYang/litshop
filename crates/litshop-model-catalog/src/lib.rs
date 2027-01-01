@@ -2,7 +2,7 @@
 //! permission, credential store, or a substitute for negotiated ACP facts.
 mod catalog;
 mod types;
-pub use catalog::Catalog;
+pub use catalog::{Catalog,CatalogReferenceOffer,CatalogReferencePage,MAX_REFERENCE_ROWS};
 pub use types::*;
 
 pub mod pricing;

@@ -83,7 +83,7 @@ impl NativeResearchOwnerRuntime{
         self.launch_review=None;
         ensure!(!self.closing&&self.coordinator.is_none()&&self.coordinator_sessions.owned_worker_count()==0,"Coordinator still open or not reaped");
         let snapshot=self.project.try_snapshot()?;
-        let review=MainSessionReview::prepare(store,&self.project,&snapshot,&default_registry_path()?,binding_id,selection)?;
+        let review=MainSessionReview::prepare_guarded(store,&self.project,&snapshot,&default_registry_path()?,binding_id,selection,&self.guard)?;
         let nonce=Uuid::new_v4();self.launch_review=Some(nonce);
         Ok(NativeMainLaunchReview{owner:self.id,nonce,review})
     }

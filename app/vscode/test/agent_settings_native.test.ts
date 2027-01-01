@@ -87,19 +87,31 @@ test('actual Rust owner daemon receives native TS list and review on isolated sy
  const profileId='synthetic-profile',registry=path.join(configRoot,'agent-profiles.json');
  try{
   await cp(source,library,{recursive:true});await mkdir(configRoot);
-  await writeFile(registry,JSON.stringify({format_version:4,profiles:[{id:profileId,revision:1,name:'Synthetic actual profile',program:executable,args:[],cwd:null,environment_refs:[],timeout_seconds:180,context_budget:128000,enabled:true,roles:{coordinator:true,executor:true,verifier:true,writer:true,reviewer:true},research_access:'off',research_tools:[],custom_prompt:'PRIVATE_TEST_MARKER'}],default_id:null}),{mode:0o600});
+  const baseProfile={id:profileId,revision:1,name:'Synthetic actual profile',program:executable,args:[],cwd:null,environment_refs:[],timeout_seconds:180,context_budget:128000,enabled:true,roles:{coordinator:true,executor:true,verifier:true,writer:true,reviewer:true},research_access:'off',research_tools:[],custom_prompt:'PRIVATE_TEST_MARKER',config_choices:[{id:'model',value:'gpt-6.3-astra'}]};
+  const models=['gemini-4-carbon','gemini-4-neon','gemini-helium'];
+  await writeFile(registry,JSON.stringify({format_version:4,profiles:[baseProfile,...models.map((model,i)=>({...baseProfile,id:'catalog-gemini-'+i,name:'Gemini reference '+i,config_choices:[{id:'model',value:model}]}))],default_id:null}),{mode:0o600});
   const original=await readFile(registry);let approved=false,prompts=0;
   const host={confirm:async(r:Readonly<{profileName:string;role:string;previous:boolean;enabled:boolean}>)=>{assert.deepEqual(r,{profileName:'Synthetic actual profile',role:'writer',previous:true,enabled:false});prompts++;return approved}};
   reader=await NativeAgentSettingsClient.connect(await canonicalAgentSettingsLaunch({executable,library},configRoot,false),host);
   const read=await reader.list(),view=settingsProjection(read,read.settingsSession,false,1,'en-US');
-  assert.equal(view.profiles![0].name,'Synthetic actual profile');assert.equal(view.profiles![0].contextBudget,128000);assert.equal(view.capabilities.editRoles,false);assert.ok(!JSON.stringify(view).includes('PRIVATE_TEST_MARKER'));assert.ok(!JSON.stringify(view).includes(executable));
+  const selected=view.profiles!.find(p=>p.id===profileId)!;assert.equal(selected.name,'Synthetic actual profile');assert.equal(selected.contextBudget,128000);assert.equal(view.capabilities.editRoles,false);assert.ok(!JSON.stringify(view).includes('PRIVATE_TEST_MARKER'));assert.ok(!JSON.stringify(view).includes(executable));
+  const reference=selected.modelOverview;assert(reference?.catalogReference&&!reference.offerId&&!reference.priceInfo.length);assert.equal(reference.model,'gpt-6.3-astra');
+  const offer=reference.catalogReference.offers.find(p=>p.providerId==='openai');assert(offer&&!offer.pricesTruncated&&offer.publicBaseUrl==='https://api.openai.com/v1'&&offer.priceInfo.length>0);
+  for(const model of models){
+    const o=view.profiles!.find(p=>p.modelOverview?.model===model)?.modelOverview;
+    assert(o?.catalogLongDecode&&o.catalogReference&&!o.offerId&&!o.priceInfo.length);assert.equal(o.maxOutputTokens,65536);assert.equal(o.contextWindow,1048576);
+    assert.deepEqual(o.catalogLongDecode,{defaultMaxOutputTokens:65536,conditionalMaxOutputTokens:1048576,sharedContextTokens:1048576});
+    const google=o.catalogReference.offers.find(p=>p.providerId==='google');assert(google);assert.equal(google.maxOutputTokens,65536);assert.deepEqual(google.catalogLongDecode,o.catalogLongDecode);
+  }
+
+
   await assert.rejects(reader.changeRole(read,profileId,1,'writer',false));assert.equal(prompts,0);await reader.dispose();reader=undefined;
   writer=await NativeAgentSettingsClient.connect(await canonicalAgentSettingsLaunch({executable,library},configRoot,true),host);
   const first=await writer.list(),denied=await writer.changeRole(first,profileId,1,'writer',false);
   assert.equal(denied.applied,false);assert.deepEqual(await readFile(registry),original);
   await assert.rejects(writer.changeRole(first,profileId,1,'writer',false));assert.equal(prompts,1);
   approved=true;const result=await writer.changeRole(await writer.list(),profileId,1,'writer',false);
-  assert.equal(result.applied,true);assert.equal(result.snapshot!.profiles[0].revision,2n);assert.equal(prompts,2);
-  const saved=JSON.parse(await readFile(registry,'utf8')).profiles[0];assert.equal(saved.roles.writer,false);assert.equal(saved.roles.reviewer,true);assert.equal(saved.custom_prompt,'PRIVATE_TEST_MARKER');assert.deepEqual(saved.research_tools,[]);
+  assert.equal(result.applied,true);assert.equal(result.snapshot!.profiles.find(p=>p.id===profileId)?.revision,2n);assert.equal(prompts,2);
+  const saved=JSON.parse(await readFile(registry,'utf8')).profiles.find((p:any)=>p.id===profileId)!;assert.equal(saved.roles.writer,false);assert.equal(saved.roles.reviewer,true);assert.equal(saved.custom_prompt,'PRIVATE_TEST_MARKER');assert.deepEqual(saved.research_tools,[]);
  }finally{await reader?.dispose();await writer?.dispose();await rm(fixture,{recursive:true,force:true})}
 });

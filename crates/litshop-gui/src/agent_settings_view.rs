@@ -4,7 +4,7 @@
 use super::*;
 use gpui_component::Disableable;
 use gpui::IntoElement;
-use litshop_plugins::agent_settings_projection::{AgentModelOverview,ModelInformationSource,model_overview,model_overview_with_catalog};
+use litshop_plugins::agent_settings_projection::{AgentModelOverview,ModelInformationSource,LongDecodeOutputReference,ModelPriceInfo,PriceMeter,ReadTokenBasis,model_overview,model_overview_with_catalog};
 use litshop_plugins::acp_sessions::SessionStatus;
 
 fn section(title:&'static str,icon:&'static str,body:Div)->Div{
@@ -153,20 +153,39 @@ fn limit_display(value:Option<u64>,source:Option<&ModelInformationSource>)->Opti
     let count=value.filter(|n|*n>0)?;
     Some(format!("{} ({})",model_count(count),source_label(source?)))
 }
+fn exact_reference_tokens(n:u64)->String{
+    let digits=n.to_string();let mut out=String::new();
+    for(i,c)in digits.chars().enumerate(){if i>0&&(digits.len()-i)%3==0{out.push(',')}out.push(c)}
+    out
+}
+fn reference_default_output(view:&AgentModelOverview)->bool{
+    view.catalog_long_decode.is_some()&&view.max_output_source==Some(ModelInformationSource::CatalogReference)
+}
+fn output_limit_display(view:&AgentModelOverview)->Option<String>{
+    if reference_default_output(view){return Some(format!("{} ({})",exact_reference_tokens(view.max_output_tokens?),source_label(view.max_output_source.as_ref()?)))}
+    limit_display(view.max_output_tokens,view.max_output_source.as_ref())
+}
+fn long_decode_detail(v:&LongDecodeOutputReference,show_default:bool,compact:bool)->Div{
+    let mut body=div().flex().flex_col().min_w_0();
+    if show_default{body=body.child(row("agent.model.reference-default-output",muted(exact_reference_tokens(v.default_max_output_tokens)+" tokens"),compact));}
+    body=body.child(row("agent.model.reference-long-decode",muted(exact_reference_tokens(v.conditional_max_output_tokens)+" tokens"),compact));
+    if let Some(shared)=v.shared_context_tokens{body=body.child(row("agent.model.reference-shared-budget",muted(format!("{} tokens · {}",exact_reference_tokens(shared),i18n::text("agent.model.reference-long-decode-shared-note"))),compact));}
+    else{body=body.child(row("agent.model.reference-long-decode",muted(i18n::text("agent.model.reference-long-decode-note")),compact));}
+    body
+}
 fn model_overview_limits(view:&AgentModelOverview)->[(&'static str,Option<String>);3]{
     [
         ("agent.model.context-window",limit_display(view.context_window,view.context_source.as_ref())),
         ("agent.model.max-input",limit_display(view.max_input_tokens,view.max_input_source.as_ref())),
-        ("agent.model.max-output",limit_display(view.max_output_tokens,view.max_output_source.as_ref())),
+        (if reference_default_output(view){"agent.model.reference-default-output"}else{"agent.model.max-output"},output_limit_display(view)),
     ]
 }
 fn compact_limits(view:&AgentModelOverview)->Vec<String>{
-    [("agent.model.context-window",view.context_window,view.context_source.as_ref()),
-        ("agent.model.max-output",view.max_output_tokens,view.max_output_source.as_ref())]
-        .into_iter().filter_map(|(key,count,source)|{
-            Some(format!("{} {}",i18n::compact(key),limit_display(count,source)?))
-        }).collect()
+    [( "agent.model.context-window",limit_display(view.context_window,view.context_source.as_ref())),
+        (if reference_default_output(view){"agent.model.reference-default-output"}else{"agent.model.max-output"},output_limit_display(view))]
+        .into_iter().filter_map(|(key,value)|Some(format!("{} {}",i18n::compact(key),value?))).collect()
 }
+
 fn catalog_capability_key(key:&str)->Option<&'static str>{
     Some(match key{
         "text_input"=>"agent.model.text-input","text_output"=>"agent.model.text-output",
@@ -191,6 +210,32 @@ fn catalog_capability_key(key:&str)->Option<&'static str>{
         _=>return None,
     })
 }
+/// Exact reference rate (microcurrency / million tokens), never an
+/// estimated current ACP charge. Zero and unknown remain different.
+fn reference_rate_display(p:&ModelPriceInfo)->Option<String>{
+    let rate=p.rate_micros_per_million_tokens?;let currency=p.currency.as_deref()?;
+    let symbol=match currency{"CNY"=>"¥".to_owned(),"USD"=>"$".to_owned(),other=>format!("{other} ")};
+    let whole=rate/1_000_000;let fraction=format!("{:06}",rate%1_000_000);
+    let trimmed=fraction.trim_end_matches('0');let fraction=format!("{trimmed:0<2}");
+    let number=format!("{whole}.{fraction}");
+    Some(format!("{symbol}{number} / 1M tokens"))
+}
+fn reference_price_conditions(p:&ModelPriceInfo)->String{
+    let mut conditions=Vec::new();
+    if p.context_min_tokens.is_some()||p.context_max_tokens_exclusive.is_some(){
+        let lower=p.context_min_tokens.unwrap_or(0);
+        conditions.push(match p.context_max_tokens_exclusive{Some(hi)=>format!("{lower} ≤ tokens < {hi}"),None=>format!("tokens ≥ {lower}")});
+    }
+    if let(Some(start),Some(end))=(p.time_start_minute,p.time_end_minute){
+        let clock=|n:u16|format!("{:02}:{:02}",n/60,n%60);
+        conditions.push(format!("{}–{} {}{}",clock(start),clock(end),p.timezone.as_deref().unwrap_or(i18n::compact("agent.model.reference-timezone-unknown")),if start>end{format!(" ({})",i18n::compact("agent.model.reference-overnight"))}else{String::new()}));
+    }
+    if let Some(mask)=p.weekday_mask{
+        let days=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];conditions.push(days.iter().enumerate().filter_map(|(i,day)|(mask&(1_u8<<i)!=0).then_some(*day)).collect::<Vec<_>>().join("/"));
+    }
+    if let Some(basis)=p.read_basis{conditions.push(i18n::compact(match basis{ReadTokenBasis::Fresh=>"agent.model.reference-fresh",ReadTokenBasis::Inclusive=>"agent.model.reference-inclusive"}).to_owned());}
+    conditions.join(" · ")
+}
 fn render_overview(view:&AgentModelOverview,compact:bool)->Option<Div>{
     let mut body=div().flex().flex_col().min_w_0();
     let mut present=false;
@@ -202,6 +247,7 @@ fn render_overview(view:&AgentModelOverview,compact:bool)->Option<Div>{
         if let Some(value)=value{present=true;body=body.child(row(key,
             div().text_sm().child(value),compact));}
     }
+    if let Some(v)=view.catalog_long_decode.as_ref(){present=true;body=body.child(long_decode_detail(v,!reference_default_output(view),compact));}
     if let Some(p)=view.acp_prompt_capabilities.as_ref(){
         let offered=[("agent.model.text-input",p.text),("agent.model.image-input",p.image),
             ("agent.model.audio-input",p.audio),("agent.model.embedded-context",p.embedded_context)]
@@ -214,6 +260,35 @@ fn render_overview(view:&AgentModelOverview,compact:bool)->Option<Div>{
             format!("{}: {}",i18n::compact(label),i18n::compact(if *yes{"agent.settings.supported"}else{"agent.settings.unsupported"}))))
             .collect::<Vec<_>>().join(" / ");
         if !intrinsic.is_empty(){present=true;body=body.child(row("agent.model.reference-capabilities",muted(intrinsic),compact));}
+    }
+    if let Some(catalog)=view.catalog_reference.as_ref(){
+        present=true;body=body.child(row("agent.model.reference-offers",muted(i18n::text("agent.model.reference-only")),compact));
+        if catalog.ambiguous{body=body.child(row("agent.model.reference-offers",muted(i18n::text("agent.model.reference-ambiguous")),compact));}
+        else{
+            if let Some(v)=catalog.model_vendor.as_ref(){body=body.child(row("agent.model.reference-vendor",muted(approval_visible(v)),compact));}
+            if let Some(v)=catalog.model_name.as_ref(){body=body.child(row("agent.model.reference-model",muted(approval_visible(v)),compact));}
+            if catalog.offers.is_empty()&&!catalog.truncated{body=body.child(row("agent.model.reference-offers",muted(i18n::text("agent.model.reference-missing")),compact));}
+            for offer in &catalog.offers{
+                body=body.child(row("agent.model.reference-provider",muted(format!("{} · {}",approval_visible(offer.provider_name.as_deref().unwrap_or(&offer.provider_id)),approval_visible(&offer.api_model_id))),compact));
+                if let Some(url)=offer.public_base_url.as_ref(){body=body.child(row("agent.model.reference-endpoint",muted(approval_visible(url)),compact));}
+                for (key,n) in [("agent.model.context-window",offer.context_window),("agent.model.max-input",offer.max_input_tokens),(if offer.catalog_long_decode.is_some(){"agent.model.reference-default-output"}else{"agent.model.max-output"},offer.max_output_tokens)]{
+                    if let Some(n)=n{body=body.child(row(key,muted(format!("{} tokens",if key=="agent.model.reference-default-output"{exact_reference_tokens(n)}else{model_count(n)})),compact));}
+                }
+                if let Some(v)=offer.catalog_long_decode.as_ref(){body=body.child(long_decode_detail(v,false,compact));}
+                let overrides=offer.capability_overrides.iter().filter_map(|(key,yes)|catalog_capability_key(key).map(|label|
+                    format!("{}: {}",i18n::compact(label),i18n::compact(if *yes{"agent.settings.supported"}else{"agent.settings.unsupported"})))).collect::<Vec<_>>().join(" / ");
+                if !overrides.is_empty(){body=body.child(row("agent.model.reference-capabilities",muted(overrides),compact));}
+                for price in &offer.price_info{
+                    let key=match price.meter{PriceMeter::Input=>"agent.model.reference-input",PriceMeter::Output=>"agent.model.reference-output",PriceMeter::CacheRead=>"agent.model.reference-cache-read",PriceMeter::CacheWrite=>"agent.model.reference-cache-write"};
+                    let value=reference_rate_display(price).unwrap_or_else(||i18n::text("agent.model.reference-price-unknown").to_owned());
+                    let conditions=reference_price_conditions(price);
+                    body=body.child(row(key,muted(if conditions.is_empty(){value}else{format!("{value} · {conditions}")}),compact));
+                }
+                if offer.price_info.is_empty()&&!offer.prices_truncated{body=body.child(row("agent.model.reference-price",muted(i18n::text("agent.model.reference-price-unknown")),compact));}
+                if offer.prices_truncated{body=body.child(row("agent.model.reference-price",muted(i18n::text("agent.model.reference-price-partial")),compact));}
+            }
+            if catalog.truncated{body=body.child(row("agent.model.reference-offers",muted(i18n::text("agent.model.reference-truncated")),compact));}
+        }
     }
     present.then(||section("agent.model.overview","layout",body))
 }
@@ -940,6 +1015,19 @@ mod profile_viewport_tests{
 
 #[cfg(test)]
 mod native_model_overview_tests{
+    #[test]
+    fn exact_tariff_rate_and_unrounded_context_boundaries(){
+        assert_eq!(exact_reference_tokens(65_536),"65,536");
+        assert_eq!(exact_reference_tokens(1_048_576),"1,048,576");
+        let p=ModelPriceInfo{meter:PriceMeter::Input,rate_micros_per_million_tokens:Some(1_234_567),currency:Some("CNY".into()),timezone:Some("UTC".into()),
+            read_basis:Some(ReadTokenBasis::Fresh),context_min_tokens:Some(100_001),context_max_tokens_exclusive:Some(200_000),
+            time_start_minute:Some(1320),time_end_minute:Some(360),weekday_mask:None,source:ModelInformationSource::CatalogReference};
+        assert_eq!(reference_rate_display(&p).as_deref(),Some("¥1.234567 / 1M tokens"));
+        let conditions=reference_price_conditions(&p);assert!(conditions.contains("100001 ≤ tokens < 200000")&&conditions.contains("22:00–06:00 UTC"));
+        assert_eq!(reference_rate_display(&ModelPriceInfo{rate_micros_per_million_tokens:Some(0),..p.clone()}).as_deref(),Some("¥0.00 / 1M tokens"));
+        assert!(reference_rate_display(&ModelPriceInfo{rate_micros_per_million_tokens:None,..p}).is_none());
+    }
+
     use super::*;
     #[test]
     fn limits_require_positive_observed_values_and_explicit_sources(){

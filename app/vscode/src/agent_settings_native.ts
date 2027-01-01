@@ -43,6 +43,13 @@ const readBasis=(v:AgentModelReadTokenBasis|undefined):'fresh'|'inclusive'|undef
 const numericModelValue=(v:bigint|undefined):number|undefined=>{
   if(v===undefined)return undefined;demand(v>=0n&&v<=BigInt(Number.MAX_SAFE_INTEGER),'Invalid model numeric value');return Number(v);
 };
+function projectModelPrice(p:WireModelOverview['priceInfo'][number]){
+ return {meter:modelMeter(p.meter),rateMicrosPerMillionTokens:numericModelValue(p.rateMicrosPerMillionTokens),currency:p.currency,readBasis:readBasis(p.readBasis),
+   contextMinTokens:numericModelValue(p.contextMinTokens),contextMaxTokensExclusive:numericModelValue(p.contextMaxTokensExclusive),timeStartMinute:p.timeStartMinute,timeEndMinute:p.timeEndMinute,weekdayMask:p.weekdayMask,timezone:p.timezone,source:modelSource(p.source)};
+}
+function projectLongDecode(v:WireModelOverview['catalogLongDecode']){
+ return v&&{defaultMaxOutputTokens:numericModelValue(v.defaultMaxOutputTokens),conditionalMaxOutputTokens:numericModelValue(v.conditionalMaxOutputTokens),sharedContextTokens:numericModelValue(v.sharedContextTokens)};
+}
 function projectModelOverview(o:WireModelOverview):AgentModelOverview{
   const value={model:o.model,contextWindow:numericModelValue(o.contextWindow),contextSource:modelSource(o.contextSource),
     maxInputTokens:numericModelValue(o.maxInputTokens),maxInputSource:modelSource(o.maxInputSource),
@@ -50,8 +57,11 @@ function projectModelOverview(o:WireModelOverview):AgentModelOverview{
     capabilities:Object.fromEntries(Object.entries(o.capabilities)),capabilitySource:modelSource(o.capabilitySource),
     acpPromptCapabilities:o.acpPromptCapabilities&&{text:o.acpPromptCapabilities.text,image:o.acpPromptCapabilities.image,audio:o.acpPromptCapabilities.audio,embeddedContext:o.acpPromptCapabilities.embeddedContext},
     offerId:o.offerId&&{providerId:o.offerId.providerId,apiModelId:o.offerId.apiModelId},
-    priceInfo:o.priceInfo.map(p=>({meter:modelMeter(p.meter),rateMicrosPerMillionTokens:numericModelValue(p.rateMicrosPerMillionTokens),currency:p.currency,readBasis:readBasis(p.readBasis),
-      contextMinTokens:numericModelValue(p.contextMinTokens),contextMaxTokensExclusive:numericModelValue(p.contextMaxTokensExclusive),timeStartMinute:p.timeStartMinute,timeEndMinute:p.timeEndMinute,weekdayMask:p.weekdayMask,timezone:p.timezone,source:modelSource(p.source)}))};
+    priceInfo:o.priceInfo.map(projectModelPrice),catalogLongDecode:projectLongDecode(o.catalogLongDecode),
+    catalogReference:o.catalogReference&&{modelVendor:o.catalogReference.modelVendor,modelName:o.catalogReference.modelName,ambiguous:o.catalogReference.ambiguous,truncated:o.catalogReference.truncated,
+      offers:o.catalogReference.offers.map(v=>({providerId:v.providerId,providerName:v.providerName,publicBaseUrl:v.publicBaseUrl,apiModelId:v.apiModelId,
+        contextWindow:numericModelValue(v.contextWindow),maxInputTokens:numericModelValue(v.maxInputTokens),maxOutputTokens:numericModelValue(v.maxOutputTokens),
+        capabilityOverrides:Object.fromEntries(Object.entries(v.capabilityOverrides)),priceInfo:v.priceInfo.map(projectModelPrice),pricesTruncated:v.pricesTruncated,catalogLongDecode:projectLongDecode(v.catalogLongDecode)}))}};
   demand(validAgentModelOverview(value),'Invalid exact model overview');return value;
 }
 export function settingsProjection(value:AgentSettingsProfiles,session:string,canReview:boolean,revision:number,locale:'zh-CN'|'en-US'):SettingsSnapshot{

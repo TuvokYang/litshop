@@ -1400,6 +1400,33 @@ message AgentModelOverview {
   AgentModelPromptCapabilities acp_prompt_capabilities = 11;
   repeated AgentModelPriceInfo price_info = 12;
   AgentModelOfferIdentity offer_id = 13;
+  AgentModelCatalogReference catalog_reference = 14; // read-only candidates, not selected deployment
+  AgentModelLongDecodeReference catalog_long_decode = 15; // catalog only, never negotiated ACP support
+}
+message AgentModelLongDecodeReference {
+  uint64 default_max_output_tokens = 1;
+  uint64 conditional_max_output_tokens = 2; // documented upper bound, not guaranteed output
+  optional uint64 shared_context_tokens = 3; // input/output shared budget, catalog only
+}
+message AgentModelCatalogOfferReference {
+  string provider_id = 1;
+  optional string provider_name = 2;
+  optional string public_base_url = 3;
+  string api_model_id = 4;
+  optional uint64 context_window = 5;
+  optional uint64 max_input_tokens = 6;
+  optional uint64 max_output_tokens = 7;
+  map<string,bool> capability_overrides = 8;
+  repeated AgentModelPriceInfo price_info = 9;
+  bool prices_truncated = 10;
+  AgentModelLongDecodeReference catalog_long_decode = 11;
+}
+message AgentModelCatalogReference {
+  optional string model_vendor = 1;
+  optional string model_name = 2;
+  bool ambiguous = 3;
+  bool truncated = 4;
+  repeated AgentModelCatalogOfferReference offers = 5;
 }
 message AgentSettingsProfile {
   string id = 1;

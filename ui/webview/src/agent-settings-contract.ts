@@ -30,12 +30,22 @@ export interface ModelPriceInfo {
   contextMinTokens?:number;contextMaxTokensExclusive?:number;timeStartMinute?:number;timeEndMinute?:number;weekdayMask?:number;
   timezone?:string;source:'catalog_reference';
 }
+/** Documented conditional catalog output mode, never an ACP grant. */
+export interface ModelLongDecodeReference{defaultMaxOutputTokens:number;conditionalMaxOutputTokens:number;sharedContextTokens?:number}
+export interface ModelCatalogOfferReference {
+  providerId:string;providerName?:string;publicBaseUrl?:string;apiModelId:string;
+  contextWindow?:number;maxInputTokens?:number;maxOutputTokens?:number;
+  capabilityOverrides:Partial<Record<ModelCapabilityKey,boolean>>;priceInfo:ModelPriceInfo[];pricesTruncated:boolean;catalogLongDecode?:ModelLongDecodeReference;
+}
+export interface ModelCatalogReference {
+  modelVendor?:string;modelName?:string;ambiguous:boolean;truncated:boolean;offers:ModelCatalogOfferReference[];
+}
 export interface AgentModelOverview {
   model?:string;contextWindow?:number;contextSource?:ModelInformationSource;
   maxInputTokens?:number;maxInputSource?:ModelInformationSource;maxOutputTokens?:number;maxOutputSource?:ModelInformationSource;
   source:ModelInformationSource;capabilities:Partial<Record<ModelCapabilityKey,boolean>>;capabilitySource?:ModelInformationSource;
   acpPromptCapabilities?:{text:boolean;image:boolean;audio:boolean;embeddedContext:boolean};
-  offerId?:{providerId:string;apiModelId:string};priceInfo:ModelPriceInfo[];
+  offerId?:{providerId:string;apiModelId:string};priceInfo:ModelPriceInfo[];catalogReference?:ModelCatalogReference;catalogLongDecode?:ModelLongDecodeReference;
 }
 export interface AgentProfileRow {
   id:string;revision:number;name:string;enabled:boolean;roles:AgentRole[];
@@ -102,17 +112,43 @@ const modelPrice=(v:unknown)=>only(v,['meter','rateMicrosPerMillionTokens','curr
   v.source==='catalog_reference'&&one(v.meter,modelPriceMeters)&&opt(v.rateMicrosPerMillionTokens,count)&&opt(v.currency,x=>typeof x==='string'&&/^[A-Z]{3}$/.test(x))&&opt(v.readBasis,x=>one(x,['fresh','inclusive']))&&
   opt(v.contextMinTokens,count)&&opt(v.contextMaxTokensExclusive,x=>pos(x)&&(v.contextMinTokens===undefined||x>(v.contextMinTokens as number)))&&
   opt(v.timeStartMinute,x=>count(x)&&x<1440)&&opt(v.timeEndMinute,x=>count(x)&&x<=1440)&&((v.timeStartMinute===undefined)===(v.timeEndMinute===undefined))&&(v.timeStartMinute===undefined||v.timeStartMinute!==v.timeEndMinute)&&
-  opt(v.weekdayMask,x=>pos(x)&&x<=127)&&opt(v.timezone,x=>publicIdentity(x,64));
+  opt(v.weekdayMask,x=>pos(x)&&x<=127)&&opt(v.timezone,x=>publicIdentity(x,128));
+const catalogLabel=(v:unknown):v is string=>typeof v==='string'&&v.trim()===v&&new TextEncoder().encode(v).length<=128&&/^[A-Za-z0-9\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u017F\u3041-\u3096\u30A1-\u30FA\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7A3 ._()+&-]+$/u.test(v);
+const catalogProvider=(v:unknown):v is string=>typeof v==='string'&&/^[a-z0-9][a-z0-9._-]{0,127}$/.test(v);
+const publicCatalogEndpoints:Readonly<Record<string,string>>=Object.freeze({
+ openai:'https://api.openai.com/v1','openai-audio':'https://api.openai.com/v1','openai-realtime':'https://api.openai.com/v1',
+ google:'https://generativelanguage.googleapis.com/v1beta',anthropic:'https://api.anthropic.com',
+ deepseek:'https://api.deepseek.com','deepseek-anthropic':'https://api.deepseek.com/anthropic'
+});
+function validLongDecode(v:unknown):v is ModelLongDecodeReference{
+ return only(v,['defaultMaxOutputTokens','conditionalMaxOutputTokens','sharedContextTokens'])&&pos(v.defaultMaxOutputTokens)&&pos(v.conditionalMaxOutputTokens)&&
+    v.conditionalMaxOutputTokens>v.defaultMaxOutputTokens&&opt(v.sharedContextTokens,n=>pos(n)&&n>=(v.conditionalMaxOutputTokens as number));
+}
+function validCatalogOffer(v:unknown,selectedModel:unknown):v is ModelCatalogOfferReference{
+ return only(v,['providerId','providerName','publicBaseUrl','apiModelId','contextWindow','maxInputTokens','maxOutputTokens','capabilityOverrides','priceInfo','pricesTruncated','catalogLongDecode'])&&
+   catalogProvider(v.providerId)&&opt(v.providerName,catalogLabel)&&opt(v.publicBaseUrl,url=>typeof url==='string'&&Object.hasOwn(publicCatalogEndpoints,v.providerId as string)&&publicCatalogEndpoints[v.providerId as string]===url)&&
+   v.apiModelId===selectedModel&&publicModelLabel(v.apiModelId)&&opt(v.contextWindow,pos)&&opt(v.maxInputTokens,pos)&&opt(v.maxOutputTokens,pos)&&
+   (v.contextWindow===undefined||(v.maxInputTokens===undefined||(v.maxInputTokens as number)<=(v.contextWindow as number))&&(v.maxOutputTokens===undefined||(v.maxOutputTokens as number)<=(v.contextWindow as number)))&&
+   only(v.capabilityOverrides,modelCapabilityKeys)&&Object.values(v.capabilityOverrides).every(bool)&&list(v.priceInfo,64,modelPrice)&&bool(v.pricesTruncated)&&opt(v.catalogLongDecode,r=>validLongDecode(r)&&r.defaultMaxOutputTokens===v.maxOutputTokens&&(r.sharedContextTokens===undefined||r.sharedContextTokens===v.contextWindow));
+}
+function validCatalogReference(v:unknown,selectedModel:unknown):v is ModelCatalogReference{
+ if(!only(v,['modelVendor','modelName','ambiguous','truncated','offers'])||!publicModelLabel(selectedModel)||!opt(v.modelVendor,catalogLabel)||!opt(v.modelName,catalogLabel)||!bool(v.ambiguous)||!bool(v.truncated)||!list(v.offers,64,x=>validCatalogOffer(x,selectedModel)))return false;
+ const offers=v.offers as ModelCatalogOfferReference[];
+ return (!v.ambiguous||v.modelVendor===undefined&&v.modelName===undefined&&offers.length===0&&!v.truncated)&&unique(offers,x=>(x as ModelCatalogOfferReference).providerId)&&offers.reduce((n,x)=>n+1+x.priceInfo.length,0)<=64&&offers.every(x=>!x.pricesTruncated||v.truncated===true);
+}
 /** Owner display metadata only. Null/omitted is unknown, never a false
  * capability or inferred token limit; lookup source must agree with value. */
 export function validAgentModelOverview(v:unknown):v is AgentModelOverview {
-  if(!only(v,['model','contextWindow','contextSource','maxInputTokens','maxInputSource','maxOutputTokens','maxOutputSource','source','capabilities','capabilitySource','acpPromptCapabilities','offerId','priceInfo'])||
+  if(!only(v,['model','contextWindow','contextSource','maxInputTokens','maxInputSource','maxOutputTokens','maxOutputSource','source','capabilities','capabilitySource','acpPromptCapabilities','offerId','priceInfo','catalogReference','catalogLongDecode'])||
     !one(v.source,modelInformationSources)||!opt(v.model,publicModelLabel)||!only(v.capabilities,modelCapabilityKeys)||!Object.values(v.capabilities).every(bool)||
     !opt(v.acpPromptCapabilities,acpPromptOverview)||!opt(v.offerId,modelOffer)||!list(v.priceInfo,64,modelPrice))return false;
   const source=v.source,scalar=(value:unknown,origin:unknown)=>value===undefined?origin===undefined:pos(value)&&one(origin,['acp','catalog_reference'])&&(source==='acp_with_catalog_reference'||source===origin);
   return scalar(v.contextWindow,v.contextSource)&&scalar(v.maxInputTokens,v.maxInputSource)&&scalar(v.maxOutputTokens,v.maxOutputSource)&&
     (v.capabilitySource===undefined?Object.keys(v.capabilities).length===0:source!=='acp'&&v.capabilitySource==='catalog_reference')&&
-    (v.acpPromptCapabilities===undefined||source!=='catalog_reference')&&(v.offerId===undefined||source!=='acp')&&
+    (v.catalogLongDecode===undefined||source!=='acp'&&publicModelLabel(v.model)&&validLongDecode(v.catalogLongDecode)&&!(v.catalogReference&&typeof v.catalogReference==='object'&&'ambiguous' in v.catalogReference&&v.catalogReference.ambiguous===true)&&
+      (v.maxOutputSource==='acp'||v.maxOutputSource==='catalog_reference'&&v.maxOutputTokens===v.catalogLongDecode.defaultMaxOutputTokens)&&
+      (v.catalogLongDecode.sharedContextTokens===undefined||v.contextSource==='acp'||v.contextSource==='catalog_reference'&&v.contextWindow===v.catalogLongDecode.sharedContextTokens))&&
+    (v.catalogReference===undefined||source!=='acp'&&validCatalogReference(v.catalogReference,v.model))&&(v.acpPromptCapabilities===undefined||source!=='catalog_reference')&&(v.offerId===undefined||source!=='acp')&&
     ((v.priceInfo as unknown[]).length===0||v.offerId!==undefined&&source!=='acp');
 }
 const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies','connection','prompt','network','modelConfigured','thinkingConfigured','modelOverview'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,8,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>profileLabel(x,256))&&opt(v.model,x=>profileLabel(x,256))&&opt(v.thinking,x=>profileLabel(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies)&&opt(v.connection,connection)&&opt(v.prompt,prompt)&&opt(v.network,network)&&opt(v.modelConfigured,bool)&&opt(v.thinkingConfigured,bool)&&opt(v.modelOverview,validAgentModelOverview);
