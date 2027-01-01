@@ -74,3 +74,49 @@ Actual **31/31** passed on the exact `b77440a` tree using the same independent l
 Current gpui-component=0.5.1 has optional `tree-sitter-languages` selecting 28 grammar dependencies. This checkout's Cargo.lock/cache contain only tree-sitter 0.25.10, tree-sitter-json 0.24.8 and tree-sitter-language 0.1.9. Therefore don't activate the feature blindly, pretend another language is JSON, or fetch dependencies from editor actions. Its bundled feature covers Python, C, C++, JavaScript, TypeScript, TSX, etc., but **not** Fortran, VHDL, Verilog, SystemVerilog. Those remain plain/no grammar until separately reviewed and actually registered.
 
 A minimal future native grammar rollout should pin independent parser crates/versions and reviewed query files, preserve licenses and tree-sitter ABI compatibility with 0.25.10, and install them only through an explicit source/lock review and offline verified build. gpui-component's public `LanguageConfig::new(name, language, injection_languages, highlights, injections, locals)` and `LanguageRegistry::register(name, &config)` support exact static registration without enabling all 28 languages. Register distinct Python/TS/JS/C/C++ and HDL names only with actual corresponding parser+query; SV and Verilog keys are distinct, and don't guess .h C/C++. Use bounded grammar build/parse/highlight fixtures with real representative sources, malformed code, UTF-8, and explicit absent grammar negative. Current code checks exact registered key through `languages()`, never `language()`'s default JSON fallback. No network/download or grammar dependency changes were made. LSP diagnostics and syntax grammars are independent capabilities; one cannot substitute for the other.
+
+
+## Actual didChange writer-admission fence
+
+Exact source `268b9921de365572cedcb9cce641fcab1f548f6a`, tree
+`26dceb81b7ccda795b0d0b16ae62ece66ec3dbd7`, fixes the race between taking
+a latest dirty snapshot from the editor mailbox and the actual LSP writer
+admission. Physical launch/document verification and prior request
+cancellation can run after the mailbox take. The complete bounded dirty
+frame is now prepared first; the current real owner mailbox
+(active/not-closed, exact revision and text SHA-256) is checked immediately
+before the first actual frame write. No owner mailbox lock is held across
+transport I/O. A rejected old snapshot returns no stamp and sends no dirty
+frame, does not allocate a new wire version or update the document, and is
+not requeued or represented as a sent edit. A previous-request cancellation
+may already have sent request metadata if the owner changed while cancelling;
+the old dirty text is still withheld. The latest queued snapshot or actual
+close remains authoritative. A write already admitted at the final boundary
+must finish that frame; later edits/close do not imply wire rollback.
+
+Actual root locked/offline LSP test compile completed in **7.32s**.
+The targeted actual in-memory stdio hook tests passed **3/3**:
+
+- `editor_did_change_newer_owner_snapshot_at_transport_admission_has_no_old_wire`
+- `editor_did_change_close_during_prior_request_cancel_never_writes_withdrawn_text`
+- `editor_did_change_already_admitted_write_finishes_then_newer_snapshot_no_rollback`
+
+They decode the actual framed wire, verify the superseded/withdrawn text is
+absent, exact next wire versions are not skipped by an unadmitted edit, and
+the real disk file remains unchanged. The last fixture changes the owner
+during the first write after successful admission, which must finish that
+already-admitted frame and send the next real revision once.
+
+Full ordinary suite: **27 passed, 0 failures, 9 ignored**. Explicit controlled
+Python peers: **8/8** (3 reviewed service + 1 stdio + 4 owned driver), for
+**35 distinct actual passing tests** total; the three targeted cases are
+already included in the 27 ordinary cases. Logs:
+`lsp-stale-did-change-targeted.log`,
+`lsp-stale-did-change-full.log`,
+`lsp-stale-did-change-controlled.log`.
+
+Installed fortls was not run. These are actual controlled Linux protocol/
+owner tests, not physical GPUI diagnostics rendering, an installed
+language-server test, Windows/macOS runtime acceptance, or production
+external-process authorization. No external server installation, discovery
+or permission extension was introduced by this guard.
