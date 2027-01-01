@@ -148,3 +148,29 @@ initializer should seed an empty database, leaving owner updates intact.
 A future provider adapter may use a direct API usage contract only when it
 has actually established that protocol; ACP input/context/settings
 negotiated at runtime take precedence over this supplemental catalog.
+
+## Saved ACP model-selection reference acceptance (Alpha.85 baseline)
+
+The same exact model selector aliases used by the live category-less ACP
+projection now include `modelSelection` and `model_selection` for **saved**
+profile reference lookup, in addition to `model`, `model_id`, and `modelId`.
+A saved choice remains reference information, not negotiation. Conflicting
+aliases, opaque values, or an opaque live current selector never trigger a
+guessed catalog match. Actual live context remains authoritative; no provider
+price or endpoint is inferred from a model name.
+
+The normally merged local candidate
+`2b5bd3f99314a3d7441cfd2dc66a9a1bc742490d` (tree
+`65c14ada714dde4abd2a7f46ca984e56e046a9d6`), containing the exact source
+change `fe0ea5e3a5c1fe61121d2cef2edd3a9340e42b26`, passed the locked
+`litshop-plugins` projection test suite **9/9** (36.44 s build; 0.05 s tests).
+The new test exercises an actual temporary registry save/load and the actual
+bundled SQLite catalog, plus controlled negotiated live model evidence.
+It does not contact a commercial API or measure a real account.
+
+Previously retained actual local acceptance: model catalog **17/17** (including
+SQLite seed, atomic full/patch update, stale and digest refusal, two-axis tariff
+boundary selection), and controlled ACP runtime **7/7** (including exact
+advertised capacity controls, quota, context breakdown and one-use cache change
+advisory). No online update transport, real account quota, or Windows physical
+acceptance is implied.
