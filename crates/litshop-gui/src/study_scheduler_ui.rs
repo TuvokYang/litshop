@@ -351,6 +351,17 @@ impl SchedulerUi {
     pub(super) fn is_open(&self) -> bool {
         self.root.is_some()
     }
+    fn selected_live_tail(&self,task:&StudyTask)->Option<litshop_research::study_runner::LiveTaskTail>{
+        // Reuse the selected task's current durable attempt, not a historical
+        // run from the archive cursor or a sibling's live session.
+        let current=self.selected_task()?;
+        if current.id!=task.id||current.revision!=task.revision||current.active_run!=task.active_run{return None;}
+        let run=task.active_run.as_deref()?;
+        let tail=self.runner.as_ref()?.live_task_tail(&task.id,run)?;
+        let scope=&tail.identity.scope;
+        (scope.project_id.as_deref()==self.project_id.as_deref()&&self.project_id.is_some()&&scope.project_revision==Some(self.project_generation)
+            &&scope.task_id.as_deref()==Some(task.id.as_str())&&scope.task_attempt_id.as_deref()==Some(run)).then_some(tail)
+    }
     fn poll_archive(&mut self)->bool{
         let Some(root)=self.root.clone()else{return self.archive.take().is_some();};
         let Some(project)=self.project_id.clone()else{return self.archive.take().is_some();};
@@ -360,8 +371,12 @@ impl SchedulerUi {
         let scope=ArchiveScope{root,project,task:task.id.clone()};
         let replaced=self.archive.as_ref().is_none_or(|a|a.scope!=scope);
         if replaced{self.archive=Some(TaskArchive::new(scope));}
-        let tail=self.runner.as_ref().and_then(|r|r.live_task_text(&task.id)).or(task.last_output);
-        let signature=TailSignature{run,status:task.status,revision:task.revision,started};
+        let live=self.selected_live_tail(&task);
+        let (live_turn,tail)=match live{
+            Some(t)=>(Some(t.identity),Some(t.text)),
+            None=>(None,task.last_output),
+        };
+        let signature=TailSignature{run,status:task.status,revision:task.revision,started,live_turn};
         self.archive.as_mut().unwrap().poll(signature,tail)||replaced
     }
     pub(super) fn navigation_blocked(&self)->bool{
@@ -1593,7 +1608,8 @@ impl AgentWindow {
         }else{
             let run=archive.run();
             let current_archive_complete=run.is_some_and(|run|archive.records.iter().rev().find(|r|r.summary.scope.task_attempt_id.as_deref()==Some(run)).is_some_and(|r|r.summary.outcome.is_some()));
-            let live=state.runner.as_ref().and_then(|r|r.live_task_text(&t.id));
+            let live=state.selected_live_tail(t);
+            let live_text=live.as_ref().filter(|tail|!tail.text.is_empty()&&!archive.completed_live_turn(&tail.identity)).map(|tail|tail.text.clone());
             let pending_archived=run.is_some_and(|run|archive.records.iter().any(|r|r.summary.scope.task_attempt_id.as_deref()==Some(run)));
             let refresh_scope=archive.scope.clone();let retry_scope=archive.scope.clone();
             div().flex().flex_col().gap_4()
@@ -1606,7 +1622,7 @@ impl AgentWindow {
                 .children(self.render_task_handoffs(&t.id,cx))
                 .children(self.render_native_manual_history(t,window,cx))
                 .children((!pending_archived&&run.is_some()&&archive.started()).then(||task_prompt(t.prompt.clone())))
-                .children((!current_archive_complete).then(||live.clone()).flatten().map(assistant_text))
+                .children(live_text.map(assistant_text))
                 .children((live.is_none()&&!current_archive_complete).then(||t.last_output.clone()).flatten().map(assistant_text))
                 .children((!t.blocked_by.is_empty()).then(||muted(i18n::text("study.task.blocked"))))
         };

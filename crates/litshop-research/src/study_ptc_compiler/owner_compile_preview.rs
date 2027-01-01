@@ -39,7 +39,7 @@ impl PtcCompilePreview {
 /// Check decoded keys/strings of the bounded owner display, not source
 /// text or serialized JSON escape syntax. Use the same recognizable locator
 /// policy as portable research rules; do not rewrite authored contract bytes.
-fn check_portable_display(value:&Value)->Result<()> {
+pub(super) fn check_portable_display(value:&Value)->Result<()> {
     let portable=|text:&str|!crate::prompt_framework::portable_text_has_local_path(text);
     let mut pending=vec![value];
     while let Some(v)=pending.pop(){match v{
