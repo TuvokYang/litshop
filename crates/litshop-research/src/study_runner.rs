@@ -2367,7 +2367,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn executable_fixture(dir:&Path, content:&[u8])->AgentProfile{
+    pub(super) fn executable_fixture(dir:&Path, content:&[u8])->AgentProfile{
         use std::os::unix::fs::PermissionsExt;
         let path=dir.join("reviewed-acp-fixture");
         std::fs::write(&path,content).unwrap();
@@ -2418,7 +2418,7 @@ mod tests {
         Ok(())
     }
     #[cfg(unix)]
-    fn project_runner(project:&crate::study_project::StudyProject)->StudyRunner{
+    pub(super) fn project_runner(project:&crate::study_project::StudyProject)->StudyRunner{
         let path=project.root().join("schedule");
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -4032,13 +4032,38 @@ for line in sys.stdin:
     #[cfg(target_os="linux")]
     #[test]
     fn actual_native_coordinator_composer_telemetry_tracks_only_current_actor()->Result<()>{
+        // Like the existing manual and group runtime fixtures, the actual
+        // subprocess must never write a test profile into the real registry.
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().canonicalize()?.join(format!("litshop-coordinator-telemetry-{}",Uuid::new_v4()));
+        for x in ["config/litshop","home","cache","data","tmp"]{fs::create_dir_all(root.join(x))?;}
+        let result=std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact","study_runner::actual_child_runtime::isolated_native_coordinator_telemetry_worker","--ignored","--nocapture"])
+            .env_clear().env("PATH","/usr/bin:/bin").env("HOME",root.join("home"))
+            .env("XDG_CONFIG_HOME",root.join("config")).env("XDG_CACHE_HOME",root.join("cache"))
+            .env("XDG_DATA_HOME",root.join("data")).env("TMPDIR",root.join("tmp"))
+            .env("LITSHOP_COORDINATOR_TELEMETRY_TEST_ROOT",&root).output()?;
+        let stdout=String::from_utf8_lossy(&result.stdout);
+        ensure!(result.status.success()&&stdout.contains("test study_runner::actual_child_runtime::isolated_native_coordinator_telemetry_worker ... ok"),
+            "Actual Coordinator telemetry isolated fixture failed:\n{}\n{}",stdout,String::from_utf8_lossy(&result.stderr));
+        Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="isolated actual Coordinator telemetry ACP worker"]
+    fn isolated_native_coordinator_telemetry_worker()->Result<()>{
+        use super::tests::{executable_fixture,project_runner};
         use crate::native_research_owner::NativeMainAction;
         use crate::study_scheduler::MainWorkflowSelection;
         use litshop_core::Library;
         use litshop_plugins::agent_profiles::{AgentRegistry,ConfigValue,ResearchAccess,ResearchTransport};
-        let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");let _library=Library::open(&library)?;
-        let project=StudyProject::create(&tmp.path().join("projects"),&library,"Actual owner telemetry","")?;
-        let gate=tmp.path().join("telemetry");
+        let root=PathBuf::from(std::env::var_os("LITSHOP_COORDINATOR_TELEMETRY_TEST_ROOT").context("Isolated Coordinator telemetry root required")?);
+        let suffix=root.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("litshop-coordinator-telemetry-")).context("Invalid fixture root")?;
+        ensure!(Uuid::parse_str(suffix)?.get_version_num()==4&&root.canonicalize()?==root&&!root.join("library").exists(),"Refusing nonfresh fixture");
+        ensure!(litshop_plugins::agent_profiles::default_registry_path()?.starts_with(root.join("config")),"Refusing nonisolated registry");
+        let library=root.join("library");let _library=Library::open(&library)?;
+        let project=StudyProject::create(&root.join("projects"),&library,"Actual owner telemetry","")?;
+        let gate=root.join("telemetry");
         let peer=br#"#!/usr/bin/env python3
 import os,sys,json,time
 gate=sys.argv[1];remote='coordinator-telemetry'
@@ -4088,7 +4113,7 @@ for line in sys.stdin:
         emit(dict(id=r['id'],result={}));break
     else:raise ValueError(kind)
 "#;
-        let mut profile=executable_fixture(tmp.path(),peer);
+        let mut profile=executable_fixture(&root,peer);
         profile.args=vec![gate.to_str().context("Fixture telemetry marker path")?.into()];
         profile.roles=exact_roles(StudyAgentRole::Coordinator);
         profile.research_access=ResearchAccess::Off;profile.research_transport=ResearchTransport::Native;

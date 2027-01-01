@@ -10,13 +10,13 @@ Exact existing native-only footer slots; no new design/controls. The same origin
 
 ## Acceptance
 
-Source-only checkpoint; no Rust compilation or native visual pass asserted. Run exact controlled, offline stdio ACP fixture with disposable HOME/XDG and TMPDIR (no commercial account; fixture saves a synthetic profile into the isolated registry). Test selector:
+Source-only checkpoint; no Rust compilation or native visual pass asserted. Run the exact controlled offline stdio ACP fixture. The public test now self-isolates its ignored exact subprocess in a fresh disposable HOME/XDG/TMPDIR, ensuring the synthetic profile is never written to the actual registry (no commercial account). Test selector:
 
 ```text
 cargo test --locked --offline -p litshop-research actual_native_coordinator_composer_telemetry_tracks_only_current_actor -- --nocapture --test-threads=1
 ```
 
-It sends actual initialize/new and provider updates (wrong remote session usage, negotiated model/reasoning/capacity, context breakdown, quota/remaining, actual per-call token usage), runs first exact owner turn and verify actual completed TPS, changes model via test-only existing reviewed setter, asserts pending/old data hidden, named fresh report and one cache advisory, real next prompt/current TPS, close/retire hidden. Root must use isolated HOME etc and separately compile/test native GUI; this does not prove provider commercial compatibility or Windows visual acceptance.
+It sends actual initialize/new and provider updates (wrong remote session usage, negotiated model/reasoning/capacity, context breakdown, quota/remaining, actual per-call token usage), runs first exact owner turn and verify actual completed TPS, changes model via test-only existing reviewed setter, asserts pending/old data hidden, named fresh report and one cache advisory, real next prompt/current TPS, close/retire hidden. Root should still use isolated HOME for the wider suite and separately compile/test native GUI; this does not prove provider commercial compatibility or Windows visual acceptance.
 
 ## Phase 2 — explicitly opened historical manual task
 
