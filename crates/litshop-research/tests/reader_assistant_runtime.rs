@@ -473,3 +473,194 @@ for line in sys.stdin:
     while !manager.worker_reaped(&id,&ready.session_epoch){ensure!(Instant::now()<deadline,"Reader worker not reaped");thread::sleep(Duration::from_millis(5));}
     Ok(())
 }
+
+
+/// Actual trusted PDFium plus a local tool-free ACP peer. The physical source
+/// deliberately exceeds 10 MiB, yet only exact text and bounded metadata cross
+/// the wire. Missing/small reported capacity and stale source never send.
+#[test]
+#[ignore="requires pinned LIT_PDFIUM_PATH and isolated HOME/XDG_CONFIG_HOME/TMPDIR"]
+fn actual_full_pdf_text_requires_reported_capacity_and_fresh_owner_review()->Result<()>{
+    use litshop_core::reader_assistant::ReaderAssistantRect;
+    fn pdf()->Vec<u8>{
+        let stream=|s:&str|format!("<< /Length {} >>\nstream\n{}\nendstream",s.len(),s);
+        let objects=vec![
+            "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >>] >> >>".to_owned(),
+            "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            stream("BT /F1 12 Tf 20 60 Td (A selected reading passage.) Tj ET\n"),
+            stream("BT /F1 12 Tf 20 60 Td (Exact second page.) Tj ET\n"),
+            stream(&" ".repeat(10*1024*1024)),
+        ];
+        let mut bytes=b"%PDF-1.4\n".to_vec();let mut offsets=Vec::new();
+        for (i,o) in objects.iter().enumerate(){offsets.push(bytes.len());bytes.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n",i+1,o).as_bytes());}
+        let xref=bytes.len();bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n",objects.len()+1).as_bytes());
+        for offset in offsets{bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());}
+        bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",objects.len()+1).as_bytes());bytes
+    }
+    let root=tempfile::tempdir()?;let mut lib=Library::open(root.path().join("library"))?;
+    let unit=lib.create_with_metadata("Full PDF fixture",litshop_core::Metadata{creators:vec!["Fixture author".into()],..Default::default()})?;
+    let file=root.path().join("source.pdf");let bytes=pdf();assert!(bytes.len()>10*1024*1024);fs::write(&file,&bytes)?;lib.add_attachment(&unit,&file)?;
+    let a=lib.load(&unit)?.attachments[0].clone();
+    let source=ReaderAssistantSource{unit_id:unit.clone(),attachment_id:a.id.clone(),attachment_version:a.version,delta_id:None,sha256:a.sha256.clone()};
+    let anchor=ReaderAssistantAnchor::Pdf{page:1,rects:vec![ReaderAssistantRect{x:50_000,y:200_000,width:700_000,height:200_000}]};
+    let executable=root.path().join("full-pdf-peer");let script=r#"#!/usr/bin/python3
+import json,sys,pathlib,threading,time
+base=pathlib.Path(__file__).parent
+sid='full-pdf-fixture'
+def send(o): print(json.dumps(dict(jsonrpc='2.0',**o)),flush=True)
+def report():
+ for flag,size in [('small-context',32),('large-context',120000)]:
+  deadline=time.monotonic()+15
+  while not (base/flag).exists() and time.monotonic()<deadline: time.sleep(.005)
+  if not (base/flag).exists(): return
+  send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':0,'size':size}}})
+for line in sys.stdin:
+ r=json.loads(line);m=r['method'];p=r.get('params',{});i=r.get('id')
+ if m=='initialize':result={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
+ elif m=='session/new':
+  assert not p.get('mcpServers') and '_meta' not in p
+  result={'sessionId':sid,'models':{'currentModelId':'fixture-model','availableModels':[{'modelId':'fixture-model','name':'Fixture'}]}}
+  threading.Thread(target=report,daemon=True).start()
+ elif m=='session/prompt':
+  assert '_meta' not in p and len(p['prompt'])==1 and p['prompt'][0]['type']=='text'
+  instruction,body=p['prompt'][0]['text'].split('\n',1);data=json.loads(body)
+  assert set(data)=={'document','pdf_text','selection','reading_request'}
+  assert 'whole-file upload' in instruction and data['document']['title']=='Full PDF fixture'
+  assert data['selection']=='A selected reading passage.'
+  pages=data['pdf_text']['pages'];assert len(pages)==2 and [v['page'] for v in pages]==[1,2]
+  assert pages[0]['label']=='i' and 'A selected reading passage.' in pages[0]['text'] and 'Exact second page.' in pages[1]['text']
+  assert data['pdf_text']['pages_without_native_text']==0
+  with (base/'actual-wire').open('a') as f: f.write(json.dumps(data)+'\n')
+  send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Exact full text response.'}}}})
+  result={'stopReason':'end_turn'}
+ elif m=='session/close':result={}
+ else:raise ValueError(m)
+ if i is not None:send({'id':i,'result':result})
+"#;
+    fs::write(&executable,script)?;fs::set_permissions(&executable,fs::Permissions::from_mode(0o700))?;
+    let mut profile=AgentProfile::new("Full PDF fixture".into(),executable)?;profile.timeout_seconds=15;
+    let mut registry=AgentRegistry::default();registry.insert(profile.clone())?;let registry_path=root.path().join("profiles.json");registry.save(&registry_path)?;
+    let reader=LibraryReader::open(lib.root())?;let guard=ResultGuard::default();
+    let new=|kind|ReaderAssistantLaunch::prepare(&registry_path,&profile.id,source.clone(),anchor.clone(),SELECTION.into(),kind,Some("fixture-model"));
+    assert!(new(ReaderAssistantKind::Translation)?.with_verified_full_pdf_context(&reader,&guard,&||true).is_err());
+    let launch=new(ReaderAssistantKind::Conversation)?.with_verified_full_pdf_context(&reader,&guard,&||true)?;
+    assert_eq!(launch.full_pdf_review_summary(),Some((a.size,2,0,true)));
+    let mut runtime=ReaderAssistantRuntime::new(guard.clone())?;let session=runtime.open(launch,true,Arc::new(||true))?;
+    wait(&mut runtime,session,|p|p.phase==ReaderPhase::Ready)?;
+    let action=||ReaderAction::Chat{question:"Explain this PDF".into()};
+    assert!(runtime.prepare_request(session,action()).is_err());assert!(!root.path().join("actual-wire").exists());
+    fs::write(root.path().join("small-context"),b"report small window")?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    loop{
+        match runtime.prepare_request(session,action()){
+            Err(e) if e.to_string().contains("exceeds the actual reported context")=>break,
+            Err(_)=>{},Ok(_)=>anyhow::bail!("Tiny context allowed whole PDF"),
+        }
+        ensure!(Instant::now()<deadline,"Actual small context report not observed");thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!root.path().join("actual-wire").exists());
+    fs::write(root.path().join("large-context"),b"report exact larger window")?;
+    let prepare=|runtime:&ReaderAssistantRuntime|->Result<_>{
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop{if let Ok(review)=runtime.prepare_request(session,action()){return Ok(review);}
+            ensure!(Instant::now()<deadline,"Full PDF prompt was not prepared with actual capacity");thread::sleep(Duration::from_millis(10));}
+    };
+    let denied=prepare(&runtime)?;assert!(runtime.submit(denied,false).is_err());
+    let stale=prepare(&runtime)?;let stored=lib.root().join("units").join(&unit).join(&a.relative_path);
+    let mut changed=bytes.clone();let last=changed.len()-1;changed[last]=b' ';fs::write(&stored,&changed)?;
+    assert!(runtime.submit(stale,true).is_err());fs::write(&stored,&bytes)?;assert!(!root.path().join("actual-wire").exists());
+    let review=prepare(&runtime)?;let first_key=review.key().clone();
+    let capacity=review.reviewed_history_configuration().context("Exact reported context review missing")?;
+    assert!(capacity.contains("pending_utf8_bytes_estimate"));
+    assert!(review.outgoing_prompt().contains("Exact second page.")&&!review.outgoing_prompt().contains(&unit));
+    let request=runtime.submit(review,true)?;let first=finish(&mut runtime,request)?;
+    assert_eq!(first.disposition,ReaderDisposition::Completed);
+    let record=ReaderAssistantRecord::new(first.key.clone(),first.selected_text,vec![
+        ReaderAssistantMessage{role:ReaderAssistantRole::User,text:first.user_text,created_at_ms:first.admitted_at_ms},
+        ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:first.answer.context("No full PDF answer")?,created_at_ms:first.finished_at_ms}])?;
+    lib.save_reader_assistant(&record,None,&||true)?;
+    let next=prepare(&runtime)?;assert_eq!(next.key(),&first_key);
+    let request=runtime.submit(next,true)?;assert_eq!(finish(&mut runtime,request)?.disposition,ReaderDisposition::Completed);
+    let actual=fs::read_to_string(root.path().join("actual-wire"))?;
+    assert_eq!(actual.lines().count(),2);assert_eq!(fs::read(&stored)?,bytes);
+    runtime.close(session)?;reap(&mut runtime,session)?;Ok(())
+}
+
+
+#[test]
+#[ignore="requires isolated XDG_CONFIG_HOME/TMPDIR and local controlled ACP peer"]
+fn actual_full_pdf_capacity_drift_before_worker_claim_never_crosses_wire()->Result<()>{
+    use litshop_plugins::{acp::AcpSessionSetup,acp_sessions::{SessionManager,SessionPhase,ReviewedReaderHistoryGuard,ReviewedReaderContextCapacity}};
+    const BODY:&str="EXACT_FULL_PDF_CONTEXT_CAPACITY_FIXTURE";
+    let root=tempfile::tempdir_in(std::env::current_dir()?)?;
+    let peer=root.path().join("capacity-peer");
+    let script=r#"#!/usr/bin/python3
+import json,sys,pathlib,threading,time
+base=pathlib.Path(__file__).parent
+sid='capacity-fixture'
+def send(v): print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def usage(used):send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':used,'size':1000}}})
+def report():
+ deadline=time.monotonic()+10
+ while not (base/'report-initial').exists() and time.monotonic()<deadline:time.sleep(.005)
+ if not (base/'report-initial').exists():return
+ usage(0)
+ while not (base/'admit-queued').exists() and time.monotonic()<deadline:time.sleep(.005)
+ if not (base/'admit-queued').exists():return
+ usage(999)
+ (base/'capacity-drift-flushed').write_text('actual capacity update')
+for line in sys.stdin:
+ v=json.loads(line);m=v['method'];i=v.get('id')
+ if m=='initialize':r={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
+ elif m=='session/new':
+  r={'sessionId':sid,'models':{'currentModelId':'fixture-model','availableModels':[{'modelId':'fixture-model','name':'Fixture'}]}};threading.Thread(target=report,daemon=True).start()
+ elif m=='session/prompt':
+  (base/'unexpected-wire').write_text('unexpected full document send');r={'stopReason':'end_turn'}
+ elif m=='session/close':r={}
+ else:raise ValueError(m)
+ if i is not None:send({'id':i,'result':r})
+"#;
+    fs::write(&peer,script)?;fs::set_permissions(&peer,fs::Permissions::from_mode(0o700))?;
+    let mut profile=AgentProfile::new("Synthetic capacity drift".into(),peer)?;profile.timeout_seconds=10;
+    let guard=ResultGuard::default();let once=Arc::new(AtomicBool::new(false));let exposed=once.clone();let base=root.path().to_owned();
+    // Same actual admission barrier as the historical config-drift fixture:
+    // the indivisible admission lock holds while a real ACP idle notification
+    // is flushed. The worker must reject stale capacity before provider claim.
+    guard.replace_matcher(Arc::new(move|bytes|{
+        if bytes==BODY.as_bytes()&&!exposed.swap(true,Ordering::AcqRel){
+            if fs::write(base.join("admit-queued"),b"queued").is_err(){return true;}
+            let until=Instant::now()+Duration::from_secs(5);
+            while !base.join("capacity-drift-flushed").exists()&&Instant::now()<until{thread::sleep(Duration::from_millis(5));}
+            if !base.join("capacity-drift-flushed").exists(){return true;}
+            thread::sleep(Duration::from_millis(200));
+        }false
+    }));
+    let mut manager=SessionManager::new();manager.set_result_guard(guard)?;
+    let id=Uuid::new_v4().to_string();let setup=AcpSessionSetup::new(None,None)?.with_session_authority_guard(||true).for_reviewed_reader_history(&id)?;
+    manager.open_new_with_setup(id.clone(),profile.review()?,vec![],setup,true,|_|None)?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    let ready=loop{let status=manager.status(&id).context("Reader actor disappeared")?;if status.phase==SessionPhase::Ready{break status;}
+        ensure!(Instant::now()<deadline&&status.phase!=SessionPhase::Failed,"Fixture opening failed");thread::sleep(Duration::from_millis(5));};
+    assert!(ReviewedReaderContextCapacity::capture(&ready,BODY.len()).is_err());
+    fs::write(root.path().join("report-initial"),b"actual usage")?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    let (ready,capacity)=loop{let status=manager.status(&id).context("Reader actor disappeared")?;
+        if let Ok(capacity)=ReviewedReaderContextCapacity::capture(&status,BODY.len()){break (status,capacity);}
+        ensure!(Instant::now()<deadline,"Initial actual usage missing");thread::sleep(Duration::from_millis(5));};
+    assert_eq!(capacity.reported(),(0,1000));
+    let release=ReviewedReaderHistoryGuard::new(ready.config_revision,"fixture-model".into(),Arc::new(||true))?.with_required_context(capacity)?;
+    assert_eq!(manager.send_exact_reader_history_guarded(&id,&ready.session_epoch,BODY.into(),"Reviewed fixture question".into(),true,release)?,1);
+    assert!(once.load(Ordering::Acquire));assert!(root.path().join("capacity-drift-flushed").exists());
+    let deadline=Instant::now()+Duration::from_secs(10);
+    let terminal=loop{let status=manager.status(&id).context("Reader actor disappeared")?;if status.phase==SessionPhase::Failed{break status;}
+        ensure!(Instant::now()<deadline,"Queued stale capacity was not denied");thread::sleep(Duration::from_millis(5));};
+    assert_eq!(terminal.usage.context.as_ref().map(|u|(u.used,u.size)),Some((999,1000)));
+    assert!(!capacity.current(&terminal)&&!root.path().join("unexpected-wire").exists());
+    assert!(manager.last_turn(&id).is_none());
+    manager.close(&id)?;let deadline=Instant::now()+Duration::from_secs(10);
+    while !manager.worker_reaped(&id,&ready.session_epoch){ensure!(Instant::now()<deadline,"Reader worker not reaped");thread::sleep(Duration::from_millis(5));}
+    Ok(())
+}

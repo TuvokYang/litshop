@@ -215,8 +215,8 @@ impl ProfileChoice{
         match purpose{ReaderAssistantKind::Translation=>self.translate,ReaderAssistantKind::Conversation=>self.assist}
     }
 }
-struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
-enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction),Submit(bool),Stop,Shutdown}
+struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>,full_pdf:Option<(u64,u32,u32,bool)>}
+enum Command {PrepareLaunch(ProfileChoice,ReaderAction,bool),Launch(bool),Prepare(ReaderAction),Submit(bool),Stop,Shutdown}
 enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Error}
 fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<AtomicBool>,retained:Option<ReaderAssistantRecord>)->(mpsc::Sender<Command>,mpsc::Receiver<Event>){
     let (sender,rx)=mpsc::channel();let (tx,receiver)=mpsc::channel();
@@ -242,20 +242,24 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                         Ok(command)=>{
                             let effect=(||->Result<()>{
                                 match command{
-                                    Command::PrepareLaunch(p,action)=>{
+                                    Command::PrepareLaunch(p,action,full_pdf)=>{
                                         anyhow::ensure!(session.is_none()&&source_current(&root,&selection.source),"Reading source changed");
                                         anyhow::ensure!(p.allows(action.purpose()),"Profile is not eligible for this reader role");
                                         let l=ReaderAssistantLaunch::prepare(&registry,&p.id,selection.source.clone(),selection.anchor.clone(),selection.text.clone(),action.purpose(),p.model.as_deref())?;
                                         anyhow::ensure!(l.launch().profile().revision==p.revision,"Agent profile changed");
                                         let reader=litshop_core::LibraryReader::open(&root)?;
-                                        let l=if let Some(record)=retained.as_ref(){l.with_retained_conversation(&reader,record,&guard)?}else{l.with_verified_document_context(&reader,&guard)?};
+                                        let l=if full_pdf{
+                                            l.with_verified_full_pdf_context(&reader,&guard,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?
+                                        }else{l};
+                                        let l=if let Some(record)=retained.as_ref(){l.with_retained_conversation(&reader,record,&guard)?}
+                                            else if full_pdf{l}else{l.with_verified_document_context(&reader,&guard)?};
                                         if let ReaderAction::Translate{target_language}=&action{
                                             if let Some(record)=runtime.cached_translation(&l,target_language,&litshop_core::LibraryReader::open(&root)?,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?{
                                                 tx.send(Event::Cache(record))?;return Ok(());
                                             }
                                         }
                                         let review=l.launch();
-                                        let summary=LaunchSummary{name:review.profile().name.clone(),program:crate::path_display::visible_path(review.program()),digest:review.sha256().to_owned(),args:review.profile().args.clone(),route:review.network_summary(),persistent_auth:review.profile().persistent_auth_home,auxiliaries:review.auxiliary_hashes().iter().map(|(path,sha)|format!("{} · {}",crate::path_display::visible_path(path),sha)).collect(),model:p.model.clone()};
+                                        let summary=LaunchSummary{name:review.profile().name.clone(),program:crate::path_display::visible_path(review.program()),digest:review.sha256().to_owned(),args:review.profile().args.clone(),route:review.network_summary(),persistent_auth:review.profile().persistent_auth_home,auxiliaries:review.auxiliary_hashes().iter().map(|(path,sha)|format!("{} · {}",crate::path_display::visible_path(path),sha)).collect(),model:p.model.clone(),full_pdf:l.full_pdf_review_summary()};
                                         launch=Some(l);pending_action=Some(action);tx.send(Event::Launch(summary))?;
                                     }
                                     Command::Launch(approved)=>{
@@ -338,7 +342,7 @@ struct Dialog {
     live:Arc<AtomicBool>,sender:mpsc::Sender<Command>,receiver:mpsc::Receiver<Event>,
     profiles:Vec<ProfileChoice>,selected:Option<usize>,lang:Entity<InputState>,question:Entity<InputState>,
     preparing:bool,launch:Option<LaunchSummary>,prompt:Option<(String,Option<String>,Option<String>)>,phase:Option<ReaderPhase>,active_kind:Option<ReaderAssistantKind>,error:bool,
-    continuing:bool,continuation_started:bool,
+    continuing:bool,continuation_started:bool,full_pdf:bool,
     result_guard:ResultGuard,stream:String,terminal:Option<ReaderTerminal>,cached:Option<ReaderAssistantRecord>,thread_record:Option<ReaderAssistantRecord>,pending_record:Option<(ReaderAssistantRecord,Option<u64>)>,saved:bool,saving:bool,
 }
 impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);}}
@@ -352,7 +356,7 @@ impl Dialog {
         cx.spawn(async move|weak,cx|{
             loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
         }).detach();
-        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
+        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,full_pdf:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
     }
     fn poll(&mut self,cx:&mut Context<Self>)->bool{
         let mut changed=false;
@@ -402,7 +406,7 @@ impl Dialog {
                 // A new provider session does not inherit another session's
                 // live context. Old records remain in the literature history.
                 if !self.continuing{self.thread_record=None;}
-                Command::PrepareLaunch(profile,action)
+                Command::PrepareLaunch(profile,action,self.full_pdf&&purpose==ReaderAssistantKind::Conversation)
             },
             _=>return,
         };
@@ -491,6 +495,15 @@ impl Render for Dialog{
             .child(div().text_xs().text_color(rgb(ds::MUTED)).child(self.selection.text.clone()));
         if self.phase.is_none()||self.phase==Some(ReaderPhase::Closed){
             if self.continuing{body=body.child(muted(i18n::text("reader.assistant.continue-policy")));}
+            if matches!(&self.selection.anchor,ReaderAssistantAnchor::Pdf{..}){
+                body=body.child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().flex_wrap().gap_2()
+                    .child(Button::new("reader-assistant-full-pdf").small().disabled(busy||self.launch.is_some()||self.prompt.is_some())
+                        .label(i18n::compact(if self.full_pdf{"reader.assistant.full-pdf-on"}else{"reader.assistant.full-pdf-off"}))
+                        .on_click(cx.listener(|this,_,_,cx|{if !this.preparing&&!this.saving&&this.launch.is_none()&&this.prompt.is_none(){
+                            this.full_pdf=!this.full_pdf;this.error=false;cx.notify();
+                        }})))
+                    .child(div().flex_1().min_w_0().whitespace_normal().text_xs().child(i18n::text("reader.assistant.full-pdf-note"))));
+            }
             body=body.children(self.profiles.iter().enumerate().map(|(i,p)|{
                 div().id(("reader-assistant-profile",i)).h(px(28.)).px_2().flex().items_center().gap_2().rounded_sm()
                     .when(self.selected==Some(i),|d|d.bg(rgb(ds::SELECTED))).hover(|d|d.bg(rgb(ds::HOVER)))
@@ -500,6 +513,9 @@ impl Render for Dialog{
                     .children(p.model.as_ref().map(|m|muted(m.clone())))
                     .when(!busy&&self.launch.is_none(),|d|d.cursor_pointer().on_click(cx.listener(move|this,_,_,cx|{this.selected=Some(i);cx.notify();})))
             }));
+        }
+        if self.full_pdf&&self.active_kind==Some(ReaderAssistantKind::Conversation)&&self.phase.is_some(){
+            body=body.child(div().w_full().min_w_0().flex_shrink_0().text_xs().whitespace_normal().text_color(rgb(ds::MUTED)).child(i18n::text("reader.assistant.full-pdf-on")));
         }
         // The persistent conversation is the committed local record, not
         // the transient current terminal. Keep it visible across the next
@@ -514,12 +530,16 @@ impl Render for Dialog{
                 .children(review.auxiliaries.iter().map(|s|muted(s.clone())))
                 .children(review.model.as_ref().map(|s|muted(s.clone())))
                 .children(review.persistent_auth.then(||muted(i18n::text("reader.assistant.auth-review"))))
+                .children(review.full_pdf.map(|(bytes,pages,blank,file_api)|div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+                    .child(div().w_full().whitespace_normal().child(i18n::format_text("reader.assistant.full-pdf-review",&[
+                        ("bytes",bytes.to_string()),("pages",pages.to_string()),("blank",blank.to_string())])))
+                    .children(file_api.then(||div().w_full().whitespace_normal().child(i18n::text("reader.assistant.full-pdf-file-api"))))))
                 .child(div().flex().justify_end().gap_2()
                     .child(Button::new("reader-assistant-deny-launch").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(false,cx))))
                     .child(Button::new("reader-assistant-allow-launch").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(true,cx)))));
         }else if let Some((prompt,history_wire,config))=self.prompt.as_ref(){
             body=body.child(muted(i18n::text("reader.assistant.prompt-review"))).child(div().text_sm().child(approval_visible(prompt)));
-            if let Some(config)=config{body=body.child(muted(i18n::text("reader.assistant.history-current-config"))).child(div().text_sm().child(approval_visible(config)));}
+            if let Some(config)=config{body=body.child(muted(i18n::text(if self.full_pdf&&self.active_kind==Some(ReaderAssistantKind::Conversation){"reader.assistant.full-pdf-capacity"}else{"reader.assistant.history-current-config"}))).child(div().text_sm().child(approval_visible(config)));}
             // Always display the complete actual text envelope before
             // Send, including role instruction, selected context and any
             // retained history. Do not label a selection-only request as
@@ -545,7 +565,7 @@ impl Render for Dialog{
                 }else{body=body.child(muted(i18n::text("reader.assistant.incomplete")));}
             }else if !self.stream.is_empty(){body=body.child(div().text_sm().child(self.stream.clone()));}
             if busy{body=body.child(muted(i18n::text("reader.assistant.loading")));}
-            if self.error{body=body.child(muted(i18n::text("reader.assistant.unavailable")));}
+            if self.error{body=body.child(muted(i18n::text(if self.full_pdf&&self.active_kind==Some(ReaderAssistantKind::Conversation){"reader.assistant.full-pdf-unavailable"}else{"reader.assistant.unavailable"})));}
         }
         let enable_translate=self.can_action(ReaderAssistantKind::Translation);
         let enable_assistant=self.can_action(ReaderAssistantKind::Conversation);

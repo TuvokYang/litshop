@@ -11558,5 +11558,12 @@
   "agent.rules.unchanged": {"compact": "Rules v{revision} unchanged.", "full": "Rules v{revision} unchanged."},
   "agent.catalog.path-recognized": {"compact": "Known local ACP component found. Select Test for explicit review.", "full": "Known local ACP component found. Select Test for explicit review."},
   "agent.catalog.path-not-recognized": {"compact": "No matching ACP component in this path. Check the location; nothing is installed automatically.", "full": "No matching ACP component in this path. Check the location; nothing is installed automatically."},
-  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."}
+  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."},
+  "reader.assistant.full-pdf-on": {"compact":"Full PDF","full":"Conversation mode: all native PDF page text"},
+  "reader.assistant.full-pdf-off": {"compact":"Selection","full":"Conversation mode: selected passage"},
+  "reader.assistant.full-pdf-note": {"compact":"Text","full":"Optional full native PDF text (max 50 MiB original); translation always uses the selected passage. No raw file upload."},
+  "reader.assistant.full-pdf-review": {"compact":"Review","full":"Full PDF native text: {bytes} source bytes, {pages} physical pages, {blank} pages without native text. Only text and metadata are reviewed for disclosure."},
+  "reader.assistant.full-pdf-file-api": {"compact":"Upload","full":"Raw whole-file upload above 10 MiB requires a dedicated verified File API; this sends only extracted text, not the PDF."},
+  "reader.assistant.full-pdf-unavailable": {"compact":"Unavailable","full":"Full-text review unavailable: the source, disclosure policy, actual model capacity or complete-text budget could not be established. No automatic upload or truncated fallback. Reopen with the selected passage if needed."},
+  "reader.assistant.full-pdf-capacity": {"compact":"Capacity","full":"Actual provider-reported context occupancy and limit. Pending UTF-8 bytes are a conservative host estimate, not a measured token count."}
 }

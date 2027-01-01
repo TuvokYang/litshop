@@ -694,7 +694,28 @@ impl ReviewedTaskEvidenceGuard{
 }
 /// Owner-held original/record identity and same complete-wire guard. Only
 /// the reader's one new first turn consumes this release proof.
-pub struct ReviewedReaderHistoryGuard{expected_turn:u64,expected_config_revision:u64,expected_model:Option<String>,current:crate::acp::OwnedTurnGuard}
+/// Full PDF text disclosure additionally requires an actual reported model
+/// capacity. UTF-8 bytes are a conservative host estimate, not tokenizer
+/// telemetry. Never infer capacity from catalogue maxima or an empty report.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ReviewedReaderContextCapacity{used:u64,size:u64,pending_bytes:usize}
+impl ReviewedReaderContextCapacity{
+    pub fn capture(status:&SessionStatus,pending_bytes:usize)->Result<Self>{
+        let usage=status.usage.context.as_ref().context("Actual model context capacity was not reported; full document not sent")?;
+        let proof=Self{used:usage.used,size:usage.size,pending_bytes};
+        ensure!(proof.current(status),"Complete PDF text exceeds the actual reported context budget");
+        Ok(proof)
+    }
+    pub fn current(&self,status:&SessionStatus)->bool{
+        self.pending_bytes>0&&self.size>0
+            &&status.usage.context.as_ref().is_some_and(|u|(u.used,u.size)==(self.used,self.size))
+            &&u64::try_from(self.pending_bytes).is_ok_and(|bytes|self.used<=self.size&&bytes<=self.size-self.used)
+            &&status.host_context_budget.admit(Some((self.used,self.size)),self.pending_bytes).is_ok()
+    }
+    pub fn reported(&self)->(u64,u64){(self.used,self.size)}
+    pub fn pending_bytes(&self)->usize{self.pending_bytes}
+}
+pub struct ReviewedReaderHistoryGuard{expected_turn:u64,expected_config_revision:u64,expected_model:Option<String>,capacity:Option<ReviewedReaderContextCapacity>,current:crate::acp::OwnedTurnGuard}
 impl ReviewedReaderHistoryGuard{
     pub fn new(expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
         Self::for_turn(1,expected_config_revision,expected_model,current)
@@ -712,10 +733,15 @@ impl ReviewedReaderHistoryGuard{
     pub fn for_document_turn(expected_turn:u64,expected_config_revision:u64,expected_model:Option<String>,current:crate::acp::OwnedTurnGuard)->Result<Self>{
         ensure!(expected_turn>0&&expected_turn<u64::MAX&&expected_config_revision>0&&expected_config_revision<u64::MAX
             &&expected_model.as_ref().is_none_or(|m|!m.trim().is_empty()&&m.len()<=256&&!m.chars().any(char::is_control)),"Invalid exact reader turn/model/config review");
-        Ok(Self{expected_turn,expected_config_revision,expected_model,current})
+        Ok(Self{expected_turn,expected_config_revision,expected_model,capacity:None,current})
+    }
+    pub fn with_required_context(mut self,capacity:ReviewedReaderContextCapacity)->Result<Self>{
+        ensure!(self.expected_model.is_some(),"Actual reviewed model identity required for full PDF text");
+        self.capacity=Some(capacity);Ok(self)
     }
     fn config_current(&self,s:&State)->bool{
-        s.status.config_revision==self.expected_config_revision&&!s.status.config_pending
+        self.capacity.as_ref().is_none_or(|capacity|capacity.current(&s.status))
+            &&s.status.config_revision==self.expected_config_revision&&!s.status.config_pending
             &&s.status.negotiated.as_ref().is_some_and(|c|c.reviewed_reader_model()==self.expected_model.as_deref())
     }
     fn admitted_current(&self,s:&State,turn:u64)->bool{
