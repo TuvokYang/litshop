@@ -19,6 +19,28 @@ cargo check --locked --offline -p litshop-gui --tests
 
 New controlled local Python process fixture reuses the reviewed service peer. It denies another owner, rejects valid-range older data before a queued actual edit, coalesces two submissions into one real didChange, distinguishes null/empty/actual pull, discards a final pending edit on close, and verifies actual shutdown/exit/reap. Native projection pure test `actual_service_dto_retains_empty_vs_unavailable_and_rejects_wrong_text` checks DTO coordinate/text and sequence preservation. The same actual worker fixture verifies its observed Fortran launch language and refuses a C++ owner match. The native `exact_native_language_choice_rejects_unknown_wrong_and_stale_header_selection` test covers unresolved C/C++ headers, wrong/stale choices and distinct uppercase `.C`/SystemVerilog identity. Core `explicit_source_type_registry_refuses_credentials_and_binary_content` covers actual ordinary source admission across both bounded extension filters, including scientific/HDL contents, unchanged bytes, immutable managed-root and renamed binary rejection. Neither is an installed language-server or physical Windows test.
 
+## Verified Alpha83 independent branch checkpoint
+
+Exact tested commit `9b01ea5746409fa8924d02233b69cdbd739b7e3a`, tree `1b292a03d7dea4dc98a84096127557bf25ba0199` (Linux x86-64, ordinary standalone LSP target, Rust/Cargo 1.101.0). The published source and ordered ancestry were independently re-fetched and the checkout tree matched. On a dedicated LSP target (not the shared application build), with locked restored dependencies and no network fetch:
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked --offline -j1 -p litshop-lsp -- --include-ignored --test-threads=1
+```
+
+Actual exit status 0: **23/23 passed**, no failures or skips.
+
+| Test target | Passed |
+| --- | ---: |
+| Unit tests (coordinates, framing, registry, projections) | 13 |
+| `diagnostic_revision_fence` | 2 |
+| `protocol_stream` including actual controlled process stdio | 3 |
+| `reviewed_service` including all three controlled local Python subprocess tests | 5 |
+
+Actual `actual_editor_worker_channel_coalesces_edits_and_refuses_stale_owner_delivery` now checks the successful owned Fortran didOpen language and rejects the same document/path/text when the expected language is C++. The existing semantic full/delta, current text/actor/revision, shutdown and reap tests also passed. This is not an installed language-server capability, production spawn permission or real GPU tooltip test. The Rust compiler emitted one pre-existing unused-import warning in `language_registry.rs`.
+
+**Still pending:** the Core ordinary-text admission regression and native GPUI language-choice/presentation test source are included but were **not compiled or executed in this acceptance**. Native `cargo check`, actual C/C++ header menu interaction, Fortran/HDL file picker, native paint/interaction, and Windows/macOS physical runtime remain unverified. The locked core application build is distinct from the small LSP crate test; do not report the 23 LSP passes as evidence for those layers.
+
 ## Syntax grammar audit (exact existing lock/cache)
 
 Current gpui-component=0.5.1 has optional `tree-sitter-languages` selecting 28 grammar dependencies. This checkout's Cargo.lock/cache contain only tree-sitter 0.25.10, tree-sitter-json 0.24.8 and tree-sitter-language 0.1.9. Therefore don't activate the feature blindly, pretend another language is JSON, or fetch dependencies from editor actions. Its bundled feature covers Python, C, C++, JavaScript, TypeScript, TSX, etc., but **not** Fortran, VHDL, Verilog, SystemVerilog. Those remain plain/no grammar until separately reviewed and actually registered.
