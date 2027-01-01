@@ -16,6 +16,10 @@ mod public_contract;
 pub use public_contract::DeclaredPtcContract;
 mod owner_compile_preview;
 pub use owner_compile_preview::{PtcCompilePreparation,PtcCompilePreview,PtcCompileNotAttempted};
+mod outer_package;
+pub use outer_package::{observe_outer_ptc_package,OuterPtcPackageObservation};
+mod outer_migration_preview;
+pub use outer_migration_preview::{preview_legacy_ptc_migration,PtcMigrationPreview,PtcMigrationDestination};
 
 const DIR: &str = ".agents/tools";
 const SOURCE_MAX: usize = 65536;
@@ -120,6 +124,10 @@ fn snapshot(ws:&WorkspaceLease,id:&str)->Result<Snapshot> {
         ensure!(entries.iter().any(|x|x.path==path&&x.kind==EntryKind::File&&x.size.is_some_and(|n|n<=limit as u64)),"invalid tool file");
         read_small(ws,&path,limit)
     };
+    snapshot_from_members(id,read)
+}
+fn snapshot_from_members(id:&str,mut read:impl FnMut(&str,usize)->Result<Vec<u8>>)->Result<Snapshot>{
+    ensure!(is_name(id),"invalid executable tool id");
     let metadata=read("manifest.json",16384)?;
     let decoded=decode_manifest(&metadata)?;
     let has_public=decoded.get("description").is_some()||decoded.get("input_schema").is_some();

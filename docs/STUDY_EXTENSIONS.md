@@ -15,7 +15,8 @@ scope. Disabling a built-in globally excludes it from all studies; workspace
 and task switches can narrow an inherited selection, never broaden it.
 Changes apply to the next reviewed launch, not a running provider session.
 
-Research workspace conventions (not the literature library):
+Existing legacy workspace conventions (not the literature library; the
+planned separate outer research-ID metadata root is described below):
 
     .agents/skills/paper-check/SKILL.md
     .agents/workflows/check-evidence.md
@@ -60,3 +61,22 @@ A draft is not a checked package, and a check is not execution. Never create
 fake compile/execution diagnostics or treat the reference workflows as an
 instruction to bypass the unavailable runtime. No built-in skill grants rights
 or starts a worker; independent chat is not silently given a research scope.
+
+## Outer research metadata transition
+
+The desired canonical extension root is `<research-id>/.agents`, separate
+from `StudyProject::workspace()` (usually `<research-id>/workspace`, but it
+may be explicitly bound elsewhere). Do not grant a generic `WorkspaceLease`
+to the outer research root: it contains the scheduler, project state, actor
+history and controls. The existing declarative runner, discovery, Markdown
+loader, archived workspace and compiler fixtures still use the legacy inner
+`.agents`. The new existing-only outer PTC package observation is not a
+production loader/writer or an automatic migration. It refuses absent/unsafe
+outer directories and competing same-name legacy recipe/package; it never
+reads the competing source, moves files or falls back to internally stored
+source. A future fixed-purpose `ResearchExtensionRootLease` must restrict
+all access to the actual outer `.agents` subtree and its allowed per-kind
+members, bind project UUID/generation/physical identities, and require exact
+owner initialization, migration, pin/review and controlled log writes.
+Archive/sync schema and old pins need explicit versioned migration, not a dual
+search order or automatic copy. See [PTC_COMPILER.md](PTC_COMPILER.md#dual-root-observation-and-scratch-boundary).

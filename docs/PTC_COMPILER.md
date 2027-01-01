@@ -130,3 +130,103 @@ runtime/driver/compiler files, bounded safe parser/scratch environment and
 exact diagnostic-write grant/version attribution; no arbitrary interpreter
 paths or automatic native/XML registration. Existing direct compiler fixture
 APIs and declarative recipe behavior are unchanged.
+
+## Dual-root observation and scratch boundary
+
+Intended canonical layout for research extensions:
+
+```text
+<research-id>/
+  .agents/tools/ptc_demo/manifest.json
+  .agents/tools/ptc_demo/index.ts  # or main.py
+  .agents/tools/ptc_demo/log/compile.log  # future exact owner-reviewed diagnostics
+  workspace/tmp/  # only if the execution workspace is the default nested one
+```
+
+An explicitly selected execution workspace retains its own `tmp/` in that
+actual workspace, not in the outer project metadata. The new
+`observe_outer_ptc_package` authenticates the actual host-bound project and
+already-held inner workspace lease, then requires the existing exact
+`temporary_directory_proof` for that workspace. It neither creates `tmp/`
+nor returns a path/launch capability. If missing, an owner may separately use
+the existing reviewed workspace `prepare_temporary_directory`, or observation
+fails; no system temp or sibling fallback. The outer read opens only fixed
+private `.agents/tools/<selected-id>/manifest.json` plus its declared single
+entry through physical Linux handle-relative no-link/no-mount-crossing or
+NTFS pinned read handles. No outer generic WorkspaceLease is created, no
+research-control/scheduler file can be selected, no directory enumeration or
+write authority is returned. It rejects same-name inner recipe/package or
+inconclusive bounded legacy listing rather than shadowing/mixing sources.
+Project root, package identities, generation, complete raw manifest and source
+bytes, canonical contract plus independently reviewed inner workspace/tmp
+stamp are rechecked and bound to inert evidence. Guarded relative names refer
+only to the outer package (planned log included); no raw body, host path,
+artifact, persisted execution receipt or compiler invocation is returned.
+
+This is a read-only foundation, **not a migration or product compile route**.
+The existing legacy direct compiler fixture still resolves its source/log from
+the inner `WorkspaceLease` and currently uses an empty host `tempfile::tempdir`
+CWD. It is not invoked by production and does not meet the new dual-root or
+scratch requirement. Do not wire it unchanged to the outer observation or
+claim that a read-only proof was a compiler working-directory capability.
+The future real compiler/worker launch must hold the independently reviewed
+inner `workspace/tmp` proof, create a unique private reviewed child under
+that exact directory, pin its identity immediately before launch through a
+real OS-specific accepted launcher, and set CWD and all temporary environment
+variables to that child. Deny stale/missing scratch rather than falling back.
+The separately approved outer package/log writer must use fixed permitted
+members and version attribution, never the inner workspace writer or a generic
+outer research-control lease. Existing source files/pins remain untouched;
+explicit owner migration resolves name collisions and archive/sync versions
+before activating a single canonical outer loader. Compilation or an outer
+observation does not make executable PTC callable.
+
+## Explicit legacy package migration preview
+
+`preview_legacy_ptc_migration` accepts a current host-bound project and already
+held inner workspace lease. It inspects the selected legacy executable package
+and hashes the exact manifest and declared entry, without creating/copying a
+file, changing a pin, launching code or granting access. It checks complete raw
+and decoded source metadata/source and the relative display against the
+existing guard, rejects ambiguous same-name legacy declarations, and uses an
+existing private outer `.agents/tools` directory. A bounded handle-relative
+name scan and exact existence checks classify vacant, case/recipe/unsafe
+collision or exact existing package. Safely readable existing manifest/entry
+hashes are included; unsafe/unreadable conflicting files are not inspected via
+fallback. An identical existing destination is **no-op**, never cleanup or
+proof that this application completed a transfer. Additional source entries
+(including tests/logs or skipped protected names) are counted and must be
+preserved/reviewed separately; this two-file preview cannot authorize removing
+the legacy package. Vacancy and byte/identity checks are observations, not
+reservations. Each member read verifies its physical file, but later reread
+compares exact full bytes, so an intervening same-byte replacement need not be
+distinguishable; no continuous OS-proof or immunity to post-check recreation
+is claimed. Re-pin immediately at any actual future admission.
+
+Future migration needs a dedicated fixed outer extension writer (never the
+project control directory as a generic workspace), exact owner consent for
+source/destination identity, explicit conflict resolution, current generation,
+selected member list and copy-only policy. Prepare a durable owner-local intent
+bound to original member hashes and exact target vacancy, stage immutable
+copies using create-new, private handle-relative writes and required file/dir
+flushes; verify all destination bytes, then publish atomically without replace
+and persist a committed receipt with actual source/destination identities and
+hashes. A crash or already-occupied destination is uncertainty/no-op to inspect,
+not permission to retry over existing data. Retain legacy bytes/history and
+pins until a separately reviewed next-format loader/owner migration selection
+proves the new revision usable. Any eventual cleanup requires a new explicit
+source revision/identity review and no running/session/archive pin; extra
+legacy files or logs must never be silently removed. Preserve old declaration
+runtime until explicit migration; never enable a dual-root lookup or same-name
+shadow. These commit/write/cleanup capabilities are not implemented here.
+
+Future portable archive/sync schema must represent outer `.agents` source
+resources separately from independent execution workspace data, retain logical
+relative names and exact byte manifests, detach device-local trust/pins, and
+restore only after conflict validation and a new local owner scope. Old archive
+layout with inner `.agents` is explicitly legacy, not auto-promoted or merged.
+Staging for the migration's future filesystem commit uses its own reviewed
+metadata transaction boundary; temporary execution/compiler files are still
+only in the independently reviewed execution workspace `tmp/`, never the outer
+package or system temp. A read-only migration observation does not use or
+create scratch and cannot supply a runtime grant.

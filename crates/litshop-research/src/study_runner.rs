@@ -633,6 +633,34 @@ impl Terminal {
         Self { status: TaskStatus::Interrupted, output: "Scheduler closed before task completion.".into() }
     }
 }
+/// Exact observed physical prompt identity used only for the owner-local
+/// transcript tail. It is not an admission or logical-completion witness.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct LiveTaskTurn {
+    pub attempt_id:String,
+    pub session_epoch:String,
+    pub turn:u64,
+    pub scope:litshop_plugins::turn_transcript::TranscriptScope,
+}
+#[derive(Clone)]
+pub struct LiveTaskTail {
+    pub identity:LiveTaskTurn,
+    pub text:String,
+}
+// Updates carry local attempt/physical turn, and are drained from the
+// SessionManager entry whose epoch is captured in expected. Old turn updates
+// from that entry do not become part of the next live tail.
+fn append_live_task_text(
+    expected:&LiveTaskTurn, update:litshop_plugins::acp_sessions::SessionUpdate,
+    stamped:&mut Option<LiveTaskTurn>, text:&mut String,
+){
+    if update.local_id!=expected.attempt_id||update.turn!=Some(expected.turn){return;}
+    let litshop_plugins::acp::AcpEvent::AgentText{text:chunk}=update.event else{return;};
+    if stamped.as_ref()!=Some(expected){text.clear();*stamped=Some(expected.clone());}
+    let budget=MAX_OUTPUT.saturating_sub(text.len());
+    let mut end=budget.min(chunk.len());while !chunk.is_char_boundary(end){end-=1;}
+    text.push_str(&chunk[..end]);
+}
 enum Phase {
     Opening { prompt: String },
     Waiting { turn: u64 },
@@ -648,6 +676,8 @@ struct Active {
     executor: Option<ReviewedExecutor>,
     phase: Phase,
     live_text:String,
+    live_text_turn:Option<LiveTaskTurn>,
+    transcript_scope:litshop_plugins::turn_transcript::TranscriptScope,
     xml:bool,
     xml_job:Option<(String,std::thread::JoinHandle<Result<Option<String>>>)>,
     security_alerts:Option<Arc<crate::execution_security_alerts::SecurityAlertLedger>>,
@@ -876,15 +906,11 @@ impl RunnerState {
         // consume only their exact final text, never interim tool payloads.
         let updates=self.sessions.drain_updates(run)?;
         let exact_turn=match self.active.get(run).map(|a|&a.phase){Some(Phase::Waiting{turn})=>Some(*turn),_=>None};
-        if let Some(active)=self.active.get_mut(run){
+        if let Some((active,turn))=self.active.get_mut(run).zip(exact_turn){
+            ensure!(status.local_id==run,"Owned ACP session identity changed");
+            let identity=LiveTaskTurn{attempt_id:run.into(),session_epoch:status.session_epoch.clone(),turn,scope:active.transcript_scope.clone()};
             for update in updates{
-                if update.local_id==run&&update.turn==exact_turn&&exact_turn.is_some(){
-                    if let litshop_plugins::acp::AcpEvent::AgentText{text}=update.event{
-                        let budget=MAX_OUTPUT.saturating_sub(active.live_text.len());
-                        let mut end=budget.min(text.len());while !text.is_char_boundary(end){end-=1;}
-                        active.live_text.push_str(&text[..end]);
-                    }
-                }
+                append_live_task_text(&identity,update,&mut active.live_text_turn,&mut active.live_text);
             }
         }
         match status.phase {
@@ -1426,8 +1452,29 @@ impl StudyRunner {
         let s=self.state();
         s.active.get(&binding.attempt).is_some_and(|a|binding.conversation==binding.attempt&&binding.task.as_deref()==Some(a.task_id.as_str())&&!matches!(a.phase,Phase::Closing{..})&&a.grant.as_ref().and_then(|g|g.lease.lifecycle()).is_some_and(|life|life.binding()==binding&&life.is_live())&&a.current(&s.store,&binding.attempt))
     }
+    /// Bounded live tail for the selected exact attempt; a previous epoch
+    /// or turn's completed transcript cannot suppress a newly admitted turn.
+    pub fn live_task_tail(&self,id:&str,run:&str)->Option<LiveTaskTail>{
+        let s=self.state();
+        let a=s.active.get(run).filter(|a|a.task_id==id)?;
+        let identity=match &a.phase{
+            Phase::Waiting{turn}=>{
+                // Phase::Waiting is assigned only from a real send receipt.
+                // Physical Ready alone is neither a receipt nor permission.
+                let status=s.sessions.status(run).filter(|s|s.local_id==run)?;
+                LiveTaskTurn{attempt_id:run.into(),session_epoch:status.session_epoch,turn:*turn,scope:a.transcript_scope.clone()}
+            }
+            Phase::ResidentIdle|Phase::Closing{..} if !a.live_text.is_empty()=>{
+                a.live_text_turn.clone().filter(|t|t.attempt_id==run)?
+            }
+            _=>return None,
+        };
+        let text=if a.live_text_turn.as_ref()==Some(&identity){a.live_text.clone()}else{String::new()};
+        Some(LiveTaskTail{identity,text})
+    }
     pub fn live_task_text(&self,id:&str)->Option<String>{
-        self.state().active.values().find(|a|a.task_id==id).map(|a|a.live_text.clone()).filter(|s|!s.is_empty())
+        let run=self.state().active.iter().find(|(_,a)|a.task_id==id)?.0;
+        self.live_task_tail(id,run).map(|tail|tail.text).filter(|s|!s.is_empty())
     }
     /// Owner-local bounded report of actual observed security denials.
     /// Retired attempts keep one summarized receipt in this runtime; no raw
@@ -1828,7 +1875,7 @@ impl StudyRunner {
             })
         }else{Ok(())};
         s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
-            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs,prompt_binding:review.prompt_binding });
+            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),live_text_turn:None,transcript_scope:scope,xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs,prompt_binding:review.prompt_binding });
         if bound.is_err(){s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
         Ok(run)
     }
@@ -1994,6 +2041,29 @@ impl Drop for StudyRunner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn task_live_text_rejects_other_attempt_and_turn_and_resets_epoch_stamp(){
+        use litshop_plugins::{acp::AcpEvent,acp_sessions::SessionUpdate};
+        let identity=super::LiveTaskTurn{attempt_id:"run".into(),session_epoch:"epoch-a".into(),turn:1,scope:Default::default()};
+        let update=|run:&str,turn:u64,text:&str|SessionUpdate{local_id:run.into(),turn:Some(turn),event:AcpEvent::AgentText{text:text.into()}};
+        let mut stamped=None;let mut text=String::new();
+        super::append_live_task_text(&identity,update("other",1,"wrong"),&mut stamped,&mut text);
+        super::append_live_task_text(&identity,update("run",2,"wrong"),&mut stamped,&mut text);
+        assert!(text.is_empty()&&stamped.is_none());
+        super::append_live_task_text(&identity,update("run",1,"first"),&mut stamped,&mut text);
+        assert_eq!(text,"first");
+        let second=super::LiveTaskTurn{turn:2,..identity.clone()};
+        // A late prior-turn event cannot be attributed to the next prompt.
+        super::append_live_task_text(&second,update("run",1,"wrong"),&mut stamped,&mut text);
+        assert_eq!(stamped.as_ref(),Some(&identity));assert_eq!(text,"first");
+        super::append_live_task_text(&second,update("run",2,"second"),&mut stamped,&mut text);
+        assert_eq!(stamped.as_ref(),Some(&second));assert_eq!(text,"second");
+        let epoch=super::LiveTaskTurn{session_epoch:"epoch-b".into(),..second.clone()};
+        // Drained from a different exact SessionManager entry: even an equal
+        // turn number must not inherit the preceding epoch's buffer.
+        super::append_live_task_text(&epoch,update("run",2,"new actor"),&mut stamped,&mut text);
+        assert_eq!(stamped.as_ref(),Some(&epoch));assert_eq!(text,"new actor");
+    }
     #[test]
     fn legacy_saved_executor_prompt_keeps_owner_hierarchy(){
         let base="Reviewed legacy task".to_owned();
@@ -2283,6 +2353,89 @@ mod tests {
         let result=task(&runner,&id);
         assert_eq!(result.status,TaskStatus::Succeeded,"{:?}",result.last_output);
         assert_eq!(result.last_output.as_deref(),Some("OWNED_PROJECT_VERIFIED"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore="requires isolated XDG_CONFIG_HOME/TMPDIR and controlled local Python peer"]
+    fn actual_live_tail_has_exact_physical_receipt_until_explicit_terminal_release()->Result<()>{
+        use litshop_plugins::{agent_profiles::AgentRegistry,turn_transcript::TurnTranscriptStore};
+        let tmp=tempfile::tempdir()?;
+        let library=tmp.path().join("library");drop(litshop_core::Library::open(&library)?);
+        let project=StudyProject::create(&tmp.path().join("projects"),&library,"Live tail fixture","")?;
+        let snapshot=project.snapshot()?;
+        // Hold both physical responses at a deterministic, bounded local gate
+        // after the peer emits text. No real provider or sleep-based readiness
+        // assumption, and no new host tool permissions.
+        let peer=include_str!("../tests/fixtures/owned_handoff_agent.py");
+        let terminal="reply(r,dict(stopReason=\"end_turn\"))";
+        assert_eq!(peer.matches(terminal).count(),1);
+        // The existing disclosure guard withholds unfinished tokens until a
+        // safe boundary or terminal. Deliberately expose only a complete
+        // prefix before release and keep a distinct unfinished suffix.
+        let raw_answer="    answer=\"NO_HANDOFF\"";
+        assert_eq!(peer.matches(raw_answer).count(),1);
+        let held=peer.replace(raw_answer,"    answer=\"NO_HANDOFF HELD_SUFFIX\"").replace(terminal,r#"from pathlib import Path
+import time
+gate=Path(__file__).with_name("release-live-tail")
+deadline=time.monotonic()+8
+while not gate.is_file():
+    assert time.monotonic()<deadline, "fixture release deadline"
+    time.sleep(0.005)
+reply(r,dict(stopReason="end_turn"))"#);
+        let profile=executable_fixture(tmp.path(),held.as_bytes());
+        let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();registry.insert(profile)?;registry.save(&registry_path)?;
+        let profile=AgentRegistry::load(&registry_path)?.profiles.remove(0);
+        let mut runner=project_runner(&project);
+        let id=runner.store_mut()?.add_task(spec("Live tail","Controlled held response",vec![]))?;
+        let gate=tmp.path().join("release-live-tail");
+        let mut prior:Option<LiveTaskTurn>=None;
+        for attempt in 0..2{
+            if attempt==1{
+                std::fs::remove_file(&gate)?;
+                let revision=task(&runner,&id).revision;
+                runner.store_mut()?.retry(&id,revision,"Explicit owner-reviewed fixture retry")?;
+            }
+            let review=runner.review(&id,profile.review()?)?.with_saved_executor(project.clone(),registry_path.clone())?;
+            let review=runner.review_pending_handoffs(review)?;
+            let run=runner.approve(review,true)?;
+            let deadline=Instant::now()+Duration::from_secs(6);
+            let tail=loop{
+                runner.poll()?;
+                if let Some(t)=runner.live_task_tail(&id,&run).filter(|t|t.text=="NO_HANDOFF "){break t;}
+                ensure!(Instant::now()<deadline,"Fixture held live tail not observed");
+                thread::sleep(Duration::from_millis(5));
+            };
+            let identity=tail.identity;
+            let status=runner.state().sessions.status(&run).context("Held physical ACP session missing")?;
+            assert_eq!(status.local_id,run);assert_eq!(status.session_epoch,identity.session_epoch);
+            assert_eq!(status.active_turn,Some(identity.turn));assert_eq!(identity.turn,1);
+            assert_eq!(identity.attempt_id,run);
+            assert_eq!(identity.scope.project_id.as_deref(),Some(snapshot.id.as_str()));
+            assert_eq!(identity.scope.project_revision,Some(snapshot.generation));
+            assert_eq!(identity.scope.task_id.as_deref(),Some(id.as_str()));
+            assert_eq!(identity.scope.task_attempt_id.as_deref(),Some(run.as_str()));
+            assert!(runner.live_task_tail("unrelated",&run).is_none()&&runner.live_task_tail(&id,"unrelated").is_none());
+            let transcripts=TurnTranscriptStore::device_existing()?.context("Exact live archive missing")?;
+            let start=transcripts.read(&identity.session_epoch,identity.turn)?;
+            assert_eq!(start.summary().scope,identity.scope);
+            assert_eq!(start.summary().local_id,run);
+            assert!(start.terminal.is_none());
+            if let Some(old)=&prior{
+                assert_ne!(old.attempt_id,identity.attempt_id);assert_ne!(old.session_epoch,identity.session_epoch);
+                let archived=transcripts.read(&old.session_epoch,old.turn)?;
+                assert!(archived.terminal.is_some());assert_eq!(archived.summary().scope,old.scope);
+            }
+            std::fs::write(&gate,b"release")?;
+            poll_until(&mut runner,|r|r.active_count()==0);
+            let done=task(&runner,&id);assert_eq!(done.status,TaskStatus::Succeeded);assert_eq!(done.last_output.as_deref(),Some("NO_HANDOFF HELD_SUFFIX"));
+            assert!(runner.live_task_tail(&id,&run).is_none());
+            let finished=transcripts.read(&identity.session_epoch,identity.turn)?;
+            assert_eq!(finished.summary().scope,identity.scope);assert_eq!(finished.summary().local_id,run);
+            assert_eq!(finished.terminal.as_ref().map(|t|t.assistant_text.as_str()),Some("NO_HANDOFF HELD_SUFFIX"));
+            prior=Some(identity);
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
