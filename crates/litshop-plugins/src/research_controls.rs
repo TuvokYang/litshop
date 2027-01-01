@@ -28,7 +28,7 @@ fn output_id(id:&str)->bool{
     matches!(normalized(id).as_str(),"maxoutput"|"maxoutputtokens"|"outputtokenlimit"|"outputlimit")
 }
 fn output_category(category:Option<&str>)->bool{
-    matches!(category,Some("max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit"))
+    matches!(category,Some("max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit"|"output_limit"|"_output_limit"))
 }
 pub(crate) fn capacity_control(category:Option<&str>,id:&str)->Option<ModelCapacityControl>{
     let context_category=matches!(category,None|Some("model_config"|"context_size"|"_context_size"|"context_window"|"_context_window"));
@@ -77,7 +77,9 @@ pub(crate) fn raw_option_allowed(row:&Value)->bool {
     if !descriptor_allowed(category,id,label,description){return false;}
     // Output capacity is an exact advertised selection, never a Boolean
     // toggle or inferred arbitrary numeric input from a catalog value.
-    if (output_category(category)||output_id(id))&&row["type"].as_str()!=Some("select"){return false;}
+    if output_category(category)||output_id(id){
+        if capacity_control(category,id)!=Some(ModelCapacityControl::MaxOutput)||row["type"].as_str()!=Some("select"){return false;}
+    }
     match row["type"].as_str(){
         Some("select")=>row["currentValue"].as_str().is_some_and(|s|!forbidden_descriptor(s))&&select_values_allowed(&row["options"]),
         Some("boolean")=>row["currentValue"].is_boolean()&&row.get("options").is_none(),
