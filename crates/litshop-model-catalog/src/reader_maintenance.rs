@@ -393,7 +393,12 @@ impl ConfigWarning{
         let notice=match self.current{
             None=>ConfigNotice::Initial,
             Some(previous) if previous==stamp=>return Ok(if self.pending.is_some(){ConfigNotice::CacheRiskPending}else{ConfigNotice::Unchanged}),
-            Some(previous) if previous.actor==stamp.actor&&stamp.revision>previous.revision=>ConfigNotice::CacheRiskPending,
+            Some(previous) if previous.actor==stamp.actor&&stamp.revision>previous.revision=>{
+                // A revision-only notification (label/options list, same
+                // accepted values) is not a cache-risk change. Keep a real
+                // unshown warning pending and retarget it to the live stamp.
+                if previous.fingerprint==stamp.fingerprint&&self.pending.is_none(){ConfigNotice::Unchanged}else{ConfigNotice::CacheRiskPending}
+            },
             Some(previous) if previous.actor!=stamp.actor&&reviewed_actor_rotation&&!self.retired.contains(&stamp.actor)=>{
                 if self.retired.len()>=128{return Err(ConfigNoticeError::ActorHistoryLimit)}
                 self.retired.push(previous.actor);
@@ -579,11 +584,21 @@ mod tests{
         let c=ConfigStamp{actor:[2;16],revision:1,fingerprint:[3;32]};
         let mut w=ConfigWarning::default();
         assert_eq!(w.accepted(a,false),Ok(ConfigNotice::Initial));assert!(w.pending_notice().is_none());
+        let revision_only=ConfigStamp{revision:2,..a};
+        assert_eq!(w.accepted(revision_only,false),Ok(ConfigNotice::Unchanged));assert!(w.pending_notice().is_none());
+        let b=ConfigStamp{revision:3,..b};
         assert_eq!(w.accepted(b,false),Ok(ConfigNotice::CacheRiskPending));assert_eq!(w.pending_notice(),Some(b));
         assert_eq!(w.mark_shown(a),Err(ConfigNoticeError::StaleNotice));
         assert_eq!(w.accepted(b,false),Ok(ConfigNotice::CacheRiskPending));
-        assert_eq!(w.mark_shown(b),Ok(()));assert_eq!(w.accepted(b,false),Ok(ConfigNotice::Unchanged));
+        // A same-value notification while the real warning is pending
+        // transfers the notice to the exact current revision.
+        let b_new=ConfigStamp{revision:4,..b};
+        assert_eq!(w.accepted(b_new,false),Ok(ConfigNotice::CacheRiskPending));
         assert_eq!(w.mark_shown(b),Err(ConfigNoticeError::StaleNotice));
+        assert_eq!(w.mark_shown(b_new),Ok(()));assert_eq!(w.accepted(b_new,false),Ok(ConfigNotice::Unchanged));
+        let b_shown=ConfigStamp{revision:5,..b_new};
+        assert_eq!(w.accepted(b_shown,false),Ok(ConfigNotice::Unchanged));assert!(w.pending_notice().is_none());
+        assert_eq!(w.mark_shown(b_new),Err(ConfigNoticeError::StaleNotice));
         assert_eq!(w.accepted(a,false),Err(ConfigNoticeError::StaleOrUnreviewedActor));
         assert_eq!(w.accepted(c,false),Err(ConfigNoticeError::StaleOrUnreviewedActor));
         assert_eq!(w.accepted(c,true),Ok(ConfigNotice::CacheRiskPending));
