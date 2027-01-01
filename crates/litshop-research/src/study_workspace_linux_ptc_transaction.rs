@@ -297,6 +297,62 @@ impl HeldOuterArchive{
     }
 }
 
+/// Validated portable bytes only; actual creation also requires the
+/// archive module's private new-stage token. No ordinary filesystem API.
+pub(crate) struct PortableRestoreMembers{
+    pub tool:String,pub entry:String,pub manifest:Vec<u8>,pub source:Vec<u8>,
+}
+pub(crate) fn restore_outer_into_new_stage(stage:&crate::research_archive::OuterRestoreStage<'_>,packages:&[PortableRestoreMembers],current:&dyn Fn()->bool)->Result<()>{
+    ensure!(current()&&!packages.is_empty()&&packages.len()<=crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES,"Outer tools restore unavailable");
+    let root_path=stage.root();let library_path=stage.library();let parent_path=stage.parent();
+    ensure!(root_path.parent()==Some(parent_path)&&root_path.file_name().and_then(|n|n.to_str())==Some(stage.project_id()),"Invalid private outer restore stage");
+    let parent=absolute_dir(parent_path)?;private_dir(&parent)?;
+    let root=dir_at(&parent,stage.project_id())?;private_dir(&root)?;local_fs(&root)?;
+    let library=absolute_dir(library_path)?;let mounts=verify_volume_separation(&root,&library,library_path)?;
+    let verify=||->Result<()>{
+        ensure!(current(),"Outer tools restore cancelled");
+        let p=absolute_dir(parent_path)?;let r=dir_at(&p,stage.project_id())?;let l=absolute_dir(library_path)?;
+        ensure!(id(&private_dir(&p)?)==id(&private_dir(&parent)?)&&id(&private_dir(&r)?)==id(&private_dir(&root)?)
+            &&id(&l.metadata()?)==id(&library.metadata()?)&&verify_volume_separation(&r,&l,library_path)?==mounts,"Outer restore stage changed");
+        Ok(())
+    };
+    verify()?;
+    // Preflight the complete canonical name list before *any* member write.
+    let mut last:Option<&str>=None;
+    for package in packages{
+        ensure!(litshop_plugins::ptc_wire::is_name(&package.tool)&&last.is_none_or(|name|name<package.tool.as_str())
+            &&matches!(package.entry.as_str(),"index.ts"|"main.py")
+            &&!package.manifest.is_empty()&&package.manifest.len()<=16384
+            &&!package.source.is_empty()&&package.source.len()<=65536,"Invalid outer restore members");
+        last=Some(&package.tool);
+    }
+    // This is only the fresh private root already created by the ordinary
+    // research restore transaction. No collision is accepted or overwritten.
+    mkdir(&root,".agents")?;
+    let agents=dir_at(&root,".agents")?;private_dir(&agents)?;root.sync_all()?;verify()?;
+    mkdir(&agents,"tools")?;
+    let tools=dir_at(&agents,"tools")?;private_dir(&tools)?;agents.sync_all()?;
+    for package in packages{
+        verify()?;
+        ensure!(id(&private_dir(&dir_at(&root,".agents")?)?)==id(&private_dir(&agents)?)
+            &&id(&private_dir(&dir_at(&agents,"tools")?)?)==id(&private_dir(&tools)?),"Outer restore parent changed");
+        mkdir(&tools,&package.tool)?;
+        let folder=dir_at(&tools,&package.tool)?;private_dir(&folder)?;
+        for (name,bytes) in [("manifest.json",package.manifest.as_slice()),(package.entry.as_str(),package.source.as_slice())]{
+            verify()?;let mut file=new_file(&folder,name)?;file.write_all(bytes)?;file.sync_all()?;
+            let (observed,_)=archive_member(&folder,name,bytes.len())?;
+            ensure!(observed==bytes,"Outer restore member changed");
+        }
+        folder.sync_all()?;tools.sync_all()?;
+    }
+    agents.sync_all()?;root.sync_all()?;parent.sync_all()?;verify()?;
+    // Reuse exact private capture including complete names, ordinary member
+    // identities, no hidden logs/journals/stages and parent/root checks.
+    let captured=HeldOuterArchive::capture(root_path,library_path,current)?;
+    ensure!(captured.packages().len()==packages.len()&&captured.packages().iter().zip(packages).all(|(a,b)|
+        a.tool==b.tool&&a.entry==b.entry&&a.manifest==b.manifest&&a.source==b.source),"Outer restore inventory changed");
+    captured.revalidate(current)?;verify()?;Ok(())
+}
 #[cfg(test)]
 mod tests{
     use super::*;
