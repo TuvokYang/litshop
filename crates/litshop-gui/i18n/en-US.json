@@ -1,4 +1,92 @@
 {
+  "quick-assistant.material-filter": {"compact":"Filter current list","full":"Filter current list"},
+  "quick-assistant.material-picker": {"compact":"Select literature","full":"Select literature"},
+  "quick-assistant.material-picker-scope": {"compact":"Only loaded literature or search results. Use the library to find more.","full":"Only loaded literature or search results. Use the library to find more."},
+  "quick-assistant.material-no-matches": {"compact":"No matching loaded literature","full":"No matching loaded literature"},
+  "quick-assistant.material-mention": {"compact":"Select literature (bibliography only)","full":"Select literature (bibliography only)"},
+  "quick-assistant.material-select-excerpt": {"compact":"Select a passage in the UTF-8 original-source view or saved ordinary text, then add it. No file upload.","full":"Select a passage in the UTF-8 original-source view or saved ordinary text, then add it. No file upload."},
+  "quick-assistant.material-remove": {"compact":"Remove material","full":"Remove material"},
+  "quick-assistant.material-review": {"compact":"Review selected material","full":"Review selected material"},
+  "quick-assistant.material-review-limit": {"compact":"Only the question and selected bibliography/excerpts below are sent. No full-file upload or file/execution permission.","full":"Only the question and selected bibliography/excerpts below are sent. No full-file upload or file/execution permission."},
+  "quick-assistant.material-cancel": {"compact":"Cancel","full":"Cancel"},
+  "quick-assistant.material-approve": {"compact":"Send reviewed material","full":"Send reviewed material"},
+  "quick-assistant.material-question-rejected": {"compact":"The question or selected material exceeds the allowed sending limits. Edit the question and try again.","full":"The question or selected material exceeds the allowed sending limits. Edit the question and try again."},
+  "quick-assistant.material-changed": {"compact":"The material or current session changed. No send was confirmed. Review and select again.","full":"The material or current session changed. No send was confirmed. Review and select again."},
+  "reader.annotation.clear-saved": {
+    "compact": "Clear annotations",
+    "full": "Clear saved annotations for this PDF version"
+  },
+  "reader.annotation.clear-busy": {
+    "compact": "Annotation operation busy",
+    "full": "Finish the annotation draft or current annotation operation before clearing."
+  },
+  "reader.annotation.clear-changed": {
+    "compact": "PDF changed",
+    "full": "The PDF source or annotation review changed. Reopen and review again."
+  },
+  "reader.annotation.clear-empty": {
+    "compact": "No saved annotations",
+    "full": "This PDF version has no saved annotations."
+  },
+  "reader.annotation.clear-review": {
+    "compact": "Review clear",
+    "full": "Remove all {count} saved annotations for {source}, including those hidden by filters? This preserves the original PDF, embedded PDF annotations, other attachments and versions, and historical records."
+  },
+  "reader.annotation.clear-result": {
+    "compact": "Annotations cleared",
+    "full": "Removed {count} saved annotations from the current PDF version."
+  },
+  "reader.annotation.clear-index-warning": {
+    "compact": "Index pending",
+    "full": "Saved annotations were cleared. The derived search index needs rebuilding. Reopen the library before another annotation edit."
+  },
+  "library.collection.add": {
+    "compact": "Add collection",
+    "full": "Add collection"
+  },
+  "library.collection.add-stale": {
+    "compact": "Collection changed",
+    "full": "The library or parent collection changed. Open the add menu again."
+  },
+  "library.collection.parent": {
+    "compact": "Parent",
+    "full": "Parent collection: {parent}"
+  },
+  "library.collection.root": {
+    "compact": "Top level",
+    "full": "Top-level collection"
+  },
+  "library.collection.cancel": {
+    "compact": "Cancel",
+    "full": "Cancel"
+  },
+  "library.panel.items": {
+    "compact": "Items",
+    "full": "Current literature items"
+  },
+  "reader.inspector.info": {"compact":"Info","full":"Info"},
+  "reader.inspector.abstract": {"compact":"Abstract","full":"Abstract"},
+  "reader.inspector.activity": {"compact":"Reading activity","full":"Reading activity"},
+  "reader.inspector.ai-summary": {"compact":"AI summary","full":"AI summary"},
+  "reader.inspector.assistant": {"compact":"Assistant","full":"Assistant"},
+  "reader.inspector.no-ai-summary": {"compact":"No saved AI summary","full":"No saved AI summary"},
+  "quick-assistant.review-configuration": {"compact":"Configuration","full":"Configuration"},
+  "quick-assistant.review-program": {"compact":"Program","full":"Program"},
+  "quick-assistant.review-full-program": {"compact":"Local program path","full":"Local program path"},
+  "quick-assistant.review-digest": {"compact":"SHA-256 digest","full":"SHA-256 digest"},
+  "quick-assistant.review-arguments": {"compact":"Arguments","full":"Arguments"},
+  "quick-assistant.review-auxiliary": {"compact":"Auxiliary files and digests","full":"Auxiliary files and digests"},
+  "quick-assistant.review-environment": {"compact":"Environment names (not values)","full":"Environment names (not values)"},
+  "quick-assistant.review-choices": {"compact":"Saved model options","full":"Saved model options"},
+  "quick-assistant.review-route": {"compact":"Provider route","full":"Provider route"},
+  "quick-assistant.review-auth": {"compact":"Persistent program authentication","full":"Persistent program authentication"},
+  "quick-assistant.review-yes": {"compact":"Yes","full":"Yes"},
+  "quick-assistant.review-no": {"compact":"No","full":"No"},
+  "quick-assistant.review-show-details": {"compact":"Review launch details","full":"Review launch details"},
+  "quick-assistant.review-hide-details": {"compact":"Hide details","full":"Hide details"},
+  "quick-assistant.review-none": {"compact":"None","full":"None"},
+  "quick-assistant.review-empty": {"compact":"(empty value)","full":"(empty value)"},
+  "quick-assistant.launch-not-admitted": {"compact":"Local configuration review did not pass. No provider connection was started. Check the configuration and start a new conversation.","full":"Local configuration review did not pass. No provider connection was started. Check the configuration and start a new conversation."},
   "agent.cancelled-before-dispatch": {"compact": "Cancelled before dispatch", "full": "Cancelled before dispatch"},
   "agent.subagent.profile": {"compact": "Local Agent configuration", "full": "Local Agent configuration"},
   "agent.subagent.program": {"compact": "Executable", "full": "Executable"},
@@ -229,6 +317,18 @@
   "pdf.external.preparing": {
     "compact": "Prepare",
     "full": "Preparing verified read-only copy"
+  },
+  "reader.annotation.saving": {
+    "compact": "Saving",
+    "full": "Saving annotation in the background…"
+  },
+  "reader.annotation.reopen-required": {
+    "compact": "Reopen",
+    "full": "The annotation save needs reconciliation. Reopen the PDF or library and check existing annotations before submitting again."
+  },
+  "reader.annotation.saved-index-warning": {
+    "compact": "Saved",
+    "full": "The PDF annotation was saved; index update did not finish. Reopen the library to repair the index."
   },
   "reader.annotation.stale": {
     "compact": "Stale",
@@ -1889,6 +1989,10 @@
     "compact": "Library",
     "full": "Open my literature library"
   },
+  "library-reference-load": {
+    "compact": "Load",
+    "full": "Load references"
+  },
   "desktop-load-more": {
     "compact": "More",
     "full": "Show more items"
@@ -2885,6 +2989,8 @@
     "compact": "Info",
     "full": "Verified installation SHA256 {digest}"
   },
+  "reader.html-stream.layout": {"compact": "Large HTML: verified static content, paged reading; scripts and legacy index anchors unavailable.", "full": "Large HTML: verified static content, paged reading; scripts and legacy index anchors unavailable."},
+  "reader.html-stream.page": {"compact": "Page {page} / {pages}", "full": "Page {page} / {pages}"},
   "dynamic.publication.chapter-block": {
     "compact": "Info",
     "full": "Chapter {chapter}/{chapters} · Blocks {start}–{end} / {total}"
@@ -3380,6 +3486,10 @@
   "footer.items": {
     "compact": "Items",
     "full": "items"
+  },
+  "footer.open-literature": {
+    "compact": "Open",
+    "full": "Open literature: {count}"
   },
   "footer.library": {
     "compact": "Library",
@@ -4332,8 +4442,8 @@
     "full": "Save selection snapshot as structured note"
   },
   "reader-clear": {
-    "compact": "Clear",
-    "full": "Clear selection or draft"
+    "compact": "Clear draft",
+    "full": "Clear temporary selection or draft without removing saved annotations"
   },
   "reader-close": {
     "compact": "Back",
@@ -4768,8 +4878,8 @@
     "full": "Next page with matching annotations"
   },
   "reader-ann-clear": {
-    "compact": "Clear",
-    "full": "Clear annotation search"
+    "compact": "Clear search",
+    "full": "Clear annotation search without removing saved annotations"
   },
   "reader-ann-page-only": {
     "compact": "Page",
@@ -7024,6 +7134,31 @@
     "compact": "Provider",
     "full": "Provider"
   },
+  "agent.model.reference-overnight": {"compact":"Overnight","full":"Overnight"},
+  "agent.model.reference-offers": {"compact": "Service tariffs", "full": "Service tariffs"},
+  "agent.model.reference-only": {"compact": "Catalog reference; not current ACP", "full": "Catalog reference; not current ACP"},
+  "agent.model.reference-ambiguous": {"compact": "Ambiguous model identity; no tariff selected", "full": "Ambiguous model identity; no tariff selected"},
+  "agent.model.reference-vendor": {"compact": "Model vendor", "full": "Model vendor"},
+  "agent.model.reference-model": {"compact": "Catalog model", "full": "Catalog model"},
+  "agent.model.reference-missing": {"compact": "No exact matching service tariff", "full": "No exact matching service tariff"},
+  "agent.model.reference-provider": {"compact": "Service provider", "full": "Service provider"},
+  "agent.model.reference-endpoint": {"compact": "Public service URL", "full": "Public service URL"},
+  "agent.model.reference-price": {"compact": "Price reference", "full": "Price reference"},
+  "agent.model.reference-input": {"compact": "Input tariff", "full": "Input tariff"},
+  "agent.model.reference-output": {"compact": "Output tariff", "full": "Output tariff"},
+  "agent.model.reference-cache-read": {"compact": "Cache read tariff", "full": "Cache read tariff"},
+  "agent.model.reference-cache-write": {"compact": "Cache write tariff", "full": "Cache write tariff"},
+  "agent.model.reference-price-unknown": {"compact": "Tariff unavailable", "full": "Tariff unavailable"},
+  "agent.model.reference-price-partial": {"compact": "Partial tariff list; not a billing quote", "full": "Partial tariff list; not a billing quote"},
+  "agent.model.reference-truncated": {"compact": "Catalog reference display is capped", "full": "Catalog reference display is capped"},
+  "agent.model.reference-fresh": {"compact": "Fresh input", "full": "Fresh input"},
+  "agent.model.reference-inclusive": {"compact": "Inclusive input", "full": "Inclusive input"},
+  "agent.model.reference-timezone-unknown": {"compact": "Timezone unknown", "full": "Timezone unknown"},
+  "agent.model.reference-default-output": {"compact": "Default output", "full": "Ordinary max output (catalog reference)"},
+  "agent.model.reference-long-decode": {"compact": "Long-decode ceiling (ref)", "full": "Long-decode conditional ceiling (catalog reference)"},
+  "agent.model.reference-shared-budget": {"compact": "Shared budget (ref)", "full": "Shared context budget (catalog reference)"},
+  "agent.model.reference-long-decode-shared-note": {"compact": "Shared budget; ACP unverified", "full": "Input and generation, including reasoning use, share this budget. Not an independent output allowance; ACP long-decode support unverified."},
+  "agent.model.reference-long-decode-note": {"compact": "Conditional ceiling; ACP unverified", "full": "Conditional upper bound only; ACP long-decode support unverified."},
   "agent.model.overview": {"compact": "Model overview", "full": "Model overview"},
   "agent.model.source-acp": {"compact": "ACP", "full": "Reported by ACP"},
   "agent.model.source-reference": {"compact": "Reference", "full": "Model catalogue reference"},
@@ -7132,6 +7267,11 @@
     "compact": "Settings",
     "full": "Agent settings"
   },
+  "agent.live.context-tier": {"compact":"Context","full":"Context tier"},
+  "agent.live.output-tier": {"compact":"Output","full":"Max output tier"},
+  "agent.live.input-capabilities": {"compact":"Inputs","full":"Available inputs"},
+  "agent.live.context-window-choice": {"compact":"Context","full":"Context window"},
+  "agent.live.max-output-choice": {"compact":"Output","full":"Max output"},
   "agent.live.context": {
     "compact": "Context",
     "full": "Context tokens used and capacity"
@@ -7172,6 +7312,8 @@
     "compact": "Quota",
     "full": "Quota reported by Agent"
   },
+  "agent.live.cache-reuse-warning-label": {"compact":"Cache","full":"Cache may not be reused"},
+  "agent.live.cache-reuse-warning": {"compact":"Cache","full":"Model or settings changed. The provider may not reuse its prior prompt cache. Sending is still available; this advisory clears after the next turn actually begins."},
   "agent.live.unreported": {
     "compact": "Unknown",
     "full": "Not provided"
@@ -7378,7 +7520,7 @@
   },
   "agent.disconnect": {
     "compact": "Disconnect",
-    "full": "Disconnect this Agent"
+    "full": "Disconnect"
   },
   "agent.limit": {
     "compact": "Limit",
@@ -8140,6 +8282,22 @@
     "compact": "Unverified",
     "full": "Needs revalidation"
   },
+  "agent.settings.acp-context-choice": {
+    "compact": "Context",
+    "full": "Actual ACP provider context selection"
+  },
+  "agent.settings.acp-output-choice": {
+    "compact": "Output",
+    "full": "Actual ACP provider maximum output selection"
+  },
+  "agent.settings.acp-choice-unavailable": {
+    "compact": "Unavailable",
+    "full": "The current ACP provider did not advertise a supported editable choice."
+  },
+  "agent.settings.acp-capacity-note": {
+    "compact": "Tiers",
+    "full": "Only actual current ACP advertised choices can be selected. These choices are distinct from reported model capacity, catalog references and the Litshop host budget."
+  },
   "agent.settings.options-none": {
     "compact": "None",
     "full": "Agent returned no supported session options"
@@ -8181,6 +8339,9 @@
     "compact": "Access",
     "full": "Research access ceiling"
   },
+  "agent.transport.observed-native": {"compact": "Native tools", "full": "Native tool extension observed"},
+  "agent.transport.observed-xml": {"compact": "XML compatibility", "full": "Native tool extension not advertised; XML compatibility not yet verified"},
+  "agent.transport.review-mismatch": {"compact": "Transport changed", "full": "Choose the reviewed transport for this profile or test the connection again"},
   "agent.settings.transport": {
     "compact": "Transport",
     "full": "Tool transport"
@@ -8573,6 +8734,22 @@
     "compact": "Failed",
     "full": "Agent verification failed"
   },
+  "agent.catalog.managed-integrity": {
+    "compact": "Managed issue",
+    "full": "Managed installation integrity check failed."
+  },
+  "agent.catalog.managed-integrity-local": {
+    "compact": "Managed issue",
+    "full": "Managed installation integrity check failed. An independent local program was found."
+  },
+  "agent.catalog.managed-unsupported": {
+    "compact": "Managed issue",
+    "full": "Managed installation launch configuration is unsupported."
+  },
+  "agent.catalog.managed-unsupported-local": {
+    "compact": "Managed issue",
+    "full": "Managed launch configuration is unsupported. An independent local program was found."
+  },
   "agent.catalog.review": {
     "compact": "Review",
     "full": "Review exact executable and verify ACP"
@@ -8946,6 +9123,12 @@
   "study.archive.review-first": {"compact": "Review", "full": "Review the selected archive first"},
   "study.archive.exported": {"compact": "Done", "full": "Research archive exported"},
   "study.archive.imported": {"compact": "Done", "full": "Research archive imported"},
+  "study.archive.restore-warnings": {"compact":"Review","full":"Restoration complete; {count} items need review"},
+  "study.archive.warnings-unavailable": {"compact":"Review","full":"Research restored; supplementary results could not be verified. Do not import again."},
+  "study.archive.role-review": {"compact":"Review roles","full":"Review local Agents in research role settings. Historical tasks and graph configurations do not regain authorization automatically."},
+  "study.archive.roles-unavailable": {"compact":"Rebind","full":"{count} roles have no eligible local configuration. Rebind them."},
+  "study.archive.role-status-unavailable": {"compact":"Review roles","full":"Local role status could not be verified. Check the research role settings; historical authorization is not restored automatically."},
+  "study.archive.more-warnings": {"compact":"More","full":"{count} additional items need review."},
   "study.archive.collection-conflicts": {"compact": "Conflict", "full": "Research imported; {count} collection conflicts need review"},
   "study.archive.references": {"compact": "References", "full": "Linked literature"},
   "study.archive.no-overwrite": {"compact": "Conflict", "full": "Confirm import. Existing projects and literature will not be overwritten."},
@@ -9251,6 +9434,8 @@
     "compact": "Pending",
     "full": "Imported {imported}, skipped {skipped}. Indexing incomplete: {warnings} warnings. Report: {path}"
   },
+  "package.dialog.zotero-report-unverified": {"compact":"Report unverified","full":"Import complete: {imported} added, {skipped} skipped. The conversion report could not be verified as saved; imported literature is retained. Do not import again."},
+  "package.dialog.zotero-index-report-unverified": {"compact":"Review","full":"Import complete; indexing deferred: {warnings} warnings. {imported} added, {skipped} skipped. The conversion report could not be verified as saved. Do not import again."},
   "package.dialog.zotero-finished": {
     "compact": "Complete",
     "full": "Imported {imported}, skipped {skipped}. Report: {path}"
@@ -10500,6 +10685,10 @@
     "compact": "Unsaved",
     "full": "A research conversation could not be saved. Close without these unsaved changes?"
   },
+  "agent.chat.quick-origin": {
+    "compact": "Assistant chat",
+    "full": "Read-only conversation archived from the quick assistant"
+  },
   "agent.chat.file-readonly": {
     "compact": "File",
     "full": "File a read-only copy under the selected research project"
@@ -10629,8 +10818,8 @@
     "full": "Selected annotation count"
   },
   "reader.annotation-note.clear": {
-    "compact": "Clear",
-    "full": "Clear selected annotations"
+    "compact": "Deselect",
+    "full": "Deselect annotation multiselection without removing saved annotations"
   },
   "reader.annotation-note.select": {
     "compact": "Select",
@@ -10971,6 +11160,7 @@
   "result.workspace": {"compact": "Workspace", "full": "Workspace"},
   "result.workspace-id": {"compact": "ID", "full": "Workspace ID"},
   "result.project": {"compact": "Study", "full": "Study ID"},
+  "result.resident-service": {"compact": "Resident verifier: retained service state, not a completed deliverable or scientific validation.", "full": "Resident verifier: retained service state, not a completed deliverable or scientific validation."},
   "result.tasks": {"compact": "Tasks", "full": "Tasks"},
   "result.parent": {"compact": "Up", "full": "Parent directory"},
   "result.first": {"compact": "First", "full": "First page"},
@@ -11090,6 +11280,136 @@
   "workspace.sync.state.retaining": {"compact": "Retaining", "full": "Final verification and retention"},
   "workspace.sync.state.retained": {"compact": "Retained", "full": "Fresh candidate retained, not bound"},
   "study.task.owner-input": {"compact": "Input", "full": "Retain input (undelivered)"},
+  "study.handoff.incoming": {"compact": "Incoming handoff", "full": "Incoming handoff"},
+  "study.handoff.outgoing": {"compact": "Outgoing handoff", "full": "Outgoing handoff"},
+  "study.handoff.pending": {"compact": "Pending", "full": "Pending"},
+  "study.handoff.sending": {"compact": "Submitting", "full": "Submitting"},
+  "study.handoff.admitted": {"compact": "API admitted", "full": "API admitted"},
+  "study.handoff.received": {"compact": "Received", "full": "Received"},
+  "study.handoff.uncertain": {"compact": "Delivery uncertain", "full": "Delivery uncertain"},
+  "study.handoff.failed": {"compact": "Delivery failed", "full": "Delivery failed"},
+  "study.handoff.historical": {"compact": "Original historical session cannot be opened directly", "full": "Original historical session cannot be opened directly"},
+  "study.handoff.first": {"compact": "First page", "full": "First page"},
+  "study.native.connect": {"compact": "Connect agent", "full": "Connect agent"},
+  "study.native.launch-limits": {"compact": "Disposable workspace. No workspace, literature write or external tool grants.", "full": "Disposable workspace. No workspace, literature write or external tool grants."},
+  "study.native.main-scope": {"compact": "Coordination, checklist, delegation and result proposals.", "full": "Coordination, checklist, delegation and result proposals."},
+  "study.native.manual-scope": {"compact": "Manual conversation is saved to this historical task; the original task is not automatically resumed.", "full": "Manual conversation is saved to this historical task; the original task is not automatically resumed."},
+  "study.native.choose-coordinator": {"compact": "Select a Coordinator in research role settings.", "full": "Select a Coordinator in research role settings."},
+  "study.native.reclaim": {"compact": "Request reassignment", "full": "Request reassignment"},
+  "study.native.reclaim-reason": {"compact": "The owner requested reassignment in the historical task conversation.", "full": "The owner requested reassignment in the historical task conversation."},
+  "study.native.recorded-input": {"compact": "Recorded input", "full": "Recorded input"},
+  "study.native.history-continuation": {"compact": "Message continues across pages", "full": "Message continues across pages"},
+  "study.native.history-first": {"compact": "First", "full": "First"},
+  "study.native.history-previous": {"compact": "Previous", "full": "Previous"},
+  "study.native.history-next": {"compact": "Next", "full": "Next"},
+  "study.native.history-recent": {"compact": "Latest", "full": "Latest"},
+  "study.native.history-unavailable": {"compact": "Research conversation history is unavailable.", "full": "Research conversation history is unavailable."},
+  "study.native.history-missing": {"compact": "No archived conversation history found.", "full": "No archived conversation history found."},
+  "study.native.history-failed": {"compact": "Conversation archive failed. Inspect history before resending.", "full": "Conversation archive failed. Inspect history before resending."},
+  "study.native.sent-not-archived": {"compact": "Message admitted, but history could not be saved. Do not resend.", "full": "Message admitted, but history could not be saved. Do not resend."},
+  "study.native.login-required": {"compact": "This agent requires sign-in. Sign in through the agent before connecting.", "full": "This agent requires sign-in. Sign in through the agent before connecting."},
+  "study.native.connecting": {"compact": "Connecting", "full": "Connecting"},
+  "study.native.closing": {"compact": "Closing", "full": "Closing"},
+  "study.native.other-manual-active": {"compact": "Another historical task session is still open", "full": "Another historical task session is still open"},
+  "study.graph.active": {"compact": "Scope active", "full": "Scope active"},
+  "study.graph.applied": {"compact": "Graph and explicitly selected pins saved", "full": "Graph and explicitly selected pins saved"},
+  "study.graph.apply": {"compact": "Apply", "full": "Apply"},
+  "study.graph.authorize": {"compact": "Authorize", "full": "Authorize"},
+  "study.graph.authorized": {"compact": "Graph configuration scope authorized", "full": "Graph configuration scope authorized"},
+  "study.graph.awaiting-pins": {"compact": "Graph version saved; pins incomplete. Review explicit pins separately; do not reapply the proposal.", "full": "Graph version saved; pins incomplete. Review explicit pins separately; do not reapply the proposal."},
+  "study.graph.base-version": {"compact": "Base revision", "full": "Base revision"},
+  "study.graph.changes": {"compact": "Changes", "full": "Changes"},
+  "study.graph.contracts": {"compact": "Task contracts", "full": "Task contracts"},
+  "study.graph.declare-input": {"compact": "Declare input", "full": "Declare input"},
+  "study.graph.declare-output": {"compact": "Declare output", "full": "Declare output"},
+  "study.graph.digest": {"compact": "Configuration digest", "full": "Configuration digest"},
+  "study.graph.dismiss": {"compact": "Dismiss proposal", "full": "Dismiss proposal"},
+  "study.graph.dismissed": {"compact": "Proposal dismissed", "full": "Proposal dismissed"},
+  "study.graph.explicit-pins": {"compact": "Explicit task pins", "full": "Explicit task pins"},
+  "study.graph.inactive-history": {"compact": "Historical scope inactive; new owner review required.", "full": "Historical scope inactive; new owner review required."},
+  "study.graph.include": {"compact": "Include task", "full": "Include task"},
+  "study.graph.inspect": {"compact": "Inspect", "full": "Inspect"},
+  "study.graph.requires-role-rebind": {"compact":"Rebind required","full":"This historical version is read-only. Rebind roles and review a new graph revision before pinning."},
+  "study.graph.invalid-version": {"compact": "Version missing, belongs to an older generation, or cannot be verified.", "full": "Version missing, belongs to an older generation, or cannot be verified."},
+  "study.graph.latest-version": {"compact": "Latest saved revision", "full": "Latest saved revision"},
+  "study.graph.link": {"compact": "Link", "full": "Link"},
+  "study.graph.links": {"compact": "Links", "full": "Links"},
+  "study.graph.max-pins": {"compact": "Maximum pins per proposal", "full": "Maximum pins per proposal"},
+  "study.graph.missing-task": {"compact": "Original task unavailable", "full": "Original task unavailable"},
+  "study.graph.no-proposals": {"compact": "No pending proposals", "full": "No pending proposals"},
+  "study.graph.not-authorized": {"compact": "Graph control not authorized", "full": "Graph control not authorized"},
+  "study.graph.old-proposal": {"compact": "Older coordinator session or research generation; inspect or dismiss only.", "full": "Older coordinator session or research generation; inspect or dismiss only."},
+  "study.graph.pin-note": {"compact": "Enter an exact saved revision, select pending tasks, and review pins. The latest version is never selected automatically.", "full": "Enter an exact saved revision, select pending tasks, and review pins. The latest version is never selected automatically."},
+  "study.graph.pinned": {"compact": "Task versions pinned", "full": "Task versions pinned"},
+  "study.graph.pins": {"compact": "Pins", "full": "Pins"},
+  "study.graph.proposals": {"compact": "Proposals", "full": "Proposals"},
+  "study.graph.refresh-failed": {"compact": "Operation not retried; current state could not be read.", "full": "Operation not retried; current state could not be read."},
+  "study.graph.remove": {"compact": "Remove task", "full": "Remove task"},
+  "study.graph.remove-input": {"compact": "Remove input", "full": "Remove input"},
+  "study.graph.remove-output": {"compact": "Remove output", "full": "Remove output"},
+  "study.graph.remove-override": {"compact": "Remove role-template override", "full": "Remove role-template override"},
+  "study.graph.review": {"compact": "Review", "full": "Review"},
+  "study.graph.revoke": {"compact": "Revoke scope", "full": "Revoke scope"},
+  "study.graph.revoke-note": {"compact": "Future graph changes require owner review. Saved graph revisions and pins are preserved.", "full": "Future graph changes require owner review. Saved graph revisions and pins are preserved."},
+  "study.graph.revoked": {"compact": "Graph control scope revoked", "full": "Graph control scope revoked"},
+  "study.graph.role-template": {"compact": "Task role template", "full": "Task role template"},
+  "study.graph.scope": {"compact": "Scope", "full": "Scope"},
+  "study.graph.source-turn": {"compact": "Source turn", "full": "Source turn"},
+  "study.graph.scope-saved-status-unknown": {"compact": "Scope record saved; live status not verified. Inspect current state before changing the scope again.", "full": "Scope record saved; live status not verified. Inspect current state before changing the scope again."},
+  "study.graph.scope-note": {"compact": "Only the selected coordinator may change graph metadata of pending tasks in selected roles. No actual dependency change, execution, workspace access, or replacement of owner rules. Running attempts and saved history are unchanged.", "full": "Only the selected coordinator may change graph metadata of pending tasks in selected roles. No actual dependency change, execution, workspace access, or replacement of owner rules. Running attempts and saved history are unchanged."},
+  "study.graph.scope-revision": {"compact": "Scope revision", "full": "Scope revision"},
+  "study.graph.signal-failed": {"compact": "Verification failed", "full": "Verification failed"},
+  "study.graph.signal-inconclusive": {"compact": "Verification inconclusive", "full": "Verification inconclusive"},
+  "study.graph.signal-note": {"compact": "Evidence note", "full": "Evidence note"},
+  "study.graph.signal-plan": {"compact": "Experiment plan", "full": "Experiment plan"},
+  "study.graph.signal-result": {"compact": "Result", "full": "Result"},
+  "study.graph.signal-supported": {"compact": "Verification supported", "full": "Verification supported"},
+  "study.graph.signal-verification": {"compact": "Verification", "full": "Verification"},
+  "study.graph.stale": {"compact": "Research scope, graph revision or task state changed. Operation not confirmed; review again.", "full": "Research scope, graph revision or task state changed. Operation not confirmed; review again."},
+  "study.graph.task-revision": {"compact": "Task revision", "full": "Task revision"},
+  "study.graph.task-rules": {"compact": "Coordinator task rules", "full": "Coordinator task rules"},
+  "study.graph.title": {"compact": "Research graph control", "full": "Research graph control"},
+  "study.graph.topology": {"compact": "Ports and links", "full": "Ports and links"},
+  "study.graph.unavailable": {"compact": "Graph configuration or proposals unavailable.", "full": "Graph configuration or proposals unavailable."},
+  "study.graph.uncertain": {"compact": "Graph version saved; pin and journal terminal state unconfirmed. Inspect history; do not repeat.", "full": "Graph version saved; pin and journal terminal state unconfirmed. Inspect history; do not repeat."},
+  "study.graph.unlink": {"compact": "Unlink", "full": "Unlink"},
+  "study.graph.version": {"compact": "Revision", "full": "Revision"},
+  "study.native.group-title": {"compact": "Parallel child-task admission", "full": "Parallel child-task admission"},
+  "study.native.group-read": {"compact":"Read scope","full":"Read scope"},
+  "study.native.group-lifecycle-only": {"compact":"Lifecycle only","full":"Lifecycle only"},
+  "study.native.group-read-tools": {"compact":"Tools","full":"Tools"},
+  "study.native.group-read-literature": {"compact":"Linked literature","full":"Linked literature"},
+  "study.native.group-read-project": {"compact":"Research metadata","full":"Research metadata"},
+  "study.native.group-read-reference": {"compact":"Reference","full":"Reference"},
+  "study.native.group-read-role-count": {"compact":"Read roles","full":"Read roles"},
+  "study.native.group-read-search": {"compact":"Search","full":"Search linked literature"},
+  "study.native.group-read-more": {"compact":"More","full":"More literature"},
+  "study.native.group-no-attached": {"compact":"No linked literature","full":"No eligible linked literature."},
+  "study.native.group-read-pick": {"compact":"Select literature","full":"Select at least one linked literature item."},
+  "study.native.group-read-ref-generation": {"compact":"Link revision","full":"Link revision"},
+  "study.native.group-enabled": {"compact": "Parallel admission enabled", "full": "Parallel admission enabled"},
+  "study.native.group-role-count": {"compact": "Roles", "full": "Roles"},
+  "study.native.group-parallel": {"compact": "Parallel limit", "full": "Parallel limit"},
+  "study.native.group-scope": {"compact":"Only the current Coordinator may launch dependency-ready children with reviewed roles. Lifecycle-only by default; opt in to project metadata and linked-literature reads per role. No workspace, command, write or external connection grant. Stopping future admission leaves existing child grants intact; stop children individually. Relevant reads and results are refused when sources or authority change.","full":"Only the current Coordinator may launch dependency-ready children with reviewed roles. Lifecycle-only by default; opt in to project metadata and linked-literature reads per role. No workspace, command, write or external connection grant. Stopping future admission leaves existing child grants intact; stop children individually. Relevant reads and results are refused when sources or authority change."},
+  "study.native.group-trusted-process": {"compact": "Agent executables launch as reviewed trusted processes, not in an OS sandbox.", "full": "Agent executables launch as reviewed trusted processes, not in an OS sandbox."},
+  "study.native.group-auth-opt-in": {"compact": "Allow this profile’s authentication references and isolated sign-in home", "full": "Allow this profile’s authentication references and isolated sign-in home"},
+  "study.native.group-auth-allowed": {"compact": "Profile authentication allowed", "full": "Profile authentication allowed"},
+  "study.native.group-auth-denied": {"compact": "Profile authentication not authorized", "full": "Profile authentication not authorized"},
+  "study.native.group-auth-home": {"compact": "Isolated sign-in home", "full": "Isolated sign-in home"},
+  "study.native.group-argv": {"compact": "Launch arguments (sensitive values withheld)", "full": "Launch arguments (sensitive values withheld)"},
+  "study.native.group-args-unavailable": {"compact": "Arguments cannot be safely displayed", "full": "Arguments cannot be safely displayed"},
+  "study.native.group-no-roles": {"compact": "No eligible research roles. Configure the research roles first.", "full": "No eligible research roles. Configure the research roles first."},
+  "study.native.group-review": {"compact": "Review", "full": "Review"},
+  "study.native.group-approve": {"compact": "Authorize", "full": "Authorize"},
+  "study.native.group-revoke": {"compact":"Stop future launches","full":"Stop future automatic launches"},
+  "study.native.group-review-failed": {"compact": "Cannot review the current roles or launch. Check profile, authentication options and coordinator status.", "full": "Cannot review the current roles or launch. Check profile, authentication options and coordinator status."},
+  "study.native.group-review-expired": {"compact": "The admission scope changed or expired. Open a fresh review.", "full": "The admission scope changed or expired. Open a fresh review."},
+  "study.native.group-dispatch-unavailable": {"compact": "Child launch unavailable or scope changed; no automatic retry confirmed.", "full": "Child launch unavailable or scope changed; no automatic retry confirmed."},
+  "study.native.recovery-required": {"compact": "Workers reaped; reopen the research to recover its journal.", "full": "Workers reaped; reopen the research to recover its journal."},
+  "study.native.child-question": {"compact": "Child-task question", "full": "Child-task question"},
+  "study.native.todos-complete": {"compact": "All progress complete", "full": "All progress complete"},
+  "study.native.todos-ended": {"compact": "Progress ended", "full": "Progress ended"},
+  "study.native.unavailable": {"compact": "Research agent unavailable. Check current status.", "full": "Research agent unavailable. Check current status."},
   "study.task.owner-undelivered": {"compact": "Undelivered", "full": "Retained in this task inbox, not delivered to an agent"},
   "study.task.retain-input": {"compact": "Retain", "full": "Retain this input without injecting a message into the running agent"},
   "study.task.review-details": {"compact": "Details", "full": "Exact task and consent details"},
@@ -11158,6 +11478,46 @@
     "full": "Working…",
     "compact": "Working"
   },
+  "reader.assistant.context-usage": {
+    "full": "Context usage",
+    "compact": "Context usage"
+  },
+  "reader.assistant.host-limit": {
+    "full": "Local limit",
+    "compact": "Local limit"
+  },
+  "reader.assistant.context-budget-denied": {
+    "full": "Context budget insufficient. Nothing was sent. Shorten your question or adjust the model configuration.",
+    "compact": "Context full"
+  },
+  "reader.assistant.archive-budget-denied": {
+    "full": "This record cannot fit a complete answer. Nothing was sent. Shorten your question; if it still does not fit, keep this history and start a new conversation.",
+    "compact": "Record full"
+  },
+  "reader.assistant.summarize": {
+    "full": "Summarize selection",
+    "compact": "Summarize"
+  },
+  "reader.assistant.summary-source": {
+    "full": "Source: the selected passage in this document (not the whole document)",
+    "compact": "Selected passage"
+  },
+  "reader.assistant.translation-window": {
+    "full": "Translation",
+    "compact": "Translation"
+  },
+  "reader.assistant.summary-window": {
+    "full": "Selection summary",
+    "compact": "Selection summary"
+  },
+  "reader.assistant.no-translator-model": {
+    "full": "No translation model configured. Add one under Tools → Agent configuration.",
+    "compact": "No translation model"
+  },
+  "reader.assistant.no-assistant-model": {
+    "full": "No assistant model configured. Add one under Tools → Agent configuration.",
+    "compact": "No assistant model"
+  },
   "reader.assistant.unavailable": {
     "full": "Reading assistant unavailable",
     "compact": "Unavailable"
@@ -11189,6 +11549,22 @@
   "reader.assistant.auth-review": {
     "full": "Use configured isolated authentication home",
     "compact": "Auth"
+  },
+  "reader.assistant.continue": {
+    "full": "Continue saved conversation",
+    "compact": "Continue"
+  },
+  "reader.assistant.continue-policy": {
+    "full": "Continue only with the same identified model and unchanged saved profile. A different or unknown model needs a new conversation; oversized or changed history cannot continue.",
+    "compact": "Same model required"
+  },
+  "reader.assistant.history-current-config": {
+    "full": "Current reported model and options. Historic unrecorded provider defaults are not proven identical; approve only if this current configuration is suitable.",
+    "compact": "Review current configuration"
+  },
+  "reader.assistant.history-egress-review": {
+    "full": "Review the exact complete history and new question to be sent to the selected provider. Escapes make invisible characters explicit.",
+    "compact": "Review history disclosure"
   },
   "reader.assistant.prompt-review": {
     "full": "Review the exact selected text and prompt sent to the provider",
@@ -11244,5 +11620,218 @@
   },
   "result.proposals": {"compact": "Proposals", "full": "Research result proposals"},
   "result.manual-files": {"compact": "Select files", "full": "Select result files manually"},
-  "result.proposal-check-existing": {"compact": "Check published results", "full": "Publication was attempted; check published results before retrying"}
+  "result.proposal-check-existing": {"compact": "Check published results", "full": "Publication was attempted; check published results before retrying"},
+  "study.resident.title": {"compact": "Resident verifier", "full": "Resident verifier"},
+  "study.resident.opening": {"compact": "Starting", "full": "Starting"},
+  "study.resident.idle": {"compact": "Waiting for work", "full": "Waiting for work"},
+  "study.resident.source-needed": {"compact": "Source review required", "full": "Source review required"},
+  "study.resident.working": {"compact": "Verifying", "full": "Verifying"},
+  "study.resident.stopping": {"compact": "Stopping; awaiting reap", "full": "Stopping; awaiting reap"},
+  "study.resident.start-failed": {"compact": "Startup failed; review again", "full": "Startup failed; review again"},
+  "study.resident.blocked": {"compact": "Scope or authorization changed", "full": "Scope or authorization changed"},
+  "study.resident.stopped": {"compact": "Stopped", "full": "Stopped"},
+  "study.resident.refresh": {"compact": "Refresh", "full": "Refresh"},
+  "study.resident.scope": {"compact": "Use a standalone verifier already delegated by this research Coordinator. No per-literature task or automatic external source lookup.", "full": "Use a standalone verifier already delegated by this research Coordinator. No per-literature task or automatic external source lookup."},
+  "study.resident.no-candidate": {"compact": "No dedicated Verifier is currently available to launch. Reserve one through the Coordinator, or check the reserved role and Coordinator status.", "full": "No dedicated Verifier is currently available to launch. Reserve one through the Coordinator, or check the reserved role and Coordinator status."},
+  "study.resident.profile-auth": {"compact": "Allow configured authentication references", "full": "Allow configured authentication references"},
+  "study.resident.references": {"compact": "Reviewed references (up to 256)", "full": "Reviewed references (up to 256)"},
+  "study.resident.launch-review": {"compact": "Review launch", "full": "Review launch"},
+  "study.resident.renew": {"compact": "Renew scope", "full": "Renew scope"},
+  "study.resident.apply": {"compact": "Apply", "full": "Apply"},
+  "study.resident.stop": {"compact": "Stop", "full": "Stop"},
+  "study.resident.renew-scope": {"compact": "Keep the same task and history, review its updated reference scope, then separately review launch.", "full": "Keep the same task and history, review its updated reference scope, then separately review launch."},
+  "study.resident.launch-scope": {"compact": "Launch a resident verifier within the reviewed references. No edit, run, or external connector tools are granted.", "full": "Launch a resident verifier within the reviewed references. No edit, run, or external connector tools are granted."},
+  "study.resident.local-only": {"compact": "Local only", "full": "Local only"},
+  "study.resident.local-only-scope": {"compact": "No external registry request. Without independent official evidence, a bibliography must not be labeled verified.", "full": "No external registry request. Without independent official evidence, a bibliography must not be labeled verified."},
+  "study.resident.crossref": {"compact": "Crossref", "full": "Crossref"},
+  "study.resident.datacite": {"compact": "DataCite", "full": "DataCite"},
+  "study.resident.official-reviewed": {"compact": "Official source reviewed separately", "full": "Official source reviewed separately"},
+  "study.resident.no-source": {"compact": "No official registry source authorized", "full": "No official registry source authorized"},
+  "study.resident.doi-disclosure": {"compact": "Disclose only the following DOI values to the selected registry. No original text, title, author, task ID, or secret is disclosed. The registry may log requests.", "full": "Disclose only the following DOI values to the selected registry. No original text, title, author, task ID, or secret is disclosed. The registry may log requests."},
+  "study.resident.stop-scope": {"compact": "Stop this resident verifier and wait for the actual session to be reaped. All history is retained.", "full": "Stop this resident verifier and wait for the actual session to be reaped. All history is retained."},
+  "study.resident.review-failed": {"compact": "Review expired or the scope/session changed. Review again.", "full": "Review expired or the scope/session changed. Review again."},
+  "study.resident.withheld": {"compact": "Sensitive content withheld", "full": "Sensitive content withheld"},
+  "study.resident.claim-title": {"compact": "Assess citation claim", "full": "Assess citation claim"},
+  "study.resident.claim-scope": {"compact": "Submit the selected original excerpt and claim to the reviewed resident verifier without creating another task. The judgment concerns only the supplied excerpt.", "full": "Submit the selected original excerpt and claim to the reviewed resident verifier without creating another task. The judgment concerns only the supplied excerpt."},
+  "study.resident.claim-placeholder": {"compact": "Enter the claim to assess", "full": "Enter the claim to assess"},
+  "study.resident.claim-text": {"compact": "Claim to assess", "full": "Claim to assess"},
+  "study.resident.selected-original": {"compact": "Selected original", "full": "Selected original"},
+  "study.resident.claim-review": {"compact": "Review claim", "full": "Review claim"},
+  "study.resident.claim-region": {"compact": "Claim region", "full": "Claim region"},
+  "study.resident.claim-send": {"compact": "Assess claim", "full": "Assess claim"},
+  "study.resident.revision": {"compact": "Revision", "full": "Revision"},
+  "study.resident.previous": {"compact": "Previous page", "full": "Previous page"},
+  "study.resident.next": {"compact": "Next page", "full": "Next page"},
+  "study.resident.search": {"compact": "Search reviewed references", "full": "Search reviewed references"},
+  "study.resident.page": {"compact": "Page", "full": "Page"},
+  "study.resident.claim-enqueued": {"compact": "Added to resident verifier queue", "full": "Added to resident verifier queue"},
+  "study.resident.claim-region-failed": {"compact": "The region no longer matches the reviewed original. Associate the current literature revision and select again.", "full": "The region no longer matches the reviewed original. Associate the current literature revision and select again."},
+  "study.resident.claim-no-verifier": {"compact": "Select a research project with a live resident verifier first.", "full": "Select a research project with a live resident verifier first."},
+  "study.resident.rebind": {"compact": "Rebind Coordinator", "full": "Rebind Coordinator"},
+  "study.resident.rebind-scope": {"compact": "Keep the same reserved Verifier and history. Review only the new Coordinator binding; launch, references and source access require separate approval.", "full": "Keep the same reserved Verifier and history. Review only the new Coordinator binding; launch, references and source access require separate approval."},
+  "study.resident.projection-unavailable": {"compact": "Action committed; current verifier status is temporarily unavailable", "full": "Action committed; current verifier status is temporarily unavailable"},
+  "study.resident.settlement-review": {"compact": "Review unresolved history", "full": "Review unresolved history"},
+  "study.resident.settlement-count": {"compact": "Review {count} historical records", "full": "Review {count} historical records"},
+  "study.resident.settlement-scope": {"compact": "Mark only these stopped-session records as unassessed. Preserve their history; do not replay or claim scientific validation.", "full": "Mark only these stopped-session records as unassessed. Preserve their history; do not replay or claim scientific validation."},
+  "study.resident.settlement-record": {"compact": "Record sequence {sequence}", "full": "Record sequence {sequence}"},
+  "study.resident.settlement-unsubmitted": {"compact": "Original execution unavailable (not submitted)", "full": "Original execution unavailable (not submitted)"},
+  "study.resident.settlement-uncertain": {"compact": "Dispatch outcome uncertain", "full": "Dispatch outcome uncertain"},
+  "study.resident.settlement-confirm": {"compact": "Confirm unassessed", "full": "Confirm unassessed"},
+  "study.resident.settlement-done": {"compact": "Marked {count} historical records unassessed; nothing was replayed and no scientific validation is implied.", "full": "Marked {count} historical records unassessed; nothing was replayed and no scientific validation is implied."},
+  "study.resident.settlement-failed": {"compact": "Historical review is stale or a session has not been reaped. Inspect again; nothing will automatically retry.", "full": "Historical review is stale or a session has not been reaped. Inspect again; nothing will automatically retry."},
+  "study.replacement.title": {"compact": "Task replacement", "full": "Task replacement"},
+  "study.replacement.old": {"compact": "Original task", "full": "Original task"},
+  "study.replacement.new": {"compact": "New title (up to 16 characters)", "full": "New title (up to 16 characters)"},
+  "study.replacement.research-rev": {"compact": "Research revision", "full": "Research revision"},
+  "study.replacement.schedule-rev": {"compact": "Schedule revision", "full": "Schedule revision"},
+  "study.replacement.graph-rev": {"compact": "Graph revision", "full": "Graph revision"},
+  "study.replacement.prompt": {"compact": "New task instruction", "full": "New task instruction"},
+  "study.replacement.handoff": {"compact": "Handoff summary (up to 128 characters)", "full": "Handoff summary (up to 128 characters)"},
+  "study.replacement.parent": {"compact": "Inherited parent task", "full": "Inherited parent task"},
+  "study.replacement.retained-todos": {"compact": "Unfinished old items (history retained)", "full": "Unfinished old items (history retained)"},
+  "study.replacement.references": {"compact": "Select associated literature", "full": "Select associated literature"},
+  "study.replacement.no-artifacts": {"compact": "No attachments, files or previous execution permission are copied automatically.", "full": "No attachments, files or previous execution permission are copied automatically."},
+  "study.replacement.limits": {"compact": "Archive the old task, create a Pending successor with the same role, and queue one structured handoff. No Agent starts and no dependencies are rewritten.", "full": "Archive the old task, create a Pending successor with the same role, and queue one structured handoff. No Agent starts and no dependencies are rewritten."},
+  "study.replacement.review-failed": {"compact": "Replacement review unavailable. Confirm the original task has ended, no active manual session, graph relationship or unsettled handoff remains, and its role is still current.", "full": "Replacement review unavailable. Confirm the original task has ended, no active manual session, graph relationship or unsettled handoff remains, and its role is still current."},
+  "study.replacement.review": {"compact": "Review", "full": "Review"},
+  "study.replacement.apply": {"compact": "Apply", "full": "Apply"},
+  "study.replacement.committed-refresh": {"compact": "Replacement committed, but the view did not fully refresh. Reopen the task; do not apply again.", "full": "Replacement committed, but the view did not fully refresh. Reopen the task; do not apply again."},
+  "study.replacement.apply-uncertain": {"compact": "Replacement not confirmed or review expired. Inspect the task history before another request.", "full": "Replacement not confirmed or review expired. Inspect the task history before another request."},
+  "study.replacement.unavailable": {"compact": "Only an eligible terminal ordinary task can be replaced. Close any active manual session first.", "full": "Only an eligible terminal ordinary task can be replaced. Close any active manual session first."},
+  "study.replacement.search": {"compact": "Search associated literature", "full": "Search associated literature"},
+  "study.replacement.previous": {"compact": "Archived original task", "full": "Archived original task"},
+  "study.replacement.successor": {"compact": "Replacement task", "full": "Replacement task"},
+  "study.replacement.saved-terminal": {"compact": "Original terminal status", "full": "Original terminal status"},
+  "study.replacement.command-hint": {"compact": "Type /newtask and select Send to review a replacement. Connect first for ordinary conversation.", "full": "Type /newtask and select Send to review a replacement. Connect first for ordinary conversation."},
+  "study.replacement.archived-manual": {"compact": "Archived manual chat", "full": "Original task manual chat · read-only archive"},
+  "study.replacement.owner-handoff": {"compact": "Owner-reviewed continuation", "full": "Owner-reviewed archived work continuation"},
+  "result.library-changed": {"compact": "The library changed; reopen the result folder", "full": "The library changed; reopen the result folder"},
+  "result.page-sealed": {"compact": "Sealed on this page", "full": "Sealed on this page"},
+  "result.legacy-unsealed": {"compact": "Legacy/type-only, not sealed or listed as results", "full": "Legacy/type-only, not sealed or listed as results"},
+  "result.page-unverified": {"compact": "Failed result seal verification (not listed)", "full": "Failed result seal verification (not listed)"},
+  "result.page-empty": {"compact": "No valid sealed results on this page; continue if available", "full": "No valid sealed results on this page; continue if available"},
+  "result.seal-confirmed": {"compact": "Manifest seal checked · file verification on selection", "full": "Manifest seal checked · file verification on selection"},
+  "result.schedule-version": {"compact": "Task journal revision", "full": "Task journal revision"},
+  "agent.rules.title": {"compact": "Rules", "full": "Rules"},
+  "agent.rules.global": {"compact": "Global Rules", "full": "Global Rules"},
+  "agent.rules.research": {"compact": "Research Rules", "full": "Research Rules"},
+  "agent.rules.task": {"compact": "Task Rules", "full": "Task Rules"},
+  "agent.rules.scoped-hint": {"compact": "Edit Research/Task Rules in the selected research menu; profile rules are listed below.", "full": "Edit Research/Task Rules in the selected research menu; profile rules are listed below."},
+  "agent.rules.future-only": {"compact": "Applies to separately reviewed future launches only; active prompts are unchanged.", "full": "Applies to separately reviewed future launches only; active prompts are unchanged."},
+  "agent.rules.revision": {"compact": "Rules revision", "full": "Rules revision"},
+  "agent.rules.bounds": {"compact": "Up to 8 rules per layer and 1024 bytes per rule. Text and order are retained.", "full": "Up to 8 rules per layer and 1024 bytes per rule. Text and order are retained."},
+  "agent.rules.rule": {"compact": "Enter a rule (multiple lines allowed)", "full": "Enter a rule (multiple lines allowed)"},
+  "agent.rules.remove": {"compact": "Remove", "full": "Remove"},
+  "agent.rules.add": {"compact": "Add rule", "full": "Add rule"},
+  "agent.rules.invalid": {"compact": "Rules cannot be blank, exceed 1024 bytes or contain disallowed controls.", "full": "Rules cannot be blank, exceed 1024 bytes or contain disallowed controls."},
+  "agent.rules.before": {"compact": "Current rules", "full": "Current rules"},
+  "agent.rules.after": {"compact": "Proposed rules", "full": "Proposed rules"},
+  "agent.rules.empty": {"compact": "No rules", "full": "No rules"},
+  "agent.rules.clear": {"compact": "Clear all rules in this layer.", "full": "Clear all rules in this layer."},
+  "agent.rules.review": {"compact": "Review", "full": "Review"},
+  "agent.rules.apply": {"compact": "Apply", "full": "Apply"},
+  "agent.rules.unavailable": {"compact": "No eligible research or task is selected.", "full": "No eligible research or task is selected."},
+  "agent.rules.review-failed": {"compact": "The Rules review is unavailable. Settings may be busy, changed, or contain disallowed text. Inspect before retrying.", "full": "The Rules review is unavailable. Settings may be busy, changed, or contain disallowed text. Inspect before retrying."},
+  "agent.rules.apply-uncertain": {"compact": "Save was not confirmed or the review expired. Close and reopen to inspect the current revision before reviewing again.", "full": "Save was not confirmed or the review expired. Close and reopen to inspect the current revision before reviewing again."},
+  "agent.rules.saved": {"compact": "Rules v{revision} saved. Active prompts are unchanged.", "full": "Rules v{revision} saved. Active prompts are unchanged."},
+  "agent.rules.unchanged": {"compact": "Rules v{revision} unchanged.", "full": "Rules v{revision} unchanged."},
+  "agent.catalog.path-recognized": {"compact": "Known local ACP component found. Select Test for explicit review.", "full": "Known local ACP component found. Select Test for explicit review."},
+  "agent.catalog.path-not-recognized": {"compact": "No matching ACP component in this path. Check the location; nothing is installed automatically.", "full": "No matching ACP component in this path. Check the location; nothing is installed automatically."},
+  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."},
+  "reader.text-status.lines": {"compact": "{count} lines", "full": "{count} lines"},
+  "reader.text-status.invalid-utf8": {"compact": "Non-UTF-8", "full": "Non-UTF-8"},
+  "reader.text-status.invalid-utf8-bom": {"compact": "UTF-8 BOM (invalid)", "full": "UTF-8 BOM (invalid)"},
+  "reader.text-status.mixed-endings": {"compact": "Mixed line endings", "full": "Mixed line endings"},
+  "reader.text-status.no-endings": {"compact": "No line endings", "full": "No line endings"},
+  "reader.text-status.tooltip": {"compact": "Encoding {encoding} · {ending} · {lines} lines · {cursor} · {bytes} B", "full": "Encoding {encoding} · {ending} · {lines} lines · {cursor} · {bytes} B"},
+  "reader.encoding.original-only": {"compact":"Encoding","full":"Cannot open this file using the current encoding. Right-click the tab to choose another encoding."},
+  "reader.encoding.decoded-text": {"compact":"Decoded","full":"Decoded text (not original byte coordinates)"},
+  "reader.encoding.reopen": {"compact":"Encoding","full":"Open with another encoding"},
+  "reader.encoding.preference-failed": {"compact":"Warning","full":"Opened, but could not save encoding preference"},
+  "reader.text-status.decoded-tooltip": {"compact": "Decoded text · {encoding} · {ending} · {lines} lines · {cursor} · original {bytes} B", "full": "Decoded text · {encoding} · {ending} · {lines} lines · {cursor} · original {bytes} B"},
+  "reader.publication.view-source": {"compact": "View read-only source", "full": "View read-only source"},
+  "reader.publication.view-rendered": {"compact": "View rendered document", "full": "View rendered document"},
+  "reader.publication.part": {"compact":"{part} / {parts}","full":"{part} / {parts}"},
+  "reader.publication.previous-part": {"compact":"Prev","full":"Previous part"},
+  "reader.publication.next-part": {"compact":"Next","full":"Next part"},
+  "reader.publication.copy-source": {"compact": "Copy current source text", "full": "Copy current source text"},
+  "reader.publication.source-loading": {"compact": "Verifying original and reading source range…", "full": "Verifying original and reading source range…"},
+  "reader.publication.source-unavailable": {"compact": "Source range could not be verified. Select the source icon to retry.", "full": "Source range could not be verified. Select the source icon to retry."},
+  "reader.publication.source-escaped": {"compact": "Not complete UTF-8 text; shown as reversible byte escapes, not rendered content.", "full": "Not complete UTF-8 text; shown as reversible byte escapes, not rendered content."},
+  "reader.publication.source-empty": {"compact": "Empty source", "full": "Empty source"},
+  "reader.compare.open": {"compact": "Read side by side", "full": "Read side by side"},
+  "reader.compare.close": {"compact": "Close comparison", "full": "Close comparison"},
+  "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"},
+  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"},
+  "agent.composer.capabilities": {"full":"Conversation capabilities (enabled at launch; calls check current permissions)","compact":"Capabilities"},
+  "agent.composer.capabilities-frozen": {"full":"Enabled at launch; calls check current permissions","compact":"Launch snapshot"},
+  "agent.composer.capabilities-unavailable": {"full":"Capabilities unavailable for this session","compact":"Unavailable"},
+  "agent.composer.capabilities-empty": {"full":"No enabled capabilities in this category","compact":"None selected"},
+  "agent.composer.capabilities-loaded": {"full":"Loaded","compact":"Loaded"},
+  "agent.composer.capabilities-selected": {"full":"Enabled","compact":"Enabled"},
+  "reader.text.open": {"compact":"Text","full":"Open editable ordinary text…"},
+  "reader.text.files": {"compact":"Text","full":"Supported text, source code and configurations"},
+  "reader.text.finish-first": {"compact":"Unsaved","full":"Save or explicitly discard the existing ordinary text draft before opening another file."},
+  "reader.text.ordinary": {"compact":"Local","full":"Ordinary editable text · not a literature attachment"},
+  "reader.text.edit": {"compact":"Edit","full":"Edit text"},
+  "reader.text.save": {"compact":"Save","full":"Save to the selected file"},
+  "reader.text.saving": {"compact":"Saving","full":"Saving the exact selected local file…"},
+  "reader.text.unsaved": {"compact":"Unsaved","full":"Unsaved changes"},
+  "reader.text.local-only": {"compact":"Local","full":"Local text file · no library history or index changes"},
+  "reader.text.unsupported": {"compact":"Read-only","full":"Safe atomic replacement is unavailable on this platform; read-only."},
+  "reader.text.decode-failed": {"compact":"Encoding","full":"This file cannot be opened as permitted text with the selected encoding. Try a correct encoding for an ordinary text file; nothing was changed."},
+  "reader.text.encode-failed": {"compact":"Encoding","full":"The edited text cannot be encoded exactly in the selected encoding. Nothing was saved."},
+  "reader.text.discard-question": {"compact":"Unsaved","full":"Close this text tab without saving the draft?"},
+  "reader.text.keep": {"compact":"Keep","full":"Keep editing"},
+  "reader.text.discard": {"compact":"Discard","full":"Discard unsaved changes"},
+  "reader.text.close": {"compact":"Close","full":"Close text tab"},
+  "reader.text.status-plain-text": {"compact":"Plain Text","full":"Plain Text"},
+  "reader.text.status-saved-size": {"compact":"Saved {size}","full":"Saved file size {size}"},
+  "reader.library.show": {"compact":"Library","full":"Show literature pane"},
+  "reader.library.hide": {"compact":"Collapse","full":"Collapse literature pane"},
+  "reader.library.expand": {"compact":"Expand","full":"Expand full literature management"},
+  "reader.library.pdf-navigation": {"compact":"PDF navigation","full":"PDF navigation"},
+  "reader.text.preference-failed": {"compact":"Encoding preference","full":"The text encoding preference could not be read or saved. The document bytes are unchanged."},
+  "reader.text.preference-save-failed": {"compact":"Saved","full":"The file was saved successfully; its encoding preference could not be saved."},
+  "reader.text.relocation-finish-first": {"full":"Save or discard the ordinary text draft and wait for any pending save before changing libraries.","compact":"Finish draft"},
+  "reader.text.relocation-active": {"full":"Ordinary text editing is paused while the library location changes.","compact":"Changing library"},
+  "reader.text.relocation-copy-not-activated": {"full":"The target copy or merge is prepared but the ordinary text draft changed. The default library was not switched and this window stays open. Finish the draft before selecting the target again.","compact":"Not switched"},
+  "reader.text.close-range-first": {"full":"Other tabs are still open. Save or discard the ordinary text draft, then repeat the bulk close.","compact":"Finish text draft"},
+  "reader.text.indent-preference-failed": {"compact":"Indentation preference","full":"The indentation preference could not be read or saved. Document contents are unchanged."},
+  "reader.text.indent-save-failed": {"compact":"Saved","full":"The file was saved successfully; its indentation preference could not be saved."},
+  "quick-assistant.open": {"compact":"Open quick assistant","full":"Open quick assistant"},
+  "quick-assistant.title": {"compact":"Assistant","full":"Assistant"},
+  "quick-assistant.placeholder": {"compact":"Ask the assistant…","full":"Ask the assistant…"},
+  "quick-assistant.new": {"compact":"New conversation","full":"New conversation"},
+  "quick-assistant.collapse": {"compact":"Collapse assistant","full":"Collapse assistant"},
+  "quick-assistant.close": {"compact":"Close assistant session","full":"Close assistant session"},
+  "quick-assistant.send": {"compact":"Send message","full":"Send message"},
+  "quick-assistant.pause": {"compact":"Pause current response","full":"Pause current response"},
+  "quick-assistant.material-unavailable": {"compact":"Materials not available in this assistant session","full":"Materials not available in this assistant session"},
+  "quick-assistant.unavailable": {"compact":"Assistant session is not connected yet.","full":"Assistant session is not connected yet."},
+  "quick-assistant.stale": {"compact":"Assistant session changed. Waiting for current state.","full":"Assistant session changed. Waiting for current state."},
+  "quick-assistant.review": {"compact":"Awaiting the reviewed owner action.","full":"Awaiting the reviewed owner action."},
+  "quick-assistant.rejected": {"compact":"Request was not admitted. Draft kept.","full":"Request was not admitted. Draft kept."},
+  "quick-assistant.unconfirmed": {"compact":"Request outcome is uncertain. No automatic retry.","full":"Request outcome is uncertain. No automatic retry."},
+  "quick-assistant.awaiting-receipt": {"compact":"Waiting for the actual session status…","full":"Waiting for the actual session status…"},
+  "quick-assistant.close-unconfirmed": {"compact":"Close request is not confirmed. Please check the session.","full":"Close request is not confirmed. Please check the session."},
+  "quick-assistant.choose-profile": {"compact":"Create a conversation, then choose a configured Assistant model.","full":"Create a conversation, then choose a configured Assistant model."},
+  "quick-assistant.no-profiles": {"compact":"No eligible Assistant configuration. Add one in Agent settings.","full":"No eligible Assistant configuration. Add one in Agent settings."},
+  "quick-assistant.profile-changed": {"compact":"The configured profile changed. Select it again.","full":"The configured profile changed. Select it again."},
+  "quick-assistant.review-failed": {"compact":"Launch review could not be prepared or expired.","full":"Launch review could not be prepared or expired."},
+  "quick-assistant.opening": {"compact":"Connecting to the reviewed assistant…","full":"Connecting to the reviewed assistant…"},
+  "quick-assistant.authentication": {"compact":"The agent requires login. Authenticate in Agent settings and start a new conversation.","full":"The agent requires login. Authenticate in Agent settings and start a new conversation."},
+  "quick-assistant.failed": {"compact":"Assistant connection failed. No automatic reconnect.","full":"Assistant connection failed. No automatic reconnect."},
+  "quick-assistant.archive-uncertain": {"compact":"Assistant shutdown or archive needs inspection. No cleanup or replay was inferred.","full":"Assistant shutdown or archive needs inspection. No cleanup or replay was inferred."},
+  "quick-assistant.cleanup-pending": {"compact":"Assistant stopped; cleanup is still pending.","full":"Assistant stopped; cleanup is still pending."},
+  "quick-assistant.stopped": {"compact":"Response stopped. Start a new conversation to continue.","full":"Response stopped. Start a new conversation to continue."},
+  "quick-assistant.withheld": {"compact":"The text or transcript could not pass the host disclosure check.","full":"The text or transcript could not pass the host disclosure check."},
+  "quick-assistant.history-truncated": {"compact":"Only recent verified messages are shown; full history remains in Conversations.","full":"Only recent verified messages are shown; full history remains in Conversations."},
+  "quick-assistant.live-incomplete": {"compact":"Live response incomplete; waiting for the verified saved result.","full":"Live response incomplete; waiting for the verified saved result."},
+  "quick-assistant.launch-review": {"compact":"Review assistant launch","full":"Review assistant launch"},
+  "quick-assistant.launch-approve": {"compact":"Allow","full":"Allow"},
+  "quick-assistant.launch-deny": {"compact":"Cancel","full":"Cancel"},
+  "quick-assistant.retiring": {"compact":"Stopping the previous assistant…","full":"Stopping the previous assistant…"},
+  "quick-assistant.text-only-review": {"compact":"Text only, using the configured provider route. Not an OS sandbox. No literature, research workspace, file, code execution, artifact or independent network tools. Environment names only.","full":"Text only, using the configured provider route. Not an OS sandbox. No literature, research workspace, file, code execution, artifact or independent network tools. Environment names only."},
+  "quick-assistant.pausing": {"compact":"Pausing the current response…","full":"Pausing the current response…"}
 }

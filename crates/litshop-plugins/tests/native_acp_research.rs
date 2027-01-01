@@ -228,3 +228,48 @@ reply(r,dict(stopReason='end_turn'))
     assert_eq!(events.iter().filter(|e|matches!(e,AcpEvent::NativeResearchTool{phase:NativeResearchPhase::DeniedOrUncertain,..})).count(),2);
     assert!(!serde_json::to_string(&events).unwrap().contains("private-root-sentinel"));
 }
+
+#[test]
+fn native_scoped_read_result_guard_withholds_prepared_result_at_both_release_boundaries(){
+    const PEER:&str=r#"
+import json,sys
+def read(): return json.loads(sys.stdin.readline())
+def send(v): print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def reply(r,result): send(dict(id=r['id'],result=result))
+r=read();reply(r,dict(protocolVersion=1,agentCapabilities={'_meta':{'litshop.researchTools':{'version':1}},'sessionCapabilities':{'systemPrompt':{}}}))
+r=read();reply(r,dict(sessionId='S'))
+r=read();turn=r['params']['_meta']['litshop.researchTools']['turnId']
+for i in range(3):
+ send(dict(id=100+i,method='_litshop/research/call',params=dict(sessionId='S',turnId=turn,callId='scope-'+str(i),name='search_library',arguments={'query':'fixture'})))
+ response=read();assert response['id']==100+i
+ if i<2:
+  assert 'error' in response and 'private read result sentinel' not in json.dumps(response),response
+ else:
+  assert response['result']['value']['items'][0]['title']=='private read result sentinel',response
+reply(r,dict(stopReason='end_turn'))
+"#;
+    let dispatches=Arc::new(AtomicUsize::new(0));let dispatched=dispatches.clone();
+    let fences=Arc::new(AtomicUsize::new(0));let check=fences.clone();
+    let tools=AcpNativeTools::new_guarded(vec![json!({"name":"search_library","inputSchema":{"type":"object"}})],move|_,_,_|{
+        dispatched.fetch_add(1,Ordering::SeqCst);
+        Ok(json!({"items":[{"title":"private read result sentinel"}]}))
+    }).unwrap().with_scoped_read_result_guard(["search_library".to_owned()].into_iter().collect(),move|name|{
+        assert_eq!(name,"search_library");
+        // 0: stale after provider return, before recording success.
+        // 1/2: valid first check, stale immediately before send.
+        // 3/4: still current on both actual release checks.
+        !matches!(check.fetch_add(1,Ordering::SeqCst),0|2)
+    }).unwrap();
+    let mut cfg=AcpConfig::new(PathBuf::from("/usr/bin/python3"),vec!["-c".into(),PEER.into()]);
+    cfg.trusted_external_process=true;cfg.timeout=Duration::from_secs(5);
+    let mut client=AcpClient::spawn(cfg).unwrap();client.initialize().unwrap();
+    client.set_session_setup(AcpSessionSetup::new(Some(tools),Some("Synthetic read release test".into())).unwrap()).unwrap();
+    let session=client.new_session().unwrap();let mut events=vec![];
+    assert_eq!(client.prompt_with_events(&session,"read",|e|events.push(e)).unwrap().stop_reason,"end_turn");
+    assert_eq!(dispatches.load(Ordering::SeqCst),3);assert_eq!(fences.load(Ordering::SeqCst),5);
+    let receipts=events.iter().filter_map(|e|match e{AcpEvent::NativeResearchReceipt{call_id,..}=>Some(call_id.as_str()),_=>None}).collect::<Vec<_>>();
+    assert_eq!(receipts,vec!["scope-2"]);
+    assert!(events.iter().any(|e|matches!(e,AcpEvent::NativeResearchTool{call_id,phase:NativeResearchPhase::Denied,..} if call_id=="scope-0")));
+    assert!(events.iter().any(|e|matches!(e,AcpEvent::NativeResearchTool{call_id,phase:NativeResearchPhase::DeniedOrUncertain,..} if call_id=="scope-1")));
+    assert!(!serde_json::to_string(&events).unwrap().contains("private read result sentinel"));
+}

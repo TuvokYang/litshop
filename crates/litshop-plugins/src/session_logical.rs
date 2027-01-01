@@ -27,8 +27,26 @@ impl SessionLoop {
     pub(super) fn permits_research_scope(&self,scope:&TranscriptScope)->bool{
         self.independent_workspace_id.is_none()||(scope.project_id.is_none()&&scope.task_id.is_none())
     }
+    // Resident evidence actors are launch-bound and tool-free. A later
+    // transcript association alone cannot qualify an ordinary conversation.
+    pub(super) fn reviewed_tool_free_task(&self,scope:&TranscriptScope)->bool{
+        self.catalog.is_none()&&self.independent_workspace_id.is_none()&&self.task_attempt.as_ref().is_some_and(|task|
+            scope.project_id.as_deref()==Some(task.project_id.as_str())&&scope.project_revision==Some(task.project_revision)
+            &&scope.task_id.as_deref()==Some(task.task_id.as_str())&&scope.task_attempt_id.as_deref()==Some(task.run_id.as_str()))
+    }
+    /// Independent compaction may only observe a real independently launched
+    /// actor. Merely filing an unrelated transcript with the empty scope
+    /// cannot manufacture the workspace identity of a reviewed launch.
+    pub(super) fn reviewed_independent_idle(&self,chat:&str)->bool{
+        self.independent_workspace_id.as_deref()==Some(chat)&&self.task_attempt.is_none()
+            &&self.permits_new_attempt()&&!self.awaiting_worker&&self.provider.is_none()
+            &&self.review.is_none()&&self.disclosure.is_none()
+    }
     pub(super) fn enabled(&self)->bool{self.catalog.is_some()}
     pub(super) fn authorized(&self)->bool{self.live.as_ref().is_none_or(|g|g())}
+    // Snapshot the existing host authority only; an observer must call it
+    // outside State locks, not infer a new role/grant from liveness.
+    pub(super) fn authority_guard(&self)->Option<crate::acp::OwnedTurnGuard>{self.live.clone()}
     pub(super) fn config_current(&self,revision:u64)->bool{self.machine.as_ref().is_some_and(|m|m.binding().config_revision==revision)}
     pub(super) fn permits_new_attempt(&self)->bool{self.machine.as_ref().is_none_or(|m|m.phase()==LoopPhase::Terminal)}
     pub(super) fn can_advance(&self,turn:u64)->bool{!self.enabled()||self.boundary==Some(turn)}
@@ -145,6 +163,21 @@ impl SessionManager{
         let r=Self::send_locked(entry,&mut s,wire.into(),visible,vec![],None,Some(turn),false);
         s.publish_logical();r
     }
+    /// Additional host-only release fence for an exact reviewed read result.
+    /// The command worker rechecks this outside state locks and again after
+    /// encoding at the actual ACP writer admission. It cannot admit a new
+    /// tool, fresh prompt, different logical turn or arbitrary wire.
+    pub fn send_xml_continuation_guarded(&self,id:&str,turn:u64,name:&str,wire:&str,visible:String,approved:bool,release:crate::acp::OwnedTurnGuard)->Result<u64>{
+        ensure!(crate::agent_profiles::permission_class(name)==Some(crate::agent_profiles::PermissionClass::ScopedRead)
+            &&crate::research_xml::session_read(name)&&wire.starts_with(&format!("<tool_result name=\"{name}\" id=\"")),
+            "Only an exact scoped read result can carry a release guard");
+        ensure!(approved&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT&&wire.len()<=MAX_PROMPT&&release(),"Scoped read result disclosure unavailable");
+        let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        // Never evaluate a disk-backed host guard while holding this lock.
+        // The existing logical admission binds exact wire bytes and turn.
+        let r=Self::send_locked_reviewed(entry,&mut s,wire.into(),visible,vec![],None,Some(turn),false,false,Some(TurnRelease::XmlRead(release)));
+        s.publish_logical();r
+    }
     pub fn xml_withhold(&self,id:&str,turn:u64)->Result<()>{
         let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         let e=if let Some((t,_))=&s.logical.review{
@@ -211,5 +244,22 @@ impl Drop for XmlExecution{
             if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});}
             s.publish_logical();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod independent_compaction_scope_tests{
+    use super::*;
+    #[test]
+    fn independent_idle_requires_exact_launch_marker_and_no_local_effect(){
+        let chat=uuid::Uuid::new_v4().to_string();let other=uuid::Uuid::new_v4().to_string();
+        let generic=SessionLoop::new(None,None,None,None,None);
+        assert!(!generic.reviewed_independent_idle(&chat));
+        let mut actual=SessionLoop::new(Some((BTreeSet::from(["load".into()]),false)),None,None,Some(chat.clone()),Some(Arc::new(||true)));
+        assert!(actual.reviewed_independent_idle(&chat));
+        assert!(!actual.reviewed_independent_idle(&other));
+        actual.awaiting_worker=true;
+        assert!(!actual.reviewed_independent_idle(&chat));
     }
 }

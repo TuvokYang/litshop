@@ -327,7 +327,7 @@ mod work_tests{
         let p=StudyProject::create(&temp.path().join("projects"),&lib,"Work","Test")?;
         fs::create_dir(p.root().join("schedule"))?;
         let mut store=StudyStore::create(&p.root().join("schedule"),"Work","Test")?;
-        let task=store.add_task(TaskSpec{title:"Read evidence".into(),prompt:"fixture".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(TaskSpec{prompt_config:None, title:"Read evidence".into(),prompt:"fixture".into(),dependencies:vec![],parent_id:None})?;
         let snap=store.snapshot()?;let rev=snap.tasks[0].revision;
         let item=store.add_todo(snap.revision,&task,rev,None,"One explicit item",&||true)?;
         let snap=store.snapshot()?;

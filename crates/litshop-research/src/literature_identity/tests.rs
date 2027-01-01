@@ -77,6 +77,57 @@ fn no_doi_fingerprint_and_incomplete_metadata_candidate_only()->Result<()>{
     Ok(())
 }
 #[test]
+fn doi_enrichment_is_complete_citation_suggestion_for_missing_and_deleted_not_identity()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let mut library=Library::open(dir.path().join("library"))?;
+    let old=publish(&mut library,&specimen("Ｓtraße ﬁ 物理",None,Some("Author Σ"),Some("2025")))?;
+    library.delete(&old.unit_id)?;
+    let mut missing=old.clone();missing.unit_id=Uuid::new_v4().to_string();
+    let enriched=publish(&mut library,&specimen("STRASSE fi 物 理",Some("10.1000/added"),Some("authorς"),Some("2025-05-06")))?;
+    let wrong_year=publish(&mut library,&specimen("Straße fi 物理",Some("10.1000/year"),Some("Author Σ"),Some("2026")))?;
+    let wrong_author=publish(&mut library,&specimen("Straße fi 物理",Some("10.1000/author"),Some("Another"),Some("2025")))?;
+    assert_eq!(bibliographic_identity_match(&old,&enriched),None);
+    assert!(citation_identity_sha256(&enriched).is_none());
+    assert!(!citation_candidate_matches(&old,&wrong_year)&&!citation_candidate_matches(&old,&wrong_author));
+    let mut malformed=enriched.clone();malformed.doi=Some("not-a-doi".into());
+    assert!(!citation_candidate_matches(&old,&malformed));
+    let mut known_doi=missing.clone();known_doi.doi=Some("10.1000/existing".into());
+    assert!(!citation_candidate_matches(&known_doi,&enriched));
+    let mut incomplete=missing.clone();incomplete.creators.clear();
+    assert!(!citation_candidate_matches(&incomplete,&enriched));
+
+    for (source,status) in [(&old,IdentityStatus::Deleted),(&missing,IdentityStatus::CandidateOnly)]{
+        let observation=resolve_reference_identity(library.root(),source,&||true)?;
+        assert_eq!(observation.status,status);
+        assert_eq!(observation.basis,Some(IdentityBasis::CitationCandidate));
+        assert_eq!(observation.candidates,vec![enriched.unit_id.clone()]);
+        assert!(observation.local_id.is_none()&&observation.local_revision.is_none());
+    }
+    // A strict no-DOI candidate plus enriched DOI is not a uniquely
+    // relocated identity, and both remain explicit owner-review choices.
+    let strict=publish(&mut library,&specimen("Straße fi 物理",None,Some("Author Σ"),Some("2025")))?;
+    for (source,status) in [(&old,IdentityStatus::Deleted),(&missing,IdentityStatus::CandidateOnly)]{
+        let observation=resolve_reference_identity(library.root(),source,&||true)?;
+        assert_eq!(observation.status,status);
+        assert_eq!(observation.basis,Some(IdentityBasis::CitationCandidate));
+        assert_eq!(observation.candidates.iter().cloned().collect::<BTreeSet<_>>(),BTreeSet::from([strict.unit_id.clone(),enriched.unit_id.clone()]));
+        assert!(observation.local_id.is_none()&&observation.local_revision.is_none());
+    }
+    let weak=resolve_reference_identity(library.root(),&incomplete,&||true)?;
+    assert_eq!(weak.status,IdentityStatus::CandidateOnly);assert_eq!(weak.basis,Some(IdentityBasis::TitleOnly));
+    let conflict=resolve_reference_identity(library.root(),&known_doi,&||true)?;
+    assert_eq!(conflict.status,IdentityStatus::CandidateOnly);assert_eq!(conflict.basis,Some(IdentityBasis::TitleOnly));
+    assert!(conflict.local_id.is_none());
+    let known=publish(&mut library,&known_doi)?;
+    library.delete(&known.unit_id)?;
+    let tombstone=resolve_reference_identity(library.root(),&known,&||true)?;
+    assert_eq!(tombstone.status,IdentityStatus::Deleted);assert!(tombstone.candidates.is_empty());
+    assert!(library.load(&old.unit_id)?.deleted);
+    assert_eq!(LiteratureSnapshot::from_manifest(&library.load(&enriched.unit_id)?)?,enriched);
+    Ok(())
+}
+
+#[test]
 fn missing_offline_dirty_index_and_unit_unavailable_distinct()->Result<()>{
     let dir=tempfile::tempdir()?;
     let root=dir.path().join("library");

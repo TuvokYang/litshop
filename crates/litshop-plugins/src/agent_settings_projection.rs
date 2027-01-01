@@ -10,7 +10,7 @@ use crate::{
 use serde::Serialize;
 use crate::acp_sessions::{NegotiatedCapabilities,SessionPhase,SessionStatus};
 use std::{collections::BTreeMap,path::Path};
-pub use litshop_model_catalog::{Catalog,PriceMeter,ReadTokenBasis,KNOWN_CAPABILITY_KEYS as CATALOG_CAPABILITY_KEYS};
+pub use litshop_model_catalog::{Catalog,LongDecodeOutputReference,PriceMeter,ReadTokenBasis,KNOWN_CAPABILITY_KEYS as CATALOG_CAPABILITY_KEYS};
 
 /// This projection is deliberately separate from catalog rows (which may
 /// contain service URLs, internal keys or additional metadata) and from the
@@ -42,6 +42,22 @@ pub struct ModelPriceInfo {
     pub weekday_mask:Option<u8>,
     pub source:ModelInformationSource,
 }
+/// Catalog reference only: no selected deployment, model configuration, or
+/// provider usage/billing association. All candidate/price rows are bounded.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ModelCatalogOfferReference {
+    pub provider_id:String,pub provider_name:Option<String>,pub public_base_url:Option<String>,
+    pub api_model_id:String,pub context_window:Option<u64>,pub max_input_tokens:Option<u64>,pub max_output_tokens:Option<u64>,
+    pub capability_overrides:BTreeMap<String,bool>,pub price_info:Vec<ModelPriceInfo>,pub prices_truncated:bool,
+    pub catalog_long_decode:Option<LongDecodeOutputReference>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ModelCatalogReference {
+    pub model_vendor:Option<String>,pub model_name:Option<String>,pub ambiguous:bool,pub truncated:bool,
+    pub offers:Vec<ModelCatalogOfferReference>,
+}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct AgentModelOverview {
@@ -62,6 +78,8 @@ pub struct AgentModelOverview {
     pub acp_prompt_capabilities:Option<AcpPromptOverview>,
     pub price_info:Vec<ModelPriceInfo>,
     pub offer_id:Option<ModelOfferIdentity>,
+    pub catalog_reference:Option<ModelCatalogReference>,
+    pub catalog_long_decode:Option<LongDecodeOutputReference>,
 }
 
 /// The trusted native host initializes the device-local catalog once on a
@@ -220,7 +238,7 @@ fn actual_overview(profile:&AgentProfile,status:Option<&SessionStatus>)->Option<
         max_input_tokens:None,max_input_source:None,max_output_tokens:None,max_output_source:None,
         source:ModelInformationSource::Acp,capabilities:BTreeMap::new(),capability_source:None,
         acp_prompt_capabilities:Some(AcpPromptOverview{text:caps.text,image:caps.image,audio:caps.audio,embedded_context:caps.embedded_resource}),
-        price_info:vec![],offer_id:None,
+        price_info:vec![],offer_id:None,catalog_reference:None,catalog_long_decode:None,
     })
 }
 /// No filesystem, catalog, prices or provider identity is inferred from ACP.
@@ -230,7 +248,7 @@ pub fn model_overview(profile:&AgentProfile,status:Option<&SessionStatus>)->Opti
 fn reference_shell(model:Option<String>)->AgentModelOverview{
     AgentModelOverview{model,context_window:None,context_source:None,max_input_tokens:None,
         max_input_source:None,max_output_tokens:None,max_output_source:None,source:ModelInformationSource::CatalogReference,
-        capabilities:BTreeMap::new(),capability_source:None,acp_prompt_capabilities:None,price_info:vec![],offer_id:None}
+        capabilities:BTreeMap::new(),capability_source:None,acp_prompt_capabilities:None,price_info:vec![],offer_id:None,catalog_reference:None,catalog_long_decode:None}
 }
 fn overlay_reference(out:&mut AgentModelOverview,context:Option<u64>,max_input:Option<u64>,max_output:Option<u64>,capabilities:BTreeMap<String,bool>){
     let reference=ModelInformationSource::CatalogReference;
@@ -245,6 +263,72 @@ fn overlay_reference(out:&mut AgentModelOverview,context:Option<u64>,max_input:O
     out.capabilities=capabilities;
 }
 
+/// Display labels from the validated catalog, not arbitrary ACP selectors.
+pub fn public_catalog_label(value:&str)->bool{
+    !value.is_empty()&&value.len()<=128&&value.trim()==value&&crate::execution_result_guard::ResultGuard::default().check_bytes(value.as_bytes()).is_ok()&&value.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,' '|'-'|'_'|'.'|'('|')'|'+'|'&'|'\u{00C0}'..='\u{00D6}'|'\u{00D8}'..='\u{00F6}'|'\u{00F8}'..='\u{017F}'|'\u{3041}'..='\u{3096}'|'\u{30A1}'..='\u{30FA}'|'\u{3400}'..='\u{4DBF}'|'\u{4E00}'..='\u{9FFF}'|'\u{AC00}'..='\u{D7A3}'))
+}
+pub fn public_catalog_provider_id(value:&str)->bool{
+    !value.is_empty()&&value.len()<=128&&value.as_bytes()[0].is_ascii_alphanumeric()&&crate::execution_result_guard::ResultGuard::default().check_bytes(value.as_bytes()).is_ok()&&
+        value.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||matches!(c,b'-'|b'_'|b'.'))
+}
+/// Only the known public service endpoints in the reference catalog are
+/// exposed. A new or locally configured/private URL is never guessed to be
+/// public from syntax, and is not fetched/resolved. Extend this verified map
+/// when adding new official public catalog deployments.
+pub fn public_catalog_endpoint(provider_id:&str,base_url:&str)->bool{
+    match provider_id{
+        "openai"|"openai-audio"|"openai-realtime"=>base_url=="https://api.openai.com/v1",
+        "google"=>base_url=="https://generativelanguage.googleapis.com/v1beta",
+        "anthropic"=>base_url=="https://api.anthropic.com",
+        "deepseek"=>base_url=="https://api.deepseek.com",
+        "deepseek-anthropic"=>base_url=="https://api.deepseek.com/anthropic",
+        _=>false,
+    }
+}
+fn reference_price(p:litshop_model_catalog::Price,provider:&litshop_model_catalog::Provider)->ModelPriceInfo{
+    ModelPriceInfo{meter:p.meter,rate_micros_per_million_tokens:p.rate_micros_per_million_tokens,
+        currency:provider.currency.clone(),timezone:provider.timezone.clone(),read_basis:provider.read_basis,
+        context_min_tokens:p.context_min_tokens,context_max_tokens_exclusive:p.context_max_tokens_exclusive,
+        time_start_minute:p.time_start_minute,time_end_minute:p.time_end_minute,weekday_mask:p.weekday_mask,
+        source:ModelInformationSource::CatalogReference}
+}
+const SAFE_REFERENCE_NUMBER:u64=9_007_199_254_740_991;
+fn safe_long_decode(v:Option<LongDecodeOutputReference>)->Option<LongDecodeOutputReference>{
+    v.filter(|r|r.default_max_output_tokens<=SAFE_REFERENCE_NUMBER&&r.conditional_max_output_tokens<=SAFE_REFERENCE_NUMBER&&r.shared_context_tokens.is_none_or(|n|n<=SAFE_REFERENCE_NUMBER))
+}
+fn catalog_reference(page:litshop_model_catalog::CatalogReferencePage)->ModelCatalogReference {
+    let label=|value:&str|public_catalog_label(value).then(||value.to_owned());
+    let mut truncated=page.truncated;
+    let mut offers=Vec::new();
+    if let Some(model)=page.model.as_ref(){
+        for entry in page.offers{
+            let provider=&entry.provider;let offer=entry.offer;
+            if !public_catalog_provider_id(&provider.id){truncated=true;continue}
+            let mut prices_truncated=entry.prices_truncated;
+            let mut price_info=Vec::new();
+            for p in entry.prices{
+                // Do not turn an unrepresentably large interval into a
+                // different tier when bridging to JS numbers.
+                if p.context_min_tokens.is_some_and(|n|n>SAFE_REFERENCE_NUMBER)||p.context_max_tokens_exclusive.is_some_and(|n|n>SAFE_REFERENCE_NUMBER){
+                    prices_truncated=true;continue
+                }
+                let mut row=reference_price(p,provider);
+                if row.rate_micros_per_million_tokens.is_some_and(|n|n>SAFE_REFERENCE_NUMBER){row.rate_micros_per_million_tokens=None}
+                price_info.push(row);
+            }
+            truncated|=prices_truncated;
+            let limits=litshop_model_catalog::reference_output_limits(model,Some(&offer));
+            offers.push(ModelCatalogOfferReference{provider_id:provider.id.clone(),provider_name:label(&provider.name),
+                public_base_url:provider.base_url.as_ref().filter(|url|public_catalog_endpoint(&provider.id,url)).cloned(),
+                api_model_id:offer.api_model_id,context_window:offer.context_override.or(model.context_window).filter(|n|*n<=SAFE_REFERENCE_NUMBER),
+                max_input_tokens:offer.input_override.or(model.max_input).filter(|n|*n<=SAFE_REFERENCE_NUMBER),
+                max_output_tokens:limits.ordinary.filter(|n|*n<=SAFE_REFERENCE_NUMBER),
+                capability_overrides:catalog_capabilities(&offer.capabilities),price_info,prices_truncated,catalog_long_decode:safe_long_decode(limits.long_decode)});
+        }
+    }
+    ModelCatalogReference{model_vendor:page.model.as_ref().and_then(|m|label(&m.vendor)),
+        model_name:page.model.as_ref().and_then(|m|label(&m.name)),ambiguous:page.ambiguous,truncated,offers}
+}
 /// Exact case-sensitive catalog match to a single canonical model only. Many
 /// commercial offers may refer to that model; none identifies this ACP peer's
 /// actual endpoint or tariff. The directory only fills missing observations.
@@ -254,9 +338,14 @@ pub fn model_overview_with_catalog(profile:&AgentProfile,status:Option<&SessionS
     let actual=actual_overview(profile,status);
     let selected=selected_public_model(profile,status);
     let Some((catalog,selected))=catalog.zip(selected.as_ref())else{return Ok(actual)};
-    let Some(reference)=catalog.resolve_unique_model(selected)?else{return Ok(actual)};
+    let Some(page)=catalog.reference_candidates(selected,litshop_model_catalog::MAX_REFERENCE_ROWS)?else{return Ok(actual)};
     let mut out=actual.unwrap_or_else(||reference_shell(Some(selected.clone())));
-    overlay_reference(&mut out,reference.context_window,reference.max_input,reference.max_output,catalog_capabilities(&reference.capabilities));
+    if let Some(reference)=page.model.as_ref(){
+        let limits=litshop_model_catalog::reference_output_limits(reference,None);
+        overlay_reference(&mut out,reference.context_window.filter(|n|*n<=SAFE_REFERENCE_NUMBER),reference.max_input.filter(|n|*n<=SAFE_REFERENCE_NUMBER),limits.ordinary.filter(|n|*n<=SAFE_REFERENCE_NUMBER),catalog_capabilities(&reference.capabilities));
+        out.catalog_long_decode=safe_long_decode(limits.long_decode);
+    }else if out.source==ModelInformationSource::Acp{out.source=ModelInformationSource::AcpWithCatalogReference;}
+    out.catalog_reference=Some(catalog_reference(page));
     Ok(Some(out))
 }
 
@@ -290,15 +379,11 @@ pub fn model_overview_with_reviewed_offer(profile:&AgentProfile,status:Option<&S
     let mut out=actual_overview(profile,status).unwrap_or_else(||reference_shell(Some(review.selection)));
     let mut capabilities=catalog_capabilities(&current.model.capabilities);
     capabilities.extend(catalog_capabilities(&current.offer.capabilities));
-    overlay_reference(&mut out,current.context_window(),current.max_input(),current.max_output(),capabilities);
+    let limits=litshop_model_catalog::reference_output_limits(&current.model,Some(&current.offer));
+    overlay_reference(&mut out,current.context_window(),current.max_input(),limits.ordinary,capabilities);
+    out.catalog_long_decode=safe_long_decode(limits.long_decode);
     out.offer_id=Some(ModelOfferIdentity{provider_id:current.offer.provider_id.clone(),api_model_id:current.offer.api_model_id.clone()});
-    out.price_info=current.prices.into_iter().map(|p|ModelPriceInfo{
-        meter:p.meter,rate_micros_per_million_tokens:p.rate_micros_per_million_tokens,
-        currency:current.provider.currency.clone(),timezone:current.provider.timezone.clone(),read_basis:current.provider.read_basis,
-        context_min_tokens:p.context_min_tokens,context_max_tokens_exclusive:p.context_max_tokens_exclusive,
-        time_start_minute:p.time_start_minute,time_end_minute:p.time_end_minute,weekday_mask:p.weekday_mask,
-        source:ModelInformationSource::CatalogReference,
-    }).collect();
+    out.price_info=current.prices.into_iter().map(|p|reference_price(p,&current.provider)).collect();
     Ok(Some(out))
 }
 
@@ -333,9 +418,19 @@ pub fn profile_rows(registry:&AgentRegistry)->anyhow::Result<Vec<AgentProfileRow
 }
 pub fn profile_rows_with_catalog(registry:&AgentRegistry,catalog:Option<&Catalog>)->anyhow::Result<Vec<AgentProfileRow>>{
     registry.validate()?;
+    // The native settings protocol returns one bounded profile page. Avoid
+    // multiplying a 64-row reference view by every configured profile.
+    let mut reference_bytes=64*1024usize;
     registry.profiles.iter().map(|profile|{
         let (model_configured,model)=saved_model_choice(profile);
         let (thinking_configured,thinking)=saved_thinking_choice(profile);
+        let mut model_overview=model_overview_with_catalog(profile,None,catalog)?;
+        if let Some(reference)=model_overview.as_mut().and_then(|v|v.catalog_reference.as_mut()){
+            let length=serde_json::to_vec(reference)?.len();
+            if length>reference_bytes{
+                if !reference.offers.is_empty(){reference.offers.clear();reference.truncated=true;}
+            }else{reference_bytes-=length;}
+        }
         Ok(AgentProfileRow{
         id:profile.id.clone(),revision:profile.revision,name:profile.name.clone(),
         enabled:profile.enabled,
@@ -350,7 +445,7 @@ pub fn profile_rows_with_catalog(registry:&AgentRegistry,catalog:Option<&Catalog
         require_os_isolation:profile.require_os_isolation,
         os_isolation_available:crate::agent_profiles::AgentProfile::os_isolation_available(),
         model,thinking,model_configured,thinking_configured,
-        model_overview:model_overview_with_catalog(profile,None,catalog)?,
+        model_overview,
         connection:ConnectionSummary{
             kind:if profile.managed_pin.is_some(){"managed"}else{"custom"},timeout_seconds:profile.timeout_seconds,
             working_directory:if profile.cwd.is_some(){"configured"}else{"temporary"},environment_ref_count:profile.environment_refs.len(),
@@ -515,7 +610,8 @@ mod tests{
             phase:SessionPhase::Ready,active_turn:None,completed_turn:None,started_turn_count:Some(0),cumulative_tool_calls:Some(0),
             remote_id:None,error:None,connection_failure:None,updates_truncated:false,
             negotiated:Some(Arc::new(NegotiatedCapabilities::from_attach(caps,state,0))),
-            config_revision:1,runtime_revision:1,config_pending:false,quota_pending:false,supports_account_quota:false,
+            transport_observation:Some(crate::transport_probe::ObservedToolCapabilities::from_initialize(caps)),
+            config_revision:1,cache_reuse_warning_revision:None,runtime_revision:1,config_pending:false,quota_pending:false,supports_account_quota:false,
             usage:Arc::new(SessionUsageSnapshot{context:Some(ContextUsage{used:42,size:128_000,breakdown:None,cost:None,cumulative:CumulativeUsage::Unchanged}),..Default::default()}),
             host_context_budget:profile.context_budget,turn_statistics:None,last_turn_telemetry:None,
             telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None,
@@ -577,6 +673,34 @@ mod tests{
         assert!(overview.offer_id.is_none()&&overview.price_info.is_empty());
     }
     #[test]
+    fn gemini_reference_output_ordinary_conditional_and_actual_acp_context_are_distinct()->anyhow::Result<()>{
+        use crate::agent_profiles::ProfileChoice;
+        use serde_json::json;
+        let catalog=Catalog::bundled_reference()?;
+        for id in ["gemini-4-carbon","gemini-4-neon","gemini-helium"]{
+            let mut profile=AgentProfile::new("Gemini fixture".into(),std::env::current_exe()?)?;
+            profile.config_choices=vec![ProfileChoice{id:"model".into(),value:ConfigValue::Select(id.into())}];
+            let expected=LongDecodeOutputReference{default_max_output_tokens:65_536,conditional_max_output_tokens:1_048_576,shared_context_tokens:Some(1_048_576)};
+            let view=model_overview_with_catalog(&profile,None,Some(&catalog))?.unwrap();
+            assert_eq!(view.context_window,Some(1_048_576));assert_eq!(view.max_output_tokens,Some(65_536));
+            assert_eq!(view.catalog_long_decode.as_ref(),Some(&expected));assert_eq!(view.max_output_source,Some(ModelInformationSource::CatalogReference));
+            let google=view.catalog_reference.as_ref().unwrap().offers.iter().find(|v|v.provider_id=="google").unwrap();
+            assert_eq!(google.max_output_tokens,Some(65_536));assert_eq!(google.catalog_long_decode.as_ref(),Some(&expected));assert!(view.offer_id.is_none());
+            let status=live_model_fixture(&profile,&json!({"models":{"currentModelId":id}}),&json!({}));
+            let live=model_overview_with_catalog(&profile,Some(&status),Some(&catalog))?.unwrap();
+            assert_eq!(live.context_window,Some(128_000));assert_eq!(live.context_source,Some(ModelInformationSource::Acp));
+            assert_eq!(live.max_output_tokens,Some(65_536));assert_eq!(live.catalog_long_decode.as_ref(),Some(&expected));
+            let exact=prepare_model_offer_reference(&profile,Some(&status),&catalog,"google",id)?;
+            let exact=model_overview_with_reviewed_offer(&profile,Some(&status),&catalog,exact,true)?.unwrap();
+            assert_eq!(exact.context_window,Some(128_000));assert_eq!(exact.max_output_tokens,Some(65_536));assert_eq!(exact.catalog_long_decode.as_ref(),Some(&expected));
+            // Future actual ACP max-output facts must likewise take priority.
+            let mut observed=live.clone();observed.max_output_tokens=Some(4096);observed.max_output_source=Some(ModelInformationSource::Acp);
+            overlay_reference(&mut observed,Some(1_048_576),None,Some(65_536),BTreeMap::new());
+            assert_eq!(observed.max_output_tokens,Some(4096));assert_eq!(observed.catalog_long_decode.as_ref(),Some(&expected));
+        }
+        Ok(())
+    }
+    #[test]
     fn exact_catalog_reference_only_and_reviewed_offer_are_separate()->anyhow::Result<()>{
         use crate::agent_profiles::ProfileChoice;
         use litshop_model_catalog::{CatalogDocument,CatalogMeta,Model,Offer,Provider,Price};
@@ -614,6 +738,20 @@ mod tests{
         assert_eq!(reference.capabilities.get("image_input"),Some(&true));
         assert!(!reference.capabilities.contains_key("extra_info"));
         assert!(reference.offer_id.is_none()&&reference.price_info.is_empty()&&reference.acp_prompt_capabilities.is_none());
+        let offers=reference.catalog_reference.as_ref().unwrap();
+        assert_eq!(offers.model_vendor.as_deref(),Some("Fixture vendor"));
+        assert_eq!(offers.offers.len(),2);assert!(!offers.ambiguous&&!offers.truncated);
+        let direct=offers.offers.iter().find(|o|o.provider_id=="direct").unwrap();
+        assert_eq!(direct.max_output_tokens,Some(2048));
+        assert_eq!(direct.price_info[0].rate_micros_per_million_tokens,Some(123_456));
+        assert!(offers.offers.iter().all(|o|o.public_base_url.is_none()),"unknown or private route never projected as a public URL");
+        assert!(!serde_json::to_string(reference)?.contains("private-route"));
+        assert!(public_catalog_label("公开模型 Café カタカナ"));
+        assert!(!public_catalog_label("e\u{0301}"));
+        assert!(!public_catalog_label("foo\u{202E}"));
+        assert!(public_catalog_endpoint("openai","https://api.openai.com/v1"));
+        assert!(!public_catalog_endpoint("openai","https://api.openai.com/v1?token=private"));
+        assert!(!public_catalog_endpoint("openai","https://127.0.0.1/v1"));
         let status=live_model_fixture(&profile,&json!({"models":{"currentModelId":"gpt-4.1"}}),&json!({"promptCapabilities":{"image":false}}));
         let actual=model_overview_with_catalog(&profile,Some(&status),Some(&catalog))?.unwrap();
         assert_eq!(actual.context_window,Some(128_000));assert_eq!(actual.context_source,Some(ModelInformationSource::Acp));
@@ -639,10 +777,29 @@ mod tests{
         let mut other=doc.models[0].clone();other.id="canonical/model-b".into();doc.models.push(other);
         doc.offers[1].model_id="canonical/model-b".into();
         catalog.apply_snapshot(Some(1),&doc)?;
-        assert!(profile_rows_with_catalog(&registry,Some(&catalog))?[0].model_overview.is_none());
+        let ambiguous_rows=profile_rows_with_catalog(&registry,Some(&catalog))?;
+        let ambiguous=ambiguous_rows[0].model_overview.as_ref().expect("explicit catalog ambiguity marker");
+        assert_eq!(ambiguous.source,ModelInformationSource::CatalogReference);
+        assert_eq!(ambiguous.model.as_deref(),Some("gpt-4.1"));
+        assert!(ambiguous.context_window.is_none()&&ambiguous.context_source.is_none()
+            &&ambiguous.max_input_tokens.is_none()&&ambiguous.max_input_source.is_none()
+            &&ambiguous.max_output_tokens.is_none()&&ambiguous.max_output_source.is_none()
+            &&ambiguous.capabilities.is_empty()&&ambiguous.capability_source.is_none()
+            &&ambiguous.acp_prompt_capabilities.is_none()&&ambiguous.catalog_long_decode.is_none()
+            &&ambiguous.offer_id.is_none()&&ambiguous.price_info.is_empty());
+        let candidates=ambiguous.catalog_reference.as_ref().unwrap();
+        assert!(candidates.ambiguous&&!candidates.truncated&&candidates.model_vendor.is_none()
+            &&candidates.model_name.is_none()&&candidates.offers.is_empty());
         let still_actual=model_overview_with_catalog(&profile,Some(&status),Some(&catalog))?.unwrap();
-        assert_eq!(still_actual.source,ModelInformationSource::Acp);
-        assert!(still_actual.max_output_tokens.is_none()&&still_actual.price_info.is_empty());
+        assert_eq!(still_actual.source,ModelInformationSource::AcpWithCatalogReference);
+        assert_eq!(still_actual.context_window,Some(128_000));
+        assert_eq!(still_actual.context_source,Some(ModelInformationSource::Acp));
+        assert_eq!(still_actual.acp_prompt_capabilities,actual.acp_prompt_capabilities);
+        assert_eq!(still_actual.catalog_reference.as_ref(),Some(candidates));
+        assert!(still_actual.max_input_tokens.is_none()&&still_actual.max_input_source.is_none()
+            &&still_actual.max_output_tokens.is_none()&&still_actual.max_output_source.is_none()
+            &&still_actual.capabilities.is_empty()&&still_actual.capability_source.is_none()
+            &&still_actual.catalog_long_decode.is_none()&&still_actual.price_info.is_empty()&&still_actual.offer_id.is_none());
         Ok(())
     }
     #[test]

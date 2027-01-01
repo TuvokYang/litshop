@@ -27,6 +27,12 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .browser-project-row{display:flex;align-items:center;gap:4px;min-width:0;border-radius:5px;height:27px;flex:none}
 .browser-tree-toggle{width:24px;height:27px;padding:0;display:flex;align-items:center;justify-content:center;flex:none;border-radius:5px}
 .browser-tree-toggle .browser-glyph{width:14px;height:14px}
+/* The research disclosure glyph is part of its group row. The generic
+   plus button in the conversation header deliberately keeps its own style. */
+.browser-project-row:not(.selected):hover{background:var(--hover)}
+.browser-project-row>.browser-tree-toggle,.browser-project-row>.browser-tree-toggle:hover:not(:disabled),.browser-project-row>.browser-tree-toggle:active{background:transparent;border:0;box-shadow:none;border-radius:0}
+.browser-project-row>.browser-tree-row:hover:not(:disabled){background:transparent}
+.browser-project-row>.browser-tree-toggle:focus-visible{outline:1px solid var(--accent);outline-offset:-2px}
 .browser-tree-row{min-width:0;min-height:27px;height:27px;flex:1;display:flex;align-items:center;gap:4px;padding:0 4px;text-align:left;font-size:13px;cursor:pointer;border-radius:5px}
 .browser-tree-row.task{flex:none;width:100%}
 .browser-tree-row.static{cursor:default}
@@ -70,7 +76,7 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .research-board-card:hover,.research-board-card:focus-visible{background:var(--selected)}.research-board-card:disabled{cursor:default}
 .research-board-card-title{display:flex;align-items:center;gap:5px;min-width:0;min-height:30px;flex:none}.research-board-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15.5px;font-weight:500;line-height:1.25}
 .research-board-role-icon{width:18px;height:18px;display:inline-block;flex:none;background:currentColor;mask-size:contain;mask-repeat:no-repeat;mask-position:center;-webkit-mask-size:contain;-webkit-mask-repeat:no-repeat;-webkit-mask-position:center}
-.research-board-role-icon.role-coordinator{mask-image:url('icons/agent-coordinator.svg');-webkit-mask-image:url('icons/agent-coordinator.svg')}.research-board-role-icon.role-executor{mask-image:url('icons/agent-executor.svg');-webkit-mask-image:url('icons/agent-executor.svg')}.research-board-role-icon.role-reviewer{mask-image:url('icons/agent-reviewer.svg');-webkit-mask-image:url('icons/agent-reviewer.svg')}.research-board-role-icon.role-verifier{mask-image:url('icons/agent-verifier.svg');-webkit-mask-image:url('icons/agent-verifier.svg')}.research-board-role-icon.role-writer{mask-image:url('icons/agent-writer.svg');-webkit-mask-image:url('icons/agent-writer.svg')}
+.research-board-role-icon.role-coordinator{mask-image:url('icons/agent-coordinator.svg');-webkit-mask-image:url('icons/agent-coordinator.svg')}.research-board-role-icon.role-executor{mask-image:url('icons/agent-executor.svg');-webkit-mask-image:url('icons/agent-executor.svg')}.research-board-role-icon.role-reviewer{mask-image:url('icons/agent-reviewer.svg');-webkit-mask-image:url('icons/agent-reviewer.svg')}.research-board-role-icon.role-verifier{mask-image:url('icons/agent-verifier.svg');-webkit-mask-image:url('icons/agent-verifier.svg')}.research-board-role-icon.role-writer{mask-image:url('icons/agent-writer.svg');-webkit-mask-image:url('icons/agent-writer.svg')}.research-board-role-icon.role-researcher{mask-image:url('icons/agent-researcher.svg');-webkit-mask-image:url('icons/agent-researcher.svg')}
 .research-board-ring{flex:none;width:30px;height:30px;overflow:visible}.research-board-ring .track{stroke:var(--line)}.research-board-ring .value{stroke:var(--board-state);stroke-linecap:round}.research-board-ring text{font:9px var(--font-family,system-ui,sans-serif);fill:var(--muted);font-variant-numeric:tabular-nums}
 .research-board-card-state{display:flex;align-items:center;justify-content:space-between;min-width:0;gap:6px;flex:none}.research-board-state{font-size:13px;line-height:1.15;color:var(--board-state);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.research-board-metric-basis{font-size:10px;color:var(--muted);white-space:nowrap}
 .research-board-card.state-completed{--board-state:#278757}.research-board-card.state-failed{--board-state:var(--danger)}.research-board-card.state-running,.research-board-card.state-claimed{--board-state:var(--accent)}.research-board-card.state-pending{--board-state:#a37b18}.research-board-card.state-interrupted{--board-state:#a37b18}.research-board-card.state-cancelled,.research-board-card.state-invalidated{--board-state:var(--muted)}
@@ -102,13 +108,32 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .browser-notification{width:24px;height:22px;min-height:22px;padding:0;display:grid;place-items:center;border:0;position:relative;background:none;border-radius:4px}
 .browser-notification:hover{background:var(--com-hover)}
 .browser-notification .browser-glyph{width:15px;height:15px}
-.browser-notification.unread::after{content:'';position:absolute;width:6px;height:6px;right:2px;top:1px;border-radius:50%;background:var(--danger)}
-.browser-status{position:absolute;right:14px;bottom:8px;max-width:min(280px,90%);padding:8px 13px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--danger);z-index:10;box-shadow:var(--shadow)}
-.browser-notification-history{position:absolute;bottom:26px;right:12px;min-width:220px;max-width:min(320px,90vw);max-height:min(420px,60vh);overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:6px;box-shadow:var(--shadow)}
-.browser-notification-row{display:flex;justify-content:space-between;gap:9px;padding:6px 8px;line-height:20px;white-space:nowrap}
-.browser-notification-row:hover{background:var(--com-hover);border-radius:4px}
-.browser-notification-row time,.browser-notification-empty{color:var(--muted);font-size:12px}
-.browser-notification-empty{display:block;padding:6px 8px}
+/* Same single compact footer/inbox as native GPUI. Green is the neutral
+   no-unread badge, not a fabricated successful operation. */
+.browser-notification::after{content:'';position:absolute;width:6px;height:6px;right:2px;top:1px;border-radius:50%;background:#177245;border:1px solid var(--app)}
+.browser-notification[data-severity=error]::after,.browser-notification-severity[data-severity=error]{background:#b83f36}
+.browser-notification[data-severity=warning]::after,.browser-notification-severity[data-severity=warning]{background:#905a14}
+.browser-status{min-width:0;max-width:56%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--danger)}
+.browser-status[data-severity=warning]{color:#905a14}
+.browser-notification-history{position:absolute;bottom:26px;right:4px;width:min(420px,calc(100vw - 16px));height:min(196px,60vh);box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden;background:var(--surface);border:1px solid var(--line);border-radius:6px;box-shadow:var(--shadow);color:var(--ink);font-size:13px}
+.browser-notification-header{height:34px;flex:none;display:flex;align-items:center;gap:4px;padding:0 8px;border-bottom:1px solid var(--line);box-sizing:border-box}
+.browser-notification-header>.browser-glyph{width:16px;height:16px}
+.browser-notification-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.browser-notification-action{width:26px;height:26px;min-height:26px;flex:none;display:grid;place-items:center;padding:0;border:0;border-radius:4px;background:none}
+.browser-notification-action:hover:not(:disabled),.browser-notification-action[aria-pressed=true]{background:var(--com-hover)}
+.browser-notification-action:disabled{opacity:.4}
+.browser-notification-action>.browser-glyph{width:15px;height:15px}
+.browser-notification-list{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden}
+.browser-notification-row{min-width:0;box-sizing:border-box;display:flex;align-items:flex-start;gap:8px;padding:7px 8px;border-bottom:1px solid var(--line);line-height:18px}
+.browser-notification-severity{flex:none;width:7px;height:7px;border-radius:50%;margin-top:6px}
+.browser-notification-details{min-width:0;flex:1}
+.browser-notification-message{overflow-wrap:anywhere;white-space:normal}
+.browser-notification-meta{min-width:0;display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--muted);font-size:11px}
+.browser-notification-meta time{white-space:nowrap;font-family:monospace}
+.browser-notification-empty{display:block;padding:8px;color:var(--muted)}
+:root[data-theme=dark] .browser-status[data-severity=warning]{color:#e1ad64}
+:root[data-theme=dark] .browser-notification[data-severity=warning]::after,:root[data-theme=dark] .browser-notification-severity[data-severity=warning]{background:#e1ad64}
+:root[data-theme=dark] .browser-notification[data-severity=error]::after,:root[data-theme=dark] .browser-notification-severity[data-severity=error]{background:#e28578}
 @media(max-width:700px){.browser-workbench-body,.browser-shell[data-mode=research] .browser-workbench-body{grid-template-columns:52px minmax(0,min(var(--browser-sidebar-width,228px),35vw)) 5px minmax(0,1fr)}.browser-nav{width:52px}.browser-nav .browser-nav-item{width:44px}.browser-shell[data-sidebar-collapsed=true] .browser-workbench-body{grid-template-columns:52px 0 5px minmax(0,1fr)}}
 .browser-settings-dialog{width:min(730px,calc(100% - 36px));height:min(620px,calc(100% - 64px));box-sizing:border-box;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:0;box-shadow:var(--shadow);overflow:hidden}
 .browser-settings-dialog::backdrop{background:rgba(0,0,0,.18)}
@@ -164,3 +189,36 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .research-board-history-meta{display:flex;align-items:center;justify-content:space-between;gap:4px;min-width:0;font-size:11px;color:var(--muted);white-space:nowrap;line-height:14px}
 .research-board-history-state{font-size:11px;min-width:0;overflow:hidden;text-overflow:ellipsis}.research-board-history-state.completed{color:#39805b}.research-board-history-state.failed{color:var(--danger)}
 @media(max-width:560px){.research-board-history{width:104px;padding-inline:3px}.research-board-history-meta{flex-wrap:wrap;gap:1px}.research-board-history-row{padding-inline:3px}}
+
+/* Actual routed signal only; one transient smooth path and message capsule.
+   Existing dependency routes, card positions, hover and track remain unchanged. */
+.research-board-signal-motion{pointer-events:none;color:var(--muted)}
+.research-board-signal-path{stroke:currentColor;stroke-width:1.5;stroke-dasharray:5 3;stroke-opacity:.65;fill:none}
+.research-board-signal-dot{fill:var(--ink);stroke:var(--surface);stroke-width:1.4}
+.research-board-signal-bubble{position:absolute;width:144px;height:30px;box-sizing:border-box;padding:5px 7px;border-radius:5px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:11px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;z-index:4}
+.research-board-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.research-board-graph-records{display:inline-flex;align-items:center;justify-content:center;margin-left:5px;width:27px;height:27px;background:transparent;color:var(--ink);border:0;border-radius:4px;padding:5px;cursor:pointer}
+.research-board-graph-records:hover{background:var(--hover)}
+.research-board-graph-records svg{width:17px;height:17px}
+.graph-records-dialog{border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink);padding:0;width:min(520px,90vw);max-height:min(470px,75vh);overflow:hidden;box-shadow:none}
+.graph-records-dialog::backdrop{background:rgba(0,0,0,.15)}
+.graph-records-header,.graph-records-tabs{display:flex;align-items:center;gap:8px;padding:8px 14px}.graph-records-header{justify-content:space-between;font-size:14px}
+.graph-records-close,.graph-records-tab{border:0;background:transparent;color:inherit;padding:6px 10px;border-radius:4px;font:inherit;cursor:pointer}
+.graph-records-tab.selected,.graph-records-tab:hover,.graph-records-close:hover{background:var(--hover)}
+.graph-records-content{padding:8px 14px 14px;overflow:auto;max-height:340px;font-size:13px;line-height:1.5}
+.graph-records-row{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:6px 2px}
+.graph-records-value{font-family:var(--mono,monospace);text-align:right}
+.graph-records-proposal{padding:7px 0}
+.graph-records-dialog button:focus-visible{outline:1px solid var(--muted);outline-offset:2px}
+.research-board-graph-records .research-evidence-icon{width:17px;height:17px}
+.research-evidence-dialog{width:min(620px,90vw);max-height:min(510px,75vh)}
+.evidence-records{max-height:min(340px,50vh)}
+.evidence-record{padding:8px 1px}
+.evidence-title,.evidence-reason{font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.evidence-meta{font-size:11px;color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
+.evidence-check{font-size:12px;margin-top:3px}
+.evidence-pager{display:flex;align-items:center;justify-content:space-between;padding:5px 14px;gap:8px}
+
+/* Virtual result root uses the existing library sidebar row only. */
+.browser-results-root{display:flex;align-items:center;gap:6px;text-align:left}
+.browser-results-root>.browser-glyph{width:16px;height:16px;flex:none}

@@ -46,11 +46,11 @@ export class SharedLibraryInspectorProvider implements vscode.WebviewViewProvide
   private describe(){
     if(this.active)this.active.view.description=this.model.snapshot?undefined:this.client()&&!this.client()!.isClosed?'Select a literature item':'Connect to Litshop';
   }
-  async select(item:ItemSummary){
+  async select(item:ItemSummary,requireSealed=false){
     const client=this.client();if(!client||client.isClosed||this.disposed)return;
     this.active?.bridge.clear();this.describe();
     try{
-      const snapshot=await this.model.select(client,item,this.locale,this.canReview());
+      const snapshot=await this.model.select(client,item,this.locale,this.canReview(),requireSealed);
       if(snapshot&&this.client()===client&&!this.disposed){if(this.active&&!this.active.bridge.publish(snapshot))throw Error('Invalid inspector projection');this.describe();}
     }catch{this.failure();}
   }

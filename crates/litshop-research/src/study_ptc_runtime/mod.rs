@@ -44,11 +44,17 @@ pub fn invoke_checked(
     let snapshot=project.snapshot()?;
     ensure!(session.project_root()==Some(project.root())
         && session.project_binding()==Some((snapshot.id.as_str(),snapshot.generation)), "invalid PTC project binding");
+    ensure!(artifact.project_id()==uuid::Uuid::parse_str(&snapshot.id)?,"checked PTC belongs to another project");
     let logs=project.review_workspace()?.approve(approve_log,WorkspaceRights{list:true,read:true,write:true,delete:false})?;
+    artifact.require_workspace(&logs)?;
     let turn_for_log=turn.clone();
     let mut status="INVALID_PIN_OR_SCOPE";
     let result=(||{
         ptc_program_wire::verify_artifact(artifact.bytes(),artifact.version_sha256(),pinned_version,artifact.artifact_sha256())?;
+        if let Some(contract)=artifact.declared_contract(){
+            status="INVALID_INPUT";
+            contract.validate_input(input)?;
+        }
         let (mut broker,hello)=Broker::start(artifact.allowed_tools(),session.tool_names(),input,Instant::now())?;
         let (script,entry)=match artifact.language(){
             PtcLanguage::TypeScript=>(include_str!("worker.cjs"),"artifact.cjs"),
@@ -93,8 +99,13 @@ mod tests {
         fs::write(dir.join("main.py"),"def run(input,ctx):\n    return ctx.call('get_study_project', {})\n")?;
         let logs=p.review_workspace()?.approve(true,WorkspaceRights{list:true,read:true,write:true,delete:false})?;
         let c=PtcCompiler::from_trusted_installation(None,None,Some(python.into()))?;
-        let a=c.compile(&logs,"ptc_bounds",true)?;
+        let a=c.compile(&logs,"ptc_bounds",true)?;drop(logs);
         let s=ResearchSessionLease::new(None,Some(StudyToolReview::prepare(&p,"test",&BTreeSet::from(["get_study_project".to_string()]))?.approve(true)?))?;
+        let other=StudyProject::create(&tmp.path().join("projects"),&lib,"Other project","")?;
+        let other_dir=other.workspace().join(".agents/tools/ptc_bounds");fs::create_dir_all(&other_dir)?;
+        let other_session=ResearchSessionLease::new(None,Some(StudyToolReview::prepare(&other,"test",&BTreeSet::from(["get_study_project".to_string()]))?.approve(true)?))?;
+        assert!(invoke_checked(&a,a.version_sha256(),&serde_json::json!({}),&other_session,Arc::new(||true),&other,true).is_err());
+        assert!(!other_dir.join("log").exists());
         let err=invoke_checked(&a,a.version_sha256(),&serde_json::json!({}),&s,Arc::new(||true),&p,true).unwrap_err();
         assert!(err.to_string().contains("isolation unverified"));
         assert_eq!(fs::read_to_string(dir.join("log/execution.log"))?,"ISOLATION_UNAVAILABLE");

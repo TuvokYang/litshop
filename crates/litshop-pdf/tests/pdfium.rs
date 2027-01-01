@@ -106,6 +106,49 @@ fn actual_absolute_point_migration_crop_rotation_alignment() {
 }
 
 #[test]
+#[ignore = "requires trusted native PDFium"]
+fn actual_batched_pdf_points_match_single_rotated_crop_and_isolate_errors(){
+    use litshop_pdf::{PdfPointAnchorRequest,PDF_POINT_ANCHOR_BATCH_ITEMS};
+    let temp=tempfile::tempdir().unwrap();
+    let engine=PdfEngine::bind(None).unwrap();
+    for rotation in [0,90,180,270]{
+        let path=temp.path().join(format!("batch-{rotation}.pdf"));
+        let bytes=custom_pdf("1 0 0 rg 40 35 50 20 re f\n",
+            &format!("/MediaBox [10 5 230 125] /CropBox [25 20 210 110] /Rotate {rotation}"));
+        fs::write(&path,&bytes).unwrap();
+        let request=|page,rects:Vec<[f32;4]>,quote:&str|PdfPointAnchorRequest{
+            page,rects,quote:Some(quote.to_owned())
+        };
+        let input=[
+            request(1,vec![[40.,35.,90.,55.]],"first"),
+            request(1,vec![[15.,35.,60.,55.]],"outside crop"),
+            request(1,vec![[40.,35.,90.,55.],[50.,70.,80.,85.]],"two rectangles"),
+            request(2,vec![[40.,35.,90.,55.]],"missing page"),
+            request(1,vec![[f32::NAN,35.,90.,55.]],"nonfinite"),
+            request(1,vec![],"empty"),
+            request(1,vec![[50.,70.,80.,85.]],"last after errors"),
+        ];
+        let actual=engine.anchors_from_pdf_points(&path,&input).unwrap();
+        assert_eq!(actual.len(),input.len());
+        let mut successes=0;
+        for (batched,r) in actual.into_iter().zip(&input){
+            let single=engine.anchor_from_pdf_points(&path,r.page,&r.rects,r.quote.clone());
+            match (batched,single){
+                (Ok(a),Ok(b))=>{assert_eq!(a,b);successes+=1;}
+                (Err(_),Err(_))=>{}
+                _=>panic!("batch/single status mismatch for {}",r.quote.as_deref().unwrap()),
+            }
+        }
+        assert_eq!(successes,3);
+        let excessive=(0..=PDF_POINT_ANCHOR_BATCH_ITEMS).map(|_|request(1,vec![[40.,35.,90.,55.]],"x")).collect::<Vec<_>>();
+        assert!(engine.anchors_from_pdf_points(&path,&excessive).is_err());
+        let excessive_rects=(0..3).map(|_|request(1,vec![[40.,35.,90.,55.];10_000],"x")).collect::<Vec<_>>();
+        assert!(engine.anchors_from_pdf_points(&path,&excessive_rects).is_err());
+        assert_eq!(fs::read(&path).unwrap(),bytes);
+    }
+}
+
+#[test]
 #[ignore = "requires pinned native PDFium release; set LIT_PDFIUM_PATH"]
 fn actual_pdfium_read_geometry_search_render_and_annotation_export() {
     let tmp = tempfile::tempdir().unwrap();

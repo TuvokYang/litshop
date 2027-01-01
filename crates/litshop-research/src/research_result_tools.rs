@@ -36,7 +36,13 @@ pub(crate) fn read(reader:&LibraryReader,unit:&UnitManifest,seal:&str,section:&s
     let data=match section{
         "manifest"=>page(&c.files,offset,limit)?,
         "references"=>page(&c.references,offset,limit)?,
-        "tasks"=>page(&c.tasks,offset,limit)?,
+        "tasks"=>{
+            let mut data=page(&c.tasks,offset,limit)?;
+            if let Some(service)=&c.resident_service{
+                data["resident_service"]=serde_json::to_value(service)?;
+            }
+            data
+        },
         "todos"=>page(&c.todos,offset,limit)?,
         "file"=>{
             let selected=c.files.iter().find(|f|Some(f.attachment_id.as_str())==attachment).context("file is not in the sealed result")?;
@@ -152,6 +158,7 @@ pub(crate) fn proposal_current(project:&StudyProject,store:&StudyStore,proposal_
     ensure!(main.phase==CoordinatorPhase::Closed&&main.actor.as_ref()==Some(&p.origin.actor)&&main.checklist.values().all(|t|matches!(t.status,TodoStatus::Done|TodoStatus::Invalidated)),"Coordinator not completed or proposal belongs to previous actor");
     let snapshot=project.snapshot()?;
     ensure!(snapshot.id==p.origin.actor.project_id&&snapshot.generation==p.origin.actor.project_generation,"result proposal project changed");
+    ensure!(p.origin.has_transport_receipt(),"Accepted Coordinator proposal transport receipt missing");
     p.request.validate()?;
     Ok(p.clone())
 }

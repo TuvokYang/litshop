@@ -4,12 +4,17 @@ pub mod tool_runtime;
 pub mod tool_registry;
 pub mod lazy_capabilities;
 pub mod lazy_transport;
+pub mod independent_compaction_owner;
+mod lazy_mcp_catalog;
 pub mod study_project;
 pub mod role_workspace_guidance;
+pub mod prompt_framework;
+pub mod owner_rule_policy;
 pub mod recent_studies;
 pub mod study_extensions;
 pub mod study_ptc_compiler;
 pub mod task_summary;
+pub mod task_summary_provider;
 pub mod reader_assistant_runtime;
 pub mod environment_awareness;
 pub mod workspace_resources;
@@ -17,7 +22,18 @@ pub mod toolchain_awareness;
 pub mod reviewer_policy;
 pub mod execution_security_alerts;
 pub mod study_scheduler;
+pub mod task_manual_session;
+pub mod native_research_owner;
+pub mod delegated_run_policy;
+mod delegated_read_scope;
+pub mod literature_verifier_port;
+pub mod resident_associations;
+pub mod reviewed_doi_source;
+pub mod literature_verification_view;
+pub mod research_evidence_view;
+pub mod claim_assessment;
 pub mod study_runner;
+mod study_signal_runtime;
 pub mod environment_sources;
 pub mod python_environment;
 mod missing_literature_context;
@@ -1071,7 +1087,12 @@ mod tests{
 }
 
 pub mod agent_chat_catalog;
+pub mod quick_assistant_lifecycle;
+pub mod quick_assistant_materials;
+#[cfg(target_os="linux")]
+mod quick_assistant_private_root;
 pub mod independent_subagents;
+pub mod independent_lazy_tools;
 pub mod archive_history;
 
 pub mod prompt_attachments;

@@ -4,6 +4,18 @@ use rusqlite::{params,Connection,OpenFlags,OptionalExtension,Row,Transaction,Tra
 use serde_json::Value;
 use std::{collections::BTreeSet,path::Path,time::Duration};
 
+/// Combined candidate and tariff-row budget for one expanded reference view.
+pub const MAX_REFERENCE_ROWS:usize=64;
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct CatalogReferenceOffer {
+    pub provider:Provider,pub offer:Offer,pub prices:Vec<Price>,pub prices_truncated:bool,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct CatalogReferencePage {
+    pub catalog_version:u64,pub model:Option<Model>,pub ambiguous:bool,pub truncated:bool,
+    pub offers:Vec<CatalogReferenceOffer>,
+}
+
 const APPLICATION_ID:i32=0x4c4d4331; // LMC1: never adopt a foreign SQLite DB.
 const TABLES:&[&str]=&["catalog_meta","models","offers","prices","providers"];
 const MODEL_COLUMNS:&str="id,vendor,name,family,context_window,max_input,max_output,description,capabilities_json,parameters_json,source_url";
@@ -319,6 +331,47 @@ impl Catalog{
         let model=if ids.len()==1{exact_model(&tx,&ids[0])?}else{None};
         tx.commit()?;Ok(model)
     }
+    /// Read-only candidate offers for the exact public API model selector.
+    /// Distinct canonical matches are ambiguous, never provider guesses.
+    /// One read transaction; all rendered rows are individually validated.
+    /// A capped partial tariff list is for display only, never costing.
+    pub fn reference_candidates(&self,api_model_id:&str,limit:usize)->Result<Option<CatalogReferencePage>>{
+        exact_api_id(api_model_id)?;
+        ensure!((1..=MAX_REFERENCE_ROWS).contains(&limit),"Invalid catalog reference row budget");
+        let tx=self.conn.unchecked_transaction()?;
+        let Some(meta)=meta(&tx)? else{ensure_empty_rows(&tx)?;tx.commit()?;return Ok(None)};
+        let ids=bounded_rows(&tx,"SELECT id FROM models WHERE id=?1 COLLATE BINARY UNION SELECT model_id FROM offers WHERE api_model_id=?1 COLLATE BINARY LIMIT 2",
+            params![api_model_id],2,|r|r.get::<_,String>(0))?;
+        if ids.is_empty(){tx.commit()?;return Ok(None)}
+        if ids.len()!=1{tx.commit()?;return Ok(Some(CatalogReferencePage{catalog_version:meta.catalog_version,model:None,ambiguous:true,truncated:false,offers:vec![]}))}
+        let model=exact_model(&tx,&ids[0])?.context("Catalog model missing")?;
+        let mut offers=bounded_rows(&tx,&format!("SELECT {OFFER_COLUMNS} FROM offers WHERE api_model_id=?1 COLLATE BINARY AND model_id=?2 COLLATE BINARY ORDER BY provider_id LIMIT ?3"),
+            params![api_model_id,&model.id,(limit+1) as i64],limit+1,offer_row)?;
+        let mut truncated=offers.len()>limit;offers.truncate(limit);
+        // Reserve one row for each candidate before projecting any tariff.
+        let mut remaining=limit-offers.len();let mut references=Vec::new();
+        for offer in offers{
+            let provider=tx.query_row(&format!("SELECT {PROVIDER_COLUMNS} FROM providers WHERE id=?1 COLLATE BINARY"),params![&offer.provider_id],provider_row)?;
+            let (prices,more)=if remaining>0{
+                // Validate the complete bounded exact offer tariff set before
+                // keeping its visible prefix, including overlap validation.
+                let bound=MAX_PRICES_PER_METER*4;
+                let prices=bounded_rows(&tx,&format!("SELECT {PRICE_COLUMNS} FROM prices WHERE provider_id=?1 COLLATE BINARY AND api_model_id=?2 COLLATE BINARY ORDER BY meter,id LIMIT {}",bound+1),
+                    params![&offer.provider_id,api_model_id],bound,price_row)?;
+                let more=prices.len()>remaining;
+                (prices,more)
+            }else{
+                let exists=tx.query_row("SELECT EXISTS(SELECT 1 FROM prices WHERE provider_id=?1 COLLATE BINARY AND api_model_id=?2 COLLATE BINARY)",params![&offer.provider_id,api_model_id],|r|r.get::<_,bool>(0))?;
+                (vec![],exists)
+            };
+            let mut overview=ModelOverview{model:model.clone(),provider,offer,prices};overview.validate()?;
+            overview.prices.truncate(remaining);remaining-=overview.prices.len();
+            truncated|=more;
+            references.push(CatalogReferenceOffer{provider:overview.provider,offer:overview.offer,prices:overview.prices,prices_truncated:more});
+        }
+        tx.commit()?;
+        Ok(Some(CatalogReferencePage{catalog_version:meta.catalog_version,model:Some(model),ambiguous:false,truncated,offers:references}))
+    }
     /// Complete typed committed image in deterministic identity order; no
     /// separate sidecar or partial DB generation is authoritative.
     pub fn snapshot(&self)->Result<Option<CatalogDocument>>{
@@ -389,6 +442,51 @@ fn write_snapshot(tx:&Transaction<'_>,d:&CatalogDocument)->Result<()>{
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn exact_gemini_seed_separates_ordinary_and_long_decode_shared_context()->Result<()> {
+        let catalog=Catalog::bundled_reference()?;
+        for id in ["gemini-4-carbon","gemini-4-neon","gemini-helium"]{
+            let actual=catalog.resolve("google",id)?.context("Exact Gemini seed missing")?;
+            assert_eq!(actual.model.context_window,Some(1_048_576));assert_eq!(actual.model.max_output,Some(1_048_576));
+            for limits in [reference_output_limits(&actual.model,None),reference_output_limits(&actual.model,Some(&actual.offer))]{
+                assert_eq!(limits.ordinary,Some(65_536));assert_eq!(limits.long_decode,Some(LongDecodeOutputReference{
+                    default_max_output_tokens:65_536,conditional_max_output_tokens:1_048_576,shared_context_tokens:Some(1_048_576)}));
+            }
+            let mut narrower=actual.offer.clone();narrower.output_override=Some(32_768);
+            assert_eq!(reference_output_limits(&actual.model,Some(&narrower)),ReferenceOutputLimits{ordinary:Some(32_768),long_decode:None});
+            let mut invalid=actual.model.clone();invalid.parameters.as_object_mut().unwrap().remove("default_max_output");
+            assert_eq!(reference_output_limits(&invalid,None),ReferenceOutputLimits{ordinary:None,long_decode:None});
+            let mut invalid=actual.model.clone();invalid.parameters["max_output_requires_long_decode"]=serde_json::json!("true");
+            assert_eq!(reference_output_limits(&invalid,None),ReferenceOutputLimits{ordinary:None,long_decode:None});
+            let mut incomplete=actual.model.clone();incomplete.parameters.as_object_mut().unwrap().remove("max_output_requires_long_decode");
+            assert_eq!(reference_output_limits(&incomplete,None),ReferenceOutputLimits{ordinary:Some(65_536),long_decode:None});
+            incomplete.parameters["max_output_requires_long_decode"]=serde_json::json!(false);
+            assert_eq!(reference_output_limits(&incomplete,None),ReferenceOutputLimits{ordinary:Some(65_536),long_decode:None});
+            incomplete.parameters["default_max_output"]=serde_json::json!("65536");
+            assert_eq!(reference_output_limits(&incomplete,None),ReferenceOutputLimits{ordinary:None,long_decode:None});
+            incomplete.parameters["default_max_output"]=serde_json::json!(2_000_000);
+            assert_eq!(reference_output_limits(&incomplete,None),ReferenceOutputLimits{ordinary:None,long_decode:None});
+        }
+        let everyday=catalog.resolve("openai","gpt-6.3-astra")?.unwrap();
+        assert_eq!(reference_output_limits(&everyday.model,Some(&everyday.offer)),ReferenceOutputLimits{ordinary:everyday.max_output(),long_decode:None});
+        Ok(())
+    }
+    #[test]
+    fn exact_reference_candidates_do_not_guess_or_exceed_combined_budget()->Result<()> {
+        let td=tempfile::tempdir()?;let path=td.path().join("refs.sqlite3");
+        let mut db=Catalog::open(&path)?;let initial=fixture(1);
+        db.apply_snapshot(None,&initial)?;
+        let full=db.reference_candidates("Vendor/Model-V1",MAX_REFERENCE_ROWS)?.unwrap();
+        assert_eq!(full.model.as_ref().unwrap().id,"canonical-v1");assert_eq!(full.offers.len(),2);
+        assert!(!full.ambiguous&&!full.truncated);assert_eq!(full.catalog_version,1);
+        assert!(db.reference_candidates("vendor/model-v1",64)?.is_none());
+        let tiny=db.reference_candidates("Vendor/Model-V1",1)?.unwrap();assert_eq!(tiny.offers.len(),1);assert!(tiny.truncated);assert!(tiny.offers[0].prices.is_empty());
+        assert!(db.reference_candidates("Vendor/Model-V1",65).is_err());
+        let mut next=fixture(2);let mut other=next.models[0].clone();other.id="other-canonical".into();next.models.push(other);next.offers[1].model_id="other-canonical".into();db.apply_snapshot(Some(1),&next)?;
+        let ambiguous=db.reference_candidates("Vendor/Model-V1",64)?.unwrap();
+        assert!(ambiguous.ambiguous&&ambiguous.model.is_none()&&ambiguous.offers.is_empty());
+        Ok(())
+    }
     #[test]
     fn bundled_reference_has_real_catalog_but_rejects_mutation()->Result<()> {
         let mut reference=Catalog::bundled_reference()?;

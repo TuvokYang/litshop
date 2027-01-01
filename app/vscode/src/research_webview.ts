@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { ApplicationClient } from './rpc';
-import type {ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ResearchEvidenceSelection,type ResearchSummary,type NativeTaskReplacementResult} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {readCoordinatorSnapshot} from './coordinator_progress_model';
 import {readTaskHistorySnapshot,readCoordinatorHistorySnapshot} from './coordinator_history_model';
 import {ResearchProgressModel} from './research_progress_model';
@@ -37,7 +37,10 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
       const history=client.canReadCoordinatorHistory?await readCoordinatorHistorySnapshot(client,held.header,main):undefined;
       if(this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;const handoffs=await this.readHandoffs(client,{projectId:main.projectId,generation:main.generation,viewRevision:main.viewRevision,participant:{kind:'coordinator',id:main.main.conversationId}},main);
       if(this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;return {snapshot:main,...(history?{history}:{}),...(handoffs?{handoffs}:{})};
-    },message=>{void view.webview.postMessage(message)},(q,row)=>this.inspectHandoff(q,row,view),q=>this.navigateHandoff(q,view));
+    },message=>{void view.webview.postMessage(message)},(q,row)=>this.inspectHandoff(q,row,view),q=>this.navigateHandoff(q,view),async q=>{
+      const client=this.client(),held=this.model.reviewedBoardProject(q.projectId,q.viewRevision);if(!client?.canReadResearchEvidence||!held||held.header.scope?.projectGeneration.toString()!==q.generation||this.active?.view!==view)return;
+      const page=await client.readResearchEvidence(held.header,q.selection==='references'?ResearchEvidenceSelection.REFERENCES:ResearchEvidenceSelection.CLAIMS,q.offset);if(this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;return page;
+    },message=>{void view.webview.postMessage(message)});
     const subscriptions=[
       view.webview.onDidReceiveMessage(raw=>{if(this.active?.bridge===bridge)bridge.receive(raw);}),
       view.onDidDispose(()=>{if(this.active?.view===view){this.release();this.reset();}}),
@@ -78,6 +81,24 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
         if(this.active&&!this.active.bridge.publish(snapshot))throw Error("Progress presentation invalid");this.refresh();void this.offerMain();
       }
     }catch(e){this.progressFailed(e);}
+  }
+  /** Trusted native receipt action: reopen the actual read-only project,
+   * select only its exact archived predecessor and verify the old attempt
+   * before showing history. This is not a WebView selector or a new launch. */
+  async openArchivedReplacement(project:ResearchSummary,receipt:NativeTaskReplacementResult):Promise<boolean>{
+    const client=this.client();
+    if(!client?.canReadProgress||this.disposed||!receipt.applied||receipt.projectId!==project.id||receipt.projectGeneration!==project.generation||receipt.newRevision!==receipt.sequence)return false;
+    this.active?.bridge.clear();
+    try{
+      const board=await this.model.selectProject(client,project);
+      if(!board||this.disposed||this.client()!==client||board.progress?.projectGeneration!==receipt.projectGeneration.toString())return false;
+      const old=board.progress.tasks?.find(r=>r.id===receipt.oldTaskId);
+      if(!old||old.status!=='invalidated'||old.taskRevision!==receipt.sequence.toString()||old.lastAttemptId!==receipt.oldAttemptId)return false;
+      const detail=await this.model.selectTask(board.projectId,board.revision,old.id);
+      if(!detail||this.disposed||this.client()!==client||detail.taskId!==old.id||detail.status!=='invalidated'||detail.progress?.taskRevision!==receipt.sequence.toString()||detail.progress.lastAttemptId!==receipt.oldAttemptId)return false;
+      if(this.active&&!this.active.bridge.publish(detail))return false;
+      this.refresh();void this.publishTaskHistory();return true;
+    }catch{return false}
   }
   private async selectTask(selection:{projectId:string;expectedRevision:number;taskId:string}){
     const client=this.client();if(!client?.canReadProgress||this.disposed)return;

@@ -315,7 +315,7 @@ impl AcpDecisionPeer {
             && live.registry.profiles.iter().any(|a|a==p && a.enabled && b.role.allows_profile(a))
             && launch.cwd().is_none() && !p.persistent_auth_home && p.environment_refs.is_empty(),
             "Reviewer launch unavailable");
-        let identity=AttemptAgentReceipt{profile_id:p.id.clone(),profile_revision:p.revision,profile_name:p.name.clone(),
+        let identity=AttemptAgentReceipt{prompt_graph:None, profile_id:p.id.clone(),profile_revision:p.revision,profile_name:p.name.clone(),
             executable_sha256:launch.sha256().into(),prompt_sha256:format!("{:x}",Sha256::digest(REVIEW_PROMPT.as_bytes())),
             role:Some(AttemptRoleReceipt{project_id:live.project.id.clone(),project_generation:live.project.generation,
                 binding_id:b.id.clone(),binding_revision:b.revision,role:b.role,name:b.name.clone()})};
@@ -475,7 +475,7 @@ mod tests {
             binding_id:b.id.clone(),binding_revision:b.revision,role:b.role,name:b.name.clone()});
         let schedule=project.root().join("schedule");std::fs::create_dir(&schedule)?;
         let mut store=StudyStore::create(&schedule,"Security fixture","")?;
-        let task=store.add_task(TaskSpec{title:"Check alert".into(),prompt:"Fixture job".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(TaskSpec{prompt_config:None, title:"Check alert".into(),prompt:"Fixture job".into(),dependencies:vec![],parent_id:None})?;
         let revision=store.snapshot()?.tasks.into_iter().find(|t|t.id==task).unwrap().revision;
         let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),revision)]))?.remove(0).run_id;
         store.mark_running_with_agent(&task,&run,Some(s.requester.clone()))?;

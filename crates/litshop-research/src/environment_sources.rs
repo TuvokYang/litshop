@@ -67,6 +67,38 @@ impl ReferenceRefresh {
         });
     }
 }
+fn peer_status(status:TaskStatus)->&'static str{
+    match status{
+        TaskStatus::Pending=>"pending",TaskStatus::Claimed=>"claimed",TaskStatus::Running=>"running",
+        TaskStatus::Succeeded=>"succeeded",TaskStatus::Failed=>"failed",TaskStatus::Cancelled=>"cancelled",
+        TaskStatus::Interrupted=>"interrupted",TaskStatus::Invalidated=>"invalidated",
+    }
+}
+/// A peer title is display metadata, not a broader task-data grant.
+/// Never cache a transformed prefix: the same live credential matcher may
+/// learn a complete secret later, without any scheduler revision change.
+/// A complete bounded title remains matchable at the transport's current
+/// guard; an oversized, control-containing or path-like title is status-only.
+fn safe_peer_title(title:&str,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Option<String>{
+    (!title.trim().is_empty()&&title.chars().count()<=128&&!title.chars().any(char::is_control)
+        &&!title.contains(['/', '\\'])&&guard.check_bytes(title.as_bytes()).is_ok()).then(||title.to_owned())
+}
+#[cfg(test)]
+#[test]
+fn safe_peer_title_preserves_complete_text_or_omits_title(){
+    const KNOWN:&str="SYNTHETIC_CUTOFF_LITERAL";
+    let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+    guard.replace_matcher(Arc::new(|bytes|bytes.windows(KNOWN.len()).any(|w|w==KNOWN.as_bytes())));
+    assert!(safe_peer_title(&format!("{}{KNOWN}","q".repeat(120)),&guard).is_none());
+    assert!(safe_peer_title("SYNTHETIC_CUTOFF_\nLITERAL",&guard).is_none());
+    assert!(safe_peer_title("Short\ncontrol",&guard).is_none());
+    assert!(safe_peer_title(&format!("{}/private/synthetic","q".repeat(130)),&guard).is_none());
+    assert!(safe_peer_title("/private/synthetic",&guard).is_none());
+    assert!(safe_peer_title(KNOWN,&guard).is_none());
+    assert_eq!(safe_peer_title("Safe sibling",&guard).as_deref(),Some("Safe sibling"));
+    let exact="字".repeat(128);assert_eq!(safe_peer_title(&exact,&guard),Some(exact));
+    assert!(safe_peer_title(&"字".repeat(129),&guard).is_none());
+}
 struct Sources {
     manager: EnvManager,
     peer_revision: Option<u64>,
@@ -81,6 +113,7 @@ pub struct HostEnvironment {
     inner:Arc<Mutex<Sources>>,
     reference_refresh:ReferenceRefresh,
     platform:Option<PlatformRefresh>,
+    result_guard:litshop_plugins::execution_result_guard::ResultGuard,
 }
 static RECEIPT_READERS:OnceLock<Mutex<Vec<Weak<HostEnvironment>>>>=OnceLock::new();
 
@@ -90,17 +123,18 @@ impl HostEnvironment {
     pub fn bind(sessions:&SessionManager,local:&str,root:&Path,scope:&TranscriptScope,
         lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool)->Result<Arc<Self>> {
         let status=sessions.status(local).context("research actor missing")?;
-        Self::bind_epoch(local,&status.session_epoch,root,scope,lease,allow_workspace_read,|env|sessions.bind_turn_environment(local,&status.session_epoch,scope,env))
+        Self::bind_epoch(local,&status.session_epoch,root,scope,lease,allow_workspace_read,sessions.result_guard(),|env|sessions.bind_turn_environment(local,&status.session_epoch,scope,env))
     }
     /// Same observation policy, bound before the private staged actor can be
     /// committed. Initial sampling failure leaves the source untouched.
     pub fn bind_compaction(candidate:&litshop_plugins::acp_sessions::CompactionContinuation,root:&Path,scope:&TranscriptScope,
-        lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool)->Result<Arc<Self>> {
+        lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool,
+        result_guard:litshop_plugins::execution_result_guard::ResultGuard)->Result<Arc<Self>> {
         let status=candidate.status().context("staged research actor missing")?;
-        Self::bind_epoch(&status.local_id,&status.session_epoch,root,scope,lease,allow_workspace_read,|env|candidate.bind_environment(env))
+        Self::bind_epoch(&status.local_id,&status.session_epoch,root,scope,lease,allow_workspace_read,result_guard,|env|candidate.bind_environment(env))
     }
     fn bind_epoch(local:&str,session_epoch:&str,root:&Path,scope:&TranscriptScope,lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool,
-        bind:impl FnOnce(Arc<Self>)->Result<()>)->Result<Arc<Self>> {
+        result_guard:litshop_plugins::execution_result_guard::ResultGuard,bind:impl FnOnce(Arc<Self>)->Result<()>)->Result<Arc<Self>> {
         let group=Uuid::parse_str(scope.project_id.as_deref().context("missing research group")?)?;
         let task=Uuid::parse_str(scope.task_id.as_deref().unwrap_or(local))?;
         let generation=scope.project_revision.context("missing project revision")?;
@@ -128,7 +162,7 @@ impl HostEnvironment {
         if literature {manager.observe(&env_scope,Observation::MissingLiterature{group,summary:lease.context("missing research lease")?.missing_literature_context(None)?})?;}
         if let Some(p)=&platform{for metadata in p.metadata(){manager.observe(&env_scope,Observation::HostMetadata{group,metadata})?;}}
         let env=Arc::new(Self{root:root.to_owned(),project_revision:generation,group,task,scheduled:scope.task_id.is_some(),files,peers,literature,
-            lease:lease.map(Arc::downgrade),reference_refresh:ReferenceRefresh::new(),platform,inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))});
+            lease:lease.map(Arc::downgrade),reference_refresh:ReferenceRefresh::new(),platform,result_guard,inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))});
         if project_matches{if let Some(l)=lease{l.bind_environment_writer(task)?;}}
         bind(env.clone())?;
         if literature{if let Some(l)=lease{env.reference_refresh.schedule(l);}}
@@ -140,26 +174,45 @@ impl HostEnvironment {
         Ok(env)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_peer_projection(&self)->Vec<serde_json::Value>{
+        self.inner.lock().unwrap().manager.test_peer_projection()
+    }
     pub fn wants_peers(&self)->bool{self.peers}
+    pub(crate) fn peer_observation_live(&self)->bool{
+        self.peers&&self.lease.as_ref().and_then(Weak::upgrade).is_some_and(|l|l.is_live())
+    }
+    pub(crate) fn needs_schedule_revision(&self,revision:u64)->bool{
+        self.peer_observation_live()&&self.inner.lock().is_ok_and(|s|s.peer_revision.is_none_or(|seen|revision>seen))
+    }
     /// Already-loaded, owner-scoped scheduler projection. No polling disk or serializing task outputs.
     pub fn observe_schedule(&self,root:&Path,project:&str,generation:u64,snapshot:&StudySnapshot){
-        if !self.peers||root!=self.root||Uuid::parse_str(project).ok()!=Some(self.group)||generation!=self.project_revision{return}
+        if !self.peers||root!=self.root||Uuid::parse_str(project).ok()!=Some(self.group)||generation!=self.project_revision
+            ||!self.lease.as_ref().and_then(Weak::upgrade).is_some_and(|l|l.is_live()){return}
         let Ok(mut s)=self.inner.lock()else{return};
         if s.peer_revision.is_some_and(|r|r>=snapshot.revision){return}
         let scope=s.manager.scope().clone();
         // A normal coordinator conversation is anchored at the project root; a scheduled
         // task receives only its siblings. Never expose child/uncle outputs or prompts.
         let parent=if self.scheduled{
-            let Some(current)=snapshot.tasks.iter().find(|t|Uuid::parse_str(&t.id).ok()==Some(self.task))else{return};
+            let Some(current)=snapshot.tasks.iter().find(|t|Uuid::parse_str(&t.id).ok()==Some(self.task))else{
+                if s.manager.retain_peers(&scope,&Default::default()).is_err(){s.limited=true;}
+                s.peer_revision=Some(snapshot.revision);
+                return;
+            };
             current.parent_id.as_deref()
         }else{None};
+        let visible=snapshot.tasks.iter().filter(|t|t.parent_id.as_deref()==parent)
+            .filter_map(|t|Uuid::parse_str(&t.id).ok()).filter(|id|*id!=self.task&&!id.is_nil()).collect();
+        if s.manager.retain_peers(&scope,&visible).is_err(){s.limited=true;return;}
         for t in snapshot.tasks.iter().filter(|t|t.parent_id.as_deref()==parent){
-            let Ok(id)=Uuid::parse_str(&t.id)else{continue};if id==self.task{continue}
-            let status=match t.status{
-                TaskStatus::Pending=>"pending",TaskStatus::Claimed=>"claimed",TaskStatus::Running=>"running",
-                TaskStatus::Succeeded=>"succeeded",TaskStatus::Failed=>"failed",TaskStatus::Cancelled=>"cancelled",
-                TaskStatus::Interrupted=>"interrupted",TaskStatus::Invalidated=>"invalidated"};
-            if s.manager.observe(&scope,Observation::PeerTaskNamed{group:self.group,task:id,status:status.into(),title:t.title.chars().filter(|c|!c.is_control()).take(128).collect()}).is_err(){s.limited=true;}
+            let Ok(id)=Uuid::parse_str(&t.id)else{continue};if id==self.task||id.is_nil(){continue}
+            let status=peer_status(t.status);
+            let observation=match safe_peer_title(&t.title,&self.result_guard){
+                Some(title)=>Observation::PeerTaskNamed{group:self.group,task:id,status:status.into(),title},
+                None=>Observation::PeerTask{group:self.group,task:id,status:status.into()},
+            };
+            if s.manager.observe(&scope,observation).is_err(){s.limited=true;}
         }
         s.peer_revision=Some(snapshot.revision);
     }
@@ -222,44 +275,281 @@ impl TurnEnvironment for HostEnvironment{
 }
 
 /// Coordinator uses an independent owner-reviewed scheduler actor rather
-/// than ResearchSessionLease. Coarse host resources/toolchain metadata can
-/// bind to that existing launch authority, without exposing workspace,
-/// literature, peer tasks or any tool registration.
-struct CoordinatorEnvironment{
-    manager:Arc<Mutex<EnvManager>>,
+/// than ResearchSessionLease. Only the already-reviewed metadata workflow
+/// binds this environment; the held scheduler supplies coarse same-project
+/// root-task status/title/ID observations, not prompts, outputs, files,
+/// permissions or additional turns.
+const COORDINATOR_PEER_LIMIT:usize=16; // leaves space for five fixed host sources
+struct CoordinatorSources{
+    manager:EnvManager,
+    peer_revision:Option<u64>,
+    peer_limited:bool,
+    /// If the existing EnvManager prepared an observation that has not been
+    /// transport-acknowledged, the outer limited flag must also stay frozen.
+    pending_wire:Option<String>,
+}
+impl CoordinatorSources{
+    fn frame(&mut self)->Result<(crate::environment_awareness::EnvFrame,String)>{
+        let frame=self.manager.prepare()?;
+        let data=if let Some(data)=&self.pending_wire{data.clone()}else{
+            let data=if self.peer_limited{
+                let mut value:serde_json::Value=serde_json::from_str(frame.text())?;
+                value["observations_limited"]=true.into();value.to_string()
+            }else{frame.text().to_owned()};
+            self.pending_wire=Some(data.clone());data
+        };
+        Ok((frame,data))
+    }
+    fn acknowledge(&mut self,frame:&crate::environment_awareness::EnvFrame){
+        if self.manager.commit(frame).is_ok(){self.pending_wire=None;}
+    }
+}
+pub(crate) struct CoordinatorEnvironment{
+    root:PathBuf,generation:u64,
+    inner:Arc<Mutex<CoordinatorSources>>,
     platform:PlatformRefresh,
     guard:litshop_plugins::acp::OwnedTurnGuard,
+    result_guard:litshop_plugins::execution_result_guard::ResultGuard,
 }
-pub(crate) fn bind_coordinator_environment(sessions:&SessionManager,id:&str,scope:&TranscriptScope,
-    guard:litshop_plugins::acp::OwnedTurnGuard)->Result<()>{
-    ensure!(guard()&&scope.task_id.is_none(),"coordinator environment authority unavailable");
+impl CoordinatorEnvironment{
+    fn new(root:&Path,generation:u64,scope:EnvScope,guard:litshop_plugins::acp::OwnedTurnGuard,
+        result_guard:litshop_plugins::execution_result_guard::ResultGuard)->Result<Self>{
+        let mut manager=EnvManager::new(scope.clone());
+        manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
+        manager.register(SourceKind::Usage,DisplayMode::Delta)?;
+        manager.register(SourceKind::PeerTask,DisplayMode::Delta)?;
+        let platform=PlatformRefresh::new(false);
+        for(k,m) in platform.kinds(){manager.register(k,m)?;}
+        // Reserve the fixed channels before any child metadata can fill the
+        // budget. Scheduling/prepare still refresh these from actual data.
+        manager.observe(&scope,Observation::Clock{unix_seconds:i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?})?;
+        manager.observe(&scope,Observation::Usage{context_used:None,context_limit:None,read:None,write:None,cache_read:None,cache_write:None})?;
+        for metadata in platform.metadata(){manager.observe(&scope,Observation::HostMetadata{group:scope.group,metadata})?;}
+        Ok(Self{root:root.to_owned(),generation,inner:Arc::new(Mutex::new(CoordinatorSources{manager,
+            peer_revision:None,peer_limited:false,pending_wire:None})),platform,guard,result_guard})
+    }
+    pub(crate) fn needs_schedule_revision(&self,revision:u64)->bool{
+        self.inner.lock().is_ok_and(|s|s.peer_revision.is_none_or(|seen|revision>seen))
+    }
+    /// The owner supplies its already verified sole StudyStore snapshot
+    /// after proving the exact live Coordinator actor/epoch. The reviewed
+    /// progress tool bounds its metadata to the first 32 tasks. Only root
+    /// tasks in a smaller bounded subset of that same read projection can
+    /// appear here; no new database read or wider task grant.
+    pub(crate) fn observe_schedule(&self,root:&Path,project:&str,generation:u64,conversation:&str,epoch:&str,snapshot:&StudySnapshot){
+        if root!=self.root||generation!=self.generation||!(self.guard)(){return}
+        let Ok(mut state)=self.inner.lock()else{return};
+        let scope=state.manager.scope().clone();
+        if Uuid::parse_str(project).ok()!=Some(scope.group)||Uuid::parse_str(conversation).ok()!=Some(scope.task)
+            ||Uuid::parse_str(epoch).ok()!=Some(scope.epoch)||state.peer_revision.is_some_and(|seen|snapshot.revision<=seen){return}
+        let mut limited=snapshot.tasks.len()>crate::study_scheduler::COORDINATOR_METADATA_TASK_LIMIT;
+        let mut peers=Vec::new();
+        for task in snapshot.tasks.iter().take(crate::study_scheduler::COORDINATOR_METADATA_TASK_LIMIT){
+            if task.parent_id.is_some(){continue}
+            let Ok(task_id)=Uuid::parse_str(&task.id)else{limited=true;continue};
+            if task_id.is_nil()||task_id==scope.task{continue}
+            if peers.len()>=COORDINATOR_PEER_LIMIT{limited=true;continue}
+            peers.push((task_id,task));
+        }
+        let visible=peers.iter().map(|(id,_)|*id).collect();
+        if state.manager.retain_peers(&scope,&visible).is_err(){state.peer_limited=true;return;}
+        for (task_id,task) in peers{
+            let status=peer_status(task.status).to_owned();
+            let observation=match safe_peer_title(&task.title,&self.result_guard){
+                Some(title)=>Observation::PeerTaskNamed{group:scope.group,task:task_id,title,status},
+                None=>{limited=true;Observation::PeerTask{group:scope.group,task:task_id,status}},
+            };
+            if state.manager.observe(&scope,observation).is_err(){limited=true;}
+        }
+        state.peer_limited=limited;state.peer_revision=Some(snapshot.revision);
+    }
+}
+pub(crate) fn bind_coordinator_environment(sessions:&SessionManager,id:&str,root:&Path,scope:&TranscriptScope,
+    guard:litshop_plugins::acp::OwnedTurnGuard)->Result<Arc<CoordinatorEnvironment>>{
+    ensure!(guard()&&scope.task_id.is_none()&&scope.task_attempt_id.is_none(),"coordinator environment authority unavailable");
     let actor=sessions.status(id).context("coordinator environment actor missing")?;
     let group=Uuid::parse_str(scope.project_id.as_deref().context("missing research group")?)?;
+    let generation=scope.project_revision.context("missing research generation")?;
     let epoch=Uuid::parse_str(&actor.session_epoch)?;
-    let mut manager=EnvManager::new(EnvScope::new(group,Uuid::parse_str(id)?,epoch));
-    manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
-    manager.register(SourceKind::Usage,DisplayMode::Delta)?;
-    let platform=PlatformRefresh::new(false);
-    for(k,m) in platform.kinds(){manager.register(k,m)?;}
-    let env=Arc::new(CoordinatorEnvironment{manager:Arc::new(Mutex::new(manager)),platform,guard});
+    let env=Arc::new(CoordinatorEnvironment::new(root,generation,EnvScope::new(group,Uuid::parse_str(id)?,epoch),guard,sessions.result_guard())?);
     sessions.bind_turn_environment(id,&actor.session_epoch,scope,env.clone())?;
     env.platform.schedule_host(env.guard.clone());
-    Ok(())
+    Ok(env)
 }
 impl TurnEnvironment for CoordinatorEnvironment{
     fn prepare(&self,usage:&SessionUsageSnapshot)->Result<EnvironmentDelivery>{
         ensure!((self.guard)(),"coordinator environment authority expired");
         self.platform.schedule_host(self.guard.clone());
-        let mut m=self.manager.lock().map_err(|_|anyhow::anyhow!("environment unavailable"))?;
-        let scope=m.scope().clone();
-        for metadata in self.platform.metadata(){m.observe(&scope,Observation::HostMetadata{group:scope.group,metadata})?;}
+        let mut s=self.inner.lock().map_err(|_|anyhow::anyhow!("environment unavailable"))?;
+        let scope=s.manager.scope().clone();
+        for metadata in self.platform.metadata(){s.manager.observe(&scope,Observation::HostMetadata{group:scope.group,metadata})?;}
         let now=i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
-        m.observe(&scope,Observation::Clock{unix_seconds:now})?;
+        s.manager.observe(&scope,Observation::Clock{unix_seconds:now})?;
         let c=usage.context.as_ref();
         let tok=c.and_then(|c|match &c.cumulative{CumulativeUsage::Reported(raw)=>Some(CanonicalTokens::inclusive(raw)),_=>None}).unwrap_or_default();
-        m.observe(&scope,Observation::Usage{context_used:c.map(|c|c.used),context_limit:c.map(|c|c.size),read:tok.read,write:tok.write,cache_read:tok.read_cache,cache_write:tok.write_cache})?;
-        let frame=m.prepare()?;let data=frame.text().into();let inner=self.manager.clone();
-        Ok(EnvironmentDelivery{data,acknowledge:Box::new(move||{if let Ok(mut m)=inner.lock(){let _=m.commit(&frame);}})})
+        s.manager.observe(&scope,Observation::Usage{context_used:c.map(|c|c.used),context_limit:c.map(|c|c.size),read:tok.read,write:tok.write,cache_read:tok.read_cache,cache_write:tok.write_cache})?;
+        let (frame,data)=s.frame()?;let inner=self.inner.clone();
+        Ok(EnvironmentDelivery{data,acknowledge:Box::new(move||{if let Ok(mut s)=inner.lock(){s.acknowledge(&frame);}})})
+    }
+}
+
+#[cfg(test)]
+mod coordinator_peer_tests{
+    use super::*;
+    use crate::study_scheduler::{StudyStore,TaskSpec};
+    use litshop_plugins::execution_result_guard::ResultGuard;
+    use serde_json::Value;
+    use std::sync::atomic::AtomicBool;
+    fn spec(title:&str,parent:Option<String>)->TaskSpec{
+        TaskSpec{title:title.into(),prompt:"PRIVATE_FIXTURE_TASK_PROMPT".into(),dependencies:vec![],parent_id:parent,prompt_config:None}
+    }
+    fn setup()->Result<(tempfile::TempDir,PathBuf,StudyStore)>{
+        let t=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root=t.path().canonicalize()?;let path=root.join("schedule");std::fs::create_dir(&path)?;
+        let store=StudyStore::create(&path,"Coordinator metadata fixture","")?;
+        Ok((t,root,store))
+    }
+    fn peers(frame:&Value)->Vec<Value>{frame["entries"].as_array().unwrap().iter().filter(|r|r["source"]=="peer_task").cloned().collect()}
+    fn revision(store:&StudyStore,id:&str)->Result<u64>{Ok(store.snapshot()?.tasks.iter().find(|t|t.id==id).context("Fixture task missing")?.revision)}
+    fn frame(env:&CoordinatorEnvironment)->Result<(crate::environment_awareness::EnvFrame,String)>{
+        env.inner.lock().unwrap().frame()
+    }
+    fn ack(env:&CoordinatorEnvironment,f:&crate::environment_awareness::EnvFrame){env.inner.lock().unwrap().acknowledge(f);}
+    fn observe(env:&CoordinatorEnvironment,root:&Path,scope:&EnvScope,snapshot:&StudySnapshot){
+        env.observe_schedule(root,&scope.group.to_string(),1,&scope.task.to_string(),&scope.epoch.to_string(),snapshot);
+    }
+
+    #[test]
+    fn coordinator_peer_scope_delta_ack_reset_and_real_task_cancellation()->Result<()>{
+        // Actual retained scheduler state; no actor launched by this unit
+        // fixture and no synthetic execution result or provider claim.
+        let (_temp,root,mut store)=setup()?;
+        let parent=store.add_task(spec("Root planning",None))?;
+        let child=store.add_task(spec("Root evidence",None))?;
+        let moving=store.add_task(spec("Root move",None))?;
+        let nested=store.add_task(spec("PRIVATE nested task",Some(parent.clone())))?;
+        let private=store.add_task(spec("PRIVATE_SECRET_FIXTURE",None))?;
+        let bad_path=store.add_task(spec("/home/private/peer",None))?;
+        // The fixture-only literal starts at character 120: its first eight
+        // bytes would be visible before a 128-character title cutoff. The
+        // complete known pattern must be checked before any truncation.
+        const CROSSING:&str="SYNTHETIC_CUTOFF_LITERAL";
+        let crossing=store.add_task(spec(&format!("{}{CROSSING}","q".repeat(120)),None))?;
+        let scope=EnvScope::new(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        let live=Arc::new(AtomicBool::new(true));let l=live.clone();
+        let result_guard=ResultGuard::default();
+        result_guard.replace_matcher(Arc::new(|bytes|bytes.windows(b"PRIVATE_SECRET_FIXTURE".len()).any(|w|w==b"PRIVATE_SECRET_FIXTURE")
+            ||bytes.windows(CROSSING.len()).any(|w|w==CROSSING.as_bytes())));
+        let env=CoordinatorEnvironment::new(&root,1,scope.clone(),Arc::new(move||l.load(Ordering::Acquire)),result_guard)?;
+        let original=store.snapshot()?;
+        // Foreign roots/project/epoch/main actor/generation are not a valid
+        // schedule source even if the durable task IDs happen to match.
+        for (other_root,group,generation,actor,epoch) in [
+            (root.join("foreign"),scope.group,1,scope.task,scope.epoch),
+            (root.clone(),Uuid::new_v4(),1,scope.task,scope.epoch),
+            (root.clone(),scope.group,2,scope.task,scope.epoch),
+            (root.clone(),scope.group,1,Uuid::new_v4(),scope.epoch),
+            (root.clone(),scope.group,1,scope.task,Uuid::new_v4()),
+        ]{env.observe_schedule(&other_root,&group.to_string(),generation,&actor.to_string(),&epoch.to_string(),&original);}
+        assert!(env.inner.lock().unwrap().manager.test_peer_projection().is_empty());
+        observe(&env,&root,&scope,&original);
+        let (first,wire)=frame(&env)?;let rows=peers(&serde_json::from_str(&wire)?);
+        assert_eq!(rows.len(),6);assert!(rows.iter().all(|r|r["status"]=="pending"));
+        assert!(rows.iter().any(|r|r["task"]==child&&r["title"]=="Root evidence"));
+        for omitted in ["PRIVATE_FIXTURE_TASK_PROMPT","PRIVATE nested task","PRIVATE_SECRET_FIXTURE","/home/private/peer"]{assert!(!wire.contains(omitted))}
+        for id in [&private,&bad_path,&crossing]{assert!(rows.iter().any(|r|r["task"]==id.as_str()&&r.get("title").is_none()));}
+        assert!(!wire.contains(&format!("{}{}","q".repeat(120),&CROSSING[..8])),"truncation must not expose any known literal prefix");
+        assert!(!rows.iter().any(|r|r["task"]==nested));
+        let child_revision=revision(&store,&child)?;
+        store.cancel(&child,child_revision,"Owner cancelled pending task")?;
+        let newer=store.snapshot()?;observe(&env,&root,&scope,&newer);
+        let (_,retry)=frame(&env)?;assert_eq!(retry,wire,"unacknowledged frame remains exact despite later status");
+        ack(&env,&first);
+        let (delta,data)=frame(&env)?;let rows=peers(&serde_json::from_str(&data)?);
+        assert_eq!(rows.len(),1);assert_eq!(rows[0]["task"],child);assert_eq!(rows[0]["status"],"cancelled");
+        ack(&env,&delta);
+        observe(&env,&root,&scope,&original); // stale revision cannot resurrect pending
+        let (unchanged,data)=frame(&env)?;assert!(peers(&serde_json::from_str(&data)?).is_empty());ack(&env,&unchanged);
+        // Owner moves an otherwise pending root task under another parent.
+        let moving_revision=revision(&store,&moving)?;
+        store.edit_task(&moving,moving_revision,spec("Move nested",Some(parent)))?;
+        observe(&env,&root,&scope,&store.snapshot()?);
+        let (reset,data)=frame(&env)?;let parsed:Value=serde_json::from_str(&data)?;
+        assert!(parsed["entries"].as_array().unwrap().iter().any(|r|r["source"]=="peer_task_reset"));
+        let rows=peers(&parsed);
+        assert!(!rows.iter().any(|r|r["task"]==moving||r["task"]==nested));ack(&env,&reset);
+        live.store(false,Ordering::Release);
+        let head=store.snapshot()?.revision;
+        store.add_task(spec("Should not be observed after revoke",None))?;
+        observe(&env,&root,&scope,&store.snapshot()?);
+        assert_eq!(env.inner.lock().unwrap().peer_revision,Some(head));
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_peer_dynamic_enrollment_cannot_hide_secret_in_cached_title_prefix()->Result<()>{
+        // Real unchanged scheduler projection, one live matcher whose
+        // contents change independently of the schedule. This mirrors the
+        // host session credential registry, not an invented task transition.
+        let (_temp,root,mut store)=setup()?;
+        const LONG:&str="SYNTHETIC_NEWLY_ENROLLED_LONG";
+        const SHORT:&str="SYNTHETIC_NEWLY_ENROLLED_SHORT";
+        let long=store.add_task(spec(&format!("{}{LONG}","q".repeat(120)),None))?;
+        let short=store.add_task(spec(SHORT,None))?;
+        let control=store.add_task(spec("Synthetic\ncontrol title",None))?;
+        let scope=EnvScope::new(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        let enrolled=Arc::new(AtomicBool::new(false));let matcher=enrolled.clone();let bound=enrolled.clone();
+        let result_guard=ResultGuard::default();
+        result_guard.replace_matcher_and_projector_with_dynamic_bound(
+            Arc::new(move|bytes|matcher.load(Ordering::Acquire)&&[LONG,SHORT].iter().any(|v|bytes.windows(v.len()).any(|w|w==v.as_bytes()))),
+            Arc::new(|_,_|None),Arc::new(move||if bound.load(Ordering::Acquire){SHORT.len().max(LONG.len())}else{0}));
+        let env=CoordinatorEnvironment::new(&root,1,scope.clone(),Arc::new(||true),result_guard.clone())?;
+        let snapshot=store.snapshot()?;observe(&env,&root,&scope,&snapshot);
+        let (_pending,wire)=frame(&env)?;let rows=peers(&serde_json::from_str(&wire)?);
+        assert_eq!(rows.len(),3);
+        for id in [&long,&control]{assert!(rows.iter().any(|r|r["task"]==id.as_str()&&r["status"]=="pending"&&r.get("title").is_none()));}
+        assert!(rows.iter().any(|r|r["task"]==short&&r["title"]==SHORT));
+        assert!(!wire.contains(&format!("{}{}","q".repeat(120),&LONG[..8])));
+        result_guard.check_bytes(wire.as_bytes())?;
+        // Enrollment after preparation, before the transport's existing
+        // guard. No new revision, no retroactive prompt rewrite, no ACK.
+        enrolled.store(true,Ordering::Release);
+        assert_eq!(store.snapshot()?,snapshot);
+        assert!(!env.needs_schedule_revision(snapshot.revision));
+        observe(&env,&root,&scope,&snapshot);
+        let (_,retry)=frame(&env)?;assert_eq!(retry,wire);
+        assert!(result_guard.check_bytes(retry.as_bytes()).is_err(),"same current guard as actual ACP worker pre-journal deny");
+        assert!(result_guard.check_json(&serde_json::json!({"prompt":[{"type":"text","text":retry}]})).is_err(),"same current guard as actual ACP pre-wire JSON deny");
+        let (_,still_pending)=frame(&env)?;assert_eq!(still_pending,wire,"denial never acknowledges or rewrites pending data");
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_peer_projection_limit_keeps_exact_pending_frame_until_ack()->Result<()>{
+        let (_temp,root,mut store)=setup()?;
+        store.add_task(spec("Initial root task",None))?;
+        let scope=EnvScope::new(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        let env=CoordinatorEnvironment::new(&root,1,scope.clone(),Arc::new(||true),ResultGuard::default())?;
+        observe(&env,&root,&scope,&store.snapshot()?);
+        let (pending,old)=frame(&env)?;
+        assert!(serde_json::from_str::<Value>(&old)?["observations_limited"].is_null());
+        for n in 0..34{store.add_task(spec(&format!("Bounded root {n}"),None))?;}
+        let snapshot=store.snapshot()?;
+        observe(&env,&root,&scope,&snapshot);
+        let (_,retry)=frame(&env)?;assert_eq!(old,retry,"limit marker does not mutate pending bytes");
+        ack(&env,&pending);
+        let (delta,data)=frame(&env)?;let parsed:Value=serde_json::from_str(&data)?;
+        assert_eq!(parsed["observations_limited"],true);
+        let visible=env.inner.lock().unwrap().manager.test_peer_projection();
+        let expected=snapshot.tasks.iter().take(crate::study_scheduler::COORDINATOR_METADATA_TASK_LIMIT)
+            .filter(|t|t.parent_id.is_none()).take(COORDINATOR_PEER_LIMIT).map(|t|t.id.clone()).collect::<std::collections::BTreeSet<_>>();
+        let actual=visible.iter().map(|r|r["task"].as_str().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(actual,expected);assert_eq!(actual.len(),COORDINATOR_PEER_LIMIT);
+        assert!(peers(&parsed).len()<=COORDINATOR_PEER_LIMIT);
+        // A duplicate/stale acknowledgement cannot discard this newer
+        // exact prepared frame or advance its observation watermark.
+        ack(&env,&pending);let (_,again)=frame(&env)?;assert_eq!(again,data);ack(&env,&delta);
+        Ok(())
     }
 }
 
@@ -296,7 +586,7 @@ mod missing_literature_tests {
         manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
         manager.register(SourceKind::Usage,DisplayMode::Delta)?;
         manager.register(SourceKind::MissingLiterature,DisplayMode::Delta)?;
-        let env=HostEnvironment{root:p.root().into(),project_revision:s.generation,group,task,scheduled:false,files:false,peers:false,literature:true,lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:None,
+        let env=HostEnvironment{root:p.root().into(),project_revision:s.generation,group,task,scheduled:false,files:false,peers:false,literature:true,lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:None,result_guard:Default::default(),
             inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))};
         let usage=SessionUsageSnapshot::default();
         let a=env.prepare(&usage)?;let v=data(&a);let row=missing(&v).unwrap();
@@ -355,7 +645,7 @@ mod platform_host_tests{
         for (k,m) in platform.kinds(){manager.register(k,m)?;}
         let env=HostEnvironment{root:project.root().into(),project_revision:snapshot.generation,
             group,task,scheduled:false,files:false,peers:false,literature:false,
-            lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:Some(platform),
+            lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:Some(platform),result_guard:Default::default(),
             inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))};
         let deadline=Instant::now()+Duration::from_secs(15);
         let mut measured=false;let mut python=false;

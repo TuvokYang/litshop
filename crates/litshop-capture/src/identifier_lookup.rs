@@ -1017,6 +1017,120 @@ pub fn parse_identifier_response(
     );
     Ok(record)
 }
+/// An actual fixed source response from an independently reviewed route.
+/// Private fields prevent an arbitrary model-supplied hash from becoming a
+/// source receipt through this transport. The raw response is hashed before
+/// projection; no attachment, auth token or query metadata is retained.
+pub struct ReviewedDoiRegistryReceipt{provider:IdentifierProvider,source_url:String,response_sha256:String,retrieved_unix_ms:i64,record:Record,complete_authors:bool,exact_year:Option<u16>}
+impl ReviewedDoiRegistryReceipt{
+    pub fn provider(&self)->IdentifierProvider{self.provider}
+    pub fn source_url(&self)->&str{&self.source_url}
+    pub fn response_sha256(&self)->&str{&self.response_sha256}
+    pub fn retrieved_unix_ms(&self)->i64{self.retrieved_unix_ms}
+    pub fn record(&self)->&Record{&self.record}
+    pub fn complete_authors(&self)->bool{self.complete_authors}
+    pub fn exact_year(&self)->Option<u16>{self.exact_year}
+}
+const REVIEWED_DOI_MAX_RESPONSE:usize=2*1024*1024;
+fn reviewed_doi_url(provider:IdentifierProvider,doi:&str)->Result<Url>{
+    ensure!(matches!(provider,IdentifierProvider::Crossref|IdentifierProvider::Datacite)&&normalize_doi(doi).as_deref()==Some(doi),"Exact DOI registry identity required");let url=registry_url(provider,doi)?;
+    ensure!(url.as_str().len()<=512&&url.scheme()=="https"&&url.query().is_none()&&url.fragment().is_none()&&url.username().is_empty()&&url.password().is_none(),"DOI registry locator exceeds reviewed bounds");Ok(url)
+}
+/// A lossy generic CSL projection is useful for import, but is not proof of
+/// complete authorship or an unambiguous year. Recheck the raw registry fields.
+fn reviewed_exact_parts(parts:&Value)->Option<u16>{
+    let dates=parts.as_array()?;if dates.len()!=1{return None}let p=dates[0].as_array()?;
+    if !(1..=3).contains(&p.len()){return None}
+    let year=p[0].as_u64().and_then(|v|u16::try_from(v).ok()).filter(|v|(1000..=2999).contains(v))?;
+    if p.len()>=2{let month=p[1].as_u64().filter(|v|(1..=12).contains(v))?;if p.len()==3{
+        let limit=match month{2 if year%4==0&&(year%100!=0||year%400==0)=>29,2=>28,4|6|9|11=>30,_=>31};
+        p[2].as_u64().filter(|v|(1..=limit).contains(v))?;
+    }}Some(year)
+}
+fn reviewed_registry_completeness(provider:IdentifierProvider,raw:&[u8],record:&Record)->Result<(bool,Option<u16>)>{
+    let v:Value=serde_json::from_slice(raw)?;
+    let nonempty=|v:&Value|v.as_str().is_some_and(|s|!s.trim().is_empty());
+    let count=record.metadata.creators.len();
+    let (authors,year)=match provider{
+        IdentifierProvider::Crossref=>{
+            let m=&v["message"];
+            let authors=m["author"].as_array().is_some_and(|a|!a.is_empty()&&a.len()==count&&a.len()<=32&&a.iter().all(|n|nonempty(&n["literal"])||nonempty(&n["family"])));
+            let date=&m["issued"];
+            let year=if date.get("circa").is_none_or(|v|v.as_bool()==Some(false)){reviewed_exact_parts(&date["date-parts"])}else{None};
+            (authors,year)
+        },
+        IdentifierProvider::Datacite=>{
+            let m=&v["data"]["attributes"];
+            let authors=m["creators"].as_array().is_some_and(|a|!a.is_empty()&&a.len()==count&&a.len()<=32&&a.iter().all(|n|{
+                if n["nameType"]=="Organizational"{nonempty(&n["name"])}else if n.get("familyName").is_some(){nonempty(&n["familyName"])}else{nonempty(&n["name"])}
+            }));
+            let published=m["publicationYear"].as_u64().and_then(|v|u16::try_from(v).ok()).filter(|n|(1000..=2999).contains(n));
+            let issued=m["dates"].as_array().into_iter().flatten().filter(|d|d["dateType"]=="Issued").collect::<Vec<_>>();
+            let year=if issued.is_empty(){published}else{
+                let raw=issued.iter().map(|d|d["date"].as_str()).collect::<Option<BTreeSet<_>>>();
+                raw.filter(|s|s.len()==1).and_then(|s|{
+                    let dt=date_value(s.first()?);
+                    if dt.get("circa").is_some(){return None}
+                    reviewed_exact_parts(&dt["date-parts"]).filter(|n|published.is_none_or(|p|p==*n))
+                })
+            };(authors,year)
+        },_=>bail!("Unknown reviewed registry"),
+    };Ok((authors,year))
+}
+fn project_reviewed_doi(provider:IdentifierProvider,doi:&str,raw:&[u8],retrieved_unix_ms:i64)->Result<ReviewedDoiRegistryReceipt>{
+    let url=reviewed_doi_url(provider,doi)?;ensure!(!raw.is_empty()&&raw.len()<=REVIEWED_DOI_MAX_RESPONSE&&retrieved_unix_ms>0,"Invalid DOI receipt body or timestamp");
+    let record=parse_identifier_response(&Identifier{kind:IdentifierKind::Doi,value:doi.into()},provider,raw)?;
+    ensure!(record.metadata.doi.as_deref().and_then(normalize_doi).as_deref()==Some(doi),"Returned DOI differs from requested identity");
+    use sha2::{Digest,Sha256};let response_sha256=hex::encode(Sha256::digest(raw));
+    ensure!(record.metadata.extra.get("identifier_response_sha256")==Some(&response_sha256),"DOI parser receipt mismatch");
+    let (complete_authors,exact_year)=reviewed_registry_completeness(provider,raw,&record)?;
+    Ok(ReviewedDoiRegistryReceipt{provider,source_url:url.to_string(),response_sha256,retrieved_unix_ms,record,complete_authors,exact_year})
+}
+/// Trusted host transport; only this exact canonical DOI is disclosed to the
+/// chosen fixed Crossref OR DataCite endpoint. Route is frozen by the caller.
+/// No implicit provider fallback, redirects, retry, arbitrary URL, attachment
+/// download or credential. Cancellation during blocking HTTP is bounded by
+/// the finite timeout; partial bytes are never treated as verified evidence.
+pub fn resolve_reviewed_doi_registry(doi:&str,provider:IdentifierProvider,route:&litshop_network::ResolvedRoute,cancel:&std::sync::atomic::AtomicBool)->Result<ReviewedDoiRegistryReceipt>{
+    use std::sync::{Mutex,TryLockError,atomic::Ordering};use std::time::{Instant,SystemTime,UNIX_EPOCH};
+    let live=||!cancel.load(Ordering::Acquire);ensure!(live(),"DOI lookup cancelled");let url=reviewed_doi_url(provider,doi)?;let deadline=Instant::now()+Duration::from_secs(25);
+    static DATACITE_SLOT:Mutex<Option<Instant>>=Mutex::new(None);
+    let mut slot=if provider==IdentifierProvider::Crossref{super::literature_search::service_slot(super::literature_search::SearchProvider::Crossref,cancel,deadline)?}else{
+        loop{ensure!(live()&&Instant::now()<deadline,"DOI provider busy or cancelled");match DATACITE_SLOT.try_lock(){Ok(g)if g.is_none_or(|last|last.elapsed()>=Duration::from_secs(1))=>break g,Ok(_)=>{},Err(TryLockError::WouldBlock)=>{},Err(TryLockError::Poisoned(_))=>bail!("DOI provider unavailable")};std::thread::sleep(Duration::from_millis(50));}
+    };
+    let remaining=deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(20));ensure!(!remaining.is_zero()&&live(),"DOI lookup cancelled or expired");
+    let client=route.blocking_client_builder()?.https_only(true).connect_timeout(remaining.min(Duration::from_secs(7))).timeout(remaining).redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never()).user_agent("litshop/0.2 reviewed bibliography verification").build().map_err(|_|anyhow!("DOI network client unavailable"))?;
+    ensure!(live(),"DOI lookup cancelled");*slot=Some(Instant::now());let mut response=client.get(url).header(reqwest::header::ACCEPT,"application/json").send().map_err(|_|anyhow!("DOI registry request failed"))?;
+    ensure!(live()&&response.status().is_success()&&response.content_length().is_none_or(|n|n<=REVIEWED_DOI_MAX_RESPONSE as u64),"DOI registry response unavailable or oversized");
+    let mut bytes=Vec::new();let mut buffer=[0u8;8192];loop{ensure!(live()&&Instant::now()<deadline,"DOI lookup cancelled or expired");let n=response.read(&mut buffer).map_err(|_|anyhow!("DOI registry response incomplete"))?;if n==0{break}ensure!(bytes.len()+n<=REVIEWED_DOI_MAX_RESPONSE,"DOI response exceeds review bound");bytes.extend_from_slice(&buffer[..n]);}
+    ensure!(live()&&Instant::now()<deadline,"DOI lookup cancelled or expired");let t=i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;project_reviewed_doi(provider,doi,&bytes,t)
+}
+
+#[cfg(test)]
+mod reviewed_doi_tests{
+    use super::*;
+    use sha2::Digest;
+    #[test]
+    fn fixed_exact_doi_raw_receipt_and_cancel_without_network()->Result<()>{
+        let raw=br#"{"message":{"DOI":"10.1234/example","title":["Example"],"author":[{"given":"A","family":"Author"}],"container-title":["Fixture Journal"],"issued":{"date-parts":[[2024]]},"type":"journal-article"}}"#;
+        let r=project_reviewed_doi(IdentifierProvider::Crossref,"10.1234/example",raw,123)?;
+        assert_eq!(r.provider(),IdentifierProvider::Crossref);assert!(r.complete_authors());assert_eq!(r.exact_year(),Some(2024));assert!(r.source_url().starts_with("https://api.crossref.org/works/"));assert_eq!(r.response_sha256(),hex::encode(sha2::Sha256::digest(raw)));assert_eq!(r.record().metadata.doi.as_deref(),Some("10.1234/example"));
+        assert!(project_reviewed_doi(IdentifierProvider::Crossref,"10.1234/wrong",raw,123).is_err());assert!(project_reviewed_doi(IdentifierProvider::Pubmed,"10.1234/example",raw,123).is_err());assert!(reviewed_doi_url(IdentifierProvider::Crossref,"https://doi.org/10.1234/example").is_err());
+        let dc=br#"{"data":{"id":"10.1234/example","attributes":{"doi":"10.1234/example","titles":[{"title":"Example data"}],"creators":[{"name":"Author, A","givenName":"A","familyName":"Author","nameType":"Personal"}],"publisher":"Fixture Publisher","publicationYear":2024,"types":{"resourceTypeGeneral":"Dataset"}}}}"#;
+        let dc_receipt=project_reviewed_doi(IdentifierProvider::Datacite,"10.1234/example",dc,125)?;
+        assert_eq!(dc_receipt.provider(),IdentifierProvider::Datacite);assert!(dc_receipt.complete_authors());assert_eq!(dc_receipt.exact_year(),Some(2024));assert!(dc_receipt.source_url().starts_with("https://api.datacite.org/dois/"));
+        assert_eq!(dc_receipt.response_sha256(),hex::encode(sha2::Sha256::digest(dc)));assert_eq!(dc_receipt.record().metadata.doi.as_deref(),Some("10.1234/example"));
+        let mut swapped:Value=serde_json::from_slice(dc)?;swapped["data"]["id"]=json!("10.1234/other");
+        assert!(project_reviewed_doi(IdentifierProvider::Datacite,"10.1234/example",&serde_json::to_vec(&swapped)?,125).is_err());
+        let mut lossy:Value=serde_json::from_slice(raw)?;lossy["message"]["author"].as_array_mut().unwrap().push(json!({}));lossy["message"]["issued"]=json!({"date-parts":[[2024],[2025]]});
+        let r=project_reviewed_doi(IdentifierProvider::Crossref,"10.1234/example",&serde_json::to_vec(&lossy)?,124)?;
+        assert!(!r.complete_authors()&&r.exact_year().is_none());
+        let mut range:Value=serde_json::from_slice(dc)?;range["data"]["attributes"]["dates"]=json!([{"dateType":"Issued","date":"2024/2025"}]);
+        let r=project_reviewed_doi(IdentifierProvider::Datacite,"10.1234/example",&serde_json::to_vec(&range)?,124)?;assert!(r.exact_year().is_none());
+        let cancel=std::sync::atomic::AtomicBool::new(true);for p in [IdentifierProvider::Crossref,IdentifierProvider::Datacite]{assert!(resolve_reviewed_doi_registry("10.1234/example",p,&litshop_network::ResolvedRoute::direct(),&cancel).is_err());}Ok(())
+    }
+}
+
 /// Explicit public lookup, fixed HTTPS provider destinations, no full-text fetch.
 pub fn resolve_identifier(identifier: &Identifier) -> Result<Record> {
     let id = canonical(identifier)?;

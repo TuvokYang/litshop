@@ -142,15 +142,27 @@ fn hash(path: &Path) -> Result<String> {
     hash_checked(path, &|| Ok(()))
 }
 fn hash_checked(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<String> {
+    hash_checked_bounded(path,None,check)
+}
+fn hash_checked_bounded(path:&Path,limit:Option<u64>,check:&dyn Fn()->Result<()>)->Result<String>{
     check()?;
-    let mut reader = BufReader::new(File::open(path)?);
+    let file=File::open(path)?;
+    if let Some(limit)=limit {
+        anyhow::ensure!(file.metadata()?.len()<=limit,"Zotero snapshot resource exceeds attachment size limit");
+    }
+    let mut reader = BufReader::new(file);
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1024*1024];
+    let mut size=0u64;
     loop {
         check()?;
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        if let Some(limit)=limit {
+            size=size.checked_add(n as u64).context("Zotero snapshot resource size overflow")?;
+            anyhow::ensure!(size<=limit,"Zotero snapshot resource exceeds attachment size limit");
         }
         h.update(&buf[..n]);
     }
@@ -1049,15 +1061,8 @@ fn relations(reader: &MetadataReader, id: i64) -> Result<Vec<Value>> {
     }
     Ok(rows)
 }
-/// Resolve PDF annotation coordinates only against the immutable staged original,
-/// not the user's external source or a modified display copy. Raw Zotero geometry
-/// survives regardless of runtime availability or support.
-fn normalize_annotation_geometry(
-    stage: &ImportUnitStage,
-    attachment_id: &str,
-    ann: &mut Value,
-    engine: &mut Option<Result<litshop_pdf::PdfEngine>>,
-) -> Result<()> {
+/// Prepare only raw, bounded position data; this never opens the original.
+fn annotation_geometry_request(ann:&Value)->Result<litshop_pdf::PdfPointAnchorRequest>{
     if ann["source_position_status"] != "parsed" {
         bail!("source annotation position is unavailable or ambiguous ({})",
             ann["source_position_status"].as_str().unwrap_or("invalid"));
@@ -1073,38 +1078,109 @@ fn normalize_annotation_geometry(
     if pos.get("paths").is_some() {
         bail!("path/ink geometry is not representable as native rectangular annotation")
     }
+    if pos["rects"].as_array().is_some_and(|r|r.len()>10_000){
+        bail!("empty or excessive source rectangles");
+    }
     let rects = serde_json::from_value::<Vec<[f32; 4]>>(pos["rects"].clone())
         .context("invalid or unavailable source rectangles")?;
     if rects.is_empty() || rects.len() > 10_000 {
         bail!("empty or excessive source rectangles")
     }
-    let manifest = stage.load()?;
-    let attachment = manifest
-        .attachments
-        .iter()
-        .find(|a| a.id == attachment_id)
-        .ok_or_else(|| anyhow!("staged source attachment missing"))?;
-    if attachment.media_type != "application/pdf" {
-        bail!("source attachment is not a PDF")
-    }
-    let path = stage.unit_path()?.join(&attachment.relative_path);
-    let engine = engine
-        .get_or_insert_with(|| litshop_pdf::PdfEngine::bind(None))
-        .as_ref()
-        .map_err(|_| anyhow!("trusted PDFium runtime unavailable"))?;
-    let quote = ann.get("text").and_then(Value::as_str).map(str::to_owned);
-    let anchor = engine
-        .anchor_from_pdf_points(&path, page, &rects, quote)
-        .map_err(|_| {
-            anyhow!("source coordinates could not safely map to original PDF visible page")
-        })?;
+    let quote=ann.get("text").and_then(Value::as_str);
+    anyhow::ensure!(quote.is_none_or(|q|q.len()<=64*1024),"source coordinates could not safely map to original PDF visible page");
+    Ok(litshop_pdf::PdfPointAnchorRequest{page,rects,quote:quote.map(str::to_owned)})
+}
+fn apply_annotation_geometry(ann:&mut Value,anchor:litshop_pdf::PdfAnchor){
     ann["source"] = json!("zotero-import");
     ann["coordinate_space"] = json!("normalized-visible-top-left-v1");
     ann["rect"] = json!(anchor.rect);
     ann["rects"] = json!(anchor.effective_rects());
     ann["quote"] = json!(anchor.quote);
     ann["geometry_status"] = json!("normalized");
-    Ok(())
+}
+
+/// One bounded, consecutive window of source records. Only the exact
+/// already copied and verified staged attachment is opened, with no source
+/// URL/path inference. Geometry results are indexed by source item ID so
+/// publication and progress can retain original record order. Unsupported
+/// data remains an independent error for the existing inert raw fallback.
+fn annotation_geometry_window<'a>(
+    stage:&ImportUnitStage,
+    input:impl IntoIterator<Item=(i64,&'a str,&'a Value)>,
+    engine:&mut Option<Result<litshop_pdf::PdfEngine>>,
+    check:&dyn Fn()->Result<()>,
+)->Result<HashMap<i64,Result<litshop_pdf::PdfAnchor>>>{
+    use litshop_pdf::{PdfPointAnchorRequest,PDF_POINT_ANCHOR_BATCH_ITEMS,PDF_POINT_ANCHOR_BATCH_RECTS};
+    let mut results=HashMap::new();
+    let mut groups=BTreeMap::<&str,(Vec<i64>,Vec<PdfPointAnchorRequest>)>::new();
+    let mut count=0usize;
+    for (id,attachment,ann) in input{
+        check()?;
+        count+=1;
+        anyhow::ensure!(count<=PDF_POINT_ANCHOR_BATCH_ITEMS,"annotation geometry window limit");
+        match annotation_geometry_request(ann){
+            Ok(request)=>{
+                let (ids,requests)=groups.entry(attachment).or_default();
+                ids.push(id);requests.push(request);
+            }
+            Err(error)=>{results.insert(id,Err(error));}
+        }
+    }
+    if groups.is_empty(){return Ok(results);}
+    let manifest=stage.load();
+    let root=stage.unit_path();
+    for (attachment_id,(ids,requests)) in groups{
+        check()?;
+        let source=(||->Result<PathBuf>{
+            let manifest=manifest.as_ref().map_err(|e|anyhow!(e.to_string()))?;
+            let attachment=manifest.attachments.iter().find(|a|a.id==attachment_id)
+                .context("staged source attachment missing")?;
+            anyhow::ensure!(attachment.media_type=="application/pdf","source attachment is not a PDF");
+            let root=root.as_ref().map_err(|e|anyhow!(e.to_string()))?;
+            Ok(root.join(&attachment.relative_path))
+        })();
+        let path=match source{
+            Ok(path)=>path,
+            Err(error)=>{
+                for id in ids{results.insert(id,Err(anyhow!(error.to_string())));}
+                continue;
+            }
+        };
+        let engine=match engine.get_or_insert_with(||litshop_pdf::PdfEngine::bind(None)).as_ref(){
+            Ok(engine)=>engine,
+            Err(_)=>{
+                for id in ids{results.insert(id,Err(anyhow!("trusted PDFium runtime unavailable")));}
+                continue;
+            }
+        };
+        let mut start=0;
+        while start<requests.len(){
+            let mut end=start;
+            let mut rect_count=0;
+            while end<requests.len()&&rect_count+requests[end].rects.len()<=PDF_POINT_ANCHOR_BATCH_RECTS{
+                rect_count+=requests[end].rects.len();end+=1;
+            }
+            anyhow::ensure!(end>start,"annotation geometry request exceeds batch capacity");
+            check()?;
+            let converted=engine.anchors_from_pdf_points(&path,&requests[start..end]);
+            // Never commit any of this window if an owner cancelled while
+            // the bounded native transform held the PDFium document.
+            check()?;
+            let diagnostic=||anyhow!("source coordinates could not safely map to original PDF visible page");
+            match converted{
+                Ok(items) if items.len()==end-start=>{
+                    for (&id,item) in ids[start..end].iter().zip(items){
+                        results.insert(id,item.map_err(|_|diagnostic()));
+                    }
+                }
+                _=>{
+                    for &id in &ids[start..end]{results.insert(id,Err(diagnostic()));}
+                }
+            }
+            start=end;
+        }
+    }
+    Ok(results)
 }
 
 fn safe_relative(s: &str) -> Result<PathBuf> {
@@ -1188,8 +1264,11 @@ fn resolve_attachment(
 
 /// Verify every HTML snapshot resource remains stable during import, and never
 /// follow symlinks out of the Zotero-managed snapshot directory.
-fn snapshot_files(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<BTreeMap<PathBuf, String>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>, check: &dyn Fn() -> Result<()>) -> Result<()> {
+fn snapshot_files(root:&Path,entry:&Path,check:&dyn Fn()->Result<()>)->Result<BTreeMap<PathBuf,String>>{
+    snapshot_files_with_limit(root,entry,ImportUnitStage::MAX_VERIFIED_SNAPSHOT_RESOURCES,check)
+}
+fn snapshot_files_with_limit(root:&Path,primary:&Path,max_files:usize,check:&dyn Fn()->Result<()>)->Result<BTreeMap<PathBuf,String>>{
+    fn walk(root:&Path,dir:&Path,primary:&Path,max_files:usize,out:&mut BTreeMap<PathBuf,String>,check:&dyn Fn()->Result<()>)->Result<()>{
         check()?;
         for entry in fs::read_dir(dir)? {
             check()?;
@@ -1212,9 +1291,12 @@ fn snapshot_files(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<BTreeMa
                 bail!("symbolic link inside Zotero HTML snapshot")
             }
             if ty.is_dir() {
-                walk(root, &path, out, check)?;
+                walk(root,&path,primary,max_files,out,check)?;
             } else if ty.is_file() {
-                out.insert(path.strip_prefix(root)?.to_owned(), hash_checked(&path,check)?);
+                anyhow::ensure!(out.len()<max_files,"reviewed snapshot resource count");
+                let rel=path.strip_prefix(root)?.to_owned();
+                let limit=ImportUnitStage::verified_snapshot_resource_byte_limit(&path,rel.as_path()==primary);
+                out.insert(rel,hash_checked_bounded(&path,Some(limit),check)?);
             } else {
                 bail!("nonregular file inside Zotero snapshot")
             }
@@ -1222,8 +1304,20 @@ fn snapshot_files(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<BTreeMa
         Ok(())
     }
     let mut out = BTreeMap::new();
-    walk(root, root, &mut out, check)?;
+    walk(root,root,primary,max_files,&mut out,check)?;
     Ok(out)
+}
+/// The complete before-inventory already contains the primary HTML digest.
+/// It is the same reviewed source authority used by the stage copy and
+/// compared against the complete after-inventory; no extra primary pass.
+fn review_snapshot(root:&Path,primary:&Path,check:&dyn Fn()->Result<()>)->Result<(BTreeMap<PathBuf,String>,String)>{
+    let tree=snapshot_files(root,primary,check)?;
+    let digest=tree.get(primary).context("Zotero snapshot primary entry missing from reviewed inventory")?.clone();
+    Ok((tree,digest))
+}
+fn verify_snapshot_after(root:&Path,primary:&Path,before:&BTreeMap<PathBuf,String>,check:&dyn Fn()->Result<()>)->Result<()>{
+    anyhow::ensure!(before==&snapshot_files(root,primary,check)?,"Zotero snapshot changed while copying");
+    Ok(())
 }
 
 fn title_from(item: &LegacyItem, f: &Map<String, Value>, data: &LegacyData) -> String {
@@ -2273,6 +2367,114 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         Ok(())
     }
     #[test]
+    fn managed_snapshot_primary_review_bounds_and_mutation_are_exact()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let mut lib=Library::open(temp.path().join("library"))?;
+        let source=temp.path().join("snapshot");
+        fs::create_dir_all(source.join("nested"))?;
+        let primary=Path::new("index.html");
+        let html=b"<p>first</p>";
+        let resource=b"body{}";
+        fs::write(source.join(primary),html)?;
+        fs::write(source.join("nested/site.css"),resource)?;
+        fs::write(source.join(".zotero-private"),b"ignored")?;
+        let check=||Ok(());
+        let (before,primary_sha)=review_snapshot(&source,primary,&check)?;
+        assert_eq!(before.len(),2);
+        assert_eq!(primary_sha,hex::encode(Sha256::digest(html)));
+        assert_eq!(before[primary],primary_sha);
+        assert!(review_snapshot(&source,Path::new("missing.html"),&check).is_err());
+        assert!(snapshot_files_with_limit(&source,primary,1,&check).is_err());
+        assert_eq!(snapshot_files_with_limit(&source,primary,2,&check)?,before);
+        assert!(hash_checked_bounded(&source.join(primary),Some((html.len()-1) as u64),&check).is_err());
+        assert_eq!(hash_checked_bounded(&source.join(primary),Some(html.len() as u64),&check)?,primary_sha);
+        assert_eq!(ImportUnitStage::verified_snapshot_resource_byte_limit(primary,true),litshop_core::MAX_HTML_ATTACHMENT_BYTES);
+
+        // A primary change after the before-inventory cannot be accepted by
+        // Core even if its byte length stays the same.
+        let changed=b"<p>other</p>";
+        assert_eq!(changed.len(),html.len());
+        fs::write(source.join(primary),changed)?;
+        let mut stage=lib.begin_import_unit("Changed primary")?;
+        assert!(stage.add_verified_snapshot_checked(&source,primary,&before,&check).is_err());
+        assert!(stage.load()?.attachments.is_empty());
+        drop(stage);
+        fs::write(source.join(primary),html)?;
+
+        // The full post-copy inventory still rejects changed/added resources.
+        let mut stage=lib.begin_import_unit("Changed resource")?;
+        stage.add_verified_snapshot_checked(&source,primary,&before,&check)?;
+        fs::write(source.join("nested/site.css"),b"body[]")?;
+        assert!(verify_snapshot_after(&source,primary,&before,&check).is_err());
+        fs::write(source.join("nested/site.css"),resource)?;
+        fs::write(source.join("added.css"),b"x")?;
+        assert!(verify_snapshot_after(&source,primary,&before,&check).is_err());
+        fs::remove_file(source.join("added.css"))?;
+        drop(stage);
+        assert!(lib.list_unit_ids()?.is_empty());
+
+        let mut stage=lib.begin_import_unit("Verified snapshot")?;
+        stage.add_verified_snapshot_checked(&source,primary,&before,&check)?;
+        verify_snapshot_after(&source,primary,&before,&check)?;
+        let id=lib.publish_import_unit(stage,Metadata::default())?;
+        let m=lib.load(&id)?;
+        assert_eq!(m.attachments[0].sha256,primary_sha);
+        assert_eq!(m.attachments[0].resources.len(),2);
+        lib.verify_unit(&id)?;
+        assert_eq!(fs::read(source.join(primary))?,html);
+        assert_eq!(fs::read(source.join("nested/site.css"))?,resource);
+        assert_eq!(fs::read(source.join(".zotero-private"))?,b"ignored");
+        Ok(())
+    }
+
+    #[test]
+    fn zotero_annotation_relation_uses_exact_committed_ids()->Result<()>{
+        let src=tempfile::tempdir()?;
+        let db=src.path().join("zotero.sqlite");
+        let conn=Connection::open(&db)?;
+        fixture(&conn)?;
+        conn.execute_batch(r#"INSERT INTO items VALUES(9,1,4,'ANN00002','2024','2025');
+            INSERT INTO itemAnnotations VALUES(9,2,1,'second','comment','#abcdef','{"pageIndex":0,"rects":[]}');
+            INSERT INTO itemRelations VALUES(4,1,'http://zotero.org/users/999/items/STANDAL1'),
+                (9,1,'http://zotero.org/users/999/items/ARTICLE1');"#)?;
+        drop(conn);
+        let pdf=src.path().join("storage/PDF00001/source.pdf");
+        fs::create_dir_all(pdf.parent().unwrap())?;
+        let source_bytes=b"%PDF-1.7\nsynthetic original\n";
+        fs::write(&pdf,source_bytes)?;
+        let page=src.path().join("storage/HTML0001/page.html");
+        fs::create_dir_all(page.parent().unwrap())?;
+        fs::write(page,b"<p>managed snapshot</p>")?;
+        let dst=tempfile::tempdir()?;
+        let mut lib=Library::open(dst.path())?;
+        let report=import_zotero(&mut lib,&db)?;
+        assert_eq!(report.annotations,2);
+        let item=lib.search("Study A")?.into_iter().find(|row|row.title=="Study A").context("fixture root missing")?;
+        let unit=lib.load(&item.id)?;
+        assert_eq!(unit.annotations.len(),2);
+        assert_ne!(unit.annotations[0].id,unit.annotations[1].id);
+        let meta:Value=serde_json::from_str(&unit.metadata.extra["zotero_metadata"])?;
+        let links=meta["annotation_reference_links"].as_array().context("annotation references missing")?;
+        assert_eq!(links.len(),2);
+        for link in links {
+            let stored=unit.annotations.iter().find(|a|
+                a.anchor["source_key"]==link["source_annotation_key"]).context("committed annotation missing")?;
+            assert_eq!(link["native_annotation_id"],stored.id);
+            let relations=link["relations"].as_array().context("link relations missing")?;
+            let raw=stored.anchor["relations"].as_array().context("stored annotation relations missing")?;
+            assert_eq!(relations.len(),raw.len());
+            for (r,a) in relations.iter().zip(raw){
+                assert_eq!(r["unresolved_legacy_target"],a["unresolved_legacy_target"]);
+                assert_eq!(r["predicate"],a["predicate"]);
+            }
+        }
+        lib.verify_unit(&unit.id)?;
+        lib.verify_index()?;
+        assert_eq!(fs::read(pdf)?,source_bytes);
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_modern_annotation_item_identity_fails_before_publication() -> Result<()> {
         let source=tempfile::tempdir()?;
         let db=source.path().join("zotero.sqlite");
@@ -2394,7 +2596,7 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
             let objects=[
                 "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
                 "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [10 5 230 125] /CropBox [15 20 210 110] /Rotate 90 /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
                 "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
                 format!("<< /Length {} >>\nstream\n{}endstream",stream.len(),stream),
             ];
@@ -2422,12 +2624,16 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         conn.execute_batch("INSERT INTO items VALUES
             (9,1,4,'ANN00002','2024','2025'),(10,1,4,'ANN00003','2024','2025'),
             (11,1,4,'ANN00004','2024','2025'),(12,1,4,'ANN00005','2024','2025'),
-            (13,1,4,'ANN00006','2024','2025');")?;
+            (13,1,4,'ANN00006','2024','2025'),(14,1,4,'ANN00007','2024','2025'),
+            (15,1,4,'ANN00008','2024','2025'),(16,1,4,'ANN00009','2024','2025');")?;
         for (id,parent,text,position) in [
             (9,2,"Ambiguous annotation",duplicate),
             (11,2,"Malformed annotation",malformed),
             (12,2,"Nested ambiguous annotation",nested),
             (13,6,"Missing original annotation",valid),
+            (14,2,"second exact",r#"{"pageIndex":0,"rects":[[50,40,80,55]]}"#),
+            (15,2,"off-crop invalid",r#"{"pageIndex":0,"rects":[[5,40,80,55]]}"#),
+            (16,2,"third exact",r#"{"pageIndex":0,"rects":[[80,60,90,75]]}"#),
         ] {
             conn.execute("INSERT INTO itemAnnotations VALUES(?1,?2,1,?3,'comment','#abcdef',?4)",rusqlite::params![id,parent,text,position])?;
         }
@@ -2444,19 +2650,56 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         let dest=tempfile::tempdir()?;
         let mut library=Library::open(dest.path())?;
         let report=import_zotero(&mut library,source.path())?;
-        assert_eq!(report.annotations,5);
-        assert_eq!(report.unresolved_annotation_geometry,5,"four unsafe positions and one unavailable original");
+        assert_eq!(report.annotations,8);
+        assert_eq!(report.unresolved_annotation_geometry,6,"four unsafe positions, one off-crop rectangle, one unavailable original");
         let id=library.list()?.into_iter().find(|r|r.title=="Study A").unwrap().id;
         let m=library.load(&id)?;
         let find=|key:&str|m.annotations.iter().find(|a|a.anchor["source_key"]==key).unwrap();
+        // Renderer/export consume normalized native Rect=[f32;4]. JSON's
+        // decimal text -> f64 parser can move one f64 ULP even when the
+        // original f32 is identical. Require the exact native bits, shape,
+        // count and order after decoding, not an epsilon comparison.
+        fn assert_rect_bits(stored:&Value,expected:&litshop_pdf::Rect){
+            let coords=stored.as_array().expect("stored native rectangle");
+            assert_eq!(coords.len(),expected.len());
+            for (coord,native) in coords.iter().zip(expected){
+                let parsed=coord.as_f64().expect("numeric native coordinate");
+                assert!(parsed.is_finite()&&native.is_finite());
+                assert_eq!((parsed as f32).to_bits(),native.to_bits());
+            }
+        }
+        fn assert_rects_bits(stored:&Value,expected:&[litshop_pdf::Rect]){
+            let rects=stored.as_array().expect("stored native rectangles");
+            assert_eq!(rects.len(),expected.len());
+            for (rect,native) in rects.iter().zip(expected){assert_rect_bits(rect,native);}
+        }
         let good=find("ANN00001");
         assert_eq!(good.page,Some(0));
         assert_eq!(good.anchor["geometry_status"],"normalized");
         assert_eq!(good.anchor["source_position_status"],"parsed");
         assert_eq!(good.anchor["source_position_v1"]["value"],valid);
         assert_eq!(good.anchor["position"],serde_json::from_str::<Value>(valid)?);
-        assert_eq!(good.anchor["rect"],json!(reference.rect));
-        assert_eq!(good.anchor["rects"],json!(reference.effective_rects()));
+        assert_rect_bits(&good.anchor["rect"],&reference.rect);
+        assert_rects_bits(&good.anchor["rects"],reference.effective_rects());
+        for (key,rect,quote) in [
+            ("ANN00007",[50.,40.,80.,55.],"second exact"),
+            ("ANN00009",[80.,60.,90.,75.],"third exact"),
+        ]{
+            let expected=engine.anchor_from_pdf_points(&path,1,&[rect],Some(quote.into()))?;
+            let actual=find(key);
+            assert_eq!(actual.anchor["geometry_status"],"normalized");
+            assert_rect_bits(&actual.anchor["rect"],&expected.rect);
+            assert_rects_bits(&actual.anchor["rects"],expected.effective_rects());
+            assert_eq!(actual.anchor["quote"],json!(expected.quote));
+        }
+        let off_crop=find("ANN00008");
+        assert_eq!(off_crop.anchor["source_position_status"],"parsed");
+        assert_eq!(off_crop.anchor["geometry_status"],"unresolved");
+        assert_eq!(off_crop.anchor["position"]["rects"],json!([[5,40,80,55]]));
+        assert!(off_crop.anchor.get("coordinate_space").is_none());
+        assert_eq!(m.annotations.iter().map(|a|a.anchor["source_key"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["ANN00001","ANN00002","ANN00003","ANN00004","ANN00005","ANN00007","ANN00008","ANN00009"]);
+        assert_eq!(m.annotations.iter().map(|a|&a.id).collect::<BTreeSet<_>>().len(),8);
         for (key,status,raw) in [
             ("ANN00002","ambiguous_duplicate_key",Some(duplicate)),
             ("ANN00003","invalid_utf8",None),

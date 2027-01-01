@@ -164,7 +164,15 @@ pub struct AgentOptionView {
     pub values:Vec<(ConfigValue,String)>,
     research_control_allowed:bool,
 }
+pub use crate::research_controls::ModelCapacityControl;
 impl AgentOptionView {
+    /// A genuine currently parsed provider selection, neither measured
+    /// usage nor a guessed catalog model limit. Other options keep their
+    /// existing generic presentation; legacy/read-only values do not qualify.
+    pub fn model_capacity_control(&self)->Option<ModelCapacityControl>{
+        if !self.research_control_allowed||self.legacy.is_some()||!matches!(&self.current,ConfigValue::Select(_)){return None;}
+        crate::research_controls::capacity_control(self.category.as_deref(),&self.id)
+    }
     /// Explicit composer policy, including original grouped metadata.
     /// Provider option display is not a host authorization.
     pub fn research_control_allowed(&self)->bool{self.research_control_allowed}
@@ -272,6 +280,18 @@ impl NegotiatedCapabilities {
     pub(crate) fn reported_current_model(&self)->Option<&str>{
         self.current_model_reported.then_some(self.current_model.as_deref()).flatten()
     }
+    /// A stale historical legacy label is not a current reader model.
+    pub fn reviewed_reader_model(&self)->Option<&str>{
+        let mut models=self.options.iter().filter(|o|o.category.as_deref()==Some("model")||o.legacy==Some(LegacySelector::Model));
+        if let Some(first)=models.next(){if models.next().is_some(){return None;}if let ConfigValue::Select(id)=&first.current{return Some(id);}return None;}
+        self.reported_current_model()
+    }
+    pub fn reviewed_reader_accepts_choices(&self,choices:&[crate::agent_profiles::ProfileChoice])->bool{
+        choices.iter().all(|choice|{
+            let mut matches=self.options.iter().filter(|o|o.id==choice.id);
+            matches.next().is_some_and(|o|o.current==choice.value)&&matches.next().is_none()
+        })
+    }
     fn project_legacy(&mut self,state:&Value){
         for selector in [LegacySelector::Model,LegacySelector::Mode]{
             if let Some((current,choices))=crate::acp::legacy_selection(state,selector){
@@ -368,8 +388,14 @@ pub struct SessionStatus{
     pub remote_id:Option<String>,
     pub error:Option<String>,
     pub connection_failure:Option<AcpConnectFailure>,pub updates_truncated:bool,pub negotiated:Option<Arc<NegotiatedCapabilities>>,
+    /// Observed at actual initialize, even if provider authentication/attach fails.
+    pub transport_observation:Option<crate::transport_probe::ObservedToolCapabilities>,
     /// Compare-and-set revision of the provider's full editable config state.
     pub config_revision:u64,
+    /// Owner-only advisory for a positively observed changed model/setting.
+    /// Not a provider cache statistic or a permission. Cleared only by
+    /// evidence of a prompt actually beginning with this change revision.
+    pub cache_reuse_warning_revision:Option<u64>,
     /// Any runtime data change, including telemetry on an idle session.
     pub runtime_revision:u64,
     pub config_pending:bool,pub quota_pending:bool,
@@ -390,6 +416,11 @@ pub struct SessionStatus{
 pub enum QueueResumeReadiness{Running,Completed,NeedsNewCompletedTurn,Unavailable}
 #[derive(Clone,Debug)]
 pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpEvent}
+// Stable final observation, available only after the actual owned worker
+// returned but before its handle/entry is joined and removed. No grant.
+pub struct ReturnedOwnedWorkerObservation{
+    pub status:SessionStatus,pub updates:Vec<SessionUpdate>,pub last_turn:Option<SavedTurn>,
+}
 #[path="session_logical.rs"] mod session_logical;
 use session_logical::SessionLoop;
 pub use session_logical::XmlExecution;
@@ -408,6 +439,8 @@ struct State{
     result_guard:crate::execution_result_guard::ResultGuard,
     lazy_view:Option<Arc<dyn crate::acp::LazyNativeView>>,
     environment: Option<Arc<dyn TurnEnvironment>>,
+    reader_history_actor:Option<String>,
+    quick_assistant_actor:Option<String>,
     logical:SessionLoop,
     status:SessionStatus,cancel:Option<CancelHandle>,cancel_requested:bool,next_turn:u64,
     queue:Option<QueueStore>,turn_observer:Option<TurnAccumulator>,
@@ -426,7 +459,23 @@ struct State{
     updates:VecDeque<SessionUpdate>,update_bytes:usize,
     #[cfg(target_os="linux")] verification_job:Option<Arc<VerificationJobState>>,
 }
+// A label, candidate-list replacement or disappearance of an unsupported
+// descriptor is not evidence of an actual effective selection change. Only
+// compare positive, previously and currently reported selections; the more
+// conservative existing telemetry invalidation remains separate.
+fn cache_selection_changed(previous:&NegotiatedCapabilities,next:&NegotiatedCapabilities)->bool{
+    let model_changed=previous.reviewed_reader_model().zip(next.reviewed_reader_model())
+        .is_some_and(|(old,new)|old!=new);
+    model_changed||previous.options.iter().filter(|o|o.research_control_allowed()).any(|old|
+        next.options.iter().any(|new|new.research_control_allowed()&&new.id==old.id
+            &&new.legacy==old.legacy&&new.current!=old.current))
+}
 impl State{
+    fn cache_reuse_started(&mut self,revision:Option<u64>){
+        if revision.is_some()&&self.status.cache_reuse_warning_revision==revision{
+            self.status.cache_reuse_warning_revision=None;self.runtime_changed();
+        }
+    }
     fn queue_owner(&self,scope:QueueScope)->Result<QueueOwner>{
         Ok(QueueOwner{local_id:self.status.local_id.clone(),session_epoch:self.status.session_epoch.clone(),
             remote_sha256:format!("{:x}",Sha256::digest(self.status.remote_id.as_ref().context("session not attached")?.as_bytes())),
@@ -470,6 +519,7 @@ impl State{
     }
     fn config_changed(&mut self,next:NegotiatedCapabilities){
         if self.status.negotiated.as_deref()==Some(&next){return;}
+        let cache_changed=self.status.negotiated.as_deref().is_some_and(|previous|cache_selection_changed(previous,&next));
         let selection_changed=self.status.negotiated.as_deref().is_none_or(|previous|{
             previous.current_model!=next.current_model||previous.current_model_reported!=next.current_model_reported||previous.current_mode!=next.current_mode
                 ||previous.options.len()!=next.options.len()
@@ -477,6 +527,7 @@ impl State{
         });
         self.status.negotiated=Some(Arc::new(next));
         self.status.config_revision=self.status.config_revision.saturating_add(1);
+        if cache_changed{self.status.cache_reuse_warning_revision=Some(self.status.config_revision);}
         self.logical.revoke();self.publish_logical();
         // Merely changing a display label or available list still invalidates
         // stale menus. An actual selection change additionally invalidates
@@ -663,13 +714,122 @@ impl<T> VerificationJob<T>{
 impl<T> Drop for VerificationJob<T>{fn drop(&mut self){self.state.cancel();}}
 #[cfg(target_os="linux")]
 type VerificationCommand=Box<dyn FnOnce(&LaunchGuard,&Arc<Mutex<State>>)+Send>;
-enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>},Close,
+/// Host-only proof for an already reviewed, exact tool-free research
+/// evidence turn. The cheap scope check is allowed before queue admission
+/// and before journaling. If the turn reaches writer admission, the full original-source proof runs
+/// exactly once after frame encoding (not physical OS-pipe write).
+/// Neither callback creates scope; the caller must have reviewed the evidence.
+pub struct ReviewedTaskEvidenceGuard{
+    before_journal:crate::acp::OwnedTurnGuard,
+    before_writer:crate::acp::OwnedTurnGuard,
+}
+impl ReviewedTaskEvidenceGuard{
+    pub fn new(before_journal:crate::acp::OwnedTurnGuard,before_writer:crate::acp::OwnedTurnGuard)->Self{
+        Self{before_journal,before_writer}
+    }
+}
+/// Owner-held original/record identity and same complete-wire guard. Only
+/// the reader's one new first turn consumes this release proof.
+pub struct ReviewedReaderHistoryGuard{expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard}
+impl ReviewedReaderHistoryGuard{
+    pub fn new(expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
+        Self::for_turn(1,expected_config_revision,expected_model,current)
+    }
+    /// The resumed reader pins the exact first accepted configuration on
+    /// every following owner-reviewed turn without resending its history.
+    pub fn for_turn(expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
+        ensure!(expected_turn>0&&expected_turn<u64::MAX&&expected_config_revision>0&&expected_config_revision<u64::MAX&&!expected_model.trim().is_empty()&&expected_model.len()<=256&&!expected_model.chars().any(char::is_control),"Invalid exact reader turn/model/config review");
+        Ok(Self{expected_turn,expected_config_revision,expected_model,current})
+    }
+    fn config_current(&self,s:&State)->bool{
+        s.status.config_revision==self.expected_config_revision&&!s.status.config_pending
+            &&s.status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model())==Some(self.expected_model.as_str())
+    }
+    fn admitted_current(&self,s:&State,turn:u64)->bool{
+        s.reader_history_actor.as_deref()==Some(s.status.local_id.as_str())&&turn==self.expected_turn&&s.next_turn==turn+1&&s.status.active_turn==Some(turn)&&s.status.phase==SessionPhase::Running&&!s.cancel_requested&&self.config_current(s)
+    }
+}
+/// Exact host-reviewed material release held for one actual Quick actor.
+/// The source callback is never evaluated while holding actor State.
+pub struct ReviewedQuickMaterialGuard{
+    id:String,epoch:String,binding:SessionBinding,remote:String,config:u64,model:Option<String>,
+    completed:Option<u64>,started:u64,turn:u64,current:crate::acp::OwnedTurnGuard,
+}
+impl ReviewedQuickMaterialGuard{
+    pub fn new(status:&SessionStatus,current:crate::acp::OwnedTurnGuard)->Result<Self>{
+        let started=status.started_turn_count.context("Quick Assistant exact turn count unavailable")?;
+        let turn=started.checked_add(1).filter(|n|*n<u64::MAX).context("Quick Assistant turn limit")?;
+        ensure!(status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending
+            &&!status.transcript_persist_failed&&status.completed_turn==Some(started).filter(|n|*n>0),"Quick Assistant exact idle turn unavailable");
+        Ok(Self{id:status.local_id.clone(),epoch:status.session_epoch.clone(),binding:status.binding.clone(),
+            remote:status.remote_id.clone().context("Quick Assistant remote actor unavailable")?,config:status.config_revision,
+            model:status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model()).map(str::to_owned),
+            completed:status.completed_turn,started,turn,current})
+    }
+    fn current_actor(&self,s:&State)->bool{
+        s.quick_assistant_actor.as_deref()==Some(self.id.as_str())&&s.status.local_id==self.id&&s.status.session_epoch==self.epoch
+            &&s.status.binding==self.binding&&s.status.remote_id.as_deref()==Some(self.remote.as_str())&&s.status.config_revision==self.config
+            &&!s.status.config_pending&&!s.status.transcript_persist_failed
+            &&s.status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model())==self.model.as_deref()
+            &&s.status.completed_turn==self.completed&&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
+            &&s.reader_history_actor.is_none()&&!s.logical.enabled()&&s.fallback_prompt.is_none()&&!s.compacted_pending&&s.compacted_context.is_none()
+    }
+    fn idle_current(&self,s:&State)->bool{
+        self.current_actor(s)&&s.runtime_idle()&&s.next_turn==self.turn&&s.status.started_turn_count==Some(self.started)
+    }
+    fn admitted_current(&self,s:&State,turn:u64)->bool{
+        self.current_actor(s)&&turn==self.turn&&s.next_turn==turn+1&&s.status.started_turn_count==Some(self.started+1)
+            &&s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested
+    }
+}
+enum TurnRelease{
+    XmlRead(crate::acp::OwnedTurnGuard),
+    ExactTaskEvidence(ReviewedTaskEvidenceGuard),
+    ReaderHistory(ReviewedReaderHistoryGuard),
+    QuickMaterial(ReviewedQuickMaterialGuard),
+}
+impl TurnRelease{
+    fn before_journal(&self)->&crate::acp::OwnedTurnGuard{match self{
+        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_journal,Self::ReaderHistory(g)=>&g.current,Self::QuickMaterial(g)=>&g.current,
+    }}
+    fn before_writer(&self)->&crate::acp::OwnedTurnGuard{match self{
+        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_writer,Self::ReaderHistory(g)=>&g.current,Self::QuickMaterial(g)=>&g.current,
+    }}
+}
+enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,release:Option<TurnRelease>},Close,
     SetConfig{expected_revision:u64,choice:AcpConfigChoice,legacy:Option<LegacySelector>},
     RefreshQuota,
     #[cfg(target_os="linux")] Verification(VerificationCommand),
 }
 struct Entry{shared:Arc<Mutex<State>>,tx:mpsc::SyncSender<Command>,worker:thread::JoinHandle<()>,
+    // Nonowning host worker lifetime; even a panic cannot leave a captured
+    // Ready state usable after the worker thread has exited.
+    worker_liveness:std::sync::Weak<()>,
     #[cfg(target_os="linux")] guard:std::sync::Weak<LaunchGuard>,
+}
+/// Host-only observed source identity for the future independent compaction
+/// owner lane. Not an accepted summary, launch review or turn authority.
+/// No raw binding/remote/profile data is serialized or exposed to a model.
+#[derive(Clone,PartialEq,Eq)]
+pub struct IndependentCompactionSource {
+    local:String,epoch:String,through:u64,config_revision:u64,binding:SessionBinding,
+    remote:String,negotiated:Arc<NegotiatedCapabilities>,
+}
+impl IndependentCompactionSource {
+    pub fn chat_id(&self)->&str{&self.local}
+    pub fn epoch(&self)->&str{&self.epoch}
+    pub fn through_turn(&self)->u64{self.through}
+}
+/// Move-only host preview of the *actual* continuation setup including any
+/// restored schemas. It cannot open a provider session or execute a tool.
+pub struct PreparedCompactionSetup{
+    setup:AcpSessionSetup,receipt:String,source:crate::context_compaction::ManualCompactionPlan,
+    source_binding:SessionBinding,source_caps:Arc<NegotiatedCapabilities>,digest:String,
+    reviewed_launch:AgentLaunchReview,
+}
+impl PreparedCompactionSetup{
+    pub fn prompt(&self)->Option<&str>{self.setup.compaction_prompt()}
+    pub fn digest(&self)->&str{&self.digest}
 }
 /// Host-private staged continuation. No public send/config/queue methods: the
 /// fresh child may initialize, but cannot execute a task or replay old turns.
@@ -807,8 +967,11 @@ impl SessionManager{
         // Reject the entire forged research ceiling before the ACP child
         // opens or a lazy discovery response reaches the model.
         setup.validate_workload_catalog()?;
+        if setup.quick_assistant_actor.is_some(){ensure!(saved.is_none()&&matches!(&attach,AcpAttach::New{..})&&review.cwd().is_none()&&review.profile().allows_role(crate::agent_profiles::AgentRoleKind::Assistant),"Quick Assistant requires a fresh text-only owner session without workspace");}
+        if setup.reader_history_actor.is_some(){ensure!(saved.is_none()&&matches!(&attach,AcpAttach::New{..})&&setup.xml_guard().is_some(),"Reader history requires a fresh owner-bound session");}
+        if setup.has_tool_catalog(){setup=setup.with_effective_tool_transport(review.effective_tool_transport()?)?;}
         ensure!(setup.manager_workspace_binding_current(&local_id),
-            "Workspace requires exact project or independent conversation binding");
+            "Workspace or XML main Coordinator requires exact project or independent conversation binding");
         let mut project_launch=setup.project_launch.clone();
         if let Some(attempt)=&setup.task_attempt {
             ensure!(attempt.run_id==local_id,"Task launch does not match attempt");
@@ -844,14 +1007,19 @@ impl SessionManager{
         let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,reader_history_actor:setup.reader_history_actor.clone(),quick_assistant_actor:setup.quick_assistant_actor.clone(),logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,cache_reuse_warning_revision:None,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,compacted_context:None,compacted_pending:false,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_state=shared.clone();
         let guard=Arc::new(guard);
         #[cfg(target_os="linux")] let weak_guard=Arc::downgrade(&guard);
+        let liveness=Arc::new(());
+        let worker_liveness=Arc::downgrade(&liveness);
         let worker=thread::Builder::new().name("lit-acp-conversation".into()).spawn(move||{
+            // This is the only strong token; captured observers must not
+            // prolong it. Dropped on normal return and unwinding.
+            let _liveness=liveness;
             let work=(||->Result<()>{
                 guard.verify(&review)?;
                 ensure!(setup.session_authorized(),"Reviewed research session authority unavailable");
@@ -861,6 +1029,13 @@ impl SessionManager{
                 client.restrict_to_research_controls();
                 {let mut s=worker_state.lock().unwrap();if s.status.phase==SessionPhase::Closing{return Ok(())}s.cancel=Some(client.cancel_handle());}
                 client.initialize().context(AcpConnectFailure::Handshake)?;
+                guard.verify(&review)?;
+                let witness=crate::transport_probe::TransportProbeWitness::observed(&review,client.agent_capabilities())?;
+                {let mut s=worker_state.lock().unwrap();s.status.transport_observation=Some(witness.capabilities());s.runtime_changed();}
+                // Advisory capability cache only. The freshly initialized
+                // connection still checks the original frozen mode before
+                // session/new. An unavailable cache never grants a tool.
+                let _=crate::transport_probe::remember(&review,&witness);
                 // Direct native calls are permitted only while this exact reviewed
                 // conversation has a currently approved prompt, never during
                 // attach/replay or following cancellation. Do not hold the
@@ -1045,7 +1220,7 @@ impl SessionManager{
                             s.runtime_changed();
                         }
                         #[cfg(target_os="linux")] Command::Verification(job)=>{job(&guard,&worker_state);if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{break;}},
-                        Command::Turn{environment,turn,text,visible,wire,attachments,queue_claim}=>{
+                        Command::Turn{environment,turn,text,visible,wire,attachments,queue_claim,release}=>{
                             // The exact claim was persisted before command
                             // admission. Recheck after idle provider updates,
                             // immediately before any prompt can cross the wire.
@@ -1066,24 +1241,41 @@ impl SessionManager{
                             }
                             let cb=worker_state.clone();
                             let environment_data=environment.as_ref().filter(|d|!d.data.is_empty()).map(|d|d.data.as_str());
-                            let compatibility=environment_data.is_some()||wire.is_some()||!attachments.is_empty();
+                            let compatibility=environment_data.is_some()||wire.is_some()||!attachments.is_empty()||matches!(&release,Some(TurnRelease::QuickMaterial(_)));
                             let wire_text=wire.as_deref().unwrap_or(&text);
                             // The exact generation survives handle retirement.
                             // Writer admission is not a provider acknowledgement.
                             let dispatch=client.cancel_handle();
                             let mut archive=None;
+                            let mut cache_reuse_revision=None;
                             let mut partial=String::new();
                             let mut partial_truncated=false;
                             let result=guard.verify(&review).and_then(|_|{
+                                // Actual idle notifications have just been drained.
+                                if let Some(TurnRelease::ReaderHistory(g))=&release{
+                                    let s=worker_state.lock().map_err(|_|anyhow::anyhow!("Reader actor unavailable"))?;
+                                    if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
+                                    ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before journaling");
+                                }
+                                if let Some(TurnRelease::QuickMaterial(g))=&release{
+                                    let s=worker_state.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+                                    if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
+                                    ensure!(g.admitted_current(&s,turn),"Reviewed Quick material actor changed before journaling");
+                                }
                                 // Recheck after queue claim and policy rotation, before
                                 // the local transcript write or provider dispatch.
                                 result_guard.check_bytes(visible.as_bytes())?;
                                 result_guard.check_bytes(wire_text.as_bytes())?;
                                 if let Some(data)=environment_data{result_guard.check_bytes(data.as_bytes())?;}
                                 result_guard.check_json(&serde_json::to_value(&attachments)?)?;
+                                // The optional exact disclosure fence is
+                                // host-owned. It runs outside worker state locks.
+                                ensure!(release.as_ref().is_none_or(|guard|(guard.before_journal())()),"Reviewed disclosure became stale before ACP prompt journaling");
                                 // Publish the owner-facing request before any wire dispatch.
                                 let (local,epoch,scope)={let s=worker_state.lock().unwrap();
                                     ensure!(matches!(s.status.phase,SessionPhase::Running|SessionPhase::Closing)&&s.status.active_turn==Some(turn),"Admitted turn identity changed before journaling");
+                                    if let Some(TurnRelease::ReaderHistory(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before journaling");}
+                                    if let Some(TurnRelease::QuickMaterial(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed Quick material actor changed before journaling");}
                                     (s.status.local_id.clone(),s.status.session_epoch.clone(),s.transcript_scope.clone().unwrap_or_default())};
                                 let started=TurnTranscriptStore::default_device().and_then(|store|{
                                     let start=store.begin(local,epoch,turn,scope,visible.clone())?;Ok((store,start))
@@ -1118,9 +1310,27 @@ impl SessionManager{
                                 {let s=worker_state.lock().unwrap();
                                     if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
                                     ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn),"Admitted turn identity changed before provider claim");
+                                    if let Some(TurnRelease::ReaderHistory(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before provider claim");}
+                                    if let Some(TurnRelease::QuickMaterial(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed Quick material actor changed before provider claim");}
                                     s.logical.claim_provider(turn,&bound)?;
+                                    // Pin before the actual writer call; a newer provider config
+                                    // arriving during this prompt belongs to the NEXT turn.
+                                    cache_reuse_revision=s.status.cache_reuse_warning_revision;
                                 }
-                                client.prompt_with_environment(&id,wire_text,&attachments,environment_data,|event|{
+                                // Source and credential I/O outside State lock; observed exact
+                                // model/config fence rechecked at actual writer admission.
+                                let reader_writer=||{if let Some(TurnRelease::ReaderHistory(g))=&release{
+                                    (g.current)()&&worker_state.lock().is_ok_and(|s|g.admitted_current(&s,turn))
+                                }else{false}};
+                                let quick_writer=||{if let Some(TurnRelease::QuickMaterial(g))=&release{
+                                    (g.current)()&&guard.verify(&review).is_ok()&&worker_state.lock().is_ok_and(|s|g.admitted_current(&s,turn))
+                                }else{false}};
+                                let writer_release=match &release{
+                                    Some(TurnRelease::ReaderHistory(_))=>Some(&reader_writer as &(dyn Fn()->bool+Send+Sync)),
+                                    Some(TurnRelease::QuickMaterial(_))=>Some(&quick_writer as &(dyn Fn()->bool+Send+Sync)),
+                                    _=>release.as_ref().map(|r|r.before_writer().as_ref()),
+                                };
+                                client.prompt_with_environment(&id,wire_text,&attachments,environment_data,writer_release,|event|{
                                 if let AcpEvent::AgentText{text:chunk}=&event{
                                     if chunk.len()<=8*1024*1024-partial.len()&&!partial_truncated{partial.push_str(chunk);}else{partial_truncated=true;}
                                 }
@@ -1128,7 +1338,17 @@ impl SessionManager{
                                 // local transcript. Do not render an ACP echo
                                 // of the compatibility envelope as user text.
                                 if compatibility&&matches!(&event,AcpEvent::UserText{..}){return;}
-                                let mut s=cb.lock().unwrap();if s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn){s.event(Some(turn),event);}
+                                let mut s=cb.lock().unwrap();if s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn){
+                                    // Writer admission alone is insufficient. A real prompt-scoped
+                                    // agent response or verified native call establishes progress;
+                                    // never consume on user echoes, idle/config updates or quota.
+                                    if dispatch.prompt_enqueued()&&matches!(&event,AcpEvent::AgentText{text} if !text.is_empty()){
+                                        s.cache_reuse_started(cache_reuse_revision);
+                                    }else if dispatch.prompt_enqueued()&&matches!(&event,AcpEvent::NativeResearchTool{..}|AcpEvent::NativeResearchReceipt{..}){
+                                        s.cache_reuse_started(cache_reuse_revision);
+                                    }
+                                    s.event(Some(turn),event);
+                                }
                             })});
                             let prompt_attempted=dispatch.prompt_enqueued();
                             let cancelled_before_dispatch=!prompt_attempted&&result.as_ref().is_ok_and(|r|r.stop_reason=="cancelled");
@@ -1143,6 +1363,13 @@ impl SessionManager{
                             }
                             let mut s=worker_state.lock().unwrap();
                             s.cancel=Some(client.cancel_handle());
+                            // Some successful providers report no text (e.g. a
+                            // tool-only or empty response). A real accepted
+                            // end-turn is sufficient; refusal, local cancel or
+                            // transport failure without progress is not.
+                            if prompt_attempted&&result.as_ref().is_ok_and(|r|matches!(r.stop_reason.as_str(),"end_turn"|"max_tokens"|"max_turn_requests")){
+                                s.cache_reuse_started(cache_reuse_revision);
+                            }
                             s.status.active_turn=None;
                             let normal=matches!(&result,Ok(r) if r.stop_reason=="end_turn")&&!s.cancel_requested&&s.status.phase!=SessionPhase::Closing;
                             let queue_outcome=match &result{Ok(_) if normal=>QueueEntryState::Completed{turn},Ok(_)=>QueueEntryState::Stopped{turn},Err(_) if !prompt_attempted=>QueueEntryState::Stopped{turn},Err(_)=>QueueEntryState::Uncertain{turn}};
@@ -1185,7 +1412,7 @@ impl SessionManager{
                             match result{
                                 Ok(result)=>{
                                     let terminal=result.stop_reason=="reference_committed";
-                                    s.finish(turn,if attachments.is_empty(){text}else{visible},result);
+                                    s.finish(turn,if attachments.is_empty()&&!matches!(&release,Some(TurnRelease::QuickMaterial(_))){text}else{visible},result);
                                     if terminal{s.status.phase=SessionPhase::Closed;break;}
                                     if archive_failed&&!closing{s.status.error=Some("Conversation archive receipt failed; reconnect explicitly".into());s.status.phase=SessionPhase::Failed;break;}
                                 },
@@ -1216,7 +1443,7 @@ impl SessionManager{
             }
             else if s.status.phase!=SessionPhase::Failed{s.status.phase=SessionPhase::Closed;}
         })?;
-        self.entries.insert(local_id,Entry{shared,tx,worker,#[cfg(target_os="linux")] guard:weak_guard});Ok(())
+        self.entries.insert(local_id,Entry{shared,tx,worker,worker_liveness,#[cfg(target_os="linux")] guard:weak_guard});Ok(())
     }
     // Owner-only local verification. No RPC, no extra lease, no process
     // spawn. Holding the conversation state prevents another turn/close
@@ -1454,6 +1681,22 @@ impl SessionManager{
     pub fn send(&self,id:&str,text:String,explicit_send_approved:bool)->Result<u64>{
         self.send_visible(id,text.clone(),text,explicit_send_approved)
     }
+    /// Non-mutating preflight for a plain tool-free owner's exact text. The
+    /// same projection, ACP content binding and host budget policy are run
+    /// again at actual send admission. No turn, journal or provider call.
+    pub fn preflight_plain_text_budget(&self,id:&str,text:&str)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("conversation state unavailable"))?;
+        ensure!(s.runtime_idle()&&s.transcript_scope.is_none()&&s.environment.is_none()&&s.queue.is_none()
+            &&s.fallback_prompt.is_none()&&!s.compacted_pending,"Plain text budget preflight requires an idle unbound owner actor");
+        let projected=s.result_guard.project_prompt_for_scope(text,None)?;
+        ensure!(projected==text,"Reviewed plain text changed under disclosure policy");
+        let caps=s.status.negotiated.as_ref().context("Session capabilities unavailable")?.prompt_capabilities;
+        let bound=prompt_content::scoped_binding(&projected,&[],caps,None)?;
+        s.result_guard.check_bytes(bound.as_bytes())?;
+        let reported=s.status.usage.context.as_ref().map(|v|(v.used,v.size));
+        s.status.host_context_budget.admit(reported,bound.len())
+    }
     /// Capture owner-facing text without persisting compatibility envelopes or
     /// internal XML result payloads. Wire content still requires approval.
     pub fn send_visible(&self,id:&str,text:String,visible:String,explicit_send_approved:bool)->Result<u64>{
@@ -1464,6 +1707,43 @@ impl SessionManager{
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         ensure!(s.queue.as_ref().is_none_or(QueueStore::permits_manual),"queued research work is waiting; pause the queue before sending another prompt");
         Self::send_locked(entry,&mut s,text,visible,attachments,None,None,true)
+    }
+    /// A separate opaque native/claimed XML invocation supplies the effect
+    /// proof. This host observation only checks its physical actor/turn scope.
+    pub fn task_signal_origin_matches(&self,id:&str,epoch:&str,scope:&TranscriptScope,turn:u64,xml:bool)->bool{
+        self.entries.get(id).is_some_and(|entry|entry.shared.lock().is_ok_and(|s|
+            scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)
+            &&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch&&turn>0
+            &&if xml{s.status.phase==SessionPhase::Ready&&s.status.completed_turn==Some(turn)}
+              else{s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)}))
+    }
+    /// Host-only exact first-turn scheduler actor fence. The journal owner
+    /// checks its durable attempt independently. This is never a tool grant.
+    pub fn task_handoff_ready(&self,id:&str,epoch:&str,scope:&TranscriptScope)->bool{
+        self.entries.get(id).is_some_and(|entry|entry.shared.lock().is_ok_and(|s|
+            scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)
+            &&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch
+            &&s.runtime_idle()&&s.next_turn==1&&s.status.started_turn_count==Some(0)&&s.queue.is_none()))
+    }
+    /// Only the scheduler owner may call after consuming the durable claim.
+    /// Atomically recheck the exact actor under the same lock as send admission.
+    pub fn send_task_handoff_visible(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String)->Result<u64>{
+        ensure!(!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Invalid reviewed handoff prompt");
+        let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        ensure!(scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)
+            &&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch
+            &&s.runtime_idle()&&s.next_turn==1&&s.status.started_turn_count==Some(0)&&s.queue.is_none(),"Stale handoff actor");
+        // Unlike ordinary pasted input, the approved immutable handoff must
+        // not silently change its data after review.
+        s.result_guard.check_bytes(text.as_bytes())?;
+        Self::send_locked(entry,&mut s,text,visible,vec![],None,None,true)
+    }
+    /// Exact host admission watermark. A fast peer may have already returned;
+    /// this does not assert delivery or successful completion.
+    pub fn task_handoff_admitted(&self,id:&str,epoch:&str,scope:&TranscriptScope,turn:u64)->bool{
+        self.entries.get(id).is_some_and(|entry|entry.shared.lock().is_ok_and(|s|
+            turn==1&&scope.task_attempt_id.as_deref()==Some(id)&&s.transcript_scope.as_ref()==Some(scope)
+            &&s.status.session_epoch==epoch&&s.next_turn==2&&s.status.started_turn_count==Some(1)))
     }
     /// A local archive label, never a tool grant. Explicitly frozen before
     /// the first send; no retroactive reclassification of old turns.
@@ -1486,10 +1766,114 @@ impl SessionManager{
             "stale turn environment");
         s.environment=Some(environment);Ok(())
     }
+    /// Host-only reviewed evidence admission; an ordinary prompt may mask
+    /// credentials, but a selected exact source cannot silently change.
+    /// This is not a permission grant or a model wire method.
+    pub fn send_exact_task_visible(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String)->Result<u64>{
+        self.send_exact_task_visible_inner(id,epoch,scope,text,visible,None)
+    }
+    /// Only the launch-bound, tool-free exact research task can use the
+    /// staged evidence guard. This cannot enable a fresh turn in any other
+    /// conversation, nor expand permissions/attachment/queue/compact scope.
+    pub fn send_exact_task_visible_guarded(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String,release:ReviewedTaskEvidenceGuard)->Result<u64>{
+        self.send_exact_task_visible_inner(id,epoch,scope,text,visible,Some(release))
+    }
+    fn send_exact_task_visible_inner(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String,release:Option<ReviewedTaskEvidenceGuard>)->Result<u64>{
+        ensure!(!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Invalid reviewed evidence prompt");
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let guarded=release.is_some();
+        let exact=|s:&State|scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()
+            &&scope.task_attempt_id.as_deref()==Some(id)&&s.transcript_scope.as_ref()==Some(scope)
+            &&s.status.session_epoch==epoch&&s.runtime_idle()&&s.queue.is_none()&&!s.compacted_pending
+            &&(!guarded||s.logical.reviewed_tool_free_task(scope));
+        if let Some(g)=&release{
+            // Identity first, then release the State lock before checking
+            // any reviewed path/manifest data. Recheck identity under lock
+            // before one exact admission; the worker checks again later.
+            {let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Evidence actor unavailable"))?;
+                ensure!(exact(&s),"Reviewed evidence actor changed");}
+            ensure!((g.before_journal)(),"Reviewed evidence disclosure unavailable");
+        }
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Evidence actor unavailable"))?;
+        ensure!(exact(&s),"Reviewed evidence actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,release.map(TurnRelease::ExactTaskEvidence))
+    }
+    /// Exact owner-reviewed turn of a new tool-free retained-history reader.
+    /// Its first turn sends the history; following turns retain the model/
+    /// configuration fence. Ordinary chats/tasks cannot claim this path.
+    pub fn send_exact_reader_history_guarded(&self,id:&str,epoch:&str,text:String,visible:String,approved:bool,release:ReviewedReaderHistoryGuard)->Result<u64>{
+        ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Explicit reader history approval required");
+        let entry=self.entries.get(id).context("Unknown reader actor")?;
+        let exact=|s:&State|s.reader_history_actor.as_deref()==Some(id)&&s.status.session_epoch==epoch&&s.next_turn==release.expected_turn
+            &&s.status.completed_turn==release.expected_turn.checked_sub(1).filter(|n|*n>0)&&s.runtime_idle()&&s.transcript_scope.is_none()&&s.queue.is_none()
+            &&s.environment.is_none()&&s.fallback_prompt.is_none()&&!s.compacted_pending&&release.config_current(s);
+        {let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Reader actor unavailable"))?;ensure!(exact(&s),"Reader history actor or reviewed configuration changed");}
+        ensure!((release.current)(),"Reviewed reader history unavailable");
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Reader actor unavailable"))?;
+        ensure!(exact(&s),"Reader history actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,Some(TurnRelease::ReaderHistory(release)))
+    }
+    /// Exact guarded owner text for a privately held, tool-free quick
+    /// actor. This is stricter than generic send: no task/queue/attachments,
+    /// environment or compaction can be admitted here. No new launch/grant.
+    /// The caller has already projected the user text and may persist it
+    /// only after exact admission. Any re-projection difference denies.
+    pub fn send_exact_quick_owner_text(&self,id:&str,epoch:&str,text:String,approved:bool)->Result<u64>{
+        ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT,"Explicit bounded Quick Assistant send approval required");
+        let entry=self.entries.get(id).context("Unknown Quick Assistant actor")?;
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&s.quick_assistant_actor.as_deref()==Some(id)&&s.status.local_id==id&&s.status.session_epoch==epoch&&s.runtime_idle()
+            &&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
+            &&s.reader_history_actor.is_none()&&!s.logical.enabled()&&!s.compacted_pending&&s.compacted_context.is_none(),
+            "Quick Assistant exact actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text.clone(),text,vec![],None,None,true,true,None)
+    }
+    /// No source I/O or authority here: the actual owner can prepare a
+    /// material review only while the exact marked actor has no fallback
+    /// envelope. An ordinary first text turn can consume the fixed setup.
+    pub fn quick_material_review_ready(&self,id:&str,status:&SessionStatus)->bool{
+        let Ok(proof)=ReviewedQuickMaterialGuard::new(status,Arc::new(||false))else{return false;};
+        self.entries.get(id).is_some_and(|entry|!entry.worker.is_finished()&&entry.shared.lock().is_ok_and(|s|proof.idle_current(&s)))
+    }
+    /// The owned material review must already have been consumed. Only the
+    /// marked Quick actor admits this distinct bounded wire/visible pair.
+    pub fn send_exact_quick_material_guarded(&self,id:&str,text:String,visible:String,approved:bool,release:ReviewedQuickMaterialGuard)->Result<u64>{
+        ensure!(approved&&release.id==id&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,
+            "Explicit Quick material review required");
+        let entry=self.entries.get(id).context("Unknown Quick Assistant actor")?;
+        {let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+            ensure!(!entry.worker.is_finished()&&release.idle_current(&s),"Reviewed Quick material actor changed");}
+        ensure!((release.current)(),"Reviewed Quick material unavailable");
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&release.idle_current(&s),"Reviewed Quick material actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,Some(TurnRelease::QuickMaterial(release)))
+    }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
+        Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false,None)
+    }
+    fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool,release:Option<TurnRelease>)->Result<u64>{
+        if s.reader_history_actor.is_some(){ensure!(matches!(&release,Some(TurnRelease::ReaderHistory(_))),"Retained-history reader prompt requires exact owner review");}
+        if s.quick_assistant_actor.is_some(){ensure!(fresh&&exact&&continuation.is_none()&&attachments.is_empty()&&queue_claim.is_none()
+            &&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()&&!s.logical.enabled()&&!s.compacted_pending&&s.compacted_context.is_none()
+            &&matches!(&release,None|Some(TurnRelease::QuickMaterial(_))),"Quick Assistant requires an explicit exact owner turn");}
+        match &release{
+            Some(TurnRelease::ReaderHistory(g))=>ensure!(g.config_current(s)&&s.reader_history_actor.is_some()&&s.next_turn==g.expected_turn
+                &&s.status.completed_turn==g.expected_turn.checked_sub(1).filter(|n|*n>0)&&continuation.is_none()&&fresh&&exact
+                &&attachments.is_empty()&&queue_claim.is_none()&&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
+                &&s.fallback_prompt.is_none()&&!s.compacted_pending,"Reader history release requires exact fresh tool-free reader"),
+            Some(TurnRelease::XmlRead(_))=>ensure!(continuation.is_some()&&!fresh&&!exact&&attachments.is_empty()&&queue_claim.is_none(),"Read result release guard requires an exact continuation"),
+            Some(TurnRelease::ExactTaskEvidence(_))=>ensure!(continuation.is_none()&&fresh&&exact&&attachments.is_empty()&&queue_claim.is_none()&&s.queue.is_none()
+                &&s.transcript_scope.as_ref().is_some_and(|scope|s.logical.reviewed_tool_free_task(scope))&&!s.compacted_pending,"Evidence release guard requires exact reviewed tool-free research task"),
+            Some(TurnRelease::QuickMaterial(g))=>ensure!(g.idle_current(s)&&continuation.is_none()&&fresh&&exact&&attachments.is_empty()&&queue_claim.is_none(),"Quick material release requires exact fresh owner actor"),
+            None=>{},
+        }
         ensure!(s.runtime_idle(),"conversation is not idle and ready");
         let project=s.transcript_scope.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
-        let (text,visible)=if fresh{(s.result_guard.project_prompt_for_scope(&text,project)?,s.result_guard.project_prompt_for_scope(&visible,project)?)}else{
+        let (text,visible)=if fresh{
+            let t=s.result_guard.project_prompt_for_scope(&text,project)?;let v=s.result_guard.project_prompt_for_scope(&visible,project)?;
+            ensure!(!exact||(t==text&&v==visible),"Reviewed evidence changed under disclosure policy");
+            (t,v)
+        }else{
             s.result_guard.check_bytes(text.as_bytes())?;s.result_guard.check_bytes(visible.as_bytes())?;(text,visible)
         };
         let use_compacted=s.compacted_pending;
@@ -1519,7 +1903,7 @@ impl SessionManager{
         s.status.cumulative_tool_calls=s.completed_tool_calls;
         {let usage=Arc::make_mut(&mut s.status.usage);usage.model_call=None;usage.turn=None;}
         s.status.runtime_error=None;s.runtime_changed();
-        if entry.tx.try_send(Command::Turn{environment:delivery,turn,text,visible,wire,attachments,queue_claim}).is_err(){s.logical.session_ended();s.publish_logical();s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
+        if entry.tx.try_send(Command::Turn{environment:delivery,turn,text,visible,wire,attachments,queue_claim,release}).is_err(){s.logical.session_ended();s.publish_logical();s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
         // Only admitted, actual worker turns increment this count. Queue
         // staging, config refusal and idle provider/tool events never do.
         s.status.started_turn_count=s.status.started_turn_count.and_then(|n|n.checked_add(1));
@@ -1541,6 +1925,85 @@ impl SessionManager{
         s.cancel_requested=true;if let Some(handle)=&s.cancel{handle.cancel();}s.logical.stop();s.publish_logical();s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;
         let _=entry.tx.try_send(Command::Close);Ok(())
     }
+    /// Host-only actual worker ownership, independent of mutable/poisoned
+    /// session projection. Used by the sole scheduler lock's background
+    /// reaper. A returned worker is still counted until joined/forgotten.
+    pub fn owned_worker_count(&self)->usize{self.entries.len()}
+    pub fn owned_worker_present(&self,id:&str)->bool{self.entries.contains_key(id)}
+    /// Observe physical thread return independently of a possibly poisoned
+    /// projection. The caller still has to join it and retain final history.
+    pub fn owned_worker_returned(&self,id:&str)->bool{
+        self.entries.get(id).is_some_and(|e|e.worker.is_finished())
+    }
+    pub fn observe_returned_owned_worker(&self,id:&str)->Result<ReturnedOwnedWorkerObservation>{
+        let entry=self.entries.get(id).context("unknown returned conversation")?;
+        ensure!(entry.worker.is_finished(),"Owned conversation worker still active");
+        let mut state=entry.shared.lock().map_err(|_|anyhow::anyhow!("Returned conversation observation unavailable"))?;
+        let status=state.status.clone();let last_turn=state.last_turn.clone();
+        state.update_bytes=0;let updates=state.updates.drain(..).collect();
+        Ok(ReturnedOwnedWorkerObservation{status,updates,last_turn})
+    }
+    /// Exact current provider cancellation capability, not a promise that
+    /// the same session will be reusable after cancellation.
+    pub fn can_cancel_owned_turn(&self,id:&str,epoch:&str,turn:u64)->bool{
+        self.entries.get(id).is_some_and(|entry|!entry.worker.is_finished()&&entry.shared.try_lock().ok().is_some_and(|s|
+            s.status.local_id==id&&s.status.session_epoch==epoch&&s.status.phase==SessionPhase::Running
+            &&s.status.active_turn==Some(turn)&&s.cancel.is_some()&&!s.cancel_requested))
+    }
+    pub fn cancel_owned_turn_exact(&self,id:&str,epoch:&str,turn:u64)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Conversation cancellation unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&s.status.local_id==id&&s.status.session_epoch==epoch
+            &&s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested,"Stale owned cancellation");
+        let handle=s.cancel.as_ref().context("Cancel unavailable")?.clone();
+        s.cancel_requested=true;handle.cancel();s.logical.stop();s.queue_pause("Active turn cancelled; queue paused");
+        s.runtime_changed();Ok(())
+    }
+    pub fn try_observed_status(&self,id:&str)->Option<SessionStatus>{
+        self.entries.get(id)?.shared.try_lock().ok().map(|s|s.status.clone())
+    }
+    /// Best effort normal cancellation, then direct cancellation/mailbox
+    /// close even if an observer panicked while holding the status lock.
+    /// Does not assert completion or remove any running worker.
+    pub fn request_owned_workers_close(&self){
+        for id in self.entries.keys(){let _=self.request_owned_worker_close(id);}
+    }
+    pub fn request_owned_worker_close(&self,id:&str)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+            if entry.worker.is_finished(){return Ok(())}
+            // Never wait for a poisoned or occupied projection lock in the
+            // UI close tick. The mailbox signal is attempted regardless;
+            // a subsequent reap tick also reattempts direct cancellation.
+            let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+                match entry.shared.try_lock(){
+                    Ok(mut s)=>{
+                        s.cancel_requested=true;
+                        if let Some(handle)=&s.cancel{handle.cancel();}
+                        #[cfg(target_os="linux")] if let Some(job)=&s.verification_job{job.cancel();}
+                        if !matches!(s.status.phase,SessionPhase::Closed|SessionPhase::Failed){
+                            s.logical.stop();s.publish_logical();s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;
+                        }
+                    },
+                    Err(std::sync::TryLockError::Poisoned(poisoned))=>{
+                        let mut s=poisoned.into_inner();s.cancel_requested=true;
+                        if let Some(handle)=&s.cancel{handle.cancel();}
+                        #[cfg(target_os="linux")] if let Some(job)=&s.verification_job{job.cancel();}
+                    },
+                    Err(std::sync::TryLockError::WouldBlock)=>{},
+                }
+            }));
+            let _=entry.tx.try_send(Command::Close);
+        Ok(())
+    }
+    /// Join only already returned actual owned worker handles, without
+    /// consulting their status lock or fabricating terminal receipts. Callers
+    /// must keep their project/sole scheduler lease until count reaches zero.
+    pub fn reap_returned_owned_workers(&mut self)->usize{
+        let returned=self.entries.iter().filter(|(_,e)|e.worker.is_finished()).map(|(id,_)|id.clone()).collect::<Vec<_>>();
+        let count=returned.len();
+        for id in returned{if let Some(e)=self.entries.remove(&id){let _=e.worker.join();}}
+        count
+    }
     /// Only remove a returned worker, never join a running child on UI thread.
     pub fn forget_closed(&mut self,id:&str)->Result<()>{
         let e=self.entries.get(id).context("unknown conversation")?;ensure!(e.worker.is_finished(),"conversation worker still active");
@@ -1557,6 +2020,41 @@ impl SessionManager{
         ensure!(compaction_model(&caps).is_some(),"Source model identity unavailable");
         Ok(caps.options.iter().filter(|o|o.legacy.is_none()&&o.research_control_allowed())
             .map(|o|crate::agent_profiles::ProfileChoice{id:o.id.clone(),value:o.current.clone()}.acp()).collect())
+    }
+    /// Observation only. Independent compaction is not yet enabled; this
+    /// proof cannot stage a session, send a prompt, or grant a tool. Require
+    /// an actual idle launch-bound independent actor and exact committed
+    /// archive cursor. Do not confuse an XML intermediate physical Ready
+    /// state or a generic empty transcript scope with an independent chat.
+    pub fn independent_compaction_source(&self,chat:&str,epoch:&str)->Result<IndependentCompactionSource>{
+        ensure!(uuid::Uuid::parse_str(chat).is_ok_and(|id|id.get_version_num()==4&&id.to_string()==chat),"Invalid independent chat identity");
+        let e=self.entries.get(chat).context("Unknown independent actor")?;
+        let observe=||->Result<(IndependentCompactionSource,crate::acp::OwnedTurnGuard)>{
+            ensure!(!e.worker.is_finished(),"Independent worker unavailable");
+            let s=e.shared.try_lock().map_err(|_|anyhow::anyhow!("Independent actor busy"))?;
+            let through=s.status.completed_turn.context("Independent source has no completed turn")?;
+            ensure!(s.status.local_id==chat&&s.status.session_epoch==epoch&&s.runtime_idle()&&!s.cancel_requested
+                &&s.logical.reviewed_independent_idle(chat)&&s.transcript_scope.as_ref()==Some(&TranscriptScope::default())
+                &&through>=2&&through.checked_add(1)==Some(s.next_turn)&&s.status.binding.managed.is_none()
+                &&!s.status.transcript_persist_failed&&!s.compacted_pending
+                &&s.queue.as_ref().is_none_or(|q|q.snapshot().entries.is_empty()&&q.permits_manual())
+                &&!e.worker.is_finished(),"Independent actor scope or idle cursor unavailable");
+            #[cfg(target_os="linux")]
+            ensure!(s.verification_job.is_none(),"Independent actor verification pending");
+            let negotiated=s.status.negotiated.clone().context("Independent negotiated configuration unavailable")?;
+            ensure!(compaction_model(&negotiated).is_some(),"Independent source model identity unavailable");
+            let remote=s.status.remote_id.clone().filter(|id|!id.is_empty()).context("Independent actor not attached")?;
+            let authority=s.logical.authority_guard().context("Independent launch authority unavailable")?;
+            Ok((IndependentCompactionSource{local:chat.into(),epoch:epoch.into(),through,config_revision:s.status.config_revision,
+                binding:s.status.binding.clone(),remote,negotiated},authority))
+        };
+        // The live workspace guard can inspect the catalog/filesystem. Never
+        // invoke it while holding State or make this observation a new grant.
+        let (first,authority)=observe()?;
+        ensure!(authority(),"Independent launch authority revoked");
+        let (now,current)=observe()?;
+        ensure!(Arc::ptr_eq(&authority,&current)&&first==now,"Independent actor changed during observation");
+        Ok(first)
     }
     pub fn ordinary_compaction_available(&self,local:&str)->bool{
         let Some(entry)=self.entries.get(local)else{return false;};
@@ -1591,40 +2089,76 @@ impl SessionManager{
         if let Some(view)=&s.lazy_view{accepted.bind_preload(view.make_preload()?);}
         Ok(accepted)
     }
-    /// Stage an ordinary coordinator's reviewed compaction without disturbing
-    /// the active actor. This is not arbitrary task replacement or provider
-    /// compaction. The host builds a fresh reviewed prompt/capability set here,
-    /// never on a registry edit or provider notification. No prompt is sent.
-    pub fn stage_compacted_continuation(&self,accepted:&crate::context_compaction::AcceptedCompaction,
-        expected_receipt:&str,review:AgentLaunchReview,choices:Vec<AcpConfigChoice>,approved:bool,
-        build:impl FnOnce()->Result<AcpSessionSetup>,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)
-        ->Result<CompactionContinuation>{
-        ensure!(approved&&expected_receipt==accepted.receipt(),"Explicit receipt-bound continuation approval required");
+    /// Build the exact private setup to display before confirmation. Restore
+    /// the frequent schemas once here; do not mutate an approved prompt later.
+    pub fn prepare_compacted_continuation_setup(&self,accepted:&crate::context_compaction::AcceptedCompaction,
+        expected_receipt:&str,review:&AgentLaunchReview,mut setup:AcpSessionSetup)->Result<PreparedCompactionSetup>{
+        ensure!(expected_receipt==accepted.receipt(),"Exact continuation receipt required");
         let p=accepted.plan();let (local,_)=p.source_actor();
         let source=self.entries.get(local).context("Unknown source actor")?;
         let (binding,caps,preload)={let s=source.shared.lock().unwrap();
             ensure!(!source.worker.is_finished()&&compaction_source_current(&s,p),"Source changed or has pending work");
             let caps=s.status.negotiated.clone().context("Source capabilities unavailable")?;
             ensure!(compaction_model(&caps).is_some(),"Source model identity not freshly reported; cannot verify continuation model");
-            // Configuration/launch identity (including cwd and auxiliary
-            // executable inputs) cannot change silently across this handoff.
-            ensure!(s.status.binding==SessionBinding::from_review(&review),"Continuation launch does not match original reviewed profile");
+            ensure!(s.status.binding==SessionBinding::from_review(review),"Continuation launch does not match original reviewed profile");
             (s.status.binding.clone(),caps,s.lazy_view.as_ref().map(|v|v.make_preload()).transpose()?)
         };
+        ensure!(setup.project_launch.as_ref()==Some(p.scope())&&setup.task_attempt.is_none()&&setup.independent_workspace_id.is_none(),"Continuation scope differs from reviewed compaction");
+        if setup.has_tool_catalog(){setup=setup.with_effective_tool_transport(review.effective_tool_transport()?)?;}
+        if let Some(ticket)=preload{ensure!(setup.lazy_view().is_some(),"Missing continuation capability catalogue");setup.restore_preload(ticket)?;}
+        let digest=setup.freeze_compaction_review(&self.result_guard)?;
+        Ok(PreparedCompactionSetup{setup,receipt:expected_receipt.into(),source:p.clone(),source_binding:binding,source_caps:caps,digest,reviewed_launch:review.clone()})
+    }
+    /// Consume one reviewed preview. No rebuilding, second restoration or
+    /// implicit update of the approved setup after the confirmation digest.
+    pub fn stage_prepared_compacted_continuation(&self,accepted:&crate::context_compaction::AcceptedCompaction,
+        expected_receipt:&str,prepared:PreparedCompactionSetup,reviewed_digest:&str,review:AgentLaunchReview,
+        choices:Vec<AcpConfigChoice>,approved:bool,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)
+        ->Result<CompactionContinuation>{
+        ensure!(approved&&expected_receipt==accepted.receipt()&&prepared.receipt==expected_receipt
+            &&prepared.digest==reviewed_digest,"Explicit exact continuation setup approval required");
+        let p=accepted.plan();let (local,_)=p.source_actor();
+        ensure!(prepared.source.source_actor()==p.source_actor()&&prepared.source.source_sha256()==p.source_sha256()
+            &&prepared.source.scope()==p.scope()&&prepared.source.through_turn()==p.through_turn()
+            &&prepared.source.config_revision==p.config_revision,"Continuation source preview changed");
+        let source=self.entries.get(local).context("Unknown source actor")?;
+        {let s=source.shared.lock().unwrap();
+            ensure!(!source.worker.is_finished()&&compaction_source_current(&s,p)
+                &&s.status.binding==prepared.source_binding&&s.status.binding==SessionBinding::from_review(&review)
+                &&s.status.negotiated.as_ref()==Some(&prepared.source_caps),"Continuation source changed after preview");
+        }
+        // SessionBinding deliberately omits raw route and profile values.
+        // That history identity alone cannot replace the exact approved
+        // launch in a move-only continuation preview.
+        let original=&prepared.reviewed_launch;
+        ensure!(original.profile()==review.profile()&&original.program()==review.program()
+            &&original.sha256()==review.sha256()&&original.cwd()==review.cwd()
+            &&original.cwd_fingerprint()==review.cwd_fingerprint()&&original.auxiliary_hashes()==review.auxiliary_hashes()
+            &&original.network_route()==review.network_route()
+            &&(!prepared.setup.has_tool_catalog()||original.effective_tool_transport()?==review.effective_tool_transport()?),
+            "Exact continuation launch or transport changed after preview");
+        prepared.setup.check_compaction_review(reviewed_digest)?;
         let store=TurnTranscriptStore::device_existing()?.context("No transcript archive")?;
         let context=accepted.handoff_text(&store)?;
         ensure!(context.len()<=MAX_PROMPT,"Reviewed compaction context exceeds ACP limit");
         self.result_guard.check_bytes(context.as_bytes())?;
-        let mut setup=build()?;
-        ensure!(setup.project_launch.as_ref()==Some(p.scope())&&setup.task_attempt.is_none()&&setup.independent_workspace_id.is_none(),"Continuation scope differs from reviewed compaction");
-        // One restore into this specific fresh setup. A rejected or abandoned
-        // stage never changes the source and a retry obtains a new bounded
-        // ticket only from the still-current source. Revoked tools are omitted
-        // by the host adapter; no stale schema or grant is promoted.
-        if let Some(ticket)=preload{if setup.lazy_view().is_some(){setup.restore_preload(ticket)?;}}
         let mut staged=Self::new();staged.set_result_guard(self.result_guard.clone())?;
-        staged.open_new_with_setup(local.to_owned(),review,choices,setup,true,auth)?;
-        Ok(CompactionContinuation{staged,source:p.clone(),receipt:expected_receipt.into(),source_binding:binding,source_caps:caps,context})
+        staged.open_new_with_setup(local.to_owned(),review,choices,prepared.setup,true,auth)?;
+        Ok(CompactionContinuation{staged,source:p.clone(),receipt:expected_receipt.into(),source_binding:prepared.source_binding,source_caps:prepared.source_caps,context})
+    }
+    /// Legacy explicit caller for a text-only compaction setup. Dynamic
+    /// capability continuation requires the move-only exact preview above.
+    pub fn stage_compacted_continuation(&self,accepted:&crate::context_compaction::AcceptedCompaction,
+        expected_receipt:&str,review:AgentLaunchReview,choices:Vec<AcpConfigChoice>,approved:bool,
+        build:impl FnOnce()->Result<AcpSessionSetup>,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)
+        ->Result<CompactionContinuation>{
+        ensure!(approved&&expected_receipt==accepted.receipt(),"Explicit receipt-bound continuation approval required");
+        let source=self.entries.get(accepted.plan().source_actor().0).context("Unknown source actor")?;
+        ensure!(source.shared.lock().unwrap().lazy_view.is_none(),"Dynamic compaction requires exact setup preview");
+        let setup=build()?;ensure!(setup.lazy_view().is_none()&&setup.native_loop_names().is_none()&&setup.xml_catalog.is_none(),"Tool-capable compaction requires exact setup preview");
+        let prepared=self.prepare_compacted_continuation_setup(accepted,expected_receipt,&review,setup)?;
+        let digest=prepared.digest().to_owned();
+        self.stage_prepared_compacted_continuation(accepted,expected_receipt,prepared,&digest,review,choices,approved,auth)
     }
     /// Compare-and-set publication of the ready staged actor. A failed check
     /// drops the candidate; the old actor remains the active entry. The old
@@ -1690,6 +2224,90 @@ impl SessionManager{
             ||scope.task_id.is_some()||scope.task_attempt_id.is_some(){return None}
         Some(s.status.clone())
     }
+    /// Fast, nonblocking exact *logical idle* observation for a host journal
+    /// fence. An XML provider can be physically Ready while a tool review,
+    /// effect, or result disclosure still belongs to its unfinished input.
+    /// Does not execute an authority callback (which may acquire the project
+    /// lock). A caller must separately validate the existing live actor guard
+    /// before entering its reviewed project transaction.
+    pub fn project_main_ready_status(&self,id:&str,project:&str,generation:u64,epoch:&str)->Option<SessionStatus>{
+        let entry=self.entries.get(id)?;if entry.worker.is_finished(){return None}
+        let s=entry.shared.try_lock().ok()?;let scope=s.transcript_scope.as_ref()?;
+        if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)||scope.task_id.is_some()||scope.task_attempt_id.is_some()
+            ||s.status.local_id!=id||s.status.session_epoch!=epoch||!s.runtime_idle()||!s.logical.permits_new_attempt()
+            ||!s.queue.as_ref().is_none_or(QueueStore::permits_manual)||s.status.remote_id.as_ref().is_none_or(String::is_empty)||entry.worker.is_finished(){return None}
+        #[cfg(target_os="linux")]
+        if s.verification_job.is_some(){return None}
+        Some(s.status.clone())
+    }
+    /// Capture the current exact, attached non-task project actor for a
+    /// host-owned disclosure check. This is a liveness observation, not a
+    /// Coordinator role proof: the caller must already have verified that
+    /// exact actor against the reviewed project Coordinator binding.
+    /// A busy/poisoned state or closed/replaced/returned worker fails closed.
+    /// No process lease is retained by the observation.
+    pub fn live_project_main_actor_guard(&self,id:&str,project:&str,generation:u64,epoch:&str)->Result<crate::acp::OwnedTurnGuard>{
+        let entry=self.entries.get(id).context("Project actor unavailable")?;
+        let (scope,binding,remote,authority)={
+            let s=entry.shared.try_lock().map_err(|_|anyhow::anyhow!("Project actor unavailable"))?;
+            let scope=s.transcript_scope.as_ref().context("Project actor unavailable")?;
+            ensure!(scope.project_id.as_deref()==Some(project)&&scope.project_revision==Some(generation)
+                &&scope.task_id.is_none()&&scope.task_attempt_id.is_none()&&s.status.local_id==id
+                &&s.status.session_epoch==epoch&&matches!(s.status.phase,SessionPhase::Ready|SessionPhase::Running)
+                &&!entry.worker.is_finished(),"Project actor changed");
+            (scope.clone(),s.status.binding.clone(),s.status.remote_id.clone().filter(|v|!v.is_empty()).context("Project actor not attached")?,s.logical.authority_guard())
+        };
+        let state=Arc::downgrade(&entry.shared);let liveness=entry.worker_liveness.clone();let epoch=epoch.to_owned();
+        let guard:crate::acp::OwnedTurnGuard=Arc::new(move||{
+            let same=||liveness.strong_count()>0&&state.upgrade().is_some_and(|state|state.try_lock().is_ok_and(|s|
+                s.transcript_scope.as_ref()==Some(&scope)&&s.status.session_epoch==epoch
+                &&s.status.binding==binding&&s.status.remote_id.as_deref()==Some(remote.as_str())
+                &&matches!(s.status.phase,SessionPhase::Ready|SessionPhase::Running)
+                &&!(s.status.phase==SessionPhase::Running&&s.cancel_requested)));
+            // Never hold a State mutex while existing authority verifies
+            // the exact saved project/role/profile. Check live actor again
+            // afterwards; the returned guard does not own the worker.
+            same()&&authority.as_ref().is_none_or(|g|g())&&same()
+        });
+        ensure!(guard(),"Project actor unavailable");Ok(guard)
+    }
+    /// A physical Ready state alone is NOT idle while an XML tool execution
+    /// or its disclosure/continuation is pending. Reclaim reminders are
+    /// one-shot host notifications and must wait for the actual logical
+    /// input to finish. A pending compacted context belongs to the next
+    /// explicit owner message, not an automatic reminder.
+    fn main_fresh_turn_ready(s:&State,project:&str,generation:u64,epoch:&str,notification:bool)->bool{
+        s.transcript_scope.as_ref().is_some_and(|scope|scope.project_id.as_deref()==Some(project)
+            &&scope.project_revision==Some(generation)&&scope.task_id.is_none()&&scope.task_attempt_id.is_none())
+            &&s.status.session_epoch==epoch&&s.status.remote_id.is_some()&&s.runtime_idle()
+            &&s.logical.permits_new_attempt()&&s.logical.authorized()
+            &&s.queue.as_ref().is_none_or(QueueStore::permits_manual)
+            &&(!notification||(!s.compacted_pending&&!s.status.transcript_persist_failed))
+            &&{#[cfg(target_os="linux")] {s.verification_job.is_none()} #[cfg(not(target_os="linux"))] {true}}
+    }
+    pub fn project_main_fresh_turn_ready(&self,id:&str,project:&str,generation:u64,epoch:&str,notification:bool)->bool{
+        self.entries.get(id).is_some_and(|e|e.shared.lock().is_ok_and(|s|Self::main_fresh_turn_ready(&s,project,generation,epoch,notification)))
+    }
+    /// Exact once-reviewed host notification admission, checked atomically
+    /// under the real SessionManager state lock. Failure is never an
+    /// invitation to blindly replay the notification.
+    pub fn send_project_main_notification(&self,id:&str,project:&str,generation:u64,epoch:&str,text:String,approved:bool)->Result<u64>{
+        ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT,"Explicit bounded host notification approval required");
+        let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        ensure!(Self::main_fresh_turn_ready(&s,project,generation,epoch,true),"Exact main Coordinator logical input is not idle");
+        // Fresh exact host prompt, not a previously disclosed read result.
+        // The guarded XML continuation release path remains independent.
+        Self::send_locked_reviewed(entry,&mut s,text.clone(),text,vec![],None,None,true,true,None)
+    }
+    /// Host-only exact scheduled actor observation. Ordinary sessions and
+    /// another task/attempt cannot be mistaken for this verifier.
+    pub fn project_task_status(&self,project:&str,generation:u64,task:&str,attempt:&str)->Option<SessionStatus>{
+        let entry=self.entries.get(attempt)?;let s=entry.shared.lock().ok()?;
+        let scope=s.transcript_scope.as_ref()?;
+        if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)
+            ||scope.task_id.as_deref()!=Some(task)||scope.task_attempt_id.as_deref()!=Some(attempt){return None}
+        Some(s.status.clone())
+    }
     pub fn worker_reaped(&self,id:&str,epoch:&str)->bool{
         self.entries.get(id).is_some_and(|e|e.worker.is_finished()&&e.shared.lock().is_ok_and(|s|s.status.session_epoch==epoch))
     }
@@ -1711,11 +2329,32 @@ impl SessionManager{
         out.validate()?;Ok(out)
     }
 }
-impl Drop for SessionManager{fn drop(&mut self){for id in self.entries.keys(){let _=self.close(id);}}}
+impl Drop for SessionManager{
+    fn drop(&mut self){
+        // Retain legacy direct-manager cancellation behavior. Native research
+        // owners explicitly join all workers *before* releasing their lease;
+        // this last-resort Drop alone is not a proof of reaping.
+        for id in self.entries.keys(){let _=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||self.close(id)));}
+        self.request_owned_workers_close();
+    }
+}
 
 #[cfg(test)]
 mod negotiated_tests {
     use super::*;
+    #[test]
+    fn reader_history_review_requires_actual_model_and_all_explicit_saved_choices(){
+        use crate::agent_profiles::ProfileChoice;
+        let caps=NegotiatedCapabilities::from_attach(&serde_json::json!({}),&serde_json::json!({"configOptions":[
+            {"id":"model","name":"Model","category":"model","type":"select","currentValue":"actual","options":[{"value":"actual","name":"Actual"}]},
+            {"id":"thinking","name":"Thinking","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}
+        ]}),0);
+        assert_eq!(caps.reviewed_reader_model(),Some("actual"));
+        assert!(caps.reviewed_reader_accepts_choices(&[ProfileChoice{id:"model".into(),value:ConfigValue::Select("actual".into())},ProfileChoice{id:"thinking".into(),value:ConfigValue::Select("low".into())}]));
+        assert!(!caps.reviewed_reader_accepts_choices(&[ProfileChoice{id:"thinking".into(),value:ConfigValue::Select("high".into())}]));
+        assert!(!caps.reviewed_reader_accepts_choices(&[ProfileChoice{id:"missing".into(),value:ConfigValue::Boolean(false)}]));
+    }
+
     #[test]
     fn agy_append_is_new_session_instruction_support_not_native_tool_support(){
         for (value,supported) in [(serde_json::json!(true),true),(serde_json::json!(false),false),(serde_json::json!("true"),false),(Value::Null,false)]{

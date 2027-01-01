@@ -2,6 +2,7 @@
 import http,{type IncomingMessage,type ServerResponse} from 'node:http';
 import {lstat,readFile} from 'node:fs/promises';
 import path from 'node:path';
+import {randomUUID} from 'node:crypto';
 import {ApplicationClient,canonicalScope} from '../../vscode/src/rpc';
 import {hostProbe} from '../../vscode/src/host';
 import {localPreviewOrigin} from './launch_options';
@@ -9,13 +10,14 @@ import {LiveAssets,plainPath,type WatchSource} from './assets';
 import {LibraryInspectorModel} from '../../vscode/src/library_inspector_model';
 import {ResearchProgressModel} from '../../vscode/src/research_progress_model';
 import {readTaskHistorySnapshot,readCoordinatorHistorySnapshot} from '../../vscode/src/coordinator_history_model';
-import {readHandoffSnapshot,readHandoffDetailSnapshot} from '../../vscode/src/handoff_history_model';
+import {readHandoffSnapshot,readHandoffDetailSnapshot,projectSignalRoute} from '../../vscode/src/handoff_history_model';
 import {decodeHandoffQuery,matchHandoffDetail,type HandoffHistory} from '../../../ui/webview/src/handoff-presentation';
 import {readCoordinatorSnapshot} from '../../vscode/src/coordinator_progress_model';
+import {decodeEvidenceQuery} from '../../../ui/webview/src/research-evidence-presentation';
 import {decodeHostMessage} from '../../../ui/webview/src/contracts';
 import {decodeTaskCardDetailQuery} from '../../../ui/webview/src/task-card-details';
-import {boardSequence,decodeBoardEventBatch,type BoardEventBatch,type BoardEvent} from '../../../ui/webview/src/research-board-events';
-import {IndependentWorkspaceState,type IndependentChatSummary,type ItemSummary,type ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {boardSequence,decodeBoardEventBatch,type BoardEventBatch,type BoardEvent,type BoardSignal} from '../../../ui/webview/src/research-board-events';
+import {ResearchEvidenceSelection,IndependentWorkspaceState,type SealedResultCursor,type IndependentChatSummary,type ItemSummary,type ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 const marker={version:1,purpose:'litshop-dev-preview'};
 const MAX_BODY=2048,MAX_WAITING=8,MAX_JSON=1024*1024;
@@ -75,6 +77,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   }
   let library=new Map<string,ItemSummary>(),projects=new Map<string,ResearchSummary>(),chats=new Map<string,IndependentChatSummary>();
   let chatCursor:bigint|undefined;
+  let libraryResultScope=false,resultCursor:{token:string;cursor:SealedResultCursor}|undefined;
   const safeChat=(r:IndependentChatSummary)=>({id:r.chatId,title:r.title,revision:r.revision.toString(),messageCount:r.messageCount,workspaceReady:r.workspaceState===IndependentWorkspaceState.READY});
   async function chatPage(before?:bigint){
     if(!client.canReadIndependentChats)throw unavailable();
@@ -86,18 +89,32 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   }
   const literature=new LibraryInspectorModel(),progress=new ResearchProgressModel();
   let handoffIssued:HandoffHistory|undefined;
-  let journalCheckpoint:{projectId:string;generation:string;watermark:string;includesCoordinator:boolean}|undefined;
+  let journalCheckpoint:{projectId:string;generation:string;watermark:string;includesCoordinator:boolean;includesSignals:boolean}|undefined;
   const locale=options.locale??'zh-CN';
   // Single explicit local preview owner, serial selection state, bounded admission.
   let tail:Promise<unknown>=Promise.resolve();
+  async function resultPage(token?:string){
+    if(!client.canReadSealedResults)throw unavailable();
+    if(token!==undefined&&(!libraryResultScope||resultCursor?.token!==token))throw stale();
+    const cursor=token===undefined?undefined:resultCursor?.cursor;
+    // Only the host retains the actual generation/candidate cursor. A browser
+    // token is single-use, tied to this currently displayed result root.
+    resultCursor=undefined;library.clear();literature.clear();libraryResultScope=true;
+    try{
+      const page=await client.sealedResults(cursor);library=exactRows(page.items);
+      if(page.next)resultCursor={token:randomUUID(),cursor:page.next};
+      return {items:page.items.map(i=>({id:i.id,title:i.title,revision:i.revision.toString()})),examined:page.examined,unverified:page.unverified,hasMore:!!resultCursor,...(resultCursor?{nextToken:resultCursor.token}:{})};
+    }catch{library.clear();throw token===undefined?unavailable():stale()}
+  }
   async function api(req:IncomingMessage,url:string){
     if(client.isClosed)throw unavailable();
     const method=req.method;
-    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,researchProgress:client.canReadProgress,...(client.canReadIndependentChats?{independentChatRead:true}:{}),...(client.canCreateIndependentChat?{independentChatCreate:true}:{}),...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadHandoffHistory?{researchHandoffHistory:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
+    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,researchProgress:client.canReadProgress,...(client.canReadSealedResults?{sealedResearchResultList:true}:{}),...(client.canReadIndependentChats?{independentChatRead:true}:{}),...(client.canCreateIndependentChat?{independentChatCreate:true}:{}),...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadHandoffHistory?{researchHandoffHistory:true}:{}),...(client.canReadBoardSignals&&client.canReadProgressEvents?{researchBoardSignals:true}:{}),...(client.canReadResearchEvidence?{researchEvidence:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
     if(method==='GET'&&url==='/api/preview/library'){
-      library.clear();const page=await client.list();library=exactRows(page.items);
+      library.clear();literature.clear();libraryResultScope=false;resultCursor=undefined;const page=await client.list();library=exactRows(page.items);
       return {items:page.items.map(i=>({id:i.id,title:i.title,revision:i.revision.toString()})),hasMore:!!page.next};
     }
+    if(method==='GET'&&url==='/api/preview/library/results')return resultPage();
     if(method==='GET'&&url==='/api/preview/research'){
       projects.clear();if(!client.capabilities.researchRead)return {projects:[],hasMore:false};
       const page=await client.studies();projects=exactRows(page.projects);
@@ -105,8 +122,9 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     }
     if(method==='GET'&&url==='/api/preview/chats')return chatPage();
     if(method!=='POST')throw new Problem(404,'not_found');
-    if(!['/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/research/handoffs','/api/preview/research/handoff-detail','/api/preview/chats/page','/api/preview/chats/read','/api/preview/chats/create','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
+    if(!['/api/preview/library/results/page','/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/evidence','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/research/handoffs','/api/preview/research/handoff-detail','/api/preview/chats/page','/api/preview/chats/read','/api/preview/chats/create','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
     const data=await body(req);
+    if(url==='/api/preview/library/results/page'){if(!exact(data,['token'])||!isUuid(data.token))throw bad();return resultPage(data.token);}
     if(url==='/api/preview/chats/page'){
       if(!exact(data,['before'])||!decimal(data.before))throw bad();
       return chatPage(BigInt(data.before));
@@ -131,7 +149,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     if(url==='/api/preview/library/select'){
       if(!exact(data,['itemId','revision'])||!isUuid(data.itemId)||!decimal(data.revision))throw bad();
       const row=library.get(data.itemId);if(!row||row.revision.toString()!==data.revision)throw stale();
-      try{const snapshot=await literature.select(client,row,locale,false);if(!snapshot)throw stale();return {version:1,type:'library.snapshot',snapshot};}catch{literature.clear();throw stale();}
+      try{const snapshot=await literature.select(client,row,locale,false,libraryResultScope);if(!snapshot)throw stale();return {version:1,type:'library.snapshot',snapshot};}catch{literature.clear();throw stale();}
     }
     if(url==='/api/preview/research/select'){
       if(!exact(data,['projectId','generation'])||!isUuid(data.projectId)||!decimal(data.generation))throw bad();
@@ -149,6 +167,11 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       if(!exact(data,['projectId','generation','revision'])||!isUuid(data.projectId)||!decimal(data.generation)||typeof data.revision!=='number'||!Number.isSafeInteger(data.revision)||data.revision<1)throw bad();
       const held=progress.reviewedBoardProject(data.projectId,data.revision);if(!held||held.header.scope?.projectGeneration.toString()!==data.generation)throw stale();
       try{return await readCoordinatorSnapshot(client,held.header,data.revision)}catch{throw stale()}
+    }
+    if(url==='/api/preview/research/evidence'){
+      const q=decodeEvidenceQuery(data);if(!q)throw bad();if(!client.canReadResearchEvidence)throw unavailable();
+      const held=progress.reviewedBoardProject(q.projectId,q.viewRevision);if(!held||held.header.scope?.projectGeneration.toString()!==q.generation)throw stale();
+      try{const page=await client.readResearchEvidence(held.header,q.selection==='references'?ResearchEvidenceSelection.REFERENCES:ResearchEvidenceSelection.CLAIMS,q.offset);if(progress.snapshot!==held.snapshot)throw stale();return page}catch{throw stale()}
     }
     if(url==='/api/preview/research/task-details'){
       const q=decodeTaskCardDetailQuery(data);if(!q)throw bad();if(!client.canReadProgress)throw unavailable();
@@ -189,20 +212,23 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     if(url==='/api/preview/research/events'){
       if(!exact(data,['projectId','generation','revision','afterSequence'])||!isUuid(data.projectId)||!decimal(data.generation)||typeof data.revision!=='number'||!Number.isSafeInteger(data.revision)||data.revision<=0||!boardSequence(data.afterSequence))throw bad();
       if(!client.canReadProgressEvents)throw unavailable();const held=progress.reviewedBoardProject(data.projectId,data.revision),scope=held?.header.scope;
-      if(!held||!scope||scope.projectId!==data.projectId||scope.projectGeneration.toString()!==data.generation)throw stale();const generation=scope.projectGeneration.toString(),after=data.afterSequence,includeCoordinator=client.canReadCoordinatorEvents;
-      if(after!=='0'&&(!journalCheckpoint||journalCheckpoint.projectId!==data.projectId||journalCheckpoint.generation!==generation||journalCheckpoint.watermark!==after||journalCheckpoint.includesCoordinator!==includeCoordinator))throw stale();
+      if(!held||!scope||scope.projectId!==data.projectId||scope.projectGeneration.toString()!==data.generation)throw stale();const generation=scope.projectGeneration.toString(),after=data.afterSequence,includeCoordinator=client.canReadCoordinatorEvents,includeSignals=client.canReadBoardSignals;
+      if(after!=='0'&&(!journalCheckpoint||journalCheckpoint.projectId!==data.projectId||journalCheckpoint.generation!==generation||journalCheckpoint.watermark!==after||journalCheckpoint.includesCoordinator!==includeCoordinator||journalCheckpoint.includesSignals!==includeSignals))throw stale();
       const events:BoardEvent[]=[],initial=BigInt(after),high=scope.scheduleRevision??0n;let cursor=initial,discarded:bigint|undefined,gap=false,ended=false;
       // Every page belongs to the same held exact view. Do not publish or
       // advance high-water until the full bounded retained suffix is drained.
       try{for(let i=0;i<128;i++){const page=await client.readResearchProgressEvents(held.header,cursor,undefined,includeCoordinator);if(page.includeCoordinatorEvents!==includeCoordinator||page.highWaterSequence!==high||page.afterSequence!==cursor||discarded!==undefined&&discarded!==page.discardedThrough)throw stale();if(discarded===undefined){discarded=page.discardedThrough;gap=page.historyGap}
        for(const event of page.events){const timeMs=Number(event.timeMs);if(!Number.isSafeInteger(timeMs)||timeMs<=0||events.length>=4096)throw unavailable();events.push({sequence:event.sequence.toString(),timeMs,kind:event.kind,taskId:event.taskId,...(event.attemptId?{attemptId:event.attemptId}:{}),...(event.parentTaskId?{parentTaskId:event.parentTaskId}:{}),...(event.parentAttemptId?{parentAttemptId:event.parentAttemptId}:{}),...(event.todoId?{todoId:event.todoId}:{}),...(event.taskStatus!==undefined?{taskStatus:event.taskStatus}:{}),...(event.todoStatus!==undefined?{todoStatus:event.todoStatus}:{}),...(event.coordinatorConversationId?{coordinatorConversationId:event.coordinatorConversationId}:{}),...(event.childTaskId?{childTaskId:event.childTaskId}:{}),...(event.coordinatorOwner!==undefined?{coordinatorOwner:event.coordinatorOwner}:{})});}
        if(page.nextAfterSequence===undefined){ended=true;break}if(page.nextAfterSequence<=cursor||page.nextAfterSequence>high)throw stale();cursor=page.nextAfterSequence;
-      }if(!ended||discarded===undefined)throw unavailable();const batch:BoardEventBatch={projectId:data.projectId,generation,revision:data.revision,afterSequence:after,highWaterSequence:high.toString(),discardedThrough:discarded.toString(),historyGap:gap,events,...(includeCoordinator?{includesCoordinator:true as const}:{})};
-       if(Buffer.byteLength(JSON.stringify(batch))>MAX_JSON||!decodeBoardEventBatch(batch))throw unavailable();journalCheckpoint={projectId:data.projectId,generation,watermark:batch.highWaterSequence,includesCoordinator:includeCoordinator};return batch;
+      }if(!ended||discarded===undefined)throw unavailable();
+      const signals:BoardSignal[]=[];
+      if(includeSignals){let next=initial,complete=false;for(let i=0;i<128;i++){const page=await client.readBoardSignals(held.header,next);if(page.afterSequence!==next||page.highWaterSequence!==high||progress.snapshot!==held.snapshot)throw stale();for(const row of page.rows){const source=row.source!,target=row.target!,route=projectSignalRoute(row),timeMs=Number(row.createdMs);if(!route||!Number.isSafeInteger(timeMs)||signals.length+events.length>=4096)throw unavailable();signals.push({eventId:row.eventId,sequence:row.sequence.toString(),generation:row.projectGeneration.toString(),timeMs,sourceTaskId:source.participantId,sourceTaskRevision:source.revision.toString(),sourceAttemptId:source.attemptId!,targetTaskId:target.participantId,targetTaskRevision:target.revision.toString(),...(row.receiveAttemptId?{receiveAttemptId:row.receiveAttemptId}:{}),summary:row.summary,route})}if(page.nextAfterSequence===undefined){complete=true;break}if(page.nextAfterSequence<=next||page.nextAfterSequence>high)throw stale();next=page.nextAfterSequence;}if(!complete)throw unavailable();}
+      const batch:BoardEventBatch={projectId:data.projectId,generation,revision:data.revision,afterSequence:after,highWaterSequence:high.toString(),discardedThrough:discarded.toString(),historyGap:gap,events,...(includeCoordinator?{includesCoordinator:true as const}:{}),...(includeSignals?{signals}:{})};
+       if(Buffer.byteLength(JSON.stringify(batch))>MAX_JSON||!decodeBoardEventBatch(batch))throw unavailable();journalCheckpoint={projectId:data.projectId,generation,watermark:batch.highWaterSequence,includesCoordinator:includeCoordinator,includesSignals:includeSignals};return batch;
       }catch(e){journalCheckpoint=undefined;if(e instanceof Problem)throw e;throw stale()}
     }
     if(!exact(data,['view'])||(data.view!=='library'&&data.view!=='research'))throw bad();
-    if(data.view==='library')literature.clear();else{handoffIssued=undefined;journalCheckpoint=undefined;chats.clear();chatCursor=undefined;await progress.clear()}return {ok:true};
+    if(data.view==='library'){literature.clear();library.clear();libraryResultScope=false;resultCursor=undefined;}else{handoffIssued=undefined;journalCheckpoint=undefined;chats.clear();chatCursor=undefined;await progress.clear()}return {ok:true};
   }
   const server=http.createServer({maxHeaderSize:8192,requestTimeout:25000},(req,res)=>{
     headers(res);const reject=(e:unknown)=>{if(res.headersSent){res.destroy();return;}const p=e instanceof Problem?e:unavailable();json(res,p.status,{error:p.code});};

@@ -13,11 +13,20 @@ mod synthetic_acp_peer;
 #[doc(hidden)] pub use synthetic_acp_peer::{run_synthetic_acp_peer,run_synthetic_acp_auth_peer};
 mod mutation;
 mod progress;
+mod evidence_wire;
+mod result_wire;
 mod research_archive_owner;
 mod independent_chat_owner;
+mod quick_assistant_history;
 mod independent_agent_runtime;
 pub mod independent_agent_owner_runtime;
 mod native_independent_agent;
+mod native_research_owner;
+mod native_graph_control;
+mod native_resident_verification;
+mod native_resident_original;
+mod native_task_replacement;
+mod owner_rules_read;
 #[doc(hidden)] pub use independent_agent_runtime::serve_independent_agent_fixture;
 mod roots;
 mod server;
@@ -61,6 +70,14 @@ pub trait HostBridge: Send + 'static {
     /// Deliberate provider-advertised agent auth choice. Return a displayed
     /// ephemeral choice ID, never credentials. Default deny.
     fn review_native_independent_auth(&mut self,_review:&ReviewNativeIndependentAgentAuth)->Option<String>{None}
+    /// Explicit exact native Research owner gesture; default deny.
+    fn review_native_research_action(&mut self,_review:&ReviewNativeResearchAction)->bool{false}
+    /// Separate exact native graph owner consent; not a provider/task grant.
+    fn review_native_graph_action(&mut self,_review:&ReviewNativeGraphAction)->bool{false}
+    /// Explicit owner consent for resident launch, source disclosure and claim; default deny.
+    fn review_native_resident_action(&mut self,_review:&ReviewNativeResidentAction)->bool{false}
+    /// Native owner-only archive/new-task review. Default deny.
+    fn review_native_task_replacement(&mut self,_review:&ReviewNativeTaskReplacement)->bool{false}
 }
 pub struct NoHost;
 impl HostBridge for NoHost {

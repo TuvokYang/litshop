@@ -6,6 +6,8 @@ use litshop_core::{
     collection_membership_key,
 };
 use std::collections::BTreeMap;
+#[path="library_reference_tree.rs"]
+mod reference_tree;
 #[derive(Clone, Debug)]
 struct TreeRow {
     id: String,
@@ -170,6 +172,24 @@ fn short_query(q: &SearchQuery) -> String {
         q.limit
     )
 }
+/// Exact owner-selected parent at the context-menu boundary. No active
+/// collection/filter or mutable management selection can substitute it.
+#[derive(Clone)]
+pub(super) struct CollectionAddScope{
+    pub(super) root:PathBuf,pub(super) epoch:Arc<()>,pub(super) stamp:u64,
+    pub(super) revision:u64,pub(super) parent:Option<String>,pub(super) label:String,
+}
+fn validate_add_parent(org:&LibraryOrganization,revision:u64,parent:Option<&str>)->Result<()>{
+    anyhow::ensure!(org.revision==revision,crate::i18n::text("library.collection.add-stale"));
+    anyhow::ensure!(parent.is_none_or(|id|org.collections.iter().any(|c|c.id==id&&!c.deleted)),
+        crate::i18n::text("library.collection.add-stale"));
+    Ok(())
+}
+fn commit_scoped_collection(lib:&mut litshop_core::Library,scope:&CollectionAddScope,name:&str)->Result<String>{
+    anyhow::ensure!(lib.root()==scope.root.as_path(),crate::i18n::text("library.collection.add-stale"));
+    validate_add_parent(&lib.organization()?,scope.revision,scope.parent.as_deref())?;
+    lib.create_collection(scope.revision,name,scope.parent.as_deref())
+}
 pub struct StableOrg {
     pub state: Option<LibraryOrganization>,
     pub selected: Option<String>,
@@ -178,7 +198,8 @@ pub struct StableOrg {
     pub(super) active_saved: Option<SavedSearchDefinition>,
     saved_sidebar_open: bool,
     saved_plan: Option<SavedPlan>,
-    collapsed: BTreeSet<String>,
+    reference_tree: reference_tree::ReferenceTree,
+    pub(super) collection_add_scope:Option<CollectionAddScope>,
     name: Entity<InputState>,
     move_target: Option<MoveTarget>,
     parent_picker: bool,
@@ -193,6 +214,7 @@ impl StableOrg {
         use crate::operation_dialog::rebind_input;
         let t=crate::i18n::text;
         rebind_input(&mut self.name,window,cx,t("ui.stable-organization.collection-name"),false);
+        if self.collection_add_scope.is_some(){self.name.update(cx,|s,cx|s.set_value("",window,cx));}
         rebind_input(&mut self.search_name,window,cx,t("ui.stable-organization.saved-search-name"),false);
         rebind_input(&mut self.history_revision,window,cx,t("ui.stable-organization.organization-revision-number"),false);
     }
@@ -206,7 +228,8 @@ impl StableOrg {
             active_saved: None,
             saved_sidebar_open: true,
             saved_plan: None,
-            collapsed: BTreeSet::new(),
+            reference_tree: reference_tree::ReferenceTree::default(),
+            collection_add_scope:None,
             name: cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.stable-organization.collection-name"))),
             move_target: None,
             parent_picker: false,
@@ -240,6 +263,46 @@ impl StableOrg {
     }
 }
 impl Workbench {
+    fn check_scoped_collection_add(&self,scope:&CollectionAddScope)->Result<()>{
+        anyhow::ensure!(Arc::ptr_eq(&scope.epoch,&self.library_open_epoch)&&self.lib()?.root()==scope.root.as_path(),
+            crate::i18n::text("library.collection.add-stale"));
+        let snapshot=self.stable_org.state.as_ref().context(crate::i18n::text("library.collection.add-stale"))?;
+        validate_add_parent(snapshot,scope.revision,scope.parent.as_deref())?;
+        validate_add_parent(&self.lib()?.organization()?,scope.revision,scope.parent.as_deref())
+    }
+    pub(crate) fn open_scoped_collection_add(&mut self,scope:CollectionAddScope,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.desktop.operation.is_none()&&self.batch_preview.is_none(),crate::i18n::text("operation.close-first"));
+        anyhow::ensure!(self.reference_add_scope_current(&scope),crate::i18n::text("library.collection.add-stale"));
+        self.check_scoped_collection_add(&scope)?;
+        self.stable_org.collection_add_scope=Some(scope);
+        let result=self.open_operation(crate::operation_dialog::OperationKind::Organization,window,cx);
+        if result.is_err(){self.stable_org.collection_add_scope=None;}
+        result
+    }
+    fn submit_scoped_collection_add(&mut self,cx:&mut Context<Self>)->Result<()>{
+        let scope=self.stable_org.collection_add_scope.clone().context(crate::i18n::text("library.collection.add-stale"))?;
+        self.check_scoped_collection_add(&scope)?;
+        let name=self.stable_org.name.read(cx).value().trim().to_owned();
+        anyhow::ensure!(!name.is_empty(),crate::i18n::text("ui.stable-organization.collection-name"));
+        self.start_job(crate::i18n::text("library.collection.add"),false,move|lib,_|{
+            let id=commit_scoped_collection(lib,&scope,&name)?;
+            Ok(jobs::Outcome{stable_selected:Some(id),message:crate::i18n::format_text("dynamic.organization.committed",&[("message",crate::i18n::text("library.collection.add").to_owned())]),..Default::default()})
+        },cx)?;
+        // Accepted actual writer job; the result/refresh remains authoritative.
+        self.organization.management=false;cx.notify();Ok(())
+    }
+    pub(super) fn render_scoped_collection_add(&self,cx:&mut Context<Self>)->Div{
+        let Some(scope)=self.stable_org.collection_add_scope.as_ref()else{return div();};
+        div().flex_1().min_h_0().min_w_0().flex().flex_col().gap_2().p_3()
+            .child(div().text_sm().min_w_0().truncate().child(crate::i18n::format_text("library.collection.parent",&[("parent",display_untrusted(&scope.label,180))])))
+            .child(Input::new(&self.stable_org.name))
+            .child(div().flex_1())
+            .child(div().flex().items_center().justify_end().gap_2()
+                .child(crate::design_system::dialog_button("collection-add-cancel",crate::i18n::action("library.collection.cancel"))
+                    .on_click(cx.listener(|this,_,_,cx|{this.organization.management=false;cx.notify();})))
+                .child(crate::design_system::dialog_button("collection-add-confirm",crate::i18n::action("library.collection.add"))
+                    .on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.submit_scoped_collection_add(cx){this.report(Err(e),"");}cx.notify();}))))
+    }
     pub fn collection_display(&self, value: &str, metadata: &litshop_core::Metadata) -> String {
         let Some(id) = litshop_core::collection_id_from_membership(value) else {
             return value.to_owned();
@@ -306,7 +369,11 @@ impl Workbench {
             self.stable_org.selected_saved = None;
             self.stable_org.saved_plan = None;
         }
+        let refresh=self.stable_org.reference_tree.rebind(&self.library_open_epoch,&data);
         self.stable_org.state = Some(data);
+        // A real page failure never turns an unloaded collection into an
+        // empty one. The expanded node keeps its meaningful load row.
+        for id in refresh{let _=self.load_reference_page(&id,false);}
         Ok(())
     }
     fn select_managed_collection(
@@ -849,30 +916,8 @@ impl Workbench {
             cx,
         )
     }
-    pub fn stable_collection_tree(&self,cx:&mut Context<Self>)->Div {
-        use crate::design_system as ds;
-        let mut out=div().flex().flex_col().gap_1().child(ds::section_label(crate::i18n::text("text.collections")));
-        let Some(org)=self.stable_org.state.as_ref() else {return out;};
-        let counts=self.facets_collections.iter().filter_map(|v|litshop_core::collection_id_from_membership(&v.value).map(|id|(id.to_owned(),v.count))).collect::<BTreeMap<_,_>>();
-        let items=rows(org,&counts,&self.stable_org.collapsed);
-        let n=items.len();
-        if n==0{return out.child(div().text_xs().text_color(rgb(ds::MUTED)).px_2().child(crate::i18n::text("ui.stable-organization.no-collections-yet")))}
-        out=out.child(uniform_list("stable-collection-tree",n,cx.processor(move|this:&mut Workbench,range:std::ops::Range<usize>,_,cx|{
-            range.filter_map(|i|{
-                let row=items.get(i)?.clone();
-                let id=row.id.clone();let collapse=id.clone();let active=this.stable_org.active_collection.as_ref()==Some(&id);let closed=this.stable_org.collapsed.contains(&id);
-                Some(div().h(px(30.)).flex().items_center().pl(px((row.depth.min(8)*10)as f32)).gap_1()
-                    .child(if row.has_children{
-                        ds::action(("stable-collapse",i),if closed{"chevron-right"}else{"chevron-down"},crate::i18n::action("stable-collapse"),false).w(px(20.)).min_w(px(20.)).px_1().on_click(cx.listener(move|this,_,_,cx|{if !this.stable_org.collapsed.remove(&collapse){this.stable_org.collapsed.insert(collapse.clone());}cx.notify();})).into_any_element()
-                    }else{div().w(px(20.)).into_any_element()})
-                    .child(div().id(("stable-select",i)).tab_index(0).flex_1().min_w_0().h(px(28.)).px_1().rounded_md().flex().items_center().gap_2().cursor_pointer().bg(rgb(if active{ds::SELECTED}else{ds::SIDEBAR})).hover(|s|s.bg(rgb(ds::ACCENT_HOVER)))
-                        .child(ds::icon("folder",if active{ds::ACCENT}else{ds::MUTED},15.))
-                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_sm().child(row.name))
-                        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(row.count.to_string()))
-                        .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.select_stable_collection(id.clone(),window,cx){this.report(Err(e),"");}else{this.desktop.details=false;this.services.open=false;}cx.notify();}))))
-            }).collect::<Vec<_>>()
-        })).h(px((n.clamp(1,14)*30)as f32)));
-        out
+    pub fn stable_collection_tree(&self,width:f32,cx:&mut Context<Self>)->Div {
+        reference_tree::render(self,width,cx)
     }
     pub fn stable_org_management(&self, cx: &mut Context<Self>) -> Div {
         let Some(org) = self.stable_org.state.as_ref() else {
@@ -1378,5 +1423,36 @@ impl Workbench {
                         )),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod scoped_collection_add_tests{
+    use super::*;
+    #[test]
+    #[ignore="actual library fixture on canonical isolated ext4 temporary root"]
+    fn actual_context_collection_add_binds_exact_parent_root_and_revision()->Result<()>{
+        let tmp=tempfile::tempdir()?;let mut lib=litshop_core::Library::open(tmp.path().join("library"))?;
+        let make=|lib:&litshop_core::Library,parent:Option<String>|->Result<CollectionAddScope>{
+            Ok(CollectionAddScope{root:lib.root().to_owned(),epoch:Arc::new(()),stamp:1,revision:lib.organization()?.revision,parent,label:"fixture".into()})
+        };
+        let root=make(&lib,None)?;
+        let a=commit_scoped_collection(&mut lib,&root,"A")?;
+        assert!(commit_scoped_collection(&mut lib,&root,"stale duplicate").is_err());
+        let b_scope=make(&lib,None)?;let b=commit_scoped_collection(&mut lib,&b_scope,"B")?;
+        let a_scope=make(&lib,Some(a.clone()))?;
+        let child=commit_scoped_collection(&mut lib,&a_scope,"Child")?;
+        let org=lib.organization()?;
+        assert_eq!(org.collections.iter().find(|c|c.id==child).unwrap().parent_id.as_deref(),Some(a.as_str()));
+        assert!(org.collections.iter().find(|c|c.id==b).unwrap().parent_id.is_none());
+        let before=org.revision;
+        let mut wrong=make(&lib,Some(a))?;wrong.root=tmp.path().join("other");
+        assert!(commit_scoped_collection(&mut lib,&wrong,"Foreign").is_err());
+        let current=lib.organization()?.revision;lib.delete_collection(current,&b)?;
+        let deleted=make(&lib,Some(b))?;
+        assert!(commit_scoped_collection(&mut lib,&deleted,"Deleted parent").is_err());
+        assert_eq!(lib.organization()?.revision,before+1);
+        assert_eq!(lib.organization()?.collections.len(),3);
+        Ok(())
     }
 }

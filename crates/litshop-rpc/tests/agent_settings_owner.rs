@@ -54,6 +54,31 @@ fn change(view:&AgentSettingsProfiles)->ChangeAgentSettingsRole{
         role:AgentSettingsRole::Writer as i32,enabled:false}
 }
 #[test]
+fn native_global_saved_rules_read_is_exact_and_never_initializes_or_grants_write()->Result<()>{
+    use litshop_research::owner_rule_policy::OwnerRuleEditReview;
+    use litshop_plugins::execution_result_guard::ResultGuard;
+    struct RulesHost;
+    impl HostBridge for RulesHost{
+        fn capabilities(&self)->HostCapabilities{HostCapabilities{agent_settings_owner:true,native_owner_rules_read:true,..Default::default()}}
+        fn preview_capability(&mut self,_:DocumentKind)->PreviewAvailability{PreviewAvailability::Unsupported}
+    }
+    let (_tmp,lib,config,_)=fixture()?;
+    let path=config.join("study-owner-rules.sqlite3");
+    let mut ordinary=Client::connect_with_host(opts(&lib),Box::new(RulesHost))?;assert!(!ordinary.capabilities().native_owner_rules_read);ordinary.stop();
+    let mut client=Client::connect_with_agent_settings(opts(&lib),Box::new(RulesHost),config.clone(),false)?;
+    assert!(client.capabilities().native_owner_rules_read&&!client.capabilities().agent_role_review);
+    let scope=NativeOwnerRuleScope{owner_session:client.capabilities().agent_settings_session.clone(),level:NativeOwnerRuleLevel::Global as i32,..Default::default()};
+    let empty=client.native_owner_rules_read(scope.clone())?;assert_eq!(empty.saved_revision,0);assert!(empty.rules.is_empty()&&!path.exists());
+    let guard=ResultGuard::default();
+    OwnerRuleEditReview::prepare_global(&config.join("agent-profiles.json"),vec!["Use local workspace relative paths.".into()],&guard)?.approve_global(true,&guard)?;
+    let before=std::fs::read(&path)?;
+    let view=client.native_owner_rules_read(scope.clone())?;assert_eq!(view.saved_revision,1);assert_eq!(view.rules,vec!["Use local workspace relative paths."]);
+    assert_eq!(std::fs::read(&path)?,before);
+    let mut foreign=scope.clone();foreign.project_id=Some(uuid::Uuid::new_v4().to_string());assert!(client.native_owner_rules_read(foreign).is_err());
+    client.stop();Ok(())
+}
+
+#[test]
 fn native_owner_read_role_review_deny_approve_and_stale_view()->Result<()>{
     let (_tmp,lib,config,profile)=fixture()?;
     let registry=config.join("agent-profiles.json");let before=std::fs::read(&registry)?;
@@ -137,12 +162,15 @@ fn forged_host_capability_without_startup_root_stays_disabled()->Result<()>{
         let response=read_frame(&mut output)?.expect("response");
         match response.direction{Some(Direction::ApplicationResponse(r))=>{assert_eq!(r.request_id,id);Ok(r.result.unwrap())},_=>panic!("unexpected reverse review")}
     };
-    let init=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged progress".into(),host:Some(HostCapabilities{agent_settings_owner:true,agent_role_review:true,..Default::default()})}))?;
-    assert!(matches!(init,Reply::Capabilities(c) if !c.agent_settings_owner&&!c.agent_role_review&&c.agent_settings_session.is_empty()));
+    let init=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged progress".into(),host:Some(HostCapabilities{agent_settings_owner:true,agent_role_review:true,native_owner_rules_read:true,..Default::default()})}))?;
+    assert!(matches!(init,Reply::Capabilities(c) if !c.agent_settings_owner&&!c.agent_role_review&&!c.native_owner_rules_read&&c.agent_settings_session.is_empty()));
     let request=ListAgentSettingsProfiles{settings_session:uuid::Uuid::new_v4().to_string()};
     assert!(matches!(exchange(2,Method::ListAgentSettingsProfiles(request.clone()))?,Reply::Error(e) if e.code==-32070));
     let write=ChangeAgentSettingsRole{settings_session:request.settings_session,view_id:"made-up".into(),profile_id:"made-up".into(),expected_profile_revision:1,role:AgentSettingsRole::Writer as i32,enabled:false};
     assert!(matches!(exchange(3,Method::ChangeAgentSettingsRole(write))?,Reply::Error(e) if e.code==-32070));
+    let rules=NativeOwnerRulesRead{scope:Some(NativeOwnerRuleScope{owner_session:uuid::Uuid::new_v4().to_string(),level:NativeOwnerRuleLevel::Global as i32,..Default::default()})};
+    assert!(matches!(exchange(4,Method::NativeOwnerRulesRead(rules))?,Reply::Error(e) if e.code==-32172));
+
     drop(exchange);drop(input);assert!(child.wait()?.success());assert_eq!(std::fs::read(&path)?,before);
     Ok(())
 }
@@ -201,9 +229,9 @@ fn reviewed_catalog_model_projection_is_intrinsic_reference_not_an_offer()->Resu
        "meta":{"schema_version":1,"catalog_version":1,"generated_at_ms":1},
        "models":[{"id":"gpt-5.2-codex","vendor":"fixture","name":"Fixture model","context_window":200000,"max_input":180000,"max_output":32000,
           "capabilities":{"image_input":true,"audio_input":false,"pdf_input":null,"web_search":true,"internal_label":"PRIVATE_CATALOG_MARKER"}}],
-       "providers":[{"id":"test-provider","name":"Fixture provider","protocol":"test","currency":"USD","read_basis":"fresh","base_url":"https://example.invalid/v1"}],
+       "providers":[{"id":"test-provider","name":"Fixture provider","protocol":"test","currency":"USD","read_basis":"fresh","timezone":"UTC","base_url":"https://example.invalid/v1"}],
        "offers":[{"provider_id":"test-provider","api_model_id":"gpt-5.2-codex","model_id":"gpt-5.2-codex","context_override":190000}],
-       "prices":[{"id":"test-price","provider_id":"test-provider","api_model_id":"gpt-5.2-codex","meter":"input","rate_micros_per_million_tokens":1230000,"source_url":"https://example.invalid/pricing"}]
+       "prices":[{"id":"test-price","provider_id":"test-provider","api_model_id":"gpt-5.2-codex","meter":"input","rate_micros_per_million_tokens":1230000,"context_min_tokens":100001,"context_max_tokens_exclusive":200000,"time_start_minute":1320,"time_end_minute":360,"source_url":"https://example.invalid/pricing"}]
     }))?;
     assert!(catalog.initialize_if_empty(&doc)?);
     drop(catalog);
@@ -216,10 +244,33 @@ fn reviewed_catalog_model_projection_is_intrinsic_reference_not_an_offer()->Resu
     assert_eq!(o.capabilities.get("image_input"),Some(&true));assert_eq!(o.capabilities.get("audio_input"),Some(&false));
     assert_eq!(o.capabilities.get("web_search"),Some(&true));assert!(!o.capabilities.contains_key("pdf_input"));
     assert!(o.acp_prompt_capabilities.is_none()&&o.offer_id.is_none()&&o.price_info.is_empty());
+    let refs=o.catalog_reference.as_ref().unwrap();
+    assert_eq!(refs.model_vendor.as_deref(),Some("fixture"));assert_eq!(refs.offers.len(),1);
+    let candidate=&refs.offers[0];assert_eq!(candidate.provider_id,"test-provider");assert_eq!(candidate.context_window,Some(190000));
+    assert!(candidate.public_base_url.is_none());assert_eq!(candidate.price_info[0].context_min_tokens,Some(100001));
+    assert_eq!(candidate.price_info[0].time_start_minute,Some(1320));assert_eq!(candidate.price_info[0].time_end_minute,Some(360));
     assert_eq!(p.context_budget,Some(128000)); // independent host estimate
     let printed=format!("{rows:?}");
-    assert!(!printed.contains("PRIVATE_CATALOG_MARKER")&&!printed.contains("example.invalid")&&!printed.contains("test-provider"));
+    assert!(!printed.contains("PRIVATE_CATALOG_MARKER")&&!printed.contains("example.invalid"));
     owner_client.stop();assert_eq!(calls.load(Ordering::SeqCst),0);
+    Ok(())
+}
+
+#[test]
+fn exact_gemini_catalog_models_report_ordinary_and_conditional_reference_without_provider_selection()->Result<()>{
+    for id in ["gemini-4-carbon","gemini-4-neon","gemini-helium"]{
+        let (_tmp,lib,config,_)=fixture_with_model(id)?;
+        let calls=Arc::new(AtomicUsize::new(0));let approve=Arc::new(AtomicBool::new(false));
+        let mut client=Client::connect_with_agent_settings(opts(&lib),owner(&calls,&approve),config.clone(),false)?;
+        let rows=client.list_agent_settings_profiles()?;let o=rows.profiles[0].model_overview.as_ref().unwrap();
+        assert_eq!(o.model.as_deref(),Some(id));assert_eq!(o.context_window,Some(1_048_576));assert_eq!(o.max_output_tokens,Some(65_536));
+        assert_eq!(o.max_output_source,Some(AgentModelInformationSource::CatalogReference as i32));assert!(o.offer_id.is_none()&&o.price_info.is_empty()&&o.acp_prompt_capabilities.is_none());
+        let expected=AgentModelLongDecodeReference{default_max_output_tokens:65_536,conditional_max_output_tokens:1_048_576,shared_context_tokens:Some(1_048_576)};
+        assert_eq!(o.catalog_long_decode.as_ref(),Some(&expected));
+        let google=o.catalog_reference.as_ref().unwrap().offers.iter().find(|v|v.provider_id=="google").unwrap();
+        assert_eq!(google.max_output_tokens,Some(65_536));assert_eq!(google.catalog_long_decode.as_ref(),Some(&expected));
+        assert!(!config.join("model-catalog.sqlite3").exists());client.stop();assert_eq!(calls.load(Ordering::SeqCst),0);
+    }
     Ok(())
 }
 
@@ -238,6 +289,8 @@ fn missing_catalog_uses_bundled_reference_without_disk_writes_and_corruption_hid
     assert_eq!(o.context_window,bundled.context_window);
     assert_eq!(o.source,AgentModelInformationSource::CatalogReference as i32);
     assert!(o.offer_id.is_none()&&o.price_info.is_empty()&&o.acp_prompt_capabilities.is_none());
+    let reference=o.catalog_reference.as_ref().unwrap();
+    assert!(!reference.ambiguous);assert!(reference.offers.iter().any(|p|p.provider_id=="openai"&&p.public_base_url.as_deref()==Some("https://api.openai.com/v1")&&!p.price_info.is_empty()));
     for f in ["model-catalog.sqlite3","model-catalog.sqlite3-wal","model-catalog.sqlite3-shm","model-catalog.sqlite3-journal"]{
         assert!(!config.join(f).exists());
     }

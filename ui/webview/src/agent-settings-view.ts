@@ -72,18 +72,28 @@ function priceValue(p:ModelPriceInfo){
 }
 function priceConditions(p:ModelPriceInfo,lang:Lang){
   const fragments:string[]=[];if(p.readBasis)fragments.push(overviewLabels[lang][p.readBasis]);
-  if(p.contextMinTokens!==undefined||p.contextMaxTokensExclusive!==undefined)fragments.push((lang==='zh-CN'?'上下文 ':'Context ')+(p.contextMinTokens===undefined?'…':compact(p.contextMinTokens))+'–'+(p.contextMaxTokensExclusive===undefined?'…':'<'+compact(p.contextMaxTokensExclusive)));
+  if(p.contextMinTokens!==undefined||p.contextMaxTokensExclusive!==undefined)fragments.push((lang==='zh-CN'?'上下文 ':'Context ')+(p.contextMaxTokensExclusive===undefined?'tokens ≥ '+(p.contextMinTokens??0):(p.contextMinTokens??0)+' ≤ tokens < '+p.contextMaxTokensExclusive));
   const minute=(v:number)=>String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0');
-  if(p.timeStartMinute!==undefined&&p.timeEndMinute!==undefined)fragments.push(minute(p.timeStartMinute)+'–'+minute(p.timeEndMinute)+(p.timezone?' '+p.timezone:''));
+  if(p.timeStartMinute!==undefined&&p.timeEndMinute!==undefined)fragments.push(minute(p.timeStartMinute)+'–'+minute(p.timeEndMinute)+(p.timezone?' '+p.timezone:'')+(p.timeStartMinute>p.timeEndMinute?(lang==='zh-CN'?'（跨午夜）':' (overnight)'):''));
   if(p.weekdayMask!==undefined){const days=lang==='zh-CN'?['一','二','三','四','五','六','日']:['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];fragments.push(days.filter((_,i)=>!!(p.weekdayMask!&(1<<i))).join('/'));}
   return fragments.join(' · ');
+}
+function longDecodeRows(v:NonNullable<AgentModelOverview['catalogLongDecode']>,lang:Lang,showDefault:boolean):HTMLElement[]{
+ const zh=lang==='zh-CN',rows:HTMLElement[]=[];
+ if(showDefault)rows.push(metric(zh?'常规输出 · 目录参考':'Ordinary output · Catalog reference',v.defaultMaxOutputTokens.toLocaleString(lang)+' tokens'));
+ rows.push(metric(zh?'长解码条件上限 · 目录参考':'Long-decode conditional ceiling · Catalog reference',v.conditionalMaxOutputTokens.toLocaleString(lang)+' tokens'));
+ rows.push(el('small','agent-settings-muted agent-price-condition',v.sharedContextTokens!==undefined
+   ?(zh?'输入与生成（含推理消耗）共享 '+v.sharedContextTokens.toLocaleString(lang)+' token 预算；非独立输出配额，ACP 长解码支持未核验。':'Input and generation (including reasoning use) share '+v.sharedContextTokens.toLocaleString(lang)+' tokens; not an independent output allowance. ACP long-decode support unverified.')
+   :(zh?'仅为条件上限，ACP 长解码支持未核验。':'Conditional upper bound only; ACP long-decode support unverified.')));
+ return rows;
 }
 function modelOverviewRows(o:AgentModelOverview,lang:Lang):HTMLElement[]{
   const label=overviewLabels[lang],rows:HTMLElement[]=[];
   if(o.model)rows.push(sourcedMetric(labels[lang].model,o.model,lang,o.source));
-  for(const [key,value,source] of [[label.context,o.contextWindow,o.contextSource],[label.maxInput,o.maxInputTokens,o.maxInputSource],[label.maxOutput,o.maxOutputTokens,o.maxOutputSource]] as const){
-    if(value!==undefined&&source)rows.push(sourcedMetric(key,compact(value)+' tokens',lang,source));
+  for(const [key,value,source] of [[label.context,o.contextWindow,o.contextSource],[label.maxInput,o.maxInputTokens,o.maxInputSource],[o.catalogLongDecode&&o.maxOutputSource==='catalog_reference'?(lang==='zh-CN'?'默认最大输出':'Ordinary max output'):label.maxOutput,o.maxOutputTokens,o.maxOutputSource]] as const){
+    if(value!==undefined&&source)rows.push(sourcedMetric(key,(o.catalogLongDecode&&source==='catalog_reference'&&key===(lang==='zh-CN'?'默认最大输出':'Ordinary max output')?value.toLocaleString(lang):compact(value))+' tokens',lang,source));
   }
+  if(o.catalogLongDecode)rows.push(...longDecodeRows(o.catalogLongDecode,lang,o.maxOutputSource!=='catalog_reference'));
   const known=modelCapabilityKeys.filter(k=>o.capabilities[k]!==undefined);
   if(known.length&&o.capabilitySource){
     rows.push(el('div','agent-setting-label',label.intrinsic+' · '+label[o.capabilitySource]));
@@ -99,6 +109,34 @@ function modelOverviewRows(o:AgentModelOverview,lang:Lang):HTMLElement[]{
   if(prices.length){
     rows.push(el('div','agent-setting-label',label.pricing+' · '+label.catalog_reference));
     for(const p of prices){const info=priceConditions(p,lang);const row=metric(label[p.meter],priceValue(p)!);if(info)row.title=info;rows.push(row);if(info)rows.push(el('small','agent-settings-muted agent-price-condition',info));}
+  }
+  // Separate candidate deployments from the actual ACP identity. Never
+  // choose a current provider, invoke the reference URL, or calculate a charge.
+  const catalog=o.catalogReference,zh=lang==='zh-CN';
+  if(catalog){
+    rows.push(el('div','agent-setting-label',zh?'服务报价 · 目录参考（非当前 ACP）':'Service tariffs · Catalog reference (not current ACP)'));
+    if(catalog.ambiguous)rows.push(el('small','agent-settings-muted',zh?'同名模型对应多个目录身份，未选择报价。':'Ambiguous model identity; no tariff selected.'));
+    else{
+      if(catalog.modelVendor)rows.push(metric(zh?'模型厂商':'Model vendor',catalog.modelVendor));
+      if(catalog.modelName)rows.push(metric(zh?'目录模型':'Catalog model',catalog.modelName));
+      if(!catalog.offers.length&&!catalog.truncated)rows.push(el('small','agent-settings-muted',zh?'无精确服务报价':'No exact matching service tariff'));
+      for(const candidate of catalog.offers){
+        rows.push(el('div','agent-setting-label',(candidate.providerName??candidate.providerId)+' · '+candidate.apiModelId));
+        if(candidate.publicBaseUrl)rows.push(metric(zh?'公开服务地址':'Public service URL',candidate.publicBaseUrl));
+        for(const [key,value] of [[label.context,candidate.contextWindow],[label.maxInput,candidate.maxInputTokens],[candidate.catalogLongDecode?(zh?'默认最大输出':'Ordinary max output'):label.maxOutput,candidate.maxOutputTokens]] as const)
+          if(value!==undefined)rows.push(metric(key,(candidate.catalogLongDecode&&key===(zh?'默认最大输出':'Ordinary max output')?value.toLocaleString(lang):compact(value))+' tokens'));
+        if(candidate.catalogLongDecode)rows.push(...longDecodeRows(candidate.catalogLongDecode,lang,false));
+        for(const key of modelCapabilityKeys.filter(k=>candidate.capabilityOverrides[k]!==undefined))
+          rows.push(metric(capabilityNames[lang][key],candidate.capabilityOverrides[key]?label.yes:label.no));
+        for(const p of candidate.priceInfo){
+          const conditions=priceConditions(p,lang),row=metric(label[p.meter],priceValue(p)??(zh?'未知':'Unknown'));if(conditions)row.title=conditions;rows.push(row);
+          if(conditions)rows.push(el('small','agent-settings-muted agent-price-condition',conditions));
+        }
+        if(!candidate.priceInfo.length&&!candidate.pricesTruncated)rows.push(el('small','agent-settings-muted',zh?'价格未知':'Tariff unavailable'));
+        if(candidate.pricesTruncated)rows.push(el('small','agent-settings-muted',zh?'仅显示部分价格阶梯，不用于计费':'Partial tariff list; not a billing quote'));
+      }
+      if(catalog.truncated)rows.push(el('small','agent-settings-muted',zh?'目录参考列表已达到展示上限':'Catalog reference display is capped'));
+    }
   }
   return rows;
 }
@@ -150,7 +188,11 @@ export class AgentSettingsView {
     left.append(el('div','agent-profile-name',p.name));
     const roleLine=el('div','agent-profile-roles');for(const role of p.roles)roleLine.append(el('span','agent-role-tag',roleNames[lang][role]));
     if(roleLine.children.length)left.append(roleLine);
-    const parts=[p.provider,p.modelOverview?.model??p.model??(p.modelConfigured?t.model+': '+t.configured:undefined),p.thinking!==undefined?t.thinking+': '+p.thinking:p.thinkingConfigured?t.thinking+': '+t.configured:undefined].filter(Boolean);
+    const overview=p.modelOverview;
+    const defaultOutput=overview?.catalogLongDecode&&overview.maxOutputTokens!==undefined?
+      ((overview.maxOutputSource==='catalog_reference'?(lang==='zh-CN'?'默认输出 ':'Default output '):(lang==='zh-CN'?'ACP 输出 ':'ACP output '))+overview.maxOutputTokens.toLocaleString(lang)+(overview.maxOutputSource==='catalog_reference'?(lang==='zh-CN'?'（参考）':' (ref)'):''))
+      :undefined;
+    const parts=[p.provider,overview?.model??p.model??(p.modelConfigured?t.model+': '+t.configured:undefined),defaultOutput,p.thinking!==undefined?t.thinking+': '+p.thinking:p.thinkingConfigured?t.thinking+': '+t.configured:undefined].filter(Boolean);
     if(parts.length)left.append(el('small','agent-profile-subtitle',parts.join(' · ')));
     const right=el('div','agent-profile-tags');
     for(const badge of p.capabilities??[])if(!(badge==='ACP'&&p.modelOverview?.acpPromptCapabilities))right.append(el('span','agent-cap-tag',badge));
@@ -179,6 +221,11 @@ export class AgentSettingsView {
           if(p.thinking||p.thinkingConfigured)rows.push(metric(t.thinking,p.thinking??t.configured));
           if(p.contextBudget!==undefined){const budget=metric(t.hostBudget,compact(p.contextBudget));budget.title=overviewLabels[lang].hostNote;rows.push(budget);}
           if(p.modelOverview)rows.push(...modelOverviewRows(p.modelOverview,lang));
+          // This projection has no provider option-write capability. Do not
+          // derive editable token input from catalog or reported capacity.
+          rows.push(el('small','agent-settings-muted',lang==='zh-CN'?
+            '提供方档位：此处仅显示参考/报告容量；只有 ACP 实际报告支持的可编辑档位时，原生设置才可选择。':
+            'Provider choices: capacities here are read-only; native settings offer only actual ACP advertised editable choices.'));
           for(const badge of p.capabilities??[])rows.push(metric(badge,t.available));break;
         case 'tools':if(p.toolCount!==undefined)rows.push(metric(t.tools,String(p.toolCount)));break;
         case 'prompt':if(p.prompt)rows.push(metric(t.template,templateNames[lang][p.prompt.template]),metric(t.customPrompt,p.prompt.customConfigured?t.configured:t.unconfigured));break;
@@ -214,6 +261,27 @@ export class AgentSettingsView {
     const mode=el('td');if(row.mode){const select=el('select','agent-policy-mode');const available=new Set(row.allowedModes??[]);available.add(row.mode);for(const value of available){const option=el('option','',modeNames[lang][value]);option.value=value;option.selected=value===row.mode;option.disabled=value==='reviewer'&&row.reviewerAvailable!==true;select.append(option)}
       select.disabled=!s.capabilities.editWorkspacePolicy||!row.allowedModes?.length||this.busy;select.setAttribute('aria-label',operationNames[lang][row.operation]+' · '+t.mode);select.addEventListener('change',()=>{const value=select.value as PolicyMode;select.value=row.mode!;this.request({kind:'set_policy_mode',operation:row.operation,mode:value})});mode.append(select)}tr.append(mode);table.append(tr)}
     body.append(table);return body;
+  }
+  private ownerRules(s:SettingsSnapshot,lang:Lang){
+    const zh=lang==='zh-CN',body=el('div','agent-resource-list');
+    body.append(el('small','agent-settings-muted',zh?'已读取的 Rules 快照 · 仅用于后续启动，不更新运行中会话':'Saved Rules snapshot · future launches only; active sessions unchanged'));
+    for(const level of ['global','research','task'] as const){
+      const layer=s.ownerRules?.find(r=>r.level===level),group=el('section','agent-resource-group');
+      const label=level==='global'?(zh?'全局':'Global'):level==='research'?(zh?'研究':'Research'):(zh?'任务':'Task');
+      group.append(el('h4','',label+(layer?.title?' · '+layer.title:'')));
+      if(!layer)group.append(el('small','agent-settings-muted',zh?'未选中或不可读':'Not selected or unavailable'));
+      else{
+        group.append(el('small','agent-settings-muted',(zh?'已保存版本 ':'Saved revision ')+layer.savedRevision+' · '+(zh?'只读':'Read only')));
+        if(!layer.rules.length)group.append(el('small','agent-settings-muted',zh?'未设置规则':'No saved rules'));
+        for(const rule of layer.rules){
+          const line=el('div','agent-resource-row'),content=el('div','agent-rule-text',rule);
+          content.style.whiteSpace='pre-wrap';content.style.overflowWrap='anywhere';content.style.minWidth='0';
+          line.append(content);group.append(line);
+        }
+      }
+      body.append(group);
+    }
+    return body;
   }
   private resources(s:SettingsSnapshot,lang:Lang,module:ResourceModule){
     const t=labels[lang],body=el('div','agent-resource-list');
@@ -322,6 +390,7 @@ export class AgentSettingsView {
       if(s?.roleBindings){const b=el('div','agent-binding-list');for(const r of s.roleBindings){const row=el('div','agent-binding-row');row.append(el('span','agent-role-tag',fullRoleName(lang,r.role)),el('span','',r.name));if(r.preferred)row.append(el('small','',t.preferred));if(!r.available)row.append(el('small','agent-settings-muted',t.unavailable));b.append(row)}list.append(section(t.roles,[b]))}
       if(s?.scope?.workspaceId)list.append(section(t.policy,[this.policy(s,lang)]));
     }else if(!s)list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
+    else if(this.module==='rules'&&this.ownerChannel)list.append(this.ownerRules(s,lang));
     else list.append(this.resources(s,lang,this.module));
     if(s){const card=this.pending(s,lang);if(card)list.append(card)}
     detail.append(list);

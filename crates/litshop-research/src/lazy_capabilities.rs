@@ -1,6 +1,7 @@
 //! Host-only activation ledger. Discovery, activation, authorization and successful
 //! execution are four separate events. No host policy enters the model view.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet},sync::{Arc,Weak}};
+use crate::research_session::ResearchSessionLease;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use uuid::Uuid;
@@ -14,6 +15,26 @@ pub const READER: &str = "read_workspace_file";
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CapabilityKind {Tool, Mcp, Skill, Workflow}
+
+/// Owner-only display of the frozen reviewed directory. Loaded is a catalogue
+/// observation, not an effect grant. No stable alias, revision or schema.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ComposerCapabilityKind{Mcp,Subagent,Skill,Workflow}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ComposerCapability{pub kind:ComposerCapabilityKind,pub title:String,pub description:String,pub loaded:bool}
+/// Only descriptive fields from an actual reviewed helper directory. No
+/// candidate token, profile identity, path or child tool grant is included.
+fn composer_row(kind:ComposerCapabilityKind,title:&str,description:&str,loaded:bool)->Option<ComposerCapability>{
+    if crate::prompt_framework::portable_text_has_local_path(title)||crate::prompt_framework::portable_text_has_local_path(description){return None}
+    Some(ComposerCapability{kind,title:short_public_description(title).ok()?,description:short_public_description(description).ok()?,loaded})
+}
+pub fn composer_subagents(directory:&[serde_json::Value])->Vec<ComposerCapability>{
+    directory.iter().take(128).filter_map(|v|{
+        let title=v.get("label").or_else(||v.get("alias"))?.as_str()?;
+        let description=v.get("description").or_else(||v.get("purpose"))?.as_str()?;
+        composer_row(ComposerCapabilityKind::Subagent,title,description,false)
+    }).collect()
+}
 
 fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.len() <= 192
@@ -74,21 +95,46 @@ impl SubagentCapability {
 struct Usage {calls:u64,last:u64}
 /// Host-to-host only, deliberately not serializable or cloneable. Consumed at
 /// confirmed compaction handoff, never created from an agent's summary.
-pub struct PreloadReceipt {workspace:Uuid, task:Option<Uuid>, source:Uuid, frequent: Vec<(String,String)>}
+pub struct PreloadReceipt {scope:CatalogScope,source:Uuid, frequent: Vec<(String,String)>,
+    // Declarative recipes additionally require the exact already-reviewed
+    // source lease. A receipt cannot keep that authority alive or transfer
+    // it to a freshly approved lease, including a same-ID restored project.
+    recipe_source:Option<Weak<ResearchSessionLease>>,
+}
+impl PreloadReceipt{
+    pub(crate) fn bind_recipe_source(&mut self,source:Weak<ResearchSessionLease>){
+        self.recipe_source=Some(source);
+    }
+    pub(crate) fn same_recipe_source(&self,held:&Arc<ResearchSessionLease>)->bool{
+        self.recipe_source.as_ref().and_then(Weak::upgrade).is_some_and(|source|Arc::ptr_eq(&source,held))
+    }
+    pub(crate) fn candidates(&self)->impl Iterator<Item=(&str,&str)>{
+        self.frequent.iter().map(|(name,revision)|(name.as_str(),revision.as_str()))
+    }
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum CatalogScope { Research{workspace:Uuid,task:Option<Uuid>}, IndependentChat(Uuid) }
 
 pub struct SessionCatalog {
-    workspace:Uuid, task:Option<Uuid>, session:Uuid,
+    scope:CatalogScope, session:Uuid,
     frozen:BTreeMap<String,Entry>, staged:BTreeMap<String,Entry>, active:BTreeSet<String>, uses:BTreeMap<String,Usage>,
     clock:u64, fresh:bool,
 }
 impl SessionCatalog {
-    pub fn new(workspace:Uuid,task:Option<Uuid>,entries:Vec<Entry>,mut live:impl FnMut(&Entry)->bool)->Result<Self>{
+    pub fn new(workspace:Uuid,task:Option<Uuid>,entries:Vec<Entry>,live:impl FnMut(&Entry)->bool)->Result<Self>{
+        Self::new_scoped(CatalogScope::Research{workspace,task},entries,live)
+    }
+    pub(crate) fn independent(chat:Uuid,entries:Vec<Entry>)->Result<Self>{
+        ensure!(!chat.is_nil()&&chat.get_version_num()==4&&entries.iter().all(|e|e.kind==CapabilityKind::Tool),"Invalid independent capability catalogue");
+        Self::new_scoped(CatalogScope::IndependentChat(chat),entries,|_|true)
+    }
+    fn new_scoped(scope:CatalogScope,entries:Vec<Entry>,mut live:impl FnMut(&Entry)->bool)->Result<Self>{
         ensure!(entries.len()<=MAX_ENTRIES,"too many capabilities");
         let mut frozen=BTreeMap::new();
         for e in entries { ensure!(frozen.insert(e.name.clone(),e).is_none(),"duplicate capability"); }
         let mut active=BTreeSet::new();
         if frozen.get(READER).is_some_and(&mut live) { active.insert(READER.into()); }
-        Ok(Self{workspace,task,session:Uuid::new_v4(),frozen,staged:BTreeMap::new(),active,uses:BTreeMap::new(),clock:0,fresh:true})
+        Ok(Self{scope,session:Uuid::new_v4(),frozen,staged:BTreeMap::new(),active,uses:BTreeMap::new(),clock:0,fresh:true})
     }
     pub fn get(&self,name:&str)->Option<&Entry>{self.staged.get(name).or_else(||self.frozen.get(name))}
     /// Host control-plane only: explicitly publish an exact reviewed executable
@@ -119,6 +165,21 @@ impl SessionCatalog {
     pub fn descriptors(&self,kind:CapabilityKind)->impl Iterator<Item=PublicEntry<'_>> {
         self.frozen.values().filter(move |e| e.kind==kind).map(Entry::public)
     }
+    pub(crate) fn composer_research_rows(&self,project:Uuid,task:Uuid)->Option<Vec<ComposerCapability>>{
+        if self.scope!=(CatalogScope::Research{workspace:project,task:Some(task)}){return None}
+        Some(self.frozen.values().filter_map(|e|{
+            let (kind,title)=match e.kind{
+                CapabilityKind::Mcp=>(ComposerCapabilityKind::Mcp,e.description.clone()),
+                CapabilityKind::Skill=>(ComposerCapabilityKind::Skill,e.name.rsplit('/').next()?.to_owned()),
+                CapabilityKind::Workflow=>(ComposerCapabilityKind::Workflow,e.name.rsplit('/').next()?.to_owned()),
+                CapabilityKind::Tool=>return None,
+            };
+            // Distinguish built-in and workspace documents without revealing
+            // file paths; opaque MCP transport selection IDs stay private.
+            let description=if e.kind==CapabilityKind::Mcp{if e.description.starts_with("MCP resource:"){"MCP resource".into()}else{"MCP tool".into()}}else{format!("{} · {}",if e.name.starts_with("builtin/"){"Built-in"}else{"Workspace"},e.description)};
+            composer_row(kind,&title,&description,self.active.contains(&e.name))
+        }).collect())
+    }
     /// Validate both the original fingerprint and current host eligibility in the
     /// callback. Do not touch the effective rights; dispatch always rechecks them.
     pub fn load(&mut self,name:&str,mut live:impl FnMut(&Entry)->bool)->Result<&Entry>{
@@ -144,14 +205,18 @@ impl SessionCatalog {
         let mut freq=self.uses.iter().filter(|(n,u)|u.calls>=MIN_CALLS && n.as_str()!=READER &&
             self.get(n).is_some_and(|e|matches!(e.kind,CapabilityKind::Tool|CapabilityKind::Mcp))).collect::<Vec<_>>();
         freq.sort_by(|(na,a),(nb,b)| b.calls.cmp(&a.calls).then_with(||b.last.cmp(&a.last)).then_with(||na.cmp(nb)));
-        PreloadReceipt{workspace:self.workspace,task:self.task,source:self.session,frequent:freq.into_iter().take(MAX_PRELOAD)
+        PreloadReceipt{scope:self.scope,source:self.session,recipe_source:None,frequent:freq.into_iter().take(MAX_PRELOAD)
             .filter_map(|(n,_)|self.get(n).map(|e|(n.clone(),e.revision.clone()))).collect()}
     }
     /// Call only after the compaction manager confirms a successful fresh
     /// session handoff, while assembling its first (not already sent) context.
+    /// Check the exact destination before expensive host-side source
+    /// witnesses; the mutating handoff repeats this check under its lock.
+    pub(crate) fn accepts_handoff(&self,receipt:&PreloadReceipt)->bool{
+        self.fresh&&receipt.source!=self.session&&receipt.scope==self.scope
+    }
     pub fn apply_handoff(&mut self,receipt:PreloadReceipt,mut live:impl FnMut(&Entry)->bool)->Result<Vec<String>> {
-        ensure!(self.fresh && receipt.source!=self.session && receipt.workspace==self.workspace &&
-            receipt.task==self.task,"wrong or already active compaction destination");
+        ensure!(self.accepts_handoff(&receipt),"wrong or already active compaction destination");
         self.fresh=false;
         let mut restored=vec![];
         for (name,revision) in receipt.frequent{
@@ -175,6 +240,25 @@ mod tests{
              e(CapabilityKind::Workflow,"builtin/workflows/verify",'e'),e(CapabilityKind::Tool,"other",if ready{'f'}else{'0'})]
     }
     #[test]
+    fn composer_rows_exact_scope_and_load_observation_not_grant(){
+        let workspace=Uuid::new_v4();let task=Uuid::new_v4();
+        let mut c=SessionCatalog::new(workspace,Some(task),mk(true),|_|true).unwrap();
+        assert!(c.composer_research_rows(workspace,Uuid::new_v4()).is_none());
+        assert!(c.composer_research_rows(Uuid::new_v4(),task).is_none());
+        let before=c.composer_research_rows(workspace,task).unwrap();
+        assert_eq!(before.len(),3);
+        assert!(before.iter().all(|r|!r.loaded));
+        assert!(before.iter().all(|r|!r.title.contains("mcp_search")&&!r.title.contains("workspace/")));
+        c.load("mcp_search",|_|true).unwrap();
+        let after=c.composer_research_rows(workspace,task).unwrap();
+        assert_eq!(after.iter().filter(|r|r.loaded).count(),1);
+        assert!(!c.is_active("mcp_search",|_|false)); // display is not authority
+        let helpers=composer_subagents(&[serde_json::json!({"candidate_id":"opaque","alias":"Executor 1","purpose":"Perform research","profile_id":"private"})]);
+        assert_eq!(helpers[0].title,"Executor 1");assert_eq!(helpers[0].description,"Perform research");
+        assert!(!helpers[0].loaded);
+        assert!(composer_subagents(&[serde_json::json!({"label":"Helper","description":"/home/owner/private"})]).is_empty());
+    }
+    #[test]
     fn defaults_and_real_success_control_preload_and_live_revocation(){
         let w=Uuid::new_v4();let t=Some(Uuid::new_v4());
         let mut a=SessionCatalog::new(w,t,mk(true),|_|true).unwrap();
@@ -196,6 +280,19 @@ mod tests{
         assert!(unrelated.apply_handoff(a.preload_receipt(),|_|true).is_err());
         let mut intact=SessionCatalog::new(w,t,mk(true),|_|true).unwrap();
         assert_eq!(intact.apply_handoff(a.preload_receipt(),|_|true).unwrap(),["other","find","mcp_search"]);
+    }
+    #[test]
+    fn independent_chat_and_research_capability_receipts_never_cross_scope(){
+        let same_uuid=Uuid::new_v4();let defs=vec![e(CapabilityKind::Tool,"find",'a')];
+        let mut chat=SessionCatalog::independent(same_uuid,defs.clone()).unwrap();
+        chat.load("find",|_|true).unwrap();
+        for _ in 0..2{assert!(chat.record_success("find",|_|true));}
+        let mut research=SessionCatalog::new(same_uuid,None,defs.clone(),|_|true).unwrap();
+        assert!(research.apply_handoff(chat.preload_receipt(),|_|true).is_err());
+        let mut other_chat=SessionCatalog::independent(Uuid::new_v4(),defs.clone()).unwrap();
+        assert!(other_chat.apply_handoff(chat.preload_receipt(),|_|true).is_err());
+        let mut same_chat=SessionCatalog::independent(same_uuid,defs).unwrap();
+        assert_eq!(same_chat.apply_handoff(chat.preload_receipt(),|_|true).unwrap(),["find"]);
     }
     #[test]
     fn public_catalog_has_only_names_descriptions_and_roles_never_host_details(){

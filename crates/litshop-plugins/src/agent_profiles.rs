@@ -270,8 +270,7 @@ impl AgentProfile {
     /// provider-specific workspace checks.
     pub fn is_agy(&self)->bool{
         self.managed_pin.as_ref().is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Antigravity)
-            || self.program.file_stem().and_then(|n|n.to_str()).is_some_and(|n|
-                n.eq_ignore_ascii_case("agy") || n.eq_ignore_ascii_case("antigravity"))
+            || crate::agent_catalog::is_antigravity_launcher_path(&self.program)
     }
 
     /// Allocate one stable identity for an explicitly created profile draft.
@@ -378,7 +377,9 @@ impl AgentProfile {
             "Proxy environment references conflict with module routing; remove them and configure Network settings");
         let network=litshop_network::resolve_device_route(&litshop_network::ProxyTarget::Agent(self.id.clone()))?;
         let auxiliary_hashes=review_auxiliary_inputs(self,&program)?;
-        Ok(AgentLaunchReview{profile:self.clone(),program,sha256,cwd,cwd_fingerprint,network,auxiliary_hashes})
+        let mut reviewed=AgentLaunchReview{profile:self.clone(),program,sha256,cwd,cwd_fingerprint,network,auxiliary_hashes,effective_transport:None};
+        reviewed.effective_transport=crate::transport_probe::freeze(&reviewed).ok();
+        Ok(reviewed)
     }
 }
 /// Exact immutable review snapshot, never serialized, granting nothing by itself.
@@ -391,9 +392,13 @@ pub struct AgentLaunchReview {
     cwd_fingerprint: Option<String>,
     network: litshop_network::ResolvedRoute,
     auxiliary_hashes: Vec<(PathBuf,String)>,
+    effective_transport:Option<crate::transport_probe::EffectiveToolTransport>,
 }
 impl AgentLaunchReview {
     pub fn profile(&self)->&AgentProfile{&self.profile}
+    pub fn effective_tool_transport(&self)->Result<crate::transport_probe::EffectiveToolTransport>{
+        self.effective_transport.context("Tool transport not yet observed for this exact profile. Test connection or explicitly select Native/XML.")
+    }
     pub fn program(&self)->&Path{&self.program}
     pub fn sha256(&self)->&str{&self.sha256}
     /// Direct Node entrypoint and/or explicitly configured CODEX_PATH are also
@@ -733,7 +738,7 @@ mod tests {
     #[test]
     fn antigravity_aliases_share_workspace_and_argument_identity() -> Result<()> {
         let td = tempfile::tempdir()?;
-        for alias in ["agy", "AgY.exe", "antigravity", "Antigravity.EXE"] {
+        for alias in ["agy", "AgY.exe", "antigravity", "Antigravity.EXE", "cli_windows_x64.exe", "CLI_WINDOWS_ARM64.EXE"] {
             let mut profile = AgentProfile::new("Antigravity".into(), td.path().join(alias))?;
             assert!(profile.is_agy());
             assert!(!profile.agy_launch());

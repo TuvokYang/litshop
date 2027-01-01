@@ -18,10 +18,10 @@ const server=createServer(async(req,res)=>{
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const base='http://127.0.0.1:'+server.address().port;
 let browser,ws,next=0,exited=false;const errors=[],requests=[];
-const source={kind:'task',id:'11111111-1111-4111-8111-111111111111',title:'证据整理',role:'researcher'};
-const target={kind:'task',id:'22222222-2222-4222-8222-222222222222',title:'实验验证',role:'verifier'};
+const source={kind:'task',id:'11111111-1111-4111-8111-111111111111',title:'证据整理',role:'researcher',location:'exact'};
+const target={kind:'task',id:'22222222-2222-4222-8222-222222222222',title:'实验验证',role:'verifier',location:'exact'};
 const scope={projectId:'33333333-3333-4333-8333-333333333333',generation:'3',viewRevision:34};
-const row={eventId:'44444444-4444-4444-8444-444444444444',sequence:'10',revision:'11',generation:'2',source,target,direction:'outgoing',kind:'verification',state:'api_admitted',summary:'已核对文献依据，交由验证器复现实验。',createdMs:1700000000000,updatedMs:1700000001000,attempts:1,referenceCount:1,artifactCount:1,todoCount:1};
+const row={eventId:'44444444-4444-4444-8444-444444444444',sequence:'10',revision:'11',generation:'3',source,target,direction:'outgoing',kind:'verification',state:'api_admitted',route:{outputPort:'verification_failed',inputSlot:'correction_input',graphRevision:'3',schemaKind:5,schemaVersion:1,sourceTurn:'8',protocol:'xml'},summary:'已核对文献依据，交由验证器复现实验。',createdMs:1700000000000,updatedMs:1700000001000,attempts:1,referenceCount:1,artifactCount:1,todoCount:1};
 const query=e=>({...scope,participant:{kind:e.kind,id:e.id}});
 const attempt='55555555-5555-4555-8555-555555555555';
 const snapshot=e=>({version:1,type:'research.snapshot',snapshot:{projectId:scope.projectId,taskId:e.id,revision:scope.viewRevision,taskTitle:e.title,role:e.role,status:e===source?'completed':'running',progress:{selection:'task',projectTitle:'实验研究',projectGeneration:'3',taskCounts:{done:1,total:2},todoCounts:{done:0,total:0},transcriptAvailable:false,...(e===source?{lastAttemptId:attempt,attempts:[{id:attempt,status:'completed',times:{}}]}:{})},todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]}});
@@ -47,7 +47,7 @@ try{
  await wait('document.querySelectorAll(".handoff-card.outgoing").length===1');
  const geo=await evaluate(`(()=>{const a=document.querySelector('.handoff-card').getBoundingClientRect(),c=document.querySelector('.composer-shell').getBoundingClientRect();return {card:a.width,composer:c.width,left:a.left-c.left,icons:[...document.querySelectorAll('.handoff-endpoint img')].map(i=>i.complete&&i.naturalWidth>0)}})()`);
  assert.equal(geo.composer,780);assert.ok(geo.card<=546&&geo.left>=0&&geo.icons.length===2&&geo.icons.every(Boolean),JSON.stringify(geo));
- assert.equal(await evaluate('document.body.innerText.includes("44444444")'),false);
+ assert.equal(await evaluate('document.body.innerText.includes("44444444")'),false);assert.ok(await evaluate('document.querySelector(".handoff-route-ports").innerText==="verification_failed → correction_input"'));
  assert.ok(await evaluate('document.querySelector(".handoff-card").innerText.includes("传出")&&document.querySelector(".handoff-card").innerText.includes("已受理")'));
  await evaluate('document.querySelector(".handoff-card").scrollIntoView({block:"center"})');await pause(80);
  assert.ok(await evaluate('(()=>{const c=document.querySelector(".handoff-card");return c.scrollHeight<=c.clientHeight+1&&c.querySelector(".handoff-summary").getBoundingClientRect().height>0})()'));
@@ -66,6 +66,12 @@ try{
  // Delayed previous-participant data may not displace the active target.
  await send(history(source,'outgoing'));assert.equal(await evaluate('document.querySelectorAll(".handoff-card.incoming").length'),1);
  await writeFile(path.join(evidence,'handoff-incoming.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
+ // Old attempt/epoch cannot jump to the latest task. Preserve the same
+ // incoming card but explicitly label original history; no current role icon.
+ const historical=history(target,'incoming');historical.history.rows[0].source={kind:'task',id:source.id,title:source.title,location:'historical'};
+ await send(historical);await wait('document.querySelector(".handoff-historical")!==null');assert.equal(await evaluate('document.querySelectorAll("button.handoff-endpoint").length'),0);
+ assert.equal(await evaluate('document.querySelectorAll(".handoff-endpoint img").length'),1);
+ await writeFile(path.join(evidence,'handoff-historical.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
  assert.deepEqual(errors,[]);assert.ok(requests.every(url=>url.startsWith(base+'/')));
  console.log('Actual shared WebView: same journal event outgoing/incoming, real role icons, exact detail/navigation intents, stale rejection, 780px geometry.');
 }finally{ws?.close();browser?.kill();await new Promise(r=>server.close(r));await pause(200);await rm(temporary,{recursive:true,force:true,maxRetries:3})}

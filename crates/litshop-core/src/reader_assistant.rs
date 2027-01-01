@@ -56,7 +56,7 @@ pub enum ReaderAssistantAnchor {
 }
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-pub enum ReaderAssistantKind {Translation,Conversation}
+pub enum ReaderAssistantKind {Translation,Conversation,Summary}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReaderAssistantKey {
@@ -186,6 +186,7 @@ impl ReaderAssistantKey{
                 "Invalid translation language tag");
         }
         ensure!(self.kind!=ReaderAssistantKind::Translation||self.target_language.is_some(),"Translation requires a language");
+        ensure!(self.kind!=ReaderAssistantKind::Summary||self.target_language.is_none(),"Selection summary cannot carry a translation language");
         Ok(())
     }
     pub fn validate_selection(&self,selected_text:&str)->Result<()>{
@@ -242,8 +243,8 @@ impl ReaderAssistantRecord {
             bytes=bytes.checked_add(message.text.len()).context("Reading-assistant size overflow")?;
         }
         ensure!(bytes<=MAX_TRANSCRIPT,"Reading-assistant transcript limit exceeded");
-        if self.key.kind==ReaderAssistantKind::Translation{
-            ensure!(self.messages.len()==1&&self.messages[0].role==ReaderAssistantRole::Assistant,"Translation requires exactly one completed result");
+        if self.key.kind!=ReaderAssistantKind::Conversation{
+            ensure!(self.messages.len()==1&&self.messages[0].role==ReaderAssistantRole::Assistant,"One-shot reading result requires exactly one completed response");
         }
         Ok(())
     }
@@ -254,6 +255,28 @@ impl ReaderAssistantRecord {
         next.messages.extend(messages);
         next.validate()?;
         *self=next;Ok(())
+    }
+    /// Whether one complete bounded question/response pair can still fit in
+    /// this exact archived conversation. The answer is not generated here:
+    /// each UTF-8 byte can require at most six JSON bytes, so a private dummy
+    /// containing U+0001 proves the actual document serializer's upper bound.
+    /// Max-width timestamps cover the pending turn's real timestamps. The
+    /// original record stays immutable and no document is written.
+    pub fn bounded_conversation_reply_fits(&self,question:&str,answer_bytes:usize)->Result<bool>{
+        self.validate()?;
+        ensure!(self.key.kind==ReaderAssistantKind::Conversation,"Only a conversation accepts a bounded reply");
+        check_text(question,MAX_MESSAGE)?;
+        ensure!((1..=MAX_MESSAGE).contains(&answer_bytes),"Invalid bounded reply size");
+        let Some(revision)=self.revision.checked_add(1)else{return Ok(false)};
+        let total=self.messages.iter().try_fold(0usize,|n,m|n.checked_add(m.text.len()).context("Reading-assistant size overflow"))?;
+        if self.messages.len()+2>MAX_MESSAGES||total.saturating_add(question.len()).saturating_add(answer_bytes)>MAX_TRANSCRIPT{return Ok(false);}
+        let mut candidate=self.clone();candidate.revision=revision;
+        candidate.messages.extend([
+            ReaderAssistantMessage{role:ReaderAssistantRole::User,text:question.to_owned(),created_at_ms:u64::MAX},
+            ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"\u{1}".repeat(answer_bytes),created_at_ms:u64::MAX},
+        ]);
+        candidate.validate()?;
+        Ok(record_document_bytes(&candidate)?.len()<=MAX_RECORD_BYTES)
     }
     pub fn descriptor(&self)->Result<ReaderAssistantDescriptor>{
         self.validate()?;
@@ -360,12 +383,15 @@ fn read_record(unit:&Path,note:&Note)->Result<ReaderAssistantRecord>{
     ensure!(record.revision==desc.revision,"Reading-assistant revision differs");
     Ok(record)
 }
+fn record_document_bytes(record:&ReaderAssistantRecord)->Result<Vec<u8>>{
+    let document=serde_json::json!({"format_version":1,"note_id":record.id,"revision":record.revision,
+        "title":PROJECTION,"blocks":[],"reader_assistant":record});
+    Ok(serde_json::to_vec(&document)?)
+}
 fn write_record(unit:&Path,record:&ReaderAssistantRecord,old:Option<&Note>,guard:&dyn Fn()->bool)->Result<Note>{
     ensure!(guard(),"Reading-assistant write revoked");
     let desc=record.descriptor()?;
-    let document=serde_json::json!({"format_version":1,"note_id":record.id,"revision":record.revision,
-        "title":PROJECTION,"blocks":[],"reader_assistant":record});
-    let bytes=serde_json::to_vec(&document)?;
+    let bytes=record_document_bytes(record)?;
     ensure!(bytes.len()<=MAX_RECORD_BYTES,"Reading-assistant document exceeds limit");
     let doc=store_bytes(unit,&format!("notes/{}-reader-{}.json",record.id,Uuid::new_v4()),&bytes)?;
     let projection=if let Some(old)=old{
@@ -397,7 +423,7 @@ fn list_records(manifest:&UnitManifest,source:&ReaderAssistantSource)->Result<Ve
 }
 fn find_cached(manifest:&UnitManifest,unit:&Path,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
     key.validate()?;
-    if key.kind!=ReaderAssistantKind::Translation||check_current_source(manifest,key).is_err(){return Ok(None)}
+    if key.kind==ReaderAssistantKind::Conversation||check_current_source(manifest,key).is_err(){return Ok(None)}
     let note=manifest.notes.iter().filter(|note|note.reader_assistant.as_ref().is_some_and(|d|d.key==*key))
         .max_by(|a,b| a.reader_assistant.as_ref().unwrap().updated_at_ms.cmp(&b.reader_assistant.as_ref().unwrap().updated_at_ms).then_with(||a.id.cmp(&b.id)));
     let Some(note)=note else{return Ok(None)};
@@ -420,8 +446,35 @@ impl LibraryReader {
         find_record(&m,&self.root().join("units").join(unit_id),record_id)
     }
     pub fn cached_reader_translation(&self,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
+        if key.kind!=ReaderAssistantKind::Translation{return Ok(None)}
         let m=self.load(&key.source.unit_id)?;
         find_cached(&m,&self.root().join("units").join(&key.source.unit_id),key)
+    }
+    pub fn cached_reader_summary(&self,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
+        if key.kind!=ReaderAssistantKind::Summary{return Ok(None)}
+        let m=self.load(&key.source.unit_id)?;
+        find_cached(&m,&self.root().join("units").join(&key.source.unit_id),key)
+    }
+    /// Exact read for an explicit owner continuation, never an automatic
+    /// history replay. Older retained versions remain viewable, but only the
+    /// current record/source and bounded actual bytes may leave the device.
+    pub fn load_current_reader_conversation(&self,source:&ReaderAssistantSource,id:&str,revision:u64)->Result<ReaderAssistantRecord>{
+        const MAX_SOURCE:u64=64*1024*1024;
+        let manifest=self.load(&source.unit_id)?;let unit=self.root().join("units").join(&source.unit_id);
+        let record=find_record(&manifest,&unit,id)?;
+        ensure!(record.revision==revision&&record.key.kind==ReaderAssistantKind::Conversation&&record.key.source==*source,"Reading conversation changed or is not continuable");
+        check_current_source(&manifest,&record.key)?;
+        let attachment=source_attachment(&manifest,source).context("Reading source changed")?;
+        let (relative,size)=if let Some(delta_id)=&source.delta_id{
+            let delta=manifest.deltas.iter().find(|d|d.id==*delta_id).context("Reading source delta missing")?;(delta.relative_path.as_str(),delta.size)
+        }else{(attachment.relative_path.as_str(),attachment.size)};
+        ensure!(size<=MAX_SOURCE,"Reading history source exceeds 64 MiB continuation proof budget");
+        let bytes=read_unit_bytes(&unit,relative,MAX_SOURCE)?;
+        ensure!(bytes.len() as u64==size&&hex::encode(Sha256::digest(&bytes))==source.sha256,"Reading source bytes changed");
+        drop(bytes);verify_rendered_source(&unit,&manifest,&record.key,Some(&record.selected_text))?;
+        let current=self.load(&source.unit_id)?;
+        ensure!(source_attachment(&current,source).is_some()&&current.notes.iter().find(|n|n.id==id)==manifest.notes.iter().find(|n|n.id==id),"Reading conversation changed during proof");
+        Ok(record)
     }
 }
 impl Library {
@@ -432,6 +485,11 @@ impl Library {
         let m=self.load(unit_id)?;find_record(&m,&self.unit_path(unit_id)?,record_id)
     }
     pub fn cached_reader_translation(&self,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
+        if key.kind!=ReaderAssistantKind::Translation{return Ok(None)}
+        let m=self.load(&key.source.unit_id)?;find_cached(&m,&self.unit_path(&key.source.unit_id)?,key)
+    }
+    pub fn cached_reader_summary(&self,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
+        if key.kind!=ReaderAssistantKind::Summary{return Ok(None)}
         let m=self.load(&key.source.unit_id)?;find_cached(&m,&self.unit_path(&key.source.unit_id)?,key)
     }
     /// The writer owns the exact unit revision and verifies the current source
@@ -539,6 +597,23 @@ mod tests{
     fn key(source:&ReaderAssistantSource,text:&str,kind:ReaderAssistantKind,model:&str)->Result<ReaderAssistantKey>{
         ReaderAssistantKey::new(source.clone(),ReaderAssistantAnchor::Markdown{start:0,end:text.len() as u64},text,
             Some("en-US".into()),digest(model),kind)
+    }
+    #[test]
+    fn bounded_reader_reply_reserves_actual_json_escape_and_raw_record_capacity()->Result<()>{
+        let td=tempfile::tempdir()?;let (mut lib,source,text)=fixture(td.path())?;
+        let key=ReaderAssistantKey::new(source.clone(),ReaderAssistantAnchor::Markdown{start:0,end:text.len() as u64},&text,None,digest("fixture model"),ReaderAssistantKind::Conversation)?;
+        // Legal non-NUL control characters take six JSON bytes each. A
+        // raw-message-only check would allow this impossible bounded reply.
+        let escaped="\u{1}".repeat(240*1024);
+        let record=ReaderAssistantRecord::new(key,text,vec![
+            msg(ReaderAssistantRole::User,"q",1),msg(ReaderAssistantRole::Assistant,&escaped,2),
+            msg(ReaderAssistantRole::User,"q",3),msg(ReaderAssistantRole::Assistant,&escaped,4)])?;
+        lib.save_reader_assistant(&record,None,&||true)?;
+        let bytes=record_document_bytes(&record)?;assert!(bytes.len()<MAX_RECORD_BYTES);
+        assert!(!record.bounded_conversation_reply_fits("q",MAX_MESSAGE)?);
+        assert!(record.bounded_conversation_reply_fits("q",16)?);
+        assert_eq!(lib.load_reader_assistant(&source.unit_id,&record.id)?,record);
+        Ok(())
     }
     #[test]
     fn translation_exact_cache_export_import_and_delete_history()->Result<()>{

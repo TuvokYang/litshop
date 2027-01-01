@@ -5,9 +5,11 @@ export type ParticipantKind='task'|'coordinator';
 export type HandoffKind='evidence'|'experiment_plan'|'result'|'verification'|'review_request'|'review_feedback'|'phase_report';
 export type HandoffState='queued'|'offered'|'retry_pending'|'exhausted'|'host_acknowledged'|'uncertain'|'api_claimed'|'api_admitted'|'api_uncertain';
 export interface HandoffParticipant {kind:ParticipantKind;id:string}
-export interface HandoffEndpoint extends HandoffParticipant {title?:string;role?:Role}
+export interface HandoffEndpoint extends HandoffParticipant {title?:string;role?:Role;location?:'exact'|'historical'|'unavailable'}
 export interface HandoffQuery {projectId:string;generation:string;viewRevision:number;participant:HandoffParticipant}
-export interface HandoffRow{eventId:string;sequence:string;generation:string;revision:string;source:HandoffEndpoint;target:HandoffEndpoint;direction:'incoming'|'outgoing';kind:HandoffKind;state:HandoffState;summary:string;createdMs:number;updatedMs:number;attempts:number;referenceCount:number;artifactCount:number;todoCount:number}
+export interface HandoffRoute {outputPort:string;inputSlot:string;graphRevision:string;schemaKind:1|2|3|4|5|6|7;schemaVersion:1;sourceTurn:string;protocol:'native'|'xml'}
+export interface HandoffOwnerReplacement {ownerReviewed:true;archivedSourceStatus:'completed'|'failed'|'cancelled'|'interrupted'}
+export interface HandoffRow{eventId:string;sequence:string;generation:string;revision:string;endpointWitness?:string;route?:HandoffRoute;ownerReplacement?:HandoffOwnerReplacement;source:HandoffEndpoint;target:HandoffEndpoint;direction:'incoming'|'outgoing';kind:HandoffKind;state:HandoffState;summary:string;createdMs:number;updatedMs:number;attempts:number;referenceCount:number;artifactCount:number;todoCount:number}
 export interface HandoffHistory extends HandoffQuery {rows:HandoffRow[];hasMore:boolean}
 export interface HandoffDetailQuery extends HandoffQuery {eventId:string}
 export interface HandoffNavigation extends HandoffDetailQuery {target:HandoffParticipant}
@@ -24,7 +26,7 @@ const text=(v:unknown,max:number,multiline=false):v is string=>typeof v==='strin
 const kind=(v:unknown):v is ParticipantKind=>v==='task'||v==='coordinator';
 const role=(v:unknown):v is Role=>typeof v==='string'&&['coordinator','executor','verifier','writer','reviewer','researcher'].includes(v);
 const participant=(v:unknown):v is HandoffParticipant=>rec(v)&&keys(v,['kind','id'])&&kind(v.kind)&&uuid(v.id);
-const endpoint=(v:unknown):v is HandoffEndpoint=>rec(v)&&keys(v,['kind','id'],['title','role'])&&kind(v.kind)&&uuid(v.id)&&(v.title===undefined||text(v.title,128))&&(v.role===undefined||role(v.role))&&(v.kind!=='coordinator'||v.role===undefined||v.role==='coordinator')&&(v.kind!=='task'||v.role!=='coordinator');
+const endpoint=(v:unknown):v is HandoffEndpoint=>rec(v)&&keys(v,['kind','id'],['title','role','location'])&&kind(v.kind)&&uuid(v.id)&&(v.title===undefined||text(v.title,128))&&(v.role===undefined||role(v.role))&&(v.kind!=='coordinator'||v.role===undefined||v.role==='coordinator')&&(v.kind!=='task'||v.role!=='coordinator')&&(v.location===undefined||['exact','historical','unavailable'].includes(String(v.location)))&&(!(v.kind==='task'&&(v.location==='historical'||v.location==='unavailable'))||v.role===undefined);
 const same=(a:HandoffParticipant,b:HandoffParticipant)=>a.kind===b.kind&&a.id===b.id;
 const queryKeys=['projectId','generation','viewRevision','participant'];
 function query(v:Record<string,unknown>):HandoffQuery|undefined{
@@ -42,11 +44,13 @@ export function decodeHandoffNavigation(v:unknown):HandoffNavigation|undefined{
 export function counterpart(row:HandoffRow){return row.direction==='incoming'?row.source:row.target}
 export function matchHandoffNavigation(history:HandoffHistory,v:unknown):HandoffNavigation|undefined{
  const n=decodeHandoffNavigation(v);if(!n||!sameHandoffQuery(n,history))return;
- const row=history.rows.find(r=>r.eventId===n.eventId);if(row&&same(counterpart(row),n.target)&&counterpart(row).title)return n;
+ const row=history.rows.find(r=>r.eventId===n.eventId);if(row&&same(counterpart(row),n.target)&&counterpart(row).title&&counterpart(row).location==='exact')return n;
 }
 export function matchHandoffDetail(history:HandoffHistory,v:unknown):HandoffDetailQuery|undefined{
  const q=decodeHandoffDetailQuery(v);if(q&&sameHandoffQuery(q,history)&&history.rows.some(r=>r.eventId===q.eventId))return q;
 }
+const port=(v:unknown):v is string=>typeof v==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(v);
+export function decodeHandoffRoute(v:unknown):HandoffRoute|undefined{if(!rec(v)||!keys(v,['outputPort','inputSlot','graphRevision','schemaKind','schemaVersion','sourceTurn','protocol'])||!port(v.outputPort)||!port(v.inputSlot)||!uint(v.graphRevision)||!number(v.schemaKind,7)||v.schemaKind===0||v.schemaVersion!==1||!uint(v.sourceTurn)||(v.protocol!=='native'&&v.protocol!=='xml'))return;return v as unknown as HandoffRoute}
 const handoffKinds=['evidence','experiment_plan','result','verification','review_request','review_feedback','phase_report'] as const;
 const handoffStates=['queued','offered','retry_pending','exhausted','host_acknowledged','uncertain','api_claimed','api_admitted','api_uncertain'] as const;
 export function decodeHandoffHistory(v:unknown):HandoffHistory|undefined{
@@ -54,7 +58,9 @@ export function decodeHandoffHistory(v:unknown):HandoffHistory|undefined{
  if(!rec(v)||!keys(v,[...queryKeys,'rows','hasMore'])||!Array.isArray(v.rows)||v.rows.length>256||typeof v.hasMore!=='boolean')return;
  const q=query(v);if(!q)return;const rows:HandoffRow[]=[];let previous=0n;const seen=new Set<string>();
  for(const r of v.rows){
-  if(!rec(r)||!keys(r,['eventId','sequence','generation','revision','source','target','direction','kind','state','summary','createdMs','updatedMs','attempts','referenceCount','artifactCount','todoCount'])||!uuid(r.eventId)||seen.has(r.eventId)||!uint(r.sequence)||BigInt(r.sequence)<=previous||BigInt(r.sequence)>BigInt(q.viewRevision)||!uint(r.generation)||BigInt(r.generation)>BigInt(q.generation)||!uint(r.revision)||BigInt(r.revision)<BigInt(r.sequence)||BigInt(r.revision)>BigInt(q.viewRevision)||!endpoint(r.source)||!endpoint(r.target)||r.source.id===r.target.id||r.source.id===q.projectId||r.target.id===q.projectId||r.direction!=='incoming'&&r.direction!=='outgoing'||!same(r.direction==='incoming'?r.target:r.source,q.participant)||!handoffKinds.includes(r.kind as HandoffKind)||!handoffStates.includes(r.state as HandoffState)||!text(r.summary,128)||!number(r.createdMs,8.64e15)||r.createdMs===0||!number(r.updatedMs,8.64e15)||r.updatedMs<r.createdMs||!number(r.attempts,3)||!number(r.referenceCount,16)||!number(r.artifactCount,16)||!number(r.todoCount,32))return;
+  if(!rec(r)||!keys(r,['eventId','sequence','generation','revision','source','target','direction','kind','state','summary','createdMs','updatedMs','attempts','referenceCount','artifactCount','todoCount'],['endpointWitness','route','ownerReplacement'])||r.route!==undefined&&!decodeHandoffRoute(r.route)||r.endpointWitness!==undefined&&(typeof r.endpointWitness!=='string'||!/^[a-f0-9]{64}$/.test(r.endpointWitness))||!uuid(r.eventId)||seen.has(r.eventId)||!uint(r.sequence)||BigInt(r.sequence)<=previous||BigInt(r.sequence)>BigInt(q.viewRevision)||!uint(r.generation)||BigInt(r.generation)>BigInt(q.generation)||!uint(r.revision)||BigInt(r.revision)<BigInt(r.sequence)||BigInt(r.revision)>BigInt(q.viewRevision)||!endpoint(r.source)||!endpoint(r.target)||(r.source.location==='exact'||r.target.location==='exact')&&r.generation!==q.generation||r.source.id===r.target.id||r.source.id===q.projectId||r.target.id===q.projectId||r.direction!=='incoming'&&r.direction!=='outgoing'||!same(r.direction==='incoming'?r.target:r.source,q.participant)||!handoffKinds.includes(r.kind as HandoffKind)||!handoffStates.includes(r.state as HandoffState)||!text(r.summary,128)||!number(r.createdMs,8.64e15)||r.createdMs===0||!number(r.updatedMs,8.64e15)||r.updatedMs<r.createdMs||!number(r.attempts,3)||!number(r.referenceCount,16)||!number(r.artifactCount,16)||!number(r.todoCount,32))return;
+  if(r.ownerReplacement!==undefined&&(!rec(r.ownerReplacement)||!keys(r.ownerReplacement,['ownerReviewed','archivedSourceStatus'])||r.ownerReplacement.ownerReviewed!==true||!['completed','failed','cancelled','interrupted'].includes(String(r.ownerReplacement.archivedSourceStatus))||r.kind!=='phase_report'||r.source.kind!=='task'||r.target.kind!=='task'||r.route!==undefined))return;
+  if(r.route!==undefined){const route=decodeHandoffRoute(r.route)!;const expected=({1:'experiment_plan',2:'result',3:'verification',4:'evidence',5:'verification',6:'verification',7:'verification'} as const)[route.schemaKind];if(r.kind!==expected||r.source.kind!=='task'||r.target.kind!=='task')return}
   previous=BigInt(r.sequence);seen.add(r.eventId);rows.push(r as unknown as HandoffRow);
  }
  return {...q,rows,hasMore:v.hasMore};

@@ -434,3 +434,77 @@ mod tests{
         Ok(())
     }
 }
+
+/// Scheduler-derived original attempt timing and generation fence. A
+/// portable source can have a verified partial transcript if interrupted;
+/// never invent a terminal receipt to make it look complete.
+pub(crate) struct ManualEpochFence{
+    pub source:crate::agent_chat_catalog::ManualTaskSource,
+    pub started_ms:u64,pub ended_ms:u64,pub role_generation:Option<u64>,
+}
+/// Validate every actual transcript row for a retained original epoch. No
+/// inference from task UUID and no acceptance of a foreign epoch/attempt.
+pub(crate) fn verify_manual_source_epochs(id:&str,path:&Path,fences:&[ManualEpochFence],guard:&dyn Fn()->bool)->Result<()>{
+    let mut pending=std::collections::BTreeMap::<String,Vec<&ManualEpochFence>>::new();
+    for fence in fences{
+        let epoch=fence.source.source_epoch.as_ref().context("Original manual epoch missing")?;
+        pending.entry(epoch.clone()).or_default().push(fence);
+    }
+    if pending.is_empty(){return Ok(())}
+    size_guard(path)?;
+    let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    db.pragma_update(None,"trusted_schema","OFF")?;
+    ensure!(db.query_row("SELECT id FROM owner",[],|r|r.get::<_,String>(0))?==id,"Foreign physical history");
+    let mut q=db.prepare("SELECT body FROM turn WHERE epoch=?1 ORDER BY number")?;
+    for (epoch,rows) in pending{
+        ensure!(guard(),"Manual source archive verification cancelled");
+        let mut query=q.query([&epoch])?;
+        let mut count=0usize;
+        while let Some(row)=query.next()?{
+            ensure!(guard(),"Manual source archive verification cancelled");
+            let raw=row.get_ref(0)?.as_blob()?;
+            ensure!(raw.len()<=16*1024*1024,"Source turn archive exceeds bound");
+            let turn:Turn=serde_json::from_slice(raw)?;
+            ensure!(rows.iter().all(|f|{let s=&f.source;
+                turn.start.session_epoch==epoch&&Some(turn.start.local_id.as_str())==s.attempt_id.as_deref()
+                &&turn.start.scope.project_id.as_deref()==Some(s.project_id.as_str())
+                &&turn.start.scope.task_id.as_deref()==Some(s.task_id.as_str())
+                &&turn.start.scope.task_attempt_id.as_deref()==s.attempt_id.as_deref()
+                &&turn.start.scope.project_revision.is_some_and(|g|g<=s.project_generation&&f.role_generation.is_none_or(|expected|g==expected))
+                &&turn.start.started_at_unix_ms>=f.started_ms&&turn.start.started_at_unix_ms<=f.ended_ms
+                &&turn.terminal.as_ref().is_none_or(|t|t.ended_at_unix_ms<=f.ended_ms)
+            }),"Original manual epoch has foreign or out-of-window transcript");
+            count+=1;
+        }
+        ensure!(count>0,"Original manual source transcript epoch unavailable in archive");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn portable_manual_source_epoch_rejects_wrong_attempt_and_keeps_partial()->Result<()>{
+    use crate::{agent_chat_catalog::ManualTaskSource,study_scheduler::TaskStatus};
+    use uuid::Uuid;use litshop_plugins::turn_transcript::TranscriptScope;
+    let temp=tempfile::tempdir()?;let origin=temp.path().join("origin");fs::create_dir(&origin)?;
+    let project=Uuid::new_v4().to_string();let task=Uuid::new_v4().to_string();
+    let attempt=Uuid::new_v4().to_string();let epoch=Uuid::new_v4().to_string();
+    let p=ChatProject{id:project.clone(),root:temp.path().join("source"),generation:4};
+    let source=TurnTranscriptStore::open(&origin)?;
+    let start=TranscriptStart{local_id:attempt.clone(),session_epoch:epoch.clone(),turn:1,
+        scope:TranscriptScope{project_id:Some(project.clone()),project_revision:Some(2),task_id:Some(task.clone()),task_attempt_id:Some(attempt.clone())},
+        started_at_unix_ms:120,user_text:"Partial original task".into()};
+    source.restore_archived_record(&project,&TranscriptRecord{start,terminal:None},true)?;
+    let path=temp.path().join("history.sqlite3");export_from(&p,&origin,&path,&||true)?;
+    let mut fence=ManualEpochFence{source:ManualTaskSource{project_id:project.clone(),project_generation:3,task_id:task,
+        task_revision:7,status:TaskStatus::Interrupted,attempt_id:Some(attempt),attempt_claim_revision:Some(3),source_epoch:Some(epoch)},
+        started_ms:100,ended_ms:150,role_generation:Some(2)};
+    verify_manual_source_epochs(&project,&path,std::slice::from_ref(&fence),&||true)?;
+    fence.ended_ms=119;
+    assert!(verify_manual_source_epochs(&project,&path,std::slice::from_ref(&fence),&||true).is_err());
+    fence.ended_ms=150;fence.role_generation=Some(1);
+    assert!(verify_manual_source_epochs(&project,&path,std::slice::from_ref(&fence),&||true).is_err());
+    fence.role_generation=Some(2);fence.source.attempt_id=Some(Uuid::new_v4().to_string());
+    assert!(verify_manual_source_epochs(&project,&path,&[fence],&||true).is_err());
+    Ok(())
+}

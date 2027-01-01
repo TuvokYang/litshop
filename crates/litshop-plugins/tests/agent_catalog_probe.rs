@@ -80,6 +80,33 @@ fn manually_selected_gemini_desktop_cli_uses_actual_reviewed_acp_handshake()->Re
 }
 
 #[test]
+fn manually_selected_antigravity_release_alias_requires_actual_reviewed_acp_handshake()->Result<()>{
+    let leaf=match (std::env::consts::OS,std::env::consts::ARCH){
+        ("windows","x86_64")=>"cli_windows_x64.exe",
+        ("windows","aarch64")=>"cli_windows_arm64.exe",
+        ("linux"|"macos","x86_64"|"aarch64")=>"antigravity",
+        _=>return Ok(()),
+    };
+    let td=tempfile::tempdir()?;let managed=td.path().join("managed");
+    let app=td.path().join("Google/Gemini/app-1.29.3");
+    let bin=app.join("resources/bin");fs::create_dir_all(&bin)?;
+    let selected=bin.join(leaf);
+    fs::copy(PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-fixture")),&selected)?;
+    let c=discover_selected_agent(AgentKind::Antigravity,&app,&managed)?;
+    assert_eq!(c.program,selected.canonicalize()?);assert_eq!(c.args,["acp"]);
+    assert_eq!(discover_selected_agent(AgentKind::Antigravity,&selected,&managed)?.program,c.program);
+    assert!(c.profile()?.is_agy());
+    let review=c.review()?;
+    assert!(probe_reviewed(&review,false).is_err());
+    let probe=probe_reviewed(&review,true)?;
+    assert_eq!(probe.status,AgentStatus::Ready);assert_eq!(probe.protocol_version,Some(1));
+    assert_eq!(probe.version.as_deref(),Some("0.99.1"));
+    fs::write(&selected,b"changed after review")?;
+    assert!(probe_reviewed(&review,true).is_err());
+    Ok(())
+}
+
+#[test]
 fn managed_dependency_and_receipt_tampering_refuses_launch()->Result<()>{
     use serde_json::json;
     use sha2::{Digest,Sha256};

@@ -6,6 +6,7 @@ use serde_json::Value;
 
 const FIELDS: &[(&str,&str)] = &[
     ("operation","agent.review-operation"),
+    ("effective_tool_transport","agent.settings.transport"),
     ("xml_session_delivery","research.delivery.label"),
     ("tool","research.card.tool"),
     ("id","research.card.call-id"),
@@ -89,7 +90,7 @@ pub(super) fn path_review_text(value:&str)->String{
 }
 fn readable_field(key:&str,value:&Value)->Option<String>{
     match key{
-        "xml_session_delivery"=>value.as_str().map(approval_visible),
+        "xml_session_delivery"|"effective_tool_transport"=>value.as_str().map(approval_visible),
         "program"|"cwd"|"managed_workspace"=>readable_path(value.as_str()?),
         "auxiliary_hashes"=>{
             let paths=value.as_array()?;

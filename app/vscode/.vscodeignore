@@ -14,3 +14,9 @@ dist/agent_settings_peer.js
 
 dist/native_independent_agent.test.js
 dist/native_independent_peer.js
+
+# Do not distribute local test executables or peer fixtures after npm test.
+dist/*.test.js
+dist/*_peer.js
+dist/quick_assistant_history.test.js
+dist/quick_assistant_history_actual*.cjs

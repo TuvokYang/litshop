@@ -1,3 +1,4 @@
+import type {OwnerRuleLayer} from '../../../ui/webview/src/agent-settings-contract';
 import * as vscode from 'vscode';
 import {randomBytes} from 'node:crypto';
 import {canonicalAgentSettingsLaunch,NativeAgentSettingsClient} from './agent_settings_native';
@@ -12,10 +13,10 @@ export class NativeAgentSettingsPanel implements vscode.Disposable{
   private current?:{panel:vscode.WebviewPanel;client:NativeAgentSettingsClient;bridge:NativeAgentSettingsBridge;subscriptions:vscode.Disposable[]};
   private opening?:AbortController;
   private disposed=false;
-  constructor(private readonly extensionUri:vscode.Uri){}
+  constructor(private readonly extensionUri:vscode.Uri,private readonly readScopedRules?:(configRoot:string)=>Promise<OwnerRuleLayer[]>){}
   async open(scope:Scope|undefined){
     if(this.disposed||this.opening)return;
-    if(this.current&&!this.current.client.isClosed){this.current.panel.reveal();return;}
+    if(this.current&&!this.current.client.isClosed){this.current.panel.reveal();void this.current.bridge.refreshScopedRules();return;}
     if(this.current)this.close();
     if(!scope)throw new RpcProblem('Connect to Litshop first');
     if(!vscode.workspace.isTrusted||vscode.env.remoteName)throw new RpcProblem('Owner settings require trusted local VS Code');
@@ -47,7 +48,7 @@ export class NativeAgentSettingsPanel implements vscode.Disposable{
       const bridge=new NativeAgentSettingsBridge(client,locale,message=>{void view.webview.postMessage(message)},kind=>{
         const msg=kind==='committed-refresh-failed'?label('角色已更新，刷新失败。','Role updated; refresh unavailable.'):kind==='unavailable'?label('配置不可用。','Settings unavailable.'):label('角色变更结果未确认，请重新查看配置。','Role change outcome unconfirmed; reopen settings.');
         void vscode.window.showWarningMessage(msg);
-      });
+      },this.readScopedRules?()=>this.readScopedRules!(reviewed.configRoot):undefined);
       const subscriptions=[
         view.webview.onDidReceiveMessage(raw=>{if(this.current?.bridge===bridge)void bridge.receive(raw)}),
         view.onDidDispose(()=>{if(this.current?.panel===view)this.close()}),
@@ -65,6 +66,7 @@ export class NativeAgentSettingsPanel implements vscode.Disposable{
       if(!cancel.signal.aborted)throw error;
     }finally{if(this.opening===cancel)this.opening=undefined;}
   }
+  invalidateScopedRules(){this.current?.bridge.invalidateScopedRules()}
   close(){
     this.opening?.abort();this.opening=undefined;
     const current=this.current;this.current=undefined;if(!current)return;

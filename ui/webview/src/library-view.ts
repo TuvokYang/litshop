@@ -1,4 +1,5 @@
-import {decodeLibraryHostMessage,metadataRows,writableFields,displayItemType,type LibrarySnapshot,type LibraryHost,type LibraryCommand,type MetadataField,type Locale,type LibraryItemDetail} from './library-contracts.js';
+import {verificationLabels} from './research-evidence-presentation.js';
+import {decodeLibraryHostMessage,metadataRows,writableFields,displayItemType,researchResultRows,type LibrarySnapshot,type LibraryHost,type LibraryCommand,type MetadataField,type Locale,type LibraryItemDetail} from './library-contracts.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const btn=(label:string,cls:string,action?:()=>void)=>{const b=el('button',cls,label);b.type='button';if(action)b.onclick=action;return b};
 const labels:Record<Locale,Record<MetadataField,string>&{info:string;add:string;edit:string;attachments:string;notes:string;annotations:string;search:string;more:string}>={
@@ -36,9 +37,11 @@ export class LibraryView {
     const selected=item.id===s.selectedItemId;
     const row=s.canSelect?btn('','lit-row',()=>this.intent(s,{kind:'select_item',itemId:item.id,expectedRevision:item.revision})):el('div','lit-row');
     if(selected)row.classList.add('selected');row.setAttribute('role','option');row.setAttribute('aria-selected',String(selected));
-    const title=el('span','row-title');const compound=this.glyph('lit-unit');compound.classList.add('compound');title.append(compound,el('span','library-title',item.title));row.title=item.title;row.append(title);rows.append(row);
+    const title=el('span','row-title');const compound=this.glyph(s.resultListing?'research':'lit-unit');compound.classList.add('compound');title.append(compound,el('span','library-title',item.title));row.title=item.title;row.append(title);rows.append(row);
   }
-  pane.append(rows);if(s.hasMore)pane.append(btn(l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
+  pane.append(rows);
+  if(s.resultListing&&!s.items.length)pane.append(el('span','library-empty',s.locale==='en-US'?(s.hasMore?'No verified results on this page. Continue to the next page.':'No verified results on this page.'):(s.hasMore?'本页无已核验成果，可继续下一页。':'本页无已核验成果。')));
+  if(s.hasMore)pane.append(btn(s.resultListing?(s.locale==='en-US'?'Next page':'下一页'):l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
  }
  private counts(s:LibrarySnapshot,d:LibraryItemDetail){
   const l=labels[s.locale],box=el('div','library-counts');
@@ -66,7 +69,14 @@ export class LibraryView {
    dl.append(el('dt','',l[field]));const dd=el('dd','library-field');const text=el('span','library-value',Array.isArray(value)?value.join('\n'):field==='itemType'?displayItemType(value,s.locale):value);dd.append(text);
    if(capabilities.some(c=>c.field===field&&c.action==='edit'))dd.append(this.icon('compose',l.edit+' '+l[field],()=>this.review(s,field,'edit')));dl.append(dd);
   }
-  inspector.append(dl);const counts=this.counts(s,d);if(counts)inspector.append(counts);return inspector;
+  inspector.append(dl);
+  if(d.verification){const v=d.verification,labels=verificationLabels(v,s.locale),en=s.locale==='en-US';const details=el('details','library-verification');const head=el('summary','',labels.bibliography);head.title=labels.original;details.append(head);
+   details.append(el('div','library-verification-line',labels.original),el('div','library-verification-line muted',(en?'Official receipts ':'官方依据 ')+v.officialReceipts+' / '+(en?'HTML originals ':'HTML 原件 ')+v.htmlOriginals));
+   if(v.updatedMs!==undefined)details.append(el('div','library-verification-line muted',(en?'Recorded ':'记录时间 ')+new Date(v.updatedMs).toLocaleString()));
+   inspector.append(details);}
+  if(d.researchResult){const section=el('section','library-verification library-result-summary');section.append(el('div','',s.locale==='zh-CN'?'封存成果（归档记录）':'Sealed result (at publication)'));
+   const facts=el('dl');for(const row of researchResultRows(d.researchResult,s.locale)){facts.append(el('dt','',row.label),el('dd','library-value',row.value))}section.append(facts);inspector.append(section);}
+  const counts=this.counts(s,d);if(counts)inspector.append(counts);return inspector;
  }
  private render(){
   const s=this.state;if(!s)return;

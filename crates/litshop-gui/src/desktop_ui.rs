@@ -9,6 +9,54 @@ use gpui_component::{
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
 use std::collections::BTreeMap;
+#[path="library_section_layout.rs"]
+pub(super) mod library_section_layout;
+use library_section_layout as sections;
+
+/// The visible pane is already measured by library_split. GPUI may measure
+/// percentage-only children at min-content inside a nested scroll/flex
+/// subtree; bind the actual cross-axis width for both layout and text shaping.
+pub(super) fn measured_width<T:Styled>(element:T,width:f32)->T{
+    let width=if width.is_finite(){width.max(0.)}else{0.};
+    element.w(px(width)).min_w(px(width)).max_w(px(width))
+}
+pub(super) fn inner_width(width:f32,horizontal_inset:f32)->f32{
+    (width-horizontal_inset).max(1.)
+}
+#[derive(Clone,Copy)]
+pub(super) struct MeasuredInputRow{pub field:f32,pub control:f32,pub gap:f32}
+pub(super) fn measured_input_row(width:f32,controls:usize)->MeasuredInputRow{
+    let width=width.max(1.);
+    if controls==0{return MeasuredInputRow{field:width,control:0.,gap:0.};}
+    let n=controls as f32;
+    let gap=4f32.min(((width-1.)/(n+1.)).max(0.));
+    let reserve=(width*0.35).clamp(1.,48.);
+    let control=((width-reserve-gap*n)/n).clamp(0.,ds::CONTROL_HEIGHT);
+    let field=(width-(control+gap)*n).max(1.);
+    MeasuredInputRow{field,control,gap}
+}
+#[cfg(test)]
+mod measured_sidebar_width_tests{
+    use super::*;
+    #[test]
+    fn input_controls_fit_measured_narrow_and_wide_sidebar(){
+        for width in [1.,40.,80.,104.,128.,160.,200.,280.,480.]{
+            for controls in 0..4{
+                let row=measured_input_row(width,controls);
+                assert!(row.field>=1.&&row.control>=0.&&row.control<=ds::CONTROL_HEIGHT&&row.gap<=4.);
+                assert!((row.field+(row.control+row.gap)*controls as f32)<=width+0.001);
+                if controls==0{assert_eq!(row.field,width);}
+            }
+        }
+        assert_eq!(measured_input_row(272.,1).field,240.);
+        assert_eq!(measured_input_row(151.,1).field,119.);
+    }
+}
+
+struct SectionDrag{
+    root:std::path::PathBuf,epoch:Arc<()>,compact:bool,open:[bool;3],
+    layout:sections::Layout,edge:usize,initial_y:f32,top:f32,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Inspector {
@@ -19,6 +67,24 @@ pub enum Inspector {
     Annotations,
     Tags,
     Related,
+}
+fn inspector_tool_visible(current:Inspector,visible:bool,history_active:bool,requested:Inspector)->bool{
+    !visible||history_active||current!=requested
+}
+#[cfg(test)]
+mod inspector_tool_tests{
+    use super::*;
+    #[test]
+    fn same_active_tool_collapses_different_tool_replaces_and_hidden_reopens(){
+        let tools=[Inspector::Info,Inspector::Abstract,Inspector::Attachments,Inspector::Notes,Inspector::Annotations,Inspector::Tags,Inspector::Related];
+        for current in tools{
+            for requested in tools{
+                assert_eq!(inspector_tool_visible(current,true,false,requested),current!=requested);
+                assert!(inspector_tool_visible(current,false,false,requested));
+                assert!(inspector_tool_visible(current,true,true,requested));
+            }
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ServiceTab {
@@ -51,7 +117,7 @@ pub(super) const SETTINGS_PAGES: &[(ServiceTab,&str)] = &[
 
 fn native_menu_sections(can_reopen:bool)->[(&'static str,Vec<(&'static str,u8)>);5]{
     let text=crate::i18n::text;
-    let mut file=vec![(text("text.new-literature-item"),0u8),(text("text.import-literature-package"),1),(text("text.import-from-zotero"),3),(text("text.export-literature-package"),2),("",255),(text("open-library"),20)];
+    let mut file=vec![(text("text.new-literature-item"),0u8),(text("text.import-literature-package"),1),(text("text.import-from-zotero"),3),(text("text.export-literature-package"),2),("",255),(text("open-library"),20),("",255),(text("reader.text.open"),28)];
     if can_reopen{file.push((text("reopen-library"),27));}
     [
         (text("text.file"),file),
@@ -230,7 +296,10 @@ pub struct DesktopState {
     pub reader_sidebar: bool,
     pub inspector_visible: bool,
     pub(super) panel_widths: crate::library_split::Widths,
-    pub(super) split_pointer_x: f32,
+    pub(super) reader_library_width: f32,
+    pub(super) split_drag: Option<crate::library_split_ui::SplitDrag>,
+    library_sections:sections::SectionState,
+    library_section_drag:Option<SectionDrag>,
     pub inspector: Inspector,
     pub quick_note: bool,
     pub(crate) evidence_receipt_open: Option<crate::evidence_receipt_model::ReceiptKey>,
@@ -263,10 +332,13 @@ impl Default for DesktopState {
             filter_open: false,
             extra_columns: false,
             show_diagnostics: false,
-            reader_sidebar: false,
+            reader_sidebar: true,
             inspector_visible: true,
             panel_widths: crate::library_split::Widths {left:ds::LEFT_WIDTH, right:ds::INSPECTOR_WIDTH},
-            split_pointer_x: 0.,
+            reader_library_width: 280.,
+            split_drag: None,
+            library_sections:sections::SectionState::default(),
+            library_section_drag:None,
             inspector: Inspector::Info,
             quick_note: false,
             evidence_receipt_open: None,
@@ -546,6 +618,63 @@ fn small_badge(icon: &'static str, text: impl Into<SharedString>) -> Div {
 }
 
 impl Workbench {
+    /// Every inspector control uses the actual visible view, never a
+    /// retained but hidden PDF. Only a genuine owner hide retires pending
+    /// history work; the requested width/selection remain available to reopen.
+    pub(super) fn set_inspector_visibility(&mut self,visible:bool){
+        if visible&&self.reader_inspector_scope().is_some(){self.reader_inspector.ensure_section_open();}
+        if !visible{self.reader_inspector.cancel_press();}
+        if self.comparison_open(){
+            self.desktop.inspector_visible=visible;return;
+        }
+        if self.pdf_reader_in_center(){
+            let Some(r)=self.reader.as_mut()else{return;};
+            if r.right_open!=visible{
+                r.right_open=visible;r.fit_pending=r.auto_fit;
+                self.reader_assistant.sidebar_visibility_changed(visible);
+            }
+            return;
+        }
+        if self.desktop.inspector_visible!=visible{
+            self.desktop.inspector_visible=visible;
+            self.reader_assistant.sidebar_visibility_changed(visible);
+        }
+    }
+    pub(super) fn toggle_inspector_visibility(&mut self){
+        let visible=if self.pdf_reader_in_center(){self.reader.as_ref().is_some_and(|r|r.right_open)}else{self.desktop.inspector_visible};
+        self.set_inspector_visibility(!visible);
+    }
+    fn toggle_inspector_tool(&mut self,requested:Inspector){
+        let history_active=!self.comparison_open()&&self.reader_assistant.history_visible&&self.reader_assistant_current_source().is_some();
+        let next=inspector_tool_visible(self.desktop.inspector,self.library_pane_visibility().right,history_active,requested);
+        self.desktop.inspector=requested;
+        // An explicit ordinary-tool selection supersedes an outstanding
+        // auto-open history witness. Comparison never mutates its retained reader.
+        if !self.comparison_open()&&next{self.reader_assistant.hide_history();}
+        self.set_inspector_visibility(next);
+    }
+    /// Native local picker projection only: bounded already-loaded rows and
+    /// exact selected manifest; no full-library scan or provider query.
+    pub(super) fn quick_literature_choices(&self,query:&str)->Vec<crate::quick_assistant_ui::QuickLiteratureChoice>{
+        use crate::quick_assistant_ui::QuickLiteratureChoice;
+        if self.library.is_none()||self.trash.open||self.profiles.superseded_target().is_some(){return vec![];}
+        let needle=query.chars().take(128).collect::<String>().to_lowercase();
+        let mut choices=Vec::new();let mut seen=BTreeSet::new();
+        let mut push=|id:&str,revision:u64,title:&str|{
+            if choices.len()<32&&revision>0&&!title.is_empty()&&title.to_lowercase().contains(&needle)&&seen.insert(id.to_owned()){
+                choices.push(QuickLiteratureChoice{unit:id.to_owned(),revision,title:display_untrusted(title,220)});
+            }
+        };
+        if let Some(item)=self.item.as_ref().filter(|m|!m.deleted&&self.selected.as_deref()==Some(m.id.as_str())){
+            push(&item.id,item.revision,&item.title);
+        }
+        if let Some(hits)=self.search_hits.as_ref(){
+            for hit in hits.iter().take(512){push(&hit.item_id,hit.revision,&hit.title);}
+        }else{
+            for (id,title) in self.rows.iter().take(512){if let Some(rev)=self.desktop.revisions.get(id){push(id,*rev,title);}}
+        }
+        choices
+    }
     fn desktop_expected(&self) -> Vec<(String, u64)> {
         if let Some(hits) = &self.search_hits {
             let mut seen = BTreeSet::new();
@@ -632,6 +761,7 @@ impl Workbench {
 
     fn desktop_show_library(&mut self, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(self.guard_switch(cx), "请先保存或关闭当前操作");
+        let right=self.library_pane_visibility().right;
         self.trash.close();
         self.services.open = false;
         self.organization.management = false;
@@ -639,12 +769,14 @@ impl Workbench {
         self.close_note_backlinks();
         self.note_source_view = None;
         self.desktop.details = false;
-        self.desktop.inspector_visible = true;
+        self.desktop.inspector_visible = right;
         self.desktop.inspector = Inspector::Info;
         Ok(())
     }
     fn desktop_reset_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        self.desktop_show_library(cx)?;
+        // Reset the library query without taking ownership of the open reader.
+        // The full-management view retains its existing explicit switch path.
+        if !self.reader_in_center(){self.desktop_show_library(cx)?;}
         for input in [
             &self.filter_input,
             &self.query_tags,
@@ -699,12 +831,13 @@ impl Workbench {
                                 18=>this.open_literature_search(window,cx),
                                 19=>crate::agent_ui::open_agent_config_owned(this.root.clone(),window,cx),
                                 9=>this.desktop_show_library(cx),
-                                10=>{this.desktop.inspector_visible=!this.desktop.inspector_visible;Ok(())},
+                                10=>{this.toggle_inspector_visibility();Ok(())},
                                 11=>{this.desktop.extra_columns=!this.desktop.extra_columns;Ok(())},
-                                12=>{this.desktop.reader_sidebar=!this.desktop.reader_sidebar;Ok(())},
+                                12=>{this.toggle_reader_navigation(cx);Ok(())},
                                 22=>{this.show_workspace(crate::WorkbenchMode::Chat,window,cx);Ok(())},
                                 20=>{cx.open_with_system(&this.root);Ok(())},
                                 27=>{if this.library.is_none()&&this.job.is_none(){this.begin_open(None,cx);}Ok(())},
+                                28=>this.pick_editable_text(window,cx),
                                 25=>this.open_duplicate_finder(window,cx),
                                 _=>{MessageDialog::new().set_title("litshop").set_description("litshop").show();Ok(())},
                             };
@@ -720,6 +853,7 @@ impl Workbench {
     }
 
     pub fn render_desktop_toolbar(&self, reading: bool, panes: crate::library_split::Widths, cx: &mut Context<Self>) -> Div {
+        let pdf_center=self.pdf_reader_in_center();
         let new_weak = cx.weak_entity();
         let new_menu = Button::new("desktop-new-menu")
             .icon(Icon::empty().path("lit/icons/add.svg"))
@@ -869,12 +1003,9 @@ impl Workbench {
                     });
                 }))
             });
-        let bar = div()
+        let bar = div().id("desktop-library-command-scroll").w_full().min_w_0().overflow_x_scroll().px_1()
             .h(px(ds::TOOLBAR_HEIGHT)).flex_shrink_0().bg(rgb(0xF7F7F7))
             .border_b_1().border_color(rgb(ds::LINE)).flex().items_center().gap_1()
-            .children((!reading).then(|| div().w(px(panes.left)).flex_shrink_0().flex().items_center().justify_between().px_2().border_r_1().border_color(rgb(ds::LINE))
-                .child(ds::action("desktop-collection-add-bar","folder-add",crate::i18n::action("desktop-collection-add-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_operation(OperationKind::Organization,window,cx){this.report(Err(e),"");}cx.notify();})))
-                .child(ds::action("desktop-collection-search-bar","search",crate::i18n::action("desktop-collection-search-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_operation(OperationKind::Search,window,cx){this.report(Err(e),"");}cx.notify();})))))
             .child(new_menu)
             .child(import_menu)
             .children((!reading).then(||ds::action("literature-online-search","download",crate::i18n::action("acquisition.open"),false)
@@ -914,30 +1045,42 @@ impl Workbench {
                     },
                 )),
             )
-            .children((panes.right>0.).then(||div().w(px((panes.right+crate::library_split::INSPECTOR_RAIL-108.).max(0.))).flex_shrink_0().h_full().border_l_1().border_color(rgb(ds::LINE))))
-            .children(reading.then(|| {
-                ds::action("desktop-reader-sidebar", "layout", crate::i18n::action("desktop-reader-sidebar"), false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.desktop.reader_sidebar = !this.desktop.reader_sidebar;
-                        cx.notify();
-                    }),
-                )
+            // The active PDF has its own existing toolbar pair. Other
+            // readers use these two generic controls, not a duplicate pair.
+            .children((reading&&!pdf_center&&!self.editable_text.active()).then(|| {
+                ds::action("desktop-reader-sidebar", "layout", crate::i18n::action("desktop-reader-sidebar"), false)
+                    .bg(rgb(if panes.left>0.{ds::SELECTED}else{ds::APP_BG}))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_reader_navigation(cx)))
             }))
-            .child(
-                ds::action("desktop-inspector", "info", crate::i18n::action("desktop-inspector"), false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.desktop.inspector_visible = !this.desktop.inspector_visible;
-                        cx.notify();
-                    }),
-                ),
-            )
+            .children((!pdf_center&&!self.editable_text.active()).then(||{
+                ds::action("desktop-inspector", "info", crate::i18n::action("desktop-inspector"), false)
+                    .bg(rgb(if panes.right>0.{ds::SELECTED}else{ds::APP_BG}))
+                    .on_click(cx.listener(|this, _, _, cx| {this.toggle_inspector_visibility();cx.notify();}))
+            }))
+            .child(ds::action("desktop-services", "sync", crate::i18n::action("text.sync-and-backup"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_service_dialog(ServiceTab::Sync,window,cx){this.report(Err(e),"");}cx.notify();})))
             .child(menu);
-        div().flex().flex_col().flex_shrink_0()
-            .child(div().h(px(36.)).bg(rgb(0xF0F0F0)).border_b_1().border_color(rgb(ds::LINE)).flex().items_center().px_2().gap_1()
-                .child(ds::action("desktop-library","library",crate::i18n::action("desktop-library"),true).w(px(200.)).justify_start().bg(rgb(if reading{ds::SIDEBAR}else{ds::SURFACE})).border_1().border_color(rgb(ds::LINE)).on_click(cx.listener(|this,_,_,cx|{let r=this.desktop_show_library(cx);if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
-                .child(self.render_reader_tabs(cx).unwrap_or_else(||div().flex_1()))
-                .child(ds::action("desktop-services","sync",crate::i18n::action("text.sync-and-backup"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_service_dialog(ServiceTab::Sync,window,cx){this.report(Err(e),"");}cx.notify();}))))
-            .children((!reading).then_some(bar))
+        div().flex().flex_col().flex_shrink_0().child(bar)
+    }
+
+    /// Document tabs are part of the center viewport, never a fixed-width
+    /// literature tab. Keep the existing animated tab contour and scroll.
+    pub(super) fn render_document_tabs(&self,reading:bool,cx:&mut Context<Self>)->Option<Div>{
+        let tabs=self.render_reader_tabs(cx);
+        if !reading&&tabs.is_none(){return None;}
+        Some(div().relative().h(px(36.)).flex_shrink_0().min_w_0().bg(rgb(ds::SIDEBAR)).flex().items_center().px_2().gap_1()
+            .child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(rgb(ds::LINE)))
+            .children((reading&&self.library_pane_visibility().left==crate::library_split::LeftPane::Hidden).then(||
+                ds::action("reader-library-reopen","library",crate::i18n::action("reader.library.show"),false)
+                    .on_click(cx.listener(|this,_,_,cx|this.toggle_library_pane(cx)))))
+            .child(tabs.unwrap_or_else(||div().flex_1())))
+    }
+
+    /// The same live collection/facet tree and literature table are reused
+    /// in a compact left reader column. PDF page navigation now belongs
+    /// to its actual reader, independently of this literature column.
+    pub(super) fn render_library_pane(&self,reading:bool,width:f32,cx:&mut Context<Self>)->Div{
+        let root=div().w(px(width)).h_full().min_h_0().min_w_0().flex_shrink_0().overflow_hidden().flex().flex_col().bg(rgb(ds::SIDEBAR));
+        root.child(self.render_library_sections(reading,width,cx))
     }
 
     pub fn desktop_new_panel(&self, cx: &mut Context<Self>) -> Div {
@@ -991,65 +1134,202 @@ impl Workbench {
             .child(self.batch_controls(cx))
     }
 
-    pub fn render_desktop_navigation(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .w(px(ds::LEFT_WIDTH))
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(ds::SIDEBAR))
-            .border_r_1()
-            .border_color(rgb(ds::LINE))
-            .px_1().py_1().gap_1()
-            .child(
-                ds::action(
-                    "desktop-all",
-                    "library",
-                    crate::i18n::action("desktop-all"),
-                    true,
-                )
-                .justify_start()
-                .bg(rgb(
-                    if self.library_results.is_none()
-                        && self.stable_org.active_collection.is_none()
-                        && self.search_hits.is_none()
-                        && !self.trash.open
-                    {
-                        ds::SELECTED
-                    } else {
-                        ds::SIDEBAR
-                    },
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let r = this.desktop_reset_search(window, cx);
-                    if let Err(e) = r {
-                        this.report(Err(e), "");
+    fn library_section_open(&self,compact:bool)->[bool;3]{
+        self.desktop.library_sections.open(self.library_reference_root_open(),compact)
+    }
+    pub(super) fn toggle_library_section(&mut self,index:usize,cx:&mut Context<Self>){
+        self.desktop.library_section_drag=None;
+        match index{
+            sections::TREE=>{self.toggle_library_reference_root(cx);return;},
+            sections::TAGS=>self.desktop.library_sections.tags_open=!self.desktop.library_sections.tags_open,
+            sections::ITEMS=>self.desktop.library_sections.items_open=!self.desktop.library_sections.items_open,
+            _=>return,
+        }
+        cx.notify();
+    }
+    pub(super) fn cancel_library_section_drag(&mut self){self.desktop.library_section_drag=None;}
+    fn library_section_interactive(&self,compact:bool)->bool{
+        self.mode==WorkbenchMode::Library&&self.reader_in_center()==compact
+            &&self.library_pane_visibility().left==crate::library_split::LeftPane::Collections
+            &&self.desktop.split_drag.is_none()&&!self.notifications.open
+            &&self.reader_cascade_menu.is_none()&&self.profiles.superseded_target().is_none()
+    }
+    fn library_section_motion(&mut self,y:f32,top:f32,height:f32,compact:bool)->bool{
+        let Some(press)=self.desktop.library_section_drag.as_ref()else{return false};
+        if press.root!=self.root||!Arc::ptr_eq(&press.epoch,&self.library_open_epoch)||press.compact!=compact
+            ||press.open!=self.library_section_open(compact)||!self.library_section_interactive(compact)
+            ||(press.top-top).abs()>1.||(press.layout.height-height).abs()>1.{
+            self.cancel_library_section_drag();return false;
+        }
+        if let Some(weights)=press.layout.resized(press.edge,y-press.initial_y){
+            self.desktop.library_sections.update(compact,weights);true
+        }else{self.cancel_library_section_drag();false}
+    }
+    /// Exactly the same measured capture convention as the outer widths.
+    /// The real laid-out stack, clip and current owner bind a physical press;
+    /// no drag may originate under an open menu/dialog/assistant overlay.
+    fn library_section_capture(&self,compact:bool,cx:&mut Context<Self>)->impl IntoElement{
+        let weak=cx.weak_entity();let root=self.root.clone();let epoch=self.library_open_epoch.clone();
+        let open=self.library_section_open(compact);let weights=self.desktop.library_sections.weights(compact);
+        let pressed=self.desktop.library_section_drag.is_some();
+        gpui::canvas(|_,_,_|(),move|bounds,(),window,_|{
+            if pressed{window.set_window_cursor_style(gpui::CursorStyle::ResizeUpDown);}
+            let rect=|b:gpui::Bounds<gpui::Pixels>|[f32::from(b.left()),f32::from(b.top()),f32::from(b.right()),f32::from(b.bottom())];
+            let bounds=rect(bounds);let clip=rect(window.content_mask().bounds);
+            let height=bounds[3]-bounds[1];let top=bounds[1];
+            let layout=sections::Layout::new(compact,open,weights,height);
+            let down=weak.clone();
+            window.on_mouse_event(move|e:&gpui::MouseDownEvent,phase,window,app|{
+                if !phase.capture()||e.button!=gpui::MouseButton::Left{return;}
+                let point=[f32::from(e.position.x),f32::from(e.position.y)];
+                let edge=layout.hit(bounds,clip,point).filter(|_|layout.free>0.);
+                if edge.is_none()&&!down.read_with(app,|this,_|this.desktop.library_section_drag.is_some()).unwrap_or(false){return;}
+                let blocked=app.has_active_drag()||crate::owned_dialog::active(window,app)||!window.is_window_active();
+                let _=down.update(app,|this,cx|{
+                    let retired=this.desktop.library_section_drag.take().is_some();
+                    let mut armed=false;
+                    if let Some(edge)=edge{
+                        if !blocked&&!this.quick_assistant_blocks_divider(point)&&this.library_section_interactive(compact)
+                            &&this.root==root&&Arc::ptr_eq(&this.library_open_epoch,&epoch)
+                            &&this.library_section_open(compact)==open&&this.desktop.library_sections.weights(compact)==weights{
+                            this.desktop.library_section_drag=Some(SectionDrag{root:root.clone(),epoch:epoch.clone(),compact,open,layout,edge,initial_y:point[1],top});armed=true;
+                        }
                     }
-                    cx.notify();
-                })),
-            )
-            .child(ds::action("desktop-published-research-results","research",crate::i18n::data(crate::i18n::text("result.title")),true)
-                .justify_start().bg(rgb(if self.library_results.is_some(){ds::SELECTED}else{ds::SIDEBAR}))
-                .on_click(cx.listener(|this,_,window,cx|{
-                    if let Err(e)=this.open_library_research_results(window,cx){this.report(Err(e),"");}cx.notify();
+                    if armed{window.prevent_default();cx.stop_propagation();}
+                    if armed||retired{cx.notify();}
+                });
+            });
+            let motion=weak.clone();
+            window.on_mouse_event(move|e:&gpui::MouseMoveEvent,phase,window,app|{
+                if !phase.capture()||!motion.read_with(app,|this,_|this.desktop.library_section_drag.is_some()).unwrap_or(false){return;}
+                let point=[f32::from(e.position.x),f32::from(e.position.y)];
+                let blocked=app.has_active_drag()||crate::owned_dialog::active(window,app)||!window.is_window_active();
+                let _=motion.update(app,|this,cx|{
+                    if blocked||!e.dragging()||this.quick_assistant_blocks_divider(point){this.cancel_library_section_drag();}
+                    else{this.library_section_motion(point[1],top,height,compact);}
+                    cx.stop_propagation();cx.notify();
+                });
+            });
+            window.on_mouse_event(move|e:&gpui::MouseUpEvent,phase,window,app|{
+                if !phase.capture()||e.button!=gpui::MouseButton::Left||!weak.read_with(app,|this,_|this.desktop.library_section_drag.is_some()).unwrap_or(false){return;}
+                let point=[f32::from(e.position.x),f32::from(e.position.y)];
+                let blocked=app.has_active_drag()||crate::owned_dialog::active(window,app)||!window.is_window_active();
+                let _=weak.update(app,|this,cx|{
+                    if !blocked&&!this.quick_assistant_blocks_divider(point){this.library_section_motion(point[1],top,height,compact);}
+                    this.cancel_library_section_drag();cx.stop_propagation();cx.notify();
+                });
+            });
+        }).absolute().top_0().left_0().size_full()
+    }
+    fn render_library_sections(&self,compact:bool,width:f32,cx:&mut Context<Self>)->gpui::Stateful<Div>{
+        let open=self.library_section_open(compact);
+        let layout=sections::Layout::new(compact,open,self.desktop.library_sections.weights(compact),0.);
+        // Flex basis is the exact header plus minimum usable body; grow
+        // weights divide only additional measured height. A very short window
+        // scrolls this stack rather than overlapping headers or controls.
+        let mut stack=measured_width(div().relative(),width).min_h(px(layout.minimum)).flex_1().flex_shrink_0()
+            .flex().flex_col().child(self.library_section_capture(compact,cx));
+        for i in 0..3{
+            if !layout.present[i]{continue;}
+            let content=match i{
+                sections::TREE=>self.render_library_tree_section(compact,width,open[i],cx),
+                sections::TAGS=>self.render_tag_facets(width,open[i],cx),
+                sections::ITEMS=>div().min_w_0().h_full().flex().flex_col().overflow_hidden()
+                     .child(div().h(px(sections::HEADER)).min_w_0().flex_shrink_0().flex().items_center().px_1()
+                        .child(ds::section_title("library-section-items",crate::i18n::action("library.panel.items"),open[i],true)
+                            .on_click(cx.listener(|this,_,_,cx|this.toggle_library_section(sections::ITEMS,cx)))))
+                    .children(open[i].then(||div().flex_1().min_h_0().min_w_0().flex().overflow_hidden().child(self.render_desktop_table_mode(cx,true)))),
+                _=>unreachable!(),
+            };
+            let mut panel=measured_width(div(),width).min_h(px(layout.basis(i))).flex_basis(px(layout.basis(i))).flex_shrink_0()
+                .flex().flex_col().overflow_hidden().child(content);
+            panel.style().flex_grow=Some(layout.grow(i));
+            stack=stack.child(panel);
+            if layout.handles[i].is_some(){
+                let id=if i==sections::TREE{"library-section-divider-tree"}else{"library-section-divider-tags"};
+                stack=stack.child(div().id(id).group(id)
+                    .h(px(sections::HANDLE)).w_full().flex_shrink_0().flex().items_center().cursor(gpui::CursorStyle::ResizeUpDown)
+                    .block_mouse_except_scroll()
+                    .child(div().w_full().h(px(1.)).bg(rgb(ds::LINE)).group_hover(id,|s|s.bg(rgb(ds::MUTED)))));
+            }
+        }
+        measured_width(div().id("library-section-scroll"),width).h_full().min_h_0().overflow_y_scroll().flex().flex_col().child(stack)
+    }
+    fn render_library_tree_section(&self,compact:bool,width:f32,open:bool,cx:&mut Context<Self>)->Div{
+        let body_width=inner_width(width,8.);
+        let search=measured_input_row(body_width,1);
+        let root_scope=self.reference_collection_add_scope(None);
+        let header_scope=root_scope.clone();let plus_scope=root_scope.clone();let header_owner=cx.weak_entity();
+        let header=div().id("library-tree-root-context").h(px(sections::HEADER)).flex_shrink_0().min_w_0().flex().items_center().px_1()
+            .child(ds::section_title("library-section-tree",crate::i18n::action("desktop-library"),open,false)
+                .on_click(cx.listener(|this,_,_,cx|this.toggle_library_section(sections::TREE,cx))))
+            .child(ds::action("desktop-collection-add-bar","add",crate::i18n::action("library.collection.add"),false)
+                .on_click(cx.listener(move|this,_,window,cx|{
+                    let r=plus_scope.clone().context(crate::i18n::text("library.collection.add-stale"))
+                        .and_then(|scope|this.open_scoped_collection_add(scope,window,cx));
+                    if let Err(e)=r{this.report(Err(e),"");}cx.notify();
                 })))
-            .child(ds::divider())
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .id("desktop-collection-scroll")
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(self.stable_collection_tree(cx))
-                    .child(self.render_saved_search_sidebar(cx))
-                    .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();}))),
-            )
-            .child(ds::divider())
-            .child(self.render_tag_facets(cx))
+            .children(compact.then(||ds::action("reader-library-fold","chevron-left",crate::i18n::action("reader.library.hide"),false)
+                .on_click(cx.listener(|this,_,_,cx|{this.cancel_library_section_drag();this.toggle_library_pane(cx);}))))
+            .context_menu(move|menu,_,_|{
+                let weak=header_owner.clone();let scope=header_scope.clone();
+                menu.item(PopupMenuItem::new(crate::i18n::text("library.collection.add")).on_click(move|_,window,cx|{
+                    let _=weak.update(cx,|this,cx|{
+                        let r=scope.clone().context(crate::i18n::text("library.collection.add-stale"))
+                            .and_then(|scope|this.open_scoped_collection_add(scope,window,cx));
+                        if let Err(e)=r{this.report(Err(e),"");}cx.notify();
+                    });
+                }))
+            });
+        let root_menu_owner=cx.weak_entity();
+        measured_width(div(),width).flex_1().min_h_0().flex().flex_col().overflow_hidden().child(header)
+            .children(open.then(||measured_width(div(),width).flex_1().min_h_0().flex().flex_col().px(px(4.)).overflow_hidden()
+                .children(compact.then(||measured_width(div(),body_width).h(px(32.)).flex_shrink_0().flex().items_center().gap(px(search.gap))
+                    .child(measured_width(div(),search.field).flex_shrink_0().child(measured_width(Input::new(&self.filter_input).appearance(true),search.field)))
+                    .child(measured_width(ds::action("reader-library-search","search",crate::i18n::action("desktop-search"),false).px_0(),search.control).flex_shrink_0().overflow_hidden()
+                        .on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.run_search(cx){this.report(Err(e),"");}cx.notify();})))))
+                .child(
+measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
+                    // The root is the actual all-literature filter. Its
+                    // collection descendants live INSIDE this tree, not
+                    // in a separate "Collections" section.
+                    .child(div().w_full().flex().flex_col().min_w_0().flex_shrink_0()
+                        .child(ds::tree_row_shell(self.library_results.is_none()&&self.stable_org.active_collection.is_none()
+                            &&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open).id("library-root-all-context")
+                            .child(div().id("desktop-all").tab_index(0).h_full().min_w_0().flex_1().flex().items_center().gap_1().pr_1().text_sm()
+                                .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+                                .child(div().w(px(ds::TREE_CARET_WIDTH)).flex_shrink_0())
+                                .child(ds::icon("library",ds::MUTED,15.))
+                                .child(div().flex_1().min_w_0().truncate().child(crate::i18n::compact("clear-search")))
+                                .on_click(cx.listener(|this,_,window,cx|{
+                                    match this.desktop_reset_search(window,cx){Ok(())=>this.clear_library_reference_selection(),Err(e)=>this.report(Err(e),"")};cx.notify();
+                                })))
+                            .context_menu(move|menu,_,_|{
+                                let weak=root_menu_owner.clone();let scope=root_scope.clone();
+                                menu.item(PopupMenuItem::new(crate::i18n::text("library.collection.add")).on_click(move|_,window,cx|{
+                                    let _=weak.update(cx,|this,cx|{
+                                        let r=scope.clone().context(crate::i18n::text("library.collection.add-stale"))
+                                            .and_then(|scope|this.open_scoped_collection_add(scope,window,cx));
+                                        if let Err(e)=r{this.report(Err(e),"");}cx.notify();
+                                    });
+                                }))
+                            }))
+                        .when(self.library_reference_root_open(),|d|d.child(self.stable_collection_tree(width,cx))))
+                    // The genuine published-research projection remains an
+                    // independent top-level sibling, not a collection.
+                    .child(ds::tree_row_shell(self.library_results.is_some())
+                        .child(div().id("desktop-published-research-results").tab_index(0).h_full().min_w_0().flex_1().flex().items_center().gap_1().pr_1().text_sm()
+                            .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+                            .tooltip(|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::action("result.title").full).build(window,cx))
+                            .child(div().w(px(ds::TREE_CARET_WIDTH)).flex_shrink_0())
+                            .child(ds::icon("research",ds::MUTED,15.))
+                            .child(div().flex_1().min_w_0().truncate().child(crate::i18n::text("result.title")))
+                            .on_click(cx.listener(|this,_,window,cx|{
+                                if let Err(e)=this.open_library_research_results(window,cx){this.report(Err(e),"");}cx.notify();
+                            }))))
+                    .child(div().w_full().min_w_0().flex_shrink_0().child(self.render_saved_search_sidebar(cx)))
+                    .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).w_full().flex_shrink_0().justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
+                )))
     }
 
     fn desktop_row_order(&self) -> Vec<usize> {
@@ -1201,7 +1481,7 @@ impl Workbench {
         cx.notify();
     }
 
-    fn render_tree_child(&self, key: &TreeKey, index: usize, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_tree_child(&self, key: &TreeKey, index: usize, compact:bool, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let child = self.desktop.tree_entries.get(key)?.children.as_ref()?.get(index)?.clone();
         let row_key = key.clone();
         let title = if child.title.is_empty() { crate::i18n::text("text-notes").to_owned() } else { display_untrusted(&child.title, 500) };
@@ -1215,6 +1495,7 @@ impl Workbench {
             .child(div().min_w_0().flex_1().truncate().text_sm().text_color(rgb(ds::INK)).child(title))
             .on_click(cx.listener(move|this,event:&gpui::ClickEvent,window,cx|{
                 if this.tree_key(row_key.row).as_ref()!=Some(&row_key) {return;}
+                if compact&&event.click_count()<2&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
                 if !this.guard_switch(cx) {return;}
                 let result=(|| -> Result<()> {
                     let m=this.lib()?.load(&row_key.id)?;
@@ -1222,6 +1503,7 @@ impl Workbench {
                     match child.kind {
                         TreeKind::Attachment => {
                             let a=m.attachments.iter().find(|a|a.id==child.id && a.version==child.version && a.sha256==child.sha).cloned().context("附件已变化")?;
+                            if compact{return this.open_compact_attachment(m,a,cx);}
                             this.select_loaded(m)?;
                             this.desktop.inspector=Inspector::Attachments;
                             this.desktop.inspector_visible=true;
@@ -1246,6 +1528,9 @@ impl Workbench {
     }
 
     pub fn render_desktop_table(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.render_desktop_table_mode(cx,false)
+    }
+    fn render_desktop_table_mode(&self,cx:&mut Context<Self>,compact:bool)->gpui::AnyElement{
         let order = flatten_tree(self.desktop_row_order().into_iter().map(|ix|(ix,self.tree_key(ix))),&self.desktop.tree_entries);
         let n = order.len();
         let set_name = self
@@ -1289,14 +1574,14 @@ impl Workbench {
                     .border_b_1()
                     .border_color(rgb(ds::LINE))
                     .child(self.desktop_sort_header(SortColumn::Title, "标题", None, cx))
-                    .child(self.desktop_sort_header(SortColumn::Creator, "作者", Some(170.), cx))
-                    .children(self.desktop.extra_columns.then(||self.desktop_sort_header(SortColumn::Year, "年份", Some(62.), cx)))
-                    .children(self.desktop.extra_columns.then(||self.desktop_sort_header(SortColumn::Publication,"来源",Some(138.),cx)))
-                    .children(self.desktop.extra_columns.then(||self.desktop_sort_header(SortColumn::ItemType,"类型",Some(85.),cx)))
+                    .children((!compact).then(||self.desktop_sort_header(SortColumn::Creator, "作者", Some(170.), cx)))
+                    .children((!compact&&self.desktop.extra_columns).then(||self.desktop_sort_header(SortColumn::Year, "年份", Some(62.), cx)))
+                    .children((!compact&&self.desktop.extra_columns).then(||self.desktop_sort_header(SortColumn::Publication,"来源",Some(138.),cx)))
+                    .children((!compact&&self.desktop.extra_columns).then(||self.desktop_sort_header(SortColumn::ItemType,"类型",Some(85.),cx)))
                     .child(self.desktop_sort_header(
                         SortColumn::Attachments,
                         "附件",
-                        Some(50.),
+                        Some(if compact{40.}else{50.}),
                         cx,
                     )),
             );
@@ -1328,7 +1613,7 @@ impl Workbench {
                                 .filter_map(|pos| {
                                     let ix = match order.get(pos)? {
                                         FlatRow::Parent(ix) => *ix,
-                                        FlatRow::Child(key,index) => return this.render_tree_child(key,*index,cx),
+                                        FlatRow::Child(key,index) => return this.render_tree_child(key,*index,compact,cx),
                                     };
                                     let (id, title, rev, hit) = if let Some(hits) =
                                         &this.search_hits
@@ -1387,17 +1672,14 @@ impl Workbench {
                                     // notes and annotations; not a single file/type icon.
                                     let icon = "lit-unit";
                                     let key = this.tree_key(ix);
+                                    let row_binding=key.clone();
+                                    let context_binding=key.clone();
                                     let expanded = key.as_ref().is_some_and(|k|this.desktop.tree_entries.contains_key(k));
                                     let has_children = key.is_some() && (data.as_ref().is_none_or(|c|c.attachment_count+c.note_count>0) || expanded);
                                     let chevron = if has_children {
                                         let key=key.unwrap();
                                         let tip=crate::i18n::action(if expanded {"literature-tree-collapse"} else {"literature-tree-expand"}).full;
-                                        div().id(("desktop-tree-toggle",ix)).size(px(20.)).flex_shrink_0().tab_index(0)
-                                            .flex().items_center().justify_center().rounded_sm().cursor_pointer()
-                                            .hover(|s|s.bg(rgb(ds::HOVER)))
-                                            .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
-                                            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                                            .child(ds::icon(if expanded {"chevron-down"} else {"chevron-right"},if active {0xffffff}else{ds::MUTED},12.))
+                                        ds::tree_caret(("desktop-tree-toggle",ix),expanded,if active{0xffffff}else{ds::MUTED},tip)
                                             .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.tree_toggle(key.clone(),cx);})).into_any_element()
                                     } else {div().size(px(20.)).flex_shrink_0().into_any_element()};
                                     let title_cell = div()
@@ -1406,9 +1688,8 @@ impl Workbench {
                                         .flex()
                                         .items_center()
                                         .gap_2()
-                                        .px_2()
+                                        .pr_2()
                                         .overflow_hidden()
-                                        .child(chevron)
                                         .child(ds::icon(
                                             icon,
                                             if active { 0xFFFFFF } else { ds::ACCENT },
@@ -1432,7 +1713,7 @@ impl Workbench {
                                                         .truncate()
                                                         .child(display_untrusted(&title, 500)),
                                                 )
-                                                .children(details.map(|x| {
+                                                .children(details.filter(|_|!compact).map(|x| {
                                                     div()
                                                         .min_w_0()
                                                         .max_w(px(180.))
@@ -1452,35 +1733,28 @@ impl Workbench {
                                             .truncate()
                                             .child(value)
                                     };
-                                    Some(
-                                        div()
+                                    // The tree arrow and the row action must be sibling
+                                    // hit targets. GPUI can generate ClickEvent separately
+                                    // for nested elements from the same mouse press/release;
+                                    // stopping one synthetic click does not cancel the other.
+                                    // Keep one visual row and context menu on the outer shell,
+                                    // but no row-wide click listener around the chevron.
+                                    let row_body=div()
                                             .id(("desktop-row", ix))
-                                            .w_full()
-                                            .tab_index(0)
-                                            .h(px(ds::ROW_HEIGHT))
-                                            .flex()
-                                            .items_center()
-                                            .rounded_sm().cursor_pointer()
-                                            .bg(rgb(if active {
-                                                ds::ACCENT
-                                            } else if pos % 2 == 0 {
-                                                ds::SURFACE
-                                            } else {
-                                                0xF1F1F1
-                                            }))
-                                            .hover(|s| s.bg(rgb(if active {ds::ACCENT}else{ds::ACCENT_HOVER})))
+                                            .flex_1().min_w_0().h_full().tab_index(0)
+                                            .flex().items_center()
                                             .focus(|s| {
                                                 s.bg(rgb(if active {ds::ACCENT}else{ds::SELECTED}))
                                                     .border_color(rgb(ds::ACCENT))
                                             })
                                             .child(title_cell)
-                                            .child(col(creator, 170.))
-                                            .children(this.desktop.extra_columns.then(||col(year,62.)))
-                                            .children(this.desktop.extra_columns.then(||col(publication,138.)))
-                                            .children(this.desktop.extra_columns.then(||col(data.as_ref().map(|c| localized_item_type(&c.kind)).unwrap_or_else(|| "…".into()),85.)))
+                                            .children((!compact).then(||col(creator, 170.)))
+                                            .children((!compact&&this.desktop.extra_columns).then(||col(year,62.)))
+                                            .children((!compact&&this.desktop.extra_columns).then(||col(publication,138.)))
+                                            .children((!compact&&this.desktop.extra_columns).then(||col(data.as_ref().map(|c| localized_item_type(&c.kind)).unwrap_or_else(|| "…".into()),85.)))
                                             .child(
                                                 div()
-                                                    .w(px(50.))
+                                                    .w(px(if compact{40.}else{50.}))
                                                     .flex_shrink_0()
                                                     .px_2()
                                                     .flex()
@@ -1493,55 +1767,63 @@ impl Workbench {
                                             )
                                             .on_click(cx.listener(
                                                 move |this, event: &gpui::ClickEvent, _, cx| {
-                                                    if this.selected.as_ref() != Some(&select_id)
-                                                        || this.trash.open
-                                                    {
-                                                        if !this.guard_switch(cx) {
-                                                            return;
-                                                        }
-                                                        if let Err(e) =
-                                                            this.select(select_id.clone())
-                                                        {
-                                                            this.report(Err(e), "");
-                                                            cx.notify();
-                                                            return;
-                                                        }
+                                                    if event.click_count()>1&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
+                                                    if compact{
+                                                        let Some(key)=row_binding.as_ref()else{return;};
+                                                        if this.tree_key(key.row).as_ref()!=Some(key){return;}
+                                                        // The chevron above remains the independent
+                                                        // disclosure control; opening a unit uses its
+                                                        // actual remembered/default native view.
+                                                        if let Err(e)=this.open_compact_parent(key,hit.as_ref(),cx){this.report(Err(e),"");}
+                                                        cx.notify();return;
                                                     }
-                                                    this.desktop.inspector_visible = true;
-                                                    if let Some(h) = hit.as_ref() {
-                                                        this.navigate_hit(h, cx);
-                                                    } else if event.click_count() >= 2 {
-                                                        if let Some(a) = this
-                                                            .item
-                                                            .as_ref()
-                                                            .and_then(|m| m.attachments.first())
-                                                            .cloned()
-                                                        {
-                                                            if let Err(e) =
-                                                                this.desktop_open_attachment(a, cx)
-                                                            {
-                                                                this.report(Err(e), "");
-                                                            }
-                                                        } else {
-                                                            this.desktop.details = true;
+                                                    if !this.guard_switch(cx){return;}
+                                                    this.desktop.inspector_visible=true;
+                                                    let result=(|| -> Result<()>{
+                                                        let manifest=this.lib()?.load(&select_id)?;
+                                                        anyhow::ensure!(!manifest.deleted,"Literature is deleted");
+                                                        if let Some(h)=hit.as_ref(){
+                                                            this.select_loaded(manifest)?;this.navigate_hit(h,cx);Ok(())
+                                                        }else{
+                                                            this.open_literature_last_view(manifest,cx)
                                                         }
-                                                    }
+                                                    })();
+                                                    if let Err(e)=result{this.report(Err(e),"");}
                                                     cx.notify();
                                                 },
-                                            ))
+                                            ));
+                                    Some(div()
+                                            .id(("desktop-row-shell", ix))
+                                            .w_full().h(px(ds::ROW_HEIGHT))
+                                            .flex().items_center()
+                                            .rounded_sm().cursor_pointer()
+                                            .bg(rgb(if active {
+                                                ds::ACCENT
+                                            } else if pos % 2 == 0 {
+                                                ds::SURFACE
+                                            } else {
+                                                0xF1F1F1
+                                            }))
+                                            .hover(|s| s.bg(rgb(if active {ds::ACCENT}else{ds::ACCENT_HOVER})))
+                                            .child(div().flex_shrink_0().h_full().px_2().flex().items_center().child(chevron))
+                                            .child(row_body)
                                             .context_menu({
                                                 let weak=cx.weak_entity();
                                                 move|menu,_,_|{
                                                     let w=weak.clone();let id=context_id.clone();
+                                                    let binding=context_binding.clone();
                                                     let w2=weak.clone();let id2=context_id.clone();
                                                     let w3=weak.clone();let id3=context_id.clone();
                                                     menu.item(PopupMenuItem::new(crate::i18n::text("text.open-attachment")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{
-                                                        if this.selected.as_ref()!=Some(&id){if !this.guard_switch(cx){return}if let Err(e)=this.select(id.clone()){this.report(Err(e),"");return}}
-                                                        if let Some(a)=this.item.as_ref().and_then(|m|m.attachments.first()).cloned(){if let Err(e)=this.desktop_open_attachment(a,cx){this.report(Err(e),"");}}else{this.desktop.details=true;}cx.notify();
+                                                        if compact{if let Some(key)=binding.as_ref(){if let Err(e)=this.open_compact_parent(key,None,cx){this.report(Err(e),"");}}cx.notify();return;}
+                                                        if !this.guard_switch(cx){return;}
+                                                        let result=this.lib().and_then(|lib|lib.load(&id)).and_then(|manifest|this.open_literature_last_view(manifest,cx));
+                                                        if let Err(e)=result{this.report(Err(e),"");}cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.edit-and-history")).on_click(move|_,_,cx|{let _=w2.update(cx,|this,cx|{
                                                         if this.selected.as_ref()!=Some(&id2){if !this.guard_switch(cx){return}if let Err(e)=this.select(id2.clone()){this.report(Err(e),"");return}}
-                                                        this.desktop.details=true;this.desktop.inspector_visible=true;cx.notify();
+                                                        if this.reader_in_center(){if !this.guard_switch(cx){return;}if let Err(e)=this.desktop_show_library(cx){this.report(Err(e),"");return;}}
+                                                        this.desktop.details=true;this.desktop.inspector_visible=true;this.remember_literature_details();cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.toggle-batch-selection")).on_click(move|_,_,cx|{let _=w3.update(cx,|this,cx|{if !this.batch_selected.insert(id3.clone()){this.batch_selected.remove(&id3);}this.batch_preview=None;cx.notify();});}))
                                                 }
@@ -1582,8 +1864,9 @@ impl Workbench {
         div().h(px(1.)).bg(rgb(ds::LINE))
     }
     pub fn desktop_inspector_rail(&self,cx:&mut Context<Self>)->Div {
+        if self.reader_inspector_scope().is_some(){return self.reader_inspector_rail(cx);}
         div().w(px(crate::library_split::INSPECTOR_RAIL)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
-            .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}else{this.desktop.inspector_visible=!this.desktop.inspector_visible;}cx.notify();})))
+            .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();cx.notify();})))
             .children([
                 (Inspector::Info,"info",crate::i18n::text("text-information")),
                 (Inspector::Abstract,"document",crate::i18n::text("text.abstract")),
@@ -1594,12 +1877,44 @@ impl Workbench {
                 (Inspector::Related,"link",crate::i18n::text("text-related")),
             ].into_iter().enumerate().map(|(i,(tab,icon,label))|{
                 div().id(("desktop-inspector-rail",i)).tab_index(0).size(px(30.)).flex().items_center().justify_center().cursor_pointer().rounded_sm()
-                    .bg(rgb(if self.desktop.inspector==tab && self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open){ds::SELECTED}else{ds::SIDEBAR}))
+                    .bg(rgb(if self.desktop.inspector==tab&&self.library_pane_visibility().right
+                        &&(self.comparison_open()||!self.reader_assistant.history_visible||self.reader_assistant_current_source().is_none()){ds::SELECTED}else{ds::SIDEBAR}))
                     .hover(|s|s.bg(rgb(ds::HOVER)))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(label).build(window,cx))
                     .child(ds::icon(icon,ds::MUTED,18.))
-                    .on_click(cx.listener(move|this,_,_,cx|{this.reader_assistant.history_visible=false;this.desktop.inspector=tab;if let Some(r)=this.reader.as_mut(){r.right_open=true;}else{this.desktop.inspector_visible=true;}cx.notify();}))
+                    .on_click(cx.listener(move|this,_,_,cx|{this.toggle_inspector_tool(tab);cx.notify();}))
             }))
+    }
+
+    /// Explicit opening from the compact library uses the same real reader
+    /// path. Never change the current item on a browse/single click.
+    fn open_compact_parent(&mut self,key:&TreeKey,hit:Option<&litshop_core::SearchHit>,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.tree_key(key.row).as_ref()==Some(key),"Literature row changed");
+        anyhow::ensure!(self.guard_switch(cx),"Finish current reader draft or job");
+        let m=self.lib()?.load(&key.id)?;
+        anyhow::ensure!(!m.deleted&&m.revision==key.revision,"Literature revision changed");
+        if let Some(hit)=hit{
+            self.select_loaded(m)?;self.desktop.inspector_visible=true;
+            self.navigate_hit(hit,cx);return Ok(());
+        }
+        self.open_literature_last_view(m,cx)
+    }
+    pub(super) fn open_compact_attachment(&mut self,m:litshop_core::UnitManifest,a:litshop_core::Attachment,cx:&mut Context<Self>)->Result<()>{
+        // An already registered comparison-compatible tab switches its
+        // focused comparison pane through the existing verified loader.
+        if self.comparison_open(){
+            if let Some(location)=self.tabs.items.iter().find(|loc|loc.unit==m.id&&loc.attachment==a.id&&loc.version==a.version&&crate::reader_comparison::supports(loc)).cloned(){
+                return self.replace_focused_comparison(location,cx);
+            }
+        }
+        self.select_loaded(m)?;
+        self.desktop.inspector=Inspector::Attachments;
+        // Preserve the independently collapsed inspector preference and
+        // pin the selected PDF version through the existing verified loader.
+        if a.media_type=="application/pdf"{
+            self.desktop.inspector=Inspector::Annotations;
+            self.open_pdf_checked(a.id,None,1,Some((a.version,Some(a.sha256))),cx)
+        }else{self.desktop_open_attachment(a,cx)}
     }
 
     fn desktop_open_attachment(
@@ -1623,21 +1938,26 @@ impl Workbench {
         }
     }
 
-    pub fn render_desktop_inspector(&self, cx: &mut Context<Self>) -> Div {
-        let mut out=div().w(px(ds::INSPECTOR_WIDTH)).flex_shrink_0().h_full().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE));
+    pub fn render_desktop_inspector(&self, width:f32, cx: &mut Context<Self>) -> Div {
+        self.render_desktop_inspector_tab(self.desktop.inspector,width,cx)
+    }
+    pub(super) fn render_desktop_inspector_tab(&self, inspector:Inspector,width:f32,cx:&mut Context<Self>)->Div {
+        let title_width=(width-25.).max(1.);let body_width=(width-1.).max(1.);
+        let mut out=div().w(px(width)).min_w(px(width)).max_w(px(width)).flex_shrink_0().h_full().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE));
         let Some(m)=&self.item else {
             return out.child(div().flex_1().flex().items_center().justify_center().text_sm().child(self.visible_unit_count_label()));
         };
-        out=out.child(div().px_3().py_2().border_b_1().border_color(rgb(ds::LINE)).text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(display_untrusted(&m.title,220)));
+        out=out.child(div().w(px(body_width)).min_w(px(body_width)).max_w(px(body_width)).flex_shrink_0().px_3().py_2().border_b_1().border_color(rgb(ds::LINE)).child(div().w(px(title_width)).min_w(px(title_width)).max_w(px(title_width)).flex_shrink_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(display_untrusted(&m.title,220))));
         let mut body = div()
             .id("desktop-inspector-scroll")
+            .w(px(body_width)).min_w(px(body_width)).max_w(px(body_width))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1().px_2().py_1();
-        if self.desktop.inspector == Inspector::Annotations {
+        if inspector == Inspector::Annotations {
             body = body
                 .child(
                     div()
@@ -1702,7 +2022,7 @@ impl Workbench {
                                 ),
                         )
                 }));
-        } else if self.desktop.inspector==Inspector::Attachments {
+        } else if inspector==Inspector::Attachments {
             body=body
                 .child(
                     div()
@@ -1770,15 +2090,15 @@ impl Workbench {
                         .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.review_external_attachment(&id,window,cx){this.report(Err(e),"");}cx.notify();}))))
                 }))
 ;
-        } else if self.desktop.inspector==Inspector::Abstract {
+        } else if inspector==Inspector::Abstract {
             body=body.child(ds::section_label(crate::i18n::text("text.abstract")))
                 .child(div().px_1().text_sm().child(display_untrusted(m.metadata.abstract_text.as_deref().unwrap_or(""),12000)))
                 .child(ds::action("edit-abstract","info",crate::i18n::action("edit-abstract"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})));
-        } else if self.desktop.inspector==Inspector::Tags {
+        } else if inspector==Inspector::Tags {
             body=body.child(ds::section_label(crate::i18n::text("text.tags")))
                 .children(m.metadata.tags.iter().map(|t|div().px_1().py_1().text_sm().child(display_untrusted(t,80))))
                 .child(ds::action("edit-tags","add",crate::i18n::action("edit-tags"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})));
-        } else if self.desktop.inspector==Inspector::Related {
+        } else if inspector==Inspector::Related {
             body=body.child(self.related_card(m,cx));
         } else if self.metadata_editor_is_open_for(&m.id) {
             // Inline field editor stays in the information pane; empty fields
@@ -1834,7 +2154,7 @@ mod native_menu_workflow_tests{
             let sections=native_menu_sections(reopen);
             let file=sections[0].1.iter().map(|(_,op)|*op).filter(|op|*op!=255).collect::<Vec<_>>();
             let tools=sections[3].1.iter().map(|(_,op)|*op).filter(|op|*op!=255).collect::<Vec<_>>();
-            assert_eq!(file,if reopen{vec![0,1,3,2,20,27]}else{vec![0,1,3,2,20]});
+            assert_eq!(file,if reopen{vec![0,1,3,2,20,28,27]}else{vec![0,1,3,2,20,28]});
             for op in [4,13,15,17,18,22,19,8]{assert_eq!(tools.iter().filter(|n|**n==op).count(),1);}
             assert!(!tools.contains(&14)&&!tools.contains(&23));
             assert!(!sections[2].1.iter().any(|(_,op)|*op==26));
