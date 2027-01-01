@@ -3,7 +3,7 @@
 //! borrow is released. In particular Wry can pump messages during creation.
 use crate::protocol::{self, ReadRoute, RequestKind, PhysicalBounds};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{borrow::Cow,cell::{Cell,RefCell},collections::BTreeMap,io,rc::Rc,sync::Arc,time::{Duration,Instant}};
+use std::{borrow::Cow,cell::RefCell,collections::BTreeMap,io,rc::Rc,sync::Arc,time::{Duration,Instant}};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, PermissionRequestedEventHandler, WebResourceRequestedEventHandler};
 use windows::{core::{HSTRING,Interface,PWSTR},Win32::{
     Foundation::{HWND,RECT},
@@ -14,6 +14,9 @@ use windows::{core::{HSTRING,Interface,PWSTR},Win32::{
 use wry::{http::{Request,Response}, NewWindowResponse, Rect, RequestAsyncResponder, WebContext, WebView,
     WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 include!(concat!(env!("OUT_DIR"),"/approved_assets.rs"));
+mod owner_guard;
+pub use owner_guard::OwnerBinding;
+use owner_guard::{OwnerState,NativePin,PrivateContainer};
 
 type Result<T> = std::result::Result<T,Box<dyn std::error::Error>>;
 type Reply = Response<Cow<'static,[u8]>>;
@@ -21,17 +24,6 @@ const ENTRY_URL: &str = "https://litshop.localhost/browser.html";
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; frame-ancestors 'none'";
 const TIMEOUT: Duration = Duration::from_secs(15);
 fn denied(s:&'static str)->io::Error { io::Error::new(io::ErrorKind::PermissionDenied,s) }
-
-/// Single native owner-window incarnation, NOT a grant. It must be revoked
-/// before removing the GPUI window. Non-Send and non-clone public handle.
-pub struct OwnerBinding { inner: Rc<OwnerState> }
-struct OwnerState { live:Cell<bool>, occupied:Cell<bool> }
-impl OwnerBinding {
-    pub fn new()->Self { Self{inner:Rc::new(OwnerState{live:Cell::new(true),occupied:Cell::new(false)})} }
-    pub fn revoke(&self) { self.inner.live.set(false); }
-}
-impl Default for OwnerBinding { fn default()->Self {Self::new()} }
-impl Drop for OwnerBinding { fn drop(&mut self) {self.revoke()} }
 
 /// Read-side dispatch only. On the owner UI lane, take a job, bind it to the
 /// current actual project/library native read scope; the adapter validates all
@@ -46,7 +38,7 @@ pub enum ReadReply { Json(Vec<u8>), Stale, Unavailable }
 struct Pending { epoch:u64, ticket:Arc<()>, deadline:Instant, job:Option<ReadJob>, responder:RequestAsyncResponder }
 struct Router { owner:Rc<OwnerState>, epoch:u64, open:bool, closed:bool, next:u64, pending:BTreeMap<u64,Pending> }
 impl Router {
-    fn active(&self)->bool { self.owner.live.get() && self.open && !self.closed }
+    fn active(&self)->bool { self.owner.read_current() && self.open && !self.closed }
     fn suspend(&mut self, close:bool)->Vec<Pending> {
         self.open=false; self.closed |= close;
         match self.epoch.checked_add(1) {Some(next)=>self.epoch=next,None=>self.closed=true}
@@ -164,9 +156,25 @@ fn install_filters(view:&WebView)->Result<()> {
     Ok(())
 }
 
+/// Wry's Drop targets its captured native parent even after an abnormal
+/// external DestroyWindow. Never execute that Drop on a recycled private HWND.
+/// Normal lifecycle retains and closes the exact child; forced destruction
+/// faults the owner and quarantines the COM object until process exit.
+struct ProvisionalView<'a>{view:Option<WebView>,container:&'a PrivateContainer,owner:Rc<OwnerState>}
+impl ProvisionalView<'_>{
+    fn take(&mut self)->WebView{self.view.take().expect("live provisional view")}
+}
+impl Drop for ProvisionalView<'_>{
+    fn drop(&mut self){
+        if let Some(view)=self.view.take(){
+            if self.container.current(){drop(view)}
+            else{self.owner.fault();std::mem::forget(view);}
+        }
+    }
+}
 /// Hold in the exact GPUI root entity, never in an unrelated detached modal.
 pub struct NativeWebViewHost {
-    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, started:bool,
+    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, started:bool,
 }
 impl NativeWebViewHost {
     /// # Safety
@@ -176,15 +184,16 @@ impl NativeWebViewHost {
     /// Use one private reviewed WebContext, no shared arbitrary browser profile.
     pub unsafe fn attach(window:&impl HasWindowHandle, owner:&OwnerBinding, context:&mut WebContext)->Result<Self> {
         let hwnd=exact_hwnd(window)?;
-        if !owner.inner.live.get() || owner.inner.occupied.replace(true) {
-            return Err(denied("owner unavailable or already attached").into());
-        }
+        // Pin native WM_CLOSE before Wry can pump messages. The owner's
+        // native callback never enters a borrowed GPUI Window or App.
+        let owner_pin=owner.pin(hwnd)?;
+        let mut creation=owner.creation()?;
         let router=Rc::new(RefCell::new(Router{owner:owner.inner.clone(),epoch:1,open:false,closed:false,next:1,pending:BTreeMap::new()}));
-        let protocol_router=router.clone();
-        let nav_router=router.clone();
-        // No initial document URL: install resource/permission filters before
-        // navigating to any HTML; hidden until the actual owner validates it.
-        let built=WebViewBuilder::new_with_web_context(context)
+        // Private invisible child parent ensures partial Wry setup failure
+        // cannot leave a child attached directly to the ordinary owner HWND.
+        let container=PrivateContainer::new(hwnd,owner.inner.clone())?;
+        let protocol_router=router.clone(); let nav_router=router.clone();
+        let view=WebViewBuilder::new_with_web_context(context)
             .with_https_scheme(true).with_visible(false).with_devtools(false)
             .with_incognito(true).with_clipboard(false).with_autoplay(false)
             .with_default_context_menus(false).with_browser_accelerator_keys(false)
@@ -192,20 +201,26 @@ impl NativeWebViewHost {
             .with_download_started_handler(|_,_|false)
             .with_navigation_handler(move|url|url==ENTRY_URL && nav_router.borrow().active())
             .with_asynchronous_custom_protocol(protocol::SCHEME.into(),move|_,request,responder|route_request(&protocol_router,request,responder))
-            .build_as_child(window);
-        let result=(||->Result<Self>{
-            let view=built?;
-            if !owner.inner.live.get() || exact_hwnd(window)?!=hwnd {return Err(denied("owner changed during attach").into());}
-            install_filters(&view)?;
-            Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),started:false})
-        })();
-        if result.is_err() {owner.inner.occupied.set(false);}
-        result
+            .build_as_child(&container)?;
+        let mut provisional=ProvisionalView{view:Some(view),container:&container,owner:owner.inner.clone()};
+        if !container.current(){return Err(denied("private child destroyed during creation; teardown uncertain").into())}
+        if !owner.inner.live.get()||!owner.pin_current(hwnd)||exact_hwnd(window)?!=hwnd{
+            return Err(denied("owner changed during attach").into())
+        }
+        install_filters(provisional.view.as_ref().expect("provisional view"))?;
+        if !container.current()||!owner.pin_current(hwnd){return Err(denied("native owner changed while installing filters").into())}
+        // Close request during construction: drop actual view/container while
+        // the native creation guard still holds; no child publication. The
+        // owner subsequently replays the exact deferred ordinary close.
+        if !creation.publish(){return Err(denied("owner close deferred during attach").into())}
+        let view=provisional.take();drop(provisional);
+        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,started:false})
     }
     fn check(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<&WebView>{
-        if !Rc::ptr_eq(&self.owner,&owner.inner)||!self.owner.live.get()||exact_hwnd(window)?!=self.hwnd {
+        if !Rc::ptr_eq(&self.owner,&owner.inner)||!self.owner.live.get()||!owner.pin_current(self.hwnd)||!self.owner_pin.current(self.hwnd)||exact_hwnd(window)?!=self.hwnd {
             return Err(denied("stale native owner").into());
         }
+        if !self.container.as_ref().is_some_and(|c|c.current()){return Err(denied("private child incarnation changed").into())}
         self.view.as_ref().ok_or_else(||denied("closed child").into())
     }
     /// Before an owned native modal, native PDF/editor takeover, owner
@@ -214,10 +229,14 @@ impl NativeWebViewHost {
     /// overlapping GPUI overlay to prevent child-window input.
     pub fn suspend(&mut self)->Result<()>{
         let pending=self.router.borrow_mut().suspend(false);
-        respond_pending(pending,409);
         if let Some(view)=&self.view {
+            let _call=self.owner.call(true)?;
+            let container=self.container.as_ref().ok_or_else(||denied("private child missing"))?;
+            container.visible(false)?;
+            respond_pending(pending,409);
             view.set_visible(false)?;
-            view.focus_parent()?;
+            // GPUI owner (or actual owned modal) restores its own exact focus;
+            // the private container is not the parent text editor focus target.
         }
         Ok(())
     }
@@ -229,6 +248,8 @@ impl NativeWebViewHost {
                   logical_rect:[f64;4],scale:f64)->Result<()>{
         let result=(||->Result<()>{
             let view=self.check(window,owner)?;
+            let _call=self.owner.call(false)?;
+            let container=self.container.as_ref().ok_or_else(||denied("private child missing"))?;
             let mut client=RECT::default();
             unsafe {
                 if !IsWindowEnabled(self.hwnd).as_bool(){return Err(denied("native owner disabled").into());}
@@ -237,9 +258,11 @@ impl NativeWebViewHost {
             let width=u32::try_from(client.right-client.left)?;
             let height=u32::try_from(client.bottom-client.top)?;
             let bounds=protocol::measure(logical_rect,scale,[width,height]).ok_or_else(||denied("empty or invalid measured child"))?;
-            view.set_bounds(rect(bounds))?;
+            container.position(bounds)?;
+            view.set_bounds(rect(PhysicalBounds{x:0,y:0,width:bounds.width,height:bounds.height}))?;
             unsafe {view.controller().NotifyParentWindowPositionChanged()?;}
             view.set_visible(true)?;
+            container.visible(true)?;
             let mut r=self.router.borrow_mut();
             if r.closed {return Err(denied("closed router").into());}
             r.open=true;
@@ -247,16 +270,19 @@ impl NativeWebViewHost {
             if !self.started {view.load_url(ENTRY_URL)?;}
             Ok(())
         })();
-        if result.is_ok(){self.started=true;} else if self.suspend().is_err(){self.close_inner();}
+        if result.is_ok(){self.started=true;} else if self.suspend().is_err(){let _=self.close_inner();}
         result
     }
     pub fn focus(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<()>{
         if !self.router.borrow().active(){return Err(denied("hidden child").into());}
+        let _call=self.owner.call(false)?;
         self.check(window,owner)?.focus()?;Ok(())
     }
     /// Exact owner UI timer: expire bounded jobs, then hand a plain ReadJob
     /// to the actual serial read adapter. No GPUI or Wry responder on worker.
     pub fn take_read(&mut self)->Option<ReadJob>{
+        let _call=self.owner.call(true).ok()?;
+        if !self.container.as_ref().is_some_and(|c|c.current()){self.owner.fault();return None;}
         let expired=self.router.borrow_mut().expire(); respond_pending(expired,503);
         let mut state=self.router.borrow_mut();
         if !state.active(){return None;}
@@ -266,6 +292,8 @@ impl NativeWebViewHost {
     /// generation, timeout, consumed token, hidden/closed owner all deny.
     /// Facade returns bounded DTO JSON, not arbitrary response headers/URLs.
     pub fn complete_read(&mut self,job:ReadJob,reply:ReadReply)->bool{
+        let Ok(_call)=self.owner.call(true) else{return false;};
+        if !self.container.as_ref().is_some_and(|c|c.current()){self.owner.fault();return false;}
         let mut state=self.router.borrow_mut();
         if !state.pending.get(&job.id).is_some_and(|p|Arc::ptr_eq(&p.ticket,&job.ticket)) {return false;}
         let valid=state.active()&&state.epoch==job.epoch&&state.pending.get(&job.id)
@@ -287,12 +315,29 @@ impl NativeWebViewHost {
         }};
         p.responder.respond(reply); valid
     }
-    pub fn close(mut self){self.close_inner()}
-    fn close_inner(&mut self){
+    /// Existing native close/dirty guard calls this only after it has itself
+    /// approved closure. A failed child cleanup remains observable; ordinary
+    /// user close must not be silently converted to a direct window removal.
+    pub fn close(&mut self)->Result<()>{self.close_inner()}
+    fn close_inner(&mut self)->Result<()>{
         let pending=self.router.borrow_mut().suspend(true);
-        respond_pending(pending,409);
-        // Close and destroy the real child *before* owner's native HWND dies.
-        if let Some(view)=self.view.take(){let _=view.set_visible(false);drop(view);self.owner.occupied.set(false);}
+        if self.view.is_none()&&self.container.is_none(){return Ok(())}
+        self.owner.begin_drop();
+        if self.container.as_ref().is_some_and(|c|c.current()){respond_pending(pending,409);}else{drop(pending);}
+        if let Some(view)=self.view.take(){
+            if self.container.as_ref().is_some_and(|c|c.current()){
+                let _=view.set_visible(false);drop(view);
+            }else{
+                // Abnormal forced destruction, not a successful native close.
+                self.owner.fault();std::mem::forget(view);
+                self.owner.finish_drop();
+                return Err(denied("native child destroyed before orderly teardown").into());
+            }
+        }
+        let result=if let Some(container)=self.container.as_mut(){container.close()}else{Ok(())};
+        self.owner.finish_drop();
+        if result.is_ok(){self.container.take();self.owner.occupied.set(false);}else{self.owner.fault();}
+        result
     }
 }
-impl Drop for NativeWebViewHost {fn drop(&mut self){self.close_inner()}}
+impl Drop for NativeWebViewHost {fn drop(&mut self){let _=self.close_inner();}}

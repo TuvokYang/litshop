@@ -2,7 +2,7 @@
 pub const ENTRY: &str = "/browser.html";
 pub const SCHEME: &str = "litshop";
 pub const ORIGIN: &str = "https://litshop.localhost";
-pub const MAX_BODY: usize = 16 * 1024;
+pub const MAX_BODY: usize = 2 * 1024;
 pub const MAX_REPLY: usize = 1024 * 1024;
 pub const MAX_PENDING: usize = 8;
 
@@ -98,6 +98,8 @@ mod tests {
         }
         assert_eq!(classify("GET","/api/preview/library",None,false,false,0),None);
         assert_eq!(classify("POST","/api/preview/library/select",None,true,false,2),None);
+        assert_eq!(MAX_BODY,2048);
+        assert!(classify("POST","/api/preview/library/select",None,true,true,MAX_BODY).is_some());
         assert_eq!(classify("POST","/api/preview/library/select",None,true,true,MAX_BODY+1),None);
         assert_eq!(classify("GET","/api/preview/library",Some("x=1"),true,false,0),None);
     }
@@ -121,5 +123,112 @@ mod tests {
         assert_eq!(measure([-20.,0.,999.,80.],1.0,[100,80]).unwrap().width,100);
         assert!(measure([1.,1.,1.,8.],1.,[100,100]).is_none());
         assert!(measure([0.,0.,100.,100.],f64::NAN,[100,100]).is_none());
+    }
+}
+
+// Native window lifetime state is separate from the read/scope epoch. A close
+// intercepted while an actual platform call can reenter is a user close
+// request, never a permission to destroy a borrowed owner or skip its veto.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum OwnerPhase { Idle, Creating, Attached, NativeCall, DroppingChild, Destroyed }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct OwnerLifecycle { phase:OwnerPhase, deferred_close:bool, replay_posted:bool, forwarding_close:bool }
+impl Default for OwnerLifecycle {
+    fn default()->Self {Self{phase:OwnerPhase::Idle,deferred_close:false,replay_posted:false,forwarding_close:false}}
+}
+impl OwnerLifecycle {
+    pub(crate) fn start_creation(&mut self)->bool {
+        if self.phase!=OwnerPhase::Idle || self.deferred_close||self.replay_posted||self.forwarding_close{return false}
+        self.phase=OwnerPhase::Creating;true
+    }
+    pub(crate) fn creation_publishable(&self)->bool{self.phase==OwnerPhase::Creating&&!self.deferred_close&&!self.replay_posted&&!self.forwarding_close}
+    pub(crate) fn finish_creation(&mut self,made_child:bool)->bool {
+        if self.phase!=OwnerPhase::Creating{return false}
+        let publish=made_child&&self.creation_publishable();
+        self.phase=if publish{OwnerPhase::Attached}else{OwnerPhase::Idle};
+        publish
+    }
+    pub(crate) fn enter_native_call(&mut self)->bool {
+        if self.phase!=OwnerPhase::Attached || self.deferred_close||self.replay_posted||self.forwarding_close{return false}
+        self.phase=OwnerPhase::NativeCall;true
+    }
+    pub(crate) fn enter_native_cleanup(&mut self)->bool {
+        if self.phase!=OwnerPhase::Attached{return false}
+        self.phase=OwnerPhase::NativeCall;true
+    }
+    pub(crate) fn leave_native_call(&mut self){
+        if self.phase==OwnerPhase::NativeCall{self.phase=OwnerPhase::Attached;}
+    }
+    pub(crate) fn begin_drop_child(&mut self){
+        if matches!(self.phase,OwnerPhase::Attached|OwnerPhase::Idle){self.phase=OwnerPhase::DroppingChild;}
+    }
+    pub(crate) fn finish_drop_child(&mut self){
+        if self.phase==OwnerPhase::DroppingChild{self.phase=OwnerPhase::Idle;}
+    }
+    /// Native subclass only: defer a real close during the protected call.
+    /// Return false to let the ordinary owning window close handler decide.
+    pub(crate) fn intercept_close(&mut self)->bool {
+        if matches!(self.phase,OwnerPhase::Creating|OwnerPhase::NativeCall|OwnerPhase::DroppingChild) || self.deferred_close || self.forwarding_close {
+            self.deferred_close=true;self.replay_posted=false;true
+        }else{false}
+    }
+    pub(crate) fn deferred_ready(&self)->bool{
+        self.deferred_close&&!self.replay_posted&&!self.forwarding_close&&matches!(self.phase,OwnerPhase::Idle|OwnerPhase::Attached)
+    }
+    /// Clear only after native PostMessage succeeds on the exact original
+    /// HWND. Failed post keeps the close request for explicit retry.
+    pub(crate) fn confirm_close_post(&mut self){
+        if self.deferred_ready(){self.deferred_close=false;self.replay_posted=true;}
+    }
+    pub(crate) fn replay_posted(&self)->bool{self.replay_posted}
+    pub(crate) fn begin_forward_close(&mut self){self.replay_posted=false;self.forwarding_close=true;}
+    pub(crate) fn finish_forward_close(&mut self){self.forwarding_close=false;}
+    pub(crate) fn allow_reads(&self)->bool{
+        matches!(self.phase,OwnerPhase::Attached|OwnerPhase::NativeCall)&&!self.deferred_close&&!self.replay_posted&&!self.forwarding_close
+    }
+    pub(crate) fn may_remove(&self)->bool{
+        matches!(self.phase,OwnerPhase::Idle|OwnerPhase::Destroyed)&&!self.deferred_close&&!self.replay_posted&&!self.forwarding_close
+    }
+    pub(crate) fn destroy(&mut self){self.phase=OwnerPhase::Destroyed; self.deferred_close=false;self.replay_posted=false;self.forwarding_close=false;}
+}
+#[cfg(test)]
+mod owner_lifecycle_tests {
+    use super::*;
+    #[test]
+    fn close_during_creation_prevents_publish_and_replays_once(){
+        let mut o=OwnerLifecycle::default();
+        assert!(o.start_creation()); assert!(!o.start_creation()); assert!(!o.may_remove());
+        assert!(o.intercept_close()); assert!(o.intercept_close());
+        assert!(!o.finish_creation(true)); assert!(!o.allow_reads()); assert!(o.deferred_ready());
+        // Failed post does not consume the intent or permit direct removal.
+        assert!(o.deferred_ready()); assert!(!o.may_remove()); assert!(!o.start_creation());
+        o.confirm_close_post(); assert!(!o.deferred_ready()); assert!(!o.may_remove());
+        // Posted close enters ordinary owner veto; it must not auto-destroy.
+        assert!(!o.intercept_close());o.begin_forward_close();assert!(!o.may_remove());o.finish_forward_close();
+        assert!(o.may_remove());assert!(o.start_creation()); assert!(o.finish_creation(true));
+    }
+    #[test]
+    fn native_update_and_child_drop_defer_but_never_grant_or_destroy(){
+        let mut o=OwnerLifecycle::default(); assert!(o.start_creation()); assert!(o.finish_creation(true));
+        assert!(o.enter_native_call()); assert!(o.intercept_close()); assert!(!o.allow_reads());
+        o.leave_native_call(); assert!(o.deferred_ready()); assert!(!o.may_remove());
+        o.confirm_close_post();assert!(!o.allow_reads()); assert!(!o.intercept_close());
+        o.begin_forward_close();assert!(!o.allow_reads());o.finish_forward_close();assert!(o.allow_reads());
+        o.begin_drop_child(); assert!(o.intercept_close()); assert!(!o.may_remove());
+        o.finish_drop_child(); assert!(o.deferred_ready()); o.confirm_close_post(); assert!(!o.may_remove());
+        o.begin_forward_close();o.finish_forward_close();assert!(o.may_remove());
+    }
+    #[test]
+    fn native_destroy_permanently_invalidates_old_owner_and_pending_close(){
+        let mut o=OwnerLifecycle::default(); assert!(o.start_creation()); assert!(o.intercept_close());
+        o.destroy(); assert!(!o.finish_creation(true)); assert!(!o.deferred_ready());
+        assert!(!o.start_creation()); assert!(!o.enter_native_call()); assert!(!o.allow_reads());
+    }
+    #[test]
+    fn failed_creation_can_retry_only_same_live_clean_owner(){
+        let mut o=OwnerLifecycle::default(); assert!(o.start_creation());
+        assert!(!o.finish_creation(false)); assert!(o.may_remove());
+        assert!(o.start_creation()); assert!(o.finish_creation(true));
+        assert!(!o.start_creation()); assert!(!o.may_remove()); assert!(!o.intercept_close());
     }
 }
