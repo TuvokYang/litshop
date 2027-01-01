@@ -70,6 +70,7 @@ impl Workbench{
         },cx)
     }
     pub(super) fn focus_reader_comparison(&mut self,token:PaneToken,cx:&mut Context<Self>){
+        if self.comparison.divider_pressed(){return;}
         if self.comparison.focus_ready(token){self.reveal_comparison_focus_tab();cx.notify();}
     }
     pub(super) fn finish_comparison_batch(&mut self,batch:ComparisonBatch,cx:&mut Context<Self>){
@@ -106,7 +107,7 @@ impl Workbench{
     /// Called before drawing both actual split viewports. Auto-fit follows
     /// only the owning pane's measured width; explicit zoom stays untouched.
     pub(super) fn fit_reader_comparison(&mut self,total_center:f32,cx:&mut Context<Self>){
-        if cx.has_active_drag(){return;}
+        if cx.has_active_drag()||self.comparison.divider_pressed(){return;}
         let layout=self.comparison.split_layout(total_center);
         for (pane,width) in [(PaneId::Left,layout.left),(PaneId::Right,layout.right)]{
             let Some(view)=self.comparison.view(pane)else{continue;};
@@ -171,6 +172,7 @@ impl Workbench{
         cx.notify();
     }
     fn compare_begin_selection(&mut self,token:PaneToken,page:u32,point:Point<Pixels>,cx:&mut Context<Self>){
+        if self.comparison.divider_pressed()||cx.has_active_drag(){return;}
         self.focus_reader_comparison(token,cx);
         let Some(view)=self.comparison.view_mut(token)else{return};
         let Document::Pdf(r)=view.document_mut()else{return};
@@ -182,6 +184,7 @@ impl Workbench{
         cx.notify();
     }
     fn compare_drag_selection(&mut self,token:PaneToken,point:Point<Pixels>,cx:&mut Context<Self>){
+        if self.comparison.divider_pressed()||cx.has_active_drag(){return;}
         let Some(view)=self.comparison.view_mut(token)else{return};let Document::Pdf(r)=view.document_mut()else{return};
         let Some(start)=r.drag_start else{return};
         let Some(bounds)=r.page_bounds_map.get(&r.page).and_then(|b|b.get())else{return};
@@ -189,6 +192,7 @@ impl Workbench{
         r.selection=reader::drag_rect(start,end);r.selection_rects=r.selection.into_iter().collect();cx.notify();
     }
     fn compare_end_selection(&mut self,token:PaneToken,point:Point<Pixels>,cx:&mut Context<Self>){
+        if self.comparison.divider_pressed()||cx.has_active_drag(){return;}
         let selection={
             let Some(view)=self.comparison.view_mut(token)else{return};let Document::Pdf(r)=view.document_mut()else{return};
             let Some(start)=r.drag_start.take()else{return};
@@ -318,24 +322,59 @@ impl Workbench{
                     .flex_1().min_h_0().min_w(px(r.logical_width()+24.))));
         root.into_any_element()
     }
+    fn release_comparison_divider_after_dispatch(&mut self,cx:&mut Context<Self>){
+        let Some(id)=self.comparison.divider_press_id()else{return;};
+        // Keep the fence through both native event phases. For a real drag,
+        // consuming capture is safe: GPUI already took pending_mouse_down at
+        // drag start and clears active_drag after every MouseUp regardless of
+        // propagation. For a press without movement, allow GPUI's pending
+        // capture cleanup, then consume bubble; content callbacks are fenced.
+        if cx.has_active_drag(){cx.stop_propagation();}
+        let weak=cx.weak_entity();cx.defer(move|app|{
+            let _=weak.update(app,|this,cx|{if this.comparison.finish_divider_press(id){cx.notify();}});
+        });
+    }
     pub(super) fn render_reader_comparison(&self,total_center:f32,cx:&mut Context<Self>)->AnyElement{
         let layout=self.comparison.split_layout(total_center);
         let left=self.comparison.view(PaneId::Left).map(|view|view.token());
         let right=self.comparison.view(PaneId::Right).map(|view|view.token());
         let mut divider=div().id("compare-divider").flex_shrink_0().w(px(layout.divider)).h_full().cursor(gpui::CursorStyle::ResizeLeftRight)
-            .flex().justify_center().child(div().w(px(1.)).h_full().bg(rgb(ds::LINE)));
+            .block_mouse_except_scroll().flex().justify_center().child(div().w(px(1.)).h_full().bg(rgb(ds::LINE)));
         if let (Some(left),Some(right))=(left,right){
-            divider=divider.on_mouse_down(MouseButton::Left,cx.listener(|this,event:&gpui::MouseDownEvent,_,_|this.comparison_drag_x=f32::from(event.position.x)))
+            divider=divider.capture_any_mouse_down(cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
+                if event.button==MouseButton::Left&&this.comparison.begin_divider_press(left,right,f32::from(event.position.x)){cx.notify();}
+            }))
+                // GPUI registers its on_drag pending mouse-down listener
+                // after explicit listeners, and dispatches bubble in reverse.
+                // Therefore the native drag has already armed before we
+                // consume the press, while content behind the divider is blocked.
+                .on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx|{if this.comparison.divider_pressed(){cx.stop_propagation();}}))
+                .on_mouse_up(MouseButton::Left,cx.listener(|this,_,_,cx|{if this.comparison.divider_pressed(){cx.stop_propagation();}}))
                 .on_drag(DividerDrag{left,right,total:total_center,visible_left:layout.left},|_,_,_,cx|cx.new(|_|DividerGhost));
         }
         div().size_full().min_w_0().min_h_0().flex().overflow_hidden()
+            .capture_any_mouse_down(cx.listener(|this,event:&gpui::MouseDownEvent,_,cx|{
+                // A new physical press recovers a lost mouse-up (for example
+                // after native focus loss); the divider capture below will
+                // arm a fresh ID, if the press really belongs to the handle.
+                if event.button==MouseButton::Left&&!cx.has_active_drag(){
+                    if let Some(id)=this.comparison.divider_press_id(){this.comparison.finish_divider_press(id);}
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|this,event:&gpui::MouseUpEvent,_,cx|{
+                if event.button==MouseButton::Left{this.release_comparison_divider_after_dispatch(cx);}
+            }))
+            .on_mouse_up_out(MouseButton::Left,cx.listener(|this,_,_,cx|this.release_comparison_divider_after_dispatch(cx)))
+            .on_mouse_up(MouseButton::Left,cx.listener(|this,_,_,cx|{if this.comparison.divider_pressed(){cx.stop_propagation();}}))
             .on_drag_move(cx.listener(|this,event:&gpui::DragMoveEvent<DividerDrag>,_,cx|{
                 let drag=event.drag(cx);
-                if this.comparison.view(PaneId::Left).is_some_and(|v|v.token()==drag.left)
-                    &&this.comparison.view(PaneId::Right).is_some_and(|v|v.token()==drag.right){
-                    this.comparison.drag_divider(drag.total,drag.visible_left+f32::from(event.event.position.x)-this.comparison_drag_x);
+                if let Some(origin)=this.comparison.divider_origin(drag.left,drag.right){
+                    this.comparison.drag_divider(drag.total,drag.visible_left+f32::from(event.event.position.x)-origin);
                     cx.notify();
                 }
+                // This capture callback belongs exclusively to DividerDrag;
+                // never deliver its moving pointer to a text selection.
+                cx.stop_propagation();
             }))
             .child(self.render_comparison_pane(PaneId::Left,layout.left,cx))
             .child(divider)

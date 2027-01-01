@@ -244,11 +244,14 @@ pub(super) struct PdfViewportJob{
 
 #[derive(Default)]
 struct Slot{pending:Option<OpenTicket>,ready:Option<PaneView>}
+#[derive(Clone,Copy)]
+struct DividerPress{id:uuid::Uuid,left:PaneToken,right:PaneToken,start_x:f32}
+
 pub(super) struct ComparisonViews{
-    controller:uuid::Uuid,next:u64,slots:[Slot;2],active:PaneId,focus_after_load:Option<PaneToken>,ratio:f32,root:Option<PathBuf>,
+    controller:uuid::Uuid,next:u64,slots:[Slot;2],active:PaneId,focus_after_load:Option<PaneToken>,divider_press:Option<DividerPress>,ratio:f32,root:Option<PathBuf>,
 }
 impl Default for ComparisonViews{
-    fn default()->Self{Self{controller:uuid::Uuid::new_v4(),next:0,slots:Default::default(),active:PaneId::Left,focus_after_load:None,ratio:0.5,root:None}}
+    fn default()->Self{Self{controller:uuid::Uuid::new_v4(),next:0,slots:Default::default(),active:PaneId::Left,focus_after_load:None,divider_press:None,ratio:0.5,root:None}}
 }
 impl ComparisonViews{
     fn slot(&self,pane:PaneId)->&Slot{&self.slots[pane.index()]}
@@ -259,6 +262,7 @@ impl ComparisonViews{
         self.next=self.next.checked_add(1).context("Comparison open sequence exhausted")?;
         let ticket=OpenTicket{token:PaneToken{controller:self.controller,pane,generation:self.next},stamp,location,cancel:Arc::new(AtomicBool::new(false))};
         self.root=Some(lib.root().to_path_buf());
+        self.divider_press=None;
         if self.focus_after_load.is_some_and(|token|token.pane==pane){self.focus_after_load=None;}
         let slot=self.slot_mut(pane);
         if let Some(old)=slot.ready.as_mut(){old.suspend();}
@@ -282,6 +286,7 @@ impl ComparisonViews{
         Ok(true)
     }
     pub(super) fn close(&mut self,pane:PaneId){
+        self.divider_press=None;
         if self.focus_after_load.is_some_and(|token|token.pane==pane){self.focus_after_load=None;}
         let slot=self.slot_mut(pane);
         if let Some(pending)=slot.pending.take(){pending.cancel();}
@@ -303,6 +308,34 @@ impl ComparisonViews{
         if self.loading(token.pane)||!self.view(token.pane).is_some_and(|view|view.token()==token){return false;}
         self.focus_after_load=None;
         let changed=self.active!=token.pane;self.active=token.pane;changed
+    }
+    /// Arm on the divider's capture-phase left press, before either pane's
+    /// selection listeners run. Retire only unfinished pointer selections;
+    /// completed raw/rendered/PDF selections and both scroll positions stay.
+    pub(super) fn begin_divider_press(&mut self,left:PaneToken,right:PaneToken,start_x:f32)->bool{
+        if !start_x.is_finite()||left.pane!=PaneId::Left||right.pane!=PaneId::Right
+            ||self.loading(PaneId::Left)||self.loading(PaneId::Right)
+            ||!self.view(PaneId::Left).is_some_and(|view|view.token()==left)
+            ||!self.view(PaneId::Right).is_some_and(|view|view.token()==right){return false;}
+        self.divider_press=Some(DividerPress{id:uuid::Uuid::new_v4(),left,right,start_x});
+        for token in [left,right]{
+            let Some(view)=self.view_mut(token)else{continue};
+            match view.document_mut(){
+                Document::Pdf(r)=>if r.drag_start.is_some(){r.clear_selection();},
+                Document::Publication{publication,..}=>publication.clear_pending_comparison_gesture(),
+            }
+        }
+        true
+    }
+    pub(super) fn divider_pressed(&self)->bool{self.divider_press.is_some()}
+    pub(super) fn divider_press_id(&self)->Option<uuid::Uuid>{self.divider_press.map(|press|press.id)}
+    pub(super) fn divider_origin(&self,left:PaneToken,right:PaneToken)->Option<f32>{
+        self.divider_press.filter(|press|press.left==left&&press.right==right
+            &&self.view(PaneId::Left).is_some_and(|view|view.token()==left)
+            &&self.view(PaneId::Right).is_some_and(|view|view.token()==right)).map(|press|press.start_x)
+    }
+    pub(super) fn finish_divider_press(&mut self,id:uuid::Uuid)->bool{
+        if self.divider_press_id()!=Some(id){return false;}self.divider_press=None;true
     }
     pub(super) fn focused_tab_key(&self)->Option<String>{self.view(self.active).map(|view|view.ticket.location.key())}
     pub(super) fn matching_ready_token(&self,pane:PaneId,location:&Location)->Option<PaneToken>{
@@ -404,7 +437,8 @@ pub(super) fn fit_zoom_for_pane(width:f32)->u32{
     ((available/620.*100.).floor() as u32).clamp(25,250)
 }
 const MIN_PANE:f32=240.;
-const DIVIDER:f32=5.;
+// Wider transparent pointer band; the visible center rule remains 1px.
+const DIVIDER:f32=8.;
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub(super) struct SplitLayout{pub left:f32,pub divider:f32,pub right:f32}
 impl SplitLayout{
@@ -626,6 +660,39 @@ mod tests{
         Ok(())
     }
     #[test]
+    fn divider_press_is_exact_and_retires_only_unfinished_pointer_selection()->Result<()>{
+        let (_tmp,lib,location,bytes)=library()?;
+        let mut views=ComparisonViews::default();
+        let left=open(&mut views,&lib,PaneId::Left,location.clone())?;
+        let right=open(&mut views,&lib,PaneId::Right,location.clone())?;
+        let rect=[0.1,0.1,0.2,0.2];
+        let Document::Pdf(l)=views.view_mut(left).unwrap().document_mut()else{unreachable!()};
+        l.selected_text="Completed selection".into();l.selection=Some(rect);l.selection_rects=vec![rect];
+        let Document::Pdf(r)=views.view_mut(right).unwrap().document_mut()else{unreachable!()};
+        r.drag_start=Some([0.1,0.1]);r.selection=Some(rect);r.selection_rects=vec![rect];
+        assert!(!views.begin_divider_press(right,left,480.));
+        assert!(views.begin_divider_press(left,right,480.));
+        let first=views.divider_press_id().unwrap();assert!(views.divider_pressed());
+        assert_eq!(views.divider_origin(left,right),Some(480.));
+        assert_eq!(views.divider_origin(right,left),None);
+        let l=pdf_reader(views.view(PaneId::Left).unwrap());
+        assert_eq!(l.selected_text,"Completed selection");assert_eq!(l.selection,Some(rect));
+        let r=pdf_reader(views.view(PaneId::Right).unwrap());
+        assert!(r.drag_start.is_none()&&r.selection.is_none()&&r.selection_rects.is_empty());
+        // An old deferred mouse-up cannot clear a newer physical press.
+        assert!(views.begin_divider_press(left,right,555.));
+        let second=views.divider_press_id().unwrap();assert_ne!(first,second);
+        assert!(!views.finish_divider_press(first));assert_eq!(views.divider_origin(left,right),Some(555.));
+        assert!(views.finish_divider_press(second));assert!(!views.divider_pressed());
+        assert_eq!(views.divider_origin(left,right),None);
+        assert!(views.begin_divider_press(left,right,620.));
+        let pending=views.begin(PaneId::Right,&lib,location.clone())?;
+        assert!(!views.divider_pressed());assert!(!views.begin_divider_press(left,right,620.));
+        views.clear();assert!(!views.divider_pressed());assert!(pending.cancelled());
+        assert_eq!(std::fs::read(lib.verified_attachment_path(&location.unit,&location.attachment)?)?,bytes);
+        Ok(())
+    }
+    #[test]
     fn center_divider_clamps_without_modifying_global_panes(){
         let mut views=ComparisonViews::default();
         for total in [0.,4.,220.,485.,800.,1600.]{
@@ -633,7 +700,7 @@ mod tests{
             assert!((p.left+p.divider+p.right-total).abs()<0.01&&p.left>=0.&&p.right>=0.);
         }
         views.drag_divider(1000.,650.);let p=views.split_layout(1000.);
-        assert!((p.left-650.).abs()<0.01&&(p.right-345.).abs()<0.01);
+        assert!((p.left-650.).abs()<0.01&&(p.right-342.).abs()<0.01);
         let narrow=views.split_layout(300.);assert_eq!(narrow.left,narrow.right);
         assert!((views.split_layout(1000.).left-650.).abs()<0.01);
         views.drag_divider(1000.,900.);assert_eq!(views.split_layout(1000.).right,MIN_PANE);

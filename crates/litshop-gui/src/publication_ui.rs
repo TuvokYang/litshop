@@ -276,6 +276,10 @@ impl Publication {
     pub(super) fn is_streamed(&self)->bool{self.html_pages.is_some()}
     pub(super) fn source_mode(&self)->bool{self.source_view.active}
     pub(super) fn set_rendered(&mut self){self.source_view.rendered();}
+    pub(super) fn clear_pending_comparison_gesture(&mut self){
+        if self.assistant_selection.as_ref().is_some_and(|selection|selection.dragging){self.assistant_selection=None;}
+        if self.source_view.selection.as_ref().is_some_and(|selection|selection.dragging){self.source_view.selection=None;}
+    }
     pub(super) fn suspend_comparison_source(&mut self){
         if self.source_view.pending.is_some(){self.source_view.cancel();self.source_view.error=true;}
     }
@@ -984,22 +988,26 @@ impl Workbench {
             .child(div().id((SharedString::from(format!("publication-selectable-{}",target.owner.view())),index)).w_full().min_w_0().cursor(gpui::CursorStyle::IBeam)
                 .child(styled)
                 .on_mouse_down(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
+                    if target.owner.comparison()&&(this.comparison.divider_pressed()||cx.has_active_drag()){return;}
                     this.focus_publication(target.owner,cx);
                     let Some(p)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==source))else{return;};
                     let at=valid_layout_index(&layout,event.position,&text);
                     p.assistant_selection=Some(BlockSelection{block:index,start:at,end:at,dragging:true});cx.notify();
                 }))
                 .on_mouse_move(cx.listener(move|this,event:&gpui::MouseMoveEvent,_,cx|{
+                    if target.owner.comparison()&&(this.comparison.divider_pressed()||cx.has_active_drag()){return;}
                     if !event.dragging(){return;}
                     let Some(s)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==move_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     let at=valid_layout_index(&move_layout,event.position,&move_text);
                     if at!=s.end{s.end=at;cx.notify();}
                 }))
                 .on_mouse_up(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
+                    if target.owner.comparison()&&(this.comparison.divider_pressed()||cx.has_active_drag()){return;}
                     let Some(s)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==end_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     s.end=valid_layout_index(&end_layout,event.position,&end_text);s.dragging=false;cx.notify();
                 }))
                 .on_mouse_up_out(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
+                    if target.owner.comparison()&&(this.comparison.divider_pressed()||cx.has_active_drag()){return;}
                     let Some(s)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==out_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     s.end=valid_layout_index(&out_layout,event.position,&out_text);s.dragging=false;cx.notify();
                 })));
@@ -1191,21 +1199,25 @@ impl Workbench {
         row.child(div().id(SharedString::from(format!("compare-source-select-{}-{}",target.owner.view(),page.offset))).w_full().min_w_0().whitespace_normal().cursor(gpui::CursorStyle::IBeam)
             .child(styled)
             .on_mouse_down(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
+                if target.owner.comparison()&&(this.comparison.divider_pressed()||cx.has_active_drag()){return;}
                 this.focus_publication(target.owner,cx);
                 let Some(p)=this.publication_at_mut(target).filter(|p|p.source_view.page.as_ref().is_some_and(|pg|!pg.escaped))else{return};
                 let at=valid_layout_index(&layout,event.position,&text);
                 p.source_view.selection=Some(SourceSelection{start:at,end:at,dragging:true});cx.notify();
             }))
             .on_mouse_move(cx.listener(move|this,event:&gpui::MouseMoveEvent,_,cx|{
+                if target.owner.comparison()&&(this.comparison.divider_pressed()||cx.has_active_drag()){return;}
                 if !event.dragging(){return}
                 let Some(s)=this.publication_at_mut(target).and_then(|p|p.source_view.selection.as_mut()).filter(|s|s.dragging)else{return};
                 s.end=valid_layout_index(&move_layout,event.position,&moved);cx.notify();
             }))
             .on_mouse_up(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
+                if target.owner.comparison()&&(this.comparison.divider_pressed()||cx.has_active_drag()){return;}
                 let Some(s)=this.publication_at_mut(target).and_then(|p|p.source_view.selection.as_mut()).filter(|s|s.dragging)else{return};
                 s.end=valid_layout_index(&end_layout,event.position,&ended);s.dragging=false;cx.notify();
             }))
             .on_mouse_up_out(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
+                if target.owner.comparison()&&(this.comparison.divider_pressed()||cx.has_active_drag()){return;}
                 let Some(s)=this.publication_at_mut(target).and_then(|p|p.source_view.selection.as_mut()).filter(|s|s.dragging)else{return};
                 s.end=valid_layout_index(&out_layout,event.position,&outside);s.dragging=false;cx.notify();
             })))
@@ -1377,6 +1389,26 @@ impl Workbench {
         p.assistant_selection=Some(BlockSelection{block,start:range.start,end:range.end,dragging:false});
         let s=p.assistant_selection(block).context("Exact selection unavailable")?;
         ReaderAssistantKey::new(s.source,s.anchor,&s.text,None,"a".repeat(64),ReaderAssistantKind::Conversation)
+    }
+    #[test]fn divider_admission_preserves_completed_publication_selection_and_clears_pending_only()->Result<()>{
+        let dir=tempfile::tempdir()?;let mut lib=Library::open(dir.path().join("library"))?;
+        let unit=lib.create("Divider source fixture")?;
+        let path=dir.path().join("fixture.md");std::fs::write(&path,"# Heading\n\nA selection fixture\n")?;lib.add_attachment(&unit,&path)?;
+        let a=lib.load(&unit)?.attachments[0].clone();
+        let location=reader_tabs::Location{unit,attachment:a.id,version:a.version,title:a.file_name,
+            cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
+        let mut p=Publication::open_comparison(&lib,&location,&a.sha256,&||true)?;
+        p.assistant_selection=Some(BlockSelection{block:0,start:0,end:2,dragging:false});
+        p.source_view.selection=Some(SourceSelection{start:1,end:3,dragging:true});
+        p.clear_pending_comparison_gesture();
+        assert_eq!(p.assistant_selection.as_ref().unwrap().range(),0..2);
+        assert!(p.source_view.selection.is_none());
+        p.assistant_selection.as_mut().unwrap().dragging=true;
+        p.source_view.selection=Some(SourceSelection{start:1,end:3,dragging:false});
+        p.clear_pending_comparison_gesture();
+        assert!(p.assistant_selection.is_none());
+        assert_eq!(p.source_view.selection.as_ref().unwrap().range(),1..3);
+        Ok(())
     }
     #[test]fn comparison_source_selection_preserves_exact_utf8_and_retires_same_offset_callbacks()->Result<()>{
         let raw="A 中 😀 B";let mut state=PublicationSourceView::default();let old=state.request(0);
