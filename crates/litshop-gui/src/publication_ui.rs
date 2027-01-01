@@ -62,6 +62,31 @@ impl PublicationViewport{
         if p.source_mode(){state.source.clone()}else{state.render.clone()}
     }
 }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum PublicationOwner{
+    Primary(Uuid),
+    Comparison(crate::reader_comparison::PaneToken,Uuid),
+}
+impl PublicationOwner{
+    fn view(self)->Uuid{match self{Self::Primary(view)|Self::Comparison(_,view)=>view}}
+    fn comparison(self)->bool{matches!(self,Self::Comparison(..))}
+}
+#[derive(Clone,Copy)]
+struct PublicationTarget{
+    owner:PublicationOwner,page:u32,offset:usize,render_epoch:u64,source:bool,source_offset:u64,
+}
+impl PublicationTarget{
+    fn new(owner:PublicationOwner,p:&Publication)->Self{
+        Self{owner,page:p.page,offset:p.offset,render_epoch:p.render_scroll_epoch,source:p.source_mode(),source_offset:p.source_view.offset}
+    }
+    fn matches(self,p:&Publication)->bool{
+        p.view_id==self.owner.view()&&p.page==self.page&&p.offset==self.offset&&p.render_scroll_epoch==self.render_epoch
+            &&p.source_mode()==self.source&&p.source_view.offset==self.source_offset
+    }
+}
+enum ComparisonPublicationChange{Page(Publication),Image(String,reader::PageImage)}
+pub(super) struct ComparisonPublicationUpdate{target:PublicationTarget,change:ComparisonPublicationChange}
+
 const BLOCK_PAGE: usize = 48;
 const SOURCE_VIEW_BYTES:u64=32*1024;
 #[derive(Clone)]
@@ -203,6 +228,9 @@ impl Publication {
     pub(super) fn is_streamed(&self)->bool{self.html_pages.is_some()}
     pub(super) fn source_mode(&self)->bool{self.source_view.active}
     pub(super) fn set_rendered(&mut self){self.source_view.rendered();}
+    pub(super) fn suspend_comparison_source(&mut self){
+        if self.source_view.pending.is_some(){self.source_view.cancel();self.source_view.error=true;}
+    }
     pub(super) fn comparison_blocks(&self)->&[LayoutBlock]{&self.blocks}
     /// Independent pane worker may read a real source page without touching
     /// Workbench::publication. The caller must still fence the result by its
@@ -423,6 +451,68 @@ fn publication_toolbar_icon(id:impl Into<ElementId>,icon:&'static str,label:i18n
     if enabled{row.tab_index(0).cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER)))}else{row}
 }
 impl Workbench {
+    fn publication_owned(&self,owner:PublicationOwner)->Option<&Publication>{
+        let p=match owner{
+            PublicationOwner::Primary(_)=>self.publication.as_ref()?,
+            PublicationOwner::Comparison(token,_)=>{
+                let view=self.comparison.view(token.pane()).filter(|view|view.token()==token)?;
+                let crate::reader_comparison::Document::Publication{publication,..}=view.document()else{return None};
+                publication
+            }
+        };
+        (p.view_id==owner.view()).then_some(p)
+    }
+    fn publication_owned_mut(&mut self,owner:PublicationOwner)->Option<&mut Publication>{
+        let p=match owner{
+            PublicationOwner::Primary(_)=>self.publication.as_mut()?,
+            PublicationOwner::Comparison(token,_)=>{
+                let view=self.comparison.view_mut(token)?;
+                let crate::reader_comparison::Document::Publication{publication,..}=view.document_mut()else{return None};
+                publication
+            }
+        };
+        (p.view_id==owner.view()).then_some(p)
+    }
+    fn publication_at(&self,target:PublicationTarget)->Option<&Publication>{
+        if !target.owner.comparison()&&self.comparison_open(){return None}
+        self.publication_owned(target.owner).filter(|p|target.matches(p))
+    }
+    fn publication_at_mut(&mut self,target:PublicationTarget)->Option<&mut Publication>{
+        if !target.owner.comparison()&&self.comparison_open(){return None}
+        self.publication_owned_mut(target.owner).filter(|p|target.matches(p))
+    }
+    fn focus_publication(&mut self,owner:PublicationOwner){
+        if let PublicationOwner::Comparison(token,_)=owner{self.comparison.focus(token.pane());}
+    }
+    pub(super) fn finish_comparison_publication_update(&mut self,update:ComparisonPublicationUpdate,cx:&mut Context<Self>){
+        let Some(p)=self.publication_at_mut(update.target)else{return};
+        match update.change{
+            ComparisonPublicationChange::Page(next)=>{
+                if (p.view_id,p.unit_id.as_str(),p.attachment_id.as_str(),p.version,p.sha256.as_str(),&p.path)
+                    ==(next.view_id,next.unit_id.as_str(),next.attachment_id.as_str(),next.version,next.sha256.as_str(),&next.path){
+                    *p=next;
+                }else{return}
+            }
+            ComparisonPublicationChange::Image(key,image)=>{
+                if p.images.len()>=8{p.images.clear();}
+                p.images.insert(key,image);
+            }
+        }
+        cx.notify();
+    }
+    fn publication_chapter_at(&mut self,target:PublicationTarget,page:u32,cx:&mut Context<Self>)->Result<()>{
+        self.focus_publication(target.owner);
+        let current=self.publication_at(target).context("Stale publication viewport")?.clone();
+        if !target.owner.comparison(){return self.publication_chapter(page,cx)}
+        anyhow::ensure!(!current.epub&&current.is_streamed()&&(1..=current.count).contains(&page),"Invalid comparison document page");
+        self.start_job(i18n::text("reader-label.publication.chapter-job"),true,move|lib,control|{
+            anyhow::ensure!(lib.check_html_reader_binding(&current.unit_id,&current.attachment_id,current.version,&current.sha256,current.bytes)?==current.path,
+                "Comparison HTML source changed");
+            let publication=current.load_stream_page(page,&||!control.cancelled())?;control.check()?;
+            Ok(jobs::Outcome{comparison_publication_update:Some(ComparisonPublicationUpdate{target,change:ComparisonPublicationChange::Page(publication)}),skip_refresh:true,..Default::default()})
+        },cx)
+    }
+
     pub fn open_publication(
         &mut self,
         id: String,
@@ -709,12 +799,10 @@ impl Workbench {
             cx,
         )
     }
-    fn publication_image(&mut self, resource: String, cx: &mut Context<Self>) -> Result<()> {
-        let mut current = self.publication.clone().context("未打开文献")?;
-        self.start_job(
-            crate::i18n::text("reader-label.publication.image-job"),
-            false,
-            move |lib, _| {
+    fn publication_image_at(&mut self,target:PublicationTarget,resource:String,cx:&mut Context<Self>)->Result<()>{
+        self.focus_publication(target.owner);
+        let mut current=self.publication_at(target).context("Stale publication viewport")?.clone();
+        self.start_job(i18n::text("reader-label.publication.image-job"),false,move|lib,_|{
                 let data = if current.epub {
                     let mut epub = EpubReader::open(&current.path)?;
                     epub.read_image(&resource)?
@@ -767,28 +855,24 @@ impl Workbench {
                     rgba: image.into_raw(),
                     text: String::new(),
                 };
-                if current.images.len() >= 8 {
-                    current.images.clear();
+                let image=reader::PageImage::from_reply(&mut reply)?;
+                if target.owner.comparison(){
+                    return Ok(jobs::Outcome{comparison_publication_update:Some(ComparisonPublicationUpdate{target,change:ComparisonPublicationChange::Image(resource,image)}),skip_refresh:true,..Default::default()});
                 }
-                current
-                    .images
-                    .insert(resource, reader::PageImage::from_reply(&mut reply)?);
-                Ok(jobs::Outcome {
-                    publication: Some(current),
-                    skip_refresh: true,
-                    ..Default::default()
-                })
-            },
-            cx,
-        )
+                if current.images.len()>=8{current.images.clear();}
+                current.images.insert(resource,image);
+                Ok(jobs::Outcome{publication:Some(current),skip_refresh:true,..Default::default()})
+        },cx)
     }
-    fn publication_source_page(&mut self,view:Uuid,offset:u64,cx:&mut Context<Self>)->Result<()>{
+    fn publication_source_page_at(&mut self,target:PublicationTarget,offset:u64,cx:&mut Context<Self>)->Result<()>{
         self.profiles.require_current()?;
-        let p=self.publication.as_mut().context("Publication not open")?;
-        anyhow::ensure!(p.view_id==view&&!p.epub&&offset%SOURCE_VIEW_BYTES==0&&(offset<p.bytes||p.bytes==0&&offset==0),"Invalid publication source page");
+        self.focus_publication(target.owner);
+        let root=self.root.clone();let root_for_job=root.clone();
+        let p=self.publication_at_mut(target).context("Publication not open")?;
+        anyhow::ensure!(!p.epub&&offset%SOURCE_VIEW_BYTES==0&&(offset<p.bytes||p.bytes==0&&offset==0),"Invalid publication source page");
         let pending=p.source_view.request(offset);
-        let view_id=p.view_id;let request=pending.request;let live=Arc::downgrade(&pending.live);
-        let root=self.root.clone();let root_for_job=root.clone();let unit=p.unit_id.clone();let attachment=p.attachment_id.clone();
+        let owner=target.owner;let request=pending.request;let live=Arc::downgrade(&pending.live);
+        let unit=p.unit_id.clone();let attachment=p.attachment_id.clone();
         let version=p.version;let sha=p.sha256.clone();let bytes=p.bytes;
         let executor=cx.background_executor().clone();
         cx.spawn(async move|weak,cx|{
@@ -799,15 +883,17 @@ impl Workbench {
                 // An old worker cannot reopen a closed tab, switch a later
                 // source/preview request or replace another attachment.
                 if this.root==root{
-                    if let Some(p)=this.publication.as_mut().filter(|p|p.view_id==view_id){
+                    if let Some(p)=this.publication_owned_mut(owner){
                         if p.source_view.finish(request,offset,result){cx.notify();}
                     }
                 }
             });
         }).detach();cx.notify();Ok(())
     }
-    fn selectable_publication_text(&self,p:&Publication,b:&LayoutBlock,index:usize,cx:&mut Context<Self>)->Option<Div>{
-        let source=p.assistant_source()?;
+    fn selectable_publication_text(&self,p:&Publication,b:&LayoutBlock,index:usize,target:PublicationTarget,cx:&mut Context<Self>)->Option<Div>{
+        let source=p.assistant_source();
+        if !target.owner.comparison()&&source.is_none(){return None}
+
         let text=block_text(b)?;
         let selection=p.assistant_selection.as_ref().filter(|s|s.block==index).map(BlockSelection::range);
         // Non-overlapping highlight runs, split at the current selection
@@ -838,28 +924,41 @@ impl Workbench {
         let move_source=source.clone();let end_source=source.clone();let out_source=source.clone();
         let text=Arc::new(text);let move_text=text.clone();let end_text=text.clone();let out_text=text.clone();
         let mut row=div().w_full().min_w_0().flex().flex_col().gap_1()
-            .child(div().id(("publication-selectable",index)).w_full().min_w_0().cursor(gpui::CursorStyle::IBeam)
+            .child(div().id((SharedString::from(format!("publication-selectable-{}",target.owner.view())),index)).w_full().min_w_0().cursor(gpui::CursorStyle::IBeam)
                 .child(styled)
                 .on_mouse_down(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
-                    let Some(p)=this.publication.as_mut().filter(|p|!p.source_mode()&&p.assistant_source().as_ref()==Some(&source))else{return;};
+                    this.focus_publication(target.owner);
+                    let Some(p)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==source))else{return;};
                     let at=valid_layout_index(&layout,event.position,&text);
                     p.assistant_selection=Some(BlockSelection{block:index,start:at,end:at,dragging:true});cx.notify();
                 }))
                 .on_mouse_move(cx.listener(move|this,event:&gpui::MouseMoveEvent,_,cx|{
                     if !event.dragging(){return;}
-                    let Some(s)=this.publication.as_mut().filter(|p|!p.source_mode()&&p.assistant_source().as_ref()==Some(&move_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
+                    let Some(s)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==move_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     let at=valid_layout_index(&move_layout,event.position,&move_text);
                     if at!=s.end{s.end=at;cx.notify();}
                 }))
                 .on_mouse_up(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
-                    let Some(s)=this.publication.as_mut().filter(|p|!p.source_mode()&&p.assistant_source().as_ref()==Some(&end_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
+                    let Some(s)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==end_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     s.end=valid_layout_index(&end_layout,event.position,&end_text);s.dragging=false;cx.notify();
                 }))
                 .on_mouse_up_out(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
-                    let Some(s)=this.publication.as_mut().filter(|p|!p.source_mode()&&p.assistant_source().as_ref()==Some(&out_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
+                    let Some(s)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==out_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     s.end=valid_layout_index(&out_layout,event.position,&out_text);s.dragging=false;cx.notify();
                 })));
-        if let Some(selection)=p.assistant_selection(index){
+        if target.owner.comparison(){
+            if let Some(selection)=p.assistant_selection.as_ref().filter(|s|s.block==index&&!s.dragging&&!s.range().is_empty()){
+                if let Some(selected)=block_text(b).and_then(|text|text.get(selection.range()).map(str::to_owned)){
+                    row=row.child(div().flex().justify_end().child(ds::action((SharedString::from(format!("compare-publication-copy-{}",target.owner.view())),index),"copy",i18n::action("reader.compare.copy-selection"),false)
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            if this.publication_at(target).and_then(|p|p.assistant_selection.as_ref().filter(|s|s.block==index&&!s.dragging)
+                                .and_then(|s|p.blocks.get(index).and_then(block_text).and_then(|text|text.get(s.range()).map(str::to_owned)))).as_ref()==Some(&selected){
+                                cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
+                            }
+                        }))));
+                }
+            }
+        }else if let Some(selection)=p.assistant_selection(index){
             row=row.child(div().flex().justify_end().child(ds::action(("reader-assistant-text",index),"chat",crate::i18n::action("reader.assistant.open"),false)
                 .on_click(cx.listener(move|this,_,window,cx|{
                     if this.publication.as_ref().and_then(|p|p.assistant_selection(index)).as_ref()==Some(&selection){
@@ -871,7 +970,7 @@ impl Workbench {
         }
         Some(row)
     }
-    fn pub_block(&self, p: &Publication, b: &LayoutBlock, i: usize, cx: &mut Context<Self>) -> Div {
+    fn pub_block(&self, p: &Publication, b: &LayoutBlock, i: usize,target:PublicationTarget, cx: &mut Context<Self>) -> Div {
         let mut row = div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_1();
         match &b.kind {
             LayoutKind::Heading { level } => {
@@ -939,9 +1038,9 @@ impl Workbench {
                         .child(muted(alt.clone()));
                 }
                 return row.child(muted(crate::i18n::format_text("dynamic.publication.image",&[("alt",format!("{alt}"))]))).child(
-                    button(("pub-image", i), crate::i18n::action("pub-image")).on_click(cx.listener(
+                    button((SharedString::from(format!("pub-image-{}",target.owner.view())), i), crate::i18n::action("pub-image")).on_click(cx.listener(
                         move |this, _, _, cx| {
-                            if let Err(e) = this.publication_image(key.clone(), cx) {
+                            if let Err(e) = this.publication_image_at(target,key.clone(), cx) {
                                 this.report(Err(e), "");
                             }
                             cx.notify();
@@ -951,7 +1050,7 @@ impl Workbench {
             }
             _ => {}
         }
-        if let Some(text)=self.selectable_publication_text(p,b,i,cx){return row.child(text);}
+        if let Some(text)=self.selectable_publication_text(p,b,i,target,cx){return row.child(text);}
         if !p.epub{
             // Streamed HTML and non-selectable long blocks still render
             // continuous actual text runs, not min-content flex fragments.
@@ -1020,8 +1119,8 @@ impl Workbench {
                 })),
         )
     }
-    fn render_document_publication(&self,p:&Publication,cx:&mut Context<Self>)->AnyElement{
-        let view=p.view_id;let source=p.source_mode();
+    fn render_document_publication(&self,p:&Publication,owner:PublicationOwner,viewport:&PublicationViewport,cx:&mut Context<Self>)->AnyElement{
+        let view=p.view_id;let source=p.source_mode();let target=PublicationTarget::new(owner,p);
         let start=p.offset.min(p.blocks.len());let end=(start+BLOCK_PAGE).min(p.blocks.len());
         let busy=p.source_view.pending.is_some();
         let offset=p.source_view.offset;let source_end=(offset+SOURCE_VIEW_BYTES).min(p.bytes);
@@ -1046,37 +1145,38 @@ impl Workbench {
             .child(div().min_w_0().max_w(px(180.)).truncate().text_sm().child(p.name.clone()))
             .child(publication_toolbar_icon("publication-previous","chevron-left",i18n::action(previous_label),prev,false)
                 .when(prev,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    if !this.publication.as_ref().is_some_and(|p|p.view_id==view&&p.source_mode()==source){return;}
-                    if source{let result=this.publication_source_page(view,offset.saturating_sub(SOURCE_VIEW_BYTES),cx);this.report(result,"");}
-                    else if streamed{let result=this.publication_chapter(previous_page,cx);this.report(result,"");}
-                    else if let Some(p)=this.publication.as_mut(){p.offset=start.saturating_sub(BLOCK_PAGE);p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
+                    if this.publication_at(target).is_none(){return;}this.focus_publication(owner);
+                    if source{let result=this.publication_source_page_at(target,offset.saturating_sub(SOURCE_VIEW_BYTES),cx);this.report(result,"");}
+                    else if streamed{let result=this.publication_chapter_at(target,previous_page,cx);this.report(result,"");}
+                    else if let Some(p)=this.publication_at_mut(target){p.offset=start.saturating_sub(BLOCK_PAGE);p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
                     cx.notify();
                 }))))
              .child(div().min_w_0().max_w(px(250.)).truncate().text_xs().text_color(rgb(ds::MUTED)).child(indicator))
             .child(publication_toolbar_icon("publication-next","chevron-right",i18n::action(next_label),next,false)
                 .when(next,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    if !this.publication.as_ref().is_some_and(|p|p.view_id==view&&p.source_mode()==source){return;}
-                    if source{let result=this.publication_source_page(view,offset+SOURCE_VIEW_BYTES,cx);this.report(result,"");}
-                    else if streamed{let result=this.publication_chapter(next_page,cx);this.report(result,"");}
-                    else if let Some(p)=this.publication.as_mut(){p.offset=end;p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
+                    if this.publication_at(target).is_none(){return;}this.focus_publication(owner);
+                    if source{let result=this.publication_source_page_at(target,offset+SOURCE_VIEW_BYTES,cx);this.report(result,"");}
+                    else if streamed{let result=this.publication_chapter_at(target,next_page,cx);this.report(result,"");}
+                    else if let Some(p)=this.publication_at_mut(target){p.offset=end;p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
                     cx.notify();
                 }))))
             .child(div().flex_1().min_w_0())
-            .children(p.assistant_source().map(|_|publication_toolbar_icon("publication-reader-assistant-history","list",i18n::action("reader.assistant.history"),true,false)
+            .children(p.assistant_source().filter(|_|!owner.comparison()).map(|_|publication_toolbar_icon("publication-reader-assistant-history","list",i18n::action("reader.assistant.history"),true,false)
                 .on_click(cx.listener(move|this,_,_,cx|{if this.publication.as_ref().is_some_and(|p|p.view_id==view){this.toggle_reader_assistant_history(cx);}}))))
             .child(publication_toolbar_icon("copy-pub","copy",i18n::action(if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
                 .when(can_copy,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    if this.publication.as_ref().is_some_and(|p|p.view_id==view&&p.source_mode()==source&&(!source||p.source_view.page.as_ref().is_some_and(|page|page.offset==offset&&!page.escaped))){
+                    if this.publication_at(target).is_some_and(|p|!source||p.source_view.page.as_ref().is_some_and(|page|page.offset==offset&&!page.escaped)){
                         if let Some(text)=copied.as_ref(){cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));}
                     }
                 }))))
             .child(publication_toolbar_icon("publication-source-mode","publication-code",i18n::action("reader.publication.view-source"),source_action,source)
                 .when(source_action,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    let result=this.publication_source_page(view,offset,cx);this.report(result,"");
+                    let result=this.publication_source_page_at(target,offset,cx);this.report(result,"");
                 }))))
             .child(publication_toolbar_icon("publication-rendered-mode","document",i18n::action("reader.publication.view-rendered"),source,!source)
                 .when(source,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    if let Some(p)=this.publication.as_mut().filter(|p|p.view_id==view){p.set_rendered();cx.notify();}
+                    this.focus_publication(owner);
+                    if let Some(p)=this.publication_at_mut(target){p.set_rendered();cx.notify();}
                 }))));
         let mut content=div().w_full().min_w_0().flex_shrink_0().px_4().py_3().flex().flex_col().gap_3();
         if source{
@@ -1091,19 +1191,31 @@ impl Workbench {
         }else{
             content=content.children(p.search_excerpt.as_ref().filter(|(block,_)|*block>=start&&*block<end)
                 .map(|(_,excerpt)|div().w_full().min_w_0().flex_shrink_0().text_color(rgb(ds::MUTED)).child(excerpt.clone())))
-                .children(p.blocks[start..end].iter().enumerate().map(|(i,b)|self.pub_block(p,b,i+start,cx)));
+                .children(p.blocks[start..end].iter().enumerate().map(|(i,b)|self.pub_block(p,b,i+start,target,cx)));
         }
         // Fixed toolbar; all remaining center area is the reading viewport.
         // No inset card, border, max-width paper or artificial blank spacer.
-        let scroll=self.publication_viewport.handle(p);
-        div().id("publication-reader").min_w_0().min_h_0().flex_1().h_full().flex().flex_col().bg(rgb(ds::SURFACE)).overflow_hidden()
+        let scroll=viewport.handle(p);
+        let toolbar=if owner.comparison(){
+            div().w_full().min_w_0().flex_shrink_0().flex().items_center()
+                .child(div().id(SharedString::from(format!("compare-publication-toolbar-{view}"))).flex_1().min_w_0().overflow_x_scroll().child(toolbar))
+                .children(matches!(owner,PublicationOwner::Comparison(token,_) if token.pane()==crate::reader_comparison::PaneId::Right)
+                    .then(||ds::action("compare-publication-close","close",i18n::action("reader.compare.close"),false)
+                        .on_click(cx.listener(|this,_,_,cx|{this.comparison.clear();cx.notify();}))))
+        }else{toolbar};
+        div().id(SharedString::from(format!("publication-reader-{view}"))).min_w_0().min_h_0().flex_1().h_full().flex().flex_col().bg(rgb(ds::SURFACE)).overflow_hidden()
             .child(toolbar)
             .child(div().id(SharedString::from(format!("publication-document-scroll-{view}-{source}-{}",if source{offset}else{p.offset as u64}))).w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().track_scroll(&scroll).flex().flex_col().child(content))
             .into_any_element()
     }
+    pub(super) fn render_comparison_publication(&self,token:crate::reader_comparison::PaneToken,p:&Publication,viewport:&PublicationViewport,cx:&mut Context<Self>)->AnyElement{
+        self.render_document_publication(p,PublicationOwner::Comparison(token,p.view_id),viewport,cx)
+    }
     pub fn render_publication(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.publication.as_ref().unwrap();
-        if !p.epub{return self.render_document_publication(p,cx);}
+        let owner=PublicationOwner::Primary(p.view_id);
+        if !p.epub{return self.render_document_publication(p,owner,&self.publication_viewport,cx);}
+        let target=PublicationTarget::new(owner,p);
         let start = p.offset.min(p.blocks.len());
         let end = (start + BLOCK_PAGE).min(p.blocks.len());
         let copied = p.blocks[start..end]
@@ -1148,7 +1260,7 @@ impl Workbench {
              })).flatten())
            ))
            .children(p.search_excerpt.as_ref().filter(|(block,_)|*block>=start&&*block<end).map(|(_,excerpt)|card().child(muted(excerpt.clone()))))
-           .child(card().children(p.blocks[start..end].iter().enumerate().map(|(i,b)|self.pub_block(p,b,i+start,cx))))
+           .child(card().children(p.blocks[start..end].iter().enumerate().map(|(i,b)|self.pub_block(p,b,i+start,target,cx))))
            .into_any_element()
     }
 }

@@ -870,6 +870,7 @@ impl Workbench {
                             }
                         }
                         if let Some(batch)=outcome.reader_comparison.take(){self.finish_comparison_batch(batch,cx);}
+                        if let Some(update)=outcome.comparison_publication_update.take(){self.finish_comparison_publication_update(update,cx);}
                         if let Some(p) = outcome.publication.take() {
                             self.search_source = None;
                             self.media = None;

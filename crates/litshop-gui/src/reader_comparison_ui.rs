@@ -18,14 +18,14 @@ impl Workbench{
     pub(super) fn comparison_open(&self)->bool{self.comparison.is_open()}
     /// Explicit compare with the current actual PDF tab. Initial left/right
     /// source verification runs in one existing owner-held library job.
-    /// Publication compare is not exposed here until its real reusable
-    /// semantic/raw rendering callbacks are bound (the controller supports it).
+    /// Markdown/HTML use the same verified publication renderer with
+    /// explicit pane-target callbacks; EPUB/media stay ordinary-only.
     pub(super) fn open_reader_comparison(&mut self,right:reader_tabs::Location,cx:&mut Context<Self>)->Result<()>{
         if self.comparison_open(){return self.replace_comparison_pane(PaneId::Right,right,cx)}
         anyhow::ensure!(self.guard_switch(cx),"Finish current reader draft or job before comparison");
         let left=self.current_location().context("Current PDF reader unavailable")?;
-        anyhow::ensure!(matches!(&left.cursor,reader_tabs::Cursor::Pdf{..})&&matches!(&right.cursor,reader_tabs::Cursor::Pdf{..}),
-            "This comparison view currently supports PDF documents");
+        anyhow::ensure!(compare::supports(&left)&&compare::supports(&right),
+            "Comparison supports PDF, Markdown and HTML documents");
         self.profiles.require_current()?;
         let lib=self.library.as_ref().context("Library unavailable")?;
         let a=self.comparison.begin(PaneId::Left,lib,left)?;
@@ -38,7 +38,7 @@ impl Workbench{
         self.replace_comparison_pane(self.comparison.active(),location,cx)
     }
     fn replace_comparison_pane(&mut self,pane:PaneId,location:reader_tabs::Location,cx:&mut Context<Self>)->Result<()>{
-        anyhow::ensure!(self.comparison_open()&&!self.job.is_some()&&matches!(&location.cursor,reader_tabs::Cursor::Pdf{..}),
+        anyhow::ensure!(self.comparison_open()&&!self.job.is_some()&&compare::supports(&location),
             "Comparison document or owner job unavailable");
         self.profiles.require_current()?;
         let lib=self.library.as_ref().context("Library unavailable")?;
@@ -208,10 +208,17 @@ impl Workbench{
     fn render_comparison_pane(&self,pane:PaneId,width:f32,cx:&mut Context<Self>)->AnyElement{
         let mut root=div().id(("compare-pane",pane.index())).flex_shrink_0().w(px(width)).h_full().min_h_0().min_w_0()
             .overflow_hidden().flex().flex_col().bg(crate::native_theme::pdf_surround());
-        if self.comparison.loading(pane){return root.child(div().p_3().child(muted(crate::i18n::text("reader.compare.loading")))).into_any_element()}
+        if self.comparison.loading(pane){
+            return root.child(div().p_2().flex().items_center().child(div().flex_1().child(muted(crate::i18n::text("reader.compare.loading"))))
+                .children((pane==PaneId::Right).then(||ds::action("comparison-loading-close","close",crate::i18n::action("reader.compare.close"),false)
+                    .on_click(cx.listener(|this,_,_,cx|{this.comparison.clear();cx.notify();}))))).into_any_element()
+        }
         let Some(view)=self.comparison.view(pane)else{return root.into_any_element()};
         let token=view.token();
-        let Document::Pdf(r)=view.document()else{return root.into_any_element()}; // UI entry currently PDF only
+        if let Document::Publication{publication,viewport}=view.document(){
+            return root.child(self.render_comparison_publication(token,publication,viewport,cx)).into_any_element();
+        }
+        let Document::Pdf(r)=view.document()else{unreachable!()};
         let idx=pane.index();let current=r.visible_page;let pages=r.pages;let zoom=r.zoom_percent;
         let ready=!r.loading&&pages>0;
         let title=div().id(("cmp-title",idx)).flex_1().min_w_0().truncate().text_sm().cursor_pointer()

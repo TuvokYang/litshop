@@ -3,16 +3,19 @@
 //! Workbench renderer's mutable cursor, selection, ListState or callbacks.
 //! The surrounding Workbench remains the sole library owner. A pending
 //! loader uses that owner's existing read-only job path, not a second writer.
-use super::{reader,reader_tabs::{Cursor,Location},publication_ui::Publication};
+use super::{reader,reader_tabs::{Cursor,Location},publication_ui::{Publication,PublicationViewport}};
 use anyhow::{ensure,Context,Result};
 use futures::channel::oneshot;
-use gpui::ScrollHandle;
 use litshop_core::{Library,UnitManifest};
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum PaneId{Left,Right}
 impl PaneId{pub(super) fn index(self)->usize{match self{Self::Left=>0,Self::Right=>1}}}
+pub(super) fn supports(location:&Location)->bool{
+    matches!(&location.cursor,Cursor::Pdf{..}|Cursor::Publication{epub:false,..})
+}
+
 
 /// A generation belongs to one controller instance and one explicit pane.
 /// Captured UI/worker callbacks must target this exact viewport.
@@ -122,7 +125,7 @@ pub(super) struct LoadedDocument{ticket:OpenTicket,content:LoadedContent}
 /// existing ListState/geometry/cache/selection token and the native worker.
 pub(super) enum Document{
     Pdf(reader::Reader),
-    Publication{publication:Publication,render_scroll:ScrollHandle,source_scroll:ScrollHandle},
+    Publication{publication:Publication,viewport:PublicationViewport},
 }
 pub(super) struct PaneView{ticket:OpenTicket,document:Document,verified_path:PathBuf,worker:Option<reader::Worker>}
 impl PaneView{
@@ -137,7 +140,7 @@ impl PaneView{
                 Document::Pdf(r)
             }
             LoadedContent::Publication(publication)=>Document::Publication{
-                publication,render_scroll:ScrollHandle::new(),source_scroll:ScrollHandle::new(),
+                publication,viewport:PublicationViewport::default(),
             },
         };
         let verified_path=match &document{
@@ -165,7 +168,7 @@ impl PaneView{
             if let Some(c)=r.active_viewport_cancel.take(){c.cancel();}
             r.viewport_request_serial=r.viewport_request_serial.saturating_add(1);
             r.loading=false;r.clear_selection();
-        }
+        }else if let Document::Publication{publication:p,..}=&mut self.document{p.suspend_comparison_source();}
     }
     pub(super) fn location(&self)->Location{
         let mut location=self.ticket.location.clone();

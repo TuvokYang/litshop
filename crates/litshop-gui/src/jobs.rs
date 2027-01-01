@@ -218,6 +218,7 @@ pub struct Outcome {
     pub reader: Option<(crate::reader::Source, u32)>,
     pub publication: Option<crate::publication_ui::Publication>,
     pub reader_comparison:Option<crate::reader_comparison_ui::ComparisonBatch>,
+    pub comparison_publication_update:Option<crate::publication_ui::ComparisonPublicationUpdate>,
     pub search_source: Option<crate::workbench_ui::SearchSourceView>,
     pub media: Option<crate::media_ui::MediaSource>,
     pub note_history: Option<(String, Vec<litshop_core::NoteHistoryEntry>)>,
