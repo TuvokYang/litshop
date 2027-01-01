@@ -10,18 +10,30 @@ pub const fn pdf_surround(dark: bool) -> u32 {
 pub const fn chrome(key: u32, dark: bool) -> u32 {
     if !dark { return key; }
     match key {
-        0xffffff => 0x242629, // surface
-        0xf5f5f5 => 0x1c1e21, // workbench
-        0xf0f0f0 => 0x202225, // navigation
-        0xd9d9d9 => 0x46494e, // border
-        0x303038 | 0x202124 | 0x27272a => 0xf0f1f2, // ink
-        0x707070 | 0x777777 | 0x475569 => 0xb6bbc3, // muted ink
-        0x327bd0 | 0x3176c9 => 0x97bdef, // focus/status
-        0xe8f0fa | 0xe3ecfc | 0xe4edfa | 0xe9f0fc | 0xddeef8 => 0x324358,
-        0xd8d8d8 => 0x464b52, // selection
-        0xe5e5e5 | 0xefefef | 0xf1f1f1 => 0x383c41, // hover
-        0xb03a3a | 0xb42318 | 0xb83f36 => 0xff9d95, // failure text
-        0x905a14 | 0xb45309 => 0xf0c987, // warning text
+        // Shared semantic keys: exact confirmed WebView dark variables in
+        // ui/webview/static/gallery.css. Keep local native-only variants
+        // separate; neither this mapping nor its tests touch PDF pixels,
+        // annotation colors or the existing native glass surfaces.
+        0xffffff => 0x27282c, // surface
+        0xf5f5f5 => 0x202125, // workbench
+        0xf0f0f0 => 0x212227, // navigation
+        0xd9d9d9 => 0x42444b, // border
+        0x303038 => 0xe7e7ed, // ink
+        0x707070 => 0xb2b3bc, // muted ink
+        0x327bd0 => 0x77b6ff, // focus/status
+        0xe8f0fa => 0x303f55, // accent hover
+        0xd8d8d8 => 0x3b424c, // selection
+        0xe5e5e5 => 0x393b42, // hover
+        0xb03a3a => 0xf18b8b, // failure text
+        0x905a14 => 0xeac482, // warning text
+        // Native-specific legacy chrome aliases are unchanged.
+        0x202124 | 0x27272a => 0xf0f1f2,
+        0x777777 | 0x475569 => 0xb6bbc3,
+        0x3176c9 => 0x97bdef,
+        0xe3ecfc | 0xe4edfa | 0xe9f0fc | 0xddeef8 => 0x324358,
+        0xefefef | 0xf1f1f1 => 0x383c41,
+        0xb42318 | 0xb83f36 => 0xff9d95,
+        0xb45309 => 0xf0c987,
         0xfff6d9 | 0xfff7e3 | 0xfff0d9 | 0xfff5e7 | 0xfffdf8 => 0x423827,
         0x177245 | 0x47805a => 0x8ad1aa, // success text
         // Subtle surfaces in older native panes use local light chrome variants.
@@ -47,6 +59,33 @@ mod tests {
             if v <= 0.04045 { v/12.92 } else { ((v + 0.055)/1.055).powf(2.4) }
         };
         0.2126*channel(16) + 0.7152*channel(8) + 0.0722*channel(0)
+    }
+    fn css_rgb(block:&str,name:&str)->u32{
+        let key=format!("--{name}:#");
+        let raw=block.split_once(&key).expect("canonical WebView color token").1
+            .split([';','}']).next().unwrap();
+        let n=u32::from_str_radix(raw,16).unwrap();
+        match raw.len(){
+            3=>((n>>8)&15)*0x110000+((n>>4)&15)*0x001100+(n&15)*0x000011,
+            6=>n,
+            _=>panic!("unexpected WebView token format"),
+        }
+    }
+    #[test]
+    fn shared_native_chrome_tokens_match_exact_webview_light_and_dark(){
+        use crate::design_system as ds;
+        let css=include_str!("../../../ui/webview/static/gallery.css");
+        let light=css.split_once(":root{").unwrap().1.split_once('}').unwrap().0;
+        let dark=css.split_once(":root[data-theme=dark]{").unwrap().1.split_once('}').unwrap().0;
+        for (name,key) in [
+            ("app",ds::APP_BG),("surface",ds::SURFACE),("sidebar",ds::SIDEBAR),
+            ("line",ds::LINE),("ink",ds::INK),("muted",ds::MUTED),
+            ("accent",ds::ACCENT),("accent-hover",ds::ACCENT_HOVER),
+            ("selected",ds::SELECTED),("danger",ds::DANGER),("warn",ds::WARN),("hover",ds::HOVER),
+        ]{
+            assert_eq!(chrome(key,false),css_rgb(light,name),"light {name}");
+            assert_eq!(chrome(key,true),css_rgb(dark,name),"dark {name}");
+        }
     }
     #[test]
     fn shell_and_statuses_remain_readable() {

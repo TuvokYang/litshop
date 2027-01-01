@@ -2656,6 +2656,7 @@ mod study_project_ui;
 mod study_agent_roles_ui;
 #[path="study_scheduler_ui.rs"]
 mod study_scheduler_ui;
+pub(crate) use study_scheduler_ui::webview_actions;
 #[path="agent_project_review.rs"]
 mod project_review;
 #[path="agent_tool_presentation.rs"]

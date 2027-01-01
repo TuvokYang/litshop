@@ -8,9 +8,47 @@ import os from 'node:os';
 import http from 'node:http';
 import {openPreview,previewScope} from '../src/server';
 import {launchOptions} from '../src/launch_options';
+import {LiveAssets} from '../src/assets';
 import {decodeBoardEventBatch} from '../../../ui/webview/src/research-board-events';
 const daemon=process.env.LITSHOP_PREVIEW_DAEMON,root=process.env.LITSHOP_PREVIEW_ROOT;
 const assets=path.resolve(__dirname,'../../../ui/webview/dist');
+test('canonical browser modules form a complete explicitly served closure',async()=>{
+  const live=await LiveAssets.open(assets);
+  try{
+    const seen=new Set<string>(),pending=['browser.js'];
+    while(pending.length){
+      const name=pending.pop()!;if(seen.has(name))continue;seen.add(name);
+      const asset=live.get('/'+name);assert(asset,`Missing canonical browser module: ${name}`);
+      assert.equal(asset.type,'text/javascript; charset=utf-8');
+      const source=asset.body.toString('utf8');
+      for(const match of source.matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/([a-zA-Z0-9_-]+\.js)['"]/g))pending.push(match[1]);
+    }
+    for(const name of ['browser-notifications.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','workbench-menu.js'])assert(seen.has(name));
+    // Shared Composer imports this contract in the combined native/read shell.
+    assert.equal(live.get('/native-research-contract.js')?.type,'text/javascript; charset=utf-8');
+    assert.equal(live.get('/package.json'),undefined);assert.equal(live.get('/../package.json'),undefined);
+  }finally{await live.close();}
+});
+test('cold canonical asset closure fails if a required reachable module is missing',async()=>{
+  // Disposable exact copy of the approved build. Never alter live preview
+  // assets or use an arbitrary HTTP/request-supplied path.
+  const scratch=await realpath(await mkdtemp(path.join(os.tmpdir(),'litshop-preview-closure-')));
+  try{
+    const target=path.join(scratch,'dist');
+    await cp(assets,target,{recursive:true});
+    for(const name of ['workbench-menu.js','research-evidence-dialog.js']){
+      const file=path.join(target,name);
+      const bytes=await readFile(file);
+      assert(bytes.length>0);
+      await rm(file);
+      await assert.rejects(LiveAssets.open(target),`Cold startup accepted missing ${name}`);
+      await writeFile(file,bytes);
+    }
+    const repaired=await LiveAssets.open(target);
+    try{assert(repaired.get('/workbench-menu.js'));assert(repaired.get('/research-evidence-dialog.js'));}
+    finally{await repaired.close();}
+  }finally{await rm(scratch,{recursive:true,force:true});}
+});
 test('managed strict port arguments honor loopback only and fail conflicts',()=>{
   assert.deepEqual(launchOptions(['--host','127.0.0.1','--port','3000','--strictPort'],{}),{port:3000});
   assert.deepEqual(launchOptions([],{PORT:'4174'}),{port:4174});assert.deepEqual(launchOptions(['--port','3000'],{PORT:'3000'}),{port:3000});
@@ -52,7 +90,7 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
     assert.equal((await request(port,'/api/preview/library','GET',{...header,Host:'127.0.0.1:4173','Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,'Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library/select','POST',{...header,'Content-Type':'application/json'},'{}')).status,403);
-    const caps=await ok(get('capabilities'));assert(caps.researchProgressEvents===undefined||caps.researchProgressEvents===true);assert.deepEqual(caps,{version:1,readOnly:true,library:true,researchProgress:true,researchTaskDetails:true,...(caps.researchProgressEvents===true?{researchProgressEvents:true}:{}),...(caps.researchCoordinatorProgress===true?{researchCoordinatorProgress:true}:{}),...(caps.researchCoordinatorHistory===true?{researchCoordinatorHistory:true}:{}),...(caps.researchTaskHistory===true?{researchTaskHistory:true}:{}),...(caps.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true}:{})});
+    const caps=await ok(get('capabilities'));assert(caps.researchProgressEvents===undefined||caps.researchProgressEvents===true);assert.deepEqual(caps,{version:1,readOnly:true,library:true,researchProgress:true,researchTaskDetails:true,...(caps.researchProgressEvents===true?{researchProgressEvents:true}:{}),...(caps.researchCoordinatorProgress===true?{researchCoordinatorProgress:true}:{}),...(caps.researchCoordinatorHistory===true?{researchCoordinatorHistory:true}:{}),...(caps.researchTaskHistory===true?{researchTaskHistory:true}:{}),...(caps.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true}:{}),...(caps.sealedResearchResultList===true?{sealedResearchResultList:true}:{}),...(caps.researchHandoffHistory===true?{researchHandoffHistory:true}:{}),...(caps.researchBoardSignals===true?{researchBoardSignals:true}:{}),...(caps.researchEvidence===true?{researchEvidence:true}:{})});
     if(journalReceipt?.actualSchedulerOnly===true)assert.equal(caps.researchProgressEvents,true,'known native RPC75 fixture requires event capability');
     const listed=await ok(get('library'));assert(listed.items.length>0);if(receipt?.items)assert.deepEqual([...listed.items].map((i:any)=>i.id).sort(),receipt.items.map((i:any)=>i.id).sort());const item=receipt?.items?listed.items.find((i:any)=>i.id===receipt.items[0].id):listed.items[0];assert(item);assert.match(item.revision,/^\d+$/);assert(item.title);
     assert.equal((await post('library/select',{itemId:item.id,revision:(BigInt(item.revision)+1n).toString()})).status,409);
@@ -157,7 +195,7 @@ test('actual held main Coordinator, own TODO, five assignments and directed boar
     const graph=layoutTopologyForViewport({nodes:board.nodes.map((n,order)=>({id:n.id,width:256,height:176,order})),edges:board.edges,coordinatorId:board.coordinatorId},{width:798,height:533});assert.equal(graph.edges.filter(e=>e.routed).length,board.edges.length);assert.equal(graph.nodes.find(n=>n.id===board.coordinatorId)?.rank,-1);
     for(const name of ['copy','refresh','trash','chart']){const icon=await request(port,'/icons/'+name+'.svg');assert.equal(icon.status,200);assert(icon.body.includes('<svg'))}
     const {taskReference,taskHeaderMetrics}=await import('../../../ui/webview/src/research-view');
-    const ref=taskReference({projectId:project.id,taskId:coord.main.conversationId,taskTitle:coord.main.title,todos:coord.main.todos},coord);assert(ref&&ref.kind==='coordinator');assert.equal(ref.conversationId,expected.mainConversationId);assert.equal(ref.mainRevision,coord.main.revision);
+    const ref=taskReference({projectId:project.id,taskId:coord.main.conversationId,taskTitle:coord.main.title},coord);assert(ref&&ref.kind==='coordinator');assert.equal(ref.conversationId,expected.mainConversationId);assert.equal(ref.mainRevision,coord.main.revision);
     assert.equal(caps.researchCoordinatorHistory===true,historyEnabled);
     const historyQuery={projectId:project.id,generation:project.generation,revision:snapshot.revision,conversationId:coord.main.conversationId,mainRevision:coord.main.revision};
     if(historyEnabled){const history=await ok(post('research/coordinator-history',historyQuery));assert.equal(history.availability,'available');assert.equal(history.totalTurns,2);assert.equal(history.hasMore,false);assert.deepEqual(history.turns.map((t:any)=>[t.userText,t.assistantText]),[['Direct question','Direct answer without child'],['Organize research','Child pending independent review']]);assert(history.turns.every((t:any)=>t.metrics&&t.endedMs>=t.startedMs));const measured=taskHeaderMetrics({},history);assert(measured.usage.length>0);assert(measured.metrics.some(m=>m.label==='轮次'&&m.value==='2'));assert.match(measured.coverage??'',/2 \/ 2/);assert.equal((await post('research/coordinator-history',{...historyQuery,conversationId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'})).status,409);assert.equal((await post('research/coordinator-history',{...historyQuery,archivePath:'/foreign'})).status,400);assert.equal((await post('research/coordinator-history',{...historyQuery,generation:(BigInt(project.generation)+1n).toString()})).status,409);}
@@ -223,7 +261,7 @@ test('actual marked standalone preview creates one real catalog row, exposes no 
     const get=(route:string)=>request(preview!.port,'/api/preview/'+route,'GET',{'X-Litshop-Preview':'1'});
     const post=(route:string,data:unknown)=>request(preview!.port,'/api/preview/'+route,'POST',{'X-Litshop-Preview':'1',Origin:'http://127.0.0.1:'+preview!.port,'Content-Type':'application/json'},JSON.stringify(data));
     let result=await get('capabilities');assert.equal(result.status,200);const caps=JSON.parse(result.body);assert.equal(caps.independentChatRead,true);assert.equal(caps.independentChatCreate,true);
-    assert.equal((await request(preview.port,'/independent-chat-view.js')).status,200);assert.equal((await request(preview.port,'/icons/chat.svg')).status,200);
+    assert.equal((await request(preview.port,'/independent-chat-view.js')).status,200);assert.equal((await request(preview.port,'/native-task-port.js')).status,200);assert.equal((await request(preview.port,'/native-task-transport.js')).status,200);assert.equal((await request(preview.port,'/icons/chat.svg')).status,200);
     assert.deepEqual(JSON.parse((await get('chats')).body),{chats:[],hasMore:false});
     assert.equal((await post('chats/create',{chatId:id,path:'/forbidden'})).status,400);
     result=await post('chats/create',{chatId:id});assert.equal(result.status,200,result.body);const row=JSON.parse(result.body);assert.deepEqual(row,{id,title:'',revision:'1',messageCount:0,workspaceReady:true});

@@ -342,6 +342,7 @@ fn handoff_row(value:domain::ResearchHandoffRow)->ResearchHandoffRow{
         })}
 }
 struct Entry{
+    selected:RootBinding,
     scope:domain::ProgressScope,
     view:domain::ResearchProgressView,
     touched:Instant,
@@ -362,6 +363,7 @@ fn roots_current(library:&RootBinding,studies:&RootBinding,archive:Option<&RootB
 impl ProgressViews{
     pub(crate) fn new()->Self{Self{session:Uuid::new_v4().to_string(),archive:None,entries:BTreeMap::new()}}
     pub(crate) fn session(&self)->&str{&self.session}
+    pub(crate) fn archive_binding(&self)->Option<&RootBinding>{self.archive.as_ref()}
     pub(crate) fn bind_archive(&mut self,base:&Path,library:&RootBinding,studies:&RootBinding)->anyhow::Result<()>{
         anyhow::ensure!(self.entries.is_empty()&&self.archive.is_none(),"Archive root can only be reviewed at startup");
         // Missing base means no archive evidence, not an attempt to create it.
@@ -405,8 +407,20 @@ impl ProgressViews{
         let scope=h.scope.clone();let h=header(h)?;
         // Retain only after exact view/projection is safe to represent.
         if self.entries.contains_key(&scope.view_id){return Err(stale());}
-        self.entries.insert(scope.view_id.clone(),Entry{scope,view,touched:Instant::now(),history_next:None,task_history_next:None});
+        self.entries.insert(scope.view_id.clone(),Entry{selected,scope,view,touched:Instant::now(),history_next:None,task_history_next:None});
         Ok(h)
+    }
+    /// Native owner-only selected physical project behind an already held
+    /// exact read view. Never reconstruct a project path from renderer IDs.
+    pub(crate) fn native_selected_root(&self,library:&RootBinding,studies:&RootBinding,session:&str,wire:&ResearchProgressScope,current:&dyn Fn()->bool)->anyhow::Result<RootBinding>{
+        anyhow::ensure!(session==self.session&&current(),"Native selected research view changed");
+        let scope=scope_from_wire(Some(wire.clone()))?;
+        let entry=self.entries.get(&scope.view_id).ok_or_else(stale)?;
+        anyhow::ensure!(entry.scope==scope&&entry.touched.elapsed()<Duration::from_millis(IDLE_MS.into()),"Native selected research view changed");
+        let live=||current()&&roots_current(library,studies,self.archive.as_ref())&&entry.selected.verify().is_ok();
+        let header=entry.view.header(&live)?;
+        anyhow::ensure!(header.scope==scope&&live(),"Native selected research view changed");
+        Ok(entry.selected.clone())
     }
     pub(crate) fn read_page(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadResearchProgressPage)->WireResult<ResearchProgressPage>{
         self.authorize(&req.progress_session)?;

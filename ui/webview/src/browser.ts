@@ -13,21 +13,13 @@ import {createBoardGraphMount} from './research-board-graph.js';
 import {layoutTopologyForViewport,topologyFitScale,routeTopologyEdge,type TopologyLayout} from './topology-layout.js';
 import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from './research-board-events.js';
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
-import {BrowserNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NotificationFocus} from './browser-notifications.js';
-import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
+import {BrowserNotificationInbox,NativeNotificationInbox,connectNativeWorkbenchNotifications,notificationText,notificationSource,notificationFocusAfterUpdate,type NativeNotificationPort,type NativeWorkbenchNotificationTransport,type NotificationFocus} from './browser-notifications.js';
+import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,reissueIndexPage,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
+import {WorkbenchMenuDispatcher,connectNativeWorkbenchMenu,type NativeWorkbenchMenuTransport} from './workbench-menu.js';
+import {connectNativeReader,type NativeReaderTransport} from './native-reader-transport.js';
+import {connectNativeTask,type NativeTaskTransport,type NativeTaskTransportEdge} from './native-task-transport.js';
+import {decodeNativeTaskSelection,type NativeTaskSelection,type NativeTaskSnapshot} from './native-task-port.js';
 type Mode='library'|'research';
-// Exact native desktop_app_menu order and full i18n labels; no invented
-// command labels. Only the currently wired read-only navigation can execute.
-type MenuEntry={zh:string;en:string;action?:'library'|'research'|'inspector'|'agent-settings'};
-type Menu={zh:string;en:string;entries:MenuEntry[]};
-const menus:Menu[]=[
- {zh:'文件',en:'File',entries:[{zh:'新建文献',en:'New literature item'},{zh:'导入文献包…',en:'Import literature package…'},{zh:'导出文献包…',en:'Export literature package…'},{zh:'从 Zotero 导入…',en:'Import from Zotero…'},{zh:'文献库配置',en:'Library configuration'}]},
- {zh:'编辑',en:'Edit',entries:[{zh:'查找',en:'Find'},{zh:'高级搜索',en:'Advanced search'},{zh:'批量编辑',en:'Batch edit'},{zh:'重复文献',en:'Find duplicate literature'},{zh:'设置',en:'Settings'}]},
- {zh:'视图',en:'View',entries:[{zh:'文献库',en:'Library',action:'library'},{zh:'显示 / 隐藏右侧栏',en:'Toggle inspector',action:'inspector'},{zh:'更多 / 默认列',en:'More / default columns'},{zh:'显示 / 隐藏阅读导航',en:'Toggle reader navigation'}]},
- {zh:'工具',en:'Tools',entries:[{zh:'同步',en:'Synchronization'},{zh:'备份与恢复',en:'Backup and recovery'},{zh:'插件',en:'Plugins'},{zh:'引用',en:'Citations'},{zh:'文献获取',en:'Literature capture'},{zh:'研究工作台',en:'Research workspace',action:'research'},{zh:'打开浮动 Agent 对话',en:'Open floating Agent chat'},{zh:'Agent 配置',en:'Agent settings',action:'agent-settings'},{zh:'高级操作',en:'Advanced operations'}]},
- {zh:'帮助',en:'Help',entries:[{zh:'关于 litshop',en:'About litshop'}]},
-];
-
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
 export type BrowserWorkbenchHost=BrowserReadHostMode;
@@ -40,6 +32,14 @@ export class BrowserWorkbench{
  private openMenu?:number;
  private locale:'zh-CN'|'en-US'=document.documentElement.lang.startsWith('en')?'en-US':'zh-CN';
  private inspectorVisible=true;
+ private readonly menuDispatcher:WorkbenchMenuDispatcher;
+ private readonly nativeMenu?:NativeWorkbenchMenuTransport;
+ private readonly nativeReader?:NativeReaderTransport;
+ private readonly nativeTask?:NativeTaskTransport;
+ private taskRefreshPending=false;
+ private taskPollTimer?:number;
+ private releaseTaskReadFence?:()=>void;
+ private readerRefreshEpoch?:number;
  private nav=el('nav','browser-nav');
  private sidebar=el('aside','browser-sidebar');
  private tree=el('div','browser-tree');
@@ -48,6 +48,9 @@ export class BrowserWorkbench{
  private status=el('div','browser-status');
  private statusFooter=el('footer','browser-global-status');
  private notifications=new BrowserNotificationInbox();
+ private nativeNotifications?:NativeNotificationInbox;
+ private readonly physicalNotifications?:NativeWorkbenchNotificationTransport;
+ private get notificationState(){return this.host==='native-read'?this.nativeNotifications:this.notifications}
  private notificationButton?: HTMLButtonElement;
  private notificationPopover?:HTMLElement;
  private notificationTimer?:number;
@@ -62,9 +65,12 @@ export class BrowserWorkbench{
  private boardTimer?:number;
  private boardPoll?:AbortController;
  private libraryPage?:LibraryPage;
+ private libraryPageDepth=0;
  private libraryResults?:SealedResultLibraryPage;private resultRoot=false;
  private librarySnapshot?:LibrarySnapshot;
  private projectPage?:ProjectPage;
+ private projectPageDepth=0;
+ private projectPageRefreshNeeded=false;
  private chatPage?:IndependentChatPage;
  private chatHistory?:StandaloneHistory;
  private chatView?:IndependentChatView;
@@ -82,29 +88,55 @@ export class BrowserWorkbench{
  private assetTimer?:number;
  private readonly lifecycle=new AbortController();
  private static readonly selectionKey='litshop-preview-selection-v1';
- constructor(root:HTMLElement,private readonly backend:BrowserReadHost,private readonly host:BrowserWorkbenchHost=backend.hostMode){
-  if(host!==backend.hostMode)throw Error('Workbench host mode mismatch');
+ constructor(root:HTMLElement,private readonly backend:BrowserReadHost,private readonly host:BrowserWorkbenchHost=backend.hostMode,notifications?:NativeNotificationPort){
+  if(host!==backend.hostMode||notifications&&host!=='native-read')throw Error('Workbench host mode mismatch');
+  if(notifications)this.nativeNotifications=new NativeNotificationInbox(notifications,()=>{if(!this.disposed){this.renderTransient();this.updateNotification()}});
+  // Actual host-pushed scoped receipt binds the existing bell, not native
+  // mode or the mere presence of a JS object. No second inbox is populated.
+  this.physicalNotifications=host==='native-read'&&!notifications?connectNativeWorkbenchNotifications(window,document,port=>{
+   if(this.disposed)return;
+   if(!this.nativeNotifications){
+    this.nativeNotifications=new NativeNotificationInbox(port,()=>{if(!this.disposed){this.renderTransient();this.updateNotification()}});
+    if(this.started)void this.nativeNotifications.start();
+   }else if(this.started){void this.nativeNotifications.refresh();}
+  },()=>{this.nativeNotifications?.invalidate()}):undefined;
+  this.nativeMenu=host==='native-read'?connectNativeWorkbenchMenu(window,document,()=>{
+   if(!this.disposed&&this.openMenu!==undefined)this.renderMenu();
+  }):undefined;
+  this.nativeReader=host==='native-read'?connectNativeReader(window,document,edge=>this.nativeReaderEdge(edge)):undefined;
+  this.nativeTask=host==='native-read'?connectNativeTask(window,document,(edge,snapshot)=>this.nativeTaskEdge(edge,snapshot)):undefined;
+  if(this.nativeTask)this.releaseTaskReadFence=backend.bindNativeTaskReadFence(()=>{const complete=this.nativeTask?.beginRead();if(!complete)return undefined;this.clearNativeTaskProjection();this.stopNativeTaskPoll();return complete});
+  this.menuDispatcher=new WorkbenchMenuDispatcher({
+   'show-library':()=>{void this.switchMode('library')},'show-research':()=>{void this.switchMode('research')},
+   'toggle-inspector':()=>{this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)},
+   'agent-settings':()=>this.openSettings()
+  },this.nativeMenu,host==='native-read');
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
   const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
   this.installSplitter(splitter,body);body.append(this.nav,this.sidebar,splitter,surface);
-  const bell=button('',()=>this.toggleNotifications(),'browser-notification');bell.setAttribute('aria-label',this.locale==='en-US'?'Notifications':'通知');bell.setAttribute('aria-expanded','false');this.notificationButton=bell;this.statusFooter.append(el('span','spacer'),this.status,bell);this.updateNotification();this.shell.append(header,body,this.statusFooter);root.replaceChildren(this.shell);this.renderNav();this.renderMenu();
-  document.addEventListener('pointerdown',event=>{if(this.notifications.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node))this.closeNotifications();if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}},{signal:this.lifecycle.signal});
-  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.notifications.open){event.preventDefault();this.closeNotifications();this.notificationButton?.focus();return}if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}},{signal:this.lifecycle.signal});
+  const bell=button('',()=>{},'browser-notification');bell.onclick=event=>{if(this.nativeNotifyGesture(event))this.toggleNotifications()};bell.setAttribute('aria-label',this.locale==='en-US'?'Notifications':'通知');bell.setAttribute('aria-expanded','false');this.notificationButton=bell;this.statusFooter.append(el('span','spacer'),this.status,bell);this.updateNotification();this.shell.append(header,body,this.statusFooter);root.replaceChildren(this.shell);this.renderNav();this.renderMenu();
+  document.addEventListener('pointerdown',event=>{if(this.notificationState?.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node)&&this.nativeNotifyGesture(event))this.closeNotifications();if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}},{signal:this.lifecycle.signal});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.notificationState?.open&&this.nativeNotifyGesture(event)){event.preventDefault();this.closeNotifications();this.notificationButton?.focus();return}if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}},{signal:this.lifecycle.signal});
  }
  private glyph(name:string){const image=el('img','browser-glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
  private renderMenu(){
-  this.menuBar.replaceChildren();const label=(entry:{zh:string;en:string})=>this.locale==='en-US'?entry.en:entry.zh;
-  menus.forEach((menu,index)=>{
-   const drop=el('div','dropdown');const trigger=button(label(menu),()=>{this.openMenu=this.openMenu===index?undefined:index;this.renderMenu()},'ghost menu-trigger');
+  this.menuBar.replaceChildren();const view=this.menuDispatcher.present(this.locale,this.mode);
+  view.sections.forEach((menu,index)=>{
+   const drop=el('div','dropdown');const trigger=button(menu.label,()=>{this.openMenu=this.openMenu===index?undefined:index;if(this.openMenu!==undefined)this.nativeMenu?.request();this.renderMenu()},'ghost menu-trigger');
    trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-expanded',String(this.openMenu===index));trigger.setAttribute('role','menuitem');drop.append(trigger);
    if(this.openMenu===index){const popup=el('div','popup');popup.setAttribute('role','menu');
-    for(const entry of menu.entries){const action=entry.action;const item=button(label(entry),()=>{
-     this.openMenu=undefined;this.renderMenu();
-     if(action==='library'||action==='research')void this.switchMode(action);
-     else if(action==='inspector'){this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)}
-     else if(action==='agent-settings')this.openSettings()
-    },'ghost');item.setAttribute('role','menuitem');item.disabled=!action||(action==='inspector'&&this.mode!=='library');popup.append(item)}
+    // Preserve the existing menu DOM and styles. Native logical groups
+    // define order only; no additional visual containers are introduced.
+    for(const entry of menu.groups.flat()){const item=button(entry.label,()=>{},'ghost');
+     item.onclick=event=>{
+      // The trusted packaged renderer requires actual user click/keyboard
+      // activation for a native action. COM source checks independently
+      // prove the physical top document, not a cryptographic OS gesture.
+      if(this.nativeMenu&&entry.action!=='show-library'&&entry.action!=='show-research'&&entry.action!=='toggle-inspector'&&!event.isTrusted)return;
+      this.openMenu=undefined;this.menuDispatcher.dispatch(view,entry.action);this.renderMenu();
+     };
+     item.setAttribute('role','menuitem');item.disabled=!entry.enabled;popup.append(item)}
     popup.onkeydown=e=>{if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;e.preventDefault();const options=[...popup.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];const current=options.indexOf(document.activeElement as HTMLButtonElement);if(options.length)options[(current+(e.key==='ArrowDown'?1:options.length-1))%options.length]?.focus()};
     drop.append(popup);
    }this.menuBar.append(drop);
@@ -130,30 +162,58 @@ export class BrowserWorkbench{
  }
  private current(controller:AbortController){return !this.disposed&&this.active===controller&&!controller.signal.aborted}
  private showError(category:ReturnType<typeof previewErrorCategory>,source:Mode|'workbench'){
-  this.notifications.record(category,source,Date.now());this.renderTransient();this.updateNotification();
+  // Native errors are recorded by the actual native owner/Notify, never as
+  // a second browser inbox. The explicit development preview remains unchanged.
+  if(this.host==='browser-preview')this.notifications.record(category,source,Date.now());
+  this.renderTransient();this.updateNotification();
  }
- private resetError(){this.notifications.dismissTransient();this.renderTransient()}
+ private resetError(){if(this.host==='browser-preview')this.notifications.dismissTransient();this.renderTransient()}
  private renderTransient(){
   window.clearTimeout(this.notificationTimer);
-  const entry=this.notifications.transient(Date.now());this.status.hidden=!entry;
+  const entry=this.host==='native-read'?this.nativeNotifications?.transient():this.notifications.transient(Date.now());this.status.hidden=!entry;
   this.status.textContent=entry?notificationText(entry,this.locale):'';
-  if(entry){this.status.dataset.severity=entry.severity;this.notificationTimer=window.setTimeout(()=>this.renderTransient(),entry.severity==='error'?20_000:8_000)}
+  if(entry){
+   this.status.dataset.severity=entry.severity;
+   // Native transient expiry is an observed owner snapshot, not a guessed JS timer.
+   if(this.host==='browser-preview')this.notificationTimer=window.setTimeout(()=>this.renderTransient(),entry.severity==='error'?20_000:8_000);
+  }
  }
  private updateNotification(){
   const bell=this.notificationButton;if(!bell)return;
-  bell.dataset.severity=this.notifications.badge;bell.setAttribute('aria-expanded',String(this.notifications.open));
-  const icon=this.notifications.muted?'bell-off':'bell';if(bell.dataset.icon!==icon){bell.dataset.icon=icon;bell.replaceChildren(this.glyph(icon))}
-  if(this.notifications.open)this.renderNotificationHistory();
+  const n=this.notificationState;
+  if(this.host==='native-read'){
+   const available=this.nativeNotifications?.available===true;
+   bell.disabled=!available;
+   bell.setAttribute('aria-busy',String(this.nativeNotifications?.pending===true));
+   if(!available){
+    bell.dataset.notificationAvailability='unavailable';delete bell.dataset.severity;
+    bell.title=this.locale==='en-US'?'Native notifications unavailable':'原生通知暂不可用';
+    bell.setAttribute('aria-label',bell.title);bell.setAttribute('aria-expanded','false');
+    this.notificationPopover?.remove();this.notificationPopover=undefined;
+    if(bell.dataset.icon!=='bell'){bell.dataset.icon='bell';bell.replaceChildren(this.glyph('bell'))}
+    return;
+   }
+   delete bell.dataset.notificationAvailability;bell.removeAttribute('title');bell.setAttribute('aria-label',this.locale==='en-US'?'Notifications':'通知');
+  }
+  if(!n)return;
+  bell.dataset.severity=n.badge??'normal';bell.setAttribute('aria-expanded',String(n.open));
+  const icon=n.muted?'bell-off':'bell';if(bell.dataset.icon!==icon){bell.dataset.icon=icon;bell.replaceChildren(this.glyph(icon))}
+  if(n.open)this.renderNotificationHistory();
+  else if(this.host==='native-read'){this.notificationPopover?.remove();this.notificationPopover=undefined}
  }
+ private nativeNotifyGesture(event:Event){return this.physicalNotifications===undefined||event.isTrusted}
  private closeNotifications(){
+  if(this.host==='native-read'){if(this.nativeNotifications?.open)void this.nativeNotifications.command({kind:'toggle'});return}
   this.notifications.hide();this.notificationPopover?.remove();this.notificationPopover=undefined;this.updateNotification();
  }
  private toggleNotifications(){
+  if(this.host==='native-read'){void this.nativeNotifications?.command({kind:'toggle'});return}
   if(this.notifications.open){this.closeNotifications();return}
   this.notifications.show();this.renderTransient();this.updateNotification();
  }
  private renderNotificationHistory(){
-  const n=this.notifications,isEn=this.locale==='en-US';const t=(zh:string,en:string)=>isEn?en:zh;
+  const n=this.notificationState;if(!n)return;
+  const isEn=this.locale==='en-US';const t=(zh:string,en:string)=>isEn?en:zh,pending=this.host==='native-read'&&this.nativeNotifications?.pending===true;
   let pop=this.notificationPopover;
   if(!pop){pop=el('div','browser-notification-history');pop.setAttribute('role','region');pop.setAttribute('aria-label',t('通知记录','Notification history'));this.statusFooter.append(pop);this.notificationPopover=pop}
   const before=pop.querySelector('.browser-notification-list')?.scrollTop??0;
@@ -165,23 +225,34 @@ export class BrowserWorkbench{
    const action=active.dataset.notificationAction;
    if(action==='mute'||action==='clear'||action==='close')focused={action};
    else if(action==='remove'){
-    const index=Array.from(pop.querySelectorAll('[data-notification-action="remove"]')).indexOf(active),id=Number(active.dataset.notificationRow);
-    if(index>=0&&Number.isSafeInteger(id)&&id>0)focused={action,id,index};
+    const index=Array.from(pop.querySelectorAll('[data-notification-action="remove"]')).indexOf(active),id=this.host==='native-read'?active.dataset.notificationRow:Number(active.dataset.notificationRow);
+    if(index>=0&&id!==undefined&&n.history.some(entry=>entry.id===id))focused={action,id,index};
    }
   }
   const header=el('div','browser-notification-header');header.append(this.glyph('bell'),el('span','browser-notification-title',t('通知','Notifications')+' ('+n.history.length+')'));
-  const action=(kind:NotificationFocus['action'],glyph:string,label:string,doIt:()=>void)=>{const b=button('',doIt,'browser-notification-action');b.dataset.notificationAction=kind;b.title=label;b.setAttribute('aria-label',label);b.append(this.glyph(glyph));return b};
-  const mute=action('mute','bell-off',n.muted?t('恢复通知','Unmute notifications'):t('不通知','Mute notifications'),()=>{n.toggleMuted();this.renderTransient();this.updateNotification()});mute.setAttribute('aria-pressed',String(n.muted));
-  const clear=action('clear','trash',t('清除全部通知','Clear all notifications'),()=>{n.clear();this.renderTransient();this.updateNotification()});clear.disabled=n.history.length===0;
-  header.append(mute,clear,action('close','close',t('关闭通知记录','Close notification history'),()=>{this.closeNotifications();this.notificationButton?.focus()}));
+  const action=(kind:NotificationFocus['action'],glyph:string,label:string,doIt:()=>void)=>{const b=button('',()=>{},'browser-notification-action');b.onclick=event=>{if(this.nativeNotifyGesture(event))doIt()};b.dataset.notificationAction=kind;b.title=label;b.setAttribute('aria-label',label);b.append(this.glyph(glyph));return b};
+  const mute=action('mute','bell-off',n.muted?t('恢复通知','Unmute notifications'):t('不通知','Mute notifications'),()=>{
+   if(this.host==='native-read'){void this.nativeNotifications?.command({kind:'mute'});return}
+   this.notifications.toggleMuted();this.renderTransient();this.updateNotification()
+  });mute.setAttribute('aria-pressed',String(n.muted));if(pending)mute.setAttribute('aria-disabled','true');
+  const clear=action('clear','trash',t('清除全部通知','Clear all notifications'),()=>{
+   if(this.host==='native-read'){void this.nativeNotifications?.command({kind:'clear'});return}
+   this.notifications.clear();this.renderTransient();this.updateNotification()
+  });clear.disabled=n.history.length===0;if(pending)clear.setAttribute('aria-disabled','true');
+  const close=action('close','close',t('关闭通知记录','Close notification history'),()=>{this.closeNotifications();this.notificationButton?.focus()});if(pending)close.setAttribute('aria-disabled','true');
+  header.append(mute,clear,close);
   const list=el('div','browser-notification-list');
   if(!n.history.length)list.append(el('span','browser-notification-empty',t('暂无通知','No notifications')));
   for(const entry of n.history){
    const row=el('div','browser-notification-row'),dot=el('span','browser-notification-severity');dot.dataset.severity=entry.severity;dot.setAttribute('aria-hidden','true');
-   const details=el('div','browser-notification-details'),meta=el('div','browser-notification-meta'),date=new Date(entry.time);
-   meta.append(el('span','',notificationSource(entry.source,this.locale)),el('time','',date.toLocaleString(this.locale,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})));
+   const details=el('div','browser-notification-details'),meta=el('div','browser-notification-meta');
+   const date=entry.time===null?'—':new Date(entry.time).toLocaleString(this.locale,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+   meta.append(el('span','',notificationSource(entry.source,this.locale)),el('time','',date));
    details.append(el('div','browser-notification-message',notificationText(entry,this.locale)),meta);
-   const remove=action('remove','close',t('移除此条通知','Remove notification'),()=>{n.remove(entry.id);this.updateNotification()});remove.dataset.notificationRow=String(entry.id);row.append(dot,details,remove);list.append(row);
+   const remove=action('remove','close',t('移除此条通知','Remove notification'),()=>{
+    if(this.host==='native-read'){if(typeof entry.id==='string')void this.nativeNotifications?.command({kind:'remove',id:entry.id});return}
+    if(typeof entry.id==='number')this.notifications.remove(entry.id);this.updateNotification()
+   });if(pending)remove.setAttribute('aria-disabled','true');remove.dataset.notificationRow=String(entry.id);row.append(dot,details,remove);list.append(row);
   }
   pop.replaceChildren(header,list);list.scrollTop=before;
   const restore=notificationFocusAfterUpdate(focused,n.history.map(entry=>entry.id));
@@ -217,6 +288,7 @@ export class BrowserWorkbench{
  async start(){
   if(this.started||this.disposed)return;
   this.started=true;
+  if(this.nativeNotifications)void this.nativeNotifications.start();
   const restore=this.savedSelection();await this.switchMode(restore?.mode??'library',restore);
   if(this.host==='browser-preview'&&!this.disposed)this.pollAssets();
  }
@@ -224,7 +296,7 @@ export class BrowserWorkbench{
   * The host independently revokes the corresponding read/IPC scope. */
  dispose(){
   if(this.disposed)return;
-  this.disposed=true;this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
+  this.disposed=true;this.nativeMenu?.dispose();this.nativeReader?.dispose();this.nativeTask?.dispose();this.releaseTaskReadFence?.();this.stopNativeTaskPoll();this.readerRefreshEpoch=undefined;this.researchView?.detachNativeTaskPort();this.chatView?.detachNativeTaskPort();this.nativeNotifications?.dispose();this.physicalNotifications?.dispose();this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
   this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.researchView?.applyHostMessage({version:1,type:'research.clear'});
   this.libraryView?.applyHostMessage({version:1,type:'library.clear'});
@@ -264,18 +336,25 @@ export class BrowserWorkbench{
   },1500);
  }
  private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>){
-  if(this.disposed)return;
+  if(this.disposed||this.nativeTask?.pending())return;
+  // Never interrupt the physically admitted selection/action with another
+  // poll/read; the transport settles or expires within ten seconds.
+  // Every new read/view operation can retire the physical selected-row
+  // receipt. Remove its choices before starting a different scope.
+  this.nativeReader?.invalidateSelection();this.clearNativeReaderProjection();
   this.active?.abort();const c=new AbortController(),source=this.mode??'workbench';this.active=c;this.busy=true;this.resetError();
-  try{await operation(c.signal,c)}catch(error){if(this.current(c)){const category=previewErrorCategory(error);console.warn('[litshop-preview]',category);this.showError(category,source)}}finally{if(this.current(c))this.busy=false}
+  try{await operation(c.signal,c)}catch(error){if(this.current(c)){const category=previewErrorCategory(error);console.warn('[litshop-preview]',category);this.showError(category,source)}}finally{if(this.current(c)){this.busy=false;this.refreshNativeReader();this.refreshNativeTask()}}
  }
  async switchMode(mode:Mode,restore?:PreviewSelection){
-  if(this.disposed)return;
+  if(this.disposed||this.nativeTask?.pending())return;
+  this.taskRefreshPending=false;this.stopNativeTaskPoll();this.researchView?.detachNativeTaskPort();this.chatView?.detachNativeTaskPort();
   const previous=this.mode;
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
-  this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;this.libraryPage=undefined;this.libraryResults=undefined;this.resultRoot=false;this.projectPage=undefined;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
+  this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;this.libraryPage=undefined;this.libraryPageDepth=0;this.libraryResults=undefined;this.resultRoot=false;this.projectPage=undefined;this.projectPageDepth=0;this.projectPageRefreshNeeded=false;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
   this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)},undefined,undefined,undefined,q=>this.navigateHandoff(q),q=>this.detailHandoff(q)):undefined;
+  if(this.nativeTask)this.researchView?.attachNativeTaskPort(this.nativeTask);
   await this.work(async(signal,c)=>{
    if(previous&&previous!==mode)await this.backend.clear(previous,signal);
    const caps=await this.backend.capabilities(signal);if(!this.current(c))return;this.caps=caps;
@@ -302,12 +381,121 @@ export class BrowserWorkbench{
    }
   });
  }
- private publishLibrary(detail?:LibrarySnapshot['detail'],locale:LibrarySnapshot['locale']=this.locale){
+ private publishLibrary(detail?:LibrarySnapshot['detail'],locale:LibrarySnapshot['locale']=this.locale,nativeReader?:LibrarySnapshot['nativeReader']){
   if(!this.libraryPage||!this.libraryView)return;
   if(this.locale!==locale){this.locale=locale;document.documentElement.lang=locale;this.renderNav();this.renderMenu()}
   if(this.resultRoot&&detail&&!detail.researchResult)throw Error('Selected result no longer sealed');
-  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:this.resultRoot&&!!this.libraryResults?.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{})};
+  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:this.resultRoot?!!this.libraryResults?.nextToken:!!this.caps?.libraryPagination&&!!this.libraryPage.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{}),...(nativeReader?{nativeReader}:{})};
   if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;this.rememberSelection();this.renderLibraryNavigation();
+ }
+ private clearNativeReaderProjection(){
+  const state=this.librarySnapshot;
+  if(state?.nativeReader&&this.mode==='library')this.publishLibrary(state.detail,state.locale);
+ }
+ private selectedNativeTask():NativeTaskSelection|undefined{
+  if(this.mode!=='research'||this.researchBoard)return undefined;
+  const chat=this.chatHistory?.summary;if(chat)return decodeNativeTaskSelection({kind:'independent',chatId:chat.id,catalogRevision:chat.revision});
+  const c=this.coordinatorSelected?this.coordinatorSnapshot:undefined,m=c?.main;
+  if(c&&m)return decodeNativeTaskSelection({kind:'coordinator',projectId:c.projectId,generation:c.generation,viewRevision:c.viewRevision,conversationId:m.conversationId,mainRevision:m.revision});
+  const s=this.researchSnapshot,p=s?.progress;
+  return s&&p?.selection==='task'?decodeNativeTaskSelection({kind:'task',projectId:s.projectId,generation:p.projectGeneration,viewRevision:s.revision,taskId:s.taskId,taskRevision:p.taskRevision}):undefined
+ }
+ private taskView(){return this.chatHistory?this.chatView:this.researchView}
+ private clearNativeTaskProjection(){this.researchView?.clearNativeTaskSnapshot();this.chatView?.clearNativeTaskSnapshot()}
+ private stopNativeTaskPoll(){if(this.taskPollTimer!==undefined)window.clearTimeout(this.taskPollTimer);this.taskPollTimer=undefined}
+ private scheduleNativeTaskPoll(){
+  this.stopNativeTaskPoll();
+  if(!this.selectedNativeTask()||this.disposed)return;
+  this.taskPollTimer=window.setTimeout(()=>{this.taskPollTimer=undefined;this.taskRefreshPending=true;this.refreshNativeTask()},2000);
+ }
+ private nativeTaskEdge(edge:NativeTaskTransportEdge,snapshot?:NativeTaskSnapshot){
+  if(this.disposed)return;
+  if(edge==='snapshot'&&snapshot){
+   const selection=this.selectedNativeTask();
+   if(JSON.stringify(selection)!==JSON.stringify(snapshot.selection))return;
+   if(this.taskView()?.applyNativeTaskSnapshot(snapshot)){
+    this.stopNativeTaskPoll();if(snapshot.projection.canStop)this.scheduleNativeTaskPoll();
+   }
+   return
+  }
+  if(edge==='withdraw'){
+   // Pending selection already has no rights. Do not invalidate its
+   // controller binding during actual physical admission.
+   if(!this.nativeTask?.pending())this.clearNativeTaskProjection();
+   this.stopNativeTaskPoll();return
+  }
+  if(edge==='ready'||edge==='clear'){
+   this.clearNativeTaskProjection();this.stopNativeTaskPoll();
+   this.taskRefreshPending=edge==='ready';
+   this.projectPageRefreshNeeded=edge==='ready'&&!!this.caps?.researchPagination;
+  }else if(edge==='refresh')this.taskRefreshPending=true;
+  this.refreshNativeTask()
+ }
+ /** Refresh only the displayed actual actor's read-only history. No
+  * selection permit, agent start, retry or automatic owner prompt. */
+ private refreshNativeTask(){
+  if(!this.taskRefreshPending||this.disposed||this.busy||this.nativeTask?.pending()||this.nativeTask?.epoch()===undefined||document.hidden)return;
+  this.taskRefreshPending=false;const selected=this.selectedNativeTask();if(!selected)return;
+  if(selected.kind==='independent'){void this.refreshChat();return}
+  const project=this.project;if(!project||project.id!==selected.projectId||project.generation!==selected.generation)return;
+  if(this.caps?.researchPagination&&this.projectPageRefreshNeeded){
+   this.projectPageRefreshNeeded=false;const depth=this.projectPageDepth,epoch=this.nativeTask?.epoch();
+   // A new physical scope cannot reuse the previous index token/row. Reissue
+   // fresh pages to the prior ordinal and require the exact previous project.
+   void this.work(async(signal,c)=>{
+    const fresh=await reissueIndexPage(depth,()=>this.backend.projects(signal),t=>this.backend.projectsPage(t,signal),()=>this.current(c)&&epoch===this.nativeTask?.epoch());
+    if(!this.current(c)||epoch!==this.nativeTask?.epoch())return;this.projectPage=fresh.page;this.projectPageDepth=fresh.depth;
+    const row=fresh.depth===depth&&fresh.page.projects.find(p=>p.id===project.id&&p.generation===project.generation&&p.name===project.name);
+    if(!row){this.clearProjectSelection();this.renderResearchTree();this.rememberSelection();return}
+    this.project=row;this.renderResearchTree();
+    // A separate read-only pass reopens the exact same logical actor; it
+    // has no captureSelection permit and cannot issue native navigation.
+    this.taskRefreshPending=true;
+   });return;
+  }
+  if(selected.kind==='coordinator')void this.selectCoordinator(project,false);
+  else void this.selectTask(project,selected.taskId,false)
+ }
+ /** AFTER final exact selected history/handoff read and actual offer. Only
+  * the trusted original row gesture can arm this one explicit nav. */
+ private async presentNativeTask(owner:AbortController,epoch:number|undefined,permit?:object){
+  if(!this.current(owner)||!this.nativeTask)return;
+  const selection=this.selectedNativeTask(),view=this.taskView();if(!selection||!view)return;
+  const armed=await this.nativeTask.present(epoch,selection,permit);
+  if(armed&&this.current(owner)&&view===this.taskView()){
+   const ready=await view.selectNativeTask();
+   if(ready&&this.current(owner)&&this.nativeTask?.running())this.scheduleNativeTaskPoll();
+  }
+ }
+ private nativeReaderEdge(edge:'ready'|'clear'){
+  if(this.disposed)return;
+  this.clearNativeReaderProjection();
+  this.readerRefreshEpoch=edge==='ready'?this.nativeReader?.epoch():undefined;
+  this.refreshNativeReader();
+ }
+ private refreshNativeReader(){
+  const epoch=this.readerRefreshEpoch;
+  if(epoch===undefined||epoch!==this.nativeReader?.epoch()||this.busy||this.disposed)return;
+  this.readerRefreshEpoch=undefined;
+  // On actual resume the native read scope may have retired while the
+  // canonical DOM was hidden. Reissue a read-only root page and reselect
+  // only the same exact row if it still exists. Never use an old cursor,
+  // select a replacement item/revision, or automatically open an attachment.
+  const state=this.librarySnapshot;
+  if(this.mode!=='library'||!state?.selectedItemId||!state.detail)return;
+  const selected=state.items.find(row=>row.id===state.selectedItemId&&row.revision===state.detail?.summary.revision&&row.title===state.detail?.summary.title);
+  if(!selected)return;
+  void this.work(async(signal,c)=>{
+   const depth=this.libraryPageDepth;
+   const root=this.resultRoot;
+   const fresh=!root&&this.caps?.libraryPagination?await reissueIndexPage(depth,()=>this.backend.library(signal),t=>this.backend.libraryPage(t,signal),()=>this.current(c)&&epoch===this.nativeReader?.epoch()):undefined;
+   const page=fresh?.page??(root?await this.backend.sealedResults(undefined,signal):await this.backend.library(signal));
+   if(!this.current(c)||epoch!==this.nativeReader?.epoch())return;
+   if(root)this.libraryResults=page as SealedResultLibraryPage;
+   this.libraryPageDepth=fresh?.depth??0;this.libraryPage=page;this.publishLibrary();
+   const row=(!fresh||fresh.depth===depth)&&page.items.find(item=>item.id===selected.id&&item.revision===selected.revision&&item.title===selected.title);
+   if(row)await this.fetchLibraryItem(row,signal,c);
+  });
  }
  private renderLibraryNavigation(){
   this.tree.replaceChildren();const all=button(this.locale==='en-US'?'My Library':'我的文献',()=>void this.switchMode('library'),'browser-all-library');all.classList.toggle('selected',!this.resultRoot);this.tree.append(all);
@@ -315,29 +503,54 @@ export class BrowserWorkbench{
    const caption=this.locale==='en-US'?'Research results':'研究成果',root=button('',()=>void this.openResultRoot(),'browser-all-library browser-results-root');root.append(this.glyph('research'),el('span','',caption));root.classList.toggle('selected',this.resultRoot);root.setAttribute('aria-current',this.resultRoot?'page':'false');this.tree.append(root);
    if(this.resultRoot&&this.libraryResults?.unverified){const count=el('small','browser-truncated',(this.locale==='en-US'?'Unverified candidates: ':'本页未核验成果：')+this.libraryResults.unverified);this.tree.append(count)}
   }
-  if(!this.resultRoot&&this.libraryPage?.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';this.tree.append(note)}
+  if(!this.resultRoot&&this.libraryPage?.hasMore&&!this.libraryPage.nextToken){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';this.tree.append(note)}
  }
  private async openResultRoot(){
   if(this.mode!=='library'||!this.caps?.sealedResearchResultList)return;
   await this.work((signal,c)=>this.loadResultPage(undefined,signal,c));
  }
  private async loadResultPage(token:string|undefined,signal:AbortSignal,c:AbortController,restoreId?:string){
-  this.resultRoot=true;this.libraryResults=undefined;this.libraryPage=undefined;this.librarySnapshot=undefined;this.libraryView?.applyHostMessage({version:1,type:'library.clear'});this.renderLibraryNavigation();
+  this.resultRoot=true;this.libraryResults=undefined;this.libraryPage=undefined;this.libraryPageDepth=0;this.librarySnapshot=undefined;this.libraryView?.applyHostMessage({version:1,type:'library.clear'});this.renderLibraryNavigation();
   // Each bounded page replaces the current result scope. This avoids
   // accumulating an unbounded list or permitting selection from older pages.
   const page=await this.backend.sealedResults(token,signal);if(!this.current(c))return;
   this.libraryResults=page;this.libraryPage=page;this.publishLibrary();
   const item=(restoreId&&page.items.find(i=>i.id===restoreId))||page.items[0];if(item)await this.fetchLibraryItem(item,signal,c);
  }
+ private async loadOrdinaryLibraryPage(token:string,signal:AbortSignal,c:AbortController){
+  if(this.resultRoot||!this.caps?.libraryPagination||this.libraryPage?.nextToken!==token)return;
+  const depth=this.libraryPageDepth+1;
+  // Replacement, not append. The prior issued rows cease to be selectable
+  // before the fresh read and never reappear after an ambiguous failure.
+  this.libraryPage=undefined;this.librarySnapshot=undefined;this.libraryView?.applyHostMessage({version:1,type:'library.clear'});this.renderLibraryNavigation();
+  const page=await this.backend.libraryPage(token,signal);if(!this.current(c))return;
+  this.libraryPage=page;this.libraryPageDepth=depth;this.publishLibrary();
+  const item=page.items[0];if(item)await this.fetchLibraryItem(item,signal,c);
+ }
  private async fetchLibraryItem(item:LibraryItemSummary,signal:AbortSignal,c:AbortController){
+  const epoch=this.nativeReader?.epoch();
   const message=await this.backend.selectItem(item,signal,this.resultRoot);if(!this.current(c))return;
   if(message.type!=='library.snapshot'||!message.snapshot.detail)throw new Error('Missing item');
-  this.publishLibrary(message.snapshot.detail,message.snapshot.locale);
+  // selectItem already validated the closed detail-only reply and exact
+  // selected row. Bind only the current physical ready epoch, and let
+  // publishLibrary validate the outer list/detail coordinates again.
+  const reader=this.nativeReader?.present(epoch,message.snapshot.nativeReader);
+  if(epoch!==undefined&&epoch===this.nativeReader?.epoch()&&this.readerRefreshEpoch===epoch)this.readerRefreshEpoch=undefined;
+  this.publishLibrary(message.snapshot.detail,message.snapshot.locale,reader);
  }
  private onLibraryIntent(intent:LibraryIntent){
   const state=this.librarySnapshot;if(this.mode!=='library'||!state)return;
   const command=matchLibraryIntent(state,intent);
-  if(command?.kind==='load_more'){const token=this.resultRoot&&this.libraryResults?.nextToken;if(token)void this.work((signal,c)=>this.loadResultPage(token,signal,c));return;}
+  if(command?.kind==='open_native_document'){
+   // Only the actual visible shared LibraryView trusted click can issue
+   // this exact matched, one-use command. Consume the choices before post.
+   if(!this.busy)this.nativeReader?.dispatch(command,()=>this.clearNativeReaderProjection());
+   return;
+  }
+  if(command?.kind==='load_more'){
+   const token=this.resultRoot?this.libraryResults?.nextToken:this.caps?.libraryPagination?this.libraryPage?.nextToken:undefined;
+   if(token)void this.work((signal,c)=>this.resultRoot?this.loadResultPage(token,signal,c):this.loadOrdinaryLibraryPage(token,signal,c));return;
+  }
   if(command?.kind!=='select_item')return;
   const item=state.items.find(x=>x.id===command.itemId&&x.revision===command.expectedRevision);if(item)void this.work((signal,c)=>this.fetchLibraryItem(item,signal,c));
  }
@@ -377,7 +590,11 @@ export class BrowserWorkbench{
     if(this.projectSnapshot.progress.hasMoreTasks){const note=el('small','browser-truncated','…');note.title='仅显示已加载任务';this.tree.append(note)}
    }
   }
-  if(this.projectPage.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载研究';this.tree.append(note)}
+  if(this.projectPage.hasMore){
+   const token=this.caps?.researchPagination?this.projectPage.nextToken:undefined;
+   if(token){const next=button(this.locale==='en-US'?'Next page':'下一页',()=>void this.loadMoreProjects(token),'browser-more-chats ghost');this.tree.append(next);}
+   else{const note=el('small','browser-truncated','…');note.title='仅显示已加载研究';this.tree.append(note)}
+  }
   if(this.caps?.independentChatRead&&this.chatPage){
    const title=el('div','browser-research-heading browser-chat-heading',this.locale==='en-US'?'Chats':'对话');
    if(this.caps.independentChatCreate){const add=button('',()=>void this.createChat(),'browser-tree-toggle');add.append(this.glyph('add'));add.title=this.locale==='en-US'?'New conversation':'新建对话';add.setAttribute('aria-label',add.title);title.append(add);}
@@ -393,15 +610,37 @@ export class BrowserWorkbench{
   const page=await this.backend.independentHistory(row,undefined,signal);if(!this.current(c))return;
   // All scope changes happen only after the new exact history is verified.
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
-  this.researchView?.applyHostMessage({version:1,type:'research.clear'});this.researchView=undefined;
+  this.researchView?.detachNativeTaskPort();this.researchView?.applyHostMessage({version:1,type:'research.clear'});this.researchView=undefined;
   this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;
+  const reuse=this.chatHistory?.summary.id===row.id&&this.chatView!==undefined;
   this.chatHistory=appendStandaloneHistory(undefined,page);
-  this.chatView=new IndependentChatView(this.content,this.locale,{more:()=>void this.loadMoreHistory(),refresh:()=>void this.refreshChat()});
-  this.chatView.render(this.chatHistory);this.renderResearchTree();this.rememberSelection();
+  if(!reuse){this.chatView?.detachNativeTaskPort();this.chatView=new IndependentChatView(this.content,this.locale,{more:()=>void this.loadMoreHistory(),refresh:()=>void this.refreshChat()});if(this.nativeTask)this.chatView.attachNativeTaskPort(this.nativeTask)}
+  this.chatView!.render(this.chatHistory,reuse);this.renderResearchTree();this.rememberSelection();
  }
  private async selectChat(row:IndependentChatSummary){
   if(this.mode!=='research'||!this.caps?.independentChatRead||!this.chatPage?.chats.some(r=>r.id===row.id&&r.revision===row.revision))return;
-  this.stopBoardPoll();await this.work((signal,c)=>this.loadIndependentChat(row,signal,c));
+  const epoch=this.nativeTask?.epoch(),permit=this.nativeTask?.captureSelection({kind:'independent',chatId:row.id});
+  this.stopBoardPoll();await this.work(async(signal,c)=>{await this.loadIndependentChat(row,signal,c);await this.presentNativeTask(c,epoch,permit)});
+ }
+ private clearProjectSelection(){
+  this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
+  this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;
+  this.researchView?.applyHostMessage({version:1,type:'research.clear'});
+ }
+ private async loadMoreProjects(token:string){
+  if(this.mode!=='research'||!this.caps?.researchPagination||this.projectPage?.nextToken!==token)return;
+  const depth=this.projectPageDepth+1,chat=this.chatHistory?.summary,epoch=this.nativeTask?.epoch();
+  this.stopBoardPoll();
+  await this.work(async(signal,c)=>{
+   // Never keep rows, a board, task selection or action rights from a page
+   // which no longer has the actual backend's issued-row witness.
+   this.clearProjectSelection();this.projectPage=undefined;this.renderResearchTree();
+   const page=await this.backend.projectsPage(token,signal);if(!this.current(c))return;
+   this.projectPage=page;this.projectPageDepth=depth;this.projectPageRefreshNeeded=false;this.renderResearchTree();this.rememberSelection();
+   // Independent conversation is not a project row. Reissue only its exact
+   // current archived history if it was already displayed; never start it.
+   if(chat&&this.chatHistory?.summary===chat){await this.loadIndependentChat(chat,signal,c);await this.presentNativeTask(c,epoch)}
+  });
  }
  private async loadMoreChats(){
   const cursor=this.chatPage?.nextBefore;if(this.mode!=='research'||!cursor)return;
@@ -409,14 +648,14 @@ export class BrowserWorkbench{
  }
  private async loadMoreHistory(){
   const history=this.chatHistory;if(!history?.next||!this.chatView)return;
-  await this.work(async(signal,c)=>{const page=await this.backend.independentHistory(history.summary,history.next,signal);if(!this.current(c)||this.chatHistory!==history)return;this.chatHistory=appendStandaloneHistory(history,page);this.chatView?.render(this.chatHistory,true)});
+  const epoch=this.nativeTask?.epoch();await this.work(async(signal,c)=>{const page=await this.backend.independentHistory(history.summary,history.next,signal);if(!this.current(c)||this.chatHistory!==history)return;this.chatHistory=appendStandaloneHistory(history,page);this.chatView?.render(this.chatHistory,true);await this.presentNativeTask(c,epoch)});
  }
  private async refreshChat(){
   const id=this.chatHistory?.summary.id;if(!id)return;
-  await this.work(async(signal,c)=>{
+  const epoch=this.nativeTask?.epoch();await this.work(async(signal,c)=>{
    let page=await this.backend.independentChats(undefined,signal);if(!this.current(c))return;const all=[...page.chats];
    while(!all.some(r=>r.id===id)&&page.nextBefore&&all.length<256){page=await this.backend.independentChats(page.nextBefore,signal);if(!this.current(c))return;all.push(...page.chats);}
-   this.chatPage={...page,chats:all};const row=all.find(r=>r.id===id);if(!row)throw Error('Conversation no longer available');await this.loadIndependentChat(row,signal,c);
+   this.chatPage={...page,chats:all};const row=all.find(r=>r.id===id);if(!row)throw Error('Conversation no longer available');await this.loadIndependentChat(row,signal,c);await this.presentNativeTask(c,epoch);
   });
  }
  private async createChat(){
@@ -429,8 +668,8 @@ export class BrowserWorkbench{
  }
  private leaveIndependent(){
   if(!this.chatHistory)return;
-  this.chatHistory=undefined;this.chatView=undefined;this.content.replaceChildren();
-  this.researchView=new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)},undefined,undefined,undefined,q=>this.navigateHandoff(q),q=>this.detailHandoff(q));
+  this.chatView?.detachNativeTaskPort();this.chatHistory=undefined;this.chatView=undefined;this.content.replaceChildren();
+  this.researchView=new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)},undefined,undefined,undefined,q=>this.navigateHandoff(q),q=>this.detailHandoff(q));if(this.nativeTask)this.researchView.attachNativeTaskPort(this.nativeTask);
  }
  private publishResearch(snapshot:ResearchSnapshot,animateArchive=false){
   if(!this.researchView)return;this.coordinatorSelected=false;this.handoffHistory=undefined;
@@ -461,8 +700,17 @@ export class BrowserWorkbench{
  private scheduleBoardPoll(delay=1500){if(!this.researchBoard||!this.caps?.researchProgressEvents||this.mode!=='research'||this.boardTimer!==undefined||this.boardPoll)return;this.boardTimer=window.setTimeout(()=>{this.boardTimer=undefined;void this.pollBoard()},delay)}
  private async pollBoard(){
   if(!this.researchBoard||!this.boardScope||!this.project||!this.caps?.researchProgressEvents||this.mode!=='research')return;
-  if(this.busy||document.hidden){this.scheduleBoardPoll();return}const id=this.project.id,c=new AbortController();this.boardPoll=c;const signal=c.signal,valid=()=>this.boardPoll===c&&!signal.aborted&&this.mode==='research'&&this.project?.id===id&&!!this.researchBoard;
-  try{const page=await this.backend.projects(signal);if(!valid())return;const p=page.projects.find(row=>row.id===id);if(!p)return;
+  if(this.busy||document.hidden||this.nativeTask?.pending()){this.scheduleBoardPoll();return}const id=this.project.id,c=new AbortController();this.boardPoll=c;const signal=c.signal,valid=()=>this.boardPoll===c&&!signal.aborted&&this.mode==='research'&&this.project?.id===id&&!!this.researchBoard;
+  try{
+   const prior=this.project,depth=this.projectPageDepth;
+   const native=this.caps?.researchPagination===true;
+   const reissued=native&&this.projectPageRefreshNeeded?await reissueIndexPage(depth,()=>this.backend.projects(signal),t=>this.backend.projectsPage(t,signal),valid):undefined;
+   const page=native?(reissued?.page??this.projectPage):await this.backend.projects(signal);if(!valid()||!page)return;
+   // Native selectProject refreshes a current issued project without
+   // consuming the page token. Root GET on every poll would reset page 2+.
+   const p=(!reissued||reissued.depth===depth)&&page.projects.find(row=>row.id===id&&(!native||row.generation===prior?.generation&&row.name===prior?.name));
+   if(reissued){this.projectPage=page;this.projectPageDepth=reissued.depth;this.projectPageRefreshNeeded=false}
+   if(!p){if(native){this.clearProjectSelection();this.renderResearchTree();this.rememberSelection()}return}
    const scoped=await this.backend.selectProject(p,signal);if(!valid())return;this.project=p;this.projectPage=page;this.projectSnapshot=scoped;await this.loadCoordinator(p,scoped,signal);if(!valid())return;this.publishResearch(scoped);if(!valid()||!this.boardScope)return;
    const scope=this.boardScope,graph=projectBoardProjection(p,scoped,this.coordinatorSnapshot);if(!graph)return;const batch=await this.backend.boardEvents(p,scoped,scope.cursor,signal);if(!valid()||scope!==this.boardScope)return;const records=projectBoardEvents(batch,graph,this.locale);if(!records)return;
    const shell=this.researchBoard!;
@@ -486,11 +734,11 @@ export class BrowserWorkbench{
    this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
    this.handoffHistory=undefined;if(this.researchView.applyCoordinatorSnapshot(current,history)){this.coordinatorSelected=true;this.renderResearchTree();this.rememberSelection()}
  }
- private async selectCoordinator(project:ResearchProject){
+ private async selectCoordinator(project:ResearchProject,explicit=true){
    const main=this.coordinatorSnapshot?.main;if(!main||this.project?.id!==project.id||this.coordinatorSnapshot?.projectId!==project.id)return;
-   const expected=main.conversationId;this.stopBoardPoll();
+   const expected=main.conversationId,epoch=this.nativeTask?.epoch(),permit=explicit?this.nativeTask?.captureSelection({kind:'coordinator',projectId:project.id,generation:project.generation,conversationId:expected}):undefined;this.stopBoardPoll();
    await this.work(async(signal,c)=>{const scoped=await this.backend.selectProject(project,signal);if(!this.current(c))return;this.projectSnapshot=scoped;await this.loadCoordinator(project,scoped,signal);if(!this.current(c))return;
-    if(this.coordinatorSnapshot?.main?.conversationId!==expected){this.publishResearch(scoped);return}const history=await this.loadCoordinatorHistory(project,scoped,signal);if(!this.current(c))return;this.activateCoordinator(project,expected,history);await this.loadCoordinatorHandoffs(signal,c);
+    if(this.coordinatorSnapshot?.main?.conversationId!==expected){this.publishResearch(scoped);return}const history=await this.loadCoordinatorHistory(project,scoped,signal);if(!this.current(c))return;this.activateCoordinator(project,expected,history);await this.loadCoordinatorHandoffs(signal,c);await this.presentNativeTask(c,epoch,permit);
    });
  }
  private async selectProject(project:ResearchProject){
@@ -500,15 +748,16 @@ export class BrowserWorkbench{
    this.leaveIndependent();this.project=project;this.expanded=true;this.projectSnapshot=snapshot;await this.loadCoordinator(project,snapshot,signal);if(!this.current(c))return;this.publishResearch(snapshot,true);
   });
  }
- private async selectTask(project:ResearchProject,taskId:string){
+ private async selectTask(project:ResearchProject,taskId:string,explicit=true){
   if(this.mode!=='research'||!this.caps?.researchProgress||project.id!==this.project?.id||!this.projectSnapshot?.progress?.canSelectTask||!this.projectSnapshot.progress.tasks?.some(task=>task.id===taskId))return;
+  const epoch=this.nativeTask?.epoch(),permit=explicit?this.nativeTask?.captureSelection({kind:'task',projectId:project.id,generation:project.generation,taskId}):undefined;
   this.stopBoardPoll();await this.work(async(signal,c)=>{
    // Always reopen exact project scope: a polling read can otherwise have
    // replaced the held view just before the user's real task selection.
    const scoped=await this.backend.selectProject(project,signal);
    if(!this.current(c))return;this.projectSnapshot=scoped;await this.loadCoordinator(project,scoped,signal);if(!this.current(c))return;
    const selected=await this.backend.selectTask(project,scoped,taskId,signal);if(!this.current(c))return;
-   this.projectSnapshot=scoped;this.publishResearch(selected);await this.loadTaskHistory(project,selected,signal,c);
+   this.projectSnapshot=scoped;this.publishResearch(selected);await this.loadTaskHistory(project,selected,signal,c);await this.presentNativeTask(c,epoch,permit);
   });
  }
  private async loadTaskHistory(project:ResearchProject,snapshot:ResearchSnapshot,signal:AbortSignal,owner:AbortController){
@@ -531,8 +780,9 @@ export class BrowserWorkbench{
   else if(q.target.kind==='coordinator'&&this.coordinatorSnapshot?.main?.conversationId===q.target.id)void this.selectCoordinator(project);
  }
  private async detailHandoff(query:HandoffDetailQuery){
-  const history=this.handoffHistory,q=history&&matchHandoffDetail(history,query);if(!history||!q||this.busy)return;
-  try{const d=await this.backend.handoffDetail(history,q,this.active?.signal);if(this.handoffHistory===history)return d}catch{/* unavailable */}
+  const history=this.handoffHistory,q=history&&matchHandoffDetail(history,query);if(!history||!q||this.busy||this.nativeTask?.pending())return;
+  const epoch=this.nativeTask?.epoch();
+  try{const d=await this.backend.handoffDetail(history,q,this.active?.signal);if(this.handoffHistory===history){const selection=this.selectedNativeTask();if(selection)await this.nativeTask?.present(epoch,selection);return d}}catch{/* unavailable */}
  }
  private onResearchIntent(intent:CommandEnvelope){
   if(this.mode!=='research'||!this.project||!this.projectSnapshot||this.researchSnapshot!==this.projectSnapshot||intent.type!=='research.intent'||intent.version!==1||intent.projectId!==this.project.id||intent.taskId!==this.project.id||intent.expectedRevision!==this.projectSnapshot.revision||intent.command.kind!=='select_task')return;
@@ -543,8 +793,8 @@ export class BrowserWorkbench{
  * owner hosts. Passing a native host changes only lifetime/storage/transport,
  * not presentation or authority. The marker below merely prevents HTTP
  * autostart; it cannot create an owner connection. */
-export function mountBrowserWorkbench(root:HTMLElement,backend:BrowserReadHost=new BrowserReadHost(),host:BrowserWorkbenchHost=backend.hostMode){
- const workbench=new BrowserWorkbench(root,backend,host);return {workbench,ready:workbench.start()};
+export function mountBrowserWorkbench(root:HTMLElement,backend:BrowserReadHost=new BrowserReadHost(),host:BrowserWorkbenchHost=backend.hostMode,notifications?:NativeNotificationPort){
+ const workbench=new BrowserWorkbench(root,backend,host,notifications);return {workbench,ready:workbench.start()};
 }
 const root=typeof document==='undefined'?null:document.getElementById('browser-root');
 if(root&&!root.hasAttribute('data-litshop-native-host')){

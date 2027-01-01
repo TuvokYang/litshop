@@ -1,6 +1,6 @@
 //! Transient native-workbench messages and their in-memory, window-scoped inbox.
 //! The caller owns the operation dialog state; closing it never deletes inbox records.
-use std::{collections::VecDeque, time::{Duration, Instant, SystemTime}};
+use std::{collections::VecDeque, sync::Arc, time::{Duration, Instant, SystemTime}};
 
 const HISTORY_LIMIT: usize = 64;
 const TEXT_LIMIT: usize = 2048;
@@ -21,9 +21,12 @@ pub(super) struct Entry {
     pub severity: Severity,
     unread: bool,
 }
+impl Entry { pub(super) fn unread(&self)->bool { self.unread } }
 
 #[derive(Default)]
 pub(super) struct Notify {
+    // Unserialized owner identity, not an inbox record or authority grant.
+    identity: Arc<()>,
     entries: VecDeque<Entry>, // newest first
     next_id: usize,
     until: Option<Instant>,
@@ -32,6 +35,7 @@ pub(super) struct Notify {
 }
 
 impl Notify {
+    pub(super) fn identity(&self)->Arc<()> { self.identity.clone() }
     #[allow(dead_code)]
     pub fn record(&mut self, message: &str, error: bool, now: Instant) {
         self.record_from(Source::Workbench, message, error, now);

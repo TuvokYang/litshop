@@ -37,7 +37,24 @@ try{
  const port={subscribe(fn){receiver=fn;return()=>{closed=true}},send(message){if(message.type!=='workbench.read.request')return;requests.push(message.route);queueMicrotask(()=>receiver({version:1,type:'workbench.read.reply',scope,requestId:message.requestId,route:message.route,status:200,json:JSON.stringify(answer(message.route))}))}};
  const native=mountNativeReadWorkbench(root,port,scope);const after=await visit(native);native.dispose();
  if(!closed||root.children.length||requests.includes('assets-version'))throw Error('native owner lifecycle');
- window.fixtureResult={before,custom,after,requests,protocolRequests};
+ // The same bell can render an explicitly installed owner projection. The
+ // controlled host here holds responses to prove no optimistic inbox mutation.
+ const notificationScope='b'.repeat(64),epoch='1',entry={id:'0',source:'index',severity:'warning',code:'clear-index-warning',time:1700000000000,unread:true};
+ let notice={version:1,scope:notificationScope,epoch,revision:'1',open:false,muted:false,badge:'warning',transientId:'0',entries:[entry]};
+ let notifyResolve,noticeClosed=false;const notificationIntents=[];
+ const notifyPort={scope:notificationScope,epoch,subscribe(){return()=>{noticeClosed=true}},read:async()=>notice,action(intent){notificationIntents.push(intent);return new Promise(resolve=>{notifyResolve=resolve})}};
+ const mounted=mountBrowserWorkbench(root,BrowserReadHost.nativeRead(fixtureFetch),'native-read',notifyPort);await mounted.ready;
+ await wait(()=>root.querySelector('.browser-notification')?.dataset.severity==='warning');
+ root.querySelector('.browser-notification').click();
+ if(root.querySelector('.browser-notification-history')||notificationIntents[0]?.command.kind!=='toggle')throw Error('optimistic notification toggle');
+ notice={...notice,revision:'2',open:true,badge:'normal',transientId:null,entries:[{...entry,unread:false}]};notifyResolve(notice);
+ await wait(()=>root.querySelector('.browser-notification-row'));
+ if(!root.querySelector('.browser-notification-row').textContent.includes('索引'))throw Error('missing actual source');
+ root.querySelector('[data-notification-action="clear"]').click();
+ if(root.querySelectorAll('.browser-notification-row').length!==1||notificationIntents[1]?.revision!=='2')throw Error('optimistic notification clear');
+ notice={...notice,revision:'3',entries:[]};notifyResolve(notice);
+ await wait(()=>root.querySelector('.browser-notification-empty'));mounted.workbench.dispose();if(!noticeClosed)throw Error('notification owner leak');
+ window.fixtureResult={before,custom,after,requests,protocolRequests,notificationIntents};
 }catch(error){window.fixtureError=String(error)}
 `;
 const html=(await readFile(path.join(dist,'browser.html'),'utf8')).replace('id="browser-root"','id="browser-root" data-litshop-native-host').replace('src="browser.js"','src="native-test-fixture.js"');
@@ -66,6 +83,6 @@ try{
  await call('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/native-test.html'});
  let result;for(let i=0;i<200;i++){const error=await evaluate('window.fixtureError');if(error)throw Error(error);result=await evaluate('window.fixtureResult');if(result)break;await pause(50)}
  assert(result,'shared renderer did not mount');
- assert.deepEqual(result.custom,result.before);assert.deepEqual(result.after,result.before);assert(result.after.research['.browser-content'].html.includes('research-board-card'));assert.deepEqual(errors,[]);
+ for(const mode of ['library','research']){const normal=result.before[mode],native=result.custom[mode],ipc=result.after[mode];for(const selector of ['.browser-header','.browser-nav','.browser-sidebar','.browser-content'])assert.deepEqual(native[selector],normal[selector]);assert.deepEqual(native['.browser-global-status'].bounds,normal['.browser-global-status'].bounds);assert(native['.browser-global-status'].html.includes('data-notification-availability="unavailable"'));assert(!native['.browser-global-status'].html.includes('data-severity="normal"'));assert.deepEqual(ipc,native);}assert(result.after.research['.browser-content'].html.includes('research-board-card'));assert.deepEqual(errors,[]);
  console.log('Real Chromium same shared header/navigation/sidebars/status/board DOM and bounds; explicit read IPC lifecycle. Controlled host doubles, not native SDK.');
 }finally{ws?.close();browser?.kill();await new Promise(r=>server.close(r));await pause(150);await rm(profile,{recursive:true,force:true,maxRetries:3})}

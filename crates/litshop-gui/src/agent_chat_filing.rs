@@ -3,7 +3,7 @@
 use super::*;
 use litshop_research::agent_chat_catalog::{ChatAppendReceipt, ChatBody, ChatCatalog, ChatHeader, ChatPresence, ChatProject, ChatRecord};
 use litshop_research::study_project::StudyProject;
-use std::time::{Duration,Instant};
+use std::{time::{Duration,Instant},rc::Rc};
 use sha2::{Digest,Sha256};
 
 fn project(p:&project_review::ProjectBinding)->ChatProject{
@@ -29,10 +29,11 @@ struct OpenSelection{
     token:Arc<()>,header:ChatHeader,owner:Option<project_review::ProjectBinding>,
     origin_chat:String,origin_project:Option<project_review::ProjectBinding>,
     origin_view:(bool,Option<String>,Option<String>,Option<PathBuf>),
+    native_guard:Option<Rc<dyn Fn()->bool>>,
 }
 impl OpenSelection{
     fn current(&self,window:&AgentWindow)->bool{
-        !window.config_open&&window.conversation_navigation_enabled()
+        self.native_guard.as_ref().is_none_or(|guard|guard())&&!window.config_open&&window.conversation_navigation_enabled()
             &&window.active==self.origin_chat&&window.project_ui.current_binding()==self.origin_project
             &&window.project_ui.chat_open_view_identity()==self.origin_view
     }
@@ -430,12 +431,15 @@ impl AgentWindow{
         })
     }
     fn request_open_chat(&mut self,header:ChatHeader,owner:Option<project_review::ProjectBinding>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        anyhow::ensure!(self.conversation_navigation_enabled()&&!self.config_open,i18n::text("study.busy"));
+        self.request_open_chat_guarded(header,owner,None,window,cx)
+    }
+    fn request_open_chat_guarded(&mut self,header:ChatHeader,owner:Option<project_review::ProjectBinding>,native_guard:Option<Rc<dyn Fn()->bool>>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.conversation_navigation_enabled()&&!self.config_open&&native_guard.as_ref().is_none_or(|g|g()),i18n::text("study.busy"));
         anyhow::ensure!(self.conversations.len()<MAX_CONVERSATIONS,i18n::text("agent.limit"));
-        if self.chat_filing.pending_open.as_ref().is_some_and(|p|p.header==header&&p.owner==owner&&p.current(self)){return Ok(())}
+        if self.chat_filing.pending_open.as_ref().is_some_and(|p|p.header==header&&p.owner==owner&&p.native_guard.is_none()&&native_guard.is_none()&&p.current(self)){return Ok(())}
         self.chat_filing.pending_open=Some(OpenSelection{token:Arc::new(()),header,owner,
             origin_chat:self.active.clone(),origin_project:self.project_ui.current_binding(),
-            origin_view:self.project_ui.chat_open_view_identity()});
+            origin_view:self.project_ui.chat_open_view_identity(),native_guard});
         self.kick_open_chat(window,cx);
         Ok(())
     }
@@ -509,6 +513,25 @@ impl AgentWindow{
         if self.conversations.contains_key(id){self.select_conversation(id);self.leave_project_view();return Ok(());}
         let header=self.chat_filing.independent_rows.iter().find(|r|r.id==id&&(r.is_independent()||r.readonly&&r.project.is_none())).cloned().context(i18n::text("study.stale"))?;
         self.request_open_chat(header,None,window,cx)
+    }
+    /// Exact ordinary independent catalog row, not a Quick/legacy archive,
+    /// and not an implicit new conversation or remote session launch.
+    pub(crate) fn open_independent_chat_exact(&mut self,catalog:&std::path::Path,id:&str,revision:u64,current:Rc<dyn Fn()->bool>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.conversation_navigation_enabled()&&!self.config_open&&current(),i18n::text("study.busy"));
+        let registry=litshop_plugins::agent_profiles::default_registry_path()?;
+        let device=registry.parent().context("Missing device config")?.join("research-chats.sqlite3");
+        anyhow::ensure!(std::fs::canonicalize(&device)?.as_path()==catalog,i18n::text("study.stale"));
+        let db=ChatCatalog::open_readonly(&device)?;
+        let header=db.get_header(id)?.filter(|h|h.is_independent()&&h.revision==revision).context(i18n::text("study.stale"))?;
+        anyhow::ensure!(!db.is_quick_conversation(id)?&&current(),i18n::text("study.stale"));
+        if let Some(chat)=self.conversations.get(id){
+            let workspace=db.independent_workspace(id)?;
+            anyhow::ensure!(chat.independent&&chat.owner_project.is_none()&&!chat.test_only&&self.writable_chat(chat)
+                &&!self.closing_conversations.contains(id)&&chat.independent_workspace.as_ref()==Some(&workspace)
+                &&self.held_chat_presence(id).is_some_and(|p|p.id()==id)&&current(),i18n::text("study.stale"));
+            self.select_conversation(id);self.leave_project_view();cx.notify();return Ok(())
+        }
+        self.request_open_chat_guarded(header,None,Some(current),window,cx)
     }
     pub(super) fn render_independent_history(&self,cx:&mut Context<Self>)->Div{
         let mut rows=div().w_full().min_w_0().flex().flex_col();

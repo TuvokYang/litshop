@@ -75,22 +75,22 @@ fn identity(_: &Path, _: bool) -> Result<Identity> {
 }
 
 #[cfg(unix)]
-fn plain_handle_identity(file:&fs::File)->Result<Identity>{
+fn plain_handle_identity(file:&fs::File,dir:bool)->Result<Identity>{
     use std::os::unix::fs::MetadataExt;let m=file.metadata()?;
-    ensure!(plain(&m)&&m.is_file()&&m.nlink()==1,"Invalid owned storage handle");Ok(Identity(m.dev(),m.ino()))
+    ensure!(plain(&m)&&if dir{m.is_dir()}else{m.is_file()&&m.nlink()==1},"Invalid owned storage handle");Ok(Identity(m.dev(),m.ino()))
 }
 #[cfg(windows)]
-fn plain_handle_identity(file:&fs::File)->Result<Identity>{
+fn plain_handle_identity(file:&fs::File,dir:bool)->Result<Identity>{
     use std::{mem::MaybeUninit,os::windows::io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
-    let m=file.metadata()?;ensure!(plain(&m)&&m.is_file(),"Invalid owned storage handle");
+    let m=file.metadata()?;ensure!(plain(&m)&&if dir{m.is_dir()}else{m.is_file()},"Invalid owned storage handle");
     let mut info=MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle(),info.as_mut_ptr())}!=0,"Storage identity unavailable");
-    let info=unsafe{info.assume_init()};ensure!(info.dwFileAttributes&0x400==0&&info.nNumberOfLinks==1,"Invalid owned storage handle");
+    let info=unsafe{info.assume_init()};ensure!(info.dwFileAttributes&0x400==0&&(dir||info.nNumberOfLinks==1),"Invalid owned storage handle");
     Ok(Identity(info.dwVolumeSerialNumber.into(),(u64::from(info.nFileIndexHigh)<<32)|u64::from(info.nFileIndexLow)))
 }
 #[cfg(not(any(unix,windows)))]
-fn plain_handle_identity(_: &fs::File)->Result<Identity>{anyhow::bail!("Storage identity unsupported")}
+fn plain_handle_identity(_: &fs::File,_:bool)->Result<Identity>{anyhow::bail!("Storage identity unsupported")}
 fn clear_ancestors(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
@@ -118,7 +118,7 @@ fn clear_ancestors(path: &Path) -> Result<()> {
 /// Retain identity for this owner-reviewed directory for the connection. No
 /// dynamic root strings are accepted from a remote method. Revalidate before
 /// and after dispatch. This is not a hostile concurrent-filesystem sandbox.
-#[derive(Clone)]
+#[derive(Clone,PartialEq,Eq)]
 pub(crate) struct RootBinding {
     path: PathBuf,
     id: Identity,
@@ -144,6 +144,23 @@ impl RootBinding {
         );
         Ok(())
     }
+    /// Read-only lifetime pin for a retained native root witness. Holding
+    /// the exact physical directory handle prevents recycling its identity
+    /// while the witness is live. This is not a traversal or write handle;
+    /// all future reads still go through the ordinary reviewed root checks.
+    pub(crate) fn hold_directory_identity(&self)->Result<fs::File>{
+        self.verify()?;
+        let mut options=fs::OpenOptions::new();options.read(true);
+        #[cfg(windows)]{
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
+            options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let handle=options.open(&self.path)?;
+        ensure!(plain_handle_identity(&handle,true)?==self.id,"Reviewed directory identity changed");
+        self.verify()?;
+        Ok(handle)
+    }
     /// Fixed child selected by trusted Rust code only, never an RPC path.
     /// Atomic registry replacement is permitted, not symlink/reparse/hardlink aliases.
     pub(crate) fn verify_optional_plain_file(&self,name:&str)->Result<()> {
@@ -161,7 +178,7 @@ impl RootBinding {
     /// a caller path. Validate the on-disk object rather than trusting a name.
     pub(crate) fn verify_plain_handle(&self,name:&str,file:&fs::File)->Result<()>{
         self.verify()?;ensure!(!name.is_empty()&&!name.contains(['/', '\\'])&&name!="."&&name!="..","Invalid fixed display filename");
-        ensure!(plain_handle_identity(file)?==identity(&self.path.join(name),false)?,"Owned display copy changed");
+        ensure!(plain_handle_identity(file,false)?==identity(&self.path.join(name),false)?,"Owned display copy changed");
         self.verify()
     }
     pub(crate) fn verify_projection(&self) -> Result<()> {

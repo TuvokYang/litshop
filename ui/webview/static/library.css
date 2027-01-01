@@ -40,6 +40,12 @@ body{display:flex;flex-direction:column}
 .library-counts{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px}
 .library-count{display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:12px;cursor:default}
 .library-count .library-glyph{width:14px;height:14px}
+/* Actual native-selected attachment choices share the existing neutral
+   inspector list/button palette. Absent native capability adds no DOM. */
+.library-reader-documents{display:flex;flex-direction:column;gap:2px;min-width:0}
+.library-reader-document.ghost{display:flex;align-items:center;justify-content:flex-start;gap:4px;text-align:left;width:100%;min-width:0;font-size:12px}
+.library-reader-document .library-glyph{width:14px;height:14px}
+.library-reader-truncated{color:var(--muted);font-size:12px}
 @media(max-width:560px){.shared-library-view.list-detail{grid-template-columns:1fr;grid-template-rows:minmax(0,38%) minmax(0,1fr)}.shared-library-view.list-detail:has(>.shared-library-list:only-child){grid-template-rows:1fr}.shared-library-view.list-detail .shared-library-inspector{border-left:0;border-top:1px solid var(--line)}}
 .library-verification{margin:8px 0;padding:5px 0;font-size:12px;line-height:1.5}
 .library-verification summary{cursor:pointer;line-height:26px;font-weight:400}

@@ -257,14 +257,79 @@ mod tests{
         let zh=resources(Locale::ZhCn).as_object().unwrap();let en=resources(Locale::EnUs).as_object().unwrap();
         assert_eq!(zh.keys().collect::<Vec<_>>(),en.keys().collect::<Vec<_>>());
         for (key,v) in zh{
-            let compact=v["compact"].as_str().unwrap();assert_eq!(compact.chars().count(),2,"{key}");
-            assert!(!v["full"].as_str().unwrap().trim().is_empty(),"missing tooltip {key}");
-            let english=en[key]["compact"].as_str().unwrap();assert_eq!(english.split_whitespace().count(),1,"{key}");
-            assert!(!en[key]["full"].as_str().unwrap().trim().is_empty(),"missing English tooltip {key}");
+            // Resource variants also include titles, prose, placeholders, status,
+            // provider names and tooltips. Those consumers must retain complete
+            // meaning rather than obey an unrelated button-width constraint.
+            for (locale,entry) in [("zh-CN",v),("en-US",&en[key])]{
+                for field in ["compact","full"]{
+                    assert!(entry[field].as_str().is_some_and(|s|!s.trim().is_empty()),"missing {locale} {field}: {key}");
+                }
+            }
         }
         assert_eq!(lookup("coordinator-run","compact",Locale::ZhCn),Some("同步"));
         assert_eq!(lookup("coordinator-run","compact",Locale::EnUs),Some("Sync"));
         assert_eq!(lookup("meta-confirm-review","compact",Locale::ZhCn),Some("提交"));
+    }
+
+
+    // The reviewed inventory contains visible compact action labels, direct
+    // action/detail consumers, and known indirect action-key tables (e.g. role
+    // tools, reader modes and history navigation). Non-action prose is not
+    // assigned an artificial width. Qualified entries deliberately preserve
+    // exact localized scope, safety/confirmation distinctions or icon tips.
+    #[test]
+    fn actual_action_labels_follow_reviewed_compact_contract(){
+        use std::collections::BTreeSet;
+        let contract:serde_json::Value=serde_json::from_str(include_str!("../i18n/action-label-contract.json")).unwrap();
+        let mut classified=BTreeSet::new();
+        for row in contract["short"].as_array().unwrap(){
+            let key=row.as_str().unwrap();
+            assert!(classified.insert(key),"duplicate compact action {key}");
+            let zh=lookup(key,"compact",Locale::ZhCn).expect(key);
+            let en=lookup(key,"compact",Locale::EnUs).expect(key);
+            assert_eq!(zh.chars().count(),2,"{key}");
+            assert_eq!(en.split_whitespace().count(),1,"{key}");
+        }
+        for (key,entry) in contract["qualified"].as_object().unwrap(){
+            assert!(classified.insert(key.as_str()),"duplicate qualified action {key}");
+            assert!(entry["reason"].as_str().is_some_and(|reason|!reason.trim().is_empty()),"{key}");
+            for (locale,expected) in [(Locale::ZhCn,"zh"),(Locale::EnUs,"en")]{
+                let label=entry[expected].as_str().expect(key);
+                assert_eq!(lookup(key,"compact",locale),Some(label),"{key}");
+            }
+        }
+        assert!(classified.len()>500,"reviewed action inventory unexpectedly empty");
+        // Detect direct literal call sites in real GUI source, without a regex
+        // or inferring all resource uses as actions. Dynamic expressions and
+        // key tables are enumerated explicitly in the same inventory above.
+        fn validate_sources(dir:&std::path::Path,classified:&BTreeSet<&str>){
+            for entry in std::fs::read_dir(dir).unwrap(){
+                let path=entry.unwrap().path();
+                if path.is_dir(){validate_sources(&path,classified);continue;}
+                if path.extension().and_then(|ext|ext.to_str())!=Some("rs")
+                    || path.file_name().and_then(|name|name.to_str())==Some("i18n.rs"){continue;}
+                let source=std::fs::read_to_string(&path).unwrap();
+                for name in ["i18n::action","i18n::detail","i18n::compact"]{
+                    for (index,_) in source.match_indices(name){
+                        if name=="i18n::compact"{
+                            let prefix=source[..index].trim_end();
+                            let prefix=prefix.strip_suffix("crate::").unwrap_or(prefix).trim_end();
+                            // Only direct component .label or PromptButton
+                            // uses are constrained; scalar/price/status and
+                            // data output may use compact without being buttons.
+                            if !prefix.ends_with(".label(") && !prefix.ends_with("PromptButton::new("){
+                                continue;
+                            }
+                        }
+                        let Some(args)=source[index+name.len()..].trim_start().strip_prefix('(') else{continue;};
+                        let Some(first)=args.trim_start().strip_prefix('"') else{continue;};
+                        let Some((key,_))=first.split_once('"') else{continue;};
+                        assert!(classified.contains(key),"unclassified action {key} in {}",path.display());
+                    }
+                }
+            }
+        }
+        validate_sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),&classified);
     }
 
     #[test]
