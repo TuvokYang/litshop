@@ -6,6 +6,7 @@ use litshop_research::effective_work::{EffectiveWorkSummary,WorkCoverage};
 use super::work_cache::{WorkCache,WorkLookup,WorkOwner};
 
 const CARD_W:f32=164.;
+const BOARD_CANVAS_MIN_W:f32=1200.;
 const X_STEP:f32=188.;
 const LAYER_GAP:f32=38.;
 const PAD:f32=12.;
@@ -451,7 +452,6 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
         .child({
             let root=root.to_owned();let id=project_id.to_owned();
             div().flex().flex_shrink_0().justify_end().items_center().gap_1().p_2()
-                .children(data.map(|d|{let(done,total)=d.progress();div().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}")))}))
                 .children(publish.map(|target|Button::new("board-publish-results").small().ghost().label(i18n::compact("result.publish-action")).disabled(!enabled).on_click(cx.listener(move|this,_,window,cx|{
                     if enabled{let result=this.publish_board_result(&target,window,cx);this.report(result,cx);}
                 }))))
@@ -460,14 +460,15 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                         if enabled {let result=this.open_board_role_routing(&root,&id,window,cx);this.report(result,cx);}
                     })))
         });
-    let Some(data)=data else{return shell.child(div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint")));};
+    let Some(data)=data else{return shell.child(div().id("study-graph-scroll").flex_1().min_h_0().min_w_0().overflow_scroll()
+        .child(div().w(px(BOARD_CANVAS_MIN_W)).min_h(px(100.)).p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint"))));};
     let card_heights=data.schedule.tasks.iter().map(|task|{
         let has_todo=data.todos.iter().any(|item|item.task_id==task.id&&matches!(item.status,TodoStatus::Running|TodoStatus::Pending));
         let height=card_height(has_todo,statistics.contains_key(&task.id));
         (task.id.clone(),height)
     }).collect::<BTreeMap<_,_>>();
     let points=positions(&data.schedule.tasks,&card_heights);
-    let width=points.values().map(|p|p.0+CARD_W+PAD).fold(390.,f32::max);
+    let width=points.values().map(|p|p.0+CARD_W+PAD).fold(BOARD_CANVAS_MIN_W,f32::max);
     let height=points.iter().map(|(id,p)|p.1+card_heights[id]+PAD).fold(100.,f32::max);
     let mut edges=Vec::new();
     for task in &data.schedule.tasks{
@@ -505,6 +506,7 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
     }).absolute().top(px(0.)).left(px(0.)).w(px(width)).h(px(height));
     shell=shell.child(div().flex().flex_1().min_h_0().min_w_0().child(render_graph_task_history(data,root,project_id,bindings,selected,enabled,cx)).child(div().id("study-graph-scroll").min_h_0().min_w_0().flex_1().overflow_scroll()
         .child(div().relative().w(px(width)).h(px(height)).child(arrows)
+            .children(data.schedule.tasks.is_empty().then(||div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.none"))))
             .children(data.schedule.tasks.iter().map(|task|{
                 let (x,y)=points[&task.id];
                 let stats=statistics.get(&task.id);
@@ -562,6 +564,9 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn central_board_canvas_keeps_full_requested_baseline(){assert_eq!(BOARD_CANVAS_MIN_W,1200.);}
+
     #[test]
     fn todo_header_summary_uses_current_scoped_checklist_only(){
         use litshop_research::study_scheduler::{StudySnapshot,StudyTodo};
