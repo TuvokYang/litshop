@@ -125,6 +125,16 @@ pub(super) struct ComparisonPublicationUpdate{target:PublicationTarget,change:Co
 
 const BLOCK_PAGE: usize = 48;
 const SOURCE_VIEW_BYTES:u64=32*1024;
+/// Presentation only: count the parts reachable with the existing previous /
+/// next steps, not the byte or block offsets. A selected anchor may begin
+/// between normal part boundaries; preserve that actual viewport and do not
+/// silently align it to another block. A single complete view needs no pager.
+fn publication_parts(start:u64,end:u64,total:u64,step:u64)->Option<(u64,u64)>{
+    let before=start.div_ceil(step);
+    let after=total.saturating_sub(end).div_ceil(step);
+    let parts=before+1+after;
+    (parts>1).then_some((before+1,parts))
+}
 #[derive(Clone)]
 struct SourceViewPage{offset:u64,length:u64,display:String,escaped:bool}
 #[derive(Clone)]
@@ -1215,15 +1225,15 @@ impl Workbench {
         let start=p.offset.min(p.blocks.len());let end=(start+BLOCK_PAGE).min(p.blocks.len());
         let busy=p.source_view.pending.is_some();
         let offset=p.source_view.offset;let source_end=(offset+SOURCE_VIEW_BYTES).min(p.bytes);
-        let (prev,next,indicator,previous_label,next_label)=if source{
-            (offset>0&&!busy,source_end<p.bytes&&!busy,
-             i18n::format_text("reader.publication.source-range",&[("start",offset.to_string()),("end",source_end.to_string()),("total",p.bytes.to_string())]),
-             "reader-prev","reader-next")
+        let (prev,next,parts)=if source{
+            (offset>0&&!busy,source_end<p.bytes&&!busy,publication_parts(offset,source_end,p.bytes,SOURCE_VIEW_BYTES))
         }else if p.is_streamed(){
-            (p.page>1,p.page<p.count,i18n::format_text("reader.html-stream.page",&[("page",p.page.to_string()),("pages",p.count.to_string())]),"reader-prev","reader-next")
+            (p.page>1,p.page<p.count,(p.count>1).then_some((u64::from(p.page),u64::from(p.count))))
         }else{
-            (start>0,end<p.blocks.len(),i18n::format_text("reader.publication.blocks",&[("start",if end>start{(start+1).to_string()}else{"0".into()}),("end",end.to_string()),("total",p.blocks.len().to_string())]),"prev-chunk","next-chunk")
+            (start>0,end<p.blocks.len(),publication_parts(start as u64,end as u64,p.blocks.len() as u64,BLOCK_PAGE as u64))
         };
+        let show_navigation=parts.is_some();
+        let indicator=parts.map(|(part,parts)|i18n::format_text("reader.publication.part",&[("part",part.to_string()),("parts",parts.to_string())]));
         let previous_page=p.page.saturating_sub(1);let next_page=p.page.saturating_add(1);
         let streamed=p.is_streamed();
         let copied=if source{
@@ -1236,25 +1246,25 @@ impl Workbench {
             .h(px(36.)).flex_shrink_0().px_3().flex().items_center().gap_1()
             .border_b_1().border_color(rgb(ds::LINE))
             .child(div().min_w_0().max_w(px(180.)).when(owner.comparison(),|d|d.flex_1()).truncate().text_sm().child(p.name.clone()))
-            .child(publication_toolbar_icon("publication-previous","chevron-left",i18n::action(previous_label),prev,false)
+            .children(show_navigation.then(||publication_toolbar_icon("publication-previous","chevron-left",i18n::action("reader.publication.previous-part"),prev,false)
                 .when(prev,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if this.publication_at(target).is_none(){return;}this.focus_publication(owner,cx);
                     if source{let result=this.publication_source_page_at(target,offset.saturating_sub(SOURCE_VIEW_BYTES),cx);this.report(result,"");}
                     else if streamed{let result=this.publication_chapter_at(target,previous_page,cx);this.report(result,"");}
                     else if let Some(p)=this.publication_at_mut(target){p.offset=start.saturating_sub(BLOCK_PAGE);p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
                     cx.notify();
-                }))))
-             .child(div().min_w_0().text_xs().text_color(rgb(ds::MUTED))
+                })))))
+             .children(indicator.map(|indicator|div().min_w_0().text_xs().text_color(rgb(ds::MUTED))
                 .when(owner.comparison(),|d|d.flex_shrink_0().whitespace_nowrap())
-                .when(!owner.comparison(),|d|d.max_w(px(250.)).truncate()).child(indicator))
-            .child(publication_toolbar_icon("publication-next","chevron-right",i18n::action(next_label),next,false)
+                .when(!owner.comparison(),|d|d.max_w(px(250.)).truncate()).child(indicator)))
+            .children(show_navigation.then(||publication_toolbar_icon("publication-next","chevron-right",i18n::action("reader.publication.next-part"),next,false)
                 .when(next,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if this.publication_at(target).is_none(){return;}this.focus_publication(owner,cx);
                     if source{let result=this.publication_source_page_at(target,offset+SOURCE_VIEW_BYTES,cx);this.report(result,"");}
                     else if streamed{let result=this.publication_chapter_at(target,next_page,cx);this.report(result,"");}
                     else if let Some(p)=this.publication_at_mut(target){p.offset=end;p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
                     cx.notify();
-                }))))
+                })))))
             .child(div().flex_1().min_w_0())
             .children(p.assistant_source().filter(|_|!owner.comparison()).map(|_|publication_toolbar_icon("publication-reader-assistant-history","list",i18n::action("reader.assistant.history"),true,false)
                 .on_click(cx.listener(move|this,_,_,cx|{if this.publication.as_ref().is_some_and(|p|p.view_id==view){this.toggle_reader_assistant_history(cx);}}))))
@@ -1377,6 +1387,20 @@ impl Workbench {
         p.assistant_selection=Some(BlockSelection{block,start:range.start,end:range.end,dragging:false});
         let s=p.assistant_selection(block).context("Exact selection unavailable")?;
         ReaderAssistantKey::new(s.source,s.anchor,&s.text,None,"a".repeat(64),ReaderAssistantKind::Conversation)
+    }
+    #[test]fn publication_navigation_only_shows_reachable_reader_parts(){
+        assert_eq!(publication_parts(0,0,0,BLOCK_PAGE as u64),None);
+        assert_eq!(publication_parts(0,3,3,BLOCK_PAGE as u64),None);
+        assert_eq!(publication_parts(0,514,514,SOURCE_VIEW_BYTES),None);
+        assert_eq!(publication_parts(0,SOURCE_VIEW_BYTES,SOURCE_VIEW_BYTES+1,SOURCE_VIEW_BYTES),Some((1,2)));
+        assert_eq!(publication_parts(SOURCE_VIEW_BYTES,SOURCE_VIEW_BYTES+1,SOURCE_VIEW_BYTES+1,SOURCE_VIEW_BYTES),Some((2,2)));
+        assert_eq!(publication_parts(0,48,96,48),Some((1,2)));
+        assert_eq!(publication_parts(48,96,96,48),Some((2,2)));
+        // A precise jump can expose an off-boundary window with content
+        // on both sides. Keep the actual previous and next reachability.
+        assert_eq!(publication_parts(1,49,96,48),Some((2,3)));
+        assert_eq!(publication_parts(49,96,96,48),Some((3,3)));
+        assert_eq!(publication_parts(1,4,4,48),Some((2,2)));
     }
     #[test]fn comparison_source_selection_preserves_exact_utf8_and_retires_same_offset_callbacks()->Result<()>{
         let raw="A 中 😀 B";let mut state=PublicationSourceView::default();let old=state.request(0);
