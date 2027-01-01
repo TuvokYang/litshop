@@ -145,7 +145,7 @@ fn install_filters(view:&WebView)->Result<()> {
             CoTaskMemFree(Some(raw.0.cast()));
             // Exact authority prefix + slash; custom-protocol route validation
             // independently rejects unknown paths/schemes/methods.
-            if uri.as_ref().is_some_and(|s|s.starts_with("https://litshop.localhost/") || s.starts_with("data:image/png;base64,")){
+            if uri.as_ref().is_some_and(|s|s.starts_with("https://litshop.localhost/") || s.starts_with("data:image/png;base64,") || (s.starts_with("data:image/svg+xml,")&&s.len()<=4096)){
                 return Ok(());
             }
             let reply=env.CreateWebResourceResponse(None,403,&HSTRING::from("Forbidden"),&HSTRING::from("Cache-Control: no-store\r\n"))?;
