@@ -218,7 +218,7 @@ proves the new revision usable. Any eventual cleanup requires a new explicit
 source revision/identity review and no running/session/archive pin; extra
 legacy files or logs must never be silently removed. Preserve old declaration
 runtime until explicit migration; never enable a dual-root lookup or same-name
-shadow. These commit/write/cleanup capabilities are not implemented here.
+shadow. No complete migration/cleanup capability is provided here.
 
 Future portable archive/sync schema must represent outer `.agents` source
 resources separately from independent execution workspace data, retain logical
@@ -230,3 +230,58 @@ metadata transaction boundary; temporary execution/compiler files are still
 only in the independently reviewed execution workspace `tmp/`, never the outer
 package or system temp. A read-only migration observation does not use or
 create scratch and cannot supply a runtime grant.
+
+### Private Linux transaction experiment (not a product migration route)
+
+The fixed outer research tools namespace now has a **private, not wired** Linux
+owner-intent boundary and a separate no-replace filesystem publication
+primitive. The held inner workspace source must contain exactly the reviewed
+manifest and entry; a complete bounded name scan counts every other member
+(including names hidden by the general workspace listing). Neither name counts
+nor source hash equality are transfer or cleanup authority. Same-byte
+replacement between observations is not continuously detectable.
+
+A move-only short-lived owner review rechecks exact project generation,
+physical workspace/outer parent stamps, selected source digests and current
+result guard. Its private intent write consumes that approval, holds the exact
+project snapshot and cooperating outer tools directory lock, creates only
+`.litshop-ptc-copy-<tool>/intent.json` exclusively, synchronizes bytes and parent
+directories and rereads the exact canonical record. It reports
+NotAttempted / RecordedAndSynced / Unknown, where RecordedAndSynced is only
+intent, not copy or migration. A failure after attempting creation is Unknown.
+No automatic repair or retry; no legacy file is modified. Inspecting an
+expected record is read-only and never reconstructs an approved token.
+
+A separate private primitive can verify a pre-existing exact hidden
+`.litshop-ptc-stage-<transaction UUID>` directory against the two member
+hashes and a private intent, hold its physical members, flush and issue one
+Linux `renameat2(RENAME_NOREPLACE)` in the same held tools parent. Any failure
+once the rename was attempted or if final verification fails is
+PublicationUnknown, not a commit receipt. There is no stage creator, complete
+durable settlement/recovery protocol, public owner action, or canonical loader
+wiring. Windows/macOS publication is unavailable. A non-cooperating process
+running as the same OS user is not isolated by this lock; detected conflicts
+are unknown and nothing is automatically removed, activated or retried.
+This source reconstruction is awaiting actual Rust fixture acceptance.
+
+### Existing archive/sync boundary
+
+Current research archives v1/v2 serialize the inner reviewed execution
+workspace and separately defined control/history/literature records, **not**
+the outer `.agents` namespace. Existing WebDAV preparation likewise reads
+only selected inner workspace-relative files. New outer package, hidden intent
+and stage paths are absent from the current format; crafted outer ZIP entries
+must be refused, not recognized as valid packages. Tests check actual archive
+roundtrip and crafted manifest members with matching length/hash, and local
+WebDAV snapshot selection; they do not upload anything. The current exclusion
+means whole-research export is **incomplete** for future outer resources, not a
+migration guarantee.
+
+Before any public migration or loader activation, introduce a separately
+versioned portable outer-resource inventory of exact relative members, not a
+dual-root merge. At archive/sync staging and publication, hold the same
+physical outer parent and bounded cooperative namespace lock and refuse an
+unsafe, torn, unknown, or unresolved intent/stage/collision. Do not put private
+journal/stage/owner authority or device identity stamps in portable packages.
+Uncertain migrations need explicit inspect/repair and final durable settlement;
+do not auto-resume from a recovered record or remove either source or target.
