@@ -161,21 +161,46 @@ impl QuickChatWriter{
         tx.commit()?;self.header.revision=receipt.revision;self.header.message_count=receipt.message_count;
         self.header.title=title.into();self.state=next;Ok(())
     }
-    /// Trusted host calls only after its actual worker admitted the turn.
-    /// Failure means inspect/stop that actor, never retry physical delivery.
-    pub fn append_admitted_user(&mut self,db:&mut ChatCatalog,epoch:&str,turn:u64,text:&str,guard:&ResultGuard)->Result<()>{
-        ensure!(self.session_epoch()==Some(epoch)&&self.active_turn().is_none()&&turn>self.state.last_turn&&turn<=i64::MAX as u64
-            &&!text.trim().is_empty(),"Quick conversation actor or admitted turn changed");
+    fn projected_user_title(&self,text:&str,guard:&ResultGuard)->Result<String>{
+        ensure!(!text.trim().is_empty()&&text.len()<=MAX_CHAT_MESSAGE_BYTES,"Invalid quick user text");
         guard.check_bytes(text.as_bytes())?;
         // The local display title comes from the full already-guarded user
         // prompt, never from provider metadata or an unguarded raw prefix.
-        // Independently check the shortened title before local persistence.
         let title=if self.header.message_count==0{
             let one=text.split_whitespace().collect::<Vec<_>>().join(" ");
             let mut short=one.chars().take(48).collect::<String>();
             if one.chars().nth(48).is_some(){short.push('…');}
             if !short.is_empty()&&!short.chars().any(char::is_control)&&guard.check_bytes(short.as_bytes()).is_ok(){short}else{self.header.title.clone()}
         }else{self.header.title.clone()};
+        guard.check_bytes(title.as_bytes())?;Ok(title)
+    }
+    pub fn has_message_slots(&self)->bool{
+        self.header.message_count.checked_add(2).is_some_and(|n|n<=MAX_CHAT_RECORD_MESSAGES)
+    }
+    /// Host-side preflight BEFORE actual SessionManager admission. Reject
+    /// deterministic history overflow or stale row without any provider
+    /// send. Keep a slot and at least one byte for the answer; the actual
+    /// provider output is unknown, so later archive/transport failure still
+    /// requires explicit uncertainty handling (never a replay or cleanup).
+    pub fn preflight_user(&self,db:&ChatCatalog,epoch:&str,text:&str,guard:&ResultGuard)->Result<()>{
+        ensure!(self.session_epoch()==Some(epoch)&&self.active_turn().is_none()&&self.has_message_slots(),"Quick conversation actor or history capacity changed");
+        db.require_presence(&self.presence)?;
+        let title=self.projected_user_title(text,guard)?;
+        let tx=db.db.unchecked_transaction()?;
+        self.verify(&tx)?;
+        let row=ChatCatalog::read(&tx,&self.header.id)?.context("Quick conversation unavailable")?;
+        ensure!(ChatHeader::from_record(&row)==self.header,"Quick archive changed before send");
+        let used=row.body.messages.iter().try_fold(title.len(),|n,(_,m)|n.checked_add(m.len())).context("Quick archive size overflow")?;
+        ensure!(used.checked_add(text.len()).and_then(|n|n.checked_add(1)).is_some_and(|n|n<=MAX_CHAT_RECORD_BYTES),
+            "Quick conversation archive limit; start a new conversation");
+        guard.check_bytes(text.as_bytes())?;guard.check_bytes(title.as_bytes())?;tx.commit()?;Ok(())
+    }
+    /// Trusted host calls only after its actual worker admitted the turn.
+    /// Failure means inspect/stop that actor, never retry physical delivery.
+    pub fn append_admitted_user(&mut self,db:&mut ChatCatalog,epoch:&str,turn:u64,text:&str,guard:&ResultGuard)->Result<()>{
+        ensure!(self.session_epoch()==Some(epoch)&&self.active_turn().is_none()&&turn>self.state.last_turn&&turn<=i64::MAX as u64,
+            "Quick conversation actor or admitted turn changed");
+        let title=self.projected_user_title(text,guard)?;
         let mut next=self.state.clone();next.last_turn=turn;next.pending_turn=Some(turn);next.last_outcome=None;
         self.append(db,next,&title,&[(true,text.into())],guard)
     }
@@ -305,6 +330,20 @@ mod tests{
         db.db.execute("UPDATE chat SET message_head=?1 WHERE id=?2",params![chain.as_slice(),id])?;
         assert_eq!(db.get(&id)?.unwrap().body.messages[1].1,"Forged");
         assert!(receipt.verify(&db).is_err());
+        Ok(())
+    }
+    #[test]fn preflight_rejects_predictable_archive_overflow_without_appending_or_admitting()->Result<()>{
+        let td=tempfile::tempdir()?;let mut db=ChatCatalog::open(&td.path().join("chat.sqlite3"))?;
+        let id=ChatCatalog::new_id();let epoch=ChatCatalog::new_id();let guard=ResultGuard::default();
+        let mut w=QuickChatWriter::create(&mut db,&id,"Quick",&guard)?;w.bind_actor(&mut db,&epoch)?;
+        w.preflight_user(&db,&epoch,"Q",&guard)?;w.append_admitted_user(&mut db,&epoch,1,"Q",&guard)?;
+        let answer="a".repeat(MAX_CHAT_RECORD_BYTES-8);
+        w.complete_turn(&mut db,&epoch,1,QuickChatOutcome::Completed,&answer,&guard)?;
+        let header=w.header().clone();
+        assert!(w.preflight_user(&db,&epoch,"too many bytes",&guard).is_err());
+        assert!(w.preflight_user(&db,&ChatCatalog::new_id(),"Q",&guard).is_err());
+        assert_eq!(db.get_header(&id)?.unwrap(),header);assert_eq!(w.active_turn(),None);
+        w.preflight_user(&db,&epoch,"ok",&guard)?;
         Ok(())
     }
     #[test]fn interrupted_quick_actor_retains_admitted_question_without_invented_answer()->Result<()>{

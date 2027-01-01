@@ -224,6 +224,22 @@ impl Worker{
             }
         }
     }
+    fn pause(&mut self,close:&AtomicBool)->QuickAckOutcome{
+        if close.load(Ordering::Acquire){return QuickAckOutcome::Rejected;}
+        let Some(conversation)=self.conversation.as_mut()else{return QuickAckOutcome::Rejected;};
+        let Some(status)=self.status.as_ref()else{return QuickAckOutcome::Rejected;};
+        let Some(turn)=status.active_turn else{return QuickAckOutcome::Rejected;};
+        if !conversation.can_pause()||conversation.state().epoch.as_deref()!=Some(status.session_epoch.as_str()){
+            return QuickAckOutcome::Rejected;
+        }
+        if close.load(Ordering::Acquire){return QuickAckOutcome::Rejected;}
+        // Only this exact physical actor/turn. A rejected stale cancel must
+        // not stop the entire session, and a cancel receipt is not a result.
+        match conversation.pause_turn(&status.session_epoch,turn,true){
+            Ok(())=>{self.notice=Some(QuickHostNotice::Pausing);QuickAckOutcome::Accepted},
+            Err(_)=>QuickAckOutcome::Rejected,
+        }
+    }
     fn command(&mut self,command:Command,close:&AtomicBool){
         let outcome=if close.load(Ordering::Acquire)||command.view.panel!=self.panel||command.view.revision!=self.current.revision{
             QuickAckOutcome::Rejected
@@ -240,7 +256,7 @@ impl Worker{
                 QuickAssistantAction::ApproveLaunch(id)=>self.launch(id,true,close),
                 QuickAssistantAction::DenyLaunch(id)=>self.launch(id,false,close),
                 QuickAssistantAction::Send(text) if self.current.can_send=>self.send(text,close),
-                QuickAssistantAction::Pause if self.current.can_pause=>{if self.stop(){self.notice=Some(QuickHostNotice::Stopped);QuickAckOutcome::Accepted}else{QuickAckOutcome::Unconfirmed}}
+                QuickAssistantAction::Pause if self.current.can_pause=>self.pause(close),
                 _=>QuickAckOutcome::Rejected,
             }
         };
@@ -260,19 +276,19 @@ impl Worker{
         }else{
             out.phase=match state.phase{
                 OwnerPhase::Created|OwnerPhase::Opening=>QuickAssistantPhase::Opening,
-                OwnerPhase::Active if conversation.can_send()=>QuickAssistantPhase::Ready,
+                OwnerPhase::Active if conversation.can_send()||self.status.as_ref().is_some_and(|s|s.phase==SessionPhase::Ready&&s.active_turn.is_none())=>QuickAssistantPhase::Ready,
                 OwnerPhase::Active if self.status.as_ref().is_some_and(|s|s.phase==SessionPhase::Running)=>QuickAssistantPhase::Responding,
                 OwnerPhase::Active=>QuickAssistantPhase::Opening,
                 OwnerPhase::Stopping|OwnerPhase::ArchivePending|OwnerPhase::CleanupPending=>QuickAssistantPhase::Closing,
                 OwnerPhase::Cleaned=>QuickAssistantPhase::Closed,
             };
             if !self.uncertain&&!self.cleanup_pending{
-                out.can_send=out.phase==QuickAssistantPhase::Ready;
+                out.can_send=out.phase==QuickAssistantPhase::Ready&&conversation.can_send();
                 out.can_edit=out.can_send;
                 out.can_new=matches!(out.phase,QuickAssistantPhase::Ready|QuickAssistantPhase::Closed);
-                out.can_pause=out.phase==QuickAssistantPhase::Responding&&self.status.as_ref().is_some_and(|s|s.active_turn.is_some());
+                out.can_pause=out.phase==QuickAssistantPhase::Responding&&conversation.can_pause();
             }
-            if out.phase==QuickAssistantPhase::Ready&&matches!(out.notice,Some(QuickHostNotice::Opening|QuickHostNotice::ChooseProfile)){
+            if out.phase==QuickAssistantPhase::Ready&&matches!(out.notice,Some(QuickHostNotice::Opening|QuickHostNotice::ChooseProfile|QuickHostNotice::Pausing)){
                 out.notice=None;self.notice=None;
             }
         }
@@ -439,7 +455,7 @@ mod tests{
             &&std::env::var_os("HOME")==Some(root.join("home").into_os_string())
             &&std::env::var_os("TMPDIR")==Some(root.join("tmp").into_os_string())&&!registry_path.exists(),
             "Quick Assistant fixture is not isolated");
-        let exe=root.join("quick-native-peer");fs::write(&exe,include_str!("../../litshop-research/tests/fixtures/quick_assistant_peer.py"))?;
+        let exe=root.join("quick-native-peer");fs::write(&exe,include_str!("../../litshop-research/tests/fixtures/quick_assistant_pause_reap_peer.py"))?;
         fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
         let mut profile=AgentProfile::new("Controlled native assistant".into(),exe)?;profile.timeout_seconds=10;
         let mut registry=AgentRegistry::load(&registry_path)?;registry.insert(profile)?;registry.save(&registry_path)?;
@@ -471,17 +487,23 @@ mod tests{
         let review=reviewed.launch_review.as_ref().context("Missing actual launch review")?.id;
         assert!(catalog_path.exists()&&!root.join("spawned").exists());
         request(&mut port,&reviewed,QuickAssistantAction::ApproveLaunch(review),QuickAckOutcome::Accepted)?;
-        let mut ready=wait(&mut port,|s|s.can_send)?;
+        let ready=wait(&mut port,|s|s.can_send)?;
         assert_eq!(ready.model_label.as_deref(),Some("fixture-model"));
         assert!(ready.context_used.is_none()&&ready.context_size.is_none());
         let chat=ready.archive.context("Missing durable initial row")?.chat;
-        for n in 1..=2{
-            let admitted=request(&mut port,&ready,QuickAssistantAction::Send(format!("quick fixture {n}")),QuickAckOutcome::Accepted)?;
-            assert!(admitted.messages.len()>=n*2-1);
-            ready=wait(&mut port,|s|s.can_send&&s.messages.len()==n*2)?;
-            assert_eq!(ready.archive.unwrap().chat,chat);
-            assert_eq!(ready.messages.last().map(|m|m.text.as_str()),Some(format!("answer {n}").as_str()));
-        }
+        let admitted=request(&mut port,&ready,QuickAssistantAction::Send("pause request".into()),QuickAckOutcome::Accepted)?;
+        assert_eq!(admitted.messages.first().map(|m|m.text.as_str()),Some("pause request"));
+        let running=wait(&mut port,|s|s.can_pause&&s.active_response=="Deferred pause answer")?;
+        request(&mut port,&running,QuickAssistantAction::Pause,QuickAckOutcome::Accepted)?;
+        let idle=wait(&mut port,|s|s.can_send&&s.messages.len()==2)?;
+        assert_eq!(idle.archive.unwrap().chat,chat);
+        assert_eq!(idle.messages.last().map(|m|m.text.as_str()),Some("Deferred pause answer"));
+        // Replaying the old pause view cannot cancel the next turn.
+        let current=request(&mut port,&running,QuickAssistantAction::Pause,QuickAckOutcome::Rejected)?;
+        request(&mut port,&current,QuickAssistantAction::Send("next request".into()),QuickAckOutcome::Accepted)?;
+        let ready=wait(&mut port,|s|s.can_send&&s.messages.len()==4)?;
+        assert_eq!(ready.archive.unwrap().chat,chat);
+        assert_eq!(ready.messages.last().map(|m|m.text.as_str()),Some("Normal answer"));
         port.retire(panel,QuickAssistantRetire::ExplicitClose)?;
         let retired=port.retirement_watch();let deadline=Instant::now()+Duration::from_secs(18);
         while !retired.done.load(Ordering::Acquire){ensure!(Instant::now()<deadline,"Quick Assistant actual retirement timed out");thread::sleep(Duration::from_millis(20));}
@@ -490,7 +512,7 @@ mod tests{
         assert!(db.is_quick_conversation(&chat.to_string())?);
         let row=db.get(&chat.to_string())?.context("Missing durable quick archive")?;
         assert!(row.readonly&&row.project.is_none());
-        assert_eq!(row.body.messages,vec![(true,"quick fixture 1".into()),(false,"answer 1".into()),(true,"quick fixture 2".into()),(false,"answer 2".into())]);
+        assert_eq!(row.body.messages,vec![(true,"pause request".into()),(false,"Deferred pause answer".into()),(true,"next request".into()),(false,"Normal answer".into())]);
         assert_eq!(fs::read_to_string(root.join("spawned"))?,"1\n");
         assert_eq!(fs::read_to_string(root.join("prompted"))?,"1\n2\n");
         Ok(())

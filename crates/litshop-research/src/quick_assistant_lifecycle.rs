@@ -227,9 +227,20 @@ impl QuickAssistantHost{
     /// archive/temporary lease can be released. Writer failure never makes
     /// a running actor appear reaped or authorizes cleanup.
     pub fn poll_reap(&mut self)->Result<bool>{
+        // Direct host users cannot discard a pending admitted turn. The
+        // conversation adapter must first observe final actual output.
+        ensure!(self.turn_admitted.is_none(),"Observe the actual admitted turn before reaping");
+        let returned=self.sessions.owned_worker_returned(&self.state.chat_id.to_string());
+        self.reap_after_observation(returned)
+    }
+    fn reap_after_observation(&mut self,returned_before_observation:bool)->Result<bool>{
         if self.state.phase==QuickAssistantPhase::ArchivePending{return Ok(true)}
         ensure!(self.state.phase==QuickAssistantPhase::Stopping,"Quick Assistant not stopping");
         self.sessions.request_owned_workers_close();
+        // If an actual worker returns AFTER the caller's status/drain
+        // sample, leave its entry intact for a stable final observation on
+        // the next tick. Reap would remove its last answer and update queue.
+        if self.sessions.owned_worker_count()!=0&&!returned_before_observation{return Ok(false)}
         self.sessions.reap_returned_owned_workers();
         if self.sessions.owned_worker_count()!=0{return Ok(false)}
         self.transition(QuickAssistantPhase::ArchivePending,self.state.epoch.clone(),None)?;
@@ -309,7 +320,7 @@ impl Drop for QuickAssistantHost{
 pub struct QuickAssistantConversation{
     host:QuickAssistantHost,catalog:ChatCatalog,writer:Option<QuickChatWriter>,archive:Option<QuickChatArchiveWitness>,
     guard:ResultGuard,outcome:QuickChatOutcome,archive_uncertain:bool,cleanup_attempted:bool,
-    observed_turn:Option<u64>,observed_text:String,observed_gap:bool,
+    observed_turn:Option<u64>,observed_text:String,observed_gap:bool,pause_requested:Option<u64>,
 }
 /// Verified current durable owner transcript plus separately observed,
 /// contiguous live provider text. No provider ID, tool or execution grant.
@@ -330,7 +341,7 @@ impl QuickAssistantConversation{
         host.bind_archive_catalog(&catalog)?;
         host.sessions.set_result_guard(guard.clone())?;
         let writer=QuickChatWriter::create(&mut catalog,&host.state.chat_id.to_string(),title,&guard)?;
-        Ok(Self{host,catalog,writer:Some(writer),archive:None,guard,outcome:QuickChatOutcome::Closed,archive_uncertain:false,cleanup_attempted:false,observed_turn:None,observed_text:String::new(),observed_gap:false})
+        Ok(Self{host,catalog,writer:Some(writer),archive:None,guard,outcome:QuickChatOutcome::Closed,archive_uncertain:false,cleanup_attempted:false,observed_turn:None,observed_text:String::new(),observed_gap:false,pause_requested:None})
     }
     pub fn state(&self)->&QuickAssistantState{self.host.state()}
     pub fn actor_status(&self)->Option<SessionStatus>{self.host.actor_status()}
@@ -363,8 +374,28 @@ impl QuickAssistantConversation{
         Ok(QuickAssistantTranscript{revision:row.revision,messages:row.body.messages,active_response,live_incomplete})
     }
     pub fn can_send(&self)->bool{
-        self.host.state.phase==QuickAssistantPhase::Active&&!self.archive_uncertain&&self.host.turn_admitted.is_none()
+        self.host.state.phase==QuickAssistantPhase::Active&&!self.archive_uncertain&&self.host.turn_admitted.is_none()&&self.pause_requested.is_none()
+            &&self.writer.as_ref().is_some_and(|w|w.has_message_slots()&&w.active_turn().is_none())
             &&self.actor_status().is_some_and(|s|s.phase==litshop_plugins::acp_sessions::SessionPhase::Ready&&s.active_turn.is_none())
+    }
+    /// Owner-visible cancel capability is derived from the actual current
+    /// actor/turn, not the existence of a provider brand or a button.
+    pub fn can_pause(&self)->bool{
+        let Some(epoch)=self.state().epoch.as_deref()else{return false};
+        let Some(turn)=self.host.turn_admitted else{return false};
+        self.state().phase==QuickAssistantPhase::Active&&!self.archive_uncertain&&self.pause_requested.is_none()
+            &&self.writer.as_ref().is_some_and(|w|w.session_epoch()==Some(epoch)&&w.active_turn()==Some(turn))
+            &&self.host.sessions.can_cancel_owned_turn(&self.state().chat_id.to_string(),epoch,turn)
+    }
+    /// Pause only this exact owner-reviewed turn. Do not close or create
+    /// another actor here. Continuation is admitted later only after an
+    /// actual cancelled/normal terminal and durable append on the same
+    /// epoch with provider Ready; on failed/disconnected peer, close safely.
+    pub fn pause_turn(&mut self,epoch:&str,turn:u64,approved:bool)->Result<()>{
+        ensure!(approved&&self.can_pause()&&self.state().epoch.as_deref()==Some(epoch)
+            &&self.host.turn_admitted==Some(turn),"Quick Assistant pause is stale or unavailable");
+        self.host.sessions.cancel_owned_turn_exact(&self.state().chat_id.to_string(),epoch,turn)?;
+        self.pause_requested=Some(turn);Ok(())
     }
     /// Construct the actual launch review for an owner-selected Assistant
     /// profile with an exact private CWD override. Never persist that override
@@ -383,12 +414,15 @@ impl QuickAssistantConversation{
     }
     pub fn send_text(&mut self,epoch:&str,text:String,approved:bool)->Result<u64>{
         ensure!(self.can_send()&&self.writer.as_ref().is_some_and(|w|w.session_epoch()==Some(epoch)&&w.active_turn().is_none()),"Quick Assistant turn unavailable");
-        self.guard.check_bytes(text.as_bytes())?;
+        ensure!(approved,"Explicit Quick Assistant send approval required");
+        // Check the exact current archive cursor and predictable byte/row
+        // budget before contacting a provider. No admission on overflow.
+        self.writer.as_ref().unwrap().preflight_user(&self.catalog,epoch,&text,&self.guard)?;
         let turn=self.host.send_reviewed_text(epoch,text.clone(),approved)?;
         if let Err(e)=self.writer.as_mut().unwrap().append_admitted_user(&mut self.catalog,epoch,turn,&text,&self.guard){
             self.archive_uncertain=true;self.outcome=QuickChatOutcome::Interrupted;let _=self.host.request_stop();return Err(e)
         }
-        self.observed_turn=Some(turn);self.observed_text.clear();self.observed_gap=false;
+        self.observed_turn=Some(turn);self.observed_text.clear();self.observed_gap=false;self.pause_requested=None;
         self.outcome=QuickChatOutcome::Interrupted;Ok(turn)
     }
     pub fn request_stop(&mut self)->Result<()>{
@@ -401,7 +435,10 @@ impl QuickAssistantConversation{
     /// Observe actual transport output and complete the archive before
     /// an idle successful turn. No completion-card record, automatic next
     /// prompt, task launch or silent replay is created.
-    pub fn poll(&mut self)->Result<QuickAssistantPoll>{
+    pub fn poll(&mut self)->Result<QuickAssistantPoll>{self.poll_with_final_boundary(|_|{})}
+    /// The boundary callback is private; tests use it to let a real
+    /// controlled worker return between observation and reaping.
+    fn poll_with_final_boundary(&mut self,after_observation:impl FnOnce(&Self))->Result<QuickAssistantPoll>{
         if self.state().phase==QuickAssistantPhase::Opening&&self.host.sessions.try_observed_status(&self.state().chat_id.to_string()).is_some(){
             match self.host.bind_actual_actor(){
                 Ok(epoch)=>{
@@ -410,8 +447,26 @@ impl QuickAssistantConversation{
                 Err(_)=>{self.fail_archive();}
             }
         }
-        let status=self.actor_status();
-        let updates=if self.host.owned_worker_count()==1{match self.host.drain_actual_updates(){Ok(v)=>v,Err(_)=>{self.observed_gap=true;vec![]}}}else{vec![]};
+        let local=self.state().chat_id.to_string();
+        // Physically returned BEFORE observing means its Shared/last_turn
+        // and queue are stable. Preserve them until the archive has consumed
+        // this exact evidence. A later return in this tick is not equivalent.
+        let returned_before=self.host.sessions.owned_worker_returned(&local);
+        let (status,updates,returned_turn)=if returned_before{
+            match self.host.sessions.observe_returned_owned_worker(&local){
+                Ok(observed) if observed.status.local_id==local&&self.state().epoch.as_ref()==Some(&observed.status.session_epoch)=>
+                    (Some(observed.status),observed.updates,observed.last_turn),
+                // Opening was explicitly stopped before binding. There can
+                // be no admitted user turn in that unbound actor.
+                Ok(_) if self.state().epoch.is_none()&&self.state().phase==QuickAssistantPhase::Stopping&&self.host.turn_admitted.is_none()=>
+                    (None,vec![],None),
+                _=>{self.fail_archive();(None,vec![],None)}
+            }
+        }else{
+            let status=self.actor_status();
+            let updates=if self.host.owned_worker_count()==1{match self.host.drain_actual_updates(){Ok(v)=>v,Err(_)=>{self.observed_gap=true;vec![]}}}else{vec![]};
+            (status,updates,None)
+        };
         // The live partial prefix is made only from stamped actual ACP
         // chunks. No guessed response if a close interrupted the turn.
         if status.as_ref().is_some_and(|s|s.updates_truncated){self.observed_gap=true;}
@@ -429,38 +484,50 @@ impl QuickAssistantConversation{
             if let Some(status)=&status{
                 let terminal=self.writer.as_ref().and_then(|w|w.active_turn()).filter(|t|status.completed_turn==Some(*t)&&status.active_turn.is_none());
                 if let Some(turn)=terminal{
-                    let record=self.host.actual_history().ok().and_then(|h|h.turns.into_iter().find(|t|t.turn==turn));
+                    let record=if returned_before{returned_turn.as_ref().filter(|t|t.turn==turn).cloned()}
+                        else{self.host.actual_history().ok().and_then(|h|h.turns.into_iter().find(|t|t.turn==turn))};
                     if let Some(saved)=record{
-                        let outcome=if saved.result.stop_reason=="end_turn"{QuickChatOutcome::Completed}else if self.state().phase==QuickAssistantPhase::Stopping{QuickChatOutcome::Cancelled}else{QuickChatOutcome::Interrupted};
+                        let requested_pause=self.pause_requested==Some(turn);
+                        let actual_cancel=matches!(saved.result.stop_reason.as_str(),"cancelled"|"cancelled_before_dispatch");
+                        let outcome=if saved.result.stop_reason=="end_turn"{QuickChatOutcome::Completed}
+                            else if actual_cancel&&(requested_pause||self.state().phase==QuickAssistantPhase::Stopping){QuickChatOutcome::Cancelled}
+                            else{QuickChatOutcome::Interrupted};
                         let epoch=status.session_epoch.as_str();
                         match self.writer.as_mut().unwrap().complete_turn(&mut self.catalog,epoch,turn,outcome,&saved.result.text,&self.guard){
                             Ok(())=>{
-                                self.outcome=outcome;self.observed_turn=None;self.observed_text.clear();self.observed_gap=false;
-                                if outcome==QuickChatOutcome::Completed&&self.state().phase==QuickAssistantPhase::Active{
-                                    // Real terminal result and durable exact archive append.
-                                    // Keep this same actor idle for the next explicit owner turn.
-                                    self.host.turn_admitted=None;
-                                }else{let _=self.host.request_stop();}
+                                self.outcome=outcome;self.observed_turn=None;self.observed_text.clear();self.observed_gap=false;self.pause_requested=None;
+                                self.host.turn_admitted=None;
+                                let reusable=!returned_before&&self.state().phase==QuickAssistantPhase::Active
+                                    &&status.phase==litshop_plugins::acp_sessions::SessionPhase::Ready
+                                    &&(outcome==QuickChatOutcome::Completed||requested_pause&&actual_cancel&&outcome==QuickChatOutcome::Cancelled);
+                                // Exact real terminal and durable append;
+                                // only the same physical Ready actor may
+                                // accept the next explicit user message.
+                                if !reusable{let _=self.host.request_stop();}
                             },
                             Err(_)=>self.fail_archive(),
                         }
                     }else{self.fail_archive();}
                 }
-                if matches!(status.phase,litshop_plugins::acp_sessions::SessionPhase::Failed|litshop_plugins::acp_sessions::SessionPhase::Closed)&&self.state().phase==QuickAssistantPhase::Active{
-                    self.outcome=QuickChatOutcome::Failed;let _=self.host.request_stop();
+                if (returned_before||matches!(status.phase,litshop_plugins::acp_sessions::SessionPhase::Failed|litshop_plugins::acp_sessions::SessionPhase::Closed))&&self.state().phase==QuickAssistantPhase::Active{
+                    if self.outcome!=QuickChatOutcome::Completed{self.outcome=QuickChatOutcome::Failed;}
+                    let _=self.host.request_stop();
                 }
             }
         }
+        after_observation(self);
         if self.state().phase==QuickAssistantPhase::Stopping{
-            // Always continue actual reaping even if archive/journal failed.
-            if let Err(_)=self.host.poll_reap(){self.archive_uncertain=true;}
+            // Close may race a final answer. Keep a newly returned entry
+            // for the next stable sample; then join even after archive fault.
+            if let Err(_)=self.host.reap_after_observation(returned_before){self.archive_uncertain=true;}
         }
         if self.state().phase==QuickAssistantPhase::ArchivePending&&!self.archive_uncertain{
             // A physically joined interrupted worker may have emitted a
             // visible partial response without a terminal SavedTurn.
             // Retain only the contiguous bounded observed text, with an
             // actual interrupted/cancelled outcome, not a claimed success.
-            if !self.observed_gap&&!self.observed_text.is_empty(){
+            let incomplete_prefix=self.observed_gap&&self.writer.as_ref().is_some_and(|w|w.active_turn().is_some());
+            if !self.observed_text.is_empty(){
                 if let Some(writer)=self.writer.as_mut(){
                     if let Some(turn)=writer.active_turn().filter(|t|Some(*t)==self.observed_turn){
                         if let Some(epoch)=self.host.state.epoch.as_deref(){
@@ -470,6 +537,10 @@ impl QuickAssistantConversation{
                     }
                 }
             }
+            // A gap with no exact terminal cannot establish full history.
+            // Keep any already observed contiguous text, but never issue a
+            // finalized cleanup witness or destroy unarchived output.
+            self.archive_uncertain|=incomplete_prefix;
             if self.archive_uncertain{return Ok(QuickAssistantPoll{state:self.state().clone(),actual_status:None,actual_updates:updates,archive_uncertain:true,cleanup_pending:false})}
             if let Some(writer)=self.writer.take(){
                 match writer.finish(&mut self.catalog,self.outcome){
@@ -534,6 +605,82 @@ mod tests{
         created=next.clone();next.phase=QuickAssistantPhase::Cleaned;assert!(next.follows(&created));
         assert!(!created.follows(&next));
         assert!(!execution_available()&&!network_tool_available());
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="controlled local Python ACP, isolated XDG_CONFIG_HOME/TMPDIR; not a provider sandbox attestation"]
+    fn actual_quick_pause_reuses_ready_actor_and_close_race_retains_stable_final_answer()->Result<()>{
+        use std::{fs,os::unix::fs::PermissionsExt,sync::Arc,time::Instant,thread};
+        use litshop_plugins::{acp::AcpEvent,agent_profiles::AgentProfile};
+        let tmp=tempfile::tempdir()?;let id=Uuid::new_v4();
+        let db_path=tmp.path().join("chat.sqlite3");
+        let db=ChatCatalog::open(&db_path)?;
+        let guard=ResultGuard::default();
+        // Unknown matcher lookbehind intentionally defers every text chunk
+        // until the exact terminal. No early streamed copy to rescue an
+        // incorrectly discarded last_turn during the close race.
+        guard.replace_matcher(Arc::new(|_|false));
+        let host=QuickAssistantHost::text_only(id,true)?;
+        let mut quick=QuickAssistantConversation::create_at(host,db,"Quick fixture",guard)?;
+        let exe=tmp.path().join("quick-pause-peer");
+        fs::write(&exe,include_str!("../tests/fixtures/quick_assistant_pause_reap_peer.py"))?;
+        fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
+        let mut profile=AgentProfile::new("Controlled pause fixture".into(),exe)?;profile.timeout_seconds=10;
+        let review=quick.review_launch(&profile)?;assert!(review.cwd().is_none());
+        quick.open_reviewed(review,true,|_|None)?;
+        let deadline=Instant::now()+Duration::from_secs(16);
+        while !quick.can_send(){ensure!(Instant::now()<deadline&&!quick.archive_uncertain,"Quick startup failed");quick.poll()?;thread::sleep(Duration::from_millis(5));}
+        let epoch=quick.state().epoch.clone().unwrap();
+        let wait_gate=|q:&mut QuickAssistantConversation,turn:u64|->Result<()>{
+            let deadline=Instant::now()+Duration::from_secs(10);let title=format!("gate {turn}");
+            loop{
+                ensure!(Instant::now()<deadline&&!q.archive_uncertain,"Controlled quick gate missing");
+                let polled=q.poll()?;
+                if polled.actual_updates.iter().any(|u|u.turn==Some(turn)&&matches!(&u.event,AcpEvent::Notice{title:t,..} if t==&title)){break;}
+                thread::sleep(Duration::from_millis(5));
+            }Ok(())
+        };
+        let first=quick.send_text(&epoch,"pause request".into(),true)?;assert_eq!(first,1);
+        wait_gate(&mut quick,first)?;assert!(quick.can_pause());assert!(quick.observed_text.is_empty());
+        assert!(quick.pause_turn(&Uuid::new_v4().to_string(),first,true).is_err());
+        assert!(quick.pause_turn(&epoch,first+1,true).is_err());
+        quick.pause_turn(&epoch,first,true)?;assert!(!quick.can_pause()&&!quick.can_send());
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while !quick.can_send(){ensure!(Instant::now()<deadline&&!quick.archive_uncertain,"Actual cancelled turn not reusable");quick.poll()?;thread::sleep(Duration::from_millis(5));}
+        assert_eq!(quick.state().epoch.as_deref(),Some(epoch.as_str()));assert_eq!(quick.owned_worker_count(),1);
+        assert!(quick.pause_turn(&epoch,first,true).is_err());
+        let second=quick.send_text(&epoch,"next request".into(),true)?;assert_eq!(second,2);
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while !quick.can_send(){ensure!(Instant::now()<deadline&&!quick.archive_uncertain,"Actual next turn failed");quick.poll()?;thread::sleep(Duration::from_millis(5));}
+        assert_eq!(quick.state().epoch.as_deref(),Some(epoch.as_str()));assert_eq!(quick.owned_worker_count(),1);
+        let third=quick.send_text(&epoch,"close race request".into(),true)?;assert_eq!(third,3);
+        wait_gate(&mut quick,third)?;assert!(quick.observed_text.is_empty());
+        quick.request_stop()?;
+        // Provider completion is deliberately blocked on the marker until
+        // AFTER this poll observes the still-live worker. The exact final
+        // answer is released only during the boundary callback.
+        let polled=quick.poll_with_final_boundary(|q|{
+            fs::write(tmp.path().join("release-final"),b"release").unwrap();
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while !q.host.sessions.owned_worker_returned(&q.state().chat_id.to_string()){
+                assert!(Instant::now()<deadline,"Controlled worker did not return");thread::sleep(Duration::from_millis(5));
+            }
+        })?;
+        assert_eq!(polled.state.phase,QuickAssistantPhase::Stopping);
+        assert_eq!(quick.owned_worker_count(),1,"Newly-returned entry must survive first poll");
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while quick.state().phase!=QuickAssistantPhase::Cleaned{
+            ensure!(Instant::now()<deadline&&!quick.archive_uncertain,"Stable final archive failed");quick.poll()?;thread::sleep(Duration::from_millis(5));
+        }
+        let receipt=quick.archive().context("Missing finalized transcript")?;receipt.verify_persisted()?;
+        assert_eq!(receipt.message_count(),6);
+        let row=ChatCatalog::open_readonly(&db_path)?.get(&id.to_string())?.unwrap();
+        assert_eq!(row.body.messages,vec![(true,"pause request".into()),(false,"Deferred pause answer".into()),
+            (true,"next request".into()),(false,"Normal answer".into()),
+            (true,"close race request".into()),(false,"Deferred final answer".into())]);
+        assert_eq!(fs::read_to_string(tmp.path().join("spawned"))?,"1\n");
+        assert_eq!(fs::read_to_string(tmp.path().join("prompted"))?,"1\n2\n3\n");
+        Ok(())
     }
     #[cfg(target_os="linux")]
     #[test]

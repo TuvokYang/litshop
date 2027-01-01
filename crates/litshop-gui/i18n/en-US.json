@@ -11652,7 +11652,7 @@
   "quick-assistant.collapse": {"compact":"Collapse assistant","full":"Collapse assistant"},
   "quick-assistant.close": {"compact":"Close assistant session","full":"Close assistant session"},
   "quick-assistant.send": {"compact":"Send message","full":"Send message"},
-  "quick-assistant.pause": {"compact":"Stop current response","full":"Stop current response"},
+  "quick-assistant.pause": {"compact":"Pause current response","full":"Pause current response"},
   "quick-assistant.material-unavailable": {"compact":"Materials not available in this assistant session","full":"Materials not available in this assistant session"},
   "quick-assistant.unavailable": {"compact":"Assistant session is not connected yet.","full":"Assistant session is not connected yet."},
   "quick-assistant.stale": {"compact":"Assistant session changed. Waiting for current state.","full":"Assistant session changed. Waiting for current state."},
@@ -11678,5 +11678,6 @@
   "quick-assistant.launch-approve": {"compact":"Allow","full":"Allow"},
   "quick-assistant.launch-deny": {"compact":"Cancel","full":"Cancel"},
   "quick-assistant.retiring": {"compact":"Stopping the previous assistant…","full":"Stopping the previous assistant…"},
-  "quick-assistant.text-only-review": {"compact":"Text-only assistant using the reviewed external ACP process. The provider may be contacted through the configured route. This is not an OS sandbox. No literature, research workspace, file tools, code execution, artifact, or independent network tool is granted; real environment values are not displayed.","full":"Text-only assistant using the reviewed external ACP process. The provider may be contacted through the configured route. This is not an OS sandbox. No literature, research workspace, file tools, code execution, artifact, or independent network tool is granted; real environment values are not displayed."}
+  "quick-assistant.text-only-review": {"compact":"Text-only assistant using the reviewed external ACP process. The provider may be contacted through the configured route. This is not an OS sandbox. No literature, research workspace, file tools, code execution, artifact, or independent network tool is granted; real environment values are not displayed.","full":"Text-only assistant using the reviewed external ACP process. The provider may be contacted through the configured route. This is not an OS sandbox. No literature, research workspace, file tools, code execution, artifact, or independent network tool is granted; real environment values are not displayed."},
+  "quick-assistant.pausing": {"compact":"Pausing the current response…","full":"Pausing the current response…"}
 }
