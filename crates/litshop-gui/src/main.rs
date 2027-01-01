@@ -49,6 +49,7 @@ mod reader_comparison;
 mod reader_comparison_ui;
 mod reader_research_link;
 mod reader_ui;
+mod native_reader_host;
 mod pdf_view_history;
 mod reader_annotation_note;
 mod pdf_external_ui;

@@ -954,6 +954,21 @@ impl Workbench {
         expected: Option<SearchLocator>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.open_publication_checked_inner(id,name,epub,chapter,expected,None,cx)
+    }
+    /// Ordinary exact original-source admission (not a fabricated search
+    /// hit). The existing parser, explicit encoding and renderer are reused.
+    pub(super) fn open_publication_host_checked(
+        &mut self,id:String,name:String,epub:bool,chapter:u32,
+        host:crate::native_reader_host::ReaderSourceWitness,cx:&mut Context<Self>,
+    )->Result<()>{
+        self.open_publication_checked_inner(id,name,epub,chapter,None,Some(host),cx)
+    }
+    fn open_publication_checked_inner(
+        &mut self,id:String,name:String,epub:bool,chapter:u32,
+        expected:Option<SearchLocator>,host:Option<crate::native_reader_host::ReaderSourceWitness>,
+        cx:&mut Context<Self>,
+    )->Result<()>{
         let unit_id = self.selected_id()?;
         self.prepare_reader_open(&unit_id, &id, &format!("publication:{epub}"))?;
         let memory=self.tabs.pending_memory.clone();
@@ -983,6 +998,7 @@ impl Workbench {
                     .iter()
                     .find(|a| a.id == id)
                     .context("缺少出版物附件")?;
+                if let Some(witness)=host.as_ref(){witness.verify(&item,attachment,None)?;}
                 let version = attachment.version;
                 if let Some(memory)=&memory{memory.match_original(&unit_id,&id,attachment,None,&attachment.sha256)?;}
                 let markdown=!epub&&is_markdown(&attachment.media_type,&attachment.file_name);

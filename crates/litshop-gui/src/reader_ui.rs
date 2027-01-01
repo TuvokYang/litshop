@@ -124,6 +124,21 @@ impl Workbench {
         expected: Option<(u64, Option<String>)>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.open_pdf_checked_inner(attachment_id,delta_id,page,expected,None,cx)
+    }
+    /// Exact owner content-island admission uses the same verified PDF job,
+    /// but additionally pins unit revision, original and displayed delta.
+    pub(super) fn open_pdf_host_checked(
+        &mut self,attachment_id:String,delta_id:Option<String>,page:u32,
+        host:crate::native_reader_host::ReaderSourceWitness,cx:&mut Context<Self>,
+    )->Result<()>{
+        self.open_pdf_checked_inner(attachment_id,delta_id,page,None,Some(host),cx)
+    }
+    fn open_pdf_checked_inner(
+        &mut self,attachment_id:String,delta_id:Option<String>,page:u32,
+        expected:Option<(u64,Option<String>)>,host:Option<crate::native_reader_host::ReaderSourceWitness>,
+        cx:&mut Context<Self>,
+    )->Result<()>{
         let unit_id = self.selected_id()?;
         let tab_part = format!("pdf:{}", delta_id.as_deref().unwrap_or("original"));
         self.prepare_reader_open(&unit_id, &attachment_id, &tab_part)?;
@@ -141,6 +156,10 @@ impl Workbench {
                     .iter()
                     .find(|a| a.id == attachment_id)
                     .context("缺失原始附件")?;
+                if let Some(witness)=host.as_ref(){
+                    witness.verify(&item,a,delta_id.as_deref())?;
+                    if delta_id.is_some(){lib.verified_attachment_path(&unit_id,&attachment_id)?;}
+                }
                 if let Some((version, sha256)) = expected.as_ref() {
                     anyhow::ensure!(
                         *version == a.version && sha256.as_ref().is_none_or(|sha| *sha == a.sha256),
