@@ -597,6 +597,16 @@ impl AgentWindow{
         let has_model=primary.iter().any(|(_,o)|o.category.as_deref()==Some("model"));
         let weak=cx.weak_entity();
         div().flex().min_w_0().items_center().gap_1()
+            .children(status.cache_reuse_warning_revision.map(|_|{
+                // One live advisory, not an alert per render/send. Keep it
+                // reachable at the start of the existing scrolling controls,
+                // including compact layouts. No blocking dialog or prompt.
+                div().id("agent-cache-reuse-warning").flex_shrink_0().flex().items_center().gap_1().h(px(COMPOSER_CONTROL_SIZE))
+                    .text_xs().text_color(rgb(0xB45309))
+                    .child(ds::state_icon("warning",0xB45309,15.))
+                    .children((!compact).then(||i18n::compact("agent.live.cache-reuse-warning")))
+                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text("agent.live.cache-reuse-warning")).build(window,cx))
+            }))
             .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent","agent.settings.model",v,compact,composer_palette(cx)))).flatten())
             .children(primary.into_iter().enumerate().map(|(pos,(i,o))|direct_control(o,i,status,enabled,compact,weak.clone(),if pos==0{other.clone()}else{vec![]},cx)))
 

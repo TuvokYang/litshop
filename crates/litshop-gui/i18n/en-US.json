@@ -7211,6 +7211,7 @@
     "compact": "Quota",
     "full": "Quota reported by Agent"
   },
+  "agent.live.cache-reuse-warning": {"compact":"Cache may not reuse","full":"Model or settings changed. The provider may not reuse its prior prompt cache. Sending is still available; this advisory clears after the next turn actually begins."},
   "agent.live.unreported": {
     "compact": "Unknown",
     "full": "Not provided"
