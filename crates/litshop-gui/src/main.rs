@@ -1174,7 +1174,7 @@ impl Workbench {
                         if self.library.is_some() {
                             let _ = self.refresh();
                         }
-                        let cancelled=jobs::is_cancelled_error(&error);
+                        let cancelled=package_control.cancelled()||jobs::is_cancelled_error(&error);
                         let retried=if cancelled{
                             self.cancel_literature_default();false
                         }else{
