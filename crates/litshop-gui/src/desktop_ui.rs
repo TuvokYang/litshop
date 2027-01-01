@@ -237,9 +237,25 @@ fn tree_children(m: &UnitManifest) -> Vec<TreeChild> {
     })).collect()
 }
 
+/// Only the compact reading sidebar uses the neutral tree palette.
+fn literature_row_colors(compact:bool,active:bool,alternate:bool)->(u32,u32,bool){
+    if compact{
+        (if active{ds::SELECTED}else{ds::SIDEBAR},if active{ds::SELECTED}else{ds::HOVER},false)
+    }else{
+        (if active{ds::ACCENT}else if alternate{0xF1F1F1}else{ds::SURFACE},
+         if active{ds::ACCENT}else{ds::ACCENT_HOVER},active)
+    }
+}
 #[cfg(test)]
 mod literature_tree_tests {
     use super::*;
+    #[test]
+    fn compact_reader_tree_is_neutral_without_changing_central_table(){
+        assert_eq!(literature_row_colors(true,true,false),(ds::SELECTED,ds::SELECTED,false));
+        assert_eq!(literature_row_colors(true,false,true),(ds::SIDEBAR,ds::HOVER,false));
+        assert_eq!(literature_row_colors(false,true,false),(ds::ACCENT,ds::ACCENT,true));
+        assert_eq!(literature_row_colors(false,false,true),(0xF1F1F1,ds::ACCENT_HOVER,false));
+    }
 
     #[test]
     fn literature_tree_real_unit_children_and_exact_flattening() -> Result<()> {
@@ -1488,9 +1504,14 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
         let row_id = SharedString::from(format!("desktop-child-{}-{}-{}", key.row, key.id, child.id));
         let icon = child.icon;
         Some(div().id(row_id).w_full().h(px(ds::ROW_HEIGHT)).tab_index(0)
-            .flex().items_center().pl(px(46.)).pr_2().gap_2().rounded_sm().cursor_pointer()
-            .bg(rgb(ds::SURFACE)).hover(|s|s.bg(rgb(ds::ACCENT_HOVER)))
+            .flex().items_center().pl(px(if compact{0.}else{46.})).pr_2().gap_2().rounded_sm().cursor_pointer()
+            .bg(rgb(if compact{ds::SIDEBAR}else{ds::SURFACE})).hover(move|s|s.bg(rgb(if compact{ds::HOVER}else{ds::ACCENT_HOVER})))
             .focus(|s|s.bg(rgb(ds::SELECTED)))
+            // Compact parent caret starts at 8px + 20px disclosure center.
+            // Only actual attachment/note children returned by flatten_tree
+            // have this guide; central table geometry is unchanged.
+            .children(compact.then(||div().w(px(44.)).h_full().flex_shrink_0().pl(px(17.5))
+                .child(div().w(px(1.)).h_full().bg(rgb(ds::LINE)).opacity(0.72))))
             .child(ds::icon(icon, ds::MUTED, 15.))
             .child(div().min_w_0().flex_1().truncate().text_sm().text_color(rgb(ds::INK)).child(title))
             .on_click(cx.listener(move|this,event:&gpui::ClickEvent,window,cx|{
@@ -1641,6 +1662,7 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                             .map(CellData::from)
                                     });
                                     let active = this.selected.as_ref() == Some(&id);
+                                    let (row_fill,row_hover,inverse)=literature_row_colors(compact,active,pos%2!=0);
                                     let select_id = id.clone();
                                     let context_id = id.clone();
                                     let creator = data
@@ -1679,7 +1701,7 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                     let chevron = if has_children {
                                         let key=key.unwrap();
                                         let tip=crate::i18n::action(if expanded {"literature-tree-collapse"} else {"literature-tree-expand"}).full;
-                                        ds::tree_caret(("desktop-tree-toggle",ix),expanded,if active{0xffffff}else{ds::MUTED},tip)
+                                        ds::tree_caret(("desktop-tree-toggle",ix),expanded,if inverse{0xffffff}else{ds::MUTED},tip)
                                             .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.tree_toggle(key.clone(),cx);})).into_any_element()
                                     } else {div().size(px(20.)).flex_shrink_0().into_any_element()};
                                     let title_cell = div()
@@ -1692,7 +1714,7 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                         .overflow_hidden()
                                         .child(ds::icon(
                                             icon,
-                                            if active { 0xFFFFFF } else { ds::ACCENT },
+                                            if inverse { 0xFFFFFF } else if compact{ds::MUTED}else { ds::ACCENT },
                                             16.,
                                         ))
                                         .child(
@@ -1709,7 +1731,7 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                                         .flex_1()
                                                         .min_w_0()
                                                         .text_sm()
-                                                        .text_color(rgb(if active {0xFFFFFF}else{ds::INK}))
+                                                        .text_color(rgb(if inverse {0xFFFFFF}else{ds::INK}))
                                                         .truncate()
                                                         .child(display_untrusted(&title, 500)),
                                                 )
@@ -1718,7 +1740,7 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                                         .min_w_0()
                                                         .max_w(px(180.))
                                                         .text_xs()
-                                                        .text_color(rgb(if active{0xFFFFFF}else{ds::MUTED}))
+                                                        .text_color(rgb(if inverse{0xFFFFFF}else{ds::MUTED}))
                                                         .truncate()
                                                         .child(x)
                                                 })),
@@ -1729,7 +1751,7 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                             .flex_shrink_0()
                                             .px_2()
                                             .text_sm()
-                                            .text_color(rgb(if active {0xFFFFFF}else{ds::INK}))
+                                            .text_color(rgb(if inverse {0xFFFFFF}else{ds::INK}))
                                             .truncate()
                                             .child(value)
                                     };
@@ -1743,9 +1765,9 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                             .id(("desktop-row", ix))
                                             .flex_1().min_w_0().h_full().tab_index(0)
                                             .flex().items_center()
-                                            .focus(|s| {
-                                                s.bg(rgb(if active {ds::ACCENT}else{ds::SELECTED}))
-                                                    .border_color(rgb(ds::ACCENT))
+                                            .focus(move|s| {
+                                                s.bg(rgb(if inverse {ds::ACCENT}else{ds::SELECTED}))
+                                                    .border_color(rgb(if compact{ds::MUTED}else{ds::ACCENT}))
                                             })
                                             .child(title_cell)
                                             .children((!compact).then(||col(creator, 170.)))
@@ -1762,8 +1784,8 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                                     .gap_1()
                                                     .text_xs()
                                                     .text_color(rgb(ds::MUTED))
-                                                    .text_color(rgb(if active {0xffffff}else{ds::MUTED}))
-                                                    .children((count!="0").then(||ds::icon("attachment",if active{0xffffff}else{ds::MUTED},14.))),
+                                                    .text_color(rgb(if inverse {0xffffff}else{ds::MUTED}))
+                                                    .children((count!="0").then(||ds::icon("attachment",if inverse{0xffffff}else{ds::MUTED},14.))),
                                             )
                                             .on_click(cx.listener(
                                                 move |this, event: &gpui::ClickEvent, _, cx| {
@@ -1797,14 +1819,8 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                             .w_full().h(px(ds::ROW_HEIGHT))
                                             .flex().items_center()
                                             .rounded_sm().cursor_pointer()
-                                            .bg(rgb(if active {
-                                                ds::ACCENT
-                                            } else if pos % 2 == 0 {
-                                                ds::SURFACE
-                                            } else {
-                                                0xF1F1F1
-                                            }))
-                                            .hover(|s| s.bg(rgb(if active {ds::ACCENT}else{ds::ACCENT_HOVER})))
+                                            .bg(rgb(row_fill))
+                                            .hover(move|s| s.bg(rgb(row_hover)))
                                             .child(div().flex_shrink_0().h_full().px_2().flex().items_center().child(chevron))
                                             .child(row_body)
                                             .context_menu({

@@ -189,7 +189,7 @@ fn shown_depth(depth:usize,width:f32)->usize{
 fn guide_center(level:usize)->f32{
     level as f32*GUIDE_STEP+crate::design_system::TREE_CARET_WIDTH/2.
 }
-fn guides(depth:usize,width:f32)->Div{
+pub(super) fn guides(depth:usize,width:f32)->Div{
     use crate::design_system as ds;
     div().h_full().flex().flex_shrink_0()
         .children((0..shown_depth(depth,width)).map(|_|div().w(px(GUIDE_STEP)).h_full().flex_shrink_0()

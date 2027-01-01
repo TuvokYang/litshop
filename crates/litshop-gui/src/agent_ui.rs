@@ -19,6 +19,8 @@ const MAX_CONVERSATIONS:usize=8;
 // Same reading measure and bounded row-based sizing for research chats and tasks.
 const CHAT_COLUMN_WIDTH:f32=780.;
 #[path="research_column.rs"] mod research_column;
+#[path="task_header_chrome.rs"] mod task_header_chrome;
+#[path="agent_sidebar_sections.rs"] mod sidebar_sections;
 const COMPOSER_MIN_ROWS:usize=3;
 const COMPOSER_MAX_ROWS:usize=6;
 struct ProfileRegistryChanged;
@@ -680,6 +682,9 @@ pub(super) struct AgentWindow{
     embedded:bool,
     caption_minimizable:bool,
     sidebar_collapsed:bool,
+    research_section_collapsed:bool,
+    chats_section_collapsed:bool,
+    sidebar_section_resize:sidebar_sections::SectionResize,
     error:Option<String>,
     review:Option<(String,AgentLaunchReview,String,ReviewToken)>,
     launch_review_job:Option<LaunchReviewJob>,
@@ -742,7 +747,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,research_section_collapsed:false,chats_section_collapsed:false,sidebar_section_resize:Default::default(),error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -2006,11 +2011,9 @@ impl AgentWindow{
     #[cfg(not(target_os="linux"))]
     fn verification_button(&self,_c:&Conversation,_cx:&mut Context<Self>)->Option<gpui::AnyElement>{None}
     fn render_chat(&self,window:&Window,cx:&mut Context<Self>)->Div{
-        use gpui::Focusable as _;
         let viewport=window.viewport_size();
         let palette=session_controls::composer_palette(cx);
         let c=&self.conversations[&self.active];
-        let composer_focused=c.composer.read(cx).focus_handle(cx).is_focused(window)||c.source.read(cx).focus_handle(cx).is_focused(window);
         let compact_composer=session_controls::composer_is_compact(f32::from(viewport.width)-self.research_dock_width(f32::from(viewport.width)).unwrap_or(0.),self.embedded,self.floating,self.sidebar_collapsed);
         let weak=cx.weak_entity();
         let suggested=c.suggested_coordinator.as_ref().and_then(|(id,revision)|self.registry.profiles.iter().find(|p| &p.id==id&&p.revision==*revision&&litshop_research::study_project::StudyAgentRole::Coordinator.allows_profile(p)));
@@ -2096,6 +2099,8 @@ impl AgentWindow{
              })))
              .children((c.connected||c.busy||!c.independent&&!c.messages.is_empty()||c.local_history.is_some()).then(||session_controls::composer_profile(&profile_title,&c.id,runtime_status.as_ref(),c.connected||c.busy,compact_composer,cx)))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_controls(s,compact_composer,cx)))
+             .children((!runtime_status.as_ref().is_some_and(|s|s.negotiated.is_some()&&c.connected)).then(||session_controls::composer_unknown_model(compact_composer,cx)))
+             .children((!runtime_status.as_ref().is_some_and(|s|s.negotiated.is_some()&&c.connected)).then(||session_controls::composer_unknown_effort(compact_composer,cx)))
              .child(div().flex_1().min_w_0())
              .children((!empty).then_some(connect_failure).flatten().map(|failure|{
                  let key=connection_failure_key(failure);
@@ -2106,9 +2111,12 @@ impl AgentWindow{
              .children(self.can_open_context_compaction().then(||session_controls::composer_action_themed("agent-context-compact","document",i18n::action("agent.compact.title"),true,true,cx)
                  .on_click(cx.listener(|this,_,window,cx|{let result=this.open_context_compaction(window,cx);this.report(result,cx);}))))
              ;
+        let quota=runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx));
         let telemetry_controls=div().flex_shrink_0().flex().items_center().gap_1().h(px(34.))
-             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
+             .child(quota.unwrap_or_else(||session_controls::composer_unknown_account(compact_composer,cx)))
              .child(self.render_live_session_usage(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected),cx));
+        let turn_summary=runtime_status.as_ref().filter(|s|s.negotiated.is_some()).and_then(|s|session_controls::composer_turn_summary(s,compact_composer,cx));
+        let has_turn_summary=turn_summary.is_some();
 
         let research_draft=draft&&!c.independent;
         let grant_controls=div().id("agent-composer-grant-bar").flex_1().min_w_0().flex().items_center().overflow_x_scroll().gap_1().h(px(26.))
@@ -2332,11 +2340,9 @@ impl AgentWindow{
                                 if this.active==conversation{let result=this.manager.remove_queued(&conversation,&entry_id);this.report(result,cx);}
                             })))
                     }))))
-               .children((c.local_history.is_none()&&!c.catalog_readonly).then(||div().id("agent-composer-frame")
-                 .w_full().min_w_0().rounded(px(20.)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.frame)).p(px(research_column::FRAME_PADDING)).flex().flex_col().gap_1()
-                 .child(self.render_workspace_policy(c,draft,cx).children(research_draft.then_some(grant_controls)))
-                 .child(div().id("agent-composer-surface").w_full().min_w_0().rounded(px(16.)).border_1()
-                     .border_color(rgb(if composer_focused{palette.focus}else{palette.border})).bg(rgb(palette.input)).p_2().flex().flex_col().gap_1()
+               .children((c.local_history.is_none()&&!c.catalog_readonly).then(||session_controls::canonical_composer_frame(cx).id("agent-composer-frame")
+                 .child(session_controls::canonical_composer_authority().child(self.render_workspace_policy(c,draft,cx).children(research_draft.then_some(grant_controls))))
+                 .child(session_controls::canonical_composer_surface(cx).id("agent-composer-surface")
                  .when(editable,|el|{let id=c.id.clone();el.drag_over::<gpui::ExternalPaths>(move|s,_,_,_|s.border_color(rgb(palette.focus)).bg(rgb(palette.drop)))
                      .on_drop(cx.listener(move|this,paths:&gpui::ExternalPaths,window,cx|{let r=this.add_prompt_paths(&id,paths.paths().to_vec(),window,cx);this.report(r,cx);}))})
                  .children(self.render_prompt_drafts(c,editable,cx))
@@ -2352,7 +2358,11 @@ impl AgentWindow{
                     .child(Input::new(&c.source).disabled(!editable).appearance(false))))
                   .child(div().w_full().capture_action(cx.listener(|this,_:&gpui_component::input::Paste,window,cx|this.capture_prompt_paste(window,cx)))
                      .child(Input::new(&c.composer).disabled(!editable).appearance(false).w_full()))
-                 .child(div().id("agent-composer-send-bar").h(px(34.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
+                 .child(session_controls::canonical_composer_action_row().id("agent-composer-send-bar")
+                    .child(self.render_context_picker(c,editable,cx))
+                    .child(session_controls::composer_action_themed("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true,cx)
+                        .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
+                    .child(self.render_composer_capabilities(c,cx))
                     .child(div().flex_1().min_w_0().px_2().text_xs().text_color(rgb(palette.muted)).truncate().child(i18n::text("agent.composer.hint")))
                     .children(queue_typed.then(||{
                         let weak=cx.weak_entity();
@@ -2374,14 +2384,10 @@ impl AgentWindow{
                         .when(can_send,|el|el.on_click(cx.listener(|this,_,window,cx|{
                             let r=this.send(window,cx);this.report(r,cx);
                         })))))))
-                 .child(div().id("agent-composer-toolbar").h(px(34.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
-                    .child(self.render_context_picker(c,editable,cx))
-                    .child(session_controls::composer_action_themed("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true,cx)
-                        .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
-                    .child(self.render_composer_capabilities(c,cx))
+                 .child(session_controls::canonical_composer_toolbar().id("agent-composer-toolbar")
                     .child(model_controls)
-                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()).and_then(|s|
-                        session_controls::composer_turn_summary(s,compact_composer,cx)))
+                    .children(turn_summary)
+                    .children((!has_turn_summary).then(||session_controls::composer_unknown_tps(cx)))
                     .child(telemetry_controls))))))
 
     }
@@ -2474,7 +2480,7 @@ impl AgentWindow{
             }
         }).collect::<Vec<_>>();
         ordered.sort_by_key(|c|c.id.parse::<u64>().unwrap_or(u64::MAX));
-        div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+        div().w_full().min_w_0().flex_shrink_0().flex().flex_col()
             .children(ordered.into_iter().rev().map(|c|{
               let id=c.id.clone();
               let drag = study_project_ui::ChatDrag::new(c);let fixed_origin=c.independent||c.quick_origin_title.is_some();let quick=c.quick_origin_title.is_some();
@@ -2490,9 +2496,9 @@ impl AgentWindow{
                   else{format!("{}\n{} {} · {}{}",display_title,i18n::text("agent.chat"),id,i18n::text(state),c.profile_name.as_ref().map(|p|format!(" · {}",approval_visible(p))).unwrap_or_default()).into()};
               let active=!project_visible&&self.active==id;
               let tip=row.full.clone();
-              div().id(SharedString::from(format!("agent-conversation-{id}"))).tab_index(0).min_w_0().flex_shrink_0()
-                .h(px(27.)).flex().items_center().gap_1().px_1().rounded_md().cursor_pointer()
-                .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+              ds::tree_row_shell(active)
+                .children(project.is_some().then(||crate::stable_organization::tree_guides(1,if self.floating{142.}else{228.})))
+                .child(ds::tree_row_body(SharedString::from(format!("agent-conversation-{id}"))).px_1()
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                 .when(!fixed_origin,|el|el.on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone())))
                 .child(ds::state_icon("chat", match state { "agent.running" => ds::ACCENT, "agent.failed" => ds::DANGER, _ => ds::MUTED }, 15.))
@@ -2502,7 +2508,7 @@ impl AgentWindow{
                     if this.conversation_navigation_enabled()&&!this.closing_conversations.contains(&id){
                         this.select_conversation(&id);this.leave_project_view();cx.notify();
                     }
-                }))
+                })))
             }))
     }
 }
@@ -2510,7 +2516,7 @@ impl Render for AgentWindow{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         if !self.config_open && !self.sidebar_collapsed && !self.project_navigation_blocked() {
             self.ensure_project_catalog();
-        }
+        }else{self.sidebar_section_resize.cancel();}
         self.ensure_prompt_draft(window,cx);
         self.open_selected_task_if_requested(window,cx);
         self.ensure_task_composer(window,cx);
@@ -2519,17 +2525,8 @@ impl Render for AgentWindow{
         let navigation_enabled=self.conversation_navigation_enabled();
         let weak=cx.weak_entity();
         let side=div().w(px(if self.floating{142.}else{228.})).h_full().min_h_0().flex_shrink_0()
-          .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().px_2().py_2().gap_2()
-          .child(study_project_ui::research_sidebar_heading()
-              .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().px_1().child(i18n::compact("workspace.research")))
-              .child(self.render_research_create_menu(navigation_enabled, cx))
-              .children((!project_visible).then(||ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
-                .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))))
-          .child(div().id("agent-research-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
-            .child(self.render_project_sidebar(cx))
-            .child(study_project_ui::research_sidebar_heading().child(research_sidebar_title().flex_1().min_w_0().px_1().text_sm().child(i18n::compact("agent.chats")))
-                .child(ds::chat_action("agent-independent-new","add",i18n::action("agent.independent.new"),navigation_enabled).on_click(cx.listener(|this,_,window,cx|{let r=this.new_independent_conversation(window,cx);this.report(r,cx);}))))
-            .child(self.render_conversation_rows(None,cx)).child(self.render_independent_history(cx)))
+          .bg(rgb(ds::SIDEBAR)).border_r_1().border_color(rgb(ds::LINE)).flex().flex_col().py_1()
+          .child(self.render_sidebar_sections(project_visible,navigation_enabled,cx))
           .child(div().flex().items_center().gap_1()
             .child(Button::new("agent-history-menu").ghost().small().child(ds::icon("history",0x66666B,18.)).tooltip(i18n::text("agent.more"))
              .dropdown_menu(move|menu,_,_|{
