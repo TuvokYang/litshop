@@ -666,6 +666,11 @@ impl SchedulerUi {
                             scope,
                             grant.owner_project()?,
                         )?;
+                        // Existing owner-selected future-session recipe pins
+                        // may contribute only over these exact selected base
+                        // tools. The full recipe is shown in this same
+                        // launch consent; delegated/plain launch paths do not attach.
+                        review=review.with_scheduled_pinned_recipes()?;
                         self.grant_review = Some(grant);
                     }
                     review=self.runner.as_ref().context("Study unavailable")?.review_pending_handoffs(review)?;
@@ -2715,6 +2720,12 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
             review_lines(rows, i18n::compact("study.task.project-disclosure"), i18n::text("study.task.review-retained"), false);
         }
     }
+    // Complete inert recipe dataflow in the ordinary approval view (not
+    // hidden behind expanded diagnostics); previous pins alone do not
+    // authorize this task's launch or any additional base tool.
+    for recipe in r.scheduled_recipe_descriptors(){
+        review_value(rows,i18n::text("ptc.title"),recipe);
+    }
     review_field(rows, "study.task.scope", i18n::text(if r.research().is_some() {
         "study.task.granted-scope-value"
     } else {
@@ -2773,6 +2784,9 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
         if let Ok(definitions) = serde_json::to_value(&scope.definitions) {
             review_value(rows, i18n::text("study.task.tool-definitions"), &definitions);
         }
+    }
+    for recipe in r.scheduled_recipe_descriptors(){
+        review_value(rows,i18n::text("ptc.title"),recipe);
     }
     if let Ok(Some(prompt)) = r.native_system_prompt() {
         review_field(rows, "study.task.system-instructions", &prompt);
