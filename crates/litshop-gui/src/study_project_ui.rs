@@ -141,6 +141,7 @@ pub(super) struct ProjectUi {
     reference_sync:crate::reference_sync_ui::ReferenceUi,
     expanded: Option<String>,
     expanded_projects: BTreeSet<PathBuf>,
+    folded_task_branches: BTreeMap<PathBuf,TaskFoldScope>,
     graph_project: Option<PathBuf>,
     group_references_open:bool,
     selected_tree_task: Option<String>,
@@ -155,6 +156,41 @@ pub(super) enum AgentRoleOp{
     Declare{role:StudyAgentRole,name:String,profile:AgentProfile,purpose:String,preferred:bool},
     Edit{id:String,role:StudyAgentRole,name:String,profile:AgentProfile,purpose:String,preferred:bool},
     Retire{id:String},
+}
+// Presentation-only folds never alter the scheduler's task graph or grant.
+#[derive(Default)]
+struct TaskFoldScope { project_id:String, generation:u64, tasks:BTreeSet<String> }
+impl TaskFoldScope {
+    fn matches(&self,id:&str,generation:u64)->bool{self.project_id==id&&self.generation==generation}
+    fn toggle(&mut self,id:&str,generation:u64,task:&str){
+        if !self.matches(id,generation){*self=Self{project_id:id.to_owned(),generation,tasks:BTreeSet::new()};}
+        if !self.tasks.remove(task){self.tasks.insert(task.to_owned());}
+    }
+}
+/// Follow persisted direct parents, not dependencies or role inference.
+/// Mark hidden descendants as visited so a folded branch cannot reappear
+/// as an orphan. Iterative traversal also bounds stack usage on deep history.
+fn task_tree_rows<'a>(parents:impl IntoIterator<Item=(&'a str,Option<&'a str>)>,folded:Option<&BTreeSet<String>>)->Vec<(usize,usize,bool)>{
+    let rows:Vec<_>=parents.into_iter().collect();
+    let by_id:BTreeMap<_,_>=rows.iter().enumerate().map(|(i,(id,_))|(*id,i)).collect();
+    let mut children=vec![Vec::new();rows.len()];
+    let mut roots=Vec::new();
+    for (i,(_,parent)) in rows.iter().enumerate(){
+        if let Some(p)=parent.and_then(|id|by_id.get(id).copied()).filter(|p|*p!=i){children[p].push(i);}
+        else{roots.push(i);}
+    }
+    let mut seen=vec![false;rows.len()];let mut out=Vec::new();
+    for start in roots.into_iter().chain(0..rows.len()){
+        let mut stack=vec![(start,0usize,true)];
+        while let Some((i,depth,visible))=stack.pop(){
+            if seen[i]{continue}seen[i]=true;
+            let has_children=!children[i].is_empty();
+            if visible{out.push((i,depth.min(6),has_children));}
+            let show=visible&&!folded.is_some_and(|f|f.contains(rows[i].0));
+            stack.extend(children[i].iter().rev().map(|&child|(child,depth.saturating_add(1),show)));
+        }
+    }
+    out
 }
 impl ProjectUi {
     fn group_board_project(&self,scheduler_conversation_selected:bool)->Option<&OpenProject>{
@@ -709,7 +745,7 @@ fn apply_reference(
 
 // Keep native navigation geometry stable as the project catalog switches
 // from an empty view to a selection or refreshes its authority snapshot.
-pub(super) const RESEARCH_HEADER_HEIGHT:f32 = 34.;
+pub(super) const RESEARCH_HEADER_HEIGHT:f32 = 28.;
 pub(super) fn research_sidebar_heading() -> Div {
     div().h(px(RESEARCH_HEADER_HEIGHT)).flex_none().min_w_0().flex().items_center().gap_1()
 }
@@ -726,17 +762,17 @@ fn compact(
     ds::chat_action(id, icon, i18n::action(key), enabled)
 }
 // A disclosure chevron belongs to the research row, not the generic
-// chat toolbar button. Keep the established hitbox and keyboard activation,
+// chat toolbar button. Match the library's compact independent hit target,
 // but paint no independent background, border, rounding or hover treatment.
 // Actual focus has only a thin neutral underline (no floating bright tile).
 fn research_tree_chevron(id:impl Into<ElementId>,expanded:bool)->Stateful<Div>{
     div().id(id).tab_index(0).cursor_pointer()
-        .size(px(34.)).flex_shrink_0().flex().items_center().justify_center()
+        .w(px(ds::TREE_CARET_WIDTH)).h(px(ds::TREE_ROW_HEIGHT)).flex_shrink_0().flex().items_center().justify_center()
         // Same pointer-focus suppression used by GPUI component Button;
         // its actual on_click still handles mouse and keyboard activation.
         .on_mouse_down(gpui::MouseButton::Left,|_,window,_|window.prevent_default())
         .focus(|s|s.border_b_1().border_color(rgb(ds::MUTED)))
-        .child(ds::icon(if expanded{"chevron-down"}else{"chevron-right"},ds::MUTED,19.))
+         .child(ds::icon(if expanded{"chevron-down"}else{"chevron-right"},ds::MUTED,14.))
 }
 fn label_action(
     enabled: bool,
@@ -1025,7 +1061,7 @@ impl AgentWindow {
         // Keep the selected-project control mounted, disabled, while loading.
         // The full workbench always offers archive import, even with no study.
         if !archive_available && !self.project_ui.header_has_project() {
-            return research_header_action().child(compact(enabled,"study-new","folder-add","study.create").on_click(cx.listener(|this,_,window,cx| {
+            return research_header_action().child(compact(enabled,"study-new","folder-add","study.create").size(px(RESEARCH_HEADER_HEIGHT)).on_click(cx.listener(|this,_,window,cx| {
                 if this.conversation_navigation_enabled() { this.project_form(false,window,cx); }
             })));
         }
@@ -1108,7 +1144,6 @@ impl AgentWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_1()
             .children((!state.rows.is_empty()).then(||
                 div()
                     .id("study-project-list")
@@ -1116,7 +1151,6 @@ impl AgentWindow {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
                     .children(
                         state
                             .rows
@@ -1137,70 +1171,87 @@ impl AgentWindow {
                                 let data=self.project_dashboard(row);
                                 let title=approval_visible(&row.name);
                                 let tip:SharedString=title.clone().into();
-                                div().flex_shrink_0().flex().flex_col().gap_1()
-                                    .child(div().flex().items_center().gap_1().rounded_md()
-                                        .when(active||folded_conversation,|d|d.bg(rgb(0xE6E7E9)))
-                                        .when(!active&&!folded_conversation,|d|d.hover(|s|s.bg(rgb(ds::HOVER))))
+                                div().flex_shrink_0().flex().flex_col()
+                                    .child(ds::tree_row_shell(active||folded_conversation)
                                         .child(research_tree_chevron(("study-tree-toggle",index),expanded)
                                             .on_click(cx.listener(move|this,_,_,cx|{
                                                 this.project_ui.toggle_sidebar_project(&root_toggle);
                                                 cx.notify();
                                             })))
-                                        .child(div().id(("study-project-row",index)).h(px(27.)).flex_1().min_w_0().tab_index(0)
+                                         .child(ds::tree_row_body(("study-project-row",index))
                                             .drag_over::<ChatDrag>(|s,_,_,_|s.bg(rgb(ds::SELECTED)))
                                             .on_drop(cx.listener(move|this,drag:&ChatDrag,window,cx|{
                                                 this.review_conversation_drop(drag.clone(),drop_target.clone(),window,cx);
                                             }))
-                                            .flex().items_center().gap_1().cursor_pointer().px_1().py_1()
+                                            .px_0()
                                             .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                                            .child(ds::icon("research",if active{ds::ACCENT}else{ds::MUTED},16.))
+                                            .child(ds::icon("research",ds::MUTED,16.))
                                             .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(title))
                                             .children(data.as_ref().map(|d|{let (done,total)=d.progress();muted(format!("{done}/{total}"))}))
                                             .on_click(cx.listener(move|this,_,_,cx|{
                                                 this.select_group_board(root_select.clone(),cx);
                                             })))
                                         .child(compact(true,("study-tree-graph",index),"grid","study.task.board")
-                                            .when(graph,|el|el.bg(rgb(0xE4EDFA)))
+                                            .size(px(ds::TREE_ROW_HEIGHT)).border_color(rgb(ds::SIDEBAR))
+                                            .when(graph,|el|el.bg(rgb(ds::SELECTED)))
                                             .on_click(cx.listener(move|this,_,_,cx|{
                                                 this.select_group_board(root_graph.clone(),cx);
                                             }))))
                                     .children(expanded.then(|| {
                                         let tasks=data.as_ref().map(|d|d.schedule.tasks.as_slice()).unwrap_or_default();
+                                        let folded=state.folded_task_branches.get(&root).filter(|f|f.matches(&row.id,row.generation)).map(|f|&f.tasks);
+                                        let task_rows=task_tree_rows(tasks.iter().map(|t|(t.id.as_str(),t.parent_id.as_deref())),folded);
+                                        let sidebar_width=if self.floating{142.}else{228.};
                                         let coordinator_root=root.clone();let coordinator_id=row.id.clone();let coordinator_gen=row.generation;
                                         let coordinator_title=self.scheduler_ui.coordinator_tree_title(&root).unwrap_or_else(||i18n::text("study.agent.coordinator").into());
-                                        div().flex().flex_col().pl_3().gap_1()
-                                            .child(div().id(("study-tree-coordinator",index)).h(px(27.)).min_w_0().flex().items_center().gap_1().pl_1().rounded_md().cursor_pointer().tab_index(0)
-                                                .when(active&&self.scheduler_ui.coordinator_tree_selected(&root),|d|d.bg(rgb(0xE6E7E9)))
-                                                .child(ds::icon("agent-coordinator",ds::MUTED,18.))
+                                        div().flex().flex_col()
+                                            .child(ds::tree_row_shell(active&&self.scheduler_ui.coordinator_tree_selected(&root))
+                                                .child(crate::stable_organization::tree_guides(1,sidebar_width))
+                                                .child(ds::tree_row_body(("study-tree-coordinator",index))
+                                                .child(div().w(px(ds::TREE_CARET_WIDTH)).flex_shrink_0())
+                                                .child(ds::icon("agent-coordinator",ds::MUTED,16.))
                                                 .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(coordinator_title))
                                                 .on_click(cx.listener(move|this,_,_,cx|{
                                                     if !this.conversation_navigation_enabled(){return}
                                                     let result=this.project_ui.select(this.library_root.clone(),coordinator_root.clone());
                                                     if result.is_ok(){this.project_ui.open=true;this.project_ui.graph_project=None;this.project_ui.selected_tree_task=None;this.project_ui.open_task_requested=None;this.project_ui.open_coordinator_requested=Some((coordinator_root.clone(),coordinator_id.clone(),coordinator_gen));}
                                                     this.project_ui.report(result);cx.notify();
-                                                })))
-                                            .children(tasks.iter().map(|t|{
+                                                }))))
+                                            .children(task_rows.into_iter().map(|(task_index,depth,has_children)|{
+                                            let t=&tasks[task_index];
                                             let task_id=t.id.clone();
                                             let target=TreeTaskTarget{root:root.clone(),project_id:row.id.clone(),task_id:task_id.clone(),from_graph:false};
                                             let chosen=active&&(state.selected_tree_task.as_ref()==Some(&task_id)||self.scheduler_ui.tree_selection(&root)==Some(task_id.as_str()));
                                             let (done,total)=data.as_ref().map(|d|d.todo_progress(Some(&task_id))).unwrap_or_default();
                                             let title=approval_visible(data.as_ref().map(|d|d.display_task_title(t)).unwrap_or(t.title.as_str()));
                                             let tip:SharedString=format!("{} · {}",title,i18n::compact(dashboard::task_status_key(t))).into();
-                                            div().id(SharedString::from(format!("study-tree-task-{}",task_id)))
-                                                .h(px(27.)).min_w_0().flex().items_center().gap_1().pl_1().rounded_md().cursor_pointer().tab_index(0)
-                                                .when(chosen,|d|d.bg(rgb(0xE6E7E9)))
+                                            let open=!folded.is_some_and(|f|f.contains(&task_id));
+                                            let caret=if has_children{
+                                                let fold_root=root.clone();let fold_project=row.id.clone();let fold_generation=row.generation;let fold_task=task_id.clone();
+                                                research_tree_chevron(SharedString::from(format!("study-task-fold-{task_id}")),open)
+                                                    .on_click(cx.listener(move|this,_,_,cx|{
+                                                        let current=this.project_ui.rows.iter().find(|r|r.root==fold_root&&r.id==fold_project&&r.generation==fold_generation)
+                                                            .and_then(|r|this.project_dashboard(r))
+                                                            .is_some_and(|d|d.schedule.tasks.iter().any(|t|t.id==fold_task)&&d.schedule.tasks.iter().any(|t|t.parent_id.as_deref()==Some(fold_task.as_str())));
+                                                        if current{this.project_ui.folded_task_branches.entry(fold_root.clone()).or_default().toggle(&fold_project,fold_generation,&fold_task);cx.notify();}
+                                                    })).into_any_element()
+                                            }else{div().w(px(ds::TREE_CARET_WIDTH)).h_full().flex_shrink_0().into_any_element()};
+                                            ds::tree_row_shell(chosen)
+                                                .child(crate::stable_organization::tree_guides(depth+1,sidebar_width))
+                                                .child(caret)
+                                                .child(ds::tree_row_body(SharedString::from(format!("study-tree-task-{}",task_id)))
                                                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                                                 .child(ds::state_icon("check",dashboard::task_color(t),13.))
                                                 .children(super::study_agent_roles_ui::task_role_icon(t,data.as_ref(),
                                                     state.current.as_ref().filter(|p|p.root==row.root&&p.snapshot.id==row.id)
                                                         .map(|p|p.snapshot.agent_bindings.as_slice()).unwrap_or_default())
-                                                    .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
+                                                    .map(|glyph|ds::icon(glyph,ds::MUTED,16.)))
                                                 .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(title))
                                                 .child(muted(format!("{done}/{total}")))
                                                 .on_click(cx.listener(move|this,_,_,cx|{
                                                     let r=this.select_tree_target(target.clone());
                                                     this.project_ui.report(r);cx.notify();
-                                                }))
+                                                })))
                                         })).child(self.render_conversation_rows(Some((&root,&row.id)),cx)).child(self.render_stored_chat_rows(&root,&row.id,cx))
                                     }))
                             }),
@@ -2068,18 +2119,30 @@ mod tests {
 
     #[test]
     fn research_tree_chevron_has_transparent_base_and_toggles_only_its_group(){
-        // The native disclosure target retains its previous 34px geometry
+        // The native disclosure target uses the compact library geometry
         // and its two actual expansion states without a separate painted tile.
         for expanded in [false,true]{
             let mut arrow=research_tree_chevron(("research-test-arrow",0usize),expanded);
             let style=arrow.style();
-            assert_eq!(style.size.width,Some(px(34.).into()));assert_eq!(style.size.height,Some(px(34.).into()));
+            assert_eq!(style.size.width,Some(px(ds::TREE_CARET_WIDTH).into()));assert_eq!(style.size.height,Some(px(ds::TREE_ROW_HEIGHT).into()));
             assert!(style.background.is_none());assert!(style.border_color.is_none());
             assert!(style.border_widths.top.is_none()&&style.border_widths.bottom.is_none()&&style.border_widths.left.is_none()&&style.border_widths.right.is_none());
         }
         let mut ui=ProjectUi::entry(true);let a=Path::new("fixture/a");let b=Path::new("fixture/b");
         assert!(ui.toggle_sidebar_project(a));assert!(ui.toggle_sidebar_project(b));assert!(!ui.toggle_sidebar_project(a));
         assert!(!ui.expanded_projects.contains(a)&&ui.expanded_projects.contains(b));
+    }
+    #[test]
+    fn task_tree_follows_real_parents_and_folds_only_exact_scope(){
+        let rows=[("child",Some("root")),("root",None),("grandchild",Some("child")),("other",None),("missing",Some("unknown"))];
+        assert_eq!(task_tree_rows(rows,None),vec![(1,0,true),(0,1,true),(2,2,false),(3,0,false),(4,0,false)]);
+        let mut folds=TaskFoldScope::default();folds.toggle("project",7,"child");
+        assert!(folds.matches("project",7));assert!(!folds.matches("project",8));assert!(!folds.matches("other",7));
+        assert_eq!(task_tree_rows(rows,Some(&folds.tasks)),vec![(1,0,true),(0,1,true),(3,0,false),(4,0,false)]);
+        folds.toggle("project",8,"root");
+        assert!(!folds.tasks.contains("child"));
+        assert_eq!(task_tree_rows(rows,Some(&folds.tasks)),vec![(1,0,true),(3,0,false),(4,0,false)]);
+        assert_eq!(task_tree_rows([("a",Some("b")),("b",Some("a")),("self",Some("self"))],None).len(),3);
     }
     #[test]
     fn central_board_uses_only_current_project_not_reference_or_conversation_route(){

@@ -41,7 +41,7 @@
     "full": "已保存批注已清空，派生检索索引待重建。下次修改批注前请重新打开文献库。"
   },
   "library.collection.add": {
-    "compact": "添加分类",
+    "compact": "添加",
     "full": "添加分类"
   },
   "library.collection.add-stale": {
@@ -82,8 +82,8 @@
   "quick-assistant.review-auth": {"compact":"保留程序认证状态","full":"保留程序认证状态"},
   "quick-assistant.review-yes": {"compact":"是","full":"是"},
   "quick-assistant.review-no": {"compact":"否","full":"否"},
-  "quick-assistant.review-show-details": {"compact":"查看启动详情","full":"查看启动详情"},
-  "quick-assistant.review-hide-details": {"compact":"收起详情","full":"收起详情"},
+  "quick-assistant.review-show-details": {"compact":"详情","full":"查看启动详情"},
+  "quick-assistant.review-hide-details": {"compact":"收起","full":"收起详情"},
   "quick-assistant.review-none": {"compact":"无","full":"无"},
   "quick-assistant.review-empty": {"compact":"（空参数）","full":"（空参数）"},
   "quick-assistant.launch-not-admitted": {"compact":"本机配置核验未通过，未连接提供方。请检查配置后新建对话。","full":"本机配置核验未通过，未连接提供方。请检查配置后新建对话。"},
@@ -4442,7 +4442,7 @@
     "full": "将选区截图保存为新结构化笔记"
   },
   "reader-clear": {
-    "compact": "清除草稿",
+    "compact": "清除",
     "full": "清除临时选区或草稿（不删除已保存批注）"
   },
   "reader-close": {
@@ -7308,6 +7308,17 @@
     "compact": "花费",
     "full": "Agent 报告的费用"
   },
+  "agent.live.balance": {"compact":"余额","full":"余额"},
+  "study.header.expand-summary": {"compact":"展开","full":"展开任务摘要"},
+  "study.header.collapse-summary": {"compact":"折叠","full":"折叠任务摘要"},
+  "study.header.copy-reference": {"compact":"复制","full":"复制任务引用"},
+  "study.header.reassembly-unavailable": {"compact":"重组","full":"当前未提供已审阅提示词重组"},
+  "study.header.delete-unavailable": {"compact":"删除","full":"当前未提供已审阅的任务删除"},
+  "study.header.cache": {"compact":"缓存","full":"缓存命中率"},
+  "study.header.amount": {"compact":"金额","full":"任务金额"},
+  "study.header.recorded-turn": {"compact":"记录","full":"最近可见已记录轮次；非任务累计"},
+  "study.header.observed-turn": {"compact":"观测","full":"当前观察轮次；非任务累计"},
+  "study.header.amount-unreported": {"compact":"金额","full":"未报告任务费用；账户余额不计入任务金额"},
   "agent.live.quota": {
     "compact": "额度",
     "full": "额度（Agent 报告）"
@@ -11289,8 +11300,8 @@
   "study.handoff.uncertain": {"compact": "交接未确认", "full": "交接未确认"},
   "study.handoff.failed": {"compact": "交接失败", "full": "交接失败"},
   "study.handoff.historical": {"compact": "原历史会话暂不可直接定位", "full": "原历史会话暂不可直接定位"},
-  "study.handoff.first": {"compact": "回到首批", "full": "回到首批"},
-  "study.native.connect": {"compact": "连接代理", "full": "连接代理"},
+  "study.handoff.first": {"compact": "首批", "full": "回到首批"},
+  "study.native.connect": {"compact": "连接", "full": "连接代理"},
   "study.native.launch-limits": {"compact": "独立工作目录。未授予工作区、文献写入或外部工具权限。", "full": "独立工作目录。未授予工作区、文献写入或外部工具权限。"},
   "study.native.main-scope": {"compact": "协调、进度表、任务分配及成果提议。", "full": "协调、进度表、任务分配及成果提议。"},
   "study.native.manual-scope": {"compact": "手动对话保存在当前历史任务中，不自动恢复原任务。", "full": "手动对话保存在当前历史任务中，不自动恢复原任务。"},
@@ -11300,8 +11311,8 @@
   "study.native.recorded-input": {"compact": "记录的输入", "full": "记录的输入"},
   "study.native.history-continuation": {"compact": "消息续页", "full": "消息续页"},
   "study.native.history-first": {"compact": "最早", "full": "最早"},
-  "study.native.history-previous": {"compact": "上一页", "full": "上一页"},
-  "study.native.history-next": {"compact": "下一页", "full": "下一页"},
+  "study.native.history-previous": {"compact": "上页", "full": "上一页"},
+  "study.native.history-next": {"compact": "下页", "full": "下一页"},
   "study.native.history-recent": {"compact": "最新", "full": "最新"},
   "study.native.history-unavailable": {"compact": "研究对话记录暂不可用。", "full": "研究对话记录暂不可用。"},
   "study.native.history-missing": {"compact": "未找到已归档的对话记录。", "full": "未找到已归档的对话记录。"},
@@ -11323,7 +11334,7 @@
   "study.graph.declare-input": {"compact": "声明输入", "full": "声明输入"},
   "study.graph.declare-output": {"compact": "声明输出", "full": "声明输出"},
   "study.graph.digest": {"compact": "配置摘要", "full": "配置摘要"},
-  "study.graph.dismiss": {"compact": "拒绝提案", "full": "拒绝提案"},
+  "study.graph.dismiss": {"compact": "拒绝", "full": "拒绝提案"},
   "study.graph.dismissed": {"compact": "提案已拒绝", "full": "提案已拒绝"},
   "study.graph.explicit-pins": {"compact": "明确固定任务", "full": "明确固定任务"},
   "study.graph.inactive-history": {"compact": "历史范围未启用，需重新审查授权。", "full": "历史范围未启用，需重新审查授权。"},
@@ -11341,7 +11352,7 @@
   "study.graph.old-proposal": {"compact": "旧协调器会话或研究代；仅可检查或拒绝。", "full": "旧协调器会话或研究代；仅可检查或拒绝。"},
   "study.graph.pin-note": {"compact": "输入已保存的精确版本，选择待执行任务后审查固定。不会自动使用最新版本。", "full": "输入已保存的精确版本，选择待执行任务后审查固定。不会自动使用最新版本。"},
   "study.graph.pinned": {"compact": "已固定任务版本", "full": "已固定任务版本"},
-  "study.graph.pins": {"compact": "固定版本", "full": "固定版本"},
+  "study.graph.pins": {"compact": "固定", "full": "固定版本"},
   "study.graph.proposals": {"compact": "提案", "full": "提案"},
   "study.graph.refresh-failed": {"compact": "已提交的操作不重试；当前状态读取失败。", "full": "已提交的操作不重试；当前状态读取失败。"},
   "study.graph.remove": {"compact": "移出图", "full": "移出图"},
@@ -11353,7 +11364,7 @@
   "study.graph.revoke-note": {"compact": "撤销后，协调器后续图配置须由用户审查。已保存图和任务版本不被删除。", "full": "撤销后，协调器后续图配置须由用户审查。已保存图和任务版本不被删除。"},
   "study.graph.revoked": {"compact": "图配置范围已撤销", "full": "图配置范围已撤销"},
   "study.graph.role-template": {"compact": "任务角色模板", "full": "任务角色模板"},
-  "study.graph.scope": {"compact": "配置范围", "full": "配置范围"},
+  "study.graph.scope": {"compact": "范围", "full": "配置范围"},
   "study.graph.source-turn": {"compact": "来源轮次", "full": "来源轮次"},
   "study.graph.scope-saved-status-unknown": {"compact": "范围记录已保存；当前启用状态未核验。请检查状态，不要重复授权。", "full": "范围记录已保存；当前启用状态未核验。请检查状态，不要重复授权。"},
   "study.graph.scope-note": {"compact": "仅允许已选协调器修改指定角色的待执行任务图元数据。不改变实际依赖，不授权执行、工作区或覆盖用户规则。已运行任务和已固定历史不变。", "full": "仅允许已选协调器修改指定角色的待执行任务图元数据。不改变实际依赖，不授权执行、工作区或覆盖用户规则。已运行任务和已固定历史不变。"},
@@ -11658,7 +11669,7 @@
   "study.resident.selected-original": {"compact": "选定原文", "full": "选定原文"},
   "study.resident.claim-review": {"compact": "审核提交", "full": "审核提交"},
   "study.resident.claim-region": {"compact": "论断选区", "full": "论断选区"},
-  "study.resident.claim-send": {"compact": "校验论断", "full": "校验论断"},
+  "study.resident.claim-send": {"compact": "校验", "full": "校验论断"},
   "study.resident.revision": {"compact": "版本", "full": "版本"},
   "study.resident.previous": {"compact": "上一页", "full": "上一页"},
   "study.resident.next": {"compact": "下一页", "full": "下一页"},

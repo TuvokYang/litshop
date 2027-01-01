@@ -8,6 +8,8 @@ use litshop_core::{
 use std::collections::BTreeMap;
 #[path="library_reference_tree.rs"]
 mod reference_tree;
+/// Shared presentation-only indentation guides for other native navigation trees.
+pub(crate) fn tree_guides(depth:usize,width:f32)->Div{reference_tree::guides(depth,width)}
 #[derive(Clone, Debug)]
 struct TreeRow {
     id: String,
