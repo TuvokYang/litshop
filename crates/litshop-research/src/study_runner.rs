@@ -375,6 +375,7 @@ pub struct StudyAttemptReview {
     delegated_admission:Option<crate::delegated_run_policy::DelegatedAdmissionFence>,
     owner_rule_guard:litshop_plugins::execution_result_guard::ResultGuard,
     owner_rules:Option<crate::owner_rule_policy::FrozenOwnerRules>,
+    #[cfg(test)] seal_task_setup_fixture:bool,
 }
 impl StudyAttemptReview {
     /// Explicit owner reviewed persistent literature role. A normal Verifier
@@ -1599,7 +1600,8 @@ impl StudyRunner {
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
-            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false,resident_association:None,owner_rule_guard:s.sessions.result_guard(),owner_rules:None })
+            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false,resident_association:None,owner_rule_guard:s.sessions.result_guard(),owner_rules:None,
+            #[cfg(test)] seal_task_setup_fixture:false })
     }
     /// Owner/coordinator adapter accepted event, not direct model arguments.
     /// Existing source attempt/project validators and the guard remain the
@@ -1859,6 +1861,20 @@ impl StudyRunner {
             }
             if let Some(role)=review.role.clone(){setup=setup.with_session_authority_guard(move||role.current());}
             if let Some(executor)=review.executor.clone(){setup=setup.with_session_authority_guard(move||executor.current());}
+            #[cfg(test)]
+            if review.seal_task_setup_fixture{
+                // Exercise the actual reviewed setup builder without
+                // activating unsupported interactive mode or changing
+                // ordinary scheduler Claim/Running/Finish semantics.
+                ensure!(review.lifecycle.is_some()&&!review.resident_verifier&&(review.role.is_some()||review.executor.is_some()),"Sealed setup fixture needs exact reviewed completion-bound child");
+                let sealed=setup.freeze_reviewed_task_setup(review.launch.effective_tool_transport()?,&s.sessions.result_guard())?;
+                let control=review.lifecycle.as_ref().unwrap();let bound=sealed.task_binding();
+                ensure!(bound.project_id==control.project_id&&bound.project_revision==control.generation
+                    &&bound.task_id==task.id&&bound.task_revision==task.revision&&bound.run_id==run,
+                    "Sealed fixture setup differs from actual reviewed Claim source");
+                assert_eq!(sealed.digest().len(),64);
+                setup=sealed.into_setup();
+            }
             Ok(setup)
         })();
         let setup=match setup{Ok(setup)=>setup,Err(error)=>{s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Reviewed session setup failed; no process started")?;return Err(error);}};
@@ -2834,7 +2850,7 @@ emit(dict(method="session/update",params={"sessionId":"lifecycle-fixture","updat
 reply(r,{"stopReason":"end_turn"})
 time.sleep(30)
 "#;
-        for valid in [true,false]{
+        for (valid,sealed) in [(true,false),(false,false),(true,true),(false,true)]{
             let tmp=tempfile::tempdir().unwrap();let library=tmp.path().join("library");
             let _library=Library::open(&library).unwrap();let project=StudyProject::create(&tmp.path().join("projects"),&library,"Study","Lifecycle").unwrap();
             let profile=executable_fixture(tmp.path(),script);
@@ -2848,8 +2864,9 @@ time.sleep(30)
             let todo=runner.store_mut().unwrap().add_todo(dashboard.schedule.revision,&task_id,t.revision,None,"Check evidence",&||true).unwrap();
             let dashboard=runner.dashboard().unwrap();let item=dashboard.todos.iter().find(|t|t.id==todo).unwrap();
             runner.store_mut().unwrap().set_todo_status(dashboard.schedule.revision,&task_id,t.revision,None,&todo,item.revision,TodoStatus::Done,"Owner verified",&||true).unwrap();
-            let review=runner.review(&task_id,profile.review().unwrap()).unwrap().with_saved_executor(project.clone(),path).unwrap()
+            let mut review=runner.review(&task_id,profile.review().unwrap()).unwrap().with_saved_executor(project.clone(),path).unwrap()
                 .with_lifecycle(project.clone(),runner.dashboard().unwrap().todos).unwrap();
+            review.seal_task_setup_fixture=sealed;
             let observed=Arc::new(AtomicBool::new(false));let notice=observed.clone();
             let run=runner.approve_with_lifecycle(review,None,true,move|binding|{
                 let names=litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect();
@@ -2860,6 +2877,8 @@ time.sleep(30)
             assert!(observed.load(Ordering::Acquire));
             assert_eq!(task(&runner,&task_id).status,if valid{TaskStatus::Succeeded}else{TaskStatus::Failed});
             let history=runner.history(0,100).unwrap();
+            assert!(!history.iter().any(|e|matches!(e.kind.as_str(),"interactive_attempt"|"interactive_owner_turn")));
+            assert_eq!(runner.active_count(),0);
             let events=history.iter().filter(|e|e.kind=="lifecycle").collect::<Vec<_>>();
             assert_eq!(events.len(),4);assert!(events.iter().all(|e|e.payload["run"]==run));
             assert_eq!(events.last().unwrap().payload["event"]["kind"],"completion");

@@ -1,0 +1,539 @@
+//! Additive interactive attempt receipt schema. Stage 1 is deliberately
+//! non-admitting: the current runtime has no actual same-worker next-turn
+//! owner permit. The sole scheduler can validate a historical receipt but
+//! cannot append a new mode marker or accept its final success.
+use super::*;
+use crate::{prompt_framework::PromptGraphAttemptReceipt,study_project::StudyAgentRole};
+#[path="study_interactive_owner_turn.rs"] mod owner_turn;
+pub(super) use owner_turn::OwnerTurnEvent;
+
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InteractiveLimits{
+    max_logical_inputs:u16,
+    max_provider_rounds:u32,
+    max_tool_calls:u32,
+    max_bytes:u64,
+    max_lifetime_ms:u64,
+}
+impl InteractiveLimits{
+    fn validate(&self)->Result<()>{
+        ensure!((2..=16).contains(&self.max_logical_inputs)
+            &&self.max_provider_rounds>=u32::from(self.max_logical_inputs)&&self.max_provider_rounds<=256
+            &&(1..=256).contains(&self.max_tool_calls)&&self.max_bytes>0&&self.max_bytes<=128*1024*1024
+            &&(60_000..=86_400_000).contains(&self.max_lifetime_ms),
+            "Invalid interactive attempt limits");
+        Ok(())
+    }
+}
+/// The absence of a mode marker always means existing OneShot semantics.
+/// A dedicated resident remains separately governed by its own journal.
+#[derive(Clone,Debug,Default,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(tag="mode",rename_all="snake_case",deny_unknown_fields)]
+pub(super) enum ExecutionMode{
+    #[default] OneShot,
+    Interactive{limits:InteractiveLimits},
+}
+
+/// Exact already recorded Running attempt, not an owner approval token.
+/// A future host must validate its move-only review in the same transaction
+/// as Running and mode admission. No profile payload, path or system prompt
+/// is duplicated in this receipt.
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InteractiveAttemptReceipt{
+    pub(super) task_id:String,
+    run_id:String,
+    running_revision:u64,
+    project_id:String,
+    project_generation:u64,
+    role:StudyAgentRole,
+    binding_id:String,
+    binding_revision:u64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    graph:Option<PromptGraphAttemptReceipt>,
+    agent_receipt_sha256:String,
+    owner_review_nonce:String,
+    execution:ExecutionMode,
+}
+fn canonical_id(value:&str)->bool{
+    valid_id(value)&&Uuid::parse_str(value).is_ok_and(|v|!v.is_nil())
+}
+fn fingerprint(agent:&AttemptAgentReceipt)->Result<String>{
+    Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(agent)?)))
+}
+impl InteractiveAttemptReceipt{
+    fn validate(&self)->Result<()>{
+        let ExecutionMode::Interactive{limits}=&self.execution else{
+            anyhow::bail!("OneShot is represented by the absence of an interactive receipt")
+        };
+        limits.validate()?;
+        ensure!(canonical_id(&self.task_id)&&canonical_id(&self.run_id)&&self.running_revision>0
+            &&canonical_id(&self.project_id)&&self.project_generation>0
+            &&canonical_id(&self.binding_id)&&self.binding_revision>0&&self.role!=StudyAgentRole::Coordinator
+            &&canonical_id(&self.owner_review_nonce)&&self.agent_receipt_sha256.len()==64
+            &&self.agent_receipt_sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),
+            "Invalid interactive attempt identity");
+        if let Some(graph)=&self.graph{graph.validate()?;}
+        Ok(())
+    }
+    fn validate_running(&self,record:&TaskRecord)->Result<()>{
+        self.validate()?;
+        ensure!(record.task.id==self.task_id&&record.task.status==TaskStatus::Running
+            &&record.task.active_run.as_deref()==Some(self.run_id.as_str())
+            &&record.timeline.last_run.as_deref()==Some(self.run_id.as_str())
+            &&record.task.revision==self.running_revision&&record.lifecycle_next==0
+            &&record.claim_from_revision.is_some(),"Interactive receipt is not the exact initial running attempt");
+        let agent=record.timeline.last_agent.as_ref().context("Registered reviewed agent receipt required")?;
+        agent.validate()?;
+        let role=agent.role.as_ref().context("Interactive task requires an exact saved project role")?;
+        ensure!(role.project_id==self.project_id&&role.project_generation==self.project_generation
+            &&role.role==self.role&&role.binding_id==self.binding_id&&role.binding_revision==self.binding_revision
+            &&agent.prompt_graph==self.graph&&fingerprint(agent)?==self.agent_receipt_sha256,
+            "Interactive receipt role, graph or launch differs");
+        if let Some(pin)=&record.graph_pin{
+            ensure!(pin.project_id==self.project_id&&pin.project_generation==self.project_generation
+                &&Some(&pin.graph)==self.graph.as_ref(),"Interactive receipt differs from saved graph pin");
+        }
+        Ok(())
+    }
+}
+#[derive(Clone,Default)]
+pub(super) struct InteractiveProjection{
+    receipts:BTreeMap<String,InteractiveAttemptReceipt>,
+    review_nonces:BTreeSet<String>,
+    pub(super) owner_turns:owner_turn::OwnerTurnProjection,
+}
+impl InteractiveProjection{
+    pub(super) fn contains(&self,run:&str)->bool{self.receipts.contains_key(run)}
+}
+impl Projection{
+    pub(super) fn apply_interactive_mode(&mut self,seq:u64,receipt:&InteractiveAttemptReceipt,current:bool)->Result<()>{
+        // No live app entry yet. Do not turn a deserialized record or owner
+        // boolean into a new capability. Future implementation must replace
+        // this denial only with the actual reviewed first-launch port.
+        ensure!(!current,"Interactive task launch is not enabled");
+        ensure!(seq==receipt.running_revision.checked_add(1).context("Interactive mode sequence overflow")?
+            &&self.revision==receipt.running_revision
+            // Check both new typed reservation and older resident identity.
+            &&!self.resident_task(&receipt.task_id,true),"Interactive receipt must immediately follow ordinary Running");
+        receipt.validate_running(self.attempt(&receipt.task_id,&receipt.run_id)?)?;
+        ensure!(!self.interactive.receipts.contains_key(&receipt.run_id)
+            &&!self.interactive.review_nonces.contains(&receipt.owner_review_nonce)
+            &&self.interactive.receipts.len()<MAX_STUDY_EVENTS as usize,
+            "Interactive attempt or owner review nonce already used");
+        self.interactive.owner_turns.begin(&receipt.run_id)?;
+        self.interactive.review_nonces.insert(receipt.owner_review_nonce.clone());
+        self.interactive.receipts.insert(receipt.run_id.clone(),receipt.clone());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn spec()->TaskSpec{TaskSpec{title:"Controlled fixture".into(),prompt:"Review evidence".into(),dependencies:vec![],parent_id:None,prompt_config:None}}
+    fn agent()->AttemptAgentReceipt{
+        AttemptAgentReceipt{profile_id:"fixture-profile".into(),profile_revision:2,profile_name:"Reviewed fixture".into(),
+            executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
+            role:Some(AttemptRoleReceipt{project_id:new_id(),project_generation:4,binding_id:new_id(),binding_revision:3,
+                role:StudyAgentRole::Executor,name:"Executor".into()}),
+            prompt_graph:Some(PromptGraphAttemptReceipt{revision:1,graph_digest:"c".repeat(64),task_config_digest:"d".repeat(64)})}
+    }
+    fn receipt(store:&StudyStore,id:&str,run:&str)->Result<InteractiveAttemptReceipt>{
+        let record=store.state.attempt(id,run)?;
+        let agent=record.timeline.last_agent.as_ref().context("Agent receipt missing")?;
+        let role=agent.role.as_ref().context("Role receipt missing")?;
+        Ok(InteractiveAttemptReceipt{task_id:id.into(),run_id:run.into(),running_revision:record.task.revision,
+            project_id:role.project_id.clone(),project_generation:role.project_generation,role:role.role,binding_id:role.binding_id.clone(),
+            binding_revision:role.binding_revision,graph:agent.prompt_graph.clone(),agent_receipt_sha256:fingerprint(agent)?,
+            owner_review_nonce:new_id(),execution:ExecutionMode::Interactive{limits:InteractiveLimits{max_logical_inputs:2,
+                max_provider_rounds:32,max_tool_calls:32,max_bytes:1024*1024,max_lifetime_ms:60_000}}})
+    }
+    fn running()->Result<(tempfile::TempDir,StudyStore,String,String,AttemptAgentReceipt)>{
+        let dir=tempfile::tempdir()?;let mut store=StudyStore::create(dir.path(),"Fixture","")?;
+        let id=store.add_task(spec())?;let a=agent();
+        let claim=store.claim_ready(1,&BTreeMap::from([(id.clone(),store.state.task(&id)?.task.revision)]))?.remove(0);
+        store.mark_running_with_agent(&id,&claim.run_id,Some(a.clone()))?;
+        Ok((dir,store,id,claim.run_id,a))
+    }
+    #[test]
+    fn interactive_receipt_disabled_live_and_bound_to_exact_running_scope()->Result<()>{
+        let (_dir,mut store,id,run,_agent)=running()?;let r=receipt(&store,&id,&run)?;
+        let before=store.history(0,100)?;
+        let action=Action::InteractiveAttempt{receipt:r.clone()};
+        assert!(store.append(vec![action.clone()]).is_err(),"live launch cannot publish stage-one mode");
+        assert_eq!(store.history(0,100)?,before);
+        assert!(!store.state.interactive.contains(&run));
+        let text=serde_json::to_string(&action)?;
+        assert_eq!(serde_json::to_string(&serde_json::from_str::<Action>(&text)?)?,text);
+        let previous=serde_json::to_value(Action::Running{id:id.clone(),run:run.clone(),agent:None,descriptor_reviewed:false})?;
+        assert_eq!(previous,serde_json::json!({"kind":"running","id":id,"run":run}));
+        // The default mode stays omitted; a marker cannot opt into OneShot.
+        assert_eq!(ExecutionMode::default(),ExecutionMode::OneShot);
+        let mut bads=vec![];
+        let mut bad=r.clone();bad.project_id=new_id();bads.push(bad);
+        let mut bad=r.clone();bad.project_generation+=1;bads.push(bad);
+        let mut bad=r.clone();bad.task_id=new_id();bads.push(bad);
+        let mut bad=r.clone();bad.run_id=new_id();bads.push(bad);
+        let mut bad=r.clone();bad.role=StudyAgentRole::Writer;bads.push(bad);
+        let mut bad=r.clone();bad.binding_id=new_id();bads.push(bad);
+        let mut bad=r.clone();bad.binding_revision+=1;bads.push(bad);
+        let mut bad=r.clone();bad.graph=None;bads.push(bad);
+        let mut bad=r.clone();bad.agent_receipt_sha256="e".repeat(64);bads.push(bad);
+        let mut bad=r.clone();bad.execution=ExecutionMode::OneShot;bads.push(bad);
+        let mut bad=r.clone();if let ExecutionMode::Interactive{limits}=&mut bad.execution{limits.max_logical_inputs=1;}bads.push(bad);
+        let mut bad=r.clone();bad.running_revision-=1;bads.push(bad);
+        for invalid in bads{
+            let mut projected=store.state.clone();
+            assert!(projected.apply(store.head.seq+1,&Action::InteractiveAttempt{receipt:invalid},false).is_err());
+            assert!(!projected.interactive.contains(&run));assert_eq!(projected.revision,store.head.seq);
+        }
+        let mut resident=store.state.clone();resident.typed_resident_task=Some(id.clone());
+        assert!(resident.apply(store.head.seq+1,&action,false).is_err(),"resident cannot be reclassified");
+        let mut later=store.state.clone();
+        later.apply(store.head.seq+1,&Action::Add{id:new_id(),spec:spec()},false)?;
+        assert!(later.apply(store.head.seq+2,&action,false).is_err(),"mode marker must immediately follow Running");
+        Ok(())
+    }
+    #[test]
+    fn historical_interactive_receipt_replays_without_authorizing_success_or_retry()->Result<()>{
+        let (dir,mut store,id,run,agent)=running()?;let r=receipt(&store,&id,&run)?;
+        let before=store.history(0,100)?;
+        // Private test writer reproduces a hash-chained historical journal.
+        // No production append bypass is introduced.
+        super::super::tests::append_legacy_fixture(&mut store,&[Action::InteractiveAttempt{receipt:r.clone()}]);
+        assert_eq!(store.state.interactive.receipts.get(&run),Some(&r));
+        assert_eq!(store.state.task(&id)?.task.status,TaskStatus::Running);
+        assert!(!store.snapshot()?.tasks.iter().find(|t|t.id==id).unwrap().result_usable);
+        assert_eq!(&store.history(0,100)?[..before.len()],before.as_slice());
+        assert!(store.finish(&id,&run,TaskStatus::Succeeded,"Cannot count unsupported mode as completed").is_err());
+        let mut replay=store.state.clone();
+        assert!(replay.apply(store.head.seq+1,&Action::Finish{id:id.clone(),run:run.clone(),status:TaskStatus::Succeeded,output:"Unproven result".into()},false).is_err());
+        assert!(replay.apply(store.head.seq+1,&Action::InteractiveAttempt{receipt:r.clone()},false).is_err());
+        drop(store);
+        let mut reopened=StudyStore::open(dir.path())?;
+        assert_eq!(reopened.state.interactive.receipts.get(&run),Some(&r));
+        assert_eq!(reopened.state.task(&id)?.task.status,TaskStatus::Interrupted);
+        assert!(!reopened.snapshot()?.tasks.iter().find(|t|t.id==id).unwrap().result_usable);
+        reopened.retry(&id,reopened.state.task(&id)?.task.revision,"Explicit ordinary retry")?;
+        let claim=reopened.claim_ready(1,&BTreeMap::from([(id.clone(),reopened.state.task(&id)?.task.revision)]))?.remove(0);
+        assert_ne!(claim.run_id,run);
+        reopened.mark_running_with_agent(&id,&claim.run_id,Some(agent))?;
+        assert!(!reopened.state.interactive.contains(&claim.run_id));
+        let mut duplicate=receipt(&reopened,&id,&claim.run_id)?;duplicate.owner_review_nonce=r.owner_review_nonce.clone();
+        let mut projection=reopened.state.clone();
+        assert!(projection.apply(reopened.head.seq+1,&Action::InteractiveAttempt{receipt:duplicate},false).is_err());
+        reopened.finish(&id,&claim.run_id,TaskStatus::Succeeded,"Existing OneShot scheduler semantics")?;
+        assert!(reopened.snapshot()?.tasks.iter().find(|t|t.id==id).unwrap().result_usable);
+        assert_eq!(reopened.state.interactive.receipts.get(&run),Some(&r));
+        Ok(())
+    }
+    fn checkpoint(store:&StudyStore,mode:&InteractiveAttemptReceipt)->Result<owner_turn::AwaitCheckpoint>{
+        let prefix=store.state.interactive.owner_turns.prefix(&mode.run_id).context("Missing lifecycle commitment")?;
+        let (checklist_sha256,dependency_fence_sha256)=store.state.interactive_scope_commitments(&mode.task_id,&mode.run_id)?;
+        Ok(owner_turn::AwaitCheckpoint{actor:owner_turn::Actor{project_id:mode.project_id.clone(),generation:mode.project_generation,
+            task_id:mode.task_id.clone(),run_id:mode.run_id.clone(),task_revision:store.state.task(&mode.task_id)?.task.revision,
+            mode_sha256:owner_turn::mode_fingerprint(mode)?,session_epoch:new_id(),remote_sha256:"e".repeat(64),config_revision:1},
+            completed_logical_id:new_id(),first_physical_turn:1,final_physical_turn:2,started_count:2,provider_rounds:2,
+            tool_calls:1,bounded_bytes:1024,transcript_prefix_sha256:"f".repeat(64),lifecycle_count:prefix.count,lifecycle_prefix_sha256:prefix.sha256.clone(),checklist_sha256,dependency_fence_sha256})
+    }
+    fn turn(mode:&InteractiveAttemptReceipt,operation:OwnerTurnEvent)->Action{
+        Action::InteractiveOwnerTurn{task:mode.task_id.clone(),run:mode.run_id.clone(),operation}
+    }
+    fn write_history(store:&mut StudyStore,action:Action){
+        super::super::tests::append_legacy_fixture(store,&[action]);
+    }
+    fn reject_replay(store:&StudyStore,action:Action){
+        let mut projected=store.state.clone();
+        assert!(projected.apply(store.head.seq+1,&action,false).is_err());
+        assert_eq!(projected.revision,store.head.seq);
+    }
+    fn owner_claim()->owner_turn::OwnerClaim{
+        owner_turn::OwnerClaim{request_id:new_id(),next_logical_id:new_id(),owner_input_sha256:"a".repeat(64),bound_wire_sha256:"b".repeat(64)}
+    }
+    #[test]
+    fn interactive_owner_checkpoint_requires_exact_lifecycle_prefix_and_no_pending_question()->Result<()>{
+        use crate::lifecycle_tools::LifecycleEvent;
+        use litshop_plugins::lifecycle_wire::{PhaseReport,QuestionRequest,QuestionOption,OwnerAnswer};
+        let (_dir,mut store,id,run,_agent)=running()?;let mode=receipt(&store,&id,&run)?;
+        write_history(&mut store,Action::InteractiveAttempt{receipt:mode.clone()});
+        let phase=Action::Lifecycle{id:id.clone(),run:run.clone(),index:0,event:LifecycleEvent::Phase{report:PhaseReport{phase:"Preparation".into(),report:"Fixture reviewed evidence".into()}}};
+        write_history(&mut store,phase);
+        let question=new_id();
+        let options=vec![QuestionOption{id:"a".into(),label:"Proceed".into()},QuestionOption{id:"b".into(),label:"Stop".into()}];
+        write_history(&mut store,Action::Lifecycle{id:id.clone(),run:run.clone(),index:1,event:LifecycleEvent::Question{
+            review_id:question.clone(),request:QuestionRequest{question:"Choose next step".into(),options}}});
+        write_history(&mut store,Action::Lifecycle{id:id.clone(),run:run.clone(),index:2,event:LifecycleEvent::QuestionInterrupted{review_id:question.clone()}});
+        reject_replay(&store,turn(&mode,OwnerTurnEvent::AwaitingCheckpoint{receipt:checkpoint(&store,&mode)?}));
+        write_history(&mut store,Action::Lifecycle{id:id.clone(),run:run.clone(),index:3,event:LifecycleEvent::Answer{
+            review_id:question,answer:OwnerAnswer::Option{id:"a".into()}}});
+        let correct=checkpoint(&store,&mode)?;
+        let before=store.history(0,100)?;
+        let action=turn(&mode,OwnerTurnEvent::AwaitingCheckpoint{receipt:correct.clone()});
+        assert!(store.append(vec![action.clone()]).is_err(),"stage-three current owner action remains disabled");
+        assert_eq!(store.history(0,100)?,before);
+        for invalid in {
+            let mut bads=vec![];
+            let mut b=correct.clone();b.actor.generation+=1;bads.push(b);
+            let mut b=correct.clone();b.actor.mode_sha256="0".repeat(64);bads.push(b);
+            let mut b=correct.clone();b.actor.task_revision+=1;bads.push(b);
+            let mut b=correct.clone();b.started_count+=1;bads.push(b);
+            let mut b=correct.clone();b.lifecycle_prefix_sha256="0".repeat(64);bads.push(b);
+            let mut b=correct.clone();b.lifecycle_count-=1;bads.push(b);
+            let mut b=correct.clone();b.checklist_sha256="0".repeat(64);bads.push(b);
+            let mut b=correct.clone();b.dependency_fence_sha256="0".repeat(64);bads.push(b);
+            let mut b=correct.clone();b.provider_rounds=32;bads.push(b);
+            let mut b=correct.clone();b.tool_calls=32;bads.push(b);
+            bads
+        }{reject_replay(&store,turn(&mode,OwnerTurnEvent::AwaitingCheckpoint{receipt:invalid}));}
+        let wire=serde_json::to_string(&action)?;
+        assert_eq!(serde_json::to_string(&serde_json::from_str::<Action>(&wire)?)?,wire);
+        write_history(&mut store,action.clone());
+        let row=store.state.interactive.owner_turns.rows.get(&run).context("Missing owner turn history")?;
+        assert_eq!(row.checkpoint,correct);
+        assert_eq!(row.state,owner_turn::OwnerTurnState::AwaitingCheckpoint);
+        assert!(row.retired.is_none());
+        let checkpoint_seq=row.sequence;
+        reject_replay(&store,action);
+        let mut changed=store.state.clone();
+        changed.apply(store.head.seq+1,&Action::TodoAdd{id:new_id(),task:id.clone(),expected_task:correct.actor.task_revision,
+            run:Some(run.clone()),title:"Later owner checklist".into()},false)?;
+        assert!(changed.apply(store.head.seq+2,&turn(&mode,OwnerTurnEvent::Claim{expected:checkpoint_seq,claim:owner_claim()}),false).is_err());
+        // Same recorded checkpoint cannot ignore a later lifecycle change,
+        // even when the task revision itself did not move.
+        write_history(&mut store,Action::Lifecycle{id:id.clone(),run:run.clone(),index:4,
+            event:LifecycleEvent::Phase{report:PhaseReport{phase:"Changed".into(),report:"Another effect".into()}}});
+        reject_replay(&store,turn(&mode,OwnerTurnEvent::Claim{expected:checkpoint_seq,claim:owner_claim()}));
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_ready_identity_distinguishes_launch_and_running_revisions()->Result<()>{
+        use litshop_plugins::agent_loop::{LoopBinding,LoopKey,LoopProtocol,LoopTerminal,TaskAttemptBinding,TerminalReason};
+        let (_dir,mut store,id,run,agent)=running()?;let mode=receipt(&store,&id,&run)?;
+        write_history(&mut store,Action::InteractiveAttempt{receipt:mode.clone()});
+        let first=checkpoint(&store,&mode)?;
+        let record=store.state.task(&id)?;
+        let pending=record.claim_from_revision.context("Missing original Claim source revision")?;
+        assert!(pending<mode.running_revision);
+        let mut launch=LoopBinding{local_id:run.clone(),session_epoch:first.actor.session_epoch.clone(),
+            profile_id:agent.profile_id,profile_revision:agent.profile_revision,config_revision:first.actor.config_revision,
+            authority_fingerprint:"a".repeat(64),protocol:LoopProtocol::Xml,
+            task_attempt:Some(TaskAttemptBinding{project_id:mode.project_id.clone(),project_revision:mode.project_generation,
+                task_id:id.clone(),task_revision:pending,run_id:run.clone()}),allowed_tools:BTreeSet::from(["complete".into()]),requires_completion_report:true};
+        let terminal=LoopTerminal{key:LoopKey{session_epoch:first.actor.session_epoch.clone(),logical_id:first.completed_logical_id.clone()},
+            reason:TerminalReason::AwaitingOwnerInput,initial_turn:Some(first.first_physical_turn),final_turn:Some(first.final_physical_turn),
+            provider_rounds:first.provider_rounds,admitted_tool_calls:first.tool_calls,bounded_bytes:first.bounded_bytes,
+            provider_end_turn_verified:true,lifecycle_report:None,queue_may_advance:false};
+        let prefix=store.state.interactive.owner_turns.prefix(&run).context("Missing exact lifecycle prefix")?;
+        let (checklist,deps)=store.state.interactive_scope_commitments(&id,&run)?;
+        let check=|f:&owner_turn::AwaitCheckpoint,l:&LoopBinding,t:&LoopTerminal|
+            f.validate_ready_identity(&mode,record,l,t,prefix,&checklist,&deps);
+        check(&first,&launch,&terminal)?;
+        launch.protocol=LoopProtocol::Native;
+        assert!(check(&first,&launch,&terminal).is_err(),"Native first logical input has one physical provider round");
+        let mut native=first.clone();native.final_physical_turn=1;native.started_count=1;native.provider_rounds=1;
+        let mut native_terminal=terminal.clone();native_terminal.final_turn=Some(1);native_terminal.provider_rounds=1;
+        check(&native,&launch,&native_terminal)?;
+        launch.protocol=LoopProtocol::Xml;
+        for bad in {
+            let mut v=vec![];
+            let mut b=launch.clone();b.task_attempt.as_mut().unwrap().task_revision=mode.running_revision;v.push(b);
+            let mut b=launch.clone();b.task_attempt.as_mut().unwrap().project_id=new_id();v.push(b);
+            let mut b=launch.clone();b.task_attempt.as_mut().unwrap().project_revision+=1;v.push(b);
+            let mut b=launch.clone();b.task_attempt.as_mut().unwrap().task_id=new_id();v.push(b);
+            let mut b=launch.clone();b.task_attempt.as_mut().unwrap().run_id=new_id();v.push(b);
+            let mut b=launch.clone();b.task_attempt=None;v.push(b);
+            let mut b=launch.clone();b.local_id=new_id();v.push(b);
+            let mut b=launch.clone();b.session_epoch=new_id();v.push(b);
+            let mut b=launch.clone();b.config_revision+=1;v.push(b);
+            let mut b=launch.clone();b.profile_revision+=1;v.push(b);
+            let mut b=launch.clone();b.allowed_tools.clear();v.push(b);
+            let mut b=launch.clone();b.requires_completion_report=false;v.push(b);
+            let mut b=launch.clone();b.protocol=LoopProtocol::Plain;v.push(b);
+            v
+        }{assert!(check(&first,&bad,&terminal).is_err());}
+        for bad in {
+            let mut v=vec![];
+            let mut b=terminal.clone();b.key.session_epoch=new_id();v.push(b);
+            let mut b=terminal.clone();b.key.logical_id=new_id();v.push(b);
+            let mut b=terminal.clone();b.reason=TerminalReason::Completed;v.push(b);
+            let mut b=terminal.clone();b.final_turn=None;v.push(b);
+            let mut b=terminal.clone();b.provider_rounds-=1;v.push(b);
+            let mut b=terminal.clone();b.admitted_tool_calls+=1;v.push(b);
+            let mut b=terminal.clone();b.bounded_bytes+=1;v.push(b);
+            let mut b=terminal.clone();b.provider_end_turn_verified=false;v.push(b);
+            let mut b=terminal.clone();b.queue_may_advance=true;v.push(b);
+            v
+        }{assert!(check(&first,&launch,&bad).is_err());}
+        let mut bad=first.clone();bad.actor.task_revision=pending;
+        assert!(check(&bad,&launch,&terminal).is_err(),"Pending revision cannot masquerade as live Running checkpoint");
+        // Successful identity comparison still does not admit an event,
+        // let alone authorize ACP dispatch.
+        assert!(store.append(vec![turn(&mode,OwnerTurnEvent::AwaitingCheckpoint{receipt:first})]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_owner_stale_source_settles_exact_claim_without_admission()->Result<()>{
+        use crate::lifecycle_tools::LifecycleEvent;
+        use litshop_plugins::lifecycle_wire::PhaseReport;
+        use owner_turn::{OwnerTurnState,HostAdmitted,Retired};
+        for drift in ["checklist","lifecycle","dependency"]{
+            for after_intent in [false,true]{
+                let dir=tempfile::tempdir()?;let mut store=StudyStore::create(dir.path(),"Fixture","")?;
+                let dep=store.add_task(TaskSpec{title:"Dependency".into(),..spec()})?;
+                let dep_run=store.claim_ready(1,&BTreeMap::from([(dep.clone(),store.state.task(&dep)?.task.revision)]))?.remove(0);
+                store.mark_running(&dep,&dep_run.run_id)?;
+                store.finish(&dep,&dep_run.run_id,TaskStatus::Succeeded,"Reviewed dependency")?;
+                let id=store.add_task(TaskSpec{dependencies:vec![dep.clone()],..spec()})?;
+                let run=store.claim_ready(1,&BTreeMap::from([(id.clone(),store.state.task(&id)?.task.revision)]))?.remove(0).run_id;
+                store.mark_running_with_agent(&id,&run,Some(agent()))?;
+                let mode=receipt(&store,&id,&run)?;
+                write_history(&mut store,Action::InteractiveAttempt{receipt:mode.clone()});
+                let first=checkpoint(&store,&mode)?;
+                write_history(&mut store,turn(&mode,OwnerTurnEvent::AwaitingCheckpoint{receipt:first.clone()}));
+                let claim=owner_claim();let checkpoint_seq=store.head.seq;
+                write_history(&mut store,turn(&mode,OwnerTurnEvent::Claim{expected:checkpoint_seq,claim:claim.clone()}));
+                if after_intent{
+                    let expected=store.head.seq;
+                    write_history(&mut store,turn(&mode,OwnerTurnEvent::Intent{expected,request_id:claim.request_id.clone(),bound_wire_sha256:claim.bound_wire_sha256.clone()}));
+                }
+                let pending=store.state.interactive.owner_turns.rows[&run].clone();
+                let expected=pending.sequence;
+                match drift{
+                    "checklist"=>write_history(&mut store,Action::TodoAdd{id:new_id(),task:id.clone(),expected_task:first.actor.task_revision,
+                        run:Some(run.clone()),title:"Changed checklist".into()}),
+                    "lifecycle"=>write_history(&mut store,Action::Lifecycle{id:id.clone(),run:run.clone(),index:0,
+                        event:LifecycleEvent::Phase{report:PhaseReport{phase:"Changed".into(),report:"New observation".into()}}}),
+                    _=>{
+                        // Historical completed checklist edits still replay,
+                        // but strict current dependency evaluation rejects
+                        // consumption of that now-unusable result.
+                        let dep_revision=store.state.task(&dep)?.task.revision;
+                        write_history(&mut store,Action::TodoAdd{id:new_id(),task:dep.clone(),expected_task:dep_revision,
+                            run:None,title:"Withdraw dependency review".into()});
+                        assert!(store.state.interactive_scope_commitments(&id,&run).is_err());
+                    }
+                }
+                // Exact pending request and sequence alone may never grant
+                // admission once the source has changed.
+                let intent=turn(&mode,OwnerTurnEvent::Intent{expected,request_id:claim.request_id.clone(),bound_wire_sha256:claim.bound_wire_sha256.clone()});
+                let admitted=HostAdmitted{actor:first.actor.clone(),request_id:claim.request_id.clone(),
+                    logical_id:claim.next_logical_id.clone(),physical_turn:3,started_count:3,bound_wire_sha256:claim.bound_wire_sha256.clone()};
+                reject_replay(&store,intent.clone());
+                reject_replay(&store,turn(&mode,OwnerTurnEvent::HostAdmitted{expected,receipt:admitted.clone()}));
+                let settle=|seq,request_id:String|if after_intent{
+                    OwnerTurnEvent::Uncertain{expected:seq,request_id}
+                }else{
+                    OwnerTurnEvent::RejectedBeforeIntent{expected:seq,request_id}
+                };
+                reject_replay(&store,turn(&mode,settle(expected-1,claim.request_id.clone())));
+                reject_replay(&store,turn(&mode,settle(expected,new_id())));
+                reject_replay(&store,Action::InteractiveOwnerTurn{task:dep.clone(),run:run.clone(),operation:settle(expected,claim.request_id.clone())});
+                let wrong_stage=if after_intent{OwnerTurnEvent::RejectedBeforeIntent{expected,request_id:claim.request_id.clone()}}
+                    else{OwnerTurnEvent::Uncertain{expected,request_id:claim.request_id.clone()}};
+                reject_replay(&store,turn(&mode,wrong_stage));
+                let action=turn(&mode,settle(expected,claim.request_id.clone()));
+                let before=store.history(0,100)?;
+                assert!(store.append(vec![action.clone()]).is_err(),"current settlement append stays disabled");
+                assert_eq!(store.history(0,100)?,before);
+                assert_eq!(store.state.interactive.owner_turns.rows[&run],pending);
+                write_history(&mut store,action.clone());
+                let settled=store.state.interactive.owner_turns.rows[&run].clone();
+                assert_eq!(settled.checkpoint,first);
+                assert_eq!(settled.state,if after_intent{OwnerTurnState::Uncertain{claim:claim.clone()}}
+                    else{OwnerTurnState::RejectedBeforeIntent{claim:claim.clone()}});
+                assert!(settled.retired.is_none());
+                reject_replay(&store,action);
+                reject_replay(&store,turn(&mode,settle(settled.sequence,claim.request_id.clone())));
+                reject_replay(&store,turn(&mode,OwnerTurnEvent::Intent{expected:settled.sequence,request_id:claim.request_id.clone(),bound_wire_sha256:claim.bound_wire_sha256.clone()}));
+                reject_replay(&store,turn(&mode,OwnerTurnEvent::HostAdmitted{expected:settled.sequence,receipt:admitted}));
+                assert!(store.finish(&id,&run,TaskStatus::Succeeded,"No demonstrated completion").is_err());
+                let saved=store.history(0,100)?;
+                drop(store);
+                let reopened=StudyStore::open(dir.path())?;
+                assert_eq!(&reopened.history(0,100)?[..saved.len()],saved.as_slice());
+                let row=&reopened.state.interactive.owner_turns.rows[&run];
+                assert_eq!(row.sequence,settled.sequence);assert_eq!(row.state,settled.state);
+                assert_eq!(row.retired,Some((reopened.head.seq,if after_intent{Retired::RecordedUncertainty}else{Retired::RejectedBeforeIntent})));
+                reject_replay(&reopened,turn(&mode,settle(row.sequence,claim.request_id.clone())));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_owner_intent_recovery_preserves_exact_receipt_without_replay()->Result<()>{
+        use owner_turn::{OwnerTurnState,HostAdmitted,Retired};
+        for outcome in ["claimed","intent","rejected","admitted","uncertain"]{
+            let (dir,mut store,id,run,_agent)=running()?;let mode=receipt(&store,&id,&run)?;
+            write_history(&mut store,Action::InteractiveAttempt{receipt:mode.clone()});
+            let first=checkpoint(&store,&mode)?;
+            write_history(&mut store,turn(&mode,OwnerTurnEvent::AwaitingCheckpoint{receipt:first.clone()}));
+            let checkpoint_seq=store.head.seq;let claim=owner_claim();
+            reject_replay(&store,turn(&mode,OwnerTurnEvent::Claim{expected:checkpoint_seq-1,claim:claim.clone()}));
+            write_history(&mut store,turn(&mode,OwnerTurnEvent::Claim{expected:checkpoint_seq,claim:claim.clone()}));
+            let claimed_seq=store.head.seq;
+            reject_replay(&store,turn(&mode,OwnerTurnEvent::Claim{expected:claimed_seq,claim:claim.clone()}));
+            let intent=turn(&mode,OwnerTurnEvent::Intent{expected:claimed_seq,request_id:claim.request_id.clone(),bound_wire_sha256:claim.bound_wire_sha256.clone()});
+            reject_replay(&store,turn(&mode,OwnerTurnEvent::Intent{expected:claimed_seq,request_id:claim.request_id.clone(),bound_wire_sha256:"0".repeat(64)}));
+            let retired=match outcome{
+                "claimed"=>Retired::NoIntentionRecorded,
+                "rejected"=>{
+                    write_history(&mut store,turn(&mode,OwnerTurnEvent::RejectedBeforeIntent{expected:claimed_seq,request_id:claim.request_id.clone()}));
+                    reject_replay(&store,intent);Retired::RejectedBeforeIntent
+                }
+                _=>{
+                    assert!(store.append(vec![intent.clone()]).is_err());write_history(&mut store,intent);
+                    let intent_seq=store.head.seq;
+                    reject_replay(&store,turn(&mode,OwnerTurnEvent::RejectedBeforeIntent{expected:intent_seq,request_id:claim.request_id.clone()}));
+                    let accepted=HostAdmitted{actor:first.actor.clone(),request_id:claim.request_id.clone(),
+                        logical_id:claim.next_logical_id.clone(),physical_turn:3,started_count:3,bound_wire_sha256:claim.bound_wire_sha256.clone()};
+                    for invalid in {
+                        let mut bads=vec![];
+                        let mut b=accepted.clone();b.actor.session_epoch=new_id();bads.push(b);
+                        let mut b=accepted.clone();b.actor.config_revision+=1;bads.push(b);
+                        let mut b=accepted.clone();b.logical_id=new_id();bads.push(b);
+                        let mut b=accepted.clone();b.physical_turn+=1;bads.push(b);
+                        let mut b=accepted.clone();b.started_count+=1;bads.push(b);
+                        let mut b=accepted.clone();b.bound_wire_sha256="0".repeat(64);bads.push(b);
+                        bads
+                    }{reject_replay(&store,turn(&mode,OwnerTurnEvent::HostAdmitted{expected:intent_seq,receipt:invalid}));}
+                    match outcome{
+                        "admitted"=>{
+                            write_history(&mut store,turn(&mode,OwnerTurnEvent::HostAdmitted{expected:intent_seq,receipt:accepted.clone()}));
+                            assert_eq!(store.state.interactive.owner_turns.rows[&run].state,OwnerTurnState::HostAdmitted{claim:claim.clone(),receipt:accepted.clone()});
+                            reject_replay(&store,turn(&mode,OwnerTurnEvent::HostAdmitted{expected:intent_seq,receipt:accepted}));
+                            Retired::RecordedHostAdmission
+                        }
+                        "uncertain"=>{
+                            write_history(&mut store,turn(&mode,OwnerTurnEvent::Uncertain{expected:intent_seq,request_id:claim.request_id.clone()}));
+                            reject_replay(&store,turn(&mode,OwnerTurnEvent::HostAdmitted{expected:store.head.seq,receipt:accepted}));
+                            Retired::RecordedUncertainty
+                        }
+                        _=>Retired::UncertainAdmission,
+                    }
+                }
+            };
+            let saved=store.state.interactive.owner_turns.rows[&run].clone();
+            let before=store.history(0,100)?;
+            assert!(saved.retired.is_none());
+            assert!(store.finish(&id,&run,TaskStatus::Succeeded,"Not a verified task completion").is_err());
+            drop(store);
+            let mut reopened=StudyStore::open(dir.path())?;
+            assert_eq!(reopened.state.task(&id)?.task.status,TaskStatus::Interrupted);
+            assert_eq!(&reopened.history(0,100)?[..before.len()],before.as_slice());
+            let row=&reopened.state.interactive.owner_turns.rows[&run];
+            assert_eq!(row.sequence,saved.sequence);assert_eq!(row.state,saved.state);
+            assert_eq!(row.retired,Some((reopened.head.seq,retired)));
+            reject_replay(&reopened,turn(&mode,OwnerTurnEvent::Claim{expected:saved.sequence,claim:claim.clone()}));
+            reopened.retry(&id,reopened.state.task(&id)?.task.revision,"Ordinary retry")?;
+            let next=reopened.claim_ready(1,&BTreeMap::from([(id.clone(),reopened.state.task(&id)?.task.revision)]))?.remove(0);
+            assert_ne!(next.run_id,run);assert!(!reopened.state.interactive.owner_turns.rows.contains_key(&next.run_id));
+        }
+        Ok(())
+    }
+
+}
