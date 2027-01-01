@@ -192,6 +192,10 @@ impl Projection{
 pub(crate) struct ControlledInteractiveCheckpoint{checkpoint:owner_turn::AwaitCheckpoint}
 #[cfg(test)]
 impl ControlledInteractiveCheckpoint{
+    pub(crate) fn live_lifecycle_guard(&self,lease:std::sync::Arc<crate::ResearchSessionLease>)->litshop_plugins::acp::OwnedTurnGuard{
+        let original=self.checkpoint.clone();
+        std::sync::Arc::new(move||lease.lifecycle().and_then(|life|life.snapshot().ok()).is_some_and(|live|original.matches_live_lifecycle(&live)))
+    }
     pub(crate) fn validate_live_lifecycle(&self,live:&crate::lifecycle_tools::LifecycleSnapshot)->Result<()>{
         ensure!(self.checkpoint.matches_live_lifecycle(live),"Actual lifecycle lease differs from captured owner checkpoint");
         Ok(())
@@ -206,17 +210,31 @@ impl ControlledInteractiveCheckpoint{
 pub(crate) struct ControlledOwnerReview{
     #[cfg(test)] expected_head:Head,
     #[cfg(test)] actions:Vec<Action>,
-    #[cfg(test)] input:litshop_plugins::acp_sessions::ControlledPreparedOwnerInput,
+    #[cfg(test)] proof:ControlledOwnerProof,
+}
+#[cfg(test)]
+enum ControlledOwnerProof{
+    Prepared(litshop_plugins::acp_sessions::ControlledPreparedOwnerInput),
+    Settlement(ControlledPendingSettlement,Option<litshop_plugins::acp_sessions::ControlledWriterReceipt>),
 }
 #[cfg(test)]
 impl ControlledOwnerReview{
-    pub(crate) fn request_id(&self)->&str{self.input.request_id()}
+    fn prepared(&self)->Result<&litshop_plugins::acp_sessions::ControlledPreparedOwnerInput>{
+        match &self.proof{ControlledOwnerProof::Prepared(input)=>Ok(input),_=>anyhow::bail!("Not a prepared input review")}
+    }
+    pub(crate) fn request_id(&self)->&str{self.prepared().expect("prepared owner input review").request_id()}
     fn authorizes(&self,seq:u64,task:&str,run:&str,event:&OwnerTurnEvent)->bool{
         seq.checked_sub(self.expected_head.seq).and_then(|n|n.checked_sub(1)).and_then(|n|self.actions.get(n as usize))
             ==Some(&Action::InteractiveOwnerTurn{task:task.into(),run:run.into(),operation:event.clone()})
     }
     pub(super) fn validate_batch(&self,head:&Head,actions:&[Action])->Result<()>{
-        ensure!(&self.expected_head==head&&self.actions==actions&&actions.len()==3,"Reviewed owner input cursor or batch changed");
+        ensure!(&self.expected_head==head&&self.actions==actions,"Reviewed owner input cursor or batch changed");
+        if let ControlledOwnerProof::Settlement(pending,receipt)=&self.proof{
+            ensure!(actions==[pending.action(receipt.as_ref())?],"Exact consumed owner intent settlement changed");
+            return Ok(())
+        }
+        let input=self.prepared()?;
+        ensure!(actions.len()==3,"Expected one reviewed owner input triplet");
         let [Action::InteractiveOwnerTurn{task,run,operation:OwnerTurnEvent::AwaitingCheckpoint{receipt}},
             Action::InteractiveOwnerTurn{task:claim_task,run:claim_run,operation:OwnerTurnEvent::Claim{expected:claim_expected,claim}},
             Action::InteractiveOwnerTurn{task:intent_task,run:intent_run,operation:OwnerTurnEvent::Intent{expected:intent_expected,request_id,bound_wire_sha256}}]=actions else{
@@ -224,8 +242,8 @@ impl ControlledOwnerReview{
         };
         ensure!(task==&receipt.actor.task_id&&run==&receipt.actor.run_id&&claim_task==task&&claim_run==run&&intent_task==task&&intent_run==run
             &&head.seq.checked_add(1)==Some(*claim_expected)&&head.seq.checked_add(2)==Some(*intent_expected)
-            &&claim.request_id==self.input.request_id()&&claim.next_logical_id==self.input.logical_id()
-            &&claim.owner_input_sha256==self.input.owner_input_sha256()&&claim.bound_wire_sha256==self.input.bound_wire_sha256()
+            &&claim.request_id==input.request_id()&&claim.next_logical_id==input.logical_id()
+            &&claim.owner_input_sha256==input.owner_input_sha256()&&claim.bound_wire_sha256==input.bound_wire_sha256()
             &&request_id==&claim.request_id&&bound_wire_sha256==&claim.bound_wire_sha256,
             "Reviewed owner input transaction differs from its prepared actor or wire");
         Ok(())
@@ -241,6 +259,34 @@ pub(crate) struct ControlledCommittedOwnerIntent{
 impl ControlledCommittedOwnerIntent{
     pub(crate) fn request_id(&self)->&str{self.input.request_id()}
     pub(crate) fn intent_sequence(&self)->u64{self.intent_sequence}
+}
+
+/// The exact durable intent is split only once into the prepared message
+/// and a private settlement token. A missing writer receipt stays uncertain.
+#[cfg(test)]
+pub(crate) struct ControlledPendingSettlement{
+    checkpoint:owner_turn::AwaitCheckpoint,claim:owner_turn::OwnerClaim,sequence:u64,
+}
+#[cfg(test)]
+impl ControlledPendingSettlement{
+    fn action(&self,receipt:Option<&litshop_plugins::acp_sessions::ControlledWriterReceipt>)->Result<Action>{
+        let actor=&self.checkpoint.actor;
+        let operation=match receipt{
+            Some(receipt)=>{
+                ensure!(receipt.local_id()==actor.run_id&&receipt.epoch()==actor.session_epoch
+                    &&receipt.request_id()==self.claim.request_id&&receipt.logical_id()==self.claim.next_logical_id
+                    &&receipt.bound_wire_sha256()==self.claim.bound_wire_sha256
+                    &&Some(receipt.physical_turn())==self.checkpoint.final_physical_turn.checked_add(1)
+                    &&Some(receipt.started_count())==self.checkpoint.started_count.checked_add(1),
+                    "Actual writer observation differs from consumed intent");
+                OwnerTurnEvent::HostAdmitted{expected:self.sequence,receipt:owner_turn::HostAdmitted{
+                    actor:actor.clone(),request_id:self.claim.request_id.clone(),logical_id:self.claim.next_logical_id.clone(),
+                    physical_turn:receipt.physical_turn(),started_count:receipt.started_count(),bound_wire_sha256:self.claim.bound_wire_sha256.clone()}}
+            }
+            None=>OwnerTurnEvent::Uncertain{expected:self.sequence,request_id:self.claim.request_id.clone()},
+        };
+        Ok(Action::InteractiveOwnerTurn{task:actor.task_id.clone(),run:actor.run_id.clone(),operation})
+    }
 }
 
 #[cfg(test)]
@@ -376,7 +422,7 @@ impl StudyStore{
             action(OwnerTurnEvent::Claim{expected:self.head.seq.checked_add(1).context("Owner checkpoint sequence overflow")?,claim:claim.clone()}),
             action(OwnerTurnEvent::Intent{expected:self.head.seq.checked_add(2).context("Owner claim sequence overflow")?,
                 request_id:claim.request_id,bound_wire_sha256:claim.bound_wire_sha256})];
-        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions,input};
+        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions,proof:ControlledOwnerProof::Prepared(input)};
         review.validate_batch(&self.head,&review.actions)?;
         Ok(review)
     }
@@ -390,9 +436,36 @@ impl StudyStore{
         ensure!(approved,"Owner continuation review declined");
         review.validate_batch(&self.head,&review.actions)?;
         let actions=review.actions.clone();
-        self.append_guarded_with_interactive_admissions(actions,&||current(&review.input),None,Some(&review))?;
-        Ok(ControlledCommittedOwnerIntent{input:review.input,intent_sequence:self.head.seq})
+        let input=review.prepared()?;
+        self.append_guarded_with_interactive_admissions(actions,&||current(input),None,Some(&review))?;
+        let ControlledOwnerProof::Prepared(input)=review.proof else{unreachable!()};
+        Ok(ControlledCommittedOwnerIntent{input,intent_sequence:self.head.seq})
     }
+
+    /// Before queue admission verify exact committed intent under the sole
+    /// writer. No other author is polled until settlement.
+    pub(crate) fn consume_controlled_owner_intent(&self,id:&str,run:&str,intent:ControlledCommittedOwnerIntent)
+        ->Result<(litshop_plugins::acp_sessions::ControlledPreparedOwnerInput,ControlledPendingSettlement)>{
+        self.healthy()?;
+        let row=self.state.interactive.owner_turns.rows.get(run).context("Missing committed owner intent")?;
+        let owner_turn::OwnerTurnState::Intent{claim}=&row.state else{anyhow::bail!("Owner intent already settled")};
+        ensure!(self.head.seq==intent.intent_sequence&&row.sequence==intent.intent_sequence&&row.retired.is_none()
+            &&row.checkpoint.actor.task_id==id&&row.checkpoint.actor.run_id==run
+            &&claim.request_id==intent.input.request_id()&&claim.next_logical_id==intent.input.logical_id()
+            &&claim.owner_input_sha256==intent.input.owner_input_sha256()&&claim.bound_wire_sha256==intent.input.bound_wire_sha256(),
+            "Exact current committed owner intent changed");
+        let pending=ControlledPendingSettlement{checkpoint:row.checkpoint.clone(),claim:claim.clone(),sequence:row.sequence};
+        Ok((intent.input,pending))
+    }
+    pub(crate) fn settle_controlled_owner_intent(&mut self,pending:ControlledPendingSettlement,
+        receipt:Option<litshop_plugins::acp_sessions::ControlledWriterReceipt>)->Result<()>{
+        ensure!(self.head.seq==pending.sequence,"Owner intent settlement must precede any other journal author");
+        let action=pending.action(receipt.as_ref())?;
+        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions:vec![action.clone()],
+            proof:ControlledOwnerProof::Settlement(pending,receipt)};
+        self.append_guarded_with_interactive_admissions(vec![action],&||true,None,Some(&review))
+    }
+
     /// Controlled actual fixture inspection only. Verify reopened history
     /// still identifies the exact unsent/possibly admitted request as
     /// uncertainty after the existing real worker reaper retired the mode.

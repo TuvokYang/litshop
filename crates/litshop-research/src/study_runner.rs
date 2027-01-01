@@ -2107,6 +2107,54 @@ impl StudyRunner {
             current()&&sessions.controlled_owner_input_current(run,ready,input)&&current()
         })
     }
+
+    /// Controlled sole-writer release: no other scheduler poll/author
+    /// between the exact intent and its positive generation observation or
+    /// uncertainty. No SQLite transaction held during worker dispatch.
+    #[cfg(test)]
+    fn release_controlled_owner_intent(&mut self,id:&str,run:&str,intent:crate::study_scheduler::ControlledCommittedOwnerIntent,
+        writer_guard:litshop_plugins::acp::OwnedTurnGuard)->Result<bool>{
+        let s=self.state_mut();
+        let active=s.active.get(run).context("Controlled actor unavailable")?;
+        ensure!(!s.faulted&&active.controlled_interactive&&active.task_id==id&&active.current(&s.store,run),"Controlled actor changed");
+        let Phase::InteractiveAwaiting{ready,checkpoint}=&active.phase else{anyhow::bail!("Controlled Ready unavailable")};
+        s.store.validate_controlled_interactive_ready(id,run,ready,checkpoint)?;
+        let grant=active.grant.as_ref().context("Exact controlled lease unavailable")?;
+        let role=active.role.clone().context("Exact controlled role unavailable")?;
+        let gate=grant.gate.clone();let lease=grant.lease.clone();
+        let lifecycle=checkpoint.live_lifecycle_guard(lease.clone());
+        let current=Arc::new(move||gate.load(Ordering::Acquire)&&role.current()&&lease.authorized()&&lifecycle())
+            as litshop_plugins::acp::OwnedTurnGuard;
+        let (input,pending)=s.store.consume_controlled_owner_intent(id,run,intent)?;
+        let release=s.sessions.release_controlled_owner_input(run,ready,input,current,writer_guard);
+        let mut admitted=None;
+        let mut observed_turn=None;
+        if let Ok((turn,mut observer))=release{
+            let deadline=Instant::now()+Duration::from_secs(3);
+            loop{
+                match observer.take_admitted(){
+                    Ok(Some(receipt))=>{admitted=Some(receipt);observed_turn=Some(turn);break}
+                    Ok(None) if Instant::now()<deadline=>{
+                        if s.sessions.status(run).is_none_or(|v|matches!(v.phase,SessionPhase::Failed|SessionPhase::Closed)){break}
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    _=>break,
+                }
+            }
+        }
+        // A negative/unknown observation is never proof of no send or
+        // permission to retry; settle consumed intent, then close/reap.
+        if let Err(e)=s.store.settle_controlled_owner_intent(pending,admitted){
+            s.faulted=true;let _=s.close(run,Terminal::interrupted());return Err(e)
+        }
+        if let Some(turn)=observed_turn{
+            let active=s.active.get_mut(run).context("Controlled actor disappeared")?;
+            active.live_text.clear();active.phase=Phase::Waiting{turn};
+            return Ok(true)
+        }
+        s.close(run,Terminal::interrupted())?;Ok(false)
+    }
+
     pub fn cancel(&mut self, id: &str, run: &str) -> Result<()> {
         let s = self.state_mut();
         let active = s.active.get(run).context("Stale attempt cancellation")?;
@@ -3121,13 +3169,14 @@ with open(sys.argv[2],'a') as f:f.write('spawn\n')
 remote='held-researcher'
 ext='litshop.researchTools'
 rounds=0
+allow_second=len(sys.argv)>3 and sys.argv[3]=='second'
 def emit(msg):print(json.dumps(dict(jsonrpc='2.0',**msg)),flush=True)
 def chunk(text):
     emit(dict(method='session/update',params={'sessionId':remote,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}))
 def xml(name,ident,args):
     chunk('<tool_call name="'+name+'" id="'+ident+'"><arguments>'+html.escape(json.dumps(args),quote=True)+'</arguments></tool_call>')
 def native(turn,ident,name,args):
-    i=301 if ident=='load' else 302
+    i={'load':301,'phase':302,'load-complete':303,'complete':304}[ident]
     emit(dict(id=i,method='_litshop/research/call',params={'sessionId':remote,'turnId':turn,'callId':ident,'name':name,'arguments':args}))
     result=json.loads(sys.stdin.readline())
     assert result['id']==i and 'result' in result,result
@@ -3151,11 +3200,17 @@ for line in sys.stdin:
         with open(sys.argv[2],'a') as f:f.write('prompt\n')
         text=p['prompt'][-1]['text']
         if mode=='native':
-            assert rounds==1,"unexpected second owner input"
             turn=p['_meta'][ext]['turnId']
-            assert native(turn,'load','load',{'name':'phase_report'})['tool']['name']=='phase_report'
-            native(turn,'phase','phase_report',{'phase':'Review','report':'Actual held native first turn'})
-            chunk('Actual intermediate native response')
+            if rounds==1:
+                assert native(turn,'load','load',{'name':'phase_report'})['tool']['name']=='phase_report'
+                native(turn,'phase','phase_report',{'phase':'Review','report':'Actual held native first turn'})
+                chunk('Actual intermediate native response')
+            elif rounds==2 and allow_second:
+                assert text=='Review the additional observation'
+                assert native(turn,'load-complete','load',{'name':'complete'})['tool']['name']=='complete'
+                native(turn,'complete','complete',{'outcome':'completed','report':'Actual final controlled result','checklist':[],'dependencies':[]})
+                chunk('Actual final controlled result')
+            else:raise ValueError('unexpected second owner input')
         elif rounds==1:
             xml('load','load',{'name':'phase_report'})
         elif rounds==2:
@@ -3164,6 +3219,12 @@ for line in sys.stdin:
         elif rounds==3:
             assert text.startswith('<tool_result')
             chunk('Actual intermediate XML response')
+        elif rounds==4 and allow_second:
+            assert text=='Review the additional observation'
+            xml('load','load-complete',{'name':'complete'})
+        elif rounds==5 and allow_second:
+            assert text.startswith('<tool_result') and 'complete' in text
+            xml('complete','complete',{'outcome':'completed','report':'Actual final controlled result','checklist':[],'dependencies':[]})
         else:raise ValueError('unexpected second owner input')
         r={'stopReason':'end_turn'}
     elif m=='session/close':r={}
@@ -3371,6 +3432,84 @@ for line in sys.stdin:
                 assert_eq!(store.history(0,100)?,history);
                 if let Some((request,sequence))=intent{store.assert_controlled_owner_intent_retired_fixture(&run,&request,sequence)?;}
                 assert_eq!(store.history(0,100)?,history);
+            }
+        }
+        Ok(())
+    }
+
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_controlled_owner_intent_reaches_same_native_xml_worker_once_and_settles()->Result<()>{
+        use crate::study_scheduler::TaskAgentChoice;
+        use litshop_core::Library;
+        use litshop_plugins::{agent_profiles::{AgentRegistry,AgentRoles,ResearchAccess,ResearchTransport},
+            turn_transcript::TurnTranscriptStore,turn_telemetry::TurnOutcome};
+        for transport in ["native","xml"]{
+            for allow in [true,false]{
+                let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");let _library=Library::open(&library)?;
+                let project=StudyProject::create(&tmp.path().join("projects"),&library,"Controlled second owner input","")?;
+                let trace=tmp.path().join("actual-worker-trace");
+                let mut profile=executable_fixture(tmp.path(),CONTROLLED_INTERACTIVE_PEER);
+                profile.args=vec![transport.into(),trace.to_str().context("Fixture trace path")?.into(),"second".into()];
+                profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:false,translator:false,assistant:false,researcher:true};
+                profile.research_access=ResearchAccess::Off;
+                profile.research_transport=if transport=="native"{ResearchTransport::Native}else{ResearchTransport::Xml};
+                let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();
+                registry.insert(profile)?;registry.save(&registry_path)?;
+                let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+                let p=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Researcher,"Research",&profile.id,&profile.name)?;
+                let role=p.agent_bindings[0].clone();let mut runner=project_runner(&project);
+                let id=runner.store_mut()?.add_task(spec("A","First reviewed independent plan",vec![]))?;
+                let revision=task(&runner,&id).revision;
+                runner.assign_agent(&id,revision,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,
+                    binding:Some((role.id.clone(),role.revision))})?;
+                let review=runner.review(&id,profile.review()?)?.with_agent_role(project.clone(),role,registry_path)?
+                    .with_lifecycle(project.clone(),vec![])?.with_interactive_worker_fixture()?;
+                let factory=|binding|LifecycleLease::new(binding,&litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect(),|_,_|Ok(None));
+                let run=runner.approve_with_lifecycle(review,None,true,factory)?;
+                poll_until(&mut runner,|r|r.state().active.get(&run).is_some_and(|a|matches!(&a.phase,Phase::InteractiveAwaiting{..})));
+                let status=runner.state().sessions.status(&run).context("Actual first actor missing")?;
+                let epoch=status.session_epoch;let first=status.completed_turn.context("Actual first turn missing")?;
+                let first_expected=if transport=="native"{1}else{3};assert_eq!(first,first_expected);
+                let request=uuid::Uuid::new_v4().to_string();let cursor=runner.snapshot()?.revision;
+                let owner_text="Review the additional observation";
+                let review=runner.review_controlled_owner_input(&id,&run,cursor,request.clone(),owner_text)?;
+                let intent=runner.commit_controlled_owner_input(&id,&run,review,true,&||true)?;
+                let intent_sequence=intent.intent_sequence();
+                let writer_seen=Arc::new(AtomicBool::new(false));let seen=writer_seen.clone();
+                assert_eq!(runner.release_controlled_owner_intent(&id,&run,intent,Arc::new(move||{seen.store(true,Ordering::Release);allow}))?,allow);
+                assert!(writer_seen.load(Ordering::Acquire),"Real before-writer callback was reached");
+                let receipt=runner.history(0,100)?.into_iter().find(|e|e.seq==intent_sequence+1).context("Exact settlement absent")?;
+                assert_eq!(receipt.payload["operation"]["step"].as_str(),Some(if allow{"host_admitted"}else{"uncertain"}));
+                assert!(runner.review_controlled_owner_input(&id,&run,runner.snapshot()?.revision,request.clone(),owner_text).is_err(),"Consumed window cannot be replayed");
+                poll_until(&mut runner,|r|r.active_count()==0);
+                assert_eq!(runner.state().sessions.owned_worker_count(),0);
+                let history=runner.history(0,100)?;
+                let completed=history.iter().find(|e|e.kind=="lifecycle"&&e.payload["event"]["kind"]=="completion");
+                assert_eq!(completed.is_some(),allow);
+                if let Some(e)=completed{
+                    assert_eq!(e.payload["event"]["report"]["report"].as_str(),Some("Actual final controlled result"));
+                }
+                let store=TurnTranscriptStore::device_existing()?.context("Actual controlled transcript unavailable")?;
+                let rows=store.list_session(&run,10)?;
+                assert!(rows.iter().all(|row|row.session_epoch==epoch&&row.scope.task_id.as_deref()==Some(id.as_str())));
+                let sent=store.read(&epoch,first+1)?;
+                assert_eq!(sent.start.user_text,owner_text);
+                if allow{
+                    assert_eq!(sent.terminal.as_ref().context("Actual second prompt terminal missing")?.outcome,TurnOutcome::Completed);
+                    assert_eq!(rows.len(),if transport=="native"{2}else{5});
+                    for row in &rows{assert_eq!(row.outcome,Some(TurnOutcome::Completed));}
+                }
+                let trace=std::fs::read_to_string(&trace)?;
+                assert_eq!(trace.lines().filter(|line|*line=="spawn").count(),1);
+                assert_eq!(trace.lines().filter(|line|*line=="prompt").count(),if allow{if transport=="native"{2}else{5}}else{first as usize});
+                // Current scheduler still cannot infer science success from a
+                // transport queue bit; actual completion receipt is separate.
+                assert!(!task(&runner,&id).result_usable);
+                let root=project.root().join("schedule");drop(runner);
+                let reopened=StudyStore::open(&root)?;
+                assert_eq!(reopened.history(0,100)?,history);
             }
         }
         Ok(())
