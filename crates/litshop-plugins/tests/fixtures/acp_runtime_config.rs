@@ -44,6 +44,7 @@ fn main() {
     if std::env::args().any(|v|v=="--queue-proof"||v=="--cancel-dispatch-proof"||v=="--prompt-attachments"||v=="--prompt-audio"||v=="--prompt-audio-wrong-cap"||v=="--prompt-audio-pre-cancel"){queue_proof();return;}
     if std::env::args().any(|v|v=="--legacy-config"){legacy();return;}
     if std::env::args().any(|v|v=="--restricted-config"){restricted();return;}
+    if std::env::args().any(|v|v=="--capacity-controls"){capacity_controls();return;}
     let (mut model, mut thought, mut context) = (
         String::from("small"),
         String::from("low"),
@@ -211,6 +212,40 @@ fn restricted(){
 }
 
 
+/// Exact non-standard ACP capacity selections. No arbitrary numeric
+/// setters: only the actual select values this controlled peer reports.
+fn capacity_controls(){
+    let(mut context,mut output)=("200k","4096");
+    let controls=|context:&str,output:&str|json!([
+        {"id":"contextWindow","name":"Context window","category":"context_window","type":"select","currentValue":context,"options":[{"value":"200k","name":"200K"},{"value":"1m","name":"1M"}]},
+        {"id":"maxOutputTokens","name":"Max output tokens","category":"max_output_tokens","type":"select","currentValue":output,"options":[{"value":"4096","name":"4K"},{"value":"8192","name":"8K"}]},
+        {"id":"approvalMode","name":"Max output tokens","category":"max_output_tokens","type":"select","currentValue":"a","options":[{"value":"a","name":"A"}]},
+        {"id":"outputLimit","name":"Max output tokens","category":"output_token_limit","type":"boolean","currentValue":false},
+        {"id":"arbitrary","name":"Max output tokens","category":"max_output_tokens","type":"select","currentValue":"a","options":[{"value":"a","name":"A"}]}
+    ]);
+    for line in io::stdin().lock().lines(){
+        let req:Value=serde_json::from_str(&line.unwrap()).unwrap();let id=req["id"].clone();let p=&req["params"];
+        match req["method"].as_str(){
+            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"options":{}}}}})),
+            Some("session/options")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":controls(context,output)}})),
+            Some("session/new")=>{
+                assert_eq!(p["configOptions"],json!([{"configId":"contextWindow","value":"1m"},{"configId":"maxOutputTokens","value":"8192"}]));
+                context="1m";output="8192";
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"capacities","configOptions":controls(context,output)}}));
+            },
+            Some("session/set_config_option")=>{
+                assert_eq!(p["sessionId"],"capacities");
+                match p["configId"].as_str(){
+                    Some("maxOutputTokens")=>{assert_eq!(p["value"],"4096");output="4096";},
+                    Some("contextWindow")=>{assert_eq!(p["value"],"200k");context="200k";},
+                    _=>panic!("Unadvertised or forbidden capacity reached actual wire"),
+                }
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":controls(context,output)}}));
+            },
+            _=>panic!("Unexpected capacity fixture RPC"),
+        }
+    }
+}
 fn queue_proof(){
     let cancellation_proof=std::env::args().any(|v|v=="--cancel-dispatch-proof");
     let mut actual_prompt_count=0usize;

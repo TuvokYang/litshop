@@ -4,7 +4,7 @@ use super::*;
 use gpui::WeakEntity;
 use gpui_component::{menu::PopupMenu,Disableable,ActiveTheme};
 use super::agent_composer_palette::ComposerPalette;
-use litshop_plugins::acp_sessions::{AgentOptionView,SessionStatus};
+use litshop_plugins::acp_sessions::{AgentOptionView,SessionStatus,ModelCapacityControl};
 
 fn option_icon(category:Option<&str>)->&'static str{
     match category{
@@ -12,15 +12,21 @@ fn option_icon(category:Option<&str>)->&'static str{
         Some("thought_level")=>"research",
         Some("model_config")=>"filter",
         Some("mode")=>"layout",
-        Some("context_size"|"_context_size"|"context_window"|"_context_window")=>"document",
+        Some("context_size"|"_context_size"|"context_window"|"_context_window"|"max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit"|"output_limit"|"_output_limit")=>"document",
         Some("speed"|"_speed")=>"clock",
         _=>"settings",
     }
 }
 fn option_priority(category:Option<&str>)->u8{
     match category{Some("model")=>0,Some("thought_level")=>1,Some("model_config")=>2,
-        Some("context_size"|"_context_size"|"context_window"|"_context_window")=>3,
+        Some("context_size"|"_context_size"|"context_window"|"_context_window"|"max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit"|"output_limit"|"_output_limit")=>3,
         Some("speed"|"_speed")=>4,Some("mode")=>5,_=>6}
+}
+pub(super) fn capacity_choice_key(option:&AgentOptionView)->Option<&'static str>{
+    match option.model_capacity_control()?{
+        ModelCapacityControl::ContextWindow=>Some("agent.settings.acp-context-choice"),
+        ModelCapacityControl::MaxOutput=>Some("agent.settings.acp-output-choice"),
+    }
 }
 fn exact_current(option:&AgentOptionView)->String{
     match &option.current{
@@ -83,7 +89,8 @@ fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:
 }
 fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>,window:&mut Window,cx:&mut Context<PopupMenu>)->PopupMenu{
     for option in options.iter().cloned(){
-        let title=format!("{} · {}",preview(&option.label,28),preview_visible(&exact_current(&option),20));
+        let source=capacity_choice_key(&option).map(|key|format!("{} · ",i18n::compact(key))).unwrap_or_default();
+        let title=format!("{source}{} · {}",preview(&option.label,28),preview_visible(&exact_current(&option),20));
         let id=session.to_owned();let epoch=epoch.to_owned();let weak=weak.clone();
         menu=menu.submenu(title,window,cx,move|menu,_,_|choice_items(menu,&option,&id,&epoch,revision,&weak));
     }
@@ -92,10 +99,17 @@ fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:
 fn composer_primary(o:&AgentOptionView)->bool{
     o.research_control_allowed()&&matches!(o.category.as_deref(),Some("model"|"thought_level"))
 }
+// Some peers report capacity/settings but no model or thought selector.
+// Keep exactly one entry point in that case; other advertised choices still
+// use the existing submenus. No new provider options or synthetic selector.
+fn promote_first_advertised<T>(primary:&mut Vec<T>,additional:&mut Vec<T>){
+    if primary.is_empty()&&!additional.is_empty(){primary.push(additional.remove(0));}
+}
 fn direct_control(option:&AgentOptionView,index:usize,status:&SessionStatus,enabled:bool,compact:bool,weak:WeakEntity<AgentWindow>,additional:Vec<AgentOptionView>,cx:&App)->impl IntoElement{
     let current=exact_current(option);
     let exact=match &option.current{ConfigValue::Boolean(v)=>v.to_string(),ConfigValue::Select(v)=>approval_visible(v)};
-    let tip=format!("{} · {}\n{} = {}{}",approval_visible(&option.label),current,approval_visible(&option.id),exact,option.description.as_ref().map(|v|format!("\n{}",approval_visible(v))).unwrap_or_default());
+    let label=capacity_choice_key(option).map(|key|i18n::text(key).to_owned()).unwrap_or_else(||approval_visible(&option.label));
+    let tip=format!("{} · {}\n{} = {}{}",label,current,approval_visible(&option.id),exact,option.description.as_ref().map(|v|format!("\n{}",approval_visible(v))).unwrap_or_default());
     let id=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
     let icon=option_icon(option.category.as_deref());let option=option.clone();
     let text=preview_visible(&current,16);
@@ -576,8 +590,10 @@ impl AgentWindow{
         for (i,option) in indexed{
             let priority=option_priority(option.category.as_deref());
             if composer_primary(option)&&categories.insert(priority){primary.push((i,option));}
-            else{other.push(option.clone());}
+            else{other.push((i,option));}
         }
+        promote_first_advertised(&mut primary,&mut other);
+        let other=other.into_iter().map(|(_,option)|option.clone()).collect::<Vec<_>>();
         let has_model=primary.iter().any(|(_,o)|o.category.as_deref()==Some("model"));
         let weak=cx.weak_entity();
         div().flex().min_w_0().items_center().gap_1()
@@ -589,6 +605,19 @@ impl AgentWindow{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn capacity_only_peer_keeps_a_real_control_entry_without_third_selector(){
+        let mut primary=Vec::new();let mut other=vec!["contextWindow","maxOutputTokens"];
+        promote_first_advertised(&mut primary,&mut other);
+        assert_eq!(primary,vec!["contextWindow"]);
+        assert_eq!(other,vec!["maxOutputTokens"]);
+        let mut primary=vec!["model","thought"];let mut other=vec!["contextWindow","maxOutputTokens"];
+        promote_first_advertised(&mut primary,&mut other);
+        assert_eq!(primary,vec!["model","thought"]);assert_eq!(other.len(),2);
+        let mut primary:Vec<&str>=vec![];let mut other=vec![];
+        promote_first_advertised(&mut primary,&mut other);
+        assert!(primary.is_empty()&&other.is_empty());
+    }
     #[test]
     fn selected_session_uses_only_its_current_reported_usage(){
         use litshop_plugins::agent_telemetry::{ContextUsage,CumulativeUsage,AccountQuota};

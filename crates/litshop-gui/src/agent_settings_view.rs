@@ -761,11 +761,26 @@ impl AgentWindow{
                     menu
                 });
                 defaults=defaults.child(div().flex().flex_col().min_w_0().gap_1().px_3().py_2().border_b_1().border_color(rgb(0xEEEEF0))
-                    .child(div().text_sm().child(approval_visible(&option.label)))
+                    .child(div().flex().items_center().gap_1().flex_wrap()
+                        .child(div().text_sm().child(approval_visible(&option.label)))
+                        .children(super::session_controls::capacity_choice_key(option).map(|key|muted(i18n::compact(key)))))
                     .child(div().flex().flex_wrap().items_center().gap_1().child(muted(format!("{}: {}",i18n::compact("agent.settings.current"),current)))
                         .children((advertised.is_some()&&option.legacy.is_none()).then_some(menu))));
             }
         }
+        // Actual editable choices appear only when the current ACP probe
+        // supplies a supported descriptor and its complete values.
+        if let Some(view)=advertised{
+            for (kind,key) in [
+                (litshop_plugins::acp_sessions::ModelCapacityControl::ContextWindow,"agent.settings.acp-context-choice"),
+                (litshop_plugins::acp_sessions::ModelCapacityControl::MaxOutput,"agent.settings.acp-output-choice"),
+            ]{
+                if !view.options.iter().any(|option|option.model_capacity_control()==Some(kind)){
+                    defaults=defaults.child(row(key,muted(i18n::text("agent.settings.acp-choice-unavailable")),compact));
+                }
+            }
+        }
+        defaults=defaults.child(div().px_3().py_1().child(muted(i18n::text("agent.settings.acp-capacity-note"))));
         // Saved but no longer advertised overrides are removable, never
         // silently reinterpreted as supported. Backend revalidates fresh preflight.
         for (i,choice) in self.form.choices.iter().enumerate(){
