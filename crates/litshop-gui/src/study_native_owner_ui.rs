@@ -6,6 +6,7 @@ use super::*;
 #[path="native_group_read_scope_ui.rs"] mod group_read_ui;
 #[path="task_replacement_ui.rs"] mod replacement_ui;
 pub(in crate::agent_ui) use replacement_ui::reserved_replacement_command;
+#[path="native_webview_agent_actions.rs"] pub(crate) mod webview_actions;
 use group_read_ui::{GroupReadDraft,attached_literature,reviewed_read_text,READ_PAGE};
 use litshop_research::{
     native_research_owner::{NativeMainAction,NativeMainLaunchReview,NativeMainView,NativeResearchNotice},
