@@ -1,9 +1,10 @@
-//! Native literature navigation: collection definitions are folders; a
+//! Native literature navigation: collection definitions are nested groups; a
 //! displayed unit leaf is a reference to an existing unit, not a copy.
 //! SQLite pages are loaded on explicit expansion/pagination, never on render.
 use super::*;
 use litshop_core::{DesktopCursor,DesktopSort,ItemSummary};
 use std::sync::Arc;
+use gpui_component::menu::{ContextMenuExt,PopupMenuItem};
 
 const PAGE:usize=64;
 const REFRESH_VISIBLE_LIMIT:usize=16;
@@ -18,9 +19,11 @@ pub(super) struct ReferenceTree{
     stamp:u64,
     expanded:BTreeSet<String>,
     pages:BTreeMap<String,ReferencePage>,
+    // Presentation only: one explicitly chosen reference within its collection.
+    selected_leaf:Option<(String,String)>,
 }
 impl Default for ReferenceTree{
-    fn default()->Self{Self{root_open:true,epoch:None,stamp:0,expanded:BTreeSet::new(),pages:BTreeMap::new()}}
+    fn default()->Self{Self{root_open:true,epoch:None,stamp:0,expanded:BTreeSet::new(),pages:BTreeMap::new(),selected_leaf:None}}
 }
 impl ReferenceTree{
     fn bound(&self,epoch:&Arc<()>)->bool{self.epoch.as_ref().is_some_and(|e|Arc::ptr_eq(e,epoch))}
@@ -31,7 +34,7 @@ impl ReferenceTree{
     /// Keep valid folder expansion, refresh a bounded previous working set.
     pub(super) fn rebind(&mut self,epoch:&Arc<()>,org:&LibraryOrganization)->Vec<String>{
         if !self.bound(epoch){
-            self.root_open=true;self.expanded.clear();self.pages.clear();
+            self.root_open=true;self.expanded.clear();self.pages.clear();self.selected_leaf=None;
             self.epoch=Some(epoch.clone());
         }
         let live=org.collections.iter().filter(|c|!c.deleted).map(|c|c.id.as_str()).collect::<BTreeSet<_>>();
@@ -99,7 +102,23 @@ fn direct_member(item:&litshop_core::UnitManifest,collection:&str,leaf:&ItemSumm
     Ok(())
 }
 impl Workbench{
+    pub(crate) fn reference_collection_add_scope(&self,parent:Option<String>)->Option<CollectionAddScope>{
+        let tree=&self.stable_org.reference_tree;
+        if !tree.bound(&self.library_open_epoch)||parent.is_some()&&!tree.root_open{return None}
+        let org=self.stable_org.state.as_ref()?;
+        validate_add_parent(org,org.revision,parent.as_deref()).ok()?;
+        let label=parent.as_ref().map(|id|definition_path(org,id))
+            .unwrap_or_else(||crate::i18n::text("library.collection.root").to_owned());
+        Some(CollectionAddScope{root:self.lib().ok()?.root().to_owned(),epoch:self.library_open_epoch.clone(),
+            stamp:tree.stamp,revision:org.revision,parent,label})
+    }
+    pub(super) fn reference_add_scope_current(&self,scope:&CollectionAddScope)->bool{
+        let tree=&self.stable_org.reference_tree;
+        Arc::ptr_eq(&scope.epoch,&self.library_open_epoch)&&tree.current(&scope.epoch,scope.stamp)
+            &&(scope.parent.is_none()||tree.root_open)
+    }
     pub(crate) fn library_reference_root_open(&self)->bool{self.stable_org.reference_tree.root_open}
+    pub(crate) fn clear_library_reference_selection(&mut self){self.stable_org.reference_tree.selected_leaf=None;}
     pub(crate) fn toggle_library_reference_root(&mut self,cx:&mut Context<Self>){
         let tree=&mut self.stable_org.reference_tree;
         tree.root_open=!tree.root_open;tree.advance();cx.notify();
@@ -142,6 +161,7 @@ impl Workbench{
     fn choose_reference_folder(&mut self,stamp:u64,id:String,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         self.reference_tree_scope(stamp,&id)?;
         self.select_stable_collection(id,window,cx)?;
+        self.clear_library_reference_selection();
         self.desktop.details=false;self.services.open=false;Ok(())
     }
     fn choose_reference_leaf(&mut self,stamp:u64,collection:String,leaf:ItemSummary,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
@@ -152,11 +172,42 @@ impl Workbench{
         anyhow::ensure!(self.guard_switch(cx),"Finish current reader draft or job");
         // Exact folder filter remains the central list, even for a leaf
         // outside its initial viewport page. No search result is fabricated.
-        self.select_stable_collection(collection,window,cx)?;
-        self.open_literature_last_view(item,cx)
+        self.select_stable_collection(collection.clone(),window,cx)?;
+        self.open_literature_last_view(item,cx)?;
+        self.stable_org.reference_tree.selected_leaf=Some((collection,leaf.id));Ok(())
     }
 }
-pub(super) fn render(this:&Workbench,cx:&mut Context<Workbench>)->Div{
+// Keep visible guide centers on the parent's disclosure center even at
+// compact reader widths. Capping visual depth preserves a usable label area;
+// it never changes actual membership, traversal or expansion.
+const GUIDE_STEP:f32=16.;
+const GUIDE_WIDTH:f32=1.;
+fn shown_depth(depth:usize,width:f32)->usize{
+    let max=((width-84.).max(0.)/GUIDE_STEP).floor() as usize;
+    depth.min(max.min(8))
+}
+fn guide_center(level:usize)->f32{
+    level as f32*GUIDE_STEP+crate::design_system::TREE_CARET_WIDTH/2.
+}
+fn guides(depth:usize,width:f32)->Div{
+    use crate::design_system as ds;
+    div().h_full().flex().flex_shrink_0()
+        .children((0..shown_depth(depth,width)).map(|_|div().w(px(GUIDE_STEP)).h_full().flex_shrink_0()
+            .pl(px(guide_center(0)-GUIDE_WIDTH/2.))
+            .child(div().w(px(GUIDE_WIDTH)).h_full().bg(rgb(ds::LINE)).opacity(0.72))))
+}
+fn selected_row(items:&[Row],active:Option<&str>,chosen:Option<&(String,String)>,selected:Option<&str>)->Option<usize>{
+    let collection=active?;
+    // A sibling referencing the same canonical unit is never highlighted by
+    // association. A hidden/unavailable leaf falls back to its collection.
+    if let Some((c,u))=chosen.filter(|(c,u)|c==collection&&Some(u.as_str())==selected){
+        if let Some(i)=items.iter().position(|row|matches!(row,Row::Leaf{collection,unit,..} if collection==c&&unit.id==*u)){
+            return Some(i);
+        }
+    }
+    items.iter().position(|row|matches!(row,Row::Folder{row,..} if row.id==collection))
+}
+pub(super) fn render(this:&Workbench,width:f32,cx:&mut Context<Workbench>)->Div{
     use crate::design_system as ds;
     let tree=&this.stable_org.reference_tree;
     let out=div().flex().flex_col().min_w_0();
@@ -168,44 +219,118 @@ pub(super) fn render(this:&Workbench,cx:&mut Context<Workbench>)->Div{
     let stamp=tree.stamp;let epoch=this.library_open_epoch.clone();
     out.child(uniform_list("library-reference-tree",n,cx.processor(move|this:&mut Workbench,range:std::ops::Range<usize>,_,cx|{
         if !this.stable_org.reference_tree.current(&epoch,stamp){return Vec::<Div>::new()}
+        let tree=&this.stable_org.reference_tree;
+        let selection=if this.library_results.is_some()||this.trash.open||this.stable_org.active_saved.is_some(){None}else{
+            selected_row(&items,this.stable_org.active_collection.as_deref(),tree.selected_leaf.as_ref(),this.selected.as_deref())
+        };
         range.filter_map(|i|{
+            let active=selection==Some(i);
             match items.get(i)?.clone(){
                 Row::Folder{row,open}=>{
-                    let id=row.id.clone();let collapse=id.clone();
-                    let active=this.stable_org.active_collection.as_ref()==Some(&id);
-                    Some(div().h(px(30.)).flex().items_center().min_w_0().pl(px((row.depth.min(8)*10)as f32)).gap_1()
-                        .child(if row.has_children{
-                            ds::action(("reference-folder-toggle",i),if open{"chevron-down"}else{"chevron-right"},crate::i18n::action("stable-collapse"),false).w(px(20.)).min_w(px(20.)).px_1().on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.toggle_reference_folder(stamp,&collapse){this.report(Err(e),"");}cx.notify();})).into_any_element()
-                        }else{div().w(px(20.)).flex_shrink_0().into_any_element()})
-                        .child(div().id(("reference-folder-select",i)).tab_index(0).flex_1().min_w_0().h(px(28.)).px_1().rounded_md().flex().items_center().gap_2().cursor_pointer().bg(rgb(if active{ds::SELECTED}else{ds::SIDEBAR})).hover(|s|s.bg(rgb(ds::HOVER)))
-                            .child(ds::icon("folder",ds::MUTED,15.))
-                            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_sm().child(display_untrusted(&row.name,220)))
-                            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(row.count.to_string()))
-                            .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.choose_reference_folder(stamp,id.clone(),window,cx){this.report(Err(e),"");}cx.notify();}))))
+                    let id=row.id.clone();let collapse=id.clone();let indent=id.clone();let empty=id.clone();
+                    // The shell paints one continuous row. Indent, caret and
+                    // title are sibling hit targets (no nested click dispatch).
+                    let caret=if row.has_children{
+                        ds::tree_caret(("reference-folder-toggle",i),open,ds::MUTED,crate::i18n::action("stable-collapse").full)
+                            .on_click(cx.listener(move|this,_,_,cx|{cx.stop_propagation();if let Err(e)=this.toggle_reference_folder(stamp,&collapse){this.report(Err(e),"");}cx.notify();})).into_any_element()
+                    }else{
+                        div().id(("reference-folder-spacer",i)).w(px(ds::TREE_CARET_WIDTH)).h_full().flex_shrink_0()
+                            .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.choose_reference_folder(stamp,empty.clone(),window,cx){this.report(Err(e),"");}cx.notify();})).into_any_element()
+                    };
+                    let title=display_untrusted(&row.name,220);
+                    let add_scope=this.reference_collection_add_scope(Some(id.clone()));
+                    let weak=cx.weak_entity();
+                    Some(div().h(px(ds::TREE_ROW_HEIGHT)).w_full().child(ds::tree_row_shell(active).id(("reference-folder-context",i))
+                        .child(guides(row.depth,width).id(("reference-folder-indent",i))
+                            .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.choose_reference_folder(stamp,indent.clone(),window,cx){this.report(Err(e),"");}cx.notify();})))
+                        .child(caret)
+                        // The row owns a native context menu. An independent
+                        // delayed title tooltip can cover that menu on hover;
+                        // the actual row label remains accessible without it.
+                        .child(ds::tree_row_body(("reference-folder-select",i))
+                            .child(ds::icon("literature-collection",ds::MUTED,15.))
+                            .child(div().flex_1().min_w_0().truncate().child(title))
+                            .child(div().flex_shrink_0().text_xs().text_color(rgb(ds::MUTED)).child(row.count.to_string()))
+                            .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.choose_reference_folder(stamp,id.clone(),window,cx){this.report(Err(e),"");}cx.notify();})))
+                        .context_menu(move|menu,_,_|{
+                            let weak=weak.clone();let scope=add_scope.clone();
+                            menu.item(PopupMenuItem::new(crate::i18n::text("library.collection.add")).on_click(move|_,window,cx|{
+                                let _=weak.update(cx,|this,cx|{
+                                    let r=scope.clone().context(crate::i18n::text("library.collection.add-stale"))
+                                        .and_then(|scope|this.open_scoped_collection_add(scope,window,cx));
+                                    if let Err(e)=r{this.report(Err(e),"");}cx.notify();
+                                });
+                            }))
+                        })))
                 },
                 Row::Leaf{collection,unit,depth}=>{
-                    let active=this.stable_org.active_collection.as_ref()==Some(&collection)&&this.selected.as_ref()==Some(&unit.id);
                     let title=display_untrusted(&unit.title,220);
-                    Some(div().h(px(30.)).min_w_0().flex().items_center().pl(px((depth.min(9)*10+24)as f32))
-                        .child(div().id(("reference-unit",i)).tab_index(0).h(px(28.)).flex_1().min_w_0().rounded_md().px_1().gap_2().flex().items_center().cursor_pointer().bg(rgb(if active{ds::SELECTED}else{ds::SIDEBAR})).hover(|s|s.bg(rgb(ds::HOVER)))
+                    Some(ds::tree_row_shell(active)
+                        .child(div().id(("reference-unit",i)).tab_index(0).h_full().flex_1().min_w_0()
+                            .flex().items_center().cursor_pointer().text_sm()
+                            .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
                             .tooltip({let tip=title.clone();move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)})
-                            .child(ds::icon("document",ds::MUTED,15.))
-                            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_sm().child(title))
+                            .child(guides(depth,width))
+                            .child(div().w(px(ds::TREE_CARET_WIDTH)).h_full().flex_shrink_0())
+                            .child(div().flex_1().min_w_0().flex().items_center().gap_1().pr_1()
+                                .child(ds::icon("document",ds::MUTED,15.))
+                                .child(div().flex_1().min_w_0().truncate().child(title)))
                             .on_click(cx.listener(move|this,event:&gpui::ClickEvent,window,cx|{
                                 if event.click_count()>1&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
                                 if let Err(e)=this.choose_reference_leaf(stamp,collection.clone(),unit.clone(),window,cx){this.report(Err(e),"");}cx.notify();
                             }))))
                 },
-                Row::More{collection,depth,append}=>Some(div().h(px(30.)).min_w_0().flex().items_center().pl(px((depth.min(9)*10+24)as f32))
-                    .child(ds::action(("reference-page",i),"more",crate::i18n::action(if append{"desktop-load-more"}else{"library-reference-load"}),true).justify_start()
+                Row::More{collection,depth,append}=>Some(ds::tree_row_shell(false)
+                    .child(div().id(("reference-page",i)).tab_index(0).h_full().flex_1().min_w_0().flex().items_center()
+                        .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+                        .tooltip({let tip=crate::i18n::action(if append{"desktop-load-more"}else{"library-reference-load"}).full;move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)})
+                        .child(guides(depth,width))
+                        .child(div().w(px(ds::TREE_CARET_WIDTH)).h_full().flex_shrink_0())
+                        .child(div().flex_1().min_w_0().flex().items_center().gap_1().pr_1().text_sm()
+                            .child(ds::icon("more",ds::MUTED,15.))
+                            .child(div().flex_1().min_w_0().truncate().child(crate::i18n::action(if append{"desktop-load-more"}else{"library-reference-load"}).label)))
                         .on_click(cx.listener(move|this,_,_,cx|{let r=this.reference_tree_scope(stamp,&collection).and_then(|_|this.load_reference_page(&collection,append));if let Err(e)=r{this.report(Err(e),"");}cx.notify();}))))
             }
         }).collect::<Vec<_>>()
-    })).h(px((n.min(14)*30)as f32)))
+    })).h(px(n.min(14)as f32*ds::TREE_ROW_HEIGHT)))
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn tree_guides_align_with_ancestor_caret_and_preserve_label_width(){
+        for width in [128.,200.,340.]{
+            let effective=shown_depth(usize::MAX,width);
+            assert!(effective as f32*GUIDE_STEP+84.<=width);
+            assert_eq!(shown_depth(1,width),1);
+            assert_eq!(guide_center(0),crate::design_system::TREE_CARET_WIDTH/2.);
+            for level in 0..effective{
+                assert_eq!(guide_center(level),level as f32*GUIDE_STEP+guide_center(0));
+                assert!(guide_center(level)+GUIDE_WIDTH/2.<(level+1)as f32*GUIDE_STEP);
+            }
+            assert_eq!(shown_depth(usize::MAX,width),shown_depth(usize::MAX-1,width));
+        }
+        assert_eq!(shown_depth(3,200.),3);
+        assert_eq!(shown_depth(3,128.),2);
+        assert_eq!(shown_depth(3,0.),0);
+    }
+    #[test]
+    fn one_selected_reference_or_collection_even_with_shared_unit(){
+        let unit=ItemSummary{id:"one".into(),title:"Same literature".into(),revision:1};
+        let rows=vec![
+            Row::Folder{row:TreeRow{id:"a".into(),name:"A".into(),depth:1,has_children:true,count:1},open:true},
+            Row::Leaf{collection:"a".into(),unit:unit.clone(),depth:2},
+            Row::Folder{row:TreeRow{id:"b".into(),name:"B".into(),depth:1,has_children:true,count:1},open:true},
+            Row::Leaf{collection:"b".into(),unit,depth:2},
+        ];
+        let chosen=("a".into(),"one".into());
+        assert_eq!(selected_row(&rows,Some("a"),Some(&chosen),Some("one")),Some(1));
+        assert_eq!(selected_row(&rows,Some("b"),Some(&chosen),Some("one")),Some(2));
+        assert_eq!(selected_row(&rows,Some("a"),None,Some("one")),Some(0));
+        assert_eq!(selected_row(&rows,Some("a"),Some(&chosen),Some("other")),Some(0));
+        assert_eq!(selected_row(&rows[..1],Some("a"),Some(&chosen),Some("one")),Some(0));
+        assert_eq!(selected_row(&rows,None,Some(&chosen),Some("one")),None);
+    }
     #[test]
     #[ignore="actual library fixture on canonical isolated ext4 temporary root"]
     fn actual_library_reference_tree_nested_memberships_single_unit_and_stale_leaf()->Result<()>{
