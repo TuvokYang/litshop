@@ -38,6 +38,8 @@ mod reader_assistant_selection;
 mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
+mod reader_cascade_menu;
+mod submenu_aim;
 mod reader_comparison;
 mod reader_comparison_ui;
 mod reader_research_link;
@@ -341,6 +343,7 @@ struct Workbench {
     reader_assistant: reader_assistant_ui::ReaderAssistantUi,
     library_results:Option<research_results_ui::EmbeddedResults>,
     tabs: reader_tabs::Tabs,
+    reader_cascade_menu:Option<gpui::Entity<reader_cascade_menu::CascadeMenu>>,
     comparison: reader_comparison::ComparisonViews,
     publication: Option<publication_ui::Publication>,
     publication_viewport: publication_ui::PublicationViewport,
@@ -568,6 +571,7 @@ impl Workbench {
             reader_assistant: Default::default(),
             library_results:None,
             tabs: reader_tabs::Tabs::default(),
+            reader_cascade_menu:None,
             comparison: reader_comparison::ComparisonViews::default(),
             publication: None,
             publication_viewport: publication_ui::PublicationViewport::default(),
@@ -2538,13 +2542,15 @@ impl Workbench {
                 .child(nav)
                 .child(div().relative().flex_1().min_w_0().min_h_0().h_full().child(body)
                     .children(self.notification_history(cx))))
-            .child(self.notification_footer(cx));
+            .child(self.notification_footer(cx))
+            .children(self.reader_cascade_menu_view(cx));
         crate::owned_dialog::guard_content(shell,window,cx)
     }
 }
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retire_reader_cascade_menu(window,cx);
         agent_ui::register_settings_workbench(window,&self.root,cx);
         if let Some(path) = self.profiles.superseded_target() {
             let message = crate::i18n::format_text(
