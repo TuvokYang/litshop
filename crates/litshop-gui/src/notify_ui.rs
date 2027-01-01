@@ -41,6 +41,11 @@ impl Workbench {
                     self.root.file_name().and_then(|n| n.to_str()).unwrap_or(i18n::text("footer.library")),
                     self.visible_unit_count_label()))));
         }
+        // Keep the open-document total distinct from the existing library /
+        // search total. Actual tabs survive library/research mode switches.
+        content = content.child(div().id("footer-open-literature").flex_shrink_0()
+            .text_color(rgb(MUTED)).child(i18n::format_text("footer.open-literature",
+                &[("count", self.tabs.open_literature_count().to_string())])));
         content = content.child(div().flex_1().min_w_0())
             .children(self.background_import_button(cx)).children(self.operation_review_button(cx));
 

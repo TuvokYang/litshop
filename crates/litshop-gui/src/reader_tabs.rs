@@ -62,6 +62,12 @@ pub struct Tabs {
     pub pending_location: Option<Location>,
 }
 impl Tabs {
+    /// Count actual open literature, not attachment tabs, history or library rows.
+    pub(super) fn open_literature_count(&self) -> usize {
+        self.items.iter().map(|location| location.unit.as_str())
+            .collect::<std::collections::BTreeSet<_>>().len()
+    }
+
     fn record(&mut self, location: Location) {
         let key = location.key();
         if let Some(existing) = self.items.iter_mut().find(|v| v.key() == key) {
@@ -402,6 +408,42 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_literature_count_tracks_unique_units_and_closed_tabs() {
+        let mut tabs = Tabs::default();
+        let location = |unit: &str, attachment: &str, version: u64| Location {
+            unit: unit.into(), attachment: attachment.into(), version,
+            title: "document".into(), cursor: Cursor::Pdf {
+                delta: None, page: 1, zoom: 100, offset_milli: 0,
+            },
+        };
+        assert_eq!(tabs.open_literature_count(), 0);
+        tabs.record(location("unit-a", "attachment-1", 1));
+        assert_eq!(tabs.open_literature_count(), 1);
+        tabs.record(location("unit-a", "attachment-2", 1));
+        tabs.record(location("unit-a", "attachment-1", 2));
+        assert_eq!(tabs.items.len(), 3);
+        assert_eq!(tabs.open_literature_count(), 1);
+        tabs.record(location("unit-b", "attachment-1", 1));
+        assert_eq!(tabs.open_literature_count(), 2);
+        // Closing one of several tabs of a unit must not remove that unit.
+        let mut index = 0;
+        tabs.items.retain(|_| {
+            let keep = !CloseScope::This.includes(0, index);
+            index += 1;
+            keep
+        });
+        assert_eq!(tabs.open_literature_count(), 2);
+        // Closing the final tabs of unit-a drops the count; history and
+        // in-flight locations are intentionally not open registered tabs.
+        tabs.back.push(location("closed-unit", "old", 1));
+        tabs.pending_location = Some(location("pending-unit", "new", 1));
+        tabs.items.retain(|tab| tab.unit != "unit-a");
+        assert_eq!(tabs.open_literature_count(), 1);
+        tabs.items.clear();
+        assert_eq!(tabs.open_literature_count(), 0);
+    }
+
     #[test]
     fn tab_key_binds_immutable_version_and_delta() {
         let mut l = Location {
