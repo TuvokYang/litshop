@@ -572,6 +572,57 @@ fn rename_new(_: &Path,_:&Path)->Result<()>{bail!("atomic no-replace research pu
 mod tests{
     use super::*;
     #[test]
+    fn current_archive_excludes_outer_ptc_and_refuses_crafted_namespace()->Result<()>{
+        let t=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let libroot=t.path().join("library");let lib=Library::open(&libroot)?;
+        let project=StudyProject::create(&t.path().join("studies"),&libroot,"Outer PTC archive","")?;
+        let outer=project.root().join(".agents/tools");
+        let inner=project.workspace().join(".agents/tools");
+        for dir in [&outer,&inner]{fs::create_dir_all(dir.join("ptc_demo"))?;}
+        fs::write(outer.join("ptc_demo/main.py"),b"outer-only source")?;
+        fs::write(inner.join("ptc_demo/main.py"),b"legacy source")?;
+        let hidden=outer.join(".litshop-ptc-copy-ptc_demo");fs::create_dir(&hidden)?;fs::write(hidden.join("intent.json"),b"retained intent")?;
+        let stage=outer.join(format!(".litshop-ptc-stage-{}",Uuid::new_v4()));fs::create_dir(&stage)?;fs::write(stage.join("main.py"),b"retained staged source")?;
+        let history=t.path().join("source-history");private_dir(&history)?;
+        let archive=t.path().join("original.research");
+        let receipt=export_research_from_device(&lib,&project,&archive,&history,&||true,&mut |_|{})?;
+        let (manifest,verified)=inspect(&archive,None,&||true,&mut |_|{})?;
+        assert_eq!(receipt.sha256,verified.sha256);
+        assert!(manifest.items.contains_key("workspace/.agents/tools/ptc_demo/main.py"));
+        assert!(!manifest.items.keys().any(|n|n.starts_with(".agents/")||n.contains(".litshop-ptc-copy-")||n.contains(".litshop-ptc-stage-")));
+        let otherroot=t.path().join("other-library");let mut other=Library::open(&otherroot)?;
+        let otherhistory=t.path().join("other-history");private_dir(&otherhistory)?;
+        let target=t.path().join("restored");private_dir(&target)?;
+        let restored=restore_research_into_device(&mut other,&archive,&target,&receipt.sha256,&otherhistory,&||true,&mut |_|{})?;
+        assert_eq!(fs::read(restored.workspace().join(".agents/tools/ptc_demo/main.py"))?,b"legacy source");
+        assert!(!restored.root().join(".agents").exists());
+        // Real ZIP inventory with valid byte lengths and digests, but unsupported
+        // outer authored/journal/stage prefixes. Must fail before publication.
+        for path in [".agents/tools/ptc_demo/main.py",".agents/tools/.litshop-ptc-copy-ptc_demo/intent.json",".agents/tools/.litshop-ptc-stage-test/main.py"]{
+            let mut z=ZipArchive::new(File::open(&archive)?)?;
+            let mut m:Manifest=serde_json::from_reader(z.by_name(MANIFEST)?)?;
+            let bad=t.path().join(format!("bad-{}.research",Uuid::new_v4()));
+            let mut writer=ZipWriter::new(File::create_new(&bad)?);
+            for i in 0..z.len(){let mut file=z.by_index(i)?;let name=file.name().to_owned();if name==MANIFEST{continue}
+                writer.start_file(name,SimpleFileOptions::default())?;std::io::copy(&mut file,&mut writer)?;
+            }
+            let bytes=b"synthetic forbidden payload";m.items.insert(path.to_owned(),Item{bytes:bytes.len() as u64,sha256:format!("{:x}",Sha256::digest(bytes))});
+            writer.start_file(path,SimpleFileOptions::default())?;writer.write_all(bytes)?;
+            writer.start_file(MANIFEST,SimpleFileOptions::default())?;serde_json::to_writer(&mut writer,&m)?;writer.finish()?.sync_all()?;
+            let err=review_research(&bad).err().expect("outer namespace must be refused");
+            assert!(err.to_string().contains("unknown archive entry"),"{err}");
+            let newtarget=t.path().join(format!("rejected-{}",Uuid::new_v4()));private_dir(&newtarget)?;
+            let sha=format!("{:x}",Sha256::digest(fs::read(&bad)?));
+            assert!(restore_research_into_device(&mut other,&bad,&newtarget,&sha,&otherhistory,&||true,&mut |_|{}).is_err());
+            assert!(!newtarget.join(&m.project_id).exists());
+        }
+        assert!(valid_payload("workspace/.agents/tools/.litshop-ptc-copy-ptc_demo/intent.json").is_err());
+        assert!(valid_payload("workspace/.agents/tools/.litshop-ptc-stage-test/main.py").is_err());
+        assert_eq!(fs::read(outer.join("ptc_demo/main.py"))?,b"outer-only source");
+        assert_eq!(fs::read(hidden.join("intent.json"))?,b"retained intent");
+        assert_eq!(fs::read(stage.join("main.py"))?,b"retained staged source");Ok(())
+    }
+    #[test]
     fn refuse_incomplete_archive_before_touching_manual_or_graph_history()->Result<()>{
         let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
         let library_root=temp.path().join("library");let library=Library::open(&library_root)?;
