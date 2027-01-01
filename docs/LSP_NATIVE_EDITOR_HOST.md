@@ -41,6 +41,20 @@ Actual `actual_editor_worker_channel_coalesces_edits_and_refuses_stale_owner_del
 
 **Still pending:** the Core ordinary-text admission regression and native GPUI language-choice/presentation test source are included but were **not compiled or executed in this acceptance**. Native `cargo check`, actual C/C++ header menu interaction, Fortran/HDL file picker, native paint/interaction, and Windows/macOS physical runtime remain unverified. The locked core application build is distinct from the small LSP crate test; do not report the 23 LSP passes as evidence for those layers.
 
+## Controlled bounded owner-driver experiment (verified, not a production backend)
+
+Exact test-only source commit `8ac2b02fd2ffa9670ee1949aefe2e7df58c31e3a`, tree `001fe52f8528011d1536f9e25d6a3ff13a2efd2c`. It adds only `tests/owned_stdio_driver.rs` and the embedded controlled Python peer. Linux-only, one owner-reviewed fixture process, no descendants or actual installed language server. No production process factory, launch mode, GUI route or custom server command is enabled.
+
+The experiment runs the existing strict `read_frame` on an independent bounded pump; only a complete accepted raw packet enters a capacity-three queue. The owner uses the same `LspService`/`EditorWorker` and strict parser, independently drains editor commands, and distinguishes full-frame events from quiet polling, EOF, malformed framing or expiry. Fixture stdin uses a bounded nonblocking pipe write; the actual fixture child must be reaped and its reader joined before reporting retirement. Graceful successful exit and forced retirement are separately observed. The product still needs real owner authority/process-tree isolation, cross-platform I/O, and a durable native retirement/reattachment gate; this fixture does not establish production queue-overflow/write-stall or descendant containment coverage.
+
+Actual locked/offline, single-job independent LSP run (same debug/incremental flags as above):
+
+```sh
+cargo test --locked --offline -j1 -p litshop-lsp --test owned_stdio_driver -- --include-ignored --test-threads=1
+```
+
+**3/3 passed**: actual quiet peer receives only the latest coalesced edit and emits the exact diagnostic, with real C++ `.h` owner binding (wrong C rejected) and clean shutdown; actual partial header and body close at the bounded fixture deadline with real forced reap/reader join and no invented diagnostics; actual partial initialize expires without exposing a native port and the process/reader are reaped. A subsequent **complete 26/26** LSP test run on the same exact tree (`--include-ignored`, one test thread) passed all original 23 tests and all three new tests. Core/GPUI/Windows/macOS remain unverified as above.
+
 ## Syntax grammar audit (exact existing lock/cache)
 
 Current gpui-component=0.5.1 has optional `tree-sitter-languages` selecting 28 grammar dependencies. This checkout's Cargo.lock/cache contain only tree-sitter 0.25.10, tree-sitter-json 0.24.8 and tree-sitter-language 0.1.9. Therefore don't activate the feature blindly, pretend another language is JSON, or fetch dependencies from editor actions. Its bundled feature covers Python, C, C++, JavaScript, TypeScript, TSX, etc., but **not** Fortran, VHDL, Verilog, SystemVerilog. Those remain plain/no grammar until separately reviewed and actually registered.
