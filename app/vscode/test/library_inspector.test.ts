@@ -66,10 +66,13 @@ test('detail-only bridge accepts exact existing/missing single-field review once
   const d=make(),s=librarySnapshot(d,4,'en-US',true,true);
   assert(b.publish(s));assert(!messages.length);assert(b.receive({type:'library.ready',version:1}));
   const command={kind:'review_field',itemId:id,expectedRevision:d.summary!.revision.toString(),expectedManifestSha256:sha,field:'doi',action:'add'};
-  const good={version:1,type:'library.intent',expectedViewRevision:4,requestId:'req1',command};
+  const good={version:1,type:'library.intent',expectedViewRevision:4,requestId:'library-1',command};
   for(const invalid of [{...good,expectedViewRevision:3},{...good,command:{...command,itemId:'00000000-0000-0000-0000-000000000002'}},{...good,command:{...command,expectedRevision:'1'}},{...good,command:{...command,expectedManifestSha256:'b'.repeat(64)}},{...good,command:{...command,action:'edit'}},{...good,command:{...command,field:'unknown'}},{...good,command:{kind:'search',query:'paper'}},{...good,command:{kind:'select_item',itemId:id,expectedRevision:'1'}},{...good,command:{kind:'commit',itemId:id}},{...good,command:{...command,extra:'unsafe'}}])assert(!b.receive(invalid));
   assert(b.receive(good));assert.equal(selected.length,1);assert(!b.receive(good));
-  assert(b.publish(librarySnapshot(d,5,'en-US',false,false)));assert(!b.receive({...good,expectedViewRevision:5,requestId:'req2'}));
+ assert(!b.receive({...good,requestId:'library-900',expectedViewRevision:3}));
+ for(let i=2;i<=300;i++)assert(b.receive({...good,requestId:'library-'+i}));
+ assert.equal(selected.length,300);assert( b.publish(s));assert(!b.receive(good));assert(!b.receive({...good,requestId:'library-000301'}));assert(!b.receive({...good,requestId:'library-9007199254740992'}));
+  assert(b.publish(librarySnapshot(d,5,'en-US',false,false)));assert(!b.receive({...good,expectedViewRevision:5,requestId:'library-301'}));
   b.clear();assert.equal(messages.at(-1)?.type,'library.clear');assert(!b.receive(good));
 });
 
