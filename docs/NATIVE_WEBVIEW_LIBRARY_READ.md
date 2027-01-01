@@ -346,3 +346,18 @@ follow-up tests require coordinated actual RPC execution; physical native
 list display and task navigation are separately integrated/tested by the
 host and canonical renderer owners. No production send or write route is
 added.
+
+Actual ordinary pagination and handoff refresh acceptance: exact feature
+source `0a7ac247d281a4f6ef6574b17559f23eafc96d06` matched all three
+changed Rust files in normal integrated root
+`41a5d419a49be6a88a029b0a3e01e58bfa8f6a2e` / tree
+`e12d3c8c1b00552b06e53dabee270c81b6ef0402`. Locked RPC compile took
+39.28s, full RPC unit suite **42 passed, 0 failed, 3 ignored** in
+19.78s, including both actual 66+66 ordinary index pagination and
+one-use/expiry tests. Separately executed two previously ignored actual
+retained controlled ACP fixtures with the same binary: five-role DAG
+**1/1** (0.46s), real graph signal and both source/target handoffs
+**1/1** (0.38s), including same-actor refresh, wrong-participant denial,
+prior receipt retirement and unchanged archive/journal hashes. These
+verify the native read-side continued lists and exact participant receipt
+contract, not physical GUI pagination, navigation or live send.
