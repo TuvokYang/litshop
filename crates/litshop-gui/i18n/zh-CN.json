@@ -7175,6 +7175,9 @@
     "compact": "配置",
     "full": "Agent 配置"
   },
+  "agent.live.context-tier": {"compact":"窗口","full":"上下文档位"},
+  "agent.live.output-tier": {"compact":"输出","full":"最大输出档位"},
+  "agent.live.input-capabilities": {"compact":"能力","full":"可用输入"},
   "agent.live.context-window-choice": {"compact":"窗口","full":"上下文窗口"},
   "agent.live.max-output-choice": {"compact":"输出","full":"最大输出"},
   "agent.live.context": {
@@ -7425,7 +7428,7 @@
   },
   "agent.disconnect": {
     "compact": "断开",
-    "full": "断开当前 Agent"
+    "full": "断开连接"
   },
   "agent.limit": {
     "compact": "上限",
