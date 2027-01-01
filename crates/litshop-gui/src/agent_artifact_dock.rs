@@ -106,7 +106,6 @@ struct PopoutBinding{
     token:Arc<()>,
     window:Option<gpui::AnyWindowHandle>,
     lease:Option<Weak<litshop_research::ResearchSessionLease>>,
-    graph:Option<(PathBuf,String,u64)>,
     requires_host:bool,
 }
 fn same_popout_lease(prior:Option<&Weak<litshop_research::ResearchSessionLease>>,current:Option<&Arc<litshop_research::ResearchSessionLease>>)->bool{
@@ -116,18 +115,11 @@ fn same_popout_lease(prior:Option<&Weak<litshop_research::ResearchSessionLease>>
         _=>false,
     }
 }
-fn same_popout_graph(prior:Option<&(PathBuf,String,u64)>,current:Option<&(PathBuf,String,u64)>)->bool{
-    // Closing this graph tab is allowed; a different/opened graph is a new
-    // scope, requiring the owner to open the dock again explicitly.
-    current.is_none()||prior==current
-}
 #[derive(Default)]
 pub(super) struct ArtifactDock {
     tabs:Vec<ArtifactTab>,
     selected:Option<usize>,
     hovered:Option<usize>,
-    graph_selected:bool,
-    graph_hovered:bool,
     width:Option<f32>,
     pending:Option<mpsc::Receiver<Result<PreparedArtifact>>>,
     error:Option<&'static str>,
@@ -139,7 +131,7 @@ impl ArtifactDock{
     }
     fn release_popout(&mut self,token:&Arc<()>)->bool{
         if !self.popout.as_ref().is_some_and(|p|Arc::ptr_eq(&p.token,token)){return false;}
-        self.popout=None;self.hovered=None;self.graph_hovered=false;true
+        self.popout=None;self.hovered=None;true
     }
     fn clear(&mut self){self.tabs.clear();self.selected=None;self.hovered=None;self.pending=None;self.error=None;}
     fn close(&mut self,index:usize){
@@ -180,7 +172,6 @@ impl ArtifactDock{
     }
     fn open(&mut self,lease:Arc<litshop_research::ResearchSessionLease>,receipt:WorkspaceArtifactReceipt){
         self.error=None;
-        self.graph_selected=false;
         if self.pending.is_some(){return;}
         let(tx,rx)=mpsc::sync_channel(1);
         self.pending=Some(rx);
@@ -270,21 +261,16 @@ impl AgentWindow{
         let side=if self.sidebar_collapsed{0.}else{228.};
         fit_dock_max(viewport,self.embedded,side)
     }
-    /// Shared right dock: exactly one pane regardless of file/graph count.
+    /// Verified files only; the research board is a separate center route.
     pub(super) fn research_dock_width(&self,viewport:f32)->Option<f32>{
         if self.floating||self.config_open||self.project_navigation_blocked(){return None;}
         let c=self.conversations.get(&self.active)?;
         if c.artifacts.popout.is_some(){return None;}
         let artifact_live=c.research_lease.as_ref().is_some_and(|l|l.is_live());
-        let desired=if self.research_graph_binding().is_some(){Some(c.artifacts.width.unwrap_or(DEFAULT_WIDTH))}
-            else if artifact_live{c.artifacts.dock_width()}else{None}?;
+        let desired=if artifact_live{c.artifacts.dock_width()}else{None}?;
         // Geometry alone hides the dock, preserving tabs/selection/desired
         // width for automatic restoration when the viewport widens again.
         Some(desired.clamp(MIN_WIDTH,self.research_dock_max(viewport)?))
-    }
-    pub(super) fn select_research_graph_tab(&mut self){
-        self.chat_filing.cancel_open();
-        if let Some(c)=self.conversations.get_mut(&self.active){c.artifacts.graph_selected=true;c.artifacts.graph_hovered=false;}
     }
     pub(super) fn render_artifact_dock(&self,viewport:f32,cx:&mut Context<Self>)->Option<Div>{
         let c=self.conversations.get(&self.active)?;
@@ -306,9 +292,7 @@ impl AgentWindow{
         let Some(binding)=c.artifacts.popout.as_ref().filter(|p|Arc::ptr_eq(&p.token,token))else{return false};
         if binding.requires_host&&self.research_control.is_none(){return false;}
         if !same_popout_lease(binding.lease.as_ref(),c.research_lease.as_ref().filter(|l|l.is_live())){return false;}
-        let graph=self.research_graph_binding();
-        if !same_popout_graph(binding.graph.as_ref(),graph.as_ref()){return false;}
-        graph.is_some()||c.research_lease.as_ref().is_some_and(|l|l.is_live()&&!c.artifacts.tabs.is_empty())
+        c.research_lease.as_ref().is_some_and(|l|l.is_live()&&!c.artifacts.tabs.is_empty())
     }
     /// Reject queued callbacks from the old surface after a view transfer,
     /// context switch, or reopen. A stale tab cannot mutate the new view.
@@ -328,15 +312,15 @@ impl AgentWindow{
     }
     fn open_research_popout(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(!self.floating&&!self.config_open&&!self.project_navigation_blocked(),"Research preview is unavailable during review");
-        let id=self.active.clone();let graph=self.research_graph_binding();
+        let id=self.active.clone();
         let c=self.conversations.get_mut(&id).context("Research preview conversation is unavailable")?;
         if let Some(binding)=&c.artifacts.popout{
             if let Some(handle)=binding.window{let _=handle.update(cx,|_,window,_|window.activate_window());}
             return Ok(());
         }
-        anyhow::ensure!(graph.is_some()||c.research_lease.as_ref().is_some_and(|l|l.is_live()&&!c.artifacts.tabs.is_empty()),"There is no verified research preview to detach");
+        anyhow::ensure!(c.research_lease.as_ref().is_some_and(|l|l.is_live()&&!c.artifacts.tabs.is_empty()),"There is no verified research preview to detach");
         let token=Arc::new(());
-        c.artifacts.popout=Some(PopoutBinding{token:token.clone(),window:None,lease:c.research_lease.as_ref().filter(|l|l.is_live()).map(Arc::downgrade),graph,requires_host:self.research_control.is_some()});
+        c.artifacts.popout=Some(PopoutBinding{token:token.clone(),window:None,lease:c.research_lease.as_ref().filter(|l|l.is_live()).map(Arc::downgrade),requires_host:self.research_control.is_some()});
         // Opening a GPUI window paints once synchronously. Defer until this
         // owner entity is free; the newly created view can render actual
         // content on its first paint, not an unrelated empty Agent window.
@@ -360,28 +344,13 @@ impl AgentWindow{
     }
     fn render_dock_body(&self,c:&Conversation,width:f32,floating:bool,cx:&mut Context<Self>)->Div{
         let artifact_live=c.research_lease.as_ref().is_some_and(|l|l.is_live());
-        let graph_binding=self.research_graph_binding();let graph=graph_binding.is_some();
         let dock=&c.artifacts;
         let view_token=if floating{dock.popout.as_ref().map(|p|p.token.clone())}else{None};
-        let graph_active=graph&&(dock.graph_selected||!artifact_live||dock.selected.is_none()&&dock.pending.is_none()&&dock.error.is_none());
         let mut body=div().flex_1().min_w_0().h_full().min_h_0().flex().flex_col().bg(rgb(EDITOR_BG));
         let mut strip=div().flex().h(px(24.)).flex_shrink_0().bg(rgb(TAB_BG)).border_b_1().border_color(rgb(LINE));
-        let graph_title=self.research_graph_title().unwrap_or_else(||tr("Research graph","研究图").into());
-        let graph_id=c.id.clone();let graph_hover_id=c.id.clone();let graph_close_id=c.id.clone();
-        let graph_select_scope=graph_binding.clone();let graph_close_scope=graph_binding.clone();
-        let graph_hover_token=view_token.clone();let graph_select_token=view_token.clone();let graph_close_token=view_token.clone();
-        let graph_tab=graph.then(||div().id("research-graph-tab").flex().items_center().h_full().w(px(126.)).flex_shrink_0().px_1().gap_1()
-            .bg(rgb(if graph_active{EDITOR_BG}else{TAB_BG})).border_r_1().border_color(rgb(LINE))
-            .on_hover(cx.listener(move|this,inside:&bool,_,cx|{if this.dock_view_current(&graph_hover_id,graph_hover_token.as_ref()){if let Some(c)=this.conversations.get_mut(&graph_hover_id){c.artifacts.graph_hovered=*inside;cx.notify();}}}))
-            .child(div().id("research-graph-tab-select").flex_1().min_w_0().flex().items_center().gap_1().text_xs().cursor_pointer()
-                .child(ds::icon("grid",ds::ACCENT,13.)).child(div().truncate().child(tr("Graph","研究图")))
-                .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(graph_title.clone()).build(window,cx))
-                .on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&graph_id,graph_select_token.as_ref())&&this.research_graph_binding()==graph_select_scope{this.select_research_graph_tab();cx.notify();}})))
-            .child(div().w(px(24.)).children((graph_active||dock.graph_hovered).then(||mini("research-graph-tab-close","close",tr("Close tab","关闭标签"),false).on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&graph_close_id,graph_close_token.as_ref())&&this.research_graph_binding()==graph_close_scope{this.close_research_graph();cx.notify();}}))))));
         strip=strip.child(div().id("artifact-tabs").flex_1().min_w_0().overflow_x_scroll().flex().items_center()
-            .children(graph_tab)
             .children(dock.tabs.iter().enumerate().filter(|_|artifact_live).map(|(i,tab)|{
-                let active=!graph_active&&dock.selected==Some(i);let show_close=active||dock.hovered==Some(i);
+                let active=dock.selected==Some(i);let show_close=active||dock.hovered==Some(i);
                 let snapshot=&tab.artifact.snapshot;let path=tab.tooltip();let id=c.id.clone();let hover_id=id.clone();let close_id=id.clone();
                 let hover_token=view_token.clone();let select_token=view_token.clone();let close_token=view_token.clone();
                 let receipt=snapshot.receipt().receipt_id.clone();let close_receipt=receipt.clone();
@@ -395,18 +364,16 @@ impl AgentWindow{
                         .children(tab.superseded.as_ref().map(|_|div().text_color(rgb(0xB45309)).child(tr("Old","旧版"))))
                         .children(tab.superseded.is_none().then(||snapshot.change_mark()).flatten().map(|mark|div().text_color(rgb(0x177245)).child(mark)))
                         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(path.clone()).build(window,cx))
-                        .on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&id,select_token.as_ref()){if let Some(c)=this.conversations.get_mut(&id){if c.artifacts.tabs.get(i).is_some_and(|t|t.artifact.snapshot.receipt().receipt_id==receipt){c.artifacts.selected=Some(i);c.artifacts.graph_selected=false;}}cx.notify();}})))
+                        .on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&id,select_token.as_ref()){if let Some(c)=this.conversations.get_mut(&id){if c.artifacts.tabs.get(i).is_some_and(|t|t.artifact.snapshot.receipt().receipt_id==receipt){c.artifacts.selected=Some(i);}}cx.notify();}})))
                     .child(div().w(px(24.)).children(show_close.then(||mini(("artifact-tab-close",i),"close",tr("Close tab","关闭标签"),false)
                         .on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&close_id,close_token.as_ref()){if let Some(c)=this.conversations.get_mut(&close_id){if c.artifacts.tabs.get(i).is_some_and(|t|t.artifact.snapshot.receipt().receipt_id==close_receipt){c.artifacts.close(i);}}cx.notify();}})))))
             })));
-        if !floating&&(graph||artifact_live&&!dock.tabs.is_empty()){
+        if !floating&&artifact_live&&!dock.tabs.is_empty(){
             let popout_id=c.id.clone();
             strip=strip.child(mini("artifact-popout","popout",tr("Open in floating window","浮动展示"),false)
                 .tab_index(0).on_click(cx.listener(move|this,_,window,cx|{if this.dock_view_current(&popout_id,None){let result=this.open_research_popout(window,cx);this.report(result,cx);}})));
         }
-        if graph_active{
-            body=body.child(strip).children(self.render_research_graph_body(cx));
-        }else if let Some(i)=dock.selected.filter(|i|artifact_live&&*i<dock.tabs.len()){
+        if let Some(i)=dock.selected.filter(|i|artifact_live&&*i<dock.tabs.len()){
             let tab=&dock.tabs[i];let mode=tab.mode;
             for (view,icon,label,available) in [(ViewMode::Source,"code-file",tr("Source","源码"),true),(ViewMode::Preview,"region",tr("Preview","预览"),tab.artifact.preview.is_some()||tab.artifact.html.is_some()||tab.artifact.blocker.is_some_and(|b|b!=PreviewBlocker::UnsupportedType)),(ViewMode::Diff,"diff",tr("Diff","差异"),tab.artifact.snapshot.previous_bytes().is_some())]{
                 if !available{continue;}
@@ -472,8 +439,8 @@ impl AgentWindow{
             }
             body=body.child(content);
         }else{body=body.child(strip);}
-        if artifact_live&&!graph_active&&dock.pending.is_some(){body=body.child(div().p_2().text_xs().text_color(rgb(ds::MUTED)).child(tr("Opening verified artifact…","正在打开已验证文件…")));}
-        if let Some(error)=dock.error.filter(|_|artifact_live&&!graph_active){
+        if artifact_live&&dock.pending.is_some(){body=body.child(div().p_2().text_xs().text_color(rgb(ds::MUTED)).child(tr("Opening verified artifact…","正在打开已验证文件…")));}
+        if let Some(error)=dock.error.filter(|_|artifact_live){
             let id=c.id.clone();let error_token=view_token.clone();
             body=body.child(div().p_2().flex().items_center().gap_2().text_xs().child(error)
                 .child(mini("artifact-error-close","close",tr("Dismiss","关闭"),false).on_click(cx.listener(move|this,_,_,cx|{
@@ -592,23 +559,15 @@ mod tests{
     }
 
     #[test]
-    fn popout_identity_rejects_changed_graph_and_stale_close(){
-        let graph:(PathBuf,String,u64)=(PathBuf::from("library"),"project".into(),1);
-        let changed=(graph.0.clone(),graph.1.clone(),2);
-        assert!(same_popout_graph(Some(&graph),Some(&graph)));
-        assert!(!same_popout_graph(Some(&graph),Some(&changed)));
-        assert!(same_popout_graph(Some(&graph),None));
-        assert!(!same_popout_graph(None,Some(&graph)));
+    fn popout_identity_rejects_stale_close(){
         let mut dock=ArtifactDock::default();
         dock.width=Some(512.);
-        dock.graph_selected=true;
         let token=Arc::new(());
         let stale=Arc::new(());
-        dock.popout=Some(PopoutBinding{token:token.clone(),window:None,lease:None,graph:Some(graph),requires_host:false});
+        dock.popout=Some(PopoutBinding{token:token.clone(),window:None,lease:None,requires_host:false});
         assert!(!dock.release_popout(&stale));
         assert!(dock.release_popout(&token));
         assert!(dock.popout.is_none());
-        assert!(dock.graph_selected);
         assert_eq!(dock.width,Some(512.));
         assert!(!dock.release_popout(&token));
     }
@@ -656,13 +615,13 @@ mod tests{
         assert!(!format!("{doc:?}").contains("not executed"),"script text must not execute or appear in static projection");
         let js=prepare("demo.js","missing","throw Error('not executed')")?;
         assert_eq!(js.blocker,Some(PreviewBlocker::InteractiveDriverUnavailable));assert!(js.html.is_none());
-        dock.graph_selected=true;dock.insert(html);assert_eq!(dock.tabs.len(),2);assert!(dock.graph_selected);
+        dock.insert(html);assert_eq!(dock.tabs.len(),2);
         dock.tabs[1].mode=ViewMode::Preview;
         let prior=Arc::downgrade(&lease);
         assert!(same_popout_lease(Some(&prior),Some(&lease)));
         assert!(!same_popout_lease(Some(&prior),None));
         let token=Arc::new(());
-        dock.popout=Some(PopoutBinding{token:token.clone(),window:None,lease:Some(prior.clone()),graph:None,requires_host:false});
+        dock.popout=Some(PopoutBinding{token:token.clone(),window:None,lease:Some(prior.clone()),requires_host:false});
         assert!(dock.release_popout(&token));
         assert_eq!(dock.tabs.len(),2);
         assert_eq!(dock.selected,Some(1));
