@@ -238,9 +238,10 @@ pub fn dialog_button(id: impl Into<ElementId>, label: crate::i18n::ActionText) -
 /// An icon-only field companion matches a GPUI Medium Input's 32px height.
 /// It intentionally remains distinct from unbordered 28px toolbar actions.
 pub fn dialog_field_icon(id: impl Into<ElementId>, name: &'static str, label: crate::i18n::ActionText) -> Stateful<Div> {
+    // action() already supplies the identical hover style. GPUI permits
+    // only one hover registration on a div.
     action(id,name,label,false).size(px(32.)).flex_shrink_0().px_0()
         .border_1().border_color(rgb(LINE)).bg(rgb(SURFACE))
-        .hover(|s|s.bg(rgb(HOVER)))
 }
 
 /// Compact conversation controls share the same embedded icon system as the
@@ -351,7 +352,15 @@ mod tests {
             assert!(seen.insert(*path));
             assert!(path.starts_with("lit/icons/") && path.ends_with(".svg"));
             let text=std::str::from_utf8(bytes).unwrap();
-            assert!(text.contains("viewBox=\"0 0 24 24\"") && !text.contains("<script") && !text.contains("href="));
+            // Only the confirmed original Quick Assistant avatar is 40x40.
+            // Bind the exception to the exact canonical WebView asset bytes;
+            // all other glyphs, including the shared chart, stay 24x24.
+            let expected_viewbox=if *path=="lit/icons/quick-assistant.svg"{
+                let canonical=include_bytes!("../../../ui/webview/static/icons/quick-assistant.svg");
+                assert_eq!(*bytes,&canonical[..],"{path}");
+                "viewBox=\"0 0 40 40\""
+            }else{"viewBox=\"0 0 24 24\""};
+            assert!(text.contains(expected_viewbox) && !text.contains("<script") && !text.contains("href="),"{path}");
         }
         assert!(ASSETS.len()>=58);
         let conversational = ["chat", "compose", "sidebar", "send", "stop",
