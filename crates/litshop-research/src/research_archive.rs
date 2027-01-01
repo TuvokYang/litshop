@@ -10,6 +10,7 @@ use litshop_core::Library;
 use litshop_plugins::execution_result_guard::ResultGuard;
 use crate::agent_chat_catalog::{ManualArchiveLease,export_manual_history,restore_manual_history,MAX_PORTABLE_MANUAL_BYTES};
 use crate::prompt_framework::{PromptGraphRegistry,MAX_PORTABLE_PROMPT_GRAPH_BYTES};
+use crate::study_ptc_compiler::portable_outer_tools::{self,MAX_SECTION as MAX_OUTER_TOOLS};
 use crate::{study_project::{StudyProject,StudySnapshot,LiteratureSnapshot},study_scheduler::StudyStore,study_workspace::{RelativePath,WorkspaceLease,WorkspaceRights,EntryKind,MAX_LIST_ENTRIES}};
 
 const MAX_ENTRIES:usize=50_000;
@@ -20,6 +21,7 @@ const SCHED:&str="schedule/study-scheduler.sqlite3";
 const HISTORY:&str="history.sqlite3";
 const MANUAL_HISTORY:&str="control/manual-history.sqlite3";
 const PROMPT_GRAPHS:&str="control/prompt-graphs.json";
+const OUTER_TOOLS:&str="control/outer-tools-v3.json";
 const HISTORY_PENDING:&str=".history-restore-pending.json";
 const RESTORE_WARNINGS:&str="archive-restore-warnings.json";
 const DEPENDENCY_LINK_REPORT:&str="archive-dependency-links.json";
@@ -78,7 +80,7 @@ fn valid_payload_read(name:&str)->Result<()>{
     valid_payload(name)
 }
 fn valid_payload(name:&str)->Result<()>{
-    if [STATE,SCHED,HISTORY,MANUAL_HISTORY,PROMPT_GRAPHS].contains(&name){return Ok(())}
+    if [STATE,SCHED,HISTORY,MANUAL_HISTORY,PROMPT_GRAPHS,OUTER_TOOLS].contains(&name){return Ok(())}
     if let Some(path)=name.strip_prefix("workspace/"){
         ensure!(allow_workspace(path),"invalid workspace archive path");return Ok(())
     }
@@ -193,6 +195,53 @@ fn review_from(m:&Manifest,sha:String)->ArchiveReview{
         linked_literature:m.items.keys().filter_map(|n|n.strip_prefix("literature/")?.strip_suffix(".lit").map(str::to_owned)).collect(),
         excluded:m.excluded.iter().filter(|p|!litshop_plugins::sensitive_locator::is_sensitive_locator(p)).cloned().collect(),limitations}
 }
+// Explicit native owner path only. Legacy callers remain V1/V2; no wire
+// method or implicit outer source capture accompanies a legacy export.
+enum OuterArchiveExport {
+    Legacy,
+    #[cfg(target_os="linux")]
+    Reviewed(portable_outer_tools::ApprovedOuterTools),
+}
+impl OuterArchiveExport{
+    fn section<'a>(&'a self,project:&StudyProject,snapshot:&StudySnapshot,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<Option<&'a[u8]>>{
+        match self{
+            Self::Legacy=>Ok(None),
+            #[cfg(target_os="linux")]
+            Self::Reviewed(approved)=>Ok(Some(approved.section_in_project_fence(project,snapshot,guard,current)?)),
+        }
+    }
+}
+/// New archive restore root, minted only by the original exact archive
+/// restore after the owner-approved whole archive digest and logical
+/// research identity have been validated. The members writer accepts this
+/// type, never an arbitrary user or renderer pathname.
+#[cfg(target_os="linux")]
+pub(crate) struct OuterRestoreStage<'a>{root:&'a Path,parent:&'a Path,library:&'a Path,snapshot:&'a StudySnapshot}
+#[cfg(target_os="linux")]
+impl OuterRestoreStage<'_>{
+    pub(crate) fn root(&self)->&Path{self.root}
+    pub(crate) fn parent(&self)->&Path{self.parent}
+    pub(crate) fn library(&self)->&Path{self.library}
+    pub(crate) fn project_id(&self)->&str{&self.snapshot.id}
+    pub(crate) fn generation(&self)->u64{self.snapshot.generation}
+}
+/// Consume the exact explicit outer owner review and use the same original
+/// private ZIP assembly/publication transaction. No automatic migration,
+/// activation or authorization follows from the portable bytes.
+#[cfg(target_os="linux")]
+pub(crate) fn export_research_reviewed_outer_tools(library:&Library,project:&StudyProject,destination:&Path,history_base:Option<&Path>,
+    prepared:portable_outer_tools::PreparedOuterTools,expected:&portable_outer_tools::PortableOuterToolsView,approved:bool,
+    result_guard:&ResultGuard,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
+    current(guard)?;
+    let outer=prepared.approve(approved,expected)?;
+    let base=history_base.map(plain_dir).transpose()?;
+    if let Some(base)=&base{
+        crate::study_project::validate_disjoint(base,library.root())?;
+        crate::study_project::validate_disjoint(base,project.root())?;
+        crate::study_project::validate_disjoint(base,project.workspace())?;
+    }
+    export_research_inner(library,project,destination,base.as_deref(),result_guard,guard,progress,OuterArchiveExport::Reviewed(outer))
+}
 pub fn export_research(library:&Library,project:&StudyProject,destination:&Path,guard:&dyn Fn()->bool)->Result<ArchiveReview>{
     export_research_with_progress(library,project,destination,guard,&mut |_|{})
 }
@@ -200,7 +249,7 @@ pub fn export_research_with_progress(library:&Library,project:&StudyProject,dest
     export_research_with_result_guard(library,project,destination,&ResultGuard::default(),guard,progress)
 }
 pub fn export_research_with_result_guard(library:&Library,project:&StudyProject,destination:&Path,result_guard:&ResultGuard,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
-    export_research_inner(library,project,destination,None,result_guard,guard,progress)
+    export_research_inner(library,project,destination,None,result_guard,guard,progress,OuterArchiveExport::Legacy)
 }
 /// The host chooses and retains the explicit history root. The default GUI
 /// wrapper continues to resolve its own device configuration locally.
@@ -209,9 +258,9 @@ pub fn export_research_from_device(library:&Library,project:&StudyProject,destin
     crate::study_project::validate_disjoint(&base,library.root())?;
     crate::study_project::validate_disjoint(&base,project.root())?;
     crate::study_project::validate_disjoint(&base,project.workspace())?;
-    export_research_inner(library,project,destination,Some(&base),&ResultGuard::default(),guard,progress)
+    export_research_inner(library,project,destination,Some(&base),&ResultGuard::default(),guard,progress,OuterArchiveExport::Legacy)
 }
-fn export_research_inner(library:&Library,project:&StudyProject,destination:&Path,history_base:Option<&Path>,result_guard:&ResultGuard,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
+fn export_research_inner(library:&Library,project:&StudyProject,destination:&Path,history_base:Option<&Path>,result_guard:&ResultGuard,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress),outer:OuterArchiveExport)->Result<ArchiveReview>{
     ensure!(destination.extension().is_some_and(|e|e=="research"),".research suffix required");
     let parent=plain_dir(destination.parent().context("missing destination")?)?;
     ensure!(![project.root(),project.workspace(),library.root()].iter().any(|p|parent.starts_with(p)),"destination inside source data");
@@ -241,6 +290,11 @@ fn export_research_inner(library:&Library,project:&StudyProject,destination:&Pat
             b.add(PROMPT_GRAPHS,&mut graphs.as_slice(),MAX_PORTABLE_PROMPT_GRAPH_BYTES as u64)?;
             b.manifest.version=2;
             b.manifest.limitations.push("拓扑提示词历史保留；恢复后需要重新绑定本机角色才能运行。".into());
+        }
+        if let Some(section)=outer.section(project,&snapshot,result_guard,guard)?{
+            b.add(OUTER_TOOLS,&mut &section[..],MAX_OUTER_TOOLS as u64)?;
+            b.manifest.version=3;
+            b.manifest.limitations.push("外层工具源文件按独立清单归档；恢复不启用插件、迁移旧工具或本机授权。".into());
         }
         b.walk(&lease,None,true)?;
         let mut ids=referenced_ids(&snapshot);
@@ -287,8 +341,13 @@ fn export_research_inner(library:&Library,project:&StudyProject,destination:&Pat
         b.zip.write_all(&manifest)?;b.zip.finish()?.sync_all()?;current(guard)?;
         let (_,review)=inspect(&tmp,None,guard,&mut |_|{})?;
         let sha=review.sha256;
+        if let Some(section)=outer.section(project,&snapshot,result_guard,guard)?{
+            let expected=m.items.get(OUTER_TOOLS).context("Outer tools archive inventory missing")?;
+            ensure!(expected.bytes==section.len() as u64&&expected.sha256==format!("{:x}",Sha256::digest(section)),"Outer archive source changed before publication");
+        }
+        current(guard)?;
         rename_new(&tmp,destination).context("destination already exists or atomic publication unavailable")?;
-        sync_dir(&parent)?;
+        sync_dir(&parent).context("Research archive destination was published; directory durability acknowledgement unavailable; inspect before retry")?;
         Ok(review_from(&m,sha))
     })
 }
@@ -324,8 +383,10 @@ fn inspect(source:&Path,stage:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut 
     };
     uuid(&m.project_id)?;
     let has_control=m.items.contains_key(MANUAL_HISTORY)||m.items.contains_key(PROMPT_GRAPHS);
-    ensure!(((m.version==1&&!has_control)||(m.version==2&&has_control))&&m.generation>0&&m.name.len()<=4096&&m.items.len()+m.directories.len()+m.dependency_links.len()<=MAX_ENTRIES,"unsupported research archive");
+    let has_outer=m.items.contains_key(OUTER_TOOLS);
+    ensure!(((m.version==1&&!has_control&&!has_outer)||(m.version==2&&has_control&&!has_outer)||(m.version==3&&has_outer))&&m.generation>0&&m.name.len()<=4096&&m.items.len()+m.directories.len()+m.dependency_links.len()<=MAX_ENTRIES,"unsupported research archive");
     ensure!(m.items.get(MANUAL_HISTORY).is_none_or(|x|x.bytes<=MAX_PORTABLE_MANUAL_BYTES) && m.items.get(PROMPT_GRAPHS).is_none_or(|x|x.bytes<=MAX_PORTABLE_PROMPT_GRAPH_BYTES as u64),"Control history exceeds portable bounds");
+    ensure!(m.items.get(OUTER_TOOLS).is_none_or(|x|x.bytes>0&&x.bytes<=MAX_OUTER_TOOLS as u64),"Outer tools section exceeds portable bounds");
     let (dirs,files)=portable_inventory(&m);
     litshop_sync::workspace_webdav::validate_dependency_links(&m.dependency_links,&dirs,&files)?;
     ensure!(m.results.len()+m.result_references.len()<=crate::study_project::MAX_REFERENCE_VERSIONS,"result inventory too large");
@@ -355,7 +416,18 @@ fn inspect(source:&Path,stage:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut 
         if name==MANIFEST{continue}
         valid_payload_read(&name)?;let expected=m.items.get(&name).context("undeclared archive member")?;
         ensure!(input.size()==expected.bytes,"archive file size mismatch");
-        let actual=if let Some(base)=stage.filter(|_|!legacy_tmp_payload(&name)){
+        let actual=if name==OUTER_TOOLS{
+            let mut bytes=Vec::new();let got=digest_copy(&mut input,&mut bytes,expected.bytes,guard)?;
+            ensure!(got.bytes==expected.bytes&&got.sha256==expected.sha256,"Outer tools section checksum mismatch");
+            portable_outer_tools::validate_section(&bytes,&m.project_id,m.generation,&ResultGuard::default(),guard)?;
+            if let Some(base)=stage{
+                let dest=base.join(OUTER_TOOLS);fs::create_dir_all(dest.parent().unwrap())?;
+                let mut opts=fs::OpenOptions::new();opts.create_new(true).write(true);
+                #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+                let mut out=opts.open(dest)?;out.write_all(&bytes)?;out.sync_all()?;
+            }
+            got
+        }else if let Some(base)=stage.filter(|_|!legacy_tmp_payload(&name)){
             let dest=base.join(&name);fs::create_dir_all(dest.parent().unwrap())?;let mut opts=fs::OpenOptions::new();opts.create_new(true).write(true);#[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}let mut out=opts.open(dest)?;
             let got=digest_copy(&mut input,&mut out,expected.bytes,guard)?;out.sync_all()?;got
         }else{digest_copy(&mut input,&mut std::io::sink(),expected.bytes,guard)?};
@@ -410,6 +482,20 @@ fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,e
     let project=StudyProject::archive_bind(&root,library.root())?;
     let s=project.snapshot()?;
     ensure!(s.id==m.project_id&&s.name==m.name&&s.generation==m.generation,"archive project metadata mismatch");
+    if m.items.contains_key(OUTER_TOOLS){
+        #[cfg(not(target_os="linux"))]
+        bail!("V3 outer tools restoration requires the verified Linux private stage writer");
+        #[cfg(target_os="linux")]
+        {
+            let expected=&m.items[OUTER_TOOLS];
+            let mut file=open_archive(&extracted.join(OUTER_TOOLS))?;
+            let mut bytes=Vec::new();let got=digest_copy(&mut file,&mut bytes,MAX_OUTER_TOOLS as u64,guard)?;
+            ensure!(got.bytes==expected.bytes&&got.sha256==expected.sha256,"Outer tools staged section changed");
+            let validated=portable_outer_tools::validate_section(&bytes,&s.id,s.generation,result_guard,guard)?;
+            let token=OuterRestoreStage{root:&root,parent:stage.path(),library:library.root(),snapshot:&s};
+            project.try_with_reviewed_snapshot(&s,||validated.restore_into(&token,result_guard,guard))?;
+        }
+    }
     if root.join(SCHED).exists(){drop(StudyStore::archive_quiescent(&root.join("schedule"))?);}
     let mut packages=BTreeMap::new();
     for id in &r.linked_literature{packages.insert(id.clone(),extracted.join("literature").join(format!("{id}.lit")));}
