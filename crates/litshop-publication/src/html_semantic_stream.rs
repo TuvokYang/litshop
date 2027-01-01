@@ -77,7 +77,7 @@ pub(super) fn open_source(path:&Path,expected_bytes:u64)->Result<(File,SourceSta
 }
 
 struct Scanner{
-    reader:BufReader<File>,offset:u64,expected:u64,digest:Sha256,
+    reader:BufReader<File>,offset:u64,expected:u64,digest:Sha256,text_status:SourceTextScan,
 }
 #[derive(Debug)]
 enum TokenKind{Text,Comment,Doctype,Open(Tag),Close(String)}
@@ -205,6 +205,7 @@ impl Scanner{
         let text=std::str::from_utf8(&bytes).context("Streaming HTML requires UTF-8")?;
         ensure!(!text.chars().any(|c|c.is_control()&&!matches!(c,'\t'|'\r'|'\n'|'\u{c}')),
             "Invalid streaming HTML source control character");
+        self.text_status.update(&bytes); // accepted complete token, raw physical bytes
         Ok(Some(Token{kind,bytes,start}))
     }
 }
@@ -241,17 +242,18 @@ impl HtmlStreamingReader{
         let base=path.file_name().and_then(|s|s.to_str()).context("HTML filename is not UTF-8")?.to_owned();
         zip_name(&base)?;
         let (file,source_stamp)=open_source(path,expected_bytes)?;
-        Ok(Self{scanner:Scanner{reader:BufReader::with_capacity(64*1024,file),offset:0,expected:expected_bytes,digest:Sha256::new()},
+        Ok(Self{scanner:Scanner{reader:BufReader::with_capacity(64*1024,file),offset:0,expected:expected_bytes,digest:Sha256::new(),text_status:SourceTextScan::default()},
             expected_sha:expected_sha256.into(),base,state:DocumentState::Start,doctype:false,wrappers:vec![],pending:VecDeque::new(),
             next_ordinal:0,metadata:Default::default(),completion:None,failed:false,source_stamp})
     }
     pub fn completion(&self)->Option<&HtmlStreamCompletion>{self.completion.as_ref()}
     pub fn metadata(&self)->&PublicationMetadata{&self.metadata}
-    fn into_complete_source(self)->Result<(File,SourceStamp,HtmlStreamCompletion,String)>{
+    fn into_complete_source(self)->Result<(File,SourceStamp,HtmlStreamCompletion,String,SourceTextStatus)>{
         ensure!(!self.failed&&self.pending.is_empty(),"Streaming HTML source is not complete");
         let completion=self.completion.context("Streaming HTML has no verified EOF")?;
         let file=self.scanner.reader.into_inner();self.source_stamp.check(&file.metadata()?)?;
-        Ok((file,self.source_stamp,completion,self.base))
+        let text_status=self.scanner.text_status.finish();ensure!(text_status.bytes()==completion.source_bytes,"HTML text metadata byte coverage mismatch");
+        Ok((file,self.source_stamp,completion,self.base,text_status))
     }
     fn capture(&mut self,first:Token,tag:Tag,head:bool)->Result<()>{
         let start=first.start;let mut bytes=first.bytes;
