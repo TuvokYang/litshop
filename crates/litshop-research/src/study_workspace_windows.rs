@@ -1215,6 +1215,14 @@ impl Lease {
         );
         Ok(())
     }
+    pub(super) fn ptc_workspace_stamp(&self,lease:&WorkspaceLease)->Result<String>{
+        let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+        self.verify(lease)?;
+        let stamp=hash(&serde_json::to_vec(&("litshop-ptc-workspace-windows-v1",lease.project_id,
+            self.binding.path.as_os_str().as_encoded_bytes(),self.binding.literature.as_os_str().as_encoded_bytes(),
+            ids(&self.binding.root)?,ids(&self.binding.library)?,self.control.id))?);
+        self.verify(lease)?;Ok(stamp)
+    }
     pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
         use std::os::windows::ffi::OsStrExt;
         let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;

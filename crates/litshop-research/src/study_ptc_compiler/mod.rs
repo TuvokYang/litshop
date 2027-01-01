@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod public_contract;
+pub use public_contract::DeclaredPtcContract;
+
 const DIR: &str = ".agents/tools";
 const SOURCE_MAX: usize = 65536;
 const OUTPUT_MAX: usize = 512 * 1024;
@@ -32,6 +35,17 @@ struct Manifest {
     entry: String,
     #[serde(default)]
     allowed_tools: Vec<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    input_schema: Option<serde_json::Value>,
+}
+impl Manifest {
+    fn declared_contract(&self)->Result<Option<DeclaredPtcContract>>{
+        if self.schema==1 {return Ok(None)}
+        Ok(Some(DeclaredPtcContract::new(&self.id,self.description.as_deref().context("missing public PTC description")?,
+            self.input_schema.as_ref().context("missing public PTC input schema")?)?))
+    }
 }
 struct Snapshot { manifest: Manifest, metadata: Vec<u8>, src: Vec<u8> }
 /// Host-selected executable paths only; never populate these from a plugin or request.
@@ -41,7 +55,11 @@ pub struct PtcCompiler {
     python: Option<PathBuf>,
 }
 /// Only compile() can construct this. Possession of bytes alone is NOT execution authority.
-pub struct CheckedPtcArtifact { id:String, lang:PtcLanguage, version:String, sha:String, bytes:Vec<u8>, tools:Vec<String> }
+pub struct CheckedPtcArtifact {
+    id:String,lang:PtcLanguage,version:String,sha:String,bytes:Vec<u8>,tools:Vec<String>,
+    project_id:uuid::Uuid,workspace_stamp:String,package_digest:String,manifest_digest:String,source_digest:String,
+    entry:String,reported_compiler:String,driver_digest:String,contract:Option<DeclaredPtcContract>,
+}
 impl CheckedPtcArtifact {
     pub fn tool_id(&self)->&str { &self.id }
     pub fn language(&self)->PtcLanguage { self.lang }
@@ -49,6 +67,22 @@ impl CheckedPtcArtifact {
     pub fn artifact_sha256(&self)->&str { &self.sha }
     pub fn bytes(&self)->&[u8] { &self.bytes }
     pub fn allowed_tools(&self)->&[String] { &self.tools }
+    pub fn project_id(&self)->uuid::Uuid{self.project_id}
+    /// Exact selected package bytes, local scope and two relative file identities.
+    pub fn package_sha256(&self)->&str{&self.package_digest}
+    pub fn manifest_sha256(&self)->&str{&self.manifest_digest}
+    pub fn source_sha256(&self)->&str{&self.source_digest}
+    pub fn manifest_path(&self)->String{format!("{DIR}/{}/manifest.json",self.id)}
+    pub fn entry_path(&self)->String{format!("{DIR}/{}/{}",self.id,self.entry)}
+    pub fn declared_contract(&self)->Option<&DeclaredPtcContract>{self.contract.as_ref()}
+    /// Reported version and exact fixed driver bytes, NOT an authenticated
+    /// executable hash or OS isolation witness.
+    pub fn reported_compiler_version(&self)->&str{&self.reported_compiler}
+    pub fn compiler_driver_sha256(&self)->&str{&self.driver_digest}
+    pub(crate) fn require_workspace(&self,ws:&WorkspaceLease)->Result<()>{
+        ensure!(self.project_id==ws.project_id()&&self.workspace_stamp==ws.ptc_workspace_stamp()?,"checked PTC belongs to another workspace");
+        Ok(())
+    }
 }
 fn digest(parts:&[&[u8]])->String {
     let mut h=Sha256::new();
@@ -56,7 +90,7 @@ fn digest(parts:&[&[u8]])->String {
     format!("{:x}",h.finalize())
 }
 fn directory(ws:&WorkspaceLease,dir:&str)->Result<Vec<crate::study_workspace::WorkspaceEntry>> {
-    let ls=ws.list(Some(&RelativePath::new(dir)?),64)?;
+    let ls=ws.list(Some(&RelativePath::new(dir)?),crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
     ensure!(!ls.truncated&&ls.skipped_unsafe==0,"unsafe or oversized tool directory");Ok(ls.entries)
 }
 /// Non-recursive. Declarative .json recipes are intentionally left to the existing engine.
@@ -79,8 +113,10 @@ fn snapshot(ws:&WorkspaceLease,id:&str)->Result<Snapshot> {
         read_small(ws,&path,limit)
     };
     let metadata=read("manifest.json",16384)?;
-    let m:Manifest=serde_json::from_value(decode_manifest(&metadata)?)?;
-    ensure!(m.schema==1&&m.id==id&&!m.version.is_empty()&&m.version.len()<=48
+    let decoded=decode_manifest(&metadata)?;
+    let has_public=decoded.get("description").is_some()||decoded.get("input_schema").is_some();
+    let m:Manifest=serde_json::from_value(decoded)?;
+    ensure!((m.schema==2||(m.schema==1&&!has_public))&&m.id==id&&!m.version.is_empty()&&m.version.len()<=48
         &&m.version.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'+')),"invalid tool identity");
     let entry=match m.language {PtcLanguage::TypeScript=>"index.ts",PtcLanguage::Python=>"main.py"};
     ensure!(m.entry==entry,"invalid tool entry");
@@ -135,7 +171,10 @@ impl PtcCompiler {
         ensure!(approve_log&&ws.rights().write&&!ws.is_revoked()&&is_name(id),"reviewed compiler log write required");
         let mut log=String::from("INVALID_PACKAGE\n");
         let result=(|| {
+            let scope=ws.ptc_workspace_stamp()?;
             let snap=snapshot(ws,id).map_err(|_|anyhow!("invalid workspace PTC package"))?;
+            log="INVALID_PUBLIC_CONTRACT\n".into();
+            let contract=snap.manifest.declared_contract().map_err(|_|anyhow!("invalid public PTC contract"))?;
             log="INVALID_DEPENDENCIES\n".into();
             // Use the same fixed protocol declaration contract as runtime.
             // Compiler success must not produce a manifest the broker always
@@ -166,9 +205,19 @@ impl PtcCompiler {
             let driver=match snap.manifest.language { PtcLanguage::Python=>PY, PtcLanguage::TypeScript=>TS };
             let version=digest(&[b"litshop-ptc-v1",&snap.metadata,&snap.src,r.compiler.as_bytes(),driver.as_bytes(),&bytes]);
             let sha=format!("{:x}",Sha256::digest(&bytes));
+            log="PACKAGE_CHANGED\n".into();
             let latest=snapshot(ws,id)?;
-            ensure!(latest.metadata==snap.metadata&&latest.src==snap.src,"tool source changed during check");
-            log="CHECK_OK\n".into(); Ok(CheckedPtcArtifact {id:id.to_owned(),lang:snap.manifest.language,version,sha,bytes,tools:snap.manifest.allowed_tools})
+            ensure!(latest.metadata==snap.metadata&&latest.src==snap.src&&scope==ws.ptc_workspace_stamp()?,"tool source or workspace changed during check");
+            let manifest_path=format!("{DIR}/{id}/manifest.json");
+            let entry_path=format!("{DIR}/{id}/{}",snap.manifest.entry);
+            let package_digest=digest(&[b"litshop-ptc-package-v1",ws.project_id().as_bytes(),scope.as_bytes(),
+                manifest_path.as_bytes(),&snap.metadata,entry_path.as_bytes(),&snap.src]);
+            log="CHECK_OK\n".into(); Ok(CheckedPtcArtifact {
+                id:id.to_owned(),lang:snap.manifest.language,version,sha,bytes,tools:snap.manifest.allowed_tools,
+                project_id:ws.project_id(),workspace_stamp:scope,package_digest,manifest_digest:format!("{:x}",Sha256::digest(&snap.metadata)),
+                source_digest:format!("{:x}",Sha256::digest(&snap.src)),entry:snap.manifest.entry,reported_compiler:r.compiler,
+                driver_digest:format!("{:x}",Sha256::digest(driver.as_bytes())),contract,
+            })
         })();
         write_ptc_log(ws,id,PtcLogKind::Compile,&log,approve_log)
             .map_err(|_|anyhow!("cannot safely save tool compile log"))?;
@@ -221,7 +270,8 @@ mod tests {
     use uuid::Uuid;
     struct Sample { _root:tempfile::TempDir, base:PathBuf,ws:WorkspaceLease }
     impl Sample {
-        fn make(lang:PtcLanguage,src:&[u8])->Result<Self>{
+        fn make(lang:PtcLanguage,src:&[u8])->Result<Self>{Self::make_with_id(lang,src,Uuid::new_v4())}
+        fn make_with_id(lang:PtcLanguage,src:&[u8],project_id:Uuid)->Result<Self>{
             let root=tempfile::tempdir_in(std::env::current_dir()?)?;let ws=root.path().join("work");let lib=root.path().join("library");
             fs::create_dir(&ws)?;fs::set_permissions(&ws,fs::Permissions::from_mode(0o700))?;fs::create_dir(&lib)?;
             let base=ws.join(".agents/tools/ptc_example");fs::create_dir_all(&base)?;
@@ -232,7 +282,7 @@ mod tests {
             fs::write(base.join(entry),src)?;
             for dir in [ws.join(".agents"),ws.join(".agents/tools"),base.clone()] {fs::set_permissions(dir,fs::Permissions::from_mode(0o700))?}
             for name in ["manifest.json",entry] {fs::set_permissions(base.join(name),fs::Permissions::from_mode(0o600))?}
-            Ok(Self{ws:WorkspaceRootReview::new(Uuid::new_v4(),&ws,&lib)?.approve(true,WorkspaceRights::ALL)?,base,_root:root})
+            Ok(Self{ws:WorkspaceRootReview::new(project_id,&ws,&lib)?.approve(true,WorkspaceRights::ALL)?,base,_root:root})
         }
     }
     fn install()->Result<PtcCompiler>{PtcCompiler::from_trusted_installation(
@@ -272,6 +322,76 @@ mod tests {
         fs::write(&file,serde_json::to_vec(&manifest)?)?;
         assert!(compiler.compile(&sample.ws,"ptc_example",true).is_err());
         assert_eq!(fs::read(sample.base.join("log/compile.log"))?,b"COMPILER_UNAVAILABLE\n");
+        Ok(())
+    }
+    fn v2_manifest(sample:&Sample)->Result<serde_json::Value>{
+        let mut manifest:serde_json::Value=serde_json::from_slice(&fs::read(sample.base.join("manifest.json"))?)?;
+        manifest["schema"]=serde_json::json!(2);
+        manifest["description"]=serde_json::json!("Return a selected item");
+        manifest["input_schema"]=serde_json::json!({"type":"object","properties":{"id":{"type":"string","maxLength":128}},"required":["id"],"additionalProperties":false});
+        Ok(manifest)
+    }
+    #[test] fn malformed_public_contract_has_safe_offline_diagnostic_before_compiler()->Result<()>{
+        let s=Sample::make(PtcLanguage::Python,b"def run(input,ctx): return input")?;
+        let compiler=PtcCompiler::from_trusted_installation(None,None,None)?;
+        let manifest=v2_manifest(&s)?;
+        let file=s.base.join("manifest.json");
+        let mut missing=manifest.clone();missing.as_object_mut().unwrap().remove("input_schema");
+        let mut open=manifest.clone();open["input_schema"]["additionalProperties"]=serde_json::json!(true);
+        let mut malformed=manifest.clone();malformed["input_schema"]["$ref"]=serde_json::json!("https://example.invalid/private-schema");
+        for bad in [missing,open,malformed]{
+            fs::write(&file,serde_json::to_vec(&bad)?)?;
+            assert!(compiler.compile(&s.ws,"ptc_example",true).is_err());
+            assert_eq!(fs::read(s.base.join("log/compile.log"))?,b"INVALID_PUBLIC_CONTRACT\n");
+        }
+        fs::write(&file,serde_json::to_vec(&manifest)?)?;
+        assert!(compiler.compile(&s.ws,"ptc_example",true).is_err());
+        assert_eq!(fs::read(s.base.join("log/compile.log"))?,b"COMPILER_UNAVAILABLE\n");
+        let mut legacy=manifest.clone();legacy["schema"]=serde_json::json!(1);
+        fs::write(&file,serde_json::to_vec(&legacy)?)?;
+        assert!(compiler.compile(&s.ws,"ptc_example",true).is_err());
+        assert_eq!(fs::read(s.base.join("log/compile.log"))?,b"INVALID_PACKAGE\n");
+        assert_eq!(fs::read(s.base.join("main.py"))?,b"def run(input,ctx): return input");
+        Ok(())
+    }
+    #[test] fn workspace_stamp_is_exact_even_when_project_uuid_matches()->Result<()>{
+        let id=Uuid::new_v4();
+        let a=Sample::make_with_id(PtcLanguage::Python,b"def run(input,ctx): return input",id)?;
+        let b=Sample::make_with_id(PtcLanguage::Python,b"def run(input,ctx): return input",id)?;
+        assert_eq!(a.ws.project_id(),b.ws.project_id());
+        assert_ne!(a.ws.ptc_workspace_stamp()?,b.ws.ptc_workspace_stamp()?);
+        let stamp=a.ws.ptc_workspace_stamp()?;
+        assert_eq!(a.ws.ptc_workspace_stamp()?,stamp);
+        a.ws.revoke();assert!(a.ws.ptc_workspace_stamp().is_err());Ok(())
+    }
+    #[test] #[ignore="requires explicitly supplied trusted test toolchains"]
+    fn checked_v2_contract_binds_exact_package_scope_and_descriptor_in_both_languages()->Result<()>{
+        let c=install()?;
+        for (language,source) in [(PtcLanguage::TypeScript,b"export function run(input:{id:string},ctx:ToolContext){return input.id;}".as_slice()),
+            (PtcLanguage::Python,b"def run(input,ctx): return input['id']".as_slice())]{
+            let s=Sample::make(language,source)?;
+            let manifest=v2_manifest(&s)?;let file=s.base.join("manifest.json");
+            let raw=serde_json::to_vec(&manifest)?;fs::write(&file,&raw)?;
+            let first=c.compile(&s.ws,"ptc_example",true)?;
+            let contract=first.declared_contract().context("missing checked contract")?;
+            contract.validate_input(&serde_json::json!({"id":"test"}))?;
+            assert!(contract.validate_input(&serde_json::json!({"other":"test"})).is_err());
+            assert_eq!(first.manifest_sha256(),format!("{:x}",Sha256::digest(&raw)));
+            assert_eq!(first.source_sha256(),format!("{:x}",Sha256::digest(source)));
+            assert_eq!(first.manifest_path(),".agents/tools/ptc_example/manifest.json");
+            first.require_workspace(&s.ws)?;
+            let other=Sample::make_with_id(language,source,s.ws.project_id())?;
+            assert!(first.require_workspace(&other.ws).is_err());
+            let mut changed=manifest;changed["description"]=serde_json::json!("A different public descriptor");
+            fs::write(&file,serde_json::to_vec(&changed)?)?;
+            let second=c.compile(&s.ws,"ptc_example",true)?;
+            assert_eq!(first.artifact_sha256(),second.artifact_sha256());
+            assert_ne!(first.package_sha256(),second.package_sha256());
+            assert_ne!(first.version_sha256(),second.version_sha256());
+            assert_ne!(contract.sha256(),second.declared_contract().unwrap().sha256());
+            assert_eq!(fs::read(s.base.join(if language==PtcLanguage::Python{"main.py"}else{"index.ts"}))?,source);
+            assert_eq!(fs::read(s.base.join("log/compile.log"))?,b"CHECK_OK\n");
+        }
         Ok(())
     }
     #[test] fn linked_entry_and_traversal_rejected()->Result<()>{

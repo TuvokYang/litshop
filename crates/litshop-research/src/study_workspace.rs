@@ -375,6 +375,15 @@ impl WorkspaceLease {
             bail!("secure workspace operations unavailable")
         }
     }
+    /// Device-local identity for immutable PTC source evidence; no paths,
+    /// raw file identities or transferable authority leave this boundary.
+    pub(crate) fn ptc_workspace_stamp(&self)->Result<String>{
+        self.allow(self.rights.read)?;
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.ptc_workspace_stamp(self)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {bail!("secure workspace identity unavailable")}
+    }
     /// Only the reviewed workspace's backing filesystem. No pathname,
     /// mount table, drive list, or project content is returned.
     pub(crate) fn disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
@@ -1450,6 +1459,14 @@ mod linux {
                 "project root binding changed"
             );
             Ok(())
+        }
+        pub(super) fn ptc_workspace_stamp(&self,lease:&WorkspaceLease)->Result<String>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let stamp=hash(&serde_json::to_vec(&("litshop-ptc-workspace-linux-v1",lease.project_id,
+                self.binding.path.as_os_str().as_encoded_bytes(),self.binding.literature.as_os_str().as_encoded_bytes(),
+                self.binding.root_id,self.binding.library_id,self.binding.mounts,id(&self.control.metadata()?) ))?);
+            self.verify(lease)?;Ok(stamp)
         }
         pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
             let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;

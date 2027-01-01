@@ -152,6 +152,55 @@ impl ModelOverview{
     pub fn max_output(&self)->Option<u64>{self.offer.output_override.or(self.model.max_output)}
 }
 
+/// Ordinary request limit and conditional long-decode catalog metadata are
+/// separate facts. Neither claims that a currently selected ACP offers a
+/// long-decode mode, or that the complete shared budget is free for output.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct LongDecodeOutputReference {
+    pub default_max_output_tokens:u64,
+    pub conditional_max_output_tokens:u64,
+    pub shared_context_tokens:Option<u64>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ReferenceOutputLimits {
+    pub ordinary:Option<u64>,pub long_decode:Option<LongDecodeOutputReference>,
+}
+pub fn reference_output_limits(model:&Model,offer:Option<&Offer>)->ReferenceOutputLimits {
+    let unknown=||ReferenceOutputLimits{ordinary:None,long_decode:None};
+    let effective=offer.and_then(|o|o.output_override).or(model.max_output);
+    let context=offer.and_then(|o|o.context_override).or(model.context_window);
+    let flag=|name:&str|->Option<bool>{
+        let model=model.parameters.get(name);let offered=offer.and_then(|o|o.parameters.get(name));
+        let value=|v:Option<&Value>|match v{None=>Some(false),Some(v)=>v.as_bool()};
+        let a=value(model)?;let b=value(offered)?;Some(a||b)
+    };
+    let Some(conditional)=flag("max_output_requires_long_decode")else{return unknown()};
+    let offered_default=offer.and_then(|o|o.parameters.get("default_max_output"));
+    let default_parameter=offered_default.or_else(||model.parameters.get("default_max_output"));
+    // An explicitly retained ordinary limit must not be discarded because a
+    // newer catalog record lost (or negated) the conditional-mode flag.
+    // The unqualified raw ceiling is ordinary only without a separate default.
+    if !conditional&&default_parameter.is_none(){return ReferenceOutputLimits{ordinary:effective,long_decode:None}}
+    let Some(default)=default_parameter.and_then(Value::as_u64).filter(|v|*v>0&&*v<=i64::MAX as u64)else{return unknown()};
+    // A malformed declared default cannot make a conditional ceiling appear
+    // unconditional. A legitimately narrower deployment only reduces a
+    // canonical default; a contradictory explicit deployment default is not
+    // silently repaired.
+    let declared_max=if offered_default.is_some(){effective}else{model.max_output};
+    let declared_context=if offered_default.is_some(){context}else{model.context_window};
+    if declared_max.is_some_and(|v|default>v)||declared_context.is_some_and(|v|default>v){return unknown()}
+    let ordinary=default.min(effective.unwrap_or(default)).min(context.unwrap_or(default));
+    // A valid explicit bound is safe for ordinary reference display, but
+    // absent/false mode evidence cannot establish a conditional capability.
+    if !conditional{return ReferenceOutputLimits{ordinary:Some(ordinary),long_decode:None}}
+    let Some(shared)=flag("unified_input_output_budget")else{return unknown()};
+    let conditional_max=effective.map(|v|context.map_or(v,|c|v.min(c)));
+    let long_decode=conditional_max.filter(|maximum|*maximum>ordinary).map(|maximum|LongDecodeOutputReference{
+        default_max_output_tokens:ordinary,conditional_max_output_tokens:maximum,shared_context_tokens:if shared{context}else{None}});
+    ReferenceOutputLimits{ordinary:Some(ordinary),long_decode}
+}
+
 pub(crate) fn stable_id(s:&str)->Result<()>{
     ensure!(!s.is_empty()&&s.len()<=128&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||matches!(c,b'_'|b'-'|b'.'|b':'|b'/'))
         &&s.as_bytes()[0].is_ascii_alphanumeric(),"Invalid canonical catalog identifier");

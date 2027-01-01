@@ -11,11 +11,34 @@ The service is not a plugin executor or auto-grant. The existing declarative `pt
   log/execution.log # reserved for the execution service, not a compiler output
 ```
 
-Minimal manifest:
+Legacy compile-only manifest (schema 1 remains unchanged):
 
 ```json
 {"schema":1,"id":"ptc_item_title","version":"0.1.0","language":"typescript","entry":"index.ts","allowed_tools":["get_item"]}
 ```
+
+Version 2 adds a declared, exact public tool contract, still compile-only:
+
+```json
+{"schema":2,"id":"ptc_item_title","version":"0.1.0","language":"typescript","entry":"index.ts","allowed_tools":["get_item"],"description":"Return a selected literature item","input_schema":{"type":"object","properties":{"id":{"type":"string","maxLength":128}},"required":["id"],"additionalProperties":false}}
+```
+
+Both new fields are mandatory for schema 2 and prohibited for schema 1.
+Descriptions are nonempty, single-line, ≤1024 UTF-8 bytes; all metadata
+is authored and untrusted. The supported JSON Schema subset requires a
+closed top-level object and closed nested objects with explicit `properties`,
+`required` (unique members), and `additionalProperties:false`. Arrays need
+`items` and `maxItems` ≤64; strings need `maxLength` ≤4096 Unicode scalar
+values; integers need `minimum`/`maximum` within ±(2^53−1); booleans/null
+have only `type`. No `$ref`, external resolver, union, pattern, arbitrary
+extension, floating-point input, default or implicit extra property. Maximum
+12 properties per object, depth 6, 96 schema nodes, 12 KiB schema, 1024
+input nodes and 8 KiB serialized input. This subset is validated locally
+without loading external schemas. A checked declaration has a canonical
+sorted-key descriptor digest, not a proof that TS/Python code implements
+its semantic contract. Future actual registration still requires owner review,
+ResultGuard, exact executable identity and containment; the current string-only
+recipe native/XML parser must not be reused as a typed executable grant.
 
 ```ts
 export async function run(input: {id: string}, ctx: ToolContext) {
@@ -25,8 +48,53 @@ export async function run(input: {id: string}, ctx: ToolContext) {
 
 For Python, specify `"language":"python","entry":"main.py"` and define `def run(input,ctx): ...`. Python receives a syntax/bytecode-formation check, not type checking. No test, top-level expression, import or plugin build script is run by the compiler.
 
-The host calls `discover_executable_tools`, then `PtcCompiler::compile` with a confined workspace lease and explicit diagnostic-write approval. This version is single-file, UTF-8, 64 KiB maximum. TypeScript performs semantic type checking against pinned ES5/Promise declarations and ToolContext using an in-memory compiler host and emits CommonJS. Project tsconfigs, external typing lookup and npm installation are not consulted. Compiler directives suppressing diagnostics are rejected. Checked bytes and dependency names are returned to the host, not installed. A version fingerprint covers exact manifest and source bytes, the driver, compiler version and checked output. A child tool invocation still needs the same authorized host handler as any other call.
+The host calls `discover_executable_tools`, then `PtcCompiler::compile` with a confined workspace lease and explicit diagnostic-write approval. This version is single-file, UTF-8, 64 KiB maximum. TypeScript performs semantic type checking against pinned ES5/Promise declarations and ToolContext using an in-memory compiler host and emits CommonJS. Project tsconfigs, external typing lookup and npm installation are not consulted. Compiler directives suppressing diagnostics are rejected. Checked bytes and dependency names are returned to the host, not installed. A version fingerprint covers exact manifest and source bytes, the driver,
+reported compiler version and checked output (legacy hash calculation
+preserved). A separate package digest binds the local project UUID, reviewed
+root/library identity stamp, exact relative manifest/entry names and raw bytes;
+manifest/source/artifact/driver digests are individually available to the host.
+The same project UUID attached to a different workspace or library does not
+match. Foreign artifacts fail before any execution log write. The compiler
+version is reported by the fixed driver, not an authenticated Node/Python binary
+identity. TS compiler/declaration bytes remain content pinned; actual managed
+interpreter/executable installation verification is still required. A child tool invocation still needs the same authorized host handler as any other call.
 
 Compiler distribution is separate: an installer-owned root contains `node/bin/node`, `python/bin/python3` (Windows: `node/node.exe`, `python/python.exe`) and `typescript-5.7.3/lib`. The fixed driver verifies the actual compiler JS and standard declarations before use; neither PATH nor project files can select a compiler. Missing or mismatching trusted packages fail closed. The published Windows installer is not asserted to contain these components. Host deployments may supply equivalent explicit trusted slots. Diagnostics retain codes, fixed descriptions, line and column, never source excerpts or absolute paths. Compilation does not imply a secure backend for running the checked code.
 
 To run controlled compiler Rust integration tests, provide absolute trusted test-only `LITSHOP_TEST_PTC_NODE`, `LITSHOP_TEST_PTC_TS_LIB` and `LITSHOP_TEST_PTC_PYTHON` paths and run `cargo test --locked -p litshop-research --lib study_ptc_compiler::tests -- --include-ignored`.
+
+## Coexistence and activation boundary
+
+Declarative recipes and executable source packages share `.agents/tools`.
+Discovery limits the visible directory to 64 entries and retains the separate
+16-recipe ceiling. A package directory does not consume a recipe slot or
+register a callable tool. Truncated or unsafe directory listings still fail
+closed. The compiler's candidate discovery is not proof of a valid manifest,
+checked source or a runtime grant.
+
+The existing UI and combined research tool registry only consume approved
+`PtcSnapshot` declarative recipe pins. `PtcCompiler::compile` is currently a
+host-side service, not wired to production UI/ACP/CLI load; its dedicated
+`manifest.json` supports both the original compile-only schema 1 and
+schema 2 with a bounded declared public schema and description. Neither
+is a selected tool or a verified compatible dispatcher contract.
+The executable broker's `admission()` is still `Unavailable`. No compile
+success, same-name recipe, or tool schema may stand in for a separately checked
+artifact pin, registered public contract and actual contained worker admission.
+A future Litshop or Dline owner adapter must reject cross-kind name collisions
+at registration, use the same live guarded domain handler for declared child
+calls, and separately approve any executable lease. There must be no implicit
+Node/Python fallback, automatic tool installation or silent prompt refresh.
+The current fixed compiler driver uses an empty host temporary CWD and does
+not execute source. Before wiring a production project compiler entry, review
+its scratch-directory handling against the workspace `tmp/` requirement and
+confirm the installer-owned compiler/interpreter identities; the current
+host API is not proof of OS containment or a production installation.
+
+Invalid public declarations are rejected before a compiler starts with the
+fixed `INVALID_PUBLIC_CONTRACT` diagnostic (structural manifest failures use
+`INVALID_PACKAGE`). Dependencies, unavailable compiler, sanitized TS/Python
+diag codes/positions and `PACKAGE_CHANGED` are separately classified under
+`log/compile.log`. No source snippet, path, schema prose or raw compiler stderr
+is emitted. The exact local workspace stamp is host-only and device-specific;
+it is not a replacement for reviewed current task/generation/transport authority.

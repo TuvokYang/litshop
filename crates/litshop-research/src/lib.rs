@@ -9,6 +9,7 @@ mod lazy_mcp_catalog;
 pub mod study_project;
 pub mod role_workspace_guidance;
 pub mod prompt_framework;
+pub mod owner_rule_policy;
 pub mod recent_studies;
 pub mod study_extensions;
 pub mod study_ptc_compiler;

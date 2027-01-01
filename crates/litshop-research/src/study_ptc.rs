@@ -9,6 +9,9 @@ use std::collections::{BTreeMap,BTreeSet};
 
 const DIR:&str=".agents/tools";
 const MAX_FILES:usize=16;
+// The same directory can contain declarative files and executable package
+// directories. A package is not a recipe, but discovery remains bounded.
+pub(crate) const MAX_TOOL_DIRECTORY_ENTRIES:usize=64;
 const MAX_STEPS:usize=8;
 const BYTES:usize=65536;
 /// Intentionally explicit local read-only subset. Never resolve call targets from input.
@@ -108,10 +111,11 @@ impl PtcReview {
                 Err(e)=>Err(e.into()),Ok(m)=>{ensure!(m.is_dir()&&!m.is_symlink(),"invalid PTC directory");Ok(true)}}
         };
         if checked(".agents")? && checked(DIR)?{
-            let ls=ws.list(Some(&RelativePath::new(DIR)?),MAX_FILES+1)?;
-            ensure!(!ls.truncated&&ls.skipped_unsafe==0&&ls.entries.len()<=MAX_FILES,"invalid or oversized PTC directory");
+            let ls=ws.list(Some(&RelativePath::new(DIR)?),MAX_TOOL_DIRECTORY_ENTRIES)?;
+            ensure!(!ls.truncated&&ls.skipped_unsafe==0&&ls.entries.len()<=MAX_TOOL_DIRECTORY_ENTRIES,"invalid or oversized PTC directory");
             for entry in ls.entries{
                 let Some(stem)=entry.path.strip_prefix(".agents/tools/").and_then(|s|s.strip_suffix(".json")) else {continue};
+                ensure!(result.entries.len()<MAX_FILES,"too many declarative PTC recipes");
                 ensure!(matches!(entry.kind,EntryKind::File)&&entry.size.is_some_and(|n|n<=32768)&&is_name(stem),"invalid PTC file");
                 let read=ws.read(&RelativePath::new(&entry.path)?,0,32768)?;
                 ensure!(read.bytes.len() as u64==read.total_bytes,"truncated PTC manifest");
@@ -183,6 +187,50 @@ mod tests {
         assert!(litshop_plugins::research_xml::encode_tool_result(&frame,&from_xml)?.contains("Study literature"));
         assert!(s.call_tool(name,&json!({"unexpected":"value"})).is_err());assert!(s.call_tool_guarded(name,&json!({}),&||false).is_err());
         s.revoke()?;assert!(s.call_tool(name,&json!({})).is_err());Ok(())
+    }
+    #[test]
+    fn executable_package_directories_do_not_displace_reviewed_recipes()->Result<()>{
+        let (_t,p)=setup()?;
+        let folder=p.workspace().join(DIR);
+        for i in 0..17 {
+            let id=format!("ptc_python_{i}");
+            let package=folder.join(&id);
+            fs::create_dir(&package)?;
+            fs::write(package.join("manifest.json"),serde_json::to_vec(&json!({
+                "schema":1,"id":id,"version":"1.0","language":"python",
+                "entry":"main.py","allowed_tools":[]
+            }))?)?;
+            fs::write(package.join("main.py"),"def run(input,ctx): return input\n")?;
+        }
+        let review=PtcReview::discover(&p)?;
+        let selection=recipe_hashes(&review);
+        assert_eq!(selection.len(),1);
+        let active=session(&p,"get_study_project")?.with_ptc_tools(review.approve(&selection)?)?;
+        assert_eq!(active.call_tool("ptc_project_brief",&json!({}))?["data"],"Study literature");
+        assert!(!active.tool_names().iter().any(|name|name.starts_with("ptc_python_")));
+        assert!(active.call_tool("ptc_python_0",&json!({})).is_err());
+        assert_eq!(crate::study_ptc_runtime::admission(),crate::study_ptc_runtime::Admission::Unavailable);
+
+        for i in 1..MAX_FILES {
+            let name=format!("ptc_recipe_{i}");
+            let mut recipe=source();recipe["name"]=json!(name);
+            fs::write(folder.join(format!("{name}.json")),serde_json::to_vec(&recipe)?)?;
+        }
+        assert_eq!(PtcReview::discover(&p)?.entries.len(),MAX_FILES);
+        let name="ptc_recipe_overflow";let mut recipe=source();recipe["name"]=json!(name);
+        fs::write(folder.join(format!("{name}.json")),serde_json::to_vec(&recipe)?)?;
+        assert!(PtcReview::discover(&p).is_err());
+        Ok(())
+    }
+    #[test]
+    fn mixed_ptc_directory_discovery_remains_bounded()->Result<()>{
+        let (_t,p)=setup()?;
+        let folder=p.workspace().join(DIR);
+        for i in 0..MAX_TOOL_DIRECTORY_ENTRIES-1 {fs::create_dir(folder.join(format!("ptc_package_{i}")))?;}
+        assert_eq!(PtcReview::discover(&p)?.entries.len(),1);
+        fs::create_dir(folder.join("ptc_overflow"))?;
+        assert!(PtcReview::discover(&p).is_err());
+        Ok(())
     }
     #[test]
     fn foreign_project_or_ungranted_dependency_not_executable()->Result<()>{

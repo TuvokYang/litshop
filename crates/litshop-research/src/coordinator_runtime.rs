@@ -11,6 +11,7 @@ use litshop_plugins::{
     acp_sessions::{SessionManager,SessionPhase,SessionStatus},
     agent_profiles::{AgentProfile,AgentRegistry},
     agent_loop::{LoopPermit,ToolResult},
+    execution_result_guard::ResultGuard,
     todo_wire::{self,TodoInvocation},
 };
 use serde_json::json;
@@ -170,6 +171,7 @@ pub struct MainSessionReview{
     project:StudyProject,snapshot:ProjectSnapshot,binding:StudyAgentBinding,
     registry:PathBuf,profile:AgentProfile,review:MainCoordinatorReview,selection:MainWorkflowSelection,prompt:String,
     expires:Instant,extensions:crate::study_extensions::FrozenExtensions,xml:bool,
+    owner_rules:crate::owner_rule_policy::FrozenOwnerRules,
 }
 impl MainSessionReview{
     pub fn conversation_id(&self)->&str{self.review.conversation_id()}
@@ -196,6 +198,9 @@ impl MainSessionReview{
         Ok(review)
     }
     pub fn prepare(store:&StudyStore,project:&StudyProject,snapshot:&ProjectSnapshot,registry_path:&Path,binding_id:&str,selection:MainWorkflowSelection)->Result<Self>{
+        Self::prepare_guarded(store,project,snapshot,registry_path,binding_id,selection,&ResultGuard::default())
+    }
+    pub fn prepare_guarded(store:&StudyStore,project:&StudyProject,snapshot:&ProjectSnapshot,registry_path:&Path,binding_id:&str,selection:MainWorkflowSelection,result_guard:&ResultGuard)->Result<Self>{
         let registry=AgentRegistry::load(registry_path)?;
         let routes=project.role_routing()?;
         let binding=routes.find(snapshot,binding_id);
@@ -217,6 +222,8 @@ impl MainSessionReview{
         // The very first main actor must freeze its task scope with the
         // same UUID that will later be reserved and launched.
         let main_id=store.coordinator_progress()?.as_ref().map(|c|uuid::Uuid::parse_str(&c.conversation_id)).transpose()?.unwrap_or_else(uuid::Uuid::new_v4);
+        let owner_rules=crate::owner_rule_policy::FrozenOwnerRules::capture(registry_path,project,snapshot,&main_id.to_string(),result_guard)?;
+        crate::prompt_framework::PromptAssembler::owner_layers(&mut prompt,owner_rules.layers())?;
         let extensions=crate::study_extensions::Policy::for_launch(registry_path,project,uuid::Uuid::parse_str(&snapshot.id)?,Some(main_id))?;
         if selection.enabled(){
             if xml{prompt.push('\n');prompt.push_str(litshop_plugins::research_xml::XML_TOOL_PROMPT);}
@@ -234,7 +241,7 @@ impl MainSessionReview{
         let hash=format!("{:x}",Sha256::digest(prompt.as_bytes()));
         let review=store.prepare_main_coordinator_with_id(project,snapshot,&binding,launch,hash,main_id.to_string())?;
         let result=Self{project:project.clone(),snapshot:snapshot.clone(),binding,registry:registry_path.to_owned(),profile,review,selection,prompt,
-            extensions,xml,expires:Instant::now()+Duration::from_secs(120)};
+            extensions,xml,owner_rules,expires:Instant::now()+Duration::from_secs(120)};
         result.tool_registrations()?;Ok(result)
     }
 }
@@ -256,6 +263,7 @@ impl MainCoordinatorSession{
     /// Authentication methods are deliberately refused in this first port.
     pub fn start(store:&mut StudyStore,sessions:&mut SessionManager,review:MainSessionReview,approved:bool)->Result<Self>{
         ensure!(approved&&Instant::now()<review.expires,"Coordinator review denied or expired");
+        review.owner_rules.validate_for_launch(&sessions.result_guard())?;
         // Do not reserve over an ordinary or old actor still in this manager.
         ensure!(sessions.status(review.conversation_id()).is_none(),"Previous main actor must be fully reaped and forgotten");
         let MainSessionReview{project,snapshot,binding,registry,profile,review,selection,prompt,extensions,xml,..}=review;

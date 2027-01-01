@@ -316,9 +316,14 @@ fn scheduled_native_prompt(defs:&[Value],role:Option<&ReviewedStudyRole>,executo
     ensure!(prompt.len()<=32*1024&&!prompt.contains('\0'),"Scheduled native system prompt too large");
     Ok(Some(prompt))
 }
-fn prompt_with_role(mut base:String,role:Option<&ReviewedStudyRole>)->Result<String>{
+fn prompt_with_role(mut base:String,role:Option<&ReviewedStudyRole>,saved_executor:bool)->Result<String>{
     if let Some(role)=role{
         base.push_str(&role_instruction(&role.binding,role.role_template_overridden));
+        base.push_str("\n\n");base.push_str(crate::prompt_framework::RUNTIME_POLICY);
+    }else if saved_executor{
+        // Saved legacy Executor has no named binding, but the same exact
+        // inherited owner hierarchy applies to its first task prompt.
+        base.push_str("\n\nOwner-assigned study role: Executor. Carry out the assigned research task with reproducible methods and report evidence and limitations.");
         base.push_str("\n\n");base.push_str(crate::prompt_framework::RUNTIME_POLICY);
     }
     ensure!(base.len()<=MAX_WIRE_PROMPT&&!base.contains('\0'),"Reviewed role prompt exceeds the scheduled ACP budget");
@@ -364,6 +369,8 @@ pub struct StudyAttemptReview {
     prompt_binding:Option<crate::prompt_framework::FrozenTaskBinding>,
     handoffs:Option<ReviewedHandoffs>,
     delegated_admission:Option<crate::delegated_run_policy::DelegatedAdmissionFence>,
+    owner_rule_guard:litshop_plugins::execution_result_guard::ResultGuard,
+    owner_rules:Option<crate::owner_rule_policy::FrozenOwnerRules>,
 }
 impl StudyAttemptReview {
     /// Explicit owner reviewed persistent literature role. A normal Verifier
@@ -384,7 +391,10 @@ impl StudyAttemptReview {
         if binding.contract().role_prompt_override.is_some(){
             let role=self.role.as_mut().expect("validated registered role");
             role.role_template_overridden=true;
-            self.prompt=prompt_with_role(exact_prompt_with_role(&self.task,&self.dependencies,&self.launch,false)?,Some(role))?;
+            self.prompt=prompt_with_role(exact_prompt_with_role(&self.task,&self.dependencies,&self.launch,false)?,Some(role),false)?;
+            if let Some(rules)=&self.owner_rules{
+                crate::prompt_framework::PromptAssembler::owner_layers(&mut self.prompt,rules.layers())?;
+            }
         }
         self.prompt.push_str(&binding.prompt_fragment()?);ensure!(self.prompt.len()<=MAX_WIRE_PROMPT,"Reviewed task prompt exceeds budget");
         self.prompt_binding=Some(binding);Ok(self)
@@ -479,9 +489,13 @@ impl StudyAttemptReview {
         }else{Vec::new()};
         if let Some(config)=&self.task.prompt_config{config.validate_target(&snapshot.id,snapshot.generation,binding.role,&binding.id,binding.revision)?;}
         let role_template_overridden=self.task.prompt_config.as_ref().is_some_and(|c|c.has_override());
+        let owner_rules=crate::owner_rule_policy::FrozenOwnerRules::capture(&registry_path,&project,&snapshot,&self.task.id,&self.owner_rule_guard)?;
         let role=ReviewedStudyRole{extensions,project,project_id:snapshot.id,generation:snapshot.generation,binding,candidates,public_candidates,registry_path,profile:self.launch.profile().clone(),role_template_overridden};
         ensure!(role.current(),"Study Agent role or saved profile changed; review again");
-        self.prompt=prompt_with_role(self.prompt,Some(&role))?;
+        self.prompt=prompt_with_role(self.prompt,Some(&role),false)?;
+        crate::prompt_framework::PromptAssembler::owner_layers(&mut self.prompt,owner_rules.layers())?;
+        ensure!(self.prompt.len()<=MAX_WIRE_PROMPT,"Reviewed owner rules exceed scheduled prompt budget");
+        self.owner_rules=Some(owner_rules);
         self.role=Some(role);Ok(self)
     }
     pub fn with_saved_executor(mut self,project:StudyProject,registry_path:PathBuf)->Result<Self>{
@@ -489,8 +503,13 @@ impl StudyAttemptReview {
         let snapshot=project.snapshot()?;
         ensure!(snapshot.agent_bindings.is_empty(),"Named project role required; no fallback");
         let extensions=crate::study_extensions::Policy::for_launch(&registry_path,&project,uuid::Uuid::parse_str(&snapshot.id)?,Some(uuid::Uuid::parse_str(&self.task.id)?))?;
+        let owner_rules=crate::owner_rule_policy::FrozenOwnerRules::capture(&registry_path,&project,&snapshot,&self.task.id,&self.owner_rule_guard)?;
         let executor=ReviewedExecutor{extensions,project,project_id:snapshot.id,generation:snapshot.generation,registry_path,profile:self.launch.profile().clone()};
         ensure!(executor.current(),"Reviewed Executor profile or project changed");
+        self.prompt=prompt_with_role(self.prompt,None,true)?;
+        crate::prompt_framework::PromptAssembler::owner_layers(&mut self.prompt,owner_rules.layers())?;
+        ensure!(self.prompt.len()<=MAX_WIRE_PROMPT,"Reviewed owner rules exceed scheduled prompt budget");
+        self.owner_rules=Some(owner_rules);
         self.executor=Some(executor);Ok(self)
     }
     /// Bind a separately prepared local research disclosure to this exact
@@ -1461,7 +1480,7 @@ impl StudyRunner {
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
-            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false,resident_association:None })
+            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false,resident_association:None,owner_rule_guard:s.sessions.result_guard(),owner_rules:None })
     }
     /// Owner/coordinator adapter accepted event, not direct model arguments.
     /// Existing source attempt/project validators and the guard remain the
@@ -1565,7 +1584,11 @@ impl StudyRunner {
         }
 
         let graph_role_override=review.prompt_binding.as_ref().is_some_and(|b|b.contract().role_prompt_override.is_some());
-        let mut expected_prompt=prompt_with_role(exact_prompt_with_role(&task,&deps,&review.launch,!graph_role_override)?,review.role.as_ref())?;
+        let mut expected_prompt=prompt_with_role(exact_prompt_with_role(&task,&deps,&review.launch,!graph_role_override)?,review.role.as_ref(),review.executor.is_some())?;
+        if let Some(rules)=&review.owner_rules{
+            rules.validate_for_launch(&s.sessions.result_guard())?;
+            crate::prompt_framework::PromptAssembler::owner_layers(&mut expected_prompt,rules.layers())?;
+        }
         if let Some(binding)=&review.prompt_binding{
             let role=review.role.as_ref().context("Exact registered role required")?;
             validate_prompt_binding(binding,snapshot.revision,&task,role)?;expected_prompt.push_str(&binding.prompt_fragment()?);
@@ -1929,6 +1952,22 @@ impl Drop for StudyRunner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_saved_executor_prompt_keeps_owner_hierarchy(){
+        let base="Reviewed legacy task".to_owned();
+        let mut prompt=super::prompt_with_role(base.clone(),None,true).unwrap();
+        crate::prompt_framework::PromptAssembler::owner_layers(&mut prompt,&crate::prompt_framework::OwnerRuleLayers{
+            global:vec!["global example".into()],research:vec!["research example".into()],task:vec!["task example".into()],
+        }).unwrap();
+        assert!(prompt.starts_with(&base));
+        assert!(prompt.contains("Owner-assigned study role: Executor"));
+        assert_eq!(prompt.matches("Prompt hierarchy:").count(),1);
+        assert!(prompt.contains("frozen owner settings")&&prompt.contains("then pinned graph owner rules")&&prompt.contains("Earlier layers prevail"));
+        assert!(prompt.find("global example").unwrap()<prompt.find("research example").unwrap());
+        assert!(prompt.find("research example").unwrap()<prompt.find("task example").unwrap());
+        assert_eq!(super::prompt_with_role(base.clone(),None,false).unwrap(),base);
+    }
+
     use super::*;
     use litshop_plugins::agent_profiles::AgentProfile;
     use crate::study_scheduler::TaskSpec;
@@ -3399,7 +3438,7 @@ for line in sys.stdin:
             .replace("port=\"verification_failed\" if failed else \"plan_ready\"","port=\"result_ready\"")
             .replace("slot=\"correction_input\" if failed else \"experiment_plan\"","slot=\"result_data\"")
             .replace("summary=\"Actual failed verification\" if failed else \"Actual frozen plan\"","summary=\"Actual XML coordinator group result\"")
-            .replace("source=\"Emit frozen\" in prompt.splitlines()[0]","source=\"XML_ROLE_TEMPLATE_REPLACEMENT\" in prompt")
+            .replace("source=\"Emit frozen\" in prompt.splitlines()[0]","source=\"XML_ROLE_TEMPLATE_REPLACEMENT\" in prompt\nassert prompt.count('OWNER_GRAPH_GLOBAL_RULE')==1 and prompt.count('OWNER_GRAPH_RESEARCH_RULE')==1\nassert ('OWNER_GRAPH_SOURCE_RULE' in prompt)==source and ('OWNER_GRAPH_RECEIVER_RULE' in prompt)==(not source)")
             .replace("assert not deps and MARKER not in prompt","assert not deps and MARKER not in prompt\n    assert 'XML_GRAPH_SCOPED_RULE' in prompt and 'Carry out the assigned research task with reproducible methods' not in prompt")
             .replace("(\"verification\" if failed else \"experiment_plan\")","\"result\"")
             .replace("len(receipt[\"events\"])==2","len(receipt[\"events\"])==1")
@@ -3426,6 +3465,10 @@ for line in sys.stdin:
             p=project.declare_agent(p.generation,role,&format!("{role:?}"),&profile.id,&profile.name)?;
         }
         registry.save(&registry_path)?;
+        let owner_guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        use crate::owner_rule_policy::OwnerRuleEditReview;
+        OwnerRuleEditReview::prepare_global(&registry_path,vec!["OWNER_GRAPH_GLOBAL_RULE".into()],&owner_guard)?.approve_global(true,&owner_guard)?;
+        OwnerRuleEditReview::prepare_project(&registry_path,&project,&p,&store,None,vec!["OWNER_GRAPH_RESEARCH_RULE".into()],&owner_guard)?.approve_project(&store,true,&owner_guard)?;
         let main_binding=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
         let roles=p.agent_bindings.iter().filter(|b|matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Verifier))
             .map(|b|DelegatedRoleSelection{binding_id:b.id.clone(),allow_profile_auth:false}).collect::<Vec<_>>();
@@ -3434,7 +3477,10 @@ for line in sys.stdin:
             child_binding_ids:roles.iter().map(|r|r.binding_id.clone()).collect(),topology:true,task_rules:true,role_template:true,max_pins:4}))?;
         runner.apply_graph_control_scope(&project,config,true)?;
         let launch=runner.prepare_native_coordinator(&project,&main_binding.id,MainWorkflowSelection{metadata:true,checklist:false,delegate:true,result_proposal:false})?;
-        assert_eq!(launch.review().uses_xml(),xml);runner.start_native_coordinator(launch,true)?;
+        assert_eq!(launch.review().uses_xml(),xml);
+        assert!(launch.review().prompt().contains("OWNER_GRAPH_GLOBAL_RULE")&&launch.review().prompt().contains("OWNER_GRAPH_RESEARCH_RULE"));
+        assert!(!launch.review().prompt().contains("OWNER_GRAPH_SOURCE_RULE"));
+        runner.start_native_coordinator(launch,true)?;
         let deadline=Instant::now()+Duration::from_secs(20);
         let ready=loop{
             runner.poll()?;
@@ -3465,6 +3511,10 @@ for line in sys.stdin:
         assert_eq!(runner.state().store.task_graph_pin(&source)?.unwrap().graph.revision,1);
         assert_eq!(runner.state().store.task_graph_pin(&target)?.unwrap().graph.revision,1);
         assert!(runner.state().store.task_graph_pin(&outside)?.is_none());
+        for (task,rule) in [(&source,"OWNER_GRAPH_SOURCE_RULE"),(&target,"OWNER_GRAPH_RECEIVER_RULE")]{
+            let store=&runner.state().store;
+            OwnerRuleEditReview::prepare_project(&registry_path,&project,&p,store,Some(task),vec![rule.into()],&owner_guard)?.approve_project(store,true,&owner_guard)?;
+        }
         // Delegation and reclaim controls share the reviewed main workflow;
         // no manual request exists, so reclaim cannot be exercised here.
         assert!(!runner.state().native_owner.as_ref().unwrap().reclaim_available());
