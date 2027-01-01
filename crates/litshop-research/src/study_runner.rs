@@ -2879,6 +2879,119 @@ reply(r,dict(stopReason="end_turn"))"#);
 
     #[cfg(unix)]
     #[test]
+    fn actual_reviewed_interactive_running_mode_cas_is_atomic_and_never_spawns()->Result<()>{
+        use crate::{owner_rule_policy::OwnerRuleEditReview,prompt_framework::{PromptGraphRegistry,TaskContract},
+            study_scheduler::{TaskAgentChoice,GraphPinRequest}};
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::{AgentRegistry,AgentRoles,ResearchAccess};
+        for scenario in ["denied","stale_rules","rollback","committed"]{
+            let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");
+            let _library=Library::open(&library)?;
+            let project=StudyProject::create(&tmp.path().join("projects"),&library,"Controlled interactive launch","")?;
+            let marker=tmp.path().join("unexpected-provider-spawn");
+            let mut profile=executable_fixture(tmp.path(),br#"#!/bin/sh
+printf spawned > "$1"
+exit 97
+"#);
+            profile.args=vec![marker.to_str().context("Fixture marker path")?.into()];
+            profile.roles=AgentRoles{coordinator:true,executor:false,verifier:false,writer:false,reviewer:false,translator:false,assistant:false,researcher:true};
+            profile.research_access=ResearchAccess::Off;
+            let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();
+            registry.insert(profile)?;registry.save(&registry_path)?;
+            let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+            let p=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Coordinator,"Coordinate",&profile.id,&profile.name)?;
+            let p=project.declare_agent(p.generation,StudyAgentRole::Researcher,"Research",&profile.id,&profile.name)?;
+            let coordinator=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).context("Saved Coordinator missing")?;
+            let role=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Researcher).context("Saved researcher missing")?.clone();
+            let mut runner=project_runner(&project);
+            let id=runner.store_mut()?.add_task(spec("Research plan","Reviewed independent plan",vec![]))?;
+            let revision=task(&runner,&id).revision;
+            runner.assign_agent(&id,revision,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,
+                binding:Some((role.id.clone(),role.revision))})?;
+            let guard=runner.state().sessions.result_guard();
+            OwnerRuleEditReview::prepare_global(&registry_path,vec!["OWNER_GLOBAL_EXACT".into()],&guard)?.approve_global(true,&guard)?;
+            OwnerRuleEditReview::prepare_project(&registry_path,&project,&p,&runner.state().store,None,vec!["OWNER_RESEARCH_EXACT".into()],&guard)?.approve_project(&runner.state().store,true,&guard)?;
+            OwnerRuleEditReview::prepare_project(&registry_path,&project,&p,&runner.state().store,Some(&id),vec!["OWNER_TASK_EXACT".into()],&guard)?.approve_project(&runner.state().store,true,&guard)?;
+            let contract=TaskContract{task_id:uuid::Uuid::parse_str(&id)?,task_revision:task(&runner,&id).revision,
+                role:role.role,binding_id:uuid::Uuid::parse_str(&role.id)?,binding_revision:role.revision,inputs:vec![],outputs:vec![],
+                rules:Default::default(),coordinator_rules:vec!["COORDINATOR_GRAPH_EXACT".into()],role_prompt_override:None};
+            let graph=PromptGraphRegistry::prepare(&project,&p,&runner.state().store,&coordinator.id,vec![contract],vec![],&guard)?;
+            let graph=PromptGraphRegistry::commit(&project,&p,&runner.state().store,graph,true,&guard,&||true)?;
+            let pins=runner.review_graph_pins(&project,&p,graph.revision,vec![GraphPinRequest{task_id:id.clone(),expected_task_revision:task(&runner,&id).revision}])?;
+            assert_eq!(runner.apply_graph_pins(&project,pins,true)?.len(),1);
+            let pending=task(&runner,&id).revision;
+            let review=runner.review(&id,profile.review()?)?.with_agent_role(project.clone(),role.clone(),registry_path.clone())?;
+            let review=runner.review_saved_graph_binding(review)?.with_lifecycle(project.clone(),vec![])?
+                .with_interactive_launch_fixture(scenario=="rollback")?;
+            let nonce=review.interactive_launch_fixture.as_ref().unwrap().owner_nonce.clone();
+            let exact_graph=serde_json::to_value(review.prompt_graph_receipt().context("Pinned graph receipt missing")?)?;
+            let rules_sha=review.owner_rules.as_ref().unwrap().launch_commitment()?;
+            let names=review.lifecycle_definitions().unwrap().iter().map(|d|d["name"].as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
+            assert!(review.prompt().contains("OWNER_TASK_EXACT")&&review.prompt().contains("COORDINATOR_GRAPH_EXACT"));
+            if scenario=="stale_rules"{
+                OwnerRuleEditReview::prepare_project(&registry_path,&project,&p,&runner.state().store,Some(&id),vec!["CHANGED_OWNER_RULE".into()],&guard)?
+                    .approve_project(&runner.state().store,true,&guard)?;
+            }
+            let before=runner.history(0,100)?;
+            let lease_created=Arc::new(AtomicBool::new(false));let created=lease_created.clone();
+            let result=runner.approve_with_lifecycle(review,None,scenario!="denied",move|binding|{
+                created.store(true,Ordering::Release);
+                LifecycleLease::new(binding,&names,|_,_|Ok(None))
+            });
+            assert_eq!(runner.active_count(),0);assert_eq!(runner.state().sessions.owned_worker_count(),0);
+            assert!(!marker.exists(),"Controlled CAS must never spawn the provider");
+            let history=runner.history(0,100)?;
+            assert_eq!(&history[..before.len()],before.as_slice());
+            let events=history[before.len()..].iter().map(|e|e.kind.as_str()).collect::<Vec<_>>();
+            let run=if scenario=="committed"{
+                let run=result?;
+                assert!(lease_created.load(Ordering::Acquire));
+                assert_eq!(events,vec!["claim","running","interactive_attempt","finish"]);
+                let running=&history[before.len()+1];let mode=&history[before.len()+2];
+                assert_eq!(running.seq+1,mode.seq);
+                let receipt=&mode.payload["receipt"];
+                assert_eq!(receipt["running_revision"],running.seq);
+                assert_eq!(receipt["task_id"],id);assert_eq!(receipt["run_id"],run);
+                assert_eq!(receipt["binding_id"],role.id);assert_eq!(receipt["binding_revision"],role.revision);
+                assert_eq!(receipt["project_id"],p.id);assert_eq!(receipt["project_generation"],p.generation);
+                assert_eq!(receipt["owner_review_nonce"],nonce);assert_eq!(receipt["graph"],exact_graph);
+                let seal=&receipt["launch_seal"];
+                assert_eq!(seal["pending_revision"],pending);
+                assert_eq!(seal["owner_rules_sha256"],rules_sha);
+                assert_eq!(seal["setup_sha256"].as_str().unwrap().len(),64);
+                assert_eq!(seal["domain_schema_sha256"].as_str().unwrap().len(),64);
+                assert!(!serde_json::to_string(seal)?.contains("OWNER_TASK_EXACT"),"receipt is digest-only");
+                assert_eq!(task(&runner,&id).status,TaskStatus::Interrupted);
+                assert!(!task(&runner,&id).result_usable);
+                Some(run)
+            }else{
+                let error=result.expect_err("declined/stale/CAS rollback");
+                if scenario=="rollback"{
+                    assert!(lease_created.load(Ordering::Acquire));
+                    assert!(error.to_string().contains("revoked before durable commit"),"Expected actual late transaction refusal, got {error}");
+                    assert_eq!(events,vec!["claim","finish"]);
+                    assert_eq!(task(&runner,&id).status,TaskStatus::Interrupted);
+                }else{
+                    assert!(!lease_created.load(Ordering::Acquire));
+                    assert!(events.is_empty(),"denied or stale review cannot claim");
+                    assert_eq!(task(&runner,&id).status,TaskStatus::Pending);
+                }
+                None
+            };
+            let root=project.root().join("schedule");drop(runner);
+            let mut store=StudyStore::open(&root)?;
+            assert_eq!(store.history(0,100)?,history);
+            if let Some(run)=run{
+                store.assert_interactive_launch_fixture_replay_denied(&run)?;
+                assert_eq!(store.history(0,100)?,history);
+            }
+            assert!(!marker.exists());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn actual_scheduled_lifecycle_checks_exact_todo_and_retains_owner_question(){
         use litshop_core::Library;
         use litshop_plugins::agent_profiles::AgentRegistry;
