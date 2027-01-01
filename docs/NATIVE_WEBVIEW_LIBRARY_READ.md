@@ -361,3 +361,25 @@ retained controlled ACP fixtures with the same binary: five-role DAG
 prior receipt retirement and unchanged archive/journal hashes. These
 verify the native read-side continued lists and exact participant receipt
 contract, not physical GUI pagination, navigation or live send.
+
+### Exact native chat root precondition for the separate owner UI
+
+`NativeWebviewRootWitness::verify_native_chat_root(actual_config,current)`
+is a host-only positive physical precondition for the original explicit
+native independent-conversation creation UI. It accepts only the exact
+already reviewed dedicated native chat root, checks current owner guard
+and actual physical directory identities before/after, and reuses the
+ordinary chat owner's fixed catalog control-file integrity check. Missing
+DB/sidecars are valid for a genuinely new owner's catalog; symlink/reparse,
+hardlink, changed/other directory or absent reviewed scope fail closed.
+No database is opened or initialized, no row/workspace or permission is
+created, no command becomes callable through the native read dispatcher.
+The separate original native Workbench owner must still admit the exact
+physical user action and perform its existing creation/review path.
+
+New source tests `native_webview_dispatch_chat_root_witness` exercise
+real reviewed and absent/unrelated roots, owner guard denial, no catalog
+initialization, existing actual separately created catalog unchanged,
+all four fixed DB/sidecar aliases, hardlink and same-path root replacement
+refused. Pending coordinated actual locked RPC tests; no read-side
+creation authorization is added.

@@ -195,6 +195,19 @@ impl NativeWebviewRootWitness{
         if !current(){return Err(E::Stale)}
         Ok(())
     }
+    /// Trusted native owner precondition for its own explicit ordinary
+    /// conversation UI action. `actual` is the native device config root,
+    /// not a WebView request coordinate. A matching original physical chat
+    /// catalog scope and all fixed optional plain control files must still
+    /// be current. Never open, create, launch or authorize anything here.
+    pub fn verify_native_chat_root(&self,actual:&std::path::Path,current:&dyn Fn()->bool)->Result<()>{
+        if !current(){return Err(E::Stale)}
+        self.roots.verify_native_chat_root(actual).map_err(|_|E::Stale)?;
+        if !current(){return Err(E::Stale)}
+        self.roots.verify_native_chat_root(actual).map_err(|_|E::Stale)?;
+        if !current(){return Err(E::Stale)}
+        Ok(())
+    }
     /// Reconstruct fresh readers/adapters after a transient owner visibility
     /// revocation. The callback is the actual current owner/root epoch guard
     /// (not JavaScript input). A false observation or changed physical root
@@ -424,6 +437,51 @@ mod tests{
     use super::*;
     use litshop_core::Library;
     use litshop_research::{study_project::StudyProject,study_scheduler::{StudyStore,TaskSpec}};
+
+    #[test]
+    fn native_webview_dispatch_chat_root_witness_exact_reviewed_config_without_creation()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let config=base.join("litshop");let unrelated=base.join("other");
+        drop(Library::open(&library)?);std::fs::create_dir(&config)?;std::fs::create_dir(&unrelated)?;
+        let absent=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?,NativeWebviewLocale::EnUs).root_witness(&||true)?;
+        assert_eq!(absent.verify_native_chat_root(&config,&||true),Err(E::Stale));
+        let d=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&config)?,NativeWebviewLocale::EnUs);
+        let witness=d.root_witness(&||true)?;
+        assert_eq!(witness.verify_native_chat_root(&unrelated,&||true),Err(E::Stale));
+        assert_eq!(witness.verify_native_chat_root(&config,&||false),Err(E::Stale));
+        let calls=Cell::new(0);let revoke=||{let n=calls.get();calls.set(n+1);n==0};
+        assert_eq!(witness.verify_native_chat_root(&config,&revoke),Err(E::Stale));
+        witness.verify_native_chat_root(&config,&||true)?;
+        assert_eq!(std::fs::read_dir(&config)?.count(),0,"Precondition must never initialize the catalog");
+        // Authorized fixture writer creates real catalog storage separately;
+        // a same physical directory is still admitted, no row inspected.
+        let db=config.join("research-chats.sqlite3");drop(litshop_research::agent_chat_catalog::ChatCatalog::open(&db)?);
+        let before=std::fs::read(&db)?;let count=std::fs::read_dir(&config)?.count();
+        witness.verify_native_chat_root(&config,&||true)?;
+        assert_eq!(std::fs::read(&db)?,before);assert_eq!(std::fs::read_dir(&config)?.count(),count);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn native_webview_dispatch_chat_root_witness_denies_link_and_replacement_controls()->anyhow::Result<()>{
+        use std::os::unix::fs::symlink;
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let config=base.join("litshop");drop(Library::open(&library)?);std::fs::create_dir(&config)?;
+        let d=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&config)?,NativeWebviewLocale::EnUs);
+        let witness=d.root_witness(&||true)?;let outside=base.join("external");std::fs::write(&outside,b"unchanged")?;
+        for leaf in ["research-chats.sqlite3","research-chats.sqlite3-wal","research-chats.sqlite3-shm","research-chats.sqlite3-journal"]{
+            let path=config.join(leaf);symlink(&outside,&path)?;
+            assert_eq!(witness.verify_native_chat_root(&config,&||true),Err(E::Stale),"{leaf}");
+            assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());std::fs::remove_file(&path)?;
+        }
+        let path=config.join("research-chats.sqlite3");std::fs::hard_link(&outside,&path)?;
+        assert_eq!(witness.verify_native_chat_root(&config,&||true),Err(E::Stale));std::fs::remove_file(&path)?;
+        assert_eq!(std::fs::read(&outside)?,b"unchanged");
+        std::fs::rename(&config,base.join("old-config"))?;std::fs::create_dir(&config)?;
+        assert_eq!(witness.verify_native_chat_root(&config,&||true),Err(E::Stale));
+        assert_eq!(std::fs::read_dir(&config)?.count(),0);
+        Ok(())
+    }
 
     #[test]
     fn native_webview_dispatch_agent_settings_actual_read_lane_exact_shared_root()->anyhow::Result<()>{
