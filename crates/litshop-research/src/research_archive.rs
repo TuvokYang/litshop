@@ -668,6 +668,85 @@ fn rename_new(_: &Path,_:&Path)->Result<()>{bail!("atomic no-replace research pu
 mod tests{
     use super::*;
     #[test]
+    fn reviewed_v3_outer_tools_real_zip_roundtrip_and_private_namespace_refusal()->Result<()>{
+        use std::{os::unix::fs::DirBuilderExt,sync::Arc};
+        use crate::study_ptc_compiler::portable_outer_tools::PreparedOuterTools;
+        const TOOL:&str="ptc_archive";
+        const MANIFEST_BYTES:&[u8]=br#"{"schema":1,"id":"ptc_archive","version":"1.0","language":"python","entry":"main.py","allowed_tools":[]}"#;
+        const SOURCE_BYTES:&[u8]=b"def run(input,ctx): return input\n";
+        let t=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let libroot=t.path().join("library");let lib=Library::open(&libroot)?;
+        let project=StudyProject::create(&t.path().join("studies"),&libroot,"Reviewed V3 outer tools","")?;
+        let outer=project.root().join(".agents/tools");let package=outer.join(TOOL);
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&package)?;
+        fs::write(package.join("manifest.json"),MANIFEST_BYTES)?;fs::write(package.join("main.py"),SOURCE_BYTES)?;
+        let inner=project.workspace().join(".agents/tools").join(TOOL);fs::create_dir_all(&inner)?;
+        fs::write(inner.join("main.py"),b"separate legacy source")?;
+        let history=t.path().join("history");private_dir(&history)?;
+        let guard=ResultGuard::default();let prepare=||PreparedOuterTools::prepare(&project,&guard,Arc::new(||true));
+        let archive=t.path().join("v3.research");
+        let review=prepare()?;let view=review.view().clone();
+        assert!(export_research_reviewed_outer_tools(&lib,&project,&archive,Some(&history),review,&view,false,&guard,&||true,&mut |_|{}).is_err());
+        assert!(!archive.exists());
+        let review=prepare()?;let view=review.view().clone();
+        fs::write(package.join("main.py"),b"def run(input,ctx): return 1\n")?;
+        assert!(export_research_reviewed_outer_tools(&lib,&project,&archive,Some(&history),review,&view,true,&guard,&||true,&mut |_|{}).is_err());
+        assert!(!archive.exists());fs::write(package.join("main.py"),SOURCE_BYTES)?;
+        let journal=outer.join(".litshop-ptc-copy-ptc_other");private_dir(&journal)?;
+        fs::write(journal.join("intent.json"),b"unresolved state")?;assert!(prepare().is_err());
+        assert_eq!(fs::read(journal.join("intent.json"))?,b"unresolved state");
+        fs::rename(journal,project.root().join("fixture-retained-intent"))?;
+        let review=prepare()?;let view=review.view().clone();
+        let receipt=export_research_reviewed_outer_tools(&lib,&project,&archive,Some(&history),review,&view,true,&guard,&||true,&mut |_|{})?;
+        let (manifest,observed)=inspect(&archive,None,&||true,&mut |_|{})?;
+        assert_eq!(manifest.version,3);assert_eq!(receipt.sha256,observed.sha256);
+        assert_eq!(manifest.items[OUTER_TOOLS].sha256,view.section_sha256);
+        assert!(manifest.items.contains_key("workspace/.agents/tools/ptc_archive/main.py"));
+        assert!(!manifest.items.keys().any(|n|n.starts_with(".agents/")||n.contains(".litshop-ptc-copy-")||n.contains(".litshop-ptc-stage-")));
+        let otherroot=t.path().join("other-library");let mut other=Library::open(&otherroot)?;
+        let otherhistory=t.path().join("other-history");private_dir(&otherhistory)?;
+        let target=t.path().join("restored");private_dir(&target)?;
+        let restored=restore_research_into_device(&mut other,&archive,&target,&receipt.sha256,&otherhistory,&||true,&mut |_|{})?;
+        let restored_package=restored.root().join(".agents/tools").join(TOOL);
+        assert_eq!(fs::read(restored_package.join("manifest.json"))?,MANIFEST_BYTES);
+        assert_eq!(fs::read(restored_package.join("main.py"))?,SOURCE_BYTES);
+        assert_eq!(fs::read(restored.workspace().join(".agents/tools/ptc_archive/main.py"))?,b"separate legacy source");
+        assert_eq!(fs::read_dir(restored.root().join(".agents/tools"))?.count(),1);
+        assert_eq!(fs::read_dir(restored_package)?.count(),2);
+        assert!(restore_research_into_device(&mut other,&archive,&target,&receipt.sha256,&otherhistory,&||true,&mut |_|{}).is_err());
+        assert_eq!(fs::read(package.join("main.py"))?,SOURCE_BYTES);
+        assert_eq!(fs::read(project.root().join("fixture-retained-intent/intent.json"))?,b"unresolved state");
+        // Actual crafted ZIPs with correctly recalculated file hashes and
+        // lengths must still fail version and typed member validation.
+        for wrong_version in [true,false]{
+            let mut z=ZipArchive::new(File::open(&archive)?)?;
+            let mut m:Manifest=serde_json::from_reader(z.by_name(MANIFEST)?)?;
+            let bad=t.path().join(format!("invalid-{}.research",Uuid::new_v4()));
+            let mut writer=ZipWriter::new(File::create_new(&bad)?);
+            if wrong_version{m.version=1;}
+            for i in 0..z.len(){
+                let mut item=z.by_index(i)?;let name=item.name().to_owned();if name==MANIFEST{continue}
+                writer.start_file(&name,SimpleFileOptions::default())?;
+                if name==OUTER_TOOLS&&!wrong_version{
+                    let mut value:serde_json::Value=serde_json::from_reader(item)?;
+                    // Concrete invalid member locator; even a canonical
+                    // section with a valid ZIP checksum must never escape.
+                    value["packages"][0]["members"][1]["relative"]=serde_json::json!("outer-tools/ptc_archive/../outside.py");
+                    let bytes=serde_json::to_vec(&value)?;
+                    m.items.insert(name,Item{bytes:bytes.len() as u64,sha256:format!("{:x}",Sha256::digest(&bytes))});
+                    writer.write_all(&bytes)?;
+                }else{std::io::copy(&mut item,&mut writer)?;}
+            }
+            writer.start_file(MANIFEST,SimpleFileOptions::default())?;serde_json::to_writer(&mut writer,&m)?;writer.finish()?.sync_all()?;
+            assert!(review_research(&bad).is_err());
+            let bad_target=t.path().join(format!("refused-{}",Uuid::new_v4()));private_dir(&bad_target)?;
+            let digest=format!("{:x}",Sha256::digest(fs::read(&bad)?));
+            assert!(restore_research_into_device(&mut other,&bad,&bad_target,&digest,&otherhistory,&||true,&mut |_|{}).is_err());
+            assert!(!bad_target.join(&m.project_id).exists());
+        }
+        Ok(())
+    }
+    #[test]
     fn current_archive_excludes_outer_ptc_and_refuses_crafted_namespace()->Result<()>{
         let t=tempfile::tempdir_in(std::env::current_dir()?)?;
         let libroot=t.path().join("library");let lib=Library::open(&libroot)?;
