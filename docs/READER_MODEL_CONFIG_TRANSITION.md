@@ -17,7 +17,10 @@ still reviewed and fenced by the existing tool-free Reader lane.
    `ReaderModelTransitionLaunchReview::approve`, then the existing native
    launch approval and source lease in `ReaderAssistantRuntime::open`.
    This is a new physical actor, no remote ID load/resume. No send happens
-   at this stage. Same selected active local conversation blocks transition
+   at this stage. An unchanged exact old base/legacy key uses ordinary
+   continuation, not a new generation; a transitioned record with the same
+   base may only advance when its actual accepted configuration changes.
+   Same selected active local conversation blocks transition
    until it really reaps. Separately owned hosts are not globally stopped;
    the exact predecessor record CAS prevents silent concurrent replacement.
 2. The first `prepare_request` on the fresh Ready actor checks the actual
@@ -92,8 +95,8 @@ required before production activation.
   no old translation is relabelled for a new configuration.
 * Existing records omit additive fields entirely; old bytes and cache keys
   unaffected. Sole-writer new generation admission rechecks active prior
-  record precisely, physically rehashes bounded original, and keeps append
-  immutable. Current new-model lineage survives ordinary .lit roundtrip
+  record precisely, physically rehashes bounded original on new generation
+  and transitioned appends, and keeps every retained pair immutable. Current new-model lineage survives ordinary .lit roundtrip
   without raw config/path/credential. Duplicate-unit remap of a transitioned
   lineage is explicitly refused until exact provenance remap is supported,
   rather than silently rebinding signed-looking predecessor hashes.

@@ -547,6 +547,7 @@ for line in sys.stdin:
         ReaderAssistantMessage{role:ReaderAssistantRole::User,text:t.user_text,created_at_ms:t.admitted_at_ms},
         ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:t.answer.context("Missing old answer")?,created_at_ms:t.finished_at_ms}])?;
     lib.save_reader_assistant(&original,None,&||true)?;
+    assert!(launch(&registry_path,&first.id,&source,kind,Some("model-one"))?.prepare_model_transition(&reader,&original,&guard).is_err());
     let premature=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.prepare_model_transition(&reader,&original,&guard)?.approve(true)?;
     assert!(runtime.open(premature,true,live.clone()).is_err()); // original actor has not reaped
     runtime.close(id)?;reap(&mut runtime,id)?;

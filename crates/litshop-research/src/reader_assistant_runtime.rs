@@ -165,6 +165,12 @@ impl ReaderAssistantLaunch {
         if self.document.is_none(){self=self.with_verified_document_context(library,guard)?;}
         let mut expected=ReaderAssistantKey::new(self.source.clone(),self.anchor.clone(),&self.selected,None,
             self.model_key(&model,None)?,ReaderAssistantKind::Conversation)?;
+        if record.model_transitions().is_empty(){
+            let legacy=ReaderAssistantKey::new(self.source.clone(),self.anchor.clone(),&self.selected,None,
+                provider_key(&self.launch,&model,None,LEGACY_PROMPT_POLICY,None)?,ReaderAssistantKind::Conversation)?;
+            ensure!(record.key!=expected&&record.key!=legacy,
+                "Saved reader configuration is unchanged; use ordinary exact continuation");
+        }
         expected.model_key=record.key.model_key.clone();
         ensure!(record.key==expected&&record.model_transitions().len()<32,"Reader transition requires the exact original selection and a bounded lineage");
         let mut launch=self.bind_retained_history(library,record,guard)?;

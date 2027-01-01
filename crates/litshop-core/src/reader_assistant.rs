@@ -697,6 +697,9 @@ impl Library {
                     &&record.key.kind==ReaderAssistantKind::Conversation
                     &&record.messages.len()>old.messages.len()&&record.messages.starts_with(&old.messages),
                     "Stale or rewritten reading-assistant conversation");
+                if !record.model_transitions.is_empty(){
+                    verify_conversation_source(&unit,&m,&record.key,&record.selected_text)?;
+                }
                 m.notes[index]=write_record(&unit,record,Some(&m.notes[index]),guard)?;
             }
             _=>bail!("Stale reading-assistant write"),
