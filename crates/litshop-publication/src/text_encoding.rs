@@ -53,6 +53,10 @@ impl TextEncoding {
         Ok(())
     }
     pub fn decode_strict(self,bytes:&[u8])->Result<DecodedText>{
+        // UTF-32 is not a supported selection. Its little-endian BOM also
+        // starts with a UTF-16LE BOM, so reject ambiguous UTF-32 signatures
+        // rather than silently decode an unsupported document as UTF-16.
+        ensure!(!bytes.starts_with(&[0xff,0xfe,0,0])&&!bytes.starts_with(&[0,0,0xfe,0xff]),"UTF-32 source encoding is unsupported");
         let detected=Self::default_for_bytes(bytes);
         let bom=detected!=Self::Utf8;
         ensure!(!bom||self==detected,"Source BOM does not match selected {}",self.label());
@@ -112,6 +116,7 @@ mod tests{
         assert!(TextEncoding::Utf8Bom.decode_strict(b"missing bom").is_err());
         assert!(TextEncoding::Utf16Be.decode_strict(&[0xff,0xfe,0x41,0]).is_err());
         assert!(TextEncoding::Utf16Le.decode_strict(&[0x00,0xd8]).is_err());
+        assert!(TextEncoding::Utf16Le.decode_strict(&[0xff,0xfe,0,0,0x41,0,0,0]).is_err());
         assert!(TextEncoding::ShiftJis.decode_strict(&[0x82]).is_err());
         assert!(TextEncoding::Gbk.encode_strict("😀",false).is_err());
         assert!(TextEncoding::Windows1252.encode_strict("中文",false).is_err());

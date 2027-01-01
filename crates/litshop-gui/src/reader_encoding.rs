@@ -78,7 +78,7 @@ pub(super) fn migrate_encoding_after_save(root:&Path,unit:&str,attachment:&str,o
 }
 
 pub(super) fn encoding_choices(location:&reader_tabs::Location)->Option<&'static [TextEncoding]>{
-    matches!(location.cursor,reader_tabs::Cursor::Publication{epub:false,..}).then_some(&TextEncoding::ALL[..])
+    if matches!(location.cursor,reader_tabs::Cursor::Publication{epub:false,..}){Some(&TextEncoding::ALL)}else{None}
 }
 
 pub(super) struct Reopen{pub root:PathBuf,pub location:reader_tabs::Location,pub publication:publication_ui::Publication,pub encoding:TextEncoding}

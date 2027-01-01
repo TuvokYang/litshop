@@ -95,10 +95,15 @@ impl Workbench{
                 Ok(true)=>{
                     opened.push(ticket.token());
                     if let Some(encoding)=ticket.chosen_encoding(){
-                        if let Some(remember)=self.comparison.view(ticket.token().pane()).and_then(|view|match view.document(){
-                            Document::Publication{publication:p,..}=>Some(crate::reader_encoding::remember_encoding(&self.root,&p.unit_id,&p.attachment_id,p.version,&p.sha256,encoding)),
-                            _=>None,
-                        }){if let Err(e)=remember{self.report(Err(e.context(crate::i18n::text("reader.encoding.preference-failed"))),"");}}
+                        let remember=(||->Result<()>{
+                            self.profiles.require_current()?;
+                            anyhow::ensure!(self.root==lib.root(),"Comparison device library changed");
+                            let view=self.comparison.view(ticket.token().pane()).filter(|view|view.token()==ticket.token()).context("Comparison text pane changed")?;
+                            let Document::Publication{publication:p,..}=view.document()else{anyhow::bail!("Comparison text pane changed")};
+                            anyhow::ensure!(p.selected_encoding()==Some(encoding),"Comparison decoder receipt differs");
+                            crate::reader_encoding::remember_encoding(lib.root(),&p.unit_id,&p.attachment_id,p.version,&p.sha256,encoding)
+                        })();
+                        if let Err(e)=remember{self.report(Err(e.context(crate::i18n::text("reader.encoding.preference-failed"))),"");}
                     }
                 },
                 Ok(false)=>{}, // canceled/replaced actual pane
