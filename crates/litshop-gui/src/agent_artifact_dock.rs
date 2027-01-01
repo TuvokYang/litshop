@@ -16,6 +16,7 @@ mod artifact_diff;
 use renderer::{ArtifactRendererProvider,NativeArtifactRenderer,Preview,PreviewBlocker,static_html::{StaticHtmlDocument,Block as HtmlBlock,TextKind as HtmlTextKind}};
 const MAX_TABS:usize=8;
 const MIN_WIDTH:f32=300.;
+#[cfg(test)]
 const MAX_WIDTH:f32=680.;
 const DEFAULT_WIDTH:f32=420.;
 const EDITOR_BG:u32=0xFFFFFF;

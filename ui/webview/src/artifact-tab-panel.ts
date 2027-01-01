@@ -10,7 +10,7 @@ const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{co
 const button=(name:string,onClick:()=>void,cls='')=>{const b=el('button',cls,name);b.type='button';b.onclick=onClick;return b};
 /** Pure geometry used by pointer and keyboard resize. On a narrow host,
  * protect a usable conversation; zero movement never jumps a constrained
- * viewer to a requested minimum. */ 
+ * viewer to a requested minimum. */
 export function resizedArtifactWidth(total:number,start:number,delta:number):number{
   if(!Number.isFinite(total)||!Number.isFinite(start)||!Number.isFinite(delta))return start;
   const max=Math.min(680,Math.max(0,total-Math.min(340,total*0.5)));
