@@ -221,7 +221,7 @@ PublicationUnconfirmed, not a rejection that can be automatically
 retried. Same-user changes after the last check remain outside the
 cooperating lease boundary.
 
-Source acceptance (Linux private-root fixture):
+Actual acceptance (Linux private-root fixture):
 
 `cargo test --locked --offline -p litshop-research --lib study_ptc_compiler::outer_diagnostic_log::tests:: -- --test-threads=1 --nocapture`
 
@@ -229,8 +229,15 @@ Five actual filesystem fixture cases cover exact immutable bytes and
 multiple records, decline/stale source/disclosure denial and invalid code,
 symlink/replaced directory or package and name collision, post-publication
 unconfirmed with the record preserved, and bounded full directory without
-deletion. These tests are awaiting actual linking/run at this checkpoint.
-They use synthetic fixture diagnostics, not real compiler results.
+deletion. On exact commit
+`c40ac80eecfc9a09fc1829bd9295bf8d79eb64dd`, the locked Linux Research
+test build took 2m48s. All five diagnostic fixtures passed, along with
+scratch 2/2, outer package inspection 6/6, managed compiler ordinary
+2/2 and the real held-FD Python 3.13 check 1/1: **16 distinct actual
+tests passed, 0 failed**. The diagnostic fixtures use synthetic
+diagnostics, not real compiler results. The genuine pinned TypeScript
+5.7.3 fixture remained unavailable, so no actual TypeScript check is
+claimed. These are not Windows physical tests.
 The production log/compile action requires the actual managed compiler
 outcome, exact package/owner review and a guarded native action instead
 of these test-only constructors. No executable permission, plugin runtime,
