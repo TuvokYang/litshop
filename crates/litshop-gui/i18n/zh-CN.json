@@ -3395,6 +3395,10 @@
     "compact": "文献",
     "full": "篇"
   },
+  "footer.open-literature": {
+    "compact": "打开",
+    "full": "已打开文献：{count}"
+  },
   "footer.library": {
     "compact": "文献",
     "full": "文献库"

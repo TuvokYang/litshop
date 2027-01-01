@@ -3395,6 +3395,10 @@
     "compact": "Items",
     "full": "items"
   },
+  "footer.open-literature": {
+    "compact": "Open",
+    "full": "Open literature: {count}"
+  },
   "footer.library": {
     "compact": "Library",
     "full": "Library"
