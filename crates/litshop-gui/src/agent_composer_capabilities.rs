@@ -54,12 +54,14 @@ impl AgentWindow{
                     .children((!available).then(||div().text_xs().text_color(rgb(palette.muted)).px_1().py_1().child(i18n::text("agent.composer.capabilities-unavailable"))))
                     .child(div().id("composer-capabilities-rows").h(px(height)).overflow_y_scroll().flex().flex_col().gap_1()
                         .children((available&&rows.is_empty()).then(||div().px_1().py_2().text_xs().text_color(rgb(palette.muted)).child(i18n::text("agent.composer.capabilities-empty"))))
-                        .children(rows.into_iter().map(|row|{
+                        .children(rows.into_iter().enumerate().map(|(index,row)|{
                             div().w_full().rounded_md().px_1().py_1().flex().flex_col().gap_1()
                                 .child(div().flex().items_center().gap_2()
                                     .child(ds::icon("check",palette.muted,12.))
                                     .child(div().flex_1().min_w_0().text_sm().truncate().child(visible(&row.title)))
-                                    .child(div().text_xs().text_color(rgb(palette.muted)).child(i18n::compact(if row.loaded{"agent.composer.capabilities-loaded"}else{"agent.composer.capabilities-selected"}))))
+                                    .child(div().id(("composer-capability-status",index)).text_xs().text_color(rgb(palette.muted))
+                                        .tooltip(|w,cx|gpui_component::tooltip::Tooltip::new(i18n::text("agent.composer.capabilities-frozen")).build(w,cx))
+                                        .child(i18n::compact(if row.loaded{"agent.composer.capabilities-loaded"}else{"agent.composer.capabilities-selected"}))))
                                 .child(div().ml(px(20.)).min_w_0().text_xs().text_color(rgb(palette.muted)).child(visible(&row.description)))
                         })))
             }))

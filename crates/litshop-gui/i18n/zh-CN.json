@@ -11611,8 +11611,8 @@
   "reader.compare.close": {"compact": "结束并行阅读", "full": "结束并行阅读"},
   "reader.compare.loading": {"compact": "正在核验并打开对照文档…", "full": "正在核验并打开对照文档…"},
   "reader.compare.copy-selection": {"compact": "复制选区", "full": "复制选区"},
-  "agent.composer.capabilities": {"full":"会话能力","compact":"能力"},
-  "agent.composer.capabilities-frozen": {"full":"启动时已审定 · 仅查看 · 调用仍须授权","compact":"启动快照"},
+  "agent.composer.capabilities": {"full":"会话能力（启动时启用；调用时按当前权限检查）","compact":"能力"},
+  "agent.composer.capabilities-frozen": {"full":"启动时启用；调用时按当前权限检查","compact":"启动快照"},
   "agent.composer.capabilities-unavailable": {"full":"当前会话能力暂不可用","compact":"不可用"},
   "agent.composer.capabilities-empty": {"full":"未启用此类能力","compact":"未选中"},
   "agent.composer.capabilities-loaded": {"full":"已加载","compact":"已加载"},
@@ -11640,5 +11640,9 @@
   "reader.library.expand": {"compact":"展开","full":"展开完整文献管理"},
   "reader.library.pdf-navigation": {"compact":"PDF 导航","full":"PDF 导航"},
   "reader.text.preference-failed": {"compact":"编码偏好","full":"无法读取或保存文本编码偏好，文档字节未改变。"},
-  "reader.text.preference-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其编码偏好。"}
+  "reader.text.preference-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其编码偏好。"},
+  "reader.text.relocation-finish-first": {"full":"请先保存或放弃普通文件的未保存草稿，并等待正在保存的文件完成，再更改文献库位置。","compact":"先处理草稿"},
+  "reader.text.relocation-active": {"full":"文献库位置切换正在执行，普通文件暂不可编辑。","compact":"切换中"},
+  "reader.text.relocation-copy-not-activated": {"full":"目标位置已完成复制或合并，但普通文件出现未保存内容；未切换默认文献库，也未关闭原窗口。请先保存或放弃草稿后重新选择目标。","compact":"未切换"},
+  "reader.text.close-range-first": {"full":"未关闭其它标签。请先保存或放弃普通文件草稿，再重新执行批量关闭。","compact":"先处理普通文件"}
 }

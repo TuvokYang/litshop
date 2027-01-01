@@ -18,3 +18,18 @@ Source test selectors:
 - Existing reader tab/nav/pane tests and File menu workflow test retained. Actual GPUI acceptance: Open ordinary file, initial read-only, activate Edit, type, star, switch to library and back, reject dirty close until discard or Save, verify original bytes and directory count, test user-file external conflict, and selected encoding exact write/reopen.
 
 Authoring/source syntax validation only; no physical Windows assertion or automatic edit to existing managed library history.
+
+### Library relocation and ordinary drafts
+
+Normal tab/library-pane navigation retains ordinary text buffers. Changing the
+library location is different: the owner may close the source window directly.
+Both preparation (including automatic migration to an empty location) and
+explicit merge application require the actual ordinary Rope to match its saved
+text and no pending save. The transfer freezes editing and invalidates pending
+open tickets, including stale Edit/Save/encoding callbacks. Receipt processing
+checks the same exact buffer before changing the persistent default and retires
+only the clean tab in that owner event. If queued input changes the draft, the
+copied/merged target remains available but the source window and default
+location are retained, with an explicit message. Dirty range-close requests
+explain that no other tabs were closed and require a fresh range action after
+finishing the ordinary file; they do not retain stale bulk-close authority.

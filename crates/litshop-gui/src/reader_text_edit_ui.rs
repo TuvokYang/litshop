@@ -102,8 +102,18 @@ impl EditableTextTab{
     pub(super) fn deactivate(&mut self){self.active=false;self.opening=None;}
     fn clear(&mut self){*self=Self::default();}
 }
+fn draft_chunks_dirty<'a>(decoded:Option<&DecodedText>,chunks:impl IntoIterator<Item=&'a str>)->bool{
+    let Some(decoded)=decoded else{return false;};
+    let mut remaining=decoded.text.as_bytes();
+    for chunk in chunks{
+        if !remaining.starts_with(chunk.as_bytes()){return true;}
+        remaining=&remaining[chunk.len()..];
+    }
+    !remaining.is_empty()
+}
 #[cfg(test)]
-fn draft_is_dirty(decoded:Option<&DecodedText>,draft:&str)->bool{decoded.is_some_and(|value|value.text!=draft)}
+fn draft_is_dirty(decoded:Option<&DecodedText>,draft:&str)->bool{draft_chunks_dirty(decoded,[draft])}
+fn relocation_ready(dirty:bool,saving:bool)->bool{!dirty&&!saving}
 fn cursor_label(position:Option<(u32,u32)>)->String{
     position.map_or_else(||"Ln —, Col —".into(),|(line,column)|format!("Ln {}, Col {}",line.saturating_add(1),column.saturating_add(1)))
 }
@@ -155,20 +165,35 @@ fn editable_encoding(decoded:Option<&DecodedText>)->String{
 }
 impl TextDocument{
     fn exact_dirty(&self,cx:&Context<Workbench>)->bool{
-        let Some(decoded)=self.decoded.as_ref()else{return false;};
         // No allocation on cursor-only redraws. Compare the actual Rope
         // chunks to the exact last durable decoded bytes, not a queued event.
-        let mut remaining=decoded.text.as_bytes();
-        for chunk in self.input.read(cx).text().chunks(){
-            if !remaining.starts_with(chunk.as_bytes()){return true;}
-            remaining=&remaining[chunk.len()..];
-        }
-        !remaining.is_empty()
+        draft_chunks_dirty(self.decoded.as_ref(),self.input.read(cx).text().chunks())
     }
     fn update_dirty(&mut self,cx:&Context<Workbench>){self.dirty=self.exact_dirty(cx);}
 }
 impl Workbench{
+    pub(super) fn require_clean_editable_text_for_relocation(&self,cx:&Context<Self>)->Result<()>{
+        anyhow::ensure!(relocation_ready(self.editable_text.dirty(cx),self.editable_text.saving()),"{}",i18n::text("reader.text.relocation-finish-first"));
+        Ok(())
+    }
+    /// Called immediately after admitting either transfer worker, on the
+    /// same owner event. Cancel an outstanding open ticket and retire edit
+    /// mode, but preserve every buffer until a clean committed handoff.
+    pub(super) fn freeze_editable_text_for_relocation(&mut self,cx:&mut Context<Self>){
+        self.editable_text.opening=None;
+        self.editable_text.close_review=false;
+        if let Some(doc)=self.editable_text.document.as_mut(){doc.editing=false;}
+        cx.notify();
+    }
+    /// Called only in the same owner event after the final clean check
+    /// and successful preference commit; no input event can interleave.
+    pub(super) fn retire_clean_editable_text_for_relocation(&mut self,cx:&mut Context<Self>){
+        // A defensive final check also protects future call sites.
+        if self.require_clean_editable_text_for_relocation(cx).is_ok(){self.editable_text.clear();}
+    }
     pub(super) fn pick_editable_text(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.profiles.require_current()?;
+        anyhow::ensure!(!self.profiles.transfer_active(),"{}",i18n::text("reader.text.relocation-active"));
         if self.editable_text.saving()||self.editable_text.dirty(cx){
             self.activate_editable_text(cx)?;
             anyhow::bail!("{}",i18n::text("reader.text.finish-first"));
@@ -180,6 +205,8 @@ impl Workbench{
         self.pick_path(request,window,cx,|this,path,window,cx|this.begin_editable_text(path,window,cx))
     }
     fn begin_editable_text(&mut self,path:PathBuf,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.profiles.require_current()?;
+        anyhow::ensure!(!self.profiles.transfer_active(),"{}",i18n::text("reader.text.relocation-active"));
         anyhow::ensure!(!self.editable_text.dirty(cx)&&!self.editable_text.saving()&&self.guard_switch(cx),"{}",i18n::text("reader.text.finish-first"));
         let root=self.root.clone();let protected=root.clone();let ticket=Uuid::new_v4();
         self.editable_text.opening=Some(ticket);
@@ -191,7 +218,7 @@ impl Workbench{
         cx.spawn_in(window,async move|weak,cx|{
             let result=task.await;
             let _=cx.update(|window,app|weak.update(app,|this,cx|{
-                if this.root!=root||this.editable_text.opening!=Some(ticket){return;}
+                if this.root!=root||this.editable_text.opening!=Some(ticket)||this.profiles.transfer_active()||this.profiles.superseded_target().is_some(){return;}
                 this.editable_text.opening=None;
                 if this.editable_text.dirty(cx)||this.editable_text.saving()||!this.guard_switch(cx){return;}
                 match result{
@@ -259,7 +286,7 @@ impl Workbench{
     /// binding. A dirty or saving draft exposes no codec change choices.
     pub(super) fn editable_text_encoding_choices(&self,tab:Uuid,cx:&Context<Self>)->Option<(EditableTextEncodingStamp,&'static [TextEncoding])>{
         let doc=self.editable_text.document.as_ref().filter(|d|d.id==tab)?;
-        if self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()||self.pending_native_review()||doc.saving||doc.exact_dirty(cx){return None;}
+        if self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()||self.profiles.transfer_active()||self.pending_native_review()||doc.saving||doc.exact_dirty(cx){return None;}
         Some((EditableTextEncodingStamp{id:tab,root:self.root.clone(),source:doc.source.clone(),revision:doc.encoding_revision},&TextEncoding::ALL))
     }
     pub(super) fn change_text_encoding(&mut self,stamp:&EditableTextEncodingStamp,encoding:TextEncoding,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
@@ -290,6 +317,7 @@ impl Workbench{
         cx.notify();Ok(())
     }
     fn save_editable_text(&mut self,id:Uuid,cx:&mut Context<Self>){
+        if self.profiles.transfer_active()||self.profiles.superseded_target().is_some(){return;}
         if !self.editable_text.dirty(cx){return;}
         let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&d.editing&&!d.saving)else{return};
         let Some(decoded)=doc.decoded.as_ref()else{return;};let draft=doc.input.read(cx).value().to_string();
@@ -325,13 +353,15 @@ impl Workbench{
     pub(super) fn render_editable_text(&self,cx:&mut Context<Self>)->AnyElement{
         let doc=self.editable_text.document.as_ref().expect("active editable text");
         let id=doc.id;let dirty=self.editable_text.dirty(cx);
-        let editable=doc.decoded.is_some()&&EditableTextSource::can_save()&&!doc.saving;
+        let transfer=self.profiles.transfer_active()||self.profiles.superseded_target().is_some();
+        let editable=doc.decoded.is_some()&&EditableTextSource::can_save()&&!doc.saving&&!transfer;
         let mut toolbar=div().w_full().h(px(36.)).flex_shrink_0().flex().items_center().gap_2().px_3().border_b_1().border_color(rgb(design_system::LINE))
             .child(div().flex_1().min_w_0().text_sm().truncate().child(i18n::text("reader.text.ordinary")))
             .child(div().text_xs().flex_shrink_0().text_color(rgb(design_system::MUTED))
-                .child(i18n::compact(if !EditableTextSource::can_save(){"reader.text.unsupported"}else if doc.saving{"reader.text.saving"}else if dirty{"reader.text.unsaved"}else{"reader.text.local-only"})))
+                .child(i18n::compact(if transfer{"reader.text.relocation-active"}else if !EditableTextSource::can_save(){"reader.text.unsupported"}else if doc.saving{"reader.text.saving"}else if dirty{"reader.text.unsaved"}else{"reader.text.local-only"})))
             .child(Button::new("editable-text-edit").small().label(i18n::compact("reader.text.edit")).disabled(!editable||doc.editing)
                 .on_click(cx.listener(move|this,_,window,cx|{
+                    if this.profiles.transfer_active()||this.profiles.superseded_target().is_some(){return;}
                     if let Some(d)=this.editable_text.document.as_mut().filter(|d|d.id==id&&!d.saving&&d.decoded.is_some()&&EditableTextSource::can_save()){
                         d.editing=true;d.input.update(cx,|input,cx|input.focus(window,cx));cx.notify();
                     }
@@ -403,6 +433,17 @@ impl Workbench{
         assert!(!draft_is_dirty(None,""));
         assert_eq!(cursor_label(Some((2,14))),"Ln 3, Col 15");
         assert_eq!(cursor_label(None),"Ln —, Col —");
+    }
+    #[test]fn ordinary_text_relocation_rechecks_actual_rope_and_pending_save(){
+        let decoded=TextEncoding::Utf8.decode_strict("old\r\n".as_bytes()).unwrap();
+        let clean=gpui_component::input::Rope::from("old\r\n");
+        let changed=gpui_component::input::Rope::from("unsaved\r\n");
+        assert!(relocation_ready(draft_chunks_dirty(Some(&decoded),clean.chunks()),false));
+        assert!(!relocation_ready(draft_chunks_dirty(Some(&decoded),changed.chunks()),false));
+        assert!(!relocation_ready(draft_chunks_dirty(Some(&decoded),clean.chunks()),true));
+        // Re-run the same actual buffer comparison at publication: a late
+        // queued edit cannot inherit the previous clean preflight.
+        assert!(!relocation_ready(draft_chunks_dirty(Some(&decoded),["old\r","\n","late"]),false));
     }
     #[test]fn editable_text_status_is_actual_rope_codec_and_saved_size(){
         assert_eq!(draft_endings(["a\r","\nb\r","\n"]),DraftEndings::Crlf);

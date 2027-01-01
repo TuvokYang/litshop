@@ -11611,8 +11611,8 @@
   "reader.compare.close": {"compact": "Close comparison", "full": "Close comparison"},
   "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"},
   "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"},
-  "agent.composer.capabilities": {"full":"Conversation capabilities","compact":"Capabilities"},
-  "agent.composer.capabilities-frozen": {"full":"Reviewed at launch · Read-only · Calls still require authorization","compact":"Launch snapshot"},
+  "agent.composer.capabilities": {"full":"Conversation capabilities (enabled at launch; calls check current permissions)","compact":"Capabilities"},
+  "agent.composer.capabilities-frozen": {"full":"Enabled at launch; calls check current permissions","compact":"Launch snapshot"},
   "agent.composer.capabilities-unavailable": {"full":"Capabilities unavailable for this session","compact":"Unavailable"},
   "agent.composer.capabilities-empty": {"full":"No enabled capabilities in this category","compact":"None selected"},
   "agent.composer.capabilities-loaded": {"full":"Loaded","compact":"Loaded"},
@@ -11640,5 +11640,9 @@
   "reader.library.expand": {"compact":"Expand","full":"Expand full literature management"},
   "reader.library.pdf-navigation": {"compact":"PDF navigation","full":"PDF navigation"},
   "reader.text.preference-failed": {"compact":"Encoding preference","full":"The text encoding preference could not be read or saved. The document bytes are unchanged."},
-  "reader.text.preference-save-failed": {"compact":"Saved","full":"The file was saved successfully; its encoding preference could not be saved."}
+  "reader.text.preference-save-failed": {"compact":"Saved","full":"The file was saved successfully; its encoding preference could not be saved."},
+  "reader.text.relocation-finish-first": {"full":"Save or discard the ordinary text draft and wait for any pending save before changing libraries.","compact":"Finish draft"},
+  "reader.text.relocation-active": {"full":"Ordinary text editing is paused while the library location changes.","compact":"Changing library"},
+  "reader.text.relocation-copy-not-activated": {"full":"The target copy or merge is prepared but the ordinary text draft changed. The default library was not switched and this window stays open. Finish the draft before selecting the target again.","compact":"Not switched"},
+  "reader.text.close-range-first": {"full":"Other tabs are still open. Save or discard the ordinary text draft, then repeat the bulk close.","compact":"Finish text draft"}
 }

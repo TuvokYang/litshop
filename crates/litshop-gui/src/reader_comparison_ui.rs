@@ -272,7 +272,7 @@ impl Workbench{
         let token=view.token();
         root=root.on_mouse_down(MouseButton::Left,cx.listener(move|this,_,_,cx|this.focus_reader_comparison(token,cx)));
         if let Document::Publication{publication,viewport}=view.document(){
-            return root.child(self.render_comparison_publication(token,publication,viewport,cx)).into_any_element();
+            return root.child(self.render_comparison_publication(token,publication,viewport,width,cx)).into_any_element();
         }
         let Document::Pdf(r)=view.document()else{unreachable!()};
         let idx=pane.index();let current=r.visible_page;let pages=r.pages;let zoom=r.zoom_percent;

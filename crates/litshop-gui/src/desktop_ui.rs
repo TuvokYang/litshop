@@ -1484,9 +1484,8 @@ impl Workbench {
                                         .flex()
                                         .items_center()
                                         .gap_2()
-                                        .px_2()
+                                        .pr_2()
                                         .overflow_hidden()
-                                        .child(chevron)
                                         .child(ds::icon(
                                             icon,
                                             if active { 0xFFFFFF } else { ds::ACCENT },
@@ -1530,23 +1529,16 @@ impl Workbench {
                                             .truncate()
                                             .child(value)
                                     };
-                                    Some(
-                                        div()
+                                    // The tree arrow and the row action must be sibling
+                                    // hit targets. GPUI can generate ClickEvent separately
+                                    // for nested elements from the same mouse press/release;
+                                    // stopping one synthetic click does not cancel the other.
+                                    // Keep one visual row and context menu on the outer shell,
+                                    // but no row-wide click listener around the chevron.
+                                    let row_body=div()
                                             .id(("desktop-row", ix))
-                                            .w_full()
-                                            .tab_index(0)
-                                            .h(px(ds::ROW_HEIGHT))
-                                            .flex()
-                                            .items_center()
-                                            .rounded_sm().cursor_pointer()
-                                            .bg(rgb(if active {
-                                                ds::ACCENT
-                                            } else if pos % 2 == 0 {
-                                                ds::SURFACE
-                                            } else {
-                                                0xF1F1F1
-                                            }))
-                                            .hover(|s| s.bg(rgb(if active {ds::ACCENT}else{ds::ACCENT_HOVER})))
+                                            .flex_1().min_w_0().h_full().tab_index(0)
+                                            .flex().items_center()
                                             .focus(|s| {
                                                 s.bg(rgb(if active {ds::ACCENT}else{ds::SELECTED}))
                                                     .border_color(rgb(ds::ACCENT))
@@ -1614,7 +1606,22 @@ impl Workbench {
                                                     }
                                                     cx.notify();
                                                 },
-                                            ))
+                                            ));
+                                    Some(div()
+                                            .id(("desktop-row-shell", ix))
+                                            .w_full().h(px(ds::ROW_HEIGHT))
+                                            .flex().items_center()
+                                            .rounded_sm().cursor_pointer()
+                                            .bg(rgb(if active {
+                                                ds::ACCENT
+                                            } else if pos % 2 == 0 {
+                                                ds::SURFACE
+                                            } else {
+                                                0xF1F1F1
+                                            }))
+                                            .hover(|s| s.bg(rgb(if active {ds::ACCENT}else{ds::ACCENT_HOVER})))
+                                            .child(div().flex_shrink_0().h_full().px_2().flex().items_center().child(chevron))
+                                            .child(row_body)
                                             .context_menu({
                                                 let weak=cx.weak_entity();
                                                 move|menu,_,_|{

@@ -10,6 +10,19 @@ use litshop_publication::text_encoding::{TextEncoding,DecodedText};
 use sha2::{Digest,Sha256};
 use std::sync::atomic::{AtomicBool,Ordering};
 use uuid::Uuid;
+/// Comparison owns a measured horizontal pane width. Fixing both the
+/// scroll viewport and its text blocks avoids min-content measurement when
+/// a flex column contains a horizontal toolbar scroller and vertical
+/// document scroller. Ordinary publication layout remains unchanged.
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct ComparisonPublicationGeometry{viewport:f32,gutter:f32,body:f32}
+impl ComparisonPublicationGeometry{
+    fn new(pane_width:f32)->Self{
+        let viewport=if pane_width.is_finite(){pane_width.max(0.)}else{0.};
+        let gutter=16.0_f32.min(viewport*0.5);
+        Self{viewport,gutter,body:(viewport-2.*gutter).max(0.)}
+    }
+}
 #[derive(Clone)]
 pub struct Publication {
     pub path: PathBuf,
@@ -1475,7 +1488,7 @@ impl Workbench {
                 s.end=valid_layout_index(&out_layout,event.position,&outside);s.dragging=false;cx.notify();
             })))
     }
-    fn render_document_publication(&self,p:&Publication,owner:PublicationOwner,viewport:&PublicationViewport,cx:&mut Context<Self>)->AnyElement{
+    fn render_document_publication(&self,p:&Publication,owner:PublicationOwner,viewport:&PublicationViewport,comparison:Option<ComparisonPublicationGeometry>,cx:&mut Context<Self>)->AnyElement{
         let view=p.view_id;let source=p.source_mode();let target=PublicationTarget::new(owner,p);
         let start=p.offset.min(p.blocks.len());let end=(start+BLOCK_PAGE).min(p.blocks.len());
         let busy=p.source_view.pending.is_some();
@@ -1543,7 +1556,8 @@ impl Workbench {
                         let result=this.publication_source_page_at(target,offset,cx);this.report(result,"");
                     }
                 }))));
-        let mut content=div().w_full().min_w_0().flex_shrink_0().px_4().py_3().flex().flex_col().gap_3();
+        let mut content=div().w_full().min_w_0().flex_shrink_0().px_4().py_3().flex().flex_col().gap_3()
+            .when_some(comparison,|d,g|d.w(px(g.viewport)).pl(px(g.gutter)).pr(px(g.gutter)));
         if source{
             if p.undecoded_original{content=content.child(muted(i18n::text("reader.encoding.original-only")));}
             else if let Some(encoding)=p.selected_encoding(){content=content.child(muted(format!("{} · {}",i18n::text("reader.encoding.decoded-text"),encoding.label())));}
@@ -1552,35 +1566,41 @@ impl Workbench {
             else if let Some(page)=p.source_view.page.as_ref(){
                 if page.escaped{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-escaped")));}
                 if page.length==0{content=content.child(muted(i18n::text("reader.publication.source-empty")));}
-                else{content=content.child(self.selectable_comparison_source(p,page,target,cx));}
+                else{content=content.child(self.selectable_comparison_source(p,page,target,cx)
+                    .when_some(comparison,|d,g|d.w(px(g.body))));}
             }
         }else{
             content=content.children(p.search_excerpt.as_ref().filter(|(block,_)|*block>=start&&*block<end)
-                .map(|(_,excerpt)|div().w_full().min_w_0().flex_shrink_0().text_color(rgb(ds::MUTED)).child(excerpt.clone())))
-                .children(p.blocks[start..end].iter().enumerate().map(|(i,b)|self.pub_block(p,b,i+start,target,cx)));
+                .map(|(_,excerpt)|div().w_full().min_w_0().flex_shrink_0().text_color(rgb(ds::MUTED)).child(excerpt.clone())
+                    .when_some(comparison,|d,g|d.w(px(g.body)))))
+                .children(p.blocks[start..end].iter().enumerate().map(|(i,b)|self.pub_block(p,b,i+start,target,cx)
+                    .when_some(comparison,|d,g|d.w(px(g.body)))));
         }
         // Fixed toolbar; all remaining center area is the reading viewport.
         // No inset card, border, max-width paper or artificial blank spacer.
         let scroll=viewport.handle(p);
         let toolbar=if owner.comparison(){
             div().w_full().min_w_0().flex_shrink_0().flex().items_center()
+                .when_some(comparison,|d,g|d.w(px(g.viewport)))
                 .child(div().id(SharedString::from(format!("compare-publication-toolbar-{view}"))).flex_1().min_w_0().overflow_x_scroll().child(toolbar))
                 .children(matches!(owner,PublicationOwner::Comparison(token,_) if token.pane()==crate::reader_comparison::PaneId::Right)
                     .then(||ds::action("compare-publication-close","close",i18n::action("reader.compare.close"),false)
                         .on_click(cx.listener(move|this,_,_,cx|{if this.publication_at(target).is_some(){this.comparison.clear();cx.notify();}}))))
         }else{toolbar};
         div().id(SharedString::from(format!("publication-reader-{view}"))).min_w_0().min_h_0().flex_1().h_full().flex().flex_col().bg(rgb(ds::SURFACE)).overflow_hidden()
+            .when_some(comparison,|d,g|d.w(px(g.viewport)))
             .child(toolbar)
-            .child(div().id(SharedString::from(format!("publication-document-scroll-{view}-{source}-{}",if source{offset}else{p.offset as u64}))).w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().track_scroll(&scroll).flex().flex_col().child(content))
+            .child(div().id(SharedString::from(format!("publication-document-scroll-{view}-{source}-{}",if source{offset}else{p.offset as u64}))).w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().track_scroll(&scroll).flex().flex_col()
+                .when_some(comparison,|d,g|d.w(px(g.viewport))).child(content))
             .into_any_element()
     }
-    pub(super) fn render_comparison_publication(&self,token:crate::reader_comparison::PaneToken,p:&Publication,viewport:&PublicationViewport,cx:&mut Context<Self>)->AnyElement{
-        self.render_document_publication(p,PublicationOwner::Comparison(token,p.view_id),viewport,cx)
+    pub(super) fn render_comparison_publication(&self,token:crate::reader_comparison::PaneToken,p:&Publication,viewport:&PublicationViewport,pane_width:f32,cx:&mut Context<Self>)->AnyElement{
+        self.render_document_publication(p,PublicationOwner::Comparison(token,p.view_id),viewport,Some(ComparisonPublicationGeometry::new(pane_width)),cx)
     }
     pub fn render_publication(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.publication.as_ref().unwrap();
         let owner=PublicationOwner::Primary(p.view_id);
-        if !p.epub{return self.render_document_publication(p,owner,&self.publication_viewport,cx);}
+        if !p.epub{return self.render_document_publication(p,owner,&self.publication_viewport,None,cx);}
         let target=PublicationTarget::new(owner,p);
         let start = p.offset.min(p.blocks.len());
         let end = (start + BLOCK_PAGE).min(p.blocks.len());
@@ -1634,6 +1654,17 @@ impl Workbench {
 #[cfg(test)]mod reader_selection_tests{
     use super::*;
     use litshop_core::reader_assistant::{ReaderAssistantAnchor,ReaderAssistantKey,ReaderAssistantKind};
+    #[test]fn comparison_publication_geometry_uses_exact_pane_width(){
+        for (pane,body) in [(0.,0.),(20.,0.),(240.,208.),(300.,268.),(570.,538.)]{
+            let g=ComparisonPublicationGeometry::new(pane);
+            assert_eq!(g.viewport,pane);assert_eq!(g.body,body);
+            assert_eq!(g.body+2.*g.gutter,g.viewport);
+        }
+        let narrow=ComparisonPublicationGeometry::new(300.);
+        let wide=ComparisonPublicationGeometry::new(570.);
+        assert_eq!(wide.body-narrow.body,wide.viewport-narrow.viewport);
+        assert_eq!(ComparisonPublicationGeometry::new(f32::NAN).viewport,0.);
+    }
     fn markdown_file(path:PathBuf,raw:&str,version:u64)->Result<Publication>{
         let sha256=format!("{:x}",Sha256::digest(raw.as_bytes()));
         Publication::fresh(path,"paper.md".into(),false,"00000000-0000-4000-8000-000000000001".into(),"00000000-0000-4000-8000-000000000002".into(),version,sha256,raw.len() as u64,true).load(1)
