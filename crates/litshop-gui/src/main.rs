@@ -6,6 +6,7 @@ mod annotation_merge_ui;
 mod agent_ui;
 mod quick_assistant_ui;
 mod quick_assistant_bridge_ui;
+mod native_quick_assistant_bridge;
 mod prompt_attachment_preview;
 mod backup_ui;
 mod conflict_ui;

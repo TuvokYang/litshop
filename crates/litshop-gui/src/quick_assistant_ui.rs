@@ -168,7 +168,7 @@ pub(super) struct QuickAssistantSnapshot{
     pub material_review:Option<QuickMaterialReviewProjection>,
 }
 impl QuickAssistantSnapshot{
-    fn valid(&self,panel:Uuid)->bool{
+    pub(super) fn valid(&self,panel:Uuid)->bool{
         self.panel==panel&&self.revision>0&&self.messages.len()<=MAX_MESSAGES
             &&self.messages.iter().try_fold(self.active_response.len(),|n,m|n.checked_add(m.text.len())).is_some_and(|n|n<=MAX_BYTES)
             &&self.model_label.as_ref().is_none_or(|v|v.len()<=1024)
