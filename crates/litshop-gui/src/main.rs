@@ -38,6 +38,7 @@ mod reader_assistant_selection;
 mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
+mod reader_comparison;
 mod reader_research_link;
 mod reader_ui;
 mod pdf_view_history;
