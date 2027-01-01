@@ -238,3 +238,11 @@ mod owner_lifecycle_tests {
 mod native_menu;
 pub use native_menu::{NativeMenuAction,NativeMenuCapability,NativeMenuIntent,NativeMenuOutcome,NativeMenuRequest,parse_native_menu_request,MAX_MENU_BODY};
 pub(crate) use native_menu::MenuProjectionGate;
+
+mod native_notify;
+pub use native_notify::{NativeNotifyCommand,NativeNotifyIntent,NativeNotifyRequest,parse_native_notify_request,MAX_NOTIFY_BODY,MAX_NOTIFY_REPLY};
+pub(crate) use native_notify::{NotifyReceipt,NotifyProjectionGate,decimal as notify_decimal};
+
+mod native_reader;
+pub use native_reader::{NativeReaderIntent,parse_native_reader_intent,MAX_READER_BODY};
+pub(crate) use native_reader::{ReaderProjection,ReaderProjectionGate};
