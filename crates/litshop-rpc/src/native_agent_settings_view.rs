@@ -21,6 +21,8 @@ pub struct NativeAgentSettingsSnapshot {
 }
 impl NativeAgentSettingsSnapshot {
     pub fn value(&self)->&Value{&self.value}
+    /// Host-only exact registry recheck for existing native editor reload.
+    pub fn matches_registry(&self,current:&AgentRegistry)->bool{same_registry(&self.registry,current)}
     /// For a later exact native form takeover; no profile configuration
     /// escapes to the caller. Re-read/verify the witness before use.
     pub fn matches_selection(&self,id:&str,revision:u64,role:Option<(AgentRoleKind,bool)>)->bool{
