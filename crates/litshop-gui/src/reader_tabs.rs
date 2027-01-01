@@ -123,6 +123,9 @@ pub struct Tabs {
     pub pending_location: Option<Location>,
 }
 impl Tabs {
+    pub(super) fn contains_location(&self,location:&Location)->bool{
+        let key=location.key();self.items.iter().any(|item|item.key()==key)
+    }
     /// Count actual open literature, not attachment tabs, history or library rows.
     pub(super) fn open_literature_count(&self) -> usize {
         self.items.iter().map(|location| location.unit.as_str())
@@ -372,6 +375,14 @@ impl Workbench {
         Ok(())
     }
     pub fn cycle_reader_tab(&mut self, reverse: bool, cx: &mut Context<Self>) -> Result<()> {
+        if self.comparison_open(){
+            if self.comparison.any_loading(){return Ok(());}
+            let key=self.comparison.focused_tab_key();
+            if let Some(location)=comparison_cycle_target(&self.tabs.items,key.as_deref(),reverse){
+                return self.replace_focused_comparison(location,cx);
+            }
+            return Ok(());
+        }
         let n = self.tabs.items.len();
         if n == 0 {
             return Ok(());
@@ -399,6 +410,13 @@ impl Workbench {
         };
         self.navigate_location(self.tabs.items[next].clone(), cx)
     }
+    pub(super) fn reveal_comparison_focus_tab(&self){
+        if let Some(key)=self.comparison.focused_tab_key(){
+            if let Some(index)=self.tabs.items.iter().position(|location|location.key()==key){
+                self.tabs.strip_scroll.scroll_to_item(index);
+            }
+        }
+    }
     pub(super) fn library_tab_selected(&self,reading:bool)->bool {
         !reading && self.tabs.visual_index(&self.tabs.items.iter().map(Location::key).collect::<Vec<_>>()).is_none()
     }
@@ -409,7 +427,14 @@ impl Workbench {
             scroll::{Scrollbar, ScrollbarShow},
         };
         let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
-        let target=self.tabs.visual_index(&order);
+        let target=if self.comparison_open(){
+            match self.comparison.focused_tab_key(){
+                Some(key)=>order.iter().position(|candidate|candidate==&key),
+                // Initial comparison has not installed either pane yet. The
+                // retained primary is the last genuinely selected reader.
+                None=>self.tabs.visual_index(&order),
+            }
+        }else{self.tabs.visual_index(&order)};
         self.tabs.transition.borrow_mut().retarget(&order,target);
         if self.tabs.items.is_empty() { return None; }
         let n = self.tabs.items.len();
@@ -528,6 +553,16 @@ impl Workbench {
     }
 
 }
+fn comparison_cycle_target(items:&[Location],current:Option<&str>,reverse:bool)->Option<Location>{
+    let eligible=items.iter().filter(|location|crate::reader_comparison::supports(location)).collect::<Vec<_>>();
+    let n=eligible.len();if n==0{return None;}
+    let active=current.and_then(|key|eligible.iter().position(|location|location.key()==key));
+    let next=match (active,reverse){
+        (Some(i),true)=>(i+n-1)%n,(Some(i),false)=>(i+1)%n,
+        (None,true)=>n-1,(None,false)=>0,
+    };
+    Some((*eligible[next]).clone())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +620,20 @@ mod tests {
         tabs.pending_mode=Some(HistoryMode::Normal);tabs.pending_previous=Some(b);
         tabs.active=None;tabs.abort();
         assert_eq!(tabs.visual_index(&order),None);
+    }
+
+    #[test]
+    fn comparison_keyboard_cycles_only_registered_supported_tabs_in_same_pane(){
+        let location=|unit:&str,cursor:Cursor|Location{unit:unit.into(),attachment:"a".into(),version:1,title:unit.into(),cursor};
+        let pdf=location("pdf",Cursor::Pdf{delta:None,page:1,zoom:100,offset_milli:0});
+        let media=location("media",Cursor::Media{time_ms:0});
+        let md=location("md",Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None});
+        let html=location("html",Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None});
+        let items=vec![pdf.clone(),media,md.clone(),html.clone()];
+        assert_eq!(comparison_cycle_target(&items,Some(&pdf.key()),false),Some(md.clone()));
+        assert_eq!(comparison_cycle_target(&items,Some(&pdf.key()),true),Some(html));
+        assert_eq!(comparison_cycle_target(&items,Some(&md.key()),true),Some(pdf.clone()));
+        assert_eq!(comparison_cycle_target(&[pdf.clone()],Some(&pdf.key()),false),Some(pdf));
     }
 
     #[test]

@@ -23,14 +23,15 @@ impl Workbench{
     pub(super) fn open_reader_comparison(&mut self,right:reader_tabs::Location,cx:&mut Context<Self>)->Result<()>{
         if self.comparison_open(){return self.replace_comparison_pane(PaneId::Right,right,cx)}
         anyhow::ensure!(self.guard_switch(cx),"Finish current reader draft or job before comparison");
-        let left=self.current_location().context("Current PDF reader unavailable")?;
+        let left=self.current_location().context("Current reader unavailable")?;
+        anyhow::ensure!(self.tabs.contains_location(&left)&&self.tabs.contains_location(&right),"Comparison requires registered reader tabs");
         anyhow::ensure!(compare::supports(&left)&&compare::supports(&right),
             "Comparison supports PDF, Markdown and HTML documents");
         self.profiles.require_current()?;
         let lib=self.library.as_ref().context("Library unavailable")?;
         let a=self.comparison.begin(PaneId::Left,lib,left)?;
         let b=match self.comparison.begin(PaneId::Right,lib,right){Ok(b)=>b,Err(e)=>{self.comparison.clear();return Err(e)}};
-        self.comparison.focus(PaneId::Right);
+        self.comparison.request_focus_after_load(&b);
         if let Err(e)=self.start_comparison_batch(vec![a,b],true,cx){self.comparison.clear();return Err(e)}
         Ok(())
     }
@@ -38,12 +39,18 @@ impl Workbench{
         self.replace_comparison_pane(self.comparison.active(),location,cx)
     }
     fn replace_comparison_pane(&mut self,pane:PaneId,location:reader_tabs::Location,cx:&mut Context<Self>)->Result<()>{
-        anyhow::ensure!(self.comparison_open()&&!self.job.is_some()&&compare::supports(&location),
-            "Comparison document or owner job unavailable");
+        anyhow::ensure!(self.comparison_open()&&compare::supports(&location)&&self.tabs.contains_location(&location),
+            "Comparison document or registered reader tab unavailable");
+        // Selecting a document already shown in this pane only focuses it.
+        // Do not rebuild its worker, ListState, selection or source viewport.
+        if let Some(token)=self.comparison.matching_ready_token(pane,&location){
+            self.focus_reader_comparison(token,cx);return Ok(());
+        }
+        anyhow::ensure!(self.job.is_none(),"Comparison owner job unavailable");
         self.profiles.require_current()?;
         let lib=self.library.as_ref().context("Library unavailable")?;
         let ticket=self.comparison.begin(pane,lib,location)?;
-        self.comparison.focus(pane);
+        self.comparison.request_focus_after_load(&ticket);
         if let Err(e)=self.start_comparison_batch(vec![ticket.clone()],false,cx){
             if let Some(lib)=self.library.as_ref(){let _=self.comparison.finish(&ticket,Err(anyhow!("Comparison open refused")),lib);}
             return Err(e)
@@ -62,7 +69,11 @@ impl Workbench{
             Ok(result)
         },cx)
     }
+    pub(super) fn focus_reader_comparison(&mut self,token:PaneToken,cx:&mut Context<Self>){
+        if self.comparison.focus_ready(token){self.reveal_comparison_focus_tab();cx.notify();}
+    }
     pub(super) fn finish_comparison_batch(&mut self,batch:ComparisonBatch,cx:&mut Context<Self>){
+        let previous=self.comparison.focused_tab_key();
         let mut opened=Vec::new();let mut failed=false;
         for (ticket,result) in batch.results{
             let Some(lib)=self.library.as_ref()else{self.comparison.clear();return};
@@ -73,6 +84,7 @@ impl Workbench{
             }
         }
         if batch.initial&&failed{self.comparison.clear();return}
+        if self.comparison.focused_tab_key()!=previous{self.reveal_comparison_focus_tab();}
         for token in opened{
             let page=if let Some(view)=self.comparison.view_mut(token){
                 if let Document::Pdf(r)=view.document_mut(){
@@ -97,6 +109,7 @@ impl Workbench{
         Ok(())
     }
     fn comparison_zoom(&mut self,token:PaneToken,zoom:u32,cx:&mut Context<Self>)->Result<()>{
+        self.focus_reader_comparison(token,cx);
         let job=self.comparison.request_pdf_zoom(token,zoom)?;
         self.wait_comparison_viewport(token,job,cx);
         Ok(())
@@ -140,7 +153,7 @@ impl Workbench{
         cx.notify();
     }
     fn compare_begin_selection(&mut self,token:PaneToken,page:u32,point:Point<Pixels>,cx:&mut Context<Self>){
-        self.comparison.focus(token.pane());
+        self.focus_reader_comparison(token,cx);
         let Some(view)=self.comparison.view_mut(token)else{return};
         let Document::Pdf(r)=view.document_mut()else{return};
         if r.loading||!r.show_cached(page){return}
@@ -208,13 +221,14 @@ impl Workbench{
     fn render_comparison_pane(&self,pane:PaneId,width:f32,cx:&mut Context<Self>)->AnyElement{
         let mut root=div().id(("compare-pane",pane.index())).flex_shrink_0().w(px(width)).h_full().min_h_0().min_w_0()
             .overflow_hidden().flex().flex_col().bg(crate::native_theme::pdf_surround());
-        if self.comparison.loading(pane){
+        if let Some(pending)=self.comparison.pending_token(pane){
             return root.child(div().p_2().flex().items_center().child(div().flex_1().child(muted(crate::i18n::text("reader.compare.loading"))))
                 .children((pane==PaneId::Right).then(||ds::action("comparison-loading-close","close",crate::i18n::action("reader.compare.close"),false)
-                    .on_click(cx.listener(|this,_,_,cx|{this.comparison.clear();cx.notify();}))))).into_any_element()
+                    .on_click(cx.listener(move|this,_,_,cx|{if this.comparison.pending_token(pane)==Some(pending){this.comparison.clear();cx.notify();}}))))).into_any_element()
         }
         let Some(view)=self.comparison.view(pane)else{return root.into_any_element()};
         let token=view.token();
+        root=root.on_mouse_down(MouseButton::Left,cx.listener(move|this,_,_,cx|this.focus_reader_comparison(token,cx)));
         if let Document::Publication{publication,viewport}=view.document(){
             return root.child(self.render_comparison_publication(token,publication,viewport,cx)).into_any_element();
         }
@@ -223,18 +237,18 @@ impl Workbench{
         let ready=!r.loading&&pages>0;
         let title=div().id(("cmp-title",idx)).flex_1().min_w_0().truncate().text_sm().cursor_pointer()
             .text_color(rgb(if self.comparison.active()==pane{ds::INK}else{ds::MUTED})).child(display_untrusted(view.title(),120))
-            .on_click(cx.listener(move|this,_,_,cx|{this.comparison.focus(pane);cx.notify();}));
+            .on_click(cx.listener(move|this,_,_,cx|{this.focus_reader_comparison(token,cx);}));
         let controls=div().id(("cmp-controls",idx)).h(px(33.)).min_w_0().px_1().flex().items_center().gap_1().overflow_x_scroll()
             .child(ds::action(("cmp-prev",idx),"chevron-left",crate::i18n::action("reader-prev"),false)
                 .when(!ready||current<=1,|d|d.opacity(0.4))
                 .when(ready&&current>1,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    this.comparison.focus(pane);if let Err(e)=this.comparison_request_page(token,current-1,true,cx){this.report(Err(e),"");}cx.notify();
+                    this.focus_reader_comparison(token,cx);if let Err(e)=this.comparison_request_page(token,current-1,true,cx){this.report(Err(e),"");}cx.notify();
                 }))))
             .child(div().flex_shrink_0().text_xs().child(if pages>0{format!("{current}/{pages}")}else{"—".into()}))
             .child(ds::action(("cmp-next",idx),"chevron-right",crate::i18n::action("reader-next"),false)
                 .when(!ready||current>=pages,|d|d.opacity(0.4))
                 .when(ready&&current<pages,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    this.comparison.focus(pane);if let Err(e)=this.comparison_request_page(token,current+1,true,cx){this.report(Err(e),"");}cx.notify();
+                    this.focus_reader_comparison(token,cx);if let Err(e)=this.comparison_request_page(token,current+1,true,cx){this.report(Err(e),"");}cx.notify();
                 }))))
             .child(ds::action(("cmp-zoom-out",idx),"zoom-out",crate::i18n::action("reader-zoom-out"),false)
                 .when(!ready||zoom<=25,|d|d.opacity(0.4))
@@ -260,7 +274,7 @@ impl Workbench{
                     }
                 }))));
         let close=(pane==PaneId::Right).then(||ds::action(("cmp-close",idx),"close",crate::i18n::action("reader.compare.close"),false)
-            .on_click(cx.listener(|this,_,_,cx|{this.comparison.clear();cx.notify();})));
+            .on_click(cx.listener(move|this,_,_,cx|{if this.comparison.view(pane).is_some_and(|view|view.token()==token)&&!this.comparison.loading(pane){this.comparison.clear();cx.notify();}})));
         // Narrow comparison panes must retain a readable title and a
         // reachable close button, not crop the action row or overlap it.
         let header=if width>=500.{

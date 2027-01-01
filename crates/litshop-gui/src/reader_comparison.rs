@@ -245,10 +245,10 @@ pub(super) struct PdfViewportJob{
 #[derive(Default)]
 struct Slot{pending:Option<OpenTicket>,ready:Option<PaneView>}
 pub(super) struct ComparisonViews{
-    controller:uuid::Uuid,next:u64,slots:[Slot;2],active:PaneId,ratio:f32,root:Option<PathBuf>,
+    controller:uuid::Uuid,next:u64,slots:[Slot;2],active:PaneId,focus_after_load:Option<PaneToken>,ratio:f32,root:Option<PathBuf>,
 }
 impl Default for ComparisonViews{
-    fn default()->Self{Self{controller:uuid::Uuid::new_v4(),next:0,slots:Default::default(),active:PaneId::Left,ratio:0.5,root:None}}
+    fn default()->Self{Self{controller:uuid::Uuid::new_v4(),next:0,slots:Default::default(),active:PaneId::Left,focus_after_load:None,ratio:0.5,root:None}}
 }
 impl ComparisonViews{
     fn slot(&self,pane:PaneId)->&Slot{&self.slots[pane.index()]}
@@ -259,6 +259,7 @@ impl ComparisonViews{
         self.next=self.next.checked_add(1).context("Comparison open sequence exhausted")?;
         let ticket=OpenTicket{token:PaneToken{controller:self.controller,pane,generation:self.next},stamp,location,cancel:Arc::new(AtomicBool::new(false))};
         self.root=Some(lib.root().to_path_buf());
+        if self.focus_after_load.is_some_and(|token|token.pane==pane){self.focus_after_load=None;}
         let slot=self.slot_mut(pane);
         if let Some(old)=slot.ready.as_mut(){old.suspend();}
         if let Some(old)=slot.pending.take(){old.cancel();}
@@ -268,23 +269,47 @@ impl ComparisonViews{
     /// Adopt only the exact outstanding load. Failure/cancel keeps the
     /// prior viewed document and never silently substitutes another version.
     pub(super) fn finish(&mut self,ticket:&OpenTicket,result:Result<LoadedDocument>,lib:&Library)->Result<bool>{
+        if self.slot(ticket.token.pane).pending.as_ref()!=Some(ticket)||ticket.cancelled(){return Ok(false)}
+        let focus=self.focus_after_load==Some(ticket.token);
+        if focus{self.focus_after_load=None;}
         let slot=self.slot_mut(ticket.token.pane);
-        if slot.pending.as_ref()!=Some(ticket)||ticket.cancelled(){return Ok(false)}
         slot.pending=None;
         let loaded=result?;
         ensure!(&loaded.ticket==ticket,"Comparison loader returned a different pane or attachment");
         ticket.stamp.recheck(lib,&ticket.location)?;
         slot.ready=Some(PaneView::install(loaded));
+        if focus{self.active=ticket.token.pane;}
         Ok(true)
     }
     pub(super) fn close(&mut self,pane:PaneId){
+        if self.focus_after_load.is_some_and(|token|token.pane==pane){self.focus_after_load=None;}
         let slot=self.slot_mut(pane);
         if let Some(pending)=slot.pending.take(){pending.cancel();}
         *slot=Slot::default();
-        if self.slots.iter().all(|slot|slot.pending.is_none()&&slot.ready.is_none()){self.root=None;}
+        if self.slots.iter().all(|slot|slot.pending.is_none()&&slot.ready.is_none()){
+            self.root=None;self.active=PaneId::Left;self.focus_after_load=None;
+        }else if self.active==pane{
+            self.active=match pane{PaneId::Left=>PaneId::Right,PaneId::Right=>PaneId::Left};
+        }
     }
     pub(super) fn clear(&mut self){self.close(PaneId::Left);self.close(PaneId::Right);}
-    pub(super) fn focus(&mut self,pane:PaneId){self.active=pane;}
+    /// A loading request does not become the selected visual tab. Keep the
+    /// last ready focus until this exact ticket is accepted, unless an
+    /// explicit newer focus choice supersedes it.
+    pub(super) fn request_focus_after_load(&mut self,ticket:&OpenTicket){
+        if self.slot(ticket.token.pane).pending.as_ref()==Some(ticket){self.focus_after_load=Some(ticket.token);}
+    }
+    pub(super) fn focus_ready(&mut self,token:PaneToken)->bool{
+        if self.loading(token.pane)||!self.view(token.pane).is_some_and(|view|view.token()==token){return false;}
+        self.focus_after_load=None;
+        let changed=self.active!=token.pane;self.active=token.pane;changed
+    }
+    pub(super) fn focused_tab_key(&self)->Option<String>{self.view(self.active).map(|view|view.ticket.location.key())}
+    pub(super) fn matching_ready_token(&self,pane:PaneId,location:&Location)->Option<PaneToken>{
+        if self.loading(pane){return None;}
+        self.view(pane).filter(|view|view.ticket.location.key()==location.key()).map(PaneView::token)
+    }
+    pub(super) fn pending_token(&self,pane:PaneId)->Option<PaneToken>{self.slot(pane).pending.as_ref().map(OpenTicket::token)}
     pub(super) fn active(&self)->PaneId{self.active}
     pub(super) fn is_open(&self)->bool{self.slots.iter().any(|slot|slot.pending.is_some()||slot.ready.is_some())}
     pub(super) fn any_loading(&self)->bool{self.slots.iter().any(|slot|slot.pending.is_some())}
@@ -414,6 +439,44 @@ mod tests{
     }
     fn pdf_reader(view:&PaneView)->&reader::Reader{
         match view.document(){Document::Pdf(r)=>r,_=>panic!("Expected native PDF reader")}
+    }
+    #[test]
+    fn comparison_focus_follows_only_accepted_exact_ready_tabs_and_repeated_key_preserves_view()->Result<()>{
+        let (_tmp,mut lib,a,bytes)=library()?;
+        let path=_tmp.path().join("second.pdf");std::fs::write(&path,&bytes)?;
+        let unit=lib.create("Other fixture")?;lib.add_attachment(&unit,&path)?;
+        let manifest=lib.load(&unit)?;let attachment=manifest.attachments.first().unwrap();
+        let mut b=a.clone();b.unit=unit;b.attachment=attachment.id.clone();b.version=attachment.version;
+        let mut views=ComparisonViews::default();
+        let left=open(&mut views,&lib,PaneId::Left,a.clone())?;
+        let pending=views.begin(PaneId::Right,&lib,b.clone())?;
+        views.request_focus_after_load(&pending);
+        assert_eq!(views.focused_tab_key(),Some(a.key()));
+        assert!(!views.focus_ready(pending.token()),"pending must not select a tab");
+        let loaded=pending.clone().load(&lib,&||true)?;
+        assert!(views.finish(&pending,Ok(loaded),&lib)?);
+        let right=pending.token();assert_eq!(views.active(),PaneId::Right);
+        assert_eq!(views.focused_tab_key(),Some(b.key()));
+        assert!(views.focus_ready(left));assert_eq!(views.focused_tab_key(),Some(a.key()));
+        let replacement=views.begin(PaneId::Right,&lib,a.clone())?;
+        views.request_focus_after_load(&replacement);
+        assert_eq!(views.focused_tab_key(),Some(a.key()));
+        // An explicit newer click on the ready left pane cancels requested
+        // right autofocus, even if left is already the focused pane.
+        assert!(!views.focus_ready(left));
+        let loaded=replacement.clone().load(&lib,&||true)?;
+        assert!(views.finish(&replacement,Ok(loaded),&lib)?);
+        assert_eq!(views.active(),PaneId::Left);
+        assert!(!views.focus_ready(right));
+        assert!(views.focus_ready(replacement.token()));
+        assert_eq!(views.focused_tab_key(),Some(a.key()));
+        let Document::Pdf(r)=views.view_mut(replacement.token()).unwrap().document_mut()else{unreachable!()};
+        r.zoom_percent=137;r.selected_text="Local selection".into();
+        assert_eq!(views.matching_ready_token(PaneId::Right,&a),Some(replacement.token()));
+        let r=pdf_reader(views.view(PaneId::Right).unwrap());
+        assert_eq!(r.zoom_percent,137);assert_eq!(r.selected_text,"Local selection");
+        views.clear();assert_eq!(views.focused_tab_key(),None);assert!(!views.is_open());
+        Ok(())
     }
     #[test]
     fn actual_verified_same_attachment_has_independent_native_panes()->Result<()>{
