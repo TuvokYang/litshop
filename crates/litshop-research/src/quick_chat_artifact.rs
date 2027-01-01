@@ -1,4 +1,5 @@
-//! Explicit owner-local seal of real Quick Assistant output. No model tool,
+//! Explicit owner-local seal of an actual owner-selected Quick Assistant
+//! workspace member. A receipt does not claim a model authored it. No model tool,
 //! public RPC, research-task receipt, absolute source path or execution grant.
 //! The source is supplied only by the exact reaped private-root host. The
 //! durable copy is an immutable bounded BLOB outside the transient workspace,
@@ -14,7 +15,7 @@ use sha2::{Digest,Sha256};
 
 pub const MAX_QUICK_ARTIFACT_BYTES:usize=16*1024*1024;
 pub const MAX_QUICK_ARTIFACTS:usize=64;
-const MAX_QUICK_ARTIFACT_TOTAL_BYTES:u64=64*1024*1024;
+pub const MAX_QUICK_ARTIFACT_TOTAL_BYTES:u64=64*1024*1024;
 const MAX_RELATIVE_BYTES:usize=1024;
 const MAX_SOURCE_IDENTITY_BYTES:usize=512;
 
@@ -77,6 +78,11 @@ impl Binding{
             &&state.epoch==self.epoch&&state.archive_revision.is_none_or(|r|r==self.header.archive_revision)
             &&archive.chat_id()==self.header.chat_id&&archive.session_epoch()==self.epoch.as_deref()
             &&archive.revision()==self.header.archive_revision,"Quick artifact source, archive or actor changed");
+        let base=host.temporary_workspace().and_then(|p|p.parent()).and_then(|p|p.parent()).context("Quick temporary root unavailable")?;
+        // Real canonical catalog binding must not be under the temporary
+        // base even for a host-provided test/config path. Otherwise cleanup
+        // could destroy the very copy used to authorize it.
+        ensure!(!archive.catalog_path().starts_with(base),"Quick artifact archive must be outside transient storage");
         self.header.validate()?;ensure!(valid_identity(&self.identity),"Quick artifact source identity unavailable");Ok(())
     }
 }
@@ -179,6 +185,8 @@ impl QuickAssistantHost{
             &&state.archive_revision.is_none_or(|r|r==archive.revision())&&self.owned_worker_count()==0
             &&self.has_temporary_root()&&!self.cleanup_uncertain()&&path.as_str().len()<=MAX_RELATIVE_BYTES,
             "Quick artifact requires the exact reaped temporary owner");
+        let base=self.temporary_workspace().and_then(|p|p.parent()).and_then(|p|p.parent()).context("Quick temporary root unavailable")?;
+        ensure!(!archive.catalog_path().starts_with(base),"Quick artifact archive must be outside transient storage");
         archive.verify_persisted()?;
         guard.check_bytes(path.as_str().as_bytes())?;
         let candidate=self.read_artifact_candidate(path,MAX_QUICK_ARTIFACT_BYTES)?;
@@ -250,6 +258,12 @@ mod tests{
         let path=RelativePath::new("tmp/result.txt")?;
         assert!(host.prepare_artifact_seal(&archive,&path,&guard).is_err(),"No file seal before actual lifecycle reap");
         host.request_stop()?;assert!(host.poll_reap()?);host.finalize_archive(&archive)?;
+        // Even an otherwise valid archive with exactly the same chat and
+        // epoch is not a persistence target inside the transient tree.
+        let mut inside=ChatCatalog::open(&workspace.join("tmp/inside.sqlite3"))?;
+        let inside_archive=QuickChatWriter::create(&mut inside,&chat.to_string(),"Inside fixture",&guard)?
+            .finish(&mut inside,QuickChatOutcome::Closed)?;
+        assert!(host.prepare_artifact_seal(&inside_archive,&path,&guard).is_err());drop(inside);
         assert!(host.prepare_artifact_seal(&archive,&RelativePath::new("tmp/outside-link")?,&guard).is_err());
         assert!(host.prepare_artifact_seal(&archive,&RelativePath::new("tmp/hardlink")?,&guard).is_err());
         assert!(host.prepare_artifact_seal(&archive,&RelativePath::new("tmp/oversized")?,&guard).is_err());

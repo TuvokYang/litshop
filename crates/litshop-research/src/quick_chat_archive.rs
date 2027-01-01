@@ -209,6 +209,7 @@ impl QuickChatWriter{
 pub struct QuickChatArchiveWitness{catalog:PathBuf,header:ChatHeader,state:State,transcript_sha256:[u8;32]}
 impl QuickChatArchiveWitness{
     pub fn chat_id(&self)->&str{&self.header.id}
+    pub(crate) fn catalog_path(&self)->&Path{&self.catalog}
     pub fn session_epoch(&self)->Option<&str>{self.state.epoch.as_deref()}
     pub fn revision(&self)->u64{self.header.revision}
     pub fn message_count(&self)->usize{self.header.message_count}

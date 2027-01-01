@@ -14,7 +14,7 @@ mod quick_chat_archive;
 pub use quick_chat_archive::{QuickChatArchiveWitness,QuickChatOutcome,QuickChatWriter};
 #[path="quick_chat_artifact.rs"]
 mod quick_chat_artifact;
-pub use quick_chat_artifact::{QuickArtifactHeader,QuickArtifactReview,QuickArtifactSeal,MAX_QUICK_ARTIFACT_BYTES,MAX_QUICK_ARTIFACTS};
+pub use quick_chat_artifact::{QuickArtifactHeader,QuickArtifactReview,QuickArtifactSeal,MAX_QUICK_ARTIFACT_BYTES,MAX_QUICK_ARTIFACTS,MAX_QUICK_ARTIFACT_TOTAL_BYTES};
 #[path="task_manual_chat_storage.rs"]
 mod manual_storage;
 // Inert owner journal foundation. No production caller until an independent
@@ -169,6 +169,8 @@ impl ChatPresence {
 }
 
 impl ChatCatalog {
+    /// Internal native lease/archival boundary, never a model locator.
+    pub(crate) fn physical_catalog_path(&self)->&Path{&self.path}
     pub fn device() -> Result<Self> {
         let registry=litshop_plugins::agent_profiles::default_registry_path()?;
         let root=registry.parent().context("Missing device config directory")?;
