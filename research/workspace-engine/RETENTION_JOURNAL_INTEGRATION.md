@@ -57,3 +57,8 @@
 - 已持久 phase 的同 inode ctime 漂移、未知/重复 slot、sync 缺失或倒退都拒绝；正常 retained 对象只有 exact original terminal 与 cleanup scope 才成为**候选**（程序不执行删除）。
 
 这是 source/audit 后的有限状态映射证明，并非上述 journal record/schema 已实现，不重跑或替代旧 Engine 测试。研究暂止于此；下一次需要受控 namespace 的实际 host 能力和针对保留槽版本化原事务的明确验收，而不是再扩大缓存/工作树功能。
+
+
+## 下一步：独立 portable retention journal candidate
+
+见 `RETENTION_JOURNAL_CANDIDATE.md`。共享原 pure layout classifier；另在隔离的 SQLite in-memory 受控测试中验证 canonical frame/replay/CAS、同一 pending 原 operation、严格当前 review/三槽观察、原件保留、fresh recovery admission、历史 Undo/Redo 和 ordinary output exclusion；仍未接入现有 Engine 实际 publisher/旧 journal parser，不是第二个产品级日志，也不产生 native/权限。
