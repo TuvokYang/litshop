@@ -37,9 +37,12 @@ for line in sys.stdin:
         wire=p['prompt'][0]['text']; instruction,body=wire.split('\n',1)
         assert 'quoted data' in instruction and 'Do not call tools' in instruction
         data=json.loads(body)
-        assert set(data) in ({'selection','reading_request'},{'selection','retained_dialogue','reading_request'})
         assert data['selection']=='A selected reading passage.'
         req=data['reading_request']; count+=1
+        if req['action']=='translate':
+            assert list(data)==['document','context','selection','reading_request'] and data['document'] is None and data['context'] is None
+        else:
+            assert set(data) in ({'selection','reading_request'},{'selection','retained_dialogue','reading_request'})
         if 'retained_dialogue' in data:
             rehydrated=True
             assert count==1 and req=={'action':'discuss','question':'Continue saved dialogue'}
@@ -134,18 +137,27 @@ for line in sys.stdin:
             send({'jsonrpc':'2.0','id':i,'result':{'stopReason':'end_turn'}})
             continue
         assert set(data)=={'document','context','selection','reading_request'}
-        assert data['document']=={'title':'Fixture paper','authors':['Fixture author'],'date':'2026','doi':'10.1234/fixture','abstract_text':'Fixture abstract','section':'Methods'}
-        assert data['context']=={'before':'Prior paragraph.','selected_paragraph':'A selected reading passage.','after':'Following paragraph.'}
-        assert data['selection']=='A selected reading passage.'
-        request=data['reading_request']; role=request['action']
+        document={'title':'Fixture paper','authors':['Fixture author'],'date':'2026','doi':'10.1234/fixture','abstract_text':'Fixture abstract'}
+        adjacent={'before':'Prior paragraph.','selected_paragraph':'A selected reading passage.','after':'Following paragraph.'}
+        request=data['reading_request']; role=request['action']; answer='Exact contextual response.'; output=role+'-wire'
         if role=='translate':
             assert request=={'action':'translate','target_language':'zh-CN'}
+            assert list(data)==['document','context','selection','reading_request'] and data['document']==document
             assert 'scientific document translator' in instruction and 'Translate only the exact SELECTION' in instruction and 'LaTeX' in instruction
+            if data['selection']=='A selected reading passage.':
+                assert data['context']==dict(adjacent,section='Methods')
+            elif data['selection']=='Not part of the selected passage.':
+                assert data['context']=={'selected_paragraph':'Not part of the selected passage.','section':'Other section'}
+                assert wire.split(',"context":',1)[0]==(base/'translate-wire').read_text().split(',"context":',1)[0]
+                assert 'A selected reading passage.' not in wire and 'Exact contextual response.' not in wire and 'retained_dialogue' not in data
+                answer='Second translation only.';output='translate-second-wire'
+            else:raise ValueError('unexpected selection')
         else:
-            assert request=={'action':'discuss','question':'Explain the passage'}
+            assert data['document']==dict(document,section='Methods') and data['context']==adjacent
+            assert data['selection']=='A selected reading passage.' and request=={'action':'discuss','question':'Explain the passage'}
             assert 'scientific reading assistant' in instruction and 'insufficient or ambiguous' in instruction
-        (base/(role+'-wire')).write_text(wire)
-        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Exact contextual response.'}}}})
+        (base/output).write_text(wire)
+        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':answer}}}})
         result={'stopReason':'end_turn'}
     elif method=='session/close':result={}
     else:raise ValueError(method)
@@ -171,8 +183,17 @@ for line in sys.stdin:
         SELECTION.into(),vec![ReaderAssistantMessage{role:ReaderAssistantRole::User,text:"Legacy question".into(),created_at_ms:1},
         ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"Legacy answer".into(),created_at_ms:2}])?;
     lib.save_reader_assistant(&legacy_translation,None,&||true)?;lib.save_reader_assistant(&legacy_chat,None,&||true)?;
-    assert!(reader.cached_reader_translation(&legacy_translation.key)?.is_some());
-    let review=contextual()?;let key=review.cache_key("zh-CN")?.unwrap();assert_ne!(plain,key);assert_ne!(legacy_translation.key,key);
+    // The previously issued v2 translation also remains viewable but has a
+    // distinct ordered-context prompt policy, and cannot be a v3 cache hit.
+    let old_context=reader.reader_markdown_document_context(&legacy_chat.key,SELECTION)?;
+    let old_context_digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&serde_json::to_value(&old_context)?)?));
+    let v2_model_key=format!("{:x}",Sha256::digest(serde_json::to_vec(&("litshop-reader-translator-document-v2",&review.profile().id,review.profile().revision,
+        review.sha256(),review.auxiliary_fingerprint(),&review.profile().config_choices,"fixture-model",None::<Uuid>,Some(old_context_digest.as_str())))?));
+    let v2=ReaderAssistantRecord::new(ReaderAssistantKey::new(source.clone(),anchor.clone(),SELECTION,Some("zh-CN".into()),v2_model_key,translate)?,
+        SELECTION.into(),vec![ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"Old v2 translation".into(),created_at_ms:1}])?;
+    lib.save_reader_assistant(&v2,None,&||true)?;
+    assert!(reader.cached_reader_translation(&legacy_translation.key)?.is_some()&&reader.cached_reader_translation(&v2.key)?.is_some());
+    let review=contextual()?;let key=review.cache_key("zh-CN")?.unwrap();assert_ne!(plain,key);assert_ne!(legacy_translation.key,key);assert_ne!(v2.key,key);
     assert!(runtime.cached_translation(&review,"zh-CN",&reader,&||true)?.is_none());
     let id=runtime.open(review,true,Arc::new(||true))?;wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
     let request=runtime.prepare_request(id,ReaderAction::Translate{target_language:"zh-CN".into()})?;
@@ -186,6 +207,27 @@ for line in sys.stdin:
     lib.save_reader_assistant(&record,None,&||true)?;
     assert!(runtime.cached_translation(&contextual()?,"zh-CN",&reader,&||true)?.is_some());
     assert!(runtime.cached_translation(&launch(translate)?,"zh-CN",&reader,&||true)?.is_none());
+    // A second actual one-shot provider session, different section and exact
+    // selection of the same original. Stable document/role bytes are equal.
+    let second_text="Not part of the selected passage.";
+    let (second_index,second_visible)=parsed.layout.blocks.iter().enumerate().map(|(i,b)|(i,b.runs.iter().map(|r|r.text.as_str()).collect::<String>()))
+        .find(|(_,v)|v==second_text).context("Second exact rendered selection unavailable")?;
+    let second_range=parsed.source_range(second_index).unwrap();
+    let second_anchor=ReaderAssistantAnchor::MarkdownRendered{block_ordinal:second_index as u64,source_start:second_range.start as u64,source_end:second_range.end as u64,
+        rendered_start:0,rendered_end:second_text.len() as u64,rendered_block_sha256:format!("{:x}",Sha256::digest(second_visible.as_bytes()))};
+    let second_launch=ReaderAssistantLaunch::prepare(&registry_path,&profile.id,source.clone(),second_anchor,second_text.into(),translate,Some("fixture-model"))?.with_verified_document_context(&reader,&guard)?;
+    let second_key=second_launch.cache_key("zh-CN")?.unwrap();assert_ne!(key.selection_sha256,second_key.selection_sha256);assert_ne!(key.model_key,second_key.model_key);
+    assert!(runtime.cached_translation(&second_launch,"zh-CN",&reader,&||true)?.is_none());
+    let second_id=runtime.open(second_launch,true,Arc::new(||true))?;assert_ne!(id,second_id);wait(&mut runtime,second_id,|p|p.phase==ReaderPhase::Ready)?;
+    let second_review=runtime.prepare_request(second_id,ReaderAction::Translate{target_language:"zh-CN".into()})?;
+    let second_wire=second_review.outgoing_prompt().to_owned();
+    assert_eq!(exact.split_once(r#","context":"#).unwrap().0,second_wire.split_once(r#","context":"#).unwrap().0);
+    assert!(!second_wire.contains(SELECTION)&&!second_wire.contains("Exact contextual response.")&&!second_wire.contains("retained_dialogue"));
+    let second_request=runtime.submit(second_review,true)?;let second_terminal=finish(&mut runtime,second_request)?;
+    assert_eq!(second_terminal.disposition,ReaderDisposition::Completed);assert_eq!(second_terminal.key,second_key);
+    assert_eq!(second_terminal.answer.as_deref(),Some("Second translation only."));
+    assert_eq!(fs::read_to_string(root.path().join("translate-second-wire"))?,second_wire);
+    reap(&mut runtime,second_id)?;
     let id=runtime.open(launch(chat)?.with_verified_document_context(&reader,&guard)?,true,Arc::new(||true))?;
     wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
     let review=runtime.prepare_request(id,ReaderAction::Chat{question:"Explain the passage".into()})?;
@@ -198,7 +240,7 @@ for line in sys.stdin:
     assert!(runtime.submit(pending,true).is_err());
     assert_eq!(fs::read_to_string(root.path().join("discuss-wire"))?,exact_chat);
     runtime.close(id)?;reap(&mut runtime,id)?;
-    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),2);
+    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),3);
     // Explicitly reopen legacy v1 dialogue while the new context includes a
     // local locator. The old selection-only role/key must remain usable and
     // must not collect/disclose the new context or resend on its own.
@@ -246,13 +288,13 @@ for line in sys.stdin:
     let terminal=finish(&mut runtime,turn)?;
     assert_ne!(terminal.disposition,ReaderDisposition::Completed);assert!(terminal.answer.is_none()&&!terminal.cache_reusable);
     runtime.close(id)?;reap(&mut runtime,id)?;
-    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),3,"no stale physical source context reached ACP");
+    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),4,"no stale physical source context reached ACP");
     fs::remove_file(&stored)?;fs::rename(&held,&stored)?;assert_eq!(fs::read(&stored)?,original_bytes);
     guard.replace_matcher(Arc::new(|_|false));
     lib.set_metadata(&unit,litshop_core::Metadata{abstract_text:Some("Updated source metadata".into()),..metadata.clone()})?;
     let changed=contextual()?;assert_ne!(changed.cache_key("zh-CN")?.unwrap(),key);
     assert!(runtime.cached_translation(&changed,"zh-CN",&reader,&||true)?.is_none());
-    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),3);
+    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),4);
     // The additional context is checked as unescaped complete strings, not
     // only a JSON prefix. A live guard can withhold it before any launch.
     guard.replace_matcher(Arc::new(|b|b.windows(b"Updated source metadata".len()).any(|w|w==b"Updated source metadata")));
@@ -615,5 +657,250 @@ for line in sys.stdin:
     assert_eq!(fs::read_to_string(root.path().join("actual-spawns"))?,"model-one\nmodel-two\nmodel-two\n");
     assert_eq!(fs::read_to_string(root.path().join("wire-model-two"))?.lines().count(),3);
     assert_eq!(lib.load_reader_assistant(&unit,&original.id)?,original);
+    Ok(())
+}
+
+
+
+/// Actual trusted PDFium plus a local tool-free ACP peer. The physical source
+/// deliberately exceeds 10 MiB, yet only exact text and bounded metadata cross
+/// the wire. Missing/small reported capacity and stale source never send.
+#[test]
+#[ignore="requires pinned LIT_PDFIUM_PATH and isolated HOME/XDG_CONFIG_HOME/TMPDIR"]
+fn actual_full_pdf_text_requires_reported_capacity_and_fresh_owner_review()->Result<()>{
+    use litshop_core::reader_assistant::ReaderAssistantRect;
+    fn pdf()->Vec<u8>{
+        let stream=|s:&str|format!("<< /Length {} >>\nstream\n{}\nendstream",s.len(),s);
+        let objects=vec![
+            "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >>] >> >>".to_owned(),
+            "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".to_owned(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            stream("BT /F1 12 Tf 20 60 Td (A selected reading passage.) Tj ET\n"),
+            stream("BT /F1 12 Tf 20 60 Td (Exact second page.) Tj ET\n"),
+            stream(&" ".repeat(10*1024*1024)),
+        ];
+        let mut bytes=b"%PDF-1.4\n".to_vec();let mut offsets=Vec::new();
+        for (i,o) in objects.iter().enumerate(){offsets.push(bytes.len());bytes.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n",i+1,o).as_bytes());}
+        let xref=bytes.len();bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n",objects.len()+1).as_bytes());
+        for offset in offsets{bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());}
+        bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",objects.len()+1).as_bytes());bytes
+    }
+    let root=tempfile::tempdir()?;let mut lib=Library::open(root.path().join("library"))?;
+    let unit=lib.create_with_metadata("Full PDF fixture",litshop_core::Metadata{creators:vec!["Fixture author".into()],..Default::default()})?;
+    let file=root.path().join("source.pdf");let bytes=pdf();assert!(bytes.len()>10*1024*1024);fs::write(&file,&bytes)?;lib.add_attachment(&unit,&file)?;
+    let a=lib.load(&unit)?.attachments[0].clone();
+    let source=ReaderAssistantSource{unit_id:unit.clone(),attachment_id:a.id.clone(),attachment_version:a.version,delta_id:None,sha256:a.sha256.clone()};
+    let anchor=ReaderAssistantAnchor::Pdf{page:1,rects:vec![ReaderAssistantRect{x:50_000,y:200_000,width:700_000,height:200_000}]};
+    let executable=root.path().join("full-pdf-peer");let script=r#"#!/usr/bin/python3
+import json,sys,pathlib,threading,time
+base=pathlib.Path(__file__).parent
+sid='full-pdf-fixture'; count=0
+def send(o): print(json.dumps(dict(jsonrpc='2.0',**o)),flush=True)
+def report():
+ for flag,size,used in [('small-context',32,0),('large-context',120000,0),('after-first-save',120000,1200),('after-second-turn',120000,2400)]:
+  deadline=time.monotonic()+15
+  while not (base/flag).exists() and time.monotonic()<deadline: time.sleep(.005)
+  if not (base/flag).exists(): return
+  send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':used,'size':size}}})
+for line in sys.stdin:
+ r=json.loads(line);m=r['method'];p=r.get('params',{});i=r.get('id')
+ if m=='initialize':result={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
+ elif m=='session/new':
+  assert not p.get('mcpServers') and '_meta' not in p
+  result={'sessionId':sid,'models':{'currentModelId':'fixture-model','availableModels':[{'modelId':'fixture-model','name':'Fixture'}]}}
+  threading.Thread(target=report,daemon=True).start()
+ elif m=='session/prompt':
+  assert '_meta' not in p and len(p['prompt'])==1 and p['prompt'][0]['type']=='text'
+  instruction,body=p['prompt'][0]['text'].split('\n',1);data=json.loads(body)
+  assert set(data)=={'document','pdf_text','selection','reading_request'}
+  assert 'whole-file upload' in instruction and data['document']['title']=='Full PDF fixture'
+  assert data['selection']=='A selected reading passage.'
+  pages=data['pdf_text']['pages'];assert len(pages)==2 and [v['page'] for v in pages]==[1,2]
+  assert pages[0]['label']=='i' and 'A selected reading passage.' in pages[0]['text'] and 'Exact second page.' in pages[1]['text']
+  assert data['pdf_text']['pages_without_native_text']==0
+  with (base/'actual-wire').open('a') as f: f.write(json.dumps(data)+'\n')
+  count+=1
+  if count==3:
+   (base/'held-wire-reached').write_text('actual third prompt received')
+   deadline=time.monotonic()+10
+   while not (base/'release-held-terminal').exists() and time.monotonic()<deadline:time.sleep(.005)
+   assert (base/'release-held-terminal').exists()
+  send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Exact full text response.'}}}})
+  result={'stopReason':'end_turn'}
+ elif m=='session/close':result={}
+ else:raise ValueError(m)
+ if i is not None:send({'id':i,'result':result})
+"#;
+    fs::write(&executable,script)?;fs::set_permissions(&executable,fs::Permissions::from_mode(0o700))?;
+    let mut profile=AgentProfile::new("Full PDF fixture".into(),executable)?;profile.timeout_seconds=15;
+    let mut registry=AgentRegistry::default();registry.insert(profile.clone())?;let registry_path=root.path().join("profiles.json");registry.save(&registry_path)?;
+    let reader=LibraryReader::open(lib.root())?;let guard=ResultGuard::default();
+    let new=|kind|ReaderAssistantLaunch::prepare(&registry_path,&profile.id,source.clone(),anchor.clone(),SELECTION.into(),kind,Some("fixture-model"));
+    assert!(new(ReaderAssistantKind::Translation)?.with_verified_full_pdf_context(&reader,&guard,&||true).is_err());
+    let launch=new(ReaderAssistantKind::Conversation)?.with_verified_full_pdf_context(&reader,&guard,&||true)?;
+    assert_eq!(launch.full_pdf_review_summary(),Some((a.size,2,0,true)));
+    let mut runtime=ReaderAssistantRuntime::new(guard.clone())?;let session=runtime.open(launch,true,Arc::new(||true))?;
+    wait(&mut runtime,session,|p|p.phase==ReaderPhase::Ready)?;
+    let action=||ReaderAction::Chat{question:"Explain this PDF".into()};
+    assert!(runtime.prepare_request(session,action()).is_err());assert!(!root.path().join("actual-wire").exists());
+    fs::write(root.path().join("small-context"),b"report small window")?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    loop{
+        match runtime.prepare_request(session,action()){
+            Err(e) if e.to_string().contains("exceeds the actual reported context")=>break,
+            Err(_)=>{},Ok(_)=>anyhow::bail!("Tiny context allowed whole PDF"),
+        }
+        ensure!(Instant::now()<deadline,"Actual small context report not observed");thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!root.path().join("actual-wire").exists());
+    fs::write(root.path().join("large-context"),b"report exact larger window")?;
+    let prepare=|runtime:&ReaderAssistantRuntime|->Result<_>{
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop{if let Ok(review)=runtime.prepare_request(session,action()){return Ok(review);}
+            ensure!(Instant::now()<deadline,"Full PDF prompt was not prepared with actual capacity");thread::sleep(Duration::from_millis(10));}
+    };
+    let denied=prepare(&runtime)?;assert!(runtime.submit(denied,false).is_err());
+    let stale=prepare(&runtime)?;let stored=lib.root().join("units").join(&unit).join(&a.relative_path);
+    let mut changed=bytes.clone();let last=changed.len()-1;changed[last]=b' ';fs::write(&stored,&changed)?;
+    assert!(runtime.submit(stale,true).is_err());fs::write(&stored,&bytes)?;assert!(!root.path().join("actual-wire").exists());
+    let review=prepare(&runtime)?;let first_key=review.key().clone();
+    let capacity=review.reviewed_history_configuration().context("Exact reported context review missing")?;
+    assert!(capacity.contains("pending_utf8_bytes_estimate"));
+    assert!(review.outgoing_prompt().contains("Exact second page.")&&!review.outgoing_prompt().contains(&unit));
+    let request=runtime.submit(review,true)?;let first=finish(&mut runtime,request)?;
+    assert_eq!(first.disposition,ReaderDisposition::Completed);
+    assert!(first.save_authority.requires_full_pdf_proof());
+    let first_proof=first.save_authority.clone();
+    let record=ReaderAssistantRecord::new(first.key.clone(),first.selected_text,vec![
+        ReaderAssistantMessage{role:ReaderAssistantRole::User,text:first.user_text,created_at_ms:first.admitted_at_ms},
+        ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:first.answer.context("No full PDF answer")?,created_at_ms:first.finished_at_ms}])?;
+    let library_root=lib.root().to_owned();
+    lib.save_reader_assistant(&record,None,&||first_proof.check(&library_root,&record.key,&guard,&||true).is_ok())?;
+    // Initial occupancy is historical now; no fresh report for the first
+    // completed turn has arrived. Autosave alone is not context telemetry.
+    assert!(runtime.prepare_request(session,action()).is_err());
+    fs::write(root.path().join("after-first-save"),b"report current completed turn")?;
+    let next=prepare(&runtime)?;assert_eq!(next.key(),&first_key);
+    let request=runtime.submit(next,true)?;let second=finish(&mut runtime,request)?;
+    assert_eq!(second.disposition,ReaderDisposition::Completed);
+    assert!(second.save_authority.requires_full_pdf_proof());
+    let second_proof=second.save_authority.clone();let mut unsaved=record.clone();
+    unsaved.append_messages(vec![
+        ReaderAssistantMessage{role:ReaderAssistantRole::User,text:second.user_text,created_at_ms:second.admitted_at_ms},
+        ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:second.answer.context("Expected actual response")?,created_at_ms:second.finished_at_ms}])?;
+    let authority_revision=lib.load(&unit)?.revision;
+    // Post-terminal same-size source tamper before sole-writer save: the
+    // previously valid candidate cannot become a new record revision.
+    fs::write(&stored,&changed)?;
+    assert!(second_proof.check(&library_root,&unsaved.key,&guard,&||true).is_err());
+    assert!(lib.save_reader_assistant(&unsaved,Some(record.revision),&||second_proof.check(&library_root,&unsaved.key,&guard,&||true).is_ok()).is_err());
+    assert_eq!(lib.load(&unit)?.revision,authority_revision);
+    assert_eq!(reader.load_reader_assistant(&unit,&record.id)?,record);
+    fs::write(&stored,&bytes)?;
+    // Real provider gets the third independently reviewed request, then
+    // withholds its genuine terminal until the exact physical PDF differs.
+    fs::write(root.path().join("after-second-turn"),b"fresh actual context")?;
+    let third=prepare(&runtime)?;let request=runtime.submit(third,true)?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    while !root.path().join("held-wire-reached").exists(){
+        ensure!(Instant::now()<deadline,"Actual third wire not received");thread::sleep(Duration::from_millis(5));
+    }
+    fs::write(&stored,&changed)?;fs::write(root.path().join("release-held-terminal"),b"owner fixture releases actual terminal")?;
+    let third=finish(&mut runtime,request)?;
+    assert_eq!(third.disposition,ReaderDisposition::Completed);
+    assert_eq!(third.answer.as_deref(),Some("Exact full text response."));
+    assert!(!third.save_authority.permits_save(),"Observed actual reply cannot be attached to tampered source");
+    assert!(third.save_authority.check(&library_root,&third.key,&guard,&||true).is_err());
+    assert_eq!(lib.load(&unit)?.revision,authority_revision);
+    assert_eq!(reader.load_reader_assistant(&unit,&record.id)?,record);
+    fs::write(&stored,&bytes)?;
+    let actual=fs::read_to_string(root.path().join("actual-wire"))?;
+    assert_eq!(actual.lines().count(),3);assert_eq!(fs::read(&stored)?,bytes);
+    // The refused-save actor is already closing; wait for real teardown.
+    reap(&mut runtime,session)?;Ok(())
+}
+
+
+#[test]
+#[ignore="requires isolated XDG_CONFIG_HOME/TMPDIR and local controlled ACP peer"]
+fn actual_full_pdf_capacity_drift_before_worker_claim_never_crosses_wire()->Result<()>{
+    use litshop_plugins::{acp::AcpSessionSetup,acp_sessions::{SessionManager,SessionPhase,ReviewedReaderHistoryGuard}};
+    const BODY:&str="EXACT_FULL_PDF_CONTEXT_CAPACITY_FIXTURE";
+    let root=tempfile::tempdir_in(std::env::current_dir()?)?;
+    let peer=root.path().join("capacity-peer");
+    let script=r#"#!/usr/bin/python3
+import json,sys,pathlib,threading,time
+base=pathlib.Path(__file__).parent
+sid='capacity-fixture'
+def send(v): print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def usage(used):send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':used,'size':1000}}})
+def report():
+ deadline=time.monotonic()+10
+ while not (base/'report-initial').exists() and time.monotonic()<deadline:time.sleep(.005)
+ if not (base/'report-initial').exists():return
+ usage(0)
+ while not (base/'admit-queued').exists() and time.monotonic()<deadline:time.sleep(.005)
+ if not (base/'admit-queued').exists():return
+ usage(999)
+ (base/'capacity-drift-flushed').write_text('actual capacity update')
+for line in sys.stdin:
+ v=json.loads(line);m=v['method'];i=v.get('id')
+ if m=='initialize':r={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
+ elif m=='session/new':
+  r={'sessionId':sid,'models':{'currentModelId':'fixture-model','availableModels':[{'modelId':'fixture-model','name':'Fixture'}]}};threading.Thread(target=report,daemon=True).start()
+ elif m=='session/prompt':
+  (base/'unexpected-wire').write_text('unexpected full document send');r={'stopReason':'end_turn'}
+ elif m=='session/close':r={}
+ else:raise ValueError(m)
+ if i is not None:send({'id':i,'result':r})
+"#;
+    fs::write(&peer,script)?;fs::set_permissions(&peer,fs::Permissions::from_mode(0o700))?;
+    let mut profile=AgentProfile::new("Synthetic capacity drift".into(),peer)?;profile.timeout_seconds=10;
+    let guard=ResultGuard::default();let once=Arc::new(AtomicBool::new(false));let exposed=once.clone();let base=root.path().to_owned();
+    // Same actual admission barrier as the historical config-drift fixture:
+    // the indivisible admission lock holds while a real ACP idle notification
+    // is flushed. The worker must reject stale capacity before provider claim.
+    guard.replace_matcher(Arc::new(move|bytes|{
+        if bytes==BODY.as_bytes()&&!exposed.swap(true,Ordering::AcqRel){
+            if fs::write(base.join("admit-queued"),b"queued").is_err(){return true;}
+            let until=Instant::now()+Duration::from_secs(5);
+            while !base.join("capacity-drift-flushed").exists()&&Instant::now()<until{thread::sleep(Duration::from_millis(5));}
+            if !base.join("capacity-drift-flushed").exists(){return true;}
+            thread::sleep(Duration::from_millis(200));
+        }false
+    }));
+    let mut manager=SessionManager::new();manager.set_result_guard(guard)?;
+    let id=Uuid::new_v4().to_string();let setup=AcpSessionSetup::new(None,None)?.with_session_authority_guard(||true).for_reviewed_reader_history(&id)?;
+    manager.open_new_with_setup(id.clone(),profile.review()?,vec![],setup,true,|_|None)?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    let ready=loop{let status=manager.status(&id).context("Reader actor disappeared")?;if status.phase==SessionPhase::Ready{break status;}
+        ensure!(Instant::now()<deadline&&status.phase!=SessionPhase::Failed,"Fixture opening failed");thread::sleep(Duration::from_millis(5));};
+    assert!(manager.reviewed_reader_context_capacity(&id,&ready.session_epoch,BODY.len()).is_err());
+    fs::write(root.path().join("report-initial"),b"actual usage")?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    let (ready,capacity)=loop{let status=manager.status(&id).context("Reader actor disappeared")?;
+        if let Ok(capacity)=manager.reviewed_reader_context_capacity(&id,&status.session_epoch,BODY.len()){break (status,capacity);}
+        ensure!(Instant::now()<deadline,"Initial actual usage missing");thread::sleep(Duration::from_millis(5));};
+    assert_eq!(capacity.reported(),(0,1000));
+    // A genuine smaller capacity proof cannot authorize a larger body, even
+    // when all model/epoch/telemetry witnesses are otherwise current.
+    let short=manager.reviewed_reader_context_capacity(&id,&ready.session_epoch,1)?;
+    let wrong=ReviewedReaderHistoryGuard::new(ready.config_revision,"fixture-model".into(),Arc::new(||true))?.with_required_context(short)?;
+    assert!(manager.send_exact_reader_history_guarded(&id,&ready.session_epoch,"x".repeat(1001),"Reviewed fixture question".into(),true,wrong).is_err());
+    assert!(!once.load(Ordering::Acquire)&&!root.path().join("unexpected-wire").exists());
+    assert_eq!(manager.status(&id).context("Reader actor disappeared")?.phase,SessionPhase::Ready);
+    let release=ReviewedReaderHistoryGuard::new(ready.config_revision,"fixture-model".into(),Arc::new(||true))?.with_required_context(capacity)?;
+    assert_eq!(manager.send_exact_reader_history_guarded(&id,&ready.session_epoch,BODY.into(),"Reviewed fixture question".into(),true,release)?,1);
+    assert!(once.load(Ordering::Acquire));assert!(root.path().join("capacity-drift-flushed").exists());
+    let deadline=Instant::now()+Duration::from_secs(10);
+    let terminal=loop{let status=manager.status(&id).context("Reader actor disappeared")?;if status.phase==SessionPhase::Failed{break status;}
+        ensure!(Instant::now()<deadline,"Queued stale capacity was not denied");thread::sleep(Duration::from_millis(5));};
+    assert_eq!(terminal.usage.context.as_ref().map(|u|(u.used,u.size)),Some((999,1000)));
+    assert!(!capacity.current(&terminal)&&!root.path().join("unexpected-wire").exists());
+    assert!(manager.last_turn(&id).is_none());
+    manager.close(&id)?;let deadline=Instant::now()+Duration::from_secs(10);
+    while !manager.worker_reaped(&id,&ready.session_epoch){ensure!(Instant::now()<deadline,"Reader worker not reaped");thread::sleep(Duration::from_millis(5));}
     Ok(())
 }

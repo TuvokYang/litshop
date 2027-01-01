@@ -5,7 +5,7 @@ use crate::reader_assistant_selection::Selection;
 use gpui_component::{Disableable,Sizable,button::Button};
 use crate::{design_system as ds,i18n,owned_dialog};
 use litshop_core::reader_assistant::{ReaderAssistantAnchor,ReaderAssistantDescriptor,ReaderAssistantKind,ReaderAssistantKey,ReaderAssistantMessage,ReaderAssistantRecord,ReaderAssistantRole,ReaderAssistantSource};
-use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal,ReaderCacheNoticeStamp,ReaderModelTransitionOutcome,ReaderRetainedLaunchReview,ReaderRetainedConfigurationChanged,ReaderTransitionConfigurationUnchanged,reader_profile_eligible};
+use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal,ReaderSaveAuthority,ReaderCacheNoticeStamp,ReaderModelTransitionOutcome,ReaderRetainedLaunchReview,ReaderRetainedConfigurationChanged,ReaderTransitionConfigurationUnchanged,reader_profile_eligible};
 use litshop_plugins::{agent_profiles::{AgentRegistry,ConfigValue},execution_result_guard::ResultGuard,agent_settings_projection::reader_maintenance::{ConfigNotice,ConfigStamp,ConfigWarning}};
 
 // GPUI's scroll content must have an explicit cross-axis width. A
@@ -274,10 +274,10 @@ impl ProfileChoice{
         match purpose{ReaderAssistantKind::Translation=>self.translate,ReaderAssistantKind::Conversation=>self.assist}
     }
 }
-struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>,transition:bool}
+struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>,transition:bool,full_pdf:Option<(u64,u32,u32,bool)>}
 struct PromptSummary{
     text:String,wire:String,configuration:Option<String>,
-    stamp:Option<ReaderCacheNoticeStamp>,transition:bool,
+    stamp:Option<ReaderCacheNoticeStamp>,transition:bool,full_pdf:bool,
 }
 impl PromptSummary{
     fn from_review(review:&ReaderPromptReview)->Result<Self>{
@@ -285,7 +285,7 @@ impl PromptSummary{
         let transition=review.model_transition_notice();
         anyhow::ensure!(transition.is_none()||transition==stamp,"Reader configuration notice identity changed");
         Ok(Self{text:review.user_text().into(),wire:review.outgoing_prompt().into(),
-            configuration:review.reviewed_history_configuration().map(str::to_owned),stamp,transition:transition.is_some()})
+            configuration:review.reviewed_history_configuration().map(str::to_owned),stamp,transition:transition.is_some(),full_pdf:review.includes_full_pdf_context()})
     }
 }
 fn policy_stamp(stamp:ReaderCacheNoticeStamp)->ConfigStamp{
@@ -325,8 +325,8 @@ impl ReaderNoticeUi{
     }
 }
 #[derive(Clone,PartialEq,Eq)]
-struct RetainedChoice{record_id:String,record_revision:u64,profile_id:String,profile_revision:u64}
-enum Command {PrepareLaunch(ProfileChoice,ReaderAction,Option<ReaderAssistantRecord>),Launch(bool),Prepare(ReaderAction),Submit(bool,Option<ReaderCacheNoticeStamp>),Stop,Shutdown}
+struct RetainedChoice{record_id:String,record_revision:u64,profile_id:String,profile_revision:u64,full_pdf:bool}
+enum Command {PrepareLaunch(ProfileChoice,ReaderAction,Option<ReaderAssistantRecord>,bool),Launch(bool),Prepare(ReaderAction),Submit(bool,Option<ReaderCacheNoticeStamp>),Stop,Shutdown}
 enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(PromptSummary),Phase(ReaderPhase),Chunk(String),
     Started(ReaderCacheNoticeStamp),Terminal(ReaderTerminal,bool,Option<ReaderModelTransitionOutcome>),Cache(ReaderAssistantRecord),ConfigurationChanged,Error}
 fn reader_profiles(registry:&Path,history_only:bool)->Result<Vec<ProfileChoice>>{
@@ -359,7 +359,7 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                         Ok(command)=>{
                             let effect=(||->Result<()>{
                                 match command{
-                                    Command::PrepareLaunch(p,action,retained)=>{
+                                    Command::PrepareLaunch(p,action,retained,full_pdf)=>{
                                         anyhow::ensure!(session.is_none()&&source_current(&root,&selection.source),"Reading source changed");
                                         anyhow::ensure!(p.allows(action.purpose()),"Profile is not eligible for this reader role");
                                         let l=ReaderAssistantLaunch::prepare(&registry,&p.id,selection.source.clone(),selection.anchor.clone(),selection.text.clone(),action.purpose(),p.model.as_deref())?;
@@ -368,13 +368,16 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                             anyhow::bail!("Agent profile changed; select the current saved profile");
                                         }
                                         let reader=litshop_core::LibraryReader::open(&root)?;
-                                        retained_choice=retained.as_ref().map(|record|RetainedChoice{record_id:record.id.clone(),record_revision:record.revision,profile_id:p.id.clone(),profile_revision:p.revision});
+                                        let l=if full_pdf{
+                                            l.with_verified_full_pdf_context(&reader,&guard,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?
+                                        }else{l};
+                                        retained_choice=retained.as_ref().map(|record|RetainedChoice{record_id:record.id.clone(),record_revision:record.revision,profile_id:p.id.clone(),profile_revision:p.revision,full_pdf});
                                         let l=if let Some(record)=retained.as_ref(){
                                             anyhow::ensure!(action.purpose()==ReaderAssistantKind::Conversation,"A translation cannot inherit a reading dialogue");
                                             let exact_observed=retained_choice.is_some()&&retained_choice==observed_change;
                                             l.review_retained_launch(&reader,record,&guard,exact_observed)?
                                         }else{
-                                            let l=l.with_verified_document_context(&reader,&guard)?;
+                                            let l=if full_pdf{l}else{l.with_verified_document_context(&reader,&guard)?};
                                             if let ReaderAction::Translate{target_language}=&action{
                                                 if let Some(record)=runtime.cached_translation(&l,target_language,&reader,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?{
                                                     tx.send(Event::Cache(record))?;return Ok(());
@@ -383,7 +386,7 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                             ReaderRetainedLaunchReview::Same(l)
                                         };
                                         let review=l.launch();
-                                        let summary=LaunchSummary{name:review.profile().name.clone(),program:crate::path_display::visible_path(review.program()),digest:review.sha256().to_owned(),args:review.profile().args.clone(),route:review.network_summary(),persistent_auth:review.profile().persistent_auth_home,auxiliaries:review.auxiliary_hashes().iter().map(|(path,sha)|format!("{} · {}",crate::path_display::visible_path(path),sha)).collect(),model:p.model.clone(),transition:l.is_transition()};
+                                        let summary=LaunchSummary{name:review.profile().name.clone(),program:crate::path_display::visible_path(review.program()),digest:review.sha256().to_owned(),args:review.profile().args.clone(),route:review.network_summary(),persistent_auth:review.profile().persistent_auth_home,auxiliaries:review.auxiliary_hashes().iter().map(|(path,sha)|format!("{} · {}",crate::path_display::visible_path(path),sha)).collect(),model:p.model.clone(),transition:l.is_transition(),full_pdf:l.full_pdf_review_summary()};
                                         launch=Some(l);pending_action=Some(action);tx.send(Event::Launch(summary))?;
                                     }
                                     Command::Launch(approved)=>{
@@ -499,7 +502,7 @@ struct Dialog {
     live:Arc<AtomicBool>,sender:mpsc::Sender<Command>,receiver:mpsc::Receiver<Event>,
     profiles:Vec<ProfileChoice>,selected:Option<usize>,lang:Entity<InputState>,question:Entity<InputState>,
     preparing:bool,launch:Option<LaunchSummary>,prompt:Option<PromptSummary>,phase:Option<ReaderPhase>,active_kind:Option<ReaderAssistantKind>,error:bool,
-    continuing:bool,configuration_changed:bool,notice:ReaderNoticeUi,show_notice:bool,transition_unsaveable:bool,transition_terminal:bool,
+    continuing:bool,configuration_changed:bool,notice:ReaderNoticeUi,show_notice:bool,transition_unsaveable:bool,transition_terminal:bool,full_pdf:bool,
     result_guard:ResultGuard,stream:String,terminal:Option<ReaderTerminal>,cached:Option<ReaderAssistantRecord>,thread_record:Option<ReaderAssistantRecord>,pending_record:Option<(ReaderAssistantRecord,Option<u64>)>,saved:bool,saving:bool,
 }
 impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);}}
@@ -513,7 +516,7 @@ impl Dialog {
         cx.spawn(async move|weak,cx|{
             loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
         }).detach();
-        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,configuration_changed:false,notice:ReaderNoticeUi::default(),show_notice:false,transition_unsaveable:false,transition_terminal:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
+        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,configuration_changed:false,notice:ReaderNoticeUi::default(),show_notice:false,transition_unsaveable:false,transition_terminal:false,full_pdf:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
     }
     fn poll(&mut self,cx:&mut Context<Self>)->bool{
         let mut changed=false;
@@ -537,7 +540,7 @@ impl Dialog {
                     // selected literature unit. Persist automatically; no
                     // extra Save required. Keep the exact retry candidate if
                     // the sole writer is busy, fails, or reports conflict.
-                    let completed=t.disposition==ReaderDisposition::Completed&&t.answer.is_some();
+                    let completed=t.disposition==ReaderDisposition::Completed&&t.answer.is_some()&&t.save_authority.permits_save();
                     self.transition_terminal=transition;self.transition_unsaveable=false;
                     self.pending_record=None;
                     if completed&&transition{
@@ -583,7 +586,7 @@ impl Dialog {
                 // sole writer. A fresh actor must independently review its
                 // exact history/config, never inherit the old remote actor.
                 let retained=if purpose==ReaderAssistantKind::Conversation{self.thread_record.clone()}else{self.thread_record=None;None};
-                Command::PrepareLaunch(profile,action,retained)
+                Command::PrepareLaunch(profile,action,retained,self.full_pdf&&purpose==ReaderAssistantKind::Conversation)
             },
             _=>return,
         };
@@ -600,8 +603,9 @@ impl Dialog {
     }
     fn save(&mut self,cx:&mut Context<Self>){
         if self.saved||self.saving||self.transition_unsaveable||self.transition_terminal&&self.pending_record.is_none(){return;}
-        let Some(t)=self.terminal.as_ref().filter(|t|t.disposition==ReaderDisposition::Completed)else{return;};
+        let Some(t)=self.terminal.as_ref().filter(|t|t.disposition==ReaderDisposition::Completed&&t.save_authority.permits_save())else{return;};
         let Some(answer)=t.answer.clone()else{return;};
+        let save_authority=t.save_authority.clone();
         let mut messages=vec![];
         if t.key.kind==ReaderAssistantKind::Conversation{messages.push(ReaderAssistantMessage{role:ReaderAssistantRole::User,text:t.user_text.clone(),created_at_ms:t.admitted_at_ms});}
         messages.push(ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:answer,created_at_ms:t.finished_at_ms});
@@ -621,6 +625,9 @@ impl Dialog {
             anyhow::ensure!(this.root==root&&this.reader_assistant_current_source().as_ref()==Some(&source),"Reader selection expired");
             let stamp=this.reader_assistant.stamp(&this.root,&source);
             this.start_job(i18n::text("reader.assistant.save"),true,move|lib,control|{
+                let refused=AtomicBool::new(false);
+                let pinned_root=lib.root().to_owned();
+                let current=||live.load(Ordering::Acquire)&&!control.cancelled();
                 let r=guard.check_bytes(record.selected_text.as_bytes()).and_then(|_|{
                     for m in &record.messages{guard.check_bytes(m.text.as_bytes())?;}
                     // The exact same stable ID and immutable body may already
@@ -628,16 +635,27 @@ impl Dialog {
                     // A retry recognizes the identical receipt, never creates
                     // a duplicate record or replaces a conflicting revision.
                     if lib.load_reader_assistant(&record.key.source.unit_id,&record.id).is_ok_and(|prior|prior==record){return Ok(());}
-                    lib.save_reader_assistant(&record,expected,&||live.load(Ordering::Acquire)&&!control.cancelled())
-                });let _=tx.send(r.is_ok());
+                    // Existing sole-writer save checks this guard before
+                    // staging, after sidecar write and before manifest commit.
+                    lib.save_reader_assistant(&record,expected,&||{
+                        if !current(){return false;}
+                        let valid=save_authority.check(&pinned_root,&record.key,&guard,&current).is_ok();
+                        if !valid&&current()&&save_authority.requires_full_pdf_proof(){refused.store(true,Ordering::Release);}
+                        valid
+                    })
+                });let _=tx.send((r.is_ok(),refused.load(Ordering::Acquire)));
                 r?;Ok(jobs::Outcome::default())
             },cx)?;Ok(stamp)
         });
         let stamp=match started{Ok(Ok(stamp))=>stamp,_=>{self.error=true;cx.notify();return;}};
         self.saving=true;
         cx.spawn(async move|weak,cx|{
-            let saved=rx.await.unwrap_or(false);let _=weak.update(cx,|this,cx|{
-                this.saving=false;this.saved=saved;this.error=!saved;
+            let (saved,refused)=rx.await.unwrap_or((false,false));let _=weak.update(cx,|this,cx|{
+                this.saving=false;this.saved=saved;this.error=!saved&&!refused;
+                if refused{
+                    if let Some(t)=this.terminal.as_mut(){t.save_authority=ReaderSaveAuthority::SourceChanged;}
+                    this.pending_record=None;
+                }
                 if saved{this.pending_record=None;if retained.key.kind==ReaderAssistantKind::Conversation{this.thread_record=Some(retained);}}
                 if saved{let _=this.owner.update_entity(cx,|owner,cx|{
                     // Durable save is independent of the current UI. Do
@@ -658,7 +676,7 @@ impl Dialog {
 }
 fn exact_transition_candidate(previous:Option<&ReaderAssistantRecord>,record:&ReaderAssistantRecord,t:&ReaderTerminal)->bool{
     let (Some(previous),Some(step))=(previous,record.model_transitions().last())else{return false;};
-    record.revision==1&&record.id!=previous.id&&record.key==t.key&&record.selected_text==t.selected_text
+    t.save_authority.permits_save()&&record.revision==1&&record.id!=previous.id&&record.key==t.key&&record.selected_text==t.selected_text
         &&step.previous_record_id()==previous.id.as_str()&&step.previous_revision()==previous.revision
         &&step.retained_message_count() as usize==previous.messages.len()
         &&record.messages.len()==previous.messages.len()+2&&record.messages.starts_with(&previous.messages)
@@ -685,6 +703,15 @@ impl Render for Dialog{
             .child(assistant_selection(self.selection.text.clone()));
         if self.phase.is_none()||self.phase==Some(ReaderPhase::Closed){
             if self.continuing{body=body.child(assistant_muted(i18n::text("reader.assistant.continue-policy")));}
+            if matches!(&self.selection.anchor,ReaderAssistantAnchor::Pdf{..}){
+                body=body.child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().flex_wrap().gap_2()
+                    .child(Button::new("reader-assistant-full-pdf").small().disabled(busy||self.launch.is_some()||self.prompt.is_some())
+                        .label(i18n::compact(if self.full_pdf{"reader.assistant.full-pdf-on"}else{"reader.assistant.full-pdf-off"}))
+                        .on_click(cx.listener(|this,_,_,cx|{if matches!(this.phase,None|Some(ReaderPhase::Closed))&&!this.preparing&&!this.saving&&this.launch.is_none()&&this.prompt.is_none(){
+                            this.full_pdf=!this.full_pdf;this.error=false;cx.notify();
+                        }})))
+                    .child(div().flex_1().min_w_0().whitespace_normal().text_xs().child(i18n::text("reader.assistant.full-pdf-note"))));
+            }
             body=body.children(self.profiles.iter().enumerate().map(|(i,p)|{
                 div().id(("reader-assistant-profile",i)).w_full().min_w_0().h(px(28.)).flex_shrink_0().px_2().flex().items_center().gap_2().rounded_sm()
                     .when(self.selected==Some(i),|d|d.bg(rgb(ds::SELECTED))).hover(|d|d.bg(rgb(ds::HOVER)))
@@ -694,6 +721,9 @@ impl Render for Dialog{
                     .children(p.model.as_ref().map(|m|muted(m.clone()).min_w_0().max_w(px(120.)).truncate()))
                     .when(!busy&&self.launch.is_none(),|d|d.cursor_pointer().on_click(cx.listener(move|this,_,_,cx|{this.selected=Some(i);cx.notify();})))
             }));
+        }
+        if self.full_pdf&&self.active_kind==Some(ReaderAssistantKind::Conversation)&&self.phase.is_some(){
+            body=body.child(div().w_full().min_w_0().flex_shrink_0().text_xs().whitespace_normal().text_color(rgb(ds::MUTED)).child(i18n::text("reader.assistant.full-pdf-on")));
         }
         // The persistent conversation is the committed local record, not
         // the transient current terminal. Keep it visible across the next
@@ -711,12 +741,16 @@ impl Render for Dialog{
                 .children(review.auxiliaries.iter().map(|s|assistant_selection(s.clone())))
                 .children(review.model.as_ref().map(|s|assistant_muted(approval_visible(s))))
                 .children(review.transition.then(||assistant_muted(i18n::text("reader.assistant.new-generation-review"))))
-                .children(review.persistent_auth.then(||assistant_muted(i18n::text("reader.assistant.auth-review"))));
+                .children(review.persistent_auth.then(||assistant_muted(i18n::text("reader.assistant.auth-review"))))
+                .children(review.full_pdf.map(|(bytes,pages,blank,file_api)|div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+                    .child(assistant_text(i18n::format_text("reader.assistant.full-pdf-review",&[
+                        ("bytes",bytes.to_string()),("pages",pages.to_string()),("blank",blank.to_string())])))
+                    .children(file_api.then(||assistant_muted(i18n::text("reader.assistant.full-pdf-file-api"))))));
         }else if let Some(review)=self.prompt.as_ref(){
             body=body.child(assistant_muted(i18n::text("reader.assistant.prompt-review"))).child(assistant_text(approval_visible(&review.text)));
             if self.show_notice{body=body.child(assistant_muted(i18n::text("reader.assistant.cache-config-notice")));}
             if review.transition{body=body.child(assistant_muted(i18n::text("reader.assistant.new-generation-review")));}
-            if let Some(config)=review.configuration.as_ref(){body=body.child(assistant_muted(i18n::text("reader.assistant.history-current-config"))).child(assistant_text(approval_visible(config)));}
+            if let Some(config)=review.configuration.as_ref(){body=body.child(assistant_muted(i18n::text(if review.full_pdf{"reader.assistant.full-pdf-capacity"}else{"reader.assistant.history-current-config"}))).child(assistant_text(approval_visible(config)));}
             // The actual complete outbound envelope remains visible.
             body=body.child(assistant_text(approval_visible(&review.wire)));
         }else{
@@ -728,7 +762,9 @@ impl Render for Dialog{
                     body=body.children(t.answer.as_ref().map(|answer|assistant_text(answer.clone())));
                 }
                 if t.disposition==ReaderDisposition::Completed&&t.answer.is_some(){
-                    if self.transition_unsaveable{
+                    if !t.save_authority.permits_save(){
+                        body=body.child(assistant_muted(i18n::text("reader.assistant.pdf-save-refused")));
+                    }else if self.transition_unsaveable{
                         body=body.child(assistant_muted(i18n::text("reader.assistant.transition-save-unavailable")));
                     }else if self.saved||self.saving{
                         body=body.child(assistant_muted(i18n::text(if self.saved{"reader.assistant.saved"}else{"reader.assistant.saving"})));
@@ -739,7 +775,7 @@ impl Render for Dialog{
             }else if !self.stream.is_empty(){body=body.child(assistant_text(self.stream.clone()));}
             if busy{body=body.child(assistant_muted(i18n::text("reader.assistant.loading")));}
             if self.configuration_changed{body=body.child(assistant_muted(i18n::text("reader.assistant.configuration-reopen")));}
-            if self.error{body=body.child(assistant_muted(i18n::text("reader.assistant.unavailable")));}
+            if self.error{body=body.child(assistant_muted(i18n::text(if self.full_pdf&&self.active_kind==Some(ReaderAssistantKind::Conversation){"reader.assistant.full-pdf-unavailable"}else{"reader.assistant.unavailable"})));}
         }
         let enable_translate=self.can_action(ReaderAssistantKind::Translation);
         let enable_assistant=self.can_action(ReaderAssistantKind::Conversation);
@@ -814,7 +850,7 @@ mod persistent_history_tests{
         let candidate=old.successor_for_model_transition(uuid::Uuid::new_v4().to_string(),base,"d".repeat(64),pair("New question","New answer",3))?;
         let terminal=ReaderTerminal{request:ReaderRequestId{session:uuid::Uuid::new_v4(),request:uuid::Uuid::new_v4(),turn:1},
             key:candidate.key.clone(),selected_text:candidate.selected_text.clone(),user_text:"New question".into(),answer:Some("New answer".into()),
-            disposition:ReaderDisposition::Completed,cache_reusable:false,admitted_at_ms:3,finished_at_ms:4};
+            disposition:ReaderDisposition::Completed,cache_reusable:false,save_authority:ReaderSaveAuthority::Ordinary,admitted_at_ms:3,finished_at_ms:4};
         assert!(exact_transition_candidate(Some(&old),&candidate,&terminal));
         assert!(generation_boundary(&candidate,2)&&!generation_boundary(&candidate,1));
         assert!(!exact_transition_candidate(None,&candidate,&terminal));
@@ -889,7 +925,7 @@ mod persistent_history_tests{
         let source=source();let mut thread=record(&source,"First question")?;
         let terminal=ReaderTerminal{request:ReaderRequestId{session:uuid::Uuid::new_v4(),request:uuid::Uuid::new_v4(),turn:2},
             key:thread.key.clone(),selected_text:thread.selected_text.clone(),user_text:"Second question".into(),answer:Some("Second answer".into()),
-            disposition:ReaderDisposition::Completed,cache_reusable:false,admitted_at_ms:3,finished_at_ms:4};
+            disposition:ReaderDisposition::Completed,cache_reusable:false,save_authority:ReaderSaveAuthority::Ordinary,admitted_at_ms:3,finished_at_ms:4};
         // Same committed thread projection has no dependency on a current
         // terminal: it is used before review and during the next stream.
         assert_eq!(committed_thread_messages(Some(&thread)),pair("First question","First answer",1).as_slice());

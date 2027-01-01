@@ -70,6 +70,7 @@ pub use semantic_merge::{
 pub mod ocr_corrections;
 mod rich_notes;
 pub mod reader_assistant;
+pub mod reader_pdf_source;
 pub mod literature_validation;
 mod note_backlinks;
 pub use note_backlinks::{BacklinkIndexReport,NoteLinkTarget, NoteBacklinkQuery, NoteBacklinkCursor, NoteBacklink, NoteBacklinkPage};

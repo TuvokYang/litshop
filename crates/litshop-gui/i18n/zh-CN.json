@@ -11423,6 +11423,38 @@
     "full": "回复未完成，不会保存为翻译缓存",
     "compact": "未完成"
   },
+  "reader.assistant.full-pdf-on": {
+    "compact": "全篇",
+    "full": "问答模式：PDF 全篇原生文字"
+  },
+  "reader.assistant.full-pdf-off": {
+    "compact": "选段",
+    "full": "问答模式：仅选区"
+  },
+  "reader.assistant.full-pdf-note": {
+    "compact": "文字",
+    "full": "可选 PDF 全篇原生文字（原件最大 50 MiB）；翻译始终仅翻译选区。不上传原件。"
+  },
+  "reader.assistant.full-pdf-review": {
+    "compact": "审核",
+    "full": "全篇原生文字：原件 {bytes} 字节，实际 {pages} 页，其中 {blank} 页无原生文字。仅审核文字和文献元数据。"
+  },
+  "reader.assistant.full-pdf-file-api": {
+    "compact": "文件",
+    "full": "超过 10 MiB 的完整原件上传必须使用经验证的独立 File API；此处仅发送提取的文字，不上传 PDF。"
+  },
+  "reader.assistant.full-pdf-unavailable": {
+    "compact": "受限",
+    "full": "全篇文字暂无法审核：原件、披露权限、实际模型容量或完整文字预算无法确认。不会自动上传或截断后发送，需要时重新打开并选择选段。"
+  },
+  "reader.assistant.full-pdf-capacity": {
+    "compact": "容量",
+    "full": "提供方实际报告的上下文占用与上限。待发 UTF-8 字节数是保守主机估算，不是实测 Token 数。"
+  },
+  "reader.assistant.pdf-save-refused": {
+    "compact": "未存",
+    "full": "提供方已完成回复，但审核的 PDF 原件或文献元数据无法继续核验。回复未关联到文献，请重新打开原件并审核。"
+  },
   "reader.assistant.save": {
     "full": "保存阅读记录",
     "compact": "保存"
