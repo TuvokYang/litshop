@@ -32,6 +32,7 @@ enum class Fault{None,BeforeCommit,LostCommitReply};
 class LostReply:public std::runtime_error{public:LostReply():std::runtime_error("fixture lost committed reply"){}};
 class MemoryJournal{
     sqlite3* db_{};
+    j::CapacityLimits fixture_limits_{}; // test-only tighter caps, never larger or persisted
     struct LiveFixtureAttempt{h::Id request;U64 operation{};j::Attempt attempt;};
     std::optional<LiveFixtureAttempt> live_attempt_; // never reconstructed from replay/backup
     void exec(const char* sql){sql_ok(db_,sqlite3_exec(db_,sql,nullptr,nullptr,nullptr));}
@@ -43,7 +44,8 @@ class MemoryJournal{
         check(!q.row(),"duplicate head");return h;
     }
 public:
-    explicit MemoryJournal(bool initialize=true){
+    explicit MemoryJournal(bool initialize=true,j::CapacityLimits limits={}):fixture_limits_(limits){
+        check(limits.frames<=j::MAX_FRAMES&&limits.bytes<=j::MAX_LOG_BYTES,"fixture capacity exceeds canonical bounds");
         int rc=sqlite3_open_v2(":memory:",&db_,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,nullptr);
         if(rc!=SQLITE_OK){if(db_)sqlite3_close(db_);db_=nullptr;throw std::runtime_error("isolated in-memory SQLite unavailable");}
         try{if(initialize){
@@ -54,14 +56,15 @@ public:
     }
     ~MemoryJournal(){if(db_)sqlite3_close(db_);}
     MemoryJournal(const MemoryJournal&)=delete;MemoryJournal& operator=(const MemoryJournal&)=delete;
-    MemoryJournal(MemoryJournal&& m)noexcept:db_(std::exchange(m.db_,nullptr)),live_attempt_(std::move(m.live_attempt_)){}
-    MemoryJournal& operator=(MemoryJournal&& m)noexcept{if(this!=&m){if(db_)sqlite3_close(db_);db_=std::exchange(m.db_,nullptr);live_attempt_=std::move(m.live_attempt_);}return *this;}
+    MemoryJournal(MemoryJournal&& m)noexcept:db_(std::exchange(m.db_,nullptr)),fixture_limits_(m.fixture_limits_),live_attempt_(std::move(m.live_attempt_)){}
+    MemoryJournal& operator=(MemoryJournal&& m)noexcept{if(this!=&m){if(db_)sqlite3_close(db_);db_=std::exchange(m.db_,nullptr);fixture_limits_=m.fixture_limits_;live_attempt_=std::move(m.live_attempt_);}return *this;}
     j::State replay()const{
         j::State state;Stmt q(db_,"SELECT seq,prior,digest,body FROM frames ORDER BY seq");
         while(q.row()){
             auto bytes=q.bytes(3,SQLITE_BLOB);auto f=j::decode(bytes);auto digest=wte::proof::sha256_bytes(bytes);
             check(f.sequence==q.number(0)&&f.previous==q.bytes(1,SQLITE_TEXT)&&digest==q.bytes(2,SQLITE_TEXT),"stored frame digest/identity mismatch");
             state=j::advance(state,f);
+            check(j::capacity_fits(state,fixture_limits_),"fixture tighter receipt capacity exhausted");
         }
         check(state.head==stored_head(),"SQLite head differs from authoritative frame replay");return state;
     }
@@ -84,6 +87,7 @@ public:
                 }
             }
             auto next=j::advance(current,frame);auto bytes=j::encode(frame);
+            check(j::capacity_fits(next,fixture_limits_),"fixture tighter receipt capacity exhausted");
             {Stmt q(db_,"INSERT INTO frames VALUES(?,?,?,?)");q.number(1,frame.sequence);q.text(2,frame.previous);q.text(3,next.head.prefix);q.blob(4,bytes);q.done();}
             {Stmt q(db_,"UPDATE head SET seq=?,generation=?,pending=?,last_operation=?,prefix=? WHERE id=1 AND seq=? AND generation=? AND pending=? AND last_operation=? AND prefix=?");
              bind_head(q,1,next.head);bind_head(q,6,expected);q.done();check(sqlite3_changes(db_)==1,"retention head CAS changed");}
@@ -99,7 +103,7 @@ public:
     MemoryJournal snapshot_reopen(){
         // Real SQLite backup into a different in-memory connection, then
         // strict replay. Not file persistence or process/power-loss proof.
-        MemoryJournal other(false);auto* b=sqlite3_backup_init(other.db_,"main",db_,"main");check(b!=nullptr,"backup init");
+        MemoryJournal other(false,fixture_limits_);auto* b=sqlite3_backup_init(other.db_,"main",db_,"main");check(b!=nullptr,"backup init");
         int step=sqlite3_backup_step(b,-1),finish=sqlite3_backup_finish(b);check(step==SQLITE_DONE&&finish==SQLITE_OK,"backup failed");return other;
     }
     void fixture_corrupt_frame(U64 sequence){
@@ -286,8 +290,116 @@ void held_and_tamper(){
     }
     std::cout<<"PASS unknown/foreign retained identities freeze same pending operation; canonical malformed and rehashed illegal step rejected on actual SQLite replay (synthetic Windows/macOS identities)\n";
 }
+
+void receipt_capacity(){
+    const auto a=owner(3,9),b=owner(4,10),c=owner(5,11),d=owner(6,12);
+    const auto before=version(10,"before"),replacement=version(11,"after");
+    const auto genesis=j::Genesis{a,{wte::fs::Host::Linux,{7,0},{99,0}},{{"source",before,object(before,700)}}};
+    const j::State empty{};
+    const auto baseline=j::advance(empty,frame(empty,genesis));
+    const auto plan=prepare(baseline,a,100,101,{path("source",before,replacement,0,
+        j::Disposition::Tracked,r::Primitive::RetainThenInstall,80)});
+    const auto prepared=j::advance(baseline,frame(baseline,plan));
+    const auto reserve=j::remaining_receipts(prepared);
+    check(reserve.frames==2+j::MAX_RECOVERY_REVIEWS+2&&reserve.bytes>0,"two-step+fresh+terminal+held reservation");
+    const j::CapacityLimits exact{prepared.head.sequence+reserve.frames,prepared.logical_bytes+reserve.bytes};
+    check(j::capacity_fits(prepared,exact)&&
+        !j::capacity_fits(prepared,{exact.frames-1,exact.bytes})&&
+        !j::capacity_fits(prepared,{exact.frames,exact.bytes-1})&&
+        !j::capacity_fits(prepared,{j::MAX_FRAMES+1,j::MAX_LOG_BYTES}),"independent inclusive capacity edges");
+    // Pure counter-only boundary probe for the real canonical cap, not
+    // a fabricated replayable prefix. Both limits must hold simultaneously.
+    auto boundary=prepared;
+    boundary.head.sequence=j::MAX_FRAMES-reserve.frames;
+    boundary.logical_bytes=j::MAX_LOG_BYTES-reserve.bytes;
+    check(j::capacity_fits(boundary),"canonical maxima inclusive");
+    ++boundary.head.sequence;check(!j::capacity_fits(boundary),"canonical frame reservation overflow");
+    --boundary.head.sequence;++boundary.logical_bytes;
+    check(!j::capacity_fits(boundary),"canonical logical-byte reservation overflow");
+    // Same canonical predicate, actual smaller SQLite fixture limits
+    // (not a changed v1 wire format). Rejected admission cannot append
+    // even when the Prepared frame itself fits both remaining caps.
+    for(const auto limit:{j::CapacityLimits{exact.frames-1,exact.bytes},j::CapacityLimits{exact.frames,exact.bytes-1}}){
+        MemoryJournal db(true,limit);
+        auto s=db.append(empty.head,frame(empty,genesis),{});
+        const auto pf=frame(s,plan);
+        bool capacity_denied=false;
+        try{static_cast<void>(db.append(s.head,pf,permit(s,pf)));}
+        catch(const std::exception& e){capacity_denied=std::string_view(e.what())=="fixture tighter receipt capacity exhausted";}
+        check(capacity_denied,"prepare must reserve future receipts, not just itself");
+        auto unchanged=db.replay();check(unchanged.head==s.head&&unchanged.logical_bytes==s.logical_bytes&&
+            !unchanged.pending&&unchanged.paths==s.paths&&unchanged.completed.empty(),"capacity denial mutated SQLite history");
+        auto reopened=db.snapshot_reopen();check(reopened.replay().head==s.head,"capacity denial escaped reopen");
+        // Valid encoded hash cannot override the tested capacity policy.
+        reopened.fixture_inject_frame(pf);
+        bool replay_denied=false;
+        try{static_cast<void>(reopened.replay());}
+        catch(const std::exception& e){replay_denied=std::string_view(e.what())=="fixture tighter receipt capacity exhausted";}
+        check(replay_denied,"validly encoded over-reserved prepare replayed");
+    }
+    std::cout<<"PASS actual SQLite capacity preflight, exact independent frame/byte thresholds, no append/rollback and rehashed over-budget replay refusal\n";
+
+    // Both recovery reviews are admitted with exact current observation.
+    // Budget remains reserved across real SQLite backup/reopen; loss of
+    // all live approvals after the second review cannot invent a third.
+    auto exhaust_recovery=[&](){
+        MemoryJournal db(true,exact);
+        auto s=db.append(empty.head,frame(empty,genesis),{});
+        s=append(db,s,plan);
+        check(j::remaining_receipts(s)==reserve,"prepared reserve differs");
+        db=db.snapshot_reopen();s=db.replay();
+        auto rr=review_recovery(s,b,102,observations(s));auto rf=frame(s,rr);
+        reject([&]{static_cast<void>(db.append(s.head,rf,permit(s,rf),Fault::BeforeCommit));},"recovery SQL rollback");
+        auto unchanged=db.replay();check(unchanged.head==s.head&&j::remaining_receipts(unchanged)==reserve,
+            "rollback consumed recovery reserve");
+        s=db.append(s.head,rf,permit(s,rf));
+        check(j::remaining_receipts(s).frames==reserve.frames-1,"one bounded review consumed");
+        db=db.snapshot_reopen();s=db.replay();
+        s=append(db,s,review_recovery(s,c,103,observations(s)));
+        check(j::remaining_receipts(s).frames==4,"steps and terminal/held still reserved");
+        auto reopened=db.snapshot_reopen();auto recovered=reopened.replay();
+        auto over=review_recovery(recovered,d,104,observations(recovered));
+        bool exhausted=false;
+        try{static_cast<void>(append(reopened,recovered,over));}
+        catch(const std::exception& e){exhausted=std::string_view(e.what())=="finite fresh recovery receipt budget exhausted; retain pending";}
+        auto still=reopened.replay();check(exhausted&&still.head==recovered.head&&still.pending&&
+            still.pending->plan==plan&&still.pending->recorded.actor==c&&still.completed.empty()&&still.head.generation==0,
+            "exhausted recovery fabricated retirement/approval");
+        reject([&]{static_cast<void>(append(reopened,still,step(still,0,r::Position::GapRetained,gap(plan.paths[0]))));},
+            "past durable receipt reconstructed live owner after exhausted recovery");
+        // Original connection actually retains current second owner and
+        // can append a legitimate receipt. Test separate terminal/held
+        // branches below, not a replayed approval in the reopened copy.
+        return std::pair{std::move(db),std::move(s)};
+    };
+    {
+        auto [db,s]=exhaust_recovery();
+        auto gf=frame(s,step(s,0,r::Position::GapRetained,gap(plan.paths[0])));
+        reject([&]{static_cast<void>(db.append(s.head,gf,permit(s,gf),Fault::BeforeCommit));},"step SQL rollback");
+        check(db.replay().head==s.head&&j::remaining_receipts(db.replay()).frames==4,"rolled-back step consumed receipt space");
+        s=db.append(s.head,gf,permit(s,gf));
+        check(j::remaining_receipts(s).frames==3,"gap leaves second step and both final receipts");
+        s=append(db,s,step(s,0,r::Position::After,after(plan.paths[0])));
+        check(j::remaining_receipts(s).frames==2,"after retains terminal/held space");
+        s=append(db,s,terminal(s));
+        check(j::remaining_receipts(s)==j::ReceiptReserve{}&&s.head.generation==1&&s.head.pending==0&&
+            s.completed.at(plan.request).terminal_actor==c&&db.snapshot_reopen().replay().head==s.head,"terminal space missing after bounded recovery");
+    }
+    {
+        auto [db,s]=exhaust_recovery();
+        auto conflict=plan.paths[0].initial;
+        conflict.retained=r::present(object(before,999));
+        const j::Held hld{c,plan.request,s.pending->recorded.review,plan.operation,0,s.pending->paths[0].sequence,
+            plan.review_digest,r::Position::NameConflict,conflict};
+        s=append(db,s,hld);
+        check(j::remaining_receipts(s)==j::ReceiptReserve{}&&s.pending->held==hld&&s.head.generation==0&&
+            s.head.pending==plan.operation&&s.completed.empty()&&db.snapshot_reopen().replay().pending->held==hld,
+            "held space missing after bounded recovery; no terminal must appear");
+    }
+    std::cout<<"PASS finite recovery reservation survives SQLite rollback/reopen; no replayed approval; exact remaining steps and terminal OR durable held receipt preserved\n";
+}
 }
 int main(){try{
     std::cout<<"SQLite runtime "<<sqlite3_libversion()<<"; isolated portable candidate, in-memory only\n";
-    reviewed_forward_recovery_undo_redo();held_and_tamper();return 0;
+    reviewed_forward_recovery_undo_redo();held_and_tamper();receipt_capacity();return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}

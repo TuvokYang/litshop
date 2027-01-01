@@ -122,3 +122,39 @@ and passed **8/8 actual** (including retained-slot stamp negatives on
 owned and recovery paths). Do not advertise either as production support.
 The separate [platform verification plan](PROTECTED_NAMESPACE_PUBLICATION.md)
 does not activate any host backend.
+
+
+## Capacity reservation before effects (Alpha.83, research only)
+
+The isolated v1 candidate previously checked the current encoded frame against
+512 frames / 4 MiB, but could accept a Prepared near the end without room for
+later evidence. The reducer now checks a derived remaining receipt budget on
+the complete draft of every append/replay. No extra journal/table, no pruning
+of existing history, and no synthetic recovery grant. Actual v1 maxima are
+unchanged. Conservative byte bounds are derived from the canonical encoder
+(maximum-width fixed fields, present task, all layout slots present, 64-digit
+hashes, actual number of path observations). At most two physical steps per
+path, two separately reviewed recovery admissions per operation, plus both
+terminal and held receipts are reserved before Prepared becomes visible.
+Recording a step or fresh recovery consumes only that slot; terminal/held
+end the reserve. A third recovery admission is explicitly refused and the
+same durable pending state retained (never clear it, fabricate completion,
+or revive an earlier owner after reopen). Current same actor can still record
+actual allowed steps/terminal/held; after all live approvals are lost, inspect
+the existing pending state without further effects. Infinite crash recovery,
+log rollover, real disk preallocation/ENOSPC and a safe native publisher
+remain separate unsolved problems. Logical encoded budget is not actual
+SQLite file allocation or OS storage reservation.
+
+Candidate tests use the same capacity predicate with smaller finite limits
+in an isolated in-memory SQLite fixture to exercise the exact independent
+frame/byte boundaries; canonical reduction also checks unchanged real v1
+maxima on every append/replay. Capacity rejection occurs before insertion;
+no changed head, no validly rehashed over-capacity replay. Separate branches
+test SQL rollback, backup/readback, two fresh receipts, third denial,
+no reconstructed live approval, and remaining durable terminal **or** held.
+The exact amended source passed GCC C++20 strict `-Werror` syntax-only
+checking; independent executable compile/run is pending. These are stricter
+candidate admission/replay semantics, not a migration of any existing product
+journal or authority. Previously admitted exhausting synthetic histories may
+now be rejected rather than assigned fictional free capacity.

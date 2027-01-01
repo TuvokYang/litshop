@@ -15,6 +15,10 @@ namespace wte::retention::journal {
 using host::Binding;using host::Id;using host::Digest;using host::VersionRef;using host::Change;
 inline void require(bool value,const char* reason){if(!value)throw std::runtime_error(reason);}
 constexpr U64 MAX_PATHS=16,MAX_FRAMES=512,MAX_FRAME_BYTES=128*1024,MAX_LOG_BYTES=4*1024*1024;
+// A bounded experiment cannot reserve infinitely many fresh admissions.
+// Once exhausted, retain the same pending operation for explicit inspection;
+// no old grant can be replayed and no terminal/held space can be borrowed.
+constexpr U64 MAX_RECOVERY_REVIEWS=2;
 const inline std::string ZERO_HASH(64,'0');
 
 // Modes merely distinguish an exact reviewed protected delta from an
@@ -256,6 +260,62 @@ inline void validate_plan(const State& s,const Prepared& p){
         }
     }
 }
+
+// Conservative encoded receipt bounds, derived from the actual v1 encoder:
+// fixed-width numbers/IDs, a present optional task, every layout slot
+// present and every digest exactly 64 hex characters. No raw path or
+// variable-length fields occur in Step/Held/Recovery/Terminal. Synthetic
+// objects here are byte-count inputs only, never authority or observations.
+struct ReceiptSizes {U64 step{},held{},recovery{},terminal{};};
+inline const ReceiptSizes& receipt_sizes(std::size_t paths){
+    require(paths>0&&paths<=MAX_PATHS,"invalid receipt path bound");
+    static const auto sizes=[]{
+        std::array<ReceiptSizes,MAX_PATHS+1> result{};
+        const std::string digest(64,'f');Binding actor{};actor.task=Id{};
+        const auto slot=present(Object{FileStamp{},digest});const Layout full{slot,slot,slot};
+        auto count=[&](Body body){return static_cast<U64>(encode(Frame{0,digest,std::move(body)}).size());};
+        const auto step=count(Step{actor,{},{},0,0,0,digest,StepKind::OwnedObservation,Position::After,full,digest});
+        const auto held=count(Held{actor,{},{},0,0,0,digest,Position::Uncertain,full});
+        for(std::size_t n=1;n<result.size();++n){
+            std::vector<Observation> all(n,Observation{0,full});
+            result[n]={step,held,count(Recovery{actor,{},{},0,digest,all,digest,digest}),
+                count(Terminal{actor,{},{},0,digest,all,digest})};
+        }
+        return result;
+    }();
+    return sizes[paths];
+}
+struct ReceiptReserve {U64 frames{},bytes{};bool operator==(const ReceiptReserve&)const=default;};
+inline ReceiptReserve remaining_receipts(const State& s){
+    if(!s.pending||s.pending->held)return {};
+    const auto& p=*s.pending;
+    require(p.paths.size()==p.plan.paths.size()&&!p.review_ids.empty()&&p.review_ids.size()<=1+MAX_RECOVERY_REVIEWS,
+        "invalid pending receipt budget");
+    const auto& sizes=receipt_sizes(p.paths.size());U64 steps=0;
+    for(std::size_t i=0;i<p.paths.size();++i){
+        switch(p.paths[i].last.phase){
+            case Position::Before:steps+=p.plan.paths[i].physical.method==Primitive::RetainThenInstall?2:1;break;
+            case Position::GapRetained:++steps;break;
+            case Position::After:break;
+            default:throw std::runtime_error("invalid durable phase for receipt budget");
+        }
+    }
+    const U64 fresh=MAX_RECOVERY_REVIEWS-(static_cast<U64>(p.review_ids.size())-1);
+    // Upper bound <= (2*MAX_PATHS + MAX_RECOVERY_REVIEWS + 2)*MAX_FRAME_BYTES
+    // fits U64. Reserve both terminal AND held (although mutually exclusive);
+    // no receipt is forced to consume space promised to later steps.
+    return {steps+fresh+2,steps*sizes.step+fresh*sizes.recovery+sizes.terminal+sizes.held};
+}
+struct CapacityLimits {U64 frames=MAX_FRAMES,bytes=MAX_LOG_BYTES;};
+// Reducer uses canonical v1 maxima. The isolated SQLite fixture may apply
+// smaller limits using this exact predicate to exercise both boundaries;
+// no caller may enlarge the real bounds and no limits are persisted as a grant.
+inline bool capacity_fits(const State& s,CapacityLimits limit={}){
+    if(limit.frames>MAX_FRAMES||limit.bytes>MAX_LOG_BYTES||s.head.sequence>limit.frames||s.logical_bytes>limit.bytes)
+        return false;
+    const auto reserve=remaining_receipts(s);
+    return reserve.frames<=limit.frames-s.head.sequence&&reserve.bytes<=limit.bytes-s.logical_bytes;
+}
 inline void reduce_draft(State& s,const Frame& f){
     auto raw=encode(f);require(s.head.sequence<MAX_FRAMES&&f.sequence==s.head.sequence+1&&f.sequence<=MAX_FRAMES&&f.previous==s.head.prefix&&
         s.logical_bytes<=MAX_LOG_BYTES&&raw.size()<=MAX_LOG_BYTES-s.logical_bytes,"retention stale prefix/sequence or log bound");
@@ -273,6 +333,7 @@ inline void reduce_draft(State& s,const Frame& f){
         s.head.last_operation=p->operation;s.head.pending=p->operation;s.pending=std::move(q);
     }else if(auto* r=std::get_if<Recovery>(&f.body)){
         auto& p=at_pending(s,r->request,r->operation,r->plan_digest);verify_scope(s,r->actor);
+        require(p.review_ids.size()<=MAX_RECOVERY_REVIEWS,"finite fresh recovery receipt budget exhausted; retain pending");
         require(!p.held&&r->actor.writer_epoch>p.recorded.actor.writer_epoch&&host::valid(r->review)&&!p.review_ids.contains(r->review)&&
             r->current.size()==p.paths.size()&&r->reviewed_prefix==s.head.prefix&&hash_shape(r->review_digest)&&r->review_digest==review_digest(*r),"invalid fresh recovery review");
         for(std::size_t i=0;i<p.paths.size();++i){
@@ -322,6 +383,10 @@ inline void reduce_draft(State& s,const Frame& f){
         s.head.generation=generation;s.head.pending=0;s.pending.reset();
     }else throw std::runtime_error("unknown retention frame");
     s.logical_bytes+=raw.size();s.head.sequence=f.sequence;s.head.prefix=std::move(digest);
+    // Applies to canonical append AND replay before the draft can escape.
+    // Held/terminal close the reserve; every other pending transition
+    // must retain enough room for the rest of the reviewed operation.
+    require(capacity_fits(s),"retention receipt capacity exhausted; refuse new effect/approval");
 }
 // Publish only a completely validated draft; invalid partial replay never
 // mutates the caller's authoritative candidate state.
