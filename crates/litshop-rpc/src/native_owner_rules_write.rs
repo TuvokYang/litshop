@@ -184,3 +184,119 @@ pub(crate) fn verify_after_commit(result:OwnerRuleEditResult,current:impl FnOnce
         Err(error)=>Err(error),
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{agent_settings_owner::AgentSettingsOwner,HostCapabilities,NativeOwnerRuleLevel};
+    use litshop_research::owner_rule_policy::{OwnerRuleEditFailure,OwnerRuleEditReceipt};
+    fn global(owner:&AgentSettingsOwner)->NativeOwnerRuleScope{
+        NativeOwnerRuleScope{owner_session:owner.session().into(),level:NativeOwnerRuleLevel::Global as i32,
+            project_id:None,project_generation:None,task_id:None,task_revision:None}
+    }
+    fn request(scope:NativeOwnerRuleScope,revision:u64,rules:&[String])->OpenEdit{
+        OpenEdit{scope,saved_revision:revision,old_rules_sha256:rules_digest(rules)}
+    }
+    fn edit(view:&EditView,value:&str)->CommitEdit{
+        CommitEdit{scope:view.scope.clone(),edit_view_id:view.edit_view_id.clone(),saved_revision:view.saved_revision,
+            old_rules_sha256:view.old_rules_sha256.clone(),next_rules:vec![value.into()]}
+    }
+    fn decision(p:&PreparedRulesCommit,approved:bool)->RulesDecision{
+        let c=p.challenge();
+        RulesDecision{scope:c.view.scope.clone(),edit_view_id:c.view.edit_view_id.clone(),review_id:c.review_id.clone(),
+            request_sha256:c.request_sha256.clone(),review_sha256:c.review_sha256.clone(),approved}
+    }
+    #[test]
+    fn native_global_rules_owner_port_requires_separate_gate_exact_approval_and_real_cancellation()->Result<()>{
+        let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?;
+        let registry=root.join("agent-profiles.json");let db=root.join("study-owner-rules.sqlite3");
+        let mut owner=AgentSettingsOwner::open(&root,true)?;
+        owner.activate(Some(&HostCapabilities{agent_settings_owner:true,agent_role_review:true,native_owner_rules_read:true,..Default::default()}));
+        let guard=ResultGuard::default();let scope=global(&owner);
+        let open=||request(scope.clone(),0,&[]);
+        assert!(owner.open_rules_edit(open(),&guard).is_err());
+        owner.enable_rules_writer(true,true,false);assert!(owner.open_rules_edit(open(),&guard).is_err());
+        owner.enable_rules_writer(false,true,true);assert!(owner.open_rules_edit(open(),&guard).is_err());
+        owner.enable_rules_writer(true,false,true);assert!(owner.open_rules_edit(open(),&guard).is_err());
+        owner.enable_rules_writer(true,true,true);
+        let mut wrong=open();wrong.scope.owner_session=id();assert!(owner.open_rules_edit(wrong,&guard).is_err());
+        let view=owner.open_rules_edit(open(),&guard)?;assert!(!db.exists());
+        let mut stale=edit(&view,"Review source");stale.old_rules_sha256="0".repeat(64);
+        assert!(owner.prepare_rules_commit(stale).is_err());
+        assert!(owner.prepare_rules_commit(edit(&view,"Review source")).is_err(),"failed preparation consumes the view");
+        let view=owner.open_rules_edit(open(),&guard)?;let prep=owner.prepare_rules_commit(edit(&view,"Review source"))?;
+        assert!(!db.exists());let mut forged=decision(&prep,true);forged.review_sha256="0".repeat(64);
+        assert!(owner.apply_rules_commit(prep,&forged).is_err());assert!(!db.exists());
+        let view=owner.open_rules_edit(open(),&guard)?;let prep=owner.prepare_rules_commit(edit(&view,"Review source"))?;
+        let no=decision(&prep,false);
+        assert_eq!(owner.apply_rules_commit(prep,&no)?,Err(OwnerRuleEditFailure::BeforeCommit{cancelled:false,catalog_initialization_attempted:false}));
+        assert!(!db.exists());
+        let view=owner.open_rules_edit(open(),&guard)?;let prep=owner.prepare_rules_commit(edit(&view,"Review source"))?;
+        let cancelled=prep.cancellation();assert!(cancelled.cancel());let yes=decision(&prep,true);
+        assert_eq!(owner.apply_rules_commit(prep,&yes)?,Err(OwnerRuleEditFailure::BeforeCommit{cancelled:true,catalog_initialization_attempted:false}));
+        assert!(!cancelled.cancel());assert!(!db.exists());
+        let view=owner.open_rules_edit(open(),&guard)?;let prep=owner.prepare_rules_commit(edit(&view,"Review source"))?;
+        let yes=decision(&prep,true);let handle=prep.cancellation();
+        assert_eq!(owner.apply_rules_commit(prep,&yes)??,OwnerRuleEditReceipt{revision:1,changed:true});assert!(!handle.cancel());
+        let current=OwnerRuleEditReview::prepare_global(&registry,vec![],&guard)?;
+        assert_eq!(current.expected_revision(),1);assert_eq!(current.current_rules(),&["Review source".to_owned()]);
+        assert!(owner.open_rules_edit(open(),&guard).is_err());
+        let current_req=request(scope.clone(),1,current.current_rules());drop(current);
+        let view=owner.open_rules_edit(current_req.clone(),&guard)?;
+        let old=owner.prepare_rules_commit(edit(&view,"Stale draft"))?;
+        let old_decision=decision(&old,true);let old_cancel=old.cancellation();
+        let next=owner.open_rules_edit(current_req.clone(),&guard)?;
+        assert!(old_cancel.cancel());assert!(owner.apply_rules_commit(old,&old_decision).is_err());
+        let prep=owner.prepare_rules_commit(edit(&next,"Review source"))?;let yes=decision(&prep,true);
+        assert_eq!(owner.apply_rules_commit(prep,&yes)??,OwnerRuleEditReceipt{revision:1,changed:false});
+        // Concurrent real owner row changes cannot silently refresh review.
+        let view=owner.open_rules_edit(current_req,&guard)?;
+        OwnerRuleEditReview::prepare_global(&registry,vec!["New owner rule".into()],&guard)?.approve_global_guarded(true,&guard)?;
+        assert!(owner.prepare_rules_commit(edit(&view,"Must not overwrite")).is_err());
+        let reread=OwnerRuleEditReview::prepare_global(&registry,vec![],&guard)?;
+        assert_eq!(reread.expected_revision(),2);assert_eq!(reread.current_rules(),&["New owner rule".to_owned()]);
+        Ok(())
+    }
+    #[test]
+    fn native_rules_edit_and_prepared_review_expire_without_renewing_or_creating_catalog()->Result<()>{
+        let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?;
+        let registry=root.join("agent-profiles.json");let db=root.join("study-owner-rules.sqlite3");
+        let guard=ResultGuard::default();
+        let scope=NativeOwnerRuleScope{owner_session:id(),level:NativeOwnerRuleLevel::Global as i32,
+            project_id:None,project_generation:None,task_id:None,task_revision:None};
+        let mut lane=OwnerRulesWriteLane::default();lane.activate(true,true,true,true);
+        let open=|lane:&mut OwnerRulesWriteLane|->Result<EditView>{
+            let review=OwnerRuleEditReview::prepare_global(&registry,vec![],&guard)?;
+            Ok(lane.open(request(scope.clone(),0,&[]),HeldReview::Global(review),&guard)?)
+        };
+        let view=open(&mut lane)?;let req=edit(&view,"Expired edit");
+        lane.held.as_mut().unwrap().deadline=Instant::now();
+        assert!(lane.take_edit(&req).is_err());assert!(lane.take_edit(&req).is_err());assert!(!db.exists());
+        let view=open(&mut lane)?;let req=edit(&view,"Expired while preparing");
+        let mut held=lane.take_edit(&req)?;
+        let HeldReview::Global(review)=&mut held.review else{panic!("Wrong held owner")};
+        review.set_proposed_rules(req.next_rules.clone(),&guard)?;
+        held.deadline=Instant::now();assert!(lane.prepare(held,&req).is_err());assert!(!db.exists());
+        let view=open(&mut lane)?;let req=edit(&view,"Expired approval");
+        let mut held=lane.take_edit(&req)?;
+        let HeldReview::Global(review)=&mut held.review else{panic!("Wrong held owner")};
+        review.set_proposed_rules(req.next_rules.clone(),&guard)?;
+        let original_deadline=held.deadline;
+        let mut prepared=lane.prepare(held,&req)?;
+        assert_eq!(prepared.deadline,original_deadline,"preparation must not renew the edit window");
+        let yes=decision(&prepared,true);
+        prepared.deadline=Instant::now();assert!(lane.redeem(prepared,&yes,&scope).is_err());
+        assert!(lane.prepared.is_none(),"expired exact approval consumes the review");assert!(!db.exists());
+        Ok(())
+    }
+    #[test]
+    fn observed_commit_and_unknown_outcome_never_become_clean_failure(){
+        let receipt=OwnerRuleEditReceipt{revision:3,changed:true};
+        assert_eq!(verify_after_commit(Ok(receipt),||false),Err(OwnerRuleEditFailure::CommittedBindingUnconfirmed{receipt}));
+        assert_eq!(verify_after_commit(Ok(receipt),||true),Ok(receipt));
+        let unknown=OwnerRuleEditFailure::CommitUnconfirmed{catalog_initialization_attempted:true};
+        assert_eq!(verify_after_commit(Err(unknown),||true),Err(unknown));
+        assert_eq!(verify_after_commit(Ok(OwnerRuleEditReceipt{revision:3,changed:false}),||false),
+            Err(OwnerRuleEditFailure::BeforeCommit{cancelled:false,catalog_initialization_attempted:false}));
+    }
+}

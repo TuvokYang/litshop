@@ -365,3 +365,133 @@ impl NativeResearchOwner{
     pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.originals.enable(false);self.replacement_enabled=false;self.rules_read_enabled=false;self.rules_write.activate(false,false,false,false);self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
 }
 impl Drop for NativeResearchOwner{fn drop(&mut self){let _=self.shutdown();}}
+
+#[cfg(all(test,unix))]
+mod rules_write_tests{
+    use super::*;
+    use crate::native_owner_rules_write::{rules_digest,OpenEdit,EditView,CommitEdit,PreparedRulesCommit,RulesDecision};
+    use litshop_research::{owner_rule_policy::{OwnerRuleEditFailure,OwnerRuleEditReceipt},study_scheduler::TaskSpec};
+    use std::{path::PathBuf,process::Command};
+
+    // Actual NativeResearchOwner::open requires the device registry root.
+    // Use one isolated subprocess, never change the global test runner
+    // environment or point the fixture at a user's real configuration.
+    #[test]
+    fn native_research_rules_writer_wrapper_checks_actual_scope_and_root()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().canonicalize()?.join(format!("litshop-rules-writer-fixture-{}",Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        for name in ["config/litshop","home","cache","data","tmp"]{std::fs::create_dir_all(root.join(name))?;}
+        const WORKER:&str="native_research_owner::rules_write_tests::isolated_native_research_rules_writer";
+        let output=Command::new(std::env::current_exe()?).args(["--exact",WORKER,"--ignored","--nocapture"])
+            .env_clear().env("HOME",root.join("home")).env("XDG_CONFIG_HOME",root.join("config"))
+            .env("XDG_CACHE_HOME",root.join("cache")).env("XDG_DATA_HOME",root.join("data"))
+            .env("TMPDIR",root.join("tmp")).env("LITSHOP_RULES_WRITER_FIXTURE",&root).output()?;
+        let stdout=String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success()&&stdout.contains(&format!("test {WORKER} ... ok")),
+            "Isolated native Rules owner fixture failed or did not run:\n{}\n{}",stdout,String::from_utf8_lossy(&output.stderr));
+        Ok(())
+    }
+    fn spec(title:&str)->TaskSpec{
+        TaskSpec{title:title.into(),prompt:"Inspect the evidence".into(),dependencies:vec![],parent_id:None,prompt_config:None}
+    }
+    fn request(scope:NativeOwnerRuleScope,revision:u64,rules:&[String])->OpenEdit{
+        OpenEdit{scope,saved_revision:revision,old_rules_sha256:rules_digest(rules)}
+    }
+    fn edit(view:&EditView,text:&str)->CommitEdit{
+        CommitEdit{scope:view.scope.clone(),edit_view_id:view.edit_view_id.clone(),saved_revision:view.saved_revision,
+            old_rules_sha256:view.old_rules_sha256.clone(),next_rules:vec![text.into()]}
+    }
+    fn yes(p:&PreparedRulesCommit)->RulesDecision{
+        let c=p.challenge();
+        RulesDecision{scope:c.view.scope.clone(),edit_view_id:c.view.edit_view_id.clone(),review_id:c.review_id.clone(),
+            request_sha256:c.request_sha256.clone(),review_sha256:c.review_sha256.clone(),approved:true}
+    }
+    fn saved(owner:&NativeResearchOwner,scope:&NativeOwnerRuleScope)->Wire<NativeOwnerRulesView>{
+        owner.owner_rules_read(NativeOwnerRulesRead{scope:Some(scope.clone())})
+    }
+
+    #[test]
+    #[ignore="private isolated native Rules owner fixture only"]
+    fn isolated_native_research_rules_writer()->Result<()>{
+        let root=PathBuf::from(std::env::var_os("LITSHOP_RULES_WRITER_FIXTURE").ok_or_else(||anyhow::anyhow!("Isolated fixture root required"))?);
+        let suffix=root.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("litshop-rules-writer-fixture-"))
+            .ok_or_else(||anyhow::anyhow!("Fresh isolated fixture required"))?;
+        ensure!(Uuid::parse_str(suffix)?.get_version_num()==4&&root.canonicalize()?==root,"Invalid isolated fixture identity");
+        let config=root.join("config/litshop");let lib=root.join("library");
+        let registry=config.join("agent-profiles.json");let db=config.join("study-owner-rules.sqlite3");
+        ensure!(!lib.exists()&&!root.join("studies").exists()&&!registry.exists()&&!db.exists(),"Fixture refuses existing records");
+        assert_eq!(default_registry_path()?,registry);
+        drop(litshop_core::Library::open(&lib)?);
+        let project=StudyProject::create(&root.join("studies"),&lib,"Rules wrapper fixture","")?;
+        let snapshot=project.snapshot()?;let project_root=project.root().to_owned();
+        let control=project_root.join("schedule");std::fs::create_dir(&control)?;
+        drop(litshop_research::study_scheduler::StudyStore::create(&control,"Rules wrapper fixture","")?);drop(project);
+        let host=HostCapabilities{native_research_review:true,native_owner_rules_read:true,..Default::default()};
+        let mut owner=NativeResearchOwner::open(&project_root,&config,&lib,&snapshot.id,snapshot.generation)?;
+        owner.activate(Some(&host))?;
+        let task=owner.runner_mut()?.store_mut()?.add_task(spec("Original task"))?;
+        let other=owner.runner_mut()?.store_mut()?.add_task(spec("Unrelated task"))?;
+        let rev=owner.runner()?.snapshot()?.tasks.iter().find(|t|t.id==task).unwrap().revision;
+        let other_rev=owner.runner()?.snapshot()?.tasks.iter().find(|t|t.id==other).unwrap().revision;
+        let research=NativeOwnerRuleScope{owner_session:owner.session().into(),level:NativeOwnerRuleLevel::Research as i32,
+            project_id:Some(snapshot.id.clone()),project_generation:Some(snapshot.generation),task_id:None,task_revision:None};
+        let mut scope=NativeOwnerRuleScope{level:NativeOwnerRuleLevel::Task as i32,
+            task_id:Some(task.clone()),task_revision:Some(rev),..research.clone()};
+        assert!(owner.open_rules_edit(request(scope.clone(),0,&[])).is_err());
+        owner.enable_rules_writer(true,true,true);
+        for bad in [
+            NativeOwnerRuleScope{owner_session:id(),..scope.clone()},
+            NativeOwnerRuleScope{project_id:Some(id()),..scope.clone()},
+            NativeOwnerRuleScope{project_generation:Some(snapshot.generation+1),..scope.clone()},
+            NativeOwnerRuleScope{task_id:Some(id()),..scope.clone()},
+            NativeOwnerRuleScope{task_revision:Some(rev+1),..scope.clone()},
+        ]{assert!(owner.open_rules_edit(request(bad,0,&[])).is_err());}
+        let view=owner.open_rules_edit(request(scope.clone(),0,&[]))?;
+        let mut cross=edit(&view,"Do not cross task");
+        cross.scope.task_id=Some(other.clone());cross.scope.task_revision=Some(other_rev);
+        assert!(owner.prepare_rules_commit(cross).is_err());assert!(!db.exists());
+        let view=owner.open_rules_edit(request(scope.clone(),0,&[]))?;
+        owner.runner_mut()?.store_mut()?.edit_task(&task,rev,spec("Changed task"))?;
+        assert!(owner.prepare_rules_commit(edit(&view,"Stale task draft")).is_err());assert!(!db.exists());
+        scope.task_revision=Some(owner.runner()?.snapshot()?.tasks.iter().find(|t|t.id==task).unwrap().revision);
+        let view=owner.open_rules_edit(request(scope.clone(),0,&[]))?;
+        let prepared=owner.prepare_rules_commit(edit(&view,"Stale before apply"))?;let approval=yes(&prepared);
+        owner.runner_mut()?.store_mut()?.edit_task(&task,scope.task_revision.unwrap(),spec("Changed again"))?;
+        assert!(matches!(owner.apply_rules_commit(prepared,&approval)?,Err(OwnerRuleEditFailure::BeforeCommit{..})));assert!(!db.exists());
+        scope.task_revision=Some(owner.runner()?.snapshot()?.tasks.iter().find(|t|t.id==task).unwrap().revision);
+        let view=owner.open_rules_edit(request(scope.clone(),0,&[]))?;
+        let prepared=owner.prepare_rules_commit(edit(&view,"Owner cancelled task rule"))?;let approval=yes(&prepared);
+        let cancel=prepared.cancellation();assert!(cancel.cancel());
+        assert_eq!(owner.apply_rules_commit(prepared,&approval)?,Err(OwnerRuleEditFailure::BeforeCommit{cancelled:true,catalog_initialization_attempted:false}));
+        assert!(!cancel.cancel());assert!(!db.exists());
+        // Positive control through actual wrapper writes only exact task row.
+        let view=owner.open_rules_edit(request(scope.clone(),0,&[]))?;
+        let prepared=owner.prepare_rules_commit(edit(&view,"Current task rule"))?;let approval=yes(&prepared);
+        assert_eq!(owner.apply_rules_commit(prepared,&approval)??,OwnerRuleEditReceipt{revision:1,changed:true});
+        let old=saved(&owner,&scope)?;assert_eq!(old.rules,vec!["Current task rule"]);assert_eq!(old.saved_revision,1);
+        assert!(saved(&owner,&research)?.rules.is_empty());
+        assert!(saved(&owner,&NativeOwnerRuleScope{task_id:Some(other.clone()),task_revision:Some(other_rev),..scope.clone()})?.rules.is_empty());
+        let view=owner.open_rules_edit(request(scope.clone(),1,&old.rules))?;
+        let prepared=owner.prepare_rules_commit(edit(&view,"Do not write to replacement root"))?;let approval=yes(&prepared);
+        let original=config.with_file_name("original-litshop");std::fs::rename(&config,&original)?;
+        std::fs::create_dir(&config)?;
+        assert!(matches!(owner.apply_rules_commit(prepared,&approval)?,Err(OwnerRuleEditFailure::BeforeCommit{..})));
+        assert!(!db.exists(),"replacement root must not receive a catalog");
+        assert!(saved(&owner,&scope).is_err(),"replacement root must not disclose Rules");
+        std::fs::remove_dir(&config)?;std::fs::rename(&original,&config)?;
+        assert_eq!(saved(&owner,&scope)?,old);
+        // The prior owner cannot redeem an outstanding review into a new
+        // selected owner session even with identical project/config root.
+        let view=owner.open_rules_edit(request(scope.clone(),1,&old.rules))?;
+        let prepared=owner.prepare_rules_commit(edit(&view,"Do not replay across owners"))?;let approval=yes(&prepared);
+        owner.shutdown()?;
+        let mut next=NativeResearchOwner::open(&project_root,&config,&lib,&snapshot.id,snapshot.generation)?;
+        next.activate(Some(&host))?;next.enable_rules_writer(true,true,true);
+        assert_ne!(next.session(),scope.owner_session);
+        assert!(next.apply_rules_commit(prepared,&approval).is_err());assert!(saved(&next,&scope).is_err());
+        scope.owner_session=next.session().into();
+        let current=saved(&next,&scope)?;assert_eq!(current.saved_revision,1);assert_eq!(current.rules,old.rules);
+        next.shutdown()?;Ok(())
+    }
+}
