@@ -180,9 +180,11 @@ body{display:flex;flex-direction:column}
    The main conversation remains its own 780px column in the remaining pane. */
 .research-with-artifact-panel{display:flex;flex:1;min-width:0;min-height:0;width:100%;height:100%;overflow:hidden}
 .research-with-artifact-panel>.research-view{flex:1 1 0}
-.artifact-tab-panel{display:flex;flex:0 1 44%;width:44%;max-width:620px;min-width:0;min-height:0;position:relative;flex-direction:column;border-left:1px solid var(--line);background:var(--surface);color:var(--ink)}
+.artifact-tab-panel{display:flex;flex:0 1 var(--artifact-dock-width,44%);width:var(--artifact-dock-width,44%);max-width:min(680px,calc(100% - min(340px,50%)));min-width:0;min-height:0;position:relative;flex-direction:column;border-left:1px solid var(--line);background:var(--surface);color:var(--ink)}
 .artifact-tab-panel[hidden]{display:none}
-.artifact-tab-panel.collapsed{flex:0 0 28px;width:28px}
+.artifact-tab-panel.collapsed{flex:0 0 28px;width:28px;max-width:28px}
+.artifact-panel-resize{position:absolute;z-index:3;inset:0 auto 0 0;width:6px;cursor:col-resize;touch-action:none;background:transparent}
+.artifact-panel-resize:hover,.artifact-panel-resize:focus-visible{background:var(--com-hover)}
 .artifact-panel-fold{position:absolute;top:0;right:0;width:26px;height:28px;min-height:28px;padding:0;display:grid;place-items:center;border:0;background:var(--app);z-index:1}
 .artifact-panel-fold:hover,.artifact-tab-close:hover{background:var(--com-hover)}
 .artifact-tab-icon{width:15px;height:15px;flex:none}

@@ -131,9 +131,10 @@ fn readonly_current(id:&'static str,icon:&'static str,label:&'static str,value:&
 }
 /// Narrow uses only icons; wide uses only compact localized text. The
 /// sidebar and shell dimensions are subtracted before the composer width cap.
-pub(super) fn composer_is_compact(viewport:f32,embedded:bool,floating:bool,sidebar_collapsed:bool)->bool{
-    let sidebar=if sidebar_collapsed{0.}else if floating{142.}else{228.};
-    (viewport-if embedded{64.}else{0.}-sidebar-48.).min(super::CHAT_COLUMN_WIDTH)<600.
+pub(super) fn composer_is_compact(center:f32)->bool{
+    // The shared pane layout has already deducted visible navigation,
+    // viewer, and collapsed rails. Preserve the existing composer cap.
+    (center-48.).min(super::CHAT_COLUMN_WIDTH)<600.
 }
 pub(super) fn composer_action(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,compact:bool)->gpui::Stateful<Div>{
     action_with_palette(id,icon,label,enabled,compact,ComposerPalette::for_dark(false))
@@ -798,9 +799,9 @@ mod tests{
         assert_eq!(option_icon(Some("model_config")),"filter");
         assert_eq!(option_priority(Some("model_config")),2);
         assert_eq!(preview("abcdef",3),"abc…");
-        assert!(composer_is_compact(800.,true,false,false));
-        assert!(!composer_is_compact(1280.,true,false,false));
-        assert!(composer_is_compact(500.,false,true,true));
-        assert!(!composer_is_compact(800.,false,false,true));
+        assert!(composer_is_compact(508.));
+        assert!(!composer_is_compact(988.));
+        assert!(composer_is_compact(500.));
+        assert!(!composer_is_compact(800.));
     }
 }
