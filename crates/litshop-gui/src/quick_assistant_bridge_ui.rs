@@ -479,30 +479,35 @@ mod tests{
         let mut profile=AgentProfile::new("Controlled native assistant".into(),exe)?;profile.timeout_seconds=10;
         let mut registry=AgentRegistry::load(&registry_path)?;registry.insert(profile)?;registry.save(&registry_path)?;
         let panel=Uuid::new_v4();let mut port=NativeQuickAssistantPort::spawn(panel,ResultGuard::default())?;
-        fn wait(port:&mut NativeQuickAssistantPort,predicate:impl Fn(&QuickAssistantSnapshot)->bool)->Result<QuickAssistantSnapshot>{
+        fn wait(port:&mut NativeQuickAssistantPort,stage:&str,predicate:impl Fn(&QuickAssistantSnapshot)->bool)->Result<QuickAssistantSnapshot>{
             let deadline=Instant::now()+Duration::from_secs(18);
+            let mut last="no snapshot".to_owned();
             loop{
-                if let Ok(snapshot)=port.snapshot(){if predicate(&snapshot){return Ok(snapshot);}}
-                ensure!(Instant::now()<deadline,"Actual native Quick Assistant projection timed out");
+                if let Ok(snapshot)=port.snapshot(){
+                    if predicate(&snapshot){return Ok(snapshot);}
+                    last=format!("phase={:?}, can_send={}, can_pause={}, rows={}, live_bytes={}, incomplete={}, notice={:?}",
+                        snapshot.phase,snapshot.can_send,snapshot.can_pause,snapshot.messages.len(),snapshot.active_response.len(),snapshot.live_incomplete,snapshot.notice);
+                }
+                ensure!(Instant::now()<deadline,"Actual native Quick Assistant projection timed out at {stage}: {last}");
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        fn request(port:&mut NativeQuickAssistantPort,view:&QuickAssistantSnapshot,action:QuickAssistantAction,expect:QuickAckOutcome)->Result<QuickAssistantSnapshot>{
+        fn request(port:&mut NativeQuickAssistantPort,stage:&str,view:&QuickAssistantSnapshot,action:QuickAssistantAction,expect:QuickAckOutcome)->Result<QuickAssistantSnapshot>{
             let key=QuickAssistantViewKey{panel:view.panel,revision:view.revision};let id=Uuid::new_v4();
-            ensure!(port.request(key,id,action)==QuickAssistantReceipt::Queued,"Quick native request not queued");
-            let next=wait(port,|s|s.ack.is_some_and(|a|a.request==id))?;
-            assert_eq!(next.ack.unwrap().outcome,expect);Ok(next)
+            ensure!(port.request(key,id,action)==QuickAssistantReceipt::Queued,"Quick native request not queued at {stage}");
+            let next=wait(port,stage,|s|s.ack.is_some_and(|a|a.request==id))?;
+            assert_eq!(next.ack.unwrap().outcome,expect,"Unexpected Quick Assistant receipt at {stage}");Ok(next)
         }
-        let idle=wait(&mut port,|s|s.can_new)?;
+        let idle=wait(&mut port,"local idle",|s|s.can_new)?;
         assert!(!root.join("spawned").exists());
         let catalog_path=registry_path.with_file_name("research-chats.sqlite3");
         assert!(!catalog_path.exists());
-        let choices=request(&mut port,&idle,QuickAssistantAction::NewConversation,QuickAckOutcome::Accepted)?;
+        let choices=request(&mut port,"selectable profiles",&idle,QuickAssistantAction::NewConversation,QuickAckOutcome::Accepted)?;
         assert_eq!(choices.profiles.len(),1);let choice=choices.profiles[0].id;
         // A stale view key must not prepare or launch even this real peer.
-        let rejected=request(&mut port,&idle,QuickAssistantAction::SelectProfile(choice),QuickAckOutcome::Rejected)?;
+        let rejected=request(&mut port,"stale profile request",&idle,QuickAssistantAction::SelectProfile(choice),QuickAckOutcome::Rejected)?;
         assert!(!catalog_path.exists()&&!root.join("spawned").exists());
-        let reviewed=request(&mut port,&rejected,QuickAssistantAction::SelectProfile(choice),QuickAckOutcome::Accepted)?;
+        let reviewed=request(&mut port,"actual launch review",&rejected,QuickAssistantAction::SelectProfile(choice),QuickAckOutcome::Accepted)?;
         let review=reviewed.launch_review.as_ref().context("Missing actual launch review")?;
         assert_eq!(review.details.configuration,"Controlled native assistant");
         assert_eq!(review.details.program_name,"quick-native-peer");
@@ -510,22 +515,26 @@ mod tests{
         assert!(review.details.bounded()&&review.details.arguments.is_empty()&&review.details.environment_refs.is_empty());
         let review=review.id;
         assert!(catalog_path.exists()&&!root.join("spawned").exists());
-        request(&mut port,&reviewed,QuickAssistantAction::ApproveLaunch(review),QuickAckOutcome::Accepted)?;
-        let ready=wait(&mut port,|s|s.can_send)?;
+        request(&mut port,"approved launch admission",&reviewed,QuickAssistantAction::ApproveLaunch(review),QuickAckOutcome::Accepted)?;
+        let ready=wait(&mut port,"actual first Ready",|s|s.can_send)?;
         assert_eq!(ready.model_label.as_deref(),Some("fixture-model"));
         assert!(ready.context_used.is_none()&&ready.context_size.is_none());
         let chat=ready.archive.context("Missing durable initial row")?.chat;
-        let admitted=request(&mut port,&ready,QuickAssistantAction::Send("pause request".into()),QuickAckOutcome::Accepted)?;
+        let admitted=request(&mut port,"first send admission",&ready,QuickAssistantAction::Send("pause request".into()),QuickAckOutcome::Accepted)?;
         assert_eq!(admitted.messages.first().map(|m|m.text.as_str()),Some("pause request"));
-        let running=wait(&mut port,|s|s.can_pause&&s.active_response=="Deferred pause answer")?;
-        request(&mut port,&running,QuickAssistantAction::Pause,QuickAckOutcome::Accepted)?;
-        let idle=wait(&mut port,|s|s.can_send&&s.messages.len()==2)?;
+        // The baseline credential boundary releases only completed tokens.
+        // The peer has flushed the full chunk, then waits for actual cancel.
+        // Its observed safe prefix proves the worker processed that chunk;
+        // the unfinished "answer" token must not be released until terminal.
+        let running=wait(&mut port,"actual pause gate and guarded prefix",|s|s.can_pause&&s.active_response=="Deferred pause ")?;
+        request(&mut port,"exact pause admission",&running,QuickAssistantAction::Pause,QuickAckOutcome::Accepted)?;
+        let idle=wait(&mut port,"same actor cancelled turn retained",|s|s.can_send&&s.messages.len()==2)?;
         assert_eq!(idle.archive.unwrap().chat,chat);
         assert_eq!(idle.messages.last().map(|m|m.text.as_str()),Some("Deferred pause answer"));
         // Replaying the old pause view cannot cancel the next turn.
-        let current=request(&mut port,&running,QuickAssistantAction::Pause,QuickAckOutcome::Rejected)?;
-        request(&mut port,&current,QuickAssistantAction::Send("next request".into()),QuickAckOutcome::Accepted)?;
-        let ready=wait(&mut port,|s|s.can_send&&s.messages.len()==4)?;
+        let current=request(&mut port,"stale pause refused",&running,QuickAssistantAction::Pause,QuickAckOutcome::Rejected)?;
+        request(&mut port,"same actor second admission",&current,QuickAssistantAction::Send("next request".into()),QuickAckOutcome::Accepted)?;
+        let ready=wait(&mut port,"second terminal retained",|s|s.can_send&&s.messages.len()==4)?;
         assert_eq!(ready.archive.unwrap().chat,chat);
         assert_eq!(ready.messages.last().map(|m|m.text.as_str()),Some("Normal answer"));
         port.retire(panel,QuickAssistantRetire::ExplicitClose)?;
