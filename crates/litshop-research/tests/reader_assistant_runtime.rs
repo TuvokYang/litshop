@@ -473,3 +473,137 @@ for line in sys.stdin:
     while !manager.worker_reaped(&id,&ready.session_epoch){ensure!(Instant::now()<deadline,"Reader worker not reaped");thread::sleep(Duration::from_millis(5));}
     Ok(())
 }
+
+/// Actual two reviewed ACP actors with distinct configured model identities.
+/// The original record is not rewritten, and no retained data is emitted
+/// before the new actual configuration notice and separate prompt approval.
+#[test]
+#[ignore = "requires isolated XDG_CONFIG_HOME/TMPDIR, actual controlled local ACP peer"]
+fn actual_reader_model_transition_fresh_actor_notice_exact_history_and_saved_generation()->Result<()>{
+    use litshop_research::reader_assistant_runtime::ReaderModelTransitionOutcome;
+    let root=tempfile::tempdir()?;let mut lib=Library::open(root.path().join("library"))?;
+    let unit=lib.create("Reader transition fixture")?;
+    let file=root.path().join("source.md");fs::write(&file,SELECTION)?;lib.add_attachment(&unit,&file)?;
+    let a=lib.load(&unit)?.attachments[0].clone();
+    let source=ReaderAssistantSource{unit_id:unit.clone(),attachment_id:a.id.clone(),attachment_version:a.version,delta_id:None,sha256:a.sha256.clone()};
+    let peer=root.path().join("transition-peer");
+    let script=r#"#!/usr/bin/python3
+import json,sys,pathlib
+base=pathlib.Path(__file__).parent;model=sys.argv[1];sid='fixture-'+model;count=0
+def send(v):print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+with (base/'actual-spawns').open('a') as f:f.write(model+'\n')
+for line in sys.stdin:
+ r=json.loads(line);m=r['method'];i=r.get('id');p=r.get('params',{})
+ if m=='initialize':result={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
+ elif m=='session/new':
+  assert not p.get('mcpServers') and '_meta' not in p
+  result={'sessionId':sid,'models':{'currentModelId':model,'availableModels':[{'modelId':model,'name':'Fixture'}]}}
+ elif m=='session/prompt':
+  assert '_meta' not in p and len(p['prompt'])==1
+  wire=p['prompt'][0]['text'];instruction,body=wire.split('\n',1);data=json.loads(body)
+  assert 'quoted data' in instruction and 'Do not call tools' in instruction
+  assert data['selection']=='A selected reading passage.'
+  count+=1;q=data['reading_request']['question']
+  if model=='model-one':
+   assert count==1 and q=='First actual question' and set(data)=={'selection','reading_request'}
+   answer='Original model answer.'
+  elif q=='Change actual model':
+   assert count==1 and set(data)=={'selection','retained_dialogue','reading_request'}
+   assert data['retained_dialogue']==[{'role':'user','text':'First actual question'},{'role':'assistant','text':'Original model answer.'}]
+   answer='New model answer.'
+  elif q=='Continue new generation':
+   assert count==2 and set(data)=={'selection','reading_request'}
+   answer='Second new model answer.'
+  elif q=='Reopen exact new generation':
+   assert count==1 and data['retained_dialogue']==[
+    {'role':'user','text':'First actual question'},{'role':'assistant','text':'Original model answer.'},
+    {'role':'user','text':'Change actual model'},{'role':'assistant','text':'New model answer.'},
+    {'role':'user','text':'Continue new generation'},{'role':'assistant','text':'Second new model answer.'}]
+   answer='Reopened saved generation.'
+  else:raise ValueError(q)
+  with (base/('wire-'+model)).open('a') as f:f.write(json.dumps(data)+'\n')
+  send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':answer}}}})
+  result={'stopReason':'end_turn'}
+ elif m=='session/close':result={}
+ else:raise ValueError(m)
+ if i is not None:send({'id':i,'result':result})
+"#;
+    fs::write(&peer,script)?;fs::set_permissions(&peer,fs::Permissions::from_mode(0o700))?;
+    let mut first=AgentProfile::new("Fixture first model".into(),peer.clone())?;
+    first.args=vec!["model-one".into()];first.timeout_seconds=10;
+    let mut second=first.fresh_copy("Fixture second model".into())?;
+    second.args=vec!["model-two".into()];
+    let registry_path=root.path().join("profiles.json");
+    let mut registry=AgentRegistry::default();registry.insert(first.clone())?;registry.insert(second.clone())?;registry.save(&registry_path)?;
+    let guard=ResultGuard::default();let mut runtime=ReaderAssistantRuntime::new(guard.clone())?;
+    let reader=LibraryReader::open(lib.root())?;let live:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(||true);
+    let kind=ReaderAssistantKind::Conversation;
+    let id=runtime.open(launch(&registry_path,&first.id,&source,kind,Some("model-one"))?,true,live.clone())?;
+    wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
+    let p=runtime.prepare_request(id,ReaderAction::Chat{question:"First actual question".into()})?;
+    let q=runtime.submit(p,true)?;let t=finish(&mut runtime,q)?;
+    assert_eq!(t.disposition,ReaderDisposition::Completed);
+    let original=ReaderAssistantRecord::new(t.key,t.selected_text,vec![
+        ReaderAssistantMessage{role:ReaderAssistantRole::User,text:t.user_text,created_at_ms:t.admitted_at_ms},
+        ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:t.answer.context("Missing old answer")?,created_at_ms:t.finished_at_ms}])?;
+    lib.save_reader_assistant(&original,None,&||true)?;
+    let premature=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.prepare_model_transition(&reader,&original,&guard)?.approve(true)?;
+    assert!(runtime.open(premature,true,live.clone()).is_err()); // original actor has not reaped
+    runtime.close(id)?;reap(&mut runtime,id)?;
+    assert!(launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.with_retained_conversation(&reader,&original,&guard).is_err());
+    let denied=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.prepare_model_transition(&reader,&original,&guard)?;
+    assert_eq!(denied.previous(),&original);assert_eq!(denied.expected_model(),"model-two");assert!(denied.approve(false).is_err());
+    assert_eq!(fs::read_to_string(root.path().join("actual-spawns"))?,"model-one\n");
+    let transition=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.prepare_model_transition(&reader,&original,&guard)?.approve(true)?;
+    let new_id=runtime.open(transition,true,live.clone())?;assert_ne!(new_id,id);wait(&mut runtime,new_id,|p|p.phase==ReaderPhase::Ready)?;
+    let action=||ReaderAction::Chat{question:"Change actual model".into()};
+    let pending=runtime.prepare_request(new_id,action())?;
+    let stamp=pending.model_transition_notice().context("Missing actual configuration notice")?;
+    assert_eq!(stamp.actor,*new_id.as_bytes());assert!(stamp.revision>0);
+    assert!(pending.includes_retained_history());assert!(pending.reviewed_history_configuration().unwrap().contains("model-two"));
+    assert!(!pending.outgoing_prompt().contains(&first.id)&&!pending.outgoing_prompt().contains(&second.id));
+    assert!(runtime.submit(pending,true).is_err());
+    let pending=runtime.prepare_request(new_id,action())?;
+    let mut wrong=stamp;wrong.fingerprint[0]^=1;assert!(pending.acknowledge_model_transition_notice(wrong).is_err());
+    let pending=runtime.prepare_request(new_id,action())?.acknowledge_model_transition_notice(stamp)?;
+    assert!(runtime.submit(pending,false).is_err());
+    assert!(!root.path().join("wire-model-two").exists());
+    let pending=runtime.prepare_request(new_id,action())?;
+    assert_eq!(pending.model_transition_notice(),Some(stamp));
+    let pending=pending.acknowledge_model_transition_notice(stamp)?;
+    let req=runtime.submit(pending,true)?;
+    let outcome=wait(&mut runtime,new_id,|p|p.terminal.is_some())?;
+    let terminal=outcome.terminal.context("Missing real new model terminal")?;
+    assert_eq!(terminal.request,req);assert_eq!(terminal.disposition,ReaderDisposition::Completed);
+    let Some(ReaderModelTransitionOutcome::Candidate(mut successor))=outcome.model_transition else{anyhow::bail!("Missing actual transition candidate")};
+    assert_eq!(successor.key,terminal.key);assert_ne!(successor.id,original.id);
+    assert_eq!(&successor.messages[..2],original.messages.as_slice());
+    assert_eq!(successor.model_transitions()[0].previous_record_id(),original.id.as_str());
+    let expected_config_sha=stamp.fingerprint.iter().map(|v|format!("{v:02x}")).collect::<Vec<_>>().join("");
+    assert_eq!(successor.model_transitions()[0].destination_configuration_sha256(),expected_config_sha.as_str());
+    assert_eq!(lib.load_reader_assistant(&unit,&original.id)?,original);
+    assert!(lib.load_reader_assistant(&unit,&successor.id).is_err());
+    let next=||ReaderAction::Chat{question:"Continue new generation".into()};
+    assert!(runtime.prepare_request(new_id,next()).is_err()); // no new turn before exact save
+    lib.save_reader_assistant(&successor,None,&||true)?;
+    let next_review=runtime.prepare_request(new_id,next())?;
+    assert!(next_review.model_transition_notice().is_none()&&!next_review.includes_retained_history());
+    let req=runtime.submit(next_review,true)?;let terminal=finish(&mut runtime,req)?;
+    assert_eq!(terminal.disposition,ReaderDisposition::Completed);assert_eq!(terminal.key,successor.key);
+    successor.append_messages(vec![
+        ReaderAssistantMessage{role:ReaderAssistantRole::User,text:terminal.user_text,created_at_ms:terminal.admitted_at_ms},
+        ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:terminal.answer.context("Missing actual subsequent answer")?,created_at_ms:terminal.finished_at_ms}])?;
+    lib.save_reader_assistant(&successor,Some(1),&||true)?;
+    runtime.close(new_id)?;reap(&mut runtime,new_id)?;
+    let reopened=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.with_retained_conversation(&reader,&successor,&guard)?;
+    let id=runtime.open(reopened,true,live)?;wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
+    let p=runtime.prepare_request(id,ReaderAction::Chat{question:"Reopen exact new generation".into()})?;
+    assert!(p.model_transition_notice().is_none()&&p.includes_retained_history());assert_eq!(p.key(),&successor.key);
+    let req=runtime.submit(p,true)?;let terminal=finish(&mut runtime,req)?;
+    assert_eq!(terminal.disposition,ReaderDisposition::Completed);
+    runtime.close(id)?;reap(&mut runtime,id)?;
+    assert_eq!(fs::read_to_string(root.path().join("actual-spawns"))?,"model-one\nmodel-two\nmodel-two\n");
+    assert_eq!(fs::read_to_string(root.path().join("wire-model-two"))?.lines().count(),3);
+    assert_eq!(lib.load_reader_assistant(&unit,&original.id)?,original);
+    Ok(())
+}

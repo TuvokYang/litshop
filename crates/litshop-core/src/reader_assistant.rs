@@ -797,7 +797,7 @@ mod tests{
         assert_eq!(successor.id,id);assert_eq!(successor.revision,1);
         assert_eq!(successor.key.model_key,reader_transition_model_key(&base.model_key,&fingerprint)?);
         assert_ne!(successor.key,initial.key);assert_eq!(&successor.messages[..2],initial.messages.as_slice());
-        assert_eq!(successor.model_transitions()[0].previous_record_id(),initial.id);
+        assert_eq!(successor.model_transitions()[0].previous_record_id(),initial.id.as_str());
         let mut forged=successor.clone();forged.messages[0].text="Altered earlier question".into();
         assert!(lib.save_reader_assistant(&forged,None,&||true).is_err());
         let mut forged=successor.clone();forged.id=Uuid::new_v4().to_string();
