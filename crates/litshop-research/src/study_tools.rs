@@ -794,7 +794,7 @@ mod tests {
                 url: None,
                 date: None,
                 publication: None,
-                item_type: None,
+                item_type: None,result_seal_sha256:None,
             };
             state = project.link(state.generation, cit)?;
         }

@@ -7,7 +7,8 @@ use litshop_plugins::{
     mcp_runtime::McpConnectionManager,
     research_xml::{parse_tool_call,encode_tool_result}
 };
-use litshop_research::{outbound_mcp::{OutboundMcpReview,McpSelection,CALL_TOOL,READ_RESOURCE},ResearchSessionLease};
+use litshop_research::{outbound_mcp::{OutboundMcpReview,McpSelection,CALL_TOOL,READ_RESOURCE},ResearchSessionLease,
+    lazy_transport::{LazyTransport,tool_directory}};
 use serde_json::{json,Value};
 use std::{io::{BufRead,BufReader},path::PathBuf,process::{Child,Command,Stdio},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
 struct Server(Child);
@@ -27,9 +28,9 @@ fn actual_native_mcp_call_and_resource_review_then_xml_stale()->Result<()>{
     for kind in [CatalogKind::Tools,CatalogKind::Resources]{manager.execute_catalog(manager.prepare_catalog(id,kind,None)?,true)?;}
     let tools=manager.catalog_snapshot(id,CatalogKind::Tools)?;
     let resources=manager.catalog_snapshot(id,CatalogKind::Resources)?;
-    let selection=vec![McpSelection::new(tools.clone(),"calculate")?,McpSelection::new(resources,"fixture://remote/paper")?];
+    let selection=vec![McpSelection::new(tools.clone(),"calculate")?,McpSelection::new(tools.clone(),"other_selected")?,McpSelection::new(resources,"fixture://remote/paper")?];
     let review=OutboundMcpReview::prepare(manager.clone(),"owned",selection.clone())?;
-    assert_eq!(review.owner_scope()["selections"].as_array().unwrap().len(),2);
+    assert_eq!(review.owner_scope()["selections"].as_array().unwrap().len(),3);
     let defs=review.tool_definitions().to_vec();
     assert!(!serde_json::to_string(&defs)?.contains("not_selected"));
     let owner_seen=Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -40,18 +41,19 @@ fn actual_native_mcp_call_and_resource_review_then_xml_stale()->Result<()>{
     })?;
     let lease=Arc::new(ResearchSessionLease::with_mcp(None,None,None,None,Some(mcp))?);
     let dispatch=lease.clone();
-    let native=AcpNativeTools::new_guarded(defs.clone(),move|name,args,guard|dispatch.call_tool_guarded(name,args,guard))?;
+    let surface=LazyTransport::new(uuid::Uuid::new_v4(),None,&defs,None)?;
+    let native=surface.native(AcpNativeTools::new_guarded(defs.clone(),move|name,args,guard|dispatch.call_tool_guarded(name,args,guard))?)?;
     let mut cfg=AcpConfig::new("/usr/bin/python3".into(),vec!["-B".into(),fixture.display().to_string(),"agent".into()]);
     cfg.trusted_external_process=true;cfg.timeout=Duration::from_secs(30);
     let mut client=AcpClient::spawn(cfg)?;client.initialize()?;
     let authority=lease.clone();
-    client.set_session_setup(AcpSessionSetup::new(Some(native),Some("Owned MCP fixture".into()))?.with_session_authority_guard(move||authority.authorized()))?;
+    client.set_session_setup(AcpSessionSetup::new(Some(native),Some(tool_directory(&defs)?))?.with_session_authority_guard(move||authority.authorized()))?;
     let session=client.new_session()?;
     let mut events=Vec::new();
     assert!(client.prompt_with_events(&session,"owned fixture",|e|events.push(e))?.text.contains("OWNED_MCP_VERIFIED"));
     assert!(events.iter().any(|e|matches!(e,AcpEvent::NativeResearchTool{phase:NativeResearchPhase::Denied,..})));
     assert!(!events.iter().any(|e|matches!(e,AcpEvent::NativeResearchTool{phase:NativeResearchPhase::DeniedOrUncertain,..})));
-    let receipts=events.iter().filter_map(|e|if let AcpEvent::NativeResearchReceipt{receipt,..}=e{Some(receipt)}else{None}).collect::<Vec<_>>();
+    let receipts=events.iter().filter_map(|e|if let AcpEvent::NativeResearchReceipt{receipt,..}=e{(receipt.count_kind==Some(NativeResearchCountKind::Blocks)).then_some(receipt)}else{None}).collect::<Vec<_>>();
     assert_eq!(receipts.len(),2);
     assert!(receipts.iter().all(|r|r.count_kind==Some(NativeResearchCountKind::Blocks)&&r.returned_entries==Some(1)));
     assert!(!serde_json::to_string(&events)?.contains("owned resource"));
@@ -61,7 +63,10 @@ fn actual_native_mcp_call_and_resource_review_then_xml_stale()->Result<()>{
     let args=json!({"selection_id":id_arg,"arguments":{"topic":"approved fixture"}});
     let frame=format!("<tool_call name=\"{CALL_TOOL}\" id=\"xml\"><arguments>{}</arguments></tool_call>",args.to_string().replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;"));
     let call=parse_tool_call(&frame,&[CALL_TOOL,READ_RESOURCE])?.context("XML call missing")?;
-    let result=lease.call_tool(&call.name,&call.arguments)?;
+    let sibling=defs.iter().find(|d|d["name"]==CALL_TOOL).unwrap()["inputSchema"]["properties"]["selection_id"]["enum"][1].as_str().unwrap();
+    let cold=json!({"selection_id":sibling,"arguments":{"second":"cold"}});
+    assert!(surface.xml_call(CALL_TOOL,&cold,||lease.authorized(),||panic!("Unloaded sibling must not invoke")).is_err());
+    let result=surface.xml_call(&call.name,&call.arguments,||lease.authorized(),||lease.call_tool(&call.name,&call.arguments))?;
     assert!(encode_tool_result(&call,&result)?.contains("&lt;tool_call&gt;"));
     assert_eq!(owner_seen.lock().unwrap().len(),4);
     // Cancellation while the separate owner decision is pending may never
@@ -77,6 +82,7 @@ fn actual_native_mcp_call_and_resource_review_then_xml_stale()->Result<()>{
     manager.execute_catalog(manager.prepare_catalog(id,CatalogKind::Tools,None)?,true)?;
     assert!(!lease.authorized());
     assert!(lease.call_tool(CALL_TOOL,&args).is_err());
+    assert!(surface.xml_call(CALL_TOOL,&args,||lease.authorized(),||panic!("Refreshed remote catalogue must not invoke")).is_err());
     assert!(OutboundMcpReview::prepare(manager.clone(),"stale",selection).is_err());
     lease.revoke()?;assert!(manager.is_live(id));manager.disconnect(id,true)?;
     let methods:Vec<String>=std::fs::read_to_string(log)?.lines().map(|line|serde_json::from_str::<Value>(line).unwrap()["method"].as_str().unwrap().to_owned()).collect();

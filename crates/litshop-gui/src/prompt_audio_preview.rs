@@ -2,7 +2,8 @@
 //! provider interaction and cannot start playback. Only the explicit Play
 //! action creates an isolated local media engine on its own worker thread.
 use anyhow::{Result,ensure};
-use gpui::{Context,Div,Render,Window,div,px,rgb,prelude::*};
+use gpui::{Context,Div,Render,Window,div,px,prelude::*};
+use crate::native_theme::rgb;
 use litshop_research::prompt_attachments::{AttachmentStore,DraftAttachment,AudioInfo,inspect_pcm_audio};
 use litshop_media::{MediaOptions,MediaPlayer,MediaStatus};
 use std::{io::Write,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::Duration};

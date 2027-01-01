@@ -1,6 +1,6 @@
 # Litshop shared research Webview components
 
-Actual reusable DOM/TypeScript components, not a second Agent runtime or a new design mock. No runtime npm dependencies. The base CSS and selected vector assets are carried from the approved design gallery snapshot 5e482cc / its then-current asset state; research.css applies only host sizing, message alignment and task overlay changes. Role icons and controls use the same SVGs. This is a frontend slice, **not** a completed WebView product or file/RPC bridge. Alpha32 currently does not advertise an Agent/workspace bridge.
+Actual reusable DOM/TypeScript components, not a second Agent runtime or a new design mock. The bundled rich renderer uses pinned local Marked, parse5 and KaTeX dependencies; it has no runtime network or CDN dependency. The base CSS and selected vector assets are carried from the approved design gallery snapshot 5e482cc / its then-current asset state; research.css applies only host sizing, message alignment and task overlay changes. Role icons and controls use the same SVGs. This is a frontend slice, **not** a completed WebView product or file/RPC bridge. Alpha32 currently does not advertise an Agent/workspace bridge.
 
 ## Build and preview
 
@@ -8,11 +8,11 @@ Actual reusable DOM/TypeScript components, not a second Agent runtime or a new d
 
 For isolated component tests, from this directory:
 
-    npm ci
+    npm ci --ignore-scripts
     npm test
     npm run preview
 
-TypeScript 5.7.3 is the only build dependency. When an approved existing TypeScript installation is available, avoid installation by running:
+A locked local install is required for rich rendering and esbuild 0.24.2. When an approved existing TypeScript 5.7.3 installation is available, it may be reused after the locked install:
 
     TSC_JS=/absolute/local/typescript/lib/tsc.js npm run build
     node --test test/*.test.mjs
@@ -145,3 +145,9 @@ no metadata, transcript, generation, content, paths or credentials. On reload
 the real list and current generation/revision are fetched anew before selecting
 an exact matching ID. No unavailable/missing item is silently rebound by title.
 If no asset endpoint exists, the normal real backend remains usable.
+
+## Tool/API rich content
+
+`renderRichContent(target, text)` interprets bounded Markdown (GFM paragraphs, emphasis, lists, task checkmarks, quotes, code, tables), explicit fences `latex`/`tex` (local KaTeX rendered to native MathML), `svg` (simple standalone vector geometry and labels), `png` (canonical base64 PNG), and `html` (inert whitelisted structural HTML). Ordinary inline PNG data URLs and safe inline SVG/HTML are supported too. Formula source is limited to 8 KiB, the raw rich message is limited to 256 KiB, safe SVG to 64 KiB, PNG bytes to 160 KiB with 2048-axis / 1-megapixel limit, and DOM construction to 4,000 nodes, 48 levels, 32 special items. Invalid/unsupported fenced content falls back to source text, and omitted external or prohibited content is labeled. Oversize input remains readable as literal source, not a truncated render.
+
+Rendered elements never receive arbitrary HTML, classes, IDs, styles, URLs or event handlers. No relative or external image/path is loaded; links are visible non-navigating text. SVG excludes animation, CSS, href/use, foreignObject, scripts, arbitrary filters and external resources. PNG permits a bounded static chunk subset with signature and CRC checks; unsupported metadata/animated PNG is not rendered. HTML supports native details/summary disclosure, but arbitrary JavaScript and network-capable forms/iframes are **not** executed; there is no connection to the host or native bridge from tool content. KaTeX trust is disabled and MathML is reconstructed from a closed tag/attribute set. It uses the browser's native MathML typesetting, not an external font. All bundled third-party license notices are preserved in the locally generated rich-content.js. The only CSP change is research page `img-src data:` for checked PNG; script, network and frame authority is unchanged.

@@ -2,7 +2,8 @@
 //! only the conversation UUID + attachment UUID; it never opens arbitrary
 //! source paths from a provider, model response, or the rendering callback.
 use anyhow::{Context as _, Result, ensure};
-use gpui::{Context, Div, Render, Window, div, img, px, rgb, prelude::*};
+use gpui::{Context, Div, Render, Window, div, img, px, prelude::*};
+use crate::native_theme::rgb;
 use litshop_research::prompt_attachments::{AttachmentKind, AttachmentStore, DraftAttachment, VerifiedAttachment, AudioInfo, inspect_pcm_audio};
 #[path="prompt_audio_preview.rs"] mod audio_preview;
 use std::{io::{Cursor, Write}, sync::mpsc, time::Duration};
@@ -189,6 +190,7 @@ impl Render for PreviewDialog {
         let ready=!self.pending&&self.error.is_none();
         let width=(f32::from(window.viewport_size().width)-42.).max(100.);
         let mut content=div().id("prompt-attachment-preview-content").flex_1().min_h_0().min_w_0().w_full().overflow_y_scroll().p_2();
+        if self.meta.kind == AttachmentKind::Pdf { content = content.bg(crate::native_theme::pdf_surround()); }
         if self.pending{
             content=content.child(div().size_full().flex().items_center().justify_center().text_sm().child(tr("Loading…","载入中…")));
         }else if let Some(error)=&self.error{

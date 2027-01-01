@@ -5,31 +5,41 @@
 //! they do not claim compositor/OS-wide native modality.
 use anyhow::{Result, anyhow, ensure};
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Div, Entity, FocusHandle, Global, IntoElement, Render,
+    AnyWindowHandle, App, Bounds, Context, Div, Entity, FocusHandle, Global, IntoElement, Pixels, Render,
     SharedString, Subscription, WeakEntity, Window, WindowBounds, WindowOptions, div, prelude::*,
-    px, size,
+    point, px, size,
 };
-use gpui_component::Root;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 pub(crate) struct DialogSpec {
     title: SharedString,
+    icon: &'static str,
     width: f32,
     height: f32,
     min_width: f32,
     min_height: f32,
+    top_offset: Option<f32>,
 }
 impl DialogSpec {
     pub(crate) fn new(title: impl Into<SharedString>, width: f32, height: f32) -> Self {
         Self {
             title: title.into(),
+            icon: "app-mark",
             width,
             height,
             min_width: width.min(440.),
             min_height: height.min(320.),
+            top_offset:None,
         }
     }
+    pub(crate) fn icon(mut self, icon: &'static str) -> Self {
+        self.icon = icon;
+        self
+    }
+    /// Anchor quick-pick style owned windows beneath the owner chrome rather
+    /// than at the owner centre. Other modal dialogs centre on the owner.
+    pub(crate) fn under_titlebar(mut self)->Self {self.top_offset=Some(34.);self}
     pub(crate) fn min_size(mut self, width: f32, height: f32) -> Self {
         self.min_width = width;
         self.min_height = height;
@@ -324,9 +334,23 @@ pub(crate) fn focus_active(window: &Window, cx: &mut App) -> bool {
     true
 }
 
+/// Restore the exact owner *before* destroying its owned HWND. Windows
+/// otherwise chooses a different active window while its owner is disabled.
+/// The registry/shield stays alive until actual child closure.
+pub(crate) fn prepare_child_close(window: &Window, cx: &mut App) -> bool {
+    let child = id(window);
+    let binding = cx.try_global::<Registry>().and_then(|r| r.entries.values()
+        .find(|e| e.child.is_some_and(|h| handle_id(h) == child)).map(|e| e.binding));
+    let Some(binding) = binding else { return true; };
+    cx.global_mut::<Registry>().entries.get_mut(&binding.parent)
+        .filter(|e| e.binding == binding)
+        .is_none_or(|e| e.native.prepare_child_close(window))
+}
+
 struct Frame<D: Render + 'static> {
     binding: Binding,
     title: SharedString,
+    icon: &'static str,
     body: Entity<D>,
 }
 impl<D: Render + 'static> Render for Frame<D> {
@@ -339,9 +363,10 @@ impl<D: Render + 'static> Render for Frame<D> {
             .size_full()
             .flex()
             .flex_col()
-            .child(crate::window_chrome::standalone_header(
+            .child(crate::window_chrome::standalone_header_with_icon(
                 window,
                 self.title.clone(),
+                self.icon,
                 false,
                 false,
             ))
@@ -355,6 +380,20 @@ impl<D: Render + 'static> Render for Frame<D> {
             }));
         guard_content(content, window, cx)
     }
+}
+
+/// Place an owned dialog relative to the actual owner, including negative
+/// monitor coordinates. Keep every edge visible when the owner is near an
+/// edge or a small display is selected. Quick pickers keep their titlebar offset.
+fn owner_dialog_bounds(owner:Bounds<Pixels>, screen:Bounds<Pixels>, spec:&DialogSpec)->Bounds<Pixels>{
+    let width=px(spec.width).min(screen.size.width);
+    let height=px(spec.height).min(screen.size.height);
+    let x=owner.center().x-width/2.;
+    let y=spec.top_offset.map(|offset|owner.origin.y+px(offset)).unwrap_or_else(||owner.center().y-height/2.);
+    Bounds{origin:point(
+        x.max(screen.origin.x).min((screen.origin.x+screen.size.width-width).max(screen.origin.x)),
+        y.max(screen.origin.y).min((screen.origin.y+screen.size.height-height).max(screen.origin.y))),
+        size:size(width,height)}
 }
 
 /// Only called from a specific owner's user action. One active operation
@@ -424,12 +463,15 @@ pub(crate) fn open<T: 'static, D: Render + 'static>(
     };
     let display = parent.display(cx).map(|d| d.id());
     let title = spec.title.clone();
-    let bounds = Bounds::centered(display, size(px(spec.width), px(spec.height)), cx);
+    let icon = spec.icon;
+    let bounds = parent.display(cx).map(|monitor|owner_dialog_bounds(parent.bounds(),monitor.bounds(),&spec))
+        .unwrap_or_else(||Bounds::centered(display,size(px(spec.width),px(spec.height)),cx));
+    let min_size=size(px(spec.min_width).min(bounds.size.width),px(spec.min_height).min(bounds.size.height));
     let child_result = cx.open_window(
         WindowOptions {
             titlebar: Some(crate::window_chrome::titlebar(spec.title.clone())),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(spec.min_width), px(spec.min_height))),
+            window_min_size: Some(min_size),
             display_id: display,
             kind: gpui::WindowKind::Floating,
             // Windows initial placement is applied by asynchronous
@@ -446,9 +488,10 @@ pub(crate) fn open<T: 'static, D: Render + 'static>(
             let frame = cx.new(|_| Frame {
                 binding,
                 title,
+                icon,
                 body,
             });
-            cx.new(|cx| Root::new(frame, window, cx))
+            cx.new(|cx| crate::native_theme::root(frame, window, cx))
         },
     );
     let child = match child_result {
@@ -633,6 +676,7 @@ mod native {
         pub(super) fn bind(&mut self, _: &Window) -> Result<()> {
             Ok(())
         }
+        pub(super) fn prepare_child_close(&mut self, _: &Window) -> bool { true }
         pub(super) fn release(&mut self, _restore_focus: bool) -> Option<FocusReturn> {
             None
         }
@@ -654,6 +698,8 @@ mod native {
     unsafe extern "system" {
         fn IsWindow(hwnd: Hwnd) -> i32;
         fn IsWindowEnabled(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn SetActiveWindow(hwnd: Hwnd) -> Hwnd;
         fn EnableWindow(hwnd: Hwnd, enabled: i32) -> i32;
         fn GetForegroundWindow() -> Hwnd;
         fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
@@ -804,6 +850,38 @@ mod native {
             Ok(())
         }
     }
+    impl Owner {
+        pub(super) fn prepare_child_close(&mut self, dialog: &Window) -> bool {
+            if !self.current() || hwnd(dialog).ok() != Some(self.child)
+                || identity(self.child).is_err()
+                || unsafe { GetWindow(self.child, GW_OWNER) } != self.parent
+            {
+                return false;
+            }
+            if self.restore_enabled {
+                // Re-enable while both HWNDs still exist. Never minimize,
+                // change maximized placement, or activate another window.
+                unsafe { EnableWindow(self.parent, 1); }
+                if !self.current() || unsafe { IsWindowEnabled(self.parent) } == 0 {
+                    eprintln!("litshop: cannot restore modal owner before close");
+                    return false;
+                }
+                self.restore_enabled = false;
+            }
+            // If the closing child still owns the foreground, activate its
+            // exact enabled parent while both are live. GPUI's WM_ACTIVATE
+            // handler dispatches asynchronously. Do not call activate_window
+            // (which also reapplies window placement and simulates Alt).
+            if self.current()
+                && unsafe { GetForegroundWindow() } == self.child
+                && unsafe { IsWindowEnabled(self.parent) } != 0
+                && unsafe { IsIconic(self.parent) } == 0
+            {
+                unsafe { SetActiveWindow(self.parent); }
+            }
+            true
+        }
+    }
     pub(super) struct FocusReturn {
         parent: Hwnd,
         child: Hwnd,
@@ -900,6 +978,21 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+    #[test]
+    fn owned_dialog_centres_on_owner_not_monitor_and_clamps_all_edges(){
+        let screen=Bounds{origin:point(px(-1600.),px(0.)),size:size(px(1600.),px(900.))};
+        let owner=Bounds{origin:point(px(-1300.),px(100.)),size:size(px(900.),px(660.))};
+        let spec=DialogSpec::new("Settings",600.,400.);
+        let b=owner_dialog_bounds(owner.clone(),screen.clone(),&spec);
+        assert_eq!(b.center(),owner.center());
+        let picker=owner_dialog_bounds(owner.clone(),screen.clone(),&spec.clone().under_titlebar());
+        assert_eq!(picker.origin.y,px(134.));
+        let edge=Bounds{origin:point(px(-230.),px(780.)),size:size(px(200.),px(100.))};
+        let b=owner_dialog_bounds(edge,screen.clone(),&spec);
+        assert_eq!(b.origin,point(px(-600.),px(500.)));
+        let full=owner_dialog_bounds(owner,screen.clone(),&DialogSpec::new("Large",1900.,1200.));
+        assert_eq!(full,screen);
     }
     #[test]
     fn only_actual_parent_or_child_removal_ends_generation() {

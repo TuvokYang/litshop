@@ -15,3 +15,15 @@ test('reserve empty track before actual FIFO, max20% including gap, smooth forwa
 test('browser production selects verified project board and leaves absent journal track hidden',async()=>{
  const js=await readFile(new URL('../dist/browser.js',import.meta.url),'utf8'),shell=await readFile(new URL('../dist/research-board-shell.js',import.meta.url),'utf8'),css=await readFile(new URL('../dist/browser.css',import.meta.url),'utf8');assert(js.includes('projectBoardProjection(project, snapshot, this.coordinatorSnapshot)')&&js.includes('new ResearchBoardShell(this.content, board, mount, track')&&js.includes('this.caps?.researchProgressEvents === true')&&js.includes('this.selectTask(p, id)')&&js.includes('this.selectCoordinator(p)'));assert(shell.includes('this.track.hidden = true')&&shell.includes("'data-board-reservation', 'compress'")&&shell.includes('await this.reserve(signal)'));assert(css.includes('max-width:1200px')&&css.includes('max-width:780px')&&css.includes('contain:paint;isolation:isolate'));
 });
+
+test('real decoded project view shows permanent title in board/history while new pending attempt has no overview',async()=>{
+ const {boardHistoryRows}=await import('../dist/research-task-history.js');
+ const {boardCardPresentation}=await import('../dist/research-board-graph.js');
+ const named={...rows[0],status:'pending',taskRevision:'7',title:'Authored instruction',permanentTitle:'固定提取证据'};
+ const view={...snapshot,progress:{...snapshot.progress,projectGeneration:'3',tasks:[named,...rows.slice(1)]}};
+ const host=new BrowserReadHost(async()=>Response.json({version:1,type:'research.snapshot',snapshot:view}));
+ const decoded=await host.selectProject(project),graph=projectBoardProjection(project,decoded);assert(graph);
+ const node=graph.nodes.find(n=>n.task?.id===A);assert(node);assert.equal(node.title,'固定提取证据');assert.equal(node.task.title,'Authored instruction');
+ assert.equal(boardHistoryRows(graph.nodes).find(r=>r.id===A).title,'固定提取证据');
+ const card=boardCardPresentation(node.task,graph,'zh-CN');assert.equal(card.summary,undefined);assert(card.tooltip.some(x=>x.includes('Authored instruction')));
+});

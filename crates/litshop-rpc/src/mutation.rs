@@ -370,6 +370,13 @@ impl Engine {
                 if before.deleted || manifest_digest(&before)? != e.expected_manifest_sha256 {
                     return Err(stale());
                 }
+                // Do not create an approval token or preview for an immutable
+                // published result, even when a native caller independently
+                // knows its exact revision and digest. The Core mutation
+                // boundary remains a separate final defense.
+                if litshop_core::is_sealed_research_result(&before) {
+                    return Err(RpcError::new(-32020,"Archived research result is immutable; publish a new result version"));
+                }
                 let bv = editable(&before);
                 validate(&bv)?;
                 let ch = MetadataChange {

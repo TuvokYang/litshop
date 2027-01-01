@@ -213,3 +213,36 @@ fn verified_fast_forward_preserves_history_and_rejects_divergence() -> Result<()
     dst.verify_unit(&id)?;
     Ok(())
 }
+
+#[test]
+fn cancelled_package_import_does_not_publish_and_can_be_retried() -> Result<()> {
+    let dir = tempdir()?;
+    let mut source = Library::open(dir.path().join("source"))?;
+    let id = source.create("cancellable import")?;
+    let media = dir.path().join("fixture.pdf");
+    fs::write(&media, vec![42u8; 170_000])?;
+    source.add_attachment(&id, &media)?;
+    let package = dir.path().join("copy.lit");
+    source.export_lit(&id, &package)?;
+
+    let mut baseline = Library::open(dir.path().join("baseline"))?;
+    let mut checks = 0;
+    baseline.import_lit_with_cancel(&package, || { checks += 1; Ok(()) })?;
+    assert!(checks > 5);
+    let target = dir.path().join("target");
+    let mut dst = Library::open(&target)?;
+    for stop in [1, checks / 2, checks] {
+        let mut sequence = 0;
+        let err = dst.import_lit_with_cancel(&package, || {
+            sequence += 1;
+            anyhow::ensure!(sequence != stop, "explicit cancellation");
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(err.to_string(), "explicit cancellation");
+        assert!(dst.list_unit_ids()?.is_empty());
+        assert_eq!(fs::read_dir(target.join("staging"))?.count(), 0);
+    }
+    assert_eq!(dst.import_lit(&package)?, id);
+    dst.verify_unit(&id)?;
+    Ok(())
+}

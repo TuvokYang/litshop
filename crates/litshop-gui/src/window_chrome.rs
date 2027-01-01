@@ -3,15 +3,13 @@
 //! menus and buttons are never descendants of a drag hitbox.
 #[cfg(any(windows,test))]
 use crate::design_system as ds;
-#[cfg(windows)]
-use crate::i18n;
 use gpui::{div,px,Div,Pixels,SharedString,TitlebarOptions,Window};
 #[cfg(any(windows,test))]
-use gpui::{rgb,prelude::*};
+use gpui::{prelude::*};
+#[cfg(any(windows,test))]
+use crate::native_theme::rgb;
 
 const CONTENT_HEIGHT:f32=34.0;
-#[cfg(any(windows,test))]
-const FALLBACK_RESIZE_INSET:f32=9.0;
 
 pub(super) fn titlebar(title:impl Into<SharedString>)->TitlebarOptions{
     TitlebarOptions{
@@ -23,26 +21,8 @@ pub(super) fn titlebar(title:impl Into<SharedString>)->TitlebarOptions{
     }
 }
 
-#[cfg(any(windows,test))]
-fn resize_inset(maximized:bool,physical_frame:i32,dpi_scale:f32)->f32{
-    if maximized{return 0.0;}
-    // Win32 GPUI's fallback HTTOP test uses SM_CYFRAME in physical pixels.
-    // Leave strictly greater than that many logical pixels without any
-    // custom control hitbox; the native top/corner resize strip still wins.
-    if physical_frame>0&&dpi_scale.is_finite()&&dpi_scale>0.0{
-        ((physical_frame as f32/dpi_scale).ceil()+1.0).max(FALLBACK_RESIZE_INSET)
-    }else{FALLBACK_RESIZE_INSET}
-}
-
-pub(super) fn header_inset(window:&Window)->Pixels{
-    #[cfg(windows)]
-    {
-        let frame=win32::resize_frame(window);
-        px(resize_inset(window.is_maximized()||window.is_fullscreen(),frame,window.scale_factor()))
-    }
-    #[cfg(not(windows))]{let _=window;px(0.)}
-}
-pub(super) fn header_height(window:&Window)->Pixels{px(CONTENT_HEIGHT)+header_inset(window)}
+/// The native resize zone is a hit-test concern, not visual padding.
+pub(super) fn header_height()->Pixels { px(CONTENT_HEIGHT) }
 
 /// Only unoccupied space is marked Drag. Do not wrap a menu/control in this
 /// element: GPUI maps this hitbox to HTCAPTION (drag, double-click, system menu).
@@ -94,26 +74,25 @@ impl CaptionCommand{
 fn caption_icon(command:CaptionCommand,maximized:bool)->gpui::Svg{
     ds::icon(command.icon_name(maximized),ds::INK,17.)
         .when(command==CaptionCommand::Close,|glyph|
-            glyph.group_hover(command.id(),|s|s.text_color(rgb(ds::SURFACE))))
+            glyph.group_hover(command.id(),|s|s.text_color(gpui::rgb(0xffffff))))
 }
 
 #[cfg(windows)]
 fn caption_button(command:CaptionCommand,maximized:bool)->gpui::Stateful<Div>{
     use gpui::WindowControlArea;
-    let (label,area)=match command{
-        CaptionCommand::Minimize=>("window.caption.minimize",WindowControlArea::Min),
-        CaptionCommand::ToggleMaximize if maximized=>("window.caption.restore",WindowControlArea::Max),
-        CaptionCommand::ToggleMaximize=>("window.caption.maximize",WindowControlArea::Max),
-        CaptionCommand::Close=>("window.caption.close",WindowControlArea::Close),
+    let area=match command{
+        CaptionCommand::Minimize=>WindowControlArea::Min,
+        CaptionCommand::ToggleMaximize=>WindowControlArea::Max,
+        CaptionCommand::Close=>WindowControlArea::Close,
     };
     let close=command==CaptionCommand::Close;
-    let tooltip=i18n::text(label);
+    // The native caption hit supplies the localized tooltip. Do not
+    // stack a second GPUI tooltip on the same control.
     div().group(command.id()).id(command.id()).tab_index(0).w(px(44.)).h_full().flex_shrink_0()
         .window_control_area(area)
         .flex().items_center().justify_center()
         .hover(move|s|if close{s.bg(rgb(0xC42B1C))}else{s.bg(rgb(0xD9D9D9))})
         .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
-        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tooltip).build(window,cx))
         .child(caption_icon(command,maximized))
         // GPUI's auto-focus mouse-down prevents the native default on
         // focusable Divs. Handle that click explicitly and suppress the
@@ -142,18 +121,28 @@ pub(super) fn controls(window:&Window,minimizable:bool,maximizable:bool)->Div{
 /// A standalone Agent/settings/owned-dialog header. Embedded Agent content
 /// inherits the workspace shell header and must not create a second one.
 pub(super) fn standalone_header(window:&Window,title:impl Into<SharedString>,minimizable:bool,maximizable:bool)->Div{
+    standalone_header_with_icon(window, title, "app-mark", minimizable, maximizable)
+}
+
+pub(super) fn standalone_header_with_icon(window:&Window,title:impl Into<SharedString>,icon:&'static str,minimizable:bool,maximizable:bool)->Div {
     #[cfg(windows)]
     {
-        div().h(header_height(window)).w_full().flex_shrink_0().flex().items_center()
-            .pt(header_inset(window)).pr(header_inset(window))
+        caption_surface(title.into(),icon,!window.is_fullscreen(),controls(window,minimizable,maximizable))
+    }
+    #[cfg(not(windows))]{let _=(window,title,icon,minimizable,maximizable);div()}
+}
+
+/// Pure GPUI surface shared by the Windows render path and geometry tests.
+#[cfg(any(windows,test))]
+fn caption_surface(title:SharedString,icon:&'static str,draggable:bool,controls:Div)->Div {
+    div().h(header_height()).w_full().flex_shrink_0().flex().items_center()
             .bg(rgb(0xE9E9E9)).border_b_1().border_color(rgb(ds::LINE))
             .child(div().h_full().flex_1().min_w_0().flex().items_center().gap_2().pl_3()
-                .when(!window.is_fullscreen(),|d|d.window_control_area(gpui::WindowControlArea::Drag))
-                .child(ds::icon("app-mark",ds::ACCENT,21.))
-                .child(div().min_w_0().text_sm().text_color(rgb(ds::INK)).truncate().child(title.into())))
-            .child(controls(window,minimizable,maximizable))
-    }
-    #[cfg(not(windows))]{let _=(window,title,minimizable,maximizable);div()}
+                .when(draggable,|d|d.window_control_area(gpui::WindowControlArea::Drag))
+                .child(ds::icon(icon,ds::INK,21.).flex_shrink_0())
+                .child(div().h_full().min_w_0().flex().items_center()
+                    .child(div().min_w_0().text_sm().text_color(rgb(ds::INK)).truncate().child(title))))
+            .child(controls)
 }
 
 #[cfg(windows)]
@@ -162,12 +151,9 @@ mod win32{
     use raw_window_handle::{HasWindowHandle,RawWindowHandle};
     use std::ffi::c_void;
     type Hwnd=*mut c_void;
-    const SM_CYFRAME:i32=33;
     #[link(name="user32")]
     unsafe extern "system"{
         fn PostMessageW(hwnd:Hwnd,msg:u32,wparam:usize,lparam:isize)->i32;
-        fn GetDpiForWindow(hwnd:Hwnd)->u32;
-        fn GetSystemMetricsForDpi(index:i32,dpi:u32)->i32;
         fn GetWindowThreadProcessId(hwnd:Hwnd,pid:*mut u32)->u32;
     }
     #[link(name="kernel32")]
@@ -184,12 +170,6 @@ mod win32{
         // This handler runs only on the current GUI thread against its own
         // live window. Do not post an OS command to an unrelated HWND.
         (thread!=0&&thread==unsafe{GetCurrentThreadId()}&&pid==unsafe{GetCurrentProcessId()}).then_some(hwnd)
-    }
-    pub(super) fn resize_frame(window:&Window)->i32{
-        let Some(hwnd)=hwnd(window)else{return 0};
-        let dpi=unsafe{GetDpiForWindow(hwnd)};
-        if dpi==0{return 0;}
-        unsafe{GetSystemMetricsForDpi(SM_CYFRAME,dpi)}
     }
     pub(super) fn request(window:&Window,command:CaptionCommand){
         let Some(hwnd)=hwnd(window)else{return};
@@ -232,13 +212,12 @@ mod tests{
         }
     }
     #[test]
-    fn inset_excludes_native_resize_strip_at_multiple_dpi(){
-        for (physical,scale) in [(8,1.0),(10,1.25),(12,1.5),(16,2.0),(21,1.75)]{
-            let inset=resize_inset(false,physical,scale);
-            assert!(inset*scale>physical as f32);
-            assert_eq!(resize_inset(true,physical,scale),0.);
-        }
-        assert_eq!(resize_inset(false,0,1.),FALLBACK_RESIZE_INSET);
+    fn caption_visual_height_is_not_inflated_by_the_resize_zone(){
+        let mut bar = caption_surface("Library configuration".into(),"app-mark",true,div());
+        let style = bar.style();
+        assert_eq!(style.size.height, Some(px(34.).into()));
+        assert!(style.padding.top.is_none() && style.padding.right.is_none());
+        assert_eq!(style.align_items, Some(gpui::AlignItems::Center));
     }
     #[test]
     fn title_policy_is_windows_only_and_keeps_native_window_name(){

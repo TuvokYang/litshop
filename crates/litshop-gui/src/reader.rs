@@ -126,6 +126,11 @@ pub struct Source {
     pub sha256: String,
     pub bytes: u64,
 }
+pub fn parse_reader_page(value:&str,pages:u32)->Result<u32>{
+    let page=value.parse::<u32>().map_err(|_|anyhow::anyhow!("页码无效"))?;
+    ensure!((1..=pages).contains(&page),"页码超出范围：1–{pages}");
+    Ok(page)
+}
 /// Rebind before creating a sidecar: add_annotation binds the current
 /// attachment version. A stale reader must not mark up a replacement version.
 pub fn current_annotation_source(source:&Source, manifest:&litshop_core::UnitManifest)->bool {
@@ -250,6 +255,52 @@ mod sidebar_tests{
         assert_eq!(sidebar_anchor_fraction(&rows[3]), 0.);
     }
     #[test]
+    fn page_submission_is_one_based_and_never_silently_clamped() {
+        assert_eq!(parse_reader_page("4",15).unwrap(),4);
+        for (value,pages) in [("0",15),("16",15),("",15),("1.2",15),("1",0)] {
+            assert!(parse_reader_page(value,pages).is_err());
+        }
+    }
+    #[test]
+    fn tools_preserve_color_and_disarm_without_saving_plain_text() {
+        let src=Source{unit_id:"u".into(),attachment_id:"a".into(),attachment_version:1,
+            delta_id:None,path:PathBuf::new(),display_name:"PDF".into(),sha256:"x".into(),bytes:1};
+        let mut reader=Reader::new(src,1,1);
+        assert!(!reader.markup_armed);
+        reader.annotation_color=0x228844;
+        for style in AnnotationStyle::TEXT {
+            reader.toggle_markup(style);
+            assert!(reader.markup_armed && !reader.select_region);
+            assert_eq!(reader.annotation_kind,style.kind());
+            assert_eq!(reader.annotation_color,0x228844);
+            reader.saved_markup=Some("stable".into());
+            let token=reader.selection_token;
+            reader.toggle_markup(style);
+            assert!(!reader.markup_armed && reader.saved_markup.is_none());
+            assert_ne!(reader.selection_token,token);
+        }
+        reader.toggle_markup(AnnotationStyle::Region);
+        assert!(reader.markup_armed && reader.select_region);
+        assert_eq!(reader.annotation_kind,"square");
+    }
+    #[test]
+    fn claim_region_is_nonmutating_and_exclusive_of_ordinary_markup() {
+        let src=Source{unit_id:"u".into(),attachment_id:"a".into(),attachment_version:1,delta_id:None,path:PathBuf::new(),display_name:"PDF".into(),sha256:"x".into(),bytes:1};
+        let mut reader=Reader::new(src,1,1);
+        reader.toggle_markup(AnnotationStyle::Region);
+        reader.saved_markup=Some("existing annotation".into());
+        let token=reader.selection_token;
+        reader.toggle_claim_region();
+        assert!(reader.claim_region_mode&&reader.select_region&&!reader.markup_armed);
+        assert!(reader.saved_markup.is_none());assert_ne!(reader.selection_token,token);
+        reader.clear_selection();assert!(reader.claim_region_mode&&reader.select_region&&!reader.markup_armed);
+        reader.toggle_markup(AnnotationStyle::Region);
+        assert!(!reader.claim_region_mode&&reader.select_region&&reader.markup_armed);
+        reader.toggle_claim_region();reader.toggle_claim_region();
+        assert!(!reader.claim_region_mode&&!reader.select_region&&!reader.markup_armed);
+        reader.source.delta_id=Some("corrected".into());reader.toggle_claim_region();assert!(!reader.claim_region_mode&&!reader.select_region);
+    }
+    #[test]
     fn stale_reader_cannot_bind_annotation_to_replacement() {
         let mut source=Source{unit_id:"u".into(),attachment_id:"a".into(),attachment_version:2,delta_id:None,path:PathBuf::new(),display_name:"PDF".into(),sha256:"original".into(),bytes:42};
         let mut m:litshop_core::UnitManifest=serde_json::from_value(serde_json::json!({
@@ -347,6 +398,8 @@ pub enum Job {
         start: [f32; 2],
         end: [f32; 2],
         region: bool,
+        claim:Option<crate::reader_assistant_selection::PdfClaimRegionRequest>,
+        claim_required:bool,
     },
     Export {
         source:Source,
@@ -364,7 +417,7 @@ pub enum Reply {
     Outline(litshop_pdf::PdfOutline),
     OutlineNavigation(litshop_pdf::ViewportSource,u32),
     Viewport(ViewportReply),
-    Region(litshop_pdf::PdfAnchor),
+    Region{anchor:litshop_pdf::PdfAnchor,claim:Option<crate::reader_assistant_selection::PdfClaimRegion>},
     Search(Vec<litshop_pdf::SearchHit>),
     Exported(litshop_pdf::AnnotationExportReport),
 }
@@ -379,6 +432,7 @@ impl Worker {
         std::thread::Builder::new().name("lit-pdf-reader".into()).spawn(move || {
             // Bind lazily so an unavailable PDFium runtime does not prevent all other UI workflows.
             let mut engine = None;
+            let mut selection_page = litshop_pdf::VerifiedSelectionPage::default();
             while let Ok((job, answer)) = rx.recv() {
                 if answer.is_canceled() { continue; }
                 let result = (|| {
@@ -444,11 +498,19 @@ impl Worker {
                             };
                             Ok(Reply::Viewport(ViewportReply{source:identity,geometry,batch,focus,thumbnails}))
                         }
-                        Job::Select{source,page,rect,start,end,region}=>{
-                            let identity=engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,None)?;
-                            let anchor=if region{engine.select_text_region(&source.path,page,rect)?}else{engine.select_text_between(&source.path,page,start,end)?};
-                            ensure!(identity==engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,None)? && anchor.page==page,"PDF selection source changed");
-                            Ok(Reply::Region(anchor))
+                        Job::Select{source,page,rect,start,end,region,claim,claim_required}=>{
+                            let claim=match claim{
+                                Some(request)=>match request.prepare(&source,page,rect,region){
+                                    Ok(prepared)=>Some(prepared),
+                                    Err(error) if claim_required=>return Err(error),
+                                    Err(_)=>None, // ordinary selection can still render without an evidence receipt
+                                },
+                                None=>{ensure!(!claim_required,"Missing exact PDF claim preflight");None}
+                            };
+                            let geometry = if region { litshop_pdf::SelectionGeometry::Region(rect) }
+                                else { litshop_pdf::SelectionGeometry::Between(start, end) };
+                            let anchor = selection_page.select(engine, &source.path, &source.sha256, source.bytes, page, geometry)?;
+                            Ok(Reply::Region{anchor,claim})
                         },
                         Job::Export{source,library_root,readonly_view,output,annotations}=>{
                             let output=crate::pdf_external_ui::export_target(&library_root,output,readonly_view)?;
@@ -519,12 +581,15 @@ pub struct Reader {
     pub page: u32,
     pub pages: u32,
     pub zoom_percent: u32,
+    pub view_history: crate::pdf_view_history::History,
     pub image: Option<PageImage>,
     pub text: String,
     pub selected_text: String,
     pub selection: Option<Rect>,
     pub selection_rects: Vec<Rect>,
     pub select_region: bool,
+    /// Non-mutating selection specifically for an already reviewed verifier.
+    pub claim_region_mode:bool,
     pub tools_expanded: bool,
     pub search_open:bool,
     pub composer_open:bool,
@@ -562,12 +627,23 @@ pub struct Reader {
     pub page_bounds_map:std::collections::BTreeMap<u32,Rc<Cell<Option<Bounds<Pixels>>>>>,
 
     pub selection_token: u64,
+    pub(crate) claim_region:Option<crate::reader_assistant_selection::PdfClaimReceipt>,
     pub drag_start: Option<[f32; 2]>,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub loading: bool,
     pub region_loading: bool,
     pub search_loading: bool,
     pub exporting: bool,
+    /// None of the persistent markup tools is armed when the reader first opens.
+    pub markup_armed: bool,
+    /// Stable ID for the current gesture, cleared by page/tool/source/selection change.
+    pub saved_markup: Option<String>,
+    /// Exclusive background writer owns this save until a real receipt.
+    pub markup_pending: bool,
+    /// An unreceipted/partially published save must be reconciled by reopening
+    /// the reader, rather than being retried as a new annotation.
+    pub markup_reopen_required: bool,
+    pub markup_comment_reset: Option<String>,
     pub annotation_kind: String,
     pub annotation_color: u32,
     cache: std::collections::VecDeque<(u32, u32, PageImage, String)>,
@@ -585,12 +661,14 @@ impl Reader {
             page: page.max(1),
             pages: 0,
             zoom_percent: 100,
+            view_history: Default::default(),
             image: None,
             text: String::new(),
             selected_text: String::new(),
             selection: None,
             selection_rects: vec![],
             select_region: false,
+            claim_region_mode:false,
             tools_expanded: false,
             search_open:false,composer_open:false,sidebar_open:false,sidebar_tab:ReaderSidebar::Annotations,right_open:false,restore_fraction:0,fit_pending:true,auto_fit:true,sidebar_ann_limit:100,sidebar_ann_page_only:false,sidebar_ann_filter:Default::default(),sidebar_ann_selected:Default::default(),
             list:ListState::new(0,ListAlignment::Top,px(240.)),
@@ -600,12 +678,18 @@ impl Reader {
             active_viewport_cancel:None,thumb_cancel:None,requested_thumb:None,open_serial:serial,viewport_request_serial:0,thumb_loading:false,thumb_request_serial:0,visible_page:page.max(1),requested_visible:None,page_bounds_map:Default::default(),
 
             selection_token: 0,
+            claim_region:None,
             drag_start: None,
             bounds: Rc::new(Cell::new(None)),
             loading: false,
             region_loading: false,
             search_loading: false,
             exporting: false,
+            markup_armed: false,
+            saved_markup: None,
+            markup_pending: false,
+            markup_reopen_required: false,
+            markup_comment_reset: None,
             annotation_kind: "highlight".into(),
             annotation_color: 0xF6CB38,
             cache: std::collections::VecDeque::new(),
@@ -616,6 +700,11 @@ impl Reader {
             serial,
         }
     }
+    pub fn view(&self)->crate::pdf_view_history::View {
+        let page = self.visible_page.max(1);
+        let fraction = (f32::from(self.list.logical_scroll_top().offset_in_item) / self.page_size(page).1.max(1.)).clamp(0.,1.);
+        crate::pdf_view_history::View { page,offset_millionths:(fraction*1_000_000.).round() as u32,zoom:self.zoom_percent,fit:self.auto_fit }
+    }
     pub fn logical_width(&self) -> f32 {
         620.0 * self.zoom_percent as f32 / 100.0
     }
@@ -623,7 +712,30 @@ impl Reader {
         (self.logical_width() * 1.5).round() as u32
     }
     pub fn source_matches(&self, source:&Source) -> bool { self.source==*source }
+    pub fn toggle_claim_region(&mut self) {
+        let enabled=!self.claim_region_mode&&self.source.delta_id.is_none();
+        self.clear_selection();
+        self.claim_region_mode=enabled;
+        self.markup_armed=false;
+        self.select_region=enabled;
+    }
+    pub fn toggle_markup(&mut self, style: AnnotationStyle) {
+        let armed = !(self.markup_armed && self.annotation_kind == style.kind());
+        self.clear_selection();
+        self.claim_region_mode=false;
+        self.markup_armed = armed;
+        self.select_region = armed && style == AnnotationStyle::Region;
+        self.annotation_kind = if armed { style.kind() } else { "highlight" }.into();
+    }
+    /// A comment-only save has no selection-sidecar latch. Until the
+    /// deferred input reset runs, do not enqueue the exact committed draft
+    /// a second time. An edited draft or empty color action is independent.
+    pub fn committed_comment_awaiting_reset(&self,comment:&str)->bool{
+        !comment.is_empty()&&self.markup_comment_reset.as_deref()==Some(comment)
+    }
     pub fn clear_selection(&mut self) {
+        self.saved_markup = None;
+        self.claim_region=None;
         self.selection = None;
         self.selection_rects.clear();
         self.selection_token = self.selection_token.wrapping_add(1);

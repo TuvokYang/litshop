@@ -19,7 +19,7 @@ use std::{collections::{BTreeMap,BTreeSet},path::PathBuf,sync::Arc,time::Duratio
 
 const TOOL:&str="inspect_study_task_dependencies";
 fn spec(title:&str,dependencies:Vec<String>,parent_id:Option<String>)->TaskSpec {
-    TaskSpec{title:title.into(),prompt:"PRIVATE_SYNTHETIC_PROMPT".into(),dependencies,parent_id}
+    TaskSpec{prompt_config:None, title:title.into(),prompt:"PRIVATE_SYNTHETIC_PROMPT".into(),dependencies,parent_id}
 }
 fn complete(store:&mut StudyStore,id:&str)->Result<()> {
     let rev=store.snapshot()?.tasks.into_iter().find(|t|t.id==id).context("task")?.revision;
@@ -93,7 +93,8 @@ fn real_diamond_invalidation_native_xml_exact_revision() -> Result<()> {
     let mut config=AcpConfig::new(python,vec!["-B".into(),fixture.to_string_lossy().into_owned()]);
     config.trusted_external_process=true;config.timeout=Duration::from_secs(20);
     let mut client=AcpClient::spawn(config)?;client.initialize()?;
-    client.set_session_setup(AcpSessionSetup::new(Some(native),Some("Owned synthetic dependency graph".into()))?.with_session_authority_guard(move||guard.authorized()))?;
+    let reviewed=project.snapshot()?;
+    client.set_session_setup(AcpSessionSetup::new(Some(native),Some("Owned synthetic dependency graph".into()))?.for_project(&reviewed.id,reviewed.generation)?.with_session_authority_guard(move||guard.authorized()))?;
     let session=client.new_session()?;
     let turn=client.prompt(&session,&json!({"args":args,"first":first,"last":last,"foreign":uuid::Uuid::new_v4().to_string()}).to_string())?;
     ensure!(turn.text.contains("OWNED_DEPENDENCY_VERIFIED"),"ACP fixture did not verify graph");

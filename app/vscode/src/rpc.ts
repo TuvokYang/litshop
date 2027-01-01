@@ -1,14 +1,20 @@
+import {projectOwnerReplacement} from './handoff_history_model';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
+import {projectEvidencePage,projectVerification} from './research_evidence_model';
+import {projectResearchResult} from './research_result_model';
+import {validPermanentTaskTitle} from '../../../ui/webview/src/contracts';
+import {validSealedResultPage,RESULT_CANDIDATE_LIMIT} from './sealed_result_list';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
-  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryCursorSchema, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTurnOutcome, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
-  type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
+  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchEvidenceSelection, ResearchHandoffDirection, ResearchHandoffEndpointKind, ResearchHandoffKind, ResearchHandoffState, ResearchHandoffReferenceStatus, ResearchHandoffVerificationCategory, ResearchHandoffVerificationOutcome, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryCursorSchema, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTurnOutcome, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
+  type SealedResearchResultsPage, type SealedResultCursor, type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
-  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type CoordinatorProgressPage, type CoordinatorHistoryPage, type TaskHistoryPage, type CoordinatorHistoryCursor, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
+  IndependentWorkspaceState, type IndependentChatSummary, type IndependentChatPage, type IndependentChatHistory, type IndependentChatCursor,
+  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type HandoffHistoryPage, type BoardSignalsPage,type ResearchEvidencePage,type ResearchHandoffRow,type ResearchHandoffEndpoint, type CoordinatorProgressPage, type CoordinatorHistoryPage, type TaskHistoryPage, type CoordinatorHistoryCursor, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 export const MAX_FRAME = 512 * 1024;
@@ -16,13 +22,13 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; coordinatorHistoryPage:CoordinatorHistoryPage; taskHistoryPage:TaskHistoryPage };
+type ResponseValues = { sealedResearchResultsPage:SealedResearchResultsPage; itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; coordinatorHistoryPage:CoordinatorHistoryPage; taskHistoryPage:TaskHistoryPage; handoffHistoryPage:HandoffHistoryPage; boardSignalsPage:BoardSignalsPage; researchEvidencePage:ResearchEvidencePage; independentChatPage:IndependentChatPage; independentChatHistory:IndependentChatHistory; independentChatCreated:IndependentChatSummary };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
 export type ProgressSelectionInput=NonNullable<MessageInitShape<typeof ResearchProgressSelectionSchema>['kind']>;
 export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
 export type MutationOperation = {kind:"create";operationId:string;after:EditableMetadata}|{kind:"edit";operationId:string;detail:ItemDetail;after:EditableMetadata};
 export type HostProbe = { preview(kind: DocumentKind): PreviewAvailability };
-export type Scope = { executable: string; library: string; researchBase?: string; progressArchiveBase?:string; metadataWrites?: true };
+export type Scope = { executable: string; library: string; researchBase?: string; progressArchiveBase?:string; independentChatRoot?:string; independentChatWorkspaceBase?:string; metadataWrites?: true };
 export { DocumentKind, PreviewAvailability, MutationDisposition, RecoveryState, RecoveryAction };
 export class RpcProblem extends Error {
   constructor(message: string, readonly code?: number) { super(message); }
@@ -120,7 +126,9 @@ export async function canonicalScope(scope: Scope): Promise<Scope> {
   demand(path.basename(executable).toLowerCase() === (process.platform === 'win32' ? 'litshopd.exe' : 'litshopd'), 'Choose the native Litshop daemon executable');
   demand(scope.metadataWrites===undefined||scope.metadataWrites===true, "Invalid metadata writer opt-in");
   demand(!scope.progressArchiveBase||!!scope.researchBase,'Choose a research root before its separately reviewed archive');
-  return { executable, library: await clean(scope.library,'directory'), researchBase: scope.researchBase ? await clean(scope.researchBase,'directory') : undefined, ...(scope.progressArchiveBase?{progressArchiveBase:await clean(scope.progressArchiveBase,'directory')}:{}), ...(scope.metadataWrites===true?{metadataWrites:true as const}:{}) };
+  demand(!scope.independentChatWorkspaceBase||!!scope.independentChatRoot,'Choose the standalone catalog first');
+  demand(!scope.independentChatRoot||!scope.metadataWrites,'Standalone owner mode is separate from metadata writes');
+  return { executable, library: await clean(scope.library,'directory'), researchBase: scope.researchBase ? await clean(scope.researchBase,'directory') : undefined, ...(scope.progressArchiveBase?{progressArchiveBase:await clean(scope.progressArchiveBase,'directory')}:{}), ...(scope.independentChatRoot?{independentChatRoot:await clean(scope.independentChatRoot,'directory')}:{}), ...(scope.independentChatWorkspaceBase?{independentChatWorkspaceBase:await clean(scope.independentChatWorkspaceBase,'directory')}:{}), ...(scope.metadataWrites===true?{metadataWrites:true as const}:{}) };
 }
 const canonicalUuid=(s:string)=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s);
 const digest=(s:string)=>/^[0-9a-f]{64}$/.test(s);
@@ -236,6 +244,10 @@ function validateProgressHeader(header:ResearchProgressHeader,project:ResearchSu
   // claim as permission to load or fabricate unsupported data.
   demand(!header.transcriptTextAvailable,'Unexpected transcript capability on read-only progress protocol');
 }
+// CUSTOM remains a recognized historical wire role, never a selectable
+// research role or Coordinator target. Reject absent/unknown numeric roles
+// whenever an explicit role receipt is present.
+const knownResearchRole=(r:ResearchRole)=>[ResearchRole.COORDINATOR,ResearchRole.EXECUTOR,ResearchRole.VERIFIER,ResearchRole.WRITER,ResearchRole.REVIEWER,ResearchRole.CUSTOM,ResearchRole.RESEARCHER].includes(r);
 function validateProgressPage(page:ResearchProgressPage,header:ResearchProgressHeader,scopeWire:Uint8Array,selection:ResearchProgressSelection,offset:number,limit:number){
   demand(page.scope&&exactBytes(scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.rows.case===selection.kind.case,'Research progress response scope or selection changed');
   const rows=page.rows.value?.rows;
@@ -247,6 +259,8 @@ function validateProgressPage(page:ResearchProgressPage,header:ResearchProgressH
       demand([ResearchTaskStatus.PENDING,ResearchTaskStatus.CLAIMED,ResearchTaskStatus.RUNNING,ResearchTaskStatus.SUCCEEDED,ResearchTaskStatus.FAILED,ResearchTaskStatus.CANCELLED,ResearchTaskStatus.INTERRUPTED,ResearchTaskStatus.INVALIDATED].includes(row.status),'Invalid task status');
       if(row.parentId!==undefined)demand(canonicalUuid(row.parentId),'Invalid task parent');
       if(row.activeRun!==undefined)demand(canonicalUuid(row.activeRun),'Invalid active attempt');
+      demand((!row.assignedRole||knownResearchRole(row.assignedRole.role))&&(!row.actualAttemptAgent?.role||knownResearchRole(row.actualAttemptAgent.role.role)),'Unknown research role');
+      demand(row.permanentTitle===undefined||validPermanentTaskTitle(row.permanentTitle),'Invalid permanent task title');
     }
   }
   if(selection.kind.case==='todos'){
@@ -260,12 +274,15 @@ function validateProgressPage(page:ResearchProgressPage,header:ResearchProgressH
   if(selection.kind.case==='attempts'){
     const task=selection.kind.value.taskId;
     demand(page.total<=header.totalAttempts,'Attempt total differs from reviewed header');
-    for(const row of page.rows.case==='attempts'?page.rows.value.rows:[])demand(row.taskId===task&&canonicalUuid(row.attemptId)&&row.claimRevision>0n,'Invalid attempt projection');
+    for(const row of page.rows.case==='attempts'?page.rows.value.rows:[])demand(row.taskId===task&&canonicalUuid(row.attemptId)&&row.claimRevision>0n&&(!row.actualAgent?.role||knownResearchRole(row.actualAgent.role.role)),'Invalid attempt projection');
   }
   if(page.next){
     demand(page.next.viewId===header.scope!.viewId&&page.next.selection&&exactBytes(toBinary(ResearchProgressSelectionSchema,selection),toBinary(ResearchProgressSelectionSchema,page.next.selection))&&page.next.nextOffset===offset+rows.length&&page.next.nextOffset>offset&&page.next.nextOffset<page.total,'Invalid research progress cursor');
   }else demand(offset+rows.length===page.total,'Research progress page ended before declared total');
 }
+/** Exact typed frozen-graph route. Source epoch is owner-local transport
+ * evidence; the presentation adapter never emits it to the WebView. */
+function validSignalRoute(r:ResearchHandoffRow){const q=r.route,a=r.source,b=r.target,port=(v:string)=>/^[a-z][a-z0-9_]{0,63}$/.test(v);if(!q||!a||!b)return false;const kind=({1:ResearchHandoffKind.EXPERIMENT_PLAN,2:ResearchHandoffKind.RESULT,3:ResearchHandoffKind.VERIFICATION,4:ResearchHandoffKind.EVIDENCE,5:ResearchHandoffKind.VERIFICATION,6:ResearchHandoffKind.VERIFICATION,7:ResearchHandoffKind.VERIFICATION} as const)[q.schemaKind as 1|2|3|4|5|6|7];return kind===r.kind&&port(q.outputPort)&&port(q.inputSlot)&&q.graphRevision>0n&&q.schemaVersion===1&&q.sourceTurn>0n&&(q.originProtocol===1||q.originProtocol===2)&&canonicalUuid(q.sourceSessionEpoch)&&canonicalUuid(a.participantId)&&canonicalUuid(b.participantId)&&a.participantId!==b.participantId&&a.kind===ResearchHandoffEndpointKind.TASK&&b.kind===ResearchHandoffEndpointKind.TASK&&a.revision>0n&&b.revision>0n&&a.attemptId!==undefined&&canonicalUuid(a.attemptId)&&a.sessionEpoch===undefined&&b.attemptId===undefined&&b.sessionEpoch===undefined}
 export class ApplicationClient {
   private current?: { id: bigint; resolve: (v: Result) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
   private nextId = 1n;
@@ -315,18 +332,26 @@ export class ApplicationClient {
     const argv = ['--library',scope.library];
     if (scope.researchBase) argv.push('--research-base',scope.researchBase);
     if(scope.progressArchiveBase)argv.push('--research-progress-archive-base',scope.progressArchiveBase);
+    if(scope.independentChatRoot)argv.push('--independent-chat-root',scope.independentChatRoot);
+    if(scope.independentChatWorkspaceBase)argv.push('--independent-chat-workspace-base',scope.independentChatWorkspaceBase);
     if(scope.metadataWrites===true)argv.push('--metadata-writes','allow');
     const child = spawn(scope.executable,argv,{cwd:path.dirname(scope.executable),env,stdio:['pipe','pipe','pipe'],shell:false,windowsHide:true});
     const client = new ApplicationClient(child,host,timeout);
     try {
-      const r = await client.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode',host:{previewCapability:true}}}, signal);
+      const r = await client.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode',host:{previewCapability:true,independentChatOwner:!!scope.independentChatRoot}}}, signal);
       demand(r.case === 'capabilities', 'Expected application capabilities');
       const c = r.value;
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
       demand(!c.agentSettingsOwner&&!c.agentSettingsSession&&!c.agentRoleReview,'Owner settings unavailable on ordinary connection');
+      demand(!c.nativeResidentOriginalSelection&&!c.nativeResidentVerification&&!c.nativeGraphControl&&!c.nativeOwnerRulesRead&&!c.nativeTaskReplacement&&!c.nativeResearchOwner&&!c.nativeResearchSession&&!c.independentAgentRuntime&&!c.independentAgentSession&&!c.nativeIndependentAgentOwner&&!c.nativeIndependentAgentSession&&!c.nativeIndependentAgentAuth,"Unexpected standalone ACP runtime");
+      demand(c.independentChatRead===!!scope.independentChatRoot&&c.independentChatCreate===!!scope.independentChatWorkspaceBase&&(c.independentChatRead?canonicalUuid(c.independentChatSession):!c.independentChatSession),'Unexpected standalone catalog scope');
       demand(!c.inboundMcpOwner&&!c.inboundMcpSession,'Inbound MCP owner unavailable on ordinary connection');
+      demand(!c.syntheticAgentRuntime&&!c.syntheticAgentSession,'Synthetic ACP acceptance unavailable on ordinary connection');
       demand(!c.researchCoordinatorHistory||!!scope.progressArchiveBase&&c.researchCoordinatorProgress,'Unexpected Coordinator archive capability');
+      demand(!c.researchHandoffHistory||c.researchProgress,'Unexpected handoff history scope');
+      demand(!c.researchEvidence||c.researchProgress,'Unexpected research evidence scope');
+      demand(!c.researchBoardSignals||c.researchProgress&&c.researchHandoffHistory,'Unexpected board signal scope');
       demand(!c.researchTaskHistory||!!scope.progressArchiveBase&&c.researchProgress,'Unexpected task archive capability');
       demand((!c.researchProgressEvents||c.researchProgress)&&(!c.researchCoordinatorProgress||c.researchProgress)&&(!c.researchProgressCoordinatorEvents||c.researchProgressEvents&&c.researchCoordinatorProgress),'Unsupported research progress event capability');
       demand(c.researchProgress?c.researchRead&&!!scope.researchBase&&canonicalUuid(c.researchProgressSession)&&c.researchProgressMaxViews>0&&c.researchProgressMaxViews<=2&&c.researchProgressMaxPage>0&&c.researchProgressMaxPage<=32&&c.researchProgressIdleMs>0&&c.researchProgressIdleMs<=300000:!c.researchProgressSession&&!c.researchProgressMaxViews&&!c.researchProgressMaxPage&&!c.researchProgressIdleMs,'Unsupported research progress capability');
@@ -340,6 +365,9 @@ export class ApplicationClient {
   get canRecover(){return this.canWrite&&!!this.caps?.metadataRecovery;}
   get canReadProgress(){return !this.closed&&!!this.caps?.researchProgress;}
   get canReadCoordinatorProgress(){return this.canReadProgress&&!!this.caps?.researchCoordinatorProgress;}
+  get canReadHandoffHistory(){return this.canReadProgress&&!!this.caps?.researchHandoffHistory;}
+  get canReadResearchEvidence(){return this.canReadProgress&&!!this.caps?.researchEvidence;}
+  get canReadBoardSignals(){return this.canReadHandoffHistory&&!!this.caps?.researchBoardSignals;}
   get canReadTaskHistory(){return this.canReadProgress&&!!this.caps?.researchTaskHistory;}
   get canReadCoordinatorHistory(){return this.canReadCoordinatorProgress&&!!this.caps?.researchCoordinatorHistory;}
   get canReadCoordinatorEvents(){return this.canReadProgressEvents&&this.canReadCoordinatorProgress&&!!this.caps?.researchProgressCoordinatorEvents;}
@@ -349,17 +377,60 @@ export class ApplicationClient {
     const r = await this.request({case:'listLibrary',value:{limit:64,after}},signal);
     return this.expected(r,'itemPage');
   }
+  get canReadSealedResults(){return !this.closed&&!!this.caps?.libraryRead&&!!this.caps?.sealedResearchResultList;}
+  async sealedResults(after?:SealedResultCursor,signal?:AbortSignal){
+    demand(this.canReadSealedResults,'Sealed result library root unavailable');
+    const r=await this.request({case:'listSealedResearchResults',value:{candidateLimit:RESULT_CANDIDATE_LIMIT,after}},signal);
+    const page=this.expected(r,'sealedResearchResultsPage');
+    demand(validSealedResultPage(page,after),'Invalid sealed result page');return page;
+  }
   async search(query: string, after?: ItemCursor, signal?: AbortSignal) {
     const r = await this.request({case:'searchLibrary',value:{query,limit:64,after}},signal);
     return this.expected(r,'itemPage');
   }
   async get(id:string, signal?:AbortSignal) {
-    const r = await this.request({case:'getItem',value:{id}},signal); return this.expected(r,'itemDetail');
+    const r = await this.request({case:'getItem',value:{id}},signal); const detail=this.expected(r,'itemDetail');if(detail.verification){demand(detail.summary?.id===id,'Verification item changed');projectVerification(detail.verification,detail.summary!.revision,true);}if(detail.researchResult){demand(detail.summary?.id===id,'Sealed result item changed');projectResearchResult(detail);}return detail;
   }
   async studies(after?:string, signal?:AbortSignal) {
     demand(this.capabilities.researchRead,'No reviewed research root');
     const r = await this.request({case:'listResearch',value:{limit:64,after:after === undefined ? undefined : {value:after}}},signal);
     return this.expected(r,'researchPage');
+  }
+  get canReadIndependentChats(){return !this.closed&&!!this.caps?.independentChatRead;}
+  get canCreateIndependentChat(){return this.canReadIndependentChats&&!!this.caps?.independentChatCreate;}
+  private independentSummary(s:IndependentChatSummary){
+    demand(canonicalUuid(s.chatId)&&s.chatId!=='00000000-0000-0000-0000-000000000000'&&s.revision>0n&&s.title.length<=4096&&s.messageCount<=8192&&
+      [IndependentWorkspaceState.READY,IndependentWorkspaceState.UNAVAILABLE].includes(s.workspaceState),'Invalid standalone conversation summary');
+    return s;
+  }
+  async independentChats(before?:bigint,signal?:AbortSignal){
+    demand(this.canReadIndependentChats,'No reviewed standalone catalog');
+    const ownerSession=this.capabilities.independentChatSession;
+    const page=this.expected(await this.request({case:'listIndependentChats',value:{ownerSession,before,limit:32}},signal),'independentChatPage');
+    demand(page.chats.length<=32&&new Set(page.chats.map(r=>this.independentSummary(r).chatId)).size===page.chats.length&&(!page.nextBefore||page.nextBefore>0n&&(!before||page.nextBefore<before)),'Invalid independent chat page');
+    return page;
+  }
+  async readIndependentChat(row:IndependentChatSummary,cursor?:Pick<IndependentChatCursor,'messageIndex'|'byteOffset'>,signal?:AbortSignal){
+    demand(this.canReadIndependentChats,'No reviewed standalone catalog');this.independentSummary(row);
+    const ownerSession=this.capabilities.independentChatSession;
+    const page=this.expected(await this.request({case:'readIndependentChat',value:{ownerSession,chatId:row.chatId,expectedRevision:row.revision,cursor,limit:32}},signal),'independentChatHistory');
+    const s=page.summary;demand(s&&this.independentSummary(s).chatId===row.chatId&&s.revision===row.revision&&s.messageCount===row.messageCount&&s.title===row.title&&page.chunks.length<=32,'Standalone conversation revision changed');
+    let index=cursor?.messageIndex??0,offset=cursor?.byteOffset??0,total=0;
+    for(const c of page.chunks){
+      const size=Buffer.byteLength(c.text);
+      demand(c.messageIndex===index&&c.byteOffset===offset&&index<s.messageCount&&size<=32*1024&&Boolean(size||c.messageComplete),'Invalid standalone message chunk');
+      total+=size;demand(total<=224*1024,'Standalone message page too large');
+      if(c.messageComplete){index++;offset=0;}else offset+=size;
+    }
+    demand(page.next?page.chunks.length>0&&page.next.messageIndex===index&&page.next.byteOffset===offset&&index<s.messageCount:index===s.messageCount&&offset===0,'Invalid standalone message cursor');
+    return page;
+  }
+  async createIndependentChat(chatId:string,signal?:AbortSignal){
+    demand(this.canCreateIndependentChat&&canonicalUuid(chatId),'Standalone creation not authorized');
+    const ownerSession=this.capabilities.independentChatSession;
+    const row=this.independentSummary(this.expected(await this.request({case:'createIndependentChat',value:{ownerSession,chatId}},signal),'independentChatCreated'));
+    demand(row.chatId===chatId&&row.workspaceState===IndependentWorkspaceState.READY,'Standalone creation receipt differs');
+    return row;
   }
   private requireWriter(){demand(this.canWrite&&this.writerSession,'Metadata writer not authorized');return this.writerSession;}
   /** Review only; no implicit write or retry. Keep the authoritative exact response token private. */
@@ -560,6 +631,60 @@ export class ApplicationClient {
       if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;
     }finally{held.busy=false;}
   }
+  /** One bounded page from the same owner-reviewed journal, no actor
+   * operations, arbitrary paths or provider runtime authority. */
+  async readHandoffHistory(header:ResearchProgressHeader,participantId:string,afterSequence=0n,limit=32,eventId?:string):Promise<HandoffHistoryPage>{
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    const id=(v:string)=>/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
+    demand(this.canReadHandoffHistory&&held&&held.header===header&&scope&&!held.busy&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope)),'Handoff scope changed');
+    const high=held.scope.scheduleRevision??0n;
+    demand(id(participantId)&&typeof afterSequence==='bigint'&&afterSequence>=0n&&afterSequence<=high&&Number.isSafeInteger(limit)&&limit>=1&&limit<=32&&(!eventId||id(eventId)&&afterSequence===0n&&limit===1),'Invalid handoff cursor');
+    const endpoint=(e:ResearchHandoffEndpoint)=>id(e.participantId)&&e.revision>0n&&(e.kind===ResearchHandoffEndpointKind.TASK?e.sessionEpoch===undefined&&(e.attemptId===undefined||id(e.attemptId)):e.kind===ResearchHandoffEndpointKind.COORDINATOR&&e.attemptId===undefined&&e.sessionEpoch!==undefined&&id(e.sessionEpoch));
+    const safe=(v:string,max:number)=>!!v.trim()&&Array.from(v).length<=max&&!/[\u0000-\u001f\u007f-\u009f]/u.test(v);
+    held.busy=true;
+    try{
+      const page=this.expected(await this.request({case:'readHandoffHistory',value:{progressSession:caps.researchProgressSession,scope:held.scope,participantId,afterSequence,limit,eventId}}),'handoffHistoryPage');
+      demand(page.scope&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.participantId===participantId&&page.rows.length<=limit&&(!eventId||page.rows.length===1)&&(!page.nextAfterSequence||page.rows.length===limit),'Handoff page scope changed');
+      let previous=afterSequence;const seen=new Set<string>();
+      for(const r of page.rows){
+        const a=r.source,b=r.target,claimed=[ResearchHandoffState.API_CLAIMED,ResearchHandoffState.API_ADMITTED,ResearchHandoffState.API_UNCERTAIN].includes(r.state),admitted=r.state===ResearchHandoffState.API_ADMITTED;
+        demand(a&&b&&endpoint(a)&&endpoint(b)&&a.participantId!==b.participantId&&id(r.eventId)&&!seen.has(r.eventId)&&(!eventId||r.eventId===eventId)&&r.sequence>previous&&r.revision>=r.sequence&&r.revision<=high&&r.projectGeneration>0n&&r.projectGeneration<=scope.projectGeneration&&(a.participantId===participantId?r.direction===ResearchHandoffDirection.OUTGOING:b.participantId===participantId&&r.direction===ResearchHandoffDirection.INCOMING)&&r.kind>=ResearchHandoffKind.EVIDENCE&&r.kind<=ResearchHandoffKind.PHASE_REPORT&&r.state>=ResearchHandoffState.QUEUED&&r.state<=ResearchHandoffState.API_UNCERTAIN&&safe(r.summary,128)&&r.createdMs>0n&&r.updatedMs>=r.createdMs&&r.attempts<=3&&r.referenceCount<=16&&r.artifactCount<=16&&r.todoCount<=32&&claimed===(r.receiveAttemptId!==undefined)&&claimed===(r.receiveSessionEpoch!==undefined)&&(r.receiveAttemptId===undefined||id(r.receiveAttemptId))&&(r.receiveSessionEpoch===undefined||id(r.receiveSessionEpoch))&&admitted===(r.admittedTurn!==undefined)&&(r.admittedTurn===undefined||r.admittedTurn>0n)&&!!eventId===!!r.detail,'Invalid actual handoff journal row');
+        if(r.route)demand(validSignalRoute(r),'Invalid frozen signal route');
+        if(r.ownerReplacement)projectOwnerReplacement(r);
+        if(r.detail){const d=r.detail;demand(d.references.length===r.referenceCount&&d.artifacts.length===r.artifactCount&&d.remainingTodoIds.length===r.todoCount&&d.remainingTodoIds.every(id)&&d.references.every(v=>id(v.referenceId)&&id(v.unitId)&&v.referenceGeneration>0n&&v.unitRevision>0n&&v.status>=ResearchHandoffReferenceStatus.ATTACHED&&v.status<=ResearchHandoffReferenceStatus.DETACHED&&(v.doi===undefined||safe(v.doi,512))&&(v.locator.case===undefined||v.locator.case==='pdfPage'&&v.locator.value>0&&v.locator.value<=1000000||v.locator.case==='sectionTitle'&&safe(v.locator.value,128)))&&d.artifacts.every(v=>/^[0-9a-f]{64}$/.test(v.sha256)&&safe(v.relativePath,4096)&&!v.relativePath.includes('\\')&&!v.relativePath.includes(':')&&!v.relativePath.split('/').some(c=>!c||c==='.'||c==='..'))&&(r.kind===ResearchHandoffKind.VERIFICATION)===!!d.verification&&(!d.verification||d.verification.category>=ResearchHandoffVerificationCategory.LITERATURE_AUTHENTICITY&&d.verification.category<=ResearchHandoffVerificationCategory.CODE_REPRODUCTION&&d.verification.outcome>=ResearchHandoffVerificationOutcome.SUPPORTED&&d.verification.outcome<=ResearchHandoffVerificationOutcome.INCONCLUSIVE&&safe(d.verification.summary,128)&&d.verification.referenceIds.length<=16&&d.verification.artifactPaths.length<=16&&d.verification.referenceIds.every(id=>d.references.some(v=>v.referenceId===id))&&d.verification.artifactPaths.every(p=>d.artifacts.some(v=>v.relativePath===p))),'Invalid actual handoff detail');}
+        previous=r.sequence;seen.add(r.eventId);
+      }
+      demand(page.nextAfterSequence===undefined||!eventId&&page.nextAfterSequence===previous,'Handoff cursor differs');return page;
+    }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e}finally{held.busy=false}
+  }
+  /** Project-wide route-only enqueue receipts from one held snapshot. No
+   * per-participant scan and no payload or model authorization. */
+  async readResearchEvidence(header:ResearchProgressHeader,selection:ResearchEvidenceSelection,offset=0){
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    demand(this.canReadResearchEvidence&&held&&held.header===header&&scope&&!held.busy&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope)),'Research evidence scope changed');
+    demand([ResearchEvidenceSelection.REFERENCES,ResearchEvidenceSelection.CLAIMS].includes(selection)&&Number.isSafeInteger(offset)&&offset>=0&&offset<=0xffffffff,'Invalid evidence cursor');
+    held.busy=true;
+    try{
+      const page=this.expected(await this.request({case:'readResearchEvidence',value:{progressSession:caps.researchProgressSession,scope:held.scope,selection,offset,limit:16}}),'researchEvidencePage');
+      return projectEvidencePage(page,held.scope,selection,offset);
+    }finally{held.busy=false}
+  }
+  async readBoardSignals(header:ResearchProgressHeader,afterSequence=0n,limit=32):Promise<BoardSignalsPage>{
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    demand(this.canReadBoardSignals&&held&&held.header===header&&scope&&!held.busy&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope)),'Board signal scope changed');
+    const high=held.scope.scheduleRevision??0n;demand(afterSequence>=0n&&afterSequence<=high&&Number.isInteger(limit)&&limit>=1&&limit<=32,'Invalid board signal cursor');held.busy=true;
+    try{
+      const page=this.expected(await this.request({case:'readBoardSignals',value:{progressSession:caps.researchProgressSession,scope:held.scope,afterSequence,limit}}),'boardSignalsPage');
+      demand(page.scope&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.afterSequence===afterSequence&&page.highWaterSequence===high&&page.rows.length<=limit&&(page.nextAfterSequence===undefined||page.rows.length===limit),'Board signal page scope changed');
+      let previous=afterSequence;const seen=new Set<string>();
+      for(const r of page.rows){
+        const a=r.source,b=r.target,claimed=[ResearchHandoffState.API_CLAIMED,ResearchHandoffState.API_ADMITTED,ResearchHandoffState.API_UNCERTAIN].includes(r.state),admitted=r.state===ResearchHandoffState.API_ADMITTED;
+        demand(a&&b&&!r.ownerReplacement&&validSignalRoute(r)&&canonicalUuid(r.eventId)&&!seen.has(r.eventId)&&r.projectGeneration===scope.projectGeneration&&r.sequence>previous&&r.revision>=r.sequence&&r.revision<=high&&r.direction===ResearchHandoffDirection.OUTGOING&&!r.detail&&r.state>=ResearchHandoffState.QUEUED&&r.state<=ResearchHandoffState.API_UNCERTAIN&&r.summary.trim().length>0&&Array.from(r.summary).length<=128&&!/[\u0000-\u001f\u007f-\u009f]/u.test(r.summary)&&r.createdMs>0n&&r.updatedMs>=r.createdMs&&r.attempts<=3&&r.referenceCount<=16&&r.artifactCount<=16&&r.todoCount<=32&&claimed===(r.receiveAttemptId!==undefined)&&claimed===(r.receiveSessionEpoch!==undefined)&&(r.receiveAttemptId===undefined||canonicalUuid(r.receiveAttemptId))&&(r.receiveSessionEpoch===undefined||canonicalUuid(r.receiveSessionEpoch))&&admitted===(r.admittedTurn!==undefined)&&(r.admittedTurn===undefined||r.admittedTurn>0n),'Invalid board signal receipt');
+        previous=r.sequence;seen.add(r.eventId);
+      }
+      demand(page.nextAfterSequence===undefined||page.nextAfterSequence===previous,'Board signal cursor differs');return page;
+    }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e}finally{held.busy=false}
+  }
   /** Main progress from the same verified held view. recordedPhase is a
    * durable observation, never a claim that a process is running now. */
   async readCoordinatorProgress(header:ResearchProgressHeader,selection:CoordinatorPageKind,offset=0,limit?:number):Promise<CoordinatorProgressPage>{
@@ -574,7 +699,7 @@ export class ApplicationClient {
       const profile=(v:string)=>/^[a-zA-Z0-9_-]{1,64}$/.test(v);
       const role=(r:ResearchRoleReceipt|undefined,coordinator:boolean)=>!!r&&r.projectId===held.scope.projectId&&r.projectGeneration>0n&&r.projectGeneration<=held.scope.projectGeneration
         &&canonicalUuid(r.bindingId)&&r.bindingRevision>0n&&r.name.trim().length>0&&Array.from(r.name).length<=128
-        &&(coordinator?r.role===ResearchRole.COORDINATOR:[ResearchRole.EXECUTOR,ResearchRole.VERIFIER,ResearchRole.REVIEWER,ResearchRole.WRITER].includes(r.role));
+        &&(coordinator?r.role===ResearchRole.COORDINATOR:[ResearchRole.EXECUTOR,ResearchRole.VERIFIER,ResearchRole.REVIEWER,ResearchRole.WRITER,ResearchRole.RESEARCHER].includes(r.role));
       const bounded=(v:string,max:number)=>v.length>0&&v.trim()===v&&Array.from(v).length<=max&&!/[\u0000-\u001f\u007f-\u009f]/u.test(v);
       const text=(r:CoordinatorRecordedText|undefined,max:number,revision:bigint)=>r===undefined||bounded(r.value,max)&&r.sequence>0n&&r.sequence<=revision&&r.committedMs>0n
         &&profile(r.sourceProfileId)&&r.sourceProfileRevision>0n&&role(r.sourceRole,true)&&r.sourceRole?.projectGeneration===r.sourceProjectGeneration;
@@ -618,7 +743,7 @@ export class ApplicationClient {
       const same=(a:{turnIndex:number;origin:CoordinatorHistoryOrigin;byteOffset:number},b:{turnIndex:number;origin:CoordinatorHistoryOrigin;byteOffset:number})=>a.turnIndex===b.turnIndex&&a.origin===b.origin&&a.byteOffset===b.byteOffset;
       for(const c of page.chunks){
         const bytes=Buffer.byteLength(c.text,'utf8'),terminal=c.endedMs!==undefined,assistant=c.origin===CoordinatorHistoryOrigin.ASSISTANT;
-        demand(same(expected,c)&&c.turnIndex<page.totalTurns&&canonicalUuid(c.sessionEpoch)&&c.turn>0n&&c.projectGeneration>0n&&c.projectGeneration<=held.scope.projectGeneration&&c.startedMs>0n&&(c.endedMs===undefined||c.endedMs>=c.startedMs)&&terminal===(c.outcome!==undefined)&&(!terminal||[ResearchTurnOutcome.COMPLETED,ResearchTurnOutcome.CANCELLED,ResearchTurnOutcome.FAILED,ResearchTurnOutcome.INTERRUPTED].includes(c.outcome!))&&(!assistant||terminal)&&(!c.sourceTruncated||assistant)&&(!c.telemetry||assistant&&c.byteOffset===0&&!!c.telemetry.statistics&&opaque(c.telemetry.receiptId))&&c.profileName.length>0&&Array.from(c.profileName).length<=128&&!/[\u0000-\u001f\u007f]/u.test(c.profileName)&&bytes<=8192&&!c.text.includes('\0')&&(bytes>0||c.messageComplete),'Invalid Coordinator archive chunk');
+        demand(same(expected,c)&&c.turnIndex<page.totalTurns&&canonicalUuid(c.sessionEpoch)&&c.turn>0n&&c.projectGeneration>0n&&c.projectGeneration<=held.scope.projectGeneration&&c.startedMs>0n&&(c.endedMs===undefined||c.endedMs>=c.startedMs)&&terminal===(c.outcome!==undefined)&&(!terminal||[ResearchTurnOutcome.COMPLETED,ResearchTurnOutcome.CANCELLED,ResearchTurnOutcome.FAILED,ResearchTurnOutcome.INTERRUPTED,ResearchTurnOutcome.CANCELLED_BEFORE_DISPATCH].includes(c.outcome!))&&(!assistant||terminal)&&(!c.sourceTruncated||assistant)&&(!c.telemetry||assistant&&c.byteOffset===0&&!!c.telemetry.statistics&&opaque(c.telemetry.receiptId))&&c.profileName.length>0&&Array.from(c.profileName).length<=128&&!/[\u0000-\u001f\u007f]/u.test(c.profileName)&&bytes<=8192&&!c.text.includes('\0')&&(bytes>0||c.messageComplete),'Invalid Coordinator archive chunk');
         expected=!c.messageComplete?{...expected,byteOffset:expected.byteOffset+bytes}:!assistant&&terminal?{...expected,origin:CoordinatorHistoryOrigin.ASSISTANT,byteOffset:0}:{turnIndex:expected.turnIndex+1,origin:CoordinatorHistoryOrigin.HUMAN,byteOffset:0};
       }
       demand(page.next?same(page.next,expected)&&expected.turnIndex<page.totalTurns&&page.chunks.length===limit:expected.turnIndex===page.totalTurns,'Invalid Coordinator archive continuation');
@@ -643,7 +768,7 @@ export class ApplicationClient {
       const same=(a:{turnIndex:number;origin:CoordinatorHistoryOrigin;byteOffset:number},b:{turnIndex:number;origin:CoordinatorHistoryOrigin;byteOffset:number})=>a.turnIndex===b.turnIndex&&a.origin===b.origin&&a.byteOffset===b.byteOffset;
       for(const c of page.chunks){
         const bytes=Buffer.byteLength(c.text,'utf8'),assistant=c.origin===CoordinatorHistoryOrigin.ASSISTANT;
-        demand(same(expected,c)&&c.turnIndex<page.totalTurns&&c.sessionEpoch===page.sessionEpoch&&c.turn>0n&&c.projectGeneration>0n&&c.projectGeneration<=held.scope.projectGeneration&&c.startedMs>0n&&c.endedMs!==undefined&&c.endedMs>=c.startedMs&&c.outcome!==undefined&&[ResearchTurnOutcome.COMPLETED,ResearchTurnOutcome.CANCELLED,ResearchTurnOutcome.FAILED,ResearchTurnOutcome.INTERRUPTED].includes(c.outcome)&&(!c.sourceTruncated||assistant)&&(!c.telemetry||assistant&&c.byteOffset===0&&!!c.telemetry.statistics&&opaque(c.telemetry.receiptId))&&(!assistant||c.byteOffset>0||!!c.telemetry)&&c.profileName.length>0&&Array.from(c.profileName).length<=128&&!/[\u0000-\u001f\u007f]/u.test(c.profileName)&&bytes<=8192&&!c.text.includes('\0')&&(bytes>0||c.messageComplete),'Invalid child archive chunk');
+        demand(same(expected,c)&&c.turnIndex<page.totalTurns&&c.sessionEpoch===page.sessionEpoch&&c.turn>0n&&c.projectGeneration>0n&&c.projectGeneration<=held.scope.projectGeneration&&c.startedMs>0n&&c.endedMs!==undefined&&c.endedMs>=c.startedMs&&c.outcome!==undefined&&[ResearchTurnOutcome.COMPLETED,ResearchTurnOutcome.CANCELLED,ResearchTurnOutcome.FAILED,ResearchTurnOutcome.INTERRUPTED,ResearchTurnOutcome.CANCELLED_BEFORE_DISPATCH].includes(c.outcome)&&(!c.sourceTruncated||assistant)&&(!c.telemetry||assistant&&c.byteOffset===0&&!!c.telemetry.statistics&&opaque(c.telemetry.receiptId))&&(!assistant||c.byteOffset>0||!!c.telemetry)&&c.profileName.length>0&&Array.from(c.profileName).length<=128&&!/[\u0000-\u001f\u007f]/u.test(c.profileName)&&bytes<=8192&&!c.text.includes('\0')&&(bytes>0||c.messageComplete),'Invalid child archive chunk');
         expected=!c.messageComplete?{...expected,byteOffset:expected.byteOffset+bytes}:!assistant?{...expected,origin:CoordinatorHistoryOrigin.ASSISTANT,byteOffset:0}:{turnIndex:expected.turnIndex+1,origin:CoordinatorHistoryOrigin.HUMAN,byteOffset:0};
       }
       demand(page.next?same(page.next,expected)&&expected.turnIndex<page.totalTurns&&page.chunks.length===limit:expected.turnIndex===page.totalTurns,'Invalid child archive continuation');

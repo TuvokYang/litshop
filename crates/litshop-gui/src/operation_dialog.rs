@@ -16,7 +16,6 @@ pub(super) enum OperationKind {
     Profiles,
     Services,
     SyncReview,
-    Advanced,
 }
 impl OperationKind {
     fn title(self) -> &'static str {
@@ -28,17 +27,15 @@ impl OperationKind {
             Self::Profiles => "text.library-configuration",
             Self::Services => "text.settings",
             Self::SyncReview => "sync.dialog.title",
-            Self::Advanced => "text.advanced-operations",
         })
     }
     fn dimensions(self) -> (f32, f32) {
         match self {
             Self::New => (520., 180.),
-            Self::Search => (610., 520.),
+            Self::Search => (610., 400.),
             Self::Profiles => (700., crate::profiles_ui::LOCATION_CHOOSER_HEIGHT),
             Self::Batch | Self::Organization => (760., 660.),
-            Self::Advanced => (610., 420.),
-            Self::Services => (900., 720.),
+            Self::Services => (840., 600.),
             Self::SyncReview => (640., 460.),
         }
     }
@@ -105,7 +102,7 @@ impl OperationDialog {
                 return false;
             }
             crate::file_picker::cancel(window);
-            true
+            owned_dialog::prepare_child_close(window, cx)
         });
         Self {
             owner,
@@ -123,12 +120,21 @@ impl OperationDialog {
         self.closing = true;
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let owner = self.owner.clone();
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let kind = self.kind;
         window.defer(cx, move |window, cx| {
+            if !owned_dialog::prepare_child_close(window, cx) {
+                // Native owner could not be restored; leave the child live.
+                // Its titlebar close callback can retry owner restoration.
+                window.refresh();
+                return;
+            }
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             if owner.update_entity(cx, |this, _| {
                 this.desktop.close_operation_for_review
-                    && this.desktop.pending_operation == Some(OperationKind::SyncReview)
-                    && this.services.sync_review_open
+                    && (kind == OperationKind::Profiles
+                        || (this.desktop.pending_operation == Some(OperationKind::SyncReview)
+                            && this.services.sync_review_open))
             }).unwrap_or(false) {
                 owner.return_active_child_focus(window, cx);
             }
@@ -194,6 +200,8 @@ impl Workbench {
             !self.pending_native_review() && self.research_writes.is_empty(),
             crate::i18n::text("operation.review-first")
         );
+        anyhow::ensure!(kind != OperationKind::Profiles || !self.profiles.transfer_active(),
+            crate::i18n::text("library.transfer.applying"));
         self.clear_operation_feedback();
         self.desktop.operation_serial = self.desktop.operation_serial.wrapping_add(1);
         let serial = self.desktop.operation_serial;
@@ -204,7 +212,11 @@ impl Workbench {
                 Some((self.filter_input.clone(), self.query_tags.clone()));
         }
         self.set_operation_flag(kind, true);
-        let (width, height) = kind.dimensions();
+        let (width, height) = if kind == OperationKind::Profiles && self.profiles.has_transfer_review() {
+            (700., crate::profiles_ui::LOCATION_REVIEW_HEIGHT)
+        } else {
+            kind.dimensions()
+        };
         let spec = DialogSpec::new(kind.title(), width, height)
             .min_size(width.min(460.), height.min(340.));
         let opened = owned_dialog::open(window, cx, spec, move |owner, window, cx| {
@@ -226,6 +238,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        anyhow::ensure!(tab!=ServiceTab::Capture,crate::i18n::text("operation.close-first"));
         if self.desktop.operation == Some(OperationKind::Services) {
             self.desktop.service_tab = tab;
             self.services.output_open = false;
@@ -254,7 +267,6 @@ impl Workbench {
             OperationKind::Profiles => self.profiles.show = value,
             OperationKind::Services => self.services.open = value,
             OperationKind::SyncReview => self.services.sync_review_open = value,
-            OperationKind::Advanced => self.desktop.menu_open = value,
         }
     }
     fn operation_active(&self, kind: OperationKind, serial: u64) -> bool {
@@ -267,14 +279,13 @@ impl Workbench {
         match kind {
             OperationKind::New => self.desktop.new_open,
             OperationKind::Search => self.desktop.filter_open,
-            // The batch interaction has an intentional in-panel toggle.
-            // It must not close the native window; its explicit close button does.
-            OperationKind::Batch => true,
+            // The former inline toggle is gone; the owned footer's Cancel
+            // sets this flag false to close the exact child.
+            OperationKind::Batch => self.batch_panel_open,
             OperationKind::Organization => self.organization.management,
             OperationKind::Profiles => self.profiles.show,
             OperationKind::Services => self.services.open,
             OperationKind::SyncReview => self.services.sync_review_open,
-            OperationKind::Advanced => self.desktop.menu_open,
         }
     }
     fn finish_operation(
@@ -323,10 +334,11 @@ impl Workbench {
             self.profiles.cancel_transfer_review();
         }
         if kind==OperationKind::SyncReview { self.discard_sync_modal_review(); }
+        let preserve_feedback = kind == OperationKind::Profiles && self.desktop.close_operation_for_review;
         self.desktop.close_operation_for_review = false;
         self.set_operation_flag(kind, false);
         self.desktop.operation = None;
-        self.clear_operation_feedback();
+        if !preserve_feedback { self.clear_operation_feedback(); }
         self.picker_epoch = self.picker_epoch.wrapping_add(1);
         cx.notify();
     }
@@ -399,8 +411,7 @@ impl Workbench {
             OperationKind::Profiles => self.profiles.rebind_inputs(window, cx),
             OperationKind::Services => {
                 self.services.rebind_inputs(window, cx);
-                self.browser_connector.rebind_inputs(window, cx);
-                rebind_input(&mut self.mcp_port_input, window, cx, "", false);
+                if self.desktop.service_tab==ServiceTab::Security {rebind_input(&mut self.mcp_port_input, window, cx, "", false);}
             }
             _ => {}
         }
@@ -432,12 +443,15 @@ impl Workbench {
         if self.desktop.operation.is_some() {
             return;
         }
+        if self.desktop.pending_operation.is_none() && self.profiles.has_transfer_review() {
+            self.desktop.pending_operation = Some(OperationKind::Profiles);
+        }
         // Linux floating transients select the currently keyboard-focused
         // parent. The native child-close and FocusIn events may be separate.
         // Keep the exact owner-bound Sync review pending until its own window
         // is active; never consume authorization or target another window.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if self.desktop.pending_operation == Some(OperationKind::SyncReview)
+        if matches!(self.desktop.pending_operation, Some(OperationKind::SyncReview | OperationKind::Profiles))
             && !cx.active_window().is_some_and(|h| h.window_id() == window.window_handle().window_id())
         {
             return;
@@ -450,14 +464,18 @@ impl Workbench {
                 || this.pending_native_review()
                 || !this.research_writes.is_empty()
             {
+                if kind == OperationKind::Profiles && this.profiles.has_transfer_review() {
+                    this.desktop.pending_operation = Some(kind);
+                }
                 return;
             }
+            if kind == OperationKind::Profiles && !this.profiles.has_transfer_review() { return; }
             if kind == OperationKind::Batch && this.batch_preview.is_none() {
                 return;
             }
             if kind==OperationKind::SyncReview && !this.services.sync_review_open{return;}
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            if kind == OperationKind::SyncReview
+            if matches!(kind, OperationKind::SyncReview | OperationKind::Profiles)
                 && !cx.active_window().is_some_and(|h| h.window_id() == window.window_handle().window_id())
             {
                 this.desktop.pending_operation = Some(kind);
@@ -484,6 +502,9 @@ impl Workbench {
                 this.open_operation(kind, window, cx)
             };
             if let Err(e) = result {
+                if kind == OperationKind::Profiles && this.profiles.has_transfer_review() {
+                    this.desktop.pending_operation = Some(kind);
+                }
                 this.report(Err(e), "");
             }
             cx.notify();
@@ -564,7 +585,7 @@ impl Workbench {
                         .p_3()
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .flex().flex_col()
                         .child(panel)
                         .into_any_element()
                 })
@@ -577,7 +598,6 @@ impl Workbench {
             }
             OperationKind::Services => self.render_services(cx),
             OperationKind::SyncReview => self.render_sync_dialog(cx).into_any_element(),
-            OperationKind::Advanced => self.render_advanced_operations(cx).into_any_element(),
         };
         div()
             .size_full()
@@ -594,22 +614,15 @@ impl Workbench {
                     .flex_col()
                     .child(body),
             )
-            .children(
-                (kind == OperationKind::Services
-                    && self.desktop.service_tab == ServiceTab::Recovery
-                    && self.plugin_run_review.is_none()
-                    && self.plugin_menu_review.is_none()
-                    && self.conflict.is_none()
-                    && !self.services.sync_review_open)
-                    .then(|| self.render_operation_diagnostics(cx)),
-            )
-            .children((kind!=OperationKind::SyncReview&&(self.job.is_some() || !self.status.is_empty())).then(|| self.render_operation_status(cx)))
+            // Completed messages belong to the shared notification center.
+            // An operation may still show its live cancellable progress.
+            .children((!matches!(kind, OperationKind::SyncReview | OperationKind::Profiles) && self.job.is_some()).then(|| self.render_operation_status(cx)))
             .into_any_element()
     }
     /// Render the sole Core writer's actual progress in the operation that
     /// initiated (or currently owns) the user's attention. The parent banner
     /// is hidden while this window is active, so no duplicate progress panels.
-    fn render_operation_status(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    pub(super) fn render_operation_status(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let job = self.job.as_ref();
         let message = job
             .map(|job| job.last_progress.clone())
@@ -660,12 +673,11 @@ impl Workbench {
                 )
             }))
     }
-    fn render_operation_diagnostics(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        div().id("operation-diagnostics").max_h(px(220.)).overflow_y_scroll().p_2().flex().flex_col().gap_1()
+    pub(super) fn render_operation_diagnostics(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        div().id("operation-diagnostics").min_w_0().flex().flex_col().gap_2()
             .children(self.index_status.as_ref().filter(|s|!s.complete).map(|status|{
-                div().p_2().bg(rgb(0xFFF6D9)).flex().gap_2().items_center()
-                    .child(div().flex_1().child(if status.pending==0{crate::i18n::text("dynamic-label.index-warning-short").to_owned()}else{crate::i18n::format_text("dynamic.index.incomplete",&[("pending",status.pending.to_string()),("total",status.units.to_string())])})
-                    .children((status.pending==0).then(||self.library.as_ref().map(|l|l.warnings().iter().take(3).map(|w|muted(w.clone())).collect::<Vec<_>>()).unwrap_or_default()).into_iter().flatten()))
+                div().flex().flex_wrap().gap_2().items_center()
+                    .child(div().flex_1().child(if status.pending==0{crate::i18n::text("dynamic-label.index-warning-short").to_owned()}else{crate::i18n::format_text("dynamic.index.incomplete",&[("pending",status.pending.to_string()),("total",status.units.to_string())])}))
                     .children((status.pending>0).then(||button("pause-index",if self.index_autocomplete{crate::i18n::action("pause-index-pause")}else{crate::i18n::action("pause-index")}).on_click(cx.listener(|this,_,_,cx|{this.index_autocomplete=!this.index_autocomplete;cx.notify();}))))
             }))
             .children(self.index_status.as_ref().filter(|s|s.complete&&!s.source_coverage_complete).map(|_|muted(crate::i18n::text("ui.main.the-derived-index-is-ready-but-some-original-text-coverage-is-incomplete"))))

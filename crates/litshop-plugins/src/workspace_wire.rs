@@ -28,6 +28,7 @@ pub(crate) fn allowed_keys(name:&str)->Option<&'static [&'static str]>{
         "create_workspace_directory"=>&["path"],
         "write_workspace_file"=>&["path","expected_sha256","encoding","data"],
         "delete_workspace_file"=>&["path","expected_sha256"],
+        "inspect_workspace_cleanup_candidate"=>&["path"],
         "list_workspace_transactions"=>&["after","limit"],
         "verify_workspace_artifact"=>&["receipt_id","path","expected_sha256","expected_previous_sha256"],
         "restore_workspace_file"=>&["receipt_id","path","expected_sha256"],
@@ -39,6 +40,14 @@ pub(crate) fn allowed_keys(name:&str)->Option<&'static [&'static str]>{
 /// Never resolves a path or grants authority: callers must still check the
 /// reviewed root identity, links, mounts and handle-relative filesystem access.
 pub fn validate_workspace_relative_path(path:&str)->Result<()> {
+    crate::sensitive_locator::reject_sensitive_locator(path)?;
+    validate_workspace_path_shape(path)
+}
+/// Metadata-only compatibility validator. It does not authorize a path to be
+/// opened, enumerated, or transferred: use validate_workspace_relative_path
+/// for all actual tool/storage paths. Older archive exclusion names can be
+/// verified structurally and omitted without exposing their original text.
+pub fn validate_workspace_path_shape(path:&str)->Result<()> {
     ensure!(!path.is_empty() && path.len()<=1024 && !path.contains(['\\',':','\0']) && !path.chars().any(char::is_control),
         "invalid workspace path");
     let parts:Vec<_>=path.split('/').collect();
@@ -54,6 +63,19 @@ pub fn validate_workspace_relative_path(path:&str)->Result<()> {
     }
     Ok(())
 }
+/// Conservative temporary candidate policy. A name is only a candidate, not
+/// proof of disposability. The host must never recurse or scan other roots.
+/// Both transport and local provider repeat this lexical boundary.
+pub fn validate_workspace_cleanup_path(path:&str)->Result<()>{
+    validate_workspace_relative_path(path)?;
+    let (dir,remainder)=path.split_once('/').context("cleanup requires an explicitly named temporary file")?;
+    ensure!(dir=="tmp"&&!remainder.split('/').any(|part|part.starts_with('.')),
+        "cleanup candidate must be inside the workspace temporary directory");
+    // No filename suffix proves an item obsolete. An explicitly named .log,
+    // .json, binary or other ordinary child of tmp is only a candidate.
+    Ok(())
+}
+
 fn portable_path(value:&Value)->Result<&str>{
     let path=value.as_str().context("workspace path must be text")?;
     validate_workspace_relative_path(path)?;
@@ -126,6 +148,9 @@ pub(crate) fn validate(name:&str,args:&Value)->Result<()>{
             portable_path(args.get("path").context("workspace file path required")?)?;
             exact_sha(args.get("expected_sha256").context("workspace delete digest required")?,false)?;
         }
+        "inspect_workspace_cleanup_candidate"=>{
+            validate_workspace_cleanup_path(portable_path(args.get("path").context("cleanup candidate path required")?)?)?;
+        }
         "list_workspace_transactions"=>{
             if let Some(after)=args.get("after"){canonical_uuid(after)?;}
             optional_uint(args,"limit",1,MAX_PAGE)?;
@@ -196,6 +221,15 @@ fn listed_target(value:&Value,args:&Value)->Result<()>{
 /// Reject rather than redact a malformed result so no misleading/replayable
 /// receipt is constructed after a possibly successful mutation.
 pub(crate) fn validate_result(name:&str,args:&Value,value:&Value)->Result<()>{
+    validate_result_scoped(name,args,value,None)
+}
+/// Independent workspace identity comes only from the host's launch binding,
+/// never from the model's request or the returned JSON. Existing low-level
+/// mutation receipts retain their historical project_id field (owner UUID).
+pub(crate) fn validate_independent_result(name:&str,args:&Value,value:&Value,chat_id:&str)->Result<()>{
+    validate_result_scoped(name,args,value,Some(chat_id))
+}
+fn validate_result_scoped(name:&str,args:&Value,value:&Value,chat:Option<&str>)->Result<()>{
     let extra:&[&str]=match name{
         "list_workspace"=>&["entries","truncated","skipped_unsafe","next_after"],
         "read_workspace_file"=>&["path","offset","total_bytes","sha256","encoding","data","next_offset"],
@@ -203,14 +237,23 @@ pub(crate) fn validate_result(name:&str,args:&Value,value:&Value)->Result<()>{
             "current_bytes","current_digest_verified","previous_sha256","previous_bytes","previous_digest_verified",
             "restore_lineage_verified","execution_verified","scientific_validity_verified"],
         "list_workspace_transactions"=>&["entries","truncated","skipped_invalid","next_after"],
+        "inspect_workspace_cleanup_candidate"=>&["path","size","sha256","disposable_proven","frees_disk_space"],
         "write_workspace_file"|"create_workspace_directory"|"delete_workspace_file"|"restore_workspace_file"=>&["receipt","committed"],
         _=>bail!("unknown workspace result"),
     };
-    let mut fields=vec!["project_id","generation","source","data_is_untrusted"];
+    let mut fields=if chat.is_some(){vec!["chat_id","source","data_is_untrusted"]}
+        else{vec!["project_id","generation","source","data_is_untrusted"]};
     fields.extend_from_slice(extra);closed_object(value,&fields)?;
-    ensure!(value["source"]=="reviewed_study_workspace"&&value["data_is_untrusted"]==true
-        &&value["generation"].as_u64().is_some_and(|g|g>0),"invalid workspace result scope");
-    canonical_uuid(&value["project_id"])?;
+    let identity=if let Some(chat_id)=chat{
+        ensure!(value["source"]=="reviewed_chat_workspace"&&value["data_is_untrusted"]==true
+            &&value["chat_id"]==chat_id,"invalid independent workspace result scope");
+        &value["chat_id"]
+    }else{
+        ensure!(value["source"]=="reviewed_study_workspace"&&value["data_is_untrusted"]==true
+            &&value["generation"].as_u64().is_some_and(|g|g>0),"invalid workspace result scope");
+        &value["project_id"]
+    };
+    canonical_uuid(identity)?;
     match name{
         "list_workspace"=>{
             let entries=value["entries"].as_array().context("invalid workspace entries")?;
@@ -230,6 +273,13 @@ pub(crate) fn validate_result(name:&str,args:&Value,value:&Value)->Result<()>{
                 &&value["data"].as_str().is_some(),"invalid workspace content metadata");
             nullable(&value["next_offset"],uint)?;
         }
+        "inspect_workspace_cleanup_candidate"=>{
+            exact_target(&value["path"],args)?;
+            validate_workspace_cleanup_path(portable_path(&value["path"])?)?;
+            ensure!(value["size"].as_u64().is_some_and(|n|n<=MAX_FILE_BYTES),"cleanup size exceeds bound");
+            exact_sha(&value["sha256"],false)?;
+            ensure!(value["disposable_proven"]==false&&value["frees_disk_space"]==false,"invalid cleanup claim");
+        }
         "verify_workspace_artifact"=>{
             exact_target(&value["path"],args)?;canonical_uuid(&value["receipt_id"])?;
             ensure!(value["receipt_id"]==args["receipt_id"],"workspace result receipt mismatch");
@@ -245,14 +295,14 @@ pub(crate) fn validate_result(name:&str,args:&Value,value:&Value)->Result<()>{
             ensure!(entries.len()<=MAX_PAGE as usize,"workspace result page exceeds bound");
             for entry in entries{
                 closed_object(entry,&["receipt","committed","retained_content"])?;
-                receipt(&entry["receipt"],&value["project_id"])?;
+                receipt(&entry["receipt"],identity)?;
                 boolean(&entry["committed"])?;boolean(&entry["retained_content"])?;
             }
             boolean(&value["truncated"])?;uint(&value["skipped_invalid"])?;
             nullable(&value["next_after"],canonical_uuid)?;
         }
         _=>{
-            receipt(&value["receipt"],&value["project_id"])?;
+            receipt(&value["receipt"],identity)?;
             exact_target(&value["receipt"]["target"],args)?;
             ensure!(value["committed"]==true,"invalid workspace commit metadata");
             let kinds:&[&str]=match name{"write_workspace_file"=>&["create","replace"],
@@ -273,6 +323,45 @@ mod tests{
     fn scoped(mut value:Value)->Value{
         value["project_id"]=json!(PROJECT);value["generation"]=json!(1);
         value["source"]=json!("reviewed_study_workspace");value["data_is_untrusted"]=json!(true);value
+    }
+    #[test]
+    fn independent_workspace_wire_cannot_impersonate_study_or_other_chat(){
+        let args=json!({"path":"notes.txt","encoding":"utf8"});
+        let mut independent=json!({"chat_id":PROJECT,"source":"reviewed_chat_workspace","data_is_untrusted":true,
+            "path":"notes.txt","offset":0,"total_bytes":1,"sha256":"a".repeat(64),"encoding":"utf8","data":"x","next_offset":null});
+        assert!(validate_independent_result("read_workspace_file",&args,&independent,PROJECT).is_ok());
+        assert!(validate_result("read_workspace_file",&args,&independent).is_err());
+        assert!(validate_independent_result("read_workspace_file",&args,&independent,RECEIPT).is_err());
+        independent["project_id"]=json!(PROJECT);
+        assert!(validate_independent_result("read_workspace_file",&args,&independent,PROJECT).is_err());
+        let mut write=json!({"chat_id":PROJECT,"source":"reviewed_chat_workspace","data_is_untrusted":true,
+            "receipt":{"project_id":PROJECT,"id":RECEIPT,"kind":"create","target":"notes.txt","before_sha256":null,"after_sha256":"a".repeat(64),"restore_of":null,"source_was_pending":false},"committed":true});
+        assert!(validate_independent_result("write_workspace_file",&json!({"path":"notes.txt"}),&write,PROJECT).is_ok());
+        write["receipt"]["project_id"]=json!(RECEIPT);
+        assert!(validate_independent_result("write_workspace_file",&json!({"path":"notes.txt"}),&write,PROJECT).is_err());
+    }
+    #[test]
+    fn temporary_candidate_wire_enforces_exact_tmp_relative_path_and_no_cleanup_claim(){
+        let name="inspect_workspace_cleanup_candidate";
+        assert_eq!(crate::agent_profiles::permission_class(name),Some(crate::agent_profiles::PermissionClass::ScopedRead));
+        for path in ["tmp/run-1/output.log","tmp/stage.json","tmp/file","tmp/数据.bin"]{
+            assert!(validate(name,&json!({"path":path})).is_ok());
+        }
+        for path in ["tmp","TMP/item","temp/item","cache/item","project.txt","tmp/.secret","tmp/../project.txt","/tmp/item","C:/tmp/item","tmp/dir/../item","tmp//item","tmp/dir\\foo","tmp/CON.txt"]{
+            assert!(validate(name,&json!({"path":path})).is_err(),"{path}");
+        }
+        assert!(validate(name,&json!({"path":"tmp/item","approved":true})).is_err());
+        let args=json!({"path":"tmp/result.log"});
+        let good=scoped(json!({"path":"tmp/result.log","size":3,"sha256":"a".repeat(64),"disposable_proven":false,"frees_disk_space":false}));
+        assert!(validate_result(name,&args,&good).is_ok());
+        let mut bad=good.clone();bad["path"]=json!("/outside");
+        assert!(validate_result(name,&args,&bad).is_err());
+        let mut bad=good.clone();bad["disposable_proven"]=json!(true);
+        assert!(validate_result(name,&args,&bad).is_err());
+        let mut bad=good.clone();bad["frees_disk_space"]=json!(true);
+        assert!(validate_result(name,&args,&bad).is_err());
+        let mut bad=good.clone();bad["data"]=json!("contents");
+        assert!(validate_result(name,&args,&bad).is_err());
     }
     #[test]
     fn workspace_result_paths_are_relative_and_exact_not_raw_evidence_rewritten(){
@@ -339,6 +428,22 @@ mod tests{
         for (key,value) in [("receipt_id",json!(uuid::Uuid::nil().to_string())),("path",json!("../output.csv")),("expected_sha256",json!("missing")),
             ("expected_previous_sha256",json!("B".repeat(64))),("expected_previous_sha256",Value::Null),("root",json!("/tmp"))]{
             let mut invalid=args.clone();invalid[key]=value;assert!(validate("verify_workspace_artifact",&invalid).is_err(),"{key}");
+        }
+    }
+    #[test]
+    fn sensitive_wire_returns_only_broker_routing_signal(){
+        use crate::sensitive_locator::DeniedSensitiveLocator;
+        for path in [".env.example",".ssh/id_ed25519","nested/.ＡＷＳ/credentials","C:\\Users\\A\\.SSH\\config","safe.txt:secret"]{
+            let error=validate("read_workspace_file",&json!({"path":path})).unwrap_err();
+            assert!(error.downcast_ref::<DeniedSensitiveLocator>().is_some());
+            assert!(!error.to_string().contains(path));
+            let args=json!({"directory":"data"});
+            let result=scoped(json!({"entries":[{"path":format!("data/{path}"),"kind":"file","size":1}],
+                "truncated":false,"skipped_unsafe":0,"next_after":null}));
+            assert!(validate_result("list_workspace",&args,&result).is_err());
+        }
+        for path in [".agents/tools/run/main.ts","src/credentials.rs","results/final.txt","data/tmp/result.csv"]{
+            assert!(validate("read_workspace_file",&json!({"path":path})).is_ok());
         }
     }
     #[test]

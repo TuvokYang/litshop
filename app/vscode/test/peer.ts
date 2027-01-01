@@ -2,7 +2,7 @@
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {create,toBinary} from '@bufbuild/protobuf';
-import {ReviewMetadataMutationSchema, ResearchProgressEventKind, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ReviewMetadataMutationSchema, ResearchProgressEventKind, ResearchHandoffEndpointKind, ResearchHandoffDirection, ResearchHandoffKind, ResearchHandoffState, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis, TaskCompletionOutcome} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import { FrameDecoder, encode, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction } from '../src/rpc';
 const args=process.argv.slice(2);
 if(args.length<2||args[0]!=='--library'||!path.isAbsolute(args[1]))process.exit(91);
@@ -18,7 +18,7 @@ const reply=(case_: string,value:object,forcedId=id)=>{
 };
 const owner='e0f8d148-203a-4077-8f65-0e7b652e5315';
 let activeWriter=writer;
-const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events")||mode.startsWith("progress-coordinator-events"),researchCoordinatorProgress:mode.startsWith("progress-coordinator"),researchProgressCoordinatorEvents:mode.startsWith("progress-coordinator-events"),researchTaskHistory:archive&&mode.startsWith("progress-task-history")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...(mode==='unsolicited-inbound-mcp'?{inboundMcpOwner:true,inboundMcpSession:owner}:mode==='unsolicited-inbound-mcp-session'?{inboundMcpSession:owner}:{}),...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
+const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events")||mode.startsWith("progress-coordinator-events"),researchCoordinatorProgress:mode.startsWith("progress-coordinator"),researchProgressCoordinatorEvents:mode.startsWith("progress-coordinator-events"),researchHandoffHistory:mode.startsWith('progress-handoff')||mode.startsWith('progress-board-signal'),researchBoardSignals:mode.startsWith('progress-board-signal'),researchTaskHistory:archive&&mode.startsWith("progress-task-history")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...(mode==='unsolicited-inbound-mcp'?{inboundMcpOwner:true,inboundMcpSession:owner}:mode==='unsolicited-inbound-mcp-session'?{inboundMcpSession:owner}:{}),...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
 let pending:any;let recoveryPending:any;let recoveryStatus:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
 const fixedItem={id:'00000000-0000-0000-0000-000000000001',title:'Synthetic item',revision:7n};
 const editable={title:fixedItem.title,creators:['Synthetic author'],tags:[],collections:[]};
@@ -62,6 +62,17 @@ const decoder=new FrameDecoder(frame=>{
   if(method.case==='openResearchProgress'){
     if(!research||!mode.startsWith('progress')||mode==='progress-legacy'||method.value.progressSession!==progressSession||method.value.projectId!==projectId||method.value.expectedProjectGeneration!==5n||progressOpen)process.exit(114);
     progressOpen=true;reply('researchProgressOpened',{scope,projectName:projectSummary.name,scheduleInitialized:true,totalTasks:2,totalTodos:2,totalAttempts:1,taskProgress:counts(0,2),todoProgress:counts(1,2)});return;
+  }
+  if(method.case==='readBoardSignals'){
+    const v=method.value;if(!progressOpen||!mode.startsWith('progress-board-signal')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.afterSequence>12n||v.limit<1||v.limit>32)process.exit(124);
+    const rows=[10n,11n].filter(sequence=>sequence>v.afterSequence).map(sequence=>({eventId:'00000000-0000-4000-8000-'+String(Number(sequence)+70).padStart(12,'0'),projectGeneration:5n,sequence,revision:11n,source:{kind:ResearchHandoffEndpointKind.TASK,participantId:taskA,revision:3n,attemptId},target:{kind:ResearchHandoffEndpointKind.TASK,participantId:mode.endsWith('malformed')?taskA:taskB,revision:4n},direction:ResearchHandoffDirection.OUTGOING,kind:ResearchHandoffKind.RESULT,state:ResearchHandoffState.QUEUED,summary:'Actual frozen typed result signal',createdMs:times.createdMs,updatedMs:times.updatedMs,route:{outputPort:'result_ready',inputSlot:'verification_input',graphRevision:1n,schemaKind:2,schemaVersion:1,sourceTurn:2n,originProtocol:1,sourceSessionEpoch:turn.sessionEpoch}}));
+    reply('boardSignalsPage',{scope,afterSequence:v.afterSequence,highWaterSequence:12n,rows:rows.slice(0,v.limit),...(rows.length>v.limit?{nextAfterSequence:rows[v.limit-1].sequence}:{})});return;
+  }
+  if(method.case==='readHandoffHistory'){
+    const v=method.value,eventId='00000000-0000-4000-8000-000000000071';
+    if(!progressOpen||!mode.startsWith('progress-handoff')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256||!([taskA,taskB].includes(v.participantId))||v.limit<1||v.limit>32||v.eventId!==undefined&&(v.eventId!==eventId||v.limit!==1||v.afterSequence!==0n))process.exit(123);
+    const row={eventId,projectGeneration:5n,sequence:10n,revision:11n,source:{kind:ResearchHandoffEndpointKind.TASK,participantId:taskA,revision:3n},target:{kind:ResearchHandoffEndpointKind.TASK,participantId:mode==='progress-handoff-malformed'?taskA:taskB,revision:4n},direction:v.participantId===taskA?ResearchHandoffDirection.OUTGOING:ResearchHandoffDirection.INCOMING,kind:ResearchHandoffKind.RESULT,state:ResearchHandoffState.HOST_ACKNOWLEDGED,summary:'Synthetic typed handoff',createdMs:times.createdMs,updatedMs:times.updatedMs,attempts:1,referenceCount:0,artifactCount:1,todoCount:0,...(v.eventId?{detail:{references:[],artifacts:[{relativePath:'results/data.csv',sha256:'a'.repeat(64)}],remainingTodoIds:[]}}:{})};
+    reply('handoffHistoryPage',{scope,participantId:v.participantId,rows:v.afterSequence>=10n?[]:[row]});return;
   }
   if(method.case==='readCoordinatorProgress'){
     const v=method.value;
@@ -109,11 +120,17 @@ const decoder=new FrameDecoder(frame=>{
     if(!archive||!progressOpen||!mode.startsWith('progress-task-history')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.taskId!==taskB||v.attemptId!==attemptId||v.expectedClaimRevision!==2n)process.exit(125);
     const epoch=turn.sessionEpoch;
     const common={turnIndex:0,sessionEpoch:mode.endsWith('bad')?progressSession:epoch,turn:1n,projectGeneration:5n,profileName:'Actual profile',startedMs:times.startedMs,endedMs:times.endedMs,outcome:ResearchTurnOutcome.COMPLETED,messageComplete:true,byteOffset:0};
-    const chunks=[{...common,origin:CoordinatorHistoryOrigin.HUMAN,text:'Synthetic visible task instruction'},
-      {...common,origin:CoordinatorHistoryOrigin.ASSISTANT,text:'Synthetic terminal reply',telemetry:{receiptId:turn.telemetryId,statistics:turn.statistics}}];
-    const start=v.cursor?1:0,page=chunks.slice(start,start+v.limit);
+    const complete=mode.startsWith('progress-task-history-completion');
+    const st=complete?{...turn.statistics,tools:{provider:{started:2n,completed:1n,failed:1n,denied:0n,unresolved:0n},native:{started:1n,completed:1n,failed:0n,denied:0n,unresolved:0n},rounds:1n,truncated:false}}:turn.statistics;
+    const incoming='Synthetic visible task instruction';
+    // For the completion projection force a legitimate full first page
+    // (eight UTF-8 chunks), so continuation starts at assistant offset 0.
+    const human=complete?Array.from({length:8},(_,i)=>({...common,origin:CoordinatorHistoryOrigin.HUMAN,text:i<7?incoming[i]!:incoming.slice(i),byteOffset:i,messageComplete:i===7})): [{...common,origin:CoordinatorHistoryOrigin.HUMAN,text:incoming}];
+    const chunks=[...human,{...common,origin:CoordinatorHistoryOrigin.ASSISTANT,text:'Synthetic terminal reply',telemetry:{receiptId:turn.telemetryId,statistics:st}}];
+    const start=v.cursor?human.length:0,page=chunks.slice(start,start+v.limit);
+    const completion=complete&&(!v.cursor||mode.endsWith('replay'))?{toolName:'complete',taskId:mode.endsWith('foreign')?taskA:taskB,attemptId,claimRevision:2n,journalSequence:7n,committedMs:times.endedMs+10n,outcome:TaskCompletionOutcome.COMPLETED,report:'Synthetic terminal reply',checklist:[],dependencies:[],duplicateAssistantEpoch:epoch,duplicateAssistantTurn:1n,actualTiming:{sessionEpoch:epoch,turn:1n,callSha256:'a'.repeat(64),startedMs:times.startedMs+1n,endedMs:times.startedMs+11n,elapsedMs:10n,outcome:'returned'}}:undefined;
     reply('taskHistoryPage',{scope,taskId:taskB,attemptId,claimRevision:2n,availability:ResearchArchiveAvailability.AVAILABLE,totalTurns:1,sessionEpoch:epoch,
-      chunks:page,next:start+page.length<2?{turnIndex:0,origin:CoordinatorHistoryOrigin.ASSISTANT,byteOffset:0}:undefined});return;
+      chunks:page,next:start+page.length<chunks.length?{turnIndex:0,origin:CoordinatorHistoryOrigin.ASSISTANT,byteOffset:0}:undefined,completion});return;
   }
   if(method.case==='readResearchProgressPage'){
     const v=method.value;

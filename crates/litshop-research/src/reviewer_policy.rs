@@ -18,6 +18,7 @@ pub enum ReviewKind {
     Delete,
     Execute,
     External,
+    SecurityAlert,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +28,11 @@ pub enum ResourceKind {
     Workspace,
     Command,
     Connection,
+    SensitiveLocator,
+    CredentialResult,
+    NetworkRequested,
+    ExternalOperation,
+    DisclosureBoundaryUnavailable,
 }
 /// Host-derived facts only. No raw arguments, file contents, credentials,
 /// URLs, user-controlled instructions, or filesystem/network tools.
@@ -200,6 +206,8 @@ fn valid(s: &ReviewSubject) -> bool {
                 ResourceKind::Literature | ResourceKind::Note | ResourceKind::Workspace
             ) | (ReviewKind::Execute, ResourceKind::Command)
                 | (ReviewKind::External, ResourceKind::Connection)
+                | (ReviewKind::SecurityAlert, ResourceKind::SensitiveLocator | ResourceKind::CredentialResult |
+                    ResourceKind::NetworkRequested | ResourceKind::ExternalOperation | ResourceKind::DisclosureBoundaryUnavailable)
         )
         && [&s.project_id, &s.attempt_id, &s.session_id, &s.call_id]
             .into_iter()
@@ -231,6 +239,26 @@ impl PendingReview {
         lifetime: Duration,
         cancelled: bool,
     ) -> Result<Self, ReviewBlocked> {
+        if subject.facts.kind==ReviewKind::SecurityAlert{
+            return Err(ReviewBlocked::OwnerRequired);
+        }
+        Self::begin_inner(selection,subject,project,registry,gate,lifetime,cancelled)
+    }
+    // Only the dedicated host observation lane may construct this kind of
+    // pending review; the ordinary permission path cannot treat it as a grant.
+    fn begin_security_alert(
+        selection:ReviewSelection,subject:ReviewSubject,project:&StudySnapshot,registry:&AgentRegistry,
+        gate:impl Fn(&ReviewSubject,&AttemptAgentReceipt)->Gate,lifetime:Duration,cancelled:bool,
+    )->Result<Self,ReviewBlocked>{
+        if subject.facts.kind!=ReviewKind::SecurityAlert{
+            return Err(ReviewBlocked::OwnerRequired);
+        }
+        Self::begin_inner(selection,subject,project,registry,gate,lifetime,cancelled)
+    }
+    fn begin_inner(
+        selection:ReviewSelection,subject:ReviewSubject,project:&StudySnapshot,registry:&AgentRegistry,
+        gate:impl Fn(&ReviewSubject,&AttemptAgentReceipt)->Gate,lifetime:Duration,cancelled:bool,
+    )->Result<Self,ReviewBlocked>{
         if cancelled {
             return Err(ReviewBlocked::Cancelled);
         }
@@ -336,7 +364,7 @@ mod tests {
     use crate::{study_project::StudyAgentBinding, study_scheduler::AttemptRoleReceipt};
     use litshop_plugins::agent_profiles::AgentProfile;
     use std::path::PathBuf;
-    fn fixture() -> (
+    pub(super) fn fixture() -> (
         ReviewSubject,
         AttemptAgentReceipt,
         StudySnapshot,
@@ -358,7 +386,7 @@ mod tests {
                 preferred: true,
             };
             let r = AttemptAgentReceipt {
-                profile_id: p.id.clone(),
+                prompt_graph:None, profile_id: p.id.clone(),
                 profile_revision: p.revision,
                 profile_name: p.name.clone(),
                 executable_sha256: "a".repeat(64),
@@ -618,3 +646,6 @@ mod tests {
         );
     }
 }
+
+/// Project-scoped requester-side routing for independent reviewer decisions.
+pub mod project_gate;

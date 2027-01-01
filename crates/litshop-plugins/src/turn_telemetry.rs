@@ -2,6 +2,7 @@
 //! execution authority or stores prompts, outputs, credentials, paths, raw
 //! tool arguments, provider session identifiers or account labels.
 use crate::acp::{AcpEvent, NativeResearchPhase};
+use crate::native_tool_timing::{NativeTimingAccumulator,NativeToolTimings};
 use crate::acp_sessions::{SessionStatus, NegotiatedCapabilities};
 use crate::agent_profiles::ConfigValue;
 use crate::agent_telemetry::{
@@ -21,7 +22,7 @@ const MAX_SCAN_BYTES:u64=512*1024*1024;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum TurnOutcome {Completed,Cancelled,Failed,Interrupted}
+pub enum TurnOutcome {Completed,Cancelled,Failed,Interrupted,CancelledBeforeDispatch}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum TokenBasis {
@@ -153,7 +154,14 @@ fn quota_receipt(q:&AccountQuota)->QuotaReceipt{
 }
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct EnvironmentReceipt {pub frame_sha256:String,pub acknowledged:bool}
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnTelemetryRecord{
+    /// Digest of the exact host JSON in the untrusted ACP content block; raw filenames
+    /// and task labels are not duplicated into a second archive.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub environment:Option<EnvironmentReceipt>,
     pub id:String,
     pub local_session_id:String,
     /// Opaque local lifetime, independent of conversation label and remote ID.
@@ -185,6 +193,9 @@ pub struct TurnTelemetryRecord{
     pub model_calls:Vec<ModelCallUsage>,
     pub model_calls_truncated:bool,
     pub statistics:TurnStatistics,
+    /// Absent in immutable legacy receipts. Native admission/return timing only.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_tool_timing:Option<NativeToolTimings>,
 }
 fn cumulative(v:&ContextUsage)->Option<TokenUsage>{match &v.cumulative{CumulativeUsage::Reported(t)=>Some(t.clone()),_=>None}}
 fn unix_ms()->u64{SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d|u64::try_from(d.as_millis()).ok()).unwrap_or(0)}
@@ -209,7 +220,7 @@ pub struct TurnAccumulator{
     config_before:TurnConfigSnapshot,
     before:Option<ContextUsage>,after:Option<ContextUsage>, quota_before:Option<QuotaReceipt>,quota_after:Option<Option<QuotaReceipt>>,
     raw_turn:Option<TurnUsage>,model_calls:Vec<ModelCallUsage>,observed_model_calls:usize,aggregate:Option<CanonicalTokens>,
-    provider_calls:BTreeMap<String,CallOutcome>,native_calls:BTreeMap<String,CallOutcome>,truncated:bool,
+    provider_calls:BTreeMap<String,CallOutcome>,native_calls:BTreeMap<String,CallOutcome>,truncated:bool,native_timing:NativeTimingAccumulator,
 }
 impl TurnAccumulator{
     /// Worker invokes at actual prompt dispatch, never when a draft is queued.
@@ -226,11 +237,14 @@ impl TurnAccumulator{
             profile_revision:status.binding.profile_revision,executable_sha256:status.binding.executable_sha256.clone(),turn,
             started:Instant::now(),started_at_unix_ms:unix_ms(),config_before:config_snapshot(status.negotiated.as_deref(),status.config_revision),
             before:status.usage.context.clone(),after:None,quota_before:status.usage.account_quota.as_ref().map(quota_receipt),quota_after:None,
-            raw_turn:None,model_calls:vec![],observed_model_calls:0,aggregate:None,provider_calls:BTreeMap::new(),native_calls:BTreeMap::new(),truncated:false})
+            raw_turn:None,model_calls:vec![],observed_model_calls:0,aggregate:None,provider_calls:BTreeMap::new(),native_calls:BTreeMap::new(),truncated:false,native_timing:Default::default()})
     }
     /// Only events in the currently dispatched exact turn are passed here.
     /// No transcript text or arbitrary peer labels enter the record.
     pub fn observe(&mut self,event:&AcpEvent){
+        if matches!(event,AcpEvent::NativeResearchTool{..}|AcpEvent::NativeResearchReceipt{..}|AcpEvent::NativeLifecycleReport{..}){
+            self.native_timing.observe(&self.id,event,unix_ms(),u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        }
         match event{
             AcpEvent::Telemetry{update:TelemetryUpdate::Context(v)}=>self.after=Some(v.clone()),
             AcpEvent::Telemetry{update:TelemetryUpdate::Turn(v)}=>self.raw_turn=Some(v.clone()),
@@ -283,17 +297,39 @@ impl TurnAccumulator{
     }
     pub fn statistics(&self)->TurnStatistics{self.statistics_at(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))}
     pub fn finish(self,status:&SessionStatus,outcome:TurnOutcome)->TurnTelemetryRecord{
-        let statistics=self.statistics();
+        let statistics=self.statistics();let ended_at_unix_ms=unix_ms();
+        let native_tool_timing=Some(self.native_timing.finish(self.started_at_unix_ms,ended_at_unix_ms,statistics.elapsed_ms));
         let after=self.after.as_ref();
-        TurnTelemetryRecord{id:self.id,local_session_id:self.local_session_id,session_epoch:self.session_epoch,profile_id:self.profile_id,
+        let mut record=TurnTelemetryRecord{environment:None,id:self.id,local_session_id:self.local_session_id,session_epoch:self.session_epoch,profile_id:self.profile_id,
             profile_revision:self.profile_revision,executable_sha256:self.executable_sha256,turn:self.turn,
-            started_at_unix_ms:self.started_at_unix_ms,ended_at_unix_ms:unix_ms(),outcome,
+            started_at_unix_ms:self.started_at_unix_ms,ended_at_unix_ms,outcome,
             config_before:self.config_before,config_after:config_snapshot(status.negotiated.as_deref(),status.config_revision),
             context_before:self.before.as_ref().map(ContextReceipt::from),context_after:after.map(ContextReceipt::from),
             cumulative_before:self.before.as_ref().and_then(cumulative),cumulative_after:after.and_then(cumulative),
             cost_before:self.before.as_ref().and_then(|v|v.cost.clone()),cost_after:after.and_then(|v|v.cost.clone()),
             quota_before:self.quota_before,quota_after_observed:self.quota_after.is_some(),quota_after:self.quota_after.flatten(),
-            reported_turn:self.raw_turn,model_calls:self.model_calls,model_calls_truncated:statistics.observed_model_calls>MAX_CALL_RECORDS,statistics}
+            reported_turn:self.raw_turn,model_calls:self.model_calls,model_calls_truncated:statistics.observed_model_calls>MAX_CALL_RECORDS,statistics,native_tool_timing};
+        record.fit_optional_native_timing(MAX_RECORD_BYTES);record
+    }
+}
+impl TurnTelemetryRecord{
+    pub(crate) fn set_environment_receipt(&mut self,r:Option<EnvironmentReceipt>){
+        self.environment=r;self.fit_optional_native_timing(MAX_RECORD_BYTES);
+    }
+
+    /// The existing immutable envelope budget is authoritative. Additional
+    /// optional timing metadata may never be the reason a previously fitting
+    /// aggregate receipt becomes unpublishable. First retain explicit missing
+    /// coverage, then omit the optional field if even that exceeds the cap.
+    fn fit_optional_native_timing(&mut self,max_envelope:usize){
+        if self.native_tool_timing.is_none(){return}
+        // Format-1 envelope prefix/suffix is constant with a 64-char digest;
+        // a conservative 128-byte reserve also avoids a second serialization
+        // of the entire envelope during turn finalization.
+        let fits=|r:&Self|serde_json::to_vec(r).is_ok_and(|v|v.len()<=max_envelope.saturating_sub(128));
+        if fits(self){return}
+        if let Some(timing)=self.native_tool_timing.as_mut(){timing.calls.clear();timing.incomplete=true;}
+        if !fits(self){self.native_tool_timing=None;}
     }
 }
 
@@ -356,6 +392,7 @@ fn read_record(path:&Path)->Result<TurnTelemetryRecord>{
 fn validate(r:&TurnTelemetryRecord)->Result<()>{
     ensure!(valid_uuid(&r.id)&&safe_identity(&r.local_session_id)&&r.session_epoch.as_deref().is_none_or(valid_uuid)&&safe_identity(&r.profile_id)&&r.profile_revision>0&&
         valid_sha(&r.executable_sha256)&&r.turn>0&&r.model_calls.len()<=MAX_CALL_RECORDS&&r.statistics.observed_model_calls>=r.model_calls.len(),"Invalid turn telemetry identity or budget");
+    ensure!(r.environment.as_ref().is_none_or(|e| valid_sha(&e.frame_sha256)), "invalid environment digest");
     for conf in [&r.config_before,&r.config_after]{
         ensure!(conf.model.as_deref().is_none_or(safe_identifier)&&conf.options.len()<=32&&conf.options.iter().all(|o|safe_identifier(&o.id)&&safe_identifier(&o.category)&&safe_value(&o.value)),"Invalid retained configuration identifier");
     }
@@ -379,6 +416,7 @@ fn validate(r:&TurnTelemetryRecord)->Result<()>{
     for c in [&stats.tools.provider,&stats.tools.native]{
         ensure!([c.completed,c.failed,c.denied,c.unresolved].into_iter().try_fold(0u64,|sum,n|sum.checked_add(n))==Some(c.started)&&c.started<=MAX_TOOL_IDS as u64,"Invalid retained tool counts");
     }
+    if let Some(timing)=&r.native_tool_timing{timing.validate(r.started_at_unix_ms,r.ended_at_unix_ms,stats.elapsed_ms,stats.tools.native.started)?;}
     ensure!([stats.average_tps,stats.max_tps,stats.rpm,stats.cache_hit_percent].into_iter().flatten().all(|v|v.is_finite()&&v>=0.),"Invalid retained rates");
     Ok(())
 }
@@ -458,6 +496,17 @@ impl TurnTelemetryStore{
         let receipt=read_record(&self.root.join(format!("{id}.json")))?;
         ensure!(receipt.id==id&&receipt.session_epoch.as_deref()==Some(epoch)&&receipt.turn==turn,"Telemetry receipt identity mismatch");
         Ok(receipt)
+    }
+    /// Import an inert, sanitized historical receipt only. No profile/account
+    /// binding exists, and exact collision mismatches never overwrite.
+    pub fn restore_archived_record(&self,r:&TurnTelemetryRecord,apply:bool)->Result<()>{
+        validate(r)?;
+        ensure!(r.profile_id=="archived"&&r.profile_revision==1&&r.executable_sha256=="0".repeat(64)
+            &&r.quota_before.is_none()&&r.quota_after.is_none()&&!r.quota_after_observed
+            &&r.config_before.options.is_empty()&&r.config_after.options.is_empty(),"Nonportable telemetry");
+        let p=self.root.join(format!("{}.json",r.id));
+        if p.try_exists()?{ensure!(read_record(&p)?==*r,"Existing telemetry conflicts");return Ok(())}
+        if apply{self.append(r)?;}Ok(())
     }
     /// Bounded newest-first local history. Invalid records fail rather than
     /// silently deleting or hiding corrupt evidence. No private paths returned.
@@ -540,7 +589,7 @@ mod tests{
             profile_id:"fixture-profile".into(),profile_revision:7,executable_sha256:"a".repeat(64),turn:2,
             started:Instant::now(),started_at_unix_ms:123,config_before:TurnConfigSnapshot::default(),
             before:None,after:None,quota_before:None,quota_after:None,raw_turn:None,model_calls:vec![],
-            observed_model_calls:0,aggregate:None,provider_calls:BTreeMap::new(),native_calls:BTreeMap::new(),truncated:false}
+            observed_model_calls:0,aggregate:None,provider_calls:BTreeMap::new(),native_calls:BTreeMap::new(),truncated:false,native_timing:Default::default()}
     }
     #[test]
     fn silent_turn_elapsed_is_monotonic_and_exact_without_changing_statistics(){
@@ -592,11 +641,30 @@ mod tests{
     }
     fn record_fixture()->TurnTelemetryRecord{
         let a=accumulator();let statistics=a.statistics_at(1000);
-        TurnTelemetryRecord{id:a.id,local_session_id:a.local_session_id,session_epoch:a.session_epoch,profile_id:a.profile_id,profile_revision:a.profile_revision,
+        TurnTelemetryRecord{environment:None,id:a.id,local_session_id:a.local_session_id,session_epoch:a.session_epoch,profile_id:a.profile_id,profile_revision:a.profile_revision,
             executable_sha256:a.executable_sha256,turn:a.turn,started_at_unix_ms:123,ended_at_unix_ms:1123,outcome:TurnOutcome::Completed,
             config_before:a.config_before,config_after:TurnConfigSnapshot::default(),
             context_before:None,context_after:None,cumulative_before:None,cumulative_after:None,cost_before:None,cost_after:None,
-            quota_before:None,quota_after:None,quota_after_observed:false,reported_turn:None,model_calls:vec![],model_calls_truncated:false,statistics}
+            quota_before:None,quota_after:None,quota_after_observed:false,reported_turn:None,model_calls:vec![],model_calls_truncated:false,statistics,native_tool_timing:None}
+    }
+    #[test]
+    fn optional_native_timing_budget_preserves_exact_old_aggregate(){
+        use crate::native_tool_timing::{NativeToolTiming,NativeToolTimingOutcome,NativeToolTimings};
+        let mut base=record_fixture();base.statistics.tools.native.started=1;base.statistics.tools.native.completed=1;
+        let mut enriched=base.clone();enriched.native_tool_timing=Some(NativeToolTimings{calls:vec![NativeToolTiming{call_sha256:"e".repeat(64),name:"complete".into(),started_at_unix_ms:124,ended_at_unix_ms:Some(130),elapsed_ms:Some(6),outcome:NativeToolTimingOutcome::Returned,complete_report_sha256:Some("f".repeat(64))}],incomplete:false});
+        let exact_base=serde_json::to_vec(&base).unwrap();let base_len=exact_base.len();
+        enriched.fit_optional_native_timing(base_len+128+100);let coverage=enriched.native_tool_timing.as_ref().unwrap();assert!(coverage.incomplete&&coverage.calls.is_empty());assert_eq!(enriched.statistics,base.statistics);
+        enriched.fit_optional_native_timing(base_len+128);assert!(enriched.native_tool_timing.is_none());assert_eq!(serde_json::to_vec(&enriched).unwrap(),exact_base);
+    }
+    #[test]
+    fn optional_native_timing_immutable_roundtrip_and_legacy_absence(){
+        use crate::native_tool_timing::{NativeToolTiming,NativeToolTimingOutcome,NativeToolTimings};
+        let temp=tempfile::tempdir().unwrap();let store=TurnTelemetryStore::open(temp.path()).unwrap();
+        let mut old=record_fixture();assert!(!serde_json::to_string(&old).unwrap().contains("native_tool_timing"));store.append(&old).unwrap();assert!(store.read_exact(&old.id,old.session_epoch.as_deref().unwrap(),old.turn).unwrap().native_tool_timing.is_none());
+        old.id=Uuid::new_v4().to_string();old.statistics.tools.native.started=1;old.statistics.tools.native.completed=1;
+        old.native_tool_timing=Some(NativeToolTimings{calls:vec![NativeToolTiming{call_sha256:"c".repeat(64),name:"complete".into(),started_at_unix_ms:124,ended_at_unix_ms:Some(130),elapsed_ms:Some(6),outcome:NativeToolTimingOutcome::Returned,complete_report_sha256:Some("d".repeat(64))}],incomplete:false});
+        store.append(&old).unwrap();let r=store.read_exact(&old.id,old.session_epoch.as_deref().unwrap(),old.turn).unwrap();assert_eq!(r,old);assert!(store.append(&old).is_err());
+        let mut malformed=old.clone();malformed.id=Uuid::new_v4().to_string();malformed.native_tool_timing.as_mut().unwrap().calls[0].ended_at_unix_ms=Some(99999);assert!(store.append(&malformed).is_err());
     }
     #[test]
     fn turn_records_append_reopen_and_detect_tamper(){

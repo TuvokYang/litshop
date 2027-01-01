@@ -5,8 +5,8 @@
 use super::*;
 use gpui_component::{Disableable, Sizable};
 use litshop_plugins::agent_catalog::{
-    AgentCandidateReview, AgentDetection, AgentKind, AgentProbe, AgentStatus,
-    builtin_agent_catalog, default_managed_root, discover_agents, probe_reviewed,
+    AgentCandidate, AgentCandidateReview, AgentDetection, AgentKind, AgentProbe, AgentStatus, ManagedInstallIssue,
+    builtin_agent_catalog, default_managed_root, discover_agents, discover_selected_agent, discover_selected_agents, probe_reviewed,
 };
 use litshop_plugins::agent_installer::{InstallPlan, InstallProgress, install, plan_install};
 use litshop_network::{ProxyManager, ProxyRoute, ProxyTarget};
@@ -191,6 +191,7 @@ impl Dialog {
 }
 enum WorkerResult{
     Candidate(Result<AgentCandidateReview>),
+    SelectedCandidate(Result<AgentCandidateReview>),
     Plan(Result<InstallPlan>),
     Probe(Result<AgentProbe>),
     Installed(Result<(Vec<AgentDetection>,Option<AgentCandidateReview>)>),
@@ -213,10 +214,48 @@ impl Job {
     }
 }
 
+#[derive(Clone)]
+enum SelectionTarget {
+    Catalog,
+    Detected(AgentCandidate),
+    Selected(PathBuf),
+}
+
+/// Advisory metadata only. A selected folder or unknown custom file never
+/// implicitly changes provider, opens a review, launches a program, or plans
+/// an install. The explicit Test action later reviews the exact candidate.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct PickerPathKey{path:PathBuf,kind:Option<AgentKind>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PickerPathShape{File,Directory,Unavailable}
+struct PickerPathObservation{key:PickerPathKey,generation:u64,shape:PickerPathShape,candidates:Vec<AgentCandidate>}
+struct PickerPathPending{key:PickerPathKey,generation:u64,rx:mpsc::Receiver<PickerPathObservation>}
+struct QueuedPickerPath{generation:u64,key:PickerPathKey,due:std::time::Instant}
+fn picker_local_path(path:&Path)->bool{
+    #[cfg(windows)]{use std::path::{Component,Prefix};if !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_))){return false}}
+    path.is_absolute()&&path.to_str().is_some_and(|s|!s.is_empty()&&s.len()<=4096&&!s.chars().any(char::is_control))&&!path.components().any(|c|matches!(c,std::path::Component::ParentDir))
+}
+fn inspect_picker_path(key:PickerPathKey,generation:u64)->PickerPathObservation{
+    // Like backend discovery, do not auto-inspect UNC, traversal or malformed
+    // paths. A manual custom declaration is still explicitly reviewed later.
+    let shape=if picker_local_path(&key.path){match std::fs::metadata(&key.path){Ok(m) if m.is_file()=>PickerPathShape::File,Ok(m) if m.is_dir()=>PickerPathShape::Directory,_=>PickerPathShape::Unavailable}}else{PickerPathShape::Unavailable};
+    let candidates=if shape==PickerPathShape::Unavailable{vec![]}else{default_managed_root().and_then(|root|match key.kind{
+        Some(kind)=>discover_selected_agent(kind,&key.path,&root).map(|candidate|vec![candidate]),
+        None=>discover_selected_agents(&key.path,&root),
+    }).unwrap_or_default()};
+    PickerPathObservation{key,generation,shape,candidates}
+}
 #[derive(Default)]
 pub(super) struct CatalogUi{
     picker_kind:Option<AgentKind>,
-    picker_pending:bool,
+    picker_candidate:Option<AgentCandidate>,
+    picker_fill_generation:Generation,
+    picker_path_subscription:Option<gpui::Subscription>,
+    path_generation:Generation,
+    path_queue:Option<QueuedPickerPath>,
+    path_pending:Option<PickerPathPending>,
+    path_observation:Option<PickerPathObservation>,
+    retry_target:Option<SelectionTarget>,
     scan_generation:Generation,
     scan:Option<Pending<Result<Vec<AgentDetection>>>>,
     entries:Vec<AgentDetection>,
@@ -236,6 +275,37 @@ impl CatalogUi {
             ||self.entries.iter().any(|entry|entry.candidate.as_ref().is_some_and(|candidate|
                 candidate.kind==kind&&candidate.program==profile.program&&candidate.args==profile.args))
     }
+    fn clear_picker_path(&mut self){let _=self.path_generation.next();self.path_queue=None;self.path_observation=None;}
+    fn queue_picker_path(&mut self,key:Option<PickerPathKey>){
+        if key.as_ref().is_some_and(|k|self.path_observation.as_ref().is_some_and(|o|&o.key==k&&self.path_generation.current(o.generation))||self.path_queue.as_ref().is_some_and(|q|&q.key==k)||self.path_pending.as_ref().is_some_and(|p|&p.key==k&&self.path_generation.current(p.generation))){return}
+        self.clear_picker_path();
+        if let Some(key)=key{self.path_queue=Some(QueuedPickerPath{generation:self.path_generation.0,key,due:std::time::Instant::now()+Duration::from_millis(200)});}
+    }
+    fn selected_path(&self,key:&PickerPathKey)->Option<&PickerPathObservation>{
+        self.path_observation.as_ref().filter(|o|&o.key==key&&self.path_generation.current(o.generation))
+    }
+    fn poll_picker_path(&mut self)->bool{
+        let mut changed=false;
+        if let Some(work)=self.path_pending.as_ref(){
+            match work.rx.try_recv(){
+                Ok(observed)=>{if self.path_generation.current(observed.generation)&&work.generation==observed.generation{self.path_observation=Some(observed);}self.path_pending=None;changed=true;}
+                Err(mpsc::TryRecvError::Disconnected)=>{if self.path_generation.current(work.generation){self.path_observation=Some(PickerPathObservation{key:work.key.clone(),generation:work.generation,shape:PickerPathShape::Unavailable,candidates:vec![]});}self.path_pending=None;changed=true;}
+                Err(mpsc::TryRecvError::Empty)=>{},
+            }
+        }
+        // Single bounded metadata worker, latest input wins. Keystrokes do
+        // not create concurrent scans or wait on filesystem I/O on GPUI.
+        if self.path_pending.is_none()&&self.path_queue.as_ref().is_some_and(|q|q.due<=std::time::Instant::now()){
+            if let Some(q)=self.path_queue.take(){if self.path_generation.current(q.generation){
+                let (tx,rx)=mpsc::channel();let generation=q.generation;let key=q.key.clone();
+                match std::thread::Builder::new().name("agent-picker-identify".into()).spawn(move||{let _=tx.send(inspect_picker_path(q.key,generation));}){
+                    Ok(_)=>self.path_pending=Some(PickerPathPending{key,generation,rx}),
+                    Err(_)=>self.path_observation=Some(PickerPathObservation{key,generation,shape:PickerPathShape::Unavailable,candidates:vec![]}),
+                }
+                changed=true;
+            }}
+        }changed
+    }
     pub(super) fn scan(&mut self) {
         if self.scan.is_some(){return;}
         self.scan_error=false;
@@ -247,32 +317,65 @@ impl CatalogUi {
     pub(super) fn opened(&mut self){
         self.scan();self.proxy.load();
     }
+    /// Network settings open from the actual stored device configuration.
+    /// ProxyUi::load preserves an in-progress edit or save.
+    pub(super) fn open_network(&mut self){self.proxy.load();}
     pub(super) fn has_dialog(&self)->bool{ self.dialog.is_some() }
     fn current_dialog(&self,generation:u64,kind:AgentKind)->bool{
         self.run_generation.current(generation)&&self.dialog.as_ref().is_some_and(|d|d.kind()==kind)
     }
     pub(super) fn shutdown(&self){ if let Some(job)=&self.job{job.cancel();} }
+    /// An approved installation may be at the publication boundary; request
+    /// its existing cooperative cancellation and keep the owner/modal until
+    /// the worker reports its actual outcome. Metadata scanning is harmless;
+    /// an in-flight probe/review is not silently abandoned.
+    pub(super) fn prepare_close(&mut self)->bool{
+        if self.job.is_some(){self.dismiss();false}else{true}
+    }
     fn select(&mut self,kind:AgentKind)->Result<()>{
+        self.select_target(kind,SelectionTarget::Catalog)
+    }
+    fn select_target(&mut self,kind:AgentKind,target:SelectionTarget)->Result<()>{
         anyhow::ensure!(self.dialog.is_none()&&self.job.is_none(),i18n::text("agent.catalog.busy"));
-        let candidate=self.entries.iter().find(|entry|entry.entry.kind==kind).and_then(|entry|entry.candidate.clone());
-        if let Some(candidate)=candidate{
-            // Even a familiar executable name on PATH is untrusted. Do not
-            // execute --version, initialize, login or any agent code here.
-            let pending=background(&mut self.run_generation,"agent-catalog-review",move||{
-                WorkerResult::Candidate(candidate.review())
-            })?;
-            self.job=Some(Job::Ordinary(pending));
-            self.dialog=Some(Dialog::Waiting(kind,"agent.catalog.prepare"));
-        }else{
-            anyhow::ensure!(self.scan.is_none()&&!self.entries.is_empty(),i18n::text("agent.catalog.scan-first"));
-            // Planning may read the device-local proxy snapshot. Keep even
-            // that I/O off the event loop and bind the resulting exact plan.
-            let pending=background(&mut self.run_generation,"agent-install-plan",move||{
-                WorkerResult::Plan(plan_install(kind))
-            })?;
-            self.job=Some(Job::Ordinary(pending));
-            self.dialog=Some(Dialog::Waiting(kind,"agent.catalog.plan"));
-        }
+        let retry=target.clone();
+        let pending=match target{
+            SelectionTarget::Selected(path)=>{
+                // Explicit file/directory selection must never fall back to
+                // a different PATH or managed install candidate.
+                anyhow::ensure!(path.is_absolute(),i18n::text("agent.catalog.selected-path-invalid"));
+                background(&mut self.run_generation,"agent-selected-discovery",move||{
+                    WorkerResult::SelectedCandidate((||{
+                        let root=default_managed_root()?;
+                        discover_selected_agent(kind,&path,&root)?.review()
+                    })())
+                })?
+            }
+            SelectionTarget::Detected(candidate)=>{
+                anyhow::ensure!(candidate.kind==kind,"Agent selection changed");
+                background(&mut self.run_generation,"agent-catalog-review",move||{
+                    WorkerResult::Candidate(candidate.review())
+                })?
+            }
+            SelectionTarget::Catalog=>{
+                anyhow::ensure!(self.scan.is_none()&&!self.scan_error&&!self.entries.is_empty(),i18n::text("agent.catalog.scan-first"));
+                let candidate=self.entries.iter().find(|entry|entry.entry.kind==kind).and_then(|entry|entry.candidate.clone());
+                if let Some(candidate)=candidate{
+                    return self.select_target(kind,SelectionTarget::Detected(candidate));
+                }
+                // Missing components offer the exact pinned install plan,
+                // only after the owner chooses Install. No implicit download.
+                let pending=background(&mut self.run_generation,"agent-install-plan",move||{
+                    WorkerResult::Plan(plan_install(kind))
+                })?;
+                self.retry_target=Some(retry);
+                self.job=Some(Job::Ordinary(pending));
+                self.dialog=Some(Dialog::Waiting(kind,"agent.catalog.plan"));
+                return Ok(());
+            }
+        };
+        self.retry_target=Some(retry);
+        self.job=Some(Job::Ordinary(pending));
+        self.dialog=Some(Dialog::Waiting(kind,"agent.catalog.prepare"));
         Ok(())
     }
     fn start_probe(&mut self)->Result<()>{
@@ -302,6 +405,9 @@ impl CatalogUi {
                 let installed=install(&root,&plan,true,&worker_cancel,|progress|{let _=tx.try_send(progress);})?;
                 let found=discover_agents(&root);
                 let review=found.iter().find(|d|d.entry.kind==kind)
+                    // If the managed install failed verification, a separately
+                    // found local program is not the just-installed receipt.
+                    .filter(|d|d.managed_issue.is_none())
                     .and_then(|d|d.candidate.as_ref())
                     .filter(|c|same_install(&c.program,&c.args,&installed.program,&installed.args))
                     .filter(|_|!worker_cancel.load(Ordering::Acquire))
@@ -328,24 +434,32 @@ impl CatalogUi {
             }
             return;
         }
-        self.dialog=None;
+        self.dialog=None;self.retry_target=None;
         let _=self.run_generation.next();
     }
     fn retry(&mut self)->Result<()>{
         anyhow::ensure!(self.job.is_none(),i18n::text("agent.catalog.busy"));
         let kind=self.dialog.as_ref().context("Catalog dialog closed")?.kind();
+        let target=self.retry_target.clone().unwrap_or(SelectionTarget::Catalog);
         self.dialog=None;
-        self.select(kind)
+        self.select_target(kind,target)
     }
     fn next_profile(&self)->Result<AgentProfile>{
         let Some(Dialog::Probed(_,probe))=&self.dialog else{anyhow::bail!("Agent probe changed")};
         // Ready certifies initialize, not authentication or literature
         // capability. The existing launch review remains authoritative.
         anyhow::ensure!(matches!(probe.status,AgentStatus::Ready),i18n::text("agent.catalog.probe-failed"));
-        probe.candidate.profile()
+        let mut profile=probe.candidate.profile()?;
+        if let Some(witness)=&probe.transport_witness{
+            // The draft is visible and editable before save. Capability
+            // observed on the exact catalog probe is not a grant, and we
+            // do not claim the new profile ID was independently probed.
+            profile.research_transport=if witness.capabilities().native_v1{litshop_plugins::agent_profiles::ResearchTransport::Native}else{litshop_plugins::agent_profiles::ResearchTransport::Xml};
+        }
+        Ok(profile)
     }
     pub(super) fn poll(&mut self)->bool{
-        let mut changed=self.proxy.poll();
+        let mut changed=self.proxy.poll()|self.poll_picker_path();
         if let Some(pending)=&self.scan{
             match pending.rx.try_recv(){
                 Ok((generation,entries))=>{
@@ -368,10 +482,6 @@ impl CatalogUi {
                 }
             }
         }
-        if changed && self.job.is_none() && self.dialog.is_none() && self.scan.is_none() && !self.scan_error && self.picker_pending {
-            self.picker_pending=false;
-            if let Some(kind)=self.picker_kind{if self.select(kind).is_err(){self.scan_error=true;}}
-        }
         let Some(job)=self.job.as_ref()else{return changed};
         let pending=job.pending();
         let (generation,result)=match pending.rx.try_recv(){
@@ -384,14 +494,15 @@ impl CatalogUi {
         let Some(dialog)=&self.dialog else{return true};
         let kind=dialog.kind();
         self.dialog=Some(match result{
-            Some(WorkerResult::Candidate(Ok(review)))=>Dialog::Candidate(kind,review),
-            Some(WorkerResult::Candidate(Err(_)))=>Dialog::Problem(kind,"agent.catalog.review-failed",String::new()),
+            Some(WorkerResult::Candidate(Ok(review))|WorkerResult::SelectedCandidate(Ok(review))) if review.candidate().kind==kind=>Dialog::Candidate(kind,review),
+            Some(WorkerResult::SelectedCandidate(_))=>Dialog::Problem(kind,"agent.catalog.selected-path-invalid",String::new()),
+            Some(WorkerResult::Candidate(_))=>Dialog::Problem(kind,"agent.catalog.review-failed",String::new()),
             Some(WorkerResult::Plan(Ok(plan))) if plan.kind()==kind=>Dialog::Install(kind,plan),
             Some(WorkerResult::Plan(_))=>Dialog::Problem(kind,"agent.catalog.no-install",
                 builtin_agent_catalog().into_iter().find(|e|e.kind==kind).map(|e|e.install_url.into()).unwrap_or_default()),
             Some(WorkerResult::Probe(Ok(probe)))=>{
                 if matches!(probe.status,AgentStatus::Ready){
-                    if let Some(entry)=self.entries.iter().find(|entry|entry.entry.kind==kind){
+                    if let Some(entry)=self.entries.iter().find(|entry|entry.entry.kind==kind&&entry.candidate.as_ref().is_some_and(|c|c.program==probe.candidate.program&&c.args==probe.candidate.args)){
                         self.verified.insert(entry.entry.id.into(), probe.clone());
                     }
                 }
@@ -403,7 +514,7 @@ impl CatalogUi {
                 let _=self.scan_generation.next();
                 self.scan=None;self.entries=entries;self.verified.clear();self.scan_error=false;
                 match review{
-                    Some(review)=>Dialog::Candidate(kind,review),
+                    Some(review)=>{self.retry_target=Some(SelectionTarget::Detected(review.candidate().clone()));Dialog::Candidate(kind,review)},
                     None=>Dialog::Problem(kind,"agent.catalog.installed-rescan",String::new()),
                 }
             }
@@ -468,28 +579,154 @@ fn picker_field_icon(
         .child(ds::icon(icon,ds::MUTED,glyph_size))
 }
 impl AgentWindow{
+    /// Only fill an untouched form from metadata discovery. Never overwrite
+    /// an owner-entered path or cross into a later preset/form generation.
+    fn fill_detected_picker(&mut self,kind:AgentKind,window:&mut Window,cx:&mut Context<Self>){
+        if !self.add_profile_dialog||self.catalog.picker_kind!=Some(kind)||self.catalog.job.is_some()||self.catalog.dialog.is_some()
+            ||!self.form.program.read(cx).value().is_empty(){return;}
+        let Some(candidate)=self.catalog.entries.iter().find(|d|d.entry.kind==kind).and_then(|d|d.candidate.clone())else{return;};
+        let display=crate::path_display::visible_path(&candidate.program);
+        self.form.program_path=Some(candidate.program.clone());
+        self.form.program.update(cx,|v,cx|v.set_value(display,window,cx));
+        // The known argv is part of the metadata candidate, not custom
+        // editable shell fragments. Review shows the exact program + argv.
+        self.catalog.picker_candidate=Some(candidate);self.catalog.clear_picker_path();
+    }
+    pub(super) fn bind_picker_path_detection(&mut self,cx:&mut Context<Self>){
+        let form=self.form.program.entity_id();let kind=self.catalog.picker_kind;
+        self.catalog.picker_path_subscription=Some(cx.subscribe(&self.form.program,move|this,_,event,cx|{
+            if this.add_profile_dialog&&this.form.program.entity_id()==form&&this.catalog.picker_kind==kind&&this.catalog.job.is_none()&&this.catalog.dialog.is_none()
+                &&matches!(event,gpui_component::input::InputEvent::Change|gpui_component::input::InputEvent::PressEnter{..}){
+                this.refresh_picker_path_detection(cx);cx.notify();
+            }
+        }));
+    }
+    fn picker_path_key(&self,cx:&Context<Self>)->Option<PickerPathKey>{
+        let text=self.form.program.read(cx).value().to_string();if text.is_empty(){return None}
+        let path=self.form.program_path.as_ref().filter(|p|crate::path_display::visible_path(p)==text).cloned().unwrap_or_else(||PathBuf::from(text));
+        Some(PickerPathKey{path,kind:self.catalog.picker_kind})
+    }
+    fn refresh_picker_path_detection(&mut self,cx:&Context<Self>){
+        let text=self.form.program.read(cx).value().to_string();
+        if self.catalog.picker_candidate.as_ref().is_some_and(|c|Some(c.kind)==self.catalog.picker_kind&&crate::path_display::visible_path(&c.program)==text){return}
+        self.catalog.picker_candidate=None;
+        if self.form.program_path.as_ref().is_some_and(|p|crate::path_display::visible_path(p)!=text){self.form.program_path=None;}
+        // A manual edit, including clearing the field, cancels auto-fill.
+        // Programmatic autofill handles the candidate separately below.
+        if !text.is_empty(){let _=self.catalog.picker_fill_generation.next();}
+        let key=self.picker_path_key(cx);self.catalog.queue_picker_path(key);
+    }
+    fn select_picker_kind(&mut self,kind:AgentKind,window:&mut Window,cx:&mut Context<Self>){
+        if !self.add_profile_dialog||self.catalog.job.is_some()||self.catalog.dialog.is_some(){return;}
+        self.reset_profile_form(None,window,cx);
+        self.catalog.picker_kind=Some(kind);self.catalog.picker_candidate=None;
+        let form=self.form.program.entity_id();
+        let fill=self.catalog.picker_fill_generation.next().ok();self.catalog.clear_picker_path();
+        self.bind_picker_path_detection(cx);
+        if self.catalog.scan.is_none(){
+            self.fill_detected_picker(kind,window,cx);
+        }else{
+            // The Add window starts its own metadata scan in AgentWindow::new.
+            // Poll that exact scan with the owning window so a late completion
+            // can populate the input, without mutating InputState in render.
+            let scan=self.catalog.scan_generation.0;
+            let executor=cx.background_executor().clone();
+            cx.spawn_in(window,async move|weak,cx|{for _ in 0..600{
+                executor.timer(Duration::from_millis(100)).await;
+                let mut keep=false;
+                let updated=cx.update(|window,app|{
+                    let _=weak.update(app,|this,cx|{
+                        if !this.add_profile_dialog||this.form.program.entity_id()!=form
+                            ||this.catalog.picker_kind!=Some(kind)||!this.catalog.scan_generation.current(scan)
+                            ||!fill.is_some_and(|g|this.catalog.picker_fill_generation.current(g))
+                            ||this.closing.load(Ordering::Acquire){return;}
+                        if !this.form.program.read(cx).value().is_empty()||this.catalog.dialog.is_some(){return;}
+                        if this.catalog.scan.is_some(){keep=true;return;}
+                        this.fill_detected_picker(kind,window,cx);cx.notify();
+                    });
+                });
+                if updated.is_err()||!keep{break;}
+            }}).detach();
+        }
+        cx.notify();
+    }
+    fn browse_picker_program(&mut self,folder:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let kind=self.catalog.picker_kind;
+        let original=self.form.program.read(cx).value().to_string();
+        // A late automatic scan must not race an explicitly opened picker.
+        let _=self.catalog.picker_fill_generation.next();
+        let request=if folder{
+            crate::file_picker::Request::folder().title(i18n::text("agent.picker.program-folder"))
+        }else{crate::file_picker::Request::file()};
+        self.pick_agent_path(request,window,cx,move|this,path,window,cx|{
+            anyhow::ensure!(this.add_profile_dialog&&this.catalog.picker_kind==kind
+                &&this.catalog.job.is_none()&&this.catalog.dialog.is_none()
+                &&this.form.program.read(cx).value().as_str()==original,i18n::text("agent.review-expired"));
+            let display=crate::path_display::visible_path(&path);
+            if kind.is_none()&&this.form.name.read(cx).value().trim().is_empty(){
+                let stem=path.file_stem().and_then(|n|n.to_str()).unwrap_or("Agent");
+                let name=this.registry.next_profile_name(stem);
+                this.form.name.update(cx,|v,cx|v.set_value(name,window,cx));
+            }
+            this.catalog.picker_candidate=None;
+            this.form.program_path=Some(path.clone());
+            this.form.program.update(cx,|v,cx|v.set_value(display,window,cx));
+            this.refresh_picker_path_detection(cx); // metadata only, no modal
+            Ok(())
+        })
+    }
+    fn prepare_picker_selection(&mut self,kind:AgentKind,cx:&Context<Self>)->Result<()>{
+        anyhow::ensure!(self.add_profile_dialog&&self.catalog.picker_kind==Some(kind),i18n::text("agent.review-expired"));
+        let text=self.form.program.read(cx).value().to_string();
+        if text.is_empty(){
+            return self.catalog.select(kind);
+        }
+        // A discovered npm entrypoint may be launched by Node. Retain the
+        // complete detected candidate (including argv), instead of treating
+        // its displayed Node executable as a newly selected package path.
+        if let Some(candidate)=self.catalog.picker_candidate.as_ref().filter(|c|
+            c.kind==kind&&crate::path_display::visible_path(&c.program)==text
+        ).cloned(){
+            return self.catalog.select_target(kind,SelectionTarget::Detected(candidate));
+        }
+        let path=self.form.program_path.as_ref().filter(|p|crate::path_display::visible_path(p)==text)
+            .cloned().unwrap_or_else(||PathBuf::from(text));
+        let key=PickerPathKey{path,kind:Some(kind)};
+        anyhow::ensure!(self.catalog.selected_path(&key).is_some_and(|o|o.candidates.iter().any(|c|c.kind==kind)),"{}",i18n::text("agent.catalog.path-not-recognized"));
+        // Metadata is not an approval. Resolve the actual explicit locator
+        // again for the exact candidate review, never substitute PATH.
+        self.catalog.select_target(kind,SelectionTarget::Selected(key.path))
+    }
+    fn prepare_manual_detected(&mut self,key:&PickerPathKey,generation:u64,kind:AgentKind,cx:&Context<Self>)->Result<()>{
+        anyhow::ensure!(self.add_profile_dialog&&self.catalog.picker_kind.is_none()&&self.picker_path_key(cx).as_ref()==Some(key),i18n::text("agent.review-expired"));
+        anyhow::ensure!(self.catalog.selected_path(key).is_some_and(|o|o.generation==generation&&o.candidates.iter().any(|c|c.kind==kind)),"{}",i18n::text("agent.review-expired"));
+        self.catalog.select_target(kind,SelectionTarget::Selected(key.path.clone()))
+    }
     /// Only mounted inside the explicitly opened Add window. Discovery is
     /// metadata-only. A selected executable is verified before it is run.
     pub(super) fn render_add_agent_picker(&self,cx:&mut Context<Self>)->Div {
+        if self.add_committed{
+            return div().size_full().min_w_0().min_h_0().flex().flex_col().p_4().gap_3()
+                .child(div().text_sm().child(i18n::text("agent.settings.saved")))
+                .child(div().flex_1())
+                .child(div().flex().justify_end().child(Button::new("add-agent-saved-close").small().label(i18n::compact("close-services"))
+                    .on_click(cx.listener(|this,_,window,cx|this.request_add_owned_close(window,cx)))));
+        }
         let state=&self.catalog;
         let weak=cx.weak_entity();
-        let scan_id=state.scan_generation.0;
-        let manual=state.picker_kind.is_none();
+        let manual=state.picker_kind.is_none();let selected_key=self.picker_path_key(cx);
+        let selected=selected_key.as_ref().and_then(|key|state.selected_path(key));
         let choose=Button::new("add-agent-preset").small().label(state.picker_kind.map(title).unwrap_or_else(||i18n::text("agent.picker.custom").into()))
             .dropdown_menu(move|menu,_,_|{
                 let manual=weak.clone();
                 let mut menu=menu.item(PopupMenuItem::new(i18n::text("agent.picker.custom")).on_click(move|_,window,cx|{
-                    let _=manual.update(cx,|this,cx|{if this.catalog.picker_kind.take().is_some(){this.reset_profile_form(None,window,cx);}cx.notify();});
+                    let _=manual.update(cx,|this,cx|{if this.add_profile_dialog&&this.catalog.job.is_none()&&this.catalog.dialog.is_none()&&this.catalog.picker_kind.take().is_some(){this.catalog.picker_candidate=None;this.catalog.picker_path_subscription=None;let _=this.catalog.picker_fill_generation.next();this.reset_profile_form(None,window,cx);this.catalog.clear_picker_path();this.bind_picker_path_detection(cx);}cx.notify();});
                 }));
                 for entry in builtin_agent_catalog(){
                     let weak=weak.clone();let kind=entry.kind;
                     menu=menu.item(PopupMenuItem::new(entry.name).on_click(move|_,window,cx|{
                         let _=weak.update(cx,|this,cx|{
-                            if !this.add_profile_dialog||this.catalog.job.is_some()||this.catalog.dialog.is_some(){return;}
-                            this.reset_profile_form(None,window,cx);this.catalog.picker_kind=Some(kind);this.catalog.picker_pending=false;
-                            if this.catalog.scan.is_none()&&this.catalog.scan_generation.current(scan_id)&&!this.catalog.entries.is_empty(){
-                                let r=this.catalog.select(kind);this.report(r,cx);
-                            }else{this.catalog.picker_pending=this.catalog.scan.is_some();cx.notify();}
+                            this.select_picker_kind(kind,window,cx);
                         });
                     }));
                 }
@@ -501,22 +738,33 @@ impl AgentWindow{
         let mut body=div().id("add-agent-fields").min_h_0().min_w_0().flex_1().overflow_y_scroll().flex().flex_col().gap_3().p_4()
             .child(labelled("agent.picker.provider",choose.into_any_element()));
         if manual{
-            body=body.child(labelled("agent.profile-name",Input::new(&self.form.name).with_size(gpui_component::Size::Medium).into_any_element()))
-                .child(labelled("agent.program",div().flex().items_center().gap_2().min_w_0()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.form.program).with_size(gpui_component::Size::Medium)))
-                    .child(picker_field_icon("add-agent-browse","folder","agent.browse",24.).on_click(cx.listener(|this,_,window,cx|{
-                        let original=this.form.program.read(cx).value().to_string();
-                        let r=this.pick_agent_path(crate::file_picker::Request::file(),window,cx,move|this,path,window,cx|{
-                            anyhow::ensure!(this.form.program.read(cx).value().as_str()==original,"The program path changed while browsing");
-                            let display=crate::path_display::visible_path(&path);
-                            if this.form.name.read(cx).value().trim().is_empty(){
-                                let stem=path.file_stem().and_then(|n|n.to_str()).unwrap_or("Agent");
-                                let name=this.registry.next_profile_name(stem);
-                                this.form.name.update(cx,|v,cx|v.set_value(name,window,cx));
-                            }
-                            this.form.program_path=Some(path);this.form.program.update(cx,|v,cx|v.set_value(display,window,cx));Ok(())
-                        });this.report(r,cx);
-                    }))).into_any_element()));
+            body=body.child(labelled("agent.profile-name",Input::new(&self.form.name).with_size(gpui_component::Size::Medium).into_any_element()));
+        }
+        let mut path_row=div().flex().items_center().gap_2().min_w_0()
+            .child(div().flex_1().min_w_0().child(Input::new(&self.form.program).with_size(gpui_component::Size::Medium)))
+            .child(picker_field_icon("add-agent-browse","document","agent.browse",20.).on_click(cx.listener(|this,_,window,cx|{
+                let result=this.browse_picker_program(false,window,cx);this.report(result,cx);
+            })));
+        path_row=path_row.child(picker_field_icon("add-agent-browse-folder","folder","agent.picker.program-folder",20.).on_click(cx.listener(|this,_,window,cx|{
+            let result=this.browse_picker_program(true,window,cx);this.report(result,cx);
+        })));
+        body=body.child(labelled("agent.program",path_row.into_any_element()));
+        if manual{
+            if let Some(key)=selected_key.as_ref(){
+                if let Some(found)=selected{
+                    if !found.candidates.is_empty(){
+                        body=body.child(div().flex().flex_col().gap_1().child(muted(i18n::text("agent.catalog.path-recognized"))).children(found.candidates.iter().map(|candidate|{
+                            let kind=candidate.kind;let key=key.clone();let generation=found.generation;
+                            div().flex().items_center().gap_2().child(div().flex_1().min_w_0().text_sm().child(title(kind)))
+                                .child(Button::new(("add-agent-known-path",kind as usize)).small().label(i18n::compact("agent.test")).disabled(state.job.is_some()).on_click(cx.listener(move|this,_,_,cx|{
+                                    let result=this.prepare_manual_detected(&key,generation,kind,cx);this.report(result,cx);
+                                })))
+                        })));
+                    }else{
+                        let label=match found.shape{PickerPathShape::File=>"agent.catalog.path-custom-file",PickerPathShape::Directory=>"agent.catalog.path-not-recognized",PickerPathShape::Unavailable=>"agent.catalog.selected-path-invalid"};body=body.child(muted(i18n::text(label)));
+                    }
+                }else{body=body.child(chip("agent.catalog.scanning"));}
+            }
             let mut argv=div().flex().flex_col().gap_1();
             for (index,arg) in self.form.args.iter().enumerate(){
                 argv=argv.child(div().min_w_0().flex().items_center().gap_1()
@@ -538,27 +786,52 @@ impl AgentWindow{
                 .children((!self.form.args.is_empty()).then_some(argv)));
         }else if let Some(kind)=state.picker_kind{
             let hit=state.entries.iter().find(|d|d.entry.kind==kind);
-            let status=if state.scan.is_some(){"agent.catalog.scanning"}else if state.scan_error{"agent.catalog.scan-failed"}else{hit.map_or("agent.settings.not-tested",|d|status_key(&d.status))};
-            let key=if hit.is_some_and(|d|d.candidate.is_some()){"agent.test"}else{"agent.catalog.install"};
+            let path_present=!self.form.program.read(cx).value().is_empty();
+            let detected_path=state.picker_candidate.as_ref().is_some_and(|c|
+                crate::path_display::visible_path(&c.program)==self.form.program.read(cx).value().as_str()
+            );
+            let recognized=selected.is_some_and(|o|o.candidates.iter().any(|c|c.kind==kind));
+            let status=if path_present&&!detected_path{if recognized{"agent.catalog.found"}else if selected.is_some(){"agent.catalog.path-not-recognized"}else{"agent.catalog.scanning"}}else if state.scan.is_some(){"agent.catalog.scanning"}else if state.scan_error{"agent.catalog.scan-failed"}else{hit.map_or("agent.settings.not-tested",|d|status_key(&d.status))};
+            let key=if path_present||hit.is_some_and(|d|d.candidate.is_some()){"agent.test"}else{"agent.catalog.install"};
             body=body.child(div().flex().gap_2().items_center().child(chip(status))
-                .child(Button::new("add-agent-prepare").small().label(i18n::compact(key)).disabled(state.scan.is_some()||state.job.is_some()||hit.is_none())
+                .child(Button::new("add-agent-prepare").small().label(i18n::compact(key))
+                    .disabled(state.job.is_some()||(path_present&&!detected_path&&!recognized)||(!path_present&&(state.scan.is_some()||state.scan_error||hit.is_none())))
                     .on_click(cx.listener(move|this,_,_,cx|{
-                        if this.catalog.picker_kind==Some(kind)&&this.catalog.scan_generation.current(scan_id){let r=this.catalog.select(kind);this.report(r,cx);}
+                        let r=this.prepare_picker_selection(kind,cx);this.report(r,cx);
                     }))));
-            if let Some(candidate)=hit.and_then(|d|d.candidate.as_ref()){body=body.child(muted(crate::path_display::visible_path(&candidate.program)));}
-            if state.scan_error{body=body.child(Button::new("add-agent-rescan").small().ghost().label(i18n::compact("agent.refresh"))
+            if let Some((issue,independent))=hit.and_then(|d|d.managed_issue.map(|issue|(issue,d.candidate.is_some()))){
+                // Diagnostic only; no automatic repair, modal, probe or
+                // replacement of the current saved profile.
+                let notice=match (issue,independent){
+                    (ManagedInstallIssue::IntegrityFailure,true)=>"agent.catalog.managed-integrity-local",
+                    (ManagedInstallIssue::IntegrityFailure,false)=>"agent.catalog.managed-integrity",
+                    (ManagedInstallIssue::UnsupportedLaunch,true)=>"agent.catalog.managed-unsupported-local",
+                    (ManagedInstallIssue::UnsupportedLaunch,false)=>"agent.catalog.managed-unsupported",
+                };
+                body=body.child(muted(i18n::text(notice)));
+            }
+            if let Some(candidate)=state.picker_candidate.as_ref().filter(|c|
+                crate::path_display::visible_path(&c.program)==self.form.program.read(cx).value().as_str()
+            ){
+                if !candidate.args.is_empty(){
+                    body=body.child(labelled("agent.settings.argv",
+                        muted(review_lines(&candidate.args)).into_any_element()));
+                }
+            }
+            if state.scan_error{body=body.child(Button::new("add-agent-rescan").small().ghost().label(i18n::compact("agent.catalog.retry"))
                 .on_click(cx.listener(|this,_,_,cx|{this.catalog.scan();cx.notify();})));}
+
         }
-        let valid=manual&&self.form.profile(cx).is_ok();
+        let valid=manual&&self.form.profile(cx).is_ok()&&selected.is_some_and(|o|o.shape!=PickerPathShape::Directory);
         let controls=div().flex().justify_end().items_center().flex_shrink_0().gap_2().py_2().px_4().border_t_1().border_color(rgb(ds::LINE))
             .child(Button::new("add-agent-cancel").small().label(i18n::compact("agent.cancel")).on_click(cx.listener(|this,_,window,cx|{
-                this.shutdown();window.remove_window();cx.notify();
+                this.request_add_owned_close(window,cx);
             })))
             .children(manual.then(||Button::new("add-agent-save").small().label(i18n::compact("agent.add-agent")).disabled(!valid)
                 .on_click(cx.listener(|this,_,window,cx|{
-                    if !this.add_profile_dialog||this.catalog.picker_kind.is_some(){return;}
+                    if !this.add_profile_dialog||this.catalog.picker_kind.is_some()||!this.picker_path_key(cx).as_ref().and_then(|k|this.catalog.selected_path(k)).is_some_and(|o|o.shape!=PickerPathShape::Directory){return;}
                     let result=this.save_profile(cx);
-                    if result.is_ok(){this.shutdown();window.remove_window();}this.report(result,cx);
+                    let saved=result.is_ok();this.report(result,cx);if saved{this.request_add_owned_close(window,cx);}
                 }))));
         div().size_full().flex().flex_col().min_w_0().min_h_0().bg(rgb(ds::SURFACE)).child(body).child(controls)
     }
@@ -607,13 +880,14 @@ impl AgentWindow{
                 body=body.child(chip(status_key(&probe.status))).child(catalog_notice(&probe.message));
                 if let Some(version)=&probe.version{body=body.child(safe_notice(version));}
                 if let Some(version)=probe.protocol_version{body=body.child(format!("ACP v{version}"));}
+                if let Some(witness)=&probe.transport_witness{body=body.child(chip(if witness.capabilities().native_v1{"agent.transport.observed-native"}else{"agent.transport.observed-xml"}));}
                 if ready{
-                    if self.settings_dirty(cx){body=body.child(div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("agent.catalog.replace-draft")));}
+                    if !self.add_profile_dialog&&self.settings_dirty(cx){body=body.child(div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("agent.catalog.replace-draft")));}
                     controls=controls.child(ds::action("agent-catalog-apply","check",i18n::action("agent.add-agent"),true)
                         .bg(rgb(0xE3ECFC)).on_click(cx.listener(move|this,_,window,cx|{
                             if this.add_profile_dialog&&this.catalog.current_dialog(generation,kind){
                                 let r=this.apply_catalog_profile(window,cx).and_then(|_|this.save_profile(cx));
-                                if r.is_ok(){this.shutdown();window.remove_window();}this.report(r,cx);
+                                let saved=r.is_ok();this.report(r,cx);if saved{this.request_add_owned_close(window,cx);}
                             }
                         })));
                 }else{
@@ -670,8 +944,10 @@ impl AgentWindow{
         let mut body=div().flex().flex_col().gap_2().px_3().py_2().child(muted(i18n::text("agent.proxy.hint")));
         if state.loading(){body=body.child(chip("agent.catalog.scanning"));}
         if let Some(notice)=state.notice{body=body.child(muted(i18n::text(notice)));}
-        body=body.child(ds::action("agent-proxy-refresh","refresh",i18n::action("agent.refresh"),true)
-            .when(state.loading(),|d|d.opacity(0.45)).on_click(cx.listener(|this,_,_,cx|{this.catalog.proxy.load();cx.notify();})));
+        if !state.loading()&&state.edit.is_none()&&state.notice==Some("agent.proxy.failed"){
+            body=body.child(Button::new("agent-proxy-retry").small().label(i18n::compact("agent.catalog.retry"))
+                .on_click(cx.listener(|this,_,_,cx|{this.catalog.proxy.load();cx.notify();})));
+        }
         let Some(manager)=&state.manager else{return panel("agent.proxy.title","settings",body)};
         let mut targets=vec![
             (ProxyTarget::Default,i18n::text("agent.proxy.default").to_owned()),
@@ -874,6 +1150,24 @@ mod tests{
         assert!(!same_install(&program,&a,&alias,&[]));
     }
     #[test]
+    fn selected_path_failure_keeps_exact_retry_and_never_offers_fallback() {
+        let mut catalog=CatalogUi::default();
+        let selected=std::env::current_dir().unwrap().join("explicit-agent-selection");
+        catalog.retry_target=Some(SelectionTarget::Selected(selected.clone()));
+        let token=catalog.run_generation.next().unwrap();
+        let (tx,rx)=mpsc::channel();
+        catalog.job=Some(Job::Ordinary(Pending{id:token,rx}));
+        catalog.dialog=Some(Dialog::Waiting(AgentKind::Antigravity,"agent.catalog.prepare"));
+        tx.send((token,WorkerResult::SelectedCandidate(Err(anyhow::anyhow!("selected path unavailable"))))).unwrap();
+        assert!(catalog.poll());
+        assert!(matches!(catalog.dialog,Some(Dialog::Problem(AgentKind::Antigravity,"agent.catalog.selected-path-invalid",_))));
+        assert!(matches!(&catalog.retry_target,Some(SelectionTarget::Selected(path)) if path==&selected));
+        catalog.dismiss();
+        assert!(catalog.retry_target.is_none()&&catalog.dialog.is_none());
+        assert!(catalog.select_target(AgentKind::Antigravity,SelectionTarget::Selected(PathBuf::from("relative"))).is_err());
+        assert!(catalog.job.is_none()&&catalog.dialog.is_none());
+    }
+    #[test]
     fn duplicate_catalog_selection_cannot_replace_confirmed_dialog(){
         let mut catalog=CatalogUi::default();
         catalog.dialog=Some(Dialog::Problem(AgentKind::Gemini,"agent.catalog.no-install",String::new()));
@@ -894,11 +1188,24 @@ mod tests{
         let cancel=Arc::new(AtomicBool::new(false));
         catalog.job=Some(Job::Install(InstallJob{pending:Pending{id:token,rx},cancel:cancel.clone(),progress}));
         catalog.dialog=Some(Dialog::Installing(AgentKind::Gemini,String::new()));
-        catalog.dismiss();assert!(cancel.load(Ordering::Acquire));assert!(catalog.job.is_some());
+        assert!(!catalog.prepare_close());assert!(cancel.load(Ordering::Acquire));assert!(catalog.job.is_some());
+        assert!(!catalog.prepare_close());
         assert!(catalog.start_install().is_err());assert!(catalog.select(AgentKind::Codex).is_err());
         tx.send((token,WorkerResult::Installed(Err(anyhow::anyhow!("cancelled"))))).unwrap();
         assert!(catalog.poll());assert!(catalog.job.is_none());
-        assert!(matches!(catalog.dialog,Some(Dialog::Problem(..))));
+        assert!(matches!(catalog.dialog,Some(Dialog::Problem(..))));assert!(catalog.prepare_close());
+    }
+    #[test]
+    fn close_waits_for_exact_candidate_probe_or_review_worker(){
+        let mut catalog=CatalogUi::default();
+        let token=catalog.run_generation.next().unwrap();
+        let (tx,rx)=mpsc::channel();
+        catalog.job=Some(Job::Ordinary(Pending{id:token,rx}));
+        catalog.dialog=Some(Dialog::Waiting(AgentKind::Gemini,"agent.catalog.probing"));
+        assert!(!catalog.prepare_close());assert!(catalog.job.is_some());
+        assert!(catalog.current_dialog(token,AgentKind::Gemini));
+        tx.send((token,WorkerResult::Probe(Err(anyhow::anyhow!("probe failed"))))).unwrap();
+        assert!(catalog.poll());assert!(catalog.job.is_none());assert!(catalog.prepare_close());
     }
     #[test]
     fn stale_scan_cannot_overwrite_installed_candidate_snapshot(){
@@ -913,5 +1220,33 @@ mod tests{
         tx.send((run_id,WorkerResult::Installed(Ok((vec![],None))))).unwrap();
         catalog.poll();assert!(catalog.scan.is_none());assert!(!catalog.scan_generation.current(scan_id));
         assert!(scan_tx.send((scan_id,Ok(vec![]))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod picker_path_identification_tests{
+    use super::*;
+    #[test]
+    fn selected_metadata_old_generation_cannot_open_dialog_or_replace_new_path(){
+        let dir=tempfile::tempdir().unwrap();let old=PickerPathKey{path:dir.path().join("old"),kind:Some(AgentKind::Antigravity)};
+        let new=PickerPathKey{path:dir.path().join("new"),kind:None};let mut ui=CatalogUi::default();
+        ui.queue_picker_path(Some(old.clone()));let generation=ui.path_generation.0;let(tx,rx)=mpsc::channel();
+        ui.path_queue=None;ui.path_pending=Some(PickerPathPending{key:old.clone(),generation,rx});
+        ui.queue_picker_path(Some(new.clone()));let current=ui.path_generation.0;assert_ne!(generation,current);
+        tx.send(PickerPathObservation{key:old.clone(),generation,shape:PickerPathShape::Directory,candidates:vec![]}).unwrap();
+        ui.path_queue.as_mut().unwrap().due=std::time::Instant::now()+Duration::from_secs(10);
+        assert!(ui.poll_picker_path());assert!(ui.selected_path(&old).is_none()&&ui.selected_path(&new).is_none()&&ui.job.is_none()&&ui.dialog.is_none());
+        let(tx,rx)=mpsc::channel();ui.path_queue=None;ui.path_pending=Some(PickerPathPending{key:new.clone(),generation:current,rx});
+        tx.send(PickerPathObservation{key:new.clone(),generation:current,shape:PickerPathShape::File,candidates:vec![]}).unwrap();
+        assert!(ui.poll_picker_path());assert_eq!(ui.selected_path(&new).unwrap().shape,PickerPathShape::File);assert!(ui.dialog.is_none()&&ui.job.is_none());
+        ui.clear_picker_path();assert!(ui.selected_path(&new).is_none());
+    }
+    #[test]
+    fn selected_unknown_file_or_directory_are_metadata_only(){
+        let dir=tempfile::tempdir().unwrap();let root=dir.path().canonicalize().unwrap();let file=root.join("unrecognized-custom-application.txt");std::fs::write(&file,b"not an executable").unwrap();
+        let path=inspect_picker_path(PickerPathKey{path:file,kind:None},1);assert_eq!(path.shape,PickerPathShape::File);assert!(path.candidates.is_empty());
+        let folder=inspect_picker_path(PickerPathKey{path:root,kind:None},2);assert_eq!(folder.shape,PickerPathShape::Directory);assert!(folder.candidates.is_empty());
+        assert!(!picker_local_path(Path::new("relative/unknown")));
+        #[cfg(windows)]assert!(!picker_local_path(Path::new(r"\\host\share\unknown.exe")));
     }
 }

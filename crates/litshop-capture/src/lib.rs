@@ -1936,6 +1936,7 @@ mod snapshot_css;
 use identifier_lookup::{arxiv_matches, normalize_crossref, normalize_datacite};
 pub use identifier_lookup::{
     parse_identifier_response, parse_identifier_text, resolve_identifier, IdentifierProvider,
+    resolve_reviewed_doi_registry, ReviewedDoiRegistryReceipt,
 };
 
 pub fn parse_feed(bytes: &[u8]) -> Result<Vec<FeedEntry>> {

@@ -350,7 +350,10 @@ fn media_block(el: ElementRef<'_>, base: &str) -> Result<Option<LayoutBlock>> {
 /// Base is the document path inside an authorized folder/archive, not a URL.
 pub fn parse_html_layout(bytes: &[u8], base: &str) -> Result<PublicationLayout> {
     zip_name(base)?;
-    let doc = parse_html_tree(bytes)?;
+    layout_from_tree(snapshot::tree_from_bytes(bytes)?, base)
+}
+
+pub(super) fn layout_from_tree(doc: Html, base: &str) -> Result<PublicationLayout> {
     let mut metadata = metadata_from_html(&doc)?;
     let mut blocks = vec![];
     let mut current = new_block(LayoutKind::Paragraph, None);
@@ -604,20 +607,56 @@ pub fn parse_html_layout(bytes: &[u8], base: &str) -> Result<PublicationLayout> 
     })
 }
 pub fn read_html_layout(path: &Path) -> Result<PublicationLayout> {
-    ensure!(
-        std::fs::metadata(path)?.is_file(),
-        "HTML document is not a file"
-    );
-    let mut bytes = vec![];
-    File::open(path)?
-        .take(MAX_MARKUP as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    parse_html_layout(
-        &bytes,
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .context("HTML filename is not UTF-8")?,
-    )
+    let base = path.file_name().and_then(|s| s.to_str()).context("HTML filename is not UTF-8")?;
+    zip_name(base)?;
+    layout_from_tree(snapshot::tree_from_file(path)?, base)
+}
+/// Actual attachment reader outcome. The native layout remains the default
+/// (including bounded large inline-media projections). Only its precise
+/// semantic-markup ceiling selects the strict verified streaming fallback.
+pub enum HtmlReaderLayout{Native(PublicationLayout),Stream(VerifiedHtmlPages)}
+struct DigestReader<'a>{file:&'a mut File,digest:sha2::Sha256,bytes:u64,current:&'a dyn Fn()->bool,text_status:SourceTextScan}
+impl Read for DigestReader<'_>{
+    fn read(&mut self,out:&mut [u8])->std::io::Result<usize>{
+        use sha2::Digest;
+        if !(self.current)(){return Err(std::io::Error::other("HTML reader cancelled"));}
+        let n=self.file.read(out)?;self.digest.update(&out[..n]);self.text_status.update(&out[..n]);self.bytes+=n as u64;Ok(n)
+    }
+}
+pub fn read_html_for_reader(path:&Path,expected_bytes:u64,expected_sha:&str,current:&dyn Fn()->bool)->Result<HtmlReaderLayout>{
+    Ok(read_html_for_reader_with_text_status(path,expected_bytes,expected_sha,current)?.0)
+}
+/// Metadata comes from the same authoritative digest pass, never a second
+/// file scan or the parser's normalized/decoded rendering text.
+pub fn read_html_for_reader_with_text_status(path:&Path,expected_bytes:u64,expected_sha:&str,current:&dyn Fn()->bool)->Result<(HtmlReaderLayout,SourceTextStatus)>{
+    use sha2::{Digest,Sha256};
+    ensure!(current(),"HTML reader cancelled");
+    ensure!(expected_sha.len()==64&&expected_sha.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),"Invalid HTML attachment SHA256");
+    let base=path.file_name().and_then(|s|s.to_str()).context("HTML filename is not UTF-8")?;zip_name(base)?;
+    let (mut file,stamp)=html_semantic_stream::open_source(path,expected_bytes)?;
+    let mut input=DigestReader{file:&mut file,digest:Sha256::new(),bytes:0,current,text_status:SourceTextScan::default()};
+    let projected=snapshot::project(&mut input,expected_bytes,MAX_MARKUP as u64)?;
+    let count=input.bytes;let sha=format!("{:x}",input.digest.finalize());let text_status=input.text_status.finish();
+    ensure!(current(),"HTML reader cancelled");
+    match projected{
+        snapshot::Projection::Ready(projected)=>{
+            ensure!(count==expected_bytes&&sha==expected_sha,"HTML attachment checksum mismatch");
+            stamp.check(&file.metadata()?)?;
+            let layout=layout_from_tree(projected.tree()?,base)?;
+            stamp.check(&file.metadata()?)?;stamp.check(&std::fs::symlink_metadata(path)?)?;
+            ensure!(!layout.blocks.is_empty()&&current(),"No visible static HTML content or reader cancelled");
+            ensure!(text_status.bytes()==expected_bytes,"HTML text metadata byte coverage mismatch");
+            Ok((HtmlReaderLayout::Native(layout),text_status))
+        }
+        snapshot::Projection::Unsupported(reason) if reason==snapshot::SEMANTIC_MARKUP_LIMIT=>{
+            // No other parse, I/O, cancellation or identity error becomes a
+            // "partial success". This path rechecks the entire original SHA.
+            drop(file);let pages=VerifiedHtmlPages::build(path,expected_bytes,expected_sha,current)?;
+            let text_status=pages.source_text_status().clone();Ok((HtmlReaderLayout::Stream(pages),text_status))
+        }
+        snapshot::Projection::Unsupported(reason)=>anyhow::bail!(reason),
+        snapshot::Projection::Budget=>anyhow::bail!("HTML native projection budget exceeded"),
+    }
 }
 fn raster_image(bytes: Vec<u8>) -> Result<PublicationImage> {
     let (media, w, h) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

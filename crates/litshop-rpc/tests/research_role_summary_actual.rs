@@ -53,6 +53,23 @@ fn tasks(c: &mut Client, snapshot: &StudySnapshot) -> Result<(ResearchProgressSc
     Ok((scope, rows.rows))
 }
 
+/// Run the compiled actual TS client against the same fixture still held by
+/// this test. The selected task's authored title and overview freshness are
+/// independent assertions; no model or process may fabricate those facts.
+fn actual_title_ts(library:&std::path::Path,studies:&std::path::Path,archive:&std::path::Path,snapshot:&StudySnapshot,
+    task:&str,authored:&str,expected:&str,fresh:bool)->Result<()>{
+    if let Some(entry)=std::env::var_os("LITSHOP_TEST_VSCODE_PERMANENT_TITLE_ENTRY"){
+        let entry=PathBuf::from(entry).canonicalize()?;
+        let status=std::process::Command::new("node").arg("--test").arg("--test-name-pattern=actual permanent task title").arg(entry)
+            .env("LITSHOP_TEST_PERMANENT_TITLE_DAEMON",env!("CARGO_BIN_EXE_litshopd"))
+            .env("LITSHOP_TEST_PERMANENT_TITLE_LIBRARY",library).env("LITSHOP_TEST_PERMANENT_TITLE_BASE",studies).env("LITSHOP_TEST_PERMANENT_TITLE_ARCHIVE",archive)
+            .env("LITSHOP_TEST_PERMANENT_TITLE_PROJECT",&snapshot.id).env("LITSHOP_TEST_PERMANENT_TITLE_GENERATION",snapshot.generation.to_string())
+            .env("LITSHOP_TEST_PERMANENT_TITLE_TASK",task).env("LITSHOP_TEST_PERMANENT_TITLE_AUTHORED",authored).env("LITSHOP_TEST_PERMANENT_TITLE_EXPECTED",expected)
+            .env("LITSHOP_TEST_PERMANENT_TITLE_FRESH",if fresh{"1"}else{"0"}).status()?;
+        ensure!(status.success(),"Actual permanent title TypeScript projection failed");
+    }Ok(())
+}
+
 #[test]
 fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating_actor() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -65,7 +82,7 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     let project = StudyProject::create(&studies, &library, "Research fixture", "PRIVATE_GOAL")?;
     let mut snapshot = project.snapshot()?;
     let mut choices = Vec::new();
-    // All five actual persisted project role declarations. The coordinator
+    // All six actual persisted roles, including two independent researchers. The coordinator
     // role does not create a synthetic main task or an actual launch.
     for (domain, wire, name) in [
         (StudyAgentRole::Coordinator, ResearchRole::Coordinator, "Coordinator"),
@@ -73,6 +90,8 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
         (StudyAgentRole::Reviewer, ResearchRole::Reviewer, "Reviewer"),
         (StudyAgentRole::Verifier, ResearchRole::Verifier, "Verifier"),
         (StudyAgentRole::Writer, ResearchRole::Writer, "Writer"),
+        (StudyAgentRole::Researcher, ResearchRole::Researcher, "Researcher A"),
+        (StudyAgentRole::Researcher, ResearchRole::Researcher, "Researcher B"),
     ] {
         let profile = AgentProfile::new(name.into(), root.join(format!("fixture-{name}")))?;
         snapshot = project.declare_agent(snapshot.generation, domain, name, &profile.id, &profile.name)?;
@@ -86,7 +105,7 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
         let binding = snapshot.agent_bindings.iter().find(|b| b.role == role && b.profile_id == profile.id)
             .context("Actual role binding missing")?.clone();
         let id = store.add_task(TaskSpec {
-            title: format!("Authored {}", profile.name), prompt: "PRIVATE_TASK_PROMPT".into(),
+            prompt_config:None, title: format!("Authored {}", profile.name), prompt: "PRIVATE_TASK_PROMPT".into(),
             dependencies: vec![], parent_id: None,
         })?;
         store.assign_agent(&id, revision(&store, &id)?, TaskAgentChoice {
@@ -95,12 +114,12 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
         })?;
         task_choices.push((id, role, wire, profile, binding));
     }
-    let mut opts = SpawnOptions::new(PathBuf::from(env!("CARGO_BIN_EXE_litshopd")), library, "role-summary-fixture");
-    opts.research_base = Some(studies);
-    let mut c = Client::connect_with_progress_archive(opts, archive)?;
+    let mut opts = SpawnOptions::new(PathBuf::from(env!("CARGO_BIN_EXE_litshopd")), library.clone(), "role-summary-fixture");
+    opts.research_base = Some(studies.clone());
+    let mut c = Client::connect_with_progress_archive(opts, archive.clone())?;
     let before = store.dashboard()?;
     let (scope, rows) = tasks(&mut c, &snapshot)?;
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 6);
     for (id, _, wire, profile, binding) in &task_choices {
         let row = rows.iter().find(|row| &row.id == id).context("Scoped task missing")?;
         let assigned = row.assigned_role.as_ref().context("Exact assigned role missing")?;
@@ -115,10 +134,38 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     assert_eq!(store.dashboard()?, before, "Daemon progress read may not mutate");
     c.release_research_progress(scope)?;
 
+    // Two exact researcher bindings remain independent, concurrently active
+    // in the real scheduler journal. This fixture records reviewed attempt
+    // identities; it does not fabricate a provider reply or invoke a model.
+    let researchers=task_choices.iter().filter(|(_,role,_,_,_)|*role==StudyAgentRole::Researcher).collect::<Vec<_>>();
+    assert_eq!(researchers.len(),2);
+    let approved=researchers.iter().map(|(id,_,_,_,_)|Ok((id.clone(),revision(&store,id)?))).collect::<Result<BTreeMap<_,_>>>()?;
+    let claims=store.claim_ready(2,&approved)?;
+    assert_eq!(claims.len(),2);assert_ne!(claims[0].run_id,claims[1].run_id);
+    for claim in &claims {
+        let (_,_,_,profile,binding)=researchers.iter().find(|(id,_,_,_,_)|id==&claim.task.id).context("Researcher binding missing")?;
+        store.mark_running_with_agent(&claim.task.id,&claim.run_id,Some(AttemptAgentReceipt{
+            prompt_graph:None, profile_id:profile.id.clone(),profile_revision:profile.revision,profile_name:profile.name.clone(),
+            executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
+            role:Some(AttemptRoleReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,
+                binding_id:binding.id.clone(),binding_revision:binding.revision,role:StudyAgentRole::Researcher,name:binding.name.clone()}),
+        }))?;
+    }
+    let (scope,rows)=tasks(&mut c,&snapshot)?;
+    for claim in &claims{
+        let row=rows.iter().find(|r|r.id==claim.task.id).context("Researcher projection missing")?;
+        assert_eq!(row.status,litshop_rpc::ResearchTaskStatus::Running as i32);
+        assert_eq!(row.actual_attempt_agent.as_ref().and_then(|a|a.role.as_ref()).unwrap().role,ResearchRole::Researcher as i32);
+        assert_eq!(row.assigned_role.as_ref().unwrap().role,ResearchRole::Researcher as i32);
+        assert_eq!(row.active_run.as_deref(),Some(claim.run_id.as_str()));
+    }
+    c.release_research_progress(scope)?;
+    for claim in &claims{store.finish(&claim.task.id,&claim.run_id,TaskStatus::Succeeded,"Synthetic evidence result")?;}
+
     let (task, role, wire_role, agent, binding) = &task_choices[0];
     let run = store.claim_ready(1, &BTreeMap::from([(task.clone(), revision(&store, task)?)]))?.remove(0).run_id;
     store.mark_running_with_agent(task, &run, Some(AttemptAgentReceipt {
-        profile_id: agent.id.clone(), profile_revision: agent.revision, profile_name: agent.name.clone(),
+        prompt_graph:None, profile_id: agent.id.clone(), profile_revision: agent.revision, profile_name: agent.name.clone(),
         executable_sha256: "a".repeat(64), prompt_sha256: "b".repeat(64),
         role: Some(AttemptRoleReceipt {
             project_id: snapshot.id.clone(), project_generation: snapshot.generation,
@@ -144,6 +191,7 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     assert_eq!(source.project_id, snapshot.id);
     assert_eq!(source.project_generation, snapshot.generation);
     assert_eq!(summary.title, saved.title);
+    assert_eq!(row.permanent_title.as_deref(),Some(saved.title.as_str()));
     assert_eq!(summary.overview, saved.overview);
     assert_eq!(summary.committed_at_ms, saved.committed_at_ms);
     assert_eq!(summary.profile.as_ref().unwrap().profile_id, summary_profile.profile_id);
@@ -153,6 +201,10 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     let wire = String::from_utf8_lossy(&bytes);
     assert!(!wire.contains(root.to_str().unwrap()) && !wire.contains("PRIVATE_TASK_PROMPT") && !wire.contains("PRIVATE_GOAL"));
 
+    c.release_research_progress(scope)?;
+    actual_title_ts(&library,&studies,&archive,&snapshot,task,&format!("Authored {}",agent.name),&saved.title,true)?;
+    // Open a held scope anew to prove the later committed progress invalidates it.
+    let (scope,_)=tasks(&mut c,&snapshot)?;
     let before = revision(&store, task)?;
     let todo = store.add_todo(store.snapshot()?.revision, task, before, Some(run.clone()), "Next check", &|| true)?;
     assert_eq!(revision(&store, task)?, before);
@@ -161,8 +213,10 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     c.release_research_progress(scope)?;
     let (scope, rows) = tasks(&mut c, &snapshot)?;
     assert!(rows.iter().find(|row| &row.id == task).unwrap().committed_summary.is_none());
+    assert_eq!(rows.iter().find(|row| &row.id == task).unwrap().permanent_title.as_deref(),Some(saved.title.as_str()));
     assert_eq!(store.task_summary(task)?.as_ref(), Some(&saved), "Historical summary still retained");
     c.release_research_progress(scope)?;
+    actual_title_ts(&library,&studies,&archive,&snapshot,task,&format!("Authored {}",agent.name),&saved.title,false)?;
     let dash = store.dashboard()?;
     let todo_revision = dash.todos.iter().find(|row| row.id == todo).unwrap().revision;
     store.set_todo_status(dash.schedule.revision, task, before, Some(run.clone()), &todo,
@@ -181,10 +235,18 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     let row = rows.iter().find(|row| &row.id == task).unwrap();
     assert!(row.assigned_agent.is_some() && row.assigned_role.is_none());
     assert!(row.committed_summary.is_none());
+    assert_eq!(row.permanent_title.as_deref(),Some(saved.title.as_str()));
     let actual = row.actual_attempt_agent.as_ref().unwrap().role.as_ref().unwrap();
     assert_eq!(actual.role, *wire_role as i32);
     assert_eq!(actual.project_generation, snapshot.generation);
     c.release_research_progress(scope)?;
+    let retry_revision=revision(&store,task)?;store.retry(task,retry_revision,"Explicit retry preserves permanent title")?;
+    let (scope,rows)=tasks(&mut c,&changed)?;
+    let retried=rows.iter().find(|r|&r.id==task).context("Retried task missing")?;
+    assert_eq!(retried.status,ResearchTaskStatus::Pending as i32);assert_eq!(retried.permanent_title.as_deref(),Some(saved.title.as_str()));
+    assert_eq!(retried.title,format!("Authored {}",agent.name));assert!(retried.committed_summary.is_none());
+    c.release_research_progress(scope)?;
+    actual_title_ts(&library,&studies,&archive,&changed,task,&format!("Authored {}",agent.name),&saved.title,false)?;
     c.stop();
     Ok(())
 }

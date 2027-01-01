@@ -4,7 +4,7 @@
 use anyhow::{ensure,Result};
 use gpui::{ListAlignment,ListOffset,ListState,px};
 use litshop_plugins::turn_transcript::{TaskArchiveStamp,TranscriptRecord,TranscriptSummary,TurnTranscriptStore};
-use litshop_research::study_scheduler::TaskStatus;
+use litshop_research::{study_runner::LiveTaskTurn,study_scheduler::TaskStatus};
 use std::{path::PathBuf,sync::mpsc,time::{Duration,Instant}};
 
 const PAGE:usize=32;
@@ -16,7 +16,7 @@ pub(super) struct ArchiveScope{
     pub root:PathBuf,pub project:String,pub task:String,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(super) struct TailSignature{pub run:Option<String>,pub status:TaskStatus,pub revision:u64,pub started:bool}
+pub(super) struct TailSignature{pub run:Option<String>,pub status:TaskStatus,pub revision:u64,pub started:bool,pub live_turn:Option<LiveTaskTurn>}
 #[derive(Clone)]
 pub(super) struct ArchiveRow{
     pub summary:TranscriptSummary,pub prompt:String,pub response:String,
@@ -82,6 +82,17 @@ impl TaskArchive{
     pub fn loading(&self)->bool{self.rx.is_some()}
     pub fn run(&self)->Option<&str>{self.signature.as_ref().and_then(|s|s.run.as_deref())}
     pub fn started(&self)->bool{self.signature.as_ref().is_some_and(|s|s.started)}
+    /// Only a finished receipt for this exact live prompt may hide the
+    /// duplicate streaming response. Previous turns from the same attempt
+    /// stay archived and must never hide a newer live response.
+    pub fn completed_live_turn(&self,turn:&LiveTaskTurn)->bool{
+        self.records.iter().rev().any(|r|{
+            let s=&r.summary;
+            s.local_id==turn.attempt_id&&s.scope.task_attempt_id.as_deref()==Some(turn.attempt_id.as_str())
+                &&s.session_epoch==turn.session_epoch&&s.turn==turn.turn&&s.scope==turn.scope&&s.outcome.is_some()
+                &&s.scope.project_id.as_deref()==Some(self.scope.project.as_str())&&s.scope.task_id.as_deref()==Some(self.scope.task.as_str())
+        })
+    }
     fn launch(&mut self,direction:Direction){
         if self.rx.is_some(){return}
         let cursor=match direction{Direction::Initial=>None,Direction::Older=>self.records.first().map(|r|r.summary.clone()),Direction::Tail=>self.records.last().map(|r|r.summary.clone())};
@@ -112,6 +123,11 @@ impl TaskArchive{
     }
     pub fn poll(&mut self,signature:TailSignature,tail_display:Option<String>)->bool{
         let mut changed=self.changed_tail(tail_display);
+        // A new turn can have exactly the same empty or repeated text. Its
+        // identity still invalidates the virtual tail and requests a page.
+        if self.signature.as_ref()!=Some(&signature){
+            let i=self.records.len()+1;self.list.splice(i..i+1,1);changed=true;
+        }
         let active=signature.status.is_active();self.signature=Some(signature);
         if let Some((direction,rx))=&self.rx{
             let direction=*direction;
@@ -206,6 +222,46 @@ mod tests{
         a.apply(Page{direction:Direction::Tail,rows:vec![],updates:vec![],more:false,stamp:TaskArchiveStamp::default(),archive_changed:true}).unwrap();
         assert!(a.refresh_required);assert_eq!(a.records.len(),41);assert_eq!(a.list.logical_scroll_top().item_ix,12);
         a.refresh();assert!(a.records.is_empty()&&!a.refresh_required);
+    }
+    #[test]
+    fn prior_attempt_turn_receipt_cannot_suppress_new_live_turn(){
+        use litshop_plugins::turn_telemetry::TurnOutcome;
+        let mut a=TaskArchive::new(scope());
+        let mut first=sample(1);
+        first.summary.outcome=Some(TurnOutcome::Completed);
+        a.apply(Page{direction:Direction::Initial,rows:vec![first],updates:vec![],more:false,stamp:TaskArchiveStamp::default(),archive_changed:false}).unwrap();
+        let one=LiveTaskTurn{attempt_id:"run".into(),session_epoch:"epoch".into(),turn:1,scope:a.records[0].summary.scope.clone()};
+        let two=LiveTaskTurn{turn:2,..one.clone()};
+        let another_epoch=LiveTaskTurn{session_epoch:"different".into(),..one.clone()};
+        let another_attempt=LiveTaskTurn{attempt_id:"different".into(),..one.clone()};
+        assert!(a.completed_live_turn(&one));
+        assert!(!a.completed_live_turn(&two)); // next live text before archive catches up
+        assert!(!a.completed_live_turn(&another_epoch)&&!a.completed_live_turn(&another_attempt));
+        let another_generation=LiveTaskTurn{scope:litshop_plugins::turn_transcript::TranscriptScope{project_revision:Some(2),..one.scope.clone()},..one.clone()};
+        assert!(!a.completed_live_turn(&another_generation));
+        let mut pending=sample(2);
+        a.apply(Page{direction:Direction::Tail,rows:vec![pending.clone()],updates:vec![],more:false,stamp:TaskArchiveStamp::default(),archive_changed:false}).unwrap();
+        assert!(!a.completed_live_turn(&two)); // exact start alone is insufficient
+        pending.summary.outcome=Some(TurnOutcome::Completed);
+        a.apply(Page{direction:Direction::Tail,rows:vec![],updates:vec![pending],more:false,stamp:TaskArchiveStamp::default(),archive_changed:false}).unwrap();
+        assert!(a.completed_live_turn(&two));
+        a.scope.task="other".into();assert!(!a.completed_live_turn(&two));
+        a.scope.task="t".into();a.scope.project="other".into();assert!(!a.completed_live_turn(&two));
+        assert_eq!(a.records.len(),2);
+    }
+    #[test]
+    fn unchanged_live_text_does_not_keep_old_turn_signature(){
+        let mut a=TaskArchive::new(scope());
+        // This pure virtual-list check deliberately holds page IO; production
+        // unblocked polling also sees signature != requested and pages now.
+        a.error=true;
+        let first=TailSignature{run:Some("run".into()),status:TaskStatus::Running,revision:1,started:true,
+            live_turn:Some(LiveTaskTurn{attempt_id:"run".into(),session_epoch:"epoch".into(),turn:1,scope:sample(1).summary.scope})};
+        let mut next=first.clone();next.live_turn.as_mut().unwrap().turn=2;
+        assert!(a.poll(first,Some("same text".into())));
+        assert!(a.poll(next.clone(),Some("same text".into())));
+        assert_eq!(a.signature.as_ref(),Some(&next));assert!(!a.poll(next,Some("same text".into())));
+        assert_eq!(a.list.item_count(),2);
     }
     #[test]
     fn preview_is_bounded_utf8_and_task_scope_match_is_exact(){

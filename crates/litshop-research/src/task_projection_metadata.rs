@@ -46,7 +46,8 @@ pub(crate) fn assigned_role(project: &StudySnapshot, task: &StudyTask) -> Option
 
 /// Exact stored summary of the current task/attempt from the existing
 /// summary writer. The summary profile may differ from the executing Agent.
-/// Its title is a summary label, not a permanent generated task title.
+/// Its title is the label of this exact overview receipt. Legacy labels may
+/// not be permanent; use the separately replayed permanent-title projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CommittedTaskSummary {
     pub source: SummarySource,
@@ -115,7 +116,7 @@ mod tests {
             ensure!(!cancelled.load(Ordering::Acquire), "cancelled");
             Ok(serde_json::to_vec(&serde_json::json!({
                 "sourceRevision": input.source.source_revision,
-                "title": "Reviewed evidence",
+                "title": "Evidence review",
                 "overview": "Synthetic summary of verified fixture work"
             }))?)
         }
@@ -170,7 +171,7 @@ mod tests {
         let control = project.root().join("schedule");
         fs::create_dir(&control)?;
         let mut store = StudyStore::create(&control, "Fixture plan", "Fixture goal")?;
-        let id = store.add_task(TaskSpec { title: "Evidence".into(), prompt: "PRIVATE_FIXTURE_PROMPT".into(), dependencies: vec![], parent_id: None })?;
+        let id = store.add_task(TaskSpec { prompt_config:None, title: "Evidence".into(), prompt: "PRIVATE_FIXTURE_PROMPT".into(), dependencies: vec![], parent_id: None })?;
         let task_revision = |s: &StudyStore| -> Result<u64> {
             s.snapshot()?.tasks.into_iter().find(|row| row.id == id).map(|row| row.revision).context("Fixture revision missing")
         };
@@ -184,8 +185,8 @@ mod tests {
         assert_eq!(role.binding_id, binding.id);
         assert_eq!(role.profile_id, agent.id);
         assert!(pending.actual_attempt_agent.is_none());
-        assert!(pending.committed_summary.is_none());
-        let different = store.add_task(TaskSpec { title: "Invalid binding pairing".into(), prompt: "Fixture".into(), dependencies: vec![], parent_id: None })?;
+        assert!(pending.committed_summary.is_none());assert!(pending.permanent_title.is_none());
+        let different = store.add_task(TaskSpec { prompt_config:None, title: "Invalid binding pairing".into(), prompt: "Fixture".into(), dependencies: vec![], parent_id: None })?;
         let different_revision = store.snapshot()?.tasks.into_iter()
             .find(|row| row.id == different).context("Other task missing")?.revision;
         store.assign_agent(&different, different_revision, TaskAgentChoice {
@@ -201,7 +202,7 @@ mod tests {
         // Real journal transitions with an explicitly constructed synthetic
         // attempt receipt; no commercial Agent is represented as having run.
         let receipt = AttemptAgentReceipt {
-            profile_id: agent.id.clone(), profile_revision: agent.revision, profile_name: agent.name.clone(),
+            prompt_graph:None, profile_id: agent.id.clone(), profile_revision: agent.revision, profile_name: agent.name.clone(),
             executable_sha256: "a".repeat(64), prompt_sha256: "b".repeat(64),
             role: Some(AttemptRoleReceipt {
                 project_id: snapshot.id.clone(), project_generation: snapshot.generation,
@@ -212,6 +213,7 @@ mod tests {
         store.mark_running_with_agent(&id, &run, Some(receipt))?;
         let saved = commit_summary(&mut store, &project, &snapshot, &id, &summary_profile, &registry)?;
         let live = projected(&project, &id)?;
+        assert_eq!(live.title,"Evidence");assert_eq!(live.permanent_title.as_deref(),Some(saved.title.as_str()));
         let summary = live.committed_summary.as_ref().context("Current committed summary missing")?;
         assert_eq!(summary.source, saved.source);
         assert_eq!(summary.profile, summary_profile);
@@ -227,8 +229,11 @@ mod tests {
         let todo_id = store.add_todo(store.snapshot()?.revision, &id, before, Some(run.clone()), "Next evidence", &|| true)?;
         assert_eq!(task_revision(&store)?, before);
         assert_eq!(store.task_summary(&id)?.as_ref(), Some(&saved));
-        assert!(projected(&project, &id)?.committed_summary.is_none());
-        let dashboard = store.dashboard()?;
+        let stale_summary=projected(&project,&id)?;assert!(stale_summary.committed_summary.is_none());
+        assert_eq!(stale_summary.permanent_title.as_deref(),Some(saved.title.as_str()));
+        let dashboard = store.dashboard()?;assert!(!dashboard.task_summaries.contains_key(&id));
+        let authored=dashboard.schedule.tasks.iter().find(|t|t.id==id).unwrap();
+        assert_eq!(authored.title,"Evidence");assert_eq!(dashboard.display_task_title(authored),saved.title);
         let todo_revision = dashboard.todos.iter().find(|todo| todo.id == todo_id).context("Fixture TODO missing")?.revision;
         store.set_todo_status(dashboard.schedule.revision, &id, before, Some(run.clone()),
             &todo_id, todo_revision, crate::study_scheduler::TodoStatus::Done, "Fixture evidence checked", &|| true)?;
@@ -249,7 +254,8 @@ mod tests {
         changed.id = uuid::Uuid::new_v4().to_string();
         assert!(committed_summary(&changed, task, timeline, Some(terminal.source.source_revision), Some(&terminal)).is_none());
         store.retry(&id, task_revision(&store)?, "Explicit fixture retry")?;
-        assert!(projected(&project, &id)?.committed_summary.is_none());
+        let retried=projected(&project,&id)?;assert!(retried.committed_summary.is_none());
+        assert_eq!(retried.permanent_title.as_deref(),Some(saved.title.as_str()));
 
         // Editing a project binding never relabels the previous assignment
         // under a different revision. Actual historical receipts stay exact.

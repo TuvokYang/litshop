@@ -770,6 +770,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         anyhow::ensure!((1..=500).contains(&query.limit), "本机查询上限须为1–500");
+        if self.library_results.is_some(){
+            anyhow::ensure!(self.guard_switch(cx),"Finish current library operation");
+            self.library_results=None;
+        }
         self.tag_facets.bind_root(&self.root);
         // A search within the selected collection retains that exact UUID
         // only if its typed query still contains the corresponding key.
@@ -1244,34 +1248,11 @@ impl Workbench {
             (SearchKind::TextSegment, "纯文本片段"),
             (SearchKind::SubtitleCue, "字幕时间段"),
         ];
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(div().flex_1().child(Input::new(&self.filter_input)))
-                    .child(
-                        button(
-                            "filter-apply",
-                            if self.search_pending {
-                                crate::i18n::action("filter-apply-searching")
-                            } else {
-                                crate::i18n::action("filter-apply")
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Err(e) = this.run_search(cx) {
-                                this.report(Err(e), "");
-                            }
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                button(
+        let body=div().id("search-dialog-fields").flex_1().min_h_0().min_w_0()
+            .overflow_y_scroll().flex().flex_col().gap_2()
+            .child(Input::new(&self.filter_input))
+            .child(div().flex().items_center().child(
+                crate::design_system::dialog_button(
                     "literal-phrase-mode",
                     if self.search_literal_phrase {
                         crate::i18n::action("literal-phrase-mode-phrase")
@@ -1286,9 +1267,9 @@ impl Workbench {
                     this.search_literal_phrase = !this.search_literal_phrase;
                     cx.notify();
                 })),
-            )
-            .child(
-                button(
+            ))
+            .child(div().flex().items_center().child(
+                crate::design_system::dialog_button(
                     "advanced-search-toggle",
                     if self.search_advanced_open {
                         crate::i18n::action("advanced-search-toggle-collapse")
@@ -1300,7 +1281,7 @@ impl Workbench {
                     this.search_advanced_open = !this.search_advanced_open;
                     cx.notify();
                 })),
-            )
+            ))
             .children(self.search_advanced_open.then(|| {
                 div()
                     .flex()
@@ -1320,7 +1301,7 @@ impl Workbench {
                     .child(div().flex().flex_wrap().gap_1().children(
                         kinds.into_iter().enumerate().map(|(ix, (kind, label))| {
                             let active = self.search_kinds.contains(&kind);
-                            button(
+                            crate::design_system::dialog_button(
                                 ("kind-toggle", ix),
                                 crate::i18n::selected(crate::i18n::choice_label(label), active),
                             )
@@ -1338,7 +1319,10 @@ impl Workbench {
                     ))
 
             }))
-            .child(button("clear-search", crate::i18n::action("clear-search")).on_click(cx.listener(
+        ;
+        let footer=div().w_full().flex_shrink_0().flex().items_center().justify_end()
+            .gap_2().pt_2().border_t_1().border_color(rgb(BORDER))
+            .child(crate::design_system::dialog_button("clear-search", crate::i18n::action("clear-search")).on_click(cx.listener(
                 |this, _, window, cx| {
                     for input in [
                         &this.filter_input,
@@ -1359,78 +1343,46 @@ impl Workbench {
                     this.stable_org.active_saved = None;
                     this.typed_query_baseline = None;
                     this.tag_facets.clear();
-                    if let Err(e) = this.refresh_rows() {
-                        this.report(Err(e), "");
+                    match this.refresh_rows() {
+                        Ok(())=>this.desktop.filter_open=false,
+                        Err(e)=>this.report(Err(e),""),
                     }
                     cx.notify();
                 },
             )))
+            .child(crate::design_system::dialog_button("search-cancel",crate::i18n::action("desktop-new-close"))
+                .on_click(cx.listener(|this,_,_,cx|{this.desktop.filter_open=false;cx.notify();})))
+            .child(crate::design_system::dialog_button("filter-apply",if self.search_pending{
+                    crate::i18n::action("filter-apply-searching")
+                }else{crate::i18n::action("filter-apply")})
+                .on_click(cx.listener(|this,_,_,cx|{
+                    match this.run_search(cx){
+                        Ok(())=>this.desktop.filter_open=false,
+                        Err(e)=>this.report(Err(e),""),
+                    }
+                    cx.notify();
+                })));
+        div().size_full().min_h_0().min_w_0().flex().flex_col().gap_2().child(body).child(footer)
     }
     pub(super) fn batch_controls(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                button(
-                    "batch-toggle",
-                    crate::i18n::detail("batch-toggle",self.batch_selected.len().to_string()),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.batch_panel_open = !this.batch_panel_open;
-                    cx.notify();
-                })),
-            )
-            .children(
-                (self.batch_panel_open && !self.batch_selected.is_empty()).then(|| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(Input::new(&self.batch_tags))
-                        .child(Input::new(&self.batch_collections))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(button("preview-batch", crate::i18n::action("preview-batch")).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Err(e) = this.preview_batch(cx) {
-                                            this.report(Err(e), "");
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(button("clear-batch", crate::i18n::action("clear-batch")).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.batch_selected.clear();
-                                        this.batch_preview = None;
-                                        cx.notify();
-                                    },
-                                ))),
-                        )
-                }),
-            )
-            .children(self.batch_preview.as_ref().map(|preview| {
-                muted(format!(
-                    "{} 条已审阅计划，中央区域可逐条检查；提交后各条重验修订。",
-                    preview.len()
-                ))
+        div().w_full().flex_shrink_0().flex().flex_col().gap_2()
+            .child(muted(format!("{}: {}",crate::i18n::text("batch-toggle"),self.batch_selected.len())))
+            .children((!self.batch_selected.is_empty()).then(|| {
+                div().flex().flex_col().gap_1()
+                    .child(Input::new(&self.batch_tags))
+                    .child(Input::new(&self.batch_collections))
             }))
+            .child(div().w_full().flex().justify_end().items_center().gap_2().pt_2().border_t_1().border_color(rgb(BORDER))
+                .child(crate::design_system::dialog_button("batch-close",crate::i18n::action("desktop-new-close"))
+                    .on_click(cx.listener(|this,_,_,cx|{this.batch_panel_open=false;cx.notify();})))
+                .children((!self.batch_selected.is_empty()).then(||crate::design_system::dialog_button("preview-batch",crate::i18n::action("preview-batch"))
+                    .on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.preview_batch(cx){this.report(Err(e),"");}cx.notify();})))))
     }
     pub(super) fn render_batch_review(&self, cx: &mut Context<Self>) -> AnyElement {
         let n = self.batch_preview.as_ref().map_or(0, Vec::len);
-        div().id("batch-review-workbench").flex_1().min_w_0().h_full().p_4().flex().flex_col().gap_3()
+        div().id("batch-review-workbench").flex_1().min_w_0().min_h_0().p_4().flex().flex_col().gap_3()
             .child(heading(crate::i18n::format_text("dynamic.metadata.review-heading",&[("count",format!("{n}"))])))
             .child(muted(crate::i18n::text("ui.workbench-ui.each-entry-binds-the-full-literature-uuid-and-original-revision-apply-on")))
-            .child(div().flex().flex_wrap().gap_2()
-                .child(button("apply-batch",crate::i18n::action("apply-batch")).on_click(cx.listener(|this,_,_,cx|{
-                    if let Err(e)=this.apply_batch(cx){this.report(Err(e),"");}cx.notify();
-                })))
-                .child(button("cancel-batch-review",crate::i18n::action("cancel-batch-review")).on_click(cx.listener(|this,_,_,cx|{
-                    if this.job.is_none(){this.batch_preview=None;this.batch_detail=None;}cx.notify();
-                }))))
             .child(uniform_list("batch-full-review-list",n,cx.processor(|this:&mut Workbench,range:std::ops::Range<usize>,_,cx|{
                 range.filter_map(|i|{
                     let c=this.batch_preview.as_ref()?.get(i)?;
@@ -1438,7 +1390,7 @@ impl Workbench {
                         .child(muted(crate::i18n::format_text("dynamic.metadata.revision-id",&[("title",format!("{}",display_untrusted(&c.before_title,180))),("revision",format!("{}",c.expected_revision)),("id",format!("{}",c.id))])))
                         .child(button(("batch-review-row",i),crate::i18n::action("batch-review-row")).on_click(cx.listener(move|this,_,_,cx|{this.batch_detail=Some(i);cx.notify();}))))
                 }).collect::<Vec<_>>()
-            })).h(px(250.)))
+            })).flex_1().min_h_0())
             .children(self.batch_detail.and_then(|i|self.batch_preview.as_ref()?.get(i)).map(|c|{
                 div().id("batch-review-detail").min_h_0().flex_1().overflow_y_scroll().flex().flex_col().gap_1()
                     .child(heading(crate::i18n::text("ui.workbench-ui.complete-differences-for-selected-item")))
@@ -1447,7 +1399,15 @@ impl Workbench {
                     .child(card().child(muted(crate::i18n::text("ui.workbench-ui.new-tags"))).children(c.after.tags.iter().map(|t|div().child(t.clone()))))
                     .child(card().child(muted(crate::i18n::text("ui.workbench-ui.original-collections"))).children(c.before.collections.iter().map(|t|div().child(t.clone()))))
                     .child(card().child(muted(crate::i18n::text("ui.workbench-ui.new-collections"))).children(c.after.collections.iter().map(|t|div().child(t.clone()))))
-            })).into_any_element()
+            }))
+            .child(div().flex_shrink_0().flex().items_center().justify_end().gap_2().pt_2().border_t_1().border_color(rgb(BORDER))
+                .child(crate::design_system::dialog_button("cancel-batch-review",crate::i18n::action("cancel-batch-review")).on_click(cx.listener(|this,_,_,cx|{
+                    if this.job.is_none(){this.batch_preview=None;this.batch_detail=None;}cx.notify();
+                })))
+                .child(crate::design_system::dialog_button("apply-batch",crate::i18n::action("apply-batch")).on_click(cx.listener(|this,_,_,cx|{
+                    if let Err(e)=this.apply_batch(cx){this.report(Err(e),"");}cx.notify();
+                }))))
+            .into_any_element()
     }
     pub(super) fn refresh_facets(&mut self) -> Result<()> {
         self.tag_facets.bind_root(&self.root);

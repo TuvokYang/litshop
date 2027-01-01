@@ -1,6 +1,6 @@
 [package]
 name = "litshop"
-version = "0.1.0-alpha.32"
+version = "0.1.0-alpha.83"
 edition = "2021"
 description = "Local-first literature workbench"
 publish = false
@@ -8,7 +8,7 @@ license-file = "LICENSE"
 
 [workspace]
 resolver = "2"
-members = ["crates/litshop-network", "crates/litshop-research", "crates/litshop-core", "crates/litshop-index-native", "crates/litshop-external", "crates/litshop-import", "crates/litshop-sync", "crates/litshop-sync-native", "crates/litshop-plugins", "crates/litshop-mcp", "crates/litshop-gui", "crates/litshop-capture", "crates/litshop-citations", "crates/litshop-plugin-host", "crates/litshop-pdf", "crates/litshop-media", "crates/litshop-publication", "crates/litshop-native-runtime-build", "crates/litshop-cua", "crates/litshop-rpc"]
+members = ["crates/litshop-path-policy", "crates/litshop-network", "crates/litshop-research", "crates/litshop-core", "crates/litshop-index-native", "crates/litshop-external", "crates/litshop-import", "crates/litshop-sync", "crates/litshop-sync-native", "crates/litshop-plugins", "crates/litshop-mcp", "crates/litshop-gui", "crates/litshop-capture", "crates/litshop-citations", "crates/litshop-plugin-host", "crates/litshop-pdf", "crates/litshop-media", "crates/litshop-publication", "crates/litshop-native-runtime-build", "crates/litshop-cua", "crates/litshop-rpc", "crates/litshop-model-catalog"]
 default-members = ["."]
 exclude = ["crates/litshop-gui/vendor/xattr", "crates/litshop-gui/vendor/gpui", "crates/litshop-mxc"]
 

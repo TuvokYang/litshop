@@ -2,11 +2,41 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 pub mod tool_runtime;
 pub mod tool_registry;
+pub mod lazy_capabilities;
+pub mod lazy_transport;
+pub mod independent_compaction_owner;
+mod lazy_mcp_catalog;
 pub mod study_project;
+pub mod role_workspace_guidance;
+pub mod prompt_framework;
+pub mod owner_rule_policy;
+pub mod recent_studies;
+pub mod study_extensions;
+pub mod study_ptc_compiler;
 pub mod task_summary;
+pub mod task_summary_provider;
+pub mod reader_assistant_runtime;
+pub mod environment_awareness;
+pub mod workspace_resources;
+pub mod toolchain_awareness;
 pub mod reviewer_policy;
+pub mod execution_security_alerts;
 pub mod study_scheduler;
+pub mod task_manual_session;
+pub mod native_research_owner;
+pub mod delegated_run_policy;
+mod delegated_read_scope;
+pub mod literature_verifier_port;
+pub mod resident_associations;
+pub mod reviewed_doi_source;
+pub mod literature_verification_view;
+pub mod research_evidence_view;
+pub mod claim_assessment;
 pub mod study_runner;
+mod study_signal_runtime;
+pub mod environment_sources;
+pub mod python_environment;
+mod missing_literature_context;
 pub mod research_progress_service;
 mod coordinator_history;
 mod task_history;
@@ -16,25 +46,34 @@ pub mod study_tools;
 pub mod study_todo_tools;
 mod study_dependency_inspection;
 pub mod study_reference_tools;
+pub mod reference_reconciliation;
 mod research_session;
 pub mod lifecycle_tools;
 pub mod lifecycle_archive;
 pub mod public_search;
+pub mod study_acquisition;
 pub mod outbound_mcp;
 pub mod browser_tools;
 mod browser_identifiers;
 pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
+pub mod workspace_cleanup;
 pub mod workspace_sync;
 pub mod workspace_sync_service;
 pub mod study_workspace_tools;
 pub mod workspace_artifact;
 pub mod artifact_preview;
 pub mod research_result;
+pub mod research_result_tools;
+pub mod research_archive;
+pub mod archive_collections;
+pub mod literature_restore;
+pub mod literature_identity;
 pub mod research_result_service;
 pub mod research_result_controller;
 pub mod effective_work;
 pub mod execution_availability;
+pub mod execution_secrets;
 use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
 pub use scope::{ResearchScopeRequest,MAX_RESEARCH_SCOPE_ITEMS,MAX_RESEARCH_SCOPE_COLLECTIONS};
@@ -71,7 +110,8 @@ fn identity(path:&Path)->Result<(u64,u64)>{
 struct Host {
     root:PathBuf, root_id:(u64,u64), units_id:(u64,u64), device_id:(u64,u64),
     audit:Mutex<File>, faulted:AtomicBool,
-    handler:Box<dyn Fn(ResearchWriteRequest)->Result<Value>+Send+Sync>,
+    handler:Box<dyn Fn(NativeWriteRequest)->Result<Value>+Send+Sync>,
+    acquisition_writer:bool,
 }
 impl Host{
     fn current(&self)->Result<()>{
@@ -108,6 +148,17 @@ impl ResearchHost{
         self.0.faulted.store(true, Ordering::Release);
     }
     pub fn new(root:PathBuf,handler:impl Fn(ResearchWriteRequest)->Result<Value>+Send+Sync+'static)->Result<Self>{
+        Self::new_inner(root,false,move|request|match request{
+            NativeWriteRequest::Literature(r)=>handler(r),
+            NativeWriteRequest::Acquisition(_)=>Err(litshop_plugins::acp::native_research_denied()),
+        })
+    }
+    /// The application installs its one native owner writer. Older callers
+    /// retain literature-only behavior; a model cannot select this host mode.
+    pub fn new_with_native_writes(root:PathBuf,handler:impl Fn(NativeWriteRequest)->Result<Value>+Send+Sync+'static)->Result<Self>{
+        Self::new_inner(root,true,handler)
+    }
+    fn new_inner(root:PathBuf,acquisition_writer:bool,handler:impl Fn(NativeWriteRequest)->Result<Value>+Send+Sync+'static)->Result<Self>{
         let root=LibraryReader::open(root)?.root().to_owned();
         let root_id=identity(&root)?;let units_id=identity(&root.join("units"))?;
         let device=root.join("device");
@@ -118,7 +169,15 @@ impl ResearchHost{
         #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
         let file=opts.open(path)?;file.sync_all()?;
         #[cfg(unix)] {File::open(&device)?.sync_all()?;File::open(&root)?.sync_all()?;}
-        Ok(Self(Arc::new(Host{root,root_id,units_id,device_id,audit:Mutex::new(file),faulted:AtomicBool::new(false),handler:Box::new(handler)})))
+        Ok(Self(Arc::new(Host{root,root_id,units_id,device_id,audit:Mutex::new(file),faulted:AtomicBool::new(false),handler:Box::new(handler),acquisition_writer})))
+    }
+    pub fn can_commit_acquisition(&self)->bool{self.0.acquisition_writer&&!self.0.faulted.load(Ordering::Acquire)}
+    /// Bridge an already reviewed move-only staged receipt into the existing
+    /// owner writer; no agent-side library lock or arbitrary path.
+    pub fn commit_acquisition(&self,request:study_acquisition::AcquisitionCommitRequest,observer:impl Fn(&Value)+Send+Sync+'static)->Result<Value>{
+        ensure!(self.can_commit_acquisition(),"Acquisition writer unavailable");
+        self.0.current()?;
+        (self.0.handler)(NativeWriteRequest::Acquisition(NativeAcquisitionWrite{host:self.0.clone(),request,observer:Box::new(observer)}))
     }
     pub fn prepare(&self,write:bool,session_label:&str)->Result<ResearchGrantReview>{
         self.prepare_review(write,session_label,GrantedScope::Library,None)
@@ -389,7 +448,7 @@ impl NativeResearchLease{
                 let intended_id=request.id.clone();
                 let intended_revision=request.expected.map(|(r,_)|r.checked_add(1).context("revision overflow")).transpose()?.unwrap_or(1);
                 if !request.is_current()||!request.project_guard.as_ref().is_none_or(|guard|guard()){return Err(litshop_plugins::acp::native_research_denied());}
-                let result=(a.host.handler)(request)?;
+                let result=(a.host.handler)(NativeWriteRequest::Literature(request))?;
                 ensure!(result["committed"]==true,"native writer did not report commit");
                 let id=string(&result,"id",128)?;
                 ensure!(intended_id.as_ref().is_none_or(|expected|expected==&id)
@@ -460,6 +519,33 @@ fn string(a:&Value,k:&str,limit:usize)->Result<String>{let s=a[k].as_str().conte
 fn positive(a:&Value,key:&str)->Result<u64>{let v=a[key].as_u64().context("invalid positive integer argument")?;ensure!(v>0,"integer must be positive");Ok(v)}
 fn tags(a:&Value)->Result<Vec<String>>{let list=a["tags"].as_array().context("invalid tags")?;ensure!(list.len()<=128,"tag count");list.iter().map(|v|{let s=v.as_str().context("invalid tag")?;ensure!(!s.trim().is_empty()&&s.len()<=256&&!s.chars().any(char::is_control),"invalid tag");Ok(s.to_owned())}).collect()}
 enum Edit{Note(String),EvidenceNote(evidence_note_write::EvidenceNoteWrite),NoteText{note_id:String,sha:String,text:String},AnnotationComment{annotation_id:String,annotation_sha:String,attachment_id:String,version:u64,sha:String,comment:String},Fields(Option<String>,Metadata),Create(String,Metadata),Delete{tombstone:Box<UnitManifest>}}
+/// Queue payloads are move-only bindings, not model-visible activation data.
+pub enum NativeWriteRequest{
+    Literature(ResearchWriteRequest),
+    Acquisition(NativeAcquisitionWrite),
+}
+pub struct NativeAcquisitionWrite{
+    host:Arc<Host>,request:study_acquisition::AcquisitionCommitRequest,observer:Box<dyn Fn(&Value)+Send+Sync>,
+}
+impl NativeWriteRequest{
+    pub fn review(&self)->&Value{match self{Self::Literature(r)=>r.review(),Self::Acquisition(r)=>r.request.review()}}
+    pub fn is_current(&self)->bool{match self{Self::Literature(r)=>r.is_current(),Self::Acquisition(r)=>!r.host.faulted.load(Ordering::Acquire)&&r.request.is_locally_current()}}
+    pub fn apply_guarded(self,library:&mut Library,review_current:&dyn Fn()->bool)->Result<Value>{
+        match self{
+            Self::Literature(r)=>r.apply_guarded(library,review_current),
+            Self::Acquisition(r)=>{
+                r.host.current()?;
+                ensure!(library.root()==r.host.root,"Acquisition writer library changed");
+                let guard=||review_current()&&!r.host.faulted.load(Ordering::Acquire);
+                let value=r.request.apply_guarded(library,&guard)?;
+                // Notify from the writer after actual durable commit, even if
+                // its caller has timed out and cannot receive the terminal receipt.
+                (r.observer)(&value);
+                Ok(value)
+            }
+        }
+    }
+}
 pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:ToolId,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant,turn_guard:litshop_plugins::acp::OwnedTurnGuard,project_guard:Option<litshop_plugins::acp::OwnedTurnGuard>,work:Option<effective_work::WorkRecorder>}
 impl ResearchWriteRequest{
     pub fn review(&self)->&Value{&self.review}
@@ -1001,5 +1087,15 @@ mod tests{
 }
 
 pub mod agent_chat_catalog;
+pub mod quick_assistant_lifecycle;
+pub mod quick_assistant_materials;
+#[cfg(target_os="linux")]
+mod quick_assistant_private_root;
+pub mod independent_subagents;
+pub mod independent_lazy_tools;
+pub mod archive_history;
 
 pub mod prompt_attachments;
+pub mod study_ptc;
+pub mod study_ptc_runtime;
+pub mod study_ptc_pins;

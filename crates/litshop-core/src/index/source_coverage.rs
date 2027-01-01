@@ -36,6 +36,7 @@ impl SourceCoverageKind {
             || name.ends_with(".html")
             || name.ends_with(".htm")
             || name.ends_with(".xhtml")
+            || name.ends_with(".xht")
         {
             Self::Html
         } else if mime == "text/vtt" || name.ends_with(".vtt") {
@@ -250,6 +251,8 @@ pub(super) fn install_schema(db: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS source_coverage_expected_incomplete ON source_coverage(expected_fulltext,state)
             WHERE expected_fulltext=1 AND state!='complete';
+        CREATE INDEX IF NOT EXISTS source_coverage_other_corrupt ON source_coverage(state)
+            WHERE expected_fulltext=0 AND state='source_corrupt';
     ")?;
     Ok(())
 }
@@ -279,6 +282,25 @@ pub(super) fn insert(db: &Connection, records: &[SourceCoverage]) -> Result<()> 
 }
 pub(super) fn incomplete_expected(db: &Connection) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM source_coverage WHERE expected_fulltext=1 AND state!='complete')",[],|r|r.get(0))?)
+}
+pub(super) fn actionable_gap_counts(db: &Connection) -> Result<Vec<(SourceCoverageState, u64)>> {
+    let mut stmt = db.prepare_cached("SELECT state, count(*) FROM source_coverage WHERE expected_fulltext=1 AND state!='complete' GROUP BY state
+        UNION ALL SELECT state, count(*) FROM source_coverage
+        WHERE expected_fulltext=0 AND state='source_corrupt' GROUP BY state")?;
+    let mut rows = stmt.query([])?;
+    let mut counts = Vec::new();
+    while let Some(row) = rows.next()? {
+        let state = match row.get::<_, String>(0)?.as_str() {
+            "partial" => SourceCoverageState::Partial,
+            "unsupported" => SourceCoverageState::Unsupported,
+            "source_corrupt" => SourceCoverageState::SourceCorrupt,
+            "extraction_pending" => SourceCoverageState::ExtractionPending,
+            "metadata_only" => SourceCoverageState::MetadataOnly,
+            _ => bail!("invalid incomplete source coverage state"),
+        };
+        counts.push((state, row.get(1)?));
+    }
+    Ok(counts)
 }
 pub(super) fn summary(db: &Connection) -> Result<SourceCoverageSummary> {
     with_search_snapshot(db, |db| {
@@ -884,6 +906,7 @@ mod tests {
             );
             assert!(!record(&rows, &media).expected_fulltext);
             assert!(!record(&rows, &media).verified_source);
+            assert_eq!(lib.index_actionable_coverage_gaps()?, vec![(SourceCoverageState::ExtractionPending, 1)]);
             assert!(
                 lib.index_status()?.complete,
                 "pending PDF extraction is typed, not structural index failure"
@@ -997,6 +1020,72 @@ mod tests {
                 plain_bytes
             );
             restored.verify_unit(&id)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn legacy_large_html_warning_retries_only_affected_unit_on_upgrade() -> Result<()> {
+        super::super::negative::with_test_setting(false, || -> Result<()> {
+            let td = tempfile::tempdir()?;
+            let root = td.path().join("lib");
+            let mut lib = Library::open(&root)?;
+            let id = lib.create("large snapshot")?;
+            let good = lib.create("unrelated literature")?;
+            lib.add_note(&good, "unaffected independent evidence")?;
+            // A real >16 MiB snapshot: opaque inline resource and visible
+            // research text at the end. Never rewrite its original bytes.
+            let mut bytes = b"<html><body><p>firstvisiblemarker</p><img src=\"data:image/png;base64,".to_vec();
+            bytes.extend(std::iter::repeat_n(b'A', 17 * 1024 * 1024));
+            bytes.extend_from_slice(b"\" alt=\"inline resource\"><p>largehtmltailmarker</p></body></html>");
+            let a = add(&mut lib, &id, td.path(), "large.html", &bytes)?;
+            let before = lib.source_coverage(&id)?;
+            let mut legacy = record(&before, &a).clone();
+            let revision = lib.load(&id)?.revision;
+            let good_row: i64 = lib.db.query_row(
+                "SELECT rowid FROM search_docs WHERE unit_id=?1 AND kind='metadata'",
+                [&good], |r| r.get(0),
+            )?;
+            // Simulate exactly the v14 persisted parser limitation, whether
+            // the linked publication parser is still old or already fixed.
+            // This is a disposable index fixture, not an authority mutation.
+            let detail = "HTML source exceeds parser markup limit; no partial raw-markup projection";
+            legacy.ranges.clear();
+            legacy.total_segments = Some(0);
+            legacy.continuation = None;
+            legacy.set(SourceCoverageState::Unsupported, true, Some(detail.into()));
+            let warning = derived_warning(&lib.load(&id)?, &a, detail);
+            let tx = lib.db.unchecked_transaction()?;
+            for table in ["search_fts", "search_trigram"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM search_docs WHERE unit_id=?1 AND attachment_id=?2 AND kind='html_section')"), params![id,a.id])?;
+            }
+            tx.execute("DELETE FROM search_docs WHERE unit_id=?1 AND attachment_id=?2 AND kind='html_section'",params![id,a.id])?;
+            tx.execute("UPDATE source_coverage SET state='unsupported',coverage_json=?1 WHERE unit_id=?2 AND attachment_id=?3",params![serde_json::to_string(&legacy)?,id,a.id])?;
+            let warnings = serde_json::to_string(&vec![warning])?;
+            tx.execute("UPDATE unit_projection SET warnings=?1 WHERE id=?2", params![warnings,id])?;
+            tx.execute("UPDATE index_generation SET warnings=?1 WHERE singleton=1", [&warnings])?;
+            tx.execute_batch("PRAGMA user_version=14;")?;
+            tx.commit()?;
+            let original = lib.attachment_path(&id, &a.id)?;
+            drop(lib);
+
+            let mut lib = Library::open_metadata_ready(&root)?;
+            assert_eq!(lib.last_index_refresh().reindexed, 1);
+            assert_eq!(lib.last_index_refresh().reused, 1);
+            assert_eq!(lib.index_status()?.pending, 1);
+            let status = lib.complete_index_step(1)?;
+            assert!(status.complete && status.source_coverage_complete);
+            assert_eq!(lib.load(&id)?.revision, revision);
+            assert_eq!(fs::read(&original)?, bytes);
+            assert_eq!(record(&lib.source_coverage(&id)?, &a).state, SourceCoverageState::Complete);
+            assert_eq!(lib.search_advanced(&q("largehtmltailmarker", SearchKind::HtmlSection))?.len(),1);
+            assert_eq!(lib.db.query_row("SELECT rowid FROM search_docs WHERE unit_id=?1 AND kind='metadata'",[&good],|r| r.get::<_,i64>(0))?,good_row);
+            lib.verify_unit(&id)?;
+            lib.verify_index()?;
+            drop(lib);
+            let reopened = Library::open(&root)?;
+            assert!(reopened.last_index_refresh().fast_path);
+            assert_eq!(reopened.summary_count()?, 2);
             Ok(())
         })
     }

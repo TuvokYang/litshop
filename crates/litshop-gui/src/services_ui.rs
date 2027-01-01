@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 /// Compact preferences group, distinct from reviewed action panels.
 pub(super) fn pref_group(title: &'static str) -> Div {
     div().flex().flex_col().gap_2().pb_3().border_b_1().border_color(rgb(BORDER))
-        .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+        .child(div().text_sm().text_color(rgb(INK)).child(title))
 }
 pub(super) fn pref_button(id:impl Into<ElementId>,text:crate::i18n::ActionText)->Stateful<Div>{
-    button(id,text).h(px(28.)).flex_shrink_0().flex().items_center().justify_center().px_2().py_0().text_color(rgb(INK)).rounded_sm()
+    button(id,text).h(px(crate::design_system::CONTROL_HEIGHT)).min_w(px(56.)).flex_shrink_0().flex().items_center().justify_center().px_3().py_0().text_color(rgb(INK)).rounded_sm()
 }
 pub(super) fn adaptive_chunk_summary(report:&litshop_sync::DirectoryChunkAdaptation)->Option<String>{
     let ceiling=report.learned_chunk_ceiling?;
@@ -94,6 +94,8 @@ fn endpoint_binding(server:&str,user:&str)->[u8;32]{
 pub struct Services {
     pub open: bool,
     mcp_prompts_open: bool,
+    pub(super) mcp_audit_output: Option<String>,
+    recovery_index_details: bool,
     pub sync_review_open: bool,
     pub(super) sync_dialog:crate::sync_dialog_ui::SyncDialogState,
     pub last_local_merge: Option<String>,
@@ -151,6 +153,10 @@ impl Services {
         rebind_input(&mut self.citation_style,window,cx,"",false);
         rebind_input(&mut self.citation_locale,window,cx,"",false);
         rebind_input(&mut self.citation_locator,window,cx,t("ui.services-ui.page-locator-optional"),false);
+    }
+    pub(super) fn rebind_capture_inputs(&mut self,window:&mut Window,cx:&mut Context<Workbench>){
+        use crate::operation_dialog::rebind_input;
+        let t=crate::i18n::text;
         rebind_input(&mut self.identifier,window,cx,t("ui.services-ui.doi-isbn-pmid-arxiv-known-identifier-links-supported"),false);
         rebind_input(&mut self.feed_url,window,cx,t("ui.services-ui.rss-or-atom-url"),false);
     }
@@ -182,6 +188,8 @@ impl Services {
         let feed_url = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.services-ui.rss-or-atom-url")));
         Self {
             mcp_prompts_open:false,
+            mcp_audit_output:None,
+            recovery_index_details:false,
             open: false,
             sync_review_open: false,
             sync_dialog:Default::default(),
@@ -1894,7 +1902,45 @@ impl Workbench {
             cx,
         )
     }
-    pub(super) fn render_services(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The same owner-bound inbound MCP settings are hosted by Agent settings.
+    /// This does not create a second server, grant store or settings shell.
+    pub(super) fn render_agent_mcp_settings(&self, cx: &mut Context<Self>) -> Div {
+        div().flex().flex_col().gap_3().min_w_0()
+            .child(pref_group(crate::i18n::text("text.mcp"))
+
+                .child(div().flex().gap_2()
+                    .child(pref_button("mcp-toggle",if self.mcp_rx.is_some(){crate::i18n::action("mcp-toggle-stop")}else{crate::i18n::action("mcp-toggle")}).on_click(cx.listener(|this,_,_,cx|{if this.mcp_rx.is_some(){this.stop_mcp();}else{let r=this.start_mcp(cx);this.report(r,crate::i18n::text("status.starting-mcp"));}cx.notify();})))
+                    .children(self.mcp_rx.is_none().then(||pref_button("mcp-write-mode",if self.mcp_write_enabled{crate::i18n::action("mcp-write-mode-write")}else{crate::i18n::action("mcp-write-mode")}).on_click(cx.listener(|this,_,_,cx|{
+                        if this.mcp_write_enabled{this.mcp_write_enabled=false;}else if MessageDialog::new().set_title(crate::i18n::text("dialog.services-ui.allow-mcp-write-requests")).set_description(crate::i18n::text("dialog.services-ui.every-change-still-requires-reviewing-its-exact-difference-and-co")).set_buttons(MessageButtons::YesNo).show()==MessageDialogResult::Yes{this.mcp_write_enabled=true;}cx.notify();
+                    }))))))
+            .child(self.mcp_management_card(cx))
+            .child(self.mcp_prompt_catalog_card(cx))
+            .children(self.services.mcp_audit_output.as_ref().map(|output| {
+                pref_group(crate::i18n::text("item-type.report"))
+                    .child(div().id("mcp-audit-output").max_h(px(240.)).overflow_y_scroll().text_sm().child(output.clone()))
+                    .child(div().flex().gap_2()
+                        .child(pref_button("mcp-audit-copy",crate::i18n::action("copy-service-output")).on_click(cx.listener(|this,_,_,cx|{
+                            if let Some(output)=&this.services.mcp_audit_output{cx.write_to_clipboard(ClipboardItem::new_string(output.clone()));}
+                            cx.notify();
+                        })))
+                        .child(pref_button("mcp-audit-dismiss",crate::i18n::action("close-services")).on_click(cx.listener(|this,_,_,cx|{
+                            this.services.mcp_audit_output=None;cx.notify();
+                        }))))
+            }))
+    }
+    pub(super) fn render_services(&self,cx:&mut Context<Self>)->AnyElement{
+        self.render_service_page(self.desktop.service_tab,cx)
+    }
+    /// A pane of the owned LiteratureSearchDialog. The Workbench keeps its
+    /// existing writer, DOI/feed previews and browser connector authority.
+    /// It is not a settings category and never changes service_tab.
+    pub(super) fn render_capture_services(&self,cx:&mut Context<Self>)->AnyElement{
+        let body=self.render_service_page(crate::desktop_ui::ServiceTab::Capture,cx);
+        div().flex_1().min_h_0().min_w_0().flex().flex_col().child(body)
+            .children(self.job.is_some().then(||self.render_operation_status(cx)))
+            .into_any_element()
+    }
+    fn render_service_page(&self,tab:crate::desktop_ui::ServiceTab,cx:&mut Context<Self>)->AnyElement{
         let s = &self.services;
         let busy = self.job.is_some();
         let field = |label:&str,input:&Entity<InputState>| div().flex().items_center().gap_2().min_h(px(36.)).items_start()
@@ -1902,7 +1948,6 @@ impl Workbench {
             .child(div().flex_1().min_w_0().child(Input::new(input).disabled(busy)));
         use crate::desktop_ui::ServiceTab;
         use crate::design_system as ds;
-        let tab=self.desktop.service_tab;
         use gpui_component::{button::Button,menu::{DropdownMenu,PopupMenuItem},Sizable};
         let mode_weak=cx.weak_entity();
         let mode_menu=Button::new("dav-mode").label(if s.encrypted_compat{crate::i18n::compact("text.legacy-encrypted-library")}else{crate::i18n::compact("text.plain-library")}).small()
@@ -1922,19 +1967,19 @@ impl Workbench {
                     let _=en.update(cx,|this,cx|{let res=crate::i18n::save_preference(crate::i18n::Locale::EnUs,&this.root);this.report(res,crate::i18n::text("settings-language-restart"));cx.notify();});
                 }))
             });
-        let pane=div().id("service-pane").flex_1().min_w_0().h_full().overflow_y_scroll().px_4().py_3().flex().flex_col().gap_3().bg(rgb(ds::SIDEBAR))
-            .child(div().flex().items_center().gap_2().child(div().flex_1().child(heading(match tab{ServiceTab::General=>crate::i18n::text("settings-general"),ServiceTab::Sync=>crate::i18n::text("text.synchronization"),ServiceTab::Recovery=>crate::i18n::text("text.backup-and-recovery"),ServiceTab::Security=>crate::i18n::text("text.mcp-authorization"),ServiceTab::Plugins=>crate::i18n::text("text.plugins"),ServiceTab::Citations=>crate::i18n::text("text.citations"),ServiceTab::Capture=>crate::i18n::text("text.literature-capture"),ServiceTab::Agent=>crate::i18n::text("text.ai-assistant")})))
-                .child(ds::action("close-services","close",crate::i18n::action("close-services"),false).on_click(cx.listener(|this,_,_,cx|{this.services.open=false;cx.notify();}))))
+        let pane=div().id("service-pane").flex_1().min_w_0().min_h_0().overflow_y_scroll().px_4().py_3().flex().flex_col().gap_3().bg(rgb(ds::SURFACE))
+            .children((!tab.sync_backup()&&tab!=ServiceTab::Capture).then(||div().text_size(px(18.)).text_color(rgb(ds::INK)).child(match tab{
+                ServiceTab::General=>crate::i18n::text("settings-general"),
+                ServiceTab::Sync|ServiceTab::Recovery=>crate::i18n::text("text.sync-and-backup"),
+                ServiceTab::Security=>crate::i18n::text("text.mcp-authorization"),
+                ServiceTab::Plugins=>crate::i18n::text("text.plugins"),
+                ServiceTab::Citations=>crate::i18n::text("text.citations"),
+                ServiceTab::Capture=>crate::i18n::text("text.capture-tools"),
+                ServiceTab::Agent=>crate::i18n::text("text.ai-assistant")})))
             .children((tab==ServiceTab::General).then(||pref_group(crate::i18n::text("settings-general"))
                 .child(div().flex().items_center().gap_3().child(muted(crate::i18n::text("settings-language"))).child(locale_menu))
                 .children((crate::i18n::preferred_locale()!=crate::i18n::locale()).then(||muted(crate::i18n::text("settings-language-restart"))))))
-            .children((tab==ServiceTab::Security).then(||pref_group(crate::i18n::text("text.mcp"))
-                
-                .child(div().flex().gap_2()
-                    .child(ds::action("mcp-toggle","plug",if self.mcp_rx.is_some(){crate::i18n::action("mcp-toggle-stop")}else{crate::i18n::action("mcp-toggle")},true).on_click(cx.listener(|this,_,_,cx|{if this.mcp_rx.is_some(){this.stop_mcp();}else{let r=this.start_mcp(cx);this.report(r,crate::i18n::text("status.starting-mcp"));}cx.notify();})))
-                    .children(self.mcp_rx.is_none().then(||pref_button("mcp-write-mode",if self.mcp_write_enabled{crate::i18n::action("mcp-write-mode-write")}else{crate::i18n::action("mcp-write-mode")}).on_click(cx.listener(|this,_,_,cx|{
-                        if this.mcp_write_enabled{this.mcp_write_enabled=false;}else if MessageDialog::new().set_title(crate::i18n::text("dialog.services-ui.allow-mcp-write-requests")).set_description(crate::i18n::text("dialog.services-ui.every-change-still-requires-reviewing-its-exact-difference-and-co")).set_buttons(MessageButtons::YesNo).show()==MessageDialogResult::Yes{this.mcp_write_enabled=true;}cx.notify();
-                    })))))))
+            .children((tab==ServiceTab::Security).then(||self.render_agent_mcp_settings(cx)))
             .children((tab==ServiceTab::Sync).then(||pref_group(crate::i18n::text("text.webdav"))
                 
                 .child(div().flex().gap_2()
@@ -1980,7 +2025,8 @@ impl Workbench {
                         Ok(jobs::Outcome{message,plaintext_index_queue:Some(queue),semantic_index_queue:Some(semantic),pdf_index_queue:Some(pdf),index_changed:true,..Default::default()})
                     },cx);if let Err(e)=result{this.report(Err(e),"");}cx.notify();
                 })))
-                .child(ds::action("recovery-index-progress","info",crate::i18n::action("recovery-index-progress"),true).on_click(cx.listener(|this,_,_,cx|{this.desktop.show_diagnostics=!this.desktop.show_diagnostics;cx.notify();})))))
+                .child(ds::action("recovery-index-progress","info",crate::i18n::action("recovery-index-progress"),true).on_click(cx.listener(|this,_,_,cx|{this.services.recovery_index_details=!this.services.recovery_index_details;cx.notify();})))))
+            .children((tab==ServiceTab::Recovery && s.recovery_index_details).then(||self.render_operation_diagnostics(cx)))
             
             .children((tab==ServiceTab::Recovery).then(||pref_group(crate::i18n::text("text.remote-snapshot"))
                     
@@ -2010,8 +2056,6 @@ impl Workbench {
                     .child(pref_button("remote-gate-repair-preview",crate::i18n::action("remote-gate-repair-preview")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.preview_direct_gate_repair(cx){this.report(Err(e),"");}cx.notify();})))
                     .child(pref_button("remote-pull",crate::i18n::action("remote-pull")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.sync_download(cx){this.report(Err(e),"");}cx.notify();}))))))
             .children((tab==ServiceTab::Recovery).then(||self.render_gate_repair_review(cx)).flatten())
-            .children((tab==ServiceTab::Security).then(||self.mcp_management_card(cx)))
-            .children((tab==ServiceTab::Security).then(||self.mcp_prompt_catalog_card(cx)))
             .children((tab==ServiceTab::Plugins).then(||self.render_plugins(cx)))
             .children((tab==ServiceTab::Plugins).then(||self.render_provider_result(cx)).flatten())
             .children((tab==ServiceTab::Citations).then(||pref_group(crate::i18n::text("text.citation-styles"))
@@ -2035,7 +2079,7 @@ impl Workbench {
                         },cx)){this.report(Err(e),"");cx.notify();}
                     }))))))
             .children((tab==ServiceTab::Capture).then(||self.render_browser_connector(cx)))
-            .children((tab==ServiceTab::Capture).then(||pref_group(crate::i18n::text("text.literature-capture"))
+            .children((tab==ServiceTab::Capture).then(||pref_group(crate::i18n::text("text.capture-tools"))
                 .child(field(crate::i18n::text("setting-field-10"),&s.identifier))
                 .child(pref_button("lookup-metadata",crate::i18n::action("lookup-metadata")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.lookup_identifier(cx){this.report(Err(e),"");}cx.notify();})))
                 .children(s.record_preview.as_ref().map(|record|div().flex().flex_col().gap_1().child(heading(record.title.clone()))
@@ -2054,8 +2098,8 @@ impl Workbench {
                     .child(pref_button("agent-window-open",crate::i18n::action("agent.workspace")).on_click(cx.listener(|this,_,_,cx|{
                         if let Err(e)=crate::agent_ui::open_agent_window_with_control(false,String::new(),this.root.clone(),this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();
                     }))))))
-            .children((!s.output.is_empty() && tab!=ServiceTab::Agent && tab!=ServiceTab::Citations).then(||ds::action("service-report-toggle",if s.output_open{"chevron-down"}else{"chevron-right"},crate::i18n::action("service-report-toggle"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{this.services.output_open=!this.services.output_open;cx.notify();}))))
-            .children((!s.output.is_empty() && (s.output_open || tab==ServiceTab::Citations)).then(||card().child(heading(crate::i18n::text("item-type.report")))
+            .children((!s.output.is_empty() && tab!=ServiceTab::Agent && tab!=ServiceTab::Citations && tab!=ServiceTab::Security).then(||ds::action("service-report-toggle",if s.output_open{"chevron-down"}else{"chevron-right"},crate::i18n::action("service-report-toggle"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{this.services.output_open=!this.services.output_open;cx.notify();}))))
+            .children((!s.output.is_empty() && (s.output_open || tab==ServiceTab::Citations) && tab!=ServiceTab::Security).then(||card().child(heading(crate::i18n::text("item-type.report")))
                 .child(div().id("service-output").max_h(px(400.)).overflow_y_scroll().child(s.output.clone()))
                 .child(div().flex().gap_1()
                     .child(pref_button("copy-service-output",crate::i18n::action("copy-service-output")).on_click(cx.listener(|this,_,_,cx|{
@@ -2066,11 +2110,39 @@ impl Workbench {
                         if !this.services.output.is_empty(){let prior=this.note_input.read(cx).value().to_string();let output=format!("{prior}\n\n{}",this.services.output);this.note_input.update(cx,|s,cx|s.set_value(output,window,cx));this.desktop.inspector=crate::desktop_ui::Inspector::Notes;this.desktop.quick_note=true;this.desktop.inspector_visible=true;this.report(Ok(()),crate::i18n::text("status.appended-to-note-draft-review-and-save"));cx.notify();}
                     }))))))
             ;
-        div().flex().flex_1().min_w_0().h_full().bg(rgb(ds::APP_BG)).items_center().justify_center().p_3()
-            .child(div().w_full().max_w(px(800.)).h_full().max_h(px(600.)).rounded_md().overflow_hidden().border_1().border_color(rgb(ds::LINE)).bg(rgb(ds::SIDEBAR)).flex()
-            .child(div().w(px(190.)).flex_shrink_0().h_full().flex().flex_col().gap_1().px_2().py_2()
-                .children([(ServiceTab::General,"settings-general"),(ServiceTab::Sync,"text.synchronization"),(ServiceTab::Recovery,"text.backup-and-recovery"),(ServiceTab::Security,"text-mcp"),(ServiceTab::Plugins,"text.plugins"),(ServiceTab::Citations,"text.citations"),(ServiceTab::Capture,"text.literature-capture"),(ServiceTab::Agent,"text.ai-assistant")].into_iter().enumerate().map(|(i,(page,key))|div().id(("service-page-tab",i)).tab_index(0).h(px(44.)).px_3().flex().items_center().rounded_sm().cursor_pointer().bg(rgb(if page==tab{ds::ACCENT}else{ds::SIDEBAR})).text_color(rgb(if page==tab{0xffffff}else{ds::INK})).hover(|s|s.bg(rgb(if page==tab{ds::ACCENT}else{ds::HOVER}))).child(if page==ServiceTab::Security{crate::i18n::text(key)}else{crate::i18n::compact(key)}).tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::text(key)).build(window,cx)).on_click(cx.listener(move|this,_,_,cx|{this.desktop.service_tab=page;this.services.output_open=false;cx.notify();})))))
-            .child(pane)).into_any_element()
+        // Acquisition has its own native caption and pane selector.
+        if tab==ServiceTab::Capture{return pane.into_any_element();}
+        // This content is owned by OperationDialog, which supplies its caption.
+        // Sync/Recovery share one sidebar category; inner switches preserve
+        // the original exact Recovery state used by reviewed restoration.
+        let right=div().flex_1().min_h_0().min_w_0().flex().flex_col()
+            .children(tab.sync_backup().then(||div().w_full().flex_shrink_0().flex().items_center().gap_2().px_4().py_2()
+                .border_b_1().border_color(rgb(ds::LINE))
+                .children([(ServiceTab::Sync,"text.synchronization"),(ServiceTab::Recovery,"text.backup")].into_iter().enumerate().map(|(i,(page,key))|{
+                    ds::dialog_button(("sync-backup-section",i),crate::i18n::selected(crate::i18n::action(key),page==tab))
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            if this.desktop.service_tab.sync_backup(){this.desktop.service_tab=page;this.services.output_open=false;cx.notify();}
+                        }))
+                }))))
+            .child(pane);
+        div().flex().flex_1().min_h_0().min_w_0().h_full().bg(rgb(ds::SURFACE))
+            .children((tab!=ServiceTab::Security).then(||div().w(px(168.)).flex_shrink_0().h_full().flex().flex_col().gap_1().px_2().py_2().bg(rgb(ds::SIDEBAR)).border_r_1().border_color(rgb(ds::LINE))
+                .children(crate::desktop_ui::SETTINGS_PAGES.iter().copied().enumerate().map(|(i,(page,key))|{
+                    let selected=page.same_settings_section(tab);
+                    div().id(("service-page-tab",i)).tab_index(0).h(px(34.)).px_3().flex().items_center().rounded_sm().cursor_pointer()
+                        .bg(rgb(if selected{ds::SELECTED}else{ds::SIDEBAR})).text_color(rgb(ds::INK))
+                        .hover(|s|s.bg(rgb(if selected{ds::SELECTED}else{ds::HOVER})))
+                        .child(if page.sync_backup(){crate::i18n::text(key)}else{crate::i18n::compact(key)})
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            // Reselecting this category must not reset a live
+                            // backup/recovery subpage.
+                            if !page.same_settings_section(this.desktop.service_tab){
+                                this.desktop.service_tab=page;this.services.output_open=false;cx.notify();
+                            }
+                        }))
+                }))))
+            .child(right).into_any_element()
+
 
     }
 }

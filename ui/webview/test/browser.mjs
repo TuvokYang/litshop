@@ -39,12 +39,9 @@ try{
 
   const rect=await evaluate("document.querySelector('.composer-shell').getBoundingClientRect().y");
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
-  await wait("!!document.querySelector('.progress-overlay .progress-table')");
-  const overlay=await evaluate("({y:document.querySelector('.composer-shell').getBoundingClientRect().y,rows:document.querySelectorAll('.progress-table tbody tr').length})");
-  const readCells=()=>evaluate("(()=>{const row=document.querySelector('.progress-table tbody tr'),cells=[...row.querySelectorAll('td.active-time')];return cells.map(c=>({display:getComputedStyle(c).display,margin:getComputedStyle(c).marginLeft,minWidth:getComputedStyle(c).minWidth,top:c.getBoundingClientRect().top,rowTop:row.getBoundingClientRect().top,left:c.getBoundingClientRect().left}))})()");
-  const checkCells=cells=>{assert.ok(cells.length>1);assert.ok(cells.every((c,i)=>c.display==='table-cell'&&c.margin==='0px'&&c.minWidth==='0px'&&Math.abs(c.top-c.rowTop)<1&&(!i||c.left>cells[i-1].left)),JSON.stringify(cells))};
-  const checkGrid=async()=>{const grid=await evaluate("(()=>{const heads=[...document.querySelectorAll('.progress-table thead th')],cells=[...document.querySelectorAll('.progress-table tbody tr:first-child td')];return {width:document.documentElement.clientWidth,scrollWidth:document.documentElement.scrollWidth,columns:heads.map((h,i)=>{const c=cells[i],hr=h.getBoundingClientRect(),cr=c.getBoundingClientRect();return {head:getComputedStyle(h).textAlign,body:getComputedStyle(c).textAlign,center:Math.abs(hr.left+hr.width/2-cr.left-cr.width/2)}})}})()");assert.ok(grid.scrollWidth<=grid.width&&grid.columns[0].head==='left'&&grid.columns[0].body==='left'&&grid.columns.slice(1).every(c=>c.head==='center'&&c.body==='center'&&c.center<1),JSON.stringify(grid))};
-  checkCells(await readCells());await checkGrid();
+  await wait("!!document.querySelector('.progress-overlay [role=list]')");
+  const overlay=await evaluate("(()=>{const panel=document.querySelector('.progress-overlay'),rows=[...panel.querySelectorAll('[role=listitem]')],head=rows[0].querySelector('.todo-record-head').getBoundingClientRect(),times=rows[0].querySelector('.todo-time').getBoundingClientRect();return {y:document.querySelector('.composer-shell').getBoundingClientRect().y,rows:rows.length,timesBelow:times.top>=head.bottom-1,text:panel.innerText,overflow:panel.scrollWidth-panel.clientWidth}})()");
+  assert.ok(overlay.timesBelow && overlay.overflow<=1 && overlay.text.includes('轮次 2') && overlay.text.includes('工具 4') && overlay.text.includes('已替换为核验过的版本'),JSON.stringify(overlay));
   assert.ok(Math.abs(overlay.y-rect)<1&&overlay.rows===5,JSON.stringify(overlay));await capture('progress.png');
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
   await evaluate("(()=>{const i=document.querySelector('textarea');i.value='受控验收输入';i.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[aria-label=发送]').click()})()");
@@ -63,10 +60,14 @@ try{
   // Actual production class, explicit synthetic host injection in this test only.
   const readonlySnapshot={projectId:'test-project',taskId:'test-project',revision:1,taskTitle:'研究',status:'pending',todos:[{id:'todo-a',title:'核对方法',status:'invalidated',invalidatedMs:2000,effectiveWork:{coverage:'partial',measuredMs:1000,observedIntervals:1,clockEpochs:1,agentTimeUnknown:true}}],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'project',projectTitle:'研究',taskCounts:{done:1,total:2},todoCounts:{done:1,total:4},transcriptAvailable:false,canSelectTask:true,tasks:[{id:'x',title:'子任务',status:'interrupted',todoCounts:{done:1,total:2}}]}};
   assert.equal(await evaluate(`(async()=>{const {ResearchView}=await import('./research-view.js');const root=document.getElementById('workspace');window.testIntents=[];const v=new ResearchView(root,{send:i=>window.testIntents.push(i)});return v.applyHostMessage({version:1,type:'research.snapshot',snapshot:${JSON.stringify(readonlySnapshot)}})})()`),true);
-  checkCells(await readCells());await checkGrid();
-  const read=await evaluate("({content:document.querySelector('.recorded-progress').textContent,composer:!!document.querySelector('.composer-shell'),messages:document.querySelectorAll('.message').length})");
+  // Read-only opens on Work with a disabled composer. History is under Activity;
+  // opening it must not send an agent command or reveal writable controls.
   assert.equal(await evaluate("document.querySelectorAll('.artifact-receipt-row button').length"),0);
-  assert.ok(read.content.includes('进度表')&&read.content.includes('历时')&&read.content.includes('工作时间')&&read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
+  assert.equal(await evaluate("document.querySelector('.composer textarea')?.readOnly"),true);
+  await evaluate("[...document.querySelectorAll('[role=tab]')].find(t=>t.textContent==='活动').click()");
+  await wait("!!document.querySelector('.recorded-progress')");
+  const read=await evaluate("({content:document.querySelector('.recorded-progress').innerText,messages:document.querySelectorAll('.message').length})");
+  assert.ok(read.content.includes('中断') && read.content.includes('失效') && read.content.includes('核对方法') && read.content.includes('（部分）') && !read.messages,JSON.stringify(read));
   await evaluate("document.querySelector('.projection-task-tree button').click()");assert.equal(await evaluate("window.testIntents[0].command.taskId"),'x');await capture('readonly-progress.png');
 
   await call('Page.navigate',{url:base+'/library-preview.html'});await wait("document.querySelectorAll('.lit-row').length===3");
@@ -78,12 +79,27 @@ try{
   await wait("document.querySelector('.fixture-mark').textContent.includes('仅收到审阅意图：url')");
   assert.equal(await evaluate("[...document.querySelectorAll('.shared-library-inspector dt')].some(e=>e.textContent==='URL')"),false);
   await evaluate("document.querySelectorAll('.lit-row')[1].click()");await wait("!document.querySelector('.library-add-menu')");
-  assert.equal(await evaluate("document.querySelectorAll('.library-count').length"),1);await capture('literature.png');
+  assert.equal(await evaluate("document.querySelectorAll('.library-count').length"),1);
+  // Exercising actual pointer hover catches the shared button-hover cascade:
+  // selection must remain legible and its composite SVG must follow the theme.
+  const hoverPoint=await evaluate("(()=>{const r=document.querySelector('.lit-row.selected').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()");
+  await call('Input.dispatchMouseEvent',{type:'mouseMoved',...hoverPoint});
+  for(const theme of ['light','dark']){
+    await evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+    const colours=await evaluate("(()=>{const row=document.querySelector('.lit-row.selected:hover');const style=getComputedStyle(row);return [style.color,style.backgroundColor,getComputedStyle(row.querySelector('img')).filter]})()");
+    const luminance=css=>css.match(/\d+/g).slice(0,3).map(Number).map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((a,v,i)=>a+v*[.2126,.7152,.0722][i],0);
+    const [a,b]=colours.slice(0,2).map(luminance).sort((x,y)=>y-x);
+    assert.ok((a+.05)/(b+.05)>=4.5,`selected hover has poor contrast: ${theme} ${colours}`);
+    assert.equal(colours[2],theme==='dark'?'invert(1)':'none');
+  }
+  await evaluate("delete document.documentElement.dataset.theme");await capture('literature.png');
   await call('Page.navigate',{url:base+'/library.html'});await wait("document.readyState==='complete' && document.title==='Litshop'");
   assert.equal(await evaluate("document.querySelector('#workspace').childElementCount"),0);
   // Static fixture has no backend API; this deliberately checks that actual
   // browser default fetch sends an HTTP request and gets a non-success HTTP
   // classification, not Chromium's Illegal invocation before network.
+  // The gallery previously selected its narrow (480px) fixture. Measure the desktop rail at the desktop viewport.
+  await call('Emulation.setDeviceMetricsOverride',{width:1140,height:780,deviceScaleFactor:1,mobile:false});
   await call('Page.navigate',{url:base+'/browser.html'});await wait("!!document.querySelector('.browser-nav-item')");
   const rail=await evaluate("({header:document.querySelector('.browser-header').getBoundingClientRect().height,rail:document.querySelector('.browser-nav').getBoundingClientRect().width,button:document.querySelector('.browser-nav-item').getBoundingClientRect().width,height:document.querySelector('.browser-nav-item').getBoundingClientRect().height,glyph:document.querySelector('.browser-nav-item img').getBoundingClientRect().width,caption:document.querySelector('.browser-nav-item').textContent})");
   assert.deepEqual(rail,{header:34,rail:64,button:56,height:52,glyph:20,caption:''});
@@ -91,5 +107,48 @@ try{
   await evaluate("document.querySelector('.browser-app-menu .menu-trigger').click()");assert.ok(await evaluate("[...document.querySelectorAll('.browser-app-menu .popup button')].every(b=>b.disabled)"));
   const transportCategory=await evaluate("(async()=>{const {BrowserReadHost,previewErrorCategory}=await import('./browser-host.js');try{await new BrowserReadHost().capabilities();return 'unexpected-success'}catch(e){return previewErrorCategory(e)}})()");
   assert.equal(transportCategory,'http-unavailable');assert.ok(network.includes(base+'/api/preview/capabilities'));
+  // Real production browser page currently runs against a static-only local
+  // server. The actual failed HTTP request (not a synthetic inbox row) must
+  // enter the single native-style footer and retain its initiating source.
+  await wait("document.querySelector('.browser-notification').dataset.severity==='error'");
+  await evaluate("document.querySelector('.browser-notification').click()");await wait("document.querySelector('.browser-notification-row')");
+  const initial=await evaluate("({message:document.querySelector('.browser-notification-message').textContent,source:document.querySelector('.browser-notification-meta span').textContent,count:document.querySelector('.browser-notification-title').textContent,transient:!document.querySelector('.browser-status').hidden,w:document.querySelector('.browser-notification-history').offsetWidth,h:document.querySelector('.browser-notification-history').offsetHeight})");
+  assert.deepEqual(initial,{message:'预览服务无法完成此请求。',source:'文献库',count:'通知 (1)',transient:false,w:420,h:196});
+  // Hold exact row-removal keyboard focus while the next actual HTTP
+  // failure arrives. The old entry moves down one position, but Enter must
+  // still remove that same row, never the newly arrived error.
+  const originalFocus=await evaluate("(()=>{const b=document.querySelector('[data-notification-action=remove]');b.focus();return b.dataset.notificationRow})()");
+  await evaluate("document.querySelector('.browser-nav-item[aria-label=研究]').click()");
+  await wait("document.querySelectorAll('.browser-notification-row').length===2");
+  assert.equal(await evaluate("document.querySelector('.browser-notification-meta span').textContent"),'研究');
+  assert.equal(await evaluate("document.querySelector('.browser-status').hidden"),true);
+  await capture('notification-inbox.png');
+  assert.equal(await evaluate("document.activeElement?.dataset.notificationRow"),originalFocus);
+  const enter=async()=>{await call('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,nativeVirtualKeyCode:13});await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,nativeVirtualKeyCode:13})};
+  await enter();await wait("document.querySelectorAll('.browser-notification-row').length===1");
+  const remaining=await evaluate("({id:document.querySelector('[data-notification-action=remove]').dataset.notificationRow,active:document.activeElement?.dataset.notificationRow,source:document.querySelector('.browser-notification-meta span').textContent})");
+  assert.notEqual(remaining.id,originalFocus);assert.equal(remaining.active,remaining.id);assert.equal(remaining.source,'研究');
+  // An outside focused control stays focused across the next incoming
+  // failure (programmatic activation does not dispatch an outside pointer).
+  await evaluate("(()=>{document.querySelector('.browser-sidebar-splitter').focus();document.querySelector('.browser-nav-item[aria-label=文献]').click()})()");
+  await wait("document.querySelectorAll('.browser-notification-row').length===2");
+  assert.equal(await evaluate("document.activeElement===document.querySelector('.browser-sidebar-splitter')"),true);
+  await evaluate("(()=>{const b=document.querySelector('.browser-notification-action[aria-pressed]');b.focus();b.click()})()");
+  assert.equal(await evaluate("document.querySelector('.browser-notification-action[aria-pressed]').getAttribute('aria-pressed')"),'true');
+  assert.equal(await evaluate("document.activeElement?.dataset.notificationAction"),'mute');
+  await evaluate("document.querySelector('[aria-label=关闭通知记录]').click()");
+  await evaluate("document.querySelector('.browser-nav-item[aria-label=文献]').click()");await wait("document.querySelector('.browser-notification').dataset.severity==='error'");
+  assert.equal(await evaluate("document.querySelector('.browser-status').hidden"),true);
+  await evaluate("document.querySelector('.browser-notification').click()");await wait("document.querySelectorAll('.browser-notification-row').length===3");
+  await evaluate("document.querySelector('[aria-label=移除此条通知]').click()");assert.equal(await evaluate("document.querySelectorAll('.browser-notification-row').length"),2);
+  await evaluate("document.querySelector('[data-notification-action=clear]').focus()");await enter();await wait("document.querySelector('.browser-notification-title').textContent==='通知 (0)'");assert.equal(await evaluate("document.activeElement?.dataset.notificationAction"),'close');
+  assert.equal(await evaluate("document.querySelector('.browser-notification').dataset.severity"),'normal');await capture('notification-cleared.png');
+  await call('Emulation.setDeviceMetricsOverride',{width:360,height:660,deviceScaleFactor:1,mobile:false});await delay(100);
+  const popup=await evaluate("(()=>{const r=document.querySelector('.browser-notification-history').getBoundingClientRect();return {left:r.left,right:r.right,width:document.documentElement.clientWidth}})()");
+  assert(popup.left>=0&&popup.right<=popup.width,JSON.stringify(popup));await capture('notification-narrow.png');
+  await call('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27,nativeVirtualKeyCode:27});await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27,nativeVirtualKeyCode:27});
+  await wait("!document.querySelector('.browser-notification-history')");assert.equal(await evaluate("document.activeElement===document.querySelector('.browser-notification')"),true);
+
+
   assert.ok(!errors.length,errors.join('\n'));console.log(JSON.stringify({desktop:bounds,overlay,narrow,productionEmpty:true,evidence},null,2));
 }finally{try{ws?.close()}catch{};browser?.kill();server.kill();await delay(500);if(evidence!==temporary)await rm(temporary,{recursive:true,force:true})}

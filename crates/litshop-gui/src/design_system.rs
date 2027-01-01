@@ -1,5 +1,6 @@
 //! litshop native design system; independently authored embedded vector assets.
-use gpui::{div, px, rgb, svg, AssetSource, Div, ElementId, SharedString, Stateful, Styled, InteractiveElement, StatefulInteractiveElement, ParentElement};
+use gpui::{div, px, svg, AssetSource, Div, ElementId, SharedString, Stateful, Styled, InteractiveElement, StatefulInteractiveElement, ParentElement};
+use crate::native_theme::rgb;
 use gpui::prelude::FluentBuilder;
 use std::borrow::Cow;
 
@@ -22,11 +23,15 @@ pub const LEFT_WIDTH: f32 = 200.;
 pub const INSPECTOR_WIDTH: f32 = 320.;
 
 const ASSETS: &[(&str, &[u8])] = &[
+    ("lit/icons/quick-assistant.svg", include_bytes!("design/icons/quick-assistant.svg")),
     ("lit/icons/agent-coordinator.svg", include_bytes!("design/icons/agent-coordinator.svg")),
+    ("lit/icons/agent-translator.svg", include_bytes!("design/icons/agent-translator.svg")),
+    ("lit/icons/agent-assistant.svg", include_bytes!("design/icons/agent-assistant.svg")),
     ("lit/icons/agent-executor.svg", include_bytes!("design/icons/agent-executor.svg")),
     ("lit/icons/agent-verifier.svg", include_bytes!("design/icons/agent-verifier.svg")),
     ("lit/icons/agent-writer.svg", include_bytes!("design/icons/agent-writer.svg")),
     ("lit/icons/agent-reviewer.svg", include_bytes!("design/icons/agent-reviewer.svg")),
+    ("lit/icons/agent-researcher.svg", include_bytes!("design/icons/agent-researcher.svg")),
     ("lit/icons/at-sign.svg", include_bytes!("design/icons/at-sign.svg")),
     ("lit/icons/mic.svg", include_bytes!("design/icons/mic.svg")),
     ("lit/icons/agent.svg", include_bytes!("design/icons/agent.svg")),
@@ -42,6 +47,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/panel-right.svg", include_bytes!("design/icons/panel-right.svg")),
     ("lit/icons/research.svg", include_bytes!("design/icons/research.svg")),
     ("lit/icons/popout.svg", include_bytes!("design/icons/popout.svg")),
+    ("lit/icons/pin.svg", include_bytes!("design/icons/pin.svg")),
     ("lit/icons/send.svg", include_bytes!("design/icons/send.svg")),
     ("lit/icons/sidebar.svg", include_bytes!("design/icons/sidebar.svg")),
     ("lit/icons/stop.svg", include_bytes!("design/icons/stop.svg")),
@@ -49,6 +55,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/pause.svg", include_bytes!("design/icons/pause.svg")),
     ("lit/icons/upload.svg", include_bytes!("design/icons/upload.svg")),
     ("lit/icons/add.svg", include_bytes!("design/icons/add.svg")),
+    ("lit/icons/agent-profile-add.svg", include_bytes!("design/icons/agent-profile-add.svg")),
     ("lit/icons/attachment.svg", include_bytes!("design/icons/attachment.svg")),
     ("lit/icons/backlink.svg", include_bytes!("design/icons/backlink.svg")),
     ("lit/icons/book.svg", include_bytes!("design/icons/book.svg")),
@@ -63,6 +70,8 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/collapse.svg", include_bytes!("design/icons/collapse.svg")),
     ("lit/icons/document.svg", include_bytes!("design/icons/document.svg")),
     ("lit/icons/code-file.svg", include_bytes!("design/icons/code-file.svg")),
+    ("lit/icons/publication-code.svg", include_bytes!("design/icons/publication-code.svg")),
+    ("lit/icons/publication-preview.svg", include_bytes!("design/icons/publication-preview.svg")),
     ("lit/icons/vector-file.svg", include_bytes!("design/icons/vector-file.svg")),
     ("lit/icons/diff.svg", include_bytes!("design/icons/diff.svg")),
     ("lit/icons/lit-unit.svg", include_bytes!("design/icons/lit-unit.svg")),
@@ -70,6 +79,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/export.svg", include_bytes!("design/icons/export.svg")),
     ("lit/icons/filter.svg", include_bytes!("design/icons/filter.svg")),
     ("lit/icons/folder.svg", include_bytes!("design/icons/folder.svg")),
+    ("lit/icons/folder-open.svg", include_bytes!("design/icons/folder-open.svg")),
     ("lit/icons/folder-add.svg", include_bytes!("design/icons/folder-add.svg")),
     ("lit/icons/grid.svg", include_bytes!("design/icons/grid.svg")),
     ("lit/icons/highlight.svg", include_bytes!("design/icons/highlight.svg")),
@@ -77,6 +87,9 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/strikeout.svg", include_bytes!("design/icons/strikeout.svg")),
     ("lit/icons/region.svg", include_bytes!("design/icons/region.svg")),
     ("lit/icons/import.svg", include_bytes!("design/icons/import.svg")),
+    ("lit/icons/library-import.svg", include_bytes!("design/icons/library-import.svg")),
+    ("lit/icons/bell.svg", include_bytes!("design/icons/bell.svg")),
+    ("lit/icons/bell-off.svg", include_bytes!("design/icons/bell-off.svg")),
     ("lit/icons/info.svg", include_bytes!("design/icons/info.svg")),
     ("lit/icons/layout.svg", include_bytes!("design/icons/layout.svg")),
     ("lit/icons/library.svg", include_bytes!("design/icons/library.svg")),
@@ -90,6 +103,8 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/quote.svg", include_bytes!("design/icons/quote.svg")),
     ("lit/icons/redo.svg", include_bytes!("design/icons/redo.svg")),
     ("lit/icons/refresh.svg", include_bytes!("design/icons/refresh.svg")),
+    ("lit/icons/zoom-in.svg", include_bytes!("design/icons/zoom-in.svg")),
+    ("lit/icons/zoom-out.svg", include_bytes!("design/icons/zoom-out.svg")),
     ("lit/icons/search.svg", include_bytes!("design/icons/search.svg")),
     ("lit/icons/settings.svg", include_bytes!("design/icons/settings.svg")),
     ("lit/icons/shield.svg", include_bytes!("design/icons/shield.svg")),
@@ -122,13 +137,14 @@ pub(super) const fn glyph_color(requested:u32)->u32 {
     if requested==ACCENT { INK } else { requested }
 }
 pub fn icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
-    state_icon(name,glyph_color(color),size)
+    svg().path(SharedString::from(format!("lit/icons/{name}.svg")))
+        .size(px(size)).flex_shrink_0().text_color(rgb(glyph_color(color)))
 }
 /// Explicitly preserve the measured state or the user's annotation color.
 /// Use only for a status/annotation indicator, never for category decoration.
 pub fn state_icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
     svg().path(SharedString::from(format!("lit/icons/{name}.svg")))
-        .size(px(size)).flex_shrink_0().text_color(rgb(color))
+        .size(px(size)).flex_shrink_0().text_color(gpui::rgb(color))
 }
 /// Platform-native checkbox visual. The embedded check glyph avoids
 /// relying on external component assets which may be absent in our AssetSource.
@@ -169,6 +185,19 @@ pub fn action(
         .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx));
     if show_label { base.child(label) } else { base.child(icon(name, MUTED, 17.)) }
 }
+/// Bordered, text-only actions for an owned dialog's content/footer.
+pub fn dialog_button(id: impl Into<ElementId>, label: crate::i18n::ActionText) -> Stateful<Div> {
+    crate::button(id, label).h(px(CONTROL_HEIGHT)).min_w(px(64.))
+        .flex_shrink_0().flex().items_center().justify_center().px_3().py_0()
+}
+/// An icon-only field companion matches a GPUI Medium Input's 32px height.
+/// It intentionally remains distinct from unbordered 28px toolbar actions.
+pub fn dialog_field_icon(id: impl Into<ElementId>, name: &'static str, label: crate::i18n::ActionText) -> Stateful<Div> {
+    action(id,name,label,false).size(px(32.)).flex_shrink_0().px_0()
+        .border_1().border_color(rgb(LINE)).bg(rgb(SURFACE))
+        .hover(|s|s.bg(rgb(HOVER)))
+}
+
 /// Compact conversation controls share the same embedded icon system as the
 /// literature workbench. The full localized action remains the tooltip; enabled
 /// controls can be activated with mouse or the standard GPUI keyboard click.
@@ -247,6 +276,17 @@ pub fn divider() -> Div { div().h(px(1.)).bg(rgb(LINE)).w_full().flex_shrink_0()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owned_dialog_action_and_field_companion_have_fixed_geometry() {
+        let label=crate::i18n::data("Apply");
+        let mut action=dialog_button("dialog-geometry-action",label.clone());
+        let mut field=dialog_field_icon("dialog-geometry-field","folder",label);
+        assert_eq!(action.style().size.height,Some(px(CONTROL_HEIGHT).into()));
+        assert_eq!(field.style().size.height,Some(px(32.).into()));
+        assert_eq!(field.style().size.width,Some(px(32.).into()));
+        assert_eq!(action.style().align_items,Some(gpui::AlignItems::Center));
+        assert_eq!(field.style().align_items,Some(gpui::AlignItems::Center));
+    }
     #[test]
     fn normal_glyphs_are_monochrome_and_contrast_remains() {
         assert_eq!(glyph_color(ACCENT),INK);

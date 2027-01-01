@@ -615,12 +615,146 @@ fn absolute_dir(path: &Path, private: bool) -> Result<Directory> {
     }
     Ok(root)
 }
+/// Host-only secure configuration directory. Uses the same held no-reparse
+/// local NTFS directory and owner/private DACL checks as workspace storage;
+/// no Agent path or filesystem permission is created.
+pub(crate) struct SecretHostDirectory(Directory);
+impl SecretHostDirectory{
+    pub(crate) fn open(path:&Path)->Result<Self>{Ok(Self(absolute_dir(path,true)?))}
+    pub(crate) fn create_child(&self,name:&str)->Result<Self>{
+        self.0.check_private()?;
+        let directory=match dir_child(&self.0,name,true,true,true){
+            Ok(dir)=>dir,
+            Err(e)if e.kind()==io::ErrorKind::AlreadyExists=>dir_child(&self.0,name,false,true,true)?,
+            Err(e)=>return Err(e.into()),
+        };
+        Ok(Self(directory))
+    }
+    pub(crate) fn verify(&self,path:&Path)->Result<()>{
+        self.0.check_private()?;
+        let current=absolute_dir(path,true)?;
+        ensure!(ids(&current)?==ids(&self.0)?,"Secure directory changed");
+        Ok(())
+    }
+    pub(crate) fn verify_file(&self,name:&str)->Result<()>{
+        self.0.check_private()?;
+        let file=match relative_open(&self.0.file,name,FILE_GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_OPEN,FILE_NON_DIRECTORY_FILE){
+            Ok(f)=>f,
+            Err(e)if e.kind()==io::ErrorKind::NotFound=>return Ok(()),
+            Err(e)=>return Err(e.into()),
+        };
+        plain(&file,false)?;check_name(&file,name)?;private_acl(&file)?;
+        Ok(())
+    }
+}
+/// Exact owner-selected file, held without write/delete sharing. The
+/// current directory ancestors and file are retained across approval; all
+/// path components, DACL, ordinary-file identity, length and timestamp are
+/// reverified before and after each bounded host read. No raw path or bytes
+/// are exposed to an Agent tool by this helper.
+pub(crate) struct SecretHostFile{
+    path:PathBuf,
+    directory:Directory,
+    name:String,
+    file:File,
+    stamp:(Identity,u64,i64,i64),
+}
+impl SecretHostFile{
+    pub(crate) fn prepare(path:&Path)->Result<Self>{
+        let directory=absolute_dir(path.parent().context("Secret file parent unavailable")?,true)?;
+        let name=path.file_name().and_then(|v|v.to_str()).context("Secret filename unavailable")?.to_owned();
+        let file=relative_open(&directory.file,&name,FILE_GENERIC_READ,FILE_SHARE_READ,FILE_OPEN,FILE_NON_DIRECTORY_FILE)?;
+        check_name(&file,&name)?;private_acl(&file)?;
+        let stamp=attrs(&file)?;
+        ensure!((4..=16*1024).contains(&stamp.1),"Secret file exceeds supported size");
+        Ok(Self{path:path.to_owned(),directory,name,file,stamp})
+    }
+    fn verify(&self)->Result<()>{
+        self.directory.check_private()?;
+        let current=absolute_dir(self.path.parent().context("Secret file parent unavailable")?,true)?;
+        ensure!(ids(&current)?==ids(&self.directory)?,"Secret file parent changed");
+        let file=relative_open(&current.file,&self.name,FILE_GENERIC_READ,FILE_SHARE_READ,FILE_OPEN,FILE_NON_DIRECTORY_FILE)?;
+        check_name(&file,&self.name)?;private_acl(&file)?;private_acl(&self.file)?;
+        ensure!(attrs(&file)?==self.stamp&&attrs(&self.file)?==self.stamp,"Reviewed secret file changed");
+        Ok(())
+    }
+    pub(crate) fn read_checked(&mut self)->Result<zeroize::Zeroizing<Vec<u8>>>{
+        self.verify()?;
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut bytes=zeroize::Zeroizing::new(Vec::with_capacity(self.stamp.1 as usize));
+        (&mut self.file).take(16*1024+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64==self.stamp.1,"Reviewed secret file changed");
+        self.verify()?;
+        Ok(bytes)
+    }
+}
 fn ids(dir: &Directory) -> Result<Vec<Identity>> {
     dir.ancestors
         .iter()
         .map(|f| identity(f))
         .chain(std::iter::once(Ok(dir.id)))
         .collect()
+}
+pub(super) fn probe_outer_ptc_destination(project_path:&Path,library_path:&Path,tool:&str)->Result<OuterPtcDestinationProbe>{
+    let observe=||->Result<OuterPtcDestinationProbe>{
+        let project=absolute_dir(project_path,false)?;project.check_private()?;
+        let library=absolute_dir(library_path,false)?;
+        ensure!(!ids(&project)?.contains(&library.id)&&!ids(&library)?.contains(&project.id),"Outer PTC root overlaps library");
+        let agents=dir_child(&project,".agents",false,true,false)?;
+        let tools=dir_child(&agents,"tools",false,true,false)?;
+        let visible=names_pinned(&tools,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
+        let presence=ptc_destination_presence(&visible,tool,|name|match entry_at(&tools,name){
+            Ok(_)=>Ok(true),Err(e)if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(_)=>bail!("Outer PTC destination lookup unavailable")
+        })?;
+        let stamp=hash(&serde_json::to_vec(&("litshop-outer-ptc-tools-windows-v1",project_path.as_os_str().as_encoded_bytes(),library_path.as_os_str().as_encoded_bytes(),ids(&tools)?,ids(&library)?))?);
+        Ok(OuterPtcDestinationProbe{stamp,presence})
+    };
+    let first=observe()?;ensure!(observe()?==first,"Outer PTC destination changed during observation");Ok(first)
+}
+pub(super) struct OuterPtcPackageReader {
+    project_path:PathBuf,library_path:PathBuf,tool:String,
+    project:Directory,agents:Directory,tools:Directory,package:Directory,library:Directory,
+}
+impl OuterPtcPackageReader {
+    pub(super) fn open(project_path:&Path,library_path:&Path,tool:&str)->Result<Self>{
+        // Existing-only, read handles. Unlike WorkspaceRootReview, this
+        // deliberately never requests generic write or creates control data.
+        let project=absolute_dir(project_path,false)?;project.check_private()?;
+        let library=absolute_dir(library_path,false)?;
+        ensure!(!ids(&project)?.contains(&library.id)&&!ids(&library)?.contains(&project.id),"Outer PTC root overlaps library");
+        let agents=dir_child(&project,".agents",false,true,false)?;
+        let tools=dir_child(&agents,"tools",false,true,false)?;
+        let package=dir_child(&tools,tool,false,true,false)?;
+        let reader=Self{project_path:project_path.to_owned(),library_path:library_path.to_owned(),tool:tool.to_owned(),project,agents,tools,package,library};
+        reader.verify()?;Ok(reader)
+    }
+    pub(super) fn verify(&self)->Result<()> {
+        let project=absolute_dir(&self.project_path,false)?;project.check_private()?;
+        let library=absolute_dir(&self.library_path,false)?;
+        ensure!(ids(&project)?==ids(&self.project)?&&ids(&library)?==ids(&self.library)?,"Outer PTC root changed");
+        let agents=dir_child(&project,".agents",false,true,false)?;
+        let tools=dir_child(&agents,"tools",false,true,false)?;
+        let package=dir_child(&tools,&self.tool,false,true,false)?;
+        for(current,held) in [(&agents,&self.agents),(&tools,&self.tools),(&package,&self.package)]{
+            held.check_private()?;ensure!(ids(current)?==ids(held)?,"Outer PTC package location changed");
+        }
+        Ok(())
+    }
+    pub(super) fn stamp(&self)->Result<String>{
+        self.verify()?;
+        let stamp=hash(&serde_json::to_vec(&("litshop-outer-ptc-windows-v1",self.project_path.as_os_str().as_encoded_bytes(),
+            self.library_path.as_os_str().as_encoded_bytes(),self.tool.as_str(),ids(&self.package)?,ids(&self.library)?))?);
+        self.verify()?;Ok(stamp)
+    }
+    pub(super) fn read_member(&self,leaf:&str,limit:usize)->Result<Vec<u8>>{
+        self.verify()?;
+        let mut file=open_file(&self.package,leaf,false)?;let before=attrs(&file)?;
+        ensure!(before.1<=limit as u64,"Outer PTC source exceeds budget");
+        let mut bytes=Vec::new();(&mut file).take(limit as u64+1).read_to_end(&mut bytes)?;
+        let named=open_file(&self.package,leaf,false)?;
+        ensure!(bytes.len()<=limit&&bytes.len() as u64==before.1&&attrs(&file)?==before&&attrs(&named)?==before,"Outer PTC source changed");
+        self.verify()?;Ok(bytes)
+    }
 }
 #[derive(Debug)]
 pub(super) struct RootBinding {
@@ -982,8 +1116,58 @@ pub(super) struct Lease {
     project: ProjectBinding,
     gate: Mutex<()>,
 }
+/// Fixed host-owned environment metadata only. This is not a WorkspaceLease:
+/// no writing, arbitrary output or execution capability is exposed. The same
+/// held NTFS handles reject reparses and path aliases before content reads.
+pub(crate) struct EnvironmentMetadataDir(Directory);
+impl EnvironmentMetadataDir{
+    pub(crate) fn open(path:&Path)->Result<Self>{Ok(Self(absolute_dir(path,false)?))}
+    pub(crate) fn child(&self,name:&str)->Result<Option<Self>>{
+        match dir_child(&self.0,name,false,false,false){
+            Ok(d)=>Ok(Some(Self(d))),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e.into()),
+        }
+    }
+    pub(crate) fn names(&self,max:usize)->Result<Vec<String>>{names_pinned(&self.0,max)}
+    pub(crate) fn entry(&self,name:&str)->Result<Option<&'static str>>{
+        self.0.assert_valid()?;
+        let file=match relative_open(&self.0.file,name,FILE_READ_ATTRIBUTES|0x00100000,FILE_SHARE_READ|FILE_SHARE_WRITE,FILE_OPEN,0){
+            Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),
+        };
+        let tag:FILE_ATTRIBUTE_TAG_INFO=query(&file,FileAttributeTagInfo)?;
+        let standard:FILE_STANDARD_INFO=query(&file,FileStandardInfo)?;
+        ensure!(!standard.DeletePending&&identity(&file)?.volume==self.0.id.volume,"Unsafe environment entry");
+        if tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT!=0{return Ok(Some("link_unresolved"));}
+        check_name(&file,name)?;
+        Ok((!standard.Directory&&tag.FileAttributes&FILE_ATTRIBUTE_DEVICE==0).then_some("file"))
+    }
+    pub(crate) fn owner_config_file(&self,name:&str,max:usize)->Result<Option<Vec<u8>>>{
+        self.0.check_private()?;
+        let mut f=match open_file(&self.0,name,false){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())};
+        let m=checked_file(&f)?;
+        ensure!(m.EndOfFile>=0&&m.EndOfFile as u64<=max as u64,"Device metadata registry exceeds bounds");
+        let mut bytes=Vec::new();Read::by_ref(&mut f).take(max as u64+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=max&&bytes.len() as u64==m.EndOfFile as u64,"Device metadata registry changed");
+        Ok(Some(bytes))
+    }
+    pub(crate) fn small_file(&self,name:&str,max:usize)->Result<Option<Vec<u8>>>{
+        self.0.assert_valid()?;
+        let mut f=match relative_open(&self.0.file,name,FILE_GENERIC_READ,FILE_SHARE_READ,FILE_OPEN,FILE_NON_DIRECTORY_FILE){
+            Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),
+        };
+        check_name(&f,name)?;
+        let m=plain(&f,false)?;
+        ensure!(identity(&f)?.volume==self.0.id.volume&&m.EndOfFile>=0&&m.EndOfFile as u64<=max as u64,"Environment metadata exceeds the read boundary");
+        let mut bytes=Vec::new();Read::by_ref(&mut f).take(max as u64+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=max&&bytes.len() as u64==m.EndOfFile as u64,"Environment metadata changed");
+        Ok(Some(bytes))
+    }
+}
 fn names(dir: &Directory, max: usize) -> Result<Vec<String>> {
     dir.check_private()?;
+    names_pinned(dir,max)
+}
+fn names_pinned(dir:&Directory,max:usize)->Result<Vec<String>>{
+    dir.assert_valid()?;
     // Restart enumeration on this exact held directory. No pathname-based
     // read_dir; parsing is bounded by the aligned resident buffer.
     let mut storage = vec![0u64; 8192];
@@ -1092,6 +1276,35 @@ impl Lease {
         );
         Ok(())
     }
+    pub(super) fn verify_ptc_root_review(&self,lease:&WorkspaceLease,review:&WorkspaceRootReview)->Result<()>{
+        let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+        self.verify(lease)?;review.root.verify()?;
+        ensure!(self.binding.path==review.root.path&&self.binding.literature==review.root.literature
+            &&ids(&self.binding.root)?==ids(&review.root.root)?&&ids(&self.binding.library)?==ids(&review.root.library)?,
+            "PTC workspace binding differs");
+        self.verify(lease)
+    }
+    pub(super) fn ptc_workspace_stamp(&self,lease:&WorkspaceLease)->Result<String>{
+        let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+        self.verify(lease)?;
+        let stamp=hash(&serde_json::to_vec(&("litshop-ptc-workspace-windows-v1",lease.project_id,
+            self.binding.path.as_os_str().as_encoded_bytes(),self.binding.literature.as_os_str().as_encoded_bytes(),
+            ids(&self.binding.root)?,ids(&self.binding.library)?,self.control.id))?);
+        self.verify(lease)?;Ok(stamp)
+    }
+    pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
+        use std::os::windows::ffi::OsStrExt;
+        let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;
+        self.verify(lease)?;
+        // The original directory and ancestors are held without delete
+        // sharing. Query this exact reviewed local directory; then reverify
+        // all identities before publishing free bytes. No drive enumeration.
+        let path:Vec<u16>=self.binding.path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let(mut available,mut total)=(0u64,0u64);
+        ensure!(unsafe{GetDiskFreeSpaceExW(path.as_ptr(),&mut available,&mut total,null_mut())}!=0,"workspace disk unavailable");
+        self.verify(lease)?;
+        crate::workspace_resources::DiskSample::checked(available,total).context("invalid workspace disk count")
+    }
     fn gate(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
         self.gate
             .lock()
@@ -1110,12 +1323,60 @@ impl Lease {
         );
         Ok(())
     }
+    pub(super) fn temporary_identity(&self,lease:&WorkspaceLease)->Result<Option<Identity>>{
+        let _g=self.gate()?;
+        self.verify(lease)?;
+        let entry=match entry_at(&self.binding.root,"tmp"){
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{self.verify(lease)?;return Ok(None)}
+            Err(e)=>return Err(e.into()),
+            Ok(entry)=>entry,
+        };
+        check_name(&entry,"tmp")?;
+        private_directory(&entry)?;
+        let expected=identity(&entry)?;
+        ensure!(expected.volume==self.binding.root.id.volume,"workspace/tmp volume changed");
+        let dir=dir_at(&self.binding.root,"tmp")?;
+        ensure!(dir.id==expected,"workspace/tmp identity changed");
+        self.verify(lease)?;
+        let reopened=dir_at(&self.binding.root,"tmp")?;
+        ensure!(reopened.id==expected&&ids(&dir)?==ids(&reopened)?,"workspace/tmp identity changed");
+        Ok(Some(expected))
+    }
+    fn dependency_observation(&self,path:&RelativePath,entry:Option<&File>)
+        ->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{
+        use litshop_sync::workspace_webdav::{WorkspaceDependencyLink as Link,DependencyLinkIssue as Issue};
+        let raw_path=path.as_str().to_owned();
+        let Some(entry)=entry else{return Ok(Link::unresolved(raw_path,Issue::UnsafeEntry));};
+        let tag:FILE_ATTRIBUTE_TAG_INFO=query(entry,FileAttributeTagInfo)?;
+        let standard:FILE_STANDARD_INFO=query(entry,FileStandardInfo)?;
+        if tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT!=0||tag.ReparseTag!=0{
+            // No Windows reparse target resolution until secure platform
+            // metadata support. Preserve an explicit repair record.
+            return Ok(Link::unresolved(raw_path,Issue::OutsideOrUnavailable))
+        }
+        if !standard.Directory&&standard.NumberOfLinks>1{return Ok(Link::unresolved(raw_path,Issue::HardLinked))}
+        ensure!(checked_file(entry).is_err()&&private_directory(entry).is_err(),"dependency entry is now ordinary");
+        Ok(Link::unresolved(raw_path,Issue::UnsafeEntry))
+    }
+    pub(super) fn inspect_dependency_link(&self,lease:&WorkspaceLease,path:&RelativePath)
+        ->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{
+        let _g=self.gate()?;
+        self.verify(lease)?;
+        let (parent,name)=self.parent(path)?;
+        let entry=entry_at(&parent,&name).ok();
+        ensure!(entry.is_some()||names(&parent,MAX_SCAN)?.iter().any(|v|v==&name),"dependency entry disappeared");
+        let result=self.dependency_observation(path,entry.as_ref())?;
+        self.verify_parent(path,&parent)?;
+        self.verify(lease)?;
+        Ok(result)
+    }
     pub(super) fn list(
         &self,
         lease: &WorkspaceLease,
         dir: Option<&RelativePath>,
         after: Option<&RelativePath>,
         limit: usize,
+        portable:bool,
     ) -> Result<WorkspaceList> {
         let _g = self.gate()?;
         self.verify(lease)?;
@@ -1125,6 +1386,10 @@ impl Lease {
         )?;
         let mut entries = Vec::new();
         let mut skipped = 0;
+        let mut skipped_sensitive=0;
+        let mut sensitive_before_page_end=0;
+        let mut dependency_links=Vec::new();
+        let mut links_before_page_end=0;
         for name in names(&directory, MAX_SCAN)? {
             if name.eq_ignore_ascii_case(CONTROL) {
                 continue;
@@ -1132,16 +1397,25 @@ impl Lease {
             let path = dir
                 .map(|p| format!("{}/{name}", p.as_str()))
                 .unwrap_or_else(|| name.clone());
+            if after.is_some_and(|p| path.as_str() <= p.as_str()) {
+                continue;
+            }
+            use litshop_plugins::sensitive_locator::{classify,SensitiveLocatorKind};
+            if classify(&path).is_some_and(|v|v.kind()!=SensitiveLocatorKind::InvalidLocator){
+                skipped_sensitive+=1;continue;
+            }
             if RelativePath::new(&path).is_err() {
                 skipped += 1;
                 continue;
             }
-            if after.is_some_and(|p| path.as_str() <= p.as_str()) {
-                continue;
-            }
-            let Ok(entry) = entry_at(&directory, &name) else {
-                skipped += 1;
-                continue;
+            let dependency=portable&&litshop_sync::workspace_webdav::is_workspace_dependency_path(&path);
+            let entry=match entry_at(&directory,&name){
+                Ok(entry)=>entry,
+                Err(_) if dependency=>{
+                    dependency_links.push(self.dependency_observation(&RelativePath::new(&path)?,None)?);
+                    continue;
+                }
+                Err(_)=>{skipped+=1;continue}
             };
             let checked = (|| -> Result<(EntryKind, Option<u64>)> {
                 check_name(&entry, &name)?;
@@ -1159,10 +1433,13 @@ impl Lease {
                 }
             })();
             let Ok((kind, size)) = checked else {
-                skipped += 1;
+                if dependency{
+                    dependency_links.push(self.dependency_observation(&RelativePath::new(&path)?,Some(&entry))?);
+                }else{skipped+=1;}
                 continue;
             };
             entries.push(WorkspaceEntry { path, kind, size });
+            if entries.len()<=limit{sensitive_before_page_end=skipped_sensitive;links_before_page_end=dependency_links.len();}
             if entries.len() > limit {
                 break;
             }
@@ -1183,6 +1460,8 @@ impl Lease {
             entries,
             truncated,
             skipped_unsafe: skipped,
+            skipped_sensitive:if truncated{sensitive_before_page_end}else{skipped_sensitive},
+            dependency_links:{if truncated{dependency_links.truncate(links_before_page_end);}dependency_links},
         })
     }
     pub(super) fn read(
@@ -1211,6 +1490,32 @@ impl Lease {
             total_bytes: snapshot.size,
             sha256: snapshot.sha256,
         })
+    }
+    pub(super) fn archive_stream(
+        &self,
+        lease: &WorkspaceLease,
+        path: &RelativePath,
+        out: &mut dyn Write,
+        current: &dyn Fn() -> bool,
+    ) -> Result<WorkspaceArchiveRead> {
+        let _g = self.gate()?;
+        ensure!(current(), "workspace archive read canceled or revoked");
+        self.verify(lease)?;
+        let (parent, name) = self.parent(path)?;
+        // open_file pins the exact NTFS name and denies write/delete sharing.
+        let mut file = open_file(&parent, &name, false)?;
+        let before = attrs(&file)?;
+        let read = copy_archive_bytes(&mut file, out, before.1, current)?;
+        self.verify_parent(path, &parent)?;
+        check_name(&file, &name)?;
+        let reopened = open_file(&parent, &name, false)?;
+        ensure!(
+            before == attrs(&file)? && before == attrs(&reopened)?,
+            "workspace archive file changed during verification"
+        );
+        self.verify(lease)?;
+        ensure!(current(), "workspace archive read canceled or revoked");
+        Ok(read)
     }
     pub(super) fn review_write(
         &self,
@@ -1862,6 +2167,26 @@ mod tests {
     }
     fn p(s: &str) -> RelativePath {
         RelativePath::new(s).unwrap()
+    }
+
+    #[test]
+    fn ntfs_tmp_preparation_preserves_existing_file_and_refuses_replacement()->Result<()>{
+        let f=Fixture::new()?;
+        let lease=f.lease()?;
+        assert!(lease.prepare_temporary_directory(false,&||true).is_err());
+        assert!(!f.root.join("tmp").exists());
+        let proof=lease.prepare_temporary_directory(true,&||true)?;
+        lease.revalidate_temporary_directory(&proof)?;
+        fs::write(f.root.join("tmp/output.log"),b"retained temporary bytes")?;
+        lease.prepare_temporary_directory(true,&||true)?;
+        assert_eq!(fs::read(f.root.join("tmp/output.log"))?,b"retained temporary bytes");
+        fs::rename(f.root.join("tmp"),f.root.join("retained-tmp"))?;
+        fs::write(f.root.join("tmp"),b"do not overwrite")?;
+        assert!(lease.prepare_temporary_directory(true,&||true).is_err());
+        assert!(lease.revalidate_temporary_directory(&proof).is_err());
+        assert_eq!(fs::read(f.root.join("tmp"))?,b"do not overwrite");
+        assert_eq!(fs::read(f.root.join("retained-tmp/output.log"))?,b"retained temporary bytes");
+        Ok(())
     }
 
     // Must be executed on real Windows NTFS, not inferred from a cross-link.
