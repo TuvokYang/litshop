@@ -51,6 +51,13 @@ try{
  assert.equal(await evaluate('document.querySelectorAll(".composer-capability-card button").length'),4);
  assert.equal(await evaluate('window.testIntents.filter(m=>m.type==="research.intent").length'),0);
  await capture('readonly-composer-capabilities.png');
+ await evaluate('document.querySelectorAll(".composer-capability-tab")[2].focus();document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))');
+ assert.equal(await evaluate('!document.querySelector(".composer-capability-card")&&document.activeElement===document.querySelector(".composer-capability-button")'),true);
+ await evaluate('document.querySelector(".composer-capability-button").click();document.querySelector(".ring-button").dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));document.querySelector(".ring-button").click()');
+ assert.equal(await evaluate('!document.querySelector(".composer-capability-card")&&!!document.querySelector(".usage-panel")'),true);
+ await evaluate('document.querySelector(".ring-button").dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))');
+ assert.equal(await evaluate('!document.querySelector(".usage-panel")&&document.activeElement===document.querySelector(".ring-button")'),true);
+ await evaluate('document.querySelector(".composer-capability-button").click()');
  await evaluate('document.querySelector(".composer-capability-button").click()');
  await evaluate('document.querySelectorAll(".composer-shell button:disabled").forEach(b=>b.click())');
  await evaluate('document.querySelector(".ring-button").click()');assert.equal(await evaluate('window.testIntents.filter(m=>m.type==="research.intent").length'),0);

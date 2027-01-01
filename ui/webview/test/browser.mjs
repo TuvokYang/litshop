@@ -78,8 +78,9 @@ try{
   await evaluate("[...document.querySelectorAll('.library-add-menu [role=menuitem]')].find(e=>e.textContent==='URL').click()");
   await wait("document.querySelector('.fixture-mark').textContent.includes('仅收到审阅意图：url')");
   assert.equal(await evaluate("[...document.querySelectorAll('.shared-library-inspector dt')].some(e=>e.textContent==='URL')"),false);
-  await evaluate("document.querySelectorAll('.lit-row')[1].click()");await wait("!document.querySelector('.library-add-menu')");
+  await evaluate("(()=>{const row=document.querySelectorAll('.lit-row')[1];row.focus();row.click()})()");await wait("!document.querySelector('.library-add-menu')");
   assert.equal(await evaluate("document.querySelectorAll('.library-count').length"),1);
+  assert.equal(await evaluate("document.activeElement===document.querySelector('.lit-row.selected')"),true);
   // Exercising actual pointer hover catches the shared button-hover cascade:
   // selection must remain legible and its composite SVG must follow the theme.
   const hoverPoint=await evaluate("(()=>{const r=document.querySelector('.lit-row.selected').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()");
@@ -105,6 +106,16 @@ try{
   assert.deepEqual(rail,{header:34,rail:64,button:56,height:52,glyph:20,caption:''});
   assert.deepEqual(await evaluate("[...document.querySelectorAll('.browser-app-menu .menu-trigger')].map(b=>b.textContent)"),['文件','编辑','视图','工具','帮助']);
   await evaluate("document.querySelector('.browser-app-menu .menu-trigger').click()");assert.ok(await evaluate("[...document.querySelectorAll('.browser-app-menu .popup button')].every(b=>b.disabled)"));
+  // Stable toolbar trigger, native focus and keyboard dismissal.
+  await evaluate("(()=>{const t=document.querySelectorAll('.browser-app-menu .menu-trigger')[3];window.checkedMenu=t;t.focus();t.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));})()");
+  assert.equal(await evaluate("document.activeElement?.closest('.browser-app-menu .popup')!==null"),true);
+  await evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
+  assert.equal(await evaluate("document.activeElement===window.checkedMenu && !document.querySelector('.browser-app-menu .popup')"),true);
+  await evaluate("window.checkedMenu.click();[...document.querySelectorAll('.browser-app-menu .popup button')].find(b=>b.textContent==='Agent 配置').click()");
+  await wait("!!document.querySelector('.browser-settings-dialog[open]')");
+  await evaluate("document.querySelector('.browser-settings-close').click()");
+  await wait("!document.querySelector('.browser-settings-dialog')");
+  assert.equal(await evaluate("document.activeElement===window.checkedMenu"),true);
   const transportCategory=await evaluate("(async()=>{const {BrowserReadHost,previewErrorCategory}=await import('./browser-host.js');try{await new BrowserReadHost().capabilities();return 'unexpected-success'}catch(e){return previewErrorCategory(e)}})()");
   assert.equal(transportCategory,'http-unavailable');assert.ok(network.includes(base+'/api/preview/capabilities'));
   // Real production browser page currently runs against a static-only local

@@ -10,9 +10,9 @@ import {SyntheticAgentSessionModel} from '../../vscode/src/synthetic_agent_sessi
 import {decodeSyntheticControl} from '../../../ui/webview/src/synthetic-agent-contract';
 import {RpcProblem} from '../../vscode/src/rpc';
 const MAX_JSON=512*1024,MAX_BODY=16384;
-const scripts=['synthetic-agent.html','synthetic-agent-preview.js','synthetic-agent-contract.js','research-view.js','rich-content.js','api-statistics.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-hover.js','task-card-details.js','gallery.css','research.css','rich-content.css','api-statistics.css','synthetic-agent.css'];
+const scripts=['composer-popup.js','handoff-card.js','handoff-presentation.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','synthetic-agent.html','synthetic-agent-preview.js','synthetic-agent-contract.js','research-view.js','rich-content.js','api-statistics.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-hover.js','task-card-details.js','gallery.css','research.css','rich-content.css','api-statistics.css','synthetic-agent.css'];
 const contentType=(name:string)=>name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':name.endsWith('.css')?'text/css; charset=utf-8':'image/svg+xml';
-async function fixedAssets(root:string){
+export async function loadSyntheticPreviewAssets(root:string){
  await plainPath(root,'directory');const icons=await readdir(await plainPath(path.join(root,'icons'),'directory'));if(icons.length>256||icons.some(n=>!/^[A-Za-z0-9_-]+\.svg$/.test(n)))throw Error('Invalid synthetic preview assets');
  const assets=new Map<string,{bytes:Buffer;type:string}>();let total=0;
  for(const name of [...scripts,...icons.map(n=>'icons/'+n)]){const p=await plainPath(path.join(root,name),'file'),st=await lstat(p);if(st.size>1024*1024||(total+=st.size)>8*1024*1024)throw Error('Synthetic preview assets exceed bound');const bytes=await readFile(p);if(bytes.length!==st.size)throw Error('Synthetic asset changed');assets.set('/'+name,{bytes,type:contentType(name)})}
@@ -34,7 +34,7 @@ async function body(req:IncomingMessage){
 }
 export async function openSyntheticAgentPreview(options:SyntheticLaunch&{assets:string;port:number}){
  if(!Number.isInteger(options.port)||options.port<0||options.port>65535)throw Error('Invalid synthetic preview port');
- const assets=await fixedAssets(options.assets),client=await SyntheticAgentApplicationClient.connect({executable:options.executable,fixtureRoot:options.fixtureRoot}),model=new SyntheticAgentSessionModel(client);
+ const assets=await loadSyntheticPreviewAssets(options.assets),client=await SyntheticAgentApplicationClient.connect({executable:options.executable,fixtureRoot:options.fixtureRoot}),model=new SyntheticAgentSessionModel(client);
  // Confirm actual fresh synthetic authority before listening on loopback.
  try{const initial=await model.status();if(initial.phase!=='disconnected')throw Error('Synthetic fixture not fresh')}catch(e){await model.dispose();throw e}
  const token=randomBytes(32).toString('hex');let port=0,closed=false,busy=false;
