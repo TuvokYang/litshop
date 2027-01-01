@@ -65,11 +65,44 @@ still reviewed and fenced by the existing tool-free Reader lane.
    accepted configuration fingerprint before replaying quoted history.
    Repeat the complete prompt review for every actual send as before.
 
-Current source contains the reusable Core + Research ports only. It does
-not register a new GPUI/WebView control, link the warning-latch UI, modify
-the confirmed Reader layout, or pretend an owner warning was displayed.
-Actual native caller integration and controlled runtime acceptance are
-required before production activation.
+## Existing native Reader entrance
+
+The confirmed Reader modal/history layout is retained. Use the existing
+saved-history **Continue dialogue** action, select the saved profile and
+submit a new question. A changed exact profile/context selects a new
+generation at the existing launch review; same identity selects ordinary
+continuation. A physical reported config mismatch discovered on a fresh
+reopening closes that actor without sending. Only a subsequent explicit
+owner action may prepare the new generation (exact saved record/profile
+witness); no hidden fallback or replay. Configuration changes while an
+older live actor is pinned still retire that actor on the existing fence.
+After actual reap the profile list refreshes, and a new native launch uses
+only the latest successfully saved local conversation record. The current
+history and composer widths, footer actions and right-hand history
+navigation are unchanged. The history shows a neutral generation boundary
+between actual completed pairs, not invented historical model names.
+
+The existing prompt review shows a single nonblocking cache advisory only
+when the shared actual-configuration warning policy has a pending notice
+(or a cold historical transition has no prior accepted stamp). Owner
+approval of the exact model launch and outbound question/history remains
+separate. The warning is not a second permission dialog. It remains pending
+through Ready, a refused/cancelled-before-send prompt, or local queueing.
+Only actual guarded text for the exact physical request or its verified
+Completed terminal clears the matching local pending notice. Reopening
+the same accepted configuration without an intervening change does not
+warn again. Actual provider cache hit, billing and token behavior are
+not inferred. A changed config stamp that is unidentifiable is not
+fabricated. Rules/settings global reminder remains separate.
+
+The existing automatic completed-reply save consumes the exact
+`ReaderPoll.model_transition` candidate, independently verifies the
+prior visible local record and terminal pair, and never falls back to
+unlinked data if the candidate is unavailable. The old history is
+unchanged. Save retry retains the same stable receipt. A first successful
+new-generation save updates the local thread only after the sole writer
+acknowledges it. No new browser/settings control or permission is exposed.
+This source has not yet undergone actual native UI/build acceptance.
 
 ## Logical history and storage
 

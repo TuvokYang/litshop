@@ -10,7 +10,7 @@ use crate::{
 use serde::Serialize;
 use crate::acp_sessions::{NegotiatedCapabilities,SessionPhase,SessionStatus};
 use std::{collections::BTreeMap,path::Path};
-pub use litshop_model_catalog::{Catalog,LongDecodeOutputReference,PriceMeter,ReadTokenBasis,KNOWN_CAPABILITY_KEYS as CATALOG_CAPABILITY_KEYS};
+pub use litshop_model_catalog::{Catalog,LongDecodeOutputReference,PriceMeter,ReadTokenBasis,KNOWN_CAPABILITY_KEYS as CATALOG_CAPABILITY_KEYS,reader_maintenance};
 
 /// This projection is deliberately separate from catalog rows (which may
 /// contain service URLs, internal keys or additional metadata) and from the

@@ -59,6 +59,18 @@ fn hex_sha(value:&[u8;32])->String{value.iter().map(|b|format!("{b:02x}")).colle
 /// latch. Its acknowledgement is not send permission or a cache-hit claim.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ReaderCacheNoticeStamp{pub actor:[u8;16],pub revision:u64,pub fingerprint:[u8;32]}
+#[derive(Debug)]
+pub struct ReaderRetainedConfigurationChanged;
+impl std::fmt::Display for ReaderRetainedConfigurationChanged{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Retained reader configuration changed; review a new generation")}
+}
+impl std::error::Error for ReaderRetainedConfigurationChanged{}
+#[derive(Debug)]
+pub struct ReaderTransitionConfigurationUnchanged;
+impl std::fmt::Display for ReaderTransitionConfigurationUnchanged{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Reader configuration is unchanged; resume the exact retained generation")}
+}
+impl std::error::Error for ReaderTransitionConfigurationUnchanged{}
 fn provider_key(review:&AgentLaunchReview,model:&str,unique:Option<Uuid>,policy:&str,context_digest:Option<&str>)->Result<String>{
     // Host-private identity. Retain old byte identity only for explicit
     // legacy dialogue continuation, never v2 translation cache reuse.
@@ -128,6 +140,32 @@ impl ReaderAssistantLaunch {
     }
     fn check_document(&self,guard:&ResultGuard)->Result<()>{
         if let Some(document)=self.document.as_ref(){document.check_current(guard)?;}Ok(())
+    }
+    /// Classify the exact current saved profile/context key. Never convert
+    /// a failed source/credential check into permission to switch providers.
+    /// A previously observed fresh-actor config mismatch may request a
+    /// separate new generation review on the next owner action.
+    pub fn review_retained_launch(mut self,library:&litshop_core::LibraryReader,record:&ReaderAssistantRecord,
+        guard:&ResultGuard,actual_change_observed:bool)->Result<ReaderRetainedLaunchReview>{
+        ensure!(self.purpose==ReaderAssistantKind::Conversation&&self.history.is_none(),"Only a reading conversation may continue");
+        let model=self.expected_model.clone().context("Saved conversation requires an explicitly identified model")?;
+        if actual_change_observed{
+            return self.prepare_model_transition(library,record,guard).map(ReaderRetainedLaunchReview::Transition);
+        }
+        let legacy=ReaderAssistantKey::new(self.source.clone(),self.anchor.clone(),&self.selected,None,
+            provider_key(&self.launch,&model,None,LEGACY_PROMPT_POLICY,None)?,ReaderAssistantKind::Conversation)?;
+        if record.model_transitions().is_empty()&&record.key==legacy{
+            return self.with_retained_conversation(library,record,guard).map(ReaderRetainedLaunchReview::Same);
+        }
+        if self.document.is_none(){self=self.with_verified_document_context(library,guard)?;}
+        let mut base=ReaderAssistantKey::new(self.source.clone(),self.anchor.clone(),&self.selected,None,
+            self.model_key(&model,None)?,ReaderAssistantKind::Conversation)?;
+        let same=if let Some(last)=record.model_transitions().last(){
+            let current_base=base.model_key.clone();base.model_key=last.destination_model_key().into();
+            base==record.key&&current_base==last.destination_base_model_key()
+        }else{base==record.key};
+        if same{self.with_retained_conversation(library,record,guard).map(ReaderRetainedLaunchReview::Same)}
+        else{self.prepare_model_transition(library,record,guard).map(ReaderRetainedLaunchReview::Transition)}
     }
     /// Same explicitly identified model and exact saved profile revision.
     /// The historical key records configured choices, not unrecorded defaults.
@@ -229,6 +267,15 @@ pub(crate) fn checked_reader_context_bytes<T:serde::Serialize>(context:&T,guard:
 /// Move-only explicit transition review before the existing native process
 /// launch approval. Does not send, open a provider, or save any record.
 pub struct ReaderModelTransitionLaunchReview{launch:ReaderAssistantLaunch}
+pub enum ReaderRetainedLaunchReview{Same(ReaderAssistantLaunch),Transition(ReaderModelTransitionLaunchReview)}
+impl ReaderRetainedLaunchReview{
+    pub fn launch(&self)->&AgentLaunchReview{match self{Self::Same(launch)=>launch.launch(),Self::Transition(review)=>review.launch()}}
+    pub fn is_transition(&self)->bool{matches!(self,Self::Transition(_))}
+    pub fn approve(self,approved:bool)->Result<ReaderAssistantLaunch>{
+        ensure!(approved,"Reader launch not approved");
+        match self{Self::Same(launch)=>Ok(launch),Self::Transition(review)=>review.approve(true)}
+    }
+}
 impl ReaderModelTransitionLaunchReview{
     pub fn launch(&self)->&AgentLaunchReview{self.launch.launch()}
     pub fn expected_model(&self)->&str{self.launch.expected_model().expect("reviewed destination model")}
@@ -288,6 +335,7 @@ pub struct ReaderPromptReview {
     history_config:Option<String>,
     actual_model:Option<String>,
     transition:Option<ReaderTransitionPrompt>,
+    accepted_notice:Option<ReaderCacheNoticeStamp>,
 }
 struct ReaderTransitionPrompt{
     destination_id:String,base_key:ReaderAssistantKey,notice:ReaderCacheNoticeStamp,notice_acknowledged:bool,
@@ -301,6 +349,9 @@ impl ReaderPromptReview {
     pub fn reviewed_history_configuration(&self)->Option<&str>{self.history_config.as_deref()}
     /// Native host feeds this exact actual stamp to its once-per-config
     /// notice latch; document/prompt identities do not trigger that latch.
+    /// Actual reported model/configuration where it can be identified.
+    /// Optional ordinary warning state never grants or blocks a send.
+    pub fn accepted_configuration_notice(&self)->Option<ReaderCacheNoticeStamp>{self.accepted_notice}
     pub fn model_transition_notice(&self)->Option<ReaderCacheNoticeStamp>{self.transition.as_ref().map(|t|t.notice)}
     /// Called only after the actual native notice is shown, or its exact
     /// configuration was already acknowledged by the host. This does not
@@ -454,6 +505,10 @@ impl ReaderAssistantRuntime {
         let share_identity = e.launch.expected_model.is_some() && (kind == ReaderAssistantKind::Conversation || cache_reusable);
         let model_key = e.launch.model_key(model.unwrap_or("unresolved"), if share_identity { None } else { Some(session) })?;
         let mut key = ReaderAssistantKey::new(e.launch.source.clone(), e.launch.anchor.clone(), &e.launch.selected, lang, model_key, kind)?;
+        let accepted_notice=if s.config_revision>0{
+            accepted_config_fingerprint(&e.launch.launch,caps).ok().map(|fingerprint|ReaderCacheNoticeStamp{
+                actor:*session.as_bytes(),revision:s.config_revision,fingerprint})
+        }else{None};
         let mut transition=None;
         if let Some(history)=e.launch.history.as_ref(){
             let prior=history.record.model_transitions().last();
@@ -461,9 +516,10 @@ impl ReaderAssistantRuntime {
                 let fingerprint=accepted_config_fingerprint(&e.launch.launch,caps)?;
                 let base_key=key.clone();key.model_key=reader_transition_model_key(&base_key.model_key,&hex_sha(&fingerprint))?;
                 let mut same_selection=key.clone();same_selection.model_key=history.record.key.model_key.clone();
-                if same_selection!=history.record.key||key.model_key==history.record.key.model_key{
+                ensure!(same_selection==history.record.key,"Retained reader selection changed");
+                if key.model_key==history.record.key.model_key{
                     self.manager.close(&session.to_string())?;
-                    anyhow::bail!("Review a distinct exact reader configuration, or continue the existing generation");
+                    return Err(ReaderTransitionConfigurationUnchanged.into());
                 }
                 if e.sequence==0{
                     ensure!(s.config_revision>0,"Actual reader configuration revision missing");
@@ -474,7 +530,7 @@ impl ReaderAssistantRuntime {
                 let fingerprint=accepted_config_fingerprint(&e.launch.launch,caps)?;
                 if key.model_key!=prior.destination_base_model_key()||hex_sha(&fingerprint)!=prior.destination_configuration_sha256(){
                     self.manager.close(&session.to_string())?;
-                    anyhow::bail!("Saved actual reader configuration changed; explicitly review a new generation");
+                    return Err(ReaderRetainedConfigurationChanged.into());
                 }
                 key.model_key=reader_transition_model_key(&key.model_key,&hex_sha(&fingerprint))?;
             }
@@ -506,7 +562,7 @@ impl ReaderAssistantRuntime {
         self.guard.check_bytes(wire.as_bytes())?;
         self.guard.check_bytes(visible.as_bytes())?;
         Ok(ReaderPromptReview { session, epoch: e.epoch.clone(), sequence: e.sequence, config_revision: s.config_revision,
-            key, selected: e.launch.selected.clone(), user_text: visible, wire, cache_reusable, history, history_config,actual_model:model.map(str::to_owned),transition })
+            key, selected: e.launch.selected.clone(), user_text: visible, wire, cache_reusable, history, history_config,actual_model:model.map(str::to_owned),transition,accepted_notice })
     }
     pub fn submit(&mut self, review: ReaderPromptReview, approved: bool) -> Result<ReaderRequestId> {
         let id = review.session.to_string();

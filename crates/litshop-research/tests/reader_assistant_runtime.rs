@@ -541,6 +541,8 @@ for line in sys.stdin:
     let id=runtime.open(launch(&registry_path,&first.id,&source,kind,Some("model-one"))?,true,live.clone())?;
     wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
     let p=runtime.prepare_request(id,ReaderAction::Chat{question:"First actual question".into()})?;
+    let first_stamp=p.accepted_configuration_notice().context("Actual initial config stamp missing")?;
+    assert!(p.model_transition_notice().is_none());
     let q=runtime.submit(p,true)?;let t=finish(&mut runtime,q)?;
     assert_eq!(t.disposition,ReaderDisposition::Completed);
     let original=ReaderAssistantRecord::new(t.key,t.selected_text,vec![
@@ -555,12 +557,15 @@ for line in sys.stdin:
     let denied=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.prepare_model_transition(&reader,&original,&guard)?;
     assert_eq!(denied.previous(),&original);assert_eq!(denied.expected_model(),"model-two");assert!(denied.approve(false).is_err());
     assert_eq!(fs::read_to_string(root.path().join("actual-spawns"))?,"model-one\n");
-    let transition=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.prepare_model_transition(&reader,&original,&guard)?.approve(true)?;
+    let reviewed=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.review_retained_launch(&reader,&original,&guard,false)?;
+    assert!(reviewed.is_transition());
+    let transition=reviewed.approve(true)?;
     let new_id=runtime.open(transition,true,live.clone())?;assert_ne!(new_id,id);wait(&mut runtime,new_id,|p|p.phase==ReaderPhase::Ready)?;
     let action=||ReaderAction::Chat{question:"Change actual model".into()};
     let pending=runtime.prepare_request(new_id,action())?;
     let stamp=pending.model_transition_notice().context("Missing actual configuration notice")?;
     assert_eq!(stamp.actor,*new_id.as_bytes());assert!(stamp.revision>0);
+    assert_eq!(pending.accepted_configuration_notice(),Some(stamp));assert_ne!(first_stamp.fingerprint,stamp.fingerprint);
     assert!(pending.includes_retained_history());assert!(pending.reviewed_history_configuration().unwrap().contains("model-two"));
     assert!(!pending.outgoing_prompt().contains(&first.id)&&!pending.outgoing_prompt().contains(&second.id));
     assert!(runtime.submit(pending,true).is_err());
@@ -596,10 +601,14 @@ for line in sys.stdin:
         ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:terminal.answer.context("Missing actual subsequent answer")?,created_at_ms:terminal.finished_at_ms}])?;
     lib.save_reader_assistant(&successor,Some(1),&||true)?;
     runtime.close(new_id)?;reap(&mut runtime,new_id)?;
-    let reopened=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.with_retained_conversation(&reader,&successor,&guard)?;
+    let reviewed=launch(&registry_path,&second.id,&source,kind,Some("model-two"))?.review_retained_launch(&reader,&successor,&guard,false)?;
+    assert!(!reviewed.is_transition());
+    let reopened=reviewed.approve(true)?;
     let id=runtime.open(reopened,true,live)?;wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
     let p=runtime.prepare_request(id,ReaderAction::Chat{question:"Reopen exact new generation".into()})?;
     assert!(p.model_transition_notice().is_none()&&p.includes_retained_history());assert_eq!(p.key(),&successor.key);
+    let reopened_stamp=p.accepted_configuration_notice().context("Actual reopened config stamp missing")?;
+    assert_eq!(reopened_stamp.fingerprint,stamp.fingerprint);assert_ne!(reopened_stamp.actor,stamp.actor);
     let req=runtime.submit(p,true)?;let terminal=finish(&mut runtime,req)?;
     assert_eq!(terminal.disposition,ReaderDisposition::Completed);
     runtime.close(id)?;reap(&mut runtime,id)?;

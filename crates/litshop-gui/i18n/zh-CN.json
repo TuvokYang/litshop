@@ -11376,8 +11376,28 @@
     "compact": "继续对话"
   },
   "reader.assistant.continue-policy": {
-    "full": "仅可使用原已识别模型和未变更配置继续。模型未知、配置不同、历史过大或已变更时，请新建对话。",
-    "compact": "需相同模型"
+    "full": "可在审核后继续相同配置，或为新配置创建独立会话代次；原历史保持不变。",
+    "compact": "审核继续对话"
+  },
+  "reader.assistant.new-generation-review": {
+    "full": "将建立新会话代次。此前问答将作为引用上下文随新问题单独审核发送；不会修改原记录或复用旧会话。",
+    "compact": "新会话代次"
+  },
+  "reader.assistant.cache-config-notice": {
+    "full": "当前配置可能无法复用原有上下文缓存，可继续发送；实际缓存情况以提供方为准。",
+    "compact": "缓存可能变化"
+  },
+  "reader.assistant.configuration-reopen": {
+    "full": "当前模型配置需要重新核验，尚未发送新问题。请重新选择配置后继续。",
+    "compact": "重新核验配置"
+  },
+  "reader.assistant.transition-save-unavailable": {
+    "full": "已收到回复，但无法保存精确的新会话代次；原阅读历史仍保留。",
+    "compact": "新代次未保存"
+  },
+  "reader.assistant.generation-boundary": {
+    "full": "配置切换 · 新会话代次",
+    "compact": "新会话代次"
   },
   "reader.assistant.history-current-config": {
     "full": "当前提供方报告的模型与选项。历史未记录的默认配置无法证明一致；仅在确认当前配置适用时审核发送。",
