@@ -15,19 +15,50 @@ const CARD_GAP:f32=4.;
 const TITLE_H:f32=20.;
 const STATUS_H:f32=26.;
 const TODO_H:f32=18.;
+const SUMMARY_LINE_H:f32=15.;
+const SUMMARY_H:f32=2.*SUMMARY_LINE_H;
 const TIMING_LINE_H:f32=16.;
 const TIMING_H:f32=3.*TIMING_LINE_H;
 const METRIC_LINE_H:f32=16.;
 const METRIC_ROW_GAP:f32=3.;
 const METRIC_GRID_H:f32=4.*2.*METRIC_LINE_H+3.*METRIC_ROW_GAP;
-fn card_height(has_todo:bool,has_metrics:bool)->f32{
+fn card_height(has_todo:bool,has_metrics:bool,has_summary:bool)->f32{
     // Border and padding included. Every child has the same exact fixed
     // height used by this geometry; the last metrics cannot cross the border.
     2.+2.*CARD_PAD+TITLE_H+CARD_GAP+STATUS_H+CARD_GAP+TIMING_H
         +if has_todo{TODO_H+CARD_GAP}else{0.}
         +if has_metrics{METRIC_GRID_H+CARD_GAP}else{0.}
+        +if has_summary{SUMMARY_H+CARD_GAP}else{0.}
 }
 
+
+/// Only the scheduler's current summary projection can supply a board
+/// overview. A retained old title or task prompt is not a progress summary.
+/// Bind the already replay-verified source to this exact board and attempt.
+fn graph_task_summary<'a>(data:&'a StudyDashboard,task:&StudyTask,project_id:&str,generation:u64)->Option<&'a str>{
+    let summary=data.task_summaries.get(&task.id)?;
+    let source=&summary.source;
+    let run=data.timelines.get(&task.id)?.last_run.as_ref()?;
+    if generation==0||source.project_id!=project_id||source.project_generation!=generation
+        ||source.task_id!=task.id||source.task_revision!=task.revision
+        ||source.source_revision<source.task_revision||source.source_revision>data.schedule.revision
+        ||source.attempt_id.as_ref()!=Some(run)||summary.committed_at_ms==0
+        ||!matches!(task.status,TaskStatus::Running|TaskStatus::Succeeded|TaskStatus::Failed)
+        ||(task.status==TaskStatus::Running&&task.active_run.as_ref()!=Some(run))
+        ||(task.status!=TaskStatus::Running&&task.active_run.is_some())
+        ||summary.overview.trim().is_empty(){return None;}
+    Some(&summary.overview)
+}
+fn graph_summary_text(text:&str)->Div{
+    let width=CARD_W-2.*CARD_PAD-2.;
+    // The actual compact card allocation is known; a percentage width in a
+    // nested canvas may shape at min-content. Clip only the two-line preview,
+    // while the existing card hover retains the complete escaped overview.
+    div().w(px(width)).min_w(px(width)).max_w(px(width))
+        .h(px(SUMMARY_H)).flex_shrink_0().overflow_hidden().text_xs()
+        .line_height(px(SUMMARY_LINE_H)).whitespace_normal().text_color(rgb(ds::MUTED))
+        .child(approval_visible(text))
+}
 pub(super) fn task_color(task:&StudyTask)->u32{
     if task.status==TaskStatus::Succeeded&&!task.result_usable{return 0x8A8A92;}
     match task.status{
@@ -574,7 +605,7 @@ fn render_graph_task_history(data:&StudyDashboard,root:&std::path::Path,project_
                     .on_key_down(cx.listener(move|this,event:&gpui::KeyDownEvent,_,cx|{if enabled&&matches!(event.keystroke.key.as_str(),"enter"|"space"){let result=this.select_tree_target(keyboard_target.clone());this.project_ui.report(result);cx.notify();cx.stop_propagation();}}))
             })))
 }
-pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,bindings:&[litshop_research::study_project::StudyAgentBinding],work_cache:&WorkCache,work_owner:&WorkOwner,selected:Option<&str>,enabled:bool,publish:Option<crate::research_results_ui::PublicationTarget>,cx:&mut Context<AgentWindow>)->Div{
+pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,project_generation:u64,bindings:&[litshop_research::study_project::StudyAgentBinding],work_cache:&WorkCache,work_owner:&WorkOwner,selected:Option<&str>,enabled:bool,publish:Option<crate::research_results_ui::PublicationTarget>,cx:&mut Context<AgentWindow>)->Div{
     let mut shell=div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col()
         .child({
             let root=root.to_owned();let id=project_id.to_owned();
@@ -589,9 +620,10 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
         });
     let Some(data)=data else{return shell.child(div().id("study-graph-scroll").flex_1().min_h_0().min_w_0().overflow_scroll()
         .child(div().w(px(BOARD_CANVAS_MIN_W)).min_h(px(100.)).p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint"))));};
+    let summaries=data.schedule.tasks.iter().filter_map(|task|graph_task_summary(data,task,project_id,project_generation).map(|summary|(task.id.as_str(),summary))).collect::<BTreeMap<_,_>>();
     let card_heights=data.schedule.tasks.iter().map(|task|{
         let has_todo=data.todos.iter().any(|item|item.task_id==task.id&&matches!(item.status,TodoStatus::Running|TodoStatus::Pending));
-        let height=card_height(has_todo,statistics.contains_key(&task.id));
+        let height=card_height(has_todo,statistics.contains_key(&task.id),summaries.contains_key(task.id.as_str()));
         (task.id.clone(),height)
     }).collect::<BTreeMap<_,_>>();
     let DependencyLayout{points,routes,width,height,unshown}=dependency_layout(&data.schedule.tasks,&card_heights);
@@ -645,7 +677,9 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                     }}
                     detail
                 }).collect::<Vec<_>>().join("\n");
-                let tip:SharedString=format!("{} · {} · {}\n{}\n{}\n{}\n{}",task.id,approval_visible(data.display_task_title(task)),i18n::compact(task_status_key(task)),approval_visible(&task.prompt),timeline(data,task,work),stats.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").to_owned()),todos).into();
+                let summary=summaries.get(task.id.as_str()).copied();
+                let summary_hover=summary.map(|text|format!("\n{}",approval_visible(text))).unwrap_or_default();
+                let tip:SharedString=format!("{} · {} · {}{}\n{}\n{}\n{}\n{}",task.id,approval_visible(data.display_task_title(task)),i18n::compact(task_status_key(task)),summary_hover,approval_visible(&task.prompt),timeline(data,task,work),stats.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").to_owned()),todos).into();
                 let (done,total)=data.todo_progress(Some(&task.id));
                 let current=data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Running)
                     .or_else(||data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Pending))
@@ -673,6 +707,7 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                         .children(super::super::study_agent_roles_ui::task_role_icon(task,Some(data),bindings).map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
                         .child(div().flex_1().min_w_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(data.display_task_title(task)))))
                     .child(div().h(px(STATUS_H)).flex_shrink_0().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}"))).child(div().text_xs().text_color(rgb(color)).child(i18n::compact(task_status_key(task)))))
+                    .children(summary.map(graph_summary_text))
                     .child(card_timing(data,task,work))
                     .children(current.map(|todo|div().h(px(TODO_H)).line_height(px(TODO_H)).flex_shrink_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(todo)))
                     .children(metrics.map(metric_grid))
@@ -819,7 +854,7 @@ mod tests{
     fn dependency_routes_clear_intermediate_cards_and_distinguish_fan_ports(){
         let tasks=vec![task("a",&[]),task("b",&[]),task("c",&["a","b"]),task("d",&["a","b"]),
             task("e",&["c","a","b"]),task("f",&["d","a","b"]),task("g",&["e","f","a"])];
-        let heights=tasks.iter().enumerate().map(|(i,t)|(t.id.clone(),card_height(i%2==0,i%3==0))).collect::<BTreeMap<_,_>>();
+        let heights=tasks.iter().enumerate().map(|(i,t)|(t.id.clone(),card_height(i%2==0,i%3==0,false))).collect::<BTreeMap<_,_>>();
         let graph=dependency_layout(&tasks,&heights);
         assert_eq!(graph.unshown,0);assert_eq!(graph.routes.len(),tasks.iter().map(|t|t.dependencies.len()).sum::<usize>());
         assert_eq!(graph.routes,dependency_layout(&tasks,&heights).routes);
@@ -829,23 +864,97 @@ mod tests{
     #[test]
     fn simple_dependency_board_retains_cards_and_baseline_dense_board_is_explicitly_partial(){
         let tasks=vec![task("a",&[]),task("b",&["a"])];
-        let heights=tasks.iter().map(|task|(task.id.clone(),card_height(false,false))).collect::<BTreeMap<_,_>>();
+        let heights=tasks.iter().map(|task|(task.id.clone(),card_height(false,false,false))).collect::<BTreeMap<_,_>>();
         let graph=dependency_layout(&tasks,&heights);
         assert_eq!(graph.points,positions(&tasks,&heights));assert_eq!(graph.width,BOARD_CANVAS_MIN_W);
         assert_eq!(graph.routes.len(),1);assert_eq!(graph.unshown,0);assert_routes_clear(&graph,&heights);
         let mut busy=vec![task("root",&[])];
         for i in 0..PORT_COUNT+3{busy.push(task(&format!("child-{i}"),&["root"]));}
-        let heights=busy.iter().map(|t|(t.id.clone(),card_height(false,false))).collect::<BTreeMap<_,_>>();
+        let heights=busy.iter().map(|t|(t.id.clone(),card_height(false,false,false))).collect::<BTreeMap<_,_>>();
         let graph=dependency_layout(&busy,&heights);
         assert_eq!(graph.points.len(),busy.len());assert_eq!(graph.routes.len(),PORT_COUNT);assert_eq!(graph.unshown,3);
         assert_routes_clear(&graph,&heights);
     }
     #[test]
+    fn actual_graph_summary_uses_saved_receipt_and_hides_retry()->Result<()>{
+        use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry};
+        use litshop_research::study_project::StudyProject;
+        use litshop_research::study_scheduler::{read_study_dashboard,StudyStore,TaskSpec};
+        use litshop_research::task_summary::{SummaryScheduler,TaskSummaryProfile};
+        use std::time::{Duration,Instant};
+        let temp=tempfile::tempdir()?;
+        let library=litshop_core::Library::open(temp.path().join("library"))?;
+        let project=StudyProject::create(&temp.path().join("studies"),library.root(),"Summary fixture","Evidence")?;
+        let snapshot=project.snapshot()?;
+        let control=project.root().join("schedule");std::fs::create_dir(&control)?;
+        let mut store=StudyStore::create(&control,"Summary fixture","Evidence")?;
+        let id=store.add_task(TaskSpec{prompt_config:None,title:"Authored task".into(),prompt:"Unrelated prompt is not overview".into(),dependencies:vec![],parent_id:None})?;
+        let revision=store.snapshot()?.tasks[0].revision;
+        let claim=store.claim_ready(1,&BTreeMap::from([(id.clone(),revision)]))?.remove(0);
+        store.mark_running(&id,&claim.run_id)?;
+        store.finish(&id,&claim.run_id,TaskStatus::Failed,"Persisted attempt report")?;
+        let input=store.summary_input(&project,&snapshot,&id)?.unwrap();
+        let before=store.dashboard()?;
+        assert_eq!(graph_task_summary(&before,&before.schedule.tasks[0],&snapshot.id,snapshot.generation),None);
+        // Genuine reviewed summary scheduler candidate and SQLite commit.
+        // A controlled response is supplied directly; no process, provider
+        // credentials, production settings, or model call is used.
+        let profile=AgentProfile::new("Fixture summary".into(),std::env::current_exe()?)?;
+        let chosen=TaskSummaryProfile{profile_id:profile.id.clone(),profile_revision:profile.revision};
+        let mut registry=AgentRegistry::default();registry.profiles.push(profile);
+        let mut scheduler=SummaryScheduler::default();
+        scheduler.configure(Duration::from_secs(180),Some(chosen))?;
+        let now=Instant::now();
+        let work=scheduler.prepare(input.clone(),None,&registry,now,Duration::from_secs(20),|_,_|true)?.unwrap();
+        let overview="真实进展：已检查第一次实验，下一步确认边界条件。";
+        let response=serde_json::to_vec(&serde_json::json!({"title":"Fixture result","overview":overview,"sourceRevision":input.source.source_revision}))?;
+        let candidate=scheduler.finish(work,Ok(response),&input.source,&registry,now,|_,_|true)?.unwrap();
+        store.commit_task_summary(&project,&snapshot,candidate,&||true)?;
+        drop(store);
+        let data=read_study_dashboard(&control)?;
+        let task=&data.schedule.tasks[0];
+        assert_eq!(graph_task_summary(&data,task,&snapshot.id,snapshot.generation),Some(overview));
+        assert_eq!(data.display_task_title(task),"Fixture result");
+        assert_eq!(task.title,"Authored task");
+        assert_eq!(graph_task_summary(&data,task,"foreign-project",snapshot.generation),None);
+        assert_eq!(graph_task_summary(&data,task,&snapshot.id,snapshot.generation+1),None);
+        // Adversarial cached projection checks at the board boundary; these
+        // are private in-memory copies, not mutated durable event records.
+        for case in 0..8{
+            let mut stale=data.clone();
+            let summary=stale.task_summaries.get_mut(&id).unwrap();
+            match case{
+                0=>summary.source.task_id="different-task".into(),
+                1=>summary.source.task_revision+=1,
+                2=>summary.source.attempt_id=Some("different-attempt".into()),
+                3=>summary.source.source_revision=stale.schedule.revision+1,
+                4=>summary.committed_at_ms=0,
+                5=>summary.overview=" ".into(),
+                6=>stale.timelines.get_mut(&id).unwrap().last_run=None,
+                _=>stale.schedule.tasks[0].status=TaskStatus::Pending,
+            }
+            assert_eq!(graph_task_summary(&stale,&stale.schedule.tasks[0],&snapshot.id,snapshot.generation),None);
+        }
+        assert_eq!(card_height(false,false,true)-card_height(false,false,false),SUMMARY_H+CARD_GAP);
+        assert_eq!(card_height(true,true,true)-card_height(true,true,false),SUMMARY_H+CARD_GAP);
+        let mut preview=graph_summary_text(overview);
+        assert_eq!(preview.style().size.height,Some(px(SUMMARY_H).into()));
+        assert_eq!(preview.style().size.width,Some(px(CARD_W-2.*CARD_PAD-2.).into()));
+        let mut store=StudyStore::open(&control)?;
+        store.retry(&id,task.revision,"Explicit reviewed retry")?;
+        drop(store);
+        let current=read_study_dashboard(&control)?;
+        assert_eq!(current.schedule.tasks[0].status,TaskStatus::Pending);
+        assert_eq!(current.display_task_title(&current.schedule.tasks[0]),"Fixture result");
+        assert_eq!(graph_task_summary(&current,&current.schedule.tasks[0],&snapshot.id,snapshot.generation),None);
+        Ok(())
+    }
+    #[test]
     fn layered_graph_geometry_reserves_metrics_and_current_todo_without_overlap(){
         let tasks=vec![task("a",&[]),task("b",&[]),task("c",&["a","b"]),task("d",&["c"])];
-        let heights=BTreeMap::from([("a".into(),card_height(true,true)),("b".into(),card_height(false,false)),("c".into(),card_height(false,true)),("d".into(),card_height(true,false))]);
-        assert_eq!(card_height(false,true)-card_height(false,false),METRIC_GRID_H+CARD_GAP);
-        assert_eq!(card_height(true,true)-card_height(false,true),TODO_H+CARD_GAP);
+        let heights=BTreeMap::from([("a".into(),card_height(true,true,false)),("b".into(),card_height(false,false,false)),("c".into(),card_height(false,true,false)),("d".into(),card_height(true,false,false))]);
+        assert_eq!(card_height(false,true,false)-card_height(false,false,false),METRIC_GRID_H+CARD_GAP);
+        assert_eq!(card_height(true,true,false)-card_height(false,true,false),TODO_H+CARD_GAP);
         assert_eq!(METRIC_GRID_H,4.*2.*METRIC_LINE_H+3.*METRIC_ROW_GAP);
         let p=positions(&tasks,&heights);
         assert_eq!(p["a"].1,p["b"].1);assert!(p["b"].0>=p["a"].0+CARD_W);

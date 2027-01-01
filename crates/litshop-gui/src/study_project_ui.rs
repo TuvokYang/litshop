@@ -959,7 +959,7 @@ impl AgentWindow {
         let work=self.project_ui.graph_work_cache(root,&row.id,row.generation);
         let publish=data.as_ref().filter(|d|self.embedded&&self.project_ui.archive_owner.is_some()&&dashboard::publication_ready(d))
             .map(|d|crate::research_results_ui::PublicationTarget{root:row.root.clone(),id:row.id.clone(),generation:row.generation,schedule_revision:d.schedule.revision});
-        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,bindings,work,&owner,selected,self.conversation_navigation_enabled(),publish,cx))
+        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,row.generation,bindings,work,&owner,selected,self.conversation_navigation_enabled(),publish,cx))
     }
     pub(super) fn publish_board_result(&mut self,target:&crate::research_results_ui::PublicationTarget,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.embedded&&self.conversation_navigation_enabled()&&self.current_group_board().is_some_and(|p|p.root==target.root&&p.snapshot.id==target.id&&p.snapshot.generation==target.generation),i18n::text("study.stale"));
