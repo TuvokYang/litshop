@@ -69,7 +69,41 @@ fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,epoch:&str,re
 // Toolbar controls have a transparent resting state; the composer shell is the only border.
 
 const COMPOSER_CONTROL_SIZE:f32=34.;
+const COMPOSER_FRAME_RADIUS:f32=17.;
+const COMPOSER_INPUT_RADIUS:f32=14.;
+const COMPOSER_AUTHORITY_HEIGHT:f32=28.;
 pub(super) fn composer_palette(cx:&App)->ComposerPalette{ComposerPalette::for_dark(cx.theme().mode.is_dark())}
+/// One native implementation of the confirmed WebView input hierarchy:
+/// outer authority surface, inner editable input/action row, and metadata
+/// toolbar. Keep the existing native hit target and measured policy inset.
+pub(super) fn canonical_composer_frame(cx:&App)->Div{
+    let p=composer_palette(cx);
+    div().w_full().min_w_0().rounded(px(COMPOSER_FRAME_RADIUS)).border_1().border_color(rgb(p.border)).bg(rgb(p.frame))
+        .p(px(research_column::FRAME_PADDING)).flex().flex_col().gap_1()
+}
+pub(super) fn canonical_composer_surface(cx:&App)->Div{
+    let p=composer_palette(cx);
+    div().w_full().min_w_0().rounded(px(COMPOSER_INPUT_RADIUS)).border_t_1().border_color(rgb(p.border)).bg(rgb(p.input))
+        .px(px(10.)).pt(px(7.)).pb(px(1.)).flex().flex_col().gap_1()
+}
+pub(super) fn canonical_composer_authority()->Div{
+    div().w_full().min_w_0().h(px(COMPOSER_AUTHORITY_HEIGHT)).flex_shrink_0().flex().items_center().gap_1()
+}
+pub(super) fn canonical_composer_action_row()->Div{
+    div().w_full().min_w_0().h(px(COMPOSER_CONTROL_SIZE)).flex_shrink_0().flex().items_center().gap_1()
+}
+pub(super) fn canonical_composer_toolbar()->Div{
+    div().w_full().min_w_0().h(px(COMPOSER_CONTROL_SIZE)).flex_shrink_0().flex().items_center().gap_1()
+}
+/// No actual research owner policy projection in this surface. The neutral
+/// shield is display-only: it must not use the ordinary Agent's draft grant.
+pub(super) fn study_composer_unknown_authority(cx:&App)->impl IntoElement+use<>{
+    let p=composer_palette(cx);
+    div().id("study-composer-authority-unknown").h(px(COMPOSER_AUTHORITY_HEIGHT)).flex().items_center().gap_1().px_2()
+        .text_xs().text_color(rgb(p.muted)).child(ds::icon("shield",p.muted,14.))
+        .child(format!("{} —",i18n::compact("agent.permission.label")))
+}
+
 fn flat_variant(cx:&App)->gpui_component::button::ButtonCustomVariant{
     let palette=composer_palette(cx);
     gpui_component::button::ButtonCustomVariant::new(cx)
@@ -77,7 +111,7 @@ fn flat_variant(cx:&App)->gpui_component::button::ButtonCustomVariant{
         .foreground(rgb(palette.ink).into()).hover(rgb(palette.hover).into())
         .active(rgb(palette.active).into()).shadow(false)
 }
-fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:impl Into<SharedString>,enabled:bool,compact:bool,cx:&App)->Button{
+pub(super) fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:impl Into<SharedString>,enabled:bool,compact:bool,cx:&App)->Button{
     let palette=composer_palette(cx);
     let button=Button::new(id).small().custom(flat_variant(cx)).rounded(px(6.))
         .h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).px_2()
@@ -148,6 +182,45 @@ fn readonly_current(id:&'static str,icon:&'static str,tip:String,value:&str,comp
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .children(compact.then(||ds::icon(icon,palette.muted,15.)))
         .children((!compact).then(||preview(value,16)))
+}
+fn neutral_value(id:&'static str,icon:&'static str,key:&str,value:&str,compact:bool,cx:&App)->gpui::Stateful<Div>{
+    readonly_current(id,icon,format!("{}: {}",i18n::text(key),i18n::text("agent.live.unreported")),value,compact,composer_palette(cx))
+}
+pub(super) fn composer_unknown_model(compact:bool,cx:&App)->gpui::Stateful<Div>{
+    neutral_value("composer-model-unknown","document","agent.settings.model",&format!("{} —",i18n::compact("agent.settings.model")),compact,cx)
+}
+pub(super) fn composer_unknown_effort(compact:bool,cx:&App)->gpui::Stateful<Div>{
+    neutral_value("composer-effort-unknown","research","agent.live.thought",&format!("{} —",i18n::compact("agent.live.thought")),compact,cx)
+}
+pub(super) fn composer_unknown_account(compact:bool,cx:&App)->Div{
+    div().flex().items_center().gap_1().flex_shrink_0()
+        .child(neutral_value("composer-quota-unknown","clock","agent.live.quota","—%",compact,cx))
+        .child(neutral_value("composer-balance-unknown","document","agent.live.balance","—",compact,cx))
+}
+pub(super) fn composer_unknown_tps(cx:&App)->Div{
+    div().min_w_0().h(px(COMPOSER_CONTROL_SIZE)).flex().items_center().px_1()
+        .text_xs().text_color(rgb(composer_palette(cx).muted)).child("TPS —")
+}
+/// Research actors do not share the ordinary SessionManager. Until their
+/// exact current projection reports capabilities, these controls are only
+/// neutral placeholders; no attachment/voice action is invented.
+pub(super) fn study_composer_unknown_agent(compact:bool,cx:&App)->gpui::Stateful<Div>{
+    neutral_value("study-composer-agent-unknown","agent","agent.choose","Agent —",compact,cx)
+}
+pub(super) fn study_composer_source_slots(cx:&App)->Div{
+    div().flex().items_center().gap_1().flex_shrink_0()
+        .child(composer_action_themed("study-composer-context-unavailable","at-sign",i18n::action("agent.add-source"),false,true,cx))
+        .child(composer_action_themed("study-composer-attachment-unavailable","add",i18n::action("agent.attachment.add"),false,true,cx))
+}
+pub(super) fn study_composer_voice_slot(cx:&App)->gpui::Stateful<Div>{
+    composer_action_themed("study-composer-voice-unavailable","mic",i18n::action("agent.voice.start"),false,true,cx)
+}
+pub(super) fn study_composer_toolbar(agent:impl IntoElement,scope:&'static str,compact:bool,cx:&App)->Div{
+    canonical_composer_toolbar()
+        .child(div().flex_1().min_w_0().flex().items_center().gap_1().overflow_x_scroll()
+            .child(agent).child(composer_unknown_model(compact,cx)).child(composer_unknown_effort(compact,cx)))
+        .child(composer_unknown_tps(cx)).child(composer_unknown_account(compact,cx))
+        .child(study_composer_unknown_context(scope,cx))
 }
 /// Narrow uses only icons; wide uses only compact localized text. The
 /// sidebar and shell dimensions are subtracted before the composer width cap.
@@ -323,14 +396,17 @@ impl UsageDisplay{
     fn tooltip(&self)->String{
         format!("{}: {}",i18n::text("agent.live.context"),self.context_summary().unwrap_or_else(||"— / —".into()))
     }
-    fn render(&self,status:Option<&SessionStatus>,local:&str,cx:&mut Context<AgentWindow>)->impl IntoElement{
+    fn render(&self,status:Option<&SessionStatus>,local:&str,cx:&mut Context<AgentWindow>)->impl IntoElement+use<>{
+        let warning=status.is_some_and(|s|s.cache_reuse_warning_revision.is_some());
+        let session=status.map(|s|format!("{}-{}-{}",s.local_id,s.session_epoch,s.config_revision)).unwrap_or_else(||format!("draft-{local}"));
+        self.render_scoped("live-acp-usage",session,warning,cx)
+    }
+    fn render_scoped(&self,trigger_id:&'static str,session:String,warning:bool,cx:&App)->impl IntoElement+use<>{
         let ratio=context_ratio(self.context_used,self.context_size);
         let detail=self.clone();let palette=composer_palette(cx);
-        let warning=status.is_some_and(|s|s.cache_reuse_warning_revision.is_some());
         let mut tip=self.tooltip();
         if warning{tip.push('\n');tip.push_str(i18n::text("agent.live.cache-reuse-warning-label"));}
-        let session=status.map(|s|format!("{}-{}-{}",s.local_id,s.session_epoch,s.config_revision)).unwrap_or_else(||format!("draft-{local}"));
-        let trigger=Button::new("live-acp-usage").small().custom(flat_variant(cx)).rounded(px(COMPOSER_CONTROL_SIZE/2.))
+        let trigger=Button::new(trigger_id).small().custom(flat_variant(cx)).rounded(px(COMPOSER_CONTROL_SIZE/2.))
             .size(px(COMPOSER_CONTROL_SIZE)).px_0().tooltip(tip).child(context_ring_badged(ratio,22.,warning,palette));
         // Context usage only. Configuration belongs to the existing model
         // or Agent configuration selection, never this read-only ring.
@@ -339,6 +415,11 @@ impl UsageDisplay{
             .content(move|_,_,_|context_detail(&detail,palette,warning))
     }
 
+}
+/// This is an explicitly unreported future/current research context, not
+/// AgentWindow's ordinary SessionManager. All four category rows stay —.
+pub(super) fn study_composer_unknown_context(scope:&'static str,cx:&App)->impl IntoElement+use<>{
+    UsageDisplay::default().render_scoped("study-composer-context-ring",format!("study-{scope}"),false,cx)
 }
 /// A neutral full circle when capacity is unknown. A reported zero is an
 /// empty track; a reported usage above capacity is visually full but its
@@ -641,16 +722,27 @@ impl AgentWindow{
         primary.sort_by_key(|(kind,_,o)|(*kind,o.category.is_none()));
         primary.dedup_by_key(|(kind,_,_)|*kind);
         let has_model=primary.iter().any(|(kind,_,_)|*kind==0);
+        let has_effort=primary.iter().any(|(kind,_,_)|*kind==1);
         let weak=cx.weak_entity();
         div().flex().min_w_0().items_center().gap_1()
             .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent",model_hover(Some(status),v),v,compact,composer_palette(cx)))).flatten())
+            .children((!has_model&&negotiated.current_model.is_none()).then(||composer_unknown_model(compact,cx)))
             .children(primary.into_iter().map(|(kind,i,o)|direct_control(o,i,kind,status,enabled,compact,weak.clone(),cx)))
+            .children((!has_effort).then(||composer_unknown_effort(compact,cx)))
     }
 
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn canonical_composer_native_measure_and_neutral_context(){
+        assert_eq!((super::super::CHAT_COLUMN_WIDTH,super::super::COMPOSER_MIN_ROWS,super::super::COMPOSER_MAX_ROWS),(780.,3,6));
+        assert_eq!((COMPOSER_FRAME_RADIUS,COMPOSER_INPUT_RADIUS,COMPOSER_AUTHORITY_HEIGHT),(17.,14.,28.));
+        assert!(COMPOSER_CONTROL_SIZE>=32.);
+        let unknown=UsageDisplay::default();assert_eq!(unknown.context_summary(),None);
+        assert!(displayed_context_breakdown(&unknown).iter().all(|(_,v)|v.is_none()));
+    }
     #[test]
     fn capacity_only_peer_uses_existing_model_config_not_extra_primary_selector(){
         assert_eq!(composer_primary_kind(Some("context_window"),"contextWindow"),None);

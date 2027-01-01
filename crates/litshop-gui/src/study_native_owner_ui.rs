@@ -665,28 +665,58 @@ impl AgentWindow{
         let capability_scope=selection.clone();
         let capability_epoch=NativeControlStamp::current(state,main).map(|s|s.epoch);
         let capability_id=ui.main_id().map(str::to_owned);
-        Some(div().w_full().flex_none().flex().justify_center().pb_3().child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).flex().flex_col().p_3()
-            .child(Input::new(&input).appearance(false).disabled(!send&&!command_available).w_full())
-            .children(command_available.then(||muted(i18n::text("study.replacement.command-hint"))))
-            .child(div().h(px(34.)).flex().items_center().gap_1()
-                .child(self.composer_capabilities_button(if main{"native-main-capabilities"}else{"native-manual-capabilities"},move|this|{
-                    let s=&this.scheduler_ui;capability_scope.check(s).ok()?;
-                    let epoch=capability_epoch.as_deref()?;
-                    let current=NativeControlStamp::current(s,main)?;
-                    if current.epoch!=epoch||!matches!(current.phase,SessionPhase::Ready|SessionPhase::Running){return None}
-                    if !main{return Some(vec![])} // historical manual dialogue is tool-free
-                    s.runner.as_ref()?.composer_main_capabilities(&capability_scope.project,capability_scope.generation,capability_id.as_deref()?,epoch)
-                },cx))
-                .children(can_connect.then(||button(if main{"native-main-connect"}else{"native-manual-connect"},i18n::action("study.native.connect")).on_click(cx.listener(move|this,_,w,cx|{let r=this.open_native_launch(&selection,w,cx);this.report(r,cx);}))))
-                .children(transition.filter(|p|matches!(p,SessionPhase::Opening|SessionPhase::Closing)).map(|p|muted(i18n::text(if p==SessionPhase::Opening{"study.native.connecting"}else{"study.native.closing"}))))
-                .children(other_manual.then(||muted(i18n::text("study.native.other-manual-active"))))
-                .children(reclaim_stamp.filter(|_|!main&&send&&ui.main.as_ref().is_some_and(NativeMainView::can_send)).map(|stamp|button("native-manual-reclaim",i18n::action("study.native.reclaim")).on_click(cx.listener(move|this,_,_,cx|{let r=this.native_manual_reclaim(&stamp);this.report(r,cx);}))))
-                .child(div().flex_1())
-                .children(close_stamp.filter(|_|close).map(|stamp|ds::chat_action(if main{"native-main-close"}else{"native-manual-close"},"close",i18n::action("study.agent.close"),true).on_click(cx.listener(move|this,_,_,cx|{let r=this.native_owner_close(&stamp);this.report(r,cx);}))))
-                .children(command_available.then(||session_controls::composer_action("native-manual-replacement","send",i18n::action("study.replacement.review"),command,true)
-                    .on_click(cx.listener(move|this,_,w,cx|{if command{let result=this.open_replacement_dialog(&command_scope,w,cx);this.report(result,cx);}}))))
-                .children(action_stamp.map(|stamp|session_controls::composer_action(if main{"native-main-send"}else{"native-manual-send"},if cancel{"stop"}else{"send"},i18n::action(if cancel{"study.task.stop"}else{"agent.send"}),cancel||send&&typed,true)
-                    .on_click(cx.listener(move|this,_,w,cx|{if cancel||send&&typed{let r=this.native_owner_submit(&stamp,intent,w,cx);this.report(r,cx);}})))))))
+        let compact=self.study_column.width()<600.;
+        let weak=cx.weak_entity();let menu_selection=selection.clone();
+        // Connect and disconnect are the original exact owner handlers,
+        // now in the existing Agent position rather than separate inline
+        // buttons. Pending/unauthorized selections do not get a new grant.
+        let agent=session_controls::flat_dropdown(if main{"native-main-agent"}else{"native-manual-agent"},"agent",
+            if present{"Agent"}else{"Agent —"},i18n::text("agent.choose"),can_connect||close,compact,cx)
+            .dropdown_menu_with_anchor(gpui::Corner::BottomLeft,move|menu,_,_|{
+                let mut menu=menu;
+                if can_connect{
+                    let weak=weak.clone();let selection=menu_selection.clone();
+                    menu=menu.item(PopupMenuItem::new(i18n::text("study.native.connect")).on_click(move|_,window,cx|{
+                        let _=weak.update(cx,|this,cx|{let r=this.open_native_launch(&selection,window,cx);this.report(r,cx);});
+                    }));
+                }
+                if let Some(stamp)=close_stamp.as_ref().filter(|_|close){
+                    let weak=weak.clone();let stamp=stamp.clone();
+                    menu=menu.item(PopupMenuItem::new(i18n::text("agent.disconnect")).on_click(move|_,_,cx|{
+                        let _=weak.update(cx,|this,cx|{let r=this.native_owner_close(&stamp);this.report(r,cx);});
+                    }));
+                }
+                menu
+            });
+        let missing_action=action_stamp.is_none()&&!command_available;
+        let actions=session_controls::canonical_composer_action_row()
+            .child(session_controls::study_composer_source_slots(cx))
+            .child(self.composer_capabilities_button(if main{"native-main-capabilities"}else{"native-manual-capabilities"},move|this|{
+                let s=&this.scheduler_ui;capability_scope.check(s).ok()?;
+                let epoch=capability_epoch.as_deref()?;
+                let current=NativeControlStamp::current(s,main)?;
+                if current.epoch!=epoch||!matches!(current.phase,SessionPhase::Ready|SessionPhase::Running){return None}
+                if !main{return Some(vec![])} // historical manual dialogue is tool-free
+                s.runner.as_ref()?.composer_main_capabilities(&capability_scope.project,capability_scope.generation,capability_id.as_deref()?,epoch)
+            },cx))
+            .children(transition.filter(|p|matches!(p,SessionPhase::Opening|SessionPhase::Closing)).map(|p|muted(i18n::text(if p==SessionPhase::Opening{"study.native.connecting"}else{"study.native.closing"}))))
+            .children(other_manual.then(||muted(i18n::text("study.native.other-manual-active"))))
+            .children(reclaim_stamp.filter(|_|!main&&send&&ui.main.as_ref().is_some_and(NativeMainView::can_send)).map(|stamp|button("native-manual-reclaim",i18n::action("study.native.reclaim")).on_click(cx.listener(move|this,_,_,cx|{let r=this.native_manual_reclaim(&stamp);this.report(r,cx);}))))
+            .child(div().flex_1().min_w_0())
+            .child(session_controls::study_composer_voice_slot(cx))
+            .children(command_available.then(||session_controls::composer_action_themed("native-manual-replacement","send",i18n::action("study.replacement.review"),command,true,cx)
+                .on_click(cx.listener(move|this,_,w,cx|{if command{let result=this.open_replacement_dialog(&command_scope,w,cx);this.report(result,cx);}}))))
+            .children(action_stamp.map(|stamp|session_controls::composer_action_themed(if main{"native-main-send"}else{"native-manual-send"},if cancel{"stop"}else{"send"},i18n::action(if cancel{"study.task.stop"}else{"agent.send"}),cancel||send&&typed,true,cx)
+                .on_click(cx.listener(move|this,_,w,cx|{if cancel||send&&typed{let r=this.native_owner_submit(&stamp,intent,w,cx);this.report(r,cx);}}))))
+            .children(missing_action.then(||session_controls::composer_action_themed("native-owner-send-unavailable","send",i18n::action("agent.send"),false,true,cx)));
+        let frame=session_controls::canonical_composer_frame(cx).max_w(px(CHAT_COLUMN_WIDTH))
+            .child(session_controls::canonical_composer_authority().child(session_controls::study_composer_unknown_authority(cx)))
+            .child(session_controls::canonical_composer_surface(cx)
+                .child(Input::new(&input).appearance(false).disabled(!send&&!command_available).w_full())
+                .children(command_available.then(||muted(i18n::text("study.replacement.command-hint"))))
+                .child(actions))
+            .child(session_controls::study_composer_toolbar(agent,if main{"main"}else{"manual"},compact,cx));
+        Some(div().w_full().min_w_0().flex_none().flex().justify_center().px_3().pb_3().child(frame))
     }
     fn native_main_history_page(&mut self,selection:&NativeSelectionStamp,scope:Option<(String,u64,String)>,revision:Option<u64>,page:Option<HistoryCursor>,direction:HistoryMove)->Result<()>{
         let s=&mut self.scheduler_ui;selection.check(s)?;

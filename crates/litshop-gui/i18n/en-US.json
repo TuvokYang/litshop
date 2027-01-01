@@ -7308,6 +7308,7 @@
     "compact": "Cost",
     "full": "Cost reported by Agent"
   },
+  "agent.live.balance": {"compact":"Balance","full":"Balance"},
   "agent.live.quota": {
     "compact": "Quota",
     "full": "Quota reported by Agent"

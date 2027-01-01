@@ -7308,6 +7308,7 @@
     "compact": "花费",
     "full": "Agent 报告的费用"
   },
+  "agent.live.balance": {"compact":"余额","full":"余额"},
   "agent.live.quota": {
     "compact": "额度",
     "full": "额度（Agent 报告）"
