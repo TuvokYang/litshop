@@ -80,14 +80,29 @@ impl SessionLoop {
 
     #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_ready(&self)->Option<LoopTerminal>{
-        if self.fixture_lifetime.as_ref().is_none_or(|lifetime|!lifetime.live())||self.awaiting_worker||self.provider.is_some()||self.review.is_some()||self.disclosure.is_some()
-            ||!self.authorized(){return None}
+        if !self.authorized(){return None}
+        self.fixture_ready_shape()
+    }
+    /// Structural lock-local snapshot only: the controlled host observer
+    /// checks the same cloned session authority outside the State mutex.
+    /// The existing actual send gate still checks its own authority.
+    #[cfg(any(test,feature="interactive-test-lane"))]
+    pub(super) fn fixture_ready_shape(&self)->Option<LoopTerminal>{
+        if self.fixture_lifetime.as_ref().is_none_or(|lifetime|!lifetime.live())||self.awaiting_worker||self.provider.is_some()||self.review.is_some()||self.disclosure.is_some(){return None}
         self.machine.as_ref()?.terminal().filter(|t|t.reason==crate::agent_loop::TerminalReason::AwaitingOwnerInput
             &&t.provider_end_turn_verified&&t.lifecycle_report.is_none()).cloned()
     }
     #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn reserve_fixture(&mut self,request:String,logical:String)->Result<()>{
         ensure!(self.fixture_ready().is_some()&&self.fixture_reservation.is_none()&&self.fixture_dispatch.is_none(),"Fixture Ready window already reserved or unavailable");
+        self.fixture_reservation=Some((request,logical));Ok(())
+    }
+    /// Called only by the cross-crate controlled host after validating its
+    /// exact captured session authority without the State lock. This reserves
+    /// a window, never dispatches or changes the existing actual send gates.
+    #[cfg(feature="interactive-test-lane")]
+    pub(super) fn reserve_fixture_shape(&mut self,request:String,logical:String)->Result<()>{
+        ensure!(self.fixture_ready_shape().is_some()&&self.fixture_reservation_available(),"Fixture Ready window already reserved or unavailable");
         self.fixture_reservation=Some((request,logical));Ok(())
     }
     #[cfg(any(test,feature="interactive-test-lane"))]

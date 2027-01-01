@@ -15,11 +15,15 @@ pub(super) struct FixtureReady{
 }
 impl FixtureReady{
     fn observe(s:&State)->Option<Self>{
+        if !s.logical.authorized(){return None}
+        Self::observe_shape(s)
+    }
+    fn observe_shape(s:&State)->Option<Self>{
         if !s.logical.fixture_interactive()||!s.logical.config_current(s.status.config_revision)||!s.runtime_idle()||s.cancel_requested||s.queue.is_some()
             ||s.compacted_pending||s.fallback_prompt.is_some()||s.status.transcript_persist_failed
             ||s.history_truncated||!s.transcript_scope_frozen||s.turn_observer.is_some(){return None}
         #[cfg(target_os="linux")] if s.verification_job.is_some(){return None}
-        let previous=s.logical.fixture_ready()?;
+        let previous=s.logical.fixture_ready_shape()?;
         let scope=s.transcript_scope.as_ref()?.clone();let task=s.logical.fixture_task_binding()?;
         let completed=s.status.completed_turn?;
         let started=s.status.started_turn_count?;
@@ -34,6 +38,8 @@ impl FixtureReady{
             config_revision:s.status.config_revision,previous,next_turn:s.next_turn,started_count:started,deadline:s.logical.fixture_deadline()?})
     }
     pub(super) fn matches(&self,s:&State)->bool{Self::observe(s).as_ref()==Some(self)}
+    #[cfg(feature="interactive-test-lane")]
+    fn matches_shape(&self,s:&State)->bool{Self::observe_shape(s).as_ref()==Some(self)}
     fn admitted(&self,s:&State,logical:&str)->bool{
         let task:Option<TaskAttemptBinding>=s.logical.fixture_task_binding();
         s.logical.fixture_lifetime().is_some_and(|lifetime|lifetime.deadline()==self.deadline&&lifetime.live())
@@ -92,6 +98,19 @@ fn verified_ready_transcript(local:&str,ready:&FixtureReady)->Result<String>{
     Ok(format!("{:x}",commitment.finalize()))
 }
 #[cfg(feature="interactive-test-lane")]
+fn same_guard(a:&crate::acp::OwnedTurnGuard,b:&Option<crate::acp::OwnedTurnGuard>)->bool{
+    b.as_ref().is_some_and(|b|Arc::ptr_eq(a,b))
+}
+#[cfg(feature="interactive-test-lane")]
+impl ControlledInteractiveReady{
+    fn matches_shape(&self,entry:&Entry,s:&State)->bool{
+        !entry.worker.is_finished()&&entry.worker_liveness.strong_count()>0
+            &&entry.worker_liveness.ptr_eq(&self.worker)
+            &&s.controlled_interactive.as_ref().is_some_and(|c|c.ready_taken&&c.seal==self.seal)
+            &&self.ready.matches_shape(s)&&s.logical.fixture_loop_binding().as_ref()==Some(&self.binding)
+    }
+}
+#[cfg(feature="interactive-test-lane")]
 impl SessionManager{
     /// Test feature, explicit host-only bridge from the sole reviewed CAS.
     /// It uses the real ordinary owned worker startup, sealed setup and
@@ -115,17 +134,21 @@ impl SessionManager{
     pub fn take_controlled_interactive_ready(&self,id:&str)->Result<Option<ControlledInteractiveReady>>{
         let entry=self.entries.get(id).context("Controlled interactive actor missing")?;
         if entry.worker.is_finished()||entry.worker_liveness.strong_count()==0{return Ok(None)}
-        let (ready,binding,seal)={
+        let (ready,binding,seal,authority)={
             let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled interactive actor unavailable"))?;
             let control=s.controlled_interactive.as_ref().context("Not a controlled interactive actor")?;
             if control.ready_taken{return Ok(None)}
-            let Some(ready)=FixtureReady::observe(&s)else{return Ok(None)};
+            let Some(ready)=FixtureReady::observe_shape(&s)else{return Ok(None)};
             let binding=s.logical.fixture_loop_binding().context("Exact live logical task binding missing")?;
-            (ready,binding,control.seal.clone())
+            let authority=s.logical.authority_guard().context("Actual reviewed task authority missing")?;
+            (ready,binding,control.seal.clone(),authority)
         };
+        ensure!(authority(),"Controlled interactive authority unavailable");
         let prefix_sha256=verified_ready_transcript(id,&ready)?;
+        ensure!(authority(),"Controlled interactive authority changed");
         let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled interactive actor unavailable"))?;
-        ensure!(!entry.worker.is_finished()&&entry.worker_liveness.strong_count()>0&&ready.matches(&s)
+        ensure!(!entry.worker.is_finished()&&entry.worker_liveness.strong_count()>0&&ready.matches_shape(&s)
+            &&same_guard(&authority,&s.logical.authority_guard())
             &&s.logical.fixture_loop_binding().as_ref()==Some(&binding),"Controlled interactive Ready changed during archive verification");
         let control=s.controlled_interactive.as_mut().context("Controlled interactive actor changed")?;
         ensure!(!control.ready_taken&&control.seal==seal,"Controlled interactive Ready already consumed or launch changed");
@@ -135,17 +158,23 @@ impl SessionManager{
     /// Historical witness alone grants nothing; parked state must remain
     /// the same exact live recipient and unexpired logical terminal.
     pub fn controlled_interactive_ready_current(&self,id:&str,witness:&ControlledInteractiveReady)->bool{
-        self.entries.get(id).is_some_and(|entry|!entry.worker.is_finished()&&entry.worker_liveness.strong_count()>0
-            &&entry.worker_liveness.ptr_eq(&witness.worker)&&entry.shared.lock().is_ok_and(|s|
-                s.controlled_interactive.as_ref().is_some_and(|c|c.ready_taken&&c.seal==witness.seal)
-                &&witness.ready.matches(&s)&&s.logical.fixture_loop_binding().as_ref()==Some(&witness.binding)))
+        self.entries.get(id).is_some_and(|entry|{
+            let authority=entry.shared.lock().ok().and_then(|s|{
+                if !witness.matches_shape(entry,&s){return None}
+                s.logical.authority_guard()
+            });
+            let Some(authority)=authority else{return false};
+            // No project/profile/lease callback under the State lock.
+            authority()&&entry.shared.lock().is_ok_and(|s|witness.matches_shape(entry,&s)
+                &&same_guard(&authority,&s.logical.authority_guard()))
+        })
     }
     /// Test only, monotonic advancement to the immutable original deadline.
     pub fn expire_controlled_interactive_ready(&self,id:&str,witness:&ControlledInteractiveReady)->Result<()>{
         ensure!(self.controlled_interactive_ready_current(id,witness),"Stale controlled interactive expiry");
         let entry=self.entries.get(id).context("Controlled interactive actor missing")?;
         let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled interactive actor unavailable"))?;
-        ensure!(witness.ready.matches(&s),"Stale controlled interactive expiry");
+        ensure!(witness.matches_shape(entry,&s),"Stale controlled interactive expiry");
         s.logical.fixture_lifetime().context("Controlled interactive lifetime missing")?.advance_to_deadline();
         Ok(())
     }
@@ -215,6 +244,89 @@ struct PreparedFixture{
     id:String,ready:FixtureReady,request:String,logical_id:String,text:String,bound:String,
     environment:Option<EnvironmentDelivery>,generation:crate::acp::CancelHandle,
     lifetime:session_logical::FixtureLifetime,
+}
+/// Cross-crate test lane: exact once-reserved frozen owner message. The
+/// fields remain private; this is not a transport intent or journal permit.
+/// Only the sole reviewed scheduler may consume it with its actual CAS.
+#[cfg(feature="interactive-test-lane")]
+pub struct ControlledPreparedOwnerInput{
+    prepared:PreparedFixture,owner_input_sha256:String,bound_wire_sha256:String,
+    prefix_sha256:String,seal:String,worker:std::sync::Weak<()>,
+}
+#[cfg(feature="interactive-test-lane")]
+impl ControlledPreparedOwnerInput{
+    pub fn request_id(&self)->&str{&self.prepared.request}
+    pub fn logical_id(&self)->&str{&self.prepared.logical_id}
+    pub fn owner_input_sha256(&self)->&str{&self.owner_input_sha256}
+    pub fn bound_wire_sha256(&self)->&str{&self.bound_wire_sha256}
+    pub fn bound_bytes(&self)->usize{self.prepared.bound.len()}
+}
+#[cfg(feature="interactive-test-lane")]
+impl SessionManager{
+    /// Host-generated stable request identity, exact existing held Ready.
+    /// Snapshot lock-local state, then compute disclosure/host environment
+    /// and verify actual persisted transcript outside the actor mutex.
+    /// Reserve only after the exact structural cursor is rechecked.
+    pub fn prepare_controlled_owner_input(&self,id:&str,ready:&ControlledInteractiveReady,request_id:String,input:&str)
+        ->Result<ControlledPreparedOwnerInput>{
+        ensure!(uuid::Uuid::parse_str(&request_id).is_ok_and(|v|v.to_string()==request_id&&v.get_version_num()==4),"Invalid host owner message identity");
+        let entry=self.entries.get(id).context("Unknown controlled actor")?;
+        let (authority,generation,lifetime,guard,env,usage,caps,budget)={
+            let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled actor unavailable"))?;
+            ensure!(ready.matches_shape(entry,&s)&&s.logical.fixture_reservation_available(),"Exact owner input window unavailable");
+            let generation=s.cancel.as_ref().context("Exact writer generation unavailable")?.clone();
+            ensure!(generation.observed_writer_admission()==Some(false),"Writer generation already admitted or unknown");
+            (s.logical.authority_guard().context("Reviewed authority missing")?,generation,
+                s.logical.fixture_lifetime().context("Attempt lifetime missing")?,s.result_guard.clone(),s.environment.clone(),s.status.usage.clone(),
+                s.status.negotiated.as_ref().context("Exact prompt capabilities unavailable")?.prompt_capabilities,s.status.host_context_budget)
+        };
+        ensure!(authority()&&lifetime.live(),"Reviewed owner input authority unavailable");
+        ensure!(verified_ready_transcript(id,&ready.ready)?==ready.prefix_sha256,"Controlled transcript prefix changed");
+        let project=ready.ready.scope.project_id.as_deref().and_then(|x|uuid::Uuid::parse_str(x).ok());
+        let text=guard.project_prompt_for_scope(input,project)?;
+        ensure!(!text.trim().is_empty()&&text.len()<=MAX_PROMPT,"Invalid controlled owner input");
+        let environment=env.as_ref().map(|e|e.prepare(&usage)).transpose()?;
+        let data=environment.as_ref().filter(|d|!d.data.is_empty()).map(|d|d.data.as_str());
+        let bound=prompt_content::scoped_binding(&text,&[],caps,data)?;
+        guard.check_bytes(bound.as_bytes())?;
+        budget.admit(usage.context.as_ref().map(|u|(u.used,u.size)),bound.len())?;
+        ensure!(authority()&&lifetime.live(),"Reviewed owner input authority changed");
+        let logical_id=uuid::Uuid::new_v4().to_string();
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled actor unavailable"))?;
+        ensure!(ready.matches_shape(entry,&s)&&same_guard(&authority,&s.logical.authority_guard())
+            &&s.status.host_context_budget==budget&&s.status.negotiated.as_ref().is_some_and(|c|c.prompt_capabilities==caps)
+            &&match (&env,&s.environment){(Some(a),Some(b))=>Arc::ptr_eq(a,b),(None,None)=>true,_=>false}
+            &&s.cancel.as_ref().is_some_and(|c|c.same_prompt_generation(&generation))
+            &&generation.observed_writer_admission()==Some(false),"Exact owner input state changed after preparation");
+        s.status.host_context_budget.admit(s.status.usage.context.as_ref().map(|u|(u.used,u.size)),bound.len())?;
+        s.logical.reserve_fixture_shape(request_id.clone(),logical_id.clone())?;
+        Ok(ControlledPreparedOwnerInput{owner_input_sha256:sha(text.as_bytes()),bound_wire_sha256:sha(bound.as_bytes()),
+            prefix_sha256:ready.prefix_sha256.clone(),seal:ready.seal.clone(),worker:ready.worker.clone(),
+            prepared:PreparedFixture{id:id.into(),ready:ready.ready.clone(),request:request_id,logical_id,text,bound,environment,generation,lifetime}})
+    }
+    /// Pre-CAS check: current same reserved actor, archive bytes and live
+    /// disclosed wire. No callback/disk read under State lock; no replay.
+    pub fn controlled_owner_input_current(&self,id:&str,ready:&ControlledInteractiveReady,input:&ControlledPreparedOwnerInput)->bool{
+        let p=&input.prepared;
+        if p.id!=id||p.ready!=ready.ready||input.seal!=ready.seal||input.prefix_sha256!=ready.prefix_sha256
+            ||!input.worker.ptr_eq(&ready.worker)||sha(p.text.as_bytes())!=input.owner_input_sha256
+            ||sha(p.bound.as_bytes())!=input.bound_wire_sha256{return false}
+        let Some(entry)=self.entries.get(id)else{return false};
+        let exact=|s:&State|ready.matches_shape(entry,s)&&s.logical.fixture_reserved(&p.request,&p.logical_id)
+            &&s.cancel.as_ref().is_some_and(|c|c.same_prompt_generation(&p.generation))
+            &&p.generation.observed_writer_admission()==Some(false)
+            &&s.status.host_context_budget.admit(s.status.usage.context.as_ref().map(|u|(u.used,u.size)),p.bound.len()).is_ok();
+        let Some((authority,guard))=entry.shared.lock().ok().and_then(|s|{
+            if !exact(&s){return None}
+            Some((s.logical.authority_guard()?,s.result_guard.clone()))
+        })else{return false};
+        let project=p.ready.scope.project_id.as_deref().and_then(|x|uuid::Uuid::parse_str(x).ok());
+        authority()&&p.lifetime.live()
+            &&verified_ready_transcript(id,&p.ready).is_ok_and(|sha|sha==input.prefix_sha256)
+            &&guard.project_prompt_for_scope(&p.text,project).is_ok_and(|visible|visible==p.text)
+            &&guard.check_bytes(p.bound.as_bytes()).is_ok()&&authority()
+            &&entry.shared.lock().is_ok_and(|s|exact(&s)&&same_guard(&authority,&s.logical.authority_guard()))
+    }
 }
 /// Move-only fixture intent. The digest is observed before actual queue
 /// admission, but there is no claim of crash-safe scheduler persistence.
