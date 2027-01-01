@@ -16,6 +16,7 @@ import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './con
 import {BrowserNotificationInbox,NativeNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NativeNotificationPort,type NotificationFocus} from './browser-notifications.js';
 import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
 import {WorkbenchMenuDispatcher,connectNativeWorkbenchMenu,type NativeWorkbenchMenuTransport} from './workbench-menu.js';
+import {connectNativeReader,type NativeReaderTransport} from './native-reader-transport.js';
 type Mode='library'|'research';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
@@ -31,6 +32,8 @@ export class BrowserWorkbench{
  private inspectorVisible=true;
  private readonly menuDispatcher:WorkbenchMenuDispatcher;
  private readonly nativeMenu?:NativeWorkbenchMenuTransport;
+ private readonly nativeReader?:NativeReaderTransport;
+ private readerRefreshEpoch?:number;
  private nav=el('nav','browser-nav');
  private sidebar=el('aside','browser-sidebar');
  private tree=el('div','browser-tree');
@@ -81,6 +84,7 @@ export class BrowserWorkbench{
   this.nativeMenu=host==='native-read'?connectNativeWorkbenchMenu(window,document,()=>{
    if(!this.disposed&&this.openMenu!==undefined)this.renderMenu();
   }):undefined;
+  this.nativeReader=host==='native-read'?connectNativeReader(window,document,edge=>this.nativeReaderEdge(edge)):undefined;
   this.menuDispatcher=new WorkbenchMenuDispatcher({
    'show-library':()=>{void this.switchMode('library')},'show-research':()=>{void this.switchMode('research')},
    'toggle-inspector':()=>{this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)},
@@ -270,7 +274,7 @@ export class BrowserWorkbench{
   * The host independently revokes the corresponding read/IPC scope. */
  dispose(){
   if(this.disposed)return;
-  this.disposed=true;this.nativeMenu?.dispose();this.nativeNotifications?.dispose();this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
+  this.disposed=true;this.nativeMenu?.dispose();this.nativeReader?.dispose();this.readerRefreshEpoch=undefined;this.nativeNotifications?.dispose();this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
   this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.researchView?.applyHostMessage({version:1,type:'research.clear'});
   this.libraryView?.applyHostMessage({version:1,type:'library.clear'});
@@ -311,8 +315,11 @@ export class BrowserWorkbench{
  }
  private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>){
   if(this.disposed)return;
+  // Every new read/view operation can retire the physical selected-row
+  // receipt. Remove its choices before starting a different scope.
+  this.nativeReader?.invalidateSelection();this.clearNativeReaderProjection();
   this.active?.abort();const c=new AbortController(),source=this.mode??'workbench';this.active=c;this.busy=true;this.resetError();
-  try{await operation(c.signal,c)}catch(error){if(this.current(c)){const category=previewErrorCategory(error);console.warn('[litshop-preview]',category);this.showError(category,source)}}finally{if(this.current(c))this.busy=false}
+  try{await operation(c.signal,c)}catch(error){if(this.current(c)){const category=previewErrorCategory(error);console.warn('[litshop-preview]',category);this.showError(category,source)}}finally{if(this.current(c)){this.busy=false;this.refreshNativeReader()}}
  }
  async switchMode(mode:Mode,restore?:PreviewSelection){
   if(this.disposed)return;
@@ -348,12 +355,43 @@ export class BrowserWorkbench{
    }
   });
  }
- private publishLibrary(detail?:LibrarySnapshot['detail'],locale:LibrarySnapshot['locale']=this.locale){
+ private publishLibrary(detail?:LibrarySnapshot['detail'],locale:LibrarySnapshot['locale']=this.locale,nativeReader?:LibrarySnapshot['nativeReader']){
   if(!this.libraryPage||!this.libraryView)return;
   if(this.locale!==locale){this.locale=locale;document.documentElement.lang=locale;this.renderNav();this.renderMenu()}
   if(this.resultRoot&&detail&&!detail.researchResult)throw Error('Selected result no longer sealed');
-  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:this.resultRoot&&!!this.libraryResults?.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{})};
+  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:this.resultRoot&&!!this.libraryResults?.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{}),...(nativeReader?{nativeReader}:{})};
   if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;this.rememberSelection();this.renderLibraryNavigation();
+ }
+ private clearNativeReaderProjection(){
+  const state=this.librarySnapshot;
+  if(state?.nativeReader&&this.mode==='library')this.publishLibrary(state.detail,state.locale);
+ }
+ private nativeReaderEdge(edge:'ready'|'clear'){
+  if(this.disposed)return;
+  this.clearNativeReaderProjection();
+  this.readerRefreshEpoch=edge==='ready'?this.nativeReader?.epoch():undefined;
+  this.refreshNativeReader();
+ }
+ private refreshNativeReader(){
+  const epoch=this.readerRefreshEpoch;
+  if(epoch===undefined||epoch!==this.nativeReader?.epoch()||this.busy||this.disposed)return;
+  this.readerRefreshEpoch=undefined;
+  // On actual resume the native read scope may have retired while the
+  // canonical DOM was hidden. Reissue a read-only root page and reselect
+  // only the same exact row if it still exists. Never use an old cursor,
+  // select a replacement item/revision, or automatically open an attachment.
+  const state=this.librarySnapshot;
+  if(this.mode!=='library'||!state?.selectedItemId||!state.detail)return;
+  const selected=state.items.find(row=>row.id===state.selectedItemId&&row.revision===state.detail?.summary.revision&&row.title===state.detail?.summary.title);
+  if(!selected)return;
+  void this.work(async(signal,c)=>{
+   const page=this.resultRoot?await this.backend.sealedResults(undefined,signal):await this.backend.library(signal);
+   if(!this.current(c)||epoch!==this.nativeReader?.epoch())return;
+   if(this.resultRoot)this.libraryResults=page as SealedResultLibraryPage;
+   this.libraryPage=page;this.publishLibrary();
+   const row=page.items.find(item=>item.id===selected.id&&item.revision===selected.revision&&item.title===selected.title);
+   if(row)await this.fetchLibraryItem(row,signal,c);
+  });
  }
  private renderLibraryNavigation(){
   this.tree.replaceChildren();const all=button(this.locale==='en-US'?'My Library':'我的文献',()=>void this.switchMode('library'),'browser-all-library');all.classList.toggle('selected',!this.resultRoot);this.tree.append(all);
@@ -376,13 +414,25 @@ export class BrowserWorkbench{
   const item=(restoreId&&page.items.find(i=>i.id===restoreId))||page.items[0];if(item)await this.fetchLibraryItem(item,signal,c);
  }
  private async fetchLibraryItem(item:LibraryItemSummary,signal:AbortSignal,c:AbortController){
+  const epoch=this.nativeReader?.epoch();
   const message=await this.backend.selectItem(item,signal,this.resultRoot);if(!this.current(c))return;
   if(message.type!=='library.snapshot'||!message.snapshot.detail)throw new Error('Missing item');
-  this.publishLibrary(message.snapshot.detail,message.snapshot.locale);
+  // selectItem already validated the closed detail-only reply and exact
+  // selected row. Bind only the current physical ready epoch, and let
+  // publishLibrary validate the outer list/detail coordinates again.
+  const reader=this.nativeReader?.present(epoch,message.snapshot.nativeReader);
+  if(epoch!==undefined&&epoch===this.nativeReader?.epoch()&&this.readerRefreshEpoch===epoch)this.readerRefreshEpoch=undefined;
+  this.publishLibrary(message.snapshot.detail,message.snapshot.locale,reader);
  }
  private onLibraryIntent(intent:LibraryIntent){
   const state=this.librarySnapshot;if(this.mode!=='library'||!state)return;
   const command=matchLibraryIntent(state,intent);
+  if(command?.kind==='open_native_document'){
+   // Only the actual visible shared LibraryView trusted click can issue
+   // this exact matched, one-use command. Consume the choices before post.
+   if(!this.busy)this.nativeReader?.dispatch(command,()=>this.clearNativeReaderProjection());
+   return;
+  }
   if(command?.kind==='load_more'){const token=this.resultRoot&&this.libraryResults?.nextToken;if(token)void this.work((signal,c)=>this.loadResultPage(token,signal,c));return;}
   if(command?.kind!=='select_item')return;
   const item=state.items.find(x=>x.id===command.itemId&&x.revision===command.expectedRevision);if(item)void this.work((signal,c)=>this.fetchLibraryItem(item,signal,c));

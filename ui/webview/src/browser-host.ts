@@ -130,7 +130,7 @@ export class BrowserReadHost {
  async selectItem(item:LibraryItemSummary,signal?:AbortSignal,requireSealed=false):Promise<LibraryHostMessage>{
   demand(uuid(item.id)&&isItemRevision(item.revision));
   const decoded=decodeLibraryHostMessage(await this.request('library/select',{itemId:item.id,revision:item.revision},signal));
-  demand(decoded?.type==='library.snapshot'&&decoded.snapshot.detail?.summary.id===item.id&&decoded.snapshot.detail.summary.revision===item.revision&&decoded.snapshot.detail.summary.title===item.title&&!decoded.snapshot.canReviewMetadata&&!decoded.snapshot.detail.editable&&!decoded.snapshot.detail.manifestSha256&&(!requireSealed||!!decoded.snapshot.detail.researchResult));
+  demand(decoded?.type==='library.snapshot'&&decoded.snapshot.detail?.summary.id===item.id&&decoded.snapshot.detail.summary.revision===item.revision&&decoded.snapshot.detail.summary.title===item.title&&!decoded.snapshot.canReviewMetadata&&!decoded.snapshot.detail.editable&&!decoded.snapshot.detail.manifestSha256&&(!requireSealed||!!decoded.snapshot.detail.researchResult)&&(decoded.snapshot.nativeReader===undefined||this.hostMode==='native-read'&&decoded.snapshot.mode==='detail'));
   return decoded;
  }
  async independentChats(before?:string,signal?:AbortSignal):Promise<IndependentChatPage>{

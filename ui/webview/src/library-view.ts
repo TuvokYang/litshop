@@ -57,7 +57,8 @@ export class LibraryView {
   const l=labels[s.locale],list=el('div','library-reader-documents');
   list.setAttribute('role','group');list.setAttribute('aria-label',l.attachments);
   for(const document of r.choices){
-   const row=btn('','ghost library-reader-document',()=>this.intent(s,{kind:'open_native_document',itemId:r.itemId,expectedRevision:r.itemRevision,readerOwner:r.owner,readerViewRevision:r.viewRevision,target:document.handle}));
+   const row=btn('','ghost library-reader-document');
+   row.onclick=event=>{if(event.isTrusted)this.intent(s,{kind:'open_native_document',itemId:r.itemId,expectedRevision:r.itemRevision,readerOwner:r.owner,readerViewRevision:r.viewRevision,target:document.handle});};
    row.title=document.title;row.setAttribute('aria-label',(s.locale==='zh-CN'?'打开附件：':'Open attachment: ')+document.title);
    row.append(this.glyph('attachment'),el('span','library-value',document.title));list.append(row);
   }
