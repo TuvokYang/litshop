@@ -173,8 +173,8 @@ impl QuickAssistantHost{
         // This veto precedes even Opening and any provider contact.
         self.execution.review_text_only(&self.state,self.has_temporary_root(),review.cwd())?;
         let choices=review.profile().config_choices.iter().map(|c|c.acp()).collect();
-        let setup=litshop_plugins::acp::AcpSessionSetup::new(None,Some("You are a temporary assistant. Answer the owner's request using the supplied text. No tools, file operations, code execution or task delegation are authorized. Distinguish actual evidence from uncertainty. Do not invent results. Respond in the owner's language.".into()))?;
         let id=self.state.chat_id.to_string();
+        let setup=litshop_plugins::acp::AcpSessionSetup::new(None,Some("You are a temporary assistant. Answer the owner's request using the supplied text. No tools, file operations, code execution or task delegation are authorized. Distinguish actual evidence from uncertainty. Do not invent results. Respond in the owner's language.".into()))?.for_quick_assistant(&id)?;
         let opened=self.begin_session(&review)?.open_new_with_setup(id,review,choices,setup,true,auth);
         if let Err(e)=opened{let _=self.request_stop();return Err(e)}
         Ok(())
@@ -214,6 +214,12 @@ impl QuickAssistantHost{
         ensure!(self.state.epoch.as_deref()==Some(epoch)&&approved&&self.turn_admitted.is_none(),"Quick Assistant requires one exact reviewed outstanding turn");
         let id=self.state.chat_id.to_string();
         let sent=self.active_session()?.send_exact_quick_owner_text(&id,epoch,text,true);
+        match sent{Ok(turn)=>{self.turn_admitted=Some(turn);Ok(turn)},Err(e)=>{let _=self.request_stop();Err(e)}}
+    }
+    fn send_reviewed_material(&mut self,epoch:&str,wire:String,visible:String,release:litshop_plugins::acp_sessions::ReviewedQuickMaterialGuard)->Result<u64>{
+        ensure!(self.state.epoch.as_deref()==Some(epoch)&&self.turn_admitted.is_none(),"Quick Assistant material actor changed");
+        let id=self.state.chat_id.to_string();
+        let sent=self.active_session()?.send_exact_quick_material_guarded(&id,wire,visible,true,release);
         match sent{Ok(turn)=>{self.turn_admitted=Some(turn);Ok(turn)},Err(e)=>{let _=self.request_stop();Err(e)}}
     }
     pub(crate) fn drain_actual_updates(&self)->Result<Vec<litshop_plugins::acp_sessions::SessionUpdate>>{
@@ -430,6 +436,48 @@ impl QuickAssistantConversation{
         if result.is_err()&&self.state().phase!=QuickAssistantPhase::Created{self.outcome=QuickChatOutcome::Failed;}
         result
     }
+    pub fn can_review_materials(&self)->bool{
+        self.can_send()&&self.actor_status().is_some_and(|status|self.host.sessions.quick_material_review_ready(&self.state().chat_id.to_string(),&status))
+    }
+    pub fn material_review_current(&self,review:&crate::quick_assistant_materials::QuickMaterialReview)->bool{
+        self.can_review_materials()&&self.actor_status().is_some_and(|status|review.current_for(self.state(),&status,&self.guard))
+    }
+    /// Native owner-only material review. A draft holds the exact selected
+    /// source evidence; no model requested file open or attachment upload.
+    pub fn prepare_material_review(&self,draft:crate::quick_assistant_materials::QuickMaterialDraft,question:&str)->Result<crate::quick_assistant_materials::QuickMaterialReview>{
+        ensure!(self.can_send(),"Quick Assistant exact idle actor unavailable");
+        let status=self.actor_status().context("Quick Assistant actor unavailable")?;
+        ensure!(self.host.sessions.quick_material_review_ready(&self.state().chat_id.to_string(),&status),
+            "Quick material review unavailable for this exact actor; initial fixed prompt fallback may need an ordinary owner turn");
+        draft.prepare(self.state(),&status,question,&self.guard)
+    }
+    /// Consume once after native explicit review. UI must supply its actual
+    /// owner/view freshness token, revoked on close or library switch. The
+    /// same live ResultGuard and complete selected source proof are checked
+    /// before local admission, before worker journaling, and immediately
+    /// before actual ACP writer admission. No automatic replay.
+    pub fn send_material_review(&mut self,review:crate::quick_assistant_materials::QuickMaterialReview,
+        approved_digest:&str,approved:bool,owner_current:litshop_plugins::acp::OwnedTurnGuard)->Result<u64>{
+        ensure!(approved&&owner_current()&&self.can_send(),"Explicit current Quick material owner review required");
+        let status=self.actor_status().context("Quick Assistant actor unavailable")?;
+        ensure!(self.host.sessions.quick_material_review_ready(&self.state().chat_id.to_string(),&status),"Quick material actor changed");
+        let epoch=status.session_epoch.clone();
+        let admission=std::sync::Arc::new(review.consume(self.state(),&status,approved_digest,approved,&self.guard)?);
+        let wire=admission.wire().to_owned();let visible=admission.visible().to_owned();
+        self.writer.as_ref().context("Missing Quick archive writer")?.preflight_user(&self.catalog,&epoch,&visible,&self.guard)?;
+        let guard=self.guard.clone();
+        let current:litshop_plugins::acp::OwnedTurnGuard=std::sync::Arc::new(move||
+            owner_current()&&admission.check_sources_before_wire(&guard).is_ok()&&owner_current());
+        let release=litshop_plugins::acp_sessions::ReviewedQuickMaterialGuard::new(&status,current)?;
+        let turn=self.host.send_reviewed_material(&epoch,wire,visible.clone(),release)?;
+        // The local durable owner-visible text is exactly the approved
+        // selected material display, not reconstructed from a provider echo.
+        if let Err(e)=self.writer.as_mut().unwrap().append_admitted_user(&mut self.catalog,&epoch,turn,&visible,&self.guard){
+            self.archive_uncertain=true;self.outcome=QuickChatOutcome::Interrupted;let _=self.host.request_stop();return Err(e)
+        }
+        self.observed_turn=Some(turn);self.observed_text.clear();self.observed_gap=false;self.pause_requested=None;
+        self.outcome=QuickChatOutcome::Interrupted;Ok(turn)
+    }
     pub fn send_text(&mut self,epoch:&str,text:String,approved:bool)->Result<u64>{
         ensure!(self.can_send()&&self.writer.as_ref().is_some_and(|w|w.session_epoch()==Some(epoch)&&w.active_turn().is_none()),"Quick Assistant turn unavailable");
         ensure!(approved,"Explicit Quick Assistant send approval required");
@@ -628,6 +676,98 @@ mod tests{
         created=next.clone();next.phase=QuickAssistantPhase::Cleaned;assert!(next.follows(&created));
         assert!(!created.follows(&next));
         assert!(!execution_available()&&!network_tool_available());
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="controlled local Python ACP, isolated XDG_CONFIG_HOME/TMPDIR; no external provider"]
+    fn actual_quick_material_review_sends_only_selected_and_denies_after_journal_source_drift()->Result<()>{
+        use std::{fs,os::unix::fs::PermissionsExt,sync::{Arc,atomic::{AtomicBool,Ordering}},time::Instant,thread};
+        use litshop_core::{Library,editable_text::EditableTextSource};
+        use litshop_plugins::turn_transcript::TurnTranscriptStore;
+        use litshop_publication::text_encoding::TextEncoding;
+        use crate::quick_assistant_materials::QuickMaterialDraft;
+        let tmp=tempfile::tempdir()?;let root=tmp.path().canonicalize()?;
+        let library_root=root.join("library");let mut library=Library::open(&library_root)?;
+        let unit=library.create("Selected paper")?;
+        let doc="UNSELECTED_BEFORE\nSelected result 中文\nUNSELECTED_AFTER";
+        let file=root.join("not-sent-managed.txt");fs::write(&file,doc)?;library.add_attachment(&unit,&file)?;
+        let manifest=library.load(&unit)?;let attachment=manifest.attachments[0].clone();
+        let start=doc.find("Selected result").unwrap();let quote="Selected result 中文";
+        let guard=ResultGuard::default();
+        let db_path=root.join("quick.sqlite3");let chat=Uuid::new_v4();
+        let host=QuickAssistantHost::text_only(chat,true)?;
+        let mut quick=QuickAssistantConversation::create_at(host,ChatCatalog::open(&db_path)?,"Materials fixture",guard.clone())?;
+        let exe=root.join("quick-material-peer");
+        fs::write(&exe,include_str!("../tests/fixtures/quick_assistant_material_peer.py"))?;
+        fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
+        let mut profile=litshop_plugins::agent_profiles::AgentProfile::new("Controlled material fixture".into(),exe)?;
+        profile.timeout_seconds=10;
+        let launch=quick.review_launch(&profile)?;quick.open_reviewed(launch,true,|_|None)?;
+        let wait_ready=|quick:&mut QuickAssistantConversation,stage:&str|->Result<()>{
+            let deadline=Instant::now()+Duration::from_secs(16);
+            while !quick.can_send(){
+                ensure!(Instant::now()<deadline&&!quick.archive_uncertain,"Actual Quick material Ready timeout: {stage}");
+                quick.poll()?;thread::sleep(Duration::from_millis(10));
+            }Ok(())
+        };
+        wait_ready(&mut quick,"initial actual peer")?;
+        let epoch=quick.state().epoch.clone().unwrap();
+        let mut denied=QuickMaterialDraft::new(&library_root)?;denied.add_literature(&unit,manifest.revision,&guard)?;
+        let denied=quick.prepare_material_review(denied,"Unapproved review")?;
+        assert!(quick.send_material_review(denied,"wrong digest",true,Arc::new(||true)).is_err());
+        assert!(quick.can_send()&&!root.join("material-prompted").exists());
+        let mut draft=QuickMaterialDraft::new(&library_root)?;
+        draft.add_literature(&unit,manifest.revision,&guard)?;
+        draft.add_managed_excerpt(&unit,manifest.revision,&attachment.id,attachment.version,&attachment.sha256,start..start+quote.len(),quote,&guard)?;
+        let review=quick.prepare_material_review(draft,"Explain selected evidence")?;
+        let visible=review.visible().to_owned();let digest=review.review_sha256().to_owned();
+        assert!(!review.wire().contains("UNSELECTED_")&&!review.wire().contains(root.to_str().unwrap()));
+        assert_eq!(quick.send_material_review(review,&digest,true,Arc::new(||true))?,1);
+        wait_ready(&mut quick,"selected exact source terminal")?;
+        let row=quick.transcript_projection()?;assert_eq!(row.messages,vec![(true,visible.clone()),(false,"Material answer".into())]);
+        assert_eq!(quick.state().epoch.as_deref(),Some(epoch.as_str()));
+        let saved=quick.host.actual_history()?;
+        assert_eq!(saved.turns.last().map(|t|t.user_text.as_str()),Some(visible.as_str()));
+        assert_eq!(fs::read_to_string(root.join("material-prompted"))?,"1\n");
+        // Stale source after owner review cannot even claim another turn.
+        let mut draft=QuickMaterialDraft::new(&library_root)?;draft.add_literature(&unit,manifest.revision,&guard)?;
+        let review=quick.prepare_material_review(draft,"Stale metadata")?;let digest=review.review_sha256().to_owned();
+        library.set_title(&unit,"Changed title")?;
+        assert!(quick.send_material_review(review,&digest,true,Arc::new(||true)).is_err());
+        assert!(quick.can_send());assert_eq!(quick.owned_worker_count(),1);
+        // Deterministic late mutation: the synthetic owner callback waits
+        // for the REAL immutable turn #2 local journal start, which only
+        // exists after the pre-journal guard has passed. This is a fixture
+        // source mutation, not a policy inferred from callback call count.
+        let file=root.join("not-sent-local.txt");let text="outside prefix\nOwner selected line\noutside suffix";
+        fs::write(&file,text)?;let source=Arc::new(EditableTextSource::open(&file,&library_root)?);
+        let quote="Owner selected line";let start=text.find(quote).unwrap();
+        let mut draft=QuickMaterialDraft::new(&library_root)?;
+        draft.add_local_excerpt(source,TextEncoding::Utf8,start..start+quote.len(),quote,&guard)?;
+        let review=quick.prepare_material_review(draft,"Late source drift")?;
+        let digest=review.review_sha256().to_owned();let expected_display=review.visible().to_owned();
+        let proof=Arc::new(AtomicBool::new(false));let flag=proof.clone();let actor=chat.to_string();let actual_epoch=epoch.clone();
+        let current:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||{
+            if !flag.load(Ordering::Acquire)&&TurnTranscriptStore::default_device().and_then(|store|store.read(&actual_epoch,2)).is_ok_and(|record|
+                record.start.local_id==actor&&record.start.user_text==expected_display&&record.terminal.is_none()){
+                if fs::write(&file,"outside changed\nOwner selected line\noutside suffix").is_err(){return false;}
+                flag.store(true,Ordering::Release);
+            }
+            true
+        });
+        assert_eq!(quick.send_material_review(review,&digest,true,current)?,2);
+        let deadline=Instant::now()+Duration::from_secs(16);
+        while quick.owned_worker_count()!=0{
+            ensure!(Instant::now()<deadline,"Late material guard did not retire actual worker");
+            quick.poll()?;thread::sleep(Duration::from_millis(10));
+        }
+        assert!(proof.load(Ordering::Acquire),"Actual journal boundary did not trigger source drift");
+        assert!(!quick.can_send());
+        assert_eq!(fs::read_to_string(root.join("material-prompted"))?,"1\n","Stale material reached provider");
+        let row=ChatCatalog::open_readonly(&db_path)?.get(&chat.to_string())?.context("Missing Quick history")?;
+        assert!(row.body.messages.iter().any(|(human,text)|!*human&&text=="Material answer"));
+        assert_eq!(row.body.messages.iter().filter(|(human,_)|!*human).count(),1,"No fabricated result for refused material");
+        Ok(())
     }
     #[cfg(target_os="linux")]
     #[test]

@@ -695,6 +695,9 @@ impl Workbench {
         if self.job.is_some() || self.library.is_some() {
             return;
         }
+        // Revoke the actual Quick owner before publishing a new library epoch.
+        // Do not wait for a later paint to retire queued material disclosure.
+        self.quick_assistant.release_owner(cx);
         self.library_open_epoch=Arc::new(());
         self.clear_operation_feedback();
         let root = self.root.clone();
