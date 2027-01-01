@@ -355,6 +355,44 @@ impl RootWitness{
         Ok(())
     }
 }
+/// Physical file location bound to the explicitly authorized ordinary editor
+/// buffer. Bytes deliberately are not equated to disk: a dirty buffer is a
+/// different reviewed snapshot. Replacing a file (even a legitimate atomic
+/// save) requires a new binding/session, rather than following a pathname.
+pub(crate) struct DocumentBinding{path:PathBuf,held:File,id:(u64,u64),parent:RootWitness}
+impl DocumentBinding{
+    pub(crate) fn open(workspace:&WorkspaceRoots,path:&Path)->Result<Self>{
+        workspace.document_root(path)?;
+        ensure!(fs::canonicalize(path)?==path,"Select a canonical ordinary editor file");
+        let held=open_checked(path,false)?;
+        let id=physical_id(&held,false)?;
+        let parent=RootWitness::open(path.parent().context("Missing ordinary editor parent")?)?;
+        let binding=Self{path:path.to_owned(),held,id,parent};
+        binding.check(workspace)?;Ok(binding)
+    }
+    pub(crate) fn check(&self,workspace:&WorkspaceRoots)->Result<()>{
+        workspace.document_root(&self.path)?;
+        self.parent.check()?;
+        ensure!(fs::canonicalize(&self.path)?==self.path
+            &&physical_id(&self.held,false)?==self.id
+            &&physical_id(&open_checked(&self.path,false)?,false)?==self.id,
+            "Reviewed ordinary editor file was replaced");
+        #[cfg(unix)]{
+            use std::os::unix::fs::MetadataExt;
+            ensure!(self.held.metadata()?.nlink()==1,"Linked ordinary editor files are not admitted");
+        }
+        #[cfg(windows)]{
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{Foundation::HANDLE,Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION}};
+            let mut info=BY_HANDLE_FILE_INFORMATION::default();
+            ensure!(unsafe{GetFileInformationByHandle(self.held.as_raw_handle() as HANDLE,&mut info)}!=0
+                &&info.nNumberOfLinks==1,"Linked ordinary editor files are not admitted");
+        }
+        Ok(())
+    }
+    pub(crate) fn path(&self)->&Path{&self.path}
+}
+
 /// Ordered explicit roots; first is the exact CWD/primary root. No
 /// auto-discovery, implicit parent scan, mkdir, project search or file IO by
 /// a language server. This guards host document routing, not OS sandboxing.
