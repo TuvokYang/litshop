@@ -173,14 +173,15 @@ fn positions(tasks:&[StudyTask],heights:&BTreeMap<String,f32>)->BTreeMap<String,
 /// Native board routes use the exact scheduler dependency edges, not task
 /// titles, inferred roles, or runtime communication. Preserve existing card
 /// coordinates/size in a simple graph. A skip-layer dependency gets its own
-/// rounded exterior lane and distinct departure/arrival corridors rather than
+/// smooth exterior lane and distinct departure/arrival bands rather than
 /// a blind cubic through another task. Dense cases are explicitly partial;
 /// never paint indistinguishable overlaid ports or unbounded paths.
 const MAX_DRAWN_DEPENDENCIES:usize=1024;
 const PORT_PITCH:f32=8.;
 const PORT_COUNT:usize=18;
 const LANE_PITCH:f32=12.;
-const TRACK_PITCH:f32=12.;
+const TRACK_EDGE:f32=6.;
+const TRACK_SEPARATION:f32=4.;
 type GraphPoint=(f32,f32);
 #[derive(Clone,Copy,Debug,PartialEq)]
 struct GraphCurve{a:GraphPoint,b:GraphPoint,c:GraphPoint,d:GraphPoint}
@@ -210,23 +211,25 @@ impl GraphRoute{
 fn append_line(curves:&mut Vec<GraphCurve>,a:GraphPoint,b:GraphPoint){
     if a!=b{curves.push(GraphCurve::line(a,b));}
 }
-/// Trim each axis-aligned corner and round it with an actual tangent cubic.
-/// The control hull stays in the rectangle between the two trimmed legs.
-fn rounded_route(points:&[GraphPoint])->Vec<GraphCurve>{
-    let mut curves=Vec::new();let mut start=points[0];
-    for triple in points.windows(3){
-        let [a,b,c]=[triple[0],triple[1],triple[2]];
-        let incoming=distance(a,b);let outgoing=distance(b,c);
-        let radius=6f32.min(incoming/2.).min(outgoing/2.);
-        if radius<=0.{continue;}
-        let entry=mix(b,a,radius/incoming);let exit=mix(b,c,radius/outgoing);
-        append_line(&mut curves,start,entry);
-        // Cubic quarter circle: each end tangent follows its actual leg.
-        curves.push(GraphCurve{a:entry,b:mix(entry,b,0.552_284_8),c:mix(exit,b,0.552_284_8),d:exit});
-        start=exit;
-    }
-    append_line(&mut curves,start,*points.last().expect("route points"));
-    curves
+/// An exterior transition sweeps toward its lane (or back to the target)
+/// with vertical tangents at both ends. There is no right-angle corner or
+/// horizontal straight run. Even when its two interior controls reverse y
+/// order, the symmetric 0.8 tangent factor has a positive y derivative:
+/// the minimum is 1.5*span*(1-0.8). Its hull remains inside its own band.
+fn vertical_transition(a:GraphPoint,d:GraphPoint)->GraphCurve{
+    let tangent=(d.1-a.1)*0.8;
+    GraphCurve{a,b:(a.0,a.1+tangent),c:(d.0,d.1-tangent),d}
+}
+#[derive(Clone,Copy)]
+struct TransitionBand{offset:f32,height:f32}
+fn reserve_transition(used:&mut f32,horizontal_span:f32)->TransitionBand{
+    // Endpoint radius is approximately 0.96*height²/horizontal_span.
+    // Give long transitions actual usable curvature, bounded in dense
+    // graphs, instead of relabelling a sharp 6px corner as a smooth curve.
+    let height=(horizontal_span*10.).sqrt().ceil().clamp(36.,128.);
+    let band=TransitionBand{offset:TRACK_EDGE+*used,height};
+    *used+=height+TRACK_SEPARATION;
+    band
 }
 struct DependencyLayout{
     points:BTreeMap<String,GraphPoint>,routes:Vec<GraphRoute>,width:f32,height:f32,unshown:usize,
@@ -238,7 +241,8 @@ fn dependency_layout(tasks:&[StudyTask],heights:&BTreeMap<String,f32>)->Dependen
     let mut rows=BTreeMap::<u32,f32>::new();
     for (id,&(_,y)) in &original{let h=rows.entry(y as u32).or_default();*h=h.max(heights[id]);}
     let ranks=rows.keys().enumerate().map(|(i,y)|(*y,i)).collect::<BTreeMap<_,_>>();
-    let mut tracks=vec![0usize;rows.len()];let mut outgoing=BTreeMap::<&str,usize>::new();let mut incoming=BTreeMap::<&str,usize>::new();
+    let card_right=original.values().map(|p|p.0+CARD_W).fold(0.,f32::max);
+    let mut tracks=vec![0f32;rows.len()];let mut lane_count=0usize;let mut outgoing=BTreeMap::<&str,usize>::new();let mut incoming=BTreeMap::<&str,usize>::new();
     let mut edges=Vec::new();let mut unshown=0;let mut seen=BTreeSet::new();
     for task in tasks{
         for dep in &task.dependencies{
@@ -249,39 +253,49 @@ fn dependency_layout(tasks:&[StudyTask],heights:&BTreeMap<String,f32>)->Dependen
             // Distinct ports also bound arrowheads and line separation. The
             // complete task history remains present when geometry is partial.
             if from>=to||edges.len()>=MAX_DRAWN_DEPENDENCIES||*src>=PORT_COUNT||*dst>=PORT_COUNT{unshown+=1;continue;}
-            let (departure,arrival)=if to>from+1{
-                let a=tracks[from];tracks[from]+=1;
-                let b=tracks[to-1];tracks[to-1]+=1;
-                (Some(a),Some(b))
-            }else{(None,None)};
-            edges.push((dep.as_str(),task,from,to,*src,*dst,departure,arrival));*src+=1;*dst+=1;
+            let exterior=if to>from+1{
+                lane_count+=1;
+                let lane=card_right+LANE_PITCH*lane_count as f32;
+                // Port x stays inside its card; the left edge gives a
+                // conservative actual horizontal-span bound for its band.
+                let departure=reserve_transition(&mut tracks[from],lane-a.0);
+                let arrival=reserve_transition(&mut tracks[to-1],lane-z.0);
+                Some((lane,departure,arrival))
+            }else{None};
+            edges.push((dep.as_str(),task,from,to,*src,*dst,exterior));*src+=1;*dst+=1;
         }
     }
     let mut ys=Vec::with_capacity(rows.len());let mut bottoms=Vec::with_capacity(rows.len());let mut y=PAD;
     for (i,height) in rows.values().enumerate(){
         ys.push(y);bottoms.push(y+height);
-        // Keep the confirmed 38px minimum; expand a gap only if several
-        // actual exterior routes need separate horizontal tracks there.
-        let gap=LAYER_GAP.max(24.+TRACK_PITCH*tracks[i].saturating_sub(1) as f32);
+        // Keep the confirmed 38px minimum for ordinary rows. Only actual
+        // skip routes reserve additional, disjoint transition bands here.
+        let gap=LAYER_GAP.max(2.*TRACK_EDGE+tracks[i]-TRACK_SEPARATION);
         y+=height+gap;
     }
     let points=original.into_iter().map(|(id,(x,y))|(id,(x,ys[ranks[&(y as u32)]]))).collect::<BTreeMap<_,_>>();
-    let card_right=points.values().map(|p|p.0+CARD_W).fold(0.,f32::max);
     let height=points.iter().map(|(id,p)|p.1+heights[id]+PAD).fold(100.,f32::max);
-    let mut routes=Vec::with_capacity(edges.len());let mut lanes=0;
+    let mut routes=Vec::with_capacity(edges.len());
     let port=|x:f32,index:usize,count:usize|x+CARD_W/2.+(index as f32-(count-1) as f32/2.)*PORT_PITCH;
-    for (dep,task,from,to,src,dst,departure,arrival) in edges{
+    for (dep,task,from,to,src,dst,exterior) in edges{
         let a=points[dep];let z=points[&task.id];
         let start=(port(a.0,src,outgoing[dep]),a.1+heights[dep]);
         let end=(port(z.0,dst,incoming[task.id.as_str()]),z.1-3.);
-        let curves=match (departure,arrival){
-            (Some(exit),Some(entry))=>{
-                let lane=card_right+LANE_PITCH*(lanes+1) as f32;lanes+=1;
-                let exit=bottoms[from]+12.+TRACK_PITCH*exit as f32;
-                let entry=bottoms[to-1]+12.+TRACK_PITCH*entry as f32;
-                rounded_route(&[start,(start.0,exit),(lane,exit),(lane,entry),(end.0,entry),end])
+        let curves=match exterior{
+            Some((lane,departure,arrival))=>{
+                let exit=bottoms[from]+departure.offset;
+                let entry=bottoms[to-1]+arrival.offset;
+                let outward=vertical_transition((start.0,exit),(lane,exit+departure.height));
+                let inward=vertical_transition((lane,entry),(end.0,entry+arrival.height));
+                let mut curves=Vec::with_capacity(5);
+                append_line(&mut curves,start,outward.a);
+                curves.push(outward);
+                append_line(&mut curves,outward.d,inward.a);
+                curves.push(inward);
+                append_line(&mut curves,inward.d,end);
+                curves
             }
-            _=>{
+            None=>{
                 // A short source card first leaves its entire layer along
                 // its own column. The S curve lies wholly between rows.
                 let stub=(start.0,bottoms[from]);let mid=(stub.1+end.1)/2.;
@@ -293,7 +307,7 @@ fn dependency_layout(tasks:&[StudyTask],heights:&BTreeMap<String,f32>)->Dependen
         routes.push(GraphRoute{from:dep.to_owned(),to:task.id.clone(),curves,
             active:task.status==TaskStatus::Running&&!task.blocked_by.iter().any(|id|id==dep)});
     }
-    let width=(card_right+LANE_PITCH*lanes as f32+PAD).max(BOARD_CANVAS_MIN_W);
+    let width=(card_right+LANE_PITCH*lane_count as f32+PAD).max(BOARD_CANVAS_MIN_W);
     DependencyLayout{points,routes,width,height,unshown}
 }
 #[derive(Clone,Copy)]
@@ -858,7 +872,21 @@ mod tests{
         let graph=dependency_layout(&tasks,&heights);
         assert_eq!(graph.unshown,0);assert_eq!(graph.routes.len(),tasks.iter().map(|t|t.dependencies.len()).sum::<usize>());
         assert_eq!(graph.routes,dependency_layout(&tasks,&heights).routes);
-        assert!(graph.routes.iter().any(|r|r.from=="a"&&r.to=="g"&&r.curves.len()>2));
+        let skipped=graph.routes.iter().find(|r|r.from=="a"&&r.to=="g").unwrap();
+        assert!(skipped.curves.len()>2);
+        let transitions=skipped.curves.iter().filter(|c|c.a.0!=c.d.0).collect::<Vec<_>>();
+        assert_eq!(transitions.len(),2);
+        for c in transitions{
+            assert_eq!(c.a.0,c.b.0);assert_eq!(c.c.0,c.d.0);
+            assert!(c.b.1>c.a.1&&c.d.1>c.c.1&&c.d.1-c.a.1>=36.);
+            let mut old=c.a;
+            for i in 1..=64{
+                let current=c.at(i as f32/64.);
+                assert!(current.1>old.1,"transition must advance vertically without reversal");
+                old=current;
+            }
+        }
+        assert!(skipped.curves.iter().all(|c|c.d.1>c.a.1),"no horizontal run or backwards path");
         assert_routes_clear(&graph,&heights);
     }
     #[test]
@@ -875,16 +903,16 @@ mod tests{
         assert_eq!(graph.points.len(),busy.len());assert_eq!(graph.routes.len(),PORT_COUNT);assert_eq!(graph.unshown,3);
         assert_routes_clear(&graph,&heights);
     }
-    #[test]
-    fn actual_graph_summary_uses_saved_receipt_and_hides_retry()->Result<()>{
+    /// Test-only real writer fixture, shared by automatic regression and
+    /// the explicitly requested isolated native visual seeder.
+    fn seed_graph_summary_fixture(root:&std::path::Path,base:&std::path::Path)->Result<(litshop_research::study_project::StudyProject,String)>{
         use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry};
         use litshop_research::study_project::StudyProject;
-        use litshop_research::study_scheduler::{read_study_dashboard,StudyStore,TaskSpec};
+        use litshop_research::study_scheduler::{StudyStore,TaskSpec};
         use litshop_research::task_summary::{SummaryScheduler,TaskSummaryProfile};
         use std::time::{Duration,Instant};
-        let temp=tempfile::tempdir()?;
-        let library=litshop_core::Library::open(temp.path().join("library"))?;
-        let project=StudyProject::create(&temp.path().join("studies"),library.root(),"Summary fixture","Evidence")?;
+        let library=litshop_core::Library::open(root.join("library"))?;
+        let project=StudyProject::create(base,library.root(),"Summary fixture","Evidence")?;
         let snapshot=project.snapshot()?;
         let control=project.root().join("schedule");std::fs::create_dir(&control)?;
         let mut store=StudyStore::create(&control,"Summary fixture","Evidence")?;
@@ -906,11 +934,41 @@ mod tests{
         scheduler.configure(Duration::from_secs(180),Some(chosen))?;
         let now=Instant::now();
         let work=scheduler.prepare(input.clone(),None,&registry,now,Duration::from_secs(20),|_,_|true)?.unwrap();
-        let overview="真实进展：已检查第一次实验，下一步确认边界条件。";
+        let overview=GRAPH_SUMMARY_FIXTURE_TEXT;
         let response=serde_json::to_vec(&serde_json::json!({"title":"Fixture result","overview":overview,"sourceRevision":input.source.source_revision}))?;
         let candidate=scheduler.finish(work,Ok(response),&input.source,&registry,now,|_,_|true)?.unwrap();
         store.commit_task_summary(&project,&snapshot,candidate,&||true)?;
         drop(store);
+        Ok((project,id))
+    }
+    const GRAPH_SUMMARY_FIXTURE_TEXT:&str="真实进展：已检查第一次实验，下一步确认边界条件。";
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore="explicit isolated, empty owner-selected path only; native visual fixture"]
+    fn seed_native_board_summary_visual_fixture()->Result<()>{
+        let root=std::path::PathBuf::from(std::env::var_os("LITSHOP_TEST_BOARD_SUMMARY_FIXTURE_ROOT").context("Explicit fresh fixture path required")?);
+        let meta=std::fs::symlink_metadata(&root)?;
+        anyhow::ensure!(root.is_absolute()&&root.canonicalize()?==root&&meta.is_dir()&&!meta.file_type().is_symlink(),
+            "Fixture root must be an exact absolute real directory");
+        anyhow::ensure!(std::fs::read_dir(&root)?.next().is_none(),"Fixture root must be empty; will never overwrite data");
+        let home=root.join("home");
+        let base=home.join("Documents").join("litshop-studies");
+        std::fs::create_dir_all(&base)?;
+        let (project,id)=seed_graph_summary_fixture(&root,&base)?;
+        let snapshot=project.snapshot()?;
+        let dashboard=litshop_research::study_scheduler::read_study_dashboard(&project.root().join("schedule"))?;
+        let task=dashboard.schedule.tasks.iter().find(|t|t.id==id).context("Missing fixture task")?;
+        assert_eq!(graph_task_summary(&dashboard,task,&snapshot.id,snapshot.generation),Some(GRAPH_SUMMARY_FIXTURE_TEXT));
+        println!("Native visual fixture ready: HOME={} LIT_LIBRARY={}",home.display(),root.join("library").display());
+        Ok(())
+    }
+    #[test]
+    fn actual_graph_summary_uses_saved_receipt_and_hides_retry()->Result<()>{
+        use litshop_research::study_scheduler::{read_study_dashboard,StudyStore};
+        let temp=tempfile::tempdir()?;
+        let (project,id)=seed_graph_summary_fixture(temp.path(),&temp.path().join("studies"))?;
+        let snapshot=project.snapshot()?;let control=project.root().join("schedule");
+        let overview=GRAPH_SUMMARY_FIXTURE_TEXT;
         let data=read_study_dashboard(&control)?;
         let task=&data.schedule.tasks[0];
         assert_eq!(graph_task_summary(&data,task,&snapshot.id,snapshot.generation),Some(overview));
