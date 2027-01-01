@@ -3,7 +3,7 @@
 //! caller, no stage creation, copy, loader registration, or cleanup.
 use super::{outer_migration_preview::{guard_source,legacy_snapshot,sha},package_sha256};
 use crate::{study_project::{StudyProject,StudySnapshot},study_workspace::{WorkspaceLease,probe_outer_ptc_destination,OuterPtcDestinationPresence,
-    ptc_outer_transaction::{IntentRecord,MemberProof,IntentWrite,IntentObservation,record_intent,inspect_intent}}};
+    ptc_outer_transaction::{IntentRecord,MemberProof,IntentWrite,IntentObservation,record_intent,inspect_intent,inspect_selected}}};
 use anyhow::{ensure,Result};
 use litshop_plugins::{execution_result_guard::ResultGuard,ptc_wire::is_name};
 use std::{sync::Arc,time::{Duration,Instant}};
@@ -99,6 +99,18 @@ fn inspect_expected(project:&StudyProject,ws:&WorkspaceLease,record:&IntentRecor
     })().unwrap_or(IntentObservation::Unknown)
 }
 
+/// Fixed selected owner inspection with no in-memory original transaction.
+/// The parsed record is never exposed or promoted to a publication token.
+pub(crate) fn inspect_private_intent(project:&StudyProject,ws:&WorkspaceLease,tool:&str,guard:&ResultGuard,current:&dyn Fn()->bool)->IntentObservation{
+    (||->Result<IntentObservation>{
+        let scope=project.snapshot()?;
+        let id=Uuid::parse_str(&scope.id)?;
+        ws.verify_ptc_root_review(&project.review_workspace()?)?;
+        project.try_with_reviewed_snapshot(&scope,||Ok(inspect_selected(project.root(),project.bound_library(),tool,
+            &||current()&&!ws.is_revoked(),&|record|record.project==id&&record.generation==scope.generation&&source_current(ws,guard,record))))
+    })().unwrap_or(IntentObservation::Unknown)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -126,9 +138,22 @@ mod tests{
         assert_eq!(p.preview()?[0].sha256,sha(MANIFEST));
         assert_eq!(p.record_private_intent(true),IntentWrite::RecordedAndSynced);
         assert_eq!(inspect_expected(&f.project,&f.ws,&expected,&ResultGuard::default(),&||true),IntentObservation::IntactIntentObserved);
+        let reopened=StudyProject::open(f.project.root(),f.project.bound_library())?;
+        assert_eq!(inspect_private_intent(&reopened,&f.ws,ID,&ResultGuard::default(),&||true),IntentObservation::IntactIntentObserved);
         let p=f.prepare()?;assert_eq!(p.record_private_intent(true),IntentWrite::NotAttempted);
         assert_eq!(fs::read(f.source.join("main.py"))?,SOURCE);
         assert!(!f.tools.join(ID).exists());Ok(())
+    }
+    #[test]fn private_outer_intent_torn_and_revoked_are_unknown_without_repair()->Result<()>{
+        let f=Fixture::new()?;
+        let inspect=||inspect_private_intent(&f.project,&f.ws,ID,&ResultGuard::default(),&||true);
+        assert_eq!(inspect(),IntentObservation::NotObserved);
+        let journal=f.tools.join(".litshop-ptc-copy-ptc_copy");private(&journal)?;
+        assert_eq!(inspect(),IntentObservation::Unknown);
+        fs::write(journal.join("intent.json"),b"torn")?;
+        assert_eq!(inspect(),IntentObservation::Unknown);
+        assert_eq!(fs::read(journal.join("intent.json"))?,b"torn");
+        f.ws.revoke();assert_eq!(inspect(),IntentObservation::Unknown);Ok(())
     }
     #[test]fn private_outer_intent_rejects_extra_decline_and_stale_source()->Result<()>{
         let f=Fixture::new()?;assert_eq!(f.prepare()?.record_private_intent(false),IntentWrite::NotAttempted);
