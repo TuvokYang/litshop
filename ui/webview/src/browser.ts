@@ -8,6 +8,7 @@ import type {CoordinatorHistorySnapshot} from './coordinator-history-presentatio
 import {matchHandoffNavigation,matchHandoffDetail,type HandoffHistory,type HandoffQuery,type HandoffNavigation,type HandoffDetailQuery} from './handoff-presentation.js';
 import type {CoordinatorSnapshot} from './coordinator-presentation.js';
 import {AgentSettingsView} from './agent-settings-view.js';
+import {mountNativeAgentSettingsFromReadHost,connectNativeAgentSettingsClear} from './native-agent-settings-owner.js';
 import {ResearchBoardShell,projectBoardProjection} from './research-board-shell.js';
 import {createBoardGraphMount} from './research-board-graph.js';
 import {layoutTopologyForViewport,topologyFitScale,routeTopologyEdge,type TopologyLayout} from './topology-layout.js';
@@ -20,6 +21,7 @@ import {connectNativeReader,type NativeReaderTransport} from './native-reader-tr
 import {connectNativeTask,type NativeTaskTransport,type NativeTaskTransportEdge} from './native-task-transport.js';
 import {decodeNativeTaskSelection,type NativeTaskSelection,type NativeTaskSnapshot} from './native-task-port.js';
 type Mode='library'|'research';
+type NativeSettingsModal={dialog:HTMLDialogElement;heading:HTMLElement;close:HTMLButtonElement;owner:AbortController;dispose:()=>void;settled:boolean;editor?:HTMLButtonElement;editorRequested:boolean};
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
 export type BrowserWorkbenchHost=BrowserReadHostMode;
@@ -58,6 +60,10 @@ export class BrowserWorkbench{
  private rowTooltip?:HTMLElement;
  private sidebarCollapsed=false;
  private settingsDialog?:HTMLDialogElement;
+ private nativeSettings?:NativeSettingsModal;
+ private releaseSettingsClear?:()=>void;
+ private settingsCapabilityRefresh?:AbortController;
+ private settingsNeedsCapability=false;
  private libraryView?:LibraryView;
  private researchView?:ResearchView;
  private researchBoard?:ResearchBoardShell<BoardStreamRecord>;
@@ -101,8 +107,9 @@ export class BrowserWorkbench{
    }else if(this.started){void this.nativeNotifications.refresh();}
   },()=>{this.nativeNotifications?.invalidate()}):undefined;
   this.nativeMenu=host==='native-read'?connectNativeWorkbenchMenu(window,document,()=>{
-   if(!this.disposed&&this.openMenu!==undefined)this.renderMenu();
+   if(!this.disposed){this.onSettingsMenuCapability();if(this.openMenu!==undefined)this.renderMenu();}
   }):undefined;
+  this.releaseSettingsClear=host==='native-read'?connectNativeAgentSettingsClear(window,document,()=>this.retireNativeSettings()):undefined;
   this.nativeReader=host==='native-read'?connectNativeReader(window,document,edge=>this.nativeReaderEdge(edge)):undefined;
   this.nativeTask=host==='native-read'?connectNativeTask(window,document,(edge,snapshot)=>this.nativeTaskEdge(edge,snapshot)):undefined;
   if(this.nativeTask)this.releaseTaskReadFence=backend.bindNativeTaskReadFence(()=>{const complete=this.nativeTask?.beginRead();if(!complete)return undefined;this.clearNativeTaskProjection();this.stopNativeTaskPoll();return complete});
@@ -110,7 +117,7 @@ export class BrowserWorkbench{
    'show-library':()=>{void this.switchMode('library')},'show-research':()=>{void this.switchMode('research')},
    'toggle-inspector':()=>{this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)},
    'agent-settings':()=>this.openSettings()
-  },this.nativeMenu,host==='native-read');
+  },this.nativeMenu,host==='native-read',()=>!!this.releaseSettingsClear&&this.backend.canReadAgentSettings());
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
   const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
@@ -123,7 +130,8 @@ export class BrowserWorkbench{
  private renderMenu(){
   this.menuBar.replaceChildren();const view=this.menuDispatcher.present(this.locale,this.mode);
   view.sections.forEach((menu,index)=>{
-   const drop=el('div','dropdown');const trigger=button(menu.label,()=>{this.openMenu=this.openMenu===index?undefined:index;if(this.openMenu!==undefined)this.nativeMenu?.request();this.renderMenu()},'ghost menu-trigger');
+   const drop=el('div','dropdown');const trigger=button(menu.label,()=>{},'ghost menu-trigger');
+   trigger.onclick=event=>{this.openMenu=this.openMenu===index?undefined:index;if(this.openMenu!==undefined){this.nativeMenu?.request();if(event.isTrusted&&menu.groups.some(group=>group.some(row=>row.action==='agent-settings')))this.refreshNativeSettingsCapability();}this.renderMenu()};
    trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-expanded',String(this.openMenu===index));trigger.setAttribute('role','menuitem');drop.append(trigger);
    if(this.openMenu===index){const popup=el('div','popup');popup.setAttribute('role','menu');
     // Preserve the existing menu DOM and styles. Native logical groups
@@ -134,7 +142,14 @@ export class BrowserWorkbench{
       // activation for a native action. COM source checks independently
       // prove the physical top document, not a cryptographic OS gesture.
       if(this.nativeMenu&&entry.action!=='show-library'&&entry.action!=='show-research'&&entry.action!=='toggle-inspector'&&!event.isTrusted)return;
-      this.openMenu=undefined;this.menuDispatcher.dispatch(view,entry.action);this.renderMenu();
+      this.openMenu=undefined;
+      if(this.host==='native-read'&&entry.action==='agent-settings'){
+       if(event.isTrusted){
+        if(this.menuDispatcher.consumeNativeSettingsRead(view))this.openSettings(event);
+        else this.menuDispatcher.dispatch(view,entry.action); // no actual read capability: original real native editor
+       }
+      }else this.menuDispatcher.dispatch(view,entry.action);
+      this.renderMenu();
      };
      item.setAttribute('role','menuitem');item.disabled=!entry.enabled;popup.append(item)}
     popup.onkeydown=e=>{if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;e.preventDefault();const options=[...popup.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];const current=options.indexOf(document.activeElement as HTMLButtonElement);if(options.length)options[(current+(e.key==='ArrowDown'?1:options.length-1))%options.length]?.focus()};
@@ -142,16 +157,96 @@ export class BrowserWorkbench{
    }this.menuBar.append(drop);
   });
  }
- private openSettings(){
+ private refreshNativeSettingsCapability(){
+  // Only a subsequent explicit actual Tools menu open can re-check a
+  // retired settings capability. Never reopen a modal or poll implicitly.
+  if(this.host!=='native-read'||!this.releaseSettingsClear||this.disposed||this.busy||!this.settingsNeedsCapability||this.settingsCapabilityRefresh)return;
+  if(this.backend.canReadAgentSettings()){this.settingsNeedsCapability=false;return;}
+  const refresh=new AbortController();this.settingsCapabilityRefresh=refresh;
+  void this.backend.capabilities(AbortSignal.any([refresh.signal,this.lifecycle.signal])).then(()=>{
+   if(!this.disposed&&this.settingsCapabilityRefresh===refresh&&!refresh.signal.aborted){
+    this.settingsNeedsCapability=false;if(this.openMenu!==undefined)this.renderMenu();
+   }
+  }).catch(()=>{/* no automatic retry; actual native menu remains available */}).finally(()=>{
+   if(this.settingsCapabilityRefresh===refresh)this.settingsCapabilityRefresh=undefined;
+  });
+ }
+ private retireNativeSettings(){
+  this.backend.retireAgentSettingsRead();this.settingsNeedsCapability=true;
+  this.settingsCapabilityRefresh?.abort();this.settingsCapabilityRefresh=undefined;
+  const current=this.nativeSettings;if(current)this.closeSettingsPresentation(current.dialog);
+ }
+ private closeSettingsPresentation(dialog:HTMLDialogElement){
+  const current=this.nativeSettings;
+  if(current?.dialog===dialog){
+   this.nativeSettings=undefined;current.editorRequested=false;current.owner.abort();current.dispose();
+  }
+  if(this.settingsDialog===dialog)this.settingsDialog=undefined;
+  if(dialog.open)dialog.close();dialog.remove();
+ }
+ private updateNativeSettingsEditor(){
+  const current=this.nativeSettings;if(!current||!current.dialog.open)return;
+  const available=this.nativeMenu?.capability()?.actions.includes('agent-settings')===true;
+  if(!available&&!current.editorRequested){current.editor?.remove();current.editor=undefined;return;}
+  if(!current.editor&&available){
+   const edit=button(this.locale==='en-US'?'Edit settings':'编辑配置',()=>{},'ghost');
+   edit.onclick=event=>{
+    if(!event.isTrusted||this.nativeSettings!==current||!current.dialog.open||!current.settled||current.editorRequested||
+      !this.nativeMenu?.capability()?.actions.includes('agent-settings'))return;
+    // This is the owner's one explicit native edit request. Re-fetch the
+    // actual current native menu capability before dispatching action19;
+    // no per-profile command or approval is fabricated in the read view.
+    current.editorRequested=true;this.updateNativeSettingsEditor();this.nativeMenu.request();
+   };
+   current.heading.insertBefore(edit,current.close);current.editor=edit;
+  }
+  if(current.editor)current.editor.disabled=!current.settled||current.editorRequested;
+ }
+ private onSettingsMenuCapability(){
+  const current=this.nativeSettings;if(!current||!current.dialog.open)return;
+  if(current.editorRequested){
+   current.editorRequested=false;
+   if(this.nativeMenu?.capability()?.actions.includes('agent-settings')){
+    const view=this.menuDispatcher.present(this.locale,this.mode);
+    // Consume the existing scoped native menu action only after the
+    // canonical read projection and dialog have been actually retired.
+    this.closeSettingsPresentation(current.dialog);
+    this.menuDispatcher.dispatch(view,'agent-settings');
+    this.renderMenu();return;
+   }
+   // A denied/cleared/timed out capability does not open anything, retry
+   // or represent success. A real fresh capability may offer the edit later.
+  }
+  this.updateNativeSettingsEditor();
+ }
+ private openSettings(activation?:Event){
   if(this.settingsDialog?.open){this.settingsDialog.focus();return}
+  const native=this.host==='native-read';
+  if(native&&(!this.releaseSettingsClear||!activation?.isTrusted||!this.backend.canReadAgentSettings()))return;
   const dialog=el('dialog','browser-settings-dialog');dialog.setAttribute('aria-label','Agent 配置');
   const heading=el('div','browser-settings-title');heading.append(el('span','','Agent 配置'),el('span','spacer'));
   const close=button('',()=>dialog.close(),'browser-settings-close');close.setAttribute('aria-label','关闭');close.append(this.glyph('close'));heading.append(close);
   const mount=el('div','browser-settings-mount');dialog.append(heading,mount);this.shell.append(dialog);this.settingsDialog=dialog;
-  // Browser preview is not a trusted owner transport. Mount the shared
-  // unavailable presentation until a real capability and read adapter exist.
+  if(native){
+   // The same approved modal/layout now receives actual device-global
+   // read data, never owner-write capability. No alternate UI.
+   mount.setAttribute('data-litshop-native-settings-owner','');
+   const owner=new AbortController();
+   dialog.addEventListener('close',()=>this.closeSettingsPresentation(dialog),{once:true});
+   dialog.showModal();
+   let mounted:ReturnType<typeof mountNativeAgentSettingsFromReadHost>;
+   try{mounted=mountNativeAgentSettingsFromReadHost(dialog,mount,this.backend,activation!,AbortSignal.any([owner.signal,this.lifecycle.signal]));}
+   catch{owner.abort();this.closeSettingsPresentation(dialog);return;}
+   if(!mounted){owner.abort();this.closeSettingsPresentation(dialog);return;}
+   const current:NativeSettingsModal={dialog,heading,close,owner,dispose:mounted.dispose,settled:false,editorRequested:false};
+   this.nativeSettings=current;this.updateNativeSettingsEditor();
+   void mounted.ready.then(()=>{if(this.nativeSettings===current&&dialog.open){current.settled=true;this.updateNativeSettingsEditor();}});
+   return;
+  }
+  // Ordinary preview retains its existing unavailable presentation. It
+  // never reads device settings or receives a native owner capability.
   const settings=new AgentSettingsView(mount);settings.clear();
-  dialog.addEventListener('close',()=>{settings.clear();dialog.remove();if(this.settingsDialog===dialog)this.settingsDialog=undefined},{once:true});
+  dialog.addEventListener('close',()=>{settings.dispose();this.closeSettingsPresentation(dialog)},{once:true});
   dialog.showModal();
  }
  private renderNav(){
@@ -296,12 +391,12 @@ export class BrowserWorkbench{
   * The host independently revokes the corresponding read/IPC scope. */
  dispose(){
   if(this.disposed)return;
-  this.disposed=true;this.nativeMenu?.dispose();this.nativeReader?.dispose();this.nativeTask?.dispose();this.releaseTaskReadFence?.();this.stopNativeTaskPoll();this.readerRefreshEpoch=undefined;this.researchView?.detachNativeTaskPort();this.chatView?.detachNativeTaskPort();this.nativeNotifications?.dispose();this.physicalNotifications?.dispose();this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
+  this.disposed=true;this.releaseSettingsClear?.();this.releaseSettingsClear=undefined;this.retireNativeSettings();this.nativeMenu?.dispose();this.nativeReader?.dispose();this.nativeTask?.dispose();this.releaseTaskReadFence?.();this.stopNativeTaskPoll();this.readerRefreshEpoch=undefined;this.researchView?.detachNativeTaskPort();this.chatView?.detachNativeTaskPort();this.nativeNotifications?.dispose();this.physicalNotifications?.dispose();this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
   this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.researchView?.applyHostMessage({version:1,type:'research.clear'});
   this.libraryView?.applyHostMessage({version:1,type:'library.clear'});
   window.clearTimeout(this.assetTimer);window.clearTimeout(this.notificationTimer);
-  this.settingsDialog?.close();this.settingsDialog?.remove();this.closeRowTooltip();
+  if(this.settingsDialog)this.closeSettingsPresentation(this.settingsDialog);this.closeRowTooltip();
   this.shell.remove();
  }
  private async reloadStyles(revision:string):Promise<boolean>{
@@ -349,6 +444,7 @@ export class BrowserWorkbench{
   if(this.disposed||this.nativeTask?.pending())return;
   this.taskRefreshPending=false;this.stopNativeTaskPoll();this.researchView?.detachNativeTaskPort();this.chatView?.detachNativeTaskPort();
   const previous=this.mode;
+  if(previous&&previous!==mode&&this.settingsDialog)this.closeSettingsPresentation(this.settingsDialog);
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
   this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;this.libraryPage=undefined;this.libraryPageDepth=0;this.libraryResults=undefined;this.resultRoot=false;this.projectPage=undefined;this.projectPageDepth=0;this.projectPageRefreshNeeded=false;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;

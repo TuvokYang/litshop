@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {NativeAgentSettingsOwnerController,decodeNativeAgentSettingsOwnerSnapshot,NativeAgentSettingsReadOnlyController,decodeNativeAgentSettingsReadOnlySnapshot,mountNativeAgentSettingsFromReadHost} from '../dist/native-agent-settings-owner.js';
+import {NativeAgentSettingsOwnerController,decodeNativeAgentSettingsOwnerSnapshot,NativeAgentSettingsReadOnlyController,decodeNativeAgentSettingsReadOnlySnapshot,mountNativeAgentSettingsFromReadHost,connectNativeAgentSettingsClear} from '../dist/native-agent-settings-owner.js';
 import {BrowserReadHost} from '../dist/browser-host.js';
 import {decodeAgentSettings} from '../dist/agent-settings-contract.js';
 const binding='1'.repeat(64);
@@ -159,4 +159,19 @@ test('actual settings read is fenced by new capability epoch, abort, and owner r
  const closing=host.agentSettings();assert.equal(reads,3);host.retireAgentSettingsRead();held(Response.json(realSettings));
  await assert.rejects(closing);assert.equal(host.canReadAgentSettings(),false);
  await assert.rejects(host.agentSettings());assert.equal(reads,3);
+});
+
+test('only actual private top-frame settings clear event retires; no task/reader reuse or automatic opening',()=>{
+ let receive,cleared=0,removed=false;
+ const port={addEventListener(type,fn){assert.equal(type,'message');receive=fn},removeEventListener(type,fn){assert.equal(type,'message');assert.equal(fn,receive);removed=true}};
+ const win={chrome:{webview:port}};win.top=win;
+ assert.equal(connectNativeAgentSettingsClear(win,{URL:'http://127.0.0.1/browser.html'},()=>{cleared++}),undefined);
+ assert.equal(connectNativeAgentSettingsClear(win,{URL:'https://litshop.localhost/browser.html?other'},()=>{cleared++}),undefined);
+ assert.equal(connectNativeAgentSettingsClear({top:win,chrome:win.chrome},{URL:'https://litshop.localhost/browser.html'},()=>{cleared++}),undefined);
+ const release=connectNativeAgentSettingsClear(win,{URL:'https://litshop.localhost/browser.html'},()=>{cleared++});assert(release);
+ for(const data of [{version:1,type:'workbench.task.clear'},{version:1,type:'workbench.reader.clear'},{version:1,type:'workbench.settings.ready'},
+  {version:2,type:'workbench.settings.clear'},{version:1,type:'workbench.settings.clear',other:true}])receive({data});
+ assert.equal(cleared,0);
+ receive({data:{version:1,type:'workbench.settings.clear'}});assert.equal(cleared,1);
+ release();assert(removed);receive({data:{version:1,type:'workbench.settings.clear'}});assert.equal(cleared,1);
 });

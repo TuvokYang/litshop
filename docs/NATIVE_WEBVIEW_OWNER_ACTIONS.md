@@ -181,3 +181,13 @@ and conceal/late reply). Exact changed sources checked with pinned
 TypeScript no-emit against actual integrated dependencies: **0
 diagnostics**. These are controlled renderer tests; native real modal
 and physical Windows acceptance still require the integrated owner host.
+
+Integrated exact Connect plus physical clear/suspend source (`93373ff` +
+`f49359b0`), local normal merge
+`f3b9c12dd5a6171ac8575d31952791e8b076aff3`, tree
+`6ce7fc3ac57850d9f4fa5824513c64e7eb0b45fb`, full shared
+`npm test`: **182 passed, 0 failed, 1 skipped (183 total)** in 10.04 s,
+including all updated targeted 5 controller/shell and 6 transport cases.
+Log `native-host-connect-clear-webview.log`. This verifies the integrated
+WebView source/controlled contracts; native physical Windows GUI and
+actual owner launch review remain separately gated.
