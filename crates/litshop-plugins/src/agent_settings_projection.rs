@@ -611,7 +611,7 @@ mod tests{
             remote_id:None,error:None,connection_failure:None,updates_truncated:false,
             negotiated:Some(Arc::new(NegotiatedCapabilities::from_attach(caps,state,0))),
             transport_observation:Some(crate::transport_probe::ObservedToolCapabilities::from_initialize(caps)),
-            config_revision:1,runtime_revision:1,config_pending:false,quota_pending:false,supports_account_quota:false,
+            config_revision:1,cache_reuse_warning_revision:None,runtime_revision:1,config_pending:false,quota_pending:false,supports_account_quota:false,
             usage:Arc::new(SessionUsageSnapshot{context:Some(ContextUsage{used:42,size:128_000,breakdown:None,cost:None,cumulative:CumulativeUsage::Unchanged}),..Default::default()}),
             host_context_budget:profile.context_budget,turn_statistics:None,last_turn_telemetry:None,
             telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None,
