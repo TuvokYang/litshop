@@ -14,3 +14,4 @@ pub use client::{LspClient,LspPhase,LspEvent,TextSync,ServerCapabilities,Feature
 pub mod language_registry;
 pub mod service;
 pub mod editor_host;
+pub mod launch_reservation;

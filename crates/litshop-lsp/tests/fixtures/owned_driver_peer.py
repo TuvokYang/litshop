@@ -8,7 +8,7 @@ from pathlib import Path
 
 signal.alarm(12)
 mode = sys.argv[1]
-assert mode in ("normal", "half-header", "half-body", "startup-half")
+assert mode in ("normal", "half-header", "half-body", "startup-half", "cancelled-ready")
 OLD = "int before = 1;\n"
 NEW = "int after = 2;\n"
 
@@ -51,9 +51,15 @@ if mode == "startup-half":
     stall(b"Content-Length: 100\r\n\r\n{\"jsonrpc\":")
 send({"id": init["id"], "result": {"capabilities": {"textDocumentSync": {"openClose": True, "change": 1}}}})
 recv("initialized")
+if mode == "cancelled-ready":
+    Path("initialized-ready").write_text("actual initialized peer\n")
 opened = recv("textDocument/didOpen")["params"]["textDocument"]
 assert opened["languageId"] == "cpp"
 assert opened["text"] == OLD
+if mode == "cancelled-ready":
+    Path("opened-after-cancel").write_text("unexpected stale didOpen\n")
+    while True:
+        time.sleep(0.05)
 if mode == "half-header":
     stall(b"Content-Len")
 if mode == "half-body":

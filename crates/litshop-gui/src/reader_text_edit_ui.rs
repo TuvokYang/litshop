@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub(super) struct EditableTextTab{
     document:Option<TextDocument>,active:bool,opening:Option<Uuid>,close_review:bool,
     lsp_retirement:litshop_lsp::editor_host::EditorRetirementFence,
+    lsp_launch:litshop_lsp::launch_reservation::EditorLaunchSlot,
 }
 struct TextDocument{
     id:Uuid,source:Arc<EditableTextSource>,decoded:Option<DecodedText>,input:Entity<InputState>,
@@ -148,6 +149,7 @@ impl EditableTextTab{
     pub(super) fn saving(&self)->bool{self.document.as_ref().is_some_and(|d|d.saving)}
     pub(super) fn title(&self)->Option<String>{self.document.as_ref().map(|d|d.source.path().file_name().map(|v|v.to_string_lossy().into_owned()).unwrap_or_default())}
     fn retire_lsp(&mut self){
+        self.lsp_launch.invalidate();
         if let Some(lsp)=self.document.as_mut().and_then(|doc|doc.lsp.take()){self.lsp_retirement.track(lsp.retire());}
     }
     pub(super) fn deactivate(&mut self){self.active=false;self.opening=None;self.retire_lsp();}
@@ -231,44 +233,67 @@ impl TextDocument{
 /// host separately obtains the reviewed server grant before starting stdio.
 pub(super) struct NativeEditorLspReview{
     id:Uuid,root:PathBuf,source:Arc<EditableTextSource>,encoding_revision:Uuid,language_revision:Uuid,language:LanguageId,text:String,
+    reservation:litshop_lsp::launch_reservation::EditorLaunchReservation,
 }
 impl NativeEditorLspReview{
     pub(super) fn document_id(&self)->Uuid{self.id}
     pub(super) fn path(&self)->&Path{self.source.path()}
     pub(super) fn language(&self)->LanguageId{self.language}
     pub(super) fn text(&self)->&str{&self.text}
+    /// Future backend use only at the actual reviewed start boundary. No
+    /// production process factory is installed by this reservation.
+    pub(super) fn start_current(&self,spec:&litshop_lsp::language_registry::LaunchSpec,registry:&litshop_lsp::language_registry::LanguageServerRegistry)->Result<()>{
+        self.reservation.start_current(spec,registry)
+    }
+    pub(super) fn retire_unattached<T:litshop_lsp::service::OwnedLspStdio>(&mut self,service:&mut litshop_lsp::service::LspService<T>)->Result<()>{
+        self.reservation.retire_unattached(service)
+    }
 }
 
 impl Workbench{
     /// Called by a future explicit native launch review only, never by
     /// opening/editing the ordinary tab or the WebView/VSCode lanes.
-    pub(super) fn review_native_editor_lsp(&self,cx:&Context<Self>)->Result<NativeEditorLspReview>{
+    pub(super) fn review_native_editor_lsp(&mut self,cx:&Context<Self>)->Result<NativeEditorLspReview>{
         self.profiles.require_current()?;
         anyhow::ensure!(self.mode==WorkbenchMode::Library&&self.editable_text.active()
             &&!self.profiles.transfer_active()&&!self.pending_native_review()
-            &&self.editable_text.lsp_retirement.clear_to_review(),"Ordinary editor not available for language service review");
+            &&self.editable_text.lsp_retirement.clear_to_review()&&self.editable_text.lsp_launch.clear_to_review(),"Ordinary editor not available for language service review");
         let doc=self.editable_text.document.as_ref().filter(|d|!d.saving&&d.decoded.is_some()&&d.lsp.is_none()).context("No exact ordinary editor for language service")?;
         let language=doc.language.confirmed.context("Select the exact file language before reviewing a language service")?;
         doc.source.check_current()?;
+        let text=doc.input.read(cx).value().to_string();
+        let reservation=self.editable_text.lsp_launch.reserve(doc.id,doc.source.path(),language,&text)?;
         Ok(NativeEditorLspReview{id:doc.id,root:self.root.clone(),source:doc.source.clone(),encoding_revision:doc.encoding_revision,
-            language_revision:doc.language.revision,language,text:doc.input.read(cx).value().to_string()})
+            language_revision:doc.language.revision,language,text,reservation})
     }
     pub(super) fn native_editor_lsp_review_current(&self,review:&NativeEditorLspReview,cx:&Context<Self>)->bool{
         self.mode==WorkbenchMode::Library&&self.editable_text.active()&&self.root==review.root
             &&!self.profiles.transfer_active()&&self.profiles.superseded_target().is_none()&&!self.pending_native_review()
-            &&self.editable_text.lsp_retirement.clear_to_review()
+            &&self.editable_text.lsp_retirement.clear_to_review()&&self.editable_text.lsp_launch.current(&review.reservation)
             &&self.editable_text.document.as_ref().is_some_and(|d|d.id==review.id&&!d.saving&&d.decoded.is_some()&&d.lsp.is_none()
                 &&d.encoding_revision==review.encoding_revision&&Arc::ptr_eq(&d.source,&review.source)
                 &&d.language.revision==review.language_revision&&d.language.confirmed==Some(review.language)
                 &&d.input.read(cx).value().to_string()==review.text)
     }
+    /// Future owner factory must already have explicit backend authority and
+    /// the exact independently approved LaunchSpec. This consumes only the
+    /// review stage of the reservation; it does not start a process.
+    pub(super) fn begin_native_editor_lsp_launch(&self,review:&mut NativeEditorLspReview,spec:&litshop_lsp::language_registry::LaunchSpec,
+        registry:&litshop_lsp::language_registry::LanguageServerRegistry,cx:&Context<Self>)->Result<()>{
+        anyhow::ensure!(self.native_editor_lsp_review_current(review,cx),"Ordinary editor changed before language service start");
+        review.source.check_current()?;review.reservation.begin_start(spec,registry)
+    }
     /// Actual owner-worker port is only available after reviewed service
     /// initialize/didOpen. A stale review is discarded and its port Drop
     /// requests actual worker closure; no automatic startup or reconnect.
-    pub(super) fn attach_native_editor_lsp(&mut self,review:NativeEditorLspReview,port:litshop_lsp::editor_host::EditorPort,cx:&mut Context<Self>)->Result<()>{
+    pub(super) fn attach_native_editor_lsp(&mut self,mut review:NativeEditorLspReview,port:litshop_lsp::editor_host::EditorPort,cx:&mut Context<Self>)->Result<()>{
         let watch=port.retirement_watch();let id=review.id;
         let attached=(||->Result<Uuid>{
-            anyhow::ensure!(self.native_editor_lsp_review_current(&review,cx),"Ordinary editor changed after language service review");
+            let exact=self.native_editor_lsp_review_current(&review,cx);
+            // Even if the native owner changed during startup, first bind
+            // this exact returned actor's watch, then deny its attachment.
+            let bound=review.reservation.bind_actual_port(&port)?;
+            anyhow::ensure!(exact&&bound,"Ordinary editor changed after language service review");
             review.source.check_current()?;
             let native=crate::lsp_editor_host::NativeEditorLsp::attach(port,review.id,review.path(),review.language(),review.text())?;
             let key=native.key();self.editable_text.document.as_mut().context("Ordinary editor closed")?.lsp=Some(native);Ok(key)
@@ -431,7 +456,7 @@ impl Workbench{
         cx.subscribe(&input,move|this,_,event,cx|{
             if matches!(event,gpui_component::input::InputEvent::Change){
                 if let Some(doc)=this.editable_text.document.as_mut().filter(|d|d.id==id){
-                    doc.update_dirty(cx);
+                    doc.update_dirty(cx);this.editable_text.lsp_launch.invalidate();
                     if let Some(lsp)=doc.lsp.as_mut(){
                         let text=doc.input.read(cx).value().to_string();
                         if lsp.change(text).is_err(){if let Some(lsp)=doc.lsp.take(){this.editable_text.lsp_retirement.track(lsp.retire());}}
@@ -507,6 +532,7 @@ impl Workbench{
             Ok(decoded)=>{
                 stamp.source.check_current()?;
                 // A real codec/source generation change retires the exact server binding.
+                self.editable_text.lsp_launch.invalidate();
                 if let Some(lsp)=doc.lsp.take(){self.editable_text.lsp_retirement.track(lsp.retire());}
                 doc.input.update(cx,|s,cx|s.set_value(decoded.text.clone(),window,cx));
                 doc.decoded=Some(decoded);doc.encoding=encoding;doc.encoding_revision=Uuid::new_v4();doc.remember_encoding=true;doc.dirty=false;doc.error=None;
@@ -532,6 +558,7 @@ impl Workbench{
         self.profiles.require_current()?;stamp.source.check_current()?;
         let doc=self.editable_text.document.as_mut().context("Ordinary editor closed")?;
         anyhow::ensure!(doc.language.choose(doc.source.path(),stamp.revision,language),"Language choice changed");
+        if doc.language.revision!=stamp.revision{self.editable_text.lsp_launch.invalidate();}
         // Do not replace InputState, modify the buffer, turn on a grammar
         // or launch language services. Future reviews compare this mode.
         cx.notify();Ok(())
@@ -565,6 +592,7 @@ impl Workbench{
         let source=doc.source.clone();let codec=decoded.clone();
         let remember=doc.remember_encoding;let indent=doc.indentation;let remember_indent=doc.remember_indent;let root=self.root.clone();
         // Atomic save can replace the reviewed physical source; no implicit LSP re-open.
+        self.editable_text.lsp_launch.invalidate();
         if let Some(lsp)=doc.lsp.take(){self.editable_text.lsp_retirement.track(lsp.retire());}
         doc.saving=true;doc.error=None;
         let task=cx.background_executor().spawn(async move{

@@ -391,6 +391,7 @@ impl DocumentBinding{
         Ok(())
     }
     pub(crate) fn path(&self)->&Path{&self.path}
+    pub(crate) fn identity(&self)->(u64,u64){self.id}
 }
 
 /// Ordered explicit roots; first is the exact CWD/primary root. No
@@ -481,13 +482,14 @@ impl LaunchReview{
     /// network/install constraints. Owner trust alone is not containment.
     pub fn approve(self,registry:&LanguageServerRegistry,approved:bool,workspace_reviewed:bool)->Result<LaunchSpec>{
         ensure!(approved&&workspace_reviewed,"Explicit installed language server and workspace action review required");
-        self.check_current(registry)?;Ok(LaunchSpec{review:self})
+        self.check_current(registry)?;Ok(LaunchSpec{review:self,approval_id:Uuid::new_v4()})
     }
 }
 /// Move-only launch plan, no Command/spawn/network code. Its getters are for
 /// an actual native host, not model tools or public remote serialization.
-pub struct LaunchSpec{review:LaunchReview}
+pub struct LaunchSpec{review:LaunchReview,approval_id:Uuid}
 impl LaunchSpec{
+    pub(crate) fn approval_id(&self)->Uuid{self.approval_id}
     pub fn executable(&self)->&Path{self.review.executable()}
     pub fn args(&self)->&[String]{&self.review.profile.args}
     pub fn language(&self)->LanguageId{self.review.language()}

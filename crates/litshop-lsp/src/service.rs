@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{ensure,Context,Result};
 use serde::Serialize;
 use sha2::{Digest,Sha256};
-use std::{collections::BTreeMap,io::{Read,Write},path::Path};
+use std::{collections::BTreeMap,io::{Read,Write},path::Path,sync::Arc};
 use uuid::Uuid;
 
 const MAX_EDITOR_BYTES:usize=2*1024*1024;
@@ -76,7 +76,7 @@ pub enum ServiceEvent{
     Ignored,ServerRequestDenied,Shutdown,Failed,
 }
 struct DocumentOwner{
-    file:DocumentBinding,protocol:DocumentStamp,editor:EditorStamp,text_hash:[u8;32],
+    file:Arc<DocumentBinding>,protocol:DocumentStamp,editor:EditorStamp,text_hash:[u8;32],
     status:DiagnosticStatus,frame:Option<EditorFrame>,semantic_status:SemanticStatus,semantic_frame:Option<EditorFrame>,
 }
 pub struct LspService<T:OwnedLspStdio>{
@@ -166,6 +166,8 @@ impl<T:OwnedLspStdio>LspService<T>{
     pub fn phase(&self)->LspPhase{self.client.phase()}
     pub fn server_epoch(&self)->Uuid{self.client.session_id()}
     pub(crate) fn language(&self)->LanguageId{self.launch.language()}
+    pub(crate) fn launch_id(&self)->Uuid{self.launch.approval_id()}
+    pub(crate) fn document_identity(&self,stamp:&EditorStamp)->Result<(u64,u64)>{Ok(self.expected(stamp)?.file.identity())}
     pub fn observed_capabilities(&self)->Option<&ServerCapabilities>{self.client.capabilities()}
     fn invalidate(&mut self){self.client.transport_failed();self.documents.clear();}
     fn check_authority(&mut self,registry:&LanguageServerRegistry)->Result<()>{
@@ -188,10 +190,26 @@ impl<T:OwnedLspStdio>LspService<T>{
             "Invalid or duplicate ordinary editor identity/revision");
         ensure!(matches_language(path,&self.launch),"File language differs from explicit reviewed server");
         let hash=text_hash(&text)?;
-        let file=DocumentBinding::open(self.launch.workspace(),path)?;
+        let file=Arc::new(DocumentBinding::open(self.launch.workspace(),path)?);
+        self.open_bound_document(registry,id,file,revision,text,hash,&||true)
+    }
+    /// Actual reserved worker path: preserve the very same held document
+    /// binding and recheck owner state at didOpen writer admission. No
+    /// external lock is held across the potentially blocking write.
+    pub(crate) fn open_reserved_document(&mut self,registry:&LanguageServerRegistry,id:Uuid,file:Arc<DocumentBinding>,revision:u64,text:String,current:&dyn Fn()->bool)->Result<EditorStamp>{
+        self.check_authority(registry)?;
+        ensure!(!id.is_nil()&&!self.documents.contains_key(&id)&&revision>0&&revision<=MAX_SAFE_SEQUENCE,
+            "Invalid or duplicate reserved editor identity/revision");
+        ensure!(matches_language(file.path(),&self.launch),"Reserved file language differs from explicit reviewed server");
+        let hash=text_hash(&text)?;file.check(self.launch.workspace())?;
+        self.open_bound_document(registry,id,file,revision,text,hash,current)
+    }
+    fn open_bound_document(&mut self,registry:&LanguageServerRegistry,id:Uuid,file:Arc<DocumentBinding>,revision:u64,text:String,hash:[u8;32],current:&dyn Fn()->bool)->Result<EditorStamp>{
         let uri=DocumentUri::from_absolute_path(file.path())?;
         ensure!(!self.documents.values().any(|d|d.protocol.uri==uri),"This file already belongs to an active editor in this connection");
-        let result={let (_,writer)=self.transport.io();self.client.did_open(writer,uri,self.launch.language().wire(),revision,text)};
+        let result={let (_,writer)=self.transport.io();
+            ensure!(current(),"Editor launch reservation invalidated before didOpen writer admission");
+            self.client.did_open(writer,uri,self.launch.language().wire(),revision,text)};
         let protocol=self.protocol_result(result)?;
         let editor=editor_stamp(id,&protocol);
         self.documents.insert(id,DocumentOwner{file,protocol,editor:editor.clone(),text_hash:hash,status:DiagnosticStatus::Awaiting,frame:None,semantic_status:SemanticStatus::Awaiting,semantic_frame:None});

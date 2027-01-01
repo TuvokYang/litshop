@@ -3,7 +3,7 @@
 //! input. No child descendants; production process-tree containment is separate.
 #![cfg(target_os="linux")]
 use anyhow::{bail,ensure,Context,Result};
-use litshop_lsp::{editor_host::{EditorPort,EditorWorker,WorkerStatus,EditorRetirementFence},language_registry::*,service::*,read_frame,LspPhase};
+use litshop_lsp::{editor_host::{EditorPort,EditorWorker,WorkerStatus,EditorRetirementFence},language_registry::*,launch_reservation::EditorLaunchSlot,service::*,read_frame,LspPhase};
 use serde_json::json;
 use std::{fs,io::{self,Cursor,Read,Write},os::fd::AsRawFd,path::{Path,PathBuf},process::{Child,ChildStdin,Command,Stdio},
     sync::{Arc,Mutex,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver}},thread::{self,JoinHandle},time::{Duration,Instant}};
@@ -110,8 +110,8 @@ fn stage(packet:PumpEvent,staged:&Arc<Mutex<Cursor<Vec<u8>>>>)->Result<()>{match
     PumpEvent::Eof=>bail!("Fixture stdout ended before a protocol terminal"),PumpEvent::Malformed=>bail!("Malformed or truncated fixture frame"),
 }}
 #[derive(Debug,PartialEq,Eq)]
-enum Outcome{Graceful,InitDeadline,CloseDeadline}
-struct Driver{port:Receiver<EditorPort>,go:mpsc::SyncSender<()>,thread:JoinHandle<Result<Outcome>>,proof:Arc<Proof>,root:tempfile::TempDir,id:Uuid,path:PathBuf}
+enum Outcome{Graceful,InitDeadline,CloseDeadline,CancelledBeforeAttach}
+struct Driver{port:Receiver<EditorPort>,go:mpsc::SyncSender<()>,thread:JoinHandle<Result<Outcome>>,proof:Arc<Proof>,root:tempfile::TempDir,id:Uuid,path:PathBuf,slot:EditorLaunchSlot}
 fn start_driver(mode:&str)->Result<Driver>{
     let root=tempfile::tempdir()?;let base=root.path().canonicalize()?;
     let path=base.join("selected.h");fs::write(&path,OLD)?;
@@ -121,14 +121,27 @@ fn start_driver(mode:&str)->Result<Driver>{
     registry.put(ServerProfile{id:"controlled".into(),label:"Owned driver fixture".into(),kind:ServerKind::Custom,enabled:true,
         languages:vec![LanguageId::Cpp],program:python,args:vec![script.to_str().context("Fixture path")?.into(),mode.into()],initialization_options:json!({"fixture":true}),settings:json!({})})?;
     let launch=registry.review_launch("controlled",LanguageId::Cpp,&[base])?.approve(&registry,true,true)?;
-    let id=Uuid::new_v4();let owner_path=path.clone();let proof=Arc::new(Proof::default());let owned_proof=proof.clone();
+    let id=Uuid::new_v4();let proof=Arc::new(Proof::default());let owned_proof=proof.clone();
+    let mut slot=EditorLaunchSlot::default();let mut reservation=slot.reserve(id,&path,LanguageId::Cpp,OLD)?;
+    assert!(slot.reserve(id,&path,LanguageId::C,OLD).is_err());
+    reservation.begin_start(&launch,&registry)?;assert!(!slot.clear_to_review());
+    let cancel_mode=mode=="cancelled-ready";
     let (port_tx,port)=mpsc::sync_channel(1);let (go,go_rx)=mpsc::sync_channel(1);
     let (frame_tx,frames)=mpsc::sync_channel(3);let staged=Arc::new(Mutex::new(Cursor::new(Vec::new())));let reader=staged.clone();
     let thread=thread::Builder::new().name("lsp-test-owner".into()).spawn(move||->Result<Outcome>{
+        reservation.start_current(&launch,&registry)?;
         let mut service=LspService::start(launch,&registry,|spec|FixtureTransport::start(spec,reader,frame_tx,owned_proof.clone()))?;
-        let first=match frames.recv_timeout(INIT_LIMIT){Ok(v)=>v,Err(mpsc::RecvTimeoutError::Timeout)=>{service.retire()?;return Ok(Outcome::InitDeadline);},Err(_)=>{service.retire()?;bail!("Fixture pump disconnected before initialize")}};
+        let first=match frames.recv_timeout(INIT_LIMIT){Ok(v)=>v,Err(mpsc::RecvTimeoutError::Timeout)=>{reservation.retire_unattached(&mut service)?;return Ok(Outcome::InitDeadline);},Err(_)=>{reservation.retire_unattached(&mut service)?;bail!("Fixture pump disconnected before initialize")}};
         stage(first,&staged)?;ensure!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(_)),"Missing actual fixture initialize");
-        let (mut worker,owner_port)=EditorWorker::attach(service,&registry,id,&owner_path,1,OLD.into())?;
+        if cancel_mode{
+            // Test harness delays didOpen so the exact native owner can
+            // invalidate the real already-initialized launch in flight.
+            go_rx.recv_timeout(INIT_LIMIT)?;
+            ensure!(EditorWorker::attach_reserved(service,&registry,&mut reservation,1,OLD.into()).is_err(),"Invalidated launch must not perform didOpen or return a port");
+            return Ok(Outcome::CancelledBeforeAttach)
+        }
+        let (mut worker,owner_port)=EditorWorker::attach_reserved(service,&registry,&mut reservation,1,OLD.into())?;
+        ensure!(reservation.bind_actual_port(&owner_port)?,"Actual reserved fixture actor changed");
         ensure!(port_tx.send(owner_port).is_ok(),"Fixture owner retired before attach");
         // Barrier only for deterministic coalescing in the test. No actual
         // product scheduler/launch readiness implied by this test gate.
@@ -147,7 +160,7 @@ fn start_driver(mode:&str)->Result<Driver>{
             }
         }
     })?;
-    Ok(Driver{port,go,thread,proof,root,id,path})
+    Ok(Driver{port,go,thread,proof,root,id,path,slot})
 }
 fn join(driver:Driver)->Result<Outcome>{let deadline=Instant::now()+Duration::from_secs(7);
     while !driver.thread.is_finished(){ensure!(Instant::now()<deadline,"Owned fixture driver failed to join");thread::sleep(IDLE);}
@@ -155,7 +168,9 @@ fn join(driver:Driver)->Result<Outcome>{let deadline=Instant::now()+Duration::fr
     assert!(driver.proof.reaped.load(Ordering::Acquire));assert!(driver.proof.pump_joined.load(Ordering::Acquire));
     assert_eq!(driver.proof.forced.load(Ordering::Acquire),outcome!=Outcome::Graceful);
     assert_eq!(driver.proof.clean_exit.load(Ordering::Acquire),outcome==Outcome::Graceful);
-    assert!(!driver.proof.overflow.load(Ordering::Acquire));Ok(outcome)
+    assert!(!driver.proof.overflow.load(Ordering::Acquire));assert!(driver.slot.clear_to_review(),"Actual reserved worker must physically retire before another review");
+    if outcome==Outcome::CancelledBeforeAttach{assert!(!driver.root.path().join("opened-after-cancel").exists(),"Invalidated launch disclosed ordinary buffer");}
+    Ok(outcome)
 }
 fn wait_marker(root:&Path,name:&str)->Result<()>{let deadline=Instant::now()+Duration::from_secs(2);
     while !root.join(name).exists(){ensure!(Instant::now()<deadline,"Missing owned fixture marker {name}");thread::sleep(IDLE);}Ok(())}
@@ -163,7 +178,8 @@ fn wait_marker(root:&Path,name:&str)->Result<()>{let deadline=Instant::now()+Dur
 #[test]
 #[ignore="explicit controlled Linux fixture process; not a production language-server backend"]
 fn actual_quiet_stdio_driver_accepts_latest_edit_and_reaps_after_shutdown()->Result<()>{
-    let driver=start_driver("normal")?;let mut port=driver.port.recv_timeout(Duration::from_secs(3))?;
+    let mut driver=start_driver("normal")?;let mut port=driver.port.recv_timeout(Duration::from_secs(3))?;
+    assert!(!driver.slot.clear_to_review());assert!(driver.slot.reserve(driver.id,&driver.path,LanguageId::Cpp,OLD).is_err());
     assert!(port.matches_owner(driver.id,&driver.path,LanguageId::Cpp,OLD));assert!(!port.matches_owner(driver.id,&driver.path,LanguageId::C,OLD));
     assert!(port.submit_text("int intermediate = 0;\n".into())?);assert!(port.submit_text(NEW.into())?);
     driver.go.send(())?;
@@ -197,4 +213,14 @@ fn actual_partial_header_and_body_do_not_block_close_or_fake_diagnostics()->Resu
 fn actual_partial_initialize_times_out_without_exposing_native_port()->Result<()>{
     let driver=start_driver("startup-half")?;wait_marker(driver.root.path(),"partial-ready")?;
     assert!(driver.port.recv_timeout(Duration::from_secs(3)).is_err());assert_eq!(join(driver)?,Outcome::InitDeadline);Ok(())
+}
+
+#[test]
+#[ignore="explicit controlled Linux fixture process; not a production language-server backend"]
+fn actual_invalidated_initialized_launch_never_attaches_and_reaps_exact_actor()->Result<()>{
+    let mut driver=start_driver("cancelled-ready")?;wait_marker(driver.root.path(),"initialized-ready")?;
+    driver.slot.invalidate();assert!(!driver.slot.clear_to_review());
+    assert!(driver.slot.reserve(driver.id,&driver.path,LanguageId::Cpp,OLD).is_err());
+    driver.go.send(())?;assert!(driver.port.recv_timeout(Duration::from_secs(3)).is_err());
+    assert_eq!(join(driver)?,Outcome::CancelledBeforeAttach);Ok(())
 }

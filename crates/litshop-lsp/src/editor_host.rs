@@ -1,7 +1,7 @@
 //! Native owner-to-LSP worker channel. No process creation, browser or
 //! provider access. One actual already-open editor, bounded latest snapshot
 //! and frame slots; worker drives the reviewed service on actual readiness.
-use crate::{language_registry::{LanguageId,LanguageServerRegistry},service::{DiagnosticStatus,SemanticStatus,EditorFrame,EditorStamp,LspService,OwnedLspStdio,ServiceEvent},LspPhase,TextSnapshot};
+use crate::{language_registry::{LanguageId,LanguageServerRegistry},service::{DiagnosticStatus,SemanticStatus,EditorFrame,EditorStamp,LspService,OwnedLspStdio,ServiceEvent},launch_reservation::EditorLaunchReservation,LspPhase,TextSnapshot};
 use anyhow::{ensure,Context,Result};
 use sha2::{Digest,Sha256};
 use std::{path::{Path,PathBuf},sync::{Arc,Mutex,mpsc::{self,Receiver,SyncSender}},time::Duration};
@@ -11,7 +11,7 @@ const MAX_BYTES:usize=2*1024*1024;
 const MAX_LINES:usize=50_000;
 const MAX_REVISION:u64=9_007_199_254_740_991;
 fn digest(text:&str)->[u8;32]{Sha256::digest(text.as_bytes()).into()}
-fn checked(text:&str)->Result<[u8;32]>{
+pub(crate) fn checked(text:&str)->Result<[u8;32]>{
     ensure!(text.len()<=MAX_BYTES,"LSP editor buffer exceeds budget");
     ensure!(TextSnapshot::from_text(text.to_owned())?.line_count()<=MAX_LINES,"LSP editor line budget exceeds limit");
     Ok(digest(text))
@@ -65,7 +65,7 @@ impl EditorRetirementFence{
 /// Native UI endpoint. A unique owner lease and exact local selected path
 /// are not serialized into any remote protocol.
 pub struct EditorPort{
-    key:Uuid,document:Uuid,epoch:Uuid,path:PathBuf,language:LanguageId,shared:Arc<Mutex<Mailbox>>,
+    key:Uuid,document:Uuid,epoch:Uuid,path:PathBuf,language:LanguageId,launch_id:Uuid,source_identity:(u64,u64),shared:Arc<Mutex<Mailbox>>,
     wake:SyncSender<()>,last_sequence:u64,last_semantic_sequence:u64,
 }
 impl EditorPort{
@@ -76,6 +76,12 @@ impl EditorPort{
     /// The actual reviewed didOpen language is part of the native lease,
     /// not inferred from a server label or an ambiguous filename.
     pub fn language(&self)->LanguageId{self.language}
+    pub(crate) fn matches_launch_identity(&self,approval:Uuid,document:Uuid,path:&Path,language:LanguageId,physical:(u64,u64))->bool{
+        self.launch_id==approval&&self.document==document&&self.path==path&&self.language==language&&self.source_identity==physical
+    }
+    pub(crate) fn matches_launch_text(&self,hash:[u8;32])->bool{
+        self.shared.try_lock().is_ok_and(|m|!m.closed&&m.status==WorkerStatus::Active&&m.hash==hash)
+    }
     pub fn matches_owner(&self,document:Uuid,path:&Path,language:LanguageId,text:&str)->bool{
         document==self.document&&path==self.path&&language==self.language&&text.len()<=MAX_BYTES
             &&self.shared.lock().is_ok_and(|m|!m.closed&&m.status==WorkerStatus::Active&&m.hash==digest(text))
@@ -156,23 +162,49 @@ impl<T:OwnedLspStdio> EditorWorker<T>{
     /// The prior reviewed stdio owner is consumed; there is no disconnected
     /// UI port that pretends to have diagnostic capability.
     pub fn attach(mut service:LspService<T>,registry:&LanguageServerRegistry,document:Uuid,path:&Path,revision:u64,text:String)->Result<(Self,EditorPort)>{
-        let attached=(||->Result<([u8;32],EditorStamp)>{
+        let attached=(||->Result<([u8;32],EditorStamp,(u64,u64))>{
             ensure!(service.phase()==LspPhase::Ready,"LSP owner must initialize actual stdio first");
             let hash=checked(&text)?;
             let stamp=service.open_document(registry,document,path,revision,text.clone())?;
-            Ok((hash,stamp))
+            let physical=service.document_identity(&stamp)?;
+            Ok((hash,stamp,physical))
         })();
-        let (hash,stamp)=match attached{
+        let (hash,stamp,physical)=match attached{
             Ok(value)=>value,
             Err(error)=>{
                 if service.retire().is_err(){anyhow::bail!("Editor admission rejected; actual process retirement uncertain")}
                 return Err(error)
             }
         };
-        let shared=Arc::new(Mutex::new(Mailbox{closed:false,status:WorkerStatus::Active,revision,hash,latest:None,delivery:None,semantic_delivery:None}));
+        Ok(Self::from_attached(service,stamp,path.to_owned(),physical,hash,text))
+    }
+    /// Production-neutral native handoff foundation. The service is already
+    /// actually initialized by an independently permitted owned backend.
+    /// Only the reservation's held source may reach the real didOpen, and
+    /// an invalidated pre-write reservation requests exact service retire.
+    /// Caller still consumes the actual returned port through bind_actual_port
+    /// before delivering it to the native editor.
+    pub fn attach_reserved(mut service:LspService<T>,registry:&LanguageServerRegistry,reservation:&mut EditorLaunchReservation,revision:u64,text:String)->Result<(Self,EditorPort)>{
+        if !reservation.matches_service(&service){
+            service.retire()?;anyhow::bail!("Actual service does not belong to reserved editor launch");
+        }
+        let opened=(||->Result<(EditorStamp,PathBuf,(u64,u64),[u8;32])>{
+            ensure!(service.phase()==LspPhase::Ready,"LSP owner must initialize actual stdio first");
+            let (document,file,hash)=reservation.document_for_service(&service,&text)?;
+            let path=file.path().to_owned();let physical=file.identity();
+            let stamp=service.open_reserved_document(registry,document,file,revision,text.clone(),&||reservation.starting())?;
+            Ok((stamp,path,physical,hash))
+        })();
+        let (stamp,path,physical,hash)=match opened{
+            Ok(v)=>v,Err(error)=>{reservation.retire_unattached(&mut service)?;return Err(error)}
+        };
+        Ok(Self::from_attached(service,stamp,path,physical,hash,text))
+    }
+    fn from_attached(service:LspService<T>,stamp:EditorStamp,path:PathBuf,physical:(u64,u64),hash:[u8;32],text:String)->(Self,EditorPort){
+        let shared=Arc::new(Mutex::new(Mailbox{closed:false,status:WorkerStatus::Active,revision:stamp.revision,hash,latest:None,delivery:None,semantic_delivery:None}));
         let (tx,rx)=mpsc::sync_channel(1);
-        let port=EditorPort{key:Uuid::new_v4(),document,epoch:stamp.server_epoch,path:path.to_owned(),language:service.language(),shared:shared.clone(),wake:tx,last_sequence:0,last_semantic_sequence:0};
-        Ok((Self{service,stamp,text,shared,wake:rx,closing:false,retired:false},port))
+        let port=EditorPort{key:Uuid::new_v4(),document:stamp.document_id,epoch:stamp.server_epoch,path,language:service.language(),launch_id:service.launch_id(),source_identity:physical,shared:shared.clone(),wake:tx,last_sequence:0,last_semantic_sequence:0};
+        (Self{service,stamp,text,shared,wake:rx,closing:false,retired:false},port)
     }
     pub fn phase(&self)->LspPhase{self.service.phase()}
     /// External native worker can wait for command readiness when its own
