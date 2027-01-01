@@ -642,8 +642,9 @@ mod tests{
         // Unknown matcher lookbehind intentionally defers every text chunk
         // until the exact terminal. No early streamed copy to rescue an
         // incorrectly discarded last_turn during the close race.
-        guard.replace_matcher_and_projector(Arc::new(|_|false),Arc::new(|text,_|Some(
+        guard.replace_matcher_and_projector(Arc::new(|bytes|bytes==b"owner raw fixture"),Arc::new(|text,_|Some(
             if text=="owner raw fixture"{"pause request".into()}else{text.to_owned()})));
+        assert_eq!(guard.project_prompt("owner raw fixture")?,"pause request");
         let host=QuickAssistantHost::text_only(id,true)?;
         let mut quick=QuickAssistantConversation::create_at(host,db,"Quick fixture",guard)?;
         let exe=tmp.path().join("quick-pause-peer");
