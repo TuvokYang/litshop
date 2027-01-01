@@ -126,6 +126,16 @@ impl QuickChatWriter{
             &&state(db,&self.header.id)?.as_ref()==Some(&self.state)&&self.state.final_outcome.is_none(),
             "Quick archive revision, actor or turn changed");check_header(&self.header)
     }
+    /// Current owner-only read, transactionally bound to the exact held
+    /// writer and revision. Never recover or resume an older actor.
+    pub(crate) fn projection_record(&self,db:&ChatCatalog)->Result<ChatRecord>{
+        db.require_presence(&self.presence)?;
+        let tx=db.db.unchecked_transaction()?;
+        self.verify(&tx)?;
+        let row=ChatCatalog::read(&tx,&self.header.id)?.context("Missing quick conversation")?;
+        ensure!(ChatHeader::from_record(&row)==self.header,"Quick conversation changed");
+        tx.commit()?;Ok(row)
+    }
     /// Bind the actual newly opened SessionManager epoch once. No remote
     /// session ID is stored or used here; this accepts the local worker epoch.
     pub fn bind_actor(&mut self,db:&mut ChatCatalog,epoch:&str)->Result<()>{
@@ -252,6 +262,12 @@ impl QuickChatArchiveWitness{
         tx.commit()?;Ok(())
     }
     pub fn verify_persisted(&self)->Result<()>{self.verify(&ChatCatalog::open_readonly(&self.catalog)?)}
+    pub(crate) fn projection_record(&self,db:&ChatCatalog)->Result<ChatRecord>{
+        let tx=db.db.unchecked_transaction()?;
+        self.verify_connection(&tx,db.physical_catalog_path())?;
+        let row=ChatCatalog::read(&tx,&self.header.id)?.context("Missing quick archive")?;
+        tx.commit()?;Ok(row)
+    }
 }
 
 #[cfg(test)]

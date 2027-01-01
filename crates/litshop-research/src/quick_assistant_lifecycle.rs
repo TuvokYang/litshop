@@ -208,7 +208,7 @@ impl QuickAssistantHost{
     pub(crate) fn send_reviewed_text(&mut self,epoch:&str,text:String,approved:bool)->Result<u64>{
         ensure!(self.state.epoch.as_deref()==Some(epoch)&&approved&&self.turn_admitted.is_none(),"Quick Assistant requires one exact reviewed outstanding turn");
         let id=self.state.chat_id.to_string();
-        let sent=self.active_session()?.send(&id,text,true);
+        let sent=self.active_session()?.send_exact_quick_owner_text(&id,epoch,text,true);
         match sent{Ok(turn)=>{self.turn_admitted=Some(turn);Ok(turn)},Err(e)=>{let _=self.request_stop();Err(e)}}
     }
     pub(crate) fn drain_actual_updates(&self)->Result<Vec<litshop_plugins::acp_sessions::SessionUpdate>>{
@@ -336,6 +336,11 @@ pub struct QuickAssistantConversation{
     guard:ResultGuard,outcome:QuickChatOutcome,archive_uncertain:bool,cleanup_attempted:bool,
     observed_turn:Option<u64>,observed_text:String,observed_gap:bool,pause_requested:Option<u64>,
 }
+/// Verified current durable owner transcript plus separately observed,
+/// contiguous live provider text. No provider ID, tool or execution grant.
+pub struct QuickAssistantTranscript{
+    pub revision:u64,pub messages:Vec<(bool,String)>,pub active_response:String,pub live_incomplete:bool,
+}
 pub struct QuickAssistantPoll{
     pub state:QuickAssistantState,pub actual_status:Option<SessionStatus>,
     pub actual_updates:Vec<litshop_plugins::acp_sessions::SessionUpdate>,
@@ -356,6 +361,32 @@ impl QuickAssistantConversation{
     pub fn actor_status(&self)->Option<SessionStatus>{self.host.actor_status()}
     pub fn archive(&self)->Option<&QuickChatArchiveWitness>{self.archive.as_ref()}
     pub fn owned_worker_count(&self)->usize{self.host.owned_worker_count()}
+    /// A local revision hint for the worker's bounded display cache. Not a
+    /// disclosure or write receipt; actual bytes are checked by projection.
+    pub fn transcript_revision(&self)->Result<u64>{
+        ensure!(!self.archive_uncertain,"Quick Assistant archive outcome unknown");
+        self.writer.as_ref().map(|w|w.header().revision).or_else(||self.archive.as_ref().map(|a|a.revision()))
+            .context("Missing exact Quick Assistant archive")
+    }
+    pub fn observed_live_text(&self)->Result<(String,bool)>{
+        ensure!(!self.archive_uncertain,"Quick Assistant archive outcome unknown");
+        let live=self.observed_turn.is_some()&&self.writer.as_ref().is_some_and(|w|w.active_turn()==self.observed_turn)
+            &&matches!(self.state().phase,QuickAssistantPhase::Active|QuickAssistantPhase::Stopping);
+        let text=if live&&!self.observed_gap{self.guard.check_bytes(self.observed_text.as_bytes())?;self.observed_text.clone()}else{String::new()};
+        Ok((text,live&&self.observed_gap))
+    }
+    /// Only the exact actor owner can read this held writer or its finalized
+    /// witness. The UI cannot manufacture a saved user/result bubble from
+    /// queue admission or raw event fragments. Recheck current disclosure.
+    pub fn transcript_projection(&self)->Result<QuickAssistantTranscript>{
+        ensure!(!self.archive_uncertain,"Quick Assistant archive outcome unknown");
+        let row=if let Some(writer)=self.writer.as_ref(){writer.projection_record(&self.catalog)?}
+            else{self.archive.as_ref().context("Missing exact Quick Assistant archive")?.projection_record(&self.catalog)?};
+        ensure!(row.id==self.state().chat_id.to_string()&&row.readonly&&row.project.is_none(),"Quick Assistant transcript scope changed");
+        for (_,text) in &row.body.messages{self.guard.check_bytes(text.as_bytes())?;}
+        let (active_response,live_incomplete)=self.observed_live_text()?;
+        Ok(QuickAssistantTranscript{revision:row.revision,messages:row.body.messages,active_response,live_incomplete})
+    }
     pub fn can_send(&self)->bool{
         self.host.state.phase==QuickAssistantPhase::Active&&!self.archive_uncertain&&self.host.turn_admitted.is_none()&&self.pause_requested.is_none()
             &&self.writer.as_ref().is_some_and(|w|w.has_message_slots()&&w.active_turn().is_none())
@@ -397,6 +428,11 @@ impl QuickAssistantConversation{
     pub fn send_text(&mut self,epoch:&str,text:String,approved:bool)->Result<u64>{
         ensure!(self.can_send()&&self.writer.as_ref().is_some_and(|w|w.session_epoch()==Some(epoch)&&w.active_turn().is_none()),"Quick Assistant turn unavailable");
         ensure!(approved,"Explicit Quick Assistant send approval required");
+        // Keep the editable original in the owner UI only. The exact
+        // guarded API-bound user projection is the only persisted text.
+        // The strict SessionManager admission reprojects under its lock and
+        // refuses a changed projection; never archive different raw bytes.
+        let text=self.guard.project_prompt(&text)?;
         // Check the exact current archive cursor and predictable byte/row
         // budget before contacting a provider. No admission on overflow.
         self.writer.as_ref().unwrap().preflight_user(&self.catalog,epoch,&text,&self.guard)?;
@@ -601,7 +637,8 @@ mod tests{
         // Unknown matcher lookbehind intentionally defers every text chunk
         // until the exact terminal. No early streamed copy to rescue an
         // incorrectly discarded last_turn during the close race.
-        guard.replace_matcher(Arc::new(|_|false));
+        guard.replace_matcher_and_projector(Arc::new(|_|false),Arc::new(|text,_|Some(
+            if text=="owner raw fixture"{"pause request".into()}else{text.to_owned()})));
         let host=QuickAssistantHost::text_only(id,true)?;
         let mut quick=QuickAssistantConversation::create_at(host,db,"Quick fixture",guard)?;
         let exe=tmp.path().join("quick-pause-peer");
@@ -622,7 +659,7 @@ mod tests{
                 thread::sleep(Duration::from_millis(5));
             }Ok(())
         };
-        let first=quick.send_text(&epoch,"pause request".into(),true)?;assert_eq!(first,1);
+        let first=quick.send_text(&epoch,"owner raw fixture".into(),true)?;assert_eq!(first,1);
         wait_gate(&mut quick,first)?;assert!(quick.can_pause());assert!(quick.observed_text.is_empty());
         assert!(quick.pause_turn(&Uuid::new_v4().to_string(),first,true).is_err());
         assert!(quick.pause_turn(&epoch,first+1,true).is_err());
@@ -697,6 +734,9 @@ mod tests{
             let text=format!("quick fixture {index}");
             let turn=quick.send_text(&epoch,text.clone(),true)?;
             assert_eq!(turn,index);
+            let admitted=quick.transcript_projection()?;
+            assert_eq!(admitted.messages.len(),index as usize*2-1);
+            assert_eq!(admitted.messages.last(),Some(&(true,text)));
             assert!(quick.send_text(&epoch,"No second outstanding turn".into(),true).is_err());
             let deadline=Instant::now()+Duration::from_secs(16);
             while !quick.can_send(){
@@ -705,6 +745,10 @@ mod tests{
             }
             assert_eq!(quick.state().epoch.as_deref(),Some(epoch.as_str()));
             assert_eq!(quick.owned_worker_count(),1);
+            let done=quick.transcript_projection()?;
+            assert_eq!(done.messages.len(),index as usize*2);
+            assert_eq!(done.messages.last(),Some(&(false,format!("answer {index}"))));
+            assert!(done.active_response.is_empty()&&!done.live_incomplete);
         }
         quick.request_stop()?;
         let deadline=Instant::now()+Duration::from_secs(16);
@@ -715,6 +759,9 @@ mod tests{
         assert_eq!(quick.owned_worker_count(),0);
         let witness=quick.archive().unwrap();witness.verify_persisted()?;
         assert_eq!(witness.chat_id(),id.to_string());assert_eq!(witness.message_count(),4);
+        let projected=quick.transcript_projection()?;
+        assert_eq!(projected.revision,witness.revision());assert_eq!(projected.messages.len(),4);
+        assert!(projected.active_response.is_empty());
         assert!(quick.prepare_artifact(&path).is_err());
         let db=ChatCatalog::open_readonly(&db_path)?;
         let row=db.get(&id.to_string())?.unwrap();assert!(row.readonly);assert_eq!(row.body.messages,vec![(true,"quick fixture 1".into()),(false,"answer 1".into()),(true,"quick fixture 2".into()),(false,"answer 2".into())]);

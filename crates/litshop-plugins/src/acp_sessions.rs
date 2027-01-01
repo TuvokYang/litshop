@@ -1747,6 +1747,21 @@ impl SessionManager{
         ensure!(exact(&s),"Reader history actor changed");
         Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,Some(TurnRelease::ReaderHistory(release)))
     }
+    /// Exact guarded owner text for a privately held, tool-free quick
+    /// actor. This is stricter than generic send: no task/queue/attachments,
+    /// environment or compaction can be admitted here. No new launch/grant.
+    /// The caller has already projected the user text and may persist it
+    /// only after exact admission. Any re-projection difference denies.
+    pub fn send_exact_quick_owner_text(&self,id:&str,epoch:&str,text:String,approved:bool)->Result<u64>{
+        ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT,"Explicit bounded Quick Assistant send approval required");
+        let entry=self.entries.get(id).context("Unknown Quick Assistant actor")?;
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&s.status.local_id==id&&s.status.session_epoch==epoch&&s.runtime_idle()
+            &&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
+            &&s.reader_history_actor.is_none()&&!s.logical.enabled()&&!s.compacted_pending&&s.compacted_context.is_none(),
+            "Quick Assistant exact actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text.clone(),text,vec![],None,None,true,true,None)
+    }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
         Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false,None)
     }
