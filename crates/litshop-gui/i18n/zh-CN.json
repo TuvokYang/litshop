@@ -11684,6 +11684,7 @@
   "agent.composer.capabilities-loaded": {"full":"已加载","compact":"已加载"},
   "agent.composer.capabilities-selected": {"full":"已启用","compact":"已启用"},
   "reader.text.open": {"compact":"文本","full":"打开普通可编辑文本…"},
+  "reader.text.additional-source-files": {"compact":"其他源码","full":"其他源码（Fortran、VHDL、Verilog 等）"},
   "reader.text.files": {"compact":"文本","full":"支持的文本、源码和配置文件"},
   "reader.text.finish-first": {"compact":"未存","full":"请先保存或明确放弃当前普通文本草稿，再打开其他文件。"},
   "reader.text.ordinary": {"compact":"普通","full":"普通可编辑文本 · 非文献附件"},

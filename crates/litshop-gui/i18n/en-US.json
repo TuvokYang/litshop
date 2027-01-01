@@ -11684,6 +11684,7 @@
   "agent.composer.capabilities-loaded": {"full":"Loaded","compact":"Loaded"},
   "agent.composer.capabilities-selected": {"full":"Enabled","compact":"Enabled"},
   "reader.text.open": {"compact":"Text","full":"Open editable ordinary text…"},
+  "reader.text.additional-source-files": {"compact":"More source files","full":"Additional source files (Fortran, VHDL, Verilog and others)"},
   "reader.text.files": {"compact":"Text","full":"Supported text, source code and configurations"},
   "reader.text.finish-first": {"compact":"Unsaved","full":"Save or explicitly discard the existing ordinary text draft before opening another file."},
   "reader.text.ordinary": {"compact":"Local","full":"Ordinary editable text · not a literature attachment"},

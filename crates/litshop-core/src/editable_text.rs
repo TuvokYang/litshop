@@ -34,9 +34,24 @@ pub const EDITABLE_TEXT_TYPES:&[(&str,&str)]=&[
     ("bib","BibTeX"),("csv","CSV"),("tsv","TSV"),("sql","SQL"),("r","R"),("lua","Lua"),("rb","Ruby"),("kt","Kotlin"),
     ("swift","Swift"),("cmake","CMake"),("log","Log Text"),
 ];
+/// Separate native picker group: explicit additional source extensions
+/// supported by the reviewed LSP language registry. This is an ordinary
+/// text admission allowlist, not a parser or server capability claim.
+/// Keep each picker filter bounded independently (at most 64 extensions).
+pub const EDITABLE_LSP_SOURCE_TYPES:&[(&str,&str)]=&[
+    ("pyi","Python"),("mts","TypeScript"),("cts","TypeScript"),
+    ("C","C++"),("c++","C++"),("h++","C++ Header"),("inl","C++"),
+    ("f","Fortran"),("for","Fortran"),("f77","Fortran"),("f90","Fortran"),
+    ("f95","Fortran"),("f03","Fortran"),("f05","Fortran"),("f08","Fortran"),
+    ("f18","Fortran"),("fpp","Fortran"),
+    ("vhd","VHDL"),("vhdl","VHDL"),("v","Verilog"),("vh","Verilog"),
+    ("sv","SystemVerilog"),("svh","SystemVerilog"),
+];
 pub fn editable_text_language(path:&Path)->Option<&'static str>{
     let ext=path.extension()?.to_str()?;
-    EDITABLE_TEXT_TYPES.iter().find(|(suffix,_)|suffix.eq_ignore_ascii_case(ext)).map(|(_,label)|*label)
+    if ext=="C"{return Some("C++");}
+    EDITABLE_TEXT_TYPES.iter().chain(EDITABLE_LSP_SOURCE_TYPES)
+        .find(|(suffix,_)|suffix.eq_ignore_ascii_case(ext)).map(|(_,label)|*label)
 }
 fn credential_location(path:&Path)->bool{
     let blocked_dir=[".ssh",".aws",".gnupg",".kube",".azure"];
@@ -411,8 +426,8 @@ mod tests{
     #[test]fn explicit_source_type_registry_refuses_credentials_and_binary_content()->Result<()>{
         use litshop_publication::text_encoding::TextEncoding;
         let t=tempfile::tempdir()?;let library=t.path().join("library");fs::create_dir(&library)?;
-        assert!(EDITABLE_TEXT_TYPES.len()<=64,"Native picker supports at most 64 extensions per filter");
-        for (extension,label) in EDITABLE_TEXT_TYPES{
+        assert!(EDITABLE_TEXT_TYPES.len()<=64&&EDITABLE_LSP_SOURCE_TYPES.len()<=64,"Native picker supports at most 64 extensions per filter");
+        for (extension,label) in EDITABLE_TEXT_TYPES.iter().chain(EDITABLE_LSP_SOURCE_TYPES){
             let path=t.path().join(format!("example.{extension}"));
             fs::write(&path,b"owner-selected plain source\n")?;
             assert_eq!(editable_text_language(&path),Some(*label));
@@ -420,6 +435,22 @@ mod tests{
         }
         assert_eq!(editable_text_language(Path::new("example.TS")),Some("TypeScript"));
         assert_eq!(editable_text_language(Path::new("example.H")),Some("C/C++ Header"));
+        assert_eq!(editable_text_language(Path::new("example.C")),Some("C++"));
+        let scientific=[("solver.F90","Fortran","program test\n  print *, '测试'\nend program test\n"),
+            ("counter.vhdl","VHDL","entity counter is end entity;\n"),
+            ("counter.v","Verilog","module counter; endmodule\n"),
+            ("counter.sv","SystemVerilog","module counter; logic test; endmodule\n")];
+        for (name,label,content) in scientific{
+            let path=t.path().join(name);fs::write(&path,content)?;
+            assert_eq!(editable_text_language(&path),Some(label));
+            let source=EditableTextSource::open(&path,&library)?;
+            assert_eq!(source.decode(TextEncoding::Utf8)?.text,content);
+            assert_eq!(fs::read(&path)?,content.as_bytes());
+        }
+        let managed=library.join("original.sv");fs::write(&managed,b"module original; endmodule\n")?;
+        assert!(EditableTextSource::open(&managed,&library).is_err());
+        let binary=t.path().join("renamed.f90");fs::write(&binary,b"%PDF-1.7")?;
+        assert!(EditableTextSource::open(&binary,&library).is_err());
         for name in [".env",".env.json",".env-production.json","credentials.json","credentials-prod.json","private_key.txt","service-account.yaml","id_rsa.txt","example.pem","example.key","example.exe","example.pdf"]{
             let path=t.path().join(name);fs::write(&path,b"not displayed")?;
             assert!(EditableTextSource::open(&path,&library).is_err(),"{name}");

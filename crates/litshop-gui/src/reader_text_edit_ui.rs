@@ -6,7 +6,7 @@ use super::*;
 use crate::reader_encoding::{check_device_preference_directory,preference_link};
 use gpui::{AnyElement,Focusable as _};
 use gpui_component::{Sizable,Disableable,button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem},input::{RopeExt,TabSize}};
-use litshop_core::editable_text::{EditableTextSource,EDITABLE_TEXT_TYPES,editable_text_language};
+use litshop_core::editable_text::{EditableTextSource,EDITABLE_TEXT_TYPES,EDITABLE_LSP_SOURCE_TYPES,editable_text_language};
 use litshop_publication::text_encoding::{TextEncoding,DecodedText};
 use uuid::Uuid;
 
@@ -333,8 +333,10 @@ impl Workbench{
         }
         anyhow::ensure!(self.guard_switch(cx),"{}",i18n::text("reader.text.finish-first"));
         let extensions=EDITABLE_TEXT_TYPES.iter().map(|(suffix,_)|*suffix).collect::<Vec<_>>();
+        let source_extensions=EDITABLE_LSP_SOURCE_TYPES.iter().map(|(suffix,_)|*suffix).collect::<Vec<_>>();
         let request=file_picker::Request::file().title(i18n::text("reader.text.open"))
-            .filter(i18n::text("reader.text.files"),&extensions);
+            .filter(i18n::text("reader.text.files"),&extensions)
+            .filter(i18n::text("reader.text.additional-source-files"),&source_extensions);
         self.pick_path(request,window,cx,|this,path,window,cx|this.begin_editable_text(path,window,cx))
     }
     fn begin_editable_text(&mut self,path:PathBuf,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
