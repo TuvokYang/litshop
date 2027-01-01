@@ -16,8 +16,6 @@ use zip::ZipArchive;
 
 mod snapshot;
 pub use snapshot::MAX_HTML_SOURCE_BYTES;
-mod source_text_status;
-pub use source_text_status::{SourceEncoding,SourceLineEnding,SourceTextScan,SourceTextStatus,SOURCE_TEXT_RANGE_BYTES};
 
 const MAX_MARKUP: usize = 16 * 1024 * 1024;
 const MAX_EPUB_ENTRIES: usize = 30_000;
