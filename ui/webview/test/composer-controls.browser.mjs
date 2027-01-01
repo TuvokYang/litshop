@@ -45,6 +45,8 @@ try{
  await evaluate('document.querySelectorAll(".composer-shell button").forEach(b=>b.click())');assert.equal(await evaluate('window.testIntents.filter(m=>m.type==="research.intent").length'),0);
  assert.deepEqual(await evaluate('[...document.querySelectorAll(".context-breakdown dd")].map(n=>n.textContent)'),['—','—','—','—']);
  assert.equal(await evaluate('document.querySelector(".usage-panel b").textContent'),'— / —');
+ assert.match(await evaluate('document.querySelector("[data-field=model]").title'),/上下文窗口：—\n最大输出：—\n能力：—/);
+ assert.equal(await evaluate('document.querySelectorAll(".usage-panel dl").length'),1);
  await capture('readonly-context-popup.png');
  await evaluate('document.querySelector(".ring-button").click()');
  await capture('readonly-composer.png');
@@ -58,6 +60,9 @@ try{
  const beforeContext=await evaluate('window.testIntents.filter(m=>m.type==="research.intent").length');
  await evaluate('document.querySelector(".ring-button").click()');
  assert.deepEqual(await evaluate('[...document.querySelectorAll(".context-breakdown dd")].map(n=>n.textContent)'),['0.00','24.00k','—','—']);
+ assert.match(await evaluate('document.querySelector("[data-field=model]").title'),/上下文窗口：200\.00k\n最大输出：—\n能力：—/);
+ assert.equal(await evaluate('document.querySelectorAll(".usage-panel dl").length'),1);
+ assert.doesNotMatch(await evaluate('document.querySelector(".usage-panel").textContent'),/最大输出|TPS|RPM|工具轮次|模型档位/);
  assert.equal(await evaluate('window.testIntents.filter(m=>m.type==="research.intent").length'),beforeContext);
  await capture('live-context-popup.png');await evaluate('document.querySelector(".ring-button").click()');
  await evaluate('document.querySelector("[title=项目权限]").click()');await wait('!!document.querySelector(".policy-scope-grid")');
