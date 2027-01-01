@@ -55,6 +55,12 @@ pub fn citation_identity_sha256(snapshot:&LiteratureSnapshot)->Option<String>{
     // A malformed DOI is not absence; do not silently replace it by a weaker
     // bibliographic identity. A valid DOI always takes precedence.
     if snapshot.doi.as_ref().is_some_and(|v|!v.trim().is_empty()){return None;}
+    citation_fields_sha256(snapshot)
+}
+// This comparison-only hash does not change the canonical identity scheme.
+// It also lets a valid newly recorded DOI be considered as an owner-review
+// suggestion for a retained citation which had no DOI.
+fn citation_fields_sha256(snapshot:&LiteratureSnapshot)->Option<String>{
     let title=fold(&snapshot.title);
     let author=fold(snapshot.creators.first()?);
     let year=year(snapshot.date.as_deref())?;
@@ -70,7 +76,12 @@ pub fn citation_identity_sha256(snapshot:&LiteratureSnapshot)->Option<String>{
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum IdentityBasis{OriginalUuid,NormalizedDoi,CitationSha256,TitleOnly}
+pub enum IdentityBasis{
+    OriginalUuid,NormalizedDoi,CitationSha256,TitleOnly,
+    /// Full citation tuple comparison with at least one DOI-enriched
+    /// suggestion, never a canonical identity or automatically bound unit.
+    CitationCandidate,
+}
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -129,6 +140,19 @@ pub fn bibliographic_identity_match(original:&LiteratureSnapshot,candidate:&Lite
 }
 
 
+/// Comparison only for a truly DOI-absent retained citation. A valid new DOI
+/// does not become proof of the old source; malformed/conflicting DOI never
+/// gains a stronger identity through this path.
+fn citation_candidate_matches(original:&LiteratureSnapshot,candidate:&LiteratureSnapshot)->bool{
+    if original.validate().is_err()||candidate.validate().is_err()
+        ||[original,candidate].iter().any(|s|s.item_type.as_deref()==Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE)){
+        return false
+    }
+    let Some(old)=citation_identity_sha256(original) else{return false};
+    (citation_identity_sha256(candidate).is_some()||doi(candidate).is_some())
+        &&citation_fields_sha256(candidate).as_deref()==Some(old.as_str())
+}
+
 fn direct(library:&LibraryReader,snapshot:&LiteratureSnapshot)->Option<IdentityResolution>{
     let m=match library.reference_unit(&snapshot.unit_id){
         Ok(None)=>return None,
@@ -153,21 +177,123 @@ fn direct(library:&LibraryReader,snapshot:&LiteratureSnapshot)->Option<IdentityR
 }
 
 #[derive(Debug,Clone,PartialEq,Eq,PartialOrd,Ord)]
-enum Key{Doi(String),Citation(String),Title(String)}
+enum Key{Doi(String),Citation(String),Title(String),EnrichedCitation(String)}
 fn key(s:&LiteratureSnapshot)->Key{
     if let Some(d)=doi(s){return Key::Doi(d);}
     if let Some(h)=citation_identity_sha256(s){return Key::Citation(h);}
     Key::Title(fold(&s.title))
 }
 fn basis(k:&Key)->IdentityBasis{
-    match k{Key::Doi(_)=>IdentityBasis::NormalizedDoi,Key::Citation(_)=>IdentityBasis::CitationSha256,Key::Title(_)=>IdentityBasis::TitleOnly}
+    match k{Key::Doi(_)=>IdentityBasis::NormalizedDoi,Key::Citation(_)=>IdentityBasis::CitationSha256,Key::Title(_)=>IdentityBasis::TitleOnly,Key::EnrichedCitation(_)=>IdentityBasis::CitationCandidate}
 }
 fn candidate_keys(m:&LiteratureSnapshot)->Vec<Key>{
     let mut keys=vec![Key::Title(fold(&m.title))];
-    if let Some(d)=doi(m){keys.push(Key::Doi(d));}
+    if let Some(d)=doi(m){
+        keys.push(Key::Doi(d));
+        if let Some(h)=citation_fields_sha256(m){keys.push(Key::EnrichedCitation(h));}
+    }
     if let Some(h)=citation_identity_sha256(m){keys.push(Key::Citation(h));}
     keys
 }
+fn requested_keys(original:&LiteratureSnapshot)->Vec<Key>{
+    let mut keys=vec![key(original),Key::Title(fold(&original.title))];
+    if let Some(h)=citation_identity_sha256(original){keys.push(Key::EnrichedCitation(h));}
+    keys
+}
+/// Include the strict no-DOI candidates as well when newly DOI-enriched
+/// variants exist. Even a single enriched variant is only a suggestion;
+/// multiple candidates must never make the old canonical identity unique.
+fn enriched_suggestions(original:&LiteratureSnapshot,matches:&BTreeMap<Key,Vec<LiteratureSnapshot>>)->Option<Vec<String>>{
+    let h=citation_identity_sha256(original)?;
+    let enriched=matches.get(&Key::EnrichedCitation(h.clone()))?;
+    let mut seen=BTreeSet::new();
+    let mut ids=Vec::new();
+    // Keep at least one validated DOI-enriched candidate when the strict
+    // candidate list is already at the bound. Then interleave both lists.
+    let strict=matches.get(&Key::Citation(h)).map(Vec::as_slice).unwrap_or_default();
+    let mut has_enriched=false;
+    for n in 0..MAX_CANDIDATES{
+        for (candidate,is_enriched) in [(enriched.get(n),true),(strict.get(n),false)]{
+            if ids.len()>=MAX_CANDIDATES{break}
+            let Some(candidate)=candidate else{continue};
+            if citation_candidate_matches(original,candidate)&&seen.insert(candidate.unit_id.clone()){
+                has_enriched|=is_enriched;
+                ids.push(candidate.unit_id.clone());
+            }
+        }
+        if ids.len()>=MAX_CANDIDATES{break}
+    }
+    has_enriched.then_some(ids)
+}
+/// Same-generation cached lookup is only a previous index observation. A
+/// retained UUID or its selected candidate can be moved outside the writer
+/// without publishing a new index generation. Recheck only known IDs and
+/// immutable citation witnesses; never scan, rebuild, or import here.
+pub(crate) fn recheck_cached_identity(
+    library:&LibraryReader,original:&LiteratureSnapshot,cached:&IdentityResolution,
+    candidate_budget:&mut usize,guard:&dyn Fn()->bool,
+)->Result<IdentityResolution>{
+    check(guard)?;
+    let unavailable=||IdentityResolution::state(IdentityStatus::IndexUnavailable);
+    let prior_direct=matches!(cached.status,IdentityStatus::ExactVersion|IdentityStatus::SameUuidNewer);
+    let candidate_current=|id:&str,revision:Option<u64>,basis:IdentityBasis,budget:&mut usize|->Result<bool>{
+        check(guard)?;
+        let Some(left)=budget.checked_sub(1)else{return Ok(false)};
+        *budget=left;
+        let Ok(Some(manifest))=library.reference_unit(id)else{return Ok(false)};
+        if manifest.deleted||revision.is_some_and(|r|r!=manifest.revision){return Ok(false)}
+        let Ok(actual)=LiteratureSnapshot::from_manifest(&manifest)else{return Ok(false)};
+        Ok(match basis{
+            IdentityBasis::OriginalUuid=>actual.unit_id==original.unit_id,
+            IdentityBasis::NormalizedDoi=>bibliographic_identity_match(original,&actual)==Some(IdentityBasis::NormalizedDoi),
+            IdentityBasis::CitationSha256=>bibliographic_identity_match(original,&actual)==Some(IdentityBasis::CitationSha256),
+            IdentityBasis::CitationCandidate=>citation_candidate_matches(original,&actual),
+            IdentityBasis::TitleOnly=>fold(&original.title)==fold(&actual.title)
+                &&actual.item_type.as_deref()!=Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE),
+        })
+    };
+    let candidates_current=|ids:&[String],basis:Option<IdentityBasis>,budget:&mut usize|->Result<bool>{
+        if ids.is_empty(){return Ok(true)}
+        let Some(basis)=basis else{return Ok(false)};
+        for id in ids{if !candidate_current(id,None,basis,budget)?{return Ok(false)}}
+        Ok(true)
+    };
+    if let Some(current)=direct(library,original){
+        // Direct exact retained history remains authoritative even when an
+        // index is not usable. A cached direct *different revision* under
+        // the same stamp indicates external change, not an index update.
+        if prior_direct && matches!(current.status,IdentityStatus::ExactVersion|IdentityStatus::SameUuidNewer)
+            && current.local_revision!=cached.local_revision{return Ok(unavailable())}
+        if current.status==IdentityStatus::Deleted&&cached.status==IdentityStatus::Deleted
+            &&candidates_current(&cached.candidates,cached.basis,candidate_budget)?{
+            return Ok(cached.clone())
+        }
+        return Ok(current)
+    }
+    if prior_direct||cached.basis==Some(IdentityBasis::OriginalUuid)
+        ||matches!(cached.status,IdentityStatus::Deleted|IdentityStatus::UnitUnavailable|IdentityStatus::LibraryUnavailable){
+        // An original present at the cached generation is now physically
+        // absent. The generation alone cannot prove a fresh identity search.
+        return Ok(unavailable())
+    }
+    match cached.status{
+        IdentityStatus::RelocatedIdentity=>{
+            let valid=match (cached.local_id.as_deref(),cached.local_revision,cached.basis){
+                (Some(id),Some(rev),Some(basis @ (IdentityBasis::NormalizedDoi|IdentityBasis::CitationSha256)))=>
+                    candidate_current(id,Some(rev),basis,candidate_budget)?,
+                _=>false,
+            };
+            if !valid{return Ok(unavailable())}
+        }
+        IdentityStatus::CandidateOnly|IdentityStatus::Ambiguous=>{
+            if !candidates_current(&cached.candidates,cached.basis,candidate_budget)?{return Ok(unavailable())}
+        }
+        _=>{}
+    }
+    check(guard)?;
+    Ok(cached.clone())
+}
+
 /// Indexed generation-bound batch resolution: one bounded paged pass for all
 /// missing UUIDs, no arbitrary filesystem scan or implicit index rebuild.
 /// Only minimal requested candidate keys are retained, not the full library.
@@ -223,7 +349,7 @@ pub fn resolve_reference_identities(root:&Path,snapshots:&[LiteratureSnapshot],g
     let generation=library.reference_lookup_generation().ok();
     let mut outcomes=snapshots.iter().map(|s|direct(&library,s)).collect::<Vec<_>>();
     let unresolved=outcomes.iter().enumerate().filter(|(_,v)|v.is_none()||v.as_ref().is_some_and(|r|r.status==IdentityStatus::Deleted))
-        .flat_map(|(i,_)|[key(&snapshots[i]),Key::Title(fold(&snapshots[i].title))]).collect::<BTreeSet<_>>();
+        .flat_map(|(i,_)|requested_keys(&snapshots[i])).collect::<BTreeSet<_>>();
     let matches=match (&generation,unresolved.is_empty()){
         (_,true)=>Some(BTreeMap::new()),
         (Some(g),false)=>match lookup(&library,&unresolved,g,guard){
@@ -241,7 +367,12 @@ pub fn resolve_reference_identities(root:&Path,snapshots:&[LiteratureSnapshot],g
             let k=key(&snapshots[i]);
             *slot=Some(match &matches{
                 None=>IdentityResolution::state(IdentityStatus::IndexUnavailable),
-                Some(m)=>{
+                Some(m)=>if let Some(ids)=enriched_suggestions(&snapshots[i],m){
+                    let mut r=IdentityResolution::state(IdentityStatus::CandidateOnly);
+                    r.basis=Some(IdentityBasis::CitationCandidate);
+                    r.candidates=ids;
+                    r
+                }else{
                     let (effective,found)=match m.get(&k).map(Vec::as_slice).filter(|v|!v.is_empty()){
                         Some(v)=>(k,v),
                         None=>{
@@ -270,10 +401,16 @@ pub fn resolve_reference_identities(root:&Path,snapshots:&[LiteratureSnapshot],g
             if r.status==IdentityStatus::Deleted{
                 // Deletion is explicit history, not permission to resurrect.
                 // Report matching replacements as owner-review candidates only.
-                let k=key(&snapshots[i]);
-                if let Some(found)=matches.as_ref().and_then(|m|m.get(&k)){
-                    r.basis=Some(basis(&k));
-                    r.candidates=found.iter().map(|s|s.unit_id.clone()).collect();
+                if let Some(m)=matches.as_ref(){
+                    if let Some(ids)=enriched_suggestions(&snapshots[i],m){
+                        r.basis=Some(IdentityBasis::CitationCandidate);r.candidates=ids;
+                    }else{
+                        let k=key(&snapshots[i]);
+                        if let Some(found)=m.get(&k){
+                            r.basis=Some(basis(&k));
+                            r.candidates=found.iter().map(|s|s.unit_id.clone()).collect();
+                        }
+                    }
                 }
             }
             r.index_generation=generation.clone();
