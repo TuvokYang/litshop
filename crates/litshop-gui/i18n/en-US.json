@@ -7309,6 +7309,16 @@
     "full": "Cost reported by Agent"
   },
   "agent.live.balance": {"compact":"Balance","full":"Balance"},
+  "study.header.expand-summary": {"compact":"Expand","full":"Expand task summary"},
+  "study.header.collapse-summary": {"compact":"Collapse","full":"Collapse task summary"},
+  "study.header.copy-reference": {"compact":"Copy","full":"Copy task reference"},
+  "study.header.reassembly-unavailable": {"compact":"Rebuild","full":"Reviewed prompt reassembly unavailable"},
+  "study.header.delete-unavailable": {"compact":"Delete","full":"Reviewed task deletion unavailable"},
+  "study.header.cache": {"compact":"Cache","full":"Cache hit rate"},
+  "study.header.amount": {"compact":"Amount","full":"Task amount"},
+  "study.header.recorded-turn": {"compact":"Recorded","full":"Latest visible recorded turn; not a task total"},
+  "study.header.observed-turn": {"compact":"Observed","full":"Current observed turn; not a task total"},
+  "study.header.amount-unreported": {"compact":"Amount","full":"Task cost not reported; account balance is not task cost"},
   "agent.live.quota": {
     "compact": "Quota",
     "full": "Quota reported by Agent"

@@ -7309,6 +7309,16 @@
     "full": "Agent 报告的费用"
   },
   "agent.live.balance": {"compact":"余额","full":"余额"},
+  "study.header.expand-summary": {"compact":"展开","full":"展开任务摘要"},
+  "study.header.collapse-summary": {"compact":"折叠","full":"折叠任务摘要"},
+  "study.header.copy-reference": {"compact":"复制","full":"复制任务引用"},
+  "study.header.reassembly-unavailable": {"compact":"重组","full":"当前未提供已审阅提示词重组"},
+  "study.header.delete-unavailable": {"compact":"删除","full":"当前未提供已审阅的任务删除"},
+  "study.header.cache": {"compact":"缓存","full":"缓存命中率"},
+  "study.header.amount": {"compact":"金额","full":"任务金额"},
+  "study.header.recorded-turn": {"compact":"记录","full":"最近可见已记录轮次；非任务累计"},
+  "study.header.observed-turn": {"compact":"观测","full":"当前观察轮次；非任务累计"},
+  "study.header.amount-unreported": {"compact":"金额","full":"未报告任务费用；账户余额不计入任务金额"},
   "agent.live.quota": {
     "compact": "额度",
     "full": "额度（Agent 报告）"

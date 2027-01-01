@@ -44,3 +44,9 @@ visual/interaction tests still pending the root's serialized build.
 No source checkout, dev, Wry/IPC, library data or authority changes.
 The task header/independent TODO alignment is a separate next checkpoint
 on this same feature.
+
+## Phase 2 — native task header / independent TODO
+
+The manual and Coordinator conversation headers now use the confirmed toolbar pattern: collapse/copy on the left, real scoped observation on the right, followed by actual title/role and separate summary. Copy is a portable v1 TaskReference, not an action permission. Reassembly/deletion remain visibly unavailable unless a reviewed action exists. Existing role, prompt, assignment, graph, resident and authorization controls remain on their original real handlers. TODO has one whole-row trigger with compact ring/count and actual current title when collapsed, independent of the summary disclosure and composer. The physical layout does not reuse ordinary AgentWindow telemetry for a research actor. Child statistics use only observed exact task metrics, and Coordinator statistics use only the latest visible archived turn, never a task aggregate or a live/account quantity. TPM is derived only from comparable reported input/output and elapsed terminal turn; unknown data and costs stay neutral. Native chart uses the unchanged canonical WebView asset.
+
+Source tests: `task_header_chrome::tests` (portable reference, truncation/unknown rates, comparable terminal rates), existing dashboard/task header and `canonical_composer_native_measure_and_neutral_context`. Root's locked GUI compile, actual test and physical visual validation remain required; this source checkpoint is not a Windows/native visual acceptance claim.

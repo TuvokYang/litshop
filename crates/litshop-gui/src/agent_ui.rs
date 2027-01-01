@@ -19,6 +19,7 @@ const MAX_CONVERSATIONS:usize=8;
 // Same reading measure and bounded row-based sizing for research chats and tasks.
 const CHAT_COLUMN_WIDTH:f32=780.;
 #[path="research_column.rs"] mod research_column;
+#[path="task_header_chrome.rs"] mod task_header_chrome;
 const COMPOSER_MIN_ROWS:usize=3;
 const COMPOSER_MAX_ROWS:usize=6;
 struct ProfileRegistryChanged;

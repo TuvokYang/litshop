@@ -777,13 +777,12 @@ impl AgentWindow{
         let id=main.conversation_id.clone();let measure=self.study_column.clone();let weak=cx.weak_entity();
         let mut items=main.checklist.values().collect::<Vec<_>>();
         items.sort_by_key(|t|(t.created_ms,t.id.as_str()));
-        let current=items.iter().find(|t|t.status==TodoStatus::Running).or_else(||items.iter().find(|t|t.status==TodoStatus::Pending));
-        let label=current.map(|t|approval_visible(&t.title)).unwrap_or_else(||i18n::text(if items.iter().all(|t|t.status==TodoStatus::Done){"study.native.todos-complete"}else{"study.native.todos-ended"}).to_owned());
-        let trigger=Button::new("coordinator-todo-toggle").ghost().small().h(px(30.)).w_full()
-            .child(div().w_full().min_w_0().flex().items_center().gap_2()
-                .child(ds::icon("chevron-down",ds::MUTED,15.))
-                .child(div().flex_1().min_w_0().text_sm().truncate().child(label))
-                .children(current.is_none().then(||ds::state_icon("check",if items.iter().all(|t|t.status==TodoStatus::Done){0x278757}else{ds::MUTED},14.))));
+        let visible=items.iter().filter(|t|t.status!=TodoStatus::Invalidated);
+        let total=visible.clone().count();let done=visible.clone().filter(|t|t.status==TodoStatus::Done).count();
+        let current=visible.clone().find(|t|t.status==TodoStatus::Running).or_else(||visible.clone().find(|t|t.status==TodoStatus::Pending));
+        use super::super::study_project_ui::dashboard::{TodoHeaderSummary,todo_disclosure_trigger};
+        let summary=if total>0&&done==total{Some(TodoHeaderSummary::Complete)}else{current.map(|t|TodoHeaderSummary::Current(t.title.clone()))};
+        let trigger=todo_disclosure_trigger("coordinator-todo-toggle",done,total,summary,measure.width());
         // The overlay uses the actual measured conversation column, not
         // viewport width; expanding does not consume transcript/composer space.
         Some(div().w_full().min_w_0().child(gpui_component::popover::Popover::new("coordinator-checklist-overlay").trigger(trigger)
@@ -819,18 +818,47 @@ impl AgentWindow{
     }
     pub(super) fn render_native_coordinator(&self,window:&Window,cx:&mut Context<Self>)->Div{
         let ui=&self.scheduler_ui.native_owner;
-        let title=ui.main_title().unwrap_or_else(||i18n::text("study.agent.coordinator").to_string());
+        let selection=NativeSelectionStamp::current(&self.scheduler_ui,true);
+        let progress=ui.progress.as_ref().filter(|p|selection.as_ref().is_some_and(|stamp|p.project_id==stamp.project));
+        let title=progress.and_then(|p|p.title.as_ref().map(|v|approval_visible(&v.value))).unwrap_or_else(||i18n::text("study.agent.coordinator").to_string());
         let exact=ui.main_scope.as_ref().is_some_and(|(project,generation,id)|self.scheduler_ui.project_id.as_ref()==Some(project)&&self.scheduler_ui.project_generation==*generation&&ui.main_id()==Some(id.as_str()));
         let slices=history_slices(ui.history.iter().filter(|_|exact).map(|c|((c.session_epoch.clone(),c.turn,c.origin),c.byte_offset,c.message_complete,c.origin==HistoryOrigin::Human,c.source_truncated,c.text.clone())));
         let rows=slices.into_iter().map(|row|render_history_slice(window,row,false));
         let follow=ui.main_cursor.is_none();
         let live_human=ui.main_live_human.as_ref().filter(|(epoch,turn,_)|follow&&ui.main.as_ref().is_some_and(|v|&v.epoch==epoch&&v.active_turn==Some(*turn))&&!ui.history.iter().any(|h|&h.session_epoch==epoch&&h.turn==*turn&&h.origin==HistoryOrigin::Human));
         let live=ui.main_live.as_ref().filter(|(epoch,turn,text)|follow&&!text.is_empty()&&ui.main.as_ref().is_some_and(|v|&v.epoch==epoch&&v.active_turn==Some(*turn))&&!ui.history.iter().any(|h|&h.session_epoch==epoch&&h.turn==*turn&&h.origin==HistoryOrigin::Assistant));
-        div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().items_center()
-            .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex().items_center().gap_2().py_2()
-                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)).children(self.graph_control_action(cx)).children(self.resident_verification_action(cx)).child(self.coordinator_owner_rules_action(cx)))
-            .children(self.render_coordinator_checklist(cx))
-            .children(ui.progress.as_ref().and_then(|p|p.summary.as_ref()).map(|v|div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).text_sm().text_color(rgb(ds::MUTED)).child(approval_visible(&v.value))))
+        let summary=progress.and_then(|p|p.summary.as_ref()).map(|v|v.value.as_str()).filter(|v|!v.trim().is_empty());
+        let copy=selection.as_ref().zip(progress).and_then(|(stamp,main)|{
+            let reference=task_header_chrome::coordinator_reference(&stamp.project,stamp.generation,&main.conversation_id,main.revision,&title,summary)?;
+            Some((stamp.clone(),main.conversation_id.clone(),main.revision,reference))
+        });
+        let copy_enabled=copy.is_some();let collapsed=self.scheduler_ui.header_summary_collapsed;
+        // Actual latest visible archived receipt only, never interpreted as
+        // this Coordinator's aggregate/current provider usage.
+        let stats=ui.history.iter().filter(|chunk|exact&&chunk.project_generation==self.scheduler_ui.project_generation&&chunk.ended_ms.is_some()&&chunk.telemetry.is_some())
+            .max_by_key(|chunk|(chunk.turn_index,chunk.turn)).and_then(|chunk|chunk.telemetry.as_ref()).map(|row|&row.statistics);
+        let header=div().id("canonical-study-coordinator-header").w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+            .child(div().w_full().min_w_0().h(px(28.)).flex().items_center().gap_1()
+                .child(task_header_chrome::icon("coordinator-header-collapse",if collapsed{"chevron-right"}else{"chevron-down"},
+                    if collapsed{"study.header.expand-summary"}else{"study.header.collapse-summary"},true,cx)
+                    .on_click(cx.listener(|this,_,_,cx|{this.scheduler_ui.header_summary_collapsed=!this.scheduler_ui.header_summary_collapsed;cx.notify();})))
+                .child(task_header_chrome::icon("coordinator-header-copy","copy","study.header.copy-reference",copy_enabled,cx)
+                    .when(copy_enabled,|el|el.on_click(cx.listener(move|this,_,_,cx|{
+                        let Some((stamp,id,revision,reference))=copy.as_ref()else{return};
+                        if stamp.check(&this.scheduler_ui).is_ok()&&this.scheduler_ui.native_owner.progress.as_ref().is_some_and(|p|&p.conversation_id==id&&p.revision==*revision){
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(reference.clone()));
+                        }
+                    }))))
+                .child(task_header_chrome::icon("coordinator-header-refresh-unavailable","refresh","study.header.reassembly-unavailable",false,cx))
+                .child(task_header_chrome::icon("coordinator-header-delete-unavailable","trash","study.header.delete-unavailable",false,cx))
+                .child(div().flex_1().min_w_0())
+                .child(task_header_chrome::statistics("coordinator-observed-statistics",stats,true,None,cx)))
+            .child(div().w_full().min_w_0().flex().items_center().gap_2().py_1()
+                .child(ds::icon("agent-coordinator",ds::MUTED,18.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title))
+                .children(self.group_delegation_action(cx)).children(self.graph_control_action(cx)).children(self.resident_verification_action(cx)).child(self.coordinator_owner_rules_action(cx)))
+            .children((!collapsed).then_some(summary).flatten().map(task_header_chrome::summary))
+            .children(self.render_coordinator_checklist(cx));
+        div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().items_center().child(header)
             .child(div().id("native-coordinator-transcript").w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()
                 .children(self.main_history_controls(cx))
                 .children((ui.main_availability==Some(ArchiveAvailability::Unavailable)).then(||muted(i18n::text("study.native.history-unavailable"))))
