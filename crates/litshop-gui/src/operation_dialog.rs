@@ -213,7 +213,7 @@ impl Workbench {
         }
         self.set_operation_flag(kind, true);
         let scoped_add=kind==OperationKind::Organization&&self.stable_org.collection_add_scope.is_some();
-        let (width, height) = if scoped_add{(420.,180.)}
+        let (width, height) = if scoped_add{(420.,136.)}
         else if kind == OperationKind::Profiles && self.profiles.has_transfer_review() {
             (700., crate::profiles_ui::LOCATION_REVIEW_HEIGHT)
         } else {

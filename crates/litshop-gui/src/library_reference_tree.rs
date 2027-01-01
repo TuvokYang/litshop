@@ -244,8 +244,10 @@ pub(super) fn render(this:&Workbench,width:f32,cx:&mut Context<Workbench>)->Div{
                         .child(guides(row.depth,width).id(("reference-folder-indent",i))
                             .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.choose_reference_folder(stamp,indent.clone(),window,cx){this.report(Err(e),"");}cx.notify();})))
                         .child(caret)
+                        // The row owns a native context menu. An independent
+                        // delayed title tooltip can cover that menu on hover;
+                        // the actual row label remains accessible without it.
                         .child(ds::tree_row_body(("reference-folder-select",i))
-                            .tooltip({let tip=title.clone();move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)})
                             .child(ds::icon("literature-collection",ds::MUTED,15.))
                             .child(div().flex_1().min_w_0().truncate().child(title))
                             .child(div().flex_shrink_0().text_xs().text_color(rgb(ds::MUTED)).child(row.count.to_string()))

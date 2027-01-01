@@ -57,6 +57,47 @@ pub(super) struct AnnotationClearCompletion{
     source:reader::Source,serial:u64,
     result:Result<litshop_core::ReaderAnnotationClearReceipt>,
 }
+#[derive(Clone)]
+struct AnnotationClearReview{
+    root:PathBuf,epoch:Arc<()>,source:reader::Source,serial:u64,
+    request:litshop_core::ReaderAnnotationClearRequest,
+}
+struct AnnotationClearDialog{
+    owner:crate::owned_dialog::DialogOwner<Workbench>,
+    review:Option<AnnotationClearReview>,
+    message:String,error:Option<String>,
+}
+impl AnnotationClearDialog{
+    fn confirm(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let Some(review)=self.review.clone()else{return;};
+        let result=self.owner.update_entity(cx,move|this,cx|this.commit_reader_annotation_clear(review,cx)).and_then(|r|r);
+        match result{
+            Ok(())=>{
+                // One owner admission only, even if native child teardown
+                // temporarily fails. Closing/cancelling never starts a job.
+                self.review=None;
+                window.defer(cx,|w,cx|if crate::owned_dialog::prepare_child_close(w,cx){w.remove_window()});
+                cx.notify();
+            }
+            Err(e)=>{self.error=Some(format!("{e:#}"));cx.notify();}
+        }
+    }
+}
+impl Render for AnnotationClearDialog{
+    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        use crate::design_system as ds;
+        div().size_full().min_w_0().flex().flex_col().p_3().gap_2()
+            .child(div().text_sm().child(crate::i18n::text("reader.annotation.clear-saved")))
+            .child(div().id("annotation-clear-review-text").w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().text_sm().whitespace_normal().child(self.message.clone()))
+            .children(self.error.as_ref().map(|e|div().w_full().min_w_0().text_xs().text_color(rgb(ds::DANGER)).child(display_untrusted(e,512))))
+            .child(div().w_full().flex_shrink_0().flex().items_center().justify_end().gap_2()
+                .child(ds::dialog_button("annotation-clear-cancel",crate::i18n::data(crate::i18n::compact("pdf.external.cancel")))
+                    .on_click(cx.listener(|_,_,w,cx|w.defer(cx,|w,cx|if crate::owned_dialog::prepare_child_close(w,cx){w.remove_window()}))))
+                .child(ds::dialog_button("annotation-clear-confirm",crate::i18n::action("reader.annotation.clear-saved"))
+                    .when(self.review.is_none(),|d|d.opacity(0.45))
+                    .when(self.review.is_some(),|d|d.on_click(cx.listener(|this,_,w,cx|this.confirm(w,cx))))))
+    }
+}
 impl Workbench {
     pub(super) fn open_pdf(
         &mut self,
@@ -822,7 +863,8 @@ impl Workbench {
     }
     /// Review all saved sidecars for this exact displayed PDF, deliberately
     /// independent of the current search, page filter and temporary selection.
-    fn review_clear_reader_annotations(&mut self,serial:u64,cx:&mut Context<Self>)->Result<()>{
+    fn review_clear_reader_annotations(&mut self,serial:u64,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.profiles.require_current()?;
         anyhow::ensure!(self.pdf_reader_in_center()&&self.job.is_none()&&!self.records.active()&&!self.ocr_editing
             &&self.reader_comment_input.read(cx).value().trim().is_empty(),crate::i18n::text("reader.annotation.clear-busy"));
         let r=self.reader.as_ref().filter(|r|r.open_serial==serial&&!r.markup_pending&&!r.markup_reopen_required&&!r.region_loading)
@@ -840,12 +882,25 @@ impl Workbench {
             attachment_id:source.attachment_id.clone(),attachment_version:source.attachment_version,delta_id:source.delta_id.clone(),
             source_path:source.path.clone(),source_sha256:source.sha256.clone(),source_bytes:source.bytes,reviewed_annotations};
         let label=display_untrusted(&source.display_name,160);
-        if MessageDialog::new().set_title(crate::i18n::text("reader.annotation.clear-saved"))
-            .set_description(crate::i18n::format_text("reader.annotation.clear-review",&[("count",count.to_string()),("source",label)]))
-            .set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(());}
-        anyhow::ensure!(self.pdf_reader_in_center()&&self.job.is_none()&&self.selected.as_deref()==Some(source.unit_id.as_str())
-            &&self.reader.as_ref().is_some_and(|r|r.open_serial==serial&&r.source_matches(&source)&&!r.markup_pending&&!r.region_loading)
+        let message=crate::i18n::format_text("reader.annotation.clear-review",&[("count",count.to_string()),("source",label)]);
+        let review=AnnotationClearReview{root:self.root.clone(),epoch:self.library_open_epoch.clone(),source,serial,request};
+        // Use the application's native owner-bound GPUI modal. No optional
+        // external desktop dialog executable is needed for confirmation.
+        crate::owned_dialog::open(window,cx,crate::owned_dialog::DialogSpec::new(crate::i18n::text("reader.annotation.clear-saved"),460.,210.).min_size(420.,180.),
+            move|owner,_,_|AnnotationClearDialog{owner,review:Some(review),message,error:None})?;
+        Ok(())
+    }
+    fn commit_reader_annotation_clear(&mut self,review:AnnotationClearReview,cx:&mut Context<Self>)->Result<()>{
+        self.profiles.require_current()?;
+        let AnnotationClearReview{root,epoch,source,serial,request}=review;
+        anyhow::ensure!(self.root==root&&Arc::ptr_eq(&self.library_open_epoch,&epoch)
+            &&self.pdf_reader_in_center()&&self.job.is_none()&&!self.records.active()&&!self.ocr_editing
+            &&self.selected.as_deref()==Some(source.unit_id.as_str())
+            &&self.reader.as_ref().is_some_and(|r|r.open_serial==serial&&r.source_matches(&source)&&!r.markup_pending&&!r.markup_reopen_required&&!r.region_loading)
             &&self.reader_comment_input.read(cx).value().trim().is_empty(),crate::i18n::text("reader.annotation.clear-changed"));
+        let item=self.lib()?.load(&source.unit_id)?;
+        anyhow::ensure!(request.matches_source(&item)&&item.annotations.iter().filter(|a|reader::annotation_matches_source(&source,&item.id,a))
+            .eq(request.reviewed_annotations.iter()),crate::i18n::text("reader.annotation.clear-changed"));
         self.start_job(crate::i18n::text("reader.annotation.clear-saved"),false,move|lib,_|{
             let result=lib.clear_verified_reader_annotations(&request);
             let changed=result.as_ref().is_ok_and(|receipt|!receipt.removed_ids.is_empty());
@@ -1220,15 +1275,15 @@ impl Workbench {
             let can_step = !r.sidebar_ann_page_only && !r.loading && !self.ocr_editing
                 && self.reader_comment_input.read(cx).value().trim().is_empty();
             let serial = r.open_serial;
-            panel=panel.child(div().flex().items_center().gap_1().px_1()
-                .child(div().flex_1().min_w_0().child(Input::new(&self.reader_annotation_search_input)))
+            panel=panel.child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().gap_1().px_1()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.reader_annotation_search_input).appearance(true).w_full()))
                 .child(ds::action("reader-ann-clear","close",crate::i18n::action("reader-ann-clear"),false).on_click(cx.listener(|this,_,window,cx|{
                     this.reader_annotation_search_input.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
                 }))))
-                .child(div().min_w_0().px_1().child(ds::action("reader-clear-saved-annotations","trash",crate::i18n::action("reader.annotation.clear-saved"),true)
-                    .w_full().when(saved_total==0||r.markup_pending||r.markup_reopen_required||self.job.is_some(),|d|d.opacity(0.45))
-                    .when(saved_total>0&&!r.markup_pending&&!r.markup_reopen_required&&self.job.is_none(),|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                        if let Err(e)=this.review_clear_reader_annotations(serial,cx){this.report(Err(e),"");}cx.notify();
+                .child(div().w_full().min_w_0().flex_shrink_0().px_1().child(ds::dialog_button("reader-clear-saved-annotations",crate::i18n::action("reader.annotation.clear-saved"))
+                    .w_full().min_w_0().px_1().when(saved_total==0||r.markup_pending||r.markup_reopen_required||self.job.is_some(),|d|d.opacity(0.45))
+                     .when(saved_total>0&&!r.markup_pending&&!r.markup_reopen_required&&self.job.is_none(),|d|d.on_click(cx.listener(move|this,_,window,cx|{
+                        if let Err(e)=this.review_clear_reader_annotations(serial,window,cx){this.report(Err(e),"");}cx.notify();
                     })))))
                 .child(div().flex().items_center().gap_1().px_1()
                     .child(ds::action("reader-ann-page-only","filter",crate::i18n::action("reader-ann-page-only"),false)

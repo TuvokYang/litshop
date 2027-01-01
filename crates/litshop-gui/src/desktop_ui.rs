@@ -1174,7 +1174,7 @@ impl Workbench {
                 sections::TAGS=>self.render_tag_facets(open[i],cx),
                 sections::ITEMS=>div().min_w_0().h_full().flex().flex_col().overflow_hidden()
                      .child(div().h(px(sections::HEADER)).min_w_0().flex_shrink_0().flex().items_center().px_1()
-                        .child(ds::section_title("library-section-items",crate::i18n::action("library.panel.items"),open[i])
+                        .child(ds::section_title("library-section-items",crate::i18n::action("library.panel.items"),open[i],true)
                             .on_click(cx.listener(|this,_,_,cx|this.toggle_library_section(sections::ITEMS,cx)))))
                     .children(open[i].then(||div().flex_1().min_h_0().min_w_0().flex().overflow_hidden().child(self.render_desktop_table_mode(cx,true)))),
                 _=>unreachable!(),
@@ -1197,7 +1197,7 @@ impl Workbench {
         let root_scope=self.reference_collection_add_scope(None);
         let header_scope=root_scope.clone();let plus_scope=root_scope.clone();let header_owner=cx.weak_entity();
         let header=div().id("library-tree-root-context").h(px(sections::HEADER)).flex_shrink_0().min_w_0().flex().items_center().px_1()
-            .child(ds::section_title("library-section-tree",crate::i18n::action("desktop-library"),open)
+            .child(ds::section_title("library-section-tree",crate::i18n::action("desktop-library"),open,false)
                 .on_click(cx.listener(|this,_,_,cx|this.toggle_library_section(sections::TREE,cx))))
             .child(ds::action("desktop-collection-add-bar","add",crate::i18n::action("library.collection.add"),false)
                 .on_click(cx.listener(move|this,_,window,cx|{
@@ -1218,23 +1218,22 @@ impl Workbench {
                 }))
             });
         let root_menu_owner=cx.weak_entity();
-        div().h_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().child(header)
-            .children(open.then(||div().flex_1().min_h_0().min_w_0().flex().flex_col().px_1().overflow_hidden()
-                .children(compact.then(||div().h(px(32.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input)))
+        div().w_full().flex_1().min_w_0().min_h_0().flex().flex_col().overflow_hidden().child(header)
+            .children(open.then(||div().w_full().flex_1().min_h_0().min_w_0().flex().flex_col().px_1().overflow_hidden()
+                .children(compact.then(||div().w_full().h(px(32.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).appearance(true).w_full()))
                     .child(ds::action("reader-library-search","search",crate::i18n::action("desktop-search"),false)
                         .on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.run_search(cx){this.report(Err(e),"");}cx.notify();})))))
                 .child(
-div().flex_1().min_h_0().id("desktop-collection-scroll").overflow_y_scroll().flex().flex_col().gap_1()
+div().id("desktop-collection-scroll").w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
                     // The root is the actual all-literature filter. Its
                     // collection descendants live INSIDE this tree, not
                     // in a separate "Collections" section.
-                    .child(div().flex().flex_col().min_w_0()
+                    .child(div().w_full().flex().flex_col().min_w_0().flex_shrink_0()
                         .child(ds::tree_row_shell(self.library_results.is_none()&&self.stable_org.active_collection.is_none()
                             &&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open).id("library-root-all-context")
                             .child(div().id("desktop-all").tab_index(0).h_full().min_w_0().flex_1().flex().items_center().gap_1().pr_1().text_sm()
                                 .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
-                                .tooltip(|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::action("clear-search").full).build(window,cx))
                                 .child(div().w(px(ds::TREE_CARET_WIDTH)).flex_shrink_0())
                                 .child(ds::icon("library",ds::MUTED,15.))
                                 .child(div().flex_1().min_w_0().truncate().child(crate::i18n::compact("clear-search")))
@@ -1264,8 +1263,8 @@ div().flex_1().min_h_0().id("desktop-collection-scroll").overflow_y_scroll().fle
                             .on_click(cx.listener(|this,_,window,cx|{
                                 if let Err(e)=this.open_library_research_results(window,cx){this.report(Err(e),"");}cx.notify();
                             }))))
-                    .child(self.render_saved_search_sidebar(cx))
-                    .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
+                    .child(div().w_full().min_w_0().flex_shrink_0().child(self.render_saved_search_sidebar(cx)))
+                    .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).w_full().flex_shrink_0().justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
                 )))
     }
 

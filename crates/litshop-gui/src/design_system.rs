@@ -193,6 +193,12 @@ pub(super) const TREE_CARET_WIDTH:f32=20.;
 pub(super) fn tree_caret(id:impl Into<ElementId>,open:bool,color:u32,tip:SharedString)->Stateful<Div>{
     div().id(id).w(px(TREE_CARET_WIDTH)).h_full().flex_shrink_0().tab_index(0)
         .flex().items_center().justify_center().cursor_pointer()
+        // Native GPUI assigns focus on mouse-down unless default is
+        // prevented before its bubble handler. Click routing is separate;
+        // leave the keyboard Tab/Enter/Space path and its focus outline.
+        .capture_any_mouse_down(|event,window,_|{
+            if event.button==gpui::MouseButton::Left{window.blur();window.prevent_default();}
+        })
         .focus(|s|s.border_1().border_color(rgb(ACCENT)))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .child(icon(if open{"chevron-down"}else{"chevron-right"},color,14.))
@@ -210,12 +216,14 @@ pub(super) fn tree_row_body(id:impl Into<ElementId>)->Stateful<Div>{
 }
 /// A sidebar section header is itself a single keyboard-operable disclosure;
 /// actions like Add/Reset are separate siblings, never nested click handlers.
-pub(super) fn section_title(id:impl Into<ElementId>,label:crate::i18n::ActionText,open:bool)->Stateful<Div>{
+pub(super) fn section_title(id:impl Into<ElementId>,label:crate::i18n::ActionText,open:bool,show_tooltip:bool)->Stateful<Div>{
     let tip=label.full;
     div().id(id).tab_index(0).h_full().flex_1().min_w_0().flex().items_center().gap_1()
         .cursor_pointer().text_sm().text_color(rgb(INK))
         .hover(|s|s.bg(rgb(HOVER))).focus(|s|s.border_1().border_color(rgb(ACCENT)))
-        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        // The library root has a native context menu of its own; no delayed
+        // tooltip may cover that actual interaction.
+        .when(show_tooltip,|d|d.tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)))
         .child(div().w(px(TREE_CARET_WIDTH)).h_full().flex_shrink_0().flex().items_center().justify_center()
             .child(icon(if open{"chevron-down"}else{"chevron-right"},MUTED,14.)))
         .child(div().flex_1().min_w_0().truncate().child(label.label))
