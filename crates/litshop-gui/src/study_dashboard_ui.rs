@@ -138,6 +138,133 @@ fn positions(tasks:&[StudyTask],heights:&BTreeMap<String,f32>)->BTreeMap<String,
         *row+=1;(task.id.clone(),pos)
     }).collect()
 }
+
+/// Native board routes use the exact scheduler dependency edges, not task
+/// titles, inferred roles, or runtime communication. Preserve existing card
+/// coordinates/size in a simple graph. A skip-layer dependency gets its own
+/// rounded exterior lane and distinct departure/arrival corridors rather than
+/// a blind cubic through another task. Dense cases are explicitly partial;
+/// never paint indistinguishable overlaid ports or unbounded paths.
+const MAX_DRAWN_DEPENDENCIES:usize=1024;
+const PORT_PITCH:f32=8.;
+const PORT_COUNT:usize=18;
+const LANE_PITCH:f32=12.;
+const TRACK_PITCH:f32=12.;
+type GraphPoint=(f32,f32);
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct GraphCurve{a:GraphPoint,b:GraphPoint,c:GraphPoint,d:GraphPoint}
+fn mix(a:GraphPoint,b:GraphPoint,t:f32)->GraphPoint{(a.0+(b.0-a.0)*t,a.1+(b.1-a.1)*t)}
+fn distance(a:GraphPoint,b:GraphPoint)->f32{(a.0-b.0).hypot(a.1-b.1)}
+impl GraphCurve{
+    fn line(a:GraphPoint,d:GraphPoint)->Self{Self{a,b:mix(a,d,1./3.),c:mix(a,d,2./3.),d}}
+    fn at(self,t:f32)->GraphPoint{
+        let ab=mix(self.a,self.b,t);let bc=mix(self.b,self.c,t);let cd=mix(self.c,self.d,t);
+        mix(mix(ab,bc,t),mix(bc,cd,t),t)
+    }
+    fn length_hint(self)->f32{distance(self.a,self.b)+distance(self.b,self.c)+distance(self.c,self.d)}
+}
+#[derive(Debug,PartialEq)]
+struct GraphRoute{from:String,to:String,curves:Vec<GraphCurve>,active:bool}
+impl GraphRoute{
+    fn dot(&self,t:f32)->GraphPoint{
+        let mut distance=self.curves.iter().map(|c|c.length_hint()).sum::<f32>()*t.clamp(0.,1.);
+        for curve in &self.curves{
+            let length=curve.length_hint();
+            if distance<=length&&length>0.{return curve.at(distance/length);}
+            distance-=length;
+        }
+        self.curves.last().expect("nonempty route").d
+    }
+}
+fn append_line(curves:&mut Vec<GraphCurve>,a:GraphPoint,b:GraphPoint){
+    if a!=b{curves.push(GraphCurve::line(a,b));}
+}
+/// Trim each axis-aligned corner and round it with an actual tangent cubic.
+/// The control hull stays in the rectangle between the two trimmed legs.
+fn rounded_route(points:&[GraphPoint])->Vec<GraphCurve>{
+    let mut curves=Vec::new();let mut start=points[0];
+    for triple in points.windows(3){
+        let [a,b,c]=[triple[0],triple[1],triple[2]];
+        let incoming=distance(a,b);let outgoing=distance(b,c);
+        let radius=6f32.min(incoming/2.).min(outgoing/2.);
+        if radius<=0.{continue;}
+        let entry=mix(b,a,radius/incoming);let exit=mix(b,c,radius/outgoing);
+        append_line(&mut curves,start,entry);
+        // Cubic quarter circle: each end tangent follows its actual leg.
+        curves.push(GraphCurve{a:entry,b:mix(entry,b,0.552_284_8),c:mix(exit,b,0.552_284_8),d:exit});
+        start=exit;
+    }
+    append_line(&mut curves,start,*points.last().expect("route points"));
+    curves
+}
+struct DependencyLayout{
+    points:BTreeMap<String,GraphPoint>,routes:Vec<GraphRoute>,width:f32,height:f32,unshown:usize,
+}
+fn dependency_layout(tasks:&[StudyTask],heights:&BTreeMap<String,f32>)->DependencyLayout{
+    let original=positions(tasks,heights);
+    // All original y values are integral logical pixels, so each distinct
+    // row can be indexed deterministically without comparing floats as keys.
+    let mut rows=BTreeMap::<u32,f32>::new();
+    for (id,&(_,y)) in &original{let h=rows.entry(y as u32).or_default();*h=h.max(heights[id]);}
+    let ranks=rows.keys().enumerate().map(|(i,y)|(*y,i)).collect::<BTreeMap<_,_>>();
+    let mut tracks=vec![0usize;rows.len()];let mut outgoing=BTreeMap::<&str,usize>::new();let mut incoming=BTreeMap::<&str,usize>::new();
+    let mut edges=Vec::new();let mut unshown=0;let mut seen=BTreeSet::new();
+    for task in tasks{
+        for dep in &task.dependencies{
+            let (Some(a),Some(z))=(original.get(dep),original.get(&task.id))else{unshown+=1;continue;};
+            if dep==&task.id||!seen.insert((dep.as_str(),task.id.as_str())){unshown+=1;continue;}
+            let from=ranks[&(a.1 as u32)];let to=ranks[&(z.1 as u32)];
+            let src=outgoing.entry(dep.as_str()).or_default();let dst=incoming.entry(task.id.as_str()).or_default();
+            // Distinct ports also bound arrowheads and line separation. The
+            // complete task history remains present when geometry is partial.
+            if from>=to||edges.len()>=MAX_DRAWN_DEPENDENCIES||*src>=PORT_COUNT||*dst>=PORT_COUNT{unshown+=1;continue;}
+            let (departure,arrival)=if to>from+1{
+                let a=tracks[from];tracks[from]+=1;
+                let b=tracks[to-1];tracks[to-1]+=1;
+                (Some(a),Some(b))
+            }else{(None,None)};
+            edges.push((dep.as_str(),task,from,to,*src,*dst,departure,arrival));*src+=1;*dst+=1;
+        }
+    }
+    let mut ys=Vec::with_capacity(rows.len());let mut bottoms=Vec::with_capacity(rows.len());let mut y=PAD;
+    for (i,height) in rows.values().enumerate(){
+        ys.push(y);bottoms.push(y+height);
+        // Keep the confirmed 38px minimum; expand a gap only if several
+        // actual exterior routes need separate horizontal tracks there.
+        let gap=LAYER_GAP.max(24.+TRACK_PITCH*tracks[i].saturating_sub(1) as f32);
+        y+=height+gap;
+    }
+    let points=original.into_iter().map(|(id,(x,y))|(id,(x,ys[ranks[&(y as u32)]]))).collect::<BTreeMap<_,_>>();
+    let card_right=points.values().map(|p|p.0+CARD_W).fold(0.,f32::max);
+    let height=points.iter().map(|(id,p)|p.1+heights[id]+PAD).fold(100.,f32::max);
+    let mut routes=Vec::with_capacity(edges.len());let mut lanes=0;
+    let port=|x:f32,index:usize,count:usize|x+CARD_W/2.+(index as f32-(count-1) as f32/2.)*PORT_PITCH;
+    for (dep,task,from,to,src,dst,departure,arrival) in edges{
+        let a=points[dep];let z=points[&task.id];
+        let start=(port(a.0,src,outgoing[dep]),a.1+heights[dep]);
+        let end=(port(z.0,dst,incoming[task.id.as_str()]),z.1-3.);
+        let curves=match (departure,arrival){
+            (Some(exit),Some(entry))=>{
+                let lane=card_right+LANE_PITCH*(lanes+1) as f32;lanes+=1;
+                let exit=bottoms[from]+12.+TRACK_PITCH*exit as f32;
+                let entry=bottoms[to-1]+12.+TRACK_PITCH*entry as f32;
+                rounded_route(&[start,(start.0,exit),(lane,exit),(lane,entry),(end.0,entry),end])
+            }
+            _=>{
+                // A short source card first leaves its entire layer along
+                // its own column. The S curve lies wholly between rows.
+                let stub=(start.0,bottoms[from]);let mid=(stub.1+end.1)/2.;
+                let mut curves=Vec::new();append_line(&mut curves,start,stub);
+                curves.push(GraphCurve{a:stub,b:(stub.0,mid),c:(end.0,mid),d:end});
+                curves
+            }
+        };
+        routes.push(GraphRoute{from:dep.to_owned(),to:task.id.clone(),curves,
+            active:task.status==TaskStatus::Running&&!task.blocked_by.iter().any(|id|id==dep)});
+    }
+    let width=(card_right+LANE_PITCH*lanes as f32+PAD).max(BOARD_CANVAS_MIN_W);
+    DependencyLayout{points,routes,width,height,unshown}
+}
 #[derive(Clone,Copy)]
 struct ProgressRingStyle{extent:f32,radius:f32,stroke:f32,track:u32,complete:u32}
 // Only the progress-table title row uses the compact typography-aligned
@@ -467,39 +594,31 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
         let height=card_height(has_todo,statistics.contains_key(&task.id));
         (task.id.clone(),height)
     }).collect::<BTreeMap<_,_>>();
-    let points=positions(&data.schedule.tasks,&card_heights);
-    let width=points.values().map(|p|p.0+CARD_W+PAD).fold(BOARD_CANVAS_MIN_W,f32::max);
-    let height=points.iter().map(|(id,p)|p.1+card_heights[id]+PAD).fold(100.,f32::max);
-    let mut edges=Vec::new();
-    for task in &data.schedule.tasks{
-        for dep in &task.dependencies{
-            if let (Some(a),Some(z))=(points.get(dep),points.get(&task.id)){
-                edges.push((*a,*z,card_heights[dep],task.status==TaskStatus::Running&&!task.blocked_by.contains(dep)));
-            }
-        }
+    let DependencyLayout{points,routes,width,height,unshown}=dependency_layout(&data.schedule.tasks,&card_heights);
+    if unshown>0{
+        shell=shell.child(div().flex_shrink_0().px_2().text_xs().text_color(rgb(ds::MUTED))
+            .child(i18n::format_text("study.graph.unshown-dependencies",&[("n",unshown.to_string())])));
     }
     let arrows=gpui::canvas(|_,_,_|(),move|b,_,window,_|{
-        if edges.iter().any(|edge|edge.3){window.request_animation_frame();}
+        if routes.iter().any(|route|route.active){window.request_animation_frame();}
         let ox=f32::from(b.origin.x);let oy=f32::from(b.origin.y);
-        let p=|x:f32,y:f32|gpui::point(px(ox+x),px(oy+y));
-        for &(a,z,source_height,active) in &edges{
-            let x1=a.0+CARD_W/2.;let y1=a.1+source_height;let x2=z.0+CARD_W/2.;let y2=z.1;
-            let middle=(y1+y2)/2.;
-            let color=if active{
+        let p=|(x,y):GraphPoint|gpui::point(px(ox+x),px(oy+y));
+        for route in &routes{
+            let color=if route.active{
                 let t=(now_ms()%1200) as f32/1200.;
                 let green=(128.+45.*(t*std::f32::consts::TAU).sin()) as u32;
                 0x4500DA|(green<<8)
             }else{0xB2B7C1};
-            let mut path=gpui::PathBuilder::stroke(px(if active{2.2}else{1.25}));
-            path.move_to(p(x1,y1));path.cubic_bezier_to(p(x2,y2-3.),p(x1,middle),p(x2,middle));
-            path.move_to(p(x2-4.,y2-9.));path.line_to(p(x2,y2-2.));path.line_to(p(x2+4.,y2-9.));
+            let mut path=gpui::PathBuilder::stroke(px(if route.active{2.2}else{1.25}));
+            if let Some(first)=route.curves.first(){path.move_to(p(first.a));}
+            for curve in &route.curves{path.cubic_bezier_to(p(curve.d),p(curve.b),p(curve.c));}
+            let (x,y)=route.curves.last().expect("route").d;
+            path.move_to(p((x-3.,y-6.)));path.line_to(p((x,y+1.)));path.line_to(p((x+3.,y-6.)));
             if let Ok(path)=path.build(){window.paint_path(path,rgb(color));}
-            if active{
-                let t=(now_ms()%1600) as f32/1600.;let u=1.-t;
-                let x=u*u*u*x1+3.*u*u*t*x1+3.*u*t*t*x2+t*t*t*x2;
-                let y=u*u*u*y1+3.*u*u*t*middle+3.*u*t*t*middle+t*t*t*(y2-3.);
+            if route.active{
+                let (x,y)=route.dot((now_ms()%1600) as f32/1600.);
                 let mut dot=gpui::PathBuilder::stroke(px(4.));
-                dot.move_to(p(x-0.5,y));dot.line_to(p(x+0.5,y));
+                dot.move_to(p((x-0.5,y)));dot.line_to(p((x+0.5,y)));
                 if let Ok(dot)=dot.build(){window.paint_path(dot,rgb(0x4689E0));}
             }
         }
@@ -650,6 +769,76 @@ mod tests{
         d.schedule.tasks[1].blocked_by.clear();
         d.schedule.tasks[1].active_run=Some("run".into());
         assert!(!publication_ready(&d));
+    }
+    fn curve_hull_clears_card(curve:GraphCurve,card:GraphPoint,height:f32)->bool{
+        let points=[curve.a,curve.b,curve.c,curve.d];
+        let min_x=points.iter().map(|p|p.0).fold(f32::INFINITY,f32::min);
+        let max_x=points.iter().map(|p|p.0).fold(f32::NEG_INFINITY,f32::max);
+        let min_y=points.iter().map(|p|p.1).fold(f32::INFINITY,f32::min);
+        let max_y=points.iter().map(|p|p.1).fold(f32::NEG_INFINITY,f32::max);
+        // Convex hull of a cubic lies inside these control bounds. Checking
+        // every segment (not merely its sampled points) proves it cannot
+        // penetrate a third card or leave through the wrong card side.
+        max_x<=card.0||min_x>=card.0+CARD_W||max_y<=card.1||min_y>=card.1+height
+    }
+    fn assert_routes_clear(layout:&DependencyLayout,heights:&BTreeMap<String,f32>){
+        for route in &layout.routes{
+            let start=route.curves.first().unwrap().a;let end=route.curves.last().unwrap().d;
+            let a=layout.points[&route.from];let z=layout.points[&route.to];
+            assert_eq!(start.1,a.1+heights[&route.from]);assert_eq!(end.1,z.1-3.);
+            assert!(start.0>a.0&&start.0<a.0+CARD_W&&end.0>z.0&&end.0<z.0+CARD_W);
+            assert_eq!(route.dot(0.),start);assert!(distance(route.dot(1.),end)<0.001);
+            for pair in route.curves.windows(2){
+                assert_eq!(pair[0].d,pair[1].a);
+                // Consecutive cubic tangents are collinear and point forward.
+                let a=(pair[0].d.0-pair[0].c.0,pair[0].d.1-pair[0].c.1);
+                let b=(pair[1].b.0-pair[1].a.0,pair[1].b.1-pair[1].a.1);
+                assert!((a.0*b.1-a.1*b.0).abs()<0.02);
+                assert!(a.0*b.0+a.1*b.1>0.);
+            }
+            for curve in &route.curves{
+                for (id,&card) in &layout.points{assert!(curve_hull_clears_card(*curve,card,heights[id]),"route {} -> {} penetrates {id}",route.from,route.to);}
+                for point in [curve.a,curve.b,curve.c,curve.d]{assert!(point.0>=0.&&point.1>=0.&&point.0<layout.width&&point.1<layout.height);}
+            }
+        }
+        // Structural edges can cross in a non-planar graph, but accepted
+        // routes must not share a positive-length straight horizontal or
+        // vertical run. This catches common fan-in ports and exterior lanes.
+        let straights=|route:&GraphRoute|route.curves.iter().filter_map(|c|{
+            if c.a.0==c.b.0&&c.b.0==c.c.0&&c.c.0==c.d.0{Some((true,c.a.0,c.a.1.min(c.d.1),c.a.1.max(c.d.1)))}
+            else if c.a.1==c.b.1&&c.b.1==c.c.1&&c.c.1==c.d.1{Some((false,c.a.1,c.a.0.min(c.d.0),c.a.0.max(c.d.0)))}
+            else{None}
+        }).collect::<Vec<_>>();
+        for (i,route) in layout.routes.iter().enumerate(){for other in &layout.routes[..i]{
+            for (axis,fixed,lo,hi) in straights(route){for (axis2,fixed2,lo2,hi2) in straights(other){
+                assert!(axis!=axis2||fixed!=fixed2||hi.min(hi2)<=lo.max(lo2),"shared line");
+            }}
+        }}
+    }
+    #[test]
+    fn dependency_routes_clear_intermediate_cards_and_distinguish_fan_ports(){
+        let tasks=vec![task("a",&[]),task("b",&[]),task("c",&["a","b"]),task("d",&["a","b"]),
+            task("e",&["c","a","b"]),task("f",&["d","a","b"]),task("g",&["e","f","a"])];
+        let heights=tasks.iter().enumerate().map(|(i,t)|(t.id.clone(),card_height(i%2==0,i%3==0))).collect::<BTreeMap<_,_>>();
+        let graph=dependency_layout(&tasks,&heights);
+        assert_eq!(graph.unshown,0);assert_eq!(graph.routes.len(),tasks.iter().map(|t|t.dependencies.len()).sum::<usize>());
+        assert_eq!(graph.routes,dependency_layout(&tasks,&heights).routes);
+        assert!(graph.routes.iter().any(|r|r.from=="a"&&r.to=="g"&&r.curves.len()>2));
+        assert_routes_clear(&graph,&heights);
+    }
+    #[test]
+    fn simple_dependency_board_retains_cards_and_baseline_dense_board_is_explicitly_partial(){
+        let tasks=vec![task("a",&[]),task("b",&["a"])];
+        let heights=tasks.iter().map(|task|(task.id.clone(),card_height(false,false))).collect::<BTreeMap<_,_>>();
+        let graph=dependency_layout(&tasks,&heights);
+        assert_eq!(graph.points,positions(&tasks,&heights));assert_eq!(graph.width,BOARD_CANVAS_MIN_W);
+        assert_eq!(graph.routes.len(),1);assert_eq!(graph.unshown,0);assert_routes_clear(&graph,&heights);
+        let mut busy=vec![task("root",&[])];
+        for i in 0..PORT_COUNT+3{busy.push(task(&format!("child-{i}"),&["root"]));}
+        let heights=busy.iter().map(|t|(t.id.clone(),card_height(false,false))).collect::<BTreeMap<_,_>>();
+        let graph=dependency_layout(&busy,&heights);
+        assert_eq!(graph.points.len(),busy.len());assert_eq!(graph.routes.len(),PORT_COUNT);assert_eq!(graph.unshown,3);
+        assert_routes_clear(&graph,&heights);
     }
     #[test]
     fn layered_graph_geometry_reserves_metrics_and_current_todo_without_overlap(){

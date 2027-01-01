@@ -9763,6 +9763,7 @@
     "full": "Reopen"
   },
   "study.graph.observed-interval": {"compact": "Observed", "full": "Observed statistics interval"},
+  "study.graph.unshown-dependencies": {"compact": "Edges not shown", "full": "{n} dependency lines are not shown; all task records are retained."},
   "study.graph.task-history": {"compact": "Tasks", "full": "Task history"},
   "study.graph.tools-order": {"compact": "N/P", "full": "Native / provider observed tool calls"},
   "study.graph.tools-truncated": {"compact": "Partial", "full": "Tool observations truncated; counts are lower bounds"},

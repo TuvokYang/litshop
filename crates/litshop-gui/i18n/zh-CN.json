@@ -9763,6 +9763,7 @@
     "full": "重开"
   },
   "study.graph.observed-interval": {"compact": "观测", "full": "统计观测时间区间"},
+  "study.graph.unshown-dependencies": {"compact": "依赖线未显示", "full": "另有 {n} 条依赖线未显示，任务记录完整保留。"},
   "study.graph.task-history": {"compact": "任务", "full": "任务历史"},
   "study.graph.tools-order": {"compact": "原供", "full": "原生 / 提供方实际观测工具调用"},
   "study.graph.tools-truncated": {"compact": "部分", "full": "工具观测已截断，计数为下限"},
