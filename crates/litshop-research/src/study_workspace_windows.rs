@@ -1292,6 +1292,19 @@ impl Lease {
             ids(&self.binding.root)?,ids(&self.binding.library)?,self.control.id))?);
         self.verify(lease)?;Ok(stamp)
     }
+    pub(super) fn ptc_package_extra_member_count(&self,lease:&WorkspaceLease,tool:&str,entry:&str)->Result<usize>{
+        let _gate=self.gate()?;
+        self.verify(lease)?;
+        let path=format!(".agents/tools/{tool}");
+        let held=dir_at(&self.binding.root,&path)?;
+        let first=names(&held,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
+        ensure!(first.iter().any(|n|n=="manifest.json")&&first.iter().any(|n|n==entry),"PTC package members unavailable");
+        self.verify(lease)?;
+        let reopened=dir_at(&self.binding.root,&path)?;
+        ensure!(held.id==reopened.id&&ids(&held)?==ids(&reopened)?&&
+            names(&reopened,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?==first,"PTC package changed");
+        self.verify(lease)?;Ok(first.len()-2)
+    }
     pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
         use std::os::windows::ffi::OsStrExt;
         let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;
