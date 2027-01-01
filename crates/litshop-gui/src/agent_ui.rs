@@ -2606,6 +2606,9 @@ pub(super) fn quick_assistant_text(window:&Window,human:bool,text:&str)->Div{
 pub(super) fn quick_assistant_ring(used:Option<u64>,size:Option<u64>,cx:&App)->gpui::AnyElement{
     session_controls::quick_assistant_ring(used,size,cx)
 }
+pub(super) fn refresh_quick_assistant_history(agent:&Entity<AgentWindow>,cx:&mut App){
+    agent.update(cx,|view,cx|{view.invalidate_quick_conversation_history();cx.notify();});
+}
 #[path="agent_voice_ui.rs"]
 mod agent_voice_ui;
 #[path="agent_workspace_policy_ui.rs"]

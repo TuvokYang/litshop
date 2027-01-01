@@ -311,6 +311,11 @@ pub struct QuickAssistantConversation{
     guard:ResultGuard,outcome:QuickChatOutcome,archive_uncertain:bool,cleanup_attempted:bool,
     observed_turn:Option<u64>,observed_text:String,observed_gap:bool,
 }
+/// Verified current durable owner transcript plus separately observed,
+/// contiguous live provider text. No provider ID, tool or execution grant.
+pub struct QuickAssistantTranscript{
+    pub revision:u64,pub messages:Vec<(bool,String)>,pub active_response:String,pub live_incomplete:bool,
+}
 pub struct QuickAssistantPoll{
     pub state:QuickAssistantState,pub actual_status:Option<SessionStatus>,
     pub actual_updates:Vec<litshop_plugins::acp_sessions::SessionUpdate>,
@@ -331,6 +336,32 @@ impl QuickAssistantConversation{
     pub fn actor_status(&self)->Option<SessionStatus>{self.host.actor_status()}
     pub fn archive(&self)->Option<&QuickChatArchiveWitness>{self.archive.as_ref()}
     pub fn owned_worker_count(&self)->usize{self.host.owned_worker_count()}
+    /// A local revision hint for the worker's bounded display cache. Not a
+    /// disclosure or write receipt; actual bytes are checked by projection.
+    pub fn transcript_revision(&self)->Result<u64>{
+        ensure!(!self.archive_uncertain,"Quick Assistant archive outcome unknown");
+        self.writer.as_ref().map(|w|w.header().revision).or_else(||self.archive.as_ref().map(|a|a.revision()))
+            .context("Missing exact Quick Assistant archive")
+    }
+    pub fn observed_live_text(&self)->Result<(String,bool)>{
+        ensure!(!self.archive_uncertain,"Quick Assistant archive outcome unknown");
+        let live=self.observed_turn.is_some()&&self.writer.as_ref().is_some_and(|w|w.active_turn()==self.observed_turn)
+            &&matches!(self.state().phase,QuickAssistantPhase::Active|QuickAssistantPhase::Stopping);
+        let text=if live&&!self.observed_gap{self.guard.check_bytes(self.observed_text.as_bytes())?;self.observed_text.clone()}else{String::new()};
+        Ok((text,live&&self.observed_gap))
+    }
+    /// Only the exact actor owner can read this held writer or its finalized
+    /// witness. The UI cannot manufacture a saved user/result bubble from
+    /// queue admission or raw event fragments. Recheck current disclosure.
+    pub fn transcript_projection(&self)->Result<QuickAssistantTranscript>{
+        ensure!(!self.archive_uncertain,"Quick Assistant archive outcome unknown");
+        let row=if let Some(writer)=self.writer.as_ref(){writer.projection_record(&self.catalog)?}
+            else{self.archive.as_ref().context("Missing exact Quick Assistant archive")?.projection_record(&self.catalog)?};
+        ensure!(row.id==self.state().chat_id.to_string()&&row.readonly&&row.project.is_none(),"Quick Assistant transcript scope changed");
+        for (_,text) in &row.body.messages{self.guard.check_bytes(text.as_bytes())?;}
+        let (active_response,live_incomplete)=self.observed_live_text()?;
+        Ok(QuickAssistantTranscript{revision:row.revision,messages:row.body.messages,active_response,live_incomplete})
+    }
     pub fn can_send(&self)->bool{
         self.host.state.phase==QuickAssistantPhase::Active&&!self.archive_uncertain&&self.host.turn_admitted.is_none()
             &&self.actor_status().is_some_and(|s|s.phase==litshop_plugins::acp_sessions::SessionPhase::Ready&&s.active_turn.is_none())
@@ -544,6 +575,9 @@ mod tests{
             let text=format!("quick fixture {index}");
             let turn=quick.send_text(&epoch,text.clone(),true)?;
             assert_eq!(turn,index);
+            let admitted=quick.transcript_projection()?;
+            assert_eq!(admitted.messages.len(),index as usize*2-1);
+            assert_eq!(admitted.messages.last(),Some(&(true,text)));
             assert!(quick.send_text(&epoch,"No second outstanding turn".into(),true).is_err());
             let deadline=Instant::now()+Duration::from_secs(16);
             while !quick.can_send(){
@@ -552,6 +586,10 @@ mod tests{
             }
             assert_eq!(quick.state().epoch.as_deref(),Some(epoch.as_str()));
             assert_eq!(quick.owned_worker_count(),1);
+            let done=quick.transcript_projection()?;
+            assert_eq!(done.messages.len(),index as usize*2);
+            assert_eq!(done.messages.last(),Some(&(false,format!("answer {index}"))));
+            assert!(done.active_response.is_empty()&&!done.live_incomplete);
         }
         quick.request_stop()?;
         let deadline=Instant::now()+Duration::from_secs(16);
@@ -562,6 +600,9 @@ mod tests{
         assert_eq!(quick.owned_worker_count(),0);
         let witness=quick.archive().unwrap();witness.verify_persisted()?;
         assert_eq!(witness.chat_id(),id.to_string());assert_eq!(witness.message_count(),4);
+        let projected=quick.transcript_projection()?;
+        assert_eq!(projected.revision,witness.revision());assert_eq!(projected.messages.len(),4);
+        assert!(projected.active_response.is_empty());
         let file=quick.artifact_host().read_artifact_candidate(&path,1024)?;
         assert_eq!(file.bytes,b"selected artifact");
         // Unknown artifact blocks cleanup; only the actual reviewed,
