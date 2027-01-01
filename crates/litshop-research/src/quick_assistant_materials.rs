@@ -4,11 +4,11 @@
 //! become a text prompt. Private locators/witnesses are never serialized.
 use anyhow::{bail,ensure,Context,Result};
 use litshop_core::{LibraryReader,UnitManifest,editable_text::{EditableTextSource,editable_text_language}};
-use litshop_plugins::{acp_sessions::{SessionPhase,SessionStatus},execution_result_guard::ResultGuard};
+use litshop_plugins::{acp_sessions::{SessionBinding,SessionPhase,SessionStatus},execution_result_guard::ResultGuard};
 use litshop_publication::text_encoding::TextEncoding;
 use serde::Serialize;
 use sha2::{Digest,Sha256};
-use std::{fs::{self,File,OpenOptions},ops::Range,path::{Path,PathBuf},sync::Arc};
+use std::{fs::{self,File,OpenOptions},ops::Range,path::{Path,PathBuf},sync::Arc,time::{Duration,Instant}};
 use uuid::Uuid;
 use crate::{prompt_framework::portable_text_has_local_path,quick_assistant_lifecycle::{QuickAssistantPhase,QuickAssistantState}};
 
@@ -165,7 +165,7 @@ fn selected_excerpt(text:&str,range:&Range<usize>,expected:&str,logical_start:us
 fn managed_text_name_eligible(name:&str)->bool{
     if name.contains(['/', '\\'])||editable_text_language(Path::new(name)).is_none(){return false;}
     let name=name.to_ascii_lowercase();
-    ![".env",".netrc",".npmrc",".pypirc","id_rsa","id_dsa","id_ecdsa","id_ed25519","credentials","credential","secret","secrets","private_key","private-key","service_account","service-account","access-token","access_token","token","client-secret","client_secret","api-key","api_key"].iter().any(|prefix|
+    ![".env",".netrc",".npmrc",".pypirc","id_rsa","id_dsa","id_ecdsa","id_ed25519","authorized_keys","credentials","credential","secret","secrets","private_key","private-key","service_account","service-account","access-token","access_token","token","tokens","application_default_credentials","client-secret","client_secret","api-key","api_key"].iter().any(|prefix|
         name==*prefix||name.strip_prefix(*prefix).is_some_and(|rest|rest.starts_with(['.','-','_'])))
 }
 struct ManagedExcerpt{
@@ -286,18 +286,20 @@ impl QuickMaterialDraft{
         let (wire,visible)=build_prompt(&self,question,guard)?;
         let nonce=Uuid::new_v4();
         let digest=review_digest(&binding,nonce,&wire,&visible)?;
-        Ok(QuickMaterialReview{draft:self,binding,nonce,question:question.into(),wire,visible,digest})
+        Ok(QuickMaterialReview{draft:self,binding,nonce,question:question.into(),wire,visible,digest,deadline:Instant::now()+Duration::from_secs(120)})
     }
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
-struct ActorBinding{lease:Uuid,chat:Uuid,epoch:String,config:u64,completed:Option<u64>,started:Option<u64>}
+struct ActorBinding{lease:Uuid,chat:Uuid,epoch:String,profile:SessionBinding,remote_sha:String,model:Option<String>,config:u64,completed:Option<u64>,started:Option<u64>}
 impl ActorBinding{
     fn from_actual(state:&QuickAssistantState,status:&SessionStatus)->Result<Self>{
         ensure!(state.phase==QuickAssistantPhase::Active&&state.valid()&&status.local_id==state.chat_id.to_string()
             &&state.epoch.as_deref()==Some(status.session_epoch.as_str())&&status.phase==SessionPhase::Ready
             &&status.active_turn.is_none()&&!status.config_pending&&!status.transcript_persist_failed,
             "Quick Assistant exact idle reviewed actor is unavailable");
-        Ok(Self{lease:state.lease_id,chat:state.chat_id,epoch:status.session_epoch.clone(),config:status.config_revision,
+        Ok(Self{lease:state.lease_id,chat:state.chat_id,epoch:status.session_epoch.clone(),profile:status.binding.clone(),
+            remote_sha:sha(status.remote_id.as_ref().context("Quick Assistant remote actor unavailable")?.as_bytes()),
+            model:status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model()).map(str::to_owned),config:status.config_revision,
             completed:status.completed_turn,started:status.started_turn_count})
     }
 }
@@ -310,7 +312,23 @@ fn build_prompt(draft:&QuickMaterialDraft,question:&str,guard:&ResultGuard)->Res
     let wire=format!("{FRAME}\n{}",serde_json::to_string(&prompt)?);
     // Exact disclosure is visible to the owner in review/history. The
     // compatibility instruction frame is not a hidden material.
-    let visible=format!("{question}\n\n{}",serde_json::to_string_pretty(&prompt.materials)?);
+    let mut visible=question.to_owned();
+    for (i,material) in prompt.materials.iter().enumerate(){
+        visible.push_str(&format!("\n\nSelected source {}\n",i+1));
+        let (citation,excerpt)=match material{
+            QuickMaterialPreview::Literature{citation}=>(Some(citation),None),
+            QuickMaterialPreview::LiteratureExcerpt{citation,excerpt}=>(Some(citation),Some(excerpt)),
+            QuickMaterialPreview::SelectedTextExcerpt{excerpt}=>(None,Some(excerpt)),
+        };
+        if let Some(c)=citation{
+            visible.push_str(&format!("Title: {}\n",c.title));
+            for author in &c.creators{visible.push_str(&format!("Author: {author}\n"));}
+            for (label,value) in [("Date",&c.date),("Publication",&c.publication),("DOI",&c.doi)]{
+                if let Some(value)=value{visible.push_str(&format!("{label}: {value}\n"));}
+            }
+        }
+        if let Some(excerpt)=excerpt{visible.push_str("Selected excerpt:\n");visible.push_str(excerpt);}
+    }
     ensure!(wire.len()<=MAX_MATERIAL_PROMPT_BYTES&&visible.len()<=MAX_MATERIAL_PROMPT_BYTES,"Complete material prompt exceeds the bounded text budget");
     guard.check_bytes(wire.as_bytes())?;guard.check_bytes(visible.as_bytes())?;
     Ok((wire,visible))
@@ -321,12 +339,11 @@ fn review_digest(binding:&ActorBinding,nonce:Uuid,wire:&str,visible:&str)->Resul
     Ok(sha(&serde_json::to_vec(&("litshop.quick-material-review.v1",binding,nonce,wire,visible))?))
 }
 /// Move-only review retained by the native owner until an exact approved
-/// send. The module does NOT dispatch. A future worker must call
-/// check_sources_before_wire under its own exact actor/queue/config fence,
-/// after admission and immediately before the actual prompt write. A plain
-/// send_text call is not an acceptable integration.
+/// send. This data module does not dispatch; the actual Quick owner consumes
+/// it with its held marked actor and SessionManager's staged release fence.
+/// The ordinary send_text path never admits a material review.
 pub struct QuickMaterialReview{
-    draft:QuickMaterialDraft,binding:ActorBinding,nonce:Uuid,question:String,wire:String,visible:String,digest:String,
+    draft:QuickMaterialDraft,binding:ActorBinding,nonce:Uuid,question:String,wire:String,visible:String,digest:String,deadline:Instant,
 }
 impl QuickMaterialReview{
     pub fn previews(&self)->impl Iterator<Item=&QuickMaterialPreview>{self.draft.previews()}
@@ -336,7 +353,7 @@ impl QuickMaterialReview{
     /// Consumes the owner review (even on denial). It grants no worker
     /// permission; the host must next atomically admit the exact actor/turn.
     pub fn consume(self,state:&QuickAssistantState,status:&SessionStatus,approved_digest:&str,approved:bool,guard:&ResultGuard)->Result<QuickMaterialAdmission>{
-        ensure!(approved&&self.binding==ActorBinding::from_actual(state,status)?&&approved_digest==self.digest,"Quick material review/actor became stale or was not approved");
+        ensure!(approved&&Instant::now()<self.deadline&&self.binding==ActorBinding::from_actual(state,status)?&&approved_digest==self.digest,"Quick material review/actor became stale or was not approved");
         self.check_sources(guard)?;
         Ok(QuickMaterialAdmission{review:self})
     }
@@ -371,7 +388,9 @@ impl QuickMaterialAdmission{
 mod tests{
     use super::*;
     use litshop_core::{Library,Metadata};
-    fn binding()->ActorBinding{ActorBinding{lease:Uuid::new_v4(),chat:Uuid::new_v4(),epoch:Uuid::new_v4().to_string(),config:1,completed:None,started:Some(0)}}
+    fn binding()->ActorBinding{ActorBinding{lease:Uuid::new_v4(),chat:Uuid::new_v4(),epoch:Uuid::new_v4().to_string(),
+        profile:SessionBinding{profile_id:"fixture".into(),profile_revision:1,executable_sha256:"a".repeat(64),auxiliary_fingerprint:None,cwd_fingerprint:None,managed:None},
+        remote_sha:"b".repeat(64),model:Some("fixture-model".into()),config:1,completed:None,started:Some(0)}}
     #[test]
     fn real_selected_material_projection_never_sends_locator_or_unselected_text()->Result<()>{
         let temp=tempfile::tempdir()?;let root=temp.path().join("library");let mut library=Library::open(&root)?;
