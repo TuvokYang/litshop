@@ -353,6 +353,11 @@ fn handoff_prompt(mut prompt:String,review:Option<&ReviewedHandoffs>)->Result<St
     Ok(prompt)
 }
 
+/// Explicit test-only owner review for atomic launch evidence, with no
+/// worker spawn until a separate real interactive mode is implemented.
+#[cfg(test)]
+struct InteractiveLaunchFixtureReview{owner_nonce:String,deny_commit:bool}
+
 /// Nonserializable, single-use review tied to this exact running scheduler
 /// instance and dependency revisions, not merely a task ID or profile name.
 pub struct StudyAttemptReview {
@@ -376,6 +381,7 @@ pub struct StudyAttemptReview {
     owner_rule_guard:litshop_plugins::execution_result_guard::ResultGuard,
     owner_rules:Option<crate::owner_rule_policy::FrozenOwnerRules>,
     #[cfg(test)] seal_task_setup_fixture:bool,
+    #[cfg(test)] interactive_launch_fixture:Option<InteractiveLaunchFixtureReview>,
 }
 impl StudyAttemptReview {
     /// Explicit owner reviewed persistent literature role. A normal Verifier
@@ -384,6 +390,15 @@ impl StudyAttemptReview {
     pub fn with_resident_literature_verifier(mut self)->Result<Self>{
         ensure!(self.role.as_ref().is_some_and(|r|r.binding.role==StudyAgentRole::Verifier)&&self.research.is_none()&&self.lifecycle.is_none()&&self.task.dependencies.is_empty()&&self.task.parent_id.is_none()&&self.handoffs.is_none(),"Resident verifier needs a dedicated top-level delegated read-only task");
         self.resident_verifier=true;Ok(self)
+    }
+    #[cfg(test)]
+    fn with_interactive_launch_fixture(mut self,deny_commit:bool)->Result<Self>{
+        ensure!(self.interactive_launch_fixture.is_none()&&!self.seal_task_setup_fixture&&!self.resident_verifier
+            &&self.delegated_admission.is_none()&&self.role.as_ref().is_some_and(|role|role.binding.role!=StudyAgentRole::Coordinator)
+            &&self.lifecycle.is_some()&&self.owner_rules.is_some(),
+            "Interactive launch fixture requires explicitly reviewed registered child and lifecycle");
+        self.interactive_launch_fixture=Some(InteractiveLaunchFixtureReview{owner_nonce:uuid::Uuid::new_v4().to_string(),deny_commit});
+        Ok(self)
     }
     pub fn is_resident_literature_verifier(&self)->bool{self.resident_verifier}
     pub fn prompt_graph_receipt(&self)->Option<&crate::prompt_framework::PromptGraphAttemptReceipt>{self.prompt_binding.as_ref().and_then(|b|b.durable_receipt())}
@@ -1601,7 +1616,8 @@ impl StudyRunner {
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
             dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false,resident_association:None,owner_rule_guard:s.sessions.result_guard(),owner_rules:None,
-            #[cfg(test)] seal_task_setup_fixture:false })
+            #[cfg(test)] seal_task_setup_fixture:false,
+            #[cfg(test)] interactive_launch_fixture:None })
     }
     /// Owner/coordinator adapter accepted event, not direct model arguments.
     /// Existing source attempt/project validators and the guard remain the
@@ -1878,6 +1894,47 @@ impl StudyRunner {
             Ok(setup)
         })();
         let setup=match setup{Ok(setup)=>setup,Err(error)=>{s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Reviewed session setup failed; no process started")?;return Err(error);}};
+        #[cfg(test)]
+        if let Some(fixture)=review.interactive_launch_fixture.as_ref(){
+            // Actual existing owner-reviewed role/profile/rules/grant,
+            // actual sole Claim and exact original setup. The fixture
+            // commits the two records in one transaction, then retires
+            // without ever starting a worker or sending an incomplete mode.
+            let role=review.role.as_ref().context("Interactive launch fixture role missing")?;
+            let active_grant=grant.as_ref().context("Interactive launch fixture authority missing")?;
+            let rules=review.owner_rules.as_ref().context("Interactive launch fixture owner rules missing")?;
+            let guard=s.sessions.result_guard();
+            let sealed=match review.launch.effective_tool_transport().and_then(|transport|setup.freeze_reviewed_task_setup(transport,&guard)){
+                Ok(setup)=>setup,
+                Err(error)=>{s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Reviewed interactive setup unavailable; no process started")?;return Err(error);}
+            };
+            let checks=std::cell::Cell::new(0usize);
+            let authorize=||{
+                let next=checks.get()+1;checks.set(next);
+                role.current()&&active_grant.lease.authorized()&&(!fixture.deny_commit||next==1)
+            };
+            let result=s.store.commit_reviewed_interactive_launch_fixture(&task.id,&run,agent_receipt,
+                review.lifecycle.as_ref().is_some_and(|c|c.descriptor_title.is_some()),sealed,fixture.owner_nonce.clone(),
+                rules,&active_grant.definitions,&guard,&authorize);
+            let outcome=match result{
+                Ok(sealed)=>{
+                    ensure!(s.store.finish(&task.id,&run,TaskStatus::Succeeded,"Unsupported interactive completion").is_err(),
+                        "A launch receipt cannot authorize final success");
+                    // No worker can own this setup until a future real
+                    // interactive runtime gate is explicitly implemented.
+                    drop(sealed);
+                    Ok(())
+                }
+                Err(error)=>Err(error),
+            };
+            if let Err(e)=active_grant.revoke(){s.faulted=true;return Err(e.context("Controlled interactive launch grant could not retire"));}
+            if s.store.snapshot().is_err(){s.faulted=true;return Err(anyhow!("Controlled launch journal uncertain; reopen to recover, no process started"));}
+            if let Err(e)=s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Controlled reviewed interactive launch CAS; no process started"){
+                s.faulted=true;return Err(e);
+            }
+            if outcome.is_ok(){s.store.assert_interactive_launch_fixture_replay_denied(&run)?;}
+            return outcome.map(|()|run);
+        }
         // Never dispatch before this durable event, even if launch itself
         // fails. Reopening a crashed scheduler interrupts; never replays.
         if let Err(e) = s.store.mark_running_with_agent_descriptor(&task.id, &run,Some(agent_receipt),review.lifecycle.as_ref().is_some_and(|c|c.descriptor_title.is_some())) {
