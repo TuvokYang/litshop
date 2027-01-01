@@ -16,6 +16,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
 use uuid::Uuid;
+#[path="reader_resident_bridge.rs"] mod reader_resident_bridge;
+pub use reader_resident_bridge::{ReaderResidentLaunchReview,ActualReaderResidentHost,ActualReaderAdoptionReview,ResidentLedgerSetupReview};
 #[path="reader_maintenance_observation.rs"] mod reader_maintenance_observation;
 pub use reader_maintenance_observation::{ReaderMaintenanceObservation,ReaderMaintenanceStamp,ReaderUsageScope};
 
@@ -541,6 +543,8 @@ struct Entry {
     accepted_configuration:Option<(u64,Option<String>)>,
     transition_candidate:Option<Arc<RetainedReaderHistory>>,
     transition_saved:bool,
+    resident_source:Option<Arc<reader_resident_bridge::HostResidentSource>>,
+    resident_completed:Vec<reader_resident_bridge::CompletedPairWitness>,
 }
 pub struct ReaderAssistantRuntime {
     manager: SessionManager,
@@ -600,7 +604,7 @@ impl ReaderAssistantRuntime {
             self.manager.open_new_with_setup(id.to_string(), review.launch.clone(), choices, setup, true, |_| None)
         })?;
         let epoch = self.manager.status(&id.to_string()).context("Reading assistant actor unavailable")?.session_epoch;
-        self.entries.insert(id, Entry { launch: review, epoch, authority, _profile_lease: lease, sequence: 0, active: None, accepted_configuration:None,transition_candidate:None,transition_saved:false });
+        self.entries.insert(id, Entry { launch: review, epoch, authority, _profile_lease: lease, sequence: 0, active: None, accepted_configuration:None,transition_candidate:None,transition_saved:false,resident_source:None,resident_completed:vec![] });
         Ok(id)
     }
     pub fn prepare_request(&self, session: Uuid, action: ReaderAction) -> Result<ReaderPromptReview> {
@@ -856,6 +860,17 @@ impl ReaderAssistantRuntime {
                 }
             }else{ReaderSaveAuthority::Ordinary};
             let finished_at_ms=now_ms().max(active.admitted_at_ms);
+            // Exact durable-save correspondence for an explicitly host-owned
+            // resident candidate, not ordinary modal actors. A cancelled or
+            // unsaveable turn leaves the history incomplete for adoption.
+            if completed&&save_authority.permits_save()&&e.resident_source.is_some(){
+                if let Some(answer)=answer.as_ref(){
+                    if let Ok(witness)=reader_resident_bridge::CompletedPairWitness::new(active.request.turn,active.review.key.clone(),
+                        &active.review.user_text,answer,active.admitted_at_ms,finished_at_ms){
+                        e.resident_completed.push(witness);
+                    }
+                }
+            }
             if completed&&save_authority.permits_save()&&e.sequence>1&&e.launch.transition_id.is_some()&&!e.transition_saved{e.transition_saved=true;}
             if let Some(step)=active.review.transition.as_ref().filter(|_|completed){
                 let retained=active.review.history.as_ref().context("Missing exact reviewed predecessor")?;

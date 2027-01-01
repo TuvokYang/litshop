@@ -1816,6 +1816,23 @@ impl SessionManager{
         s.cancel_requested=true;handle.cancel();s.logical.stop();s.queue_pause("Active turn cancelled; queue paused");
         s.runtime_changed();Ok(())
     }
+    /// Local host-only shutdown of the exact reviewed reader actor. The
+    /// actual current epoch/model/config and idle requirement are checked
+    /// in the same State lock as marking Closing; no generic send or new
+    /// provider authority. A successful request is not worker reap.
+    pub fn close_exact_reader_actor(&self,id:&str,epoch:&str,config_revision:u64,model:&str,idle_only:bool)->Result<()>{
+        let entry=self.entries.get(id).context("Unknown reader actor")?;
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Reader actor unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&s.reader_history_actor.as_deref()==Some(id)&&s.status.session_epoch==epoch
+            &&s.status.config_revision==config_revision&&!s.status.config_pending
+            &&s.status.negotiated.as_ref().is_some_and(|caps|caps.reviewed_reader_model()==Some(model))
+            &&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
+            &&matches!(s.status.phase,SessionPhase::Ready|SessionPhase::Running)&&(!idle_only||s.runtime_idle()),
+            "Reviewed reader actor/configuration changed or not idle");
+        s.cancel_requested=true;if let Some(handle)=&s.cancel{handle.cancel();}
+        s.logical.stop();s.publish_logical();s.status.phase=SessionPhase::Closing;
+        let _=entry.tx.try_send(Command::Close);Ok(())
+    }
     pub fn close(&self,id:&str)->Result<()>{
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         if matches!(s.status.phase,SessionPhase::Closed|SessionPhase::Failed){return Ok(())}

@@ -24,6 +24,12 @@ pub struct ActualActor{
 /// No generic prompt/send API is available through this port.
 pub trait OwnedReaderActor{
     fn observe(&self)->Result<ActualActor>;
+    /// Explicit reattach may perform a full bounded physical saved-source
+    /// check in addition to the lightweight idle observation.
+    fn verify_attach(&self,expected:ReaderActor)->Result<()>{
+        let a=self.observe()?;
+        ensure!(a.binding==expected&&a.source_current,"Reader source/actor changed");Ok(())
+    }
     /// Exact owner close must recheck the same live actor/config and idle
     /// state at actual worker command admission (not just a prior view).
     fn request_close_checked(&mut self,expected:ReaderActor,idle_only:bool)->Result<()>;
@@ -124,10 +130,21 @@ impl<A:OwnedReaderActor> ReaderResidentHost<A>{
         Ok(ResidentView{logical,actor:slot.binding,phase,actual:actual.map(|a|a.phase),strategy:slot.strategy,
             maintenance_held:slot.held_intent.is_some()})
     }
+    /// Exact off-frame full source check for a separate owner operation
+    /// such as opening its device ledger, without changing view attachment.
+    pub(crate) fn verify_idle_actor(&self,expected:ReaderActor)->Result<()>{
+        let slot=self.slot(expected.logical)?;
+        ensure!(slot.binding==Some(expected)&&matches!(slot.phase,ResidentPhase::Detached|ResidentPhase::Attached),"Reader actor not resident");
+        slot.actor.as_ref().context("Reader worker unavailable")?.verify_attach(expected)?;
+        let actual=Self::observed(slot)?;
+        ensure!(actual.binding==expected&&actual.phase==PhysicalPhase::Idle&&!actual.outstanding_turn,"Reader actor changed or not idle");Ok(())
+    }
     /// Owner opens/reattaches an exact same logical source and actor. No
     /// provider contact, launch, or history replay. One attached view only.
     pub fn attach(&mut self,expected:ReaderActor)->Result<ViewTicket>{
-        let slot=self.slot(expected.logical)?;let actual=Self::observed(slot)?;
+        let slot=self.slot(expected.logical)?;
+        slot.actor.as_ref().context("Reader worker unavailable")?.verify_attach(expected)?;
+        let actual=Self::observed(slot)?;
         ensure!(slot.binding==Some(expected)&&actual.binding==expected&&matches!(slot.phase,ResidentPhase::Detached|ResidentPhase::Attached)
             &&matches!(actual.phase,PhysicalPhase::Idle|PhysicalPhase::Busy),"Cannot attach stale/closing Reader actor");
         let token=Uuid::new_v4();let owner=self.owner;self.changed()?;
