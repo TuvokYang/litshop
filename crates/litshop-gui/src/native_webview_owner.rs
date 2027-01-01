@@ -7,7 +7,7 @@ use std::{cell::{Cell,RefCell},rc::{Rc,Weak},collections::HashMap,sync::atomic::
     thread::{self,JoinHandle},time::{Duration,Instant}};
 use litshop_native_webview_host_poc::{
     protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome},
-    windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply},
+    windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply,ReaderJob,ReaderReply},
 };
 use crate::desktop_ui::menu_owner::{DesktopMenuAction,NativeMenuOwner,NativeMenuIntent,NativeMenuAdmission,NativeMenuDispatchOutcome};
 use litshop_rpc::{ReadScope,native_webview_library::NativeWebviewLocale,native_webview_read::{NativeWebviewReadDispatcher,NativeWebviewMethod,NativeWebviewReadError}};
@@ -211,6 +211,9 @@ impl Workbench{
                     let user_close=control.binding.deferred_close_pending();
                     control.retire();control.takeover.set(true);if !user_close{runtime.failure=true;}
                 }
+                // Enable only the current actual physical top-frame
+                // reader lane; no read receipt alone grants an intent route.
+                runtime.update_reader_enabled(&control);
                 // Move-only selected-row receipt travels with its actual
                 // read reply. Prepare the native projection in a short
                 // owner update, post OUTSIDE the App borrow, and retain the
@@ -224,7 +227,7 @@ impl Workbench{
                         completion.reply=ReadReply::Json(amended);
                     }
                     let delivered=runtime.complete_read(completion.job,completion.reply);
-                    if delivered{
+                    if delivered&&runtime.reader_projection_current(){
                         if let Some(staged)=staged{let _=cx.update(|window,app|weak.update(app,|this,cx|{
                             this.native_webview_owner.0.reader.borrow_mut().install(this,window,cx,staged);
                         }));}
@@ -257,6 +260,35 @@ impl Workbench{
                         // conceal may invalidate the old physical response.
                         // No response in that case, never fabricated success.
                         runtime.complete_menu(job,reply);
+                    }
+                }
+                // Reader is its own closed top-frame physical lane, not a
+                // generic menu action or a background read request.
+                if !control.retiring.get(){
+                    if let Some(mut job)=runtime.take_reader(){
+                        let prepared=if job.current(){
+                            cx.update(|window,app|weak.update(app,|this,cx|{
+                                this.native_webview_owner.0.reader.borrow_mut().prepare_open(this,window,cx,job.body())
+                            })).ok().and_then(|v|v.ok()).flatten()
+                        }else{None};
+                        let reply=if let Some(prepared)=prepared{
+                            // Exact physical transport admission is consumed
+                            // OUTSIDE the App borrow. Then the same native
+                            // owner claims the move-only selected receipt and
+                            // conceals the real child before actual open.
+                            if runtime.admit_reader_intent(&mut job){
+                                cx.update(|window,app|weak.update(app,|this,cx|{
+                                    match prepared.dispatch(this,window,cx){
+                                        Ok(())=>ReaderReply::Admitted,
+                                        Err(error)=>{this.report(Err(error),"");cx.notify();ReaderReply::Rejected}
+                                    }
+                                })).ok().and_then(|v|v.ok()).unwrap_or(ReaderReply::Unavailable)
+                            }else{ReaderReply::Rejected}
+                        }else{ReaderReply::Rejected};
+                        // Actual successful conceal may forfeit the reply.
+                        // The stable native UI, not a fake receipt, owns the
+                        // asynchronous open outcome. Never retry.
+                        runtime.complete_reader(job,reply);
                     }
                 }
                 // Native subclass may have intercepted a real WM_CLOSE before
@@ -463,6 +495,22 @@ struct Runtime{
 }
 impl Runtime{
     fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,failure:false,reported:false}}
+    fn update_reader_enabled(&mut self,control:&Control){
+        let enabled=!control.retiring.get()&&control.visible.get()&&self.host.as_mut().is_some_and(|host|{
+            host.visible()&&host.enable_reader().unwrap_or(false)
+        });
+        control.reader.borrow_mut().set_enabled(enabled);
+    }
+    fn reader_projection_current(&self)->bool{
+        self.host.as_ref().is_some_and(|host|host.reader_projection_current())
+    }
+    fn take_reader(&mut self)->Option<ReaderJob>{self.host.as_mut()?.take_reader()}
+    fn admit_reader_intent(&mut self,job:&mut ReaderJob)->bool{
+        self.host.as_mut().is_some_and(|host|host.admit_reader_intent(job).unwrap_or(false))
+    }
+    fn complete_reader(&mut self,job:ReaderJob,reply:ReaderReply){
+        if let Some(host)=self.host.as_mut(){let _=host.complete_reader(job,reply);}
+    }
     fn take_read_completion(&mut self)->Option<NativeReadCompletion>{self.worker.as_mut()?.take_completion()}
     fn complete_read(&mut self,job:ReadJob,reply:ReadReply)->bool{
         self.host.as_mut().is_some_and(|host|host.complete_read(job,reply))
@@ -497,7 +545,12 @@ impl Runtime{
         if !input.allow{
             control.reader.borrow_mut().retire();
             if let Some(host)=&mut self.host{
-                if !self.suspended||control.suspend.replace(false){host.suspend().map_err(|_|anyhow!("Native child suspension failed"))?;self.suspended=true;}
+                if !self.suspended||control.suspend.replace(false){
+                    // Explicitly retire browser presentation if deliverable;
+                    // physical suspension below remains the actual fence.
+                    let _=host.clear_reader();
+                    host.suspend().map_err(|_|anyhow!("Native child suspension failed"))?;self.suspended=true;
+                }
             }
             control.visible.set(false);return Ok(())
         }
