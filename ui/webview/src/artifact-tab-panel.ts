@@ -53,7 +53,7 @@ export class ArtifactTabPanel {
       handle.setAttribute('aria-valuemin',String(Math.round(Math.min(300,max,width))));
       handle.setAttribute('aria-valuemax',String(Math.round(max)));handle.setAttribute('aria-valuenow',String(Math.round(width)))};
     const apply=(total:number,start:number,delta:number)=>{
-      const width=resizedArtifactWidth(total,start,delta);if(Math.abs(width-start)<0.5)return;
+      const width=resizedArtifactWidth(total,start,delta);if(Math.abs(width-this.element.getBoundingClientRect().width)<0.5)return;
       this.requestedWidth=width;this.element.style.setProperty('--artifact-dock-width',width+'px');aria(total,width);
       // No render/onChange during movement: transcript, caret, scroll and
       // actual selected artifact remain mounted, not re-applied from a host.
@@ -67,7 +67,8 @@ export class ArtifactTabPanel {
     handle.onpointermove=e=>{const m=measure();if(!drag||e.pointerId!==drag.id||!m||m.parent!==drag.parent||Math.abs(m.total-drag.total)>1)return;
       apply(drag.total,drag.width,e.clientX-drag.x)};
     const end=(e:PointerEvent)=>{if(drag?.id===e.pointerId)drag=undefined};
-    handle.onpointerup=end;handle.onpointercancel=end;handle.onlostpointercapture=end;return handle;
+    handle.onpointerup=end;handle.onpointercancel=end;handle.onlostpointercapture=end;
+    requestAnimationFrame(()=>{const m=measure();if(m)aria(m.total,m.width)});return handle;
   }
   private render(){
     this.element.replaceChildren();this.element.hidden=!this.available;this.element.classList.toggle('collapsed',this.collapsed);
