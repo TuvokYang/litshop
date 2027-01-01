@@ -165,15 +165,16 @@ impl Workbench {
         let upper=self.reader_inspector_upper();
         let lower=self.reader_inspector_lower();
         let state=&self.reader_inspector;
+        let text_width=(width-24.).max(1.);
         let both=state.both();
         let ratio=state.ratio;
-        let mut out=div().w(px(width)).h_full().min_h_0().min_w_0().relative().flex().flex_col().overflow_hidden()
+        let mut out=div().w(px(width)).min_w(px(width)).max_w(px(width)).h_full().min_h_0().relative().flex().flex_col().overflow_hidden()
             .bg(rgb(ds::SIDEBAR));
         if both{out=out.child(self.reader_inspector_capture(cx));}
         if state.top_open{
-            let mut top=div().w_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden();
+            let mut top=div().w(px(width)).min_w(px(width)).max_w(px(width)).min_h_0().flex().flex_col().overflow_hidden();
             top=if both{top.h(gpui::relative(ratio)).flex_shrink_0()}else{top.flex_1()};
-            top=top.child(div().id("reader-inspector-upper-tabs").w_full().min_w_0().flex_shrink_0().overflow_x_scroll().flex().items_center().gap_1().px_1()
+            top=top.child(div().id("reader-inspector-upper-tabs").w(px(width)).min_w(px(width)).max_w(px(width)).flex_shrink_0().overflow_x_scroll().flex().items_center().gap_1().px_1()
                 .children([
                     (Inspector::Info,"reader.inspector.info"),
                     (Inspector::Abstract,"reader.inspector.abstract"),
@@ -190,12 +191,12 @@ impl Workbench {
                             cx.notify();
                         }))
                 })))
-                .child(self.render_desktop_inspector_tab(upper,cx).w_full().flex_1().min_h_0().overflow_hidden());
+                .child(self.render_desktop_inspector_tab(upper,width,cx).flex_1().min_h_0().overflow_hidden());
             out=out.child(top);
         }
         if state.bottom_open{
-            let mut bottom=div().w_full().min_w_0().min_h_0().flex_1().flex().flex_col().overflow_hidden()
-                .child(div().id("reader-inspector-lower-tabs").w_full().min_w_0().flex_shrink_0().overflow_x_scroll().flex().items_center().gap_1().px_1()
+            let mut bottom=div().w(px(width)).min_w(px(width)).max_w(px(width)).min_h_0().flex_1().flex().flex_col().overflow_hidden()
+                .child(div().id("reader-inspector-lower-tabs").w(px(width)).min_w(px(width)).max_w(px(width)).flex_shrink_0().overflow_x_scroll().flex().items_center().gap_1().px_1()
                     .children([
                         (LowerTab::Summary,"reader.inspector.ai-summary"),
                         (LowerTab::History,"reader.inspector.assistant"),
@@ -205,10 +206,10 @@ impl Workbench {
                             .on_click(cx.listener(move|this,_,_,cx|this.choose_reader_inspector_lower(kind,cx)))
                     })));
             bottom=bottom.child(match lower{
-                LowerTab::Summary=>div().flex_1().min_h_0().p_3().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::text("reader.inspector.no-ai-summary")),
-                LowerTab::History if self.reader_assistant_current_source().is_none()=>div().flex_1().min_h_0().p_3().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::text("reader.assistant.unavailable")),
-                LowerTab::History=>self.render_reader_assistant_history(width,cx).w_full().flex_1().min_h_0().overflow_hidden(),
-                LowerTab::Notes=>render_notes(cx).w_full().flex_1().min_h_0().overflow_hidden(),
+                LowerTab::Summary=>div().w(px(width)).min_w(px(width)).max_w(px(width)).flex_1().min_h_0().p_3().child(div().w(px(text_width)).min_w(px(text_width)).max_w(px(text_width)).flex_shrink_0().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::text("reader.inspector.no-ai-summary"))),
+                LowerTab::History if self.reader_assistant_current_source().is_none()=>div().w(px(width)).min_w(px(width)).max_w(px(width)).flex_1().min_h_0().p_3().child(div().w(px(text_width)).min_w(px(text_width)).max_w(px(text_width)).flex_shrink_0().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::text("reader.assistant.unavailable"))),
+                LowerTab::History=>self.render_reader_assistant_history(width,cx).flex_1().min_h_0().overflow_hidden(),
+                LowerTab::Notes=>render_notes(cx).w(px(width)).flex_1().min_h_0().overflow_hidden(),
             });
             out=out.child(bottom);
         }

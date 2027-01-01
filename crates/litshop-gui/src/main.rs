@@ -2868,7 +2868,7 @@ impl Render for Workbench {
                 .border_l_1()
                 .border_color(rgb(BORDER))
                 .bg(rgb(0xffffff))
-                .child(self.desktop_inspector_tabs(cx))
+                .children(self.reader_inspector_scope().is_none().then(||self.desktop_inspector_tabs(cx)))
                 .child(div().flex().items_center().justify_between()
                     .child(heading(crate::i18n::text("ui.main.research-notes")))
                     .child(div().flex().gap_1()
@@ -3019,7 +3019,7 @@ impl Render for Workbench {
         } else if !self.comparison_open() && self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
             self.render_reader_assistant_history(panes.right,cx)
         } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
-            self.render_desktop_inspector(cx)
+            self.render_desktop_inspector(panes.right,cx)
         } else {
             render_notes(cx)
         };

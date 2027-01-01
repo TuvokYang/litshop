@@ -1715,17 +1715,19 @@ impl Workbench {
         }
     }
 
-    pub fn render_desktop_inspector(&self, cx: &mut Context<Self>) -> Div {
-        self.render_desktop_inspector_tab(self.desktop.inspector,cx)
+    pub fn render_desktop_inspector(&self, width:f32, cx: &mut Context<Self>) -> Div {
+        self.render_desktop_inspector_tab(self.desktop.inspector,width,cx)
     }
-    pub(super) fn render_desktop_inspector_tab(&self, inspector:Inspector, cx:&mut Context<Self>)->Div {
-        let mut out=div().w(px(ds::INSPECTOR_WIDTH)).flex_shrink_0().h_full().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE));
+    pub(super) fn render_desktop_inspector_tab(&self, inspector:Inspector,width:f32,cx:&mut Context<Self>)->Div {
+        let title_width=(width-25.).max(1.);let body_width=(width-1.).max(1.);
+        let mut out=div().w(px(width)).min_w(px(width)).max_w(px(width)).flex_shrink_0().h_full().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE));
         let Some(m)=&self.item else {
             return out.child(div().flex_1().flex().items_center().justify_center().text_sm().child(self.visible_unit_count_label()));
         };
-        out=out.child(div().px_3().py_2().border_b_1().border_color(rgb(ds::LINE)).text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(display_untrusted(&m.title,220)));
+        out=out.child(div().w(px(body_width)).min_w(px(body_width)).max_w(px(body_width)).flex_shrink_0().px_3().py_2().border_b_1().border_color(rgb(ds::LINE)).child(div().w(px(title_width)).min_w(px(title_width)).max_w(px(title_width)).flex_shrink_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(display_untrusted(&m.title,220))));
         let mut body = div()
             .id("desktop-inspector-scroll")
+            .w(px(body_width)).min_w(px(body_width)).max_w(px(body_width))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()

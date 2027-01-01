@@ -148,6 +148,7 @@ impl Workbench {
         }
         self.reader_serial = self.reader_serial.wrapping_add(1);
         let mut viewer = reader::Reader::new(source, page, self.reader_serial);
+        if self.literature_default_probe_pending(){viewer.right_open=true;}
         if let Some(reader_tabs::Location {
             cursor: reader_tabs::Cursor::Pdf { zoom, fit, offset_milli,.. },
             ..

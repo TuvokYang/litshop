@@ -202,7 +202,7 @@ impl Workbench{
         if let Some(memory)=memory{
             if matches!(&memory.view,View::Details){return self.open_literature_details(m);}
             if let Some(location)=memory.location(&m){
-                self.desktop.inspector=if matches!(&location.cursor,reader_tabs::Cursor::Pdf{..}){desktop_ui::Inspector::Annotations}else{desktop_ui::Inspector::Attachments};
+                self.desktop.inspector=desktop_ui::Inspector::Info;self.desktop.inspector_visible=true;
                 self.tabs.pending_memory=Some(memory);
                 let result=self.navigate_location(location,cx);
                 if result.is_err(){self.tabs.abort();}
@@ -241,7 +241,7 @@ impl Workbench{
             if m.deleted||!m.attachments.iter().any(|v|v.id==a.id&&v.version==a.version&&v.sha256==a.sha256){continue;}
             let kind=readable(&a);
             self.tabs.stage_default_previous(previous);
-            self.desktop.inspector=if kind==Some(Kind::Pdf){desktop_ui::Inspector::Annotations}else{desktop_ui::Inspector::Attachments};
+            self.desktop.inspector=desktop_ui::Inspector::Info;self.desktop.inspector_visible=true;
             let start=match kind{
                 Some(Kind::Pdf)=>self.open_pdf_checked(a.id,None,1,Some((a.version,Some(a.sha256))),cx),
                 Some(Kind::Document|Kind::Epub)=>self.open_publication(a.id,a.file_name,kind==Some(Kind::Epub),cx),
