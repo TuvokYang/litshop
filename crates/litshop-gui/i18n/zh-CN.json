@@ -11429,6 +11429,14 @@
     "full": "当前对话记录无法容纳完整回答，本次未发送。请缩短问题；仍不足时保留历史并开启新对话。",
     "compact": "记录容量不足"
   },
+  "reader.assistant.summarize": {
+    "full": "总结选中内容",
+    "compact": "总结选中内容"
+  },
+  "reader.assistant.summary-source": {
+    "full": "来源：当前文献的选中内容（不是全文摘要）",
+    "compact": "选中内容"
+  },
   "reader.assistant.unavailable": {
     "full": "阅读助手当前不可用",
     "compact": "不可用"

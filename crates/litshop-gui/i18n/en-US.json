@@ -11429,6 +11429,14 @@
     "full": "This record cannot fit a complete answer. Nothing was sent. Shorten your question; if it still does not fit, keep this history and start a new conversation.",
     "compact": "Record full"
   },
+  "reader.assistant.summarize": {
+    "full": "Summarize selection",
+    "compact": "Summarize"
+  },
+  "reader.assistant.summary-source": {
+    "full": "Source: the selected passage in this document (not the whole document)",
+    "compact": "Selected passage"
+  },
   "reader.assistant.unavailable": {
     "full": "Reading assistant unavailable",
     "compact": "Unavailable"

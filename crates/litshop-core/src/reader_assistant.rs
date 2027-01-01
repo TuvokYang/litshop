@@ -56,7 +56,7 @@ pub enum ReaderAssistantAnchor {
 }
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-pub enum ReaderAssistantKind {Translation,Conversation}
+pub enum ReaderAssistantKind {Translation,Conversation,Summary}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReaderAssistantKey {
@@ -186,6 +186,7 @@ impl ReaderAssistantKey{
                 "Invalid translation language tag");
         }
         ensure!(self.kind!=ReaderAssistantKind::Translation||self.target_language.is_some(),"Translation requires a language");
+        ensure!(self.kind!=ReaderAssistantKind::Summary||self.target_language.is_none(),"Selection summary cannot carry a translation language");
         Ok(())
     }
     pub fn validate_selection(&self,selected_text:&str)->Result<()>{
@@ -242,8 +243,8 @@ impl ReaderAssistantRecord {
             bytes=bytes.checked_add(message.text.len()).context("Reading-assistant size overflow")?;
         }
         ensure!(bytes<=MAX_TRANSCRIPT,"Reading-assistant transcript limit exceeded");
-        if self.key.kind==ReaderAssistantKind::Translation{
-            ensure!(self.messages.len()==1&&self.messages[0].role==ReaderAssistantRole::Assistant,"Translation requires exactly one completed result");
+        if self.key.kind!=ReaderAssistantKind::Conversation{
+            ensure!(self.messages.len()==1&&self.messages[0].role==ReaderAssistantRole::Assistant,"One-shot reading result requires exactly one completed response");
         }
         Ok(())
     }
@@ -422,7 +423,7 @@ fn list_records(manifest:&UnitManifest,source:&ReaderAssistantSource)->Result<Ve
 }
 fn find_cached(manifest:&UnitManifest,unit:&Path,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
     key.validate()?;
-    if key.kind!=ReaderAssistantKind::Translation||check_current_source(manifest,key).is_err(){return Ok(None)}
+    if key.kind==ReaderAssistantKind::Conversation||check_current_source(manifest,key).is_err(){return Ok(None)}
     let note=manifest.notes.iter().filter(|note|note.reader_assistant.as_ref().is_some_and(|d|d.key==*key))
         .max_by(|a,b| a.reader_assistant.as_ref().unwrap().updated_at_ms.cmp(&b.reader_assistant.as_ref().unwrap().updated_at_ms).then_with(||a.id.cmp(&b.id)));
     let Some(note)=note else{return Ok(None)};
@@ -445,6 +446,12 @@ impl LibraryReader {
         find_record(&m,&self.root().join("units").join(unit_id),record_id)
     }
     pub fn cached_reader_translation(&self,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
+        if key.kind!=ReaderAssistantKind::Translation{return Ok(None)}
+        let m=self.load(&key.source.unit_id)?;
+        find_cached(&m,&self.root().join("units").join(&key.source.unit_id),key)
+    }
+    pub fn cached_reader_summary(&self,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
+        if key.kind!=ReaderAssistantKind::Summary{return Ok(None)}
         let m=self.load(&key.source.unit_id)?;
         find_cached(&m,&self.root().join("units").join(&key.source.unit_id),key)
     }
@@ -478,6 +485,11 @@ impl Library {
         let m=self.load(unit_id)?;find_record(&m,&self.unit_path(unit_id)?,record_id)
     }
     pub fn cached_reader_translation(&self,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
+        if key.kind!=ReaderAssistantKind::Translation{return Ok(None)}
+        let m=self.load(&key.source.unit_id)?;find_cached(&m,&self.unit_path(&key.source.unit_id)?,key)
+    }
+    pub fn cached_reader_summary(&self,key:&ReaderAssistantKey)->Result<Option<ReaderAssistantRecord>>{
+        if key.kind!=ReaderAssistantKind::Summary{return Ok(None)}
         let m=self.load(&key.source.unit_id)?;find_cached(&m,&self.unit_path(&key.source.unit_id)?,key)
     }
     /// The writer owns the exact unit revision and verifies the current source

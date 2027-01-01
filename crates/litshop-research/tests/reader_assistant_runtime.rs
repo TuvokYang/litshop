@@ -52,6 +52,13 @@ for line in sys.stdin:
         elif req.get('question')=='Must not send after drift':
             (pathlib.Path(__file__).parent/'unexpected-post-drift-prompt').write_text('unexpected actual prompt')
             raise ValueError('configuration drift did not retire reader')
+        elif req['action']=='summarize_selection':
+            assert count==1 and req=={'action':'summarize_selection'} and 'retained_dialogue' not in data
+            assert 'selection' in instruction and 'whole document' in instruction
+            with pathlib.Path(__file__).with_name('summary-prompts').open('a') as f:f.write('summary\n')
+            if pathlib.Path(__file__).with_name('slow-summary').exists():
+                active=i;chunk('Partial summary only.');continue
+            chunk('Summary of the selected passage.');result={'stopReason':'end_turn'}
         elif req['action']=='translate':
             assert count==1 and req=={'action':'translate','target_language':'zh-CN'}
             chunk('Translated selection.'); result={'stopReason':'end_turn'}
@@ -399,4 +406,68 @@ for line in sys.stdin:
     assert_eq!(fs::read_to_string(root.path().join("actual-prompts"))?,"Initial question\nShort\n");
     assert_eq!(library.load(&unit)?.attachments[0],original);assert_eq!(fs::read_to_string(&file)?,SELECTION);
     runtime.close(id)?;reap(&mut runtime,id)?;Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated XDG_CONFIG_HOME/TMPDIR and controlled local ACP peer"]
+fn actual_reader_selection_summary_one_shot_cache_and_cancel()->Result<()>{
+    let root=tempfile::tempdir()?;
+    let mut library=Library::open(root.path().join("library"))?;
+    let unit=library.create("Selection summary fixture")?;
+    let file=root.path().join("fixture.md");fs::write(&file,SELECTION)?;library.add_attachment(&unit,&file)?;
+    let original=library.load(&unit)?.attachments[0].clone();
+    let source=ReaderAssistantSource{unit_id:unit.clone(),attachment_id:original.id.clone(),attachment_version:original.version,delta_id:None,sha256:original.sha256.clone()};
+    let reader=LibraryReader::open(library.root())?;
+    let exe=root.path().join("summary-reader-peer");fs::write(&exe,PEER)?;fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
+    let mut profile=AgentProfile::new("Private fixture selection summary".into(),exe)?;
+    profile.timeout_seconds=10;profile.roles.set(AgentRoleKind::Translator,false);
+    let mut registry=AgentRegistry::default();registry.insert(profile.clone())?;
+    let registry_path=root.path().join("profiles.json");registry.save(&registry_path)?;
+    let mut runtime=ReaderAssistantRuntime::new(ResultGuard::default())?;
+    let make=||launch(&registry_path,&profile.id,&source,ReaderAssistantKind::Summary,Some("fixture-model"));
+    let reviewed=make()?;let key=reviewed.summary_cache_key()?.context("Explicit summary model")?;
+    assert_eq!(key.kind,ReaderAssistantKind::Summary);assert!(key.target_language.is_none());
+    assert!(runtime.cached_summary(&reviewed,&reader,&||true)?.is_none());
+    assert!(!root.path().join("spawned").exists());
+    assert!(runtime.open(make()?,false,Arc::new(||true)).is_err());
+    let id=runtime.open(reviewed,true,Arc::new(||true))?;wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
+    assert!(runtime.prepare_request(id,ReaderAction::Chat{question:"Do not mix roles".into()}).is_err());
+    let review=runtime.prepare_archived_request(id,ReaderAction::Summarize,&reader,None)?;
+    assert_eq!(review.key(),&key);assert!(review.outgoing_prompt().contains("whole document"));
+    assert!(!review.outgoing_prompt().contains(&source.unit_id)&&!review.outgoing_prompt().contains(&original.relative_path));
+    let declined=runtime.prepare_archived_request(id,ReaderAction::Summarize,&reader,None)?;
+    assert!(runtime.submit(declined,false).is_err());
+    let request=runtime.submit(review,true)?;let result=finish(&mut runtime,request)?;
+    assert_eq!(result.disposition,ReaderDisposition::Completed);assert!(result.cache_reusable);
+    assert_eq!(result.answer.as_deref(),Some("Summary of the selected passage."));
+    let record=ReaderAssistantRecord::new(result.key,result.selected_text,vec![ReaderAssistantMessage{
+        role:ReaderAssistantRole::Assistant,text:result.answer.context("Missing actual summary")?,created_at_ms:result.finished_at_ms}])?;
+    library.save_reader_assistant(&record,None,&||true)?;assert!(runtime.prepare_request(id,ReaderAction::Summarize).is_err());reap(&mut runtime,id)?;
+    assert_eq!(runtime.cached_summary(&make()?,&reader,&||true)?,Some(record.clone()));
+    assert!(reader.cached_reader_translation(&key)?.is_none());
+    let unknown=launch(&registry_path,&profile.id,&source,ReaderAssistantKind::Summary,None)?;
+    assert!(runtime.cached_summary(&unknown,&reader,&||true)?.is_none());
+    let other=launch(&registry_path,&profile.id,&source,ReaderAssistantKind::Summary,Some("another-model"))?;
+    assert!(runtime.cached_summary(&other,&reader,&||true)?.is_none());
+    assert_eq!(fs::read_to_string(root.path().join("spawned"))?,"spawn\n");
+    assert_eq!(reader.list_reader_assistant(&source)?.len(),1);
+    // A second actual, explicitly approved fresh selection summary is
+    // interrupted by the owner; partial provider text is never a candidate.
+    fs::write(root.path().join("slow-summary"),b"fixture")?;
+    let id=runtime.open(make()?,true,Arc::new(||true))?;wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
+    let review=runtime.prepare_archived_request(id,ReaderAction::Summarize,&reader,None)?;
+    let request=runtime.submit(review,true)?;
+    wait(&mut runtime,id,|p|p.text_chunks.iter().any(|t|t.contains("Partial summary")))?;
+    runtime.stop(id,request)?;let cancelled=finish(&mut runtime,request)?;
+    assert_eq!(cancelled.disposition,ReaderDisposition::Cancelled);assert!(cancelled.answer.is_none()&&!cancelled.cache_reusable);
+    reap(&mut runtime,id)?;
+    let sent=fs::read_to_string(root.path().join("summary-prompts"))?;assert_eq!(sent,"summary\nsummary\n");
+    let live=Arc::new(AtomicBool::new(true));let guard=live.clone();
+    let id=runtime.open(make()?,true,Arc::new(move||guard.load(Ordering::Acquire)))?;wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
+    let stale=runtime.prepare_archived_request(id,ReaderAction::Summarize,&reader,None)?;
+    live.store(false,Ordering::Release);assert!(runtime.submit(stale,true).is_err());
+    runtime.close(id)?;reap(&mut runtime,id)?;
+    assert_eq!(fs::read_to_string(root.path().join("summary-prompts"))?,sent);
+    assert_eq!(reader.list_reader_assistant(&source)?.len(),1);assert_eq!(reader.load_reader_assistant(&unit,&record.id)?,record);
+    assert_eq!(library.load(&unit)?.attachments[0],original);assert_eq!(fs::read_to_string(&file)?,SELECTION);Ok(())
 }

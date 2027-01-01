@@ -2629,7 +2629,7 @@ impl Render for Workbench {
         let show_left=pane_visibility.left!=library_split::LeftPane::Hidden;
         let left=show_left.then(||self.render_library_pane(reading,panes.left,cx));
         let inspector_open=pane_visibility.right;
-        self.reconcile_reader_inspector();
+        self.reconcile_reader_inspector(cx);
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
         let middle = if self.editable_text.active(){

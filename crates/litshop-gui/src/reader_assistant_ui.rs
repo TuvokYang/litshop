@@ -47,6 +47,8 @@ fn assistant_history_button(id:impl Into<ElementId>,text:i18n::ActionText)->Stat
 #[derive(Default)]
 pub(crate) struct ReaderAssistantUi {
     pub history_visible:bool,
+    summary_visible:bool,
+    summary_revision:Option<u64>,
     source:Option<ReaderAssistantSource>,
     rows:Vec<ReaderAssistantDescriptor>,
     record:Option<ReaderAssistantRecord>,
@@ -69,7 +71,10 @@ impl ReaderAssistantUi{
         self.epoch==stamp.epoch&&root==stamp.root&&source==Some(&stamp.source)
     }
     fn back(&mut self){self.epoch=self.epoch.wrapping_add(1);self.pending_read=None;self.record=None;self.pending_delete=None;self.error=false;self.loading=false;}
-    pub(super) fn hide_history(&mut self){self.back();self.history_visible=false;}
+    fn presentation_visible(&self)->bool{self.history_visible||self.summary_visible}
+    fn accepts(&self,kind:ReaderAssistantKind)->bool{self.summary_visible==(kind==ReaderAssistantKind::Summary)}
+    pub(super) fn hide_history(&mut self){self.back();self.history_visible=false;self.summary_visible=false;self.summary_revision=None;}
+    pub(super) fn hide_summary_if_visible(&mut self){if self.summary_visible{self.hide_history();}}
     pub(super) fn sidebar_visibility_changed(&mut self,visible:bool){
         // Even if history has not yet opened, a genuine owner hide must
         // supersede a save's previously captured auto-refresh witness.
@@ -79,18 +84,18 @@ impl ReaderAssistantUi{
         self.back();self.source=Some(source.clone());self.rows.clear();self.loading=true;self.stamp(root,source)
     }
     fn finish_refresh(&mut self,stamp:&HistoryStamp,root:&Path,current:Option<&ReaderAssistantSource>,rows:Result<Vec<ReaderAssistantDescriptor>>)->bool{
-        if !self.history_visible||!self.current(stamp,root,current)||self.source.as_ref()!=Some(&stamp.source){return false;}
+        if !self.presentation_visible()||!self.current(stamp,root,current)||self.source.as_ref()!=Some(&stamp.source){return false;}
         self.loading=false;
-        match rows{Ok(rows)=>self.rows=rows,Err(_)=>self.error=true}true
+        match rows{Ok(rows)=>{self.rows=rows.into_iter().filter(|row|self.accepts(row.key.kind)).collect()},Err(_)=>self.error=true}true
     }
     fn begin_record(&mut self,root:&Path,source:&ReaderAssistantSource,id:String,revision:u64)->Option<RecordRead>{
-        if !self.history_visible||self.source.as_ref()!=Some(source)||!self.rows.iter().any(|r|r.id==id&&r.revision==revision&&r.key.source==*source){return None;}
+        if !self.presentation_visible()||self.source.as_ref()!=Some(source)||!self.rows.iter().any(|r|r.id==id&&r.revision==revision&&r.key.source==*source){return None;}
         self.back();let read=RecordRead{stamp:self.stamp(root,source),id,revision};self.pending_read=Some(read.clone());Some(read)
     }
     fn finish_record(&mut self,read:&RecordRead,root:&Path,current:Option<&ReaderAssistantSource>,record:Result<ReaderAssistantRecord>)->bool{
-        if !self.history_visible||!self.current(&read.stamp,root,current)||self.pending_read.as_ref()!=Some(read){return false;}
+        if !self.presentation_visible()||!self.current(&read.stamp,root,current)||self.pending_read.as_ref()!=Some(read){return false;}
         self.pending_read=None;
-        match record{Ok(record) if record.key.source==read.stamp.source&&record.id==read.id&&record.revision==read.revision=>self.record=Some(record),_=>self.error=true}true
+        match record{Ok(record) if record.key.source==read.stamp.source&&record.id==read.id&&record.revision==read.revision&&self.accepts(record.key.kind)=>self.record=Some(record),_=>self.error=true}true
     }
 }
 fn source_current(root:&Path,source:&ReaderAssistantSource)->bool{
@@ -135,13 +140,27 @@ impl Workbench {
         if self.reader_assistant.history_visible {
             self.reader_assistant.hide_history();cx.notify();return;
         }
+        self.reader_assistant.hide_summary_if_visible();
         self.reader_assistant.history_visible=true;
         self.reader_inspector.reveal_history();
         if let Some(r)=self.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}else{self.desktop.inspector_visible=true;}
         self.refresh_reader_assistant_history(cx);
     }
+    /// The default visible summary tab reads the same exact document archive,
+    /// never contacts a model. Manifest revision is a refresh hint; actual
+    /// loading and selection retain the existing source/read epoch fences.
+    pub(super) fn ensure_reader_assistant_summary(&mut self,cx:&mut Context<Self>){
+        let Some(source)=self.reader_assistant_current_source()else{return};
+        let Some(revision)=self.item.as_ref().filter(|m|m.id==source.unit_id&&!m.deleted).map(|m|m.revision)else{return};
+        if self.reader_assistant.summary_visible&&self.reader_assistant.summary_revision==Some(revision)
+            &&self.reader_assistant.source.as_ref()==Some(&source){return}
+        if !self.reader_assistant.summary_visible||self.reader_assistant.source.as_ref()!=Some(&source){self.reader_assistant.hide_history();}
+        self.reader_assistant.summary_visible=true;self.reader_assistant.summary_revision=Some(revision);
+        self.refresh_reader_assistant_history(cx);
+    }
     fn refresh_reader_assistant_history(&mut self,cx:&mut Context<Self>){
         let Some(source)=self.reader_assistant_current_source()else{return;};
+        let prior_summary=self.reader_assistant.record.as_ref().filter(|r|self.reader_assistant.summary_visible&&r.key.source==source).map(|r|(r.id.clone(),r.revision));
         let stamp=self.reader_assistant.begin_refresh(&self.root,&source);
         let root=self.root.clone();let executor=cx.background_executor().clone();
         cx.spawn(async move|weak,cx|{
@@ -149,7 +168,14 @@ impl Workbench {
             let rows=executor.spawn(async move{litshop_core::LibraryReader::open(root_for_job)?.list_reader_assistant(&source_for_job)}).await;
             let _=weak.update(cx,|this,cx|{
                 let current=this.reader_assistant_current_source();
-                if this.reader_assistant.finish_refresh(&stamp,&this.root,current.as_ref(),rows){cx.notify();}
+                if this.reader_assistant.finish_refresh(&stamp,&this.root,current.as_ref(),rows){
+                    if this.reader_assistant.summary_visible{
+                        let row=prior_summary.as_ref().and_then(|(id,revision)|this.reader_assistant.rows.iter().find(|r|&r.id==id&&r.revision==*revision))
+                            .or_else(||this.reader_assistant.rows.first()).map(|r|(r.id.clone(),r.revision));
+                        if let Some((id,revision))=row{this.open_reader_assistant_record(id,revision,cx);}
+                    }
+                    cx.notify();
+                }
             });
         }).detach();cx.notify();
     }
@@ -195,7 +221,7 @@ impl Workbench {
         self.reader_assistant.pending_delete=None;
         let stamp=self.reader_assistant.stamp(&self.root,&source);cx.spawn(async move|weak,cx|{
             let ok=rx.await.unwrap_or(false);let _=weak.update(cx,|this,cx|{
-                if this.reader_assistant.history_visible&&this.reader_assistant.current(&stamp,&this.root,this.reader_assistant_current_source().as_ref()){
+                if this.reader_assistant.presentation_visible()&&this.reader_assistant.current(&stamp,&this.root,this.reader_assistant_current_source().as_ref()){
                     this.refresh_reader_assistant_history(cx);if !ok{this.reader_assistant.error=true;}
                 }
             });
@@ -209,13 +235,13 @@ impl Workbench {
         let v=&self.reader_assistant;let current=self.reader_assistant_current_source();
         let valid=v.source.as_ref()==current.as_ref();
         let mut out=div().w(px(pane_width)).flex_shrink_0().h_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE))
-            .child(div().w_full().min_w_0().h(px(34.)).flex_shrink_0().px_2().flex().items_center().gap_1().child(div().flex_1().min_w_0().truncate().text_sm().child(i18n::text("reader.assistant.history")))
+            .children((!v.summary_visible).then(||div().w_full().min_w_0().h(px(34.)).flex_shrink_0().px_2().flex().items_center().gap_1().child(div().flex_1().min_w_0().truncate().text_sm().child(i18n::text("reader.assistant.history")))
                 .child(ds::action("reader-assistant-refresh","refresh",i18n::action("reader.assistant.refresh"),false).on_click(cx.listener(|this,_,_,cx|this.refresh_reader_assistant_history(cx))))
-                .child(ds::action("reader-assistant-close-history","close",i18n::action("reader.assistant.close"),false).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.hide_history();cx.notify();}))));
+                .child(ds::action("reader-assistant-close-history","close",i18n::action("reader.assistant.close"),false).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.hide_history();cx.notify();})))));
         let mut body=div().w(px(pane_width-1.)).min_w_0().flex_shrink_0().p_2().flex().flex_col().gap_2();
         if v.loading&&valid{body=body.child(history_muted(content_width,i18n::text("reader.assistant.loading")));}
         else if !valid||v.error{body=body.child(history_muted(content_width,i18n::text("reader.assistant.unavailable")));}
-        else if v.rows.is_empty(){body=body.child(history_muted(content_width,i18n::text("reader.assistant.empty")));}
+        else if v.rows.is_empty(){body=body.child(history_muted(content_width,i18n::text(if v.summary_visible{"reader.inspector.no-ai-summary"}else{"reader.assistant.empty"})));}
         else if let Some(record)=v.record.as_ref().filter(|r|Some(&r.key.source)==current.as_ref()){
             body=body.child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().gap_2()
                 .child(assistant_history_button("reader-assistant-back",i18n::action("reader.assistant.back")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.back();cx.notify();})))
@@ -225,6 +251,13 @@ impl Workbench {
                         let result=this.continue_reader_assistant(&id,revision,window,cx);this.report(result,"");
                     }))
                 })))
+                .children((record.key.kind==ReaderAssistantKind::Summary).then(||{
+                    let key=record.key.clone();
+                    assistant_history_button("reader-summary-locate",i18n::action("reader.assistant.locate")).on_click(cx.listener(move|this,_,_,cx|{
+                        let result=this.jump_reader_assistant_record(&key,cx);this.report(result,"");
+                    }))
+                }))
+                .children((record.key.kind==ReaderAssistantKind::Summary).then(||history_muted(content_width,i18n::text("reader.assistant.summary-source"))))
                 .child(history_muted(content_width,record.selected_text.clone()).text_xs().line_height(px(18.)))
                 .children(record.messages.iter().map(|m|history_message(content_width,m)));
         }else{
@@ -234,7 +267,7 @@ impl Workbench {
                 let confirm=v.pending_delete.as_ref()==Some(&(id.clone(),revision));
                 div().w(px(content_width)).min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_1().border_b_1().border_color(rgb(ds::LINE))
                     .child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().gap_1()
-                        .child(div().text_xs().flex_1().min_w_0().truncate().child(i18n::text(if r.key.kind==ReaderAssistantKind::Translation{"reader.assistant.translate"}else{"reader.assistant.chat"})))
+                        .child(div().text_xs().flex_1().min_w_0().truncate().child(i18n::text(match r.key.kind{ReaderAssistantKind::Translation=>"reader.assistant.translate",ReaderAssistantKind::Conversation=>"reader.assistant.chat",ReaderAssistantKind::Summary=>"reader.assistant.summarize"})))
                         .child(ds::action(("read-assistant-jump",i),"search",i18n::action("reader.assistant.locate"),false).on_click(cx.listener(move|this,_,_,cx|{let result=this.jump_reader_assistant_record(&key,cx);this.report(result,"");})))
                         .child(ds::action(("read-assistant-delete",i),"trash",i18n::action("reader.assistant.delete"),false).on_click(cx.listener(move|this,_,_,cx|{this.reader_assistant.pending_delete=Some((delete_id.clone(),revision));cx.notify();}))))
                     .child(history_text(row_width,r.selection_preview.clone()).id(("reader-assistant-open-record",i)).cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER))).on_click(cx.listener(move|this,_,_,cx|this.open_reader_assistant_record(id.clone(),revision,cx))))
@@ -251,7 +284,7 @@ impl Workbench {
 struct ProfileChoice {id:String,revision:u64,name:String,model:Option<String>,translate:bool,assist:bool}
 impl ProfileChoice{
     fn allows(&self,purpose:ReaderAssistantKind)->bool{
-        match purpose{ReaderAssistantKind::Translation=>self.translate,ReaderAssistantKind::Conversation=>self.assist}
+        match purpose{ReaderAssistantKind::Translation=>self.translate,ReaderAssistantKind::Conversation|ReaderAssistantKind::Summary=>self.assist}
     }
 }
 struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
@@ -297,11 +330,12 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         let l=ReaderAssistantLaunch::prepare(&registry,&p.id,selection.source.clone(),selection.anchor.clone(),selection.text.clone(),action.purpose(),p.model.as_deref())?;
                                         anyhow::ensure!(l.launch().profile().revision==p.revision,"Agent profile changed");
                                         let l=if let Some(record)=retained.as_ref(){l.with_retained_conversation(&litshop_core::LibraryReader::open(&root)?,record,&guard)?}else{l};
-                                        if let ReaderAction::Translate{target_language}=&action{
-                                            if let Some(record)=runtime.cached_translation(&l,target_language,&litshop_core::LibraryReader::open(&root)?,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?{
-                                                tx.send(Event::Cache(record))?;return Ok(());
-                                            }
-                                        }
+                                        let cached=match &action{
+                                            ReaderAction::Translate{target_language}=>runtime.cached_translation(&l,target_language,&litshop_core::LibraryReader::open(&root)?,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?,
+                                            ReaderAction::Summarize=>runtime.cached_summary(&l,&litshop_core::LibraryReader::open(&root)?,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?,
+                                            ReaderAction::Chat{..}=>None,
+                                        };
+                                        if let Some(record)=cached{tx.send(Event::Cache(record))?;return Ok(());}
                                         let review=l.launch();
                                         let summary=LaunchSummary{name:review.profile().name.clone(),program:crate::path_display::visible_path(review.program()),digest:review.sha256().to_owned(),args:review.profile().args.clone(),route:review.network_summary(),persistent_auth:review.profile().persistent_auth_home,auxiliaries:review.auxiliary_hashes().iter().map(|(path,sha)|format!("{} · {}",crate::path_display::visible_path(path),sha)).collect(),model:p.model.clone()};
                                         launch=Some(l);pending_action=Some(action);tx.send(Event::Launch(summary))?;
@@ -327,7 +361,7 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         if approved{
                                             anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
                                             current=Some(runtime.submit(r,true)?);
-                                        }else if session_kind==Some(ReaderAssistantKind::Translation)||r.includes_retained_history(){
+                                        }else if session_kind.is_some_and(|kind|kind!=ReaderAssistantKind::Conversation)||r.includes_retained_history(){
                                             // Declining the first retained-history prompt or one-shot translation closes this newly opened actor.
                                             runtime.close(session.context("Translation actor unavailable")?)?;
                                             tx.send(Event::Phase(ReaderPhase::Closing))?;
@@ -444,10 +478,14 @@ impl Dialog {
             _=>false,
         }
     }
-    fn action(&mut self,translate:bool,cx:&mut Context<Self>){
+    fn action(&mut self,purpose:ReaderAssistantKind,cx:&mut Context<Self>){
         if self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some(){return;}
         if self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!self.saved{return;}
-        let action=if translate{ReaderAction::Translate{target_language:self.lang.read(cx).value().trim().to_owned()}}else{ReaderAction::Chat{question:self.question.read(cx).value().trim().to_owned()}};
+        let action=match purpose{
+            ReaderAssistantKind::Translation=>ReaderAction::Translate{target_language:self.lang.read(cx).value().trim().to_owned()},
+            ReaderAssistantKind::Conversation=>ReaderAction::Chat{question:self.question.read(cx).value().trim().to_owned()},
+            ReaderAssistantKind::Summary=>ReaderAction::Summarize,
+        };
         let purpose=action.purpose();if !self.can_action(purpose){return;}
         let cmd=match self.phase{
             Some(ReaderPhase::Ready)=>Command::Prepare(action,self.thread_record.clone()),
@@ -486,7 +524,7 @@ impl Dialog {
             self.pending_record=Some((record,expected));
         }
         let (record,expected)=self.pending_record.as_ref().expect("prepared record").clone();
-        let retained=record.clone();let source=self.selection.source.clone();let root=self.root.clone();let live=self.live.clone();let guard=self.result_guard.clone();
+        let retained=record.clone();let is_summary=record.key.kind==ReaderAssistantKind::Summary;let source=self.selection.source.clone();let root=self.root.clone();let live=self.live.clone();let guard=self.result_guard.clone();
         let (tx,rx)=futures::channel::oneshot::channel();
         let started=self.owner.update_entity(cx,move|this,cx|->Result<HistoryStamp>{
             anyhow::ensure!(this.root==root&&this.reader_assistant_current_source().as_ref()==Some(&source),"Reader selection expired");
@@ -515,10 +553,16 @@ impl Dialog {
                     // not open/replace history on another document or after
                     // a newer navigation/close/record selection.
                     if !owner.reader_assistant.current(&stamp,&owner.root,owner.reader_assistant_current_source().as_ref()){return;}
-                    owner.reader_assistant.history_visible=true;
-                    owner.reader_inspector.reveal_history();
                     if let Some(r)=owner.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}else{owner.desktop.inspector_visible=true;}
-                    owner.refresh_reader_assistant_history(cx);
+                    if is_summary{
+                        owner.reader_assistant.hide_history();
+                        owner.reveal_reader_assistant_summary(cx);
+                    }else{
+                        owner.reader_assistant.hide_summary_if_visible();
+                        owner.reader_assistant.history_visible=true;
+                        owner.reader_inspector.reveal_history();
+                        owner.refresh_reader_assistant_history(cx);
+                    }
                 });}cx.notify();
             });
         }).detach();cx.notify();
@@ -607,6 +651,7 @@ impl Render for Dialog{
         }
         let enable_translate=self.can_action(ReaderAssistantKind::Translation);
         let enable_assistant=self.can_action(ReaderAssistantKind::Conversation);
+        let enable_summary=self.can_action(ReaderAssistantKind::Summary);
         // A review has one exact pair of actions, not disabled composer
         // controls below a second scrolling confirmation row.
 
@@ -627,10 +672,11 @@ impl Render for Dialog{
                 .child(Button::new("reader-assistant-allow-prompt").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(true,cx)))))
         }else{
             footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().gap_2().child(div().w(px(field_width)).flex_shrink_0().min_w_0().child(Input::new(&self.lang).disabled(!enable_translate)))
-                .child(Button::new("reader-assistant-translate").small().disabled(!enable_translate).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(true,cx)))))
+                .child(Button::new("reader-assistant-translate").small().disabled(!enable_translate).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(ReaderAssistantKind::Translation,cx)))))
                 .child(div().w(px(footer_width)).min_w_0().flex().items_center().gap_2().child(div().w(px(field_width)).flex_shrink_0().min_w_0().child(Input::new(&self.question).disabled(!enable_assistant)))
-                    .child(Button::new("reader-assistant-chat").small().disabled(!enable_assistant).label(i18n::compact("reader.assistant.chat")).on_click(cx.listener(|this,_,_,cx|this.action(false,cx)))))
+                    .child(Button::new("reader-assistant-chat").small().disabled(!enable_assistant).label(i18n::compact("reader.assistant.chat")).on_click(cx.listener(|this,_,_,cx|this.action(ReaderAssistantKind::Conversation,cx)))))
                 .child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
+                    .child(Button::new("reader-assistant-summarize").small().disabled(!enable_summary).label(i18n::compact("reader.assistant.summarize")).on_click(cx.listener(|this,_,_,cx|this.action(ReaderAssistantKind::Summary,cx))))
                     .children((self.phase==Some(ReaderPhase::Running)).then(||Button::new("reader-assistant-stop").small().label(i18n::compact("reader.assistant.stop")).on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);}))))
                     .child(Button::new("reader-assistant-close").small().label(i18n::compact("reader.assistant.close")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx)))))
         };
@@ -661,6 +707,27 @@ mod persistent_history_tests{
         let rows=records.iter().map(|r|r.descriptor()).collect::<Result<Vec<_>>>()?;
         assert!(v.finish_refresh(&stamp,root,Some(source),Ok(rows)));
         Ok(v)
+    }
+    #[test]
+    fn selection_summary_projection_filters_other_records_and_fences_stale_source()->Result<()>{
+        let root=Path::new("fixture/library");let source=source();let other=record(&source,"Conversation")?;
+        let key=ReaderAssistantKey::new(source.clone(),other.key.anchor.clone(),&other.selected_text,None,"c".repeat(64),ReaderAssistantKind::Summary)?;
+        let summary=ReaderAssistantRecord::new(key,other.selected_text.clone(),vec![ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"Actual selection summary".into(),created_at_ms:1}])?;
+        let rows=vec![other.descriptor()?,summary.descriptor()?];
+        let history=listing(root,&source,&[&other,&summary])?;
+        assert_eq!(history.rows.iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),vec![other.id.as_str()]);
+        let mut v=ReaderAssistantUi{summary_visible:true,..Default::default()};let list=v.begin_refresh(root,&source);
+        assert!(v.finish_refresh(&list,root,Some(&source),Ok(rows.clone())));
+        assert_eq!(v.rows.iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),vec![summary.id.as_str()]);
+        assert!(v.begin_record(root,&source,other.id.clone(),other.revision).is_none());
+        let read=v.begin_record(root,&source,summary.id.clone(),summary.revision).unwrap();let mut changed=source.clone();changed.attachment_version+=1;
+        assert!(!v.finish_record(&read,root,Some(&changed),Ok(summary.clone())));
+        v.hide_history();assert!(!v.finish_record(&read,root,Some(&source),Ok(summary.clone())));
+        v.summary_visible=true;let list=v.begin_refresh(root,&source);
+        assert!(v.finish_refresh(&list,root,Some(&source),Ok(rows)));
+        let read=v.begin_record(root,&source,summary.id.clone(),summary.revision).unwrap();
+        assert!(v.finish_record(&read,root,Some(&source),Ok(summary.clone())));
+        assert_eq!(v.record.as_ref(),Some(&summary));Ok(())
     }
     #[test]
     fn reader_history_latest_record_open_wins_and_stale_failure_is_inert()->Result<()>{
