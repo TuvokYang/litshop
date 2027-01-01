@@ -11398,8 +11398,8 @@
     "compact": "继续对话"
   },
   "reader.assistant.continue-policy": {
-    "full": "仅可使用原已识别模型和未变更配置继续。模型未知、配置不同、历史过大或已变更时，请新建对话。",
-    "compact": "需相同模型"
+    "full": "可在审核后继续相同配置，或为新配置创建独立会话代次；原历史保持不变。",
+    "compact": "审核继续对话"
   },
   "reader.assistant.history-current-config": {
     "full": "当前提供方报告的模型与选项。历史未记录的默认配置无法证明一致；仅在确认当前配置适用时审核发送。",
@@ -11589,5 +11589,57 @@
   "reader.publication.source-loading": {"compact": "正在校验原始文件并读取源代码片段…", "full": "正在校验原始文件并读取源代码片段…"},
   "reader.publication.source-unavailable": {"compact": "未能校验此原文片段；如需重试请再次点击源代码图标。", "full": "未能校验此原文片段；如需重试请再次点击源代码图标。"},
   "reader.publication.source-escaped": {"compact": "非完整 UTF-8 文本；以下为可逆原始字节转义（非渲染内容）。", "full": "非完整 UTF-8 文本；以下为可逆原始字节转义（非渲染内容）。"},
-  "reader.publication.source-empty": {"compact": "空原文", "full": "空原文"}
+  "reader.publication.source-empty": {"compact": "空原文", "full": "空原文"},
+  "reader.assistant.new-generation-review": {
+    "full": "将建立新会话代次。此前问答将作为引用上下文随新问题单独审核发送；不会修改原记录或复用旧会话。",
+    "compact": "新会话代次"
+  },
+  "reader.assistant.cache-config-notice": {
+    "full": "当前配置可能无法复用原有上下文缓存，可继续发送；实际缓存情况以提供方为准。",
+    "compact": "缓存可能变化"
+  },
+  "reader.assistant.configuration-reopen": {
+    "full": "当前模型配置需要重新核验，尚未发送新问题。请重新选择配置后继续。",
+    "compact": "重新核验配置"
+  },
+  "reader.assistant.transition-save-unavailable": {
+    "full": "已收到回复，但无法保存精确的新会话代次；原阅读历史仍保留。",
+    "compact": "新代次未保存"
+  },
+  "reader.assistant.generation-boundary": {
+    "full": "配置切换 · 新会话代次",
+    "compact": "新会话代次"
+  },
+  "reader.assistant.full-pdf-on": {
+    "compact": "全篇",
+    "full": "问答模式：PDF 全篇原生文字"
+  },
+  "reader.assistant.full-pdf-off": {
+    "compact": "选段",
+    "full": "问答模式：仅选区"
+  },
+  "reader.assistant.full-pdf-note": {
+    "compact": "文字",
+    "full": "可选 PDF 全篇原生文字（原件最大 50 MiB）；翻译始终仅翻译选区。不上传原件。"
+  },
+  "reader.assistant.full-pdf-review": {
+    "compact": "审核",
+    "full": "全篇原生文字：原件 {bytes} 字节，实际 {pages} 页，其中 {blank} 页无原生文字。仅审核文字和文献元数据。"
+  },
+  "reader.assistant.full-pdf-file-api": {
+    "compact": "文件",
+    "full": "超过 10 MiB 的完整原件上传必须使用经验证的独立 File API；此处仅发送提取的文字，不上传 PDF。"
+  },
+  "reader.assistant.full-pdf-unavailable": {
+    "compact": "受限",
+    "full": "全篇文字暂无法审核：原件、披露权限、实际模型容量或完整文字预算无法确认。不会自动上传或截断后发送，需要时重新打开并选择选段。"
+  },
+  "reader.assistant.full-pdf-capacity": {
+    "compact": "容量",
+    "full": "提供方实际报告的上下文占用与上限。待发 UTF-8 字节数是保守主机估算，不是实测 Token 数。"
+  },
+  "reader.assistant.pdf-save-refused": {
+    "compact": "未存",
+    "full": "提供方已完成回复，但审核的 PDF 原件或文献元数据无法继续核验。回复未关联到文献，请重新打开原件并审核。"
+  }
 }

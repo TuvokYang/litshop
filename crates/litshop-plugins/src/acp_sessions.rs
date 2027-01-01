@@ -435,6 +435,9 @@ struct State{
     lazy_view:Option<Arc<dyn crate::acp::LazyNativeView>>,
     environment: Option<Arc<dyn TurnEnvironment>>,
     reader_history_actor:Option<String>,
+    // Exact actual context telemetry provenance for owner-reviewed full text.
+    // Neither general UI telemetry nor persisted history gains a new field.
+    reader_context_reported_for_turn:Option<u64>,
     logical:SessionLoop,
     status:SessionStatus,cancel:Option<CancelHandle>,cancel_requested:bool,next_turn:u64,
     queue:Option<QueueStore>,turn_observer:Option<TurnAccumulator>,
@@ -530,6 +533,7 @@ impl State{
         if selection_changed{
             let usage=Arc::make_mut(&mut self.status.usage);
             usage.context=None;usage.model_call=None;usage.account_quota=None;
+            self.reader_context_reported_for_turn=None;
         }
         self.runtime_changed();
     }
@@ -538,7 +542,7 @@ impl State{
             self.config_changed(current.with_options(options));
         }
     }
-    fn accept_runtime_event(&mut self,event:&AcpEvent)->bool{
+    fn accept_runtime_event(&mut self,event:&AcpEvent,reported_turn:Option<u64>)->bool{
         match event{
             AcpEvent::ConfigOptions{options}=>self.replace_config_options(options),
             AcpEvent::Mode{mode_id}=>{
@@ -555,6 +559,11 @@ impl State{
                             if let Some(previous)=&usage.context{context.cumulative=previous.cumulative.clone();}
                         }
                         usage.context=Some(context);
+                        // A provider update during a real physical prompt binds that turn.
+                        // Idle telemetry binds only the actually completed turn, never
+                        // an admitted-but-unwritten pending request.
+                        self.reader_context_reported_for_turn=if reported_turn.is_some()&&reported_turn==self.status.active_turn{reported_turn}
+                            else if reported_turn.is_none()&&self.status.active_turn.is_none(){Some(self.status.completed_turn.unwrap_or(0))}else{None};
                     }
                     TelemetryUpdate::ModelCall(value)=>usage.model_call=Some(value.clone()),
                     TelemetryUpdate::Turn(value)=>usage.turn=Some(value.clone()),
@@ -585,7 +594,7 @@ impl State{
         }
         // Runtime configuration/usage is bounded typed state, not transcript
         // text, raw JSON update backlog, or persistent conversation history.
-        if self.accept_runtime_event(&event){return;}
+        if self.accept_runtime_event(&event,turn){return;}
         let size=serde_json::to_vec(&event).map(|b|b.len()).unwrap_or(usize::MAX);
         if self.updates.len()>=MAX_EVENTS||size>MAX_EVENT_BYTES.saturating_sub(self.update_bytes){self.status.updates_truncated=true;return;}
         self.update_bytes+=size;
@@ -724,7 +733,29 @@ impl ReviewedTaskEvidenceGuard{
 }
 /// Owner-held original/record identity and same complete-wire guard. Only
 /// the reader's one new first turn consumes this release proof.
-pub struct ReviewedReaderHistoryGuard{expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard}
+/// Full PDF text disclosure additionally requires an actual reported model
+/// capacity. UTF-8 bytes are a conservative host estimate, not tokenizer
+/// telemetry. Never infer capacity from catalogue maxima or an empty report.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ReviewedReaderContextCapacity{used:u64,size:u64,pending_bytes:usize,reported_turn:u64}
+impl ReviewedReaderContextCapacity{
+    fn capture(status:&SessionStatus,reported_turn:Option<u64>,pending_bytes:usize)->Result<Self>{
+        let usage=status.usage.context.as_ref().context("Actual model context capacity was not reported; full document not sent")?;
+        let reported_turn=reported_turn.filter(|turn|*turn==status.completed_turn.unwrap_or(0)).context("Actual model context report for the current completed turn is unavailable")?;
+        let proof=Self{used:usage.used,size:usage.size,pending_bytes,reported_turn};
+        ensure!(proof.current(status),"Complete PDF text exceeds the actual reported context budget");
+        Ok(proof)
+    }
+    pub fn current(&self,status:&SessionStatus)->bool{
+        self.pending_bytes>0&&self.size>0
+            &&status.usage.context.as_ref().is_some_and(|u|(u.used,u.size)==(self.used,self.size))
+            &&u64::try_from(self.pending_bytes).is_ok_and(|bytes|self.used<=self.size&&bytes<=self.size-self.used)
+            &&status.host_context_budget.admit(Some((self.used,self.size)),self.pending_bytes).is_ok()
+    }
+    pub fn reported(&self)->(u64,u64){(self.used,self.size)}
+    pub fn pending_bytes(&self)->usize{self.pending_bytes}
+}
+pub struct ReviewedReaderHistoryGuard{expected_turn:u64,expected_config_revision:u64,expected_model:Option<String>,capacity:Option<ReviewedReaderContextCapacity>,current:crate::acp::OwnedTurnGuard}
 impl ReviewedReaderHistoryGuard{
     pub fn new(expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
         Self::for_turn(1,expected_config_revision,expected_model,current)
@@ -732,12 +763,26 @@ impl ReviewedReaderHistoryGuard{
     /// The resumed reader pins the exact first accepted configuration on
     /// every following owner-reviewed turn without resending its history.
     pub fn for_turn(expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
-        ensure!(expected_turn>0&&expected_turn<u64::MAX&&expected_config_revision>0&&expected_config_revision<u64::MAX&&!expected_model.trim().is_empty()&&expected_model.len()<=256&&!expected_model.chars().any(char::is_control),"Invalid exact reader turn/model/config review");
-        Ok(Self{expected_turn,expected_config_revision,expected_model,current})
+        Self::for_document_turn(expected_turn,expected_config_revision,Some(expected_model),current)
+    }
+    /// A new document dialogue or translation can use a provider that does
+    /// not report its model ID. Pin that exact observed absence and actual
+    /// configuration revision, never turn it into a reusable known identity.
+    /// Saved-history continuation still requires the explicit Some(model)
+    /// constructor above. Both use the same exact tool-free reader release.
+    pub fn for_document_turn(expected_turn:u64,expected_config_revision:u64,expected_model:Option<String>,current:crate::acp::OwnedTurnGuard)->Result<Self>{
+        ensure!(expected_turn>0&&expected_turn<u64::MAX&&expected_config_revision>0&&expected_config_revision<u64::MAX
+            &&expected_model.as_ref().is_none_or(|m|!m.trim().is_empty()&&m.len()<=256&&!m.chars().any(char::is_control)),"Invalid exact reader turn/model/config review");
+        Ok(Self{expected_turn,expected_config_revision,expected_model,capacity:None,current})
+    }
+    pub fn with_required_context(mut self,capacity:ReviewedReaderContextCapacity)->Result<Self>{
+        ensure!(self.expected_model.is_some(),"Actual reviewed model identity required for full PDF text");
+        self.capacity=Some(capacity);Ok(self)
     }
     fn config_current(&self,s:&State)->bool{
-        s.status.config_revision==self.expected_config_revision&&!s.status.config_pending
-            &&s.status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model())==Some(self.expected_model.as_str())
+        self.capacity.as_ref().is_none_or(|capacity|capacity.current(&s.status)&&s.reader_context_reported_for_turn==Some(capacity.reported_turn))
+            &&s.status.config_revision==self.expected_config_revision&&!s.status.config_pending
+            &&s.status.negotiated.as_ref().is_some_and(|c|c.reviewed_reader_model()==self.expected_model.as_deref())
     }
     fn admitted_current(&self,s:&State,turn:u64)->bool{
         s.reader_history_actor.as_deref()==Some(s.status.local_id.as_str())&&turn==self.expected_turn&&s.next_turn==turn+1&&s.status.active_turn==Some(turn)&&s.status.phase==SessionPhase::Running&&!s.cancel_requested&&self.config_current(s)
@@ -966,7 +1011,7 @@ impl SessionManager{
         let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,reader_history_actor:setup.reader_history_actor.clone(),logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,cache_reuse_warning_revision:None,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,reader_history_actor:setup.reader_history_actor.clone(),reader_context_reported_for_turn:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,cache_reuse_warning_revision:None,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,compacted_context:None,compacted_pending:false,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
@@ -1063,7 +1108,7 @@ impl SessionManager{
                     let cb=worker_state.clone();
                     let queue_empty=if closing{true}else{client.drain_idle_events_bounded(&id,move|event|{
                         let mut s=cb.lock().unwrap();
-                        if s.status.phase!=SessionPhase::Closing{s.accept_runtime_event(&event);}
+                        if s.status.phase!=SessionPhase::Closing{s.accept_runtime_event(&event,None);}
                     })?};
                     if !queue_empty{
                         if command.is_some(){
@@ -1100,7 +1145,7 @@ impl SessionManager{
                                 // be made. On success the complete response
                                 // still supersedes interim config options.
                                 if s.status.phase!=SessionPhase::Closing{
-                                    s.accept_runtime_event(&event);
+                                    s.accept_runtime_event(&event,None);
                                 }
                             };
                             let result=if let Some(selector)=legacy{
@@ -1155,7 +1200,7 @@ impl SessionManager{
                             let cb=worker_state.clone();
                             let result=client.quota_status_with_events(&id,move|event|{
                                 let mut s=cb.lock().unwrap();
-                                if s.status.phase!=SessionPhase::Closing{s.accept_runtime_event(&event);}
+                                if s.status.phase!=SessionPhase::Closing{s.accept_runtime_event(&event,None);}
                             });
                             let mut s=worker_state.lock().unwrap();
                             s.cancel=Some(client.cancel_handle());s.status.quota_pending=false;
@@ -1730,8 +1775,18 @@ impl SessionManager{
     /// Exact owner-reviewed turn of a new tool-free retained-history reader.
     /// Its first turn sends the history; following turns retain the model/
     /// configuration fence. Ordinary chats/tasks cannot claim this path.
+    /// Full PDF text needs a fresh actual context report for this exact
+    /// reader's completed turn. A previous turn's occupancy is never reused.
+    pub fn reviewed_reader_context_capacity(&self,id:&str,epoch:&str,pending_bytes:usize)->Result<ReviewedReaderContextCapacity>{
+        let entry=self.entries.get(id).context("Unknown reader actor")?;
+        let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Reader actor unavailable"))?;
+        ensure!(s.reader_history_actor.as_deref()==Some(id)&&s.status.session_epoch==epoch&&s.runtime_idle()
+            &&s.status.negotiated.as_ref().and_then(|caps|caps.reviewed_reader_model()).is_some(),"Exact reader model context is unavailable");
+        ReviewedReaderContextCapacity::capture(&s.status,s.reader_context_reported_for_turn,pending_bytes)
+    }
     pub fn send_exact_reader_history_guarded(&self,id:&str,epoch:&str,text:String,visible:String,approved:bool,release:ReviewedReaderHistoryGuard)->Result<u64>{
         ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Explicit reader history approval required");
+        ensure!(release.capacity.as_ref().is_none_or(|capacity|capacity.pending_bytes()==text.len()),"Reviewed reader context byte estimate differs from exact approved prompt");
         let entry=self.entries.get(id).context("Unknown reader actor")?;
         let exact=|s:&State|s.reader_history_actor.as_deref()==Some(id)&&s.status.session_epoch==epoch&&s.next_turn==release.expected_turn
             &&s.status.completed_turn==release.expected_turn.checked_sub(1).filter(|n|*n>0)&&s.runtime_idle()&&s.transcript_scope.is_none()&&s.queue.is_none()
@@ -1783,6 +1838,10 @@ impl SessionManager{
         let caps=s.status.negotiated.as_ref().context("Session capabilities unavailable")?.prompt_capabilities;
         ensure!(continuation.is_none()||attachments.is_empty(),"Tool continuation cannot inject attachments");
         let bound=prompt_content::scoped_binding(wire.as_deref().unwrap_or(&text),&attachments,caps,environment_data)?;
+        if let Some(TurnRelease::ReaderHistory(g))=&release{
+            ensure!(g.capacity.as_ref().is_none_or(|capacity|capacity.pending_bytes()==bound.len()),
+                "Reviewed reader context byte estimate differs from exact bound prompt");
+        }
         s.result_guard.check_bytes(bound.as_bytes())?;
         let reported=s.status.usage.context.as_ref().map(|v|(v.used,v.size));
         s.status.host_context_budget.admit(reported,bound.len())?;

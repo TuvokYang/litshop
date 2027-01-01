@@ -18,6 +18,8 @@ mod annotation_metadata;
 mod stored_annotation_export;
 pub use stored_annotation_export::project_stored_annotation;
 mod index_read;
+mod reader_document;
+pub use reader_document::{ReaderPdfTextPage,MAX_READER_PDF_MEMORY_BYTES,MAX_READER_PDF_CONTEXT_TEXT_BYTES,MAX_READER_PDF_CONTEXT_PAGES};
 mod mapped_visual;
 pub mod viewport;
 pub mod outline;
