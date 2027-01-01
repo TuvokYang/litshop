@@ -945,7 +945,7 @@ impl Workbench {
                                 u == &source.unit_id && a == &source.attachment_id && v.page == page
                             });
                             if let Err(e) = self.launch_reader(source, page, cx) {
-                                self.tabs.abort();self.report(Err(e), "");
+                                self.tabs.abort();self.cancel_literature_default();self.report(Err(e), "");
                             } else if let (Some((_, _, anchor)), Some(r)) =
                                 (anchor, self.reader.as_mut())
                             {
