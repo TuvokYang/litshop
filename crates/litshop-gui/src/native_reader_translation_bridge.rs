@@ -49,8 +49,11 @@ struct Intent{
     version:u32,scope:String,epoch:String,selection:String,command:Command,
 }
 #[derive(Deserialize)]
-#[serde(tag="kind",rename_all="kebab-case",deny_unknown_fields)]
-enum Command{OpenTranslation}
+#[serde(deny_unknown_fields)]
+struct Command{kind:CommandKind}
+#[derive(Deserialize)]
+#[serde(rename_all="kebab-case")]
+enum CommandKind{OpenTranslation}
 fn valid_scope(scope:&str)->bool{
     scope.len()==64&&scope.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&scope.bytes().any(|b|b!=b'0')
 }
@@ -102,7 +105,7 @@ impl NativeReaderTranslationBridge{
         ensure!(raw.len()<=MAX_INTENT_BYTES,"Reader translation intent too large");
         let intent:Intent=serde_json::from_slice(raw)?;
         ensure!(intent.version==1&&intent.scope==self.scope&&intent.epoch==self.epoch.to_string(),"Reader translation view changed");
-        match intent.command{Command::OpenTranslation=>{}}
+        match intent.command.kind{CommandKind::OpenTranslation=>{}}
         let offered=self.offered.as_ref().context("No current reader translation selection")?;
         ensure!(offered.id.to_string()==intent.selection,"Reader translation selection changed");
         let offered=self.offered.take().unwrap();
@@ -160,6 +163,17 @@ mod tests{
         for (field,value) in [("scope",json!("b".repeat(64))),("epoch",json!("8")),("selection",json!(Uuid::new_v4().to_string()))]{
             let mut raw:Value=serde_json::from_slice(&intent(&view)?)?;raw[field]=value;
             assert!(bridge.consume(&root,&owner,Some(current.clone()),&serde_json::to_vec(&raw)?).is_err());
+        }
+        // A JSON Value would collapse duplicate keys before typed parsing.
+        // The real raw-byte ingress must reject them, even if equal.
+        let valid=String::from_utf8(intent(&view)?)?;
+        for malformed in [
+            valid.replace("\"kind\":\"open-translation\"","\"kind\":\"open-translation\",\"kind\":\"open-translation\""),
+            valid.replace("\"command\":{","\"command\":{\"kind\":\"open-translation\"},\"command\":{"),
+            valid.replace("\"version\":1","\"version\":1,\"version\":1"),
+        ]{
+            assert_ne!(malformed,valid);
+            assert!(bridge.consume(&root,&owner,Some(current.clone()),malformed.as_bytes()).is_err());
         }
         assert!(bridge.consume(&root,&owner,Some(current.clone()),&intent(&view)?)?==current.selection);
         assert!(bridge.consume(&root,&owner,Some(current.clone()),&intent(&view)?).is_err());
