@@ -20,6 +20,7 @@ struct Control{
     retiring:Cell<bool>,
     close_requested:Cell<bool>,
     scope_live:RefCell<Option<Arc<AtomicBool>>>,
+    bound_epoch:RefCell<Option<Arc<()>>>,
 }
 impl Control{
     fn conceal(&self)->Result<()>{
@@ -38,6 +39,11 @@ pub(super) struct NativeWebviewOwner(Rc<Control>);
 impl NativeWebviewOwner{
     pub(super) fn visible(&self)->bool{self.0.visible.get()}
     pub(super) fn may_remove(&self)->bool{self.0.may_remove()}
+    pub(super) fn cleanup_uncertain(&self)->bool{self.0.binding.cleanup_uncertain()}
+    fn new_actual_open(&self,epoch:&Arc<()>)->bool{
+        self.0.retiring.get()&&self.0.may_remove()&&!self.0.close_requested.get()
+            &&self.0.bound_epoch.borrow().as_ref().is_some_and(|old|!Arc::ptr_eq(old,epoch))
+    }
     pub(super) fn take_over(&self)->Result<()>{
         self.0.conceal()?;self.0.takeover.set(true);Ok(())
     }
@@ -113,6 +119,15 @@ impl Workbench{
     pub(super) fn native_webview_return(&mut self,cx:&mut Context<Self>)->Result<()>{
         self.native_webview_owner.return_to_webview()?;cx.notify();Ok(())
     }
+    /// Only a newly and actually opened Library (fresh native open epoch)
+    /// can replace a retired controller. Same-path/same-epoch is not a new
+    /// review. This schedules a task, never creates a WebView in Render.
+    pub(super) fn rebind_native_webview_after_library_open(&mut self,window:&Window,cx:&mut Context<Self>){
+        if self.library.is_some()&&!self.profiles.transfer_active()&&self.profiles.superseded_target().is_none()
+            &&self.native_webview_owner.new_actual_open(&self.library_open_epoch){
+            self.native_webview_owner=Default::default();self.start_native_webview_owner(window,cx);
+        }
+    }
     pub(super) fn start_native_webview_owner(&mut self,window:&Window,cx:&mut Context<Self>){
         let control=self.native_webview_owner.0.clone();
         if control.started.replace(true){return}
@@ -133,9 +148,22 @@ impl Workbench{
                 let gone=weak.upgrade().is_none()||!control.binding.owner_window_live();
                 if input.is_none()&&!gone&&!control.retiring.get(){timer.timer(Duration::from_millis(40)).await;continue}
                 if gone{control.retire();}
+                if control.binding.close_dispatch_pending()&&!control.retiring.get(){timer.timer(Duration::from_millis(40)).await;continue}
                 let outcome=runtime.tick(&control,input.as_ref(),locale);
                 if outcome.is_err(){
-                    control.retire();control.takeover.set(true);runtime.failure=true;
+                    let user_close=control.binding.deferred_close_pending();
+                    control.retire();control.takeover.set(true);if !user_close{runtime.failure=true;}
+                }
+                // Native subclass may have intercepted a real WM_CLOSE before
+                // the borrowed GPUI callback ever ran. Replay its exact owner
+                // cookie after native calls return, not only when the GPUI
+                // close callback happened to set close_requested.
+                if control.binding.deferred_close_pending()&&!control.retiring.get(){
+                    if let Some(input)=input.as_ref(){if control.binding.replay_deferred_close(&input.pinned).is_err(){timer.timer(Duration::from_millis(250)).await;continue;}}
+                }
+                if !gone&&control.retiring.get(){
+                    let reaped=!control.runtime_live.get();let closing=control.close_requested.get()||control.binding.deferred_close_pending();
+                    let _=cx.update(|_,app|weak.update(app,|this,cx|this.poll_native_transfer_wait(reaped,closing,cx)));
                 }
                 if runtime.failure&&!runtime.reported&&!gone{
                     runtime.reported=true;
@@ -149,7 +177,7 @@ impl Workbench{
                     let _=cx.update(|_,app|weak.update(app,|_,cx|cx.notify()));
                 }
                 if control.retiring.get()&&!control.runtime_live.get(){
-                    if control.close_requested.get(){
+                    if control.close_requested.get()||control.binding.deferred_close_pending(){
                         if let Some(input)=input.as_ref(){
                             if control.binding.replay_deferred_close(&input.pinned).is_err(){
                                 if !runtime.reported{runtime.reported=true;let _=cx.update(|_,app|weak.update(app,|this,cx|{this.report(Err(anyhow!("Native close pending; retry close")),"");cx.notify();}));}
@@ -298,7 +326,7 @@ impl Runtime{
             let Some(root)=input.root.clone() else{return Ok(())};
             let worker=Worker::start(root,locale)?;
             *control.scope_live.borrow_mut()=Some(worker.live.clone());
-            self.worker=Some(worker);self.epoch=Some(input.epoch.clone());control.runtime_live.set(true);
+            self.worker=Some(worker);self.epoch=Some(input.epoch.clone());*control.bound_epoch.borrow_mut()=Some(input.epoch.clone());control.runtime_live.set(true);
         }
         let worker=self.worker.as_mut().expect("serial read worker");
         if !worker.poll_ready()?{return Ok(())}

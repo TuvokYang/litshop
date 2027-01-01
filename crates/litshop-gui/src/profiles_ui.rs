@@ -25,6 +25,8 @@ pub struct Profiles {
     _target_subscription: gpui::Subscription,
     active: bool,
     review: Option<LibraryTransferReview>,
+    #[cfg(all(windows,feature="native-webview-host"))]
+    native_transfer:Option<PendingNativeTransfer>,
     last_report: Option<LibraryRestoreReport>,
     notice: Option<String>,
     // A successful handoff supersedes this source window. Preserve research
@@ -32,6 +34,8 @@ pub struct Profiles {
     // the old library after the selected location became authoritative.
     superseded: Option<PathBuf>,
 }
+#[cfg(all(windows,feature="native-webview-host"))]
+struct PendingNativeTransfer{review:LibraryTransferReview,epoch:Arc<()>,root:PathBuf,deadline:Instant}
 /// A native picker supplies the exact selected path, independently of its
 /// human-facing spelling. In particular, do not derive a Windows verbatim
 /// path's authority from the displayed DOS or UNC text.
@@ -167,6 +171,8 @@ impl Profiles {
         self.review.is_some()
     }
     pub(super) fn transfer_active(&self) -> bool {
+        #[cfg(all(windows,feature="native-webview-host"))]
+        if self.native_transfer.is_some(){return true;}
         self.active
     }
     pub(super) fn finish_transfer_job(&mut self) {
@@ -248,6 +254,8 @@ impl Profiles {
             _target_subscription: target_subscription,
             active: false,
             review: None,
+            #[cfg(all(windows,feature="native-webview-host"))]
+            native_transfer:None,
             last_report: None,
             notice: None,
             superseded: None,
@@ -257,6 +265,8 @@ impl Profiles {
 
 impl Drop for Profiles {
     fn drop(&mut self) {
+        #[cfg(all(windows,feature="native-webview-host"))]
+        if let Some(pending)=self.native_transfer.take(){std::thread::spawn(move||drop(pending.review));}
         self.cancel_transfer_review();
     }
 }
@@ -602,8 +612,6 @@ impl Workbench {
             "Save or discard current drafts before changing libraries"
         );
         self.profiles.require_current()?;
-        #[cfg(all(windows,feature="native-webview-host"))]
-        self.native_webview_owner.prepare_relocation()?;
         anyhow::ensure!(self.external_active.is_empty(), "{}", crate::i18n::text("library.transfer.external-active"));
         if let Some(review) = self.profiles.review.as_ref() {
             check_environment_override(std::env::var_os("LIT_LIBRARY").map(PathBuf::from), review.target())?;
@@ -613,6 +621,18 @@ impl Workbench {
             .review
             .take()
             .context("Missing current transfer review")?;
+        #[cfg(all(windows,feature="native-webview-host"))]
+        if !self.native_webview_owner.may_remove(){
+            // The user already applied this exact move-only review. Do not
+            // cancel it because the actual WebView/read worker needs to reap.
+            // No transfer effect is admitted before the original preflight,
+            // owner epoch and Core review CAS are checked again on completion.
+            let root=self.library.as_ref().context("Current library unavailable")?.root().to_path_buf();
+            self.profiles.native_transfer=Some(PendingNativeTransfer{review,epoch:self.library_open_epoch.clone(),root,deadline:Instant::now()+Duration::from_secs(30)});
+            self.profiles.active=true;self.freeze_editable_text_for_relocation(cx);
+            self.native_webview_owner.retire_owner();
+            return Ok(())
+        }
         self.profiles.notice = None;
         self.start_job(
             crate::i18n::text("library.transfer.applying"),
@@ -630,6 +650,55 @@ impl Workbench {
         self.profiles.active = true;
         self.freeze_editable_text_for_relocation(cx);
         Ok(())
+    }
+    #[cfg(all(windows,feature="native-webview-host"))]
+    pub(super) fn cancel_native_transfer_wait(&mut self,reason:&str,cx:&mut Context<Self>){
+        if let Some(pending)=self.profiles.native_transfer.take(){
+            // No effects admitted: discard only the actual reviewed private
+            // receipt on a background thread, as ordinary review cancellation.
+            std::thread::spawn(move||drop(pending.review));
+            self.profiles.active=false;
+            self.report(Err(anyhow!(reason.to_owned())),"");cx.notify();
+        }
+    }
+    #[cfg(all(windows,feature="native-webview-host"))]
+    pub(super) fn poll_native_transfer_wait(&mut self,reaped:bool,closing:bool,cx:&mut Context<Self>){
+        let Some(p)=self.profiles.native_transfer.as_ref()else{return};
+        let stale=!Arc::ptr_eq(&p.epoch,&self.library_open_epoch)
+            ||self.library.as_ref().is_some_and(|lib|lib.root()!=p.root);
+        if closing||stale||self.pending_native_review()||!self.research_writes.is_empty()||Instant::now()>=p.deadline||self.native_webview_owner.cleanup_uncertain(){
+            let reason=match crate::i18n::locale(){
+                crate::i18n::Locale::ZhCn=>"文献库切换未执行：操作已取消、所有者已变化或阅读窗口尚未安全关闭",
+                crate::i18n::Locale::EnUs=>"Library transfer not applied: cancelled, owner changed, or native view cleanup unavailable",
+            };
+            self.cancel_native_transfer_wait(reason,cx);return
+        }
+        if !reaped{return}
+        let pending=self.profiles.native_transfer.take().expect("one admitted transfer");
+        if !self.native_webview_owner.may_remove()||self.library.as_ref().is_none_or(|lib|lib.root()!=pending.root){
+            std::thread::spawn(move||drop(pending.review));
+            self.profiles.active=false;self.report(Err(anyhow!("Library transfer owner changed; review again")),"");cx.notify();return
+        }
+        // Reuse the original move-only approved review, not a new selection
+        // or an inferred approval. Existing apply checks current drafts,
+        // external activity, environment and exact Core snapshot/manifest CAS.
+        self.profiles.review=Some(pending.review);
+        if let Err(error)=self.apply_library_transfer(cx){
+            self.profiles.active=false;self.profiles.cancel_transfer_review();
+            self.report(Err(error),"");
+        }
+        cx.notify();
+    }
+    #[cfg(all(windows,feature="native-webview-host"))]
+    pub(super) fn native_transfer_wait_banner(&self,cx:&mut Context<Self>)->Option<Div>{
+        self.profiles.native_transfer.as_ref()?;
+        let label=match crate::i18n::locale(){crate::i18n::Locale::ZhCn=>"正在关闭阅读工作台，文献库尚未迁移",crate::i18n::Locale::EnUs=>"Closing the reading workbench; library transfer not yet applied"};
+        Some(div().w_full().flex().items_center().gap_2().px_2()
+            .child(div().flex_1().child(muted(label)))
+            .child(button("native-webview-transfer-cancel",crate::i18n::action("library.transfer.dismiss")).on_click(cx.listener(|this,_,_,cx|{
+                let reason=match crate::i18n::locale(){crate::i18n::Locale::ZhCn=>"已取消文献库切换（尚未执行）",crate::i18n::Locale::EnUs=>"Library transfer cancelled before applying"};
+                this.cancel_native_transfer_wait(reason,cx);
+            }))))
     }
     fn submit_library_merge(&mut self, cx: &mut Context<Self>) {
         if !self.profiles.show || self.desktop.close_operation_for_review { return; }

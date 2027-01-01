@@ -72,6 +72,7 @@ impl OwnerBinding {
     pub fn ordinary_close_ready(&self)->bool{!self.inner.occupied.get()&&!self.inner.lifecycle.get().platform_busy()}
     pub fn owner_window_live(&self)->bool{self.inner.live.get()&&self.pin.borrow().as_ref().is_none_or(|p|p.current(p.hwnd))}
     pub fn deferred_close_pending(&self)->bool{self.inner.lifecycle.get().deferred_ready()}
+    pub fn close_dispatch_pending(&self)->bool{self.inner.lifecycle.get().close_dispatch_pending()}
     pub fn cleanup_uncertain(&self)->bool{self.inner.cleanup_fault.get()}
     /// Capture the exact real GPUI HWND cookie during a short owner borrow.
     /// The resulting handle is !Send; Wry can be created later on the same

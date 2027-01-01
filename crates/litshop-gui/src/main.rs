@@ -2590,6 +2590,12 @@ impl Workbench {
             .text_color(rgb(INK))
             .child(header)
             .children(self.render_research_review_banner(cx))
+            .children({
+                #[cfg(all(windows,feature="native-webview-host"))]
+                {self.native_transfer_wait_banner(cx)}
+                #[cfg(not(all(windows,feature="native-webview-host")))]
+                {None::<Div>}
+            })
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
                 .child(div().relative().flex_1().min_w_0().min_h_0().h_full()
@@ -2632,6 +2638,8 @@ impl Render for Workbench {
             crate::file_picker::cancel(window);
         }
         self.mode=reviewed_mode;
+        #[cfg(all(windows,feature="native-webview-host"))]
+        self.rebind_native_webview_after_library_open(window,cx);
         #[cfg(all(windows,feature="native-webview-host"))]
         if self.native_webview_owner.visible(){
             // Actual approved WebView owns this whole client viewport. Do
