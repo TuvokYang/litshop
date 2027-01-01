@@ -69,4 +69,4 @@ GCC C++20 strict standalone test **4/4 PASS**：内部 alias 与 sibling/ancesto
 
 有效但超展开预算的 immutable typed 图仍可作为原 `SharedVersionIndex`（只保共享引用，未给予跟随 alias/执行权限），native 两种规划都明确 Unavailable，即使其他**合成** host facts 为真。无效图依旧全部拒绝。预算是逻辑 projected path visits，不是文件字节、inode 数、RSS、CPU 时间、真实权限或 native 运行保证。未变更原日志与 version store、产品/MXC/OS backend；没有物理文件操作。
 
-在已有 standalone C++20 `wte_dependency_topology_test.cpp` 加两个测试组：6-node 图实际可展开 4 directory + 3 file visits、inclusive/zero bound、typed/native 区别；4 层链每层两个额外 alias 恰为 40+27=67，70 层实际小 DAG 超百万且超 64-bit size_t，不可溢出成小值；20,000 深度无递归。新旧精确源码组合经 GCC C++20 `-Wall -Wextra -Wpedantic -Werror -fsyntax-only` 检查通过；独立可执行 compile/run 仍待完成，不能引用为实际运行/性能结果。
+在已有 standalone C++20 `wte_dependency_topology_test.cpp` 加两个测试组：6-node 图实际可展开 4 directory + 3 file visits、inclusive/zero bound、typed/native 区别；4 层链每层两个额外 alias 恰为 40+27=67，70 层实际小 DAG 超百万且超 64-bit size_t，不可溢出成小值；20,000 深度无递归。精确源 `7dcda55e687d724e90727ba12be05e4914e83718` 经独立 GCC C++20 `-Wall -Wextra -Wpedantic -Werror` 实际编译并运行，**6/6 PASS**（原4组加上述2组，含20,000目录、精确展开预算、无环指数 alias 超限及整数溢出拒绝）。本证据只证明逻辑/算法 fixture，非物理复制、native OS 准入、产品吞吐或生产运行。
