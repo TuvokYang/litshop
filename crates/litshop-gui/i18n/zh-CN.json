@@ -1,4 +1,24 @@
 {
+  "library.collection.add": {
+    "compact": "添加分类",
+    "full": "添加分类"
+  },
+  "library.collection.add-stale": {
+    "compact": "分类已变化",
+    "full": "文献库或父分类已变化，请重新打开添加分类菜单。"
+  },
+  "library.collection.parent": {
+    "compact": "父分类",
+    "full": "父分类：{parent}"
+  },
+  "library.collection.root": {
+    "compact": "顶层",
+    "full": "顶层分类"
+  },
+  "library.collection.cancel": {
+    "compact": "取消",
+    "full": "取消"
+  },
   "library.panel.items": {
     "compact": "条目",
     "full": "当前文献条目列表"

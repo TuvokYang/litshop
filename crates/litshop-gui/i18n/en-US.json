@@ -1,4 +1,24 @@
 {
+  "library.collection.add": {
+    "compact": "Add collection",
+    "full": "Add collection"
+  },
+  "library.collection.add-stale": {
+    "compact": "Collection changed",
+    "full": "The library or parent collection changed. Open the add menu again."
+  },
+  "library.collection.parent": {
+    "compact": "Parent",
+    "full": "Parent collection: {parent}"
+  },
+  "library.collection.root": {
+    "compact": "Top level",
+    "full": "Top-level collection"
+  },
+  "library.collection.cancel": {
+    "compact": "Cancel",
+    "full": "Cancel"
+  },
   "library.panel.items": {
     "compact": "Items",
     "full": "Current literature items"

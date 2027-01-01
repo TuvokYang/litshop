@@ -4,6 +4,7 @@
 use super::*;
 use litshop_core::{DesktopCursor,DesktopSort,ItemSummary};
 use std::sync::Arc;
+use gpui_component::menu::{ContextMenuExt,PopupMenuItem};
 
 const PAGE:usize=64;
 const REFRESH_VISIBLE_LIMIT:usize=16;
@@ -101,6 +102,21 @@ fn direct_member(item:&litshop_core::UnitManifest,collection:&str,leaf:&ItemSumm
     Ok(())
 }
 impl Workbench{
+    pub(crate) fn reference_collection_add_scope(&self,parent:Option<String>)->Option<CollectionAddScope>{
+        let tree=&self.stable_org.reference_tree;
+        if !tree.bound(&self.library_open_epoch)||parent.is_some()&&!tree.root_open{return None}
+        let org=self.stable_org.state.as_ref()?;
+        validate_add_parent(org,org.revision,parent.as_deref()).ok()?;
+        let label=parent.as_ref().map(|id|definition_path(org,id))
+            .unwrap_or_else(||crate::i18n::text("library.collection.root").to_owned());
+        Some(CollectionAddScope{root:self.lib().ok()?.root().to_owned(),epoch:self.library_open_epoch.clone(),
+            stamp:tree.stamp,revision:org.revision,parent,label})
+    }
+    pub(super) fn reference_add_scope_current(&self,scope:&CollectionAddScope)->bool{
+        let tree=&self.stable_org.reference_tree;
+        Arc::ptr_eq(&scope.epoch,&self.library_open_epoch)&&tree.current(&scope.epoch,scope.stamp)
+            &&(scope.parent.is_none()||tree.root_open)
+    }
     pub(crate) fn library_reference_root_open(&self)->bool{self.stable_org.reference_tree.root_open}
     pub(crate) fn clear_library_reference_selection(&mut self){self.stable_org.reference_tree.selected_leaf=None;}
     pub(crate) fn toggle_library_reference_root(&mut self,cx:&mut Context<Self>){
@@ -222,7 +238,9 @@ pub(super) fn render(this:&Workbench,width:f32,cx:&mut Context<Workbench>)->Div{
                             .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.choose_reference_folder(stamp,empty.clone(),window,cx){this.report(Err(e),"");}cx.notify();})).into_any_element()
                     };
                     let title=display_untrusted(&row.name,220);
-                    Some(ds::tree_row_shell(active)
+                    let add_scope=this.reference_collection_add_scope(Some(id.clone()));
+                    let weak=cx.weak_entity();
+                    Some(div().h(px(ds::TREE_ROW_HEIGHT)).w_full().child(ds::tree_row_shell(active).id(("reference-folder-context",i))
                         .child(guides(row.depth,width).id(("reference-folder-indent",i))
                             .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.choose_reference_folder(stamp,indent.clone(),window,cx){this.report(Err(e),"");}cx.notify();})))
                         .child(caret)
@@ -231,7 +249,17 @@ pub(super) fn render(this:&Workbench,width:f32,cx:&mut Context<Workbench>)->Div{
                             .child(ds::icon("literature-collection",ds::MUTED,15.))
                             .child(div().flex_1().min_w_0().truncate().child(title))
                             .child(div().flex_shrink_0().text_xs().text_color(rgb(ds::MUTED)).child(row.count.to_string()))
-                            .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.choose_reference_folder(stamp,id.clone(),window,cx){this.report(Err(e),"");}cx.notify();}))))
+                            .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.choose_reference_folder(stamp,id.clone(),window,cx){this.report(Err(e),"");}cx.notify();})))
+                        .context_menu(move|menu,_,_|{
+                            let weak=weak.clone();let scope=add_scope.clone();
+                            menu.item(PopupMenuItem::new(crate::i18n::text("library.collection.add")).on_click(move|_,window,cx|{
+                                let _=weak.update(cx,|this,cx|{
+                                    let r=scope.clone().context(crate::i18n::text("library.collection.add-stale"))
+                                        .and_then(|scope|this.open_scoped_collection_add(scope,window,cx));
+                                    if let Err(e)=r{this.report(Err(e),"");}cx.notify();
+                                });
+                            }))
+                        })))
                 },
                 Row::Leaf{collection,unit,depth}=>{
                     let title=display_untrusted(&unit.title,220);

@@ -1194,13 +1194,30 @@ impl Workbench {
         div().id("library-section-scroll").size_full().min_h_0().min_w_0().overflow_y_scroll().flex().flex_col().child(stack)
     }
     fn render_library_tree_section(&self,compact:bool,width:f32,open:bool,cx:&mut Context<Self>)->Div{
-        let header=div().h(px(sections::HEADER)).flex_shrink_0().min_w_0().flex().items_center().px_1()
+        let root_scope=self.reference_collection_add_scope(None);
+        let header_scope=root_scope.clone();let plus_scope=root_scope.clone();let header_owner=cx.weak_entity();
+        let header=div().id("library-tree-root-context").h(px(sections::HEADER)).flex_shrink_0().min_w_0().flex().items_center().px_1()
             .child(ds::section_title("library-section-tree",crate::i18n::action("desktop-library"),open)
                 .on_click(cx.listener(|this,_,_,cx|this.toggle_library_section(sections::TREE,cx))))
-            .child(ds::action("desktop-collection-add-bar","add",crate::i18n::action("desktop-collection-add-bar"),false)
-                .on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_operation(OperationKind::Organization,window,cx){this.report(Err(e),"");}cx.notify();})))
+            .child(ds::action("desktop-collection-add-bar","add",crate::i18n::action("library.collection.add"),false)
+                .on_click(cx.listener(move|this,_,window,cx|{
+                    let r=plus_scope.clone().context(crate::i18n::text("library.collection.add-stale"))
+                        .and_then(|scope|this.open_scoped_collection_add(scope,window,cx));
+                    if let Err(e)=r{this.report(Err(e),"");}cx.notify();
+                })))
             .children(compact.then(||ds::action("reader-library-fold","chevron-left",crate::i18n::action("reader.library.hide"),false)
-                .on_click(cx.listener(|this,_,_,cx|{this.cancel_library_section_drag();this.toggle_library_pane(cx);}))));
+                .on_click(cx.listener(|this,_,_,cx|{this.cancel_library_section_drag();this.toggle_library_pane(cx);}))))
+            .context_menu(move|menu,_,_|{
+                let weak=header_owner.clone();let scope=header_scope.clone();
+                menu.item(PopupMenuItem::new(crate::i18n::text("library.collection.add")).on_click(move|_,window,cx|{
+                    let _=weak.update(cx,|this,cx|{
+                        let r=scope.clone().context(crate::i18n::text("library.collection.add-stale"))
+                            .and_then(|scope|this.open_scoped_collection_add(scope,window,cx));
+                        if let Err(e)=r{this.report(Err(e),"");}cx.notify();
+                    });
+                }))
+            });
+        let root_menu_owner=cx.weak_entity();
         div().h_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().child(header)
             .children(open.then(||div().flex_1().min_h_0().min_w_0().flex().flex_col().px_1().overflow_hidden()
                 .children(compact.then(||div().h(px(32.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
@@ -1214,7 +1231,7 @@ div().flex_1().min_h_0().id("desktop-collection-scroll").overflow_y_scroll().fle
                     // in a separate "Collections" section.
                     .child(div().flex().flex_col().min_w_0()
                         .child(ds::tree_row_shell(self.library_results.is_none()&&self.stable_org.active_collection.is_none()
-                            &&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open)
+                            &&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open).id("library-root-all-context")
                             .child(div().id("desktop-all").tab_index(0).h_full().min_w_0().flex_1().flex().items_center().gap_1().pr_1().text_sm()
                                 .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
                                 .tooltip(|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::action("clear-search").full).build(window,cx))
@@ -1223,7 +1240,17 @@ div().flex_1().min_h_0().id("desktop-collection-scroll").overflow_y_scroll().fle
                                 .child(div().flex_1().min_w_0().truncate().child(crate::i18n::compact("clear-search")))
                                 .on_click(cx.listener(|this,_,window,cx|{
                                     match this.desktop_reset_search(window,cx){Ok(())=>this.clear_library_reference_selection(),Err(e)=>this.report(Err(e),"")};cx.notify();
-                                }))))
+                                })))
+                            .context_menu(move|menu,_,_|{
+                                let weak=root_menu_owner.clone();let scope=root_scope.clone();
+                                menu.item(PopupMenuItem::new(crate::i18n::text("library.collection.add")).on_click(move|_,window,cx|{
+                                    let _=weak.update(cx,|this,cx|{
+                                        let r=scope.clone().context(crate::i18n::text("library.collection.add-stale"))
+                                            .and_then(|scope|this.open_scoped_collection_add(scope,window,cx));
+                                        if let Err(e)=r{this.report(Err(e),"");}cx.notify();
+                                    });
+                                }))
+                            }))
                         .when(self.library_reference_root_open(),|d|d.child(self.stable_collection_tree(width,cx))))
                     // The genuine published-research projection remains an
                     // independent top-level sibling, not a collection.
