@@ -1,7 +1,7 @@
 //! Read-only migration plan, not an owner write review or a durable copy
 //! receipt. The selected source remains in the legacy inner workspace.
 use super::{directory,snapshot,snapshot_from_members,package_sha256,digest,Snapshot,DIR,owner_compile_preview::check_portable_display};
-use crate::{study_project::StudyProject,study_workspace::{WorkspaceLease,RelativePath,OuterPtcPackageRead,OuterPtcDestinationPresence,probe_outer_ptc_destination}};
+use crate::{study_project::StudyProject,study_workspace::{WorkspaceLease,OuterPtcPackageRead,OuterPtcDestinationPresence,probe_outer_ptc_destination}};
 use anyhow::{ensure,Result};
 use litshop_plugins::{execution_result_guard::ResultGuard,ptc_program_wire::validate_manifest_dependencies,ptc_wire::{decode_manifest,is_name}};
 use serde_json::json;
@@ -24,28 +24,24 @@ impl PtcMigrationPreview {
     pub fn destination_root(&self)->&'static str{"research"}
     pub fn applied(&self)->bool{false}
 }
-fn sha(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
-fn guard_source(snap:&Snapshot,guard:&ResultGuard)->Result<()> {
+pub(super) fn sha(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
+pub(super) fn guard_source(snap:&Snapshot,guard:&ResultGuard)->Result<()> {
     let manifest=decode_manifest(&snap.metadata).map_err(|_|anyhow::anyhow!("Invalid PTC migration manifest"))?;
     guard.check_bytes(&snap.metadata)?;guard.check_json(&manifest)?;guard.check_bytes(&snap.src)?;check_portable_display(&manifest)?;
     snap.manifest.declared_contract().map_err(|_|anyhow::anyhow!("Invalid PTC migration contract"))?;
     validate_manifest_dependencies(&snap.manifest.allowed_tools).map_err(|_|anyhow::anyhow!("Invalid PTC migration dependencies"))?;
     Ok(())
 }
-fn legacy_snapshot(ws:&WorkspaceLease,id:&str)->Result<(Snapshot,usize)> {
+pub(super) fn legacy_snapshot(ws:&WorkspaceLease,id:&str)->Result<(Snapshot,usize)> {
     let selected_path=format!("{DIR}/{id}");let recipe_path=format!("{selected_path}.json");
     // No legacy same-name JSON recipe or case-only alternate is accepted
     // as a source. Existing declarative tools remain in their original lane.
     let names=directory(ws,DIR)?;
     ensure!(!names.iter().any(|e|e.path.eq_ignore_ascii_case(&recipe_path)||e.path.eq_ignore_ascii_case(&selected_path)&&e.path!=selected_path),"Legacy PTC name collision");
     let snap=snapshot(ws,id)?;
-    let listing=ws.list(Some(&RelativePath::new(&selected_path)?),crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
-    ensure!(!listing.truncated&&listing.skipped_unsafe==0,"Legacy PTC package listing incomplete");
-    let manifest=format!("{selected_path}/manifest.json");let entry=format!("{selected_path}/{}",snap.manifest.entry);
-    // Tests, diagnostics and unknown/sensitive entries remain original
-    // legacy data. This plan is only for the two exact source files and
-    // must never be treated as a complete package transfer or cleanup proof.
-    let extra=listing.entries.iter().filter(|e|e.path!=manifest&&e.path!=entry).count()+listing.skipped_sensitive;
+    // Count every non-member, even hidden reserved and invalid names.
+    // No extra contents are read or exposed.
+    let extra=ws.ptc_package_extra_member_count(id,&snap.manifest.entry)?;
     Ok((snap,extra))
 }
 /// Prepare a bounded, current read-only plan to copy the selected manifest and
@@ -141,6 +137,12 @@ mod tests{
         assert!(!f.destination.exists()&&!f.source.join("log").exists());
         assert_eq!(fs::read(f.source.join("main.py"))?,SOURCE);assert_eq!(fs::read(f.source.join("manifest.json"))?,MANIFEST);
         assert_eq!(fs::read(f.source.join("extra.txt"))?,b"Keep legacy data");assert_eq!(fs::read(f.tools.join("sibling.txt"))?,b"Keep outer sibling");assert_eq!(fs::read(f.project.workspace().join("tmp/canary"))?,b"Keep scratch");Ok(())
+    }
+    #[test]fn legacy_ptc_migration_counts_reserved_members_without_reading_them()->Result<()>{
+        let f=Fixture::new()?;private(&f.source.join(".litshop-workspace"))?;
+        fs::write(f.source.join(".LITSHOP-WORKSPACE"),b"synthetic retained data")?;
+        let p=f.preview()?;assert_eq!(p.legacy_additional_entries,2);
+        assert!(!p.applied()&&!f.destination.exists());Ok(())
     }
     #[test]fn legacy_ptc_migration_existing_identical_and_different_are_noops()->Result<()> {
         let f=Fixture::new()?;package(&f.destination,SOURCE)?;
