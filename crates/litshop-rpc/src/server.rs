@@ -651,6 +651,10 @@ impl<R:Read,W:Write> ServerTransport for DirectTransport<R,W>{
 /// synchronous borrowed-stream semantics; no Send/'static bound, background
 /// reader, extra capability, or different shutdown semantics are introduced.
 pub fn serve(scope:ReadScope,input:impl Read,output:impl Write)->Result<()>{
+    // Even a trusted local caller composing ReadScope builders in an unusual
+    // order cannot combine this dedicated archive owner with a write or live
+    // Agent scope. CLI admission alone is not the host boundary.
+    ensure!(scope.quick_assistant_history.is_none()||(scope.studies.is_none()&&scope.writer.is_none()&&scope.progress.is_none()&&scope.agent_settings.is_none()&&scope.inbound_mcp.is_none()&&scope.research_archive.is_none()&&scope.independent_chat.is_none()&&scope.independent_agent.is_none()&&scope.native_independent_agent.is_none()&&scope.native_research_owner.is_none()&&scope.synthetic_agent.is_none()),"Quick Assistant history requires a separate private readonly daemon");
     dispatch_transport(scope,DirectTransport{input,output})
 }
 fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->Result<()>{

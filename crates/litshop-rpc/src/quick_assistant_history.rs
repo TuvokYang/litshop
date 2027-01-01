@@ -32,17 +32,17 @@ fn summary(row:&FinalizedQuickChat)->Wire<QuickAssistantArchiveSummary>{
     };
     Ok(QuickAssistantArchiveSummary{chat_id:h.id.clone(),revision:h.revision,title:h.title.clone(),message_count:h.message_count.try_into().map_err(|_|denied())?,outcome:outcome as i32})
 }
-pub(crate) struct Owner{root:RootBinding,session:String,active:bool}
+pub(crate) struct Owner{root:RootBinding,library:RootBinding,session:String,active:bool}
 impl Owner{
     pub(crate) fn new(root:&Path,library:&RootBinding)->anyhow::Result<Self>{
         let root=RootBinding::open(root)?;validate_disjoint(root.path(),library.path())?;
-        let this=Self{root,session:Uuid::new_v4().to_string(),active:false};this.revalidate()?;Ok(this)
+        let this=Self{root,library:library.clone(),session:Uuid::new_v4().to_string(),active:false};this.revalidate()?;Ok(this)
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>){self.active=host.is_some_and(|h|h.quick_assistant_history_owner);}
     pub(crate) fn active(&self)->bool{self.active}
     pub(crate) fn session(&self)->&str{if self.active{&self.session}else{""}}
     fn revalidate(&self)->anyhow::Result<()>{
-        self.root.verify()?;
+        self.library.verify_projection()?;self.root.verify()?;
         for name in [DB,"research-chats.sqlite3-wal","research-chats.sqlite3-shm","research-chats.sqlite3-journal"]{self.root.verify_optional_plain_file(name)?;}
         Ok(())
     }

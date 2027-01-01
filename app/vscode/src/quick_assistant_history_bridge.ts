@@ -7,11 +7,11 @@ import {decodeQuickHistoryIntent,decodeQuickHistoryState,type QuickHistoryOutcom
 const outcome=(o:Outcome):QuickHistoryOutcome=>{switch(o){case Outcome.COMPLETED:return 'completed';case Outcome.CANCELLED:return 'cancelled';case Outcome.INTERRUPTED:return 'interrupted';case Outcome.FAILED:return 'failed';case Outcome.CLOSED:return 'closed';default:throw Error('Invalid archive outcome')}};
 export class QuickAssistantHistoryBridge{
  private revision=0;private started=false;private busy=false;private closed=false;private phase:QuickHistoryState['phase']='unavailable';private rows=new Map<string,QuickAssistantArchiveSummary>();
- private before?:bigint;private selected?:QuickAssistantArchiveSummary;private cursor?:IndependentChatCursor;private index?:{name:string;bytes:number}[];
- constructor(private readonly client:QuickAssistantHistoryClient,private readonly publish:(state:QuickHistoryState)=>void){}
- private show(s:Omit<QuickHistoryState,'version'|'type'|'revision'>){if(this.closed)return;const v=decodeQuickHistoryState({version:1,type:'quickAssistant.archive',revision:++this.revision,...s});if(!v)throw Error('Invalid archive projection');this.phase=v.phase;this.publish(v);}
+ private before?:bigint;private selected?:QuickAssistantArchiveSummary;private cursor?:IndependentChatCursor;private index?:{name:string;bytes:number}[];private state?:QuickHistoryState;
+ constructor(private readonly client:Pick<QuickAssistantHistoryClient,'list'|'read'|'artifacts'>,private readonly publish:(state:QuickHistoryState)=>void){}
+ private show(s:Omit<QuickHistoryState,'version'|'type'|'revision'>){if(this.closed)return;const v=decodeQuickHistoryState({version:1,type:'quickAssistant.archive',revision:++this.revision,...s});if(!v)throw Error('Invalid archive projection');this.phase=v.phase;this.state=v;this.publish(v);}
  private unavailable(){this.rows.clear();this.selected=undefined;this.index=undefined;this.before=undefined;this.cursor=undefined;this.show({phase:'unavailable',rows:[],more:false});}
- async start(){if(this.closed||this.started)return;this.started=true;await this.run(()=>this.list());}
+ async start(){if(this.closed)return;if(this.started){if(this.state)this.publish(this.state);return;}this.started=true;await this.run(()=>this.list());}
  private async run(f:()=>Promise<void>){if(this.busy||this.closed)return;this.busy=true;try{await f();}catch{this.unavailable();}finally{this.busy=false}}
  private async list(before?:bigint){
   const page=await this.client.list(before);if(this.closed)return;
@@ -32,5 +32,5 @@ export class QuickAssistantHistoryBridge{
   else if(intent.operation==='more'&&this.phase==='detail'&&this.cursor&&this.selected){const row=this.selected,cursor=this.cursor;await this.run(()=>this.read(row,cursor));}
   else if(intent.operation==='back'&&this.phase==='detail')await this.run(()=>this.list());
  }
- dispose(){this.closed=true;this.rows.clear();this.selected=undefined;this.before=undefined;this.cursor=undefined;this.index=undefined;}
+ dispose(){this.closed=true;this.state=undefined;this.rows.clear();this.selected=undefined;this.before=undefined;this.cursor=undefined;this.index=undefined;}
 }
