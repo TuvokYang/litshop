@@ -349,3 +349,28 @@ LITSHOP_TEST_PTC_NODE=... LITSHOP_TEST_PTC_TS_LIB=... cargo test --locked --offl
 ```
 
 The Python fixture covers genuine valid/invalid checks with side-effect sentinel not executed, exact immutable records and current source hashes, denied/mismatched owner, changed source, late target change, revoked scope, retained owner/previous logs and an actual post-link currentness loss producing an unconfirmed record with receipt withheld. The TypeScript fixture uses the same existing trusted fixed 5.7.3 compiler/pinned library driver, validates both actual emitted digest on valid typed source and actual TS2322 rejection on invalid typed source, with unchanged originals and scratch. Re-run `study_ptc_compiler::compile_receipt::tests::` (includes exact mismatched review/executable denial) and prior scratch/managed/compiler containment and immutable log tests. These are source fixtures pending actual linked acceptance; the prior 17 actual tests on c40ac80 remain unchanged in meaning. Linux only, no filesystem allowlist/sandbox claimed: existing fixed-Python test-only seccomp policy is not PTC execution containment; the existing Node fixed-driver fixture has no dedicated Node containment. No production native callsite, compiler availability change, executable artifact activation, migration, new owner grant, code execution or arbitrary interpreter fallback. Production stays unavailable until genuine platform filesystem/credential/network/process-tree isolation, installed toolchain review and host authority are independently accepted.
+
+### Actual Linux acceptance of the joined fixed-driver check and diagnostic log
+
+The root's normal integrated baseline `e8a5180` / tree `78d998b` combined the strict compiler receipt checkpoint `37159affba697f67e340d0e6abe4b227c2d7d5a2` and separate executable-runtime broker test fixture source. The locked Research lib test build completed in 2m15s. **20 distinct actual tests passed, 0 failed:**
+
+| Scope | Actual pass |
+| --- | ---: |
+| Strict compile-only receipt decoder / guard | 4 |
+| Managed compiler review / filesystem-availability observations | 3 |
+| Immutable outer log filesystem port (synthetic diagnostics) | 5 |
+| Separate broker tests | 5 |
+| Explicit trusted-runtime actual fixed-driver / fence tests | 3 |
+
+The real fixed Python 3.13 driver, controlled network/process-creation fence and cancel/deadline/output/reap probe, and real pinned TypeScript 5.7.3 fixed driver on Node 24 completed in 4.48s, 7.37s and 68.14s respectively. These use explicit trusted local test fixtures, not an installation, arbitrary plugin launch or a provider call.
+
+The final actual normal integrated source `205d78c717b41d2533cdce46f1c24076233decfb` / tree `8fd0477c335da0338a7f5b8aeb6ac91b58042226` contains this exact joined compiler change `37e6ba31e8ffa69605fa1cadb70549ffc1c7c86e` / tree `9ac0be8603590a3a5b67eb8376328e7c25bb0b2e`, plus the separate runtime feature unchanged. Locked Research lib compilation completed in 2m07s. The strict receipt (4/4), managed (3/3), immutable outer log (5/5) and broker (5/5) tests re-passed. Both new genuine joined fixed-driver fixtures also passed:
+
+| Exact joined test | Result | Elapsed |
+| --- | --- | ---: |
+| `real_joined_python_fixed_receipt_publishes_exact_immutable_outer_log` | 1/1 pass | 23.64s |
+| `real_joined_typescript_fixed_receipt_publishes_exact_immutable_outer_log` | 1/1 pass | 54.69s |
+
+The Python test used actual parser/compiler results for valid and invalid source, checked exact current reviewed source/toolchain/outer target, preserved previous log bytes, verified absence of the source side effect and demonstrated the actual post-link unconfirmed record with withheld receipt. The TypeScript test used the exact pinned library and fixed driver to check actual typed source, actual emitted digest/length for success and actual TS2322 diagnostic for rejection, preserving source and immutable log bytes. Both verified the independently held inner workspace/tmp remained empty and no inner tools package/log was added. This validates the full **test-only** joined receipt-to-outer-log boundary, not production compilation, installation, activation or execution. Evidence is retained in the root's actual `ptc-baseline-*.log` and `ptc-joined-*.log` output; these results and the earlier 17 distinct actual tests are separate overlapping runs, not additive coverage counts.
+
+**Still unavailable:** actual production filesystem/credential isolation has not been accepted, Node's production sandbox has not been verified, and neither platform-specific executable worker admission nor production compile UI/launch/log wiring is enabled. No arbitrary plugin code ran, no bare interpreter/Node VM fallback was admitted, no real credential/network/provider operation occurred, and there is no change to the production executable PTC admission status (Unavailable). Windows physical acceptance is not claimed.
