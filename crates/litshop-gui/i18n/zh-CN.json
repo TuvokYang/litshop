@@ -8675,6 +8675,22 @@
     "compact": "失败",
     "full": "Agent 校验失败"
   },
+  "agent.catalog.managed-integrity": {
+    "compact": "托管异常",
+    "full": "托管安装校验失败。"
+  },
+  "agent.catalog.managed-integrity-local": {
+    "compact": "托管异常",
+    "full": "托管安装校验失败，已找到独立的本地程序。"
+  },
+  "agent.catalog.managed-unsupported": {
+    "compact": "托管异常",
+    "full": "托管安装的启动配置不受支持。"
+  },
+  "agent.catalog.managed-unsupported-local": {
+    "compact": "托管异常",
+    "full": "托管安装的启动配置不受支持，已找到独立的本地程序。"
+  },
   "agent.catalog.review": {
     "compact": "验证",
     "full": "审阅并验证此 Agent"

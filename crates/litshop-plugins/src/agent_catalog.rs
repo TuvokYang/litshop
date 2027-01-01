@@ -79,12 +79,24 @@ pub enum AgentStatus {
     Failed,
 }
 
+/// A failed managed slot remains a separate diagnostic even when a wholly
+/// independent local installation is found. This is not launch authority.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ManagedInstallIssue{IntegrityFailure,UnsupportedLaunch}
+impl ManagedInstallIssue{
+    fn status(self)->AgentStatus{match self{Self::IntegrityFailure=>AgentStatus::Failed,Self::UnsupportedLaunch=>AgentStatus::Unsupported}}
+    fn message(self)->&'static str{match self{Self::IntegrityFailure=>"Managed installation metadata or integrity check failed.",Self::UnsupportedLaunch=>"Managed install has an unsupported launch contract."}}
+    fn unavailable(self,entry:AgentCatalogEntry)->AgentDetection{
+        AgentDetection{entry,status:self.status(),candidate:None,message:self.message().into(),managed_issue:Some(self)}
+    }
+}
 #[derive(Debug, Clone)]
 pub struct AgentDetection {
     pub entry: AgentCatalogEntry,
     pub status: AgentStatus,
     pub candidate: Option<AgentCandidate>,
     pub message: String,
+    pub managed_issue:Option<ManagedInstallIssue>,
 }
 
 /// A persisted managed install selector and the receipt digest observed by the
@@ -573,7 +585,33 @@ fn package_candidate(kind:AgentKind,modules:&Path,node:&Path)->Option<AgentCandi
     Some(candidate)
 }
 fn discovered(entry:AgentCatalogEntry,candidate:AgentCandidate)->AgentDetection{
-    AgentDetection{entry,status:AgentStatus::Found,candidate:Some(candidate),message:"Found locally; an exact reviewed ACP v1 handshake is required.".into()}
+    AgentDetection{entry,status:AgentStatus::Found,candidate:Some(candidate),message:"Found locally; an exact reviewed ACP v1 handshake is required.".into(),managed_issue:None}
+}
+/// A failed managed installation may not be re-labelled as a local program.
+/// Check both the selected path spelling and its existing canonical target;
+/// package entrypoints and the optional Codex override are also launch inputs.
+/// If the failed root itself cannot be resolved to a normal local directory,
+/// no fallback candidate can be proven disjoint.
+struct ExternalDiscoveryBoundary<'a>{declared:&'a Path,canonical:PathBuf}
+impl<'a> ExternalDiscoveryBoundary<'a>{
+    fn new(root:&'a Path)->Option<Self>{Some(Self{declared:root,canonical:plain_local_dir(root)?})}
+    fn outside(&self,path:&Path)->bool{
+        clean_path(path)&&!path.starts_with(self.declared)&&!path.starts_with(&self.canonical)
+            &&path.canonicalize().ok().is_some_and(|actual|clean_path(&actual)&&!actual.starts_with(&self.canonical))
+    }
+    fn candidate(&self,candidate:&AgentCandidate)->bool{
+        candidate.managed_pin.is_none()&&self.outside(&candidate.program)
+            &&candidate.prefix.iter().all(|arg|self.outside(Path::new(arg)))
+            &&candidate.codex_path.as_ref().is_none_or(|p|self.outside(p))
+    }
+}
+fn discovered_independent(entry:AgentCatalogEntry,candidate:AgentCandidate,issue:Option<ManagedInstallIssue>)->AgentDetection{
+    let mut detection=discovered(entry,candidate);
+    if let Some(issue)=issue{
+        detection.message=format!("{} Independent local program found; exact reviewed ACP handshake required.",issue.message());
+        detection.managed_issue=Some(issue);
+    }
+    detection
 }
 /// Fixed provider names and bounded path probes only. No child is launched.
 pub fn discover_agents(managed_root:&Path)->Vec<AgentDetection>{
@@ -591,13 +629,13 @@ pub fn discover_agents(managed_root:&Path)->Vec<AgentDetection>{
 fn discover_at(managed_root:&Path,dirs:&[PathBuf])->Vec<AgentDetection>{
     discover_at_with_desktop(managed_root,dirs,None)
 }
-fn discover_at_with_desktop(_managed_root:&Path,dirs:&[PathBuf],desktop_root:Option<&Path>)->Vec<AgentDetection>{
+fn discover_at_with_desktop(managed_root:&Path,dirs:&[PathBuf],desktop_root:Option<&Path>)->Vec<AgentDetection>{
     let node=dirs.iter().take(MAX_PATH_DIRS).find_map(|p|native_executable(&p.join(executable_name("node"))));
     builtin_agent_catalog().into_iter().map(|entry|{
         let kind=entry.kind;
-        // An installed active pointer is resolved by the installer verifier.
-        // A corrupt pointer remains a failure; never execute a guessed path.
-        match crate::agent_installer::active_install(_managed_root,kind){
+        // The managed slot keeps its own integrity result. A valid managed
+        // install still wins; a bad slot never supplies a fallback launcher.
+        let issue=match crate::agent_installer::active_install(managed_root,kind){
             Ok(Some(installed))=>{
                 if let Some(program)=native_executable(&installed.program){
                     let managed_source="verified managed install".to_owned();
@@ -618,7 +656,7 @@ fn discover_at_with_desktop(_managed_root:&Path,dirs:&[PathBuf],desktop_root:Opt
                                     if candidate.args==normalized{
                                         // Pin the local receipt and verify the complete slot again
                                         // against it before presenting a managed candidate.
-                                        if let Ok(pin)=pin_at(_managed_root,kind,&installed.version){
+                                        if let Ok(pin)=pin_at(managed_root,kind,&installed.version){
                                             candidate.managed_pin=Some(pin.clone());
                                             if candidate.profile().and_then(|p|verified_managed_receipt(&p,&candidate.program)).is_ok(){
                                                 return discovered(entry,candidate)
@@ -634,7 +672,7 @@ fn discover_at_with_desktop(_managed_root:&Path,dirs:&[PathBuf],desktop_root:Opt
                                 candidate.args=installed.args.clone();
                             }
                             if candidate.args==installed.args{
-                                if let Ok(pin)=pin_at(_managed_root,kind,&installed.version){
+                                if let Ok(pin)=pin_at(managed_root,kind,&installed.version){
                                     candidate.managed_pin=Some(pin);
                                     if candidate.profile().and_then(|p|verified_managed_receipt(&p,&candidate.program)).is_ok(){
                                         return discovered(entry,candidate)
@@ -644,19 +682,39 @@ fn discover_at_with_desktop(_managed_root:&Path,dirs:&[PathBuf],desktop_root:Opt
                         }
                     }
                 }
-                return AgentDetection{entry,status:AgentStatus::Unsupported,candidate:None,message:"Managed install has an unsupported launch contract.".into()}
+                Some(ManagedInstallIssue::UnsupportedLaunch)
             },
-            Err(_)=>return AgentDetection{entry,status:AgentStatus::Failed,candidate:None,message:"Managed installation metadata or integrity check failed.".into()},
-            Ok(None)=>{}
-        }
+            Err(_)=>Some(ManagedInstallIssue::IntegrityFailure),
+            Ok(None)=>None,
+        };
+        // Only on a failed managed slot. Ordinary successful/no-install
+        // discovery order and existing managed launch review stay unchanged.
+        let boundary=if let Some(issue)=issue{
+            let Some(root)=ExternalDiscoveryBoundary::new(managed_root)else{return issue.unavailable(entry)};
+            Some(root)
+        }else{None};
+        let outside=|p:&Path|boundary.as_ref().is_none_or(|b|b.outside(p));
+        let external=|c:&AgentCandidate|boundary.as_ref().is_none_or(|b|b.candidate(c));
         if kind==AgentKind::Antigravity{
-            if let Some(candidate)=desktop_root.and_then(versioned_agy_candidate){
-                return discovered(entry,candidate)
-            }
+            let desktop=desktop_root.filter(|p|outside(p)).and_then(|root|{
+                if boundary.is_some(){
+                    gemini_version_dirs(root).iter().filter(|dir|outside(dir))
+                        .find_map(|dir|app_agy_candidate(dir).filter(&external))
+                }else{versioned_agy_candidate(root)}
+            });
+            if let Some(candidate)=desktop{return discovered_independent(entry,candidate,issue)}
         }
+        // A Node runtime within the failed managed root cannot lend its
+        // authority to an external npm package. Consider later local Node
+        // candidates instead of stopping at the first managed runtime.
+        let independent_node=if boundary.is_some(){
+            dirs.iter().take(MAX_PATH_DIRS).filter(|dir|outside(dir))
+                .filter_map(|dir|native_executable(&dir.join(executable_name("node"))))
+                .find(|program|outside(program))
+        }else{node.clone()};
         let mut seen_unsupported=false;
         let executable_names=discovery_executable_names(kind);
-        for dir in dirs.iter().take(MAX_PATH_DIRS){
+        for dir in dirs.iter().take(MAX_PATH_DIRS).filter(|dir|outside(dir)){
             for name in &executable_names{
                 let direct=dir.join(name);
                 if let Some(program)=native_executable(&direct){
@@ -670,25 +728,29 @@ fn discover_at_with_desktop(_managed_root:&Path,dirs:&[PathBuf],desktop_root:Opt
                         _=>true,
                     };
                     if matches_provider{
-                        return discovered(entry,AgentCandidate::make(kind,program,vec![],"native local executable".into()))
+                        let candidate=AgentCandidate::make(kind,program,vec![],"native local executable".into());
+                        if external(&candidate){return discovered_independent(entry,candidate,issue)}
                     }
                 }
                 seen_unsupported|=fs::symlink_metadata(&direct).is_ok();
             }
             #[cfg(windows)]{seen_unsupported|=fs::symlink_metadata(dir.join(format!("{}.cmd",kind.executable()))).is_ok();}
-            if let Some(node)=&node{
-                for modules in npm_package_roots(dir){
-                    if let Some(candidate)=package_candidate(kind,&modules,node){return discovered(entry,candidate)}
+            if let Some(node)=&independent_node{
+                for modules in npm_package_roots(dir).into_iter().filter(|modules|outside(modules)){
+                    if let Some(candidate)=package_candidate(kind,&modules,node).filter(&external){
+                        return discovered_independent(entry,candidate,issue)
+                    }
                 }
             }else if let Some(pkg)=entry.npm_package{
                 for modules in npm_package_roots(dir){seen_unsupported|=modules.join(pkg).join("package.json").is_file();}
             }
         }
+        if let Some(issue)=issue{return issue.unavailable(entry)}
         let (status,message)=if seen_unsupported{(AgentStatus::Unsupported,"Local wrapper or executable is not supported; install a direct native binary or its official Node package.")}
         else if kind==AgentKind::Codex&&dirs.iter().take(MAX_PATH_DIRS).any(|d|native_executable(&d.join(executable_name("codex"))).is_some()){
             (AgentStatus::Missing,"Codex CLI found; a maintained codex-acp adapter is still required.")
         }else{(AgentStatus::Missing,"No local ACP agent found.")};
-        AgentDetection{entry,status,candidate:None,message:message.into()}
+        AgentDetection{entry,status,candidate:None,message:message.into(),managed_issue:None}
     }).collect()
 }
 
@@ -1189,6 +1251,98 @@ mod tests{
             fs::set_permissions(path,fs::Permissions::from_mode(0o755))?;
         }
         Ok(())
+    }
+    fn broken_managed_pointer(root:&Path,kind:AgentKind)->Result<()> {
+        let path=root.join(kind.id());fs::create_dir_all(&path)?;
+        fs::write(path.join("active.json"),b"invalid fixture active pointer")?;
+        assert!(crate::agent_installer::active_install(root,kind).is_err());Ok(())
+    }
+    #[test]
+    fn bad_managed_pointer_preserves_failure_and_finds_only_independent_native_candidate()->Result<()>{
+        let td=tempfile::tempdir()?;let base=td.path().canonicalize()?;let managed=base.join("managed");let owned=managed.join("bin");let local=base.join("local");
+        fs::create_dir_all(&owned)?;fs::create_dir(&local)?;
+        broken_managed_pointer(&managed,AgentKind::Antigravity)?;
+        let native_name=executable_name("agy");let managed_program=owned.join(&native_name);let local_program=local.join(&native_name);
+        structural_fixture(&managed_program)?;structural_fixture(&local_program)?;
+        let rows=discover_at(&managed,&[owned.clone(),local.clone()]);
+        let agy=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();
+        assert_eq!(agy.status,AgentStatus::Found);assert_eq!(agy.managed_issue,Some(ManagedInstallIssue::IntegrityFailure));
+        let candidate=agy.candidate.as_ref().unwrap();assert_eq!(candidate.program,local_program.canonicalize()?);
+        assert!(candidate.managed_pin.is_none());assert!(candidate.profile()?.is_agy());assert_eq!(candidate.args,["acp"]);
+        let rows=discover_at(&managed,std::slice::from_ref(&owned));let agy=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();
+        assert_eq!(agy.status,AgentStatus::Failed);assert_eq!(agy.managed_issue,Some(ManagedInstallIssue::IntegrityFailure));assert!(agy.candidate.is_none());
+        // Managed-appearing and external-looking aliases cannot evade the
+        // canonical boundary; no launch or handshake is performed by scan.
+        #[cfg(unix)]{
+            use std::os::unix::fs::symlink;
+            fs::remove_file(&local_program)?;symlink(&managed_program,&local_program)?;
+            let rows=discover_at(&managed,std::slice::from_ref(&local));let agy=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();
+            assert_eq!(agy.status,AgentStatus::Failed);assert!(agy.candidate.is_none());
+            let unrelated=local.join("Gemini");structural_fixture(&unrelated)?;fs::remove_file(&local_program)?;symlink(&unrelated,&local_program)?;
+            let rows=discover_at(&managed,std::slice::from_ref(&local));assert!(rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap().candidate.is_none());
+        }
+        Ok(())
+    }
+    #[test]
+    fn bad_managed_pointer_does_not_relabel_managed_node_or_package_entrypoint()->Result<()>{
+        let td=tempfile::tempdir()?;let base=td.path().canonicalize()?;let managed=base.join("managed");let owned=managed.join("bin");let local=base.join("local");
+        fs::create_dir_all(&owned)?;fs::create_dir(&local)?;broken_managed_pointer(&managed,AgentKind::Codex)?;
+        let managed_node=owned.join(executable_name("node"));let local_node=local.join(executable_name("node"));structural_fixture(&managed_node)?;structural_fixture(&local_node)?;
+        let package=local.join("node_modules/@agentclientprotocol/codex-acp");fs::create_dir_all(&package)?;
+        fs::write(package.join("package.json"),br#"{"name":"@agentclientprotocol/codex-acp","bin":{"codex-acp":"entry.js"}}"#)?;
+        let entry=package.join("entry.js");fs::write(&entry,b"// metadata fixture only")?;
+        let rows=discover_at(&managed,&[owned.clone(),local.clone()]);let codex=rows.iter().find(|r|r.entry.kind==AgentKind::Codex).unwrap();
+        assert_eq!(codex.managed_issue,Some(ManagedInstallIssue::IntegrityFailure));assert_eq!(codex.status,AgentStatus::Found);
+        let candidate=codex.candidate.as_ref().unwrap();assert_eq!(candidate.program,local_node.canonicalize()?);
+        assert_eq!(candidate.prefix,[entry.canonicalize()?.to_str().unwrap()]);assert!(candidate.managed_pin.is_none());
+        fs::remove_file(&local_node)?;
+        let rows=discover_at(&managed,&[owned.clone(),local.clone()]);let codex=rows.iter().find(|r|r.entry.kind==AgentKind::Codex).unwrap();assert_eq!(codex.status,AgentStatus::Failed);assert!(codex.candidate.is_none());
+        #[cfg(unix)]{
+            use std::os::unix::fs::symlink;
+            symlink(&managed_node,&local_node)?;
+            let rows=discover_at(&managed,std::slice::from_ref(&local));assert!(rows.iter().find(|r|r.entry.kind==AgentKind::Codex).unwrap().candidate.is_none());
+            fs::remove_file(&local_node)?;structural_fixture(&local_node)?;
+            // External npm prefix with its actual package directory inside
+            // the damaged managed root cannot reclassify that script.
+            let managed_package=managed.join("package");fs::rename(&package,&managed_package)?;symlink(&managed_package,&package)?;
+            let rows=discover_at(&managed,std::slice::from_ref(&local));assert!(rows.iter().find(|r|r.entry.kind==AgentKind::Codex).unwrap().candidate.is_none());
+        }
+        Ok(())
+    }
+    #[cfg(all(any(target_os="linux",target_os="macos",windows),any(target_arch="x86_64",target_arch="aarch64")))]
+    #[test]
+    fn valid_managed_receipt_wins_then_corrupt_slot_exposes_separately_reviewable_local_candidate()->Result<()>{
+        let td=tempfile::tempdir()?;let base=td.path().canonicalize()?;let root=base.join("managed");let slot=root.join("opencode/versions/fixture-1");let local=base.join("local");
+        fs::create_dir_all(&slot)?;fs::create_dir(&local)?;let name=executable_name("opencode");
+        let program=slot.join(&name);let external=local.join(&name);structural_fixture(&program)?;structural_fixture(&external)?;
+        let dependency=slot.join("dependency.bin");fs::write(&dependency,b"exact managed fixture")?;
+        let receipt=serde_json::json!({"schema":2,"kind":"opencode","version":"fixture-1","pin_sha256":"a".repeat(64),"program":name.clone(),"entry":null,"args":["acp"],"files":{
+            (name.clone()):format!("{:x}",Sha256::digest(fs::read(&program)?)),"dependency.bin":format!("{:x}",Sha256::digest(fs::read(&dependency)?))}});
+        fs::write(slot.join("receipt.json"),serde_json::to_vec(&receipt)?)?;fs::write(root.join("opencode/active.json"),br#"{"schema":1,"version":"fixture-1"}"#)?;
+        let rows=discover_at(&root,std::slice::from_ref(&local));let opencode=rows.iter().find(|r|r.entry.kind==AgentKind::OpenCode).unwrap();
+        assert_eq!(opencode.status,AgentStatus::Found);assert!(opencode.managed_issue.is_none());let managed=opencode.candidate.as_ref().unwrap().clone();
+        assert!(managed.managed_pin.is_some());assert_eq!(managed.program,program.canonicalize()?);
+        fs::write(&dependency,b"changed managed fixture")?;
+        let rows=discover_at(&root,std::slice::from_ref(&local));let opencode=rows.iter().find(|r|r.entry.kind==AgentKind::OpenCode).unwrap();
+        assert_eq!(opencode.status,AgentStatus::Found);assert_eq!(opencode.managed_issue,Some(ManagedInstallIssue::IntegrityFailure));
+        let candidate=opencode.candidate.as_ref().unwrap();assert!(candidate.managed_pin.is_none());assert_eq!(candidate.program,external.canonicalize()?);
+        // Old managed profile review still fails; detection never changes or
+        // recommends launching the old program under the local identity.
+        assert!(managed.review().is_err());Ok(())
+    }
+    #[cfg(all(windows,any(target_arch="x86_64",target_arch="aarch64")))]
+    #[test]
+    fn windows_versioned_gemini_external_acp_found_after_corrupt_managed_pointer()->Result<()>{
+        let td=tempfile::tempdir()?;let base=td.path().canonicalize()?;let managed=base.join("managed");broken_managed_pointer(&managed,AgentKind::Antigravity)?;
+        let windows_local=base.join("Local AppData/Google/Gemini");let version=windows_local.join("app-1.29.3/resources/bin");
+        fs::create_dir_all(&version)?;let leaf=antigravity_standalone_leaf(env::consts::OS,env::consts::ARCH).context("Unsupported Windows test arch")?;
+        let actual=version.join(leaf);structural_fixture(&actual)?;let newer=windows_local.join("app-2.0.0");fs::create_dir_all(&newer)?;structural_fixture(&newer.join("Gemini.exe"))?;
+        let rows=discover_at_with_desktop(&managed,&[],Some(&windows_local));let agy=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();
+        assert_eq!(agy.status,AgentStatus::Found);assert_eq!(agy.managed_issue,Some(ManagedInstallIssue::IntegrityFailure));
+        let candidate=agy.candidate.as_ref().unwrap();assert_eq!(candidate.program,actual.canonicalize()?);assert_eq!(candidate.args,["acp"]);assert!(candidate.managed_pin.is_none());assert!(candidate.profile()?.is_agy());
+        // Other-architecture alias remains ineligible on the actual target.
+        fs::remove_file(&actual)?;let wrong=if leaf=="cli_windows_x64.exe"{"cli_windows_arm64.exe"}else{"cli_windows_x64.exe"};structural_fixture(&version.join(wrong))?;
+        let rows=discover_at_with_desktop(&managed,&[],Some(&windows_local));let agy=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();assert_eq!(agy.status,AgentStatus::Failed);assert!(agy.candidate.is_none());Ok(())
     }
     #[test]
     fn gemini_desktop_numeric_version_and_nested_exact_cli()->Result<()>{
