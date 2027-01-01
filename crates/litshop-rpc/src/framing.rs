@@ -71,6 +71,15 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Option<Frame>> {
     if frame.direction.is_none() {
         bail!("Unspecified RPC direction");
     }
+    // New owner-authoring request/reverse decision identities are closed and
+    // canonical. Reject duplicate/unknown fields and noncanonical encoding
+    // BEFORE a decoded identity can enter the cancellable mailbox. Legacy
+    // frames retain their existing generated protobuf merge compatibility.
+    use crate::{frame::Direction,application_request::Method,host_response::Result as HostReply};
+    let strict=matches!(&frame.direction,Some(Direction::ApplicationRequest(req)) if matches!(&req.method,
+        Some(Method::NativeOwnerRulesOpenEdit(_)|Method::NativeOwnerRulesCommitEdit(_)|Method::CancelNativeReview(_))))
+        ||matches!(&frame.direction,Some(Direction::HostResponse(res)) if matches!(&res.result,Some(HostReply::NativeOwnerRulesDecision(_))));
+    ensure!(!strict||frame.encode_to_vec()==payload,"Noncanonical native Rules review frame");
     Ok(Some(frame))
 }
 pub fn write_frame(writer: &mut impl Write, frame: &Frame) -> Result<()> {

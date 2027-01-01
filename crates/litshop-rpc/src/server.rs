@@ -234,6 +234,7 @@ impl ReadScope {
             native_resident_original_selection:self.native_research_owner.as_ref().is_some_and(|r|r.resident_original_enabled()),
             native_task_replacement:self.native_research_owner.as_ref().is_some_and(|r|r.replacement_enabled()),
             native_owner_rules_read:self.agent_settings.as_ref().is_some_and(|r|r.rules_read_enabled())||self.native_research_owner.as_ref().is_some_and(|r|r.rules_read_enabled()),
+            native_owner_rules_write:false,native_review_cancellation:false,
             desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
@@ -308,6 +309,7 @@ impl ReadScope {
                     _=>Err(crate::owner_rules_read::invalid()),
                 }
             },
+            Method::NativeOwnerRulesOpenEdit(_)|Method::NativeOwnerRulesCommitEdit(_)|Method::CancelNativeReview(_)=>Err(crate::owner_rules_read::unavailable()),
             Method::NativeResidentControl(_)=>Err(RpcError::new(-32164,"Exact native resident owner review unavailable")),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;

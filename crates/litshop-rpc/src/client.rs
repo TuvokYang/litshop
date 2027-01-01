@@ -420,6 +420,9 @@ impl Client {
         ensure!(caps.native_resident_verification==(native_research.is_some()&&declared.native_research_review&&declared.native_resident_review),"Unexpected native resident verification scope");
         ensure!(caps.native_task_replacement==(native_research.is_some()&&declared.native_research_review&&declared.native_task_replacement_review),"Unexpected native task replacement scope");
         ensure!(caps.native_owner_rules_read==(declared.native_owner_rules_read&&((settings.is_some()&&declared.agent_settings_owner)||(native_research.is_some()&&declared.native_research_review))),"Unexpected native owner Rules scope");
+        // This existing client uses direct serial stdio only; do not claim
+        // cancellation or authoring until its own exact native pump exists.
+        ensure!(!caps.native_owner_rules_write&&!caps.native_review_cancellation,"Unexpected native Rules authoring capability");
         ensure!(caps.native_resident_original_selection==(native_research.is_some()&&declared.native_research_review&&declared.native_resident_review&&declared.native_resident_original_editor),"Unexpected native original source scope");
         ensure!(caps.native_research_owner==native_research.is_some()&&(if caps.native_research_owner{crate::native_independent_agent::uuid(&caps.native_research_session)}else{caps.native_research_session.is_empty()}),"Unexpected native Research owner scope");
         ensure!(!caps.independent_agent_runtime&&caps.independent_agent_session.is_empty()

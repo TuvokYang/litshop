@@ -84,7 +84,9 @@ message Capabilities {
   bool native_resident_verification = 162; // exact private Research owner + separate host review
   bool native_resident_original_selection = 164; // private native owner only, checked display copies
   bool native_task_replacement = 166; // reviewed native owner only; no launch or provider grant
-  bool native_owner_rules_read = 167; // exact local owner only; no authoring authority
+  bool native_owner_rules_read = 167; // exact local owner read only
+  bool native_owner_rules_write = 169; // explicit private native owner + cancellable transport
+  bool native_review_cancellation = 170; // one exact registered native Rules review only
   // Exact bounded metadata enrichment for native virtual literature rows.
   uint32 desktop_cell_max_batch = 130; // 0 means unavailable
 }
@@ -109,6 +111,8 @@ message HostCapabilities {
   bool native_resident_original_editor = 164; // actual native editor HostBridge
   bool native_task_replacement_review = 166; // trusted native owner review dialog
   bool native_owner_rules_read = 167; // trusted native owner read presentation
+  bool native_owner_rules_review = 169; // actual dedicated native owner consent
+  bool native_review_cancellation = 170; // actual cancel-aware native peer
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -259,6 +263,9 @@ message ApplicationRequest {
     NativeResidentOriginalOpenRequest native_resident_original_open = 165;
     NativeTaskReplacementRequest native_task_replacement = 166;
     NativeOwnerRulesRead native_owner_rules_read = 167;
+    NativeOwnerRulesOpenEdit native_owner_rules_open_edit = 168;
+    NativeOwnerRulesCommitEdit native_owner_rules_commit_edit = 169;
+    CancelNativeReview cancel_native_review = 170;
     ReadDesktopCells read_desktop_cells = 130;
   }
 }
@@ -314,6 +321,9 @@ message ApplicationResponse {
     NativeResidentOriginalDisplay native_resident_original_display = 165;
     NativeTaskReplacementResult native_task_replacement_result = 166;
     NativeOwnerRulesView native_owner_rules_view = 167;
+    NativeOwnerRulesEditView native_owner_rules_edit_view = 168;
+    NativeOwnerRulesCommitResult native_owner_rules_commit_result = 169;
+    NativeReviewCancelResult native_review_cancel_result = 170;
     DesktopCells desktop_cells = 130;
   }
 }
@@ -848,6 +858,7 @@ message HostRequest {
     ReviewNativeGraphAction review_native_graph_action = 160;
     ReviewNativeResidentAction review_native_resident_action = 162;
     ReviewNativeTaskReplacement review_native_task_replacement = 166;
+    ReviewNativeOwnerRules review_native_owner_rules = 169;
   }
 }
 message HostResponse {
@@ -867,6 +878,7 @@ message HostResponse {
     NativeGraphActionDecision native_graph_action_decision = 160;
     NativeResidentActionDecision native_resident_action_decision = 162;
     NativeTaskReplacementDecision native_task_replacement_decision = 166;
+    NativeOwnerRulesDecision native_owner_rules_decision = 169;
   }
 }
 message ApplicationEvent {
@@ -2819,4 +2831,82 @@ message NativeOwnerRulesView {
   NativeOwnerRuleScope scope = 1;
   uint64 saved_revision = 2; // zero only for a verified absent scope
   repeated string rules = 3; // at most 8 * 1024 UTF-8 bytes
+}
+
+// Exact native owner Rules authoring. This is separate from tag167 read,
+// profile role edits, model/tool grants, and ordinary browser transports.
+// Ordered rule content witness = SHA256(canonical NativeOwnerRulesDigest).
+message NativeOwnerRulesDigest { repeated string rules = 1; }
+message NativeOwnerRulesOpenEdit {
+  NativeOwnerRuleScope scope = 1;
+  uint64 saved_revision = 2;
+  string old_rules_sha256 = 3;
+}
+message NativeOwnerRulesEditView {
+  NativeOwnerRuleScope scope = 1;
+  uint64 saved_revision = 2;
+  repeated string old_rules = 3;
+  string edit_view_id = 4;
+  string old_rules_sha256 = 5;
+}
+message NativeOwnerRulesCommitEdit {
+  NativeOwnerRuleScope scope = 1;
+  string edit_view_id = 2;
+  uint64 saved_revision = 3;
+  string old_rules_sha256 = 4;
+  repeated string next_rules = 5; // empty clears this exact layer only
+}
+enum NativeReviewOperationKind {
+  NATIVE_REVIEW_OPERATION_KIND_UNSPECIFIED = 0;
+  NATIVE_REVIEW_OPERATION_KIND_OWNER_RULES_EDIT = 1;
+}
+message NativeReviewCancellationKey {
+  string owner_session = 1;
+  NativeReviewOperationKind operation_kind = 2;
+  uint64 application_request_id = 3;
+  uint64 reverse_request_id = 4;
+  string review_id = 5;
+  string request_sha256 = 6;
+  string review_sha256 = 7;
+  string edit_view_id = 8;
+}
+message ReviewNativeOwnerRules {
+  NativeOwnerRulesCommitEdit request = 1;
+  NativeOwnerRulesEditView view = 2;
+  string review_id = 3;
+  string request_sha256 = 4; // generated canonical request digest
+  string review_sha256 = 5; // canonical review with this field cleared
+  uint64 application_request_id = 6;
+  uint64 reverse_request_id = 7;
+}
+message NativeOwnerRulesDecision {
+  NativeReviewCancellationKey key = 1;
+  bool approved = 2;
+}
+enum NativeOwnerRulesCommitOutcome {
+  NATIVE_OWNER_RULES_COMMIT_OUTCOME_UNSPECIFIED = 0;
+  NATIVE_OWNER_RULES_COMMIT_OUTCOME_COMMITTED = 1;
+  NATIVE_OWNER_RULES_COMMIT_OUTCOME_UNCHANGED = 2;
+  NATIVE_OWNER_RULES_COMMIT_OUTCOME_BEFORE_COMMIT = 3;
+  NATIVE_OWNER_RULES_COMMIT_OUTCOME_COMMIT_UNCONFIRMED = 4;
+  NATIVE_OWNER_RULES_COMMIT_OUTCOME_COMMITTED_BINDING_UNCONFIRMED = 5;
+}
+message NativeOwnerRulesCommitResult {
+  NativeOwnerRuleScope scope = 1;
+  NativeReviewCancellationKey key = 2;
+  NativeOwnerRulesCommitOutcome outcome = 3;
+  optional uint64 revision = 4; // only observed commit/unchanged, not guessed
+  optional bool cancelled = 5; // before commit only
+  optional bool catalog_initialization_attempted = 6; // before/unknown commit only
+}
+message CancelNativeReview { NativeReviewCancellationKey key = 1; }
+enum NativeReviewCancelDisposition {
+  NATIVE_REVIEW_CANCEL_DISPOSITION_UNSPECIFIED = 0;
+  NATIVE_REVIEW_CANCEL_DISPOSITION_ACCEPTED_BEFORE_COMMIT = 1;
+  NATIVE_REVIEW_CANCEL_DISPOSITION_TOO_LATE = 2;
+  NATIVE_REVIEW_CANCEL_DISPOSITION_NOT_AVAILABLE = 3;
+}
+message NativeReviewCancelResult {
+  NativeReviewCancellationKey key = 1;
+  NativeReviewCancelDisposition disposition = 2;
 }
