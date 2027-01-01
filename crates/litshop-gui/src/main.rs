@@ -37,6 +37,7 @@ mod profiles_ui;
 mod html_attachment;
 mod publication_ui;
 mod reader_assistant_selection;
+mod native_reader_translation_bridge;
 mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
