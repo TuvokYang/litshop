@@ -163,6 +163,9 @@ impl Workbench {
             });});
         });
         let fit_pending=viewer.fit_pending;
+        // Every successfully installed viewer is a new reader generation,
+        // including reopening exactly the same attachment/version.
+        self.reader_assistant.clear();
         self.reader = Some(viewer);
         if !fit_pending{self.request_page(page,cx)?;}
         self.finish_reader_open();
@@ -1238,7 +1241,7 @@ impl Workbench {
                     if let Err(e)=this.review_save_annotated(window,cx){this.report(Err(e),"");}cx.notify();
                 })))
                 .child(ds::action("reader-tools-toggle","more",crate::i18n::action("reader-tools-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.tools_expanded=!r.tools_expanded;}cx.notify();})))
-                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}this.reader_assistant.history_visible=false;this.desktop.inspector=crate::desktop_ui::Inspector::Info;cx.notify();}))))
+                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}this.reader_assistant.hide_history();this.desktop.inspector=crate::desktop_ui::Inspector::Info;cx.notify();}))))
             .children((r.search_open || r.tools_expanded || r.search_loading).then(|| {
                 div()
                     .flex()
