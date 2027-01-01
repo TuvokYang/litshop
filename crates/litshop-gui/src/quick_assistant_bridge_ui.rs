@@ -275,8 +275,14 @@ impl Worker{
     }
     fn prepare_material(&mut self,question:String,close:&AtomicBool)->QuickAckOutcome{
         if close.load(Ordering::Acquire)||!self.current.can_material||self.material_review.is_some(){return QuickAckOutcome::Rejected;}
+        let Some(draft)=self.materials.as_ref()else{return QuickAckOutcome::Rejected;};
+        if draft.is_empty(){return QuickAckOutcome::Rejected;}
+        // A correctable question/budget rejection must not consume the
+        // selected draft. Full actual source/actor checks still consume it.
+        if draft.validate_question(&question,&self.guard).is_err(){
+            self.notice=Some(QuickHostNotice::MaterialQuestionRejected);return QuickAckOutcome::Rejected;
+        }
         let Some(draft)=self.materials.take()else{return QuickAckOutcome::Rejected;};
-        if draft.is_empty(){self.materials=Some(draft);return QuickAckOutcome::Rejected;}
         let Some(conversation)=self.conversation.as_ref()else{return QuickAckOutcome::Rejected;};
         match conversation.prepare_material_review(draft,&question){
             Ok(review)=>{self.material_review=Some(PreparedMaterial{id:Uuid::new_v4(),review,question});self.notice=None;QuickAckOutcome::Accepted},
@@ -575,7 +581,11 @@ mod tests{
         assert_eq!(two.materials.len(),2);
         assert!(!root.join("material-prompted").exists());
         let bypass=action(&mut port,&two,"ordinary send cannot omit reviewed selection",QuickAssistantAction::Send("Explain selected evidence".into()),QuickAckOutcome::Rejected)?;
-        let review=action(&mut port,&bypass,"prepare material review",QuickAssistantAction::PrepareMaterial("Explain selected evidence".into()),QuickAckOutcome::Accepted)?;
+        let rejected=action(&mut port,&bypass,"recoverable oversized question",QuickAssistantAction::PrepareMaterial("q".repeat(litshop_research::quick_assistant_materials::MAX_MATERIAL_QUESTION_BYTES+1)),QuickAckOutcome::Rejected)?;
+        assert_eq!(rejected.materials,two.materials);
+        assert!(rejected.material_review.is_none()&&rejected.can_material&&!root.join("material-prompted").exists());
+        assert_eq!(rejected.notice,Some(QuickHostNotice::MaterialQuestionRejected));
+        let review=action(&mut port,&rejected,"prepare material review",QuickAssistantAction::PrepareMaterial("Explain selected evidence".into()),QuickAckOutcome::Accepted)?;
         let old=review.material_review.as_ref().context("Missing material review")?.id;
         assert!(!review.can_send&&!review.can_material&&!root.join("material-prompted").exists());
         let cancelled=action(&mut port,&review,"cancel review",QuickAssistantAction::DenyMaterial(old),QuickAckOutcome::Accepted)?;

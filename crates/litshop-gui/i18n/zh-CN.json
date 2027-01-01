@@ -10,6 +10,7 @@
   "quick-assistant.material-review-limit": {"compact":"只发送以下问题及选定书目/摘录，不上传全文、不授予文件或执行权限。","full":"只发送以下问题及选定书目/摘录，不上传全文、不授予文件或执行权限。"},
   "quick-assistant.material-cancel": {"compact":"取消","full":"取消"},
   "quick-assistant.material-approve": {"compact":"确认发送","full":"确认发送"},
+  "quick-assistant.material-question-rejected": {"compact":"问题或所选资料不符合发送限制，请修改问题后重试。","full":"问题或所选资料不符合发送限制，请修改问题后重试。"},
   "quick-assistant.material-changed": {"compact":"资料或当前会话已变化，未确认发送。请检查并重新选择。","full":"资料或当前会话已变化，未确认发送。请检查并重新选择。"},
   "reader.inspector.info": {"compact":"信息","full":"信息"},
   "reader.inspector.abstract": {"compact":"原摘要","full":"原摘要"},

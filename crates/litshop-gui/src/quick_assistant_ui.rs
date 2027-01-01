@@ -141,7 +141,7 @@ pub(super) enum QuickAckOutcome{Accepted,Rejected,Unconfirmed}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct QuickAck{pub request:Uuid,pub outcome:QuickAckOutcome}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub(super) enum QuickHostNotice{ChooseProfile,NoProfiles,ProfileChanged,ReviewFailed,Opening,AuthenticationNeeded,Failed,ArchiveUncertain,CleanupPending,Stopped,Withheld,Pausing,LaunchNotAdmitted,MaterialReviewChanged}
+pub(super) enum QuickHostNotice{ChooseProfile,NoProfiles,ProfileChanged,ReviewFailed,Opening,AuthenticationNeeded,Failed,ArchiveUncertain,CleanupPending,Stopped,Withheld,Pausing,LaunchNotAdmitted,MaterialReviewChanged,MaterialQuestionRejected}
 impl QuickHostNotice{
     fn key(self)->&'static str{match self{
         Self::ChooseProfile=>"quick-assistant.choose-profile",Self::NoProfiles=>"quick-assistant.no-profiles",
@@ -150,6 +150,7 @@ impl QuickHostNotice{
         Self::ArchiveUncertain=>"quick-assistant.archive-uncertain",Self::CleanupPending=>"quick-assistant.cleanup-pending",
         Self::Stopped=>"quick-assistant.stopped",Self::Withheld=>"quick-assistant.withheld",Self::Pausing=>"quick-assistant.pausing",
         Self::LaunchNotAdmitted=>"quick-assistant.launch-not-admitted",Self::MaterialReviewChanged=>"quick-assistant.material-changed",
+        Self::MaterialQuestionRejected=>"quick-assistant.material-question-rejected",
     }}
 }
 /// All IDs are host-local binding witnesses; no model/provider or user

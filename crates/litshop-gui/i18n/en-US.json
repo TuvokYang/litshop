@@ -10,6 +10,7 @@
   "quick-assistant.material-review-limit": {"compact":"Only the question and selected bibliography/excerpts below are sent. No full-file upload or file/execution permission.","full":"Only the question and selected bibliography/excerpts below are sent. No full-file upload or file/execution permission."},
   "quick-assistant.material-cancel": {"compact":"Cancel","full":"Cancel"},
   "quick-assistant.material-approve": {"compact":"Send reviewed material","full":"Send reviewed material"},
+  "quick-assistant.material-question-rejected": {"compact":"The question or selected material exceeds the allowed sending limits. Edit the question and try again.","full":"The question or selected material exceeds the allowed sending limits. Edit the question and try again."},
   "quick-assistant.material-changed": {"compact":"The material or current session changed. No send was confirmed. Review and select again.","full":"The material or current session changed. No send was confirmed. Review and select again."},
   "reader.inspector.info": {"compact":"Info","full":"Info"},
   "reader.inspector.abstract": {"compact":"Abstract","full":"Abstract"},

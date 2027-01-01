@@ -281,6 +281,13 @@ impl QuickMaterialDraft{
         }
         self.library.check()
     }
+    /// Cheap borrowed input preflight. This is not a source freshness check,
+    /// actor review, or send grant. A corrected question still goes through
+    /// the complete move-only prepare/consume/release checks below.
+    pub fn validate_question(&self,question:&str,guard:&ResultGuard)->Result<()>{
+        ensure!(!self.items.is_empty()&&!question.trim().is_empty(),"Explicit new question and selected materials are required");
+        build_prompt(self,question,guard).map(|_|())
+    }
     pub fn prepare(self,state:&QuickAssistantState,status:&SessionStatus,question:&str,guard:&ResultGuard)->Result<QuickMaterialReview>{
         let binding=ActorBinding::from_actual(state,status)?;
         self.prepare_bound(binding,question,guard)
@@ -428,6 +435,12 @@ mod tests{
         assert!(draft.add_managed_excerpt(&unit,m.revision,&a.id,a.version,&a.sha256,start..end,"invented",&guard).is_err());
         draft.add_managed_excerpt(&unit,m.revision,&a.id,a.version,&a.sha256,start..end,quote,&guard)?;
         draft.add_local_excerpt(local_source,TextEncoding::Utf8,local_start..local_start+local_quote.len(),local_quote,&guard)?;
+        let original=draft.previews().cloned().collect::<Vec<_>>();
+        for invalid in ["   ".to_owned(),"q".repeat(MAX_MATERIAL_QUESTION_BYTES+1)]{
+            assert!(draft.validate_question(&invalid,&guard).is_err());
+            assert_eq!(draft.previews().cloned().collect::<Vec<_>>(),original);
+        }
+        draft.validate_question("Compare the selected claims",&guard)?;
         let review=draft.prepare_bound(binding(),"Compare the selected claims",&guard)?;
         assert_eq!(review.previews().count(),3);
         for value in [review.wire(),review.visible()]{
