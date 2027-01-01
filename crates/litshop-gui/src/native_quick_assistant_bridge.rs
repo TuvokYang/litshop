@@ -28,7 +28,7 @@ struct Intent{
 #[derive(Deserialize)]
 #[serde(tag="kind",rename_all="kebab-case",deny_unknown_fields)]
 enum Command{
-    New,SelectProfile{alias:String},Send{text:String},Pause,
+    New{},SelectProfile{alias:String},Send{text:String},Pause{},
     RemoveMaterial{index:usize},PrepareMaterial{question:String},
 }
 fn exact_uuid(raw:&str)->Result<Uuid>{
@@ -167,11 +167,11 @@ impl NativeQuickAssistantBridge{
         let s=self.poll(root,owner)?;
         ensure!(intent.revision==s.revision.to_string()&&self.pending.is_none(),"Quick Assistant view changed");
         let action=match intent.command{
-            Command::New if s.can_new=>QuickAssistantAction::NewConversation,
+            Command::New{} if s.can_new=>QuickAssistantAction::NewConversation,
             Command::SelectProfile{alias}=>{let id=exact_uuid(&alias)?;
                 ensure!(s.profiles.iter().any(|p|p.id==id),"Quick Assistant choice changed");QuickAssistantAction::SelectProfile(id)},
             Command::Send{text} if s.can_send&&s.materials.is_empty()&&!text.trim().is_empty()&&text.len()<=MAX_TEXT_BYTES=>QuickAssistantAction::Send(text),
-            Command::Pause if s.can_pause=>QuickAssistantAction::Pause,
+            Command::Pause{} if s.can_pause=>QuickAssistantAction::Pause,
             Command::RemoveMaterial{index} if s.can_material&&index<s.materials.len()=>QuickAssistantAction::RemoveMaterial(index),
             Command::PrepareMaterial{question} if s.can_material&&!s.materials.is_empty()&&!question.trim().is_empty()&&question.len()<=MAX_MATERIAL_QUESTION_BYTES=>
                 QuickAssistantAction::PrepareMaterial(question),
@@ -233,7 +233,11 @@ mod tests{
     fn closed_page_protocol_cannot_approve_or_construct_material_authority(){
         let base=json!({"version":1,"scope":"a".repeat(64),"epoch":"1","panel":Uuid::new_v4().to_string(),"revision":"2","command":{"kind":"new"}});
         assert!(serde_json::from_value::<Intent>(base.clone()).is_ok());
+        let mut pause=base.clone();pause["command"]=json!({"kind":"pause"});
+        assert!(serde_json::from_value::<Intent>(pause).is_ok());
         for command in [
+            json!({"kind":"new","path":"/private/file.txt"}),
+            json!({"kind":"pause","approve":true}),
             json!({"kind":"approve-launch","id":Uuid::new_v4().to_string()}),
             json!({"kind":"approve-material","id":Uuid::new_v4().to_string()}),
             json!({"kind":"add-literature","unit":Uuid::new_v4().to_string()}),
@@ -244,6 +248,18 @@ mod tests{
         ]{
             let mut raw=base.clone();raw["command"]=command;
             assert!(serde_json::from_value::<Intent>(raw).is_err());
+        }
+        // Raw ingress must reject duplicate keys, not normalize with a
+        // serde_json::Value first. Empty commands are struct variants, not
+        // internally-tagged unit visitors that silently ignore fields.
+        let valid=serde_json::to_string(&base).unwrap();
+        for malformed in [
+            valid.replace("\"kind\":\"new\"","\"kind\":\"new\",\"kind\":\"new\""),
+            valid.replace("\"command\":{","\"command\":{\"kind\":\"pause\"},\"command\":{"),
+            valid.replace("\"version\":1","\"version\":1,\"version\":1"),
+        ]{
+            assert_ne!(malformed,valid);
+            assert!(serde_json::from_slice::<Intent>(malformed.as_bytes()).is_err());
         }
         assert!(exact_uuid(&Uuid::new_v4().to_string()).is_ok());
         assert!(exact_uuid("00000000-0000-0000-0000-000000000000").is_err());
