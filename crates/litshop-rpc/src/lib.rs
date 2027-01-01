@@ -5,6 +5,10 @@
 pub mod client;
 pub mod native_read;
 mod framing;
+#[cfg(test)]
+mod native_review_cancel_reducer;
+#[cfg(all(test,unix))]
+mod native_review_cancel_reducer_domain;
 mod agent_settings_owner;
 mod inbound_mcp_owner;
 mod synthetic_agent_runtime;
