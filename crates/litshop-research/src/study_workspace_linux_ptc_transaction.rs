@@ -230,6 +230,68 @@ fn publish_stage(root:&Path,library:&Path,r:&IntentRecord,current:&dyn Fn()->boo
     if result.is_ok(){PublicationBoundary::PublishedAndSynced}else if attempted{PublicationBoundary::PublicationUnknown}else{PublicationBoundary::NotPublished}
 }
 
+// Separate owner-only archive capture. Hold the existing physical metadata
+// parent and cooperative writer lock; never acquire generic outer authority.
+#[derive(PartialEq,Eq)]
+pub(crate) struct RawOuterPackage{
+    pub tool:String,pub entry:String,pub manifest:Vec<u8>,pub source:Vec<u8>,
+    package_id:(u64,u64),manifest_id:(u64,u64),entry_id:(u64,u64),
+}
+pub(crate) struct HeldOuterArchive{
+    parent:Parent,
+    stamp:String,
+    packages:Vec<RawOuterPackage>,
+}
+fn archive_member(package:&File,name:&str,limit:usize)->Result<(Vec<u8>,(u64,u64))>{
+    let mut f=file_at(package,name)?;let before=ordinary_file(&f)?;
+    ensure!(before.len()<=limit as u64,"Outer package exceeds portable limit");
+    let mut bytes=Vec::new();(&mut f).take(limit as u64+1).read_to_end(&mut bytes)?;
+    let after=ordinary_file(&f)?;let named=file_at(package,name)?;
+    ensure!(bytes.len() as u64==before.len()&&unchanged(&before,&after)&&unchanged(&after,&ordinary_file(&named)?),
+        "Outer package member changed");Ok((bytes,id(&before)))
+}
+fn archive_packages(parent:&Parent,current:&dyn Fn()->bool)->Result<Vec<RawOuterPackage>>{
+    ensure!(current(),"Outer tools archive review unavailable");parent.verify()?;
+    // Scope is intentionally only outer tools. Do not label an archive of an
+    // unreviewed broader extension namespace as complete.
+    ensure!(names(&parent.agents,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?==["tools"],"Outer extension namespace requires separate portable review");
+    let selected=names(&parent.tools,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
+    ensure!(!selected.is_empty()&&selected.iter().all(|tool|litshop_plugins::ptc_wire::is_name(tool)),
+        "Outer tools contain unresolved transactions or unsupported authored entries");
+    let mut packages=Vec::with_capacity(selected.len());
+    for tool in &selected{
+        ensure!(current(),"Outer tools archive review unavailable");
+        let package=dir_at(&parent.tools,tool)?;let package_id=id(&private_dir(&package)?);
+        let members=names(&package,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
+        ensure!(members.len()==2&&members.iter().any(|n|n=="manifest.json"),"Outer package has extra or missing members");
+        let entry=members.iter().find(|n|n.as_str()!="manifest.json").context("Outer package entry missing")?;
+        ensure!(matches!(entry.as_str(),"index.ts"|"main.py"),"Unsupported outer package entry");
+        let (manifest,manifest_id)=archive_member(&package,"manifest.json",16384)?;
+        let (source,entry_id)=archive_member(&package,entry,65536)?;
+        let named=dir_at(&parent.tools,tool)?;
+        ensure!(id(&private_dir(&named)?)==package_id&&names(&named,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?==members,
+            "Outer package membership changed");
+        packages.push(RawOuterPackage{tool:tool.clone(),entry:entry.clone(),manifest,source,package_id,manifest_id,entry_id});
+    }
+    parent.verify()?;
+    ensure!(names(&parent.agents,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?==["tools"]
+        &&names(&parent.tools,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?==selected&&current(),"Outer tools inventory changed");
+    Ok(packages)
+}
+impl HeldOuterArchive{
+    pub(crate) fn capture(root:&Path,library:&Path,current:&dyn Fn()->bool)->Result<Self>{
+        let parent=Parent::open(root,library)?;let stamp=parent.stamp()?;
+        let packages=archive_packages(&parent,current)?;
+        let result=Self{parent,stamp,packages};result.revalidate(current)?;Ok(result)
+    }
+    pub(crate) fn parent_stamp(&self)->&str{&self.stamp}
+    pub(crate) fn packages(&self)->&[RawOuterPackage]{&self.packages}
+    pub(crate) fn revalidate(&self,current:&dyn Fn()->bool)->Result<()>{
+        ensure!(self.parent.stamp()?==self.stamp&&archive_packages(&self.parent,current)?==self.packages&&current(),
+            "Reviewed outer tools source changed");Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
