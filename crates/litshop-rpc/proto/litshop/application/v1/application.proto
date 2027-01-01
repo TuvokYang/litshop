@@ -85,6 +85,8 @@ message Capabilities {
   bool native_resident_original_selection = 164; // private native owner only, checked display copies
   bool native_task_replacement = 166; // reviewed native owner only; no launch or provider grant
   bool native_owner_rules_read = 167; // exact local owner only; no authoring authority
+  bool quick_assistant_history_read = 170; // private reviewed archival scope only
+  string quick_assistant_history_session = 171; // host process only, never browser state
   // Exact bounded metadata enrichment for native virtual literature rows.
   uint32 desktop_cell_max_batch = 130; // 0 means unavailable
 }
@@ -109,6 +111,7 @@ message HostCapabilities {
   bool native_resident_original_editor = 164; // actual native editor HostBridge
   bool native_task_replacement_review = 166; // trusted native owner review dialog
   bool native_owner_rules_read = 167; // trusted native owner read presentation
+  bool quick_assistant_history_owner = 170; // trusted private read presentation
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -259,6 +262,9 @@ message ApplicationRequest {
     NativeResidentOriginalOpenRequest native_resident_original_open = 165;
     NativeTaskReplacementRequest native_task_replacement = 166;
     NativeOwnerRulesRead native_owner_rules_read = 167;
+    ListQuickAssistantArchives list_quick_assistant_archives = 170;
+    ReadQuickAssistantArchive read_quick_assistant_archive = 171;
+    ListQuickAssistantArtifacts list_quick_assistant_artifacts = 172;
     ReadDesktopCells read_desktop_cells = 130;
   }
 }
@@ -314,6 +320,9 @@ message ApplicationResponse {
     NativeResidentOriginalDisplay native_resident_original_display = 165;
     NativeTaskReplacementResult native_task_replacement_result = 166;
     NativeOwnerRulesView native_owner_rules_view = 167;
+    QuickAssistantArchivePage quick_assistant_archive_page = 170;
+    QuickAssistantArchiveHistory quick_assistant_archive_history = 171;
+    QuickAssistantArtifactIndex quick_assistant_artifact_index = 172;
     DesktopCells desktop_cells = 130;
   }
 }
@@ -1745,6 +1754,32 @@ message IndependentChatHistory {
   repeated IndependentChatText chunks = 2;
   IndependentChatCursor next = 3;
 }
+// Read-only finalized Quick Assistant history. The private stdio host owns
+// owner_session, reviewed catalog path, and presentation; no RPC request can
+// select a filesystem path, live actor, profile, or authority.
+enum QuickAssistantArchiveOutcome {
+  QUICK_ASSISTANT_ARCHIVE_OUTCOME_UNSPECIFIED = 0;
+  QUICK_ASSISTANT_ARCHIVE_OUTCOME_COMPLETED = 1;
+  QUICK_ASSISTANT_ARCHIVE_OUTCOME_CANCELLED = 2;
+  QUICK_ASSISTANT_ARCHIVE_OUTCOME_INTERRUPTED = 3;
+  QUICK_ASSISTANT_ARCHIVE_OUTCOME_FAILED = 4;
+  QUICK_ASSISTANT_ARCHIVE_OUTCOME_CLOSED = 5;
+}
+message QuickAssistantArchiveSummary {
+  string chat_id = 1;
+  uint64 revision = 2;
+  string title = 3;
+  uint32 message_count = 4;
+  QuickAssistantArchiveOutcome outcome = 5;
+}
+message ListQuickAssistantArchives { string owner_session = 1; optional uint64 before = 2; uint32 limit = 3; }
+message QuickAssistantArchivePage { repeated QuickAssistantArchiveSummary chats = 1; optional uint64 next_before = 2; }
+message ReadQuickAssistantArchive { string owner_session = 1; string chat_id = 2; uint64 expected_revision = 3; IndependentChatCursor cursor = 4; uint32 limit = 5; }
+message QuickAssistantArchiveHistory { QuickAssistantArchiveSummary summary = 1; repeated IndependentChatText chunks = 2; IndependentChatCursor next = 3; }
+message ListQuickAssistantArtifacts { string owner_session = 1; string chat_id = 2; uint64 expected_revision = 3; }
+// Sealed artifact metadata only. No payload, source locator or open action.
+message QuickAssistantArtifactSummary { string artifact_id = 1; string display_name = 2; uint64 byte_count = 3; }
+message QuickAssistantArtifactIndex { QuickAssistantArchiveSummary summary = 1; repeated QuickAssistantArtifactSummary artifacts = 2; }
 // Creation only in startup-reviewed standalone workspace base, never
 // accepts a file path, model choice, prompt, role or execution instruction.
 message CreateIndependentChat {
