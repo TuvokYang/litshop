@@ -70,3 +70,28 @@ test('real native read-host fence carries success header once; ordinary preview 
  remove();await host.library();assert.equal(fetched,2);assert.deepEqual(observed,[offerA]);
  assert.throws(()=>new BrowserReadHost(fetcher).bindNativeTaskReadFence(()=>()=>{}));
 });
+
+test('native review-only connect is a trusted exact no-text intent with review receipt, never an optimistic refresh or send',async()=>{
+ const {transport:t,emit,sent,trusted,edges}=harness();
+ emit('ready');const epoch=t.epoch();t.beginRead()(offerA);
+ emit('offered',{selection,offerId:offerA});const review=snapshot(1,false);Object.assign(review.projection,{canConnect:true,canStop:false,canClose:false});
+ emit('snapshot',{requestId:null,snapshot:review});assert.equal(await t.present(epoch,selection),false);
+ const intent={version:1,type:'nativeOwner.intent',revision:1,operation:'connect'};
+ assert.equal(await t.action(intent),undefined);assert.equal(await trusted(()=>t.action({...intent,text:'not allowed'})),undefined);
+ assert.equal(await trusted(()=>t.action(action)),undefined);
+ const actual=trusted(()=>t.action(intent));assert.deepEqual(sent,[{version:1,type:'workbench.task.intent',requestId:1,payload:intent}]);
+ emit('result',{requestId:1,receipt:{revision:1,outcome:'prompt_admitted'}});assert(t.pending());
+ emit('result',{requestId:1,receipt:{revision:1,outcome:'requested'}});assert(t.pending());
+ emit('result',{requestId:1,receipt:{revision:1,outcome:'review_opened'}});assert.deepEqual(await actual,{revision:1,outcome:'review_opened'});
+ await Promise.resolve();assert.equal(edges.filter(e=>e.edge==='refresh').length,0);assert.equal(t.running(),false);assert.equal(await trusted(()=>t.action(intent)),undefined);
+ emit('clear');emit('ready');assert.equal(sent.length,1);assert.notEqual(t.epoch(),epoch);t.dispose()
+});
+test('conceal during physical connect retires exact pending view and never retries',async()=>{
+ const {transport:t,emit,sent,trusted,edges}=harness();
+ emit('ready');const epoch=t.epoch();t.beginRead()(offerA);emit('offered',{selection,offerId:offerA});
+ const review=snapshot(3,false);Object.assign(review.projection,{canConnect:true,canStop:false,canClose:false});emit('snapshot',{requestId:null,snapshot:review});await t.present(epoch,selection);
+ const actual=trusted(()=>t.action({version:1,type:'nativeOwner.intent',revision:3,operation:'connect'}));
+ emit('clear');assert.equal(await actual,undefined);emit('ready');
+ emit('result',{requestId:1,receipt:{revision:3,outcome:'review_opened'}});await Promise.resolve();
+ assert.equal(sent.length,1);assert.equal(edges.filter(e=>e.edge==='refresh').length,0);assert.equal(t.running(),false);t.dispose()
+});

@@ -7,7 +7,7 @@ const independent={kind:'independent',chatId,catalogRevision:'9'};
 const snapshot=(selection=task,revision=12,kind='manual',rights={canSend:true,canStop:false,canClose:true})=>({version:1,type:'nativeOwner.snapshot',selection,projection:{revision,kind,canConnect:false,canReviewTask:false,canCancelTask:false,...rights}});
 const tick=()=>new Promise(r=>setImmediate(r));
 
-test('strict native task projection is selected and actual live-only; no raw profile, paths, launch or scheduled inbox',()=>{
+test('strict native task projection allows only actual live rights or review-only connection; no raw profile, paths, launch or scheduled inbox',()=>{
  assert.ok(decodeNativeTaskSnapshot(snapshot()));
  assert.ok(decodeNativeTaskSnapshot(snapshot(independent,13,'independent')));
  assert.ok(decodeNativeTaskSnapshot(snapshot(task,14,'running_task',{canSend:false,canStop:false,canClose:false})));
@@ -23,12 +23,34 @@ test('strict native task projection is selected and actual live-only; no raw pro
   snapshot({...task,viewRevision:9007199254740992}),
  ])assert.equal(decodeNativeTaskSnapshot(raw),undefined);
  assert.equal(decodeNativeTaskReceipt({revision:12,outcome:'requested',path:'/private'}),undefined);
- assert.equal(decodeNativeTaskReceipt({revision:12,outcome:'review_opened'}),undefined);
+ assert.deepEqual(decodeNativeTaskReceipt({revision:12,outcome:'review_opened'}),{revision:12,outcome:'review_opened'});
  assert.ok(validNativeTaskInput('实际输入 🚀','task'));
  assert.ok(!validNativeTaskInput('/newtask','task'));
  assert.ok(!validNativeTaskInput('x\u0000','task'));
  assert.ok(!validNativeTaskInput('汉'.repeat(11000),'independent'));
 });
+test('review-only connect is exact to actual manual/coordinator, exclusive, one-use and never admits a prompt',async()=>{
+ const connect={canConnect:true,canSend:false,canStop:false,canClose:false};
+ const main={kind:'coordinator',projectId,generation:'4',viewRevision:2,conversationId:taskId,mainRevision:'7'};
+ assert.ok(decodeNativeTaskSnapshot(snapshot(task,12,'manual',connect)));
+ assert.ok(decodeNativeTaskSnapshot(snapshot(main,12,'coordinator',connect)));
+ for(const [selection,kind] of [[independent,'independent'],[task,'pending_task'],[task,'running_task']])
+  assert.equal(decodeNativeTaskSnapshot(snapshot(selection,12,kind,connect)),undefined);
+ for(const right of ['canSend','canStop','canClose'])
+  assert.equal(decodeNativeTaskSnapshot(snapshot(task,12,'manual',{...connect,[right]:true})),undefined);
+ let resolveAction;const sent=[],selected=[];
+ const c=new NativeTaskController({select:async i=>{selected.push(i)},action:i=>(sent.push(i),new Promise(r=>resolveAction=r))},()=>{});
+ c.bind(task);assert(c.apply(snapshot(task,12,'manual',connect)));assert.equal(selected.length,0);
+ const ui=c.ui();assert.equal(ui.canConnect,true);assert.equal(ui.canSend,false);
+ ui.onDraft('retain owner draft');ui.onIntent('connect','unapproved text');assert.equal(sent.length,0);
+ ui.onIntent('connect');ui.onIntent('connect');assert.deepEqual(sent,[{version:1,type:'nativeOwner.intent',revision:12,operation:'connect'}]);
+ resolveAction({revision:12,outcome:'review_opened'});await tick();
+ assert.equal(c.ui().draft,'retain owner draft');assert.equal(c.ui().canConnect,false);assert.equal(c.ui().canSend,false);
+ assert(c.apply(snapshot(task,13,'manual',connect)));c.ui().onIntent('connect');resolveAction({revision:13,outcome:'prompt_admitted'});await tick();
+ assert.match(c.ui().statusHint,/未确认/);assert.equal(c.ui().canSend,false);assert.equal(sent.length,2);
+ c.invalidate();assert.equal(c.ui().canConnect,false);assert.equal(c.apply(snapshot(task,13,'manual',connect)),false);
+});
+
 test('read binding and owner snapshots never select or send; only explicit typed selection and exact once action',async()=>{
  const selected=[],sent=[];let resolveAction;
  const c=new NativeTaskController({select:async i=>(selected.push(i),snapshot()),action:i=>(sent.push(i),new Promise(r=>resolveAction=r))},()=>{});
@@ -93,7 +115,7 @@ test('actual shared ResearchView and IndependentChatView use original shells and
   const row={projectId,taskId,revision:8,taskTitle:'Native task',status:'completed',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'task',projectTitle:'Research',projectGeneration:'4',taskRevision:'7',taskCounts:{done:1,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false}};
   assert.equal(v.applyHostMessage({version:1,type:'research.snapshot',snapshot:row}),true);
   assert.equal(cls(root,'composer-shell').length,1);assert.equal(root.querySelector('textarea').readOnly,true);
-  assert.equal(v.attachNativeTaskPort({select:async i=>(selected.push(i),snapshot(retained)),action:async i=>(sent.push(i),{revision:i.revision,outcome:'prompt_admitted'})}),true);
+  assert.equal(v.attachNativeTaskPort({select:async i=>(selected.push(i),snapshot(retained)),action:async i=>(sent.push(i),{revision:i.revision,outcome:i.operation==='connect'?'review_opened':i.operation==='send'?'prompt_admitted':'requested'})}),true);
   assert.equal(selected.length,0);assert.equal(root.querySelector('textarea').readOnly,true);
   assert.equal(await v.selectNativeTask(),true);assert.equal(selected.length,1);assert.equal(root.querySelector('textarea').readOnly,false);
   const input=root.querySelector('textarea');input.value='Actual owner text';input.oninput();
@@ -104,18 +126,24 @@ test('actual shared ResearchView and IndependentChatView use original shells and
   assert.ok(v.applyNativeTaskSnapshot(snapshot(retained,13,'manual',{canSend:false,canStop:true,canClose:true})));
   assert.equal(button(root,'暂停').disabled,false);button(root,'暂停').click();await tick();
   assert.equal(sent[1].operation,'stop');assert.equal(generic.length,0);
+  assert.ok(v.applyNativeTaskSnapshot(snapshot(retained,14,'manual',{canConnect:true,canSend:false,canStop:false,canClose:false})));
+  const connectAgent=button(root,'Agent');assert.equal(connectAgent.disabled,false);connectAgent.click();
+  assert.equal(button(root,'连接 Agent').disabled,false);assert.equal(cls(root,'composer-shell').length,1);assert.equal(button(root,'发送').disabled,true);
+  button(root,'连接 Agent').click();await tick();
+  assert.deepEqual(sent[2],{version:1,type:'nativeOwner.intent',revision:14,operation:'connect'});assert.equal(button(root,'Agent').disabled,true);assert.equal(button(root,'发送').disabled,true);assert.equal(generic.length,0);
   v.detachNativeTaskPort();assert.equal(root.querySelector('textarea').readOnly,true);
 
   const mainRoot=document.createElement('main'),mainView=new ResearchView(mainRoot,{send:i=>generic.push(i)}),mainSent=[];
   const conversationId='10000000-0000-4000-8000-000000000004';
   const mainSelection={kind:'coordinator',projectId,generation:'4',viewRevision:11,conversationId,mainRevision:'10'};
   assert.ok(mainView.applyCoordinatorSnapshot({projectId,generation:'4',viewRevision:11,main:{conversationId,revision:'10',phase:'active',name:'Coordinator',todoCounts:{done:0,total:0},todos:[],delegations:[],hasMoreDelegations:false}}));
-  mainView.attachNativeTaskPort({select:async()=>snapshot(mainSelection,19,'coordinator'),action:async i=>(mainSent.push(i),{revision:i.revision,outcome:'prompt_admitted'})});
+  mainView.attachNativeTaskPort({select:async()=>snapshot(mainSelection,19,'coordinator'),action:async i=>(mainSent.push(i),{revision:i.revision,outcome:i.operation==='connect'?'review_opened':'prompt_admitted'})});
   assert.ok(await mainView.selectNativeTask());
   const mainInput=mainRoot.querySelector('textarea');mainInput.value='Coordinator question';mainInput.oninput();
   button(mainRoot,'发送').click();await tick();
   assert.deepEqual(mainSent,[{version:1,type:'nativeOwner.intent',revision:19,operation:'send',text:'Coordinator question'}]);
   assert.equal(cls(mainRoot,'composer-shell').length,1);assert.equal(generic.length,0);
+  assert(mainView.applyNativeTaskSnapshot(snapshot(mainSelection,20,'coordinator',{canConnect:true,canSend:false,canStop:false,canClose:false})));button(mainRoot,'Agent').click();button(mainRoot,'连接 Agent').click();await tick();assert.deepEqual(mainSent[1],{version:1,type:'nativeOwner.intent',revision:20,operation:'connect'});assert.equal(button(mainRoot,'发送').disabled,true);
 
   const independentRoot=document.createElement('main'),chat=new IndependentChatView(independentRoot,'zh-CN',{more(){},refresh(){}});
   const history={summary:{id:chatId,title:'Existing chat',revision:'9',messageCount:0,workspaceReady:true},messages:[],byteLength:0};

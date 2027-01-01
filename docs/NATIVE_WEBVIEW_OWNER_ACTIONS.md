@@ -112,3 +112,72 @@ existing populated fixture without changing the assertion. Logs:
 `native-host-actual-task-transport-preview-real-board.log`.
 These are integrated Linux/shared transport and real backend read checks,
 not Windows physical WebView, ACP writer, or commercial-provider proof.
+
+### Native issued-page navigation
+
+Native library/research index pages use the actual true-only pagination
+capabilities and opaque per-kind tokens from retained RPC/physical read
+routes. The ordinary HTTP preview has no such capability and its original
+truncated-list behavior is unchanged. The existing library list load-more
+and research list-end next-page control replace their bounded issued rows
+instead of appending stale selectable rows. A page token is consumed once
+before fetch, is not persisted, cannot cross library/research scopes, and
+a stale/failed request is not retried. The existing navigation opens the
+first page again. Leaving an index page withdraws old data and action
+projection; it does not stop the actual agent.
+
+Native board polling rereads the current issued project's actual head via
+the existing select-project read, not a new root-index GET on each poll.
+On real physical retirement/ready, the previous in-memory page ordinal
+may be reissued from a fresh root using only fresh opaque sequential
+tokens (at most 128 automatic steps). Reselect only the same exact
+previous row identity, revision/generation and title/name where present;
+if the catalog has changed, no substitute is inferred. The user's
+explicit page navigation is not subject to that automatic recovery bound.
+Read-only actor refresh still has no trusted native navigation permit.
+Independent history and sealed-result routes keep their separate scopes.
+
+Actual controlled Node tests against exact edited BrowserReadHost source,
+pinned esbuild in memory, **4/4 passed**: capability gating and original
+browser behavior, cross-kind/one-use exact token, stale/malformed/superseded
+responses and fresh bounded ordinal restoration. Exact edited browser and
+host sources checked read-only by pinned TypeScript no-emit against the
+actual integrated checkout `052923b6`: **0 diagnostics**. Physical
+pagination, combined settings/task source and full canonical UI acceptance
+are still separate integration gates. No real user library altered.
+
+Integrated pagination/settings union local `b3ecfb47` (tree prefix
+`f4e89d50`) ran the complete shared WebView suite: **179 passed,
+0 failed, 1 skipped (180 total)** in 7.68 s, including the four new
+pagination tests. Log `native-host-pagination-settings-union-webview.log`.
+This is not a physical Windows application acceptance.
+
+### Native connection review, not launch
+
+The canonical ResearchView's existing Agent menu now offers its existing
+“连接 Agent” action only on an actual Coordinator/manual
+`canConnect:true` snapshot, mutually exclusive with send, stop and close.
+The private typed action is `connect` with exact current positive native
+action revision and no text or provider/profile information. The host
+opens the existing owner review, not a provider session. The independent
+and scheduled task projections cannot advertise this right. No new
+composer, prompt, permission selector, launch, approve, cancellation or
+automatic reconnect is introduced.
+
+Only the exact `review_opened` or `unknown` receipt is valid for the
+review request, and opening a review is never reported as an admitted
+prompt or running actor. A physical conceal may forfeit the reply. The
+renderer consumes the exact action revision, retains any draft, and
+does not poll on a connect receipt/timeout or infer a new actor. A genuine
+native clear/ready after return can reissue the read-only exact actor
+projection; no automatic selection, retry or provider start follows.
+
+Exact source in-memory pinned esbuild/Node acceptance: **5/5** controller
+and original canonical ResearchView/IndependentChatView shell tests
+(including the existing Agent menu on both manual and Coordinator with
+no second composer), **6/6** physical-message-shaped transport tests
+(including trusted text-free connect, wrong outcome, no optimistic poll,
+and conceal/late reply). Exact changed sources checked with pinned
+TypeScript no-emit against actual integrated dependencies: **0
+diagnostics**. These are controlled renderer tests; native real modal
+and physical Windows acceptance still require the integrated owner host.

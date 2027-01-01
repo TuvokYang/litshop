@@ -8,16 +8,16 @@ export type NativeTaskSelection=
  | {kind:'task';projectId:string;generation:string;viewRevision:number;taskId:string;taskRevision:string}
  | {kind:'coordinator';projectId:string;generation:string;viewRevision:number;conversationId:string;mainRevision:string}
  | {kind:'independent';chatId:string;catalogRevision:string};
-export type NativeTaskOperation='send'|'stop'|'close';
-export type NativeTaskActionIntent={version:1;type:'nativeOwner.intent';revision:number;operation:'send';text:string}|{version:1;type:'nativeOwner.intent';revision:number;operation:'stop'|'close'};
+export type NativeTaskOperation='connect'|'send'|'stop'|'close';
+export type NativeTaskActionIntent={version:1;type:'nativeOwner.intent';revision:number;operation:'send';text:string}|{version:1;type:'nativeOwner.intent';revision:number;operation:'connect'|'stop'|'close'};
 export interface NativeTaskSelectIntent {version:1;type:'nativeOwner.select';selection:NativeTaskSelection}
 export type NativeTaskKind='coordinator'|'manual'|'pending_task'|'running_task'|'independent';
 export interface NativeTaskProjection{
  revision:number;kind:NativeTaskKind;
- canConnect:false;canSend:boolean;canStop:boolean;canClose:boolean;canReviewTask:false;canCancelTask:false;
+ canConnect:boolean;canSend:boolean;canStop:boolean;canClose:boolean;canReviewTask:false;canCancelTask:false;
 }
 export interface NativeTaskSnapshot{version:1;type:'nativeOwner.snapshot';selection:NativeTaskSelection;projection:NativeTaskProjection}
-export interface NativeTaskReceipt{revision:number;outcome:'prompt_admitted'|'requested'|'unknown'}
+export interface NativeTaskReceipt{revision:number;outcome:'prompt_admitted'|'requested'|'review_opened'|'unknown'}
 /** No transport implementation/default fetch/global message listener here.
  * Only a real physical owner can inject this specific closed port. */
 export interface NativeTaskPort {
@@ -46,16 +46,17 @@ export function decodeNativeTaskSnapshot(raw:unknown):NativeTaskSnapshot|undefin
  if(!obj(raw)||!keys(raw,['version','type','selection','projection'])||raw.version!==1||raw.type!=='nativeOwner.snapshot')return;
  const selection=decodeNativeTaskSelection(raw.selection),p=raw.projection;
  if(!selection||!obj(p)||!keys(p,['revision','kind','canConnect','canSend','canStop','canClose','canReviewTask','canCancelTask'])||!revision(p.revision)||
-  p.canConnect!==false||p.canReviewTask!==false||p.canCancelTask!==false||typeof p.canSend!=='boolean'||typeof p.canStop!=='boolean'||typeof p.canClose!=='boolean'||p.canSend&&p.canStop)return;
+  typeof p.canConnect!=='boolean'||p.canReviewTask!==false||p.canCancelTask!==false||typeof p.canSend!=='boolean'||typeof p.canStop!=='boolean'||typeof p.canClose!=='boolean'||p.canSend&&p.canStop)return;
  const kind=p.kind;
  if(selection.kind==='coordinator'&&kind!=='coordinator'||selection.kind==='independent'&&kind!=='independent'||
   selection.kind==='task'&&kind!=='manual'&&kind!=='pending_task'&&kind!=='running_task'||
-  (kind==='pending_task'||kind==='running_task')&&(p.canSend||p.canStop||p.canClose))return;
+  (kind==='pending_task'||kind==='running_task')&&(p.canConnect||p.canSend||p.canStop||p.canClose)||
+  p.canConnect&&(kind!=='coordinator'&&kind!=='manual'||p.canSend||p.canStop||p.canClose))return;
  if(kind!=='coordinator'&&kind!=='independent'&&kind!=='manual'&&kind!=='pending_task'&&kind!=='running_task')return;
- return {version:1,type:'nativeOwner.snapshot',selection,projection:{revision:p.revision,kind,canConnect:false,canSend:p.canSend,canStop:p.canStop,canClose:p.canClose,canReviewTask:false,canCancelTask:false}};
+ return {version:1,type:'nativeOwner.snapshot',selection,projection:{revision:p.revision,kind,canConnect:p.canConnect,canSend:p.canSend,canStop:p.canStop,canClose:p.canClose,canReviewTask:false,canCancelTask:false}};
 }
 export function decodeNativeTaskReceipt(raw:unknown):NativeTaskReceipt|undefined{
- if(!obj(raw)||!keys(raw,['revision','outcome'])||!revision(raw.revision)||raw.outcome!=='prompt_admitted'&&raw.outcome!=='requested'&&raw.outcome!=='unknown')return;
+ if(!obj(raw)||!keys(raw,['revision','outcome'])||!revision(raw.revision)||raw.outcome!=='prompt_admitted'&&raw.outcome!=='requested'&&raw.outcome!=='review_opened'&&raw.outcome!=='unknown')return;
  return {revision:raw.revision,outcome:raw.outcome};
 }
 export function validNativeTaskInput(value:unknown,kind:NativeTaskSelection['kind']):value is string{
@@ -65,7 +66,7 @@ export function validNativeTaskInput(value:unknown,kind:NativeTaskSelection['kin
 }
 export interface NativeTaskUiState{
  identity:object;draft:string;busy:boolean;readOnly:boolean;
- canSend:boolean;canStop:boolean;canClose:boolean;
+ canConnect:boolean;canSend:boolean;canStop:boolean;canClose:boolean;
  statusHint:string;isCurrent:()=>boolean;
  onDraft:(value:string)=>void;
  onIntent:(operation:NativeTaskOperation,text?:string)=>void;
@@ -121,7 +122,7 @@ export class NativeTaskController{
   const enabled=!!p&&!busy;
   const label=(zh:string,en:string)=>locale==='en-US'?en:zh;
   const hint=this.uncertain.has(key)?label('操作结果未确认，请核对记录','Outcome unconfirmed; check history'):busy?label('等待状态更新','Waiting for status'):!p?label('当前未连接','Not connected'):p.canSend?label('Ctrl+Enter 发送','Ctrl+Enter Send'):'';
-  return {identity:snapshot??binding,draft:this.drafts.get(key)??'',busy,readOnly:!p,canSend:enabled&&p.canSend,canStop:enabled&&p.canStop,canClose:enabled&&p.canClose,statusHint:hint,
+  return {identity:snapshot??binding,draft:this.drafts.get(key)??'',busy,readOnly:!p,canConnect:enabled&&p.canConnect,canSend:enabled&&p.canSend,canStop:enabled&&p.canStop,canClose:enabled&&p.canClose,statusHint:hint,
    isCurrent:current,onDraft:value=>{if(current()&&p)this.drafts.set(key,value)},operation:value=>current()&&enabled&&p.canSend&&validNativeTaskInput(value,selection.kind)?'send':undefined,
    onIntent:(operation,text)=>{if(current())void this.action(operation,text)}};
  }
@@ -130,7 +131,7 @@ export class NativeTaskController{
   if(this.dead||!selection||!p||this.pending||this.selecting||p.revision<=this.consumed)return;
   let intent:NativeTaskActionIntent;
   if(operation==='send'&&p.canSend&&validNativeTaskInput(text,selection.kind)){intent={version:1,type:'nativeOwner.intent',revision:p.revision,operation,text}}
-  else if((operation==='stop'&&p.canStop||operation==='close'&&p.canClose)&&text===undefined)intent={version:1,type:'nativeOwner.intent',revision:p.revision,operation};
+  else if((operation==='connect'&&p.canConnect||operation==='stop'&&p.canStop||operation==='close'&&p.canClose)&&text===undefined)intent={version:1,type:'nativeOwner.intent',revision:p.revision,operation};
   else return;
   const key=actorKey(selection),ticket={selection,revision:p.revision};
   this.consumed=p.revision;this.pending=ticket;
@@ -141,9 +142,10 @@ export class NativeTaskController{
   if(this.dead||this.pending!==ticket)return;
   this.pending=undefined;
   const admitted=receipt?.revision===ticket.revision&&intent.operation==='send'&&receipt.outcome==='prompt_admitted';
-  const requested=receipt?.revision===ticket.revision&&intent.operation!=='send'&&receipt.outcome==='requested';
+  const requested=receipt?.revision===ticket.revision&&(intent.operation==='stop'||intent.operation==='close')&&receipt.outcome==='requested';
+  const reviewed=receipt?.revision===ticket.revision&&intent.operation==='connect'&&receipt.outcome==='review_opened';
   if(admitted&&intent.operation==='send'&&this.drafts.get(key)===intent.text)this.drafts.delete(key);
-  if(admitted||requested)this.uncertain.delete(key);else this.uncertain.add(key);
+  if(admitted||requested||reviewed)this.uncertain.delete(key);else this.uncertain.add(key);
   this.changed();
  }
 }
