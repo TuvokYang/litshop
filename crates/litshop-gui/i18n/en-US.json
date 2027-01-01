@@ -11644,5 +11644,7 @@
   "reader.text.relocation-finish-first": {"full":"Save or discard the ordinary text draft and wait for any pending save before changing libraries.","compact":"Finish draft"},
   "reader.text.relocation-active": {"full":"Ordinary text editing is paused while the library location changes.","compact":"Changing library"},
   "reader.text.relocation-copy-not-activated": {"full":"The target copy or merge is prepared but the ordinary text draft changed. The default library was not switched and this window stays open. Finish the draft before selecting the target again.","compact":"Not switched"},
-  "reader.text.close-range-first": {"full":"Other tabs are still open. Save or discard the ordinary text draft, then repeat the bulk close.","compact":"Finish text draft"}
+  "reader.text.close-range-first": {"full":"Other tabs are still open. Save or discard the ordinary text draft, then repeat the bulk close.","compact":"Finish text draft"},
+  "reader.text.indent-preference-failed": {"compact":"Indentation preference","full":"The indentation preference could not be read or saved. Document contents are unchanged."},
+  "reader.text.indent-save-failed": {"compact":"Saved","full":"The file was saved successfully; its indentation preference could not be saved."}
 }

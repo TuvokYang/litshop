@@ -11644,5 +11644,7 @@
   "reader.text.relocation-finish-first": {"full":"请先保存或放弃普通文件的未保存草稿，并等待正在保存的文件完成，再更改文献库位置。","compact":"先处理草稿"},
   "reader.text.relocation-active": {"full":"文献库位置切换正在执行，普通文件暂不可编辑。","compact":"切换中"},
   "reader.text.relocation-copy-not-activated": {"full":"目标位置已完成复制或合并，但普通文件出现未保存内容；未切换默认文献库，也未关闭原窗口。请先保存或放弃草稿后重新选择目标。","compact":"未切换"},
-  "reader.text.close-range-first": {"full":"未关闭其它标签。请先保存或放弃普通文件草稿，再重新执行批量关闭。","compact":"先处理普通文件"}
+  "reader.text.close-range-first": {"full":"未关闭其它标签。请先保存或放弃普通文件草稿，再重新执行批量关闭。","compact":"先处理普通文件"},
+  "reader.text.indent-preference-failed": {"compact":"缩进偏好","full":"无法读取或保存缩进偏好，文档内容未改变。"},
+  "reader.text.indent-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其缩进偏好。"}
 }
