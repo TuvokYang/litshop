@@ -71,7 +71,7 @@
       ]
     }
   },
-  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js dist/library_inspector.test.js dist/agent_settings_native.test.js dist/native_owner_rules.test.js dist/inbound_mcp_native.test.js dist/native_independent_agent.test.js dist/native_research_agent.test.js dist/native_task_replacement.test.js dist/replacement_handoff_provenance.test.js dist/native_graph_model.test.js dist/native_resident_model.test.js dist/native_resident_selection.test.js dist/native_resident_original_model.test.js" },
+  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js dist/library_inspector.test.js dist/agent_settings_native.test.js dist/native_owner_rules.test.js dist/native_owner_rules_authoring.test.js dist/inbound_mcp_native.test.js dist/native_independent_agent.test.js dist/native_research_agent.test.js dist/native_task_replacement.test.js dist/replacement_handoff_provenance.test.js dist/native_graph_model.test.js dist/native_resident_model.test.js dist/native_resident_selection.test.js dist/native_resident_original_model.test.js" },
   "dependencies": { "@bufbuild/protobuf": "2.2.5" },
   "devDependencies": { "@types/node": "22.10.0", "@types/vscode": "1.96.0", "esbuild": "0.24.2", "typescript": "5.7.3" }
 }

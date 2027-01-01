@@ -62,7 +62,7 @@ type Pending={id:bigint;method:Method;timer:NodeJS.Timeout;resolve:(r:Response)=
 
 function validateExactRulesFrame(frame:Frame,raw:Uint8Array){
  const isReview=frame.direction.case==='hostRequest'&&frame.direction.value.method.case==='reviewNativeOwnerRules';
- const isReceipt=frame.direction.case==='applicationResponse'&&['nativeOwnerRulesEditView','nativeOwnerRulesCommitResult','nativeReviewCancelResult'].includes(frame.direction.value.result.case??'');
+ const isReceipt=frame.direction.case==='applicationResponse'&&['nativeOwnerRulesView','nativeOwnerRulesEditView','nativeOwnerRulesCommitResult','nativeReviewCancelResult'].includes(frame.direction.value.result.case??'');
  if(isReview||isReceipt){
   // Disallow protobuf duplicate singular/merged fields, unknown nested
   // fields, noncanonical encodings. Older ordinary frames unchanged.
@@ -186,8 +186,9 @@ export class NativeGlobalRulesAuthoringClient{
  async read():Promise<SavedGlobalRules>{
   demand(!this.isClosed&&!this.busy&&this.scope,'Native Rules connection closed or busy');this.busy=true;this.held=undefined;
   try{
-   const r=await this.exchange({case:'nativeOwnerRulesRead',value:{scope:this.scope}});
-   demand(r.case==='nativeOwnerRulesView','Expected exact saved Rules');
+   const scope=this.scope;
+   const r=await this.exchange({case:'nativeOwnerRulesRead',value:{scope}});
+   demand(!this.isClosed&&this.scope===scope&&r.case==='nativeOwnerRulesView','Expected exact current saved Rules');
    const v=projectNativeOwnerRules(this.scope,r.value);
    demand(v.level==='global'&&r.value.savedRevision<=maxId,'Invalid global Rules revision');
    const saved=Object.freeze({level:'global' as const,savedRevision:v.savedRevision,rules:Object.freeze([...v.rules])});
