@@ -323,6 +323,8 @@ pub(super) struct SchedulerUi {
     history_after: u64,
     selected: Option<String>,
     todo_collapsed: bool,
+    // Presentation only; TODO disclosure remains an independent popover.
+    header_summary_collapsed:bool,
     todo_clock:u64,
     composers:BTreeMap<String,TaskComposer>,
     owner_inputs:Vec<OwnerTaskInput>,
@@ -1353,6 +1355,9 @@ impl AgentWindow {
                     .child(self.study_column.observe(cx)).child(self.render_native_coordinator(window,cx))
                     .children((!self.embedded).then_some(state.error.as_ref()).flatten().map(|error|div().text_sm().text_color(rgb(ds::DANGER)).child(full_text(error)))))
         }
+        // The actual task conversation draws its canonical title once below.
+        // Nonconversation forms/history retain their original outer heading.
+        let show_outer_header=state.form.is_some()||state.mutation.is_some()||state.history.is_some()||state.snapshot.is_none();
         let header = div()
             .h(px(42.)).flex_shrink_0().px_1().flex().items_center().gap_2().border_b_1().border_color(rgb(ds::LINE))
             .child(div().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_else(||approval_visible(&state.project_name))))
@@ -1411,7 +1416,7 @@ impl AgentWindow {
             .flex_col().items_center().px_3()
             .child(div().relative().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex_1().min_w_0().min_h_0().flex().flex_col()
             .child(self.study_column.observe(cx))
-            .child(header)
+            .children(show_outer_header.then_some(header))
             .child(body)
             .children((!self.embedded).then_some(state.error.as_ref()).flatten().map(|error| {
                 div()
@@ -1488,35 +1493,64 @@ impl AgentWindow {
                 m.item(PopupMenuItem::new(format!("{}{}",i18n::text("study.task.auth"),if auth{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){this.scheduler_ui.profile_auth=!this.scheduler_ui.profile_auth;cx.notify();}});}))
             });
         let task_dashboard=state.runner.as_ref().and_then(|r|r.dashboard().ok());
-        let prompt_overlay=task_dashboard.as_ref().zip(state.selected_task()).map(|(d,t)|{
-                let stats=state.root.as_ref().map(|root|state.statistics_for(root)).unwrap_or_default();
+        let stats=state.root.as_ref().map(|root|state.statistics_for(root)).unwrap_or_default();
+        let metric=selected.and_then(|t|stats.get(&t.id));
+        let prompt_overlay=task_dashboard.as_ref().zip(selected).map(|(d,t)|{
                 let work=state.root.as_ref().zip(state.project_id.as_ref()).and_then(|(root,id)|{
                     let binding=project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()};
                     let lookup=super::study_project_ui::work_cache::WorkLookup::task(d,t)?;
                     self.project_ui.current_effective_work(&self.library_root,&binding,&lookup)
                 });
-                super::study_project_ui::dashboard::render_task_prompt_header(t,d,stats.get(&t.id),work,self.study_column.clone())
+                super::study_project_ui::dashboard::render_task_prompt_header(t,d,metric,work,self.study_column.clone())
             });
-        div().flex_1().min_h_0().min_w_0().flex().flex_col()
-            .child(div().py_1().flex().items_center().gap_2()
-                .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
+        let title=selected.map(|t|approval_visible(task_dashboard.as_ref().map(|d|d.display_task_title(t)).unwrap_or(t.title.as_str())))
+            .unwrap_or_else(||approval_visible(&state.project_name));
+        let summary=task_dashboard.as_ref().and_then(|d|{
+            let selected=selected?;
+            let summary=d.task_summaries.get(&selected.id)?;
+            let valid=summary.source.task_id==selected.id&&state.project_id.as_deref()==Some(summary.source.project_id.as_str())&&summary.source.project_generation==state.project_generation;
+            (valid&&!summary.overview.trim().is_empty()).then_some(summary.overview.as_str())
+        });
+        let copy=state.root.as_ref().zip(state.project_id.as_ref()).zip(selected).and_then(|((root,project),task)|{
+            let reference=task_header_chrome::task_reference(project,state.project_generation,task,&title,summary)?;
+            Some((root.clone(),project.clone(),state.project_generation,task.id.clone(),task.revision,reference))
+        });
+        let copy_enabled=copy.is_some();
+        let collapsed=state.header_summary_collapsed;
+        let header=div().id("canonical-study-task-header").w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+            .child(div().w_full().min_w_0().flex().items_center().gap_1().h(px(28.))
+                .child(task_header_chrome::icon("study-header-collapse",if collapsed{"chevron-right"}else{"chevron-down"},
+                    if collapsed{"study.header.expand-summary"}else{"study.header.collapse-summary"},true,cx)
+                    .on_click(cx.listener(|this,_,_,cx|{this.scheduler_ui.header_summary_collapsed=!this.scheduler_ui.header_summary_collapsed;cx.notify();})))
+                .child(task_header_chrome::icon("study-header-copy","copy","study.header.copy-reference",copy_enabled,cx)
+                    .when(copy_enabled,|el|el.on_click(cx.listener(move|this,_,_,cx|{
+                        let Some((root,project,generation,id,revision,reference))=copy.as_ref()else{return};
+                        let state=&this.scheduler_ui;
+                        if state.root.as_ref()==Some(root)&&state.project_id.as_ref()==Some(project)&&state.project_generation==*generation
+                            &&state.selected_task().is_some_and(|t|&t.id==id&&t.revision==*revision)&&!state.native_owner.main_selected{
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(reference.clone()));
+                        }
+                    }))))
+                .child(task_header_chrome::icon("study-header-refresh-unavailable","refresh","study.header.reassembly-unavailable",false,cx))
+                .child(task_header_chrome::icon("study-header-delete-unavailable","trash","study.header.delete-unavailable",false,cx))
+                .child(div().flex_1().min_w_0())
+                .child(task_header_chrome::statistics("study-task-observed-statistics",metric.map(|m|&m.statistics),
+                    metric.is_some_and(|m|m.terminal),metric.map(super::study_project_ui::dashboard::metric_details),cx)))
+            // The same title is not repeated in the controls/outer pane.
+            // Existing real assignment, prompt, add and settings still have
+            // their original reviewed targets on the title row.
+            .child(div().w_full().min_w_0().flex().items_center().gap_2().py_1()
                 .children(selected.and_then(|t|super::study_agent_roles_ui::task_role_icon(t,task_dashboard.as_ref(),&state.role_bindings))
                     .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
-                .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(state.selected_task().map(|t|approval_visible(task_dashboard.as_ref().map(|d|d.display_task_title(t)).unwrap_or(t.title.as_str()))).unwrap_or_default()))
-                .children(prompt_overlay)
-                .children(selected.is_some().then_some(menu)).child(settings))
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(title))
+                .children((state.active_count()>0).then(||muted(i18n::format_text("study.task.active-count",&[("count",state.active_count().to_string())]))))
+                .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
+                .children(prompt_overlay).children(selected.is_some().then_some(menu)).child(settings))
+            .children((!collapsed).then_some(summary).flatten().map(task_header_chrome::summary))
             .children(task_dashboard.as_ref().map(|d|super::study_project_ui::dashboard::render_task_todo(
                 self.study_column.clone(),d,state.selected.as_deref(),state.todo_collapsed,state.selected_task().is_some_and(|t|!matches!(t.status,TaskStatus::Succeeded|TaskStatus::Invalidated)),state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
-            )))
-            .children(task_dashboard.as_ref().and_then(|dashboard|{
-                let selected=state.selected_task()?;
-                let summary=dashboard.task_summaries.get(&selected.id)?;
-                let valid=summary.source.task_id==selected.id&&state.project_id.as_deref()==Some(summary.source.project_id.as_str())&&summary.source.project_generation==state.project_generation;
-                if !valid||summary.overview.trim().is_empty(){return None;}
-                Some(div().id("study-current-summary").py_1().max_h(px(96.)).overflow_y_scroll().min_w_0().text_sm().text_color(rgb(ds::MUTED))
-                    .child(approval_visible(&summary.overview)))
-            }))
+            )));
+        div().flex_1().min_h_0().min_w_0().flex().flex_col().child(header)
             .child(state.selected_task().map(|t|self.render_task_detail(t,snap,cx))
                 .unwrap_or_else(||div().flex_1().min_w_0().flex().items_center().justify_center().child(muted(i18n::text("study.task.choose")))))
 
@@ -1695,21 +1729,28 @@ impl AgentWindow {
                 let changed=editable&&!draft.trim().is_empty()&&draft!=t.prompt;
                 let save_binding=binding.clone();let grant_binding=binding.clone();let run_binding=binding;
                 let capability_binding=run_binding.clone();
-                div().w_full().flex_none().flex().flex_col().items_center().pb_3()
-                    .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
-                        .child(Input::new(&c.input).appearance(false).disabled(!editable).w_full())
-                        .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
-                            .child(self.task_capability_button(capability_binding,cx))
-                            .child(session_controls::composer_action("task-grant-run","shield",i18n::action("study.task.grant-tools"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
-                                if ready{let r=this.submit_task_composer(&grant_binding,true,window,cx);this.scheduler_ui.report(r);cx.notify();}
-                            })))
-                            .child(div().flex_1())
-                            .children(changed.then(||button("task-save-prompt",i18n::action("study.save")).on_click(cx.listener(move|this,_,_,cx|{
-                                let r=this.save_task_composer(&save_binding,cx);this.scheduler_ui.report(r);cx.notify();
-                            }))))
-                            .child(session_controls::composer_action("task-run","send",i18n::action("study.task.run"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
-                                if ready{let r=this.submit_task_composer(&run_binding,false,window,cx);this.scheduler_ui.report(r);cx.notify();}
-                            })))))
+                let compact=self.study_column.width()<600.;
+                let authority=session_controls::canonical_composer_authority()
+                    .child(session_controls::composer_action_themed("task-grant-run","shield",i18n::action("study.task.grant-tools"),ready,true,cx).on_click(cx.listener(move|this,_,window,cx|{
+                        if ready{let r=this.submit_task_composer(&grant_binding,true,window,cx);this.scheduler_ui.report(r);cx.notify();}
+                    })));
+                let actions=session_controls::canonical_composer_action_row()
+                    .child(session_controls::study_composer_source_slots(cx))
+                    .child(self.task_capability_button(capability_binding,cx))
+                    .child(div().flex_1().min_w_0())
+                    .children(changed.then(||button("task-save-prompt",i18n::action("study.save")).on_click(cx.listener(move|this,_,_,cx|{
+                        let r=this.save_task_composer(&save_binding,cx);this.scheduler_ui.report(r);cx.notify();
+                    }))))
+                    .child(session_controls::study_composer_voice_slot(cx))
+                    .child(session_controls::composer_action_themed("task-run","send",i18n::action("study.task.run"),ready,true,cx).on_click(cx.listener(move|this,_,window,cx|{
+                        if ready{let r=this.submit_task_composer(&run_binding,false,window,cx);this.scheduler_ui.report(r);cx.notify();}
+                    })));
+                let frame=session_controls::canonical_composer_frame(cx).max_w(px(CHAT_COLUMN_WIDTH))
+                    .child(authority)
+                    .child(session_controls::canonical_composer_surface(cx)
+                        .child(Input::new(&c.input).appearance(false).disabled(!editable).w_full()).child(actions))
+                    .child(session_controls::study_composer_toolbar(session_controls::study_composer_unknown_agent(compact,cx),"pending",compact,cx));
+                div().w_full().min_w_0().flex_none().flex().justify_center().px_3().pb_3().child(frame)
             }))
             .children(token.as_ref().map(|run|{
                 let run=run.clone();
@@ -1718,18 +1759,24 @@ impl AgentWindow {
                 let save=active.as_ref().is_some_and(|(c,_)|editable&&!c.input.read(cx).value().trim().is_empty());
                 let binding=active.as_ref().map(|(_,b)|b.clone());
                 let capability_binding=state.input_binding();
-                div().w_full().flex_none().flex().flex_col().items_center().pb_3()
-                    .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
-                        .children(active.map(|(c,_)|Input::new(&c.input).appearance(false).disabled(!editable).w_full()))
-                        .child(div().h(px(34.)).flex().items_center().gap_1().justify_end()
-                            .children(capability_binding.map(|b|self.task_capability_button(b,cx)))
-                            .child(div().flex_1())
-                            .children(binding.filter(|_|save).map(|binding|button("task-retain-input",i18n::action("study.task.retain-input")).on_click(cx.listener(move|this,_,window,cx|{
-                                let r=this.retain_task_composer(&binding,window,cx);this.scheduler_ui.report(r);cx.notify();
-                            }))))
-                            .child(session_controls::composer_action("task-stop","stop",i18n::action("study.task.stop"),true,true).on_click(cx.listener(move|this,_,_,cx|{
-                                let r=this.task_cancel_active(&task_id,&run);this.scheduler_ui.report(r);cx.notify();
-                            })))))
+                let compact=self.study_column.width()<600.;
+                let actions=session_controls::canonical_composer_action_row()
+                    .child(session_controls::study_composer_source_slots(cx))
+                    .children(capability_binding.map(|b|self.task_capability_button(b,cx)))
+                    .child(div().flex_1().min_w_0())
+                    .children(binding.filter(|_|save).map(|binding|button("task-retain-input",i18n::action("study.task.retain-input")).on_click(cx.listener(move|this,_,window,cx|{
+                        let r=this.retain_task_composer(&binding,window,cx);this.scheduler_ui.report(r);cx.notify();
+                    }))))
+                    .child(session_controls::study_composer_voice_slot(cx))
+                    .child(session_controls::composer_action_themed("task-stop","stop",i18n::action("study.task.stop"),true,true,cx).on_click(cx.listener(move|this,_,_,cx|{
+                        let r=this.task_cancel_active(&task_id,&run);this.scheduler_ui.report(r);cx.notify();
+                    })));
+                let frame=session_controls::canonical_composer_frame(cx).max_w(px(CHAT_COLUMN_WIDTH))
+                    .child(session_controls::canonical_composer_authority().child(session_controls::study_composer_unknown_authority(cx)))
+                    .child(session_controls::canonical_composer_surface(cx)
+                        .children(active.map(|(c,_)|Input::new(&c.input).appearance(false).disabled(!editable).w_full())).child(actions))
+                    .child(session_controls::study_composer_toolbar(session_controls::study_composer_unknown_agent(compact,cx),"running",compact,cx));
+                div().w_full().min_w_0().flex_none().flex().justify_center().px_3().pb_3().child(frame)
             }))
 
     }
@@ -3039,7 +3086,14 @@ mod tests {
             .id
             .clone();
         let snapshot = project.mark_missing(snapshot.generation, &missing_ref)?;
-        let mut profile = AgentProfile::new("Synthetic".into(), td.path().join("agent.exe"))?;
+        // The grant projection also reviews the real selected executable.
+        // Use the already-running test binary's canonical identity, never
+        // start it as an Agent or substitute a nonexistent command.
+        let mut profile = AgentProfile::new("Synthetic".into(), std::env::current_exe()?.canonicalize()?)?;
+        // This fixture asserts the explicit Native grant projection below.
+        // The default Both mode requires a real current transport probe,
+        // which this synthetic unlaunched profile deliberately does not have.
+        profile.research_transport = ResearchTransport::Native;
         profile.research_access = ResearchAccess::ReadWrite;
         profile.research_tools = Some(
             [

@@ -48,7 +48,7 @@
     "full": "Saved annotations were cleared. The derived search index needs rebuilding. Reopen the library before another annotation edit."
   },
   "library.collection.add": {
-    "compact": "Add collection",
+    "compact": "Add",
     "full": "Add collection"
   },
   "library.collection.add-stale": {
@@ -89,8 +89,8 @@
   "quick-assistant.review-auth": {"compact":"Persistent program authentication","full":"Persistent program authentication"},
   "quick-assistant.review-yes": {"compact":"Yes","full":"Yes"},
   "quick-assistant.review-no": {"compact":"No","full":"No"},
-  "quick-assistant.review-show-details": {"compact":"Review launch details","full":"Review launch details"},
-  "quick-assistant.review-hide-details": {"compact":"Hide details","full":"Hide details"},
+  "quick-assistant.review-show-details": {"compact":"Details","full":"Review launch details"},
+  "quick-assistant.review-hide-details": {"compact":"Hide","full":"Hide details"},
   "quick-assistant.review-none": {"compact":"None","full":"None"},
   "quick-assistant.review-empty": {"compact":"(empty value)","full":"(empty value)"},
   "quick-assistant.launch-not-admitted": {"compact":"Local configuration review did not pass. No provider connection was started. Check the configuration and start a new conversation.","full":"Local configuration review did not pass. No provider connection was started. Check the configuration and start a new conversation."},
@@ -105,7 +105,7 @@
   "agent.subagent.project": {"compact": "Research project authority", "full": "Research project authority"},
   "agent.subagent.recursion": {"compact": "Recursive helper authority", "full": "Recursive helper authority"},
   "agent.subagent.trusted": {"compact": "Trusted external process (no OS sandbox guarantee)", "full": "Trusted external process (no OS sandbox guarantee)"},
-  "agent.subagent.approve": {"compact": "Launch helper", "full": "Launch helper"},
+  "agent.subagent.approve": {"compact": "Launch", "full": "Launch helper"},
   "agent.subagent.title": {"compact": "Temporary helper", "full": "Temporary helper"},
   "agent.subagent.review": {"compact": "Review helper invocation", "full": "Review helper invocation"},
   "agent.subagent.running": {"compact": "Running", "full": "Running"},
@@ -4449,7 +4449,7 @@
     "full": "Save selection snapshot as structured note"
   },
   "reader-clear": {
-    "compact": "Clear draft",
+    "compact": "Clear",
     "full": "Clear temporary selection or draft without removing saved annotations"
   },
   "reader-close": {
@@ -7315,6 +7315,17 @@
     "compact": "Cost",
     "full": "Cost reported by Agent"
   },
+  "agent.live.balance": {"compact":"Balance","full":"Balance"},
+  "study.header.expand-summary": {"compact":"Expand","full":"Expand task summary"},
+  "study.header.collapse-summary": {"compact":"Collapse","full":"Collapse task summary"},
+  "study.header.copy-reference": {"compact":"Copy","full":"Copy task reference"},
+  "study.header.reassembly-unavailable": {"compact":"Rebuild","full":"Reviewed prompt reassembly unavailable"},
+  "study.header.delete-unavailable": {"compact":"Delete","full":"Reviewed task deletion unavailable"},
+  "study.header.cache": {"compact":"Cache","full":"Cache hit rate"},
+  "study.header.amount": {"compact":"Amount","full":"Task amount"},
+  "study.header.recorded-turn": {"compact":"Recorded","full":"Latest visible recorded turn; not a task total"},
+  "study.header.observed-turn": {"compact":"Observed","full":"Current observed turn; not a task total"},
+  "study.header.amount-unreported": {"compact":"Amount","full":"Task cost not reported; account balance is not task cost"},
   "agent.live.quota": {
     "compact": "Quota",
     "full": "Quota reported by Agent"
@@ -11296,8 +11307,8 @@
   "study.handoff.uncertain": {"compact": "Delivery uncertain", "full": "Delivery uncertain"},
   "study.handoff.failed": {"compact": "Delivery failed", "full": "Delivery failed"},
   "study.handoff.historical": {"compact": "Original historical session cannot be opened directly", "full": "Original historical session cannot be opened directly"},
-  "study.handoff.first": {"compact": "First page", "full": "First page"},
-  "study.native.connect": {"compact": "Connect agent", "full": "Connect agent"},
+  "study.handoff.first": {"compact": "First", "full": "First page"},
+  "study.native.connect": {"compact": "Connect", "full": "Connect agent"},
   "study.native.launch-limits": {"compact": "Disposable workspace. No workspace, literature write or external tool grants.", "full": "Disposable workspace. No workspace, literature write or external tool grants."},
   "study.native.main-scope": {"compact": "Coordination, checklist, delegation and result proposals.", "full": "Coordination, checklist, delegation and result proposals."},
   "study.native.manual-scope": {"compact": "Manual conversation is saved to this historical task; the original task is not automatically resumed.", "full": "Manual conversation is saved to this historical task; the original task is not automatically resumed."},
@@ -11330,7 +11341,7 @@
   "study.graph.declare-input": {"compact": "Declare input", "full": "Declare input"},
   "study.graph.declare-output": {"compact": "Declare output", "full": "Declare output"},
   "study.graph.digest": {"compact": "Configuration digest", "full": "Configuration digest"},
-  "study.graph.dismiss": {"compact": "Dismiss proposal", "full": "Dismiss proposal"},
+  "study.graph.dismiss": {"compact": "Dismiss", "full": "Dismiss proposal"},
   "study.graph.dismissed": {"compact": "Proposal dismissed", "full": "Proposal dismissed"},
   "study.graph.explicit-pins": {"compact": "Explicit task pins", "full": "Explicit task pins"},
   "study.graph.inactive-history": {"compact": "Historical scope inactive; new owner review required.", "full": "Historical scope inactive; new owner review required."},
@@ -11665,7 +11676,7 @@
   "study.resident.selected-original": {"compact": "Selected original", "full": "Selected original"},
   "study.resident.claim-review": {"compact": "Review claim", "full": "Review claim"},
   "study.resident.claim-region": {"compact": "Claim region", "full": "Claim region"},
-  "study.resident.claim-send": {"compact": "Assess claim", "full": "Assess claim"},
+  "study.resident.claim-send": {"compact": "Assess", "full": "Assess claim"},
   "study.resident.revision": {"compact": "Revision", "full": "Revision"},
   "study.resident.previous": {"compact": "Previous page", "full": "Previous page"},
   "study.resident.next": {"compact": "Next page", "full": "Next page"},

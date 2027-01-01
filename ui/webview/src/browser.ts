@@ -15,7 +15,9 @@ import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from '.
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
 import {BrowserNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NotificationFocus} from './browser-notifications.js';
 import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
+import {projectSidebarTaskRows,sidebarSectionSplit,sidebarVisualDepth} from './sidebar-tree.js';
 type Mode='library'|'research';
+type SidebarSection='library'|'research'|'chats';
 // Exact native desktop_app_menu order and full i18n labels; no invented
 // command labels. Only the currently wired read-only navigation can execute.
 type MenuEntry={zh:string;en:string;action?:'library'|'research'|'inspector'|'agent-settings'};
@@ -43,6 +45,12 @@ class BrowserWorkbench{
  private sidebar=el('aside','browser-sidebar');
  private tree=el('div','browser-tree');
  private expanded=true;
+ private readonly collapsedSidebarSections=new Set<SidebarSection>();
+ private readonly sidebarScroll=new Map<SidebarSection,number>();
+ private sidebarResearchShare=.5;
+ private sidebarSectionDrag?:{id:number;offset:number};
+ private taskBranchScope?:string;
+ private readonly collapsedTaskBranches=new Set<string>();
  private content=el('main','browser-content');
  private status=el('div','browser-status');
  private statusFooter=el('footer','browser-global-status');
@@ -80,7 +88,7 @@ class BrowserWorkbench{
  constructor(root:HTMLElement,private readonly backend:BrowserReadHost){
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
-  const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
+  const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);this.installSidebarSectionDrag();const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
   this.installSplitter(splitter,body);body.append(this.nav,this.sidebar,splitter,surface);
   const bell=button('',()=>this.toggleNotifications(),'browser-notification');bell.setAttribute('aria-label',this.locale==='en-US'?'Notifications':'通知');bell.setAttribute('aria-expanded','false');this.notificationButton=bell;this.statusFooter.append(el('span','spacer'),this.status,bell);this.updateNotification();this.shell.append(header,body,this.statusFooter);root.replaceChildren(this.shell);this.renderNav();this.renderMenu();
   document.addEventListener('pointerdown',event=>{if(this.notifications.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node))this.closeNotifications();if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}});
@@ -189,13 +197,87 @@ class BrowserWorkbench{
  }
  private installSplitter(splitter:HTMLElement,body:HTMLElement){
   const setWidth=(width:number)=>{this.sidebarWidth=Math.max(144,Math.min(420,body.clientWidth>0?Math.max(144,body.clientWidth-320):420,Math.round(width)));this.shell.style.setProperty('--browser-sidebar-width',this.sidebarWidth+'px');splitter.setAttribute('aria-valuenow',String(this.sidebarCollapsed?0:this.sidebarWidth))};
-  const toggle=()=>{this.sidebarCollapsed=!this.sidebarCollapsed;this.shell.dataset.sidebarCollapsed=String(this.sidebarCollapsed);this.sidebar.hidden=this.sidebarCollapsed;restore.setAttribute('aria-label',this.sidebarCollapsed?'展开侧栏':'折叠侧栏');restore.replaceChildren(this.glyph(this.sidebarCollapsed?'chevron-right':'chevron-down'));setWidth(this.sidebarWidth)};
+  const toggle=()=>{this.sidebarCollapsed=!this.sidebarCollapsed;this.shell.dataset.sidebarCollapsed=String(this.sidebarCollapsed);this.sidebar.hidden=this.sidebarCollapsed;restore.setAttribute('aria-label',this.sidebarCollapsed?'展开侧栏':'折叠侧栏');restore.replaceChildren(this.glyph(this.sidebarCollapsed?'chevron-right':'chevron-down'));setWidth(this.sidebarWidth);this.syncSidebarSectionSplit()};
   const restore=button('',toggle,'browser-sidebar-fold');restore.setAttribute('aria-label','折叠侧栏');restore.append(this.glyph('chevron-down'));splitter.append(restore);splitter.setAttribute('aria-valuemin','0');splitter.setAttribute('aria-valuemax','420');setWidth(this.sidebarWidth);
   splitter.onkeydown=e=>{if(e.target!==splitter)return;if(e.key==='Enter'){toggle();e.preventDefault()}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){if(this.sidebarCollapsed)toggle();setWidth(this.sidebarWidth+(e.key==='ArrowLeft'?-16:16));e.preventDefault()}};
   let drag:{id:number;x:number;width:number}|undefined;
   splitter.onpointerdown=e=>{if(e.target!==splitter||e.button!==0)return;if(this.sidebarCollapsed)toggle();drag={id:e.pointerId,x:e.clientX,width:this.sidebarWidth};splitter.setPointerCapture(e.pointerId);e.preventDefault()};
   splitter.onpointermove=e=>{if(drag?.id===e.pointerId)setWidth(drag.width+e.clientX-drag.x)};
   const end=(e:PointerEvent)=>{if(drag?.id===e.pointerId)drag=undefined};splitter.onpointerup=end;splitter.onpointercancel=end;splitter.onlostpointercapture=end;
+ }
+ private currentSidebarSectionSplit(){
+  const research=this.tree.querySelector<HTMLElement>('.browser-tree-section[data-sidebar-section="research"]');
+  const chats=this.tree.querySelector<HTMLElement>('.browser-tree-section[data-sidebar-section="chats"]');
+  const splitter=this.tree.querySelector<HTMLElement>('.browser-tree-section-splitter');
+  return research&&chats&&splitter?{research,chats,splitter}:undefined;
+ }
+ private finishSidebarSectionDrag(){
+  const drag=this.sidebarSectionDrag;this.sidebarSectionDrag=undefined;
+  if(drag&&this.tree.hasPointerCapture(drag.id))this.tree.releasePointerCapture(drag.id);
+ }
+ private syncSidebarSectionSplit(){
+  const split=this.currentSidebarSectionSplit();
+  const visible=!!split&&!this.sidebarCollapsed&&this.mode==='research'&&split.research.dataset.expanded==='true'&&split.chats.dataset.expanded==='true';
+  this.tree.dataset.sectionSplit=String(visible);
+  if(!split||!visible){
+   if(split)split.splitter.hidden=true;
+   this.finishSidebarSectionDrag();return;
+  }
+  split.splitter.hidden=false;
+  const height=Math.max(0,this.tree.clientHeight-split.splitter.offsetHeight);
+  const current=sidebarSectionSplit(height,this.sidebarResearchShare);
+  this.tree.style.setProperty('--browser-research-share',String(current.fraction));
+  this.tree.style.setProperty('--browser-chats-share',String(1-current.fraction));
+  split.splitter.setAttribute('aria-valuemin',String(Math.round(current.min*100)));
+  split.splitter.setAttribute('aria-valuemax',String(Math.round(current.max*100)));
+  split.splitter.setAttribute('aria-valuenow',String(Math.round(current.fraction*100)));
+ }
+ private setSidebarSectionSplit(fraction:number){
+  const split=this.currentSidebarSectionSplit();
+  if(!split||split.splitter.hidden)return;
+  const height=Math.max(0,this.tree.clientHeight-split.splitter.offsetHeight);
+  if(height===0)return;
+  this.sidebarResearchShare=sidebarSectionSplit(height,fraction).fraction;
+  this.syncSidebarSectionSplit();
+ }
+ private installSidebarSectionDrag(){
+  // Capture on the persistent tree, not a replaced row/handle. Existing
+  // research polling may rebuild those DOM nodes during a single drag.
+  this.tree.addEventListener('pointermove',event=>{
+   const drag=this.sidebarSectionDrag;
+   if(!drag||drag.id!==event.pointerId)return;
+   const split=this.currentSidebarSectionSplit();if(!split||split.splitter.hidden)return;
+   const height=this.tree.clientHeight-split.splitter.offsetHeight;
+   if(height>0)this.setSidebarSectionSplit((event.clientY-this.tree.getBoundingClientRect().top-drag.offset)/height);
+   event.preventDefault();
+  });
+  const end=(event:PointerEvent)=>{if(this.sidebarSectionDrag?.id===event.pointerId)this.finishSidebarSectionDrag();};
+  for(const name of ['pointerup','pointercancel','lostpointercapture'] as const)this.tree.addEventListener(name,end);
+  // Actual window resizing changes available pixels, not the retained
+  // requested fraction. The observer never performs a backend read.
+  if(typeof ResizeObserver==='function')new ResizeObserver(()=>this.syncSidebarSectionSplit()).observe(this.tree);
+ }
+ private insertSidebarSectionSplitter(chats:HTMLElement){
+  const splitter=el('div','browser-tree-section-splitter');
+  splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','horizontal');
+  splitter.setAttribute('aria-controls','browser-sidebar-research browser-sidebar-chats');
+  splitter.setAttribute('aria-label',this.locale==='en-US'?'Research and conversations height':'研究与对话分区高度');splitter.tabIndex=0;
+  splitter.addEventListener('pointerdown',event=>{
+   if(event.target!==splitter||!event.isPrimary||event.button!==0||splitter.hidden||this.sidebarSectionDrag)return;
+   try{this.tree.setPointerCapture(event.pointerId)}catch{return}
+   this.sidebarSectionDrag={id:event.pointerId,offset:event.clientY-splitter.getBoundingClientRect().top};
+   splitter.focus({preventScroll:true});event.preventDefault();
+  });
+  splitter.addEventListener('keydown',event=>{
+   if(event.target!==splitter||splitter.hidden)return;
+   const height=this.tree.clientHeight-splitter.offsetHeight;if(height<=0)return;
+   const current=sidebarSectionSplit(height,this.sidebarResearchShare);
+   if(event.key==='Home'||event.key==='End')this.setSidebarSectionSplit(event.key==='Home'?current.min:current.max);
+   else if(event.key==='ArrowUp'||event.key==='ArrowDown')this.setSidebarSectionSplit(current.fraction+(event.key==='ArrowUp'?-16:16)/height);
+   else return;
+   event.preventDefault();
+  });
+  this.tree.insertBefore(splitter,chats);
  }
  private savedSelection():PreviewSelection|undefined{
   try{const raw=sessionStorage.getItem(BrowserWorkbench.selectionKey);return raw?parsePreviewSelection(JSON.parse(raw)):undefined}catch{return undefined}
@@ -246,7 +328,7 @@ class BrowserWorkbench{
  async switchMode(mode:Mode,restore?:PreviewSelection){
   const previous=this.mode;
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
-  this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
+  this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.rememberSidebarScroll();this.tree.replaceChildren();this.syncSidebarSectionSplit();this.content.replaceChildren();
   this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;this.libraryPage=undefined;this.libraryResults=undefined;this.resultRoot=false;this.projectPage=undefined;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
   this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)},undefined,undefined,undefined,q=>this.navigateHandoff(q),q=>this.detailHandoff(q)):undefined;
@@ -283,13 +365,67 @@ class BrowserWorkbench{
   const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:this.resultRoot&&!!this.libraryResults?.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{})};
   if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;this.rememberSelection();this.renderLibraryNavigation();
  }
- private renderLibraryNavigation(){
-  this.tree.replaceChildren();const all=button(this.locale==='en-US'?'My Library':'我的文献',()=>void this.switchMode('library'),'browser-all-library');all.classList.toggle('selected',!this.resultRoot);this.tree.append(all);
-  if(this.caps?.sealedResearchResultList){
-   const caption=this.locale==='en-US'?'Research results':'研究成果',root=button('',()=>void this.openResultRoot(),'browser-all-library browser-results-root');root.append(this.glyph('research'),el('span','',caption));root.classList.toggle('selected',this.resultRoot);root.setAttribute('aria-current',this.resultRoot?'page':'false');this.tree.append(root);
-   if(this.resultRoot&&this.libraryResults?.unverified){const count=el('small','browser-truncated',(this.locale==='en-US'?'Unverified candidates: ':'本页未核验成果：')+this.libraryResults.unverified);this.tree.append(count)}
+ private rememberSidebarScroll(){
+  for(const body of this.tree.querySelectorAll<HTMLElement>('.browser-tree-section-body')){
+   const key=body.dataset.sidebarSection as SidebarSection|undefined;if(key&&!body.hidden)this.sidebarScroll.set(key,body.scrollTop);
   }
-  if(!this.resultRoot&&this.libraryPage?.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';this.tree.append(note)}
+ }
+ private restoreSidebarScroll(){
+  for(const body of this.tree.querySelectorAll<HTMLElement>('.browser-tree-section-body')){
+   const key=body.dataset.sidebarSection as SidebarSection|undefined;if(key&&!body.hidden)body.scrollTop=this.sidebarScroll.get(key)??0;
+  }
+ }
+ private sidebarSection(key:SidebarSection,label:string){
+  const section=el('section','browser-tree-section');section.dataset.sidebarSection=key;
+  const heading=el('div','browser-tree-section-heading'+(key==='research'?' browser-research-heading':key==='chats'?' browser-research-heading browser-chat-heading':''));
+  const body=el('div','browser-tree-section-body');body.dataset.sidebarSection=key;
+  body.id='browser-sidebar-'+key;body.setAttribute('role','group');body.setAttribute('aria-label',label);
+  body.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});
+  const toggle=button('',()=>{
+   if(!body.hidden){this.sidebarScroll.set(key,body.scrollTop);this.collapsedSidebarSections.add(key);}
+   else this.collapsedSidebarSections.delete(key);
+   apply();this.syncSidebarSectionSplit();if(!body.hidden)body.scrollTop=this.sidebarScroll.get(key)??0;
+  },'browser-tree-section-toggle');
+  toggle.setAttribute('aria-controls',body.id);
+  const apply=()=>{
+   const expanded=!this.collapsedSidebarSections.has(key);section.dataset.expanded=String(expanded);body.hidden=!expanded;
+   toggle.setAttribute('aria-expanded',String(expanded));toggle.setAttribute('aria-label',label);
+   toggle.replaceChildren(this.glyph(expanded?'chevron-down':'chevron-right'),el('span','browser-row-title',label));
+  };
+  apply();heading.append(toggle);section.append(heading,body);this.tree.append(section);return {section,heading,body};
+ }
+ private sidebarNode(row:HTMLElement,depth:number){
+  row.classList.add('browser-tree-node');const visual=sidebarVisualDepth(depth);
+  row.style.setProperty('--tree-depth',String(visual));row.dataset.treeDepth=String(depth);
+  if(visual){const guides=el('span','browser-tree-guides');guides.setAttribute('aria-hidden','true');row.append(guides);}
+  return row;
+ }
+ private sidebarLeaf(){
+  const spacer=el('span','browser-tree-leaf');spacer.setAttribute('aria-hidden','true');return spacer;
+ }
+ private sidebarDisclosure(key:string,label:string,expanded:boolean,onToggle:()=>void){
+  const toggle=button('',()=>{const focused=document.activeElement===toggle;onToggle();
+   if(focused)[...this.tree.querySelectorAll<HTMLButtonElement>('[data-sidebar-disclosure]')].find(row=>row.dataset.sidebarDisclosure===key)?.focus({preventScroll:true});
+  },'browser-tree-toggle');
+  const action=this.locale==='en-US'?(expanded?'Collapse':'Expand'):(expanded?'折叠':'展开');
+  toggle.dataset.sidebarDisclosure=key;toggle.append(this.glyph(expanded?'chevron-down':'chevron-right'));toggle.title=action;
+  toggle.setAttribute('aria-label',action+' '+label);toggle.setAttribute('aria-expanded',String(expanded));return toggle;
+ }
+ private renderLibraryNavigation(){
+  this.rememberSidebarScroll();this.closeRowTooltip();this.tree.replaceChildren();
+  const {body}=this.sidebarSection('library',this.locale==='en-US'?'Library':'文献');
+  const all=button('',()=>void this.switchMode('library'),'browser-all-library');
+  const allLabel=this.locale==='en-US'?'My Library':'我的文献';
+  all.append(this.glyph('library'),el('span','browser-row-title',allLabel));all.setAttribute('aria-label',allLabel);
+  all.classList.toggle('selected',!this.resultRoot);all.setAttribute('aria-current',this.resultRoot?'false':'page');body.append(all);
+  if(this.caps?.sealedResearchResultList){
+   const caption=this.locale==='en-US'?'Research results':'研究成果',root=button('',()=>void this.openResultRoot(),'browser-all-library browser-results-root');
+   root.append(this.glyph('research'),el('span','browser-row-title',caption));root.classList.toggle('selected',this.resultRoot);
+   root.setAttribute('aria-current',this.resultRoot?'page':'false');body.append(root);
+   if(this.resultRoot&&this.libraryResults?.unverified){const count=el('small','browser-truncated',(this.locale==='en-US'?'Unverified candidates: ':'本页未核验成果：')+this.libraryResults.unverified);body.append(count)}
+  }
+  if(!this.resultRoot&&this.libraryPage?.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';body.append(note)}
+  this.syncSidebarSectionSplit();this.restoreSidebarScroll();
  }
  private async openResultRoot(){
   if(this.mode!=='library'||!this.caps?.sealedResearchResultList)return;
@@ -321,47 +457,67 @@ class BrowserWorkbench{
    row.addEventListener('pointerenter',show);row.addEventListener('focus',show);for(const event of ['pointerleave','blur','pointerdown'])row.addEventListener(event,()=>this.closeRowTooltip());
  }
  private renderResearchTree(){
-  this.closeRowTooltip();this.tree.replaceChildren();if(!this.projectPage)return;
-  this.tree.append(el('div','browser-research-heading',this.locale==='en-US'?'Research':'研究'));
+  this.rememberSidebarScroll();this.closeRowTooltip();
+  const splitFocused=this.currentSidebarSectionSplit()?.splitter===document.activeElement;
+  this.tree.replaceChildren();if(!this.projectPage){this.syncSidebarSectionSplit();return;}
+  const {body:research}=this.sidebarSection('research',this.locale==='en-US'?'Research':'研究');
+  const scope=this.project?JSON.stringify([this.project.id,this.project.generation]):undefined;
+  if(scope!==this.taskBranchScope){this.taskBranchScope=scope;this.collapsedTaskBranches.clear();}
   const projectRows=this.projectPage.projects;
   for(const p of projectRows){
-   const active=p.id===this.project?.id;const expanded=active&&this.expanded;
-   const row=el('div','browser-project-row');row.classList.toggle('selected',active);
+   const active=p.id===this.project?.id&&p.generation===this.project?.generation;const expanded=active&&this.expanded;
+   const row=this.sidebarNode(el('div','browser-project-row'),0);row.classList.toggle('selected',active);
    if(this.caps?.researchProgress){
-    const toggle=button('',()=>{if(active){this.expanded=!this.expanded;this.renderResearchTree()}else void this.selectProject(p)},'browser-tree-toggle');
-    toggle.append(this.glyph(expanded?'chevron-down':'chevron-right'));toggle.title=expanded?'折叠':'展开';toggle.setAttribute('aria-label',toggle.title+' '+p.name);toggle.setAttribute('aria-expanded',String(expanded));row.append(toggle);
-   }
+    row.append(this.sidebarDisclosure('project:'+p.id+':'+p.generation,p.name,expanded,()=>{
+     if(active){this.expanded=!this.expanded;this.renderResearchTree()}else void this.selectProject(p);
+    }));
+   }else row.append(this.sidebarLeaf());
    const item=this.caps?.researchProgress?button('',()=>void this.selectProject(p),'browser-tree-row'):el('div','browser-tree-row static');
-   item.setAttribute('aria-label',p.name);item.append(this.glyph('research'),el('span','browser-row-title',p.name));
-   if(active&&this.projectSnapshot?.progress){const counts=this.projectSnapshot.progress.taskCounts;item.append(el('small','browser-count',counts.done+'/'+counts.total))}row.append(item);this.tree.append(row);
+   item.setAttribute('aria-label',p.name);item.setAttribute('aria-current',active?'page':'false');
+   item.append(this.glyph('research'),el('span','browser-row-title',p.name));
+   if(active&&this.projectSnapshot?.progress){const counts=this.projectSnapshot.progress.taskCounts;item.append(el('small','browser-count',counts.done+'/'+counts.total))}row.append(item);research.append(row);
    const main=this.coordinatorSnapshot?.projectId===p.id&&this.coordinatorSnapshot.generation===p.generation?this.coordinatorSnapshot.main:undefined;
-   if(expanded&&main){const entry=button('',()=>void this.selectCoordinator(p),'browser-tree-row task coordinator');entry.style.paddingInlineStart='32px';entry.setAttribute('aria-label',main.title??main.name);entry.append(this.glyph('agent-coordinator'),el('span','browser-row-title',main.title??main.name),el('small','browser-count',main.todoCounts.done+'/'+main.todoCounts.total));entry.classList.toggle('selected',this.coordinatorSelected);this.tree.append(entry)}
+   if(expanded&&main){
+    const group=this.sidebarNode(el('div','browser-task-tree-node'),1);group.append(this.sidebarLeaf());
+    const entry=button('',()=>void this.selectCoordinator(p),'browser-tree-row task coordinator');
+    entry.setAttribute('aria-label',main.title??main.name);entry.append(this.glyph('agent-coordinator'),el('span','browser-row-title',main.title??main.name),el('small','browser-count',main.todoCounts.done+'/'+main.todoCounts.total));
+    group.classList.toggle('selected',this.coordinatorSelected);entry.classList.toggle('selected',this.coordinatorSelected);entry.setAttribute('aria-current',this.coordinatorSelected?'page':'false');group.append(entry);research.append(group);
+   }
    if(expanded&&this.projectSnapshot?.progress?.tasks){
-    const tasks=this.projectSnapshot.progress.tasks,ids=new Map(tasks.map(t=>[t.id,t]));const emitted=new Set<string>();
-    const emit=(id:string,depth:number)=>{const task=ids.get(id);if(!task||emitted.has(id))return;emitted.add(id);
-     const item=this.projectSnapshot?.progress?.canSelectTask?button('',()=>void this.selectTask(p,task.id),'browser-tree-row task'):el('div','browser-tree-row task static');
-     const display=taskDisplayTitle(task.title,task.permanentTitle);item.style.paddingInlineStart=(32+Math.min(depth,6)*10)+'px';item.setAttribute('aria-label',display);if(display!==task.title)this.bindRowTooltip(item,'原始任务：'+task.title);item.classList.toggle('selected',!this.coordinatorSelected&&this.researchSnapshot?.taskId===task.id);
+    const tasks=this.projectSnapshot.progress.tasks;
+    for(const projected of projectSidebarTaskRows(tasks,this.collapsedTaskBranches)){
+     const task=projected.task,display=taskDisplayTitle(task.title,task.permanentTitle);
+     const group=this.sidebarNode(el('div','browser-task-tree-node'),projected.depth+1);
+     if(projected.hasChildren)group.append(this.sidebarDisclosure('task:'+task.id,display,projected.expanded,()=>{
+      if(projected.expanded)this.collapsedTaskBranches.add(task.id);else this.collapsedTaskBranches.delete(task.id);
+      this.renderResearchTree();
+     }));else group.append(this.sidebarLeaf());
+     const item=this.projectSnapshot.progress?.canSelectTask?button('',()=>void this.selectTask(p,task.id),'browser-tree-row task'):el('div','browser-tree-row task static');
+     item.setAttribute('aria-label',display);if(display!==task.title)this.bindRowTooltip(item,'原始任务：'+task.title);
+     const selected=!this.coordinatorSelected&&this.researchSnapshot?.taskId===task.id;
+     group.classList.toggle('selected',selected);item.classList.toggle('selected',selected);item.setAttribute('aria-current',selected?'page':'false');
      // Role is drawn only from independently recorded actual actor data.
      const role=task.actualAgent?.role??task.assignedRole?.role;item.append(this.glyph(role?'agent-'+role:'list'));if(!task.actualAgent?.role&&task.assignedRole)item.setAttribute('aria-description','已分派 '+task.assignedRole.name);
      item.dataset.taskStatus=task.status;
-     item.append(el('span','browser-row-title',display),el('small','browser-count',task.todoCounts.done+'/'+task.todoCounts.total));this.tree.append(item);
-     for(const child of tasks)if(child.parentId===id)emit(child.id,depth+1);
-    };
-    for(const task of tasks)if(!task.parentId||!ids.has(task.parentId))emit(task.id,0);for(const task of tasks)emit(task.id,0);
-    if(this.projectSnapshot.progress.hasMoreTasks){const note=el('small','browser-truncated','…');note.title='仅显示已加载任务';this.tree.append(note)}
+     item.append(el('span','browser-row-title',display),el('small','browser-count',task.todoCounts.done+'/'+task.todoCounts.total));group.append(item);research.append(group);
+    }
+    if(this.projectSnapshot.progress.hasMoreTasks){const note=el('small','browser-truncated','…');note.title='仅显示已加载任务';research.append(note)}
    }
   }
-  if(this.projectPage.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载研究';this.tree.append(note)}
+  if(this.projectPage.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载研究';research.append(note)}
   if(this.caps?.independentChatRead&&this.chatPage){
-   const title=el('div','browser-research-heading browser-chat-heading',this.locale==='en-US'?'Chats':'对话');
+   const {section,heading:title,body:chats}=this.sidebarSection('chats',this.locale==='en-US'?'Chats':'对话');
+   this.insertSidebarSectionSplitter(section);
    if(this.caps.independentChatCreate){const add=button('',()=>void this.createChat(),'browser-tree-toggle');add.append(this.glyph('add'));add.title=this.locale==='en-US'?'New conversation':'新建对话';add.setAttribute('aria-label',add.title);title.append(add);}
-   this.tree.append(title);
    for(const chat of this.chatPage.chats){const label=chat.title||(this.locale==='en-US'?'New conversation':'新对话');
-    const row=button('',()=>void this.selectChat(chat),'browser-tree-row task');row.append(this.glyph('chat'),el('span','browser-row-title',label));row.classList.toggle('selected',this.chatHistory?.summary.id===chat.id);row.setAttribute('aria-label',label);this.tree.append(row);
+    const row=button('',()=>void this.selectChat(chat),'browser-tree-row task browser-chat-row');row.append(this.glyph('chat'),el('span','browser-row-title',label));
+    const selected=this.chatHistory?.summary.id===chat.id;row.classList.toggle('selected',selected);row.setAttribute('aria-current',selected?'page':'false');row.setAttribute('aria-label',label);chats.append(row);
    }
-   if(this.chatPage.hasMore){if(this.chatPage.nextBefore){const more=button(this.locale==='en-US'?'More conversations':'更多对话',()=>void this.loadMoreChats(),'browser-more-chats ghost');this.tree.append(more);}
-    else this.tree.append(el('small','browser-truncated',this.locale==='en-US'?'More conversations exist':'还有更多记录'));}
+   if(this.chatPage.hasMore){if(this.chatPage.nextBefore){const more=button(this.locale==='en-US'?'More conversations':'更多对话',()=>void this.loadMoreChats(),'browser-more-chats ghost');chats.append(more);}
+    else chats.append(el('small','browser-truncated',this.locale==='en-US'?'More conversations exist':'还有更多记录'));}
   }
+  this.syncSidebarSectionSplit();this.restoreSidebarScroll();
+  const restored=this.currentSidebarSectionSplit()?.splitter;if(splitFocused&&restored&&!restored.hidden)restored.focus({preventScroll:true});
  }
  private async loadIndependentChat(row:IndependentChatSummary,signal:AbortSignal,c:AbortController){
   const page=await this.backend.independentHistory(row,undefined,signal);if(!this.current(c))return;
