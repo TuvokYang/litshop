@@ -135,3 +135,75 @@ an explicit event_id detail selection reads the original Enqueue SQLite row
 only, verifies the captured payload digest and unchanged head, and returns
 typed references/artifacts/TODO IDs/verification findings. No provider profile,
 absolute path, unrelated research or execution authority is serialized.
+
+## Retained actual graph-signal visual acceptance (Linux, opt-in)
+
+The existing ignored tests in `study_runner::actual_child_runtime` exercise
+actual local Native/XML ACP, a real Coordinator-created and pinned graph,
+reviewed group admission, a source and recipient, and a third excluded task.
+The additional **test-only** retention mode runs precisely that path with a
+fresh explicitly named synthetic root; it does not build a second scheduler,
+inject journal records, modify the browser design or start a commercial
+provider. The normal ignored tests remain disposable and do not wait.
+
+Build only the existing Research unit-test binary in a coordinated warm build
+slot (locked/offline); choose one existing exact test:
+`actual_native_coordinator_group_dispatch_uses_exact_graph_pins_and_signal`,
+`actual_xml_coordinator_group_dispatch_uses_exact_graph_pins_and_signal`, or
+`actual_xml_scheduled_descriptor_group`.
+
+For the Native route, from the project root, using that exact prebuilt **test**
+binary and a private fresh absolute synthetic parent:
+
+```sh
+# Substitute the verified Research test executable and a new private parent.
+base=/absolute/new/private/synthetic-parent
+fixture="$base/litshop-graph-signal-fixture-native"
+# Do NOT create fixture itself; the test refuses existing roots.
+mkdir -m 700 "$base/home" "$base/cache" "$base/data" "$base/run" "$base/tmp"
+env -i PATH=/usr/bin:/bin HOME="$base/home" \
+  XDG_CONFIG_HOME="$fixture/config" XDG_CACHE_HOME="$base/cache" \
+  XDG_DATA_HOME="$base/data" XDG_RUNTIME_DIR="$base/run" TMPDIR="$base/tmp" \
+  LITSHOP_GRAPH_SIGNAL_FIXTURE_ROOT="$fixture" \
+  /absolute/verified/litshop_research-test \
+  study_runner::actual_child_runtime::actual_native_coordinator_group_dispatch_uses_exact_graph_pins_and_signal \
+  --ignored --exact --nocapture --test-threads=1
+```
+
+The test creates only the fresh canonical fixture and its isolated owner
+configuration. After the genuine Coordinator turn, three real pending tasks,
+exact saved graph pins, and an explicitly denied group admission, it publishes
+the existing `.litshop-preview.json` marker and `live-ready.json`. The latter
+identifies the exact journal head, project/generation, Coordinator and source/
+target/excluded task IDs. Start the unchanged actual read-only browser-preview
+server with `LITSHOP_PREVIEW_ROOT="$fixture"` and
+`LITSHOP_PREVIEW_HISTORY=1`, using its independently reviewed real local daemon
+and explicit loopback port. Select the actual research project; do not switch
+or start a user-facing preview without coordinating the current host.
+
+Only after the real graph is visible and separately approved for release,
+create one empty ordinary unlinked `release-events` file in the fixture
+(`(set -C; : > "$fixture/release-events")`). The test refuses aliases,
+nonempty files and hardlinks, and times out after 120 seconds with no child
+admission. The same held scheduler checks that the pending baseline is
+unchanged, then grants actual reviewed group dispatch. The original real
+worker test verifies the source emits the frozen typed signal, only the
+selected target receives it exactly once, the excluded task stays pending,
+and both launched attempts complete.
+
+After actual child/Coordinator retirement, the test releases its writer and
+opens the existing canonical `ResearchProgressView` read-only, verifies the
+original signal's ID, route and `ApiAdmitted` receipt at the exact final head
+with no payload disclosure, then atomically publishes `fixture.json`
+and `live-complete.json`. The test fixture receipt is for verification only;
+browser rendering must obtain actual event and signal rows from the existing
+RPC/preview `research/events` and handoff-history routes, never read the receipt
+as replacement frontend data. The board watches the actual source/target
+transport enqueue history; historical admission is not live authority.
+No marker or failed/timeout fixture may be interpreted as completed execution.
+
+**Status:** test-only source added; the new retained gate and real read-only
+final projection have not yet been compiled/run. Earlier ordinary Native/XML
+signal tests and the separate actual five-child DAG live fixture are distinct
+evidence. Actual retained graph-signal WebView motion, commercial-model use,
+Windows/macOS runtime and production authorization are not yet verified.

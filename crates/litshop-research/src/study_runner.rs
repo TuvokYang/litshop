@@ -4042,7 +4042,15 @@ for line in sys.stdin:
         use crate::{delegated_run_policy::DelegatedRoleSelection,native_research_owner::{NativeMainAction,NativeResearchNotice},
             study_scheduler::{GraphControlSelection,HandoffState,SignalProtocol}};
         use litshop_plugins::agent_loop::TerminalReason;
-        let temp=tempfile::tempdir()?;let base=temp.path();
+        let temp=tempfile::tempdir()?;
+        // Opt-in retained visual fixture only. The default actual graph test
+        // still owns its disposable tempdir and requires no preview or release.
+        let retained=std::env::var_os("LITSHOP_GRAPH_SIGNAL_FIXTURE_ROOT").map(PathBuf::from);
+        if let Some(path)=&retained {
+            let config=std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).context("Explicit isolated fixture configuration required")?;
+            create_retained_graph_signal_root(path,&config)?;
+        }
+        let base=retained.as_deref().unwrap_or(temp.path());
         let library=base.join("library");drop(litshop_core::Library::open(&library)?);
         let project=StudyProject::create(&base.join("studies"),&library,"XML group research","Actual controlled transport")?;
         let root=project.root().join("schedule");fs::create_dir(&root)?;
@@ -4153,6 +4161,13 @@ for line in sys.stdin:
         let denied=runner.prepare_native_delegated_runs(&project,roles.clone(),2)?;
         assert!(runner.approve_native_delegated_runs(denied,false,None).is_err());
         runner.poll()?;assert_eq!(runner.snapshot()?,before);
+        let mut visual_gate=if retained.is_some() {
+            let main=runner.native_coordinator_progress()?.context("Actual graph Coordinator receipt")?;
+            ensure!(main.delegations.len()==3&&runner.active_count()==0,"Retained graph fixture must have three actual pending delegated tasks");
+            let gate=hold_retained_graph_signal(base,&p,&main.conversation_id,before.revision,&source,&target,&outside)?;
+            assert_eq!(runner.snapshot()?,before,"Graph fixture must not dispatch before explicit release");
+            Some(gate)
+        }else{None};
         let reviewed=runner.prepare_native_delegated_runs(&project,roles,2)?;
         assert!(reviewed.lifecycle_only()&&reviewed.roles().len()==2);
         runner.approve_native_delegated_runs(reviewed,true,None)?;
@@ -4190,7 +4205,84 @@ for line in sys.stdin:
         runner.revoke_native_delegated_runs();runner.shutdown()?;
         let deadline=Instant::now()+Duration::from_secs(15);
         while runner.native_owner_live(){runner.poll()?;ensure!(Instant::now()<deadline,"XML group owner not reaped");thread::sleep(Duration::from_millis(10));}
+        if let Some(gate)=visual_gate.as_mut(){
+            assert_eq!(runner.active_count(),0);
+            let main=runner.native_coordinator_progress()?.context("Actual retired graph Coordinator")?;
+            assert_eq!(main.phase,crate::study_scheduler::CoordinatorPhase::Closed);
+            let exact_head=runner.snapshot()?.revision;
+            drop(runner);
+            // Read the same canonical read-only projection used by RPC 75/board
+            // signals after actual child/Coordinator retirement. No second writer,
+            // fixture JSON injection, or disclosure of the original payload.
+            let archive=base.join("config/litshop");
+            let view=crate::research_progress_service::ResearchProgressView::open_reviewed_archive(&project,&p.id,p.generation,Some(&archive),&||true)?;
+            let scope=view.header(&||true)?.scope;
+            assert_eq!(scope.schedule_revision,Some(exact_head));
+            let rows=view.board_signals(&scope,0,8,&owner_guard,&||true)?;
+            assert_eq!(rows.rows.len(),1);assert!(rows.next_after_sequence.is_none());
+            assert_eq!(rows.high_water_sequence,exact_head);
+            let row=&rows.rows[0];assert!(row.payload.is_none());
+            assert_eq!(row.summary.event_id,delivered.id);
+            assert_eq!(row.summary.route.as_ref(),Some(route));
+            assert_eq!(row.summary.state,delivered.state);
+            assert!(matches!(&row.summary.state,HandoffState::ApiAdmitted{claim,turn:1} if claim.recipient.attempt_id==admitted[&target]));
+            publish_new_fixture_file(&base.join("fixture.json"),&serde_json::to_vec_pretty(&json!({
+                "syntheticTestOnly":true,"actualLocalAcp":true,"actualChildProcessesReaped":true,
+                "actualBoardSignalProjectionVerified":true,"projectId":p.id,"projectGeneration":p.generation,
+                "mainConversationId":main.conversation_id,"scheduleHighWater":exact_head,
+                "sourceTaskId":source,"targetTaskId":target,"excludedTaskId":outside,
+                "sourceAttemptId":admitted[&source],"targetAttemptId":admitted[&target],
+                "signal":row.summary
+            }))?)?;
+            gate.finish()?;
+        }
         Ok(())
+    }
+
+    /// Only a fresh, canonical private directory and a matching isolated
+    /// configuration root may become a retained graph fixture. No adoption
+    /// of a user project or modification of the existing device registry.
+    fn create_retained_graph_signal_root(path:&Path,config:&Path)->Result<()>{
+        use std::os::unix::fs::DirBuilderExt;
+        let leaf=path.file_name().context("Retained graph fixture name")?;
+        let parent=path.parent().context("Retained graph fixture parent")?;
+        ensure!(path.is_absolute()&&leaf.to_str().is_some_and(|s|s.starts_with("litshop-graph-signal-fixture-"))
+            &&parent.canonicalize()?.join(leaf)==path&&config==path.join("config"),"Select fresh canonical graph fixture and its own XDG_CONFIG_HOME");
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        Ok(())
+    }
+
+    /// Same explicit marker and gate convention as the existing five-role
+    /// fixture. Here the actual Coordinator is Ready and graph pins already
+    /// saved, but group admission has not happened.
+    fn hold_retained_graph_signal(base:&Path,p:&crate::study_project::StudySnapshot,main_id:&str,revision:u64,source:&str,target:&str,outside:&str)->Result<LiveFixtureGate>{
+        let gate=LiveFixtureGate{root:base.to_owned(),complete:false};
+        publish_new_fixture_file(&base.join(".litshop-preview.json"),br#"{"version":1,"purpose":"litshop-dev-preview"}"#)?;
+        publish_new_fixture_file(&base.join("live-ready.json"),&serde_json::to_vec_pretty(&json!({
+            "syntheticTestOnly":true,"actualMainAcp":true,"stage":"awaiting_release",
+            "projectId":p.id,"projectGeneration":p.generation,"mainConversationId":main_id,
+            "baselineScheduleRevision":revision,"pendingChildren":3,"sourceTaskId":source,
+            "targetTaskId":target,"excludedTaskId":outside,"graphRevision":1,
+            "releaseFile":"release-events","waitLimitSeconds":120
+        }))?)?;
+        let end=Instant::now()+Duration::from_secs(120);
+        loop{
+            use std::os::unix::fs::MetadataExt;
+            if Instant::now()>=end{
+                publish_new_fixture_file(&base.join("live-timeout.json"),br#"{"stage":"release_timeout","childrenStarted":0}"#)?;
+                anyhow::bail!("Graph signal fixture release deadline; no child launched");
+            }
+            match fs::symlink_metadata(base.join("release-events")){
+                Ok(m)=>{ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()==0&&m.nlink()==1,"Release must be one empty ordinary unlinked file");break}
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                Err(e)=>return Err(e.into()),
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        publish_new_fixture_file(&base.join("live-released.json"),&serde_json::to_vec_pretty(&json!({
+            "stage":"released","baselineScheduleRevision":revision
+        }))?)?;
+        Ok(gate)
     }
 
     /// Same real native owner/StudyRunner entry path intended for GPUI and
