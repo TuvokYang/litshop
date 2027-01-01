@@ -234,20 +234,31 @@ impl<T:OwnedLspStdio> EditorWorker<T>{
         if self.closing{return Ok(())}
         if let Some(next)=next{
             if next.revision<=self.stamp.revision{return Ok(())}
-            // A newer snapshot/close can arrive after take. It will be
-            // driven next; no result for this revision can pass publication.
-            match self.service.change_document(registry,&self.stamp,next.revision,next.text.clone()){
-                Ok(stamp)=>{self.stamp=stamp;self.text=next.text;}
+            // Taking the latest snapshot is not permission to transmit it
+            // after a newer edit/close. The service checks this same mailbox
+            // at actual didChange writer admission, without holding its
+            // mutex during physical reads, cancellation, frame preparation
+            // or the writer itself. A rejected old snapshot is not requeued.
+            let shared=self.shared.clone();let revision=next.revision;let hash=digest(&next.text);
+            let current=||shared.lock().is_ok_and(|m|!m.closed&&m.status==WorkerStatus::Active&&m.revision==revision&&m.hash==hash);
+            match self.service.change_document_guarded(registry,&self.stamp,revision,next.text.clone(),&current){
+                Ok(Some(stamp))=>{self.stamp=stamp;self.text=next.text;}
+                Ok(None)=>{}, // next actual owner edit/close remains in mailbox
                 Err(error)=>return self.failed(error),
             }
         }
         Ok(())
     }
+    fn current_owner_snapshot(&self)->bool{
+        let hash=digest(&self.text);
+        self.shared.lock().is_ok_and(|m|!m.closed&&m.status==WorkerStatus::Active
+            &&m.revision==self.stamp.revision&&m.hash==hash)
+    }
     /// Actual request only on negotiated pull and still-current owner
     /// snapshot; no automatic pull or fabricated result for versionless push.
     pub fn request_diagnostics(&mut self,registry:&LanguageServerRegistry)->Result<crate::RpcId>{
         self.commands(registry)?;
-        ensure!(!self.closing&&!self.retired,"Editor worker closing");
+        ensure!(!self.closing&&!self.retired&&self.current_owner_snapshot(),"Editor owner changed or worker closing");
         match self.service.request_diagnostics(registry,&self.stamp){
             Err(error) if self.service.phase()==LspPhase::Failed=>{self.failed(error)?;unreachable!()},
             result=>result,
@@ -257,7 +268,7 @@ impl<T:OwnedLspStdio> EditorWorker<T>{
     /// checked by the service. No syntax grammar or automatic server call.
     pub fn request_semantic_tokens(&mut self,registry:&LanguageServerRegistry)->Result<crate::RpcId>{
         self.commands(registry)?;
-        ensure!(!self.closing&&!self.retired,"Editor worker closing");
+        ensure!(!self.closing&&!self.retired&&self.current_owner_snapshot(),"Editor owner changed or worker closing");
         match self.service.request_semantic_tokens(registry,&self.stamp){
             Err(error) if self.service.phase()==LspPhase::Failed=>{self.failed(error)?;unreachable!()},
             result=>result,

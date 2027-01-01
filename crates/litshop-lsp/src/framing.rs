@@ -164,12 +164,26 @@ pub fn read_frame(reader:&mut impl Read)->Result<Option<Message>>{
 }
 /// Serializes first so length is actual UTF-8 bytes, not Unicode characters.
 pub fn write_frame(writer:&mut impl Write,value:&Value)->Result<()>{
+    write_frame_guarded(writer,value,&||true)?;Ok(())
+}
+/// Validate and serialize the entire bounded frame before the final short
+/// owner admission check. False writes no header/body and is not a transport
+/// failure. Once admitted, finish that one frame without holding any owner
+/// mailbox lock, even if a later edit/close occurs during the actual write.
+pub(crate) fn write_frame_guarded(writer:&mut impl Write,value:&Value,current:&dyn Fn()->bool)->Result<bool>{
     // Outbound Value constructors share the same strict envelope shape.
-    decode_message(value.clone())?;
-    let body=serde_json::to_vec(value)?;
-    ensure!((1..=MAX_FRAME_BYTES).contains(&body.len()),"Outgoing LSP frame exceeds bound");
-    write!(writer,"Content-Length: {}\r\n\r\n",body.len())?;
-    writer.write_all(&body)?;writer.flush()?;Ok(())
+    // If preparation itself rejects a now-superseded buffer, do not turn
+    // the obsolete edit into a transport failure either.
+    let prepared=(||->Result<(String,Vec<u8>)>{
+        decode_message(value.clone())?;
+        let body=serde_json::to_vec(value)?;
+        ensure!((1..=MAX_FRAME_BYTES).contains(&body.len()),"Outgoing LSP frame exceeds bound");
+        Ok((format!("Content-Length: {}\r\n\r\n",body.len()),body))
+    })();
+    if !current(){return Ok(false)}
+    let (header,body)=prepared?;
+    writer.write_all(header.as_bytes())?;
+    writer.write_all(&body)?;writer.flush()?;Ok(true)
 }
 
 #[cfg(test)]

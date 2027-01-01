@@ -41,6 +41,144 @@ fn memory()->Result<FixtureMemory>{Ok(FixtureMemory{reader:Cursor::new(encoded(j
     "jsonrpc":"2.0","id":1,"result":{"capabilities":{"textDocumentSync":1}}
 }))?),writer:Vec::new()})}
 
+// Actual in-memory stdio framing; no external process. The two hooks run
+// deterministically either when service obtains transport I/O after the
+// worker has taken a snapshot, or inside a real writer call.
+type Hook=std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+type Wire=std::rc::Rc<std::cell::RefCell<Vec<u8>>>;
+struct HookWriter{wire:Wire,before_write:Hook}
+impl std::io::Write for HookWriter{
+    fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
+        let hook=self.before_write.borrow_mut().take();
+        if let Some(hook)=hook{hook();}
+        self.wire.borrow_mut().extend_from_slice(bytes);Ok(bytes.len())
+    }
+    fn flush(&mut self)->std::io::Result<()>{Ok(())}
+}
+struct HookMemory{reader:Cursor<Vec<u8>>,writer:HookWriter,before_io:Hook}
+impl OwnedLspStdio for HookMemory{
+    type Reader=Cursor<Vec<u8>>;type Writer=HookWriter;
+    fn io(&mut self)->(&mut Self::Reader,&mut Self::Writer){
+        let hook=self.before_io.borrow_mut().take();
+        if let Some(hook)=hook{hook();}
+        (&mut self.reader,&mut self.writer)
+    }
+    fn retire(&mut self)->Result<()>{Ok(())} // memory-only fixture, no process
+}
+fn hook_memory()->Result<(HookMemory,Wire,Hook,Hook)>{
+    let wire:Wire=Default::default();let before_io:Hook=Default::default();let before_write:Hook=Default::default();
+    let reader=Cursor::new(encoded(json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":{
+        "textDocumentSync":1,"diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false}
+    }}}))?);
+    Ok((HookMemory{reader,writer:HookWriter{wire:wire.clone(),before_write:before_write.clone()},before_io:before_io.clone()},wire,before_io,before_write))
+}
+fn actual_notifications(wire:&Wire)->Result<Vec<(String,serde_json::Value)>>{
+    let mut source=Cursor::new(wire.borrow().clone());let mut rows=vec![];
+    while let Some(message)=read_frame(&mut source)?{
+        if let Message::Notification{method,params}=message{
+            rows.push((method,params.unwrap_or(serde_json::Value::Null)));
+        }
+    }
+    Ok(rows)
+}
+fn actual_changes(wire:&Wire)->Result<Vec<serde_json::Value>>{
+    Ok(actual_notifications(wire)?.into_iter().filter_map(|(method,params)|
+        (method=="textDocument/didChange").then_some(params)).collect())
+}
+
+#[test]
+fn editor_did_change_newer_owner_snapshot_at_transport_admission_has_no_old_wire()->Result<()>{
+    use litshop_lsp::editor_host::{EditorWorker,WorkerStatus};
+    let (_temp,root,file,registry)=synthetic()?;
+    let (memory,wire,before_io,_)=hook_memory()?;
+    let mut service=LspService::start(launch(&registry,&[root])?,&registry,|_|Ok(memory))?;
+    assert!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(_)));
+    let id=Uuid::new_v4();
+    let (mut worker,port)=EditorWorker::attach(service,&registry,id,&file,1,OLD.into())?;
+    let port=std::rc::Rc::new(std::cell::RefCell::new(port));
+    let withheld="WITHHELD superseded dirty source";
+    assert!(port.borrow_mut().submit_text(withheld.into())?);
+    let owner=port.clone();
+    *before_io.borrow_mut()=Some(Box::new(move||assert!(owner.borrow_mut().submit_text(NEW.into()).unwrap())));
+    // The old edit has been taken by commands, the real service has
+    // checked physical authority, then its transport access sees the new
+    // owner revision. No old edit/version is allowed on the wire.
+    worker.commands(&registry)?;
+    assert!(before_io.borrow().is_none());
+    assert!(actual_changes(&wire)?.is_empty());
+    assert_eq!(worker.phase(),LspPhase::Ready);
+    assert_eq!(port.borrow().status(),WorkerStatus::Active);
+    assert!(port.borrow().matches_owner(id,&file,LanguageId::Fortran,NEW));
+    assert!(!String::from_utf8(wire.borrow().clone())?.contains(withheld));
+    worker.commands(&registry)?;
+    let changes=actual_changes(&wire)?;
+    assert_eq!(changes.len(),1);assert_eq!(changes[0]["textDocument"]["version"],2);
+    assert_eq!(changes[0]["contentChanges"][0]["text"],NEW);
+    worker.commands(&registry)?;assert_eq!(actual_changes(&wire)?.len(),1);
+    assert_eq!(fs::read_to_string(&file)?,OLD);worker.retire()?;Ok(())
+}
+
+#[test]
+fn editor_did_change_close_during_prior_request_cancel_never_writes_withdrawn_text()->Result<()>{
+    use litshop_lsp::editor_host::{EditorWorker,WorkerStatus};
+    let (_temp,root,file,registry)=synthetic()?;
+    let (memory,wire,_before_io,before_write)=hook_memory()?;
+    let mut service=LspService::start(launch(&registry,&[root])?,&registry,|_|Ok(memory))?;
+    assert!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(c) if c.pull_diagnostics));
+    let (mut worker,port)=EditorWorker::attach(service,&registry,Uuid::new_v4(),&file,1,OLD.into())?;
+    // A real pending document request ensures the worker must write
+    // $/cancelRequest first; revoke after the initial owner check and before
+    // the actual dirty frame's final writer admission.
+    let _request=worker.request_diagnostics(&registry)?;
+    let port=std::rc::Rc::new(std::cell::RefCell::new(port));
+    let withdrawn="WITHDRAWN private dirty source";
+    assert!(port.borrow_mut().submit_text(withdrawn.into())?);
+    let owner=port.clone();
+    *before_write.borrow_mut()=Some(Box::new(move||owner.borrow_mut().close()));
+    worker.commands(&registry)?;
+    assert!(before_write.borrow().is_none());
+    assert_eq!(port.borrow().status(),WorkerStatus::Closing);
+    assert_eq!(worker.phase(),LspPhase::Ready); // skipped old change, not failed service
+    assert!(actual_notifications(&wire)?.iter().any(|(method,_)|method=="$/cancelRequest"));
+    assert!(actual_changes(&wire)?.is_empty());
+    assert!(!String::from_utf8(wire.borrow().clone())?.contains(withdrawn));
+    // The actual close wins on the next command; no automatic replay.
+    worker.commands(&registry)?;
+    assert_eq!(worker.phase(),LspPhase::ShuttingDown);
+    assert!(actual_notifications(&wire)?.iter().any(|(method,_)|method=="textDocument/didClose"));
+    assert!(actual_changes(&wire)?.is_empty());
+    assert_eq!(fs::read_to_string(&file)?,OLD);worker.retire()?;Ok(())
+}
+
+#[test]
+fn editor_did_change_already_admitted_write_finishes_then_newer_snapshot_no_rollback()->Result<()>{
+    use litshop_lsp::editor_host::EditorWorker;
+    let (_temp,root,file,registry)=synthetic()?;
+    let (memory,wire,_before_io,before_write)=hook_memory()?;
+    let mut service=LspService::start(launch(&registry,&[root])?,&registry,|_|Ok(memory))?;
+    assert!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(_)));
+    let (mut worker,port)=EditorWorker::attach(service,&registry,Uuid::new_v4(),&file,1,OLD.into())?;
+    let port=std::rc::Rc::new(std::cell::RefCell::new(port));
+    let admitted="ADMITTED first dirty text";
+    assert!(port.borrow_mut().submit_text(admitted.into())?);
+    let owner=port.clone();
+    // No outstanding request: this first actual writer call is the
+    // admitted didChange header. The callback can take the owner mailbox
+    // immediately, proving no owner lock spans the actual write. The
+    // already-admitted frame completes, then the new snapshot is sent once.
+    *before_write.borrow_mut()=Some(Box::new(move||assert!(owner.borrow_mut().submit_text(NEW.into()).unwrap())));
+    worker.commands(&registry)?;
+    let changes=actual_changes(&wire)?;
+    assert_eq!(changes.len(),1);assert_eq!(changes[0]["textDocument"]["version"],2);
+    assert_eq!(changes[0]["contentChanges"][0]["text"],admitted);
+    worker.commands(&registry)?;
+    let changes=actual_changes(&wire)?;
+    assert_eq!(changes.len(),2);assert_eq!(changes[1]["textDocument"]["version"],3);
+    assert_eq!(changes[1]["contentChanges"][0]["text"],NEW);
+    worker.commands(&registry)?;assert_eq!(actual_changes(&wire)?.len(),2);
+    assert_eq!(fs::read_to_string(&file)?,OLD);worker.retire()?;Ok(())
+}
+
 #[test]
 fn service_rejects_unreviewed_multi_root_and_stale_launch_before_transport()->Result<()>{
     let (temp,root,_file,mut registry)=synthetic()?;

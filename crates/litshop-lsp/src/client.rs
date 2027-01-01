@@ -3,7 +3,7 @@
 //! owner document paths; no code here starts a child or opens a server URI.
 //! A blocking reader belongs on a worker, not an editor paint thread.
 use crate::{
-    framing::{read_frame,write_frame,Message,RpcId,RpcResponseError},
+    framing::{read_frame,write_frame,write_frame_guarded,Message,RpcId,RpcResponseError},
     document::{valid_language_id,version_for_wire,DocumentUri,DocumentStamp,Position,Range,TextSnapshot},
     projection::{normalize_diagnostics,normalize_pull_diagnostics,semantic_response,SemanticBase,Diagnostic,SemanticLegend,NormalizedSemanticTokens},
 };
@@ -197,6 +197,13 @@ impl LspClient{
     /// Full-buffer host edits are translated to negotiated full sync or
     /// one exact full-range incremental replacement. No offset guesses.
     pub fn did_change(&mut self,writer:&mut impl Write,expected:&DocumentStamp,revision:u64,text:String)->Result<DocumentStamp>{
+        self.did_change_guarded(writer,expected,revision,text,&||true)?.context("LSP document change not admitted")
+    }
+    /// Same protocol operation for an owner mailbox snapshot. A stale
+    /// snapshot does not allocate a wire version, replace document text or
+    /// fabricate a successful stamp. Recheck at actual framed writer
+    /// admission, after any previous-request cancellations and serialization.
+    pub(crate) fn did_change_guarded(&mut self,writer:&mut impl Write,expected:&DocumentStamp,revision:u64,text:String,current:&dyn Fn()->bool)->Result<Option<DocumentStamp>>{
         ensure!(self.is_current(expected)&&revision>expected.revision,"LSP document revision changed or is stale");
         let sync=self.capabilities.as_ref().unwrap().text_sync;
         ensure!(sync!=TextSync::None,"Server did not negotiate document changes");
@@ -206,12 +213,27 @@ impl LspClient{
             let old=&self.docs.get(expected.uri.as_str()).unwrap().snapshot;
             json!({"range":Range{start:Position{line:0,character:0},end:old.end_position()},"text":snapshot.text()})
         };
-        let version=self.allocate_version()?;
+        // A superseded buffer should not even cancel old document requests
+        // if it is already stale. Cancellation itself can block; recheck
+        // again after it, immediately before the dirty didChange frame.
+        if !current(){return Ok(None)}
+        let version=version_for_wire(self.next_version)?;
+        let next=self.next_version.checked_add(1).context("LSP document version exhausted")?;
         self.cancel_matching(writer,expected,None)?;
-        self.notify(writer,"textDocument/didChange",Some(json!({"textDocument":{"uri":expected.uri.as_str(),"version":version},"contentChanges":[change]})))?;
+        let frame=json!({"jsonrpc":"2.0","method":"textDocument/didChange",
+            "params":{"textDocument":{"uri":expected.uri.as_str(),"version":version},"contentChanges":[change]}});
+        match write_frame_guarded(writer,&frame,current){
+            Ok(false)=>return Ok(None),
+            Ok(true)=>{},
+            Err(error)=>{self.fail();return Err(error)}
+        }
+        // A real admitted write cannot be rolled back because the owner
+        // changes during transport I/O. Publish that actual protocol state,
+        // and let the worker handle the newest mailbox next.
+        self.next_version=next;
         let stamp=DocumentStamp{session_id:self.session_id,uri:expected.uri.clone(),version,revision};
         let semantic_base=self.docs.remove(stamp.uri.as_str()).and_then(|doc|doc.semantic_base);
-        self.docs.insert(stamp.uri.as_str().into(),OpenDocument{stamp:stamp.clone(),snapshot,semantic_base});Ok(stamp)
+        self.docs.insert(stamp.uri.as_str().into(),OpenDocument{stamp:stamp.clone(),snapshot,semantic_base});Ok(Some(stamp))
     }
     pub fn did_close(&mut self,writer:&mut impl Write,expected:&DocumentStamp)->Result<()>{
         ensure!(self.is_current(expected),"LSP document close is stale");

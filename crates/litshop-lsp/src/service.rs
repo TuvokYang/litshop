@@ -226,16 +226,24 @@ impl<T:OwnedLspStdio>LspService<T>{
     /// A native editor must increment its own revision when its exact text
     /// changes. Stale projection is dropped before any new document result.
     pub fn change_document(&mut self,registry:&LanguageServerRegistry,expected:&EditorStamp,revision:u64,text:String)->Result<EditorStamp>{
+        self.change_document_guarded(registry,expected,revision,text,&||true)?.context("LSP editor change not admitted")
+    }
+    /// Same actual reviewed document/launch, but the owner may supersede
+    /// its queued snapshot while source verification, transport access,
+    /// cancellation or frame preparation is in progress. None is a skipped
+    /// old edit, not a send, failure or revised document.
+    pub(crate) fn change_document_guarded(&mut self,registry:&LanguageServerRegistry,expected:&EditorStamp,revision:u64,text:String,current:&dyn Fn()->bool)->Result<Option<EditorStamp>>{
         self.check_authority(registry)?;
         ensure!(revision>expected.revision&&revision<=MAX_SAFE_SEQUENCE,"LSP editor revision must advance");
         let prior=self.expected(expected)?.protocol.clone();
         let hash=text_hash(&text)?;
-        let result={let (_,writer)=self.transport.io();self.client.did_change(writer,&prior,revision,text)};
-        let protocol=self.protocol_result(result)?;
+        if !current(){return Ok(None)}
+        let result={let (_,writer)=self.transport.io();self.client.did_change_guarded(writer,&prior,revision,text,current)};
+        let Some(protocol)=self.protocol_result(result)? else{return Ok(None)};
         let id=expected.document_id;let editor=editor_stamp(id,&protocol);
         let doc=self.documents.get_mut(&id).context("LSP editor retired")?;
         doc.protocol=protocol;doc.editor=editor.clone();doc.text_hash=hash;doc.status=DiagnosticStatus::Awaiting;doc.frame=None;doc.semantic_status=SemanticStatus::Awaiting;doc.semantic_frame=None;
-        self.check_authority(registry)?;Ok(editor)
+        self.check_authority(registry)?;Ok(Some(editor))
     }
     pub fn request_diagnostics(&mut self,registry:&LanguageServerRegistry,expected:&EditorStamp)->Result<crate::RpcId>{
         self.check_authority(registry)?;
