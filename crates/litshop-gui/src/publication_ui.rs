@@ -28,8 +28,7 @@ pub struct Publication {
     assistant_selection:Option<BlockSelection>,
     source_view:PublicationSourceView,
     view_id:Uuid,
-    render_scroll:gpui::ScrollHandle,
-    source_scroll:gpui::ScrollHandle,
+    render_scroll_epoch:u64,
     pub offset: usize,
     blocks: Arc<Vec<LayoutBlock>>,
     fragments: Arc<BTreeMap<String, usize>>,
@@ -39,6 +38,29 @@ pub struct Publication {
     anchor_hint: Option<(usize, String)>,
     search_excerpt: Option<(usize, String)>,
     images: BTreeMap<String, reader::PageImage>,
+}
+/// UI-only handles; Publication is transferred through a background
+/// jobs::Outcome and must remain Send. ScrollHandle is Rc<RefCell<_>>.
+/// Only the owning Workbench retains these two independent positions.
+#[derive(Default)]
+pub(super) struct PublicationViewport{state:std::cell::RefCell<Option<PublicationScrollState>>}
+struct PublicationScrollState{
+    view:Uuid,render_key:(u32,usize,u64),source_offset:u64,
+    render:gpui::ScrollHandle,source:gpui::ScrollHandle,
+}
+impl PublicationViewport{
+    fn handle(&self,p:&Publication)->gpui::ScrollHandle{
+        let render_key=(p.page,p.offset,p.render_scroll_epoch);
+        let source_offset=p.source_view.offset;
+        let mut slot=self.state.borrow_mut();
+        if slot.as_ref().is_none_or(|state|state.view!=p.view_id){
+            *slot=Some(PublicationScrollState{view:p.view_id,render_key,source_offset,render:Default::default(),source:Default::default()});
+        }
+        let state=slot.as_mut().expect("Publication viewport initialized");
+        if state.render_key!=render_key{state.render_key=render_key;state.render=Default::default();}
+        if state.source_offset!=source_offset{state.source_offset=source_offset;state.source=Default::default();}
+        if p.source_mode(){state.source.clone()}else{state.render.clone()}
+    }
 }
 const BLOCK_PAGE: usize = 48;
 const SOURCE_VIEW_BYTES:u64=32*1024;
@@ -199,7 +221,7 @@ impl Publication {
     fn fresh(path:PathBuf,name:String,epub:bool,unit_id:String,attachment_id:String,version:u64,sha256:String,bytes:u64,markdown:bool)->Self{
         Self{path,name,page:1,count:1,epub,unit_id,attachment_id,version,sha256,bytes,html_pages:None,markdown,
             markdown_ranges:Arc::new(vec![]),markdown_raw:Arc::new(String::new()),assistant_selection:None,
-            source_view:PublicationSourceView::default(),view_id:Uuid::new_v4(),render_scroll:gpui::ScrollHandle::default(),source_scroll:gpui::ScrollHandle::default(),offset:0,blocks:Arc::new(vec![]),
+            source_view:PublicationSourceView::default(),view_id:Uuid::new_v4(),render_scroll_epoch:0,offset:0,blocks:Arc::new(vec![]),
             fragments:Arc::new(BTreeMap::new()),navigation:None,navigation_issue:None,navigation_visible:false,anchor_hint:None,search_excerpt:None,images:BTreeMap::new()}
     }
     /// Verified independent comparison loader; never installs into the
@@ -294,7 +316,7 @@ impl Publication {
         key.validate_selection(text.get(range.clone()).context("Reader anchor is not a UTF-8 text range")?)?;
         self.set_rendered();
         self.assistant_selection=Some(BlockSelection{block:index,start:range.start,end:range.end,dragging:false});
-        self.offset=index;self.render_scroll.set_offset(gpui::point(px(0.),px(0.)));self.anchor_hint=None;self.search_excerpt=None;Ok(())
+        self.offset=index;self.render_scroll_epoch=self.render_scroll_epoch.wrapping_add(1);self.anchor_hint=None;self.search_excerpt=None;Ok(())
     }
     fn install_html(mut self,layout:HtmlReaderLayout,page:u32,current:&dyn Fn()->bool)->Result<Self>{
         match layout{
@@ -308,7 +330,7 @@ impl Publication {
         }
     }
     fn load_stream_page(mut self,page:u32,current:&dyn Fn()->bool)->Result<Self>{
-        self.set_rendered();self.render_scroll.set_offset(gpui::point(px(0.),px(0.)));let pages=self.html_pages.as_ref().context("No verified HTML viewport")?;
+        self.set_rendered();self.render_scroll_epoch=self.render_scroll_epoch.wrapping_add(1);let pages=self.html_pages.as_ref().context("No verified HTML viewport")?;
         anyhow::ensure!(pages.completion().source_sha256==self.sha256&&pages.completion().source_bytes==self.bytes,"HTML reader identity changed");
         let view=pages.read_page(page,current)?;self.page=page;self.count=pages.page_count();
         self.blocks=Arc::new(view.blocks);self.offset=0;
@@ -318,7 +340,7 @@ impl Publication {
         self.fragments=Arc::new(BTreeMap::new());self.assistant_selection=None;self.anchor_hint=None;self.search_excerpt=None;self.images.clear();Ok(self)
     }
     fn load(mut self, page: u32) -> Result<Self> {
-        self.set_rendered();self.render_scroll.set_offset(gpui::point(px(0.),px(0.)));if self.markdown {
+        self.set_rendered();self.render_scroll_epoch=self.render_scroll_epoch.wrapping_add(1);if self.markdown {
             use std::io::Read;
             let cap=crate::reader_assistant_selection::MAX_MARKDOWN_BYTES;
             let mut raw=String::new();
@@ -764,7 +786,6 @@ impl Workbench {
         self.profiles.require_current()?;
         let p=self.publication.as_mut().context("Publication not open")?;
         anyhow::ensure!(p.view_id==view&&!p.epub&&offset%SOURCE_VIEW_BYTES==0&&(offset<p.bytes||p.bytes==0&&offset==0),"Invalid publication source page");
-        if offset!=p.source_view.offset{p.source_scroll.set_offset(gpui::point(px(0.),px(0.)));}
         let pending=p.source_view.request(offset);
         let view_id=p.view_id;let request=pending.request;let live=Arc::downgrade(&pending.live);
         let root=self.root.clone();let root_for_job=root.clone();let unit=p.unit_id.clone();let attachment=p.attachment_id.clone();
@@ -1028,7 +1049,7 @@ impl Workbench {
                     if !this.publication.as_ref().is_some_and(|p|p.view_id==view&&p.source_mode()==source){return;}
                     if source{let result=this.publication_source_page(view,offset.saturating_sub(SOURCE_VIEW_BYTES),cx);this.report(result,"");}
                     else if streamed{let result=this.publication_chapter(previous_page,cx);this.report(result,"");}
-                    else if let Some(p)=this.publication.as_mut(){p.offset=start.saturating_sub(BLOCK_PAGE);p.render_scroll.set_offset(gpui::point(px(0.),px(0.)));p.assistant_selection=None;}
+                    else if let Some(p)=this.publication.as_mut(){p.offset=start.saturating_sub(BLOCK_PAGE);p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
                     cx.notify();
                 }))))
              .child(div().min_w_0().max_w(px(250.)).truncate().text_xs().text_color(rgb(ds::MUTED)).child(indicator))
@@ -1037,7 +1058,7 @@ impl Workbench {
                     if !this.publication.as_ref().is_some_and(|p|p.view_id==view&&p.source_mode()==source){return;}
                     if source{let result=this.publication_source_page(view,offset+SOURCE_VIEW_BYTES,cx);this.report(result,"");}
                     else if streamed{let result=this.publication_chapter(next_page,cx);this.report(result,"");}
-                    else if let Some(p)=this.publication.as_mut(){p.offset=end;p.render_scroll.set_offset(gpui::point(px(0.),px(0.)));p.assistant_selection=None;}
+                    else if let Some(p)=this.publication.as_mut(){p.offset=end;p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
                     cx.notify();
                 }))))
             .child(div().flex_1().min_w_0())
@@ -1074,9 +1095,10 @@ impl Workbench {
         }
         // Fixed toolbar; all remaining center area is the reading viewport.
         // No inset card, border, max-width paper or artificial blank spacer.
+        let scroll=self.publication_viewport.handle(p);
         div().id("publication-reader").min_w_0().min_h_0().flex_1().h_full().flex().flex_col().bg(rgb(ds::SURFACE)).overflow_hidden()
             .child(toolbar)
-            .child(div().id(SharedString::from(format!("publication-document-scroll-{view}-{source}-{}",if source{offset}else{p.offset as u64}))).w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().track_scroll(if source{&p.source_scroll}else{&p.render_scroll}).flex().flex_col().child(content))
+            .child(div().id(SharedString::from(format!("publication-document-scroll-{view}-{source}-{}",if source{offset}else{p.offset as u64}))).w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().track_scroll(&scroll).flex().flex_col().child(content))
             .into_any_element()
     }
     pub fn render_publication(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1143,6 +1165,9 @@ impl Workbench {
         p.assistant_selection=Some(BlockSelection{block,start:range.start,end:range.end,dragging:false});
         let s=p.assistant_selection(block).context("Exact selection unavailable")?;
         ReaderAssistantKey::new(s.source,s.anchor,&s.text,None,"a".repeat(64),ReaderAssistantKind::Conversation)
+    }
+    #[test]fn publication_worker_data_stays_send(){
+        fn require_send<T:Send>(){}require_send::<Publication>();
     }
     #[test]fn verified_source_mode_restores_rendered_anchor_and_independent_comparison()->Result<()>{
         let td=tempfile::tempdir()?;let mut lib=Library::open(td.path().join("library"))?;let root=lib.root().to_owned();
