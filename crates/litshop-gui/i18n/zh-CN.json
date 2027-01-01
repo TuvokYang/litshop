@@ -11592,7 +11592,7 @@
   "reader.text-status.mixed-endings": {"compact": "混合换行", "full": "混合换行"},
   "reader.text-status.no-endings": {"compact": "无换行", "full": "无换行"},
   "reader.text-status.tooltip": {"compact": "编码 {encoding} · 换行 {ending} · {lines} 行 · {cursor} · {bytes} B", "full": "编码 {encoding} · 换行 {ending} · {lines} 行 · {cursor} · {bytes} B"},
-  "reader.encoding.original-only": {"compact":"原文","full":"默认编码无法解码；仅显示原始字节，请右键标签选择其他编码"},
+  "reader.encoding.original-only": {"compact":"编码","full":"无法以当前编码打开此文件。右键标签选择其他编码。"},
   "reader.encoding.decoded-text": {"compact":"解码","full":"解码后的文本（非原始字节坐标）"},
   "reader.encoding.reopen": {"compact":"编码","full":"以其他编码打开"},
   "reader.encoding.preference-failed": {"compact":"提醒","full":"已打开，未能保存编码偏好"},
