@@ -1735,6 +1735,7 @@ impl SessionManager{
     }
     pub fn send_exact_reader_history_guarded(&self,id:&str,epoch:&str,text:String,visible:String,approved:bool,release:ReviewedReaderHistoryGuard)->Result<u64>{
         ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Explicit reader history approval required");
+        ensure!(release.capacity.as_ref().is_none_or(|capacity|capacity.pending_bytes()==text.len()),"Reviewed reader context byte estimate differs from exact approved prompt");
         let entry=self.entries.get(id).context("Unknown reader actor")?;
         let exact=|s:&State|s.reader_history_actor.as_deref()==Some(id)&&s.status.session_epoch==epoch&&s.next_turn==release.expected_turn
             &&s.status.completed_turn==release.expected_turn.checked_sub(1).filter(|n|*n>0)&&s.runtime_idle()&&s.transcript_scope.is_none()&&s.queue.is_none()
@@ -1786,6 +1787,10 @@ impl SessionManager{
         let caps=s.status.negotiated.as_ref().context("Session capabilities unavailable")?.prompt_capabilities;
         ensure!(continuation.is_none()||attachments.is_empty(),"Tool continuation cannot inject attachments");
         let bound=prompt_content::scoped_binding(wire.as_deref().unwrap_or(&text),&attachments,caps,environment_data)?;
+        if let Some(TurnRelease::ReaderHistory(g))=&release{
+            ensure!(g.capacity.as_ref().is_none_or(|capacity|capacity.pending_bytes()==bound.len()),
+                "Reviewed reader context byte estimate differs from exact bound prompt");
+        }
         s.result_guard.check_bytes(bound.as_bytes())?;
         let reported=s.status.usage.context.as_ref().map(|v|(v.used,v.size));
         s.status.host_context_budget.admit(reported,bound.len())?;

@@ -697,6 +697,13 @@ for line in sys.stdin:
         if let Ok(capacity)=manager.reviewed_reader_context_capacity(&id,&status.session_epoch,BODY.len()){break (status,capacity);}
         ensure!(Instant::now()<deadline,"Initial actual usage missing");thread::sleep(Duration::from_millis(5));};
     assert_eq!(capacity.reported(),(0,1000));
+    // A genuine smaller capacity proof cannot authorize a larger body, even
+    // when all model/epoch/telemetry witnesses are otherwise current.
+    let short=manager.reviewed_reader_context_capacity(&id,&ready.session_epoch,1)?;
+    let wrong=ReviewedReaderHistoryGuard::new(ready.config_revision,"fixture-model".into(),Arc::new(||true))?.with_required_context(short)?;
+    assert!(manager.send_exact_reader_history_guarded(&id,&ready.session_epoch,"x".repeat(1001),"Reviewed fixture question".into(),true,wrong).is_err());
+    assert!(!once.load(Ordering::Acquire)&&!root.path().join("unexpected-wire").exists());
+    assert_eq!(manager.status(&id).context("Reader actor disappeared")?.phase,SessionPhase::Ready);
     let release=ReviewedReaderHistoryGuard::new(ready.config_revision,"fixture-model".into(),Arc::new(||true))?.with_required_context(capacity)?;
     assert_eq!(manager.send_exact_reader_history_guarded(&id,&ready.session_epoch,BODY.into(),"Reviewed fixture question".into(),true,release)?,1);
     assert!(once.load(Ordering::Acquire));assert!(root.path().join("capacity-drift-flushed").exists());
