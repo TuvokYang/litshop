@@ -160,6 +160,31 @@ mod tests{
         assert!(f.preview().is_err());assert!(!f.destination.exists());
         assert_eq!(fs::read(recipe)?,b"Retain legacy declaration");assert_eq!(fs::read(f.source.join("main.py"))?,SOURCE);Ok(())
     }
+    #[test]fn legacy_ptc_migration_unresolved_private_namespace_blocks_vacant_and_identical()->Result<()>{
+        let f=Fixture::new()?;
+        // A selected or different package's private intent/stage blocks
+        // even an otherwise vacant/identical target. Case variants cannot
+        // turn uncertain prior publication into a fresh copy suggestion.
+        for name in [".litshop-ptc-copy-ptc_migrate",".LITSHOP-PTC-COPY-ptc_other",
+            ".litshop-ptc-stage-00000000-0000-4000-8000-000000000001",".LITSHOP-PTC-STAGE-unknown"]{
+            let reserved=f.tools.join(name);private(&reserved)?;
+            fs::write(reserved.join("canary"),b"retained private state")?;
+            let p=f.preview()?;assert_eq!(p.destination,PtcMigrationDestination::BlockedCollisionNoOp);
+            assert!(p.existing_destination_manifest_sha256.is_none()&&!p.applied());
+            assert!(!f.destination.exists());
+            package(&f.destination,SOURCE)?;
+            let p=f.preview()?;assert_eq!(p.destination,PtcMigrationDestination::BlockedCollisionNoOp);
+            assert!(p.existing_destination_entry_sha256.is_none()&&!p.applied());
+            assert_eq!(fs::read(f.destination.join("main.py"))?,SOURCE);
+            assert_eq!(fs::read(reserved.join("canary"))?,b"retained private state");
+            // Move synthetic entries aside, never an operation of preview.
+            fs::rename(&reserved,f.tools.join(format!("retained-{}",Uuid::new_v4())))?;
+            fs::rename(&f.destination,f.tools.join(format!("retained-{}",Uuid::new_v4())))?;
+            assert_eq!(f.preview()?.destination,PtcMigrationDestination::VacantAtObservation);
+        }
+        assert_eq!(fs::read(f.source.join("manifest.json"))?,MANIFEST);
+        assert_eq!(fs::read(f.source.join("main.py"))?,SOURCE);Ok(())
+    }
     #[test]fn legacy_ptc_migration_case_recipe_and_link_collisions_never_follow_or_overwrite()->Result<()> {
         let f=Fixture::new()?;let case=f.tools.join("PTC_MIGRATE");private(&case)?;
         let p=f.preview()?;assert_eq!(p.destination,PtcMigrationDestination::BlockedCollisionNoOp);assert!(p.existing_destination_entry_sha256.is_none());fs::rename(&case,f.tools.join("saved_case"))?;
