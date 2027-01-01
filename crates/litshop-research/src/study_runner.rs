@@ -4035,7 +4035,7 @@ for line in sys.stdin:
         // Like the existing manual and group runtime fixtures, the actual
         // subprocess must never write a test profile into the real registry.
         let temp=tempfile::tempdir()?;
-        let root=temp.path().canonicalize()?.join(format!("litshop-coordinator-telemetry-{}",Uuid::new_v4()));
+        let root=temp.path().canonicalize()?.join(format!("litshop-coordinator-telemetry-{}",uuid::Uuid::new_v4()));
         for x in ["config/litshop","home","cache","data","tmp"]{fs::create_dir_all(root.join(x))?;}
         let result=std::process::Command::new(std::env::current_exe()?)
             .args(["--exact","study_runner::actual_child_runtime::isolated_native_coordinator_telemetry_worker","--ignored","--nocapture"])
@@ -4059,7 +4059,7 @@ for line in sys.stdin:
         use litshop_plugins::agent_profiles::{AgentRegistry,ConfigValue,ResearchAccess,ResearchTransport};
         let root=PathBuf::from(std::env::var_os("LITSHOP_COORDINATOR_TELEMETRY_TEST_ROOT").context("Isolated Coordinator telemetry root required")?);
         let suffix=root.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("litshop-coordinator-telemetry-")).context("Invalid fixture root")?;
-        ensure!(Uuid::parse_str(suffix)?.get_version_num()==4&&root.canonicalize()?==root&&!root.join("library").exists(),"Refusing nonfresh fixture");
+        ensure!(uuid::Uuid::parse_str(suffix)?.get_version_num()==4&&root.canonicalize()?==root&&!root.join("library").exists(),"Refusing nonfresh fixture");
         ensure!(litshop_plugins::agent_profiles::default_registry_path()?.starts_with(root.join("config")),"Refusing nonisolated registry");
         let library=root.join("library");let _library=Library::open(&library)?;
         let project=StudyProject::create(&root.join("projects"),&library,"Actual owner telemetry","")?;
