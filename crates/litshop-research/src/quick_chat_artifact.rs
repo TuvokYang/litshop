@@ -225,6 +225,67 @@ impl QuickAssistantHost{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_reaped_quick_root_seals_selected_bytes_and_preserves_unknown_or_changed_files()->Result<()>{
+        use crate::quick_assistant_lifecycle::QuickAssistantReview;
+        use std::{fs,os::unix::fs::symlink};
+        let temp=tempfile::tempdir()?;
+        let device=temp.path().join("device");let library=temp.path().join("library");let research=temp.path().join("research");
+        for dir in [&device,&library,&research]{fs::create_dir(dir)?;}
+        let base=device.join("quick-assistant-transient");let chat=Uuid::new_v4();
+        let mut host=QuickAssistantReview::prepare_at(chat,&base,&library,&research)?.approve(true)?;
+        let workspace=host.temporary_workspace().context("Missing actual private workspace")?.to_owned();
+        // Explicit owner-controlled fixture producer. No ACP tool, OS
+        // execution or model file capability is invented here.
+        let original=b"actual selected output";
+        let selected=workspace.join("tmp/result.txt");fs::write(&selected,original)?;
+        fs::write(library.join("canary"),b"private library")?;
+        let outside=workspace.join("tmp/outside-link");symlink(library.join("canary"),&outside)?;
+        fs::hard_link(&selected,workspace.join("tmp/hardlink"))?;
+        let oversized=workspace.join("tmp/oversized");fs::File::create(&oversized)?.set_len(MAX_QUICK_ARTIFACT_BYTES as u64+1)?;
+        let guard=ResultGuard::default();let mut db=ChatCatalog::open(&device.join("quick.sqlite3"))?;
+        let writer=QuickChatWriter::create(&mut db,&chat.to_string(),"Quick output fixture",&guard)?;
+        let archive=writer.finish(&mut db,QuickChatOutcome::Closed)?;
+        let path=RelativePath::new("tmp/result.txt")?;
+        assert!(host.prepare_artifact_seal(&archive,&path,&guard).is_err(),"No file seal before actual lifecycle reap");
+        host.request_stop()?;assert!(host.poll_reap()?);host.finalize_archive(&archive)?;
+        assert!(host.prepare_artifact_seal(&archive,&RelativePath::new("tmp/outside-link")?,&guard).is_err());
+        assert!(host.prepare_artifact_seal(&archive,&RelativePath::new("tmp/hardlink")?,&guard).is_err());
+        assert!(host.prepare_artifact_seal(&archive,&RelativePath::new("tmp/oversized")?,&guard).is_err());
+        fs::remove_file(workspace.join("tmp/hardlink"))?; // explicit fixture-owner action only
+        let review=host.prepare_artifact_seal(&archive,&path,&guard)?;
+        assert_eq!(review.header().byte_count(),original.len() as u64);
+        assert_eq!(review.header().sha256(),sha(original));
+        assert!(host.approve_artifact_seal(&mut db,&archive,review,false,&guard).is_err());
+        assert!(db.list_quick_artifacts(archive.chat_id(),archive.revision())?.is_empty());
+        let stale=host.prepare_artifact_seal(&archive,&path,&guard)?;
+        // Same bytes, different physical inode: exact review must still
+        // fail. Create sibling first so inode recycling cannot mask this.
+        let replacement=workspace.join("tmp/replacement");fs::write(&replacement,original)?;
+        fs::rename(&replacement,&selected)?;
+        assert!(host.approve_artifact_seal(&mut db,&archive,stale,true,&guard).is_err());
+        assert!(db.list_quick_artifacts(archive.chat_id(),archive.revision())?.is_empty());
+        let review=host.prepare_artifact_seal(&archive,&path,&guard)?;
+        let seal=host.approve_artifact_seal(&mut db,&archive,review,true,&guard)?;
+        seal.verify(&db,&archive)?;seal.verify_source(&host,&archive,&db)?;
+        assert_eq!(db.list_quick_artifacts(archive.chat_id(),archive.revision())?,vec![seal.header().clone()]);
+        assert_eq!(db.read_quick_artifact(seal.header())?,original);
+        let duplicate=host.prepare_artifact_seal(&archive,&path,&guard)?;
+        assert!(host.approve_artifact_seal(&mut db,&archive,duplicate,true,&guard).is_err(),"No overwrite/replay");
+        assert!(!host.cleanup(&archive)?,"Unknown files never disappear on cleanup");
+        assert_eq!(fs::read(&selected)?,original);
+        fs::write(&selected,b"changed after sealing")?;
+        assert!(seal.verify_source(&host,&archive,&db).is_err());
+        assert_eq!(db.read_quick_artifact(seal.header())?,original);
+        let db_path=device.join("quick.sqlite3");drop(db);
+        let read_only=ChatCatalog::open_readonly(&db_path)?;
+        seal.verify(&read_only,&archive)?;
+        assert_eq!(read_only.read_quick_artifact(seal.header())?,original);
+        assert_eq!(fs::read(library.join("canary"))?,b"private library");
+        assert!(outside.exists()&&oversized.exists()&&selected.exists());
+        Ok(())
+    }
     #[test]fn text_only_quick_actor_has_no_artifact_source()->Result<()>{
         let temp=tempfile::tempdir()?;let mut db=ChatCatalog::open(&temp.path().join("quick.sqlite3"))?;
         let id=Uuid::new_v4();let guard=ResultGuard::default();
