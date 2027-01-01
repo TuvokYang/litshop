@@ -12,12 +12,12 @@ fn grammar_candidate(path:&Path)->Option<&'static str>{
     if raw=="C"{return Some("cpp")}
     let ext=raw.to_ascii_lowercase();
     Some(match ext.as_str(){
-        "json"=>"json","py"|"pyw"=>"python","ts"=>"typescript","tsx"=>"tsx","js"|"jsx"|"mjs"|"cjs"=>"javascript",
+        "json"=>"json","py"|"pyw"|"pyi"=>"python","ts"|"mts"|"cts"=>"typescript","tsx"=>"tsx","js"|"jsx"|"mjs"|"cjs"=>"javascript",
         "c"=>"c","cpp"|"cc"|"cxx"|"hpp"|"hh"|"hxx"=>"cpp",
         "rs"=>"rust","md"|"markdown"=>"markdown","html"|"htm"|"xhtml"=>"html","css"=>"css",
         "go"=>"go","java"=>"java","toml"=>"toml","yaml"|"yml"=>"yaml","sh"|"bash"=>"bash",
         "rb"=>"ruby","swift"=>"swift","sql"=>"sql","cmake"=>"cmake",
-        "f"|"f90"|"f95"|"f03"|"f08"=>"fortran","v"|"sv"|"svh"=>"verilog","vhd"|"vhdl"=>"vhdl",
+        "f"|"for"|"f77"|"f90"|"f95"|"f03"|"f05"|"f08"|"f18"|"fpp"=>"fortran","v"|"vh"=>"verilog","sv"|"svh"=>"systemverilog","vhd"|"vhdl"=>"vhdl",
         _=>return None,
     })
 }
@@ -125,5 +125,7 @@ mod tests{
             assert_eq!(available_grammar(Path::new("script.py")),None);
         }
         assert_eq!(grammar_candidate(Path::new("module.F90")),Some("fortran"));
+        assert_eq!(grammar_candidate(Path::new("design.sv")),Some("systemverilog"));
+        assert_eq!(grammar_candidate(Path::new("design.v")),Some("verilog"));
     }
 }

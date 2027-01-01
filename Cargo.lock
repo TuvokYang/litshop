@@ -3933,6 +3933,7 @@ dependencies = [
  "litshop-external",
  "litshop-import",
  "litshop-index-native",
+ "litshop-lsp",
  "litshop-mcp",
  "litshop-media",
  "litshop-network",

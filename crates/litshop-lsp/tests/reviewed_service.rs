@@ -148,3 +148,65 @@ fn actual_reviewed_stdio_service_diagnostics_exact_editor_projection()->Result<(
     service.exit(&registry)?;assert_eq!(service.phase(),LspPhase::Exited);
     service.retire()?;Ok(())
 }
+
+#[test]
+#[ignore="explicit local Python controlled process; owner worker channel, not a production language server backend"]
+fn actual_editor_worker_channel_coalesces_edits_and_refuses_stale_owner_delivery()->Result<()>{
+    use litshop_lsp::editor_host::{EditorWorker,WorkerStatus};
+    let temp=tempfile::tempdir()?;let root=fs::canonicalize(temp.path())?;
+    let file=root.join("probe.f90");fs::write(&file,OLD)?;
+    let python=fs::canonicalize("/usr/bin/python3")?;
+    let peer=fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/service_stdio_peer.py"))?;
+    let registry=configured(python,vec![peer.to_str().unwrap().into()])?;
+    let mut service=LspService::start(launch(&registry,&[root.clone()])?,&registry,|spec|{
+        let mut child=Command::new(spec.executable()).args(spec.args()).current_dir(spec.working_directory())
+            .env_clear().env("PATH","/usr/bin:/bin").env("HOME",&root).env("PYTHONNOUSERSITE","1")
+            .env("PYTHONDONTWRITEBYTECODE","1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        let reader=BufReader::new(child.stdout.take().unwrap());let writer=child.stdin.take().unwrap();
+        Ok(FixtureProcess{reader,writer,child,exited:false})
+    })?;
+    assert!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(_)));
+    let id=Uuid::new_v4();
+    let (mut worker,mut port)=EditorWorker::attach(service,&registry,id,&file,1,OLD.into())?;
+    assert!(port.matches_owner(id,&file,OLD));
+    assert!(!port.matches_owner(Uuid::new_v4(),&file,OLD));
+    assert!(!port.matches_owner(id,&file,NEW));
+    assert!(matches!(worker.receive(&registry)?,ServiceEvent::DiagnosticsUpdated(_)));
+    assert!(port.update_pending());
+    // A delayed GUI callback cannot paint a valid-range earlier frame
+    // against a changed actual buffer before didChange reaches its worker.
+    assert!(port.take_current(NEW).is_none());
+    let intermediate=OLD.replace("item","temp");
+    assert!(port.submit_text(intermediate)?);
+    assert!(port.submit_text(NEW.into())?);
+    assert!(!port.submit_text(NEW.into())?);
+    assert!(worker.wait_for_command(std::time::Duration::from_millis(100)));
+    worker.commands(&registry)?; // exactly one actual didChange; latest revision 3
+    assert!(matches!(worker.receive(&registry)?,ServiceEvent::DiagnosticsUpdated(_)));
+    let first=port.take_current(NEW).unwrap();
+    assert_eq!(first.frame.stamp.revision,3);
+    assert_eq!(first.status,DiagnosticStatus::Unavailable(ProjectionUnavailable::Unversioned));
+    assert!(serde_json::to_value(first.frame)?["update"]["items"].is_null());
+    assert_eq!(worker.receive(&registry)?,ServiceEvent::Ignored);
+    assert!(port.take_current(NEW).is_none());
+    assert!(matches!(worker.receive(&registry)?,ServiceEvent::DiagnosticsUpdated(_)));
+    assert_eq!(port.take_current(NEW).unwrap().status,DiagnosticStatus::Unavailable(ProjectionUnavailable::Unversioned));
+    assert!(matches!(worker.receive(&registry)?,ServiceEvent::DiagnosticsUpdated(_)));
+    let current=port.take_current(NEW).unwrap();
+    assert_eq!(current.status,DiagnosticStatus::Observed);
+    assert_eq!(serde_json::to_value(current.frame)?["update"]["items"],json!([]));
+    worker.request_diagnostics(&registry)?;
+    assert!(matches!(worker.receive(&registry)?,ServiceEvent::DiagnosticsUpdated(_)));
+    assert!(port.update_pending());
+    // Closing owner drops the real pending frame and supersedes an edit
+    // that has not yet been admitted to stdio.
+    assert!(port.submit_text("discarded pending edit".into())?);
+    port.close();assert_eq!(port.status(),WorkerStatus::Closing);
+    assert!(port.take_current(NEW).is_none());
+    worker.commands(&registry)?; // actual didClose/shutdown, not extra didChange
+    assert_eq!(worker.receive(&registry)?,ServiceEvent::Shutdown);
+    assert_eq!(port.status(),WorkerStatus::Retired); // actual fixture wait succeeded
+    assert_eq!(worker.phase(),LspPhase::Exited);
+    assert_eq!(fs::read_to_string(&file)?,OLD);
+    Ok(())
+}

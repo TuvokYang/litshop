@@ -13,3 +13,4 @@ mod client;
 pub use client::{LspClient,LspPhase,LspEvent,TextSync,ServerCapabilities,Feature,ProjectionUnavailable};
 pub mod language_registry;
 pub mod service;
+pub mod editor_host;
