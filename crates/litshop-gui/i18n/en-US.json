@@ -11561,5 +11561,6 @@
   "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."},
   "reader.compare.open": {"compact": "Read side by side", "full": "Read side by side"},
   "reader.compare.close": {"compact": "Close comparison", "full": "Close comparison"},
-  "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"}
+  "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"},
+  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"}
 }

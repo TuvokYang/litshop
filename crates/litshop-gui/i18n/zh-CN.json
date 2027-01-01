@@ -11561,5 +11561,6 @@
   "agent.catalog.path-custom-file": {"compact": "未识别内置组件；保留自定义程序设置。", "full": "未识别内置组件；保留自定义程序设置。"},
   "reader.compare.open": {"compact": "并行阅读", "full": "并行阅读"},
   "reader.compare.close": {"compact": "结束并行阅读", "full": "结束并行阅读"},
-  "reader.compare.loading": {"compact": "正在核验并打开对照文档…", "full": "正在核验并打开对照文档…"}
+  "reader.compare.loading": {"compact": "正在核验并打开对照文档…", "full": "正在核验并打开对照文档…"},
+  "reader.compare.copy-selection": {"compact": "复制选区", "full": "复制选区"}
 }

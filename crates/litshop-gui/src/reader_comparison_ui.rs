@@ -188,14 +188,14 @@ impl Workbench{
         let Document::Pdf(r)=view.document_mut()else{return div().into_any_element()};
         let (w,h)=r.page_size(page);
         let bounds=r.page_bounds_map.entry(page).or_insert_with(||std::rc::Rc::new(std::cell::Cell::new(None))).clone();
-        let mut paper=div().id((format!("compare-paper-{:?}",token.pane()),ix)).relative().w(px(w)).h(px(h))
+        let mut paper=div().id((gpui::SharedString::from(format!("compare-paper-{:?}",token.pane())),ix)).relative().w(px(w)).h(px(h))
             .flex_shrink_0().bg(rgb(crate::native_palette::PAPER)).shadow_sm();
         if let Some(image)=r.image_for(page).cloned(){
             paper=paper.child(img(image.image).w(px(w)).h(px(h)))
                 .children((r.page==page).then(||r.selection_rects.clone()).into_iter().flatten().map(|rect|
                     div().absolute().left(px(rect[0]*w)).top(px(rect[1]*h)).w(px((rect[2]-rect[0])*w)).h(px((rect[3]-rect[1])*h))
                         .bg(rgba(0x4488FF70))))
-                .child(div().id((format!("compare-hit-{:?}",token.pane()),ix)).absolute().top_0().left_0().w(px(w)).h(px(h))
+                .child(div().id((gpui::SharedString::from(format!("compare-hit-{:?}",token.pane())),ix)).absolute().top_0().left_0().w(px(w)).h(px(h))
                     .cursor(if r.select_region{gpui::CursorStyle::Crosshair}else{gpui::CursorStyle::IBeam}).block_mouse_except_scroll()
                     .child(canvas(move|b,_,_|bounds.set(Some(b)),|_,_,_,_|{}).absolute().top_0().left_0().w(px(w)).h(px(h)))
                     .on_mouse_down(MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|this.compare_begin_selection(token,page,event.position,cx)))
@@ -214,10 +214,10 @@ impl Workbench{
         let Document::Pdf(r)=view.document()else{return root.into_any_element()}; // UI entry currently PDF only
         let idx=pane.index();let current=r.visible_page;let pages=r.pages;let zoom=r.zoom_percent;
         let ready=!r.loading&&pages>0;
-        let header=div().h(px(33.)).flex_shrink_0().px_1().flex().items_center().gap_1().bg(rgb(ds::APP_BG))
-            .child(div().id(("cmp-title",idx)).flex_1().min_w_0().truncate().text_sm().cursor_pointer()
-                .text_color(rgb(if self.comparison.active()==pane{ds::INK}else{ds::MUTED})).child(display_untrusted(view.title(),120))
-                .on_click(cx.listener(move|this,_,_,cx|{this.comparison.focus(pane);cx.notify();})))
+        let title=div().id(("cmp-title",idx)).flex_1().min_w_0().truncate().text_sm().cursor_pointer()
+            .text_color(rgb(if self.comparison.active()==pane{ds::INK}else{ds::MUTED})).child(display_untrusted(view.title(),120))
+            .on_click(cx.listener(move|this,_,_,cx|{this.comparison.focus(pane);cx.notify();}));
+        let controls=div().id(("cmp-controls",idx)).h(px(33.)).min_w_0().px_1().flex().items_center().gap_1().overflow_x_scroll()
             .child(ds::action(("cmp-prev",idx),"chevron-left",crate::i18n::action("reader-prev"),false)
                 .when(!ready||current<=1,|d|d.opacity(0.4))
                 .when(ready&&current>1,|d|d.on_click(cx.listener(move|this,_,_,cx|{
@@ -229,13 +229,13 @@ impl Workbench{
                 .when(ready&&current<pages,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     this.comparison.focus(pane);if let Err(e)=this.comparison_request_page(token,current+1,true,cx){this.report(Err(e),"");}cx.notify();
                 }))))
-            .child(ds::action(("cmp-zoom-out",idx),"minus",crate::i18n::action("reader-zoom-out"),false)
+            .child(ds::action(("cmp-zoom-out",idx),"zoom-out",crate::i18n::action("reader-zoom-out"),false)
                 .when(!ready||zoom<=25,|d|d.opacity(0.4))
                 .when(ready&&zoom>25,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if let Err(e)=this.comparison_zoom(token,zoom.saturating_sub(10).max(25),cx){this.report(Err(e),"");}cx.notify();
                 }))))
             .child(div().flex_shrink_0().text_xs().child(format!("{zoom}%")))
-            .child(ds::action(("cmp-zoom-in",idx),"plus",crate::i18n::action("reader-zoom-in"),false)
+            .child(ds::action(("cmp-zoom-in",idx),"zoom-in",crate::i18n::action("reader-zoom-in"),false)
                 .when(!ready||zoom>=400,|d|d.opacity(0.4))
                 .when(ready&&zoom<400,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if let Err(e)=this.comparison_zoom(token,(zoom+10).min(400),cx){this.report(Err(e),"");}cx.notify();
@@ -246,15 +246,24 @@ impl Workbench{
                         let region=!r.select_region;r.clear_selection();r.select_region=region;
                     }}cx.notify();
                 })))
-            .children((!r.selected_text.is_empty()).then(||ds::action(("cmp-copy",idx),"copy",crate::i18n::action("copy-pub"),false)
+            .children((!r.selected_text.is_empty()).then(||ds::action(("cmp-copy",idx),"copy",crate::i18n::action("reader.compare.copy-selection"),false)
                 .on_click(cx.listener(move|this,_,_,cx|{
                     if let Some(view)=this.comparison.view(token.pane()).filter(|view|view.token()==token){
                         if let Document::Pdf(r)=view.document(){cx.write_to_clipboard(ClipboardItem::new_string(r.selected_text.clone()));}
                     }
-                }))))
-            .children((pane==PaneId::Right).then(||ds::action(("cmp-close",idx),"close",crate::i18n::action("reader.compare.close"),false)
-                .on_click(cx.listener(|this,_,_,cx|{this.comparison.clear();cx.notify();}))));
-        root=root.child(header)
+                }))));
+        let close=(pane==PaneId::Right).then(||ds::action(("cmp-close",idx),"close",crate::i18n::action("reader.compare.close"),false)
+            .on_click(cx.listener(|this,_,_,cx|{this.comparison.clear();cx.notify();})));
+        // Narrow comparison panes must retain a readable title and a
+        // reachable close button, not crop the action row or overlap it.
+        let header=if width>=500.{
+            div().h(px(33.)).px_1().flex().items_center().gap_1().bg(rgb(ds::APP_BG)).child(title).child(controls).children(close)
+        }else{
+            div().flex().flex_col().bg(rgb(ds::APP_BG))
+                .child(div().h(px(29.)).px_1().flex().items_center().child(title).children(close))
+                .child(controls)
+        };
+        root=root.child(header.flex_shrink_0())
             .children(r.error.as_ref().map(|e|div().p_2().text_xs().child(display_untrusted(e,180))))
             .children((r.loading&&r.viewport_source.is_none()).then(||muted(crate::i18n::text("reader.compare.loading"))))
             .child(div().id(("compare-horizontal",idx)).flex_1().min_h_0().min_w_0().overflow_x_scroll().flex()

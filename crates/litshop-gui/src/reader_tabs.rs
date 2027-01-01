@@ -336,7 +336,6 @@ impl Workbench {
                 let key = loc.key();
                 let active = self.tabs.active.as_deref() == Some(&key);
                 let compare_eligible=matches!(&loc.cursor,Cursor::Pdf{..})&&(self.comparison_open()||self.reader.is_some());
-                let comparing=self.comparison_open();
                 let icon = match &loc.cursor { Cursor::Pdf{..}=>"pdf", Cursor::Publication{..}=>"book", Cursor::Media{..}=>"document" };
                 let title = loc.title.clone();
                 let open = loc.clone();
@@ -352,7 +351,7 @@ impl Workbench {
                         .child(div().flex_1().min_w_0().truncate().child(display_untrusted(&title,120)))
                         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(window,cx))
                         .on_click(cx.listener(move|this,_,_,cx|{
-                            if comparing&&this.comparison_open()&&matches!(&open.cursor,Cursor::Pdf{..}){
+                            if this.comparison_open()&&matches!(&open.cursor,Cursor::Pdf{..}){
                                 if let Err(e)=this.replace_focused_comparison(open.clone(),cx){this.report(Err(e),"");}
                             }else if !active { if let Err(e)=this.navigate_location(open.clone(),cx){this.report(Err(e),"");} }
                             cx.notify();
