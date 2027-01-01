@@ -128,11 +128,23 @@ impl PartialEq for IndependentActor{
             &&self.turn==b.turn&&self.completed_turn==b.completed_turn&&self.config_revision==b.config_revision
     }
 }
+#[derive(Clone,PartialEq)]
+struct ReturnedIndependentActor{binding:SessionBinding,epoch:String,phase:SessionPhase,completed_turn:Option<u64>,config_revision:u64}
 #[derive(Clone)]
-struct IndependentIdle{id:String,workspace:PathBuf,catalog_revision:u64,presence:ArcWeak<ChatPresence>}
+struct IndependentIdle{id:String,workspace:PathBuf,catalog_revision:u64,presence:ArcWeak<ChatPresence>,prior:Option<ReturnedIndependentActor>}
 impl PartialEq for IndependentIdle{
     fn eq(&self,other:&Self)->bool{self.id==other.id&&self.workspace==other.workspace&&self.catalog_revision==other.catalog_revision
-        &&self.presence.ptr_eq(&other.presence)&&self.presence.strong_count()>0}
+        &&self.presence.ptr_eq(&other.presence)&&self.presence.strong_count()>0&&self.prior==other.prior}
+}
+/// Retained native-only chooser proof. It is checked again at the original
+/// affirmative launch review, before the original forget_closed/start path.
+pub(super) struct IndependentApproval{selected:NativeWebviewOwnerSelection,expected:IndependentIdle,current:Rc<dyn Fn()->bool>}
+impl IndependentApproval{
+    pub(super) fn verify(&self,agent:&AgentWindow)->Result<()>{
+        anyhow::ensure!((self.current)()&&exact_independent_idle(agent,&self.selected).as_ref()==Some(&self.expected)
+            &&(self.current)(),"Native independent reconnect review changed");
+        Ok(())
+    }
 }
 #[derive(Clone,PartialEq)]
 enum Actor{
@@ -277,6 +289,34 @@ fn main_identity(ui:&NativeOwnerUi)->(Option<&str>,Option<u64>){
     let p=ui.main.as_ref().map(|v|&v.progress).or(ui.progress.as_ref());
     (p.map(|p|p.conversation_id.as_str()),p.map(|p|p.revision))
 }
+/// Nothing is inferred from a missing/contended status of a present
+/// worker. No-entry is an actual manager observation; otherwise only a real
+/// physically returned worker with a stable terminal status can be reviewed.
+/// The already persisted local transcript/held presence must be settled.
+fn exact_independent_idle(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection)->Option<IndependentIdle>{
+    let NativeWebviewOwnerSelection::Independent{catalog,chat_id,catalog_revision}=selected else{return None};
+    if !agent.embedded||agent.closing.load(Ordering::Acquire)||agent.config_open||&agent.active!=chat_id||agent.closing_conversations.contains(chat_id){return None}
+    let c=agent.conversations.get(chat_id).filter(|c|c.independent&&c.owner_project.is_none()&&!c.test_only&&agent.writable_chat(c))?;
+    if c.connected||c.busy||c.turn.is_some()||!c.response.is_empty()||c.subagent_worker_active()||c.local_history.is_some()
+        ||c.xml_worker.is_some()||c.xml_pending.is_some()||c.xml_result.is_some()||agent.dirty_chat_pending(chat_id)
+        ||!c.chat_scope_current(agent.project_ui.current_binding().as_ref()){return None}
+    let presence=agent.held_chat_presence(chat_id)?;if presence.id()!=chat_id{return None}
+    let workspace=c.independent_workspace.clone()?;
+    let device=litshop_plugins::agent_profiles::default_registry_path().ok()?.parent()?.join("research-chats.sqlite3");
+    if std::fs::canonicalize(&device).ok()?.as_path()!=catalog.as_path(){return None}
+    let db=ChatCatalog::open_readonly(&device).ok()?;
+    let row=db.get_header(chat_id).ok()??;
+    if !row.is_independent()||row.revision!=*catalog_revision||row.message_count!=c.messages.len()||db.independent_workspace(chat_id).ok().as_ref()!=Some(&workspace){return None}
+    let prior=if agent.manager.owned_worker_present(chat_id){
+        if !agent.manager.owned_worker_returned(chat_id){return None}
+        let status=agent.manager.try_observed_status(chat_id)?;
+        if status.local_id!=*chat_id||status.active_turn.is_some()||!matches!(status.phase,SessionPhase::Closed|SessionPhase::Failed)
+            ||!agent.manager.owned_worker_returned(chat_id){return None}
+        Some(ReturnedIndependentActor{binding:status.binding,epoch:status.session_epoch,phase:status.phase,
+            completed_turn:status.completed_turn,config_revision:status.config_revision})
+    }else{None};
+    Some(IndependentIdle{id:chat_id.clone(),workspace,catalog_revision:*catalog_revision,presence:Arc::downgrade(&presence),prior})
+}
 fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Option<Observed>{
     if !agent.embedded||agent.closing.load(Ordering::Acquire)||agent.config_open||agent.project_navigation_blocked()||agent.scheduler_ui.navigation_blocked(){return None}
     let s=&agent.scheduler_ui;
@@ -322,6 +362,12 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
             }else{return None}
         }
         NativeWebviewOwnerSelection::Independent{catalog,chat_id,catalog_revision}=>{
+            if !agent.manager.owned_worker_present(chat_id)||agent.manager.owned_worker_returned(chat_id){
+                if agent.webview_requires_native_attention()||!agent.conversation_navigation_enabled(){return None}
+                let stamp=exact_independent_idle(agent,selected)?;
+                return Some(Observed{selected:selected.clone(),library:agent.library_root.clone(),kind:NativeWebviewOwnerKind::Independent,
+                    actor:Actor::IndependentDisconnected(stamp),rights:Rights{can_connect:true,..Default::default()}})
+            }
             if &agent.active!=chat_id{return None}
             let c=agent.conversations.get(chat_id).filter(|c|c.independent&&c.owner_project.is_none()&&!c.test_only&&agent.writable_chat(c))?;
             let presence=agent.held_chat_presence(chat_id)?;if presence.id()!=chat_id{return None}
@@ -334,17 +380,6 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
             let db=ChatCatalog::open_readonly(&device).ok()?;
             let row=db.get_header(chat_id).ok()??;
             if !row.is_independent()||row.revision!=*catalog_revision||db.independent_workspace(chat_id).ok().as_ref()!=Some(&workspace){return None}
-            // Absence of the actual owned manager entry, not a missing or
-            // busy status projection, is the disconnected proof. A returned
-            // but not yet reaped worker is not a new Connect opportunity.
-            if !agent.manager.owned_worker_present(chat_id){
-                if c.connected||c.busy||c.turn.is_some()||c.subagent_worker_active()||c.local_history.is_some()
-                    ||agent.closing_conversations.contains(chat_id)||!c.chat_scope_current(agent.project_ui.current_binding().as_ref())
-                    ||agent.webview_requires_native_attention()||!agent.conversation_navigation_enabled(){return None}
-                let stamp=IndependentIdle{id:chat_id.clone(),workspace,catalog_revision:*catalog_revision,presence:Arc::downgrade(&presence)};
-                return Some(Observed{selected:selected.clone(),library:agent.library_root.clone(),kind:NativeWebviewOwnerKind::Independent,
-                    actor:Actor::IndependentDisconnected(stamp),rights:Rights{can_connect:true,..Default::default()}})
-            }
             let status=agent.manager.try_observed_status(chat_id)?;
             if status.local_id!=*chat_id||agent.manager.owned_worker_returned(chat_id){return None}
             let stamp=IndependentActor{id:chat_id.clone(),workspace,catalog_revision:*catalog_revision,presence:Arc::downgrade(&presence),binding:status.binding.clone(),epoch:status.session_epoch.clone(),phase:status.phase,turn:status.active_turn,completed_turn:status.completed_turn,config_revision:status.config_revision};
@@ -529,12 +564,14 @@ impl AgentWindow{
                 closed.set(true);
                 let Some(choice)=receipt.borrow_mut().take()else{return};
                 let result=(||{
-                    anyhow::ensure!(current()&&observe(parent,&selected,cx).is_some_and(|view|view.actor==Actor::IndependentDisconnected(expected)&&view.rights.can_connect),"Native independent chooser changed");
+                    anyhow::ensure!(current()&&observe(parent,&selected,cx).is_some_and(|view|view.actor==Actor::IndependentDisconnected(expected.clone())&&view.rights.can_connect),"Native independent chooser changed");
                     match choice{
                         IndependentPickerChoice::Profile(profile)=>{
                             anyhow::ensure!(current(),"Native independent chooser owner changed");
                             parent.reviewed_history=None;parent.test_review=false;
-                            parent.review_profile_inner_exact(&profile.id,None,Some(&profile))
+                            parent.review_profile_inner_exact(&profile.id,None,Some(&profile))?;
+                            parent.native_webview_independent_approval=Some(IndependentApproval{selected,expected,current});
+                            Ok(())
                         }
                         IndependentPickerChoice::Configure=>open_agent_add_owned(parent.library_root.clone(),window,cx),
                     }
@@ -549,6 +586,17 @@ impl AgentWindow{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn returned_independent_reconnect_stamp_distinguishes_actor_epoch_and_config(){
+        let binding=SessionBinding{profile_id:"fixture".into(),profile_revision:1,executable_sha256:"a".repeat(64),
+            auxiliary_fingerprint:None,cwd_fingerprint:None,managed:None};
+        let old=ReturnedIndependentActor{binding,epoch:"first".into(),phase:SessionPhase::Closed,completed_turn:Some(3),config_revision:2};
+        assert!(old==old.clone());
+        let mut replacement=old.clone();replacement.epoch="second".into();assert!(old!=replacement);
+        let mut changed=old.clone();changed.config_revision+=1;assert!(old!=changed);
+        let mut changed=old.clone();changed.completed_turn=Some(4);assert!(old!=changed);
+        let mut changed=old.clone();changed.phase=SessionPhase::Failed;assert!(old!=changed);
+    }
     #[test]
     fn native_navigation_ticket_cannot_reopen_after_retirement(){
         let first=Rc::new(Cell::new(true));let observed=first.clone();

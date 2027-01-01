@@ -651,6 +651,7 @@ pub(super) struct AgentWindow{
     managed_root_form:Option<(String,Entity<InputState>)>,
     catalog:catalog_ui::CatalogUi,
     chat_filing:chat_filing::Filing,
+    native_webview_independent_approval:Option<webview_actions::IndependentApproval>,
     project_ui:study_project_ui::ProjectUi,
     scheduler_ui:study_scheduler_ui::SchedulerUi,
     registry:AgentRegistry,
@@ -740,7 +741,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
-            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
+            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),native_webview_independent_approval:None,project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
             config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
@@ -789,6 +790,7 @@ impl AgentWindow{
         }
     }
     fn clear_review(&mut self){
+        self.native_webview_independent_approval=None;
         // Keep a cancelled worker reserved until it exits. No new review can
         // start another potentially expensive hash traversal in this window.
         if let Some(job)=self.launch_review_job.as_mut(){job.invalidate();}
@@ -1055,6 +1057,7 @@ impl AgentWindow{
         self.review_profile_inner_exact(id,managed_root,None)
     }
     fn review_profile_inner_exact(&mut self,id:&str,managed_root:Option<PathBuf>,expected:Option<&AgentProfile>)->Result<()>{
+        self.native_webview_independent_approval=None;
         self.chat_filing.cancel_open();
         anyhow::ensure!(self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
         self.review=None;self.grant_review=None;self.reviewed_workspace_policy=None;self.independent_review=None;self.independent_prompt=None;self.independent_children=None;self.lifecycle_launch=None;
@@ -1286,6 +1289,11 @@ impl AgentWindow{
         // draft field which could be stale when lifecycle fallback activates.
         let archive_project=self.conversations.get(&id).and_then(|c|c.owner_project.clone());
         let independent=self.conversations.get(&id).is_some_and(|c|c.independent);
+        // A canonical chooser may have reviewed a real returned prior
+        // worker, or no worker. Re-observe the exact original terminal
+        // epoch and durable chat just before the original explicit approval
+        // can join/replace it. Never reap or start at chooser admission.
+        if let Some(proof)=self.native_webview_independent_approval.take(){proof.verify(self)?;}
         let c=self.conversations.get_mut(&id).context("conversation missing")?;
         anyhow::ensure!(!c.busy&&!c.connected&&c.local_history.is_none(),"conversation already connected or local history only");
         if self.manager.status(&id).is_some(){self.manager.forget_closed(&id)?;}
