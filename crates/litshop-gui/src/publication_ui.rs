@@ -1490,10 +1490,14 @@ impl Workbench {
     }
     fn render_document_publication(&self,p:&Publication,owner:PublicationOwner,viewport:&PublicationViewport,comparison:Option<ComparisonPublicationGeometry>,cx:&mut Context<Self>)->AnyElement{
         let view=p.view_id;let source=p.source_mode();let target=PublicationTarget::new(owner,p);
+        // Retain the verified original identity for the tab and exact reopen;
+        // undecoded byte diagnostics are not a readable document or a source
+        // viewer, and must not expose controls that imply otherwise.
+        let unresolved=p.undecoded_original;
         let start=p.offset.min(p.blocks.len());let end=(start+BLOCK_PAGE).min(p.blocks.len());
         let busy=p.source_view.pending.is_some();
         let offset=p.source_view.offset;let display_size=p.source_display_bytes();let source_end=(offset+SOURCE_VIEW_BYTES).min(display_size);
-        let (prev,next,parts)=if source{
+        let (prev,next,parts)=if unresolved{(false,false,None)}else if source{
             (offset>0&&!busy,source_end<display_size&&!busy,publication_parts(offset,source_end,display_size,SOURCE_VIEW_BYTES))
         }else if p.is_streamed(){
             (p.page>1,p.page<p.count,(p.count>1).then_some((u64::from(p.page),u64::from(p.count))))
@@ -1504,7 +1508,7 @@ impl Workbench {
         let indicator=parts.map(|(part,parts)|i18n::format_text("reader.publication.part",&[("part",part.to_string()),("parts",parts.to_string())]));
         let previous_page=p.page.saturating_sub(1);let next_page=p.page.saturating_add(1);
         let streamed=p.is_streamed();
-        let copied=if source{
+        let copied=if unresolved{None}else if source{
             p.source_view.page.as_ref().filter(|page|!page.escaped).map(|page|p.source_view.selected_text().unwrap_or(&page.display).to_owned())
         }else{Some(p.blocks[start..end].iter().map(|block|block.runs.iter().map(|run|run.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n"))};
         let can_copy=copied.is_some();
@@ -1535,16 +1539,16 @@ impl Workbench {
             .child(div().flex_1().min_w_0())
             .children(p.assistant_source().filter(|_|!owner.comparison()).map(|_|publication_toolbar_icon("publication-reader-assistant-history","list",i18n::action("reader.assistant.history"),true,false)
                 .on_click(cx.listener(move|this,_,_,cx|{if this.publication.as_ref().is_some_and(|p|p.view_id==view){this.toggle_reader_assistant_history(cx);}}))))
-            .child(publication_toolbar_icon("copy-pub","copy",i18n::action(if source&&p.source_view.selected_text().is_some(){"reader.compare.copy-selection"}else if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
+            .children((!unresolved).then(||publication_toolbar_icon("copy-pub","copy",i18n::action(if source&&p.source_view.selected_text().is_some(){"reader.compare.copy-selection"}else if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
                 .when(can_copy,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if let Some(p)=this.publication_at(target).filter(|p|!source||p.source_view.page.as_ref().is_some_and(|page|page.offset==offset&&!page.escaped)){
                         let current=if source{p.source_view.page.as_ref().filter(|page|!page.escaped)
                             .map(|page|p.source_view.selected_text().unwrap_or(&page.display).to_owned())}else{copied.clone()};
                         if let Some(text)=current{cx.write_to_clipboard(ClipboardItem::new_string(text));}
                     }
-                }))))
-            .child(publication_toolbar_icon("publication-view-toggle",toggle_icon,i18n::action(toggle_label),!p.undecoded_original,false)
-                .when(!p.undecoded_original,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                })))))
+            .children((!unresolved).then(||publication_toolbar_icon("publication-view-toggle",toggle_icon,i18n::action(toggle_label),true,false)
+                .on_click(cx.listener(move|this,_,_,cx|{
                     // Primary and both comparison panes use the same one
                     // destination action. A queued input from an old pane,
                     // replacement, page or same-offset mode cycle is inert.
@@ -1558,9 +1562,12 @@ impl Workbench {
                 }))));
         let mut content=div().w_full().min_w_0().flex_shrink_0().px_4().py_3().flex().flex_col().gap_3()
             .when_some(comparison,|d,g|d.w(px(g.viewport)).pl(px(g.gutter)).pr(px(g.gutter)));
-        if source{
-            if p.undecoded_original{content=content.child(muted(i18n::text("reader.encoding.original-only")));}
-            else if let Some(encoding)=p.selected_encoding(){content=content.child(muted(format!("{} · {}",i18n::text("reader.encoding.decoded-text"),encoding.label())));}
+        if unresolved{
+            content=content.child(div().w_full().min_w_0().whitespace_normal().text_sm().text_color(rgb(ds::MUTED))
+                .child(i18n::text("reader.encoding.original-only"))
+                .when_some(comparison,|d,g|d.w(px(g.body))));
+        }else if source{
+            if let Some(encoding)=p.selected_encoding(){content=content.child(muted(format!("{} · {}",i18n::text("reader.encoding.decoded-text"),encoding.label())));}
             if busy{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-loading")));}
             else if p.source_view.error{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-unavailable")));}
             else if let Some(page)=p.source_view.page.as_ref(){
