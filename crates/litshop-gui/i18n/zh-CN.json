@@ -11371,6 +11371,22 @@
     "full": "使用已配置的独立认证目录",
     "compact": "认证"
   },
+  "reader.assistant.continue": {
+    "full": "继续已保存的阅读对话",
+    "compact": "继续对话"
+  },
+  "reader.assistant.continue-policy": {
+    "full": "仅可使用原已识别模型和未变更配置继续。模型未知、配置不同、历史过大或已变更时，请新建对话。",
+    "compact": "需相同模型"
+  },
+  "reader.assistant.history-current-config": {
+    "full": "当前提供方报告的模型与选项。历史未记录的默认配置无法证明一致；仅在确认当前配置适用时审核发送。",
+    "compact": "审核当前配置"
+  },
+  "reader.assistant.history-egress-review": {
+    "full": "审核将向所选提供方发送的完整历史及新问题。不可见字符以可逆转义显示。",
+    "compact": "审核历史发送"
+  },
   "reader.assistant.prompt-review": {
     "full": "确认将以下准确选文及提示发送给所选服务",
     "compact": "确认"
