@@ -87,3 +87,71 @@ Actual normal-union integration commit
 The latest Chromium DOM/real-gesture fixture source has not yet been
 executed in this combined candidate. These results do not certify
 physical Windows WebView2 rendering or actual settings route activation.
+
+### Device saved outbound MCP presets (native display only)
+
+The existing native MCP management UI's actual outbound preset storage is
+`McpPresetStore` with the fixed device-local `outbound-mcp-presets.json`
+leaf. Saved records hold nonsecret locator and route metadata, not an
+enabled, connected or permitted state. The native read-only SettingsView
+now includes an optional `mcpPresets` array of closed nickname-only rows
+`{name,kind:"outbound",state:"saved"}`. Duplicate human names from
+distinct actual saved IDs are valid; IDs are intentionally not exposed.
+The data is read from the existing owner-reviewed same device root,
+validated by the actual bounded storage loader plus physical root/control
+checks and repeated semantic read. The nickname has a strict 128-byte
+nonempty label bound, no controls/invisible/path separators, and the
+actual current ResultGuard. All URI, endpoint, protocol, ID, path, route,
+auth/argument details are withheld. An absent or actual empty verified
+catalog is `[]`; malformed, aliased, changing, unsafe-name or guarded data
+omits the entire optional category, not a fabricated empty or disabled
+state. Profiles and other categories remain available. No catalog or lock
+is initialized, no DNS/process/network/connection/permission action is
+performed. Inbound grants and actual runtime connection status belong to
+separate existing native owners and are not read or inferred here.
+
+New focused source tests `actual_native_settings_saved_mcp_presets` use
+real saved preset storage (duplicate name across two genuine records),
+verify no endpoint/ID disclosure, no implicit write/initialization, guard
+and path-label rejection, corruption and symlink denial. Actual execution
+requires coordinated locked RPC build; canonical frontend exact optional
+DTO and saved-only UI are independently integrated. No enable/grant
+control is introduced by this projection.
+
+### Actual native serial dispatcher settings read route
+
+A trusted native host explicitly attaches the existing
+`NativeAgentSettingsReadLane` via
+`dispatcher.enable_agent_settings_reads(reviewed_config,guard,current)`.
+The actual reviewed physical config directory must equal the existing
+same dispatcher's dedicated native read-only conversation catalog root
+(and actual local device-default settings root), not just match a path
+label. The existing physical root witness therefore covers the config
+across transient dispatcher retirement; reopening produces a fresh
+ordinary scope without a settings lane. Only the native Workbench owner
+may attach a fresh lane with its real shared result guard after exact
+root/owner revalidation. `NativeWebviewRootWitness::verify_current` is a
+host-only no-reopen physical identity/lifetime check for that handshake,
+not a new path-based review.
+
+Strict GET `agent/settings` accepts no body and returns the existing
+closed read-only SettingsSnapshot using the actual selected host locale.
+`agentSettingsRead:true` is emitted only for an attached lane whose actual
+reviewed config/root and current callback verify; otherwise absent.
+The dispatcher uses its existing serial admission, revocation and response
+size/lifetime fences. It exposes no command, save, permission, process or
+network route. The actual device snapshot contains optional saved-only
+MCP data as documented above. Settings lane retirement/config displacement
+cannot be resurrected by a request. Native UI/physical route and strict
+canonical renderer remain separate host integration steps.
+
+New source tests `native_webview_dispatch_agent_settings` use the actual
+existing settings lane and real persistence on a separately isolated
+fixture root (test-only exact expected device registry selector to avoid
+mutating the process-wide default configuration environment). They cover
+unconfigured/other-root/current guard denial, strict GET and no writes,
+actual saved profile and MCP rows with managed matcher, repeated genuine
+snapshot revision, and retirement/same-root witness rebind with stale
+physical config replacement refused. These are source-only pending the
+coordinated locked actual RPC check; default-device actual host setup is
+also tested separately by the production native physical owner.

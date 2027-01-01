@@ -130,6 +130,11 @@ impl NativeAgentSettingsRead{
             // configured availability only; no applied/active prompt claim.
             value["resources"]=Value::Array(display);
         }
+        // Device-local saved outbound presets only: not live connections,
+        // inbound authorization, selected/effective resources, or a grant.
+        // Empty verified store is an empty array; unavailable optional data
+        // stays absent and never disables unrelated settings projection.
+        if let Ok(saved)=self.owner.read_saved_mcp_display(guard){value["mcpPresets"]=saved;}
         // Global device Rules only. Research/Task rules require their own
         // independently bound research owner and never leak into this view.
         // A corrupt/unavailable optional layer remains absent, not invented.
@@ -181,6 +186,7 @@ pub struct NativeAgentSettingsReadLane{
     guard:ResultGuard,
     revision:u64,
     retired:bool,
+    #[cfg(test)] fixture_registry:Option<std::path::PathBuf>,
 }
 impl NativeAgentSettingsReadLane{
     pub fn open_reviewed_device(reviewed_config:&Path,guard:ResultGuard,current:&dyn Fn()->bool)->Result<Self>{
@@ -196,7 +202,7 @@ impl NativeAgentSettingsReadLane{
         reader.verify_expected_registry(expected_registry)?;
         reviewed.verify()?;
         ensure!(current(),"Native settings owner changed");
-        Ok(Self{reader,reviewed,guard,revision:0,retired:false})
+        Ok(Self{reader,reviewed,guard,revision:0,retired:false,#[cfg(test)] fixture_registry:None})
     }
     fn verify(&mut self,expected_registry:&Path,current:&dyn Fn()->bool)->Result<()>{
         ensure!(!self.retired,"Native settings owner retired");
@@ -210,6 +216,25 @@ impl NativeAgentSettingsReadLane{
         if result.is_err(){self.retired=true;}
         result
     }
+    pub(crate) fn matches_reviewed_root(&self,root:&RootBinding)->bool{&self.reviewed==root}
+    fn expected_registry_path(&self)->Result<std::path::PathBuf>{
+        #[cfg(test)]
+        if let Some(path)=&self.fixture_registry{return Ok(path.clone())}
+        default_registry_path()
+    }
+    /// Same physical device-root/lifetime check for the trusted native
+    /// dispatcher capability observation. Never reads a renderer path.
+    pub(crate) fn verify_current(&mut self,current:&dyn Fn()->bool)->Result<()>{
+        let expected=self.expected_registry_path().inspect_err(|_|self.retire())?;
+        self.verify(&expected,current)
+    }
+    // Only tests may inject the exact isolated fixture registry instead of
+    // the device-default path. The same actual read/verify/lane runs; no
+    // global environment mutation or simulated settings callback.
+    #[cfg(test)]
+    pub(crate) fn open_fixture(reviewed:&Path,registry:&Path,guard:ResultGuard,current:&dyn Fn()->bool)->Result<Self>{
+        let mut lane=Self::bind(reviewed,registry,guard,current)?;lane.fixture_registry=Some(registry.to_owned());Ok(lane)
+    }
     pub fn retired(&self)->bool{self.retired}
     pub fn retire(&mut self){self.retired=true;}
     /// Only a fresh explicit GET agent/settings on the real owner lane
@@ -217,7 +242,7 @@ impl NativeAgentSettingsReadLane{
     /// Fresh registry edits can be observed on later explicit reads, not
     /// used as grants. A revoked owner/root cannot be resurrected here.
     pub fn read(&mut self,locale:&str,current:&dyn Fn()->bool)->Result<Value>{
-        let expected=default_registry_path().inspect_err(|_|self.retire())?;
+        let expected=self.expected_registry_path().inspect_err(|_|self.retire())?;
         self.read_expected(locale,&expected,current)
     }
     fn read_expected(&mut self,locale:&str,expected_registry:&Path,current:&dyn Fn()->bool)->Result<Value>{
@@ -245,6 +270,57 @@ impl NativeAgentSettingsReadLane{
 mod tests{
     use super::*;
     use litshop_plugins::agent_profiles::AgentProfile;
+
+    #[test]
+    fn actual_native_settings_saved_mcp_presets_only_labels_no_enable_or_write()->Result<()>{
+        use litshop_plugins::{mcp_presets::{McpPreset,McpPresetStore},mcp_client::McpProtocol};
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
+        let read=NativeAgentSettingsRead::at_existing_root(&root)?;let guard=ResultGuard::default();
+        let empty=read.read_current("zh-CN","saved-mcp",1,&guard)?;
+        assert_eq!(empty.value()["mcpPresets"],json!([]));assert_eq!(std::fs::read_dir(&root)?.count(),0);
+        let path=root.join("outbound-mcp-presets.json");
+        let mut store=McpPresetStore::load(&path)?;
+        store.insert(McpPreset::new("private-preset-a","Research connector","https://example.com/mcp",McpProtocol::V2025_11_25)?)?;
+        store.insert(McpPreset::new("private-preset-b","Research connector","https://example.org/service",McpProtocol::V2026_07_28)?)?;
+        store.save()?;
+        let before=std::fs::read(&path)?;let count=std::fs::read_dir(&root)?.count();
+        let view=read.read_current("zh-CN","saved-mcp",2,&guard)?;
+        let expected=json!([{"name":"Research connector","kind":"outbound","state":"saved"},{"name":"Research connector","kind":"outbound","state":"saved"}]);
+        assert_eq!(view.value()["mcpPresets"],expected,"Distinct saved IDs may have the same human nickname");
+        let wire=serde_json::to_string(view.value())?;
+        for hidden in ["private-preset-a","private-preset-b","example.com","example.org","outbound-mcp-presets.json"]{assert!(!wire.contains(hidden),"{hidden}");}
+        assert!(view.value()["capabilities"].as_object().unwrap().values().all(|v|v==false));
+        assert_eq!(std::fs::read(&path)?,before);assert_eq!(std::fs::read_dir(&root)?.count(),count);
+        // A managed-secret matcher applies to displayed names only. The
+        // optional category is omitted, other genuine settings still read.
+        let guarded=ResultGuard::default();guarded.replace_matcher(std::sync::Arc::new(|bytes|bytes.windows(b"Research connector".len()).any(|v|v==b"Research connector")));
+        let denied=read.read_current("en-US","saved-mcp",3,&guarded)?;
+        assert!(denied.value().get("mcpPresets").is_none());assert_eq!(denied.value()["profiles"],json!([]));
+        let mut update=McpPresetStore::load(&path)?;
+        update.update("private-preset-a",1,"/private/location","https://example.com/mcp",McpProtocol::V2025_11_25)?;update.save()?;
+        let denied=read.read_current("en-US","saved-mcp",4,&guard)?;
+        assert!(denied.value().get("mcpPresets").is_none(),"Path-like nickname never escapes");
+        let raw=b"{malformed saved data";std::fs::write(&path,raw)?;
+        let unavailable=read.read_current("en-US","saved-mcp",5,&guard)?;
+        assert!(unavailable.value().get("mcpPresets").is_none(),"Corrupt data cannot be shown as empty saved list");
+        assert_eq!(std::fs::read(&path)?,raw);assert_eq!(unavailable.value()["profiles"],json!([]));
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn actual_native_settings_saved_mcp_presets_reject_aliases_without_read_or_recovery()->Result<()>{
+        use std::os::unix::fs::symlink;
+        let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;
+        let root=base.join("device");std::fs::create_dir(&root)?;
+        let outside=base.join("outside-data");std::fs::write(&outside,b"private external bytes")?;
+        let fixed=root.join("outbound-mcp-presets.json");symlink(&outside,&fixed)?;
+        let read=NativeAgentSettingsRead::at_existing_root(&root)?;
+        let view=read.read_current("en-US","saved-mcp",1,&ResultGuard::default())?;
+        assert!(view.value().get("mcpPresets").is_none());assert_eq!(view.value()["profiles"],json!([]));
+        assert_eq!(std::fs::read(&outside)?,b"private external bytes");assert!(std::fs::symlink_metadata(&fixed)?.file_type().is_symlink());
+        assert_eq!(std::fs::read_dir(&root)?.count(),1);
+        Ok(())
+    }
 
     #[test]
     fn actual_native_settings_read_lane_exact_root_owner_and_empty_read_only()->Result<()>{

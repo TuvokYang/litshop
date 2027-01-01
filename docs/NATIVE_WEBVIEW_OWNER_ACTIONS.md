@@ -64,3 +64,37 @@ WebView task job/read receipt admission, true native owner review takeover,
 real streaming data, full packaged build and Windows physical acceptance
 remain separate gates. These tests are not evidence of an actual commercial
 provider prompt or real physical native transport.
+
+### Packaged browser task transport
+
+The actual private native top document now attaches the existing same
+canonical ResearchView and IndependentChatView to a closed WebView task
+transport before the initial native read. No other host or ordinary
+browser-preview URL constructs it. User row activation captures one
+nonserialized trusted gesture and logical actor; the final native
+selected/history read must independently provide the current exact v4
+offer UUID in the response header and a matching `workbench.task.offered`
+event. Same-coordinate stale events, missing headers, retired documents
+and unsolicited offers alone cannot arm navigation. This permit expires in
+at most ten seconds, is consumed before the one select message, and is
+never retried. Physical owner admission still independently verifies the
+held receipt; this renderer is not authority.
+
+Every noncapability actual native read withdraws local action projection
+before fetch. While a select or live intent is unresolved, that same
+existing read host fences further noncapability reads (including periodic
+polls). Action status refresh is read-only; passive same-actor projection
+never selects or sends. A physical clear cancels the local epoch, whereas a
+withdraw only clears action rights. Exact typed replies and consumed action
+revisions retain uncertain drafts, never synthesize a launch or result.
+
+Controlled Node tests bundled against this exact renderer/read-host source
+with pinned esbuild in memory: **4/4 passed**, covering actual typed message
+correlation, stale header/offer and clear, passive snapshot/no auto
+navigation, no replay on timeout, actual BrowserReadHost successful native
+header and pending read fence, and rejection of a task binding on the
+ordinary preview. This is not a physical WebView or provider acceptance.
+The complete integrated TypeScript build and native Windows host gate are
+still required. All original canonical DOM/CSS, native review and actual
+owner receipt requirements remain unchanged; `native-task-transport.js`
+is an explicit static preview asset.

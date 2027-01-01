@@ -289,6 +289,18 @@ export class AgentSettingsView {
     }
     return body;
   }
+  private savedMcpPresets(s:SettingsSnapshot,lang:Lang){
+    const t=labels[lang],body=el('div','agent-resource-list');
+    // This section lists only actual saved outbound presets; it does not
+    // imply a running client, selected tool, grant, checkbox or connection.
+    if(!s.mcpPresets?.length){body.append(el('small','agent-settings-muted',s.mcpPresets===undefined?t.unavailable:t.unconfigured));return body;}
+    for(const preset of s.mcpPresets){
+      const row=el('div','agent-resource-row');
+      row.append(el('span','',preset.name),el('small','agent-settings-muted',lang==='zh-CN'?'已保存（外部）':'Saved (outbound)'));
+      body.append(row);
+    }
+    return body;
+  }
   private resources(s:SettingsSnapshot,lang:Lang,module:ResourceModule){
     const t=labels[lang],body=el('div','agent-resource-list');
     if(s.resources===undefined||!s.resources.some(r=>r.module===module)){body.append(el('small','agent-settings-muted',t.unavailable));return body;}
@@ -397,6 +409,7 @@ export class AgentSettingsView {
       if(s?.scope?.workspaceId)list.append(section(t.policy,[this.policy(s,lang)]));
     }else if(!s)list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
     else if(this.module==='rules'&&this.ownerChannel)list.append(this.ownerRules(s,lang));
+    else if(this.module==='mcp'&&s.mcpPresets!==undefined)list.append(this.savedMcpPresets(s,lang));
     else list.append(this.resources(s,lang,this.module));
     if(s){const card=this.pending(s,lang);if(card)list.append(card)}
     detail.append(list);

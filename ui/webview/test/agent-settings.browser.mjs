@@ -149,6 +149,7 @@ try{
  const inert=structuredClone(snapshot);inert.viewId='read-only-view';inert.revision=3;
  inert.profiles=inert.profiles.slice(0,1);inert.capabilities=Object.fromEntries(Object.keys(caps).map(k=>[k,false]));
  inert.ownerRules=[{level:'global',savedRevision:'1',rules:['Actual saved fixture rule']}];
+ inert.mcpPresets=[{name:'Saved fixture MCP',kind:'outbound',state:'saved'},{name:'Saved fixture MCP',kind:'outbound',state:'saved'}];
  await call('Emulation.setDeviceMetricsOverride',{width:730,height:620,deviceScaleFactor:1,mobile:false});
  assert.equal(await evaluate(`(async()=>{const {AgentSettingsView}=await import('./agent-settings-view.js');
   const root=document.createElement('main');root.id='read-only-settings';document.body.replaceChildren(root);
@@ -161,6 +162,13 @@ try{
  await evaluate('[...document.querySelectorAll(".agent-settings-nav button")].find(b=>b.textContent==="Rules").click()');
  assert.equal(await evaluate('document.querySelector(".agent-settings-list").textContent.includes("Actual saved fixture rule")'),true);
  await evaluate('[...document.querySelectorAll(".agent-settings-nav button")].find(b=>b.textContent==="MCP").click()');
+ assert.equal(await evaluate('document.querySelectorAll(".agent-settings-list .agent-resource-row").length'),2);
+ assert.equal(await evaluate('document.querySelector(".agent-settings-list").textContent.includes("已保存（外部）")&&!document.querySelector(".agent-settings-list input,.agent-settings-list button")'),true);
+ const emptyMcp={...inert,viewId:'mcp-empty',revision:4,mcpPresets:[]};
+ assert.equal(await evaluate('window.readOnlySettings.update('+JSON.stringify(emptyMcp)+')'),true);
+ assert.equal(await evaluate('document.querySelector(".agent-settings-list").textContent'),'未配置');
+ const absentMcp={...inert,viewId:'mcp-absent',revision:5,mcpPresets:undefined};
+ assert.equal(await evaluate('window.readOnlySettings.update('+JSON.stringify(absentMcp)+')'),true);
  assert.equal(await evaluate('document.querySelector(".agent-settings-list").textContent'),'不可用');
  assert.equal(await evaluate('window.readOnlySettings.update('+JSON.stringify(snapshot)+')'),false,'no command host means no native action flags');
  await evaluate('window.readOnlySettings.dispose()');
