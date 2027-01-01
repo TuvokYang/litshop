@@ -218,7 +218,7 @@ pub struct LoopMachine {
     origin:Option<StartOrigin>,initial_turn:Option<u64>,last_turn:Option<u64>,
     rounds:u32,calls:u32,bytes:u64,seen:BTreeSet<String>,
     report:Option<CompletionOutcome>,local_reference_committed:bool,provider_end_turn_verified:bool,
-    #[cfg(test)] interactive_owner_input:bool,
+    #[cfg(any(test,feature="interactive-test-lane"))] interactive_owner_input:bool,
 }
 impl LoopMachine {
     pub fn new(binding:LoopBinding,policy:LoopPolicy,now:Instant)->Result<Self>{
@@ -227,11 +227,11 @@ impl LoopMachine {
         Ok(Self{key:LoopKey{session_epoch:binding.session_epoch.clone(),logical_id:uuid::Uuid::new_v4().to_string()},binding,policy,state:State::Idle,independent_workspace_id:None,
             created:now,deadline,last_time:now,sequence:0,origin:None,initial_turn:None,last_turn:None,rounds:0,calls:0,bytes:0,
             seen:BTreeSet::new(),report:None,local_reference_committed:false,provider_end_turn_verified:false,
-            #[cfg(test)] interactive_owner_input:false})
+            #[cfg(any(test,feature="interactive-test-lane"))] interactive_owner_input:false})
     }
     /// Prove per-logical-turn semantics in the actual reducer without making
     /// an unsupported interactive launch callable by production transports.
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(crate) fn with_interactive_owner_input(mut self)->Result<Self>{
         ensure!(self.binding.task_attempt.is_some()&&self.binding.requires_completion_report
             &&self.binding.allowed_tools.contains("complete")
@@ -240,9 +240,9 @@ impl LoopMachine {
             "Interactive turn requires exact task and completion scope");
         self.interactive_owner_input=true;Ok(self)
     }
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(crate) fn fixture_absolute_deadline(&self)->Instant{self.deadline}
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(crate) fn with_fixture_logical_id(mut self,id:String)->Result<Self>{
         ensure!(self.interactive_owner_input&&matches!(self.state,State::Idle)&&uuid(&id),"Invalid reserved fixture logical input");
         self.key.logical_id=id;Ok(self)
@@ -332,7 +332,7 @@ impl LoopMachine {
         match self.report{
             Some(CompletionOutcome::Blocked)=>TerminalReason::Blocked,
             Some(CompletionOutcome::Failed)=>TerminalReason::Failed,
-            #[cfg(test)]
+            #[cfg(any(test,feature="interactive-test-lane"))]
             None if self.interactive_owner_input&&self.binding.requires_completion_report&&self.provider_end_turn_verified=>TerminalReason::AwaitingOwnerInput,
             None if self.binding.requires_completion_report=>TerminalReason::Failed,
             _=>TerminalReason::Completed

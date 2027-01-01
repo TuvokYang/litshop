@@ -24,6 +24,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [features]
 test-agent = []
+# Non-default controlled Research integration test lane. No GUI/RPC or
+# production scheduler entry enables this feature.
+interactive-test-lane = []
 
 [[bin]]
 name = "lit-acp-fixture"

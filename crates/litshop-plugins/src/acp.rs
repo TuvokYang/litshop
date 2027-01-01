@@ -255,6 +255,8 @@ pub struct AcpSessionSetup {
     expected_tool_transport:Option<crate::transport_probe::ObservedToolCapabilities>,
     reviewed_compaction_digest:Option<String>,
     reviewed_task_setup_digest:Option<String>,
+    #[cfg(feature="interactive-test-lane")]
+    pub(crate) controlled_interactive_lifetime:Option<std::time::Duration>,
 }
 impl AcpSessionSetup {
     pub fn new(
@@ -268,7 +270,8 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,xml_main_coordinator_id:None,expected_tool_transport:None,reviewed_compaction_digest:None,reviewed_task_setup_digest:None,native_loop:None,project_launch:None,independent_workspace_id:None,task_attempt:None,security_alerts:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,xml_main_coordinator_id:None,expected_tool_transport:None,reviewed_compaction_digest:None,reviewed_task_setup_digest:None,
+            #[cfg(feature="interactive-test-lane")] controlled_interactive_lifetime:None,native_loop:None,project_launch:None,independent_workspace_id:None,task_attempt:None,security_alerts:None })
     }
 
     /// Bind an app-launched research conversation before any process spawn.
@@ -431,6 +434,8 @@ impl AcpSessionSetup {
         Ok(())
     }
     pub(crate) fn has_reviewed_task_setup(&self)->bool{self.reviewed_task_setup_digest.is_some()}
+    #[cfg(feature="interactive-test-lane")]
+    pub(crate) fn reviewed_task_setup_digest(&self)->Option<&str>{self.reviewed_task_setup_digest.as_deref()}
     pub(crate) fn check_reviewed_task_setup(&self,guard:&crate::execution_result_guard::ResultGuard)->Result<()>{
         let visible=self.compaction_visible()?;
         self.check_task_setup_with(&visible)?;

@@ -7,12 +7,12 @@ use std::{collections::BTreeSet,time::Instant};
 /// Monotonic absolute lifetime for the controlled interactive fixture.
 /// The test may advance its clock to the deadline once, not turn it back
 /// or change the deadline. Normal fixture time is the actual Instant clock.
-#[cfg(test)]
+#[cfg(any(test,feature="interactive-test-lane"))]
 #[derive(Clone)]
 pub(super) struct FixtureLifetime{
     deadline:Instant,advanced:Arc<std::sync::atomic::AtomicBool>,
 }
-#[cfg(test)]
+#[cfg(any(test,feature="interactive-test-lane"))]
 impl FixtureLifetime{
     fn new(max_lifetime:std::time::Duration)->Result<Self>{
         Ok(Self{deadline:Instant::now().checked_add(max_lifetime).context("Invalid fixture lifetime")?,
@@ -40,9 +40,9 @@ pub(super) struct SessionLoop {
     disclosure:Option<(ReviewToken,String)>,
     receipt:Option<LoopTerminal>,
     awaiting_worker:bool,
-    #[cfg(test)] fixture_lifetime:Option<FixtureLifetime>,
-    #[cfg(test)] fixture_reservation:Option<(String,String)>, // request, next logical id
-    #[cfg(test)] fixture_dispatch:Option<String>,
+    #[cfg(any(test,feature="interactive-test-lane"))] fixture_lifetime:Option<FixtureLifetime>,
+    #[cfg(any(test,feature="interactive-test-lane"))] fixture_reservation:Option<(String,String)>, // request, next logical id
+    #[cfg(any(test,feature="interactive-test-lane"))] fixture_dispatch:Option<String>,
 
 }
 impl SessionLoop {
@@ -50,11 +50,11 @@ impl SessionLoop {
         let protocol=if native.is_some(){LoopProtocol::Native}else{LoopProtocol::Xml};
         let catalog=native.map(|n|{let required=n.contains("complete");(n,required)}).or(catalog);
         Self{boundary:None,protocol,task_attempt,independent_workspace_id,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false,
-            #[cfg(test)] fixture_lifetime:None,
-            #[cfg(test)] fixture_reservation:None,
-            #[cfg(test)] fixture_dispatch:None}
+            #[cfg(any(test,feature="interactive-test-lane"))] fixture_lifetime:None,
+            #[cfg(any(test,feature="interactive-test-lane"))] fixture_reservation:None,
+            #[cfg(any(test,feature="interactive-test-lane"))] fixture_dispatch:None}
     }
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn enable_interactive_fixture(&mut self,max_lifetime:std::time::Duration)->Result<()>{
         ensure!(self.fixture_lifetime.is_none()&&self.machine.is_none()&&self.task_attempt.is_some()
             &&self.independent_workspace_id.is_none()&&self.catalog.as_ref().is_some_and(|(names,required)|*required&&names.contains("complete"))
@@ -65,43 +65,45 @@ impl SessionLoop {
         // logical turns. Expiry still leaves the mode (and worker) owned.
         self.fixture_lifetime=Some(FixtureLifetime::new(max_lifetime)?);Ok(())
     }
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_interactive(&self)->bool{self.fixture_lifetime.is_some()}
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_lifetime(&self)->Option<FixtureLifetime>{self.fixture_lifetime.clone()}
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_deadline(&self)->Option<Instant>{self.fixture_lifetime.as_ref().map(FixtureLifetime::deadline)}
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_machine_deadline(&self)->Option<Instant>{self.machine.as_ref().map(LoopMachine::fixture_absolute_deadline)}
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_task_binding(&self)->Option<crate::agent_loop::TaskAttemptBinding>{self.task_attempt.clone()}
+    #[cfg(feature="interactive-test-lane")]
+    pub(super) fn fixture_loop_binding(&self)->Option<LoopBinding>{self.machine.as_ref().map(|machine|machine.binding().clone())}
 
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_ready(&self)->Option<LoopTerminal>{
         if self.fixture_lifetime.as_ref().is_none_or(|lifetime|!lifetime.live())||self.awaiting_worker||self.provider.is_some()||self.review.is_some()||self.disclosure.is_some()
             ||!self.authorized(){return None}
         self.machine.as_ref()?.terminal().filter(|t|t.reason==crate::agent_loop::TerminalReason::AwaitingOwnerInput
             &&t.provider_end_turn_verified&&t.lifecycle_report.is_none()).cloned()
     }
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn reserve_fixture(&mut self,request:String,logical:String)->Result<()>{
         ensure!(self.fixture_ready().is_some()&&self.fixture_reservation.is_none()&&self.fixture_dispatch.is_none(),"Fixture Ready window already reserved or unavailable");
         self.fixture_reservation=Some((request,logical));Ok(())
     }
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_reservation_available(&self)->bool{
         self.fixture_reservation.is_none()&&self.fixture_dispatch.is_none()
     }
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_reserved(&self,request:&str,logical:&str)->bool{
         self.fixture_reservation.as_ref().is_some_and(|(r,l)|r==request&&l==logical)
     }
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn consume_fixture(&mut self,request:&str,logical:&str)->Result<()>{
         ensure!(self.fixture_ready().is_some()&&self.fixture_reserved(request,logical)&&self.fixture_dispatch.is_none(),"Stale fixture intent");
         self.fixture_reservation.take();self.fixture_dispatch=Some(logical.into());Ok(())
     }
-    #[cfg(test)]
+    #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_logical_is(&self,logical:&str)->bool{
         self.machine.as_ref().is_some_and(|m|m.key().logical_id==logical)
     }
@@ -154,7 +156,7 @@ impl SessionLoop {
     pub(super) fn begin(&mut self,status:&SessionStatus,scope:&Option<TranscriptScope>,turn:u64,wire:&str,claim:Option<&str>,previous:Option<u64>)->Result<()>{
         let Some((tools,requires))=&self.catalog else{ensure!(previous.is_none(),"XML not selected");return Ok(())};
         ensure!(self.authorized(),"Reviewed logical scope revoked");
-        #[cfg(test)]
+        #[cfg(any(test,feature="interactive-test-lane"))]
         ensure!(self.fixture_lifetime.as_ref().is_none_or(FixtureLifetime::live),"Fixture attempt lifetime expired");
         if let Some(previous)=previous{
             ensure!(self.config_current(status.config_revision),"Reviewed configuration changed");
@@ -181,14 +183,14 @@ impl SessionLoop {
             }
             let now=Instant::now();
             let policy=LoopPolicy::default();
-            #[cfg(test)]
+            #[cfg(any(test,feature="interactive-test-lane"))]
             let policy=if let Some(lifetime)=self.fixture_lifetime.as_ref(){
                 ensure!(lifetime.live(),"Fixture attempt lifetime expired");
                 let remaining=lifetime.deadline().checked_duration_since(now).filter(|d|!d.is_zero()).context("Fixture attempt lifetime expired")?;
                 LoopPolicy{attempt_timeout:remaining,..policy}
             }else{policy};
             let machine=LoopMachine::new(binding,policy,now)?;
-            #[cfg(test)]
+            #[cfg(any(test,feature="interactive-test-lane"))]
             let machine=if self.fixture_interactive(){
                 let machine=machine.with_interactive_owner_input()?;
                 if self.machine.is_some(){

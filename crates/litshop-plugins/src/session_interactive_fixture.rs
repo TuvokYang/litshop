@@ -45,6 +45,112 @@ impl FixtureReady{
             &&s.status.started_turn_count==self.started_count.checked_add(1)
     }
 }
+/// Explicit cross-crate test lane only. The actual session was opened
+/// from the move-only setup returned by the scheduler CAS. A ready witness
+/// is never a new permission or a generic session command.
+#[cfg(feature="interactive-test-lane")]
+pub(super) struct ControlledInteractiveState{seal:String,ready_taken:bool}
+#[cfg(feature="interactive-test-lane")]
+impl ControlledInteractiveState{
+    pub(super) fn new(seal:String)->Self{Self{seal,ready_taken:false}}
+}
+#[cfg(feature="interactive-test-lane")]
+pub struct ControlledInteractiveReady{
+    ready:FixtureReady,binding:crate::agent_loop::LoopBinding,seal:String,prefix_sha256:String,worker:std::sync::Weak<()>,
+}
+#[cfg(feature="interactive-test-lane")]
+impl ControlledInteractiveReady{
+    pub fn binding(&self)->&crate::agent_loop::LoopBinding{&self.binding}
+    pub fn terminal(&self)->&LoopTerminal{&self.ready.previous}
+    pub fn setup_sha256(&self)->&str{&self.seal}
+    pub fn transcript_prefix_sha256(&self)->&str{&self.prefix_sha256}
+    pub fn remote_sha256(&self)->&str{&self.ready.remote_sha256}
+    pub fn started_count(&self)->u64{self.ready.started_count}
+}
+#[cfg(feature="interactive-test-lane")]
+fn verified_ready_transcript(local:&str,ready:&FixtureReady)->Result<String>{
+    use crate::{turn_telemetry::TurnOutcome,turn_transcript::TurnTranscriptStore};
+    let last=ready.previous.final_turn.context("Verified physical end missing")?;
+    ensure!(ready.previous.initial_turn==Some(1)&&last==ready.started_count&&last<=256
+        &&u64::from(ready.previous.provider_rounds)==last,"Exact first logical transcript bounds");
+    let store=TurnTranscriptStore::default_device()?;
+    let mut commitment=Sha256::new();commitment.update(b"litshop.controlled-ready-transcript.v1");
+    let mut bytes=0usize;
+    for turn in 1..=last{
+        let record=store.read(&ready.epoch,turn)?;
+        let terminal=record.terminal.context("Exact first logical transcript incomplete")?;
+        ensure!(record.start.local_id==local&&record.start.session_epoch==ready.epoch&&record.start.turn==turn
+            &&record.start.scope==ready.scope&&terminal.outcome==TurnOutcome::Completed&&!terminal.truncated,
+            "Exact first logical transcript changed");
+        // Ordered immutable start/terminal receipts, no prompt text in the
+        // witness. Existing read validates the start/terminal digest relation.
+        let encoded=serde_json::to_vec(&(&record.start,&terminal))?;
+        bytes=bytes.checked_add(encoded.len()).context("Transcript receipt size overflow")?;
+        ensure!(bytes<=128*1024*1024,"Exact first logical transcript exceeds fixture bound");
+        commitment.update(turn.to_be_bytes());commitment.update(Sha256::digest(encoded));
+    }
+    Ok(format!("{:x}",commitment.finalize()))
+}
+#[cfg(feature="interactive-test-lane")]
+impl SessionManager{
+    /// Test feature, explicit host-only bridge from the sole reviewed CAS.
+    /// It uses the real ordinary owned worker startup, sealed setup and
+    /// configured absolute lifetime; no historical reattach or new grant.
+    pub fn open_controlled_interactive_fixture(&mut self,local_id:String,review:AgentLaunchReview,
+        choices:Vec<AcpConfigChoice>,sealed:crate::acp::ReviewedTaskSetup,lifetime:std::time::Duration)->Result<()>{
+        ensure!(sealed.task_binding().run_id==local_id,"Controlled interactive setup attempt changed");
+        sealed.revalidate(&self.result_guard())?;
+        let mut setup=sealed.into_setup();
+        setup.controlled_interactive_lifetime=Some(lifetime);
+        self.open_new_with_setup(local_id,review,choices,setup,true,|_|None)
+    }
+    pub fn controlled_interactive_worker_live(&self,id:&str)->bool{
+        self.entries.get(id).is_some_and(|entry|!entry.worker.is_finished()&&entry.worker_liveness.strong_count()>0
+            &&entry.shared.lock().is_ok_and(|s|s.controlled_interactive.is_some()
+            &&s.logical.fixture_lifetime().is_some_and(|lifetime|lifetime.live())))
+    }
+    /// Exact move-only, once-per-actor Ready witness. The state lock is
+    /// released before reading actual archive bytes and rechecked after.
+    /// Physical Ready during XML review or disclosure is not eligible.
+    pub fn take_controlled_interactive_ready(&self,id:&str)->Result<Option<ControlledInteractiveReady>>{
+        let entry=self.entries.get(id).context("Controlled interactive actor missing")?;
+        if entry.worker.is_finished()||entry.worker_liveness.strong_count()==0{return Ok(None)}
+        let (ready,binding,seal)={
+            let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled interactive actor unavailable"))?;
+            let control=s.controlled_interactive.as_ref().context("Not a controlled interactive actor")?;
+            if control.ready_taken{return Ok(None)}
+            let Some(ready)=FixtureReady::observe(&s)else{return Ok(None)};
+            let binding=s.logical.fixture_loop_binding().context("Exact live logical task binding missing")?;
+            (ready,binding,control.seal.clone())
+        };
+        let prefix_sha256=verified_ready_transcript(id,&ready)?;
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled interactive actor unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&entry.worker_liveness.strong_count()>0&&ready.matches(&s)
+            &&s.logical.fixture_loop_binding().as_ref()==Some(&binding),"Controlled interactive Ready changed during archive verification");
+        let control=s.controlled_interactive.as_mut().context("Controlled interactive actor changed")?;
+        ensure!(!control.ready_taken&&control.seal==seal,"Controlled interactive Ready already consumed or launch changed");
+        control.ready_taken=true;
+        Ok(Some(ControlledInteractiveReady{ready,binding,seal,prefix_sha256,worker:entry.worker_liveness.clone()}))
+    }
+    /// Historical witness alone grants nothing; parked state must remain
+    /// the same exact live recipient and unexpired logical terminal.
+    pub fn controlled_interactive_ready_current(&self,id:&str,witness:&ControlledInteractiveReady)->bool{
+        self.entries.get(id).is_some_and(|entry|!entry.worker.is_finished()&&entry.worker_liveness.strong_count()>0
+            &&entry.worker_liveness.ptr_eq(&witness.worker)&&entry.shared.lock().is_ok_and(|s|
+                s.controlled_interactive.as_ref().is_some_and(|c|c.ready_taken&&c.seal==witness.seal)
+                &&witness.ready.matches(&s)&&s.logical.fixture_loop_binding().as_ref()==Some(&witness.binding)))
+    }
+    /// Test only, monotonic advancement to the immutable original deadline.
+    pub fn expire_controlled_interactive_ready(&self,id:&str,witness:&ControlledInteractiveReady)->Result<()>{
+        ensure!(self.controlled_interactive_ready_current(id,witness),"Stale controlled interactive expiry");
+        let entry=self.entries.get(id).context("Controlled interactive actor missing")?;
+        let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled interactive actor unavailable"))?;
+        ensure!(witness.ready.matches(&s),"Stale controlled interactive expiry");
+        s.logical.fixture_lifetime().context("Controlled interactive lifetime missing")?.advance_to_deadline();
+        Ok(())
+    }
+}
+
 /// Exact frozen, host-private metadata for one owner continuation only.
 /// This is not a schema, authorization or persisted journal receipt.
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -209,7 +315,7 @@ impl SessionManager{
     }
 }
 
-#[cfg(target_os="linux")]
+#[cfg(all(test,target_os="linux"))]
 mod tests{
     use super::*;
     use crate::{acp::AcpNativeTools,agent_profiles::{AgentProfile,ResearchTransport},turn_transcript::{TranscriptSummary,TurnTranscriptStore}};
