@@ -134,13 +134,13 @@ mod tests{
         fn prepare(&self)->Result<CopyPreparation>{CopyPreparation::prepare(&self.project,self.ws.clone(),ID,&ResultGuard::default(),Arc::new(||true))}
     }
     #[test]fn private_outer_intent_created_once_and_source_untouched()->Result<()>{
-        let f=Fixture::new()?;let p=f.prepare()?;let expected=p.basis.record.clone();
+        let f=Fixture::new()?;let p=f.prepare()?;let duplicate=f.prepare()?;let expected=p.basis.record.clone();
         assert_eq!(p.preview()?[0].sha256,sha(MANIFEST));
         assert_eq!(p.record_private_intent(true),IntentWrite::RecordedAndSynced);
         assert_eq!(inspect_expected(&f.project,&f.ws,&expected,&ResultGuard::default(),&||true),IntentObservation::IntactIntentObserved);
         let reopened=StudyProject::open(f.project.root(),f.project.bound_library())?;
         assert_eq!(inspect_private_intent(&reopened,&f.ws,ID,&ResultGuard::default(),&||true),IntentObservation::IntactIntentObserved);
-        let p=f.prepare()?;assert_eq!(p.record_private_intent(true),IntentWrite::NotAttempted);
+        assert!(f.prepare().is_err());assert_eq!(duplicate.record_private_intent(true),IntentWrite::NotAttempted);
         assert_eq!(fs::read(f.source.join("main.py"))?,SOURCE);
         assert!(!f.tools.join(ID).exists());Ok(())
     }
