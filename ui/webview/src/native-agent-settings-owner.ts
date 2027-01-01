@@ -167,3 +167,22 @@ export function mountNativeAgentSettingsFromReadHost(
  // No automatic polling/retry or additional refresh UI.
  return {ready:mounted.ready,dispose};
 }
+
+/** Exact actual top-frame presentation retirement event. This is not a
+ * capability, command, generic callback or auto-reopen. The physical
+ * host independently clears its real settings read lane before conceal. */
+export function connectNativeAgentSettingsClear(win:Window,doc:Document,clear:()=>void):(()=>void)|undefined{
+ if(doc.URL!=='https://litshop.localhost/browser.html'||win.top!==win)return;
+ try{
+  type Port={addEventListener(type:'message',listener:(event:{data:unknown})=>void):void;removeEventListener(type:'message',listener:(event:{data:unknown})=>void):void};
+  const port=(win as unknown as {chrome?:{webview?:Port}}).chrome?.webview;
+  if(!port||typeof port.addEventListener!=='function'||typeof port.removeEventListener!=='function')return;
+  let live=true;
+  const receive=(event:{data:unknown})=>{
+   const data=event.data;
+   if(live&&record(data)&&exact(data,['version','type'])&&data.version===1&&data.type==='workbench.settings.clear')clear();
+  };
+  port.addEventListener('message',receive);
+  return ()=>{if(!live)return;live=false;try{port.removeEventListener('message',receive)}catch{/* actual owner retirement is independent */}};
+ }catch{return;}
+}

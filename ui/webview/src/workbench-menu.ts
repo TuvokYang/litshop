@@ -94,13 +94,14 @@ export class WorkbenchMenuDispatcher{
  private observed?:NativeWorkbenchMenuCapability;
  private mode?:WorkbenchMode;
  private next=0;
- constructor(private readonly local:LocalWorkbenchMenuHandlers,private readonly native?:NativeWorkbenchMenuHost,private readonly canonicalReadNavigation=false){}
+ constructor(private readonly local:LocalWorkbenchMenuHandlers,private readonly native?:NativeWorkbenchMenuHost,private readonly canonicalReadNavigation=false,private readonly nativeSettingsRead?:()=>boolean){}
  private localAction(a:WorkbenchMenuAction,mode:WorkbenchMode|undefined):a is LocalAction{
   // In the actual native read shell, these three are canonical local
   // navigation/display operations. Do not turn Show Research into the
   // older GPUI Agent layout or fabricate a native inspector mutation.
   return this.canonicalReadNavigation?a!=='agent-settings'&&localEnabled(a,mode):!this.native&&localEnabled(a,mode);
  }
+ private settingsReadable(){return this.canonicalReadNavigation&&this.nativeSettingsRead?.()===true}
  private readCapability(){
   if(!this.native)return;
   try{return decodeNativeWorkbenchMenuCapability(this.native.capability())}catch{return undefined;}
@@ -108,7 +109,7 @@ export class WorkbenchMenuDispatcher{
  present(locale:WorkbenchLocale,mode?:WorkbenchMode):WorkbenchMenuPresentation{
   this.mode=mode;this.observed=this.readCapability();
   const observed=this.observed;
-  const enabled=(a:WorkbenchMenuAction)=>this.localAction(a,mode)||this.native!==undefined&&observed?.actions.includes(a)===true;
+  const enabled=(a:WorkbenchMenuAction)=>a==='agent-settings'&&this.settingsReadable()||this.localAction(a,mode)||this.native!==undefined&&observed?.actions.includes(a)===true;
   // Native desktop omits Reopen unless host knows there is no open library/job.
   // A read-only/unavailable owner must never invent this condition.
   const view:WorkbenchMenuPresentation=Object.freeze({sections:Object.freeze(sections.map(([zh,en,groups])=>Object.freeze({
@@ -118,6 +119,14 @@ export class WorkbenchMenuDispatcher{
    }))))
   })))});
   this.current=view;return view;
+ }
+ /** Consume the exact currently rendered menu presentation for a read-only
+  * Agent settings modal. The actual native action19 remains separately
+  * dispatched by dispatch() for an explicit request to edit configuration. */
+ consumeNativeSettingsRead(view:WorkbenchMenuPresentation):boolean{
+  if(view!==this.current||!this.settingsReadable()||
+    !view.sections.some(section=>section.groups.some(group=>group.some(row=>row.action==='agent-settings'&&row.enabled))))return false;
+  this.current=undefined;return true;
  }
  dispatch(view:WorkbenchMenuPresentation,a:unknown):boolean{
   if(view!==this.current||!action(a)||!view.sections.some(section=>section.groups.some(group=>group.some(row=>row.action===a&&row.enabled))))return false;
