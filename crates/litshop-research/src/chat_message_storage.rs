@@ -308,6 +308,14 @@ pub(super) fn save_delta(db:&Connection,id:&str,revision:u64,count:usize,title:&
     ensure!(!prior.record.readonly&&prior.record.revision==revision&&prior.count==count,"Chat changed or message cursor is stale; reload");
     append_delta(db,prior,title,draft,policy,tail)
 }
+// Only the quick-origin ledger calls this path under its own exact
+// actor/turn and presence transaction. Ordinary readonly save stays denied.
+pub(super) fn append_quick_delta(db:&Connection,id:&str,revision:u64,count:usize,title:&str,tail:&[(bool,String)])->Result<ChatAppendReceipt>{
+    let prior=header(db,id)?.context("Quick conversation no longer exists")?;
+    ensure!(prior.record.readonly&&prior.record.project.is_none()&&prior.record.revision==revision&&prior.count==count
+        &&prior.record.body.draft.is_empty()&&prior.record.body.workspace_policy.is_none(),"Quick archive revision changed");
+    append_delta(db,prior,title,"",None,tail)
+}
 fn append_delta(db:&Connection,prior:Header,title:&str,draft:&str,policy:Option<WorkspaceAccessPolicy>,tail:&[(bool,String)])->Result<ChatAppendReceipt>{
     prior.check_tail(db)?;
     let count=prior.count.checked_add(tail.len()).context("Message count overflow")?;
@@ -320,7 +328,7 @@ fn append_delta(db:&Connection,prior:Header,title:&str,draft:&str,policy:Option<
     let revision=prior.record.revision.checked_add(1).context("Revision overflow")?;
     ensure!(revision<=i64::MAX as u64,"Unsupported chat revision");
     let head=append(db,&prior.record.id,prior.count,prior.head,tail)?;
-    let next=Header{record:ChatRecord{id:prior.record.id.clone(),revision,project:prior.record.project.clone(),readonly:false,
+    let next=Header{record:ChatRecord{id:prior.record.id.clone(),revision,project:prior.record.project.clone(),readonly:prior.record.readonly,
         body:ChatBody{title:title.to_owned(),draft:draft.to_owned(),messages:vec![],workspace_policy:policy}},count,bytes,head};
     update_header(db,&prior,&next,true)?;
     Ok(ChatAppendReceipt{id:next.record.id,revision,project:next.record.project,message_count:count})
