@@ -191,3 +191,24 @@ including all updated targeted 5 controller/shell and 6 transport cases.
 Log `native-host-connect-clear-webview.log`. This verifies the integrated
 WebView source/controlled contracts; native physical Windows GUI and
 actual owner launch review remain separately gated.
+
+### Independent controlled fixture static closure repair
+
+The actual controlled HTTP→ACP fixture regression reached its real daemon
+but failed the static dependency walk on `research-evidence-dialog.js`.
+The pinned TypeScript AST over the actual compiled ESM starting at
+`independent-agent-preview.js` found **29** reachable local modules, no
+dynamic imports, and exactly six missing fixed names:
+`research-evidence-dialog.js`, `research-evidence-presentation.js`,
+`research-graph-records.js`, `native-research-contract.js`,
+`native-task-port.js`, and `agent-settings-contract.js`.
+All were already real shared static dependencies, not new executable
+authority. Only those exact names are added to the independent controlled
+fixture's fixed ACL; no path glob, generic writer route, capability,
+authentication, or filesystem scope changes. Its actual HTTP closure
+test now explicitly checks the six reachable modules and confirms the
+unrelated browser/private native task, settings and reader transports
+remain unavailable (404). Actual daemon lifecycle re-run remains the
+separate integration gate; this fixture is not production native or
+commercial provider operation. Prior failure log:
+`native-host-independent-actual-fixture-regression.log`.

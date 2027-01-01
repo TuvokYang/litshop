@@ -35,6 +35,10 @@ test('real ordinary ACP via private HTTP: send, stop, close, reopen normalized h
   // Resolve the real browser ESM closure through the actual HTTP asset ACL,
   // including imports of the shared conversation/Markdown components.
   const seen=new Set<string>();const visit=async(name:string)=>{if(seen.has(name))return;seen.add(name);const asset=await request(port,'/'+name);assert.equal(asset.status,200,name);assert(asset.headers['content-type']?.includes('javascript'));for(const match of asset.body.matchAll(/(?:from|import)\s*['"]\.\/([A-Za-z0-9_-]+\.js)['"]/g))await visit(match[1])};await visit('independent-agent-preview.js');assert(seen.has('independent-chat-view.js')&&seen.has('rich-content.js'));
+  for(const reachable of ['research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','native-research-contract.js','native-task-port.js','agent-settings-contract.js'])assert(seen.has(reachable),reachable);
+  // The shared pure contracts are reachable, but unrelated physical/native
+  // browser transports remain outside this controlled fixture's static ACL.
+  for(const unreachable of ['browser.js','native-task-transport.js','native-agent-settings-owner.js','native-reader-transport.js'])assert.equal((await request(port,'/'+unreachable)).status,404,unreachable);
   assert.equal((await request(port,'/api/independent-agent/status')).status,403);
   assert.equal((await request(port,'/api/independent-agent/status','GET',{...headers,Host:'evil.example'})).status,403);
   assert.equal((await request(port,'/api/independent-agent/status','GET',{...headers,'Sec-Fetch-Site':'cross-site'})).status,403);
