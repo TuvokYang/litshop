@@ -2,29 +2,60 @@
 //! document pane never executes a model or accepts an unreviewed prompt.
 use super::*;
 use crate::reader_assistant_selection::Selection;
-use gpui_component::{Disableable,Sizable,button::Button};
+use gpui_component::{ActiveTheme,Disableable,Sizable,button::Button};
 use crate::{design_system as ds,i18n,owned_dialog};
 use litshop_core::reader_assistant::{ReaderAssistantAnchor,ReaderAssistantDescriptor,ReaderAssistantKind,ReaderAssistantKey,ReaderAssistantMessage,ReaderAssistantRecord,ReaderAssistantRole,ReaderAssistantSource};
 use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderArchiveCapacityExceeded,ReaderBudgetStatus,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal,reader_profile_eligible};
 use litshop_plugins::{agent_profiles::{AgentRegistry,ConfigValue},execution_result_guard::ResultGuard};
 
+// One compact, measured, owner-bound reader window. Keep the document
+// inspector typography unchanged: these metrics belong only to this modal.
+const READER_DIALOG_WIDTH:f32=380.;
+const READER_DIALOG_HEIGHT:f32=278.;
+const READER_DIALOG_MIN_WIDTH:f32=320.;
+const READER_DIALOG_MIN_HEIGHT:f32=250.;
+#[derive(Clone,Copy,Debug)]
+struct ReaderDialogGeometry{width:f32,padding:f32,inner:f32,gap:f32,language:f32,action:f32,summary:f32,question:f32}
+fn reader_dialog_geometry(width:f32)->ReaderDialogGeometry{
+    let width=if width.is_finite(){width.max(32.)}else{READER_DIALOG_WIDTH};
+    let padding=if width<200.{6.}else{8.};
+    let inner=(width-2.*padding).max(1.);
+    let gap=(inner/32.).clamp(2.,6.);
+    let room=(inner-2.*gap).max(3.);
+    let language=(room*0.28).min(88.);
+    let action=(room*0.28).min(78.);
+    let summary=(room-language-action).min(132.);
+    let question=(inner-action-gap).max(1.);
+    ReaderDialogGeometry{width,padding,inner,gap,language,action,summary,question}
+}
+#[derive(Clone,Copy)]
+struct ReaderGlassPalette{top:u32,bottom:u32,selection:u32,selected:u32,hover:u32,edge:u32,ink:u32,secondary:u32}
+impl ReaderGlassPalette{
+    const fn for_dark(dark:bool)->Self{
+        if dark{Self{top:0x292A2DDE,bottom:0x383A3DEC,selection:0x3C3D40E6,selected:0x4B4E52EF,hover:0x404246EF,
+            edge:0xC3C6CA45,ink:0xF7F7F8,secondary:0xE0E3E7}}
+        else{Self{top:0xFFFFFFE4,bottom:0xEEEEEFED,selection:0xFFFFFFDA,selected:0xDCDDDFED,hover:0xE7E8EAEF,
+            edge:0x55595E42,ink:0x1F2024,secondary:0x3C4147}}
+    }
+}
+fn dialog_text(width:f32,color:u32,text:impl Into<SharedString>)->Div{
+    div().w(px(width)).min_w(px(width)).max_w(px(width)).flex_shrink_0().whitespace_normal()
+        .text_size(px(12.)).line_height(px(17.)).text_color(gpui::rgb(color)).child(text.into())
+}
+fn dialog_secondary(width:f32,palette:ReaderGlassPalette,text:impl Into<SharedString>)->Div{
+    dialog_text(width,palette.secondary,text).text_size(px(11.5)).line_height(px(16.))
+}
+fn dialog_message(width:f32,palette:ReaderGlassPalette,message:&ReaderAssistantMessage)->Div{
+    div().w(px(width)).min_w(px(width)).max_w(px(width)).flex_shrink_0().flex().flex_col().gap(px(2.))
+        .child(dialog_secondary(width,palette,i18n::text(match message.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
+        .child(dialog_text(width,palette.ink,message.text.clone()))
+}
 // GPUI's scroll content must have an explicit cross-axis width. A
 // min-content text measure otherwise collapses to single glyph columns in
 // the narrow inspector. These blocks consume available width and never
 // shrink vertically: only the bounded viewport scrolls.
 fn assistant_text(text:impl Into<SharedString>)->Div{
     div().w_full().min_w_0().flex_shrink_0().whitespace_normal().text_sm().line_height(px(20.)).child(text.into())
-}
-fn assistant_muted(text:impl Into<SharedString>)->Div{
-    assistant_text(text).text_color(rgb(ds::MUTED))
-}
-fn assistant_selection(text:impl Into<SharedString>)->Div{
-    assistant_muted(text).text_xs().line_height(px(18.))
-}
-fn assistant_message(message:&ReaderAssistantMessage)->Div{
-    div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
-        .child(assistant_muted(i18n::text(match message.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
-        .child(assistant_text(message.text.clone()))
 }
 // The inspector receives its actual pixel width from library_split. In a
 // nested scrolling flex column a percentage-only text parent is measured at
@@ -122,7 +153,7 @@ impl Workbench {
         // review are completed in the small independent child, not implied by
         // picking an annotation or opening this window.
         let root=self.root.clone();let guard=crate::agent_ui::shared_reader_result_guard(cx);
-        let spec=owned_dialog::DialogSpec::new(i18n::text("reader.assistant.open"),490.,360.).icon("chat").min_size(420.,320.);
+        let spec=owned_dialog::DialogSpec::new(i18n::text("reader.assistant.open"),READER_DIALOG_WIDTH,READER_DIALOG_HEIGHT).icon("chat").min_size(READER_DIALOG_MIN_WIDTH,READER_DIALOG_MIN_HEIGHT);
         owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,None,w,cx))?;
         Ok(())
     }
@@ -132,7 +163,7 @@ impl Workbench {
             &&r.key.source==source&&r.key.kind==ReaderAssistantKind::Conversation).context("Reading conversation changed")?.clone();
         let selection=Selection::new(source,record.key.anchor.clone(),record.selected_text.clone())?;
         let root=self.root.clone();let guard=crate::agent_ui::shared_reader_result_guard(cx);
-        let spec=owned_dialog::DialogSpec::new(i18n::text("reader.assistant.continue"),490.,360.).icon("chat").min_size(420.,320.);
+        let spec=owned_dialog::DialogSpec::new(i18n::text("reader.assistant.continue"),READER_DIALOG_WIDTH,READER_DIALOG_HEIGHT).icon("chat").min_size(READER_DIALOG_MIN_WIDTH,READER_DIALOG_MIN_HEIGHT);
         // No provider starts until the existing owner launch review.
         owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,Some(record),w,cx))?;Ok(())
     }
@@ -431,6 +462,14 @@ impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release
 impl Dialog {
     fn new(owner:owned_dialog::DialogOwner<Workbench>,root:PathBuf,selection:Selection,guard:ResultGuard,retained:Option<ReaderAssistantRecord>,w:&mut Window,cx:&mut Context<Self>)->Self{
         let live=Arc::new(AtomicBool::new(true));let (sender,receiver)=spawn_worker(root.clone(),selection.clone(),guard.clone(),live.clone(),retained.clone());
+        // The native caption X is the only close affordance. Preserve the
+        // existing owned-window teardown and revoke this exact reader actor
+        // before closing, including a close during provider/approval work.
+        let close_live=live.clone();let close_sender=sender.clone();
+        w.on_window_should_close(cx,move|window,cx|{
+            if !owned_dialog::prepare_child_close(window,cx){return false;}
+            close_live.store(false,Ordering::Release);let _=close_sender.send(Command::Shutdown);true
+        });
         let continuing=retained.is_some();
         let lang=cx.new(|cx|InputState::new(w,cx).default_value(if i18n::locale()==i18n::Locale::ZhCn{"zh-CN"}else{"en"}));
         let question=cx.new(|cx|InputState::new(w,cx).placeholder(i18n::text("reader.assistant.question")));
@@ -567,10 +606,6 @@ impl Dialog {
             });
         }).detach();cx.notify();
     }
-    fn close(&mut self,w:&mut Window,cx:&mut Context<Self>){
-        self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);
-        w.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});
-    }
 }
 fn committed_thread_messages(record:Option<&ReaderAssistantRecord>)->&[ReaderAssistantMessage]{
     record.filter(|r|r.key.kind==ReaderAssistantKind::Conversation).map_or(&[][..],|r|r.messages.as_slice())
@@ -585,69 +620,79 @@ fn terminal_already_displayed(record:Option<&ReaderAssistantRecord>,terminal:&Re
 }
 impl Render for Dialog{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let dialog_width=f32::from(window.viewport_size().width).max(1.);
-        let footer_width=(dialog_width-16.).max(1.);
-        let field_width=(footer_width-68.).max(1.);
+        let g=reader_dialog_geometry(f32::from(window.viewport_size().width));
+        let palette=ReaderGlassPalette::for_dark(cx.theme().mode.is_dark());
+        // The component Root paints the opaque OS theme behind its view;
+        // GPUI has no per-view backdrop filter. Use a neutral translucent
+        // frosted tint over that root, not actual background pixels or a
+        // promise that platform-level acrylic/blur is available.
+        let frosted=gpui::linear_gradient(135.,
+            gpui::linear_color_stop(gpui::rgba(palette.top),0.),
+            gpui::linear_color_stop(gpui::rgba(palette.bottom),1.));
         let busy=self.preparing||self.saving;
-        let mut body=div().w_full().min_w_0().flex_shrink_0().px_3().py_2().flex().flex_col().gap_2()
-            .child(assistant_selection(self.selection.text.clone()));
+        let selection_width=(g.inner-12.).max(1.);
+        let mut body=div().w(px(g.width)).min_w(px(g.width)).max_w(px(g.width)).flex_shrink_0()
+            .px(px(g.padding)).py(px(6.)).flex().flex_col().gap(px(5.))
+            .child(div().w(px(g.inner)).min_w(px(g.inner)).max_w(px(g.inner)).flex_shrink_0().rounded_md().px(px(6.)).py(px(5.))
+                .bg(gpui::rgba(palette.selection))
+                .child(dialog_secondary(selection_width,palette,self.selection.text.clone()).text_color(gpui::rgb(palette.ink))));
         if self.phase.is_none()||self.phase==Some(ReaderPhase::Closed){
-            if self.continuing{body=body.child(assistant_muted(i18n::text("reader.assistant.continue-policy")));}
+            if self.continuing{body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.continue-policy")));}
             body=body.children(self.profiles.iter().enumerate().map(|(i,p)|{
-                div().id(("reader-assistant-profile",i)).w_full().min_w_0().h(px(28.)).flex_shrink_0().px_2().flex().items_center().gap_2().rounded_sm()
-                    .when(self.selected==Some(i),|d|d.bg(rgb(ds::SELECTED))).hover(|d|d.bg(rgb(ds::HOVER)))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().child(p.name.clone()))
-                    .children(p.translate.then(||muted(i18n::text("reader.assistant.translate")).flex_shrink_0().whitespace_nowrap()))
-                    .children(p.assist.then(||muted(i18n::text("reader.assistant.chat")).flex_shrink_0().whitespace_nowrap()))
-                    .children(p.model.as_ref().map(|m|muted(m.clone()).min_w_0().max_w(px(120.)).truncate()))
+                div().id(("reader-assistant-profile",i)).w(px(g.inner)).min_w(px(g.inner)).max_w(px(g.inner)).h(px(24.)).flex_shrink_0().px(px(6.)).flex().items_center().gap(px(5.)).rounded_sm()
+                    .when(self.selected==Some(i),|d|d.bg(gpui::rgba(palette.selected))).hover(|d|d.bg(gpui::rgba(palette.hover)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(gpui::rgb(palette.ink)).child(p.name.clone()))
+                    .children(p.translate.then(||div().text_size(px(11.5)).text_color(gpui::rgb(palette.secondary)).flex_shrink_0().whitespace_nowrap().child(i18n::text("reader.assistant.translate"))))
+                    .children(p.assist.then(||div().text_size(px(11.5)).text_color(gpui::rgb(palette.secondary)).flex_shrink_0().whitespace_nowrap().child(i18n::text("reader.assistant.chat"))))
+                    .children(p.model.as_ref().map(|m|div().min_w_0().max_w(px(80.)).text_size(px(11.5)).text_color(gpui::rgb(palette.secondary)).truncate().child(m.clone())))
                     .when(!busy&&self.launch.is_none(),|d|d.cursor_pointer().on_click(cx.listener(move|this,_,_,cx|{this.selected=Some(i);cx.notify();})))
             }));
         }
         // The persistent conversation is the committed local record, not
         // the transient current terminal. Keep it visible across the next
         // reviewed question, streaming answer, cancel or failed save.
-        body=body.children(committed_thread_messages(self.thread_record.as_ref()).iter().map(assistant_message));
+        body=body.children(committed_thread_messages(self.thread_record.as_ref()).iter().map(|message|dialog_message(g.inner,palette,message)));
         if let Some(review)=self.launch.as_ref(){
             // Each item remains complete and wrapping in the scrolling body;
             // the exact approval action stays in the non-scrolling footer.
-            body=body.child(assistant_muted(i18n::text("reader.assistant.launch-review")))
-                .child(assistant_text(approval_visible(&review.name)))
-                .child(assistant_muted(review.program.clone()))
-                .child(assistant_muted(approval_visible(&serde_json::to_string(&review.args).unwrap_or_else(|_|format!("{:?}",review.args)))))
-                .child(assistant_selection(review.digest.clone()).font_family("monospace"))
-                .child(assistant_muted(approval_visible(&review.route)))
-                .children(review.auxiliaries.iter().map(|s|assistant_selection(s.clone())))
-                .children(review.model.as_ref().map(|s|assistant_muted(approval_visible(s))))
-                .children(review.persistent_auth.then(||assistant_muted(i18n::text("reader.assistant.auth-review"))));
+            body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.launch-review")))
+                .child(dialog_text(g.inner,palette.ink,approval_visible(&review.name)))
+                .child(dialog_secondary(g.inner,palette,review.program.clone()))
+                .child(dialog_secondary(g.inner,palette,approval_visible(&serde_json::to_string(&review.args).unwrap_or_else(|_|format!("{:?}",review.args)))))
+                .child(dialog_secondary(g.inner,palette,review.digest.clone()).font_family("monospace"))
+                .child(dialog_secondary(g.inner,palette,approval_visible(&review.route)))
+                .children(review.auxiliaries.iter().map(|s|dialog_secondary(g.inner,palette,s.clone())))
+                .children(review.model.as_ref().map(|s|dialog_secondary(g.inner,palette,approval_visible(s))))
+                .children(review.persistent_auth.then(||dialog_secondary(g.inner,palette,i18n::text("reader.assistant.auth-review"))));
         }else if let Some((prompt,history_wire,config))=self.prompt.as_ref(){
-            body=body.child(assistant_muted(i18n::text("reader.assistant.prompt-review"))).child(assistant_text(approval_visible(prompt)));
-            if let Some(config)=config{body=body.child(assistant_muted(i18n::text("reader.assistant.history-current-config"))).child(assistant_text(approval_visible(config)));}
-            if let Some(wire)=history_wire{body=body.child(assistant_muted(i18n::text("reader.assistant.history-egress-review")))
-                .child(assistant_text(approval_visible(wire)));}
+            body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.prompt-review"))).child(dialog_text(g.inner,palette.ink,approval_visible(prompt)));
+            if let Some(config)=config{body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.history-current-config"))).child(dialog_text(g.inner,palette.ink,approval_visible(config)));}
+            if let Some(wire)=history_wire{body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.history-egress-review")))
+                .child(dialog_text(g.inner,palette.ink,approval_visible(wire)));}
         }else{
             if let Some(record)=self.cached.as_ref(){
-                body=body.child(assistant_muted(i18n::text("reader.assistant.cached"))).children(record.messages.iter().map(|m|assistant_text(m.text.clone())));
+                body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.cached"))).children(record.messages.iter().map(|m|dialog_text(g.inner,palette.ink,m.text.clone())));
             }else if let Some(t)=self.terminal.as_ref(){
                 if !terminal_already_displayed(self.thread_record.as_ref(),t,self.saved){
-                    if t.key.kind==ReaderAssistantKind::Conversation{body=body.child(assistant_text(t.user_text.clone()));}
-                    body=body.children(t.answer.as_ref().map(|answer|assistant_text(answer.clone())));
+                    if t.key.kind==ReaderAssistantKind::Conversation{body=body.child(dialog_text(g.inner,palette.ink,t.user_text.clone()));}
+                    body=body.children(t.answer.as_ref().map(|answer|dialog_text(g.inner,palette.ink,answer.clone())));
                 }
                 if t.disposition==ReaderDisposition::Completed&&t.answer.is_some(){
                     if self.saved||self.saving{
-                        body=body.child(assistant_muted(i18n::text(if self.saved{"reader.assistant.saved"}else{"reader.assistant.saving"})));
+                        body=body.child(dialog_secondary(g.inner,palette,i18n::text(if self.saved{"reader.assistant.saved"}else{"reader.assistant.saving"})));
                     }else{
-                        body=body.child(div().w_full().flex_shrink_0().flex().justify_end().child(Button::new("reader-assistant-retry").small().label(i18n::compact("reader.assistant.retry")).on_click(cx.listener(|this,_,_,cx|this.save(cx)))));
+                        body=body.child(div().w_full().flex_shrink_0().flex().justify_end().child(Button::new("reader-assistant-retry").xsmall().h(px(24.)).label(i18n::compact("reader.assistant.retry")).on_click(cx.listener(|this,_,_,cx|this.save(cx)))));
                     }
-                }else{body=body.child(assistant_muted(i18n::text("reader.assistant.incomplete")));}
-            }else if !self.stream.is_empty(){body=body.child(assistant_text(self.stream.clone()));}
-            if busy{body=body.child(assistant_muted(i18n::text("reader.assistant.loading")));}
+                }else{body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.incomplete")));}
+            }else if !self.stream.is_empty(){body=body.child(dialog_text(g.inner,palette.ink,self.stream.clone()));}
+            if busy{body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.loading")));}
             if let Some(denial)=self.admission_denial{
-                body=body.child(assistant_muted(i18n::text(match denial{
+                body=body.child(dialog_secondary(g.inner,palette,i18n::text(match denial{
                     AdmissionDenial::Context=>"reader.assistant.context-budget-denied",
                     AdmissionDenial::Archive=>"reader.assistant.archive-budget-denied",
                 })));
             }
-            if self.error{body=body.child(assistant_muted(i18n::text("reader.assistant.unavailable")));}
+            if self.error{body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.unavailable")));}
         }
         let enable_translate=self.can_action(ReaderAssistantKind::Translation);
         let enable_assistant=self.can_action(ReaderAssistantKind::Conversation);
@@ -655,37 +700,87 @@ impl Render for Dialog{
         // A review has one exact pair of actions, not disabled composer
         // controls below a second scrolling confirmation row.
 
-        let footer=div().w(px(dialog_width)).min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_2().border_t_1().border_color(rgb(ds::LINE))
+        let footer=div().w(px(g.width)).min_w(px(g.width)).max_w(px(g.width)).flex_shrink_0().flex().flex_col().gap(px(4.))
+            .px(px(g.padding)).py(px(6.)).border_t_1().border_color(gpui::rgba(palette.edge))
             .children(matches!(self.phase,Some(ReaderPhase::Ready|ReaderPhase::Running)).then(||{
                 let usage=self.budget.context.map_or_else(||"—".to_owned(),|(used,size)|format!("{used} / {size}"));
                 let host=self.budget.host_limit.map_or_else(||"—".to_owned(),|n|n.to_string());
-                assistant_muted(format!("{}  {} · {}  {}",i18n::text("reader.assistant.context-usage"),usage,i18n::text("reader.assistant.host-limit"),host))
-                    .w(px(footer_width)).min_w(px(footer_width)).max_w(px(footer_width)).flex_shrink_0()
+                dialog_secondary(g.inner,palette,format!("{}  {} · {}  {}",i18n::text("reader.assistant.context-usage"),usage,i18n::text("reader.assistant.host-limit"),host))
+                    .w(px(g.inner)).min_w(px(g.inner)).max_w(px(g.inner)).flex_shrink_0()
             }));
         let footer=if self.launch.is_some(){
-            footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
-                .child(Button::new("reader-assistant-deny-launch").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(false,cx))))
-                .child(Button::new("reader-assistant-allow-launch").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(true,cx)))))
+            footer.child(div().w(px(g.inner)).min_w_0().flex().items_center().justify_end().gap(px(g.gap))
+                .child(Button::new("reader-assistant-deny-launch").xsmall().h(px(24.)).label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(false,cx))))
+                .child(Button::new("reader-assistant-allow-launch").xsmall().h(px(24.)).label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(true,cx)))))
         }else if self.prompt.is_some(){
-            footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
-                .child(Button::new("reader-assistant-deny-prompt").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(false,cx))))
-                .child(Button::new("reader-assistant-allow-prompt").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(true,cx)))))
+            footer.child(div().w(px(g.inner)).min_w_0().flex().items_center().justify_end().gap(px(g.gap))
+                .child(Button::new("reader-assistant-deny-prompt").xsmall().h(px(24.)).label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(false,cx))))
+                .child(Button::new("reader-assistant-allow-prompt").xsmall().h(px(24.)).label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(true,cx)))))
         }else{
-            footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().gap_2().child(div().w(px(field_width)).flex_shrink_0().min_w_0().child(Input::new(&self.lang).disabled(!enable_translate)))
-                .child(Button::new("reader-assistant-translate").small().disabled(!enable_translate).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(ReaderAssistantKind::Translation,cx)))))
-                .child(div().w(px(footer_width)).min_w_0().flex().items_center().gap_2().child(div().w(px(field_width)).flex_shrink_0().min_w_0().child(Input::new(&self.question).disabled(!enable_assistant)))
-                    .child(Button::new("reader-assistant-chat").small().disabled(!enable_assistant).label(i18n::compact("reader.assistant.chat")).on_click(cx.listener(|this,_,_,cx|this.action(ReaderAssistantKind::Conversation,cx)))))
-                .child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
-                    .child(Button::new("reader-assistant-summarize").small().disabled(!enable_summary).label(i18n::compact("reader.assistant.summarize")).on_click(cx.listener(|this,_,_,cx|this.action(ReaderAssistantKind::Summary,cx))))
-                    .children((self.phase==Some(ReaderPhase::Running)).then(||Button::new("reader-assistant-stop").small().label(i18n::compact("reader.assistant.stop")).on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);}))))
-                    .child(Button::new("reader-assistant-close").small().label(i18n::compact("reader.assistant.close")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx)))))
+            footer.child(div().w(px(g.inner)).min_w_0().flex().items_center().gap(px(g.gap))
+                .child(div().w(px(g.language)).flex_shrink_0().min_w_0().child(Input::new(&self.lang).xsmall().h(px(24.)).disabled(!enable_translate)))
+                .child(Button::new("reader-assistant-translate").xsmall().h(px(24.)).w(px(g.action)).disabled(!enable_translate).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(ReaderAssistantKind::Translation,cx))))
+                .child(Button::new("reader-assistant-summarize").xsmall().h(px(24.)).w(px(g.summary)).disabled(!enable_summary).label(i18n::compact("reader.assistant.summarize")).on_click(cx.listener(|this,_,_,cx|this.action(ReaderAssistantKind::Summary,cx)))))
+                .child(div().w(px(g.inner)).min_w_0().flex().items_center().gap(px(g.gap))
+                    .child(div().w(px(g.question)).flex_shrink_0().min_w_0().child(Input::new(&self.question).xsmall().h(px(24.)).disabled(!enable_assistant)))
+                    .child(if self.phase==Some(ReaderPhase::Running){
+                        Button::new("reader-assistant-stop").xsmall().h(px(24.)).w(px(g.action)).label(i18n::compact("reader.assistant.stop")).on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);}))
+                    }else{
+                        Button::new("reader-assistant-chat").xsmall().h(px(24.)).w(px(g.action)).disabled(!enable_assistant).label(i18n::compact("reader.assistant.chat")).on_click(cx.listener(|this,_,_,cx|this.action(ReaderAssistantKind::Conversation,cx)))
+                    }))
         };
-        div().size_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().bg(rgb(ds::SURFACE))
-            .child(div().id("reader-assistant-dialog-body").w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().child(body))
+        div().size_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().bg(frosted).text_color(gpui::rgb(palette.ink))
+            .child(div().id("reader-assistant-dialog-body").w(px(g.width)).min_w(px(g.width)).max_w(px(g.width)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().child(body))
             .child(footer)
     }
 }
 
+#[cfg(test)]
+mod compact_reader_dialog_tests{
+    use super::*;
+    #[test]
+    fn reader_dialog_compact_width_and_control_rows_fit_measured_viewport(){
+        assert!((360. ..=400.).contains(&READER_DIALOG_WIDTH));
+        assert!(READER_DIALOG_WIDTH<490.&&READER_DIALOG_HEIGHT<360.);
+        for width in [100.,240.,READER_DIALOG_MIN_WIDTH,READER_DIALOG_WIDTH,400.,490.]{
+            let g=reader_dialog_geometry(width);
+            assert!((g.inner+2.*g.padding-g.width).abs()<0.01);
+            assert!(g.language>0.&&g.action>0.&&g.summary>0.&&g.question>0.);
+            assert!(g.language+g.action+g.summary+2.*g.gap<=g.inner+0.01);
+            assert!((g.question+g.action+g.gap-g.inner).abs()<0.01);
+            assert!(g.question>=g.language);
+        }
+    }
+    fn luminance(rgb:u32)->f64{
+        let channel=|shift:u32|{let v=((rgb>>shift)&255)as f64/255.;
+            if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}};
+        0.2126*channel(16)+0.7152*channel(8)+0.0722*channel(0)
+    }
+    fn composite(tint:u32,back:u32)->u32{
+        let a=(tint&255)as f64/255.;
+        [0u32,8,16].into_iter().fold(0,|out,shift|{
+            let front=((tint>>(shift+8))&255)as f64;
+            let back=((back>>shift)&255)as f64;
+            out|(((front*a+back*(1.-a)).round()as u32)<<shift)
+        })
+    }
+    #[test]
+    fn reader_dialog_glass_text_remains_readable_over_dark_or_light_backing(){
+        for dark in [false,true]{
+            let p=ReaderGlassPalette::for_dark(dark);
+            for tint in [p.top,p.bottom,p.selection,p.selected,p.hover]{
+                assert!((tint&255)<255,"tint must retain actual alpha in the composited UI");
+                for backdrop in [0x000000,0xffffff]{
+                    let bg=luminance(composite(tint,backdrop));
+                    for color in [p.ink,p.secondary]{
+                        let fg=luminance(color);
+                        assert!((fg.max(bg)+0.05)/(fg.min(bg)+0.05)>=4.5,"insufficient text contrast");
+                    }
+                }
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod persistent_history_tests{
     use super::*;
