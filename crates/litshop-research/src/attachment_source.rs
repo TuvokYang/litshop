@@ -649,6 +649,7 @@ pub(crate) struct PdfRegionSnapshot{
 }
 impl PdfRegionSnapshot{
     pub(crate) fn unit_id(&self)->&str{&self.selection.id}
+    pub(crate) fn verified_text(&self)->Option<&str>{if self.verified_original&&self.selected_text_available{self.text.as_deref()}else{None}}
 }
 pub(crate) fn capture_pdf_region(reader:&LibraryReader,args:&litshop_plugins::pdf_region_wire::PdfRegionArgs,
     approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>,current:&dyn Fn()->bool)->Result<PdfRegionSnapshot>{

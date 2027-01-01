@@ -234,7 +234,7 @@ impl Workbench {
         let state = &self.services.sync_dialog;
         let busy = self.job.is_some();
         let own_busy = self.sync_modal_busy();
-        let mut body = div()
+        let body = div()
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -242,24 +242,15 @@ impl Workbench {
             .flex_col()
             .gap_3()
             .p_4();
-        body = body.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(heading(i18n::text("sync.dialog.title")))
-                .children((!own_busy).then(|| {
-                    pref_button("sync-dialog-close", i18n::action("sync.dialog.close")).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            if !this.sync_modal_busy() {
-                                this.services.sync_review_open = false;
-                            }
-                            cx.notify();
-                        }),
-                    )
-                })),
-        );
+        let mut footer=div().w_full().flex_shrink_0().flex().items_center().justify_end()
+            .gap_2().pt_2().border_t_1().border_color(rgb(BORDER))
+            .children((!own_busy).then(||{
+                crate::design_system::dialog_button("sync-dialog-close",i18n::action("sync.dialog.close"))
+                    .on_click(cx.listener(|this,_,_,cx|{
+                        if !this.sync_modal_busy(){this.services.sync_review_open=false;}
+                        cx.notify();
+                    }))
+            }));
         // Everything below is bounded and scrollable in this dedicated modal.
         let mut content = div()
             .id("sync-dialog-content")
@@ -335,8 +326,8 @@ impl Workbench {
                         })));
                 } else {
                     let flag = job.control.flag();
-                    content = content.child(div().flex().justify_end().child(
-                        pref_button("sync-dialog-cancel", i18n::action("cancel-job")).on_click(
+                    footer = footer.child(
+                        crate::design_system::dialog_button("sync-dialog-cancel", i18n::action("cancel-job")).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 if let Some(job) = this.job.as_ref() {
                                     if job.cancellable
@@ -349,7 +340,7 @@ impl Workbench {
                                 cx.notify();
                             }),
                         ),
-                    ));
+                    );
                 }
             }
         } else if let Some(conflict) = self.render_conflict(cx) {
@@ -520,7 +511,9 @@ impl Workbench {
             }
             content = content.child(self.render_coordinated_sync(cx));
         }
-        body.child(content)
+        let can_cancel=self.job.as_ref().is_some_and(|job|
+            state.owns(&job.control)&&job.cancellable&&!job.control.cancelled());
+        body.child(content).children((!own_busy||can_cancel).then_some(footer))
     }
 }
 

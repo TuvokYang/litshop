@@ -72,7 +72,7 @@ impl ToolCatalog {
                     this.add(Lifecycle,[lifecycle_wire::definition(name).context("Missing canonical lifecycle schema")?])?;
                 }
             },
-            ToolSurface::MainCoordinator=>this.add(MainCoordinator,crate::study_scheduler::MainWorkflowSelection{metadata:true,checklist:true,delegate:true}.definitions())?,
+            ToolSurface::MainCoordinator=>this.add(MainCoordinator,crate::study_scheduler::MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:true}.definitions())?,
         }
         Ok(this)
     }
@@ -120,7 +120,16 @@ mod tests{
     fn actual_provider_descriptions_unique_by_surface_and_no_schema_collapsing()->Result<()>{
         let combined=ToolCatalog::for_surface(ToolSurface::CombinedResearch)?;let main=ToolCatalog::for_surface(ToolSurface::MainCoordinator)?;
         assert_eq!(combined.descriptors().len(),crate::tool_runtime::tool_registry().len()+crate::study_tools::study_tool_registry().len()+crate::study_workspace_tools::study_workspace_tool_registry().len()+1+litshop_plugins::acquisition_wire::TOOLS.len()+2+crate::browser_tools::definitions().len()+crate::study_todo_tools::study_todo_tool_registry().len()+crate::study_reference_tools::study_reference_tool_registry().len()+lifecycle_wire::TOOLS.len()+2);
-        assert_eq!(main.descriptors().len(),6);
+        let expected_main=BTreeSet::from(["read_coordinator_progress","set_coordinator_title","report_coordinator_progress",
+            "add_coordinator_todo","set_coordinator_todo","inspect_prompt_graph","propose_prompt_graph",
+            "list_task_reclaims","decide_task_reclaim",litshop_plugins::todo_wire::DELEGATE,crate::research_result_tools::PROPOSE_TOOL]);
+        let actual_main=main.descriptors().iter().map(PublicToolDescriptor::name).collect::<BTreeSet<_>>();
+        assert_eq!(actual_main,expected_main);
+        for name in expected_main.into_iter().filter(|name|*name!=litshop_plugins::todo_wire::DELEGATE){
+            assert!(combined.get(name).is_none(),"Main-only control must not enter the ordinary project/child catalogue: {name}");
+        }
+        let reclaim=vec![main.get("decide_task_reclaim").unwrap().definition().clone()];
+        assert!(litshop_plugins::acp::AcpNativeTools::new_owned_guarded(reclaim,|_,_,_|Ok(json!({}))).is_err());
         for d in combined.descriptors(){assert_eq!(combined.get(d.name()).unwrap().owner(),d.owner());assert_eq!(d.profile_permission(),permission_class(d.name()));assert!(!d.definition().to_string().contains("reviewed_catalog\":"));}
         let delegation=litshop_plugins::todo_wire::DELEGATE;let old=combined.get(delegation).unwrap();let new=main.get(delegation).unwrap();
         assert_eq!(old.owner(),ToolOwner::Scheduler);assert_eq!(new.owner(),ToolOwner::MainCoordinator);assert_ne!(old.definition(),new.definition());

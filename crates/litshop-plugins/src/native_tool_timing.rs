@@ -29,7 +29,7 @@ pub struct NativeToolTiming{
 pub struct NativeToolTimings{pub calls:Vec<NativeToolTiming>,pub incomplete:bool}
 fn name_known(name:&str)->bool{
     crate::agent_profiles::known_research_tool(name)||name==lifecycle_wire::TASK_DESCRIPTOR||matches!(name,
-        "read_coordinator_progress"|"set_coordinator_title"|"report_coordinator_progress"|"add_coordinator_todo"|"set_coordinator_todo")
+        "read_coordinator_progress"|"set_coordinator_title"|"report_coordinator_progress"|"add_coordinator_todo"|"set_coordinator_todo"|"list_task_reclaims"|"decide_task_reclaim"|"inspect_prompt_graph"|"propose_prompt_graph")
 }
 fn valid_id(id:&str)->bool{!id.is_empty()&&id.len()<=64&&id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'))}
 fn valid_sha(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}

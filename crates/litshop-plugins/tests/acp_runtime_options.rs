@@ -84,36 +84,39 @@ fn manually_selected_antigravity_alias_cannot_use_fixed_or_nonempty_workspace() 
     // The same controlled ACP fixture as the other runtime tests; no vendor
     // credentials, installation or network is needed. Name it the alias that
     // the settings path already recognizes.
-    let binary = tmp.path().join(if cfg!(windows) {
-        "antigravity.exe"
+    let aliases: &[&str] = if cfg!(windows) {
+        &["antigravity.exe","cli_windows_x64.exe","cli_windows_arm64.exe"]
     } else {
-        "antigravity"
-    });
-    fs::copy(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture"), &binary)?;
+        &["antigravity"]
+    };
     let chosen_workspace = tmp.path().join("chosen");
     fs::create_dir(&chosen_workspace)?;
     let untouched = chosen_workspace.join("user-data");
     fs::write(&untouched, b"do not expose to provider")?;
-    let mut p = AgentProfile::new("Manual Antigravity".into(), binary)?;
-    p.args = vec!["acp".into()];
-    p.cwd = Some(chosen_workspace);
+    for alias in aliases {
+        let binary = tmp.path().join(alias);
+        fs::copy(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture"), &binary)?;
+        let mut p = AgentProfile::new("Manual Antigravity".into(), binary)?;
+        p.args = vec!["acp".into()];
+        p.cwd = Some(chosen_workspace.clone());
 
-    // An ordinary, non-research launch must receive the same workspace gate.
-    let review = p.review()?;
-    let mut manager = SessionManager::new();
-    let rejected = manager
-        .open_new("manual-alias".into(), review.clone(), vec![], true, |_| None)
-        .unwrap_err();
-    assert!(rejected.to_string().contains("private temporary or reviewed managed workspace"));
-    assert!(manager.status("manual-alias").is_none());
+        // An ordinary, non-research launch must receive the same workspace gate.
+        let review = p.review()?;
+        let mut manager = SessionManager::new();
+        let rejected = manager
+            .open_new("manual-alias".into(), review.clone(), vec![], true, |_| None)
+            .unwrap_err();
+        assert!(rejected.to_string().contains("private temporary or reviewed managed workspace"));
+        assert!(manager.status("manual-alias").is_none());
 
-    // The lower-level reviewed ACP entry point must also refuse to spawn in
-    // the nonempty chosen workspace. Original bytes remain untouched.
-    let rejected = AcpClient::spawn_reviewed(&review, true)
-        .err()
-        .expect("manual alias must use an empty workspace");
-    assert!(rejected.to_string().contains("empty process workspace"));
-    assert_eq!(fs::read(&untouched)?, b"do not expose to provider");
+        // The lower-level reviewed ACP entry point must also refuse to spawn in
+        // the nonempty chosen workspace. Original bytes remain untouched.
+        let rejected = AcpClient::spawn_reviewed(&review, true)
+            .err()
+            .expect("manual alias must use an empty workspace");
+        assert!(rejected.to_string().contains("empty process workspace"));
+        assert_eq!(fs::read(&untouched)?, b"do not expose to provider");
+    }
     Ok(())
 }
 

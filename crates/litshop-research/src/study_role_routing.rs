@@ -25,7 +25,7 @@ fn digest_routes(s:&StudyRoleRouting)->Result<String>{Ok(format!("{:x}",Sha256::
 impl StudyRoleRouting{
     fn empty(id:&str)->Self{Self{project:id.into(),revision:0,choices:vec![],issued:vec![]}}
     fn validate(&self,id:&str)->Result<()>{
-        ensure!(self.project==id&&self.choices.len()<=5&&self.issued.len()<=256,"Invalid project role routing");
+        ensure!(self.project==id&&self.choices.len()<=StudyAgentRole::SELECTABLE.len()&&self.issued.len()<=256,"Invalid project role routing");
         let mut ids=BTreeSet::new();let mut roles=BTreeSet::new();
         for b in &self.issued{b.validate()?;ensure!(b.revision==1&&!b.retired&&!b.preferred&&b.role.profile_role().is_some()&&ids.insert(b.id.clone()),"Invalid immutable role binding")}
         for (role,id) in &self.choices{ensure!(role.profile_role().is_some()&&roles.insert(*role as u8),"Duplicate role route");if let Some(id)=id{check_uuid(id)?;}}
@@ -98,7 +98,7 @@ impl StudyProject{
         row.data.validate(id)?;self.revalidate()?;Ok(row.data)
     }
     pub fn save_role_routing(&self,project:&StudySnapshot,expected:u64,changes:&[(StudyAgentRole,Option<AgentProfile>)],registry_path:&Path)->Result<StudyRoleRouting>{
-        ensure!(changes.len()<=5,"Too many role routes");
+        ensure!(changes.len()<=StudyAgentRole::SELECTABLE.len(),"Too many role routes");
         let mut profiles=Vec::new();
         for (_,p) in changes{if let Some(p)=p{if !profiles.iter().any(|v:&AgentProfile|v.id==p.id){profiles.push(p.clone());}}}
         let save=||self.with_reviewed_snapshot(project,||{

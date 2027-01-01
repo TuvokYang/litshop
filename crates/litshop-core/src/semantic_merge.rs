@@ -997,7 +997,7 @@ fn resource_eq(a: &NoteResource, b: &NoteResource) -> bool {
 fn note_version_eq(a: &NoteVersion, b: &NoteVersion) -> bool {
     let n = &a.pick.value;
     let m = &b.pick.value;
-    if n.id != m.id || n.evidence != m.evidence {
+    if n.id != m.id || n.evidence != m.evidence || n.reader_assistant != m.reader_assistant {
         return false;
     }
     match (&a.document, &b.document) {
@@ -1379,7 +1379,8 @@ fn merge_notes(ctx: &mut Context<'_>, branches: &Branches) -> Result<Vec<Planned
             .map(|n| note_version(branches, Side::Remote, n))
             .transpose()?;
         if let (Some(b), Some(l), Some(r)) = (&b, &l, &r) {
-            if b.document.is_some()
+            if b.pick.value.reader_assistant.is_none()&&l.pick.value.reader_assistant.is_none()&&r.pick.value.reader_assistant.is_none()
+                && b.document.is_some()
                 && l.document.is_some()
                 && r.document.is_some()
                 && !note_version_eq(l, r)
@@ -2076,9 +2077,9 @@ impl Materializer<'_> {
                         && !eq(versions[2].as_ref(), versions[0].as_ref())
                         && !eq(versions[1].as_ref(), versions[2].as_ref());
                     if concurrent || revision < max {
-                        document["revision"] = json!(max
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow!("note revision overflow"))?);
+                        let next_revision=max.checked_add(1).ok_or_else(||anyhow!("note revision overflow"))?;
+                        document["revision"] = json!(next_revision);
+                        reader_assistant::update_merged_revision(&mut n,&mut document,next_revision)?;
                         let bytes = serde_json::to_vec_pretty(&document)?;
                         ensure!(
                             bytes.len() as u64 <= MAX_JSON_BYTES,
@@ -2142,6 +2143,7 @@ impl Materializer<'_> {
                     document: Some(doc),
                     resources,
                     evidence: None,
+                    reader_assistant:None,
                 };
                 rich_notes::verify_note_document_staged(&self.branches.local_dir, &n)?;
                 Ok(n)

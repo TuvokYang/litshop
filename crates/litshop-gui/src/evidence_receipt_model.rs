@@ -127,7 +127,7 @@ mod tests{
         let text="Exact note\n";
         let locators=[AgentSourceLocator::Title,AgentSourceLocator::Abstract,AgentSourceLocator::Note{note_id:"source-note".into()},
             AgentSourceLocator::Annotation{annotation_id:"source-annotation".into(),comment:false},AgentSourceLocator::AttachmentUtf8{attachment_id:"original".into(),version:3,sha256:"f".repeat(64)}];
-        Note{id:"note".into(),text:text.into(),relative_path:"notes/note.md".into(),sha256:sha(text.as_bytes()),size:text.len() as u64,document:None,resources:vec![],
+        Note{id:"note".into(),text:text.into(),relative_path:"notes/note.md".into(),sha256:sha(text.as_bytes()),size:text.len() as u64,document:None,resources:vec![],reader_assistant:None,
             evidence:Some(EvidenceNoteReceipt{format_version:1,reviewed_note_sha256:sha(text.as_bytes()),uncertainty:"Unknown\u{202e}  suffix".into(),sources:locators.into_iter().enumerate().map(|(i,locator)|VerifiedSourceReceipt{
                 selection:AgentSourceSelection{unit_id:"historic-source".into(),revision:2,locator,offset:100*i as u64,length:7},manifest_fingerprint:"a".repeat(64),text_sha256:"b".repeat(64),
             }).collect()})}

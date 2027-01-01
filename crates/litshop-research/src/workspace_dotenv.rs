@@ -221,7 +221,7 @@ impl SecretManager{
             ensure!(draft.projects.len()==1&&!project_variable_conflict(&existing,project,&draft.variable)
                 &&variables.insert((project,draft.variable.clone())),"Dotenv variable already present");
             let e=Entry{id:Uuid::new_v4(),revision:1,name:draft.name,purpose:draft.purpose,
-                variable:draft.variable,projects:draft.projects,enabled:true,storage,locator_hash:None};
+                variable:draft.variable,projects:draft.projects,enabled:true,storage,locator_hash:None,literature_service:None};
             e.validate()?;
             ensure!(!all.iter().any(|old|old.name.eq_ignore_ascii_case(&e.name)),"Dotenv alias already present");
             let body=serde_json::to_vec(&e).map_err(|_|invalid())?;

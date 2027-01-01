@@ -1,3 +1,4 @@
+import type {BoardSignalVisual} from './research-board-events.js';
 import type {CoordinatorMain} from './coordinator-presentation.js';
 import type {BoardGraphHost,BoardGraphProjection,BoardMountGraph} from './research-board-shell.js';
 import {formatTokens,taskDisplayTitle,type ProgressTaskRow,type Role} from './contracts.js';
@@ -6,7 +7,7 @@ import type {TaskCardDetailQuery} from './task-card-details.js';
 export interface RenderTopologyNode {id:string;x:number;y:number;width:number;height:number}
 export interface RenderTopologyEdge {id:string;from:string;to:string;kind:string;routed:boolean;path:string}
 export interface RenderTopology {width:number;height:number;nodes:readonly RenderTopologyNode[];edges:readonly RenderTopologyEdge[];diagnostics:{unroutedEdges?:readonly unknown[]}}
-export interface GraphTopologyAdapter {layout(input:{nodes:{id:string;width:number;height:number;order:number}[];edges:{id:string;from:string;to:string;kind:'dependency'|'delegation'}[];coordinatorId?:string},viewport:{width:number;height:number}):RenderTopology;fit(viewport:{width:number;height:number},layout:RenderTopology):number}
+export interface GraphTopologyAdapter {layout(input:{nodes:{id:string;width:number;height:number;order:number}[];edges:{id:string;from:string;to:string;kind:'dependency'|'delegation'}[];coordinatorId?:string},viewport:{width:number;height:number}):RenderTopology;fit(viewport:{width:number;height:number},layout:RenderTopology):number;routeCommunication?(layout:RenderTopology,edge:{id:string;from:string;to:string;kind:'communication'}):RenderTopologyEdge}
 const html=<K extends keyof HTMLElementTagNameMap>(doc:Document,tag:K,cls:string,text?:string)=>{const n=doc.createElement(tag);n.className=cls;if(text!==undefined)n.textContent=text;return n};
 /** Later exact host projections may expose these optional fields. The
  * decoder/authority remains the host's responsibility; the graph additionally
@@ -17,12 +18,12 @@ type BoardCommittedSummary={source?:{projectId:string;projectGeneration:string|n
 type BoardPresentationTask=ProgressTaskRow&{assignedRole?:BoardAssignedRole;committedSummary?:BoardCommittedSummary};
 export interface BoardCardMetric {label:string;value:string;description:string;basis:'task'|'turn'|'observed'}
 export interface BoardCardPresentation {role?:Role;roleSource?:'actual'|'assigned';agentName?:string;status:string;todoCount:string;todoFraction:number;summary?:string;summaryTitle?:string;metrics:BoardCardMetric[];latestTurn?:number;tooltip:string[]}
-const validRole=(value:unknown):value is Role=>value==='coordinator'||value==='executor'||value==='reviewer'||value==='verifier'||value==='writer';
+const validRole=(value:unknown):value is Role=>value==='coordinator'||value==='executor'||value==='reviewer'||value==='verifier'||value==='writer'||value==='researcher';
 const realNumber=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0;
 const compactToken=(n:number)=>formatTokens(n).replace(/K$/,'k');
 const integerNumber=(n:number)=>String(Math.trunc(n));
 const duration=(ms:number)=>ms>=3600000?(ms/3600000).toFixed(2)+'h':ms>=120000?(ms/60000).toFixed(2)+'m':(ms/1000).toFixed(2)+'s';
-const roleNames:Record<Role,[string,string]>={coordinator:['协调者','Coordinator'],executor:['执行器','Executor'],reviewer:['审查器','Reviewer'],verifier:['验证器','Verifier'],writer:['写作','Writer']};
+const roleNames:Record<Role,[string,string]>={coordinator:['协调者','Coordinator'],executor:['执行器','Executor'],reviewer:['审查器','Reviewer'],verifier:['验证器','Verifier'],writer:['写作','Writer'],researcher:['研究器','Researcher']};
 /** Pure typed presentation: latest-turn metrics are explicitly identified as
  * such, never silently relabelled as task totals. Missing numbers produce no
  * visible cell; explicit zero remains a real reported zero. */
@@ -31,7 +32,7 @@ export function boardCardPresentation(task:ProgressTaskRow, scope:{projectId:str
  const exact=(p:{projectId:string;projectGeneration:string|number|bigint}|undefined)=>!!p&&p.projectId===scope.projectId&&String(p.projectGeneration)===scope.generation;
  const actualRole=validRole(t.actualAgent?.role)?t.actualAgent!.role:undefined,assigned=exact(t.assignedRole)&&validRole(t.assignedRole?.role)?t.assignedRole:undefined,role=actualRole??(!t.actualAgent?assigned?.role:undefined),roleSource=actualRole?'actual' as const:role?'assigned' as const:undefined,agentName=t.actualAgent?.name??(!t.actualAgent?assigned?.name:undefined);
  const committed=t.committedSummary?.source?.taskId===t.id&&exact(t.committedSummary.source)?t.committedSummary:undefined;
- const metrics:BoardCardMetric[]=[],lines:string[]=[taskDisplayTitle(t.title,t.committedSummary),...(taskDisplayTitle(t.title,t.committedSummary)!==t.title?[(en?'Original task: ':'原始任务：')+t.title]:[]),statuses[t.status],(en?'TODO ':'TODO ')+t.todoCounts.done+'/'+t.todoCounts.total];
+ const metrics:BoardCardMetric[]=[],lines:string[]=[taskDisplayTitle(t.title,t.permanentTitle),...(taskDisplayTitle(t.title,t.permanentTitle)!==t.title?[(en?'Original task: ':'原始任务：')+t.title]:[]),statuses[t.status],(en?'TODO ':'TODO ')+t.todoCounts.done+'/'+t.todoCounts.total];
  if(role)lines.push(roleNames[role][en?1:0]+(roleSource==='assigned'?(en?' (assigned, not started)':'（已指派，未启动）'):'')+(agentName?' · '+agentName:''));else if(agentName)lines.push(agentName);
  const add=(label:string,n:unknown,format:(v:number)=>string,description:string,basis:BoardCardMetric['basis']='turn')=>{if(!realNumber(n))return;const value=format(n);metrics.push({label,value,description,basis});};
  const turn=t.latestTurn,st=turn?.stats,x=t.execution;
@@ -60,7 +61,7 @@ export function createBoardGraphMount(adapter:GraphTopologyAdapter,locale:()=> '
  return (root,initial,selectTask)=>new ReadOnlyBoardGraph(root,initial,adapter,locale,selectTask,loadDetails);
 }
 class ReadOnlyBoardGraph implements BoardGraphHost{
- private canvas:HTMLElement;private projection:BoardGraphProjection;private layout?:RenderTopology;private signature='';private observer:ResizeObserver;private fit=true;private scale=1;private x=0;private y=0;private closed=false;private drag?:{pointer:number;startX:number;startY:number;x:number;y:number;moved:boolean};private suppressClickUntil=0;private hover?:TaskCardHover;
+ private canvas:HTMLElement;private projection:BoardGraphProjection;private layout?:RenderTopology;private signature='';private observer:ResizeObserver;private fit=true;private scale=1;private x=0;private y=0;private closed=false;private drag?:{pointer:number;startX:number;startY:number;x:number;y:number;moved:boolean};private suppressClickUntil=0;private hover?:TaskCardHover;private activeSignal?:AbortController;
  constructor(private readonly root:HTMLElement,view:BoardGraphProjection,private readonly adapter:GraphTopologyAdapter,private readonly locale:()=> 'zh-CN'|'en-US',private readonly selectTask:(id:string,kind?:'task'|'coordinator')=>void,loadDetails?:TaskCardDetailLoader){
   this.projection=view;const doc=root.ownerDocument;if(loadDetails)this.hover=new TaskCardHover(doc,loadDetails,locale);this.canvas=html(doc,'div','research-board-canvas');root.append(this.canvas);root.tabIndex=0;root.setAttribute('aria-label',locale()==='en-US'?'Research dependency board':'研究任务依赖看板');
   const controls=html(doc,'div','research-board-viewport-controls');for(const [symbol,label,action] of [['−','缩小',()=>this.zoom(this.root.clientWidth/2,this.root.clientHeight/2,this.scale/1.2)],['+','放大',()=>this.zoom(this.root.clientWidth/2,this.root.clientHeight/2,this.scale*1.2)],['⌂','适应画布',()=>{this.fit=true;this.place()}]] as const){const b=html(doc,'button','ghost',symbol);b.type='button';b.title=locale()==='en-US'?label==='缩小'?'Zoom out':label==='放大'?'Zoom in':'Fit board':label;b.setAttribute('aria-label',b.title);b.onclick=action;controls.append(b)}root.append(controls);
@@ -82,7 +83,7 @@ class ReadOnlyBoardGraph implements BoardGraphHost{
   if(changed){this.signature=signature;this.layout=this.adapter.layout({nodes:view.nodes.map((n,order)=>({id:n.id,width:256,height:176,order})),edges:view.edges,coordinatorId:view.coordinatorId},viewport);this.fit=true;}
   const l=this.layout;if(!l||!Number.isFinite(l.width)||!Number.isFinite(l.height)||l.width<=0||l.height<=0)return;
   if(!changed&&!forceRows){this.place();return}
-  const doc=this.root.ownerDocument,namespace='http://www.w3.org/2000/svg';this.hover?.close();this.canvas.replaceChildren();this.canvas.style.width=l.width+'px';this.canvas.style.height=l.height+'px';const svg=doc.createElementNS(namespace,'svg');svg.setAttribute('class','research-board-edges');svg.setAttribute('viewBox',`0 0 ${l.width} ${l.height}`);svg.setAttribute('aria-hidden','true');svg.style.width=l.width+'px';svg.style.height=l.height+'px';const defs=doc.createElementNS(namespace,'defs'),marker=doc.createElementNS(namespace,'marker'),arrow=doc.createElementNS(namespace,'path');marker.id='recovered-board-arrow';marker.setAttribute('viewBox','0 0 10 10');marker.setAttribute('refX','9');marker.setAttribute('refY','5');marker.setAttribute('markerWidth','5');marker.setAttribute('markerHeight','5');marker.setAttribute('orient','auto-start-reverse');arrow.setAttribute('d','M0 0 L10 5 L0 10 z');arrow.setAttribute('fill','currentColor');marker.append(arrow);defs.append(marker);svg.append(defs);
+  this.activeSignal?.abort();const doc=this.root.ownerDocument,namespace='http://www.w3.org/2000/svg';this.hover?.close();this.canvas.replaceChildren();this.canvas.style.width=l.width+'px';this.canvas.style.height=l.height+'px';const svg=doc.createElementNS(namespace,'svg');svg.setAttribute('class','research-board-edges');svg.setAttribute('viewBox',`0 0 ${l.width} ${l.height}`);svg.setAttribute('aria-hidden','true');svg.style.width=l.width+'px';svg.style.height=l.height+'px';const defs=doc.createElementNS(namespace,'defs'),marker=doc.createElementNS(namespace,'marker'),arrow=doc.createElementNS(namespace,'path');marker.id='recovered-board-arrow';marker.setAttribute('viewBox','0 0 10 10');marker.setAttribute('refX','9');marker.setAttribute('refY','5');marker.setAttribute('markerWidth','5');marker.setAttribute('markerHeight','5');marker.setAttribute('orient','auto-start-reverse');arrow.setAttribute('d','M0 0 L10 5 L0 10 z');arrow.setAttribute('fill','currentColor');marker.append(arrow);defs.append(marker);svg.append(defs);
   const permitted=new Set(view.edges.map(e=>e.id));for(const edge of l.edges){if(!edge.routed||!permitted.has(edge.id))continue;const path=doc.createElementNS(namespace,'path');path.setAttribute('d',edge.path);path.setAttribute('class','research-board-edge '+(edge.kind==='delegation'?'research-board-delegation':'research-board-dependency'));path.setAttribute('marker-end','url(#recovered-board-arrow)');svg.append(path)}this.canvas.append(svg);
   const positions=new Map(l.nodes.map(n=>[n.id,n])),locale=this.locale(),en=locale==='en-US';
   for(const n of view.nodes){const at=positions.get(n.id),t=n.task,main=n.coordinator;if(!at||!t&&!main)continue;const p=main?boardCoordinatorPresentation(main,locale):boardCardPresentation(t!,view,locale),card=html(doc,'button','research-board-card '+(main?'coordinator-card phase-'+main.phase:'state-'+t!.status));card.type='button';card.disabled=!main&&!view.canSelectTask;card.style.left=at.x+'px';card.style.top=at.y+'px';card.style.width=at.width+'px';card.style.height=at.height+'px';card.dataset.boardNode=n.id;if(main&&main.todoCounts.total>0&&main.todoCounts.done===main.todoCounts.total)card.dataset.checklistComplete='true';if(p.roleSource)card.dataset.roleSource=p.roleSource;card.onclick=()=>{if(performance.now()<this.suppressClickUntil)return;if(main)this.selectTask(main.conversationId,'coordinator');else if(t&&view.canSelectTask)this.selectTask(t.id,'task')};
@@ -98,5 +99,33 @@ class ReadOnlyBoardGraph implements BoardGraphHost{
   }
   this.root.dataset.partial=String(view.partial||(l.diagnostics.unroutedEdges?.length??0)>0);this.place();
  }
- dispose(){if(this.closed)return;this.closed=true;this.hover?.dispose();this.observer.disconnect();this.root.removeEventListener('wheel',this.wheel);this.root.onpointerdown=this.root.onpointermove=this.root.onpointerup=this.root.onpointercancel=this.root.onlostpointercapture=null;this.root.onkeydown=null;this.root.replaceChildren()}
+ /** One real signal follows an obstacle-routed transient path. The structural
+  * layout and card geometry never change. Unknown/retried endpoints, hidden
+  * viewport or unsafe route intentionally have no invented animation. */
+ async animateSignal(signal:BoardSignalVisual,abort:AbortSignal):Promise<void>{
+  const layout=this.layout,view=this.projection,doc=this.root.ownerDocument,window=doc.defaultView;
+  if(this.closed||abort.aborted||!window||!layout||!this.root.isConnected||!this.adapter.routeCommunication||window.matchMedia('(prefers-reduced-motion: reduce)').matches||signal.projectId!==view.projectId||signal.generation!==view.generation||signal.revision!==view.revision||signal.sourceTaskId===signal.targetTaskId)return;
+  const source=view.nodes.find(n=>n.task?.id===signal.sourceTaskId),target=view.nodes.find(n=>n.task?.id===signal.targetTaskId);
+  if(!source?.task||!target?.task||source.task.lastAttemptId!==signal.sourceAttemptId||!source.task.taskRevision||BigInt(source.task.taskRevision)<BigInt(signal.sourceTaskRevision)||!(target.task.taskRevision===signal.targetTaskRevision&&!target.task.lastAttemptId||signal.receiveAttemptId&&target.task.lastAttemptId===signal.receiveAttemptId&&target.task.taskRevision&&BigInt(target.task.taskRevision)>=BigInt(signal.targetTaskRevision)))return;
+  // Existing geometry router checks cards, existing line occupancy and
+  // endpoints. Never fall back to a straight crossing line.
+  const edge=this.adapter.routeCommunication(layout,{id:'signal:'+signal.eventId,from:source.id,to:target.id,kind:'communication'});
+  if(!edge.routed||!edge.path)return;
+  this.activeSignal?.abort();const controller=new AbortController();this.activeSignal=controller;
+  const cancel=()=>controller.abort();abort.addEventListener('abort',cancel,{once:true});
+  const svg=this.canvas.querySelector<SVGSVGElement>('.research-board-edges');if(!svg){abort.removeEventListener('abort',cancel);return}
+  const ns='http://www.w3.org/2000/svg',group=doc.createElementNS(ns,'g'),path=doc.createElementNS(ns,'path'),dot=doc.createElementNS(ns,'circle');group.setAttribute('class','research-board-signal-motion');group.dataset.eventId=signal.eventId;path.setAttribute('d',edge.path);path.setAttribute('class','research-board-signal-path');dot.setAttribute('class','research-board-signal-dot');dot.setAttribute('r','4');group.append(path,dot);svg.append(group);
+  const bubble=html(doc,'div','research-board-signal-bubble',Array.from(signal.summary).slice(0,30).join(''));bubble.title=signal.route.outputPort+' → '+signal.route.inputSlot+' · '+signal.summary;bubble.hidden=true;this.canvas.append(bubble);
+  try{
+   const length=path.getTotalLength();if(!Number.isFinite(length)||length<=0)return;
+   const duration=Math.min(1400,Math.max(640,length*2)),start=window.performance.now(),nodes=layout.nodes;
+   await new Promise<void>(resolve=>{let frame=0,done=false;const finish=()=>{if(done)return;done=true;window.cancelAnimationFrame(frame);controller.signal.removeEventListener('abort',finish);resolve()};const tick=(now:number)=>{
+    if(controller.signal.aborted||this.closed||!group.isConnected){finish();return}const f=Math.min(1,Math.max(0,(now-start)/duration)),point=path.getPointAtLength(length*f);dot.setAttribute('cx',String(point.x));dot.setAttribute('cy',String(point.y));
+    const w=Math.max(76,Math.min(144,length*.7)),h=30,clamp=(v:number,extent:number)=>Math.min(Math.max(0,v),Math.max(0,extent));bubble.style.width=w+'px';
+    const options=[[-w/2,-h-7],[9,-h-5],[9,8],[-w-9,-h-5],[-w/2,8],[-w/2,-h-38],[-w/2,38],[-w/2,-h-70],[-w/2,70]];const candidate=options.map(([dx,dy])=>({x:clamp(point.x+dx!,layout.width-w),y:clamp(point.y+dy!,layout.height-h)})).find(({x,y})=>!nodes.some(n=>x<n.x+n.width+3&&x+w>n.x-3&&y<n.y+n.height+3&&y+h>n.y-3));bubble.hidden=!candidate;if(candidate){bubble.style.left=candidate.x+'px';bubble.style.top=candidate.y+'px'}
+    if(f>=1)finish();else frame=window.requestAnimationFrame(tick);
+   };controller.signal.addEventListener('abort',finish,{once:true});if(controller.signal.aborted)finish();else frame=window.requestAnimationFrame(tick)});
+  }finally{group.remove();bubble.remove();abort.removeEventListener('abort',cancel);if(this.activeSignal===controller)this.activeSignal=undefined}
+ }
+ dispose(){if(this.closed)return;this.closed=true;this.activeSignal?.abort();this.hover?.dispose();this.observer.disconnect();this.root.removeEventListener('wheel',this.wheel);this.root.onpointerdown=this.root.onpointermove=this.root.onpointerup=this.root.onpointercancel=this.root.onlostpointercapture=null;this.root.onkeydown=null;this.root.replaceChildren()}
 }

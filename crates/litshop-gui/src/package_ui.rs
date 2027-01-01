@@ -212,6 +212,30 @@ impl PackagePanel {
         }
     }
 }
+/// Project a successful converter return independently of its optional
+/// report publication. Only name the report path once its write is verified.
+pub(super) fn zotero_committed_outcome(imported:usize,skipped:usize,index_warnings:usize,saved_report:Option<&Path>)->jobs::Outcome{
+    let mut args=vec![("imported",imported.to_string()),("skipped",skipped.to_string())];
+    if index_warnings!=0{args.push(("warnings",index_warnings.to_string()));}
+    if let Some(path)=saved_report{args.push(("path",crate::path_display::visible_path(path)));}
+    let key=match (index_warnings==0,saved_report.is_some()){
+        (true,true)=>"package.dialog.zotero-finished",
+        (false,true)=>"package.dialog.zotero-index-deferred",
+        (true,false)=>"package.dialog.zotero-report-unverified",
+        (false,false)=>"package.dialog.zotero-index-report-unverified",
+    };
+    let mut outcome=jobs::Outcome::message(i18n::format_text(key,&args));
+    outcome.import_index_warning_count=index_warnings;
+    outcome.import_report_unverified=saved_report.is_none();
+    outcome
+}
+/// Route the same committed warning to the inbox even when the import
+/// progress modal was closed in favor of background execution.
+pub(super) fn notify_import_report_warning(outcome:&jobs::Outcome,notifications:&mut notify::Notify,now:Instant)->bool{
+    if !outcome.import_report_unverified{return false}
+    notifications.warn_from(notify::Source::Library,&outcome.message,now);
+    true
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalKind {
     Completed,
@@ -845,11 +869,10 @@ impl PackageDialog {
                             .min_w_0()
                             .child(div().flex_1().min_w_0().child(Input::new(&self.path)))
                             .child(
-                                ds::action(
+                                ds::dialog_field_icon(
                                     "package-path-browse",
                                     "folder-open",
                                     i18n::action("package-path-browse"),
-                                    false,
                                 )
                                 .when(picker, |d| d.opacity(0.45))
                                 .on_click(cx.listener(
@@ -863,11 +886,10 @@ impl PackageDialog {
                                 )),
                             )
                             .children(matches!(self.mode, PackageMode::Zotero).then(|| {
-                                ds::action(
+                                ds::dialog_field_icon(
                                     "package-path-database",
                                     "document",
                                     i18n::action("package.dialog.database"),
-                                    false,
                                 )
                                 .when(picker, |d| d.opacity(0.45))
                                 .on_click(cx.listener(
@@ -1285,11 +1307,11 @@ impl Render for PackageDialog {
                     .justify_end()
                     .gap_2()
                     .children(selected.then(|| {
-                        button("package-path-cancel", i18n::action("package-path-cancel"))
+                        ds::dialog_button("package-path-cancel", i18n::action("package-path-cancel"))
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
                     }))
                     .children((selected && self.mode.is_import()).then(|| {
-                        button("package-start-background", background_action())
+                        ds::dialog_button("package-start-background", background_action())
                             .when(!can_start, |d| d.opacity(0.45))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if crate::file_picker::active(window) { return; }
@@ -1299,7 +1321,7 @@ impl Render for PackageDialog {
                             }))
                     }))
                     .children(selected.then(|| {
-                        button(
+                        ds::dialog_button(
                             "package-path-commit",
                             i18n::selected(i18n::action(self.mode.action()), true),
                         )
@@ -1313,11 +1335,11 @@ impl Render for PackageDialog {
                         }))
                     }))
                     .children((running && self.mode.is_import()).then(|| {
-                        button("package-background", background_action())
+                        ds::dialog_button("package-background", background_action())
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
                     }))
                     .children((running && self.mode.cancellable()).then(|| {
-                        button("package-cancel-job", i18n::action("cancel-job"))
+                        ds::dialog_button("package-cancel-job", i18n::action("cancel-job"))
                             .when(!cancellable, |d| d.opacity(0.45))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(control) = &this.control {
@@ -1327,7 +1349,7 @@ impl Render for PackageDialog {
                             }))
                     }))
                     .children(self.terminal.is_some().then(|| {
-                        button(
+                        ds::dialog_button(
                             "package-dialog-acknowledge",
                             i18n::action("package.dialog.close"),
                         )
@@ -1422,6 +1444,36 @@ mod modal_tests {
             review_path(&PackageMode::Zotero, zotero).unwrap(),
             PathBuf::from(zotero)
         );
+    }
+    #[test]
+    fn committed_zotero_import_reports_actual_counts_and_unverified_report_as_warning(){
+        let now=Instant::now();
+        for count in [0,3]{
+            let outcome=zotero_committed_outcome(11,7,count,None);
+            let mut expected=vec![("imported","11".into()),("skipped","7".into())];
+            let key=if count==0{"package.dialog.zotero-report-unverified"}else{
+                expected.push(("warnings","3".into()));"package.dialog.zotero-index-report-unverified"
+            };
+            assert_eq!(outcome.message,i18n::format_text(key,&expected));
+            assert!(outcome.import_report_unverified);
+            assert_eq!(outcome.import_index_warning_count,count);
+            assert!(!outcome.message.contains("last-zotero-import-report.json"));
+            let mut inbox=notify::Notify::default();
+            assert!(notify_import_report_warning(&outcome,&mut inbox,now));
+            let notification=inbox.history().next().unwrap();
+            assert_eq!(notification.severity,notify::Severity::Warning);
+            assert_eq!(notification.source,notify::Source::Library);
+            assert_eq!(notification.message,outcome.message);
+            let completion=Completion::from_result(&Ok(outcome));
+            assert_eq!(completion.kind,if count==0{TerminalKind::Completed}else{TerminalKind::IndexDeferred});
+        }
+        let path=PathBuf::from("last-zotero-import-report.json");
+        let verified=zotero_committed_outcome(11,7,0,Some(&path));
+        assert!(!verified.import_report_unverified);
+        assert!(verified.message.contains("last-zotero-import-report.json"));
+        let mut inbox=notify::Notify::default();
+        assert!(!notify_import_report_warning(&verified,&mut inbox,now));
+        assert!(inbox.history().next().is_none());
     }
     #[test]
     fn cancellation_classification_does_not_treat_late_cancel_as_failure() {

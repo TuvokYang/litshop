@@ -10,11 +10,14 @@
 //! - https://europepmc.org/RestfulWebService
 //! - https://info.arxiv.org/help/api/user-manual.html
 //! - https://info.arxiv.org/help/api/tou.html
-//! IEEE Xplore and CNKI credentials / restricted scraping are deliberately
-//! absent; these results are attributed to their actual public registry.
+//! Optional owner-reviewed authenticated bibliographic adapters use official APIs:
+//! - https://developer.clarivate.com/apis/wos-starter/swagger
+//! - https://developer.ieee.org/docs/read/Searching_the_IEEE_Xplore_Metadata_API
+//! - https://developer.ieee.org/docs/read/Metadata_API_responses
+//! No full-text authority is inferred from subscription or access status.
 
 use super::{csl_record, mods::parse_tree, Record};
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use litshop_core::identifier::{normalize_arxiv, normalize_doi, normalize_pmid};
 use litshop_network::{resolve_device_route, ProxyTarget, ResolvedRoute};
 use quick_xml::{events::Event, name::ResolveResult, NsReader};
@@ -56,6 +59,8 @@ pub enum SearchProvider {
     CrossrefIeee,
     EuropePmc,
     Arxiv,
+    WebOfScience,
+    IeeeXplore,
 }
 impl SearchProvider {
     pub const fn endpoint(self) -> &'static str {
@@ -64,6 +69,8 @@ impl SearchProvider {
             Self::CrossrefIeee => "https://api.crossref.org/members/263/works",
             Self::EuropePmc => "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
             Self::Arxiv => "https://export.arxiv.org/api/query",
+            Self::WebOfScience => "https://api.clarivate.com/apis/wos-starter/v1/documents",
+            Self::IeeeXplore => "https://ieeexploreapi.ieee.org/api/v1/search/articles",
         }
     }
 
@@ -73,8 +80,12 @@ impl SearchProvider {
             Self::CrossrefIeee => "IEEE (Crossref)",
             Self::EuropePmc => "Europe PMC",
             Self::Arxiv => "arXiv",
+            Self::WebOfScience => "Web of Science Starter API",
+            Self::IeeeXplore => "IEEE Xplore API",
         }
     }
+
+    pub const fn requires_api_key(self) -> bool { matches!(self, Self::WebOfScience | Self::IeeeXplore) }
 
     fn service_limit(self) -> (&'static Mutex<Option<Instant>>, Duration) {
         // Crossref public list requests: single connection, one per second.
@@ -84,10 +95,14 @@ impl SearchProvider {
         static CROSSREF: Mutex<Option<Instant>> = Mutex::new(None);
         static EUROPE_PMC: Mutex<Option<Instant>> = Mutex::new(None);
         static ARXIV: Mutex<Option<Instant>> = Mutex::new(None);
+        static WOS: Mutex<Option<Instant>> = Mutex::new(None);
+        static IEEE: Mutex<Option<Instant>> = Mutex::new(None);
         match self {
             Self::Crossref | Self::CrossrefIeee => (&CROSSREF, Duration::from_secs(1)),
             Self::EuropePmc => (&EUROPE_PMC, Duration::from_secs(1)),
             Self::Arxiv => (&ARXIV, Duration::from_secs(3)),
+            Self::WebOfScience => (&WOS, Duration::from_secs(1)),
+            Self::IeeeXplore => (&IEEE, Duration::from_secs(1)),
         }
     }
 }
@@ -171,6 +186,15 @@ impl LiteratureQuery {
                     .append_pair("start", "0")
                     .append_pair("max_results", &limit);
             }
+            SearchProvider::WebOfScience => {
+                ensure!(!self.text.contains(['"', '\\']), "Web of Science literal topic cannot contain quotes or backslashes");
+                let topic = if let Some(doi)=normalize_doi(&self.text){format!("DO=(\"{doi}\")")}else{format!("TS=(\"{}\")", self.text)};
+                pairs.append_pair("db", "WOS").append_pair("q", &topic).append_pair("limit", &limit).append_pair("page", "1");
+            }
+            SearchProvider::IeeeXplore => {
+                if let Some(doi)=normalize_doi(&self.text){pairs.append_pair("doi",&doi);}else{pairs.append_pair("querytext", &self.text);}
+                pairs.append_pair("max_records", &limit).append_pair("start_record", "1").append_pair("format", "json");
+            }
         }
         drop(pairs);
         Ok(url)
@@ -185,6 +209,8 @@ pub enum LiteratureIdentity {
     Pmid(String),
     Pmcid(String),
     EuropePmc { source: String, id: String },
+    WebOfScience(String),
+    IeeeXplore(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -263,7 +289,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn service_slot(
+pub(crate) fn service_slot(
     provider: SearchProvider,
     cancel: &AtomicBool,
     deadline: Instant,
@@ -300,9 +326,33 @@ pub fn search_literature(
     route: &ResolvedRoute,
     cancel: &AtomicBool,
 ) -> Result<SearchPage> {
+    ensure!(!query.provider.requires_api_key(), "Selected provider requires an owner-approved API credential");
+    search_with_auth(query, route, cancel, None)
+}
+/// Trusted host transport only. Credential values come from the exact
+/// reviewed SecretManager service grant, never a model tool or serialized DTO.
+pub fn search_literature_authenticated(query: &LiteratureQuery, route: &ResolvedRoute, cancel: &AtomicBool, api_key: &str) -> Result<SearchPage> {
+    ensure!(query.provider.requires_api_key() && valid_api_key(api_key), "Invalid provider credential");
+    search_with_auth(query, route, cancel, Some(api_key))
+}
+fn valid_api_key(value: &str) -> bool { (4..=4096).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic()) }
+fn prepare_request(client: &reqwest::blocking::Client, query: &LiteratureQuery, api_key: Option<&str>) -> Result<reqwest::blocking::RequestBuilder> {
+    ensure!(query.provider.requires_api_key() == api_key.is_some(), "Provider credential selection differs");
+    let mut url = query.url()?;
+    // IEEE's official API requires this query parameter. It is not used as
+    // provenance or logged. Never retry or redirect a credential-bearing request.
+    if query.provider == SearchProvider::IeeeXplore { url.query_pairs_mut().append_pair("apikey", api_key.context("Missing provider credential")?); }
+    let accept = if query.provider == SearchProvider::Arxiv { "application/atom+xml" } else { "application/json" };
+    let mut builder = client.get(url).header(reqwest::header::ACCEPT, accept);
+    if query.provider == SearchProvider::WebOfScience {
+        let mut header = reqwest::header::HeaderValue::from_str(api_key.context("Missing provider credential")?).map_err(|_| anyhow!("Invalid API credential"))?;
+        header.set_sensitive(true); builder = builder.header("X-ApiKey", header);
+    }
+    Ok(builder)
+}
+fn search_with_auth(query: &LiteratureQuery, route: &ResolvedRoute, cancel: &AtomicBool, api_key: Option<&str>) -> Result<SearchPage> {
     check_cancel(cancel)?;
     let deadline = Instant::now() + TIME_BUDGET;
-    let url = query.url()?;
     let mut slot = service_slot(query.provider, cancel, deadline)?;
     check_cancel(cancel)?;
     let remaining = deadline
@@ -315,22 +365,16 @@ pub fn search_literature(
         .connect_timeout(remaining.min(CONNECT_TIMEOUT))
         .timeout(remaining)
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .user_agent("litshop/0.2 public literature discovery")
         .build()
         .map_err(|_| anyhow!("could not initialize literature network client"))?;
-    let accept = if query.provider == SearchProvider::Arxiv {
-        "application/atom+xml"
-    } else {
-        "application/json"
-    };
+    let request = prepare_request(&client, query, api_key)?;
     check_cancel(cancel)?;
     // Measure throttling from the actual request start, not from the earlier
     // client construction step (which can take time on native trust stores).
     *slot = Some(Instant::now());
-    let mut response = client
-        .get(url)
-        .header(reqwest::header::ACCEPT, accept)
-        .send()
+    let mut response = request.send()
         .map_err(|error| {
             // reqwest error Debug/display can embed the full query URL. Do not
             // propagate it to logs, saved tool results or diagnostics.
@@ -375,6 +419,7 @@ pub fn search_literature(
     drop(response);
     drop(slot);
     check_cancel(cancel)?;
+    if let Some(key) = api_key { ensure!(!bytes.windows(key.len()).any(|b| b == key.as_bytes()), "Provider response withheld by credential boundary"); }
     let result = parse_response(query, &bytes)?;
     check_cancel(cancel)?;
     Ok(result)
@@ -1091,6 +1136,68 @@ fn arxiv_page(
     Ok(SearchPage { hits, total })
 }
 
+pub(crate) fn wos_uid(raw: &str) -> Option<String> {
+    let suffix = raw.strip_prefix("WOS:")?;
+    (!suffix.is_empty() && suffix.len() <= 48 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| format!("WOS:{suffix}"))
+}
+pub(crate) fn ieee_number(raw: &str) -> Option<String> {
+    if raw.len() > 18 || raw.is_empty() || !raw.bytes().all(|v| v.is_ascii_digit()) { return None; }
+    let n = raw.parse::<u64>().ok()?; (n > 0 && n.to_string() == raw).then(|| n.to_string())
+}
+fn ieee_document_url(id: &str) -> String { format!("https://ieeexplore.ieee.org/document/{id}") }
+fn wos_record_url(uid: &str) -> Result<String> {
+    let mut url = Url::parse("https://www.webofscience.com/api/gateway")?;
+    url.query_pairs_mut().append_pair("GWVersion", "2").append_pair("SrcApp", "").append_pair("SrcAuth", "WosAPI")
+        .append_pair("KeyUT", uid).append_pair("DestLinkType", "FullRecord").append_pair("DestApp", "WOS");
+    Ok(url.into())
+}
+fn authenticated_page(query: &LiteratureQuery, value: &Value, provenance: &SearchProvenance) -> Result<SearchPage> {
+    let wos = query.provider == SearchProvider::WebOfScience;
+    let total=if wos {value["metadata"]["total"].as_u64()} else {value["total_records"].as_u64().or_else(||value["totalfound"].as_u64())};
+    let rows = if wos { value.get("hits") } else { value.get("articles") }.and_then(Value::as_array);
+    if rows.is_none() && total==Some(0) && (!wos || value["metadata"]["page"].as_u64()==Some(1)) {return Ok(SearchPage{hits:vec![],total});}
+    let rows=rows.context("Official literature result list missing")?;
+    ensure!(rows.len() <= query.limit && total.is_none_or(|n| n>=rows.len() as u64), "Official literature result limit exceeded");
+    if wos { ensure!(value["metadata"]["page"].as_u64() == Some(1), "Unexpected Web of Science response page"); }
+    let mut hits = Vec::new(); let mut seen = BTreeSet::new(); let mut seen_ids = BTreeSet::new();
+    for row in rows {
+        let Some(title) = field(row, "title", MAX_TITLE) else { continue; };
+        let id = if wos { row["uid"].as_str().and_then(wos_uid) } else {
+            row["article_number"].as_str().and_then(ieee_number).or_else(|| row["article_number"].as_u64().and_then(|n|ieee_number(&n.to_string())))
+        };
+        let Some(id) = id else { continue; };
+        let doi = (if wos { row["identifiers"]["doi"].as_str() } else { row["doi"].as_str() }).and_then(normalize_doi);
+        // Exact DOI search is not a title/fuzzy join. Never return an
+        // unrelated record when an official service reports multiple hits.
+        if let Some(requested)=normalize_doi(query.text()){if doi.as_ref()!=Some(&requested){continue;}}
+        let identity = doi.clone().map(LiteratureIdentity::Doi).unwrap_or_else(|| if wos { LiteratureIdentity::WebOfScience(id.clone()) } else { LiteratureIdentity::IeeeXplore(id.clone()) });
+        if !seen.insert(identity.clone()) || !seen_ids.insert(id.clone()) { continue; }
+        let link = if wos { wos_record_url(&id)? } else { ieee_document_url(&id) };
+        let mut csl = Map::new(); csl.insert("title".into(), json!(title));
+        let kind = if wos { row["types"].as_array().and_then(|v|v.first()).and_then(Value::as_str) } else { row["content_type"].as_str() };
+        let kind = match kind.unwrap_or("") { "Article"|"Review"|"Journals"|"Magazines"|"Early Access" => "article-journal", "Proceedings Paper"|"Conferences" => "paper-conference", "Book"|"Books / ebooks" => "book", "Book Chapter" => "chapter", "Standards" => "standard", _ => "document" };
+        csl.insert("type".into(),json!(kind));
+        if let Some(d) = &doi { csl.insert("DOI".into(),json!(d)); }
+        csl.insert("URL".into(),json!(if let Some(d)=&doi { doi_url(d)? } else { link.clone() }));
+        let (source, title_key, year_key, authors, author_key) = if wos { (&row["source"], "sourceTitle", "publishYear", &row["names"]["authors"], "displayName") } else { (row, "publication_title", "publication_year", &row["authors"]["authors"], "full_name") };
+        put(&mut csl,"container-title",field(source,title_key,MAX_FIELD));
+        let year = source[year_key].as_u64().filter(|y|(1..=9999).contains(y)).map(|y| y.to_string()).or_else(|| source[year_key].as_str().map(str::to_owned));
+        if let Some(issued)=year.as_deref().and_then(year_date) { csl.insert("issued".into(),issued); }
+        for key in ["volume","issue"] { put(&mut csl,key,field(source,key,MAX_FIELD)); }
+        put(&mut csl,"page",if wos {field(&source["pages"],"range",MAX_FIELD)} else {field(source,"start_page",MAX_FIELD)});
+        put(&mut csl,"publisher",field(row,"publisher",MAX_FIELD));
+        let authors=authors.as_array().into_iter().flatten().take(MAX_NAMES).filter_map(|a|field(a,author_key,512)).map(|literal|json!({"literal":literal})).collect::<Vec<_>>();
+        csl.insert("author".into(),json!(authors));
+        let mut record=csl_record(&Value::Object(csl))?;
+        record.metadata.extra.insert(if wos {"wos_uid"} else {"ieee_article_number"}.into(), id);
+        record.metadata.extra.insert("literature_record_url".into(),link);
+        let status=if wos {"metadata_only"} else {match row["access_type"].as_str().or_else(||row["accessType"].as_str()) { Some("Open Access") => "publisher_open_access_reported", Some("Ephemera") => "publisher_ephemera_reported", Some("Locked") => "publisher_locked", _ => "unknown" }};
+        record.metadata.extra.insert("literature_access_status".into(),status.into());
+        hits.push(hit(record,identity,provenance,None)?);
+    }
+    Ok(SearchPage{hits,total})
+}
+
 fn parse_response(query: &LiteratureQuery, bytes: &[u8]) -> Result<SearchPage> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_RESPONSE,
@@ -1107,6 +1214,7 @@ fn parse_response(query: &LiteratureQuery, bytes: &[u8]) -> Result<SearchPage> {
         }
         SearchProvider::EuropePmc => epmc_page(query, &json_response(bytes)?, &provenance),
         SearchProvider::Arxiv => arxiv_page(query, bytes, &provenance),
+        SearchProvider::WebOfScience | SearchProvider::IeeeXplore => authenticated_page(query, &json_response(bytes)?, &provenance),
     }
 }
 
@@ -1470,6 +1578,50 @@ mod tests {
             page.hits[0].record().title,
             page.hits[0].identity()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod authenticated_provider_tests {
+    use super::*;
+    #[test]
+    fn official_provider_requests_and_normalized_records_without_network() -> Result<()> {
+        let key="SYNTHETIC-LITERATURE-KEY-123";
+        let client=reqwest::blocking::Client::builder().build()?;
+        let w=LiteratureQuery::new(SearchProvider::WebOfScience,"word + 中文",2)?;
+        let request=prepare_request(&client,&w,Some(key))?.build().map_err(|_|anyhow!("Fixture request invalid"))?;
+        assert_eq!(request.url().host_str(),Some("api.clarivate.com"));
+        assert_eq!(request.url().path(),"/apis/wos-starter/v1/documents");
+        assert!(!request.url().as_str().contains(key));assert_eq!(request.headers()["x-apikey"].to_str().unwrap(),key);assert!(request.headers()["x-apikey"].is_sensitive());
+        let pairs=request.url().query_pairs().collect::<std::collections::BTreeMap<_,_>>();
+        assert_eq!(pairs["q"],"TS=(\"word + 中文\")");assert_eq!(pairs["db"],"WOS");
+        let data=json!({"metadata":{"page":1,"total":25},"hits":[
+            {"uid":"WOS:1234567","title":"Synthetic title", "types":["Article"],"identifiers":{"doi":"10.5000/EXAMPLE"},"names":{"authors":[{"displayName":"A. Example"}]},"source":{"sourceTitle":"Journal", "publishYear":2025},"links":{"record":"https://invalid.test/?apikey=NEVER_RETAIN"}},
+            {"uid":"WOS:B1234","title":"Without DOI","source":{"publishYear":2023}}]});
+        let page=parse_search_fixture(&w,&serde_json::to_vec(&data)?)?;assert_eq!(page.total,Some(25));assert_eq!(page.hits.len(),2);
+        assert_eq!(page.hits[0].identity(),&LiteratureIdentity::Doi("10.5000/example".into()));
+        assert_eq!(page.hits[1].identity(),&LiteratureIdentity::WebOfScience("WOS:B1234".into()));
+        assert!(!serde_json::to_string(&page)?.contains("NEVER_RETAIN"));
+        let i=LiteratureQuery::new(SearchProvider::IeeeXplore,"term&foo=bar",2)?;
+        let request=prepare_request(&client,&i,Some(key))?.build().map_err(|_|anyhow!("Fixture request invalid"))?;
+        assert_eq!(request.url().host_str(),Some("ieeexploreapi.ieee.org"));assert_eq!(request.url().path(),"/api/v1/search/articles");
+        let pairs=request.url().query_pairs().collect::<std::collections::BTreeMap<_,_>>();
+        assert_eq!(pairs["querytext"],"term&foo=bar");assert_eq!(pairs["apikey"],key);assert!(!pairs.contains_key("foo"));
+        let data=json!({"total_records":2,"articles":[{"article_number":1234,"doi":"10.1109/ABC","title":"Verified synthetic article","authors":{"authors":[{"full_name":"Example Name"}]},"publication_year":2020,"content_type":"Journals","access_type":"Open Access","pdf_url":"https://invalid.test/file.pdf?token=NEVER_RETAIN"},
+            {"article_number":"2345","title":"Locked example","accessType":"Locked"}]});
+        let page=parse_search_fixture(&i,&serde_json::to_vec(&data)?)?;assert_eq!(page.hits.len(),2);
+        assert_eq!(page.hits[0].record().metadata.extra["literature_access_status"],"publisher_open_access_reported");assert!(page.hits[0].public_pdf().is_none());
+        assert_eq!(page.hits[1].identity(),&LiteratureIdentity::IeeeXplore("2345".into()));assert_eq!(page.hits[1].record().metadata.url.as_deref(),Some("https://ieeexplore.ieee.org/document/2345"));
+        assert!(!serde_json::to_string(&page)?.contains("NEVER_RETAIN"));
+        let handoff=crate::provider_handoff::IeeeResultHandoff::prepare(&page.hits[0])?;assert_eq!(handoff.url(),"https://ieeexplore.ieee.org/document/1234");
+        let wdoi=LiteratureQuery::new(SearchProvider::WebOfScience,"https://doi.org/10.1109/ABC",1)?;
+        assert_eq!(wdoi.url()?.query_pairs().find(|(k,_)|k=="q").unwrap().1,"DO=(\"10.1109/abc\")");
+        let idoi=LiteratureQuery::new(SearchProvider::IeeeXplore,"10.1109/ABC",2)?;
+        assert_eq!(idoi.url()?.query_pairs().find(|(k,_)|k=="doi").unwrap().1,"10.1109/abc");
+        assert_eq!(parse_search_fixture(&idoi,&serde_json::to_vec(&data)?)?.hits.len(),1);
+        assert!(prepare_request(&client,&i,None).is_err());assert!(search_literature(&w,&ResolvedRoute::direct(),&AtomicBool::new(false)).is_err());
+        assert!(parse_search_fixture(&i,br#"{"articles":[],"articles":[]}"#).is_err());
         Ok(())
     }
 }

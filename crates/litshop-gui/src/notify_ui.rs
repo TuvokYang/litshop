@@ -41,6 +41,11 @@ impl Workbench {
                     self.root.file_name().and_then(|n| n.to_str()).unwrap_or(i18n::text("footer.library")),
                     self.visible_unit_count_label()))));
         }
+        // Keep the open-document total distinct from the existing library /
+        // search total. Actual tabs survive library/research mode switches.
+        content = content.child(div().id("footer-open-literature").flex_shrink_0()
+            .text_color(rgb(MUTED)).child(i18n::format_text("footer.open-literature",
+                &[("count", self.tabs.open_literature_count().to_string())])));
         content = content.child(div().flex_1().min_w_0())
             .children(self.background_import_button(cx)).children(self.operation_review_button(cx));
 
@@ -77,7 +82,7 @@ impl Workbench {
             div().id("workbench-statusbar").size_full().min_w_0().pl_2().pr(px(INSET))
                 .flex().items_center().gap(px(INSET))
                 .border_t_1().border_color(rgb(BORDER)).bg(rgb(0xffffff)).text_xs()
-                .child(content).child(bell))
+                .child(content).children(self.editable_text_status(cx).or_else(||self.reader_text_status()).map(|status|status.mr(px(40.)))).child(bell))
     }
 
     pub(super) fn notification_history(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {

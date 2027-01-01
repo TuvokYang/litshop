@@ -635,6 +635,25 @@ impl StudyWorkspaceToolLease {
     pub fn workspace_root(&self) -> &Path {
         &self.root
     }
+    /// Host-only verification of an already reviewed declarative recipe
+    /// inside this existing workspace lease; never a general read endpoint.
+    /// No extra WorkspaceRootReview approval or second control lock.
+    pub(crate) fn verify_reviewed_recipe_source(&self,project:&StudyProject,generation:u64,name:&str,digest:&str)->Result<()>{
+        ensure!(litshop_plugins::ptc_wire::is_name(name)&&digest.len()==64
+            &&self.snapshot.generation==generation&&self.project.root()==project.root()
+            &&self.project.bound_library()==project.bound_library()&&self.is_live(),"recipe source unavailable");
+        project.revalidate()?;
+        let original=project.snapshot()?;
+        ensure!(original.id==self.snapshot.id&&original.generation==generation,"recipe project changed");
+        self.lease.verify_ptc_root_review(&project.review_workspace()?)?;
+        let path=RelativePath::new(&format!(".agents/tools/{name}.json"))?;
+        let read=self.lease.read(&path,0,32768)?;
+        ensure!(read.bytes.len() as u64==read.total_bytes&&read.sha256==digest,"recipe source changed");
+        self.lease.verify_ptc_root_review(&project.review_workspace()?)?;
+        project.revalidate()?;
+        ensure!(project.snapshot()?==original&&self.is_live(),"recipe scope changed");
+        Ok(())
+    }
     pub(crate) fn bound_project_root(&self) -> &Path {
         self.project.root()
     }

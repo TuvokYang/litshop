@@ -4,9 +4,10 @@ import {
   ResearchTaskStatus,ResearchTodoStatus,ResearchRole,ResearchWorkCoverage,ResearchTurnOutcome,ResearchTokenBasis,
   type ResearchProgressHeader,type ResearchProgressPage,type ResearchTaskProjection,type ResearchTodoProjection,type ResearchAttemptProjection,type ResearchSummary,type ResearchTaskTimes,type ResearchMeasuredWork,type ResearchRecordedTurn,type ResearchObservedExecution,type ResearchToolCounts,type ResearchAgentReceipt,type ResearchProgressScope,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
-import {metadataUuid,metadataProfileId,metadataRevision,metadataText,legacySummaryText,observedExecution,type ObservedExecution,type ResearchSnapshot,type ProgressTaskRow,type TodoRow,type ProgressAttemptRow,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type AssignedRole,type CommittedSummary,type ToolCounts,type TaskState,type Role,type Statistics} from '../../../ui/webview/src/contracts';
+import {metadataUuid,metadataProfileId,metadataRevision,metadataText,legacySummaryText,validPermanentTaskTitle,observedExecution,type ObservedExecution,type ResearchSnapshot,type ProgressTaskRow,type TodoRow,type ProgressAttemptRow,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type AssignedRole,type CommittedSummary,type ToolCounts,type TaskState,type Role,type Statistics,type GraphPinSummary,type GraphControlSummary} from '../../../ui/webview/src/contracts';
 import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery} from '../../../ui/webview/src/task-card-details';
 import type {ProgressSelectionInput,ApplicationClient} from './rpc';
+import {decodeHandoffQuery,type HandoffQuery} from '../../../ui/webview/src/handoff-presentation';
 
 const MAX_ROWS=256;
 const number=(n?:bigint)=>n===undefined||n<0n||n>BigInt(Number.MAX_SAFE_INTEGER)?undefined:Number(n);
@@ -24,7 +25,7 @@ const todoStatus=(status:ResearchTodoStatus):TodoRow['status']=>{
   switch(status){case ResearchTodoStatus.PENDING:return 'pending';case ResearchTodoStatus.RUNNING:return 'running';case ResearchTodoStatus.DONE:return 'done';case ResearchTodoStatus.INVALIDATED:return 'invalidated';default:throw Error('Unknown research TODO status');}
 };
 const actualRole=(r?:ResearchRole):Role|undefined=>{
-  switch(r){case ResearchRole.COORDINATOR:return 'coordinator';case ResearchRole.EXECUTOR:return 'executor';case ResearchRole.VERIFIER:return 'verifier';case ResearchRole.WRITER:return 'writer';case ResearchRole.REVIEWER:return 'reviewer';default:return undefined;}
+  switch(r){case ResearchRole.COORDINATOR:return 'coordinator';case ResearchRole.EXECUTOR:return 'executor';case ResearchRole.VERIFIER:return 'verifier';case ResearchRole.WRITER:return 'writer';case ResearchRole.REVIEWER:return 'reviewer';case ResearchRole.RESEARCHER:return 'researcher';default:return undefined;}
 };
 const revisionText=(n?:bigint)=>typeof n==='bigint'&&metadataRevision(n.toString())?n.toString():undefined;
 function actualAgent(scope:ResearchProgressScope,a?:ResearchAgentReceipt):ActualAgent|undefined{
@@ -36,7 +37,22 @@ function actualAgent(scope:ResearchProgressScope,a?:ResearchAgentReceipt):Actual
     &&revisionText(r.projectGeneration)!==undefined&&r.projectGeneration<=scope.projectGeneration
     &&metadataUuid(r.bindingId)&&revisionText(r.bindingRevision)!==undefined
     &&metadataProfileId(a.profileId)&&revisionText(a.profileRevision)!==undefined&&metadataText(r.name,128);
-  return exact?{name:a.profileName,role,roleName:r!.name}:{name:a.profileName};
+  return exact?{name:a.profileName,role,roleName:r!.name,...(revisionText(a.graphRevision)?{graphRevision:revisionText(a.graphRevision)}:{})}:{name:a.profileName};
+}
+function pinSummary(scope:ResearchProgressScope,row:ResearchTaskProjection):GraphPinSummary|undefined{
+  const p=row.graphPin;if(!p)return undefined;
+  if(!revisionText(p.projectGeneration)||p.projectGeneration>scope.projectGeneration||!revisionText(p.graphRevision))throw Error('Invalid saved graph pin');
+  return {projectGeneration:p.projectGeneration.toString(),graphRevision:p.graphRevision.toString()};
+}
+function controlSummary(scope:ResearchProgressScope,header:ResearchProgressHeader):GraphControlSummary|undefined{
+  const g=header.graphControl;if(!g)return undefined;
+  const savedRevision=revisionText(g.savedRevision),savedGeneration=revisionText(g.savedGeneration);
+  const childRoles=g.childRoles.map(r=>actualRole(r));
+  if((g.savedRevision!==undefined)!==(savedRevision!==undefined)||(g.savedGeneration!==undefined)!==(savedGeneration!==undefined)
+    ||(savedRevision===undefined)!==(savedGeneration===undefined)||(g.savedRevision!==undefined&&g.savedRevision>(scope.scheduleRevision??0n))
+    ||(g.savedGeneration!==undefined&&g.savedGeneration>scope.projectGeneration)||childRoles.length>32||childRoles.some(r=>!r||r==='coordinator')
+    ||g.pendingProposals.length>128||g.pendingProposals.some((p,i,rows)=>!revisionText(p.sequence)||!revisionText(p.sourceTurn)||p.sequence>(scope.scheduleRevision??0n)||p.editCount<1||p.editCount>64||p.pinCount>32||(i>0&&rows[i-1].sequence>=p.sequence))||(g.savedGrant?(!savedRevision||childRoles.length===0||!g.maxPins||g.maxPins>32||!(g.topology||g.taskRules||g.roleTemplate)):(g.topology||g.taskRules||g.roleTemplate||g.maxPins!==undefined||childRoles.length>0)))throw Error('Invalid saved graph scope');
+  return {savedRevision,savedGeneration,savedGrant:g.savedGrant,topology:g.topology,taskRules:g.taskRules,roleTemplate:g.roleTemplate,maxPins:g.maxPins,childRoles:childRoles as Role[],pendingProposals:g.pendingProposals.map(p=>({sequence:p.sequence.toString(),sourceTurn:p.sourceTurn.toString(),baseRevision:p.baseRevision.toString(),editCount:p.editCount,pinCount:p.pinCount}))};
 }
 function taskIdentity(scope:ResearchProgressScope,row:ResearchTaskProjection){
   if(!metadataUuid(scope.projectId)||!revisionText(scope.projectGeneration)||!metadataUuid(row.id)
@@ -75,7 +91,8 @@ function committedSummary(scope:ResearchProgressScope,row:ResearchTaskProjection
 }
 function taskMetadata(scope:ResearchProgressScope,row:ResearchTaskProjection){
   const identity=taskIdentity(scope,row);
-  return identity?{...identity,assignedRole:assignedRole(scope,row),committedSummary:committedSummary(scope,row)}:{};
+  if(row.permanentTitle!==undefined&&(!identity||!validPermanentTaskTitle(row.permanentTitle)))throw Error('Invalid permanent task title scope');
+  return identity?{...identity,...(row.permanentTitle!==undefined?{permanentTitle:row.permanentTitle}:{}),assignedRole:assignedRole(scope,row),committedSummary:committedSummary(scope,row)}:{};
 }
 function times(t?:ResearchTaskTimes):ProgressTimes|undefined{
   return t?{createdMs:millis(t.createdMs),updatedMs:millis(t.updatedMs),attemptCount:number(t.attemptCount),claimedMs:millis(t.claimedMs),startedMs:millis(t.startedMs),endedMs:millis(t.endedMs),invalidatedMs:millis(t.invalidatedMs)}:undefined;
@@ -97,7 +114,7 @@ function recorded(t?:ResearchRecordedTurn):RecordedTurn|undefined{
   if(!t?.statistics)return undefined;
   const turn=number(t.turn),startedMs=millis(t.startedMs),endedMs=millis(t.endedMs),elapsedMs=number(t.statistics.elapsedMs),observedModelCalls=number(t.statistics.observedModelCalls);
   if(turn===undefined||startedMs===undefined||endedMs===undefined||elapsedMs===undefined||observedModelCalls===undefined)return undefined;
-  const outcome=({[ResearchTurnOutcome.COMPLETED]:'completed',[ResearchTurnOutcome.CANCELLED]:'cancelled',[ResearchTurnOutcome.FAILED]:'failed',[ResearchTurnOutcome.INTERRUPTED]:'interrupted'} as const)[t.outcome as 1|2|3|4];
+  const outcome=({[ResearchTurnOutcome.COMPLETED]:'completed',[ResearchTurnOutcome.CANCELLED]:'cancelled',[ResearchTurnOutcome.FAILED]:'failed',[ResearchTurnOutcome.INTERRUPTED]:'interrupted',[ResearchTurnOutcome.CANCELLED_BEFORE_DISPATCH]:'cancelled_before_dispatch'} as const)[t.outcome as 1|2|3|4|5];
   const tokenBasis=({[ResearchTokenBasis.PROVIDER_TURN]:'provider_turn',[ResearchTokenBasis.OBSERVED_MODEL_CALLS]:'observed_model_calls',[ResearchTokenBasis.LEGACY_RESPONSE_UNKNOWN_SCOPE]:'legacy_response_unknown_scope',[ResearchTokenBasis.UNREPORTED]:'unreported'} as const)[t.statistics.tokenBasis as 1|2|3|4];
   if(!outcome||!tokenBasis)return undefined;
   const v=t.statistics,st:Statistics={read:number(v.tokens?.read),write:number(v.tokens?.write),readCache:number(v.tokens?.readCache),writeCache:number(v.tokens?.writeCache),rounds:number(v.tools?.rounds),averageTps:finite(v.averageTps),peakTps:finite(v.maxTps),rpm:finite(v.rpm),cacheHitPercent:finite(v.cacheHitPercent)};
@@ -117,7 +134,7 @@ function execution(r?:ResearchObservedExecution):ObservedExecution|undefined {
 }
 function count(c?:{done:number;total:number}){if(!c)throw Error('Research counts unavailable');return {done:c.done,total:c.total};}
 function projectTask(scope:ResearchProgressScope,row:ResearchTaskProjection):ProgressTaskRow{
-  return {id:row.id,title:row.title,status:taskStatus(row.status),parentId:row.parentId,todoCounts:count(row.todoProgress),times:times(row.times),actualAgent:actualAgent(scope,row.actualAttemptAgent),effectiveWork:work(row.effectiveWork),execution:execution(row.execution),latestTurn:recorded(row.latestRecordedTurn),dependencies:[...row.dependencies],blockedBy:[...row.blockedBy],resultUsable:row.resultUsable,...taskMetadata(scope,row)};
+  return {id:row.id,title:row.title,status:taskStatus(row.status),parentId:row.parentId,todoCounts:count(row.todoProgress),times:times(row.times),actualAgent:actualAgent(scope,row.actualAttemptAgent),effectiveWork:work(row.effectiveWork),execution:execution(row.execution),latestTurn:recorded(row.latestRecordedTurn),dependencies:[...row.dependencies],blockedBy:[...row.blockedBy],resultUsable:row.resultUsable,graphPin:pinSummary(scope,row),...taskMetadata(scope,row)};
 }
 function todo(row:ResearchTodoProjection):TodoRow{
   return {id:row.id,title:row.title,status:todoStatus(row.status),startMs:millis(row.startedMs),endMs:millis(row.endedMs),invalidatedMs:millis(row.invalidatedMs),effectiveWork:work(row.effectiveWork),reason:row.invalidatedReason};
@@ -126,20 +143,20 @@ function attempt(scope:ResearchProgressScope,row:ResearchAttemptProjection):Prog
   return {id:row.attemptId,status:taskStatus(row.status),times:{claimedMs:millis(row.claimedMs),startedMs:millis(row.startedMs),endedMs:millis(row.endedMs)},actualAgent:actualAgent(scope,row.actualAgent),effectiveWork:work(row.effectiveWork),execution:execution(row.execution),latestTurn:recorded(row.latestRecordedTurn)};
 }
 interface PageSet<T>{rows:T[];total:number;}
-export function projectSnapshot(header:ResearchProgressHeader,tasks:PageSet<ResearchTaskProjection>,todos:PageSet<ResearchTodoProjection>,task?:ResearchTaskProjection,attempts?:PageSet<ResearchAttemptProjection>):ResearchSnapshot{
+export function projectSnapshot(header:ResearchProgressHeader,tasks:PageSet<ResearchTaskProjection>,todos:PageSet<ResearchTodoProjection>,task?:ResearchTaskProjection,attempts?:PageSet<ResearchAttemptProjection>,evidenceAvailable=false):ResearchSnapshot{
   const scope=header.scope;
   if(!scope)throw Error('Progress scope unavailable');
   const revision=required(scope.scheduleRevision??scope.projectGeneration,'revision');
   // For project presentation taskId equals projectId ONLY for stale intent binding;
   // the shared renderer suppresses single-task status in project mode.
-  const progress={selection:task?'task' as const:'project' as const,projectTitle:header.projectName,projectGeneration:revisionText(scope.projectGeneration),taskCounts:count(header.taskProgress),todoCounts:count(task?task.todoProgress:header.todoProgress),transcriptAvailable:false,
+  const progress={selection:task?'task' as const:'project' as const,projectTitle:header.projectName,projectGeneration:revisionText(scope.projectGeneration),graphControl:controlSummary(scope,header),taskCounts:count(header.taskProgress),todoCounts:count(task?task.todoProgress:header.todoProgress),transcriptAvailable:false,
     hasMoreTodos:todos.rows.length<todos.total,
-    ...(task?{times:times(task.times),actualAgent:actualAgent(scope,task.actualAttemptAgent),effectiveWork:work(task.effectiveWork),execution:execution(task.execution),latestTurn:recorded(task.latestRecordedTurn),attempts:attempts?.rows.map(row=>attempt(scope,row)),hasMoreAttempts:attempts?attempts.rows.length<attempts.total:undefined,...taskMetadata(scope,task)}:{tasks:tasks.rows.map(row=>projectTask(scope,row)),canSelectTask:tasks.rows.length>0,hasMoreTasks:tasks.rows.length<tasks.total}),
+    ...(task?{graphPin:pinSummary(scope,task),times:times(task.times),actualAgent:actualAgent(scope,task.actualAttemptAgent),effectiveWork:work(task.effectiveWork),execution:execution(task.execution),latestTurn:recorded(task.latestRecordedTurn),attempts:attempts?.rows.map(row=>attempt(scope,row)),hasMoreAttempts:attempts?attempts.rows.length<attempts.total:undefined,...taskMetadata(scope,task)}:{tasks:tasks.rows.map(row=>projectTask(scope,row)),canSelectTask:tasks.rows.length>0,...(evidenceAvailable?{canReadEvidence:true}:{}),hasMoreTasks:tasks.rows.length<tasks.total}),
   };
   return {projectId:scope.projectId,taskId:task?.id??scope.projectId,revision,taskTitle:task?.title??header.projectName,status:task?taskStatus(task.status):'pending',role:task?actualAgent(scope,task.actualAttemptAgent)?.role:undefined,
     progress,todos:todos.rows.map(todo),messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]};
 }
-type Reader=Pick<ApplicationClient,'canReadProgress'|'isClosed'|'openResearchProgress'|'readResearchProgress'|'releaseResearchProgress'>;
+type Reader=Pick<ApplicationClient,'canReadProgress'|'isClosed'|'openResearchProgress'|'readResearchProgress'|'releaseResearchProgress'>&Partial<Pick<ApplicationClient,'canReadResearchEvidence'>>;
 type Kind='tasks'|'todos'|'attempts';
 type Rows={tasks:ResearchTaskProjection;todos:ResearchTodoProjection;attempts:ResearchAttemptProjection};
 async function boundedPages<K extends Kind>(client:Reader,header:ResearchProgressHeader,selection:ProgressSelectionInput,kind:K,stillCurrent:()=>boolean):Promise<PageSet<Rows[K]>>{
@@ -162,7 +179,7 @@ async function boundedPages<K extends Kind>(client:Reader,header:ResearchProgres
   }while(cursor&&pages<8&&rows.length+32<=MAX_ROWS);
   return {rows,total};
 }
-type Active={client:Reader;header:ResearchProgressHeader;tasks:PageSet<ResearchTaskProjection>;attempts?:PageSet<ResearchAttemptProjection>;snapshot?:ResearchSnapshot};
+type Active={client:Reader;header:ResearchProgressHeader;tasks:PageSet<ResearchTaskProjection>;attempts?:PageSet<ResearchAttemptProjection>;snapshot?:ResearchSnapshot;boardSnapshot?:ResearchSnapshot};
 /** A single project lease, explicit owner selection only. Serial generations
  * discard stale responses; never auto-open/rebind after stale/expired errors. */
 export class ResearchProgressModel{
@@ -177,6 +194,25 @@ export class ResearchProgressModel{
     if(!active||!s||!scope||active.client.isClosed||s.projectId!==projectId||s.taskId!==taskId||s.progress?.selection!=='task'||s.revision!==revision||scope.projectId!==projectId||scope.projectGeneration.toString()!==generation||s.progress.lastAttemptId!==attemptId||!s.progress.attempts?.some(a=>a.id===attemptId))return;
     const attempt=active.attempts?.rows.find(a=>a.attemptId===attemptId);if(!attempt||attempt.taskId!==taskId||attempt.claimRevision<=0n)return;
     return {header:active.header,snapshot:s,claimRevision:attempt.claimRevision};
+  }
+  /** Exact currently visible participant scope; Coordinator identity is
+   * separately checked by its real main projection, never this method alone. */
+  reviewedHandoffScope(value:unknown){
+    const q=decodeHandoffQuery(value),active=this.current,s=active?.snapshot,scope=active?.header.scope;
+    if(!q||!active||!s||!scope||active.client.isClosed||s.projectId!==q.projectId||s.revision!==q.viewRevision||scope.projectId!==q.projectId||scope.projectGeneration.toString()!==q.generation)return undefined;
+    if(q.participant.kind==='task'?(s.progress?.selection!=='task'||s.taskId!==q.participant.id||!active.tasks.rows.some(t=>t.id===q.participant.id)):(s.progress?.selection!=='project'||s.taskId!==s.projectId))return;
+    return {header:active.header,snapshot:s,tasks:active.tasks.rows.map(row=>projectTask(scope,row))};
+  }
+  selectHandoffTask(q:HandoffQuery,targetId:string):Promise<ResearchSnapshot|undefined>{
+    const held=this.reviewedHandoffScope(q),active=this.current;
+    if(!held||!active||q.participant.id===targetId)throw Error('Handoff navigation changed');
+    const task=active.tasks.rows.find(t=>t.id===targetId);if(!task)throw Error('Handoff target unavailable');
+    return this.selectReviewedTask(active,task);
+  }
+  boardForHandoffCoordinator(q:HandoffQuery):ResearchSnapshot|undefined{
+    const held=this.reviewedHandoffScope(q),active=this.current;
+    if(!held||!active?.boardSnapshot)return;
+    ++this.generation;active.snapshot=active.boardSnapshot;active.attempts=undefined;return active.snapshot;
   }
   private async release(){
     const old=this.current;this.current=undefined;
@@ -197,7 +233,7 @@ export class ResearchProgressModel{
         active.tasks=header.totalTasks?await boundedPages(client,header,{case:'tasks',value:{}},'tasks',valid):{rows:[],total:0};
         const todos=header.totalTodos?await boundedPages(client,header,{case:'todos',value:{}},'todos',valid):{rows:[],total:0};
         if(!valid())throw Error('Research selection superseded');
-        active.snapshot=projectSnapshot(header,active.tasks,todos);
+        active.snapshot=projectSnapshot(header,active.tasks,todos,undefined,undefined,client.canReadResearchEvidence===true);active.boardSnapshot=active.snapshot;
         return active.snapshot;
       }catch(e){await this.release();if(!valid())return undefined;throw e;}
     });
@@ -208,6 +244,10 @@ export class ResearchProgressModel{
     if(!active||!s||s.progress?.selection!=='project'||s.projectId!==projectId||s.revision!==revision||!s.progress.canSelectTask)throw Error('Research selection is stale');
     const task=active.tasks.rows.find(t=>t.id===taskId);
     if(!task)throw Error('Task is not in the reviewed project page');
+    return this.selectReviewedTask(active,task);
+  }
+  private selectReviewedTask(active:Active,task:ResearchTaskProjection){
+    const taskId=task.id;
     const ticket=++this.generation,valid=()=>ticket===this.generation&&this.current===active&&!active.client.isClosed;
     return this.enqueue(async()=>{
       try{

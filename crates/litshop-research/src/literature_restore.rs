@@ -112,7 +112,7 @@ fn restore_impl(
             for version in versions{
                 check(guard)?;
                 let actual=LiteratureSnapshot::from_manifest(&stage.revision(version.revision)?)?;
-                ensure!(&actual==version,"Literature package history disagrees with the research reference");
+                ensure!(version.matches_retained(&actual),"Literature package history disagrees with the research reference");
             }
         }
         if let Some((result_ids,project_id))=project{
@@ -186,7 +186,7 @@ pub fn resolve_reference(
     };
     if library.verify_unit(local).is_ok() && library.load(local).is_ok_and(|m|!m.deleted) {
         if let Ok(manifest)=library.load_revision(local,snapshot.revision) {
-            if LiteratureSnapshot::from_manifest(&manifest).is_ok_and(|s|&s==snapshot){
+            if LiteratureSnapshot::from_manifest(&manifest).is_ok_and(|s|snapshot.matches_retained(&s)){
                 return Ok(ReferenceResolution::Restored{local_id:local.clone(),revision:snapshot.revision});
             }
         }

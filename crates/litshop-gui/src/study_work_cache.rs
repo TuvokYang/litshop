@@ -222,7 +222,7 @@ mod tests{
         let project=StudyProject::create(&tmp.path().join("projects"),&library,"Owner project","")?;
         std::fs::create_dir(project.root().join("schedule"))?;
         let mut store=StudyStore::create(&project.root().join("schedule"),"Study","")?;
-        let task=store.add_task(TaskSpec{title:"Measure".into(),prompt:"fixture".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(TaskSpec{prompt_config:None, title:"Measure".into(),prompt:"fixture".into(),dependencies:vec![],parent_id:None})?;
         let revision=store.snapshot()?.tasks[0].revision;
         let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),revision)]))?.pop().unwrap().run_id;
         store.mark_running(&task,&run)?;

@@ -1,5 +1,5 @@
 //! Shared transcript text/structured-body layout for chat and task history.
-//! The semantic origin controls the width policy, not position or tool grant.
+//! The semantic origin controls width and anchoring, not tool grants.
 use super::{
     CHAT_COLUMN_WIDTH,
     message_width::{self, MessageOrigin},
@@ -52,7 +52,8 @@ pub(super) fn text(window: &Window, origin: Origin, text: &str) -> Div {
         .flex()
         .flex_none()
         .items_start()
-        .justify_end()
+        .when(origin.anchors_right(),|row|row.justify_end())
+        .when(!origin.anchors_right(),|row|row.justify_start())
         .w_full()
         .min_w_0()
         .child(card)
@@ -61,7 +62,7 @@ pub(super) fn text(window: &Window, origin: Origin, text: &str) -> Div {
 /// root as well as its wrapping text blocks. A percentage-only nested flex
 /// wrapper collapsed to a single glyph at the actual 780px column.
 pub(super) fn api_content(report: super::semantic_tool::Report, actual_column: f32) -> Div {
-    let row = div().flex().flex_none().justify_end().w_full().min_w_0();
+    let row = div().flex().flex_none().justify_start().w_full().min_w_0();
     if !actual_column.is_finite() || actual_column <= 0. {
         // Initial measurement repaints the next frame; never use a guessed
         // wide width while a narrow column is still being laid out.

@@ -3,14 +3,43 @@
 //! A cross-project drop is a CAS of the association; previous scope and body
 //! remain in the ownership history. No file in the original archive is touched.
 use anyhow::{ensure, Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}, time::Duration};
 use uuid::Uuid;
 #[path="chat_message_storage.rs"]
 mod message_storage;
+#[path="quick_chat_archive.rs"]
+mod quick_chat_archive;
+pub use quick_chat_archive::{QuickChatArchiveWitness,QuickChatOutcome,QuickChatWriter};
+#[path="quick_chat_artifact.rs"]
+mod quick_chat_artifact;
+#[path="quick_catalog_identity.rs"]
+mod quick_catalog_identity;
+pub(crate) use quick_catalog_identity::QuickCatalogBinding;
+pub use quick_chat_artifact::{QuickArtifactHeader,QuickArtifactReview,QuickArtifactSeal,MAX_QUICK_ARTIFACT_BYTES,MAX_QUICK_ARTIFACTS,MAX_QUICK_ARTIFACT_TOTAL_BYTES};
+#[path="task_manual_chat_storage.rs"]
+mod manual_storage;
+// Inert owner journal foundation. No production caller until an independent
+// summary receipt, private staged actor and physical input admission witness
+// are wired to this existing catalog writer.
+#[path="independent_compaction_journal.rs"]
+#[allow(dead_code)]
+mod independent_compaction_journal;
+pub use manual_storage::{ManualTaskSource,ManualChatHeader,ManualEpochReceipt,ManualTurnReceipt};
+pub(crate) use manual_storage::{ManualCatalog,ManualActivityLease,ManualArchiveLease,hold_manual_activity,export_manual_history,restore_manual_history,MAX_PORTABLE_MANUAL_BYTES};
 
-const MAX_BODY: usize = 2 * 1024 * 1024;
+// Distinct admission, transport and compatibility budgets. The v3 SQL
+// constraints and full-record GPUI/portable v1 readers still require the
+// historical record cap. Raising that cap needs a schema migration and
+// bounded reopen/restore; it is deliberately not coupled to page size.
+pub const MAX_CHAT_TITLE_BYTES:usize=4096;
+pub const MAX_CHAT_DRAFT_BYTES:usize=512*1024;
+pub const MAX_CHAT_MESSAGE_BYTES:usize=2*1024*1024;
+pub const MAX_CHAT_RECORD_BYTES:usize=2*1024*1024;
+pub const MAX_CHAT_RECORD_MESSAGES:usize=8192;
+pub(crate) const MAX_CHAT_V1_JSON_BYTES:usize=MAX_CHAT_RECORD_BYTES*6+128*1024;
+const MAX_PROJECT_CHAT_EXPORT_BYTES:usize=128*1024*1024;
 const MAX_ROWS: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,9 +122,11 @@ fn valid_project(project: &ChatProject) -> Result<()> {
     Ok(())
 }
 fn valid_body(body: &ChatBody) -> Result<()> {
-    ensure!(body.title.len() <= 4096 && body.draft.len() <= 512 * 1024 && body.messages.len() <= 8192
+    ensure!(body.title.len() <= MAX_CHAT_TITLE_BYTES && body.draft.len() <= MAX_CHAT_DRAFT_BYTES
+        && body.messages.len() <= MAX_CHAT_RECORD_MESSAGES
+        && body.messages.iter().all(|(_,msg)|msg.len()<=MAX_CHAT_MESSAGE_BYTES)
         && body.messages.iter().try_fold(body.title.len() + body.draft.len(),
-            |sum, (_, msg)| sum.checked_add(msg.len())).is_some_and(|n| n <= MAX_BODY),
+            |sum, (_, msg)| sum.checked_add(msg.len())).is_some_and(|n| n <= MAX_CHAT_RECORD_BYTES),
         "Conversation exceeds the local record limit");
     Ok(())
 }
@@ -120,7 +151,7 @@ pub(crate) fn regular(path:&Path) -> Result<()> {
     Ok(())
 }
 pub struct ChatPresence { file: fs::File, id: String, db: PathBuf }
-pub struct ChatCatalog { db: Connection, path: PathBuf, writable:bool }
+pub struct ChatCatalog { db: Connection, path: PathBuf, writable:bool,quick_binding:Option<QuickCatalogBinding> }
 impl ChatPresence {
     pub fn id(&self)->&str{&self.id}
     /// Revalidate the live owner-only lock and persisted scope without opening
@@ -141,6 +172,16 @@ impl ChatPresence {
 }
 
 impl ChatCatalog {
+    /// Internal native lease/archival boundary, never a model locator.
+    pub(crate) fn physical_catalog_path(&self)->&Path{&self.path}
+    pub(crate) fn quick_catalog_binding(&self)->Result<QuickCatalogBinding>{
+        let binding=self.quick_binding.as_ref().context("Quick archive physical catalog unavailable")?;
+        ensure!(binding.path()==self.path,"Quick archive catalog path changed");binding.verify()?;Ok(binding.clone())
+    }
+    pub(super) fn verify_quick_binding(&self,expected:&QuickCatalogBinding)->Result<()>{
+        let actual=self.quick_catalog_binding()?;
+        ensure!(actual.same(expected),"Quick archive catalog physical identity changed");expected.verify()
+    }
     pub fn device() -> Result<Self> {
         let registry=litshop_plugins::agent_profiles::default_registry_path()?;
         let root=registry.parent().context("Missing device config directory")?;
@@ -154,6 +195,11 @@ impl ChatCatalog {
     }
     pub fn hold(&self,id:&str) -> Result<ChatPresence> {
         ensure!(self.writable,"Read-only chat catalog");
+        self.hold_presence_file(id)
+    }
+    // Archive freeze only: lock the old per-chat writer lane while keeping
+    // the SQLite reader genuinely read-only. This never enables save APIs.
+    fn hold_presence_file(&self,id:&str)->Result<ChatPresence>{
         uuid(id)?;
         let path=self.path.with_extension(format!("chat-{id}.lock"));
         regular(&path)?;
@@ -184,6 +230,7 @@ impl ChatCatalog {
             Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>regular(path)?,
             Err(e)=>return Err(e.into()),
         }
+        let quick_binding=QuickCatalogBinding::capture(path).ok();
         let mut db=Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         db.busy_timeout(Duration::from_millis(350))?;
         db.pragma_update(None,"synchronous","FULL")?;
@@ -206,8 +253,14 @@ impl ChatCatalog {
             }
         }
         if schema<3{message_storage::migrate(&tx)?;}
+        // Additive owner-only quick origin ledger. Keep normalized v3
+        // transcript/association encoding and legacy read-only readers intact.
+        quick_chat_archive::ensure_schema(&tx)?;
+        quick_chat_artifact::ensure_schema(&tx)?;
         tx.commit()?;
-        Ok(Self { db, path:fs::canonicalize(path)?, writable:true })
+        let path=fs::canonicalize(path)?;
+        let quick_binding=quick_binding.filter(|b|b.path()==path&&b.verify().is_ok());
+        Ok(Self { db, path, writable:true,quick_binding })
     }
     /// Read-only owner inspection: no schema migration, directory creation
     /// or lock publication. A legacy v1 catalog has no standalone chats.
@@ -217,31 +270,36 @@ impl ChatCatalog {
         for ext in ["-journal","-wal","-shm"]{
             let mut side=path.as_os_str().to_os_string();side.push(ext);regular(Path::new(&side))?;
         }
+        let quick_binding=QuickCatalogBinding::capture(path).ok();
         let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         db.busy_timeout(Duration::from_millis(350))?;
         db.pragma_update(None,"trusted_schema","OFF")?;
         let schema:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
         let app:i64=db.pragma_query_value(None,"application_id",|r|r.get(0))?;
         ensure!(matches!(schema,1|2|3)&&app==1280525123,"Unsupported chat catalog");
-        Ok(Self{db,path:fs::canonicalize(path)?,writable:false})
+        let path=fs::canonicalize(path)?;
+        let quick_binding=quick_binding.filter(|b|b.path()==path&&b.verify().is_ok());
+        Ok(Self{db,path,writable:false,quick_binding})
     }
     fn read_legacy(db:&Connection,id:&str)->Result<Option<ChatRecord>> {
         uuid(id)?;
-        let raw:Option<(u64,Option<String>,Vec<u8>)>=db.query_row("SELECT revision,owner,record FROM chat WHERE id=?",[id],
-            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        raw.map(|(revision,owner,bytes)| {
-            ensure!(bytes.len()<=MAX_BODY*6+128*1024,"Oversize chat record");
-            let record:ChatRecord=serde_json::from_slice(&bytes)?;
-            ensure!(record.id==id && record.revision==revision && record.project.as_ref().map(|p|p.id.as_str())==owner.as_deref(),
-                "Chat catalog projection mismatch");
-            valid_body(&record.body)?;
-            if let Some(p)=&record.project {valid_project(p)?;}
-            else if record.is_independent(){
-                let bound:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM independent_workspace WHERE id=?)",[id],|r|r.get(0))?;
-                ensure!(bound,"Independent conversation has no persisted workspace");
-            }
-            Ok(record)
-        }).transpose()
+        let mut q=db.prepare("SELECT revision,owner,record FROM chat WHERE id=?")?;
+        let mut rows=q.query([id])?;
+        let Some(raw)=rows.next()? else{return Ok(None)};
+        let revision:u64=raw.get(0)?;let owner:Option<String>=raw.get(1)?;
+        // Check borrowed SQL bytes before allocating a legacy record.
+        let bytes=raw.get_ref(2)?.as_blob()?;
+        ensure!(bytes.len()<=MAX_CHAT_V1_JSON_BYTES,"Oversize chat record");
+        let record:ChatRecord=serde_json::from_slice(bytes)?;
+        ensure!(record.id==id && record.revision==revision && record.project.as_ref().map(|p|p.id.as_str())==owner.as_deref(),
+            "Chat catalog projection mismatch");
+        valid_body(&record.body)?;
+        if let Some(p)=&record.project {valid_project(p)?;}
+        else if record.is_independent(){
+            let bound:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM independent_workspace WHERE id=?)",[id],|r|r.get(0))?;
+            ensure!(bound,"Independent conversation has no persisted workspace");
+        }
+        Ok(Some(record))
     }
     fn read(db:&Connection,id:&str)->Result<Option<ChatRecord>>{
         if db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==3{
@@ -281,6 +339,40 @@ impl ChatCatalog {
                 .map(|row|message_storage::legacy_page(row,cursor,limit)).transpose()?
         };
         tx.commit()?;Ok(result)
+    }
+    /// Host-side bounded sequential visitor at one read-transaction revision.
+    /// Unlike independent random-access display pages, verifies the full
+    /// ordered hash chain, including total bytes/count and absence of extra
+    /// rows. Text is borrowed only for the callback. The callback must stage
+    /// results: only a successful Some(header) proves the *entire* stream.
+    /// Missing/stale revision returns None without invoking it. Legacy
+    /// read-only v1/v2 catalogs retain their bounded record fallback.
+    pub fn visit_messages(&self,id:&str,expected_revision:u64,guard:&dyn Fn()->bool,
+        visitor:&mut dyn FnMut(usize,bool,&str)->Result<()>)->Result<Option<ChatHeader>>{
+        ensure!(expected_revision>0&&guard(),"Chat history read cancelled or invalid revision");
+        let tx=self.db.unchecked_transaction()?;
+        let result=if tx.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==3{
+            match message_storage::header(&tx,id)?.filter(|h|h.record.revision==expected_revision){
+                Some(h)=>{
+                    let result=message_storage::visit(&tx,&h,true,&mut |seq,human,text|{
+                        ensure!(guard(),"Chat history read cancelled");visitor(seq,human,text)
+                    })?;
+                    Some(result)
+                }
+                None=>None,
+            }
+        }else{
+            match Self::read_legacy(&tx,id)?.filter(|r|r.revision==expected_revision){
+                Some(row)=>{
+                    for (seq,(human,text)) in row.body.messages.iter().enumerate(){
+                        ensure!(guard(),"Chat history read cancelled");visitor(seq,*human,text)?;
+                    }
+                    Some(ChatHeader::from_record(&row))
+                }
+                None=>None,
+            }
+        };
+        ensure!(guard(),"Chat history read cancelled");tx.commit()?;Ok(result)
     }
     fn create(&mut self,id:&str,p:Option<&ChatProject>,readonly:bool,b:&ChatBody)->Result<ChatRecord> {
         let result=ChatRecord{id:id.to_string(),revision:1,project:p.cloned(),readonly,body:b.clone()};
@@ -334,7 +426,8 @@ impl ChatCatalog {
         let id=&p.id;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior=Self::read(&tx,id)?.context("Conversation no longer exists")?;
-        ensure!(prior.project.is_none()&&prior.readonly&&prior.revision==expected_revision,"Legacy conversation changed");
+        ensure!(prior.project.is_none()&&prior.readonly&&prior.revision==expected_revision
+            &&!quick_chat_archive::has_origin(&tx,id)?,"Legacy conversation changed or has a retained quick-assistant origin");
         let (workspace,identity)=crate::study_project::create_independent_chat_workspace(base,id,library)?;
         let root=workspace.to_str().context("Invalid independent workspace path")?;
         let mut next=prior.clone();
@@ -414,7 +507,8 @@ impl ChatCatalog {
         valid_project(target)?;valid_body(body)?;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior=Self::read(&tx,id)?.context("Chat no longer exists")?;
-        ensure!(prior.revision==expected_revision && prior.project.as_ref()==expected_project,"Chat ownership changed; reload");
+        ensure!(prior.revision==expected_revision && prior.project.as_ref()==expected_project
+            &&!quick_chat_archive::has_origin(&tx,id)?,"Chat ownership changed or is a retained quick-assistant conversation; reload");
         ensure!(!prior.project.as_ref().is_some_and(|p|p.id==target.id || p.root==target.root),"Same or conflicting project identity");
         ensure!(if prior.readonly { body==&prior.body } else { body.messages.starts_with(&prior.body.messages) },
             "A prior transcript cannot be replaced during association");
@@ -540,10 +634,15 @@ pub(crate) fn validate_archived_chat(row:&ChatRecord)->Result<()>{
     ensure!(row.project.is_none()&&row.readonly&&row.body.workspace_policy.is_none(),"Invalid archived chat");encode(row)?;Ok(())
 }
 impl ChatCatalog {
-    /// Read-only exact project export; ownership paths never leave this function.
-    pub(crate) fn export_project_records(path:&Path, project:&ChatProject)->Result<Vec<ChatRecord>> {
+    /// Read-only exact project export. One bounded portable v1 record at
+    /// a time; neither prior records nor source ownership paths are retained.
+    /// Consumer must stage all writes until this returns success; a later
+    /// row can still fail integrity/scope or the total encoded-byte budget.
+    pub(crate) fn visit_project_archive_records(path:&Path,project:&ChatProject,
+        guard:&dyn Fn()->bool,visitor:&mut dyn FnMut(&str,&[u8])->Result<()>)->Result<()> {
         valid_project(project)?;
-        if !path.try_exists()? {return Ok(vec![])}
+        ensure!(guard(),"History export cancelled");
+        if !path.try_exists()? {return Ok(())}
         regular(path)?;
         for ext in ["-journal","-wal","-shm"]{let mut side=path.as_os_str().to_os_string();side.push(ext);regular(Path::new(&side))?;}
         let mut db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
@@ -551,17 +650,29 @@ impl ChatCatalog {
         ensure!(db.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0))?==1280525123
             &&matches!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?,1|2|3),"Invalid local chat catalog");
         let tx=db.transaction()?;
-        let ids={let mut q=tx.prepare("SELECT id FROM chat WHERE owner=? LIMIT 1025")?;
+        let ids={let mut q=tx.prepare("SELECT id FROM chat WHERE owner=? ORDER BY id LIMIT 1025")?;
             let rows=q.query_map([&project.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
         ensure!(ids.len()<=1024,"Research chat export exceeds limit");
-        let mut records=Vec::new();let mut bytes=0usize;
+        let mut bytes=0usize;
         for id in ids{
+            ensure!(guard(),"History export cancelled");
             let mut row=Self::read(&tx,&id)?.context("Chat export changed")?;
             ensure!(row.project.as_ref().is_some_and(|p|p.id==project.id&&p.root==project.root),"Chat ownership changed");
             row.project=None;row.readonly=true;row.body.workspace_policy=None;
-            bytes+=encode(&row)?.len();ensure!(bytes<=128*1024*1024,"Research chat export exceeds byte limit");
-            records.push(row);
-        }Ok(records)
+            let body=encode(&row)?;
+            bytes=bytes.checked_add(body.len()).context("Research chat export byte overflow")?;
+            ensure!(body.len()<=MAX_CHAT_V1_JSON_BYTES&&bytes<=MAX_PROJECT_CHAT_EXPORT_BYTES,"Research chat export exceeds byte limit");
+            visitor(&row.id,&body)?;
+        }
+        ensure!(guard(),"History export cancelled");tx.commit()?;Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn export_project_records(path:&Path,project:&ChatProject)->Result<Vec<ChatRecord>>{
+        let mut records=vec![];
+        Self::visit_project_archive_records(path,project,&||true,&mut |_,body|{
+            records.push(serde_json::from_slice(body)?);Ok(())
+        })?;
+        Ok(records)
     }
     /// Preserve stable imported IDs and text, but no prior execution grants. All
     /// new rows commit together; already identical rows make retries harmless.
@@ -680,6 +791,36 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn stream_exact_revision_cancellation_and_complete_chain()->Result<()>{
+        use std::cell::Cell;
+        let d=tempfile::tempdir()?;let path=d.path().join("chat.db");
+        let p=project(&d.path().join("research"));let id=ChatCatalog::new_id();
+        let body=ChatBody{title:"Long stream".into(),draft:"private draft".into(),messages:
+            (0..15).map(|i|(i%2==0,format!("{i}:{}","准确🧪".repeat(11000)))).chain(std::iter::once((true,String::new()))).collect(),..Default::default()};
+        let mut db=ChatCatalog::open(&path)?;
+        let row=db.insert(&id,&p,&body)?;
+        let mut seen=0;
+        assert_eq!(db.visit_messages(&id,row.revision,&||true,&mut |seq,human,text|{
+            assert_eq!(seq,seen);assert_eq!((human,text),(body.messages[seq].0,body.messages[seq].1.as_str()));
+            seen+=1;Ok(())
+        })?.unwrap(),ChatHeader::from_record(&row));
+        assert_eq!(seen,body.messages.len());
+        assert!(db.visit_messages(&id,row.revision+1,&||true,&mut |_,_,_|panic!("stale callback"))?.is_none());
+        let called=Cell::new(0);
+        assert!(db.visit_messages(&id,row.revision,&||called.get()<1,&mut |_,_,_|{
+            called.set(called.get()+1);Ok(())
+        }).is_err());
+        assert_eq!(called.get(),1);
+        // A final corrupt row invalidates the complete stream, even though
+        // the caller received an earlier staged prefix.
+        db.db.execute("UPDATE chat_message SET text='corrupt' WHERE chat_id=? AND seq=15",[&id])?;
+        let mut prefix=0;
+        assert!(db.visit_messages(&id,row.revision,&||true,&mut |_,_,_|{prefix+=1;Ok(())}).is_err());
+        assert_eq!(prefix,15);
+        assert!(db.get(&id).is_err());
+        Ok(())
+    }
+    #[test]
     fn normalized_migration_v2_retains_standalone_and_legacy_association_bytes()->Result<()>{
         let d=tempfile::tempdir()?;let path=d.path().join("old.db");
         let library=d.path().join("library");fs::create_dir(&library)?;
@@ -700,7 +841,11 @@ mod tests {
             db.execute("INSERT INTO association(id,revision,next) VALUES(?1,5,?2)",params![id,&original])?;
             db.execute("INSERT INTO independent_workspace VALUES(?1,?2,?3)",params![id,workspace.to_str().unwrap(),identity])?;
         }
-        {let read=ChatCatalog::open_readonly(&path)?;assert_eq!(read.get(&id)?.unwrap(),row);}
+        {let read=ChatCatalog::open_readonly(&path)?;assert_eq!(read.get(&id)?.unwrap(),row);
+            let mut actual=vec![];
+            assert_eq!(read.visit_messages(&id,row.revision,&||true,&mut |_,human,text|{actual.push((human,text.to_owned()));Ok(())})?.unwrap(),ChatHeader::from_record(&row));
+            assert_eq!(actual,row.body.messages);
+        }
         let mut db=ChatCatalog::open(&path)?;
         assert_eq!(db.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?,3);
         assert_eq!(db.get(&id)?.unwrap(),row);

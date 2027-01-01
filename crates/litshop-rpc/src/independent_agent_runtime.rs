@@ -151,7 +151,7 @@ impl Runtime{
             if status.completed_turn==Some(turn){
                 let saved=self.sessions.last_turn(&actor.chat).filter(|t|t.turn==turn).context("Actual ACP terminal result missing")?;
                 actor.pending=None;actor.partial.clear();
-                actor.outcome=match saved.result.stop_reason.as_str(){"end_turn"=>Outcome::Completed,"cancelled"=>Outcome::Cancelled,_=>Outcome::Failed};
+                actor.outcome=match saved.result.stop_reason.as_str(){"end_turn"=>Outcome::Completed,"cancelled"=>Outcome::Cancelled,"cancelled_before_dispatch"=>Outcome::CancelledBeforeDispatch,_=>Outcome::Failed};
                 // Only actual bounded guarded response, no invented failure
                 // or completion text. Never append an orphan assistant if the
                 // admitted user-message append failed.

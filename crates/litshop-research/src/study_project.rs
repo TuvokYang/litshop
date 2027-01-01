@@ -44,6 +44,8 @@ pub struct LiteratureSnapshot {
     pub date: Option<String>,
     pub publication: Option<String>,
     pub item_type: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub result_seal_sha256: Option<String>,
 }
 
 impl LiteratureSnapshot {
@@ -62,9 +64,20 @@ impl LiteratureSnapshot {
             date: m.date.clone(),
             publication: m.publication.clone(),
             item_type: m.item_type.clone(),
+            result_seal_sha256: if m.item_type.as_deref()==Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE){
+                crate::research_result::ResearchResultManifest::from_unit(manifest)?;
+                Some(m.extra.get(litshop_core::RESEARCH_RESULT_DIGEST_KEY).context("result seal missing")?.clone())
+            }else{None},
         };
         snapshot.validate()?;
         Ok(snapshot)
+    }
+
+    /// Older reference history did not retain a result seal. This comparison
+    /// accepts that missing legacy field only; a recorded seal must match.
+    pub fn matches_retained(&self,actual:&Self)->bool{
+        if self.result_seal_sha256.is_some(){return self==actual;}
+        let mut legacy=actual.clone();legacy.result_seal_sha256=None;self==&legacy
     }
 
     /// Strict bounded DTO validation. DOI/URL are data for later reviewed
@@ -72,6 +85,9 @@ impl LiteratureSnapshot {
     pub fn validate(&self) -> Result<()> {
         check_uuid(&self.unit_id)?;
         ensure!(self.revision > 0, "invalid literature revision");
+        if let Some(seal)=&self.result_seal_sha256 {
+            ensure!(self.item_type.as_deref()==Some(litshop_core::RESEARCH_RESULT_ITEM_TYPE)&&seal.len()==64&&seal.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),"invalid retained result seal");
+        }
         text(&self.title, 8192, false, false)?;
         if let Some(doi) = &self.doi {
             text(doi, 2048, false, false)?;
@@ -180,20 +196,46 @@ impl StudyReference {
 /// identifier. It does not grant tools, authorize execution, or store secrets.
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum StudyAgentRole { Coordinator, Executor, Verifier, Writer, Reviewer, Custom }
+pub enum StudyAgentRole { Coordinator, Executor, Verifier, Writer, Reviewer, Custom, Researcher }
 impl StudyAgentRole {
-    pub const ALL:[Self;6]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer,Self::Custom];
-    pub const SELECTABLE:[Self;5]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer];
+    pub const ALL:[Self;7]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer,Self::Custom,Self::Researcher];
+    pub const SELECTABLE:[Self;6]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer,Self::Researcher];
     pub fn profile_role(self)->Option<litshop_plugins::agent_profiles::AgentRoleKind>{
         use litshop_plugins::agent_profiles::AgentRoleKind as Kind;
         Some(match self{
             Self::Coordinator=>Kind::Coordinator,Self::Executor=>Kind::Executor,
-            Self::Verifier=>Kind::Verifier,Self::Writer=>Kind::Writer,Self::Reviewer=>Kind::Reviewer,
+            Self::Verifier=>Kind::Verifier,Self::Writer=>Kind::Writer,Self::Reviewer=>Kind::Reviewer,Self::Researcher=>Kind::Researcher,
             Self::Custom=>return None,
         })
     }
     pub fn allows_profile(self,profile:&litshop_plugins::agent_profiles::AgentProfile)->bool{
         self.profile_role().is_some_and(|kind|profile.allows_role(kind))
+    }
+    /// Child routing only; every actual launch still requires its own reviewed
+    /// profile and exact task binding. Coordinator remains the sole top-level
+    /// actor; legacy Custom roles are not schedulable candidates.
+    pub fn is_delegatable(self)->bool{
+        self.profile_role().is_some()&&self!=Self::Coordinator
+    }
+    /// Additional restrictive role ceiling, not an authorization. The
+    /// Researcher can plan from independently approved literature and files,
+    /// but cannot directly perform a program/tool-plugin run or pass that
+    /// responsibility to an opaque command or executable subagent.
+    pub fn allows_scheduled_tool(self,name:&str)->bool{
+        use litshop_plugins::agent_profiles::{self as profile,PermissionClass as P};
+        if self!=Self::Researcher{return true;}
+        if name==litshop_plugins::todo_wire::DELEGATE||name==litshop_plugins::execution_secret_wire::TOOL||litshop_plugins::ptc_wire::is_name(name){return false;}
+        if litshop_plugins::lifecycle_wire::is_tool(name){return true;}
+        match profile::permission_class(name){
+            Some(P::ScopedRead|P::Edit|P::Delete)=>true,
+            Some(P::External)=>profile::ACQUISITION_TOOLS.contains(&name)
+                ||profile::PUBLIC_NETWORK_TOOLS.contains(&name)
+                ||profile::BROWSER_TOOLS.contains(&name)
+                ||name=="read_reviewed_mcp_resource",
+            // Unknown, future program-run, PTC, generic executable MCP
+            // calls and independent subagent launches fail closed.
+            Some(P::Execute)|None=>false,
+        }
     }
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
@@ -244,6 +286,7 @@ impl RoleCandidatePool {
                 StudyAgentRole::Verifier=>"Independently verify evidence and results",
                 StudyAgentRole::Reviewer=>"Review assumptions, evidence and limitations",
                 StudyAgentRole::Writer=>"Prepare evidence-based writing and reports",
+                StudyAgentRole::Researcher=>"Organize literature, formulate hypotheses and design experiments for execution by appropriate agents",
                 _=>"Research assistance",
             },"preferred":c.preferred
         })).collect()
@@ -253,7 +296,7 @@ pub fn delegation_candidates(snapshot:&StudySnapshot,registry:&litshop_plugins::
     candidates_from_bindings(snapshot.agent_bindings.iter(),registry)
 }
 fn candidates_from_bindings<'a>(bindings:impl Iterator<Item=&'a StudyAgentBinding>,registry:&litshop_plugins::agent_profiles::AgentRegistry)->Vec<RoleCandidate>{
-    let mut members=bindings.filter(|b|!b.retired && matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier|StudyAgentRole::Writer))
+    let mut members=bindings.filter(|b|!b.retired && b.role.is_delegatable())
         .filter_map(|b|registry.profiles.iter().find(|p|p.id==b.profile_id && b.role.allows_profile(p))
             .map(|p|RoleCandidate{binding_id:b.id.clone(),binding_revision:b.revision,profile_id:p.id.clone(),profile_revision:p.revision,
                 role:b.role,name:b.name.clone(),purpose:b.purpose.clone(),preferred:b.preferred})).collect::<Vec<_>>();
@@ -575,6 +618,13 @@ fn directory_chain(path: &Path, allow_missing: bool) -> Result<Vec<Identity>> {
     }
     ensure!(!ids.is_empty(), "study path has no existing root");
     Ok(ids)
+}
+
+/// The same local no-link directory identity chain used by study storage.
+/// Device-local owner settings may hold this immutable witness without
+/// exposing internal project identity types or requiring a workspace lease.
+pub(crate) fn existing_directory_identity_chain(path:&Path)->Result<Vec<(u64,u64)>>{
+    Ok(directory_chain(path,false)?.into_iter().map(|i|(i.0,i.1)).collect())
 }
 
 #[cfg(unix)]
@@ -1030,6 +1080,31 @@ impl StudyProject {
         Ok(())
     }
 
+    /// Cooperating project-local manual actor/archive lease, independent of
+    /// the scheduler lock. Always pin the actual regular lock file identity.
+    pub(crate) fn lock_manual_activity(&self,exclusive:bool)->Result<File>{
+        self.revalidate()?;
+        let path=self.root.join("task-manual-activity.lock");
+        match fs::symlink_metadata(&path){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                // Both contenders can attempt atomic creation; only the
+                // checked final file is eligible for the advisory lock.
+                if let Err(e)=new_lock(&path){
+                    ensure!(fs::symlink_metadata(&path).is_ok(),"Manual activity lock unavailable: {e}");
+                }
+            },
+            Err(e)=>return Err(e.into()),Ok(_)=>{}
+        }
+        let (file,id)=open_checked_file(&path,true)?;
+        if exclusive{file.try_lock().context("Manual Task actor active; close it before archiving")?;}
+        else{file.try_lock_shared().context("Research archive is freezing manual sessions")?;}
+        ensure!(path_identity(&path,false)?==id,"Manual activity lock changed");
+        self.revalidate()?;Ok(file)
+    }
+    pub(crate) fn manual_activity_current(&self,file:&File)->bool{
+        self.revalidate().is_ok()&&file_identity(file,false).is_ok_and(|id|path_identity(&self.root.join("task-manual-activity.lock"),false).is_ok_and(|current|current==id))
+    }
+
     fn lock(&self) -> Result<File> {
         self.lock_mode(false)
     }
@@ -1218,6 +1293,14 @@ impl StudyProject {
         Ok(result)
     }
 
+    /// Native owner startup is selected by canonical project path AND the
+    /// exact visible project incarnation. Opening a StudyStore may recover
+    /// abandoned attempts; hold the same generation fence across that commit.
+    /// The caller already owns the explicit local native startup review.
+    pub fn open_reviewed_native_schedule(&self,expected:&StudySnapshot)->Result<crate::study_scheduler::StudyStore>{
+        self.try_with_reviewed_snapshot(expected,||crate::study_scheduler::StudyStore::open(&self.root.join("schedule")))
+    }
+
     fn mutate(
         &self,
         expected_generation: u64,
@@ -1317,7 +1400,7 @@ impl StudyProject {
         literature: LiteratureSnapshot,
     ) -> Result<StudySnapshot> {
         literature.validate()?;
-        self.mutate(expected_generation, |state, generation| {
+        let state=self.mutate(expected_generation, |state, generation| {
             ensure!(
                 state.references.len() < MAX_PROJECT_REFERENCES,
                 "reference limit reached"
@@ -1332,7 +1415,7 @@ impl StudyProject {
                 }],
             });
             Ok(())
-        })
+        })?;crate::resident_associations::note_committed_association(self);Ok(state)
     }
 
     fn version(
@@ -1347,7 +1430,7 @@ impl StudyProject {
         if let Some(lit) = &replacement {
             lit.validate()?;
         }
-        self.mutate(expected_generation, |state, generation| {
+        let state=self.mutate(expected_generation, |state, generation| {
             let reference = state
                 .references
                 .iter_mut()
@@ -1364,7 +1447,7 @@ impl StudyProject {
             check_transition(Some(previous), &version)?;
             reference.history.push(version);
             Ok(())
-        })
+        })?;crate::resident_associations::note_committed_association(self);Ok(state)
     }
 
     /// Missing is an explicit observation from a caller, not inferred from a
@@ -1471,7 +1554,7 @@ impl StudyProject{
         let(current,previous)=self.load_locked()?;
         ensure!(current==edit.before,"Reviewed project changed before reference commit");
         self.publish_guarded(&edit.after,Some(previous),guard)?;
-        Ok(edit.after)
+        drop(_lock);crate::resident_associations::note_committed_association(self);Ok(edit.after)
     }
 }
 
@@ -1705,7 +1788,7 @@ mod tests {
         let two=AgentProfile::new("Second".into(),lib.join("peer"))?;
         registry.insert(one.clone())?;registry.insert(two.clone())?;registry.save(&path)?;
         let root=project.root().join("schedule");fs::create_dir(&root)?;let mut store=StudyStore::create(&root,"Roles","Test")?;
-        let spec=|n:&str|TaskSpec{title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
+        let spec=|n:&str|TaskSpec{prompt_config:None, title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
         let legacy=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("Legacy"))?;
         let changes=StudyAgentRole::SELECTABLE.map(|r|(r,Some(one.clone())));
         let r=project.save_role_routing(&snapshot,0,&changes,&path)?;
@@ -1749,8 +1832,8 @@ mod tests {
         let snapshot=project.declare_agent(1,StudyAgentRole::Verifier,"Legacy verifier",&profile.id,&profile.name)?;
         let legacy=snapshot.agent_bindings[0].clone();
         assert!(legacy.role.allows_profile(&profile));
-        assert_eq!(StudyAgentRole::SELECTABLE,[StudyAgentRole::Coordinator,StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Writer,StudyAgentRole::Reviewer]);
-        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:true};
+        assert_eq!(StudyAgentRole::SELECTABLE,[StudyAgentRole::Coordinator,StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Writer,StudyAgentRole::Reviewer,StudyAgentRole::Researcher]);
+        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:true,translator:false,assistant:false,researcher:false};
         assert!(!StudyAgentRole::Verifier.allows_profile(&profile)&&StudyAgentRole::Reviewer.allows_profile(&profile));
         assert!(!StudyAgentRole::Writer.allows_profile(&profile));
         profile.roles.verifier=true;profile.roles.reviewer=false;
@@ -1763,6 +1846,22 @@ mod tests {
         assert!(!legacy.role.allows_profile(&profile));
         assert_eq!(project.snapshot()?,snapshot,"eligibility must never rewrite role history");
         Ok(())
+    }
+    #[test]
+    fn researcher_tool_ceiling_preserves_literature_and_plan_authority_but_not_execution(){
+        use StudyAgentRole::*;
+        assert!(Researcher.is_delegatable()&&!Coordinator.is_delegatable()&&!Custom.is_delegatable());
+        for name in ["search_library","get_study_reference","write_workspace_file","add_note","search_public_literature",
+            "read_reviewed_mcp_resource","complete","phase_report","task_descriptor"]{
+            assert!(Researcher.allows_scheduled_tool(name),"{name}");
+        }
+        for name in ["run_program","background_exec","exec_workspace","ptc_fixture","call_reviewed_mcp_tool",
+            "run_subagent","delegate_study_task","request_execution_secret"]{
+            assert!(!Researcher.allows_scheduled_tool(name),"{name}");
+        }
+        // Other roles' actual tool decisions still depend on the separate
+        // reviewed profile, lease and program-execution support.
+        assert!(Executor.allows_scheduled_tool("run_program"));
     }
     #[test]
     fn independent_verifier_writer_reviewer_pools_keep_uuid_revision_and_exact_eligibility()->Result<()>{
@@ -1850,6 +1949,7 @@ mod tests {
             date: Some("2026-12-29".into()),
             publication: Some("Example".into()),
             item_type: Some("journalArticle".into()),
+            result_seal_sha256: None,
         }
     }
 
