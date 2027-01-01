@@ -8179,6 +8179,22 @@
     "compact": "待验",
     "full": "需要重新验证"
   },
+  "agent.settings.acp-context-choice": {
+    "compact": "ACP 上下文档位",
+    "full": "ACP 提供方实际上下文选择"
+  },
+  "agent.settings.acp-output-choice": {
+    "compact": "ACP 输出档位",
+    "full": "ACP 提供方实际最大输出选择"
+  },
+  "agent.settings.acp-choice-unavailable": {
+    "compact": "未提供可编辑档位",
+    "full": "当前 ACP 提供方未报告受支持的可编辑档位。"
+  },
+  "agent.settings.acp-capacity-note": {
+    "compact": "档位不等于容量",
+    "full": "仅可选择 ACP 当前实际报告的档位。档位不等于模型报告容量、目录参考或 Litshop 主机预算。"
+  },
   "agent.settings.options-none": {
     "compact": "无项",
     "full": "Agent 未返回可编辑会话选项"
