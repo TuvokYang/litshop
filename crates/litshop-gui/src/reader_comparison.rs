@@ -8,7 +8,7 @@ use anyhow::{ensure,Context,Result};
 use futures::channel::oneshot;
 use gpui::ScrollHandle;
 use litshop_core::{Library,UnitManifest};
-use std::path::PathBuf;
+use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum PaneId{Left,Right}
@@ -81,17 +81,26 @@ impl SourceStamp{
 
 /// Immutable reviewed source + exact original location. Cloning a ticket
 /// for the background job doesn't create another pane or consume authority.
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub(super) struct OpenTicket{token:PaneToken,stamp:SourceStamp,location:Location}
+#[derive(Clone,Debug)]
+pub(super) struct OpenTicket{token:PaneToken,stamp:SourceStamp,location:Location,cancel:Arc<AtomicBool>}
+impl PartialEq for OpenTicket{
+    fn eq(&self,other:&Self)->bool{
+        self.token==other.token&&self.stamp==other.stamp&&self.location==other.location&&Arc::ptr_eq(&self.cancel,&other.cancel)
+    }
+}
+impl Eq for OpenTicket{}
 impl OpenTicket{
     pub(super) fn token(&self)->PaneToken{self.token}
+    fn cancel(&self){self.cancel.store(true,Ordering::Release);}
+    fn cancelled(&self)->bool{self.cancel.load(Ordering::Acquire)}
     pub(super) fn load(self,lib:&Library,current:&dyn Fn()->bool)->Result<LoadedDocument>{
+        let current=||!self.cancelled()&&current();
         ensure!(current(),"Comparison open cancelled");
         self.stamp.recheck(lib,&self.location)?;
         let content=match &self.location.cursor{
             Cursor::Pdf{..}=>LoadedContent::Pdf(self.stamp.verified_pdf(lib,&self.location)?),
             Cursor::Publication{..}=>{
-                let p=Publication::open_comparison(lib,&self.location,&self.stamp.original_sha256,current)?;
+                let p=Publication::open_comparison(lib,&self.location,&self.stamp.original_sha256,&current)?;
                 ensure!(p.unit_id==self.stamp.unit&&p.attachment_id==self.stamp.attachment&&p.version==self.stamp.version
                     &&p.sha256==self.stamp.original_sha256,"Comparison publication returned a different source");
                 LoadedContent::Publication(p)
@@ -115,7 +124,7 @@ pub(super) enum Document{
     Pdf(reader::Reader),
     Publication{publication:Publication,render_scroll:ScrollHandle,source_scroll:ScrollHandle},
 }
-pub(super) struct PaneView{ticket:OpenTicket,document:Document,worker:Option<reader::Worker>}
+pub(super) struct PaneView{ticket:OpenTicket,document:Document,verified_path:PathBuf,worker:Option<reader::Worker>}
 impl PaneView{
     fn install(loaded:LoadedDocument)->Self{
         let LoadedDocument{ticket,content}=loaded;
@@ -131,7 +140,21 @@ impl PaneView{
                 publication,render_scroll:ScrollHandle::new(),source_scroll:ScrollHandle::new(),
             },
         };
-        Self{ticket,document,worker:None}
+        let verified_path=match &document{
+            Document::Pdf(r)=>r.source.path.clone(),
+            Document::Publication{publication:p,..}=>p.path.clone(),
+        };
+        Self{ticket,document,verified_path,worker:None}
+    }
+    fn source_current(&self)->bool{
+        let source=&self.ticket.stamp;
+        match &self.document{
+            Document::Pdf(r)=>r.source.unit_id==source.unit&&r.source.attachment_id==source.attachment
+                &&r.source.attachment_version==source.version&&r.source.delta_id==source.delta
+                &&r.source.sha256==source.display_sha256&&r.source.bytes==source.display_bytes&&r.source.path==self.verified_path,
+            Document::Publication{publication:p,..}=>p.unit_id==source.unit&&p.attachment_id==source.attachment
+                &&p.version==source.version&&p.sha256==source.original_sha256&&p.path==self.verified_path,
+        }
     }
     pub(super) fn token(&self)->PaneToken{self.ticket.token}
     pub(super) fn title(&self)->&str{&self.ticket.location.title}
@@ -219,20 +242,23 @@ pub(super) struct PdfViewportJob{
 #[derive(Default)]
 struct Slot{pending:Option<OpenTicket>,ready:Option<PaneView>}
 pub(super) struct ComparisonViews{
-    controller:uuid::Uuid,next:u64,slots:[Slot;2],active:PaneId,ratio:f32,
+    controller:uuid::Uuid,next:u64,slots:[Slot;2],active:PaneId,ratio:f32,root:Option<PathBuf>,
 }
 impl Default for ComparisonViews{
-    fn default()->Self{Self{controller:uuid::Uuid::new_v4(),next:0,slots:Default::default(),active:PaneId::Left,ratio:0.5}}
+    fn default()->Self{Self{controller:uuid::Uuid::new_v4(),next:0,slots:Default::default(),active:PaneId::Left,ratio:0.5,root:None}}
 }
 impl ComparisonViews{
     fn slot(&self,pane:PaneId)->&Slot{&self.slots[pane.index()]}
     fn slot_mut(&mut self,pane:PaneId)->&mut Slot{&mut self.slots[pane.index()]}
     pub(super) fn begin(&mut self,pane:PaneId,lib:&Library,location:Location)->Result<OpenTicket>{
+        ensure!(self.root.as_deref().is_none_or(|root|root==lib.root()),"Comparison library switched; close comparison before reopening");
         let stamp=SourceStamp::from_manifest(lib.root().to_path_buf(),&lib.load(&location.unit)?,&location)?;
         self.next=self.next.checked_add(1).context("Comparison open sequence exhausted")?;
-        let ticket=OpenTicket{token:PaneToken{controller:self.controller,pane,generation:self.next},stamp,location};
+        let ticket=OpenTicket{token:PaneToken{controller:self.controller,pane,generation:self.next},stamp,location,cancel:Arc::new(AtomicBool::new(false))};
+        self.root=Some(lib.root().to_path_buf());
         let slot=self.slot_mut(pane);
         if let Some(old)=slot.ready.as_mut(){old.suspend();}
+        if let Some(old)=slot.pending.take(){old.cancel();}
         slot.pending=Some(ticket.clone());
         Ok(ticket)
     }
@@ -240,7 +266,7 @@ impl ComparisonViews{
     /// prior viewed document and never silently substitutes another version.
     pub(super) fn finish(&mut self,ticket:&OpenTicket,result:Result<LoadedDocument>,lib:&Library)->Result<bool>{
         let slot=self.slot_mut(ticket.token.pane);
-        if slot.pending.as_ref()!=Some(ticket){return Ok(false)}
+        if slot.pending.as_ref()!=Some(ticket)||ticket.cancelled(){return Ok(false)}
         slot.pending=None;
         let loaded=result?;
         ensure!(&loaded.ticket==ticket,"Comparison loader returned a different pane or attachment");
@@ -248,16 +274,21 @@ impl ComparisonViews{
         slot.ready=Some(PaneView::install(loaded));
         Ok(true)
     }
-    pub(super) fn close(&mut self,pane:PaneId){*self.slot_mut(pane)=Slot::default();}
+    pub(super) fn close(&mut self,pane:PaneId){
+        let slot=self.slot_mut(pane);
+        if let Some(pending)=slot.pending.take(){pending.cancel();}
+        *slot=Slot::default();
+        if self.slots.iter().all(|slot|slot.pending.is_none()&&slot.ready.is_none()){self.root=None;}
+    }
     pub(super) fn clear(&mut self){self.close(PaneId::Left);self.close(PaneId::Right);}
     pub(super) fn focus(&mut self,pane:PaneId){self.active=pane;}
     pub(super) fn active(&self)->PaneId{self.active}
-    pub(super) fn view(&self,pane:PaneId)->Option<&PaneView>{self.slot(pane).ready.as_ref()}
+    pub(super) fn view(&self,pane:PaneId)->Option<&PaneView>{self.slot(pane).ready.as_ref().filter(|view|view.source_current())}
     pub(super) fn loading(&self,pane:PaneId)->bool{self.slot(pane).pending.is_some()}
     pub(super) fn view_mut(&mut self,token:PaneToken)->Option<&mut PaneView>{
         let slot=self.slot_mut(token.pane);
         if slot.pending.is_some(){return None}
-        slot.ready.as_mut().filter(|view|view.token()==token)
+        slot.ready.as_mut().filter(|view|view.token()==token&&view.source_current())
     }
     pub(super) fn request_pdf_viewport(&mut self,token:PaneToken,page:u32,jump:bool)->Result<PdfViewportJob>{
         self.view_mut(token).context("Stale comparison pane")?.request_pdf_viewport(page,jump)
@@ -266,9 +297,13 @@ impl ComparisonViews{
         let view=self.view_mut(token).context("Stale comparison pane")?;
         let Document::Pdf(r)=view.document_mut()else{anyhow::bail!("Not a PDF comparison pane")};
         ensure!((25..=400).contains(&zoom),"Comparison zoom out of range");
-        let page=r.visible_page;
+        let page=r.visible_page;let previous=(r.zoom_percent,r.fit_pending,r.auto_fit);
         r.zoom_percent=zoom;r.fit_pending=false;r.auto_fit=false;
-        view.request_pdf_viewport(page,true)
+        let result=view.request_pdf_viewport(page,true);
+        if result.is_err(){
+            if let Document::Pdf(r)=view.document_mut(){(r.zoom_percent,r.fit_pending,r.auto_fit)=previous;}
+        }
+        result
     }
     pub(super) fn finish_pdf_viewport(&mut self,ticket:PdfViewportTicket,result:Result<reader::Reply>)->Result<bool>{
         let Some(view)=self.view_mut(ticket.pane)else{return Ok(false)};
@@ -401,6 +436,7 @@ mod tests{
         let first=views.begin(PaneId::Left,&lib,location.clone())?;
         let prior=first.clone().load(&lib,&||true)?;
         let newer=views.begin(PaneId::Left,&lib,location.clone())?;
+        assert!(first.cancelled()&&first.clone().load(&lib,&||true).is_err());
         assert!(!views.finish(&first,Ok(prior),&lib)?);
         assert!(views.view(PaneId::Left).is_none());
         let against_right=newer.clone().load(&lib,&||true)?;
@@ -414,6 +450,10 @@ mod tests{
         let t=views.begin(PaneId::Right,&lib,location.clone())?;
         let path=lib.verified_attachment_path(&location.unit,&location.attachment)?;
         let mut changed=bytes.clone();changed[8]^=1;
+        // Tamper only this isolated fixture even if a platform stores
+        // imported originals with read-only file permissions.
+        let mut permissions=std::fs::metadata(&path)?.permissions();permissions.set_readonly(false);
+        std::fs::set_permissions(&path,permissions)?;
         std::fs::write(&path,&changed)?;
         assert!(t.clone().load(&lib,&||true).is_err(),"same-size changed PDF must fail actual hash");
         assert_eq!(std::fs::read(&path)?,changed,"comparison never repairs/modifies source");
