@@ -11509,5 +11509,12 @@
   "study.replacement.saved-terminal": {"compact": "Original terminal status", "full": "Original terminal status"},
   "study.replacement.command-hint": {"compact": "Type /newtask and select Send to review a replacement. Connect first for ordinary conversation.", "full": "Type /newtask and select Send to review a replacement. Connect first for ordinary conversation."},
   "study.replacement.archived-manual": {"compact": "Archived manual chat", "full": "Original task manual chat · read-only archive"},
-  "study.replacement.owner-handoff": {"compact": "Owner-reviewed continuation", "full": "Owner-reviewed archived work continuation"}
+  "study.replacement.owner-handoff": {"compact": "Owner-reviewed continuation", "full": "Owner-reviewed archived work continuation"},
+  "result.library-changed": {"compact": "The library changed; reopen the result folder", "full": "The library changed; reopen the result folder"},
+  "result.page-sealed": {"compact": "Sealed on this page", "full": "Sealed on this page"},
+  "result.legacy-unsealed": {"compact": "Legacy/type-only, not sealed or listed as results", "full": "Legacy/type-only, not sealed or listed as results"},
+  "result.page-unverified": {"compact": "Failed result seal verification (not listed)", "full": "Failed result seal verification (not listed)"},
+  "result.page-empty": {"compact": "No valid sealed results on this page; continue if available", "full": "No valid sealed results on this page; continue if available"},
+  "result.seal-confirmed": {"compact": "Manifest seal checked · file verification on selection", "full": "Manifest seal checked · file verification on selection"},
+  "result.schedule-version": {"compact": "Task journal revision", "full": "Task journal revision"}
 }

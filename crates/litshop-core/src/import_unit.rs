@@ -72,6 +72,14 @@ fn worker_proof(stage: &ImportUnitStage, root: &Path) -> Result<Option<WorkerPro
 thread_local!{static WORKER_PROOF_REUSED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
 
 impl ImportUnitStage {
+    /// Same resource count and per-file byte ceilings used by the exact
+    /// private-stage copy. Source inventory callers can reject oversized
+    /// input before hashing an otherwise unimportable snapshot.
+    pub const MAX_VERIFIED_SNAPSHOT_RESOURCES:usize=MAX_PACKAGE_ENTRIES;
+    pub fn verified_snapshot_resource_byte_limit(path:&Path,is_entry:bool)->u64{
+        html_attachment_limit(path,is_entry)
+    }
+
     fn checked_root(&self, destination:&Path) -> Result<PathBuf> {
         ensure!(self.destination==destination,"import stage belongs to another library");
         validate_id(&self.id)?;
@@ -146,7 +154,7 @@ impl ImportUnitStage {
         }
         check()?;
         ensure!(
-            !expected.is_empty() && expected.len() <= MAX_PACKAGE_ENTRIES,
+            !expected.is_empty() && expected.len() <= Self::MAX_VERIFIED_SNAPSHOT_RESOURCES,
             "reviewed snapshot resource count"
         );
         ensure!(
@@ -208,6 +216,11 @@ impl ImportUnitStage {
     }
     pub fn add_annotation(&mut self, input: AnnotationInput) -> Result<()> {
         self.library.add_annotation(&self.id, input)
+    }
+    /// Exact committed ID of the new annotation in this private stage, not
+    /// an inferred position from a newly loaded whole manifest.
+    pub fn add_annotation_with_id(&mut self,input:AnnotationInput)->Result<String>{
+        self.library.add_annotation_with_id(&self.id,input)
     }
 }
 
