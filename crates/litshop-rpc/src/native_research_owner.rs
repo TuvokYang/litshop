@@ -73,7 +73,7 @@ pub(crate) struct NativeResearchOwner{
     graph:crate::native_graph_control::GraphLane,
     resident:crate::native_resident_verification::ResidentLane,
     originals:crate::native_resident_original::OriginalLane,
-    replacement_enabled:bool,rules_read_enabled:bool,
+    replacement_enabled:bool,rules_read_enabled:bool,rules_write:crate::native_owner_rules_write::OwnerRulesWriteLane,
 }
 impl NativeResearchOwner{
     pub(crate) fn open(root:&Path,config:&Path,library:&Path,expected_project:&str,expected_generation:u64)->Result<Self>{
@@ -83,9 +83,10 @@ impl NativeResearchOwner{
         litshop_research::study_project::validate_disjoint(root.path(),config.path())?;litshop_research::study_project::validate_disjoint(config.path(),library.path())?;
         config.verify_optional_plain_file("agent-profiles.json")?;let project=StudyProject::open(root.path(),library.path())?;library.verify()?;
         let reviewed_project=project.snapshot()?;ensure!(reviewed_project.id==expected_project&&reviewed_project.generation==expected_generation,"Selected research identity differs from reviewed root");
-        Ok(Self{root,config,library,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default(),resident:Default::default(),originals:Default::default(),replacement_enabled:false,rules_read_enabled:false})
+        Ok(Self{root,config,library,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default(),resident:Default::default(),originals:Default::default(),replacement_enabled:false,rules_read_enabled:false,rules_write:Default::default()})
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>)->Result<()>{
+        self.rules_write.activate(false,false,false,false);
         if host.is_some_and(|h|h.native_research_review){self.root.verify()?;self.config.verify()?;self.library.verify()?;self.project.revalidate()?;
             // Explicit local owner stdio admission obtains the sole writer;
             // ordinary read clients never open/recover a scheduler.
@@ -259,6 +260,57 @@ impl NativeResearchOwner{
         rules::verify_rules_store(&self.config).map_err(|_|rules::stale())?;
         Ok(view) // same sole runner, no reopened scheduler/no active reassembly
     }
+
+    /// Private authoring gate: no public method or startup enables it.
+    pub(crate) fn enable_rules_writer(&mut self,startup:bool,review_host:bool,cancellable_input:bool){
+        let active=self.rules_read_enabled();self.rules_write.activate(active,startup,review_host,cancellable_input);
+    }
+    fn check_rules_write_scope(&self,scope:&NativeOwnerRuleScope)->Wire<StudySnapshot>{
+        use crate::owner_rules_read as rules;
+        if !self.rules_read_enabled()||!self.rules_write.enabled(){return Err(rules::unavailable())}
+        if rules::scope_level(scope)?==NativeOwnerRuleLevel::Global||scope.owner_session!=self.session{return Err(rules::invalid())}
+        let native=NativeResearchScope{owner_session:scope.owner_session.clone(),project_id:scope.project_id.clone().ok_or_else(rules::invalid)?,
+            project_generation:scope.project_generation.ok_or_else(rules::invalid)?,target:NativeResearchTarget::Main as i32,task_id:None,task_revision:None};
+        let snapshot=self.authorize(&native).map_err(|_|rules::stale())?;
+        rules::verify_rules_store(&self.config).map_err(|_|rules::stale())?;
+        Ok(snapshot)
+    }
+    pub(crate) fn open_rules_edit(&mut self,req:crate::native_owner_rules_write::OpenEdit)->Wire<crate::native_owner_rules_write::EditView>{
+        use crate::{native_owner_rules_write::HeldReview,owner_rules_read as rules};
+        self.rules_write.invalidate();
+        let snapshot=self.check_rules_write_scope(&req.scope)?;
+        let registry=self.config.path().join("agent-profiles.json");
+        let review=self.runner()?.prepare_owner_rules_project(&registry,&self.project,&snapshot,req.scope.task_id.as_deref(),vec![])
+            .map_err(|_|rules::stale())?;
+        self.check_rules_write_scope(&req.scope)?;
+        self.rules_write.open(req,HeldReview::Research(review),&self.guard)
+    }
+    pub(crate) fn prepare_rules_commit(&mut self,req:crate::native_owner_rules_write::CommitEdit)
+        ->Wire<crate::native_owner_rules_write::PreparedRulesCommit>{
+        use crate::{native_owner_rules_write::HeldReview,owner_rules_read as rules};
+        let mut held=self.rules_write.take_edit(&req)?;
+        self.check_rules_write_scope(held.scope())?;
+        let registry=self.config.path().join("agent-profiles.json");
+        let HeldReview::Research(review)=&mut held.review else{return Err(rules::stale())};
+        let runner=self.runner()?;
+        runner.verify_owner_rules_project_review(&registry,review).map_err(|_|rules::stale())?;
+        runner.set_owner_rules_draft(&registry,review,req.next_rules.clone()).map_err(|_|rules::stale())?;
+        self.check_rules_write_scope(&req.scope)?;
+        self.rules_write.prepare(held,&req)
+    }
+    pub(crate) fn apply_rules_commit(&mut self,prepared:crate::native_owner_rules_write::PreparedRulesCommit,
+        decision:&crate::native_owner_rules_write::RulesDecision)->Wire<litshop_research::owner_rule_policy::OwnerRuleEditResult>{
+        use crate::{native_owner_rules_write::{HeldReview,verify_after_commit},owner_rules_read as rules};
+        let scope=prepared.challenge().view.scope.clone();
+        let (review,_guard,approved)=self.rules_write.redeem(prepared,decision,&scope)?;
+        let HeldReview::Research(review)=review else{return Err(rules::stale())};
+        let registry=self.config.path().join("agent-profiles.json");
+        let current=self.check_rules_write_scope(&scope).is_ok();
+        // Real guarded domain review consumes original row and actual sole
+        // StudyRunner owner. No active prompt/profile/tools are refreshed.
+        let result=self.runner()?.approve_owner_rules_project_guarded(&registry,review,approved&&current);
+        Ok(verify_after_commit(result,||self.check_rules_write_scope(&scope).is_ok()))
+    }
     pub(crate) fn graph_enabled(&self)->bool{self.active()&&self.graph.enabled()}
     pub(crate) fn graph_view(&mut self,request:NativeGraphViewRequest)->Wire<NativeGraphView>{
         if !self.graph_enabled(){return Err(RpcError::new(-32160,"Native GraphControl unavailable"))}let scope=request.scope.as_ref().ok_or_else(invalid)?;if target(scope)?!=NativeResearchTarget::Main{return Err(invalid())}
@@ -310,6 +362,6 @@ impl NativeResearchOwner{
         self.authorize_current(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
         self.resident.finish(&self.project,runner,prepared,decision,&self.guard)
     }
-    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.originals.enable(false);self.replacement_enabled=false;self.rules_read_enabled=false;self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
+    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.originals.enable(false);self.replacement_enabled=false;self.rules_read_enabled=false;self.rules_write.activate(false,false,false,false);self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
 }
 impl Drop for NativeResearchOwner{fn drop(&mut self){let _=self.shutdown();}}

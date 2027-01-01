@@ -91,18 +91,20 @@ pub(crate) struct AgentSettingsOwner{
     owner_active:bool,
     role_review_active:bool,
     rules_read_active:bool,
+    rules_write:crate::native_owner_rules_write::OwnerRulesWriteLane,
     view:Option<View>,
 }
 impl AgentSettingsOwner{
     pub(crate) fn open(root:&Path,allow_role_writes:bool)->Result<Self>{
         let value=Self{root:RootBinding::open(root)?,session:uuid(),startup_role_writes:allow_role_writes,
-            owner_active:false,role_review_active:false,rules_read_active:false,view:None};
+            owner_active:false,role_review_active:false,rules_read_active:false,rules_write:Default::default(),view:None};
         // Read and validate only; absent registry is a truthful empty catalog,
         // not creation. Root must already exist and be physically bound.
         value.read_registry()?;
         Ok(value)
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>){
+        self.rules_write.activate(false,false,false,false);
         self.owner_active=host.is_some_and(|h|h.agent_settings_owner);
         self.role_review_active=self.owner_active&&self.startup_role_writes&&host.is_some_and(|h|h.agent_role_review);
         self.rules_read_active=self.owner_active&&host.is_some_and(|h|h.native_owner_rules_read);
@@ -122,6 +124,48 @@ impl AgentSettingsOwner{
         let view=rules::checked_view(scope,review.expected_revision(),review.current_rules(),&guard).map_err(|_|rules::stale())?;
         rules::verify_rules_store(&self.root).map_err(|_|rules::stale())?;
         Ok(view) // inert read; drop review without approval or write
+    }
+
+    /// Private authoring gate: no current production startup calls this.
+    pub(crate) fn enable_rules_writer(&mut self,startup:bool,review_host:bool,cancellable_input:bool){
+        let active=self.rules_read_enabled();self.rules_write.activate(active,startup,review_host,cancellable_input);
+    }
+    fn check_rules_write_scope(&self,scope:&NativeOwnerRuleScope)->Wire<()>{
+        use crate::owner_rules_read as rules;
+        if !self.rules_read_enabled()||!self.rules_write.enabled(){return Err(rules::unavailable())}
+        if rules::scope_level(scope)?!=NativeOwnerRuleLevel::Global||scope.owner_session!=self.session{return Err(rules::invalid())}
+        rules::verify_rules_store(&self.root).map_err(|_|rules::stale())
+    }
+    pub(crate) fn open_rules_edit(&mut self,req:crate::native_owner_rules_write::OpenEdit,guard:&litshop_plugins::execution_result_guard::ResultGuard)
+        ->Wire<crate::native_owner_rules_write::EditView>{
+        use crate::{native_owner_rules_write::HeldReview,owner_rules_read as rules};
+        self.rules_write.invalidate();
+        self.check_rules_write_scope(&req.scope)?;
+        let review=litshop_research::owner_rule_policy::OwnerRuleEditReview::prepare_global(&self.registry_path(),vec![],guard).map_err(|_|rules::stale())?;
+        self.check_rules_write_scope(&req.scope)?;
+        self.rules_write.open(req,HeldReview::Global(review),guard)
+    }
+    pub(crate) fn prepare_rules_commit(&mut self,req:crate::native_owner_rules_write::CommitEdit)
+        ->Wire<crate::native_owner_rules_write::PreparedRulesCommit>{
+        use crate::{native_owner_rules_write::HeldReview,owner_rules_read as rules};
+        let mut held=self.rules_write.take_edit(&req)?;
+        self.check_rules_write_scope(held.scope())?;
+        let guard=held.guard().clone();
+        let HeldReview::Global(review)=&mut held.review else{return Err(rules::stale())};
+        review.verify_global_edit_current(&guard).map_err(|_|rules::stale())?;
+        review.set_proposed_rules(req.next_rules.clone(),&guard).map_err(|_|rules::stale())?;
+        self.check_rules_write_scope(&req.scope)?;
+        self.rules_write.prepare(held,&req)
+    }
+    pub(crate) fn apply_rules_commit(&mut self,prepared:crate::native_owner_rules_write::PreparedRulesCommit,
+        decision:&crate::native_owner_rules_write::RulesDecision)->Wire<litshop_research::owner_rule_policy::OwnerRuleEditResult>{
+        use crate::{native_owner_rules_write::{HeldReview,verify_after_commit},owner_rules_read as rules};
+        let scope=prepared.challenge().view.scope.clone();
+        let (review,guard,approved)=self.rules_write.redeem(prepared,decision,&scope)?;
+        let HeldReview::Global(review)=review else{return Err(rules::stale())};
+        let current=self.check_rules_write_scope(&scope).is_ok();
+        let result=review.approve_global_guarded(approved&&current,&guard);
+        Ok(verify_after_commit(result,||self.check_rules_write_scope(&scope).is_ok()))
     }
     fn registry_path(&self)->std::path::PathBuf{self.root.path().join("agent-profiles.json")}
     fn verify_controls(&self,profile_id:Option<&str>)->Result<()>{

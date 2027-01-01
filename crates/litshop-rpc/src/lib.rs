@@ -26,6 +26,7 @@ mod native_resident_verification;
 mod native_resident_original;
 mod native_task_replacement;
 mod owner_rules_read;
+mod native_owner_rules_write;
 #[doc(hidden)] pub use independent_agent_runtime::serve_independent_agent_fixture;
 mod roots;
 mod server;
