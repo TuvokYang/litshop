@@ -217,6 +217,7 @@ pub struct Outcome {
     pub external_report: Option<(std::path::PathBuf, String)>,
     pub reader: Option<(crate::reader::Source, u32)>,
     pub publication: Option<crate::publication_ui::Publication>,
+    pub encoding_reopen:Option<crate::reader_encoding::Reopen>,
     pub reader_comparison:Option<crate::reader_comparison_ui::ComparisonBatch>,
     pub comparison_publication_update:Option<crate::publication_ui::ComparisonPublicationUpdate>,
     pub search_source: Option<crate::workbench_ui::SearchSourceView>,

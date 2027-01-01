@@ -85,15 +85,16 @@ impl SourceStamp{
 /// Immutable reviewed source + exact original location. Cloning a ticket
 /// for the background job doesn't create another pane or consume authority.
 #[derive(Clone,Debug)]
-pub(super) struct OpenTicket{token:PaneToken,stamp:SourceStamp,location:Location,cancel:Arc<AtomicBool>}
+pub(super) struct OpenTicket{token:PaneToken,stamp:SourceStamp,location:Location,encoding:Option<litshop_publication::text_encoding::TextEncoding>,cancel:Arc<AtomicBool>}
 impl PartialEq for OpenTicket{
     fn eq(&self,other:&Self)->bool{
-        self.token==other.token&&self.stamp==other.stamp&&self.location==other.location&&Arc::ptr_eq(&self.cancel,&other.cancel)
+        self.token==other.token&&self.stamp==other.stamp&&self.location==other.location&&self.encoding==other.encoding&&Arc::ptr_eq(&self.cancel,&other.cancel)
     }
 }
 impl Eq for OpenTicket{}
 impl OpenTicket{
     pub(super) fn token(&self)->PaneToken{self.token}
+    pub(super) fn chosen_encoding(&self)->Option<litshop_publication::text_encoding::TextEncoding>{self.encoding}
     fn cancel(&self){self.cancel.store(true,Ordering::Release);}
     fn cancelled(&self)->bool{self.cancel.load(Ordering::Acquire)}
     pub(super) fn load(self,lib:&Library,current:&dyn Fn()->bool)->Result<LoadedDocument>{
@@ -103,7 +104,10 @@ impl OpenTicket{
         let content=match &self.location.cursor{
             Cursor::Pdf{..}=>LoadedContent::Pdf(self.stamp.verified_pdf(lib,&self.location)?),
             Cursor::Publication{..}=>{
-                let p=Publication::open_comparison(lib,&self.location,&self.stamp.original_sha256,&current)?;
+                let p=match self.encoding{
+                    Some(encoding)=>Publication::open_with_encoding(lib,&self.location,&self.stamp.original_sha256,encoding,&current)?,
+                    None=>Publication::open_comparison(lib,&self.location,&self.stamp.original_sha256,&current)?,
+                };
                 ensure!(p.unit_id==self.stamp.unit&&p.attachment_id==self.stamp.attachment&&p.version==self.stamp.version
                     &&p.sha256==self.stamp.original_sha256,"Comparison publication returned a different source");
                 LoadedContent::Publication(p)
@@ -257,10 +261,14 @@ impl ComparisonViews{
     fn slot(&self,pane:PaneId)->&Slot{&self.slots[pane.index()]}
     fn slot_mut(&mut self,pane:PaneId)->&mut Slot{&mut self.slots[pane.index()]}
     pub(super) fn begin(&mut self,pane:PaneId,lib:&Library,location:Location)->Result<OpenTicket>{
+        self.begin_encoded(pane,lib,location,None)
+    }
+    pub(super) fn begin_encoded(&mut self,pane:PaneId,lib:&Library,location:Location,encoding:Option<litshop_publication::text_encoding::TextEncoding>)->Result<OpenTicket>{
+        ensure!(encoding.is_none()||matches!(location.cursor,Cursor::Publication{epub:false,..}),"Selected encoding is not a text document");
         ensure!(self.root.as_deref().is_none_or(|root|root==lib.root()),"Comparison library switched; close comparison before reopening");
         let stamp=SourceStamp::from_manifest(lib.root().to_path_buf(),&lib.load(&location.unit)?,&location)?;
         self.next=self.next.checked_add(1).context("Comparison open sequence exhausted")?;
-        let ticket=OpenTicket{token:PaneToken{controller:self.controller,pane,generation:self.next},stamp,location,cancel:Arc::new(AtomicBool::new(false))};
+        let ticket=OpenTicket{token:PaneToken{controller:self.controller,pane,generation:self.next},stamp,location,encoding,cancel:Arc::new(AtomicBool::new(false))};
         self.root=Some(lib.root().to_path_buf());
         self.divider_press=None;
         if self.focus_after_load.is_some_and(|token|token.pane==pane){self.focus_after_load=None;}

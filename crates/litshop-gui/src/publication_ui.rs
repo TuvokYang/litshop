@@ -6,6 +6,7 @@ use litshop_pdf::publication::{
     HtmlReaderLayout,VerifiedHtmlPages,
 };
 use std::collections::BTreeMap;
+use litshop_publication::text_encoding::{TextEncoding,DecodedText};
 use sha2::{Digest,Sha256};
 use std::sync::atomic::{AtomicBool,Ordering};
 use uuid::Uuid;
@@ -21,6 +22,8 @@ pub struct Publication {
     pub version: u64,
     pub sha256: String,
     bytes:u64,
+    encoded_text:Option<Arc<DecodedText>>,
+    undecoded_original:bool,
     html_pages:Option<Arc<VerifiedHtmlPages>>,
     pub markdown: bool,
     markdown_ranges: Arc<Vec<(usize,usize)>>,
@@ -56,7 +59,7 @@ impl PublicationViewport{
         let source_offset=p.source_view.offset;
         let source_ready=p.source_mode()&&p.source_view.pending.is_none()&&!p.source_view.error
             &&p.source_view.page.as_ref().is_some_and(|page|page.offset==source_offset
-                &&page.length==p.bytes.saturating_sub(source_offset).min(SOURCE_VIEW_BYTES));
+                &&page.length==p.source_display_bytes().saturating_sub(source_offset).min(SOURCE_VIEW_BYTES));
         let ready_epoch=source_ready.then_some(p.source_view.epoch);
         let mut slot=self.state.borrow_mut();
         if slot.as_ref().is_none_or(|state|state.view!=p.view_id){
@@ -213,6 +216,16 @@ fn read_source_view(root:&Path,unit:&str,attachment:&str,version:u64,sha:&str,si
     Ok(source_view_page(offset,range.bytes))
 }
 
+fn read_decoded_source_view(root:&Path,unit:&str,attachment:&str,version:u64,sha:&str,size:u64,decoded:&DecodedText,offset:u64,current:&dyn Fn()->bool)->Result<SourceViewPage>{
+    // Reuse the existing original-byte broker's full checksum and identity
+    // check (even a first range verifies the complete underlying original).
+    let _=read_source_view(root,unit,attachment,version,sha,size,0,current)?;
+    let total=decoded.text.len() as u64;
+    anyhow::ensure!(current()&&offset%SOURCE_VIEW_BYTES==0&&(offset<total||offset==0&&total==0),"Invalid decoded source range");
+    let end=(offset+SOURCE_VIEW_BYTES).min(total);
+    Ok(source_view_page(offset,decoded.text.as_bytes()[offset as usize..end as usize].to_vec()))
+}
+
 #[derive(Clone,Debug)]
 struct BlockSelection{block:usize,start:usize,end:usize,dragging:bool}
 impl BlockSelection{
@@ -285,6 +298,11 @@ enum SearchLocator {
 impl Publication {
     pub(super) fn is_streamed(&self)->bool{self.html_pages.is_some()}
     pub(super) fn source_mode(&self)->bool{self.source_view.active}
+    /// The selected strict decoder's actual content, not an inferred encoding
+    /// or original byte coordinate. Editing and footer may use this DTO.
+    pub(super) fn decoded_text(&self)->Option<&DecodedText>{self.encoded_text.as_deref()}
+    pub(super) fn selected_encoding(&self)->Option<TextEncoding>{self.decoded_text().map(|d|d.encoding)}
+    pub(super) fn source_display_bytes(&self)->u64{self.decoded_text().map_or(self.bytes,|d|d.text.len() as u64)}
     pub(super) fn set_rendered(&mut self){self.source_view.rendered();}
     pub(super) fn clear_pending_comparison_gesture(&mut self){
         if self.assistant_selection.as_ref().is_some_and(|selection|selection.dragging){self.assistant_selection=None;}
@@ -299,7 +317,8 @@ impl Publication {
     /// own current pane identity/generation.
     pub(super) fn load_source_view(mut self,root:&Path,offset:u64,current:&dyn Fn()->bool)->Result<Self>{
         anyhow::ensure!(!self.epub&&current(),"Publication source view not available");
-        let page=read_source_view(root,&self.unit_id,&self.attachment_id,self.version,&self.sha256,self.bytes,offset,current)?;
+        let page=if let Some(decoded)=self.decoded_text(){read_decoded_source_view(root,&self.unit_id,&self.attachment_id,self.version,&self.sha256,self.bytes,decoded,offset,current)?}
+            else{read_source_view(root,&self.unit_id,&self.attachment_id,self.version,&self.sha256,self.bytes,offset,current)?};
         let request=self.source_view.request(offset);
         anyhow::ensure!(current()&&self.source_view.finish(request.request,offset,Ok(page)),"Publication source view cancelled");
         Ok(self)
@@ -309,10 +328,77 @@ impl Publication {
         Some((&page.display,page.escaped,page.offset,page.length))
     }
     fn fresh(path:PathBuf,name:String,epub:bool,unit_id:String,attachment_id:String,version:u64,sha256:String,bytes:u64,markdown:bool)->Self{
-        Self{path,name,page:1,count:1,epub,unit_id,attachment_id,version,sha256,bytes,html_pages:None,markdown,
+        Self{path,name,page:1,count:1,epub,unit_id,attachment_id,version,sha256,bytes,encoded_text:None,undecoded_original:false,html_pages:None,markdown,
             markdown_ranges:Arc::new(vec![]),markdown_raw:Arc::new(String::new()),assistant_selection:None,
             source_view:PublicationSourceView::default(),view_id:Uuid::new_v4(),render_scroll_epoch:0,offset:0,blocks:Arc::new(vec![]),
             fragments:Arc::new(BTreeMap::new()),navigation:None,navigation_issue:None,navigation_visible:false,anchor_hint:None,search_excerpt:None,images:BTreeMap::new()}
+    }
+    /// Read the reviewed bounded original once, and verify the copied
+    /// in-memory bytes as well as the source binding. No transcoded file is
+    /// written to the library or mistaken for the immutable original.
+    fn verified_text_bytes(lib:&Library,location:&reader_tabs::Location,sha:&str,cap:u64,current:&dyn Fn()->bool)->Result<(PathBuf,Vec<u8>)>{
+        use std::io::Read;
+        anyhow::ensure!(current(),"Text open cancelled");
+        let item=lib.load(&location.unit)?;
+        let a=item.attachments.iter().find(|a|a.id==location.attachment&&a.version==location.version&&a.sha256==sha).context("Exact text attachment changed")?;
+        anyhow::ensure!(!item.deleted&&a.size<=cap,"Selected encoding exceeds bounded native text size");
+        let path=lib.verified_attachment_path(&location.unit,&location.attachment)?;
+        let mut file=std::fs::File::open(&path)?;
+        let mut raw=Vec::with_capacity(a.size as usize);let mut buffer=[0u8;64*1024];
+        loop{
+            anyhow::ensure!(current(),"Text open cancelled");
+            let n=file.read(&mut buffer)?;if n==0{break;}
+            anyhow::ensure!((raw.len()+n) as u64<=a.size,"Text source changed while reading");
+            raw.extend_from_slice(&buffer[..n]);
+        }
+        anyhow::ensure!(current()&&raw.len() as u64==a.size&&format!("{:x}",Sha256::digest(&raw))==sha,"Text original digest differs");
+        anyhow::ensure!(lib.load(&location.unit)?==item,"Text attachment changed before decode");
+        Ok((path,raw))
+    }
+    fn install_decoded(mut self,decoded:DecodedText)->Result<Self>{
+        let cap=if self.markdown{litshop_publication::MAX_MARKDOWN_SOURCE_BYTES}else{16*1024*1024};
+        anyhow::ensure!(decoded.text.len()<=cap,"Decoded text exceeds bounded native reader limit");
+        let base=self.name.as_str();
+        if self.markdown{
+            let parsed=parse_markdown_layout(decoded.text.as_bytes(),base)?;
+            anyhow::ensure!(parsed.layout.blocks.len()==parsed.locations.len(),"Decoded Markdown source map unavailable");
+            self.blocks=Arc::new(parsed.layout.blocks);
+            self.markdown_ranges=Arc::new(parsed.locations.iter().map(|l|(l.byte_start,l.byte_end)).collect());
+            self.markdown_raw=Arc::new(decoded.text.clone());
+            self.fragments=Arc::new(parsed.layout.fragment_targets);
+        }else{
+            let parsed=litshop_publication::parse_html_layout(decoded.text.as_bytes(),base)?;
+            self.blocks=Arc::new(parsed.blocks);self.fragments=Arc::new(parsed.fragment_targets);
+        }
+        self.encoded_text=Some(Arc::new(decoded));self.page=1;self.count=1;
+        Ok(self)
+    }
+    fn install_undecoded(mut self,raw:&[u8])->Result<Self>{
+        // This is a real original-byte viewer, not a successful semantic
+        // decode. It remains a registered tab so the owner can choose a codec.
+        self.undecoded_original=true;self.page=1;self.count=1;
+        let pending=self.source_view.request(0);
+        anyhow::ensure!(self.source_view.finish(pending.request,0,Ok(source_view_page(0,raw[..raw.len().min(SOURCE_VIEW_BYTES as usize)].to_vec()))),"Could not open original byte view");
+        Ok(self)
+    }
+    pub(super) fn open_with_encoding(lib:&Library,location:&reader_tabs::Location,expected_sha:&str,encoding:TextEncoding,current:&dyn Fn()->bool)->Result<Self>{
+        let reader_tabs::Cursor::Publication{epub:false,..}=&location.cursor else{anyhow::bail!("Encoding is available only for native text documents")};
+        let item=lib.load(&location.unit)?;
+        let a=item.attachments.iter().find(|a|a.id==location.attachment&&a.version==location.version&&a.sha256==expected_sha).context("Exact text attachment changed")?;
+        let markdown=is_markdown(&a.media_type,&a.file_name);
+        anyhow::ensure!(markdown||crate::html_attachment::is_html(&a.media_type,&a.file_name),"Encoding is available only for native Markdown or HTML");
+        let cap=if markdown{litshop_publication::MAX_MARKDOWN_SOURCE_BYTES as u64}else{16*1024*1024};
+        let (path,raw)=Self::verified_text_bytes(lib,location,expected_sha,cap,current)?;
+        let decoded=encoding.decode_strict(&raw)?;
+        let p=Self::fresh(path,a.file_name.clone(),false,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,markdown).install_decoded(decoded)?;
+        anyhow::ensure!(current(),"Text open cancelled");Ok(p)
+    }
+    fn open_undecoded_html(lib:&Library,location:&reader_tabs::Location,sha:&str,current:&dyn Fn()->bool)->Result<Self>{
+        let item=lib.load(&location.unit)?;
+        let a=item.attachments.iter().find(|a|a.id==location.attachment&&a.version==location.version&&a.sha256==sha).context("Exact HTML attachment changed")?;
+        let (path,raw)=Self::verified_text_bytes(lib,location,sha,16*1024*1024,current)?;
+        anyhow::ensure!(TextEncoding::default_for_bytes(&raw).decode_strict(&raw).is_err(),"Default decoder accepts the original; preserve actual parser error");
+        Self::fresh(path,a.file_name.clone(),false,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,false).install_undecoded(&raw)
     }
     /// Verified independent comparison loader; never installs into the
     /// primary Workbench or reuses its live selection/render/source state.
@@ -324,9 +410,15 @@ impl Publication {
         let a=item.attachments.iter().find(|a|a.id==location.attachment&&a.version==location.version&&a.sha256==expected_sha).context("Comparison publication source changed")?;
         let markdown=!*epub&&is_markdown(&a.media_type,&a.file_name);
         let html=!*epub&&!markdown&&crate::html_attachment::is_html(&a.media_type,&a.file_name);
+        if (markdown||html)&&let Some(encoding)=crate::reader_encoding::preferred_encoding(lib.root(),&location.unit,&location.attachment,a.version,&a.sha256)?{
+            let mut p=Self::open_with_encoding(lib,location,expected_sha,encoding,current)?;
+            p.offset=(*offset).min(p.blocks.len().saturating_sub(1));return Ok(p);
+        }
         anyhow::ensure!(*epub||markdown||html,"Unsupported comparison publication source");
-        let (path,layout)=if html{let (path,layout)=lib.read_html_publication(&location.unit,&location.attachment,a.version,&a.sha256,a.size,current)?;(path,Some(layout))}
-            else{(lib.verified_attachment_path(&location.unit,&location.attachment)?,None)};
+        let (path,layout)=if html{match lib.read_html_publication(&location.unit,&location.attachment,a.version,&a.sha256,a.size,current){
+            Ok((path,layout))=>(path,Some(layout)),
+            Err(error)=>{if !*streamed{if let Ok(fallback)=Self::open_undecoded_html(lib,location,&a.sha256,current){return Ok(fallback);}}return Err(error);}
+        }}else{(lib.verified_attachment_path(&location.unit,&location.attachment)?,None)};
         let p=Self::fresh(path,a.file_name.clone(),*epub,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,markdown);
         let mut p=if let Some(layout)=layout{p.install_html(layout,*chapter,current)?}else{p.load(*chapter)?};
         anyhow::ensure!(current()&&(!*streamed||p.is_streamed()),"Comparison viewport changed or cancelled");
@@ -356,7 +448,7 @@ impl Publication {
             })
     }
     pub(super) fn assistant_source(&self)->Option<litshop_core::reader_assistant::ReaderAssistantSource>{
-        (!self.epub&&!self.is_streamed()).then(||litshop_core::reader_assistant::ReaderAssistantSource{unit_id:self.unit_id.clone(),attachment_id:self.attachment_id.clone(),attachment_version:self.version,delta_id:None,sha256:self.sha256.clone()})
+        (!self.epub&&!self.is_streamed()&&!self.undecoded_original&&self.decoded_text().is_none_or(|d|d.encoding==TextEncoding::Utf8&&!d.bom)).then(||litshop_core::reader_assistant::ReaderAssistantSource{unit_id:self.unit_id.clone(),attachment_id:self.attachment_id.clone(),attachment_version:self.version,delta_id:None,sha256:self.sha256.clone()})
     }
     pub(super) fn assistant_selection(&self,index:usize)->Option<crate::reader_assistant_selection::Selection>{
         use litshop_core::reader_assistant::ReaderAssistantAnchor;
@@ -432,10 +524,14 @@ impl Publication {
     fn load(mut self, page: u32) -> Result<Self> {
         self.set_rendered();self.render_scroll_epoch=self.render_scroll_epoch.wrapping_add(1);if self.markdown {
             use std::io::Read;
-            let cap=crate::reader_assistant_selection::MAX_MARKDOWN_BYTES;
-            let mut raw=String::new();
-            std::fs::File::open(&self.path)?.take(cap+1).read_to_string(&mut raw)?;
-            anyhow::ensure!(raw.len() as u64<=cap,"Markdown exceeds native reader limit");
+            let cap=litshop_publication::MAX_MARKDOWN_SOURCE_BYTES as u64;
+            let mut bytes=Vec::new();
+            std::fs::File::open(&self.path)?.take(cap+1).read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() as u64<=cap&&bytes.len() as u64==self.bytes&&format!("{:x}",Sha256::digest(&bytes))==self.sha256,"Markdown original changed or exceeds native reader limit");
+            let default=TextEncoding::default_for_bytes(&bytes);
+            let decoded=match default.decode_strict(&bytes){Ok(d)=>d,Err(_)=>return self.install_undecoded(&bytes)};
+            if default!=TextEncoding::Utf8{return self.install_decoded(decoded);}
+            let raw=decoded.text;
             let base=self.path.file_name().and_then(|s|s.to_str()).unwrap_or("document.md");
             let parsed=parse_markdown_layout(raw.as_bytes(),base)?;
             anyhow::ensure!(parsed.source_sha256==self.sha256&&parsed.source_bytes==raw.len(),"Markdown selection source changed");
@@ -696,9 +792,26 @@ impl Workbench {
                 let version = attachment.version;
                 let markdown=!epub&&is_markdown(&attachment.media_type,&attachment.file_name);
                 let html=!epub&&!markdown&&crate::html_attachment::is_html(&attachment.media_type,&attachment.file_name);
+                if (markdown||html)&&let Some(encoding)=crate::reader_encoding::preferred_encoding(lib.root(),&unit_id,&id,version,&attachment.sha256)?{
+                    anyhow::ensure!(expected.is_none(),"Open the attachment directly; indexed locations are unavailable for an explicit alternate decoding");
+                    let location=reader_tabs::Location{unit:unit_id.clone(),attachment:id.clone(),version,title:name.clone(),cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset,fragment:None}};
+                    let mut p=Publication::open_with_encoding(lib,&location,&attachment.sha256,encoding,&||!control.cancelled())?;
+                    p.offset=offset.min(p.blocks.len().saturating_sub(1));control.check()?;
+                    return Ok(jobs::Outcome{publication:Some(p),skip_refresh:true,..Default::default()});
+                }
                 let (path,html_layout)=if html{
                     let result=lib.read_html_publication(&unit_id,&id,version,&attachment.sha256,attachment.size,&||!control.cancelled());
-                    control.check()?;let (path,layout)=result?;(path,Some(layout))
+                    control.check()?;match result{
+                        Ok((path,layout))=>(path,Some(layout)),
+                        Err(error)=>{
+                            if expected.is_none()&&!prior_stream{
+                                let loc=reader_tabs::Location{unit:unit_id.clone(),attachment:id.clone(),version,title:name.clone(),cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
+                                if let Ok(p)=Publication::open_undecoded_html(lib,&loc,&attachment.sha256,&||!control.cancelled()){
+                                    control.check()?;return Ok(jobs::Outcome{publication:Some(p),skip_refresh:true,..Default::default()});
+                                }
+                            }return Err(error);
+                        }
+                    }
                 }else{(lib.verified_attachment_path(&unit_id,&id)?,None)};
                 match expected.as_ref() {
                     Some(SearchLocator::Epub {
@@ -940,15 +1053,17 @@ impl Workbench {
         self.focus_publication(target.owner,cx);
         let root=self.root.clone();let root_for_job=root.clone();
         let p=self.publication_at_mut(target).context("Publication not open")?;
-        anyhow::ensure!(!p.epub&&offset%SOURCE_VIEW_BYTES==0&&(offset<p.bytes||p.bytes==0&&offset==0),"Invalid publication source page");
+        anyhow::ensure!(!p.epub&&offset%SOURCE_VIEW_BYTES==0&&(offset<p.source_display_bytes()||p.source_display_bytes()==0&&offset==0),"Invalid publication source page");
         let pending=p.source_view.request(offset);
         let owner=target.owner;let request=pending.request;let live=Arc::downgrade(&pending.live);
         let unit=p.unit_id.clone();let attachment=p.attachment_id.clone();
-        let version=p.version;let sha=p.sha256.clone();let bytes=p.bytes;
+        let version=p.version;let sha=p.sha256.clone();let bytes=p.bytes;let decoded=p.encoded_text.clone();
         let executor=cx.background_executor().clone();
         cx.spawn(async move|weak,cx|{
             let result=executor.spawn(async move{
-                read_source_view(&root_for_job,&unit,&attachment,version,&sha,bytes,offset,&||live.upgrade().is_some_and(|l|l.load(Ordering::Acquire)))
+                let current=||live.upgrade().is_some_and(|l|l.load(Ordering::Acquire));
+                if let Some(decoded)=decoded{read_decoded_source_view(&root_for_job,&unit,&attachment,version,&sha,bytes,&decoded,offset,&current)}
+                else{read_source_view(&root_for_job,&unit,&attachment,version,&sha,bytes,offset,&current)}
             }).await;
             let _=weak.update(cx,|this,cx|{
                 // An old worker cannot reopen a closed tab, switch a later
@@ -963,7 +1078,7 @@ impl Workbench {
     }
     fn selectable_publication_text(&self,p:&Publication,b:&LayoutBlock,index:usize,target:PublicationTarget,cx:&mut Context<Self>)->Option<Div>{
         let source=p.assistant_source();
-        if !target.owner.comparison()&&source.is_none(){return None}
+        if !target.owner.comparison()&&source.is_none()&&p.decoded_text().is_none(){return None}
 
         let text=block_text(b)?;
         let selection=p.assistant_selection.as_ref().filter(|s|s.block==index).map(BlockSelection::range);
@@ -1021,7 +1136,7 @@ impl Workbench {
                     let Some(s)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==out_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     s.end=valid_layout_index(&out_layout,event.position,&out_text);s.dragging=false;cx.notify();
                 })));
-        if target.owner.comparison(){
+        if target.owner.comparison()||p.decoded_text().is_some()&&source.is_none(){
             if let Some(selection)=p.assistant_selection.as_ref().filter(|s|s.block==index&&!s.dragging&&!s.range().is_empty()){
                 if let Some(selected)=block_text(b).and_then(|text|text.get(selection.range()).map(str::to_owned)){
                     row=row.child(div().flex().justify_end().child(ds::action((SharedString::from(format!("compare-publication-copy-{}",target.owner.view())),index),"copy",i18n::action("reader.compare.copy-selection"),false)
@@ -1198,7 +1313,7 @@ impl Workbench {
         // Only exact UTF-8 source bytes. Escaped malformed/split data stays
         // visible literal text, never selected/copied as though it were UTF-8.
         let row=div().w_full().min_w_0().flex_shrink_0().font_family("monospace").text_sm().line_height(px(20.)).whitespace_normal();
-        if !target.owner.comparison()||page.escaped{return row.child(gpui::StyledText::new(page.display.clone()))}
+        if (!target.owner.comparison()&&p.decoded_text().is_none())||page.escaped{return row.child(gpui::StyledText::new(page.display.clone()))}
         let highlights=p.source_view.selection.as_ref().map(SourceSelection::range).filter(|range|
             !range.is_empty()&&page.display.get(range.clone()).is_some()).map(|range|vec![(range,gpui::HighlightStyle{
                 background_color:Some(rgb(ds::SELECTED).into()),..Default::default()
@@ -1236,9 +1351,9 @@ impl Workbench {
         let view=p.view_id;let source=p.source_mode();let target=PublicationTarget::new(owner,p);
         let start=p.offset.min(p.blocks.len());let end=(start+BLOCK_PAGE).min(p.blocks.len());
         let busy=p.source_view.pending.is_some();
-        let offset=p.source_view.offset;let source_end=(offset+SOURCE_VIEW_BYTES).min(p.bytes);
+        let offset=p.source_view.offset;let display_size=p.source_display_bytes();let source_end=(offset+SOURCE_VIEW_BYTES).min(display_size);
         let (prev,next,parts)=if source{
-            (offset>0&&!busy,source_end<p.bytes&&!busy,publication_parts(offset,source_end,p.bytes,SOURCE_VIEW_BYTES))
+            (offset>0&&!busy,source_end<display_size&&!busy,publication_parts(offset,source_end,display_size,SOURCE_VIEW_BYTES))
         }else if p.is_streamed(){
             (p.page>1,p.page<p.count,(p.count>1).then_some((u64::from(p.page),u64::from(p.count))))
         }else{
@@ -1250,7 +1365,7 @@ impl Workbench {
         let streamed=p.is_streamed();
         let copied=if source{
             p.source_view.page.as_ref().filter(|page|!page.escaped).map(|page|
-                if owner.comparison(){p.source_view.selected_text().unwrap_or(&page.display).to_owned()}else{page.display.clone()})
+                if owner.comparison()||p.decoded_text().is_some(){p.source_view.selected_text().unwrap_or(&page.display).to_owned()}else{page.display.clone()})
         }else{Some(p.blocks[start..end].iter().map(|block|block.runs.iter().map(|run|run.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n"))};
         let can_copy=copied.is_some();
         let (toggle_icon,toggle_label)=publication_mode_toggle_spec(source);
@@ -1280,16 +1395,16 @@ impl Workbench {
             .child(div().flex_1().min_w_0())
             .children(p.assistant_source().filter(|_|!owner.comparison()).map(|_|publication_toolbar_icon("publication-reader-assistant-history","list",i18n::action("reader.assistant.history"),true,false)
                 .on_click(cx.listener(move|this,_,_,cx|{if this.publication.as_ref().is_some_and(|p|p.view_id==view){this.toggle_reader_assistant_history(cx);}}))))
-            .child(publication_toolbar_icon("copy-pub","copy",i18n::action(if source&&owner.comparison()&&p.source_view.selected_text().is_some(){"reader.compare.copy-selection"}else if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
+            .child(publication_toolbar_icon("copy-pub","copy",i18n::action(if source&&(owner.comparison()||p.decoded_text().is_some())&&p.source_view.selected_text().is_some(){"reader.compare.copy-selection"}else if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
                 .when(can_copy,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if let Some(p)=this.publication_at(target).filter(|p|!source||p.source_view.page.as_ref().is_some_and(|page|page.offset==offset&&!page.escaped)){
-                        let current=if source&&owner.comparison(){p.source_view.page.as_ref().filter(|page|!page.escaped)
+                        let current=if source&&(owner.comparison()||p.decoded_text().is_some()){p.source_view.page.as_ref().filter(|page|!page.escaped)
                             .map(|page|p.source_view.selected_text().unwrap_or(&page.display).to_owned())}else{copied.clone()};
                         if let Some(text)=current{cx.write_to_clipboard(ClipboardItem::new_string(text));}
                     }
                 }))))
-            .child(publication_toolbar_icon("publication-view-toggle",toggle_icon,i18n::action(toggle_label),true,false)
-                .on_click(cx.listener(move|this,_,_,cx|{
+            .child(publication_toolbar_icon("publication-view-toggle",toggle_icon,i18n::action(toggle_label),!p.undecoded_original,false)
+                .when(!p.undecoded_original,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     // Primary and both comparison panes use the same one
                     // destination action. A queued input from an old pane,
                     // replacement, page or same-offset mode cycle is inert.
@@ -1300,9 +1415,11 @@ impl Workbench {
                     }else{
                         let result=this.publication_source_page_at(target,offset,cx);this.report(result,"");
                     }
-                })));
+                }))));
         let mut content=div().w_full().min_w_0().flex_shrink_0().px_4().py_3().flex().flex_col().gap_3();
         if source{
+            if p.undecoded_original{content=content.child(muted(i18n::text("reader.encoding.original-only")));}
+            else if let Some(encoding)=p.selected_encoding(){content=content.child(muted(format!("{} · {}",i18n::text("reader.encoding.decoded-text"),encoding.label())));}
             if busy{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-loading")));}
             else if p.source_view.error{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-unavailable")));}
             else if let Some(page)=p.source_view.page.as_ref(){
@@ -1567,6 +1684,41 @@ impl Workbench {
     #[test]fn publication_worker_data_stays_send(){
         fn require_send<T:Send>(){}require_send::<Publication>();
     }
+    #[test]fn explicit_encoding_opens_verified_original_without_overwriting_or_forging_anchors()->Result<()>{
+        let td=tempfile::tempdir()?;let mut lib=Library::open(td.path().join("library"))?;
+        let unit=lib.create("Encoding fixture")?;
+        let md=td.path().join("fixture.md");let text="# 中文\n\n原文内容\n";
+        let bytes=TextEncoding::Gbk.encode_strict(text,false)?;std::fs::write(&md,&bytes)?;lib.add_attachment(&unit,&md)?;
+        let m=lib.load(&unit)?;let a=m.attachments[0].clone();
+        let location=reader_tabs::Location{unit:unit.clone(),attachment:a.id.clone(),version:a.version,title:a.file_name.clone(),
+            cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
+        let original=lib.verified_attachment_path(&unit,&a.id)?;
+        // UTF8 failure is an honest raw-byte tab, not fabricated rendering.
+        let raw=Publication::fresh(original.clone(),a.file_name.clone(),false,unit.clone(),a.id.clone(),a.version,a.sha256.clone(),a.size,true).load(1)?;
+        assert!(raw.undecoded_original&&raw.source_mode()&&raw.blocks.is_empty());
+        assert!(raw.source_view_text().unwrap().1);assert!(raw.assistant_source().is_none());
+        assert!(Publication::open_with_encoding(&lib,&location,&a.sha256,TextEncoding::Utf8,&||true).is_err());
+        let p=Publication::open_with_encoding(&lib,&location,&a.sha256,TextEncoding::Gbk,&||true)?;
+        assert!(!p.undecoded_original&&!p.source_mode());assert_eq!(p.selected_encoding(),Some(TextEncoding::Gbk));
+        assert_eq!(p.decoded_text().unwrap().text,text);assert_eq!(p.source_display_bytes(),text.len() as u64);
+        assert!(p.assistant_source().is_none(),"decoded offsets cannot masquerade as original Markdown evidence");
+        let visible=p.blocks.iter().flat_map(|block|block.runs.iter().map(|run|run.text.as_str())).collect::<String>();assert!(visible.contains("原文内容"));
+        let p=p.load_source_view(lib.root(),0,&||true)?;assert_eq!(p.source_view_text().unwrap().0,text);
+        assert_eq!(std::fs::read(&original)?,bytes);assert_eq!(lib.load(&unit)?.revision,m.revision);
+        let html=td.path().join("fixture.html");let markup="<p>中文內容</p><script>inert</script>";
+        let raw=TextEncoding::Big5.encode_strict(markup,false)?;std::fs::write(&html,&raw)?;lib.add_attachment(&unit,&html)?;
+        let m=lib.load(&unit)?;let h=m.attachments.iter().find(|a|a.file_name=="fixture.html").unwrap();
+        let loc=reader_tabs::Location{unit:unit.clone(),attachment:h.id.clone(),version:h.version,title:h.file_name.clone(),
+            cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
+        let fallback=Publication::open_undecoded_html(&lib,&loc,&h.sha256,&||true)?;
+        assert!(fallback.undecoded_original&&fallback.source_mode());
+        let p=Publication::open_with_encoding(&lib,&loc,&h.sha256,TextEncoding::Big5,&||true)?;
+        let visible=p.blocks.iter().flat_map(|block|block.runs.iter().map(|run|run.text.as_str())).collect::<String>();
+        assert!(visible.contains("中文內容")&&!visible.contains("inert"));
+        assert_eq!(std::fs::read(lib.verified_attachment_path(&unit,&h.id)?)?,raw);assert_eq!(lib.load(&unit)?.revision,m.revision);
+        Ok(())
+    }
+
     #[test]fn verified_source_mode_restores_rendered_anchor_and_independent_comparison()->Result<()>{
         let td=tempfile::tempdir()?;let mut lib=Library::open(td.path().join("library"))?;let root=lib.root().to_owned();
         let unit=lib.create("Source fixture")?;let file=td.path().join("fixture.md");

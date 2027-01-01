@@ -1646,6 +1646,10 @@
     "compact": "Back",
     "full": "Return to the literature item"
   },
+  "reader.encoding.original-only": {"compact":"Original","full":"Default encoding could not decode this file; showing original bytes only. Choose another encoding from the tab menu."},
+  "reader.encoding.decoded-text": {"compact":"Decoded","full":"Decoded text (not original byte coordinates)"},
+  "reader.encoding.reopen": {"compact":"Encoding","full":"Open with another encoding"},
+  "reader.encoding.preference-failed": {"compact":"Warning","full":"Opened, but could not save encoding preference"},
   "reader.tabs.link-research": {"compact": "Add to research", "full": "Add to research"},
   "reader.tabs.more": {"compact": "More", "full": "More"},
   "reader.tabs.close": {"compact": "Close", "full": "Close"},

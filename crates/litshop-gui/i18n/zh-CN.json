@@ -1646,6 +1646,10 @@
     "compact": "返回",
     "full": "返回文献"
   },
+  "reader.encoding.original-only": {"compact":"原文","full":"默认编码无法解码；仅显示原始字节，请右键标签选择其他编码"},
+  "reader.encoding.decoded-text": {"compact":"解码","full":"解码后的文本（非原始字节坐标）"},
+  "reader.encoding.reopen": {"compact":"编码","full":"以其他编码打开"},
+  "reader.encoding.preference-failed": {"compact":"提醒","full":"已打开，未能保存编码偏好"},
   "reader.tabs.link-research": {"compact": "添加到研究", "full": "添加到研究"},
   "reader.tabs.more": {"compact": "更多", "full": "更多"},
   "reader.tabs.close": {"compact": "关闭", "full": "关闭"},
