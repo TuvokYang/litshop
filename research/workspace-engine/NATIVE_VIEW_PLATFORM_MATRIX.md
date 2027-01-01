@@ -32,3 +32,35 @@
 5. 验收矩阵先跑完全隔离的小文件/per-actor parallel fixture，而非安装组件或对真实工作区运行。必须覆盖共享只读依赖、两 actor 修改同一与不同路径、symlink/junction/ADS/hardlink/大小写、rename 跨边界/覆盖、mmap 与子孙进程持有句柄、provider crash/stop、取消与恢复、真实 quota/ENOSPC、原版本/普通输出保全、pin lease loss。之后才做 100k/1m path 和共享依赖的大盘 benchmark。证据不完整则关闭该 native backend，继续 typed 原合同，不自动选择全量备份或扩大权限。
 
 **实施优先级：Linux verified stream/reflink + Windows NTFS ordinary copy/typed（最快共同可靠底座）→ macOS APFS file clone/Windows ReFS 条件 clone（需要实机安全 workspace gate）→ Linux rootless OverlayFS（已接受的宿主隔离环境）→ ProjFS 与可选 VM 专项。** 保持一套操作事务和可逆历史。所有原生 lazy/VM 分支目前未准入；下次需要真实平台、独立测试盘和明确宿主能力，不能用文档/编译证明实际通过。
+
+
+## Alpha.85：真实 Linux lower 内容封存能力复核（独立研究）
+
+在当前运行环境只读检查：Linux **6.18.64 x86_64**，`/proc/config.gz` 明确 `# CONFIG_FS_VERITY is not set`、`# CONFIG_BTRFS_FS is not set`、`# CONFIG_F2FS_FS is not set`；ext4/OverlayFS/EROFS 已编入。工作位置是只读 ext4（statfs magic ef53），临时位置为只读 tmpfs（1021994）。系统头 `linux/fsverity.h` 存在 enable/measure/read-metadata ioctl 声明，未发现 fsverity CLI。**实际 kernel fs-verity 在此环境不可用**，而不是根据头文件推断支持；没有尝试启用现有文件、改 superblock、创建/挂载卷、安装组件或请求特权。当前也没有新的 FICLONE/OverlayFS 成功证据（之前 ext-family fixture 仍仅独立 stream fallback）。
+
+### 可以选择的证明与不能省略的边界
+
+- [Linux fs-verity 官方文档](https://docs.kernel.org/filesystems/fsverity.html)：在已支持且已启用相应卷特性的普通独立文件上，启用后文件内容只读，读/mmap 由 kernel 验证。启用时不能存在可写打开或可写共享映射；measure 的 digest 可常量时间获取，但它是 Merkle/descriptor digest，**不是原始文件 SHA-256**。内容封存不能封存 owner、mode、xattr、时间戳、文件名/链接/删除，普通复制/恢复也不保留 verity 状态；`READ_VERITY_METADATA` 本身返回的树数据还需要与可信 digest 验证。若未来接入，只有经过独立 source review、完整原始 SHA、实际 verity algorithm+digest、物理 ID、完整接受的 metadata、同 owner/scope/prefix/lease 的 host 私有独立对象才可考虑免重复读取该**内容**；每次访问仍核查精确绑定和当前权限，坏读 EIO/SIGBUS、未知/不支持或元数据漂移皆拒绝。不得把 verity 标志/measure 当整目录或原工作区不可变证据，不切换系统范围签名/挂载设置。
+- [FICLONE](https://man7.org/linux/man-pages/man2/ioctl_ficlone.2.html) 只提供独立文件共享块的优化，不是封存/归因/写者隔离；[OverlayFS](https://docs.kernel.org/filesystems/overlayfs.html) 仍要求真实不可修改的 backing lower，底层运行中变化语义不可靠，独立 upper/process-tree custody 与当前 scope 不可省略。Windows NTFS held HANDLE/ACL 与 ReFS [integrity streams](https://learn.microsoft.com/en-us/windows-server/storage/refs/integrity-streams) 的校验和不等于禁止写入；macOS APFS clone 同样是独立副本而非永久封存，[Apple chflags](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/chflags.2) 的用户 immutable 标志可由文件 owner 改回，不新增管理员或系统级 immutable 操作。
+- 可选 **Linux memfd 全量文件封印**，只用于很小的易失性数据对象。依据 [memfd_create](https://man7.org/linux/man-pages/man2/memfd_create.2.html) 和 [F_GET_SEALS/F_ADD_SEALS](https://man7.org/linux/man-pages/man2/F_GET_SEALS.2const.html)，必须确认实际 fd 同时具备 WRITE、GROW、SHRINK、SEAL，拒绝 FUTURE_WRITE alone（此前共享可写映射仍能修改内容）；不依赖模式位。数据只存在匿名内存，无稳定目录命名、设备上持久物料或 crash/power-loss 存储保证。它不等于通用 native path、整目录依赖去重或原生包运行隔离。
+
+### 真实匿名微型 fixture（10/10 PASS）
+
+仅在本进程新建 **44 字节**明确合成内容的匿名文件，使用本机 UAPI 确认的 `MFD_NOEXEC_SEAL`、CLOEXEC、ALLOW_SEALING、fcntl seal flags；没有文件系统命名、用户数据、外部程序、mount、提权或持久临时文件。Python 标准库封印常量未暴露，已从本机 linux/fcntl.h、linux/memfd.h、asm-generic/fcntl.h 核对数值后才实际调用。下面是对当前 kernel owned volatile object 的实际结果：
+
+| 检查 | 结果 |
+|---|---|
+| mode 0400 后已打开的可写 fd | 同一小字节仍可写，说明权限位不能封存此前已得到的写句柄 |
+| 存在 shared writable mapping 时加全封印 | EBUSY，原 seals 未改变 |
+| 结束共享可写映射后加全封印 | 原 fd 与 dup 实际 GET_SEALS 均含 WRITE/GROW/SHRINK/SEAL |
+| 原 fd pwrite | EPERM |
+| dup fd pwrite | EPERM |
+| ftruncate 缩短 | EPERM |
+| ftruncate 增长 | EPERM |
+| 新 shared writable mmap | EPERM |
+| MAP_PRIVATE COW 和只读 shared mapping | 私有改变不影响共享读，原始数据精确不变 |
+| 封印后本匿名对象非执行 mode 改变 | 实际允许，内容仍精确不变：metadata 尚需独立 witness |
+
+最终读取 SHA-256：`940c76821ec9d2c048673e765dffdfee6fc9cff0676f5f8fd4723f64f402c57e`，长度仍44，关闭所有自有 FD 后匿名物料释放。不是 fs-verity enable/measure 实测、持久存储或整个依赖树的测试，不证明任意 Agent 工作区执行隔离。
+
+**后续若有真实小对象复用需求**，可把该 ephemeral proof 限于同一已选、已验证的 typed dependency/version blob：创建新 data-only no-exec memfd，完整复制并验证后实际封印，绑定持有 FD/identity、byte SHA、metadata witness、owner current scope/prefix/lease；预算限制总 RAM/FD/对象大小与真实 close/reap，重验 seal/metadata，不保存或跨重启恢复匿名数据，原 durable history 仍独立保留。在新真实 workflow/owner证明之前不实现此缓存。现有 root/source/read/dependency 检查、actor/action/retention journal、物理发布和 whole writer custody 均不减少；普通生成结果继续不自动入保护历史。没有新的 native/MXC backend 准入。
