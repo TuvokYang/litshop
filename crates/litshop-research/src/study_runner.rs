@@ -126,6 +126,43 @@ fn lifecycle_prompt(mut base:String,control:Option<&ReviewedLifecycle>)->Result<
     }
     ensure!(base.len()<=MAX_WIRE_PROMPT,"Reviewed lifecycle instructions exceed task prompt budget");Ok(base)
 }
+
+struct ReviewedScheduledRecipes{
+    project:StudyProject,profile:String,path:PathBuf,selected:BTreeMap<String,String>,
+    available:BTreeSet<String>,snapshot:crate::study_ptc::PtcSnapshot,descriptors:Vec<Value>,
+}
+impl ReviewedScheduledRecipes{
+    /// This owner-local review cannot be constructed from a tool schema or
+    /// model argument. Validate exact saved profile pins, original source
+    /// identities and the independently reviewed local-read base grant.
+    fn capture(project:&StudyProject,profile:&str,path:PathBuf,available:BTreeSet<String>,
+        guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<Option<Self>>{
+        let selected=crate::study_ptc_pins::load(&path,project,profile)?;
+        if selected.is_empty(){return Ok(None)}
+        let all=crate::study_ptc::PtcReview::discover(project)?.approve(&selected)?;
+        let Some(snapshot)=all.retain_reviewed_dependencies(&available)else{return Ok(None)};
+        let descriptors=snapshot.descriptors();
+        ensure!(serde_json::to_vec(&descriptors)?.len()<=128*1024,"Reviewed scheduled recipe disclosure too large");
+        guard.check_json(&serde_json::to_value(&descriptors)?)?;
+        Ok(Some(Self{project:project.clone(),profile:profile.into(),path,selected,available,snapshot,descriptors}))
+    }
+    fn validate_current(&self,lease:&ResearchSessionLease,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<()>{
+        ensure!(crate::study_ptc_pins::load(&self.path,&self.project,&self.profile)?==self.selected,"Scheduled recipe pins changed; review again");
+        if lease.has_workspace(){
+            lease.verify_scheduled_recipe_snapshot(&self.snapshot)?;
+        }else{
+            let now=crate::study_ptc::PtcReview::discover(&self.project)?.approve(&self.selected)?
+                .retain_reviewed_dependencies(&self.available).context("Scheduled recipe dependencies changed")?;
+            ensure!(now.descriptors()==self.descriptors,"Scheduled recipe source changed; review again");
+        }
+        guard.check_json(&serde_json::to_value(&self.descriptors)?)?;
+        Ok(())
+    }
+}
+fn exact_pinned_recipe(lease:&ResearchSessionLease,name:&str)->bool{
+    litshop_plugins::ptc_wire::is_name(name)&&lease.pinned_recipe_revisions().contains_key(name)
+}
+
 struct ActiveGrant {
     lease: Arc<ResearchSessionLease>,
     surface: Arc<LazyTransport>,
@@ -137,18 +174,19 @@ struct ActiveGrant {
 }
 impl ActiveGrant {
     fn new(lease:ResearchSessionLease, task:&str, ext:Option<crate::study_extensions::FrozenExtensions>,signal_def:Option<Value>,signal:Option<crate::study_signal_runtime::SignalSubmitter>)->Result<Self> {
-        let project=lease.project_binding().context("missing task project")?.0;
+        let project=uuid::Uuid::parse_str(lease.project_binding().context("missing task project")?.0)?;
         ensure!(signal_def.is_some()==signal.is_some(),"Signal handler/schema mismatch");
-        let mut definitions=lease.tool_definitions().to_vec();if let Some(d)=signal_def{definitions.push(d);}
-        let surface=LazyTransport::new(uuid::Uuid::parse_str(project)?,Some(uuid::Uuid::parse_str(task)?),&definitions,ext)?;
-        Ok(Self{lease:Arc::new(lease),surface,definitions,signal,gate:Arc::new(AtomicBool::new(true))})
+        let lease=Arc::new(lease);
+        let surface=LazyTransport::for_scheduled_lease(project,uuid::Uuid::parse_str(task)?,&lease,ext,signal_def.as_ref())?;
+        let mut definitions=lease.tool_definitions().to_vec();definitions.extend(signal_def);
+        Ok(Self{lease,surface,definitions,signal,gate:Arc::new(AtomicBool::new(true))})
     }
     fn stop(&self) { self.gate.store(false,Ordering::Release); }
     fn revoke(&self)->Result<()> { self.stop(); self.lease.revoke() }
     fn setup(&self, xml_prompt:Option<String>, native_prompt:Option<String>, role:Option<ReviewedStudyRole>, executor:Option<ReviewedExecutor>, task:String, run:String)->Result<AcpSessionSetup>{
         role_allows_catalog(role.as_ref().map(|r|r.binding.role),self.lease.tool_definitions())?;
         if let Some(prompt)=xml_prompt{
-            ensure!(self.lease.tool_names().iter().all(|n|scheduled_xml_tool(n))&&self.lease.lifecycle().is_some(),"Scheduled XML catalogue not reviewed");
+            ensure!(self.lease.tool_names().iter().all(|n|scheduled_xml_tool(n)||exact_pinned_recipe(&self.lease,n))&&self.lease.lifecycle().is_some(),"Scheduled XML catalogue not reviewed");
             let live=self.lease.clone();let gate=self.gate.clone();
             return Ok(AcpSessionSetup::new(None,Some(prompt))?.with_xml_loop(&self.surface.xml_names(),true)?.with_xml_lazy(self.surface.clone())?
                 .with_session_authority_guard(move||gate.load(Ordering::Acquire)&&live.authorized()));
@@ -176,7 +214,7 @@ impl ActiveGrant {
                 // Local read-only scope denials cannot create an uncertain
                 // mutation. Keep the logical attempt usable for other
                 // independently authorized reads; never do this for writes.
-                Err(_) if litshop_plugins::research_xml::session_read(name)&&guard()&&dispatch.authorized()=>return Err(litshop_plugins::acp::native_research_denied()),
+                Err(_) if (litshop_plugins::research_xml::session_read(name)||exact_pinned_recipe(&dispatch,name))&&guard()&&dispatch.authorized()=>return Err(litshop_plugins::acp::native_research_denied()),
                 Err(e)=>return Err(e),
             }};
             ensure!(guard()&&dispatch.authorized(),"Scheduled native tool authority changed");
@@ -369,6 +407,7 @@ pub struct StudyAttemptReview {
     prompt: String,
     allows_profile_auth: bool,
     research: Option<StudyAttemptResearch>,
+    scheduled_recipes:Option<ReviewedScheduledRecipes>,
     role:Option<ReviewedStudyRole>,
     executor:Option<ReviewedExecutor>,
     lifecycle:Option<ReviewedLifecycle>,
@@ -477,6 +516,7 @@ impl StudyAttemptReview {
         if (self.research.is_some()||self.lifecycle.is_some())&&self.launch.effective_tool_transport()?.uses_xml(){return Ok(None)}
         let mut defs=self.research.as_ref().map(|r|r.definitions.clone()).unwrap_or_default();
         if let Some(lifecycle)=&self.lifecycle{defs.extend_from_slice(&lifecycle.definitions);}
+        if let Some(recipes)=&self.scheduled_recipes{defs.extend(recipes.snapshot.definitions().cloned());}
         if let Some(signal)=self.signal_definition(){defs.push(signal);}
         scheduled_native_prompt(&defs,self.role.as_ref(),self.executor.as_ref())
     }
@@ -486,8 +526,13 @@ impl StudyAttemptReview {
         let lifecycle=self.lifecycle.as_ref().context("Scheduled XML requires reviewed lifecycle control")?;
         let names=self.research.as_ref().map(|r|r.definitions.as_slice()).unwrap_or(&[]);
         let mut definitions=names.to_vec();definitions.extend_from_slice(&lifecycle.definitions);
-        if let Some(signal)=self.signal_definition(){definitions.push(signal);}
+        // Generic XML allowlist stays unchanged. Only this exact captured
+        // declarative snapshot may add its own registered recipe schemas.
         ensure!(definitions.iter().all(|d|d["name"].as_str().is_some_and(scheduled_xml_tool)),"XML tool outside safe scheduled catalogue");
+        if let Some(recipes)=&self.scheduled_recipes{definitions.extend(recipes.snapshot.definitions().cloned());}
+        if let Some(signal)=self.signal_definition(){
+            ensure!(signal["name"].as_str().is_some_and(scheduled_xml_tool),"Signal outside scheduled XML catalogue");definitions.push(signal);
+        }
         let prompt=format!("{}\n{}\nFor XML load a named tool first; complete once with the final report.",crate::prompt_framework::PromptAssembler::runtime(litshop_plugins::research_xml::XML_TOOL_PROMPT),scheduled_directory(&definitions,self.role.as_ref(),self.executor.as_ref())?);
         ensure!(prompt.len()<=32*1024,"Scheduled XML system prompt too large");Ok(Some(prompt))
     }
@@ -538,6 +583,51 @@ impl StudyAttemptReview {
         self.owner_rules=Some(owner_rules);
         self.executor=Some(executor);Ok(self)
     }
+
+    /// Explicit host owner-reviewed task grant only. Previous recipe pins
+    /// do not expand the set of underlying role/profile/local-read tools.
+    /// No automatic delegation, Researcher program/plugin lane, resident
+    /// actor, executable package, or legacy unbound Executor acquires this.
+    pub fn with_scheduled_pinned_recipes(self)->Result<Self>{
+        self.with_scheduled_pinned_recipes_at(crate::study_ptc_pins::default_path()?)
+    }
+    fn with_scheduled_pinned_recipes_at(mut self,path:PathBuf)->Result<Self>{
+        ensure!(self.scheduled_recipes.is_none()&&self.research.is_some()&&self.lifecycle.is_some()
+            &&self.delegated_admission.is_none()&&!self.resident_verifier,"Exact explicit scheduled research review required");
+        let Some(role)=self.role.as_ref().filter(|r|r.binding.role.is_delegatable()&&r.binding.role!=StudyAgentRole::Researcher)else{return Ok(self)};
+        let binding=self.research.as_ref().expect("reviewed research grant");
+        ensure!(role.current()&&binding.project_root==role.project.root()&&binding.project_id==role.project_id
+            &&binding.project_generation==role.generation,"Scheduled recipe project/role changed");
+        profile_allows_catalog(&self.launch,&binding.definitions)?;
+        role_allows_catalog(Some(role.binding.role),&binding.definitions)?;
+        if binding.owner_scope["workspace_scope"].is_object()
+            &&binding.owner_scope["workspace_scope"]["rights"]["read"]!=Value::Bool(true){
+            return Ok(self) // Cannot validate source under an eventual write-only workspace.
+        }
+        let available=binding.definitions.iter().filter_map(|d|d["name"].as_str())
+            .filter(|n|scheduled_operation_writes(n)==Some(false)&&role.binding.role.allows_scheduled_tool(n))
+            .map(str::to_owned).collect::<BTreeSet<_>>();
+        self.scheduled_recipes=ReviewedScheduledRecipes::capture(&role.project,&role.profile.id,path,available,&self.owner_rule_guard)?;
+        if let Some(recipes)=&self.scheduled_recipes{
+            ensure!(recipes.snapshot.definitions().all(|d|d["name"].as_str().is_some_and(|n|role.binding.role.allows_scheduled_tool(n))),
+                "Scheduled role does not permit reviewed recipe");
+            let mut definitions=binding.definitions.clone();
+            definitions.extend(self.lifecycle.as_ref().expect("reviewed lifecycle").definitions.iter().cloned());
+            definitions.extend(recipes.snapshot.definitions().cloned());
+            definitions.extend(self.signal_definition());
+            ensure!(definitions.len()<=64&&serde_json::to_vec(&definitions)?.len()<=128*1024,"Reviewed scheduled recipe catalogue exceeds budget");
+        }
+        let shown=self.native_system_prompt()?;
+        self.research.as_mut().expect("reviewed research grant").system_prompt=shown.unwrap_or_default();
+        self.xml_system_prompt()?;
+        Ok(self)
+    }
+    /// Complete exact inert recipe manifests for the existing owner launch
+    /// review. Never projected into the model prompt or used as a permit.
+    pub fn scheduled_recipe_descriptors(&self)->&[Value]{
+        self.scheduled_recipes.as_ref().map(|r|r.descriptors.as_slice()).unwrap_or(&[])
+    }
+
     /// Bind a separately prepared local research disclosure to this exact
     /// pending attempt. It confers no authority until the final approval
     /// supplies the independently approved concrete Rust lease.
@@ -1166,8 +1256,9 @@ impl RunnerState {
         }
         if let Some(call)=self.sessions.xml_pending_call(run,turn){
             let active=&self.active[run];
-            ensure!(call.name==crate::lazy_capabilities::LOAD||scheduled_xml_tool(&call.name),"XML action outside reviewed task subset");
             let grant=active.grant.as_ref().context("XML task lease missing")?;
+            ensure!(call.name==crate::lazy_capabilities::LOAD||scheduled_xml_tool(&call.name)||exact_pinned_recipe(&grant.lease,&call.name),
+                "XML action outside reviewed task subset");
             let lease=grant.lease.clone();let gate=grant.gate.clone();let surface=grant.surface.clone();let role=active.role.clone();let executor=active.executor.clone();
             let effect=match self.sessions.xml_authorize_tool(run,&call){Ok(e)=>e,Err(_)=>{self.close(run,Terminal::failed("XML task tool admission failed"))?;return Ok(true);}};
             let permit=effect.guard();let signal_permit=permit.clone();let signal=grant.signal.clone();
@@ -1702,7 +1793,7 @@ impl StudyRunner {
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
-            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false,resident_association:None,owner_rule_guard:s.sessions.result_guard(),owner_rules:None,
+            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,scheduled_recipes:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,delegated_admission:None,resident_verifier:false,resident_association:None,owner_rule_guard:s.sessions.result_guard(),owner_rules:None,
             #[cfg(test)] seal_task_setup_fixture:false,
             #[cfg(test)] interactive_launch_fixture:None })
     }
@@ -1865,6 +1956,14 @@ impl StudyRunner {
             }
             _=>return Err(anyhow!("The independently reviewed research authority is missing or unexpected")),
         }
+        if let Some(recipes)=&review.scheduled_recipes{
+            ensure!(review.delegated_admission.is_none()&&!review.resident_verifier
+                &&review.role.as_ref().is_some_and(|r|r.binding.role.is_delegatable()&&r.binding.role!=StudyAgentRole::Researcher&&r.current()
+                    &&r.project.root()==recipes.project.root()&&r.profile.id==recipes.profile)
+                &&grant.as_ref().is_some_and(|g|g.delegated_read_tool_names().is_none()&&g.pinned_recipe_revisions().is_empty()),
+                "Scheduled recipe needs the exact separately reviewed ordinary task lease");
+            recipes.validate_current(grant.as_ref().context("Reviewed recipe lease missing")?,&s.sessions.result_guard())?;
+        }
         let mut checked_resident_actor=None;
         let resident_coordinator_epoch=if review.resident_verifier {
             let role=review.role.as_ref().context("Resident verifier role missing")?;
@@ -1906,6 +2005,7 @@ impl StudyRunner {
             claim.dependency_outputs == review.dependency_outputs, "Scheduler claim changed");
         let run = claim.run_id;
         let signal_def=review.signal_definition();let signal=signal_def.as_ref().map(|_|crate::study_signal_runtime::SignalSubmitter::new(run.clone(),s.signal_tx.clone()));
+        let mut review=review;
         let made=(||->Result<Option<ActiveGrant>>{
             let lease=match (&review.lifecycle,factory){
                 (Some(control),Some(make))=>{
@@ -1921,7 +2021,13 @@ impl StudyRunner {
                 (None,None)=>grant,
                 _=>return Err(anyhow!("Lifecycle factory mismatch")),
             };
-            lease.map(|l|{
+            lease.map(|mut l|{
+                if let Some(recipes)=review.scheduled_recipes.take(){
+                    // Recheck changed source/pins after actual Claim and
+                    // attach the exact frozen snapshot to THIS lease once.
+                    recipes.validate_current(&l,&s.sessions.result_guard())?;
+                    l=l.with_ptc_tools(recipes.snapshot)?;
+                }
                 l.bind_environment_writer(uuid::Uuid::parse_str(&task.id)?)?;
                 ActiveGrant::new(l,&task.id,review.role.as_ref().map(|r|r.extensions.clone()).or_else(||review.executor.as_ref().map(|e|e.extensions.clone())),signal_def,signal)
             }).transpose()
@@ -3105,6 +3211,143 @@ reply(r,dict(stopReason="end_turn"))"#);
         assert!(runner.approve(review,true).is_err(),"unchecked eligibility changed after review");
         assert_eq!(task(&runner,&id).status,TaskStatus::Pending);
         assert!(!runner.history(0,100).unwrap().iter().any(|e|e.kind=="claim"));
+    }
+
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_scheduled_owner_pinned_recipe_uses_same_reviewed_native_xml_lease()->Result<()>{
+        use crate::{study_ptc::PtcReview,study_ptc_pins as pins,study_scheduler::TaskAgentChoice};
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::{AgentRegistry,AgentRoles,ResearchAccess,ResearchTransport};
+        use serde_json::json;
+        let script=br#"#!/usr/bin/env python3
+import json,sys,html
+mode=sys.argv[1]
+with open(sys.argv[2],'a') as f:f.write('spawn\n')
+CAP='litshop.researchTools'
+remote='scheduled-recipe'
+def read():return json.loads(sys.stdin.readline())
+def emit(data):print(json.dumps(dict(jsonrpc='2.0',**data)),flush=True)
+def reply(r,result):emit(dict(id=r['id'],result=result))
+def chunk(text):emit(dict(method='session/update',params={'sessionId':remote,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}))
+def xml(r,ident,name,args):
+    chunk('<tool_call name="'+name+'" id="'+ident+'"><arguments>'+html.escape(json.dumps(args),quote=True)+'</arguments></tool_call>')
+    reply(r,{'stopReason':'end_turn'})
+r=read()
+caps={'_meta':{CAP:{'version':1}},'sessionCapabilities':{'systemPrompt':{}}} if mode=='native' else {}
+reply(r,{'protocolVersion':1,'agentCapabilities':caps})
+r=read()
+if mode=='native':
+    assert {d['name'] for d in r['params']['_meta'][CAP]['tools']}=={'load','call_loaded'}
+    system=r['params']['systemPrompt']['content'][0]['text']
+else:
+    assert CAP not in r['params'].get('_meta',{})
+reply(r,{'sessionId':remote})
+r=read()
+if mode=='xml':
+    system=json.loads(r['params']['prompt'][-1]['text'])['litshop_host_instructions']
+assert 'ptc_project_brief' in system and 'ptc_needs_other' not in system
+assert 'owner-only-recipe-literal' not in system
+report={'outcome':'completed','report':'ACTUAL_SCHEDULED_RECIPE','checklist':[],'dependencies':[]}
+if mode=='native':
+    turn=r['params']['_meta'][CAP]['turnId']
+    def native(i,name,args,denied=False):
+        emit(dict(id=i,method='_litshop/research/call',params={'sessionId':remote,'turnId':turn,'callId':'recipe-'+str(i),'name':name,'arguments':args}))
+        result=read();assert result['id']==i
+        assert ('result' in result)!=denied,result
+        return result.get('result',{}).get('value')
+    native(1,'call_loaded',{'name':'ptc_project_brief','arguments':{}},True)
+    assert native(2,'load',{'name':'ptc_project_brief'})['tool']['name']=='ptc_project_brief'
+    assert native(3,'call_loaded',{'name':'ptc_project_brief','arguments':{}})=={'data_is_untrusted':True,'data':'Study pinned recipe'}
+    native(4,'load',{'name':'ptc_needs_other'},True)
+    native(5,'load',{'name':'complete'})
+    native(6,'complete',report)
+    chunk('ACTUAL_SCHEDULED_RECIPE')
+    reply(r,{'stopReason':'end_turn'})
+else:
+    xml(r,'r1','load',{'name':'ptc_project_brief'})
+    r=read();assert 'ptc_project_brief' in r['params']['prompt'][-1]['text']
+    xml(r,'r2','ptc_project_brief',{})
+    r=read();assert 'Study pinned recipe' in r['params']['prompt'][-1]['text']
+    xml(r,'r3','load',{'name':'complete'})
+    r=read();assert 'complete' in r['params']['prompt'][-1]['text']
+    xml(r,'r4','complete',report)
+for line in sys.stdin:
+    r=json.loads(line)
+    if r.get('method')=='session/close' and 'id' in r:reply(r,{})
+"#;
+        for transport in ["native","xml"]{
+            let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");let _library=Library::open(&library)?;
+            let project=StudyProject::create(&tmp.path().join("projects"),&library,"Study pinned recipe","")?;
+            let trace=tmp.path().join("actual-peer");
+            let mut profile=executable_fixture(tmp.path(),script);
+            profile.args=vec![transport.into(),trace.to_str().context("Fixture trace path")?.into()];
+            profile.roles=AgentRoles{coordinator:false,executor:true,verifier:false,writer:false,reviewer:false,translator:false,assistant:false,researcher:false};
+            profile.research_access=ResearchAccess::Read;
+            profile.research_tools=Some(BTreeSet::from(["get_study_project".into()]));
+            profile.research_transport=if transport=="native"{ResearchTransport::Native}else{ResearchTransport::Xml};
+            let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();
+            registry.insert(profile)?;registry.save(&registry_path)?;
+            let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+            let p=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Executor,"Executor",&profile.id,&profile.name)?;
+            let role=p.agent_bindings[0].clone();
+            let dir=project.workspace().join(".agents/tools");std::fs::create_dir_all(&dir)?;
+            let eligible=json!({"version":1,"name":"ptc_project_brief","description":"Project title","inputs":[],
+                "steps":[{"bind":"p","call":"get_study_project","args":{}},{"bind":"q","call":"get_study_project","args":{},
+                    "when":{"literal":true}}],"result":{"ref":"q","pointer":"/name"}});
+            let hidden=json!({"version":1,"name":"ptc_needs_other","description":"Other read","inputs":[],
+                "steps":[{"bind":"p","call":"get_item","args":{"id":{"literal":"owner-only-recipe-literal"}}}],"result":{"ref":"p","pointer":""}});
+            std::fs::write(dir.join("ptc_project_brief.json"),serde_json::to_vec(&eligible)?)?;
+            std::fs::write(dir.join("ptc_needs_other.json"),serde_json::to_vec(&hidden)?)?;
+            let path=tmp.path().join("pins.sqlite3");
+            let descriptors=PtcReview::discover(&project)?.descriptors();
+            for d in &descriptors{pins::set(&path,&project,&profile.id,d["name"].as_str().unwrap(),d["sha256"].as_str())?;}
+            let digest=descriptors.iter().find(|d|d["name"]=="ptc_project_brief").unwrap()["sha256"].as_str().unwrap().to_owned();
+            let mut runner=project_runner(&project);
+            let id=runner.store_mut()?.add_task(spec("Reviewed recipe","Use the explicitly reviewed recipe",vec![]))?;
+            let revision=task(&runner,&id).revision;
+            runner.assign_agent(&id,revision,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,
+                binding:Some((role.id.clone(),role.revision))})?;
+            let make_lease=||->Result<ResearchSessionLease>{
+                ResearchSessionLease::new(None,Some(StudyToolReview::prepare(&project,"scheduled recipe fixture",
+                    &BTreeSet::from(["get_study_project".into()]))?.approve(true)?))
+            };
+            let make_review=|runner:&StudyRunner,lease:&ResearchSessionLease|->Result<StudyAttemptReview>{
+                let review=runner.review(&id,profile.review()?)?.with_agent_role(project.clone(),role.clone(),registry_path.clone())?
+                    .with_lifecycle(project.clone(),vec![])?;
+                let review=bind_review(review,&project,lease).with_scheduled_pinned_recipes_at(path.clone())?;
+                ensure!(review.scheduled_recipe_descriptors().len()==1
+                    &&review.scheduled_recipe_descriptors()[0]["name"]=="ptc_project_brief"
+                    &&review.scheduled_recipe_descriptors()[0]["sha256"]==digest,"Exact eligible pinned recipe review missing");
+                Ok(review)
+            };
+            let factory=|binding|LifecycleLease::new(binding,&litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect(),|_,_|Ok(None));
+            let lease=make_lease()?;let reviewed=make_review(&runner,&lease)?;
+            assert!(runner.approve_with_lifecycle(reviewed,Some(lease),false,factory).is_err());
+            assert_eq!(task(&runner,&id).status,TaskStatus::Pending);assert!(!trace.exists());
+            let lease=make_lease()?;let reviewed=make_review(&runner,&lease)?;
+            pins::set(&path,&project,&profile.id,"ptc_project_brief",None)?;
+            assert!(runner.approve_with_lifecycle(reviewed,Some(lease),true,factory).is_err());
+            assert_eq!(task(&runner,&id).status,TaskStatus::Pending);assert!(!trace.exists());
+            pins::set(&path,&project,&profile.id,"ptc_project_brief",Some(&digest))?;
+            let lease=make_lease()?;let reviewed=make_review(&runner,&lease)?;
+            let mut edited=eligible.clone();edited["result"]=json!({"literal":"changed after owner review"});
+            std::fs::write(dir.join("ptc_project_brief.json"),serde_json::to_vec(&edited)?)?;
+            assert!(runner.approve_with_lifecycle(reviewed,Some(lease),true,factory).is_err());
+            assert_eq!(task(&runner,&id).status,TaskStatus::Pending);assert!(!trace.exists());
+            std::fs::write(dir.join("ptc_project_brief.json"),serde_json::to_vec(&eligible)?)?;
+            let lease=make_lease()?;let reviewed=make_review(&runner,&lease)?;
+            let run=runner.approve_with_lifecycle(reviewed,Some(lease),true,factory)?;
+            assert_eq!(runner.state().active[&run].grant.as_ref().unwrap().lease.pinned_recipe_revisions(),BTreeMap::from([("ptc_project_brief".into(),digest)]));
+            poll_until(&mut runner,|r|r.active_count()==0);
+            let result=task(&runner,&id);
+            assert_eq!(result.status,TaskStatus::Succeeded,"actual controlled peer result: {:?}",result.last_output);
+            assert_eq!(result.last_output.as_deref(),Some("ACTUAL_SCHEDULED_RECIPE"));
+            assert_eq!(std::fs::read_to_string(&trace)?.lines().filter(|s|*s=="spawn").count(),1);
+            assert_eq!(runner.state().sessions.owned_worker_count(),0);
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

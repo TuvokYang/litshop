@@ -2,7 +2,7 @@
   "name": "litshop-vscode",
   "displayName": "Litshop",
   "description": "Litshop library and research views with explicitly reviewed metadata edits over local application RPC.",
-  "version": "0.1.0-alpha.84",
+  "version": "0.1.0-alpha.85",
   "publisher": "litshop",
   "private": true,
   "engines": { "vscode": "^1.96.0" },
