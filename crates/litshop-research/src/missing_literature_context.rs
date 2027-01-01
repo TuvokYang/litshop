@@ -116,7 +116,7 @@ fn status(reader:Option<&LibraryReader>,reference:&LiteratureSnapshot,marked:boo
         let exact=reader.historical_manifest(&reference.unit_id,reference.revision).ok()
             .and_then(|m|LiteratureSnapshot::from_manifest(&m).ok()).is_some_and(|old|reference.matches_retained(&old));
         if !exact{return Some(Status::RetainedRevisionUnverified)}
-    }else if current!=*reference{return Some(Status::IdentityAmbiguous)}
+    }else if !reference.matches_retained(&current){return Some(Status::IdentityAmbiguous)}
     if marked{Some(Status::ReferenceMarkedMissing)}else{None}
 }
 /// Intentionally ID-free subset of the authoritative reconciliation status.
@@ -176,7 +176,11 @@ pub(crate) fn collect_with_reconciliation(snapshot:&StudySnapshot,library:&Path,
     // Prioritize explicitly marked missing references, then bounded exact
     // local probes for attached references. More than this is not claimed as checked.
     let mut rows=MissingLiteratureContext{reference_count,checked_count:0,issue_count:0,omitted_issues:0,issues:vec![],
-        recovery_tools:["list_study_references","get_study_reference","search_library","search_public_literature","list_study_reference_candidates","replace_study_reference"]
+        recovery_tools:[
+            "list_study_references","get_study_reference","search_library","search_public_literature",
+            "list_study_reference_candidates","replace_study_reference",
+            litshop_plugins::acquisition_wire::SEARCH,litshop_plugins::acquisition_wire::STAGE,litshop_plugins::acquisition_wire::COMMIT,
+        ]
             .into_iter().filter(|n|names.iter().any(|s|s.as_str()==*n)).map(str::to_owned).collect()};
     let ordered=refs.clone().filter(|(_,v)|v.status==ReferenceStatus::Missing)
         .chain(refs.filter(|(_,v)|v.status==ReferenceStatus::Attached));
@@ -228,6 +232,15 @@ mod tests {
         let context=collect_receipt(&snapshot,&library,&names,Some(&receipt))?.projection()?;
         assert_eq!(context["snapshot"]["issues"][0]["status"],"relocated_identity_candidate");
         assert!(context.to_string().contains(&original)&&!context.to_string().contains(&candidate));
+        use litshop_plugins::acquisition_wire::{SEARCH,STAGE,COMMIT};
+        let recovery=|allowed:Vec<String>|->Result<Value>{
+            let value=collect_receipt(&snapshot,&library,&allowed,Some(&receipt))?.projection()?;
+            Ok(value["snapshot"]["recovery_tools"].clone())
+        };
+        assert_eq!(recovery(vec!["list_study_references".into()])?,json!(["list_study_references"]));
+        assert_eq!(recovery(vec![SEARCH.into()])?,json!([SEARCH]));
+        assert_eq!(recovery(vec![SEARCH.into(),STAGE.into(),COMMIT.into(),"unknown".into()])?,json!([SEARCH,STAGE,COMMIT]));
+
         let mut wrong=receipt.clone();wrong.project_id=uuid::Uuid::new_v4().to_string();
         let context=collect_receipt(&snapshot,&library,&names,Some(&wrong))?.projection()?;
         assert_eq!(context["snapshot"]["issues"][0]["status"],"original_uuid_absent_unresolved");
