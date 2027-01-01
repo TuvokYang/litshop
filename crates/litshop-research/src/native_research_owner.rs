@@ -6,8 +6,9 @@ use anyhow::{ensure,Context,Result};
 use crate::{delegated_run_policy::{DelegatedRoleSelection,DelegatedRunScopeReview,DelegatedQuestionHandler,DelegatedRunPolicy,DelegatedCandidate,DelegatedAdmissionFence,DelegatedRunScopeStatus},study_project::StudyProject,
     study_scheduler::{StudyStore,MainSessionReview,MainCoordinatorSession,MainWorkflowSelection,CoordinatorProgress,ReclaimRecord},
     task_manual_session::{TaskManualRuntime,TaskManualLaunchReview,ManualSessionView,ManualAction,ManualControlReceipt,ManualReclaimUpdate}};
-use litshop_plugins::{acp::{AcpAuthMethod,AcpConnectFailure},acp_sessions::{SessionManager,SessionPhase,SessionUpdate},
-    execution_result_guard::ResultGuard,agent_profiles::default_registry_path};
+use litshop_plugins::{acp::{AcpAuthMethod,AcpConnectFailure},acp_sessions::{AgentOptionView,ModelCapacityControl,SessionManager,SessionPhase,SessionStatus,SessionUpdate},
+    agent_telemetry::{AccountQuota,ContextBreakdown},execution_result_guard::ResultGuard,
+    agent_profiles::{AgentProfile,ConfigValue,default_registry_path},prompt_content::PromptCapabilities};
 use std::{collections::VecDeque,time::{Duration,Instant}};
 use uuid::Uuid;
 
@@ -17,11 +18,135 @@ impl NativeMainLaunchReview{
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 struct MainFence{epoch:String,revision:u64,phase:SessionPhase,active_turn:Option<u64>,completed_turn:Option<u64>,owner_closing:bool,fresh_turn_ready:bool}
+/// Owner-only display snapshot from the exact admitted Coordinator.
+/// No profile IDs, remote/session credentials, raw option values, mutation
+/// controls, cost estimates, or reference-catalog capacity inference.
+#[derive(Clone,Debug,PartialEq)]
+pub struct NativeMainTelemetry{
+    pub config_revision:u64,
+    pub config_pending:bool,
+    pub model:Option<String>,
+    pub effort:Option<String>,
+    pub context_tier:Option<String>,
+    pub output_tier:Option<String>,
+    pub capabilities:Option<PromptCapabilities>,
+    pub context:Option<NativeMainContext>,
+    pub quota:Option<AccountQuota>,
+    pub cache_warning:bool,
+    /// Actual completed physical turn's average wall TPS, only if both
+    /// recorded configuration revisions still match this actor's current configuration.
+    pub average_wall_tps:Option<f64>,
+}
+#[derive(Clone,Debug,PartialEq)]
+pub struct NativeMainContext{
+    pub used:u64,pub size:u64,pub breakdown:Option<ContextBreakdown>,
+}
+impl NativeMainTelemetry{
+    fn safe_label(value:&str,guard:&ResultGuard)->Option<String>{
+        (!value.is_empty()&&value.len()<=96&&value==value.trim()&&
+            value.chars().all(|c|c.is_alphanumeric()||matches!(c,' '|'-'|'_'|'.'|'('|')'|'+'|','|'%'|'·'))&&
+            guard.check_bytes(value.as_bytes()).is_ok()).then(||value.to_owned())
+    }
+    fn primary(option:&AgentOptionView)->Option<u8>{
+        if !option.research_control_allowed(){return None;}
+        match option.category.as_deref(){
+            Some("model")=>Some(0),Some("thought_level")=>Some(1),
+            None=>match option.id.chars().filter(|c|c.is_ascii_alphanumeric()).map(|c|c.to_ascii_lowercase()).collect::<String>().as_str(){
+                "model"|"modelid"|"modelselection"=>Some(0),
+                "thoughtlevel"|"reasoningeffort"|"reasoning"|"reasoninglevel"=>Some(1),
+                _=>None,
+            },
+            _=>None,
+        }
+    }
+    fn selected_label(options:&[AgentOptionView],matches:impl Fn(&AgentOptionView)->bool,allow_raw:impl Fn(&str)->bool,guard:&ResultGuard)->Option<String>{
+        let mut found=options.iter().filter(|o|matches(o));
+        let first=found.next()?;
+        if found.next().is_some(){return None;}
+        let ConfigValue::Select(value)=&first.current else{return None};
+        let mut labels=first.values.iter().filter(|(v,_)|v==&first.current);
+        let (_,label)=labels.next()?;
+        if labels.next().is_some()||(label==value&&!allow_raw(value)){return None;}
+        Self::safe_label(label,guard)
+    }
+    fn public_tier(value:&str)->bool{
+        let v=value.to_ascii_lowercase();
+        let n=v.strip_suffix('k').or_else(||v.strip_suffix('m')).unwrap_or(&v);
+        (!n.is_empty()&&n.bytes().all(|b|b.is_ascii_digit()))
+            ||matches!(v.as_str(),"small"|"medium"|"large"|"default"|"auto"|"long"|"max"|"high"|"low")
+    }
+    fn safe_quota(raw:&AccountQuota,guard:&ResultGuard)->Option<AccountQuota>{
+        // Preserve actual numeric observations/windows/units; replace
+        // opaque IDs (which are not human labels) only in this local
+        // presentation DTO. No hidden provider/account IDs are exposed.
+        let mut quota=raw.clone();
+        for pool in &mut quota.pools{
+            pool.pool_id="—".into();
+            pool.label=pool.label.as_deref().and_then(|v|Self::safe_label(v,guard));
+            for meter in &mut pool.meters{
+                meter.meter_id="—".into();
+                meter.label=meter.label.as_deref().and_then(|v|Self::safe_label(v,guard));
+                meter.unit=meter.unit.as_deref().and_then(|v|Self::safe_label(v,guard));
+                meter.window=meter.window.as_deref().and_then(|v|Self::safe_label(v,guard));
+                meter.resets_at=meter.resets_at.take().filter(|v|v.len()<=48&&v.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'T'|b'Z'|b':'|b'-'|b'+'|b'.'))&&guard.check_bytes(v.as_bytes()).is_ok());
+            }
+        }
+        guard.check_json(&serde_json::to_value(&quota).ok()?).ok()?;
+        Some(quota)
+    }
+    fn completed_wall_tps(status:&SessionStatus,guard:&ResultGuard)->Option<f64>{
+        use litshop_plugins::turn_telemetry::{TokenBasis,TurnOutcome};
+        if status.active_turn.is_some()||status.config_pending||status.config_revision==0||status.telemetry_persist_failed{return None;}
+        let receipt=status.last_turn_telemetry.as_deref()?;
+        if receipt.local_session_id!=status.local_id||receipt.session_epoch.as_deref()!=Some(status.session_epoch.as_str())
+            ||status.completed_turn!=Some(receipt.turn)||receipt.turn==0||receipt.profile_id!=status.binding.profile_id
+            ||receipt.profile_revision!=status.binding.profile_revision||receipt.executable_sha256!=status.binding.executable_sha256
+            ||receipt.config_before.revision!=status.config_revision||receipt.config_after.revision!=status.config_revision
+            ||receipt.outcome!=TurnOutcome::Completed||receipt.statistics.elapsed_ms==0
+            ||!matches!(receipt.statistics.token_basis,TokenBasis::ProviderTurn|TokenBasis::ObservedModelCalls){return None;}
+        let rate=receipt.statistics.average_tps.filter(|v|v.is_finite()&&*v>=0.)?;
+        guard.check_json(&serde_json::json!(rate)).ok()?;
+        Some(rate)
+    }
+    pub(crate) fn from_status(profile:&AgentProfile,status:&SessionStatus,guard:&ResultGuard)->Option<Self>{
+        if !matches!(status.phase,SessionPhase::Ready|SessionPhase::Running)||status.binding.profile_id!=profile.id
+            ||status.binding.profile_revision!=profile.revision{return None;}
+        let caps=status.negotiated.as_ref()?;
+        let mut view=Self{config_revision:status.config_revision,config_pending:status.config_pending,
+            model:None,effort:None,context_tier:None,output_tier:None,capabilities:None,context:None,quota:None,cache_warning:false,average_wall_tps:None};
+        if status.config_pending{return Some(view);}
+        // Use the existing actual-current model resolver first: it denies
+        // conflicting modern/legacy values, stale or opaque model IDs. A
+        // matching negotiated human label is display only, never a raw ID.
+        let actual=litshop_plugins::agent_settings_projection::model_overview(profile,Some(status)).and_then(|v|v.model);
+        view.model=actual.as_deref().and_then(|actual|{
+            Self::selected_label(&caps.options,|o|Self::primary(o)==Some(0)&&o.current==ConfigValue::Select(actual.to_owned()),
+                litshop_plugins::agent_settings_projection::public_model_label,guard)
+                .or_else(||Self::safe_label(actual,guard))
+        });
+        view.effort=Self::selected_label(&caps.options,|o|Self::primary(o)==Some(1),litshop_plugins::agent_settings_projection::public_thinking_label,guard);
+        view.context_tier=Self::selected_label(&caps.options,|o|o.model_capacity_control()==Some(ModelCapacityControl::ContextWindow),Self::public_tier,guard);
+        view.output_tier=Self::selected_label(&caps.options,|o|o.model_capacity_control()==Some(ModelCapacityControl::MaxOutput),Self::public_tier,guard);
+        view.capabilities=Some(caps.prompt_capabilities);
+        view.context=status.usage.context.as_ref().filter(|usage|usage.size>0).and_then(|usage|{
+            let context=NativeMainContext{used:usage.used,size:usage.size,breakdown:usage.breakdown.clone()};
+            guard.check_json(&serde_json::json!({"used":context.used,"size":context.size,"breakdown":context.breakdown})).ok()?;
+            Some(context)
+        });
+        if !status.quota_pending&&status.supports_account_quota{
+            view.quota=status.usage.account_quota.as_ref().and_then(|q|Self::safe_quota(q,guard));
+        }
+        view.cache_warning=status.cache_reuse_warning_revision.is_some();
+        view.average_wall_tps=Self::completed_wall_tps(status,guard);
+        Some(view)
+    }
+}
 pub struct NativeMainView{
     owner:Uuid,nonce:Uuid,fence:MainFence,
     pub progress:CoordinatorProgress,pub epoch:String,pub phase:SessionPhase,
     pub active_turn:Option<u64>,pub completed_turn:Option<u64>,
     pub connection_failure:Option<AcpConnectFailure>,
+    pub telemetry:Option<NativeMainTelemetry>,
 }
 impl NativeMainView{
     fn admitted(&self)->bool{self.progress.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive
@@ -107,7 +232,8 @@ impl NativeResearchOwnerRuntime{
         ensure!(progress.conversation_id==c.id()&&progress.actor.as_ref().is_none_or(|a|a.session_epoch==status.session_epoch),"Coordinator epoch changed");
         let fence=MainFence{epoch:status.session_epoch.clone(),revision:progress.revision,phase:status.phase,
             active_turn:status.active_turn,completed_turn:status.completed_turn,owner_closing:self.closing||c.closing(),fresh_turn_ready:c.fresh_turn_ready(&self.coordinator_sessions,false)};
-        Ok(NativeMainView{owner:self.id,nonce,fence,progress,epoch:status.session_epoch,phase:status.phase,active_turn:status.active_turn,completed_turn:status.completed_turn,connection_failure:status.connection_failure})
+        let telemetry=(!fence.owner_closing).then(||c.composer_telemetry(&self.coordinator_sessions,&status,&progress,&self.guard)).flatten();
+        Ok(NativeMainView{owner:self.id,nonce,fence,progress,epoch:status.session_epoch,phase:status.phase,active_turn:status.active_turn,completed_turn:status.completed_turn,connection_failure:status.connection_failure,telemetry})
     }
     pub(crate) fn coordinator_failure(&self)->Option<AcpConnectFailure>{
         self.coordinator.as_ref().and_then(|c|self.coordinator_sessions.try_observed_status(c.id()).and_then(|s|s.connection_failure)
