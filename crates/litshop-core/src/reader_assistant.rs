@@ -15,6 +15,7 @@ const MAX_RENDERED_BLOCKS:u64=50_000;
 const MAX_MESSAGE:usize=256*1024;
 const MAX_TRANSCRIPT:usize=2*1024*1024;
 const MAX_MESSAGES:usize=512;
+const MAX_MODEL_TRANSITIONS:usize=32;
 const MAX_RECORD_BYTES:usize=4*1024*1024;
 const PROJECTION:&str="阅读助手记录";
 const DOCUMENT_KEY:&str="reader_assistant";
@@ -132,6 +133,32 @@ impl std::fmt::Debug for ReaderAssistantMessage {
             .field("text_bytes",&self.text.len()).field("created_at_ms",&self.created_at_ms).finish()
     }
 }
+/// Immutable provenance of an explicitly created new model/configuration
+/// generation. These digests identify content, not a signature or an
+/// execution approval. No provider ID, path, raw configuration or credential.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReaderModelTransition {
+    previous_record_id:String,
+    previous_revision:u64,
+    previous_record_sha256:String,
+    previous_model_key:String,
+    destination_record_id:String,
+    destination_base_model_key:String,
+    destination_configuration_sha256:String,
+    destination_model_key:String,
+    retained_message_count:u32,
+    retained_messages_sha256:String,
+}
+impl ReaderModelTransition {
+    pub fn previous_record_id(&self)->&str{&self.previous_record_id}
+    pub fn previous_revision(&self)->u64{self.previous_revision}
+    pub fn previous_model_key(&self)->&str{&self.previous_model_key}
+    pub fn destination_model_key(&self)->&str{&self.destination_model_key}
+    pub fn destination_base_model_key(&self)->&str{&self.destination_base_model_key}
+    pub fn destination_configuration_sha256(&self)->&str{&self.destination_configuration_sha256}
+    pub fn retained_message_count(&self)->u32{self.retained_message_count}
+}
 #[derive(Clone,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReaderAssistantRecord {
@@ -140,6 +167,8 @@ pub struct ReaderAssistantRecord {
     pub key:ReaderAssistantKey,
     pub selected_text:String,
     pub messages:Vec<ReaderAssistantMessage>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    model_transitions:Vec<ReaderModelTransition>,
 }
 impl std::fmt::Debug for ReaderAssistantRecord {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
@@ -157,9 +186,21 @@ pub struct ReaderAssistantDescriptor {
     pub created_at_ms:u64,
     pub updated_at_ms:u64,
     pub message_count:u32,
+    #[serde(default,skip_serializing_if="zero_transition_count")]
+    pub model_transition_count:u32,
 }
+fn zero_transition_count(value:&u32)->bool{*value==0}
 
 fn digest(text:&str)->String{hex::encode(Sha256::digest(text.as_bytes()))}
+fn encoded_digest<T:Serialize+?Sized>(value:&T)->Result<String>{
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
+}
+/// Distinguish the actually accepted configuration from the existing
+/// prelaunch/cache identity. Never derive an old identity from model names.
+pub fn reader_transition_model_key(base:&str,accepted_configuration:&str)->Result<String>{
+    ensure!(valid_digest(base)&&valid_digest(accepted_configuration),"Invalid reader transition identity");
+    encoded_digest(&("litshop-reader-model-transition-v1",base,accepted_configuration))
+}
 fn valid_digest(value:&str)->bool{
     value.len()==64&&value.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
 }
@@ -274,8 +315,72 @@ impl ReaderAssistantKey{
 }
 impl ReaderAssistantRecord {
     pub fn new(key:ReaderAssistantKey,selected_text:String,messages:Vec<ReaderAssistantMessage>)->Result<Self>{
-        let record=Self{id:Uuid::new_v4().to_string(),revision:1,key,selected_text,messages};
+        let record=Self{id:Uuid::new_v4().to_string(),revision:1,key,selected_text,messages,model_transitions:vec![]};
         record.validate()?;Ok(record)
+    }
+    pub fn model_transitions(&self)->&[ReaderModelTransition]{&self.model_transitions}
+    /// Create a new generation after a real completed pair. This is a data
+    /// candidate only, not approval, provider execution, or a library write.
+    /// The sole writer below compares the exact active predecessor again.
+    pub fn successor_for_model_transition(&self,destination_id:String,mut destination_base:ReaderAssistantKey,
+        accepted_configuration_sha256:String,new_pair:Vec<ReaderAssistantMessage>)->Result<Self>{
+        self.validate()?;
+        ensure!(self.key.kind==ReaderAssistantKind::Conversation&&self.model_transitions.len()<MAX_MODEL_TRANSITIONS
+            &&self.messages.len()<=MAX_MESSAGES-2&&complete_pairs(&self.messages)&&new_pair.len()==2&&complete_pairs(&new_pair),
+            "Only complete bounded reading conversations can change configuration");
+        let base=destination_base.model_key.clone();
+        let mut expected=self.key.clone();expected.model_key=base.clone();
+        ensure!(destination_base==expected&&destination_id!=self.id,"Reader transition source or selection changed");
+        destination_base.model_key=reader_transition_model_key(&base,&accepted_configuration_sha256)?;
+        ensure!(destination_base.model_key!=self.key.model_key,"Reader configuration identity unchanged; append to the existing generation");
+        let mut transitions=self.model_transitions.clone();
+        transitions.push(ReaderModelTransition{
+            previous_record_id:self.id.clone(),previous_revision:self.revision,previous_record_sha256:encoded_digest(self)?,
+            previous_model_key:self.key.model_key.clone(),destination_record_id:destination_id.clone(),
+            destination_base_model_key:base,destination_configuration_sha256:accepted_configuration_sha256,
+            destination_model_key:destination_base.model_key.clone(),retained_message_count:self.messages.len() as u32,
+            retained_messages_sha256:encoded_digest(&self.messages)?,
+        });
+        let mut messages=self.messages.clone();messages.extend(new_pair);
+        let record=Self{id:destination_id,revision:1,key:destination_base,selected_text:self.selected_text.clone(),
+            messages,model_transitions:transitions};
+        record.validate()?;Ok(record)
+    }
+    fn transition_predecessor(&self,index:usize)->Result<Self>{
+        let step=self.model_transitions.get(index).context("Unknown reader transition generation")?;
+        let mut key=self.key.clone();key.model_key=step.previous_model_key.clone();
+        let messages=self.messages.get(..step.retained_message_count as usize).context("Reader transition prefix missing")?.to_vec();
+        Ok(Self{id:step.previous_record_id.clone(),revision:step.previous_revision,key,selected_text:self.selected_text.clone(),
+            messages,model_transitions:self.model_transitions[..index].to_vec()})
+    }
+    fn validate_model_transitions(&self)->Result<()>{
+        if self.model_transitions.is_empty(){return Ok(())}
+        ensure!(self.key.kind==ReaderAssistantKind::Conversation&&self.model_transitions.len()<=MAX_MODEL_TRANSITIONS&&complete_pairs(&self.messages),
+            "Invalid reader model transition chain");
+        let mut seen=BTreeSet::new();let mut retained=0usize;
+        for (index,step) in self.model_transitions.iter().enumerate(){
+            validate_id(&step.previous_record_id)?;validate_id(&step.destination_record_id)?;
+            let count=step.retained_message_count as usize;
+            ensure!(seen.insert(step.previous_record_id.as_str())&&step.previous_record_id!=step.destination_record_id
+                &&step.previous_revision>0&&count>=retained+2&&count%2==0&&count<=self.messages.len()-2
+                &&valid_digest(&step.previous_record_sha256)&&valid_digest(&step.previous_model_key)
+                &&valid_digest(&step.retained_messages_sha256)&&step.previous_model_key!=step.destination_model_key
+                &&step.destination_model_key==reader_transition_model_key(&step.destination_base_model_key,&step.destination_configuration_sha256)?,
+                "Invalid reader model transition proof");
+            if index>0{
+                let prior=&self.model_transitions[index-1];
+                ensure!(prior.destination_record_id==step.previous_record_id&&prior.destination_model_key==step.previous_model_key,
+                    "Reader transition lineage is disconnected");
+            }
+            let predecessor=self.transition_predecessor(index)?;
+            ensure!(encoded_digest(&predecessor.messages)?==step.retained_messages_sha256
+                &&encoded_digest(&predecessor)?==step.previous_record_sha256,"Retained reader transition prefix changed");
+            retained=count;
+        }
+        let last=self.model_transitions.last().unwrap();
+        ensure!(last.destination_record_id==self.id&&last.destination_model_key==self.key.model_key&&!seen.contains(self.id.as_str()),
+            "Reader transition is not bound to this generation");
+        Ok(())
     }
     pub fn validate(&self)->Result<()>{
         validate_id(&self.id)?;ensure!(self.revision>0,"Invalid reading-assistant revision");
@@ -292,6 +397,7 @@ impl ReaderAssistantRecord {
         if self.key.kind==ReaderAssistantKind::Translation{
             ensure!(self.messages.len()==1&&self.messages[0].role==ReaderAssistantRole::Assistant,"Translation requires exactly one completed result");
         }
+        self.validate_model_transitions()?;
         Ok(())
     }
     pub fn append_messages(&mut self,messages:Vec<ReaderAssistantMessage>)->Result<()>{
@@ -306,8 +412,13 @@ impl ReaderAssistantRecord {
         self.validate()?;
         Ok(ReaderAssistantDescriptor{id:self.id.clone(),revision:self.revision,key:self.key.clone(),
             selection_preview:self.selected_text.trim().chars().take(128).collect(),created_at_ms:self.messages[0].created_at_ms,
-            updated_at_ms:self.messages.last().unwrap().created_at_ms,message_count:self.messages.len() as u32})
+            updated_at_ms:self.messages.last().unwrap().created_at_ms,message_count:self.messages.len() as u32,
+            model_transition_count:self.model_transitions.len() as u32})
     }
+}
+fn complete_pairs(messages:&[ReaderAssistantMessage])->bool{
+    !messages.is_empty()&&messages.len()%2==0&&messages.chunks_exact(2).all(|pair|
+        pair[0].role==ReaderAssistantRole::User&&pair[1].role==ReaderAssistantRole::Assistant)
 }
 impl ReaderAssistantDescriptor {
     fn validate(&self)->Result<()>{
@@ -315,6 +426,9 @@ impl ReaderAssistantDescriptor {
         ensure!(self.revision>0&&self.created_at_ms>0&&self.updated_at_ms>=self.created_at_ms
             &&self.message_count>0&&self.message_count as usize<=MAX_MESSAGES&&self.selection_preview.chars().count()<=128,
             "Invalid reading-assistant descriptor");
+        ensure!(self.model_transition_count as usize<=MAX_MODEL_TRANSITIONS
+            &&(self.model_transition_count==0||self.key.kind==ReaderAssistantKind::Conversation
+                &&self.message_count>=2*(self.model_transition_count+1)),"Invalid reader transition descriptor");
         check_text(&self.selection_preview,512)?;
         Ok(())
     }
@@ -485,6 +599,22 @@ fn find_record(manifest:&UnitManifest,unit:&Path,record_id:&str)->Result<ReaderA
     let note=manifest.notes.iter().find(|note|note.id==record_id).context("Reading-assistant record not found")?;
     read_record(unit,note)
 }
+/// Bounded exact physical original proof, reused by retained history and
+/// the new generation writer. The manifest alone is not proof of live bytes.
+fn verify_conversation_source(unit:&Path,manifest:&UnitManifest,key:&ReaderAssistantKey,selected:&str)->Result<()>{
+    const MAX_SOURCE:u64=64*1024*1024;
+    check_current_source(manifest,key)?;
+    let source=&key.source;
+    let attachment=source_attachment(manifest,source).context("Reading source changed")?;
+    let (relative,size)=if let Some(delta_id)=&source.delta_id{
+        let delta=manifest.deltas.iter().find(|d|d.id==*delta_id).context("Reading source delta missing")?;(delta.relative_path.as_str(),delta.size)
+    }else{(attachment.relative_path.as_str(),attachment.size)};
+    ensure!(size<=MAX_SOURCE,"Reading history source exceeds 64 MiB continuation proof budget");
+    let bytes=read_unit_bytes(unit,relative,MAX_SOURCE)?;
+    ensure!(bytes.len() as u64==size&&hex::encode(Sha256::digest(&bytes))==source.sha256,"Reading source bytes changed");
+    drop(bytes);verify_rendered_source(unit,manifest,key,Some(selected))?;
+    Ok(())
+}
 impl LibraryReader {
     /// Read actual current rendered Markdown context from the same exact
     /// attachment/delta proof as the saved selection. No linked resource is
@@ -517,19 +647,10 @@ impl LibraryReader {
     /// history replay. Older retained versions remain viewable, but only the
     /// current record/source and bounded actual bytes may leave the device.
     pub fn load_current_reader_conversation(&self,source:&ReaderAssistantSource,id:&str,revision:u64)->Result<ReaderAssistantRecord>{
-        const MAX_SOURCE:u64=64*1024*1024;
         let manifest=self.load(&source.unit_id)?;let unit=self.root().join("units").join(&source.unit_id);
         let record=find_record(&manifest,&unit,id)?;
         ensure!(record.revision==revision&&record.key.kind==ReaderAssistantKind::Conversation&&record.key.source==*source,"Reading conversation changed or is not continuable");
-        check_current_source(&manifest,&record.key)?;
-        let attachment=source_attachment(&manifest,source).context("Reading source changed")?;
-        let (relative,size)=if let Some(delta_id)=&source.delta_id{
-            let delta=manifest.deltas.iter().find(|d|d.id==*delta_id).context("Reading source delta missing")?;(delta.relative_path.as_str(),delta.size)
-        }else{(attachment.relative_path.as_str(),attachment.size)};
-        ensure!(size<=MAX_SOURCE,"Reading history source exceeds 64 MiB continuation proof budget");
-        let bytes=read_unit_bytes(&unit,relative,MAX_SOURCE)?;
-        ensure!(bytes.len() as u64==size&&hex::encode(Sha256::digest(&bytes))==source.sha256,"Reading source bytes changed");
-        drop(bytes);verify_rendered_source(&unit,&manifest,&record.key,Some(&record.selected_text))?;
+        verify_conversation_source(&unit,&manifest,&record.key,&record.selected_text)?;
         let current=self.load(&source.unit_id)?;
         ensure!(source_attachment(&current,source).is_some()&&current.notes.iter().find(|n|n.id==id)==manifest.notes.iter().find(|n|n.id==id),"Reading conversation changed during proof");
         Ok(record)
@@ -559,12 +680,20 @@ impl Library {
         match (at,expected_revision){
             (None,None)=>{
                 ensure!(record.revision==1,"New reading-assistant record must start at revision 1");
+                if let Some(last)=record.model_transitions.last(){
+                    ensure!(record.messages.len()==last.retained_message_count as usize+2,"A new reader generation must contain exactly its first completed pair");
+                    let predecessor=find_record(&m,&unit,&last.previous_record_id)?;
+                    ensure!(predecessor==record.transition_predecessor(record.model_transitions.len()-1)?,
+                        "Reader transition predecessor changed; reopen and review the current dialogue");
+                    verify_conversation_source(&unit,&m,&record.key,&record.selected_text)?;
+                }
                 m.notes.push(write_record(&unit,record,None,guard)?);
             }
             (Some(index),Some(expected))=>{
                 let old=read_record(&unit,&m.notes[index])?;
                 ensure!(old.revision==expected&&record.revision==expected.checked_add(1).context("Record revision overflow")?
                     &&record.key==old.key&&record.selected_text==old.selected_text
+                    &&record.model_transitions==old.model_transitions
                     &&record.key.kind==ReaderAssistantKind::Conversation
                     &&record.messages.len()>old.messages.len()&&record.messages.starts_with(&old.messages),
                     "Stale or rewritten reading-assistant conversation");
@@ -610,6 +739,7 @@ pub(crate) fn update_merged_revision(note:&mut Note,document:&mut serde_json::Va
 pub(crate) fn check_merge_sources(manifest:&UnitManifest)->Result<()>{
     for note in &manifest.notes{
         if let Some(desc)=&note.reader_assistant{
+            ensure!(desc.model_transition_count==0,"Reader model lineage must be preserved; duplicate-unit remap is not implemented for transitioned records");
             check_current_source(manifest,&desc.key).context("Reader record has a detached historical source; cannot merge this unit without preserving its original history")?;
         }
     }
@@ -618,6 +748,7 @@ pub(crate) fn check_merge_sources(manifest:&UnitManifest)->Result<()>{
 pub(crate) fn remap_for_duplicate_merge(src:&Path,unit:&Path,note:&Note,target:&UnitManifest,
     attachment_map:&BTreeMap<String,String>,delta_map:&BTreeMap<String,String>)->Result<Note>{
     let mut record=read_record(src,note)?;
+    ensure!(record.model_transitions.is_empty(),"Reader model lineage cannot be remapped");
     record.id=Uuid::new_v4().to_string();record.revision=1;
     record.key.source.unit_id=target.id.clone();
     record.key.source.attachment_id=attachment_map.get(&record.key.source.attachment_id).context("Reader source attachment not copied")?.clone();
@@ -650,6 +781,73 @@ mod tests{
     fn key(source:&ReaderAssistantSource,text:&str,kind:ReaderAssistantKind,model:&str)->Result<ReaderAssistantKey>{
         ReaderAssistantKey::new(source.clone(),ReaderAssistantAnchor::Markdown{start:0,end:text.len() as u64},text,
             Some("en-US".into()),digest(model),kind)
+    }
+    #[test]
+    fn reader_model_transition_exact_predecessor_append_reopen_and_archive()->Result<()>{
+        let td=tempfile::tempdir()?;let (mut lib,source,text)=fixture(td.path())?;
+        let initial=ReaderAssistantRecord::new(key(&source,&text,ReaderAssistantKind::Conversation,"profile revision 1")?,text.clone(),
+            vec![msg(ReaderAssistantRole::User,"Question one",10),msg(ReaderAssistantRole::Assistant,"Answer one",20)])?;
+        assert!(!serde_json::to_string(&initial)?.contains("model_transitions"));
+        assert!(!serde_json::to_string(&initial.descriptor()?)?.contains("model_transition_count"));
+        lib.save_reader_assistant(&initial,None,&||true)?;
+        let base=key(&source,&text,ReaderAssistantKind::Conversation,"profile revision 2")?;
+        let id=Uuid::new_v4().to_string();let fingerprint=digest("actual configuration 2");
+        let successor=initial.successor_for_model_transition(id.clone(),base.clone(),fingerprint.clone(),
+            vec![msg(ReaderAssistantRole::User,"Question two",30),msg(ReaderAssistantRole::Assistant,"Answer two",40)])?;
+        assert_eq!(successor.id,id);assert_eq!(successor.revision,1);
+        assert_eq!(successor.key.model_key,reader_transition_model_key(&base.model_key,&fingerprint)?);
+        assert_ne!(successor.key,initial.key);assert_eq!(&successor.messages[..2],initial.messages.as_slice());
+        assert_eq!(successor.model_transitions()[0].previous_record_id(),initial.id);
+        let mut forged=successor.clone();forged.messages[0].text="Altered earlier question".into();
+        assert!(lib.save_reader_assistant(&forged,None,&||true).is_err());
+        let mut forged=successor.clone();forged.id=Uuid::new_v4().to_string();
+        assert!(lib.save_reader_assistant(&forged,None,&||true).is_err());
+        assert!(lib.save_reader_assistant(&successor,None,&||false).is_err());
+        lib.save_reader_assistant(&successor,None,&||true)?;
+        assert!(lib.save_reader_assistant(&successor,None,&||true).is_err());
+        assert_eq!(lib.load_reader_assistant(&source.unit_id,&initial.id)?,initial);
+        let mut appended=successor.clone();
+        appended.append_messages(vec![msg(ReaderAssistantRole::User,"Question three",50),msg(ReaderAssistantRole::Assistant,"Answer three",60)])?;
+        lib.save_reader_assistant(&appended,Some(1),&||true)?;
+        assert_eq!(appended.model_transitions(),successor.model_transitions());
+        let next_base=key(&source,&text,ReaderAssistantKind::Conversation,"profile revision 3")?;
+        let third=appended.successor_for_model_transition(Uuid::new_v4().to_string(),next_base,digest("actual configuration 3"),
+            vec![msg(ReaderAssistantRole::User,"Question four",70),msg(ReaderAssistantRole::Assistant,"Answer four",80)])?;
+        lib.save_reader_assistant(&third,None,&||true)?;
+        assert_eq!(third.model_transitions().len(),2);
+        assert_eq!(third.descriptor()?.model_transition_count,2);
+        lib.verify_unit(&source.unit_id)?;
+        let archive=td.path().join("lineage.lit");lib.export_lit(&source.unit_id,&archive)?;
+        let mut restored=Library::open(td.path().join("restored"))?;
+        assert_eq!(restored.import_lit(&archive)?,source.unit_id);
+        restored.verify_unit(&source.unit_id)?;
+        for record in [&initial,&appended,&third]{
+            assert_eq!(&restored.load_reader_assistant(&source.unit_id,&record.id)?,record);
+        }
+        let reader=LibraryReader::open(restored.root())?;
+        assert_eq!(reader.load_current_reader_conversation(&source,&third.id,third.revision)?,third);
+        Ok(())
+    }
+    #[test]
+    fn reader_model_transition_refuses_changed_live_predecessor_and_selection()->Result<()>{
+        let td=tempfile::tempdir()?;let (mut lib,source,text)=fixture(td.path())?;
+        let original=ReaderAssistantRecord::new(key(&source,&text,ReaderAssistantKind::Conversation,"profile old")?,text.clone(),
+            vec![msg(ReaderAssistantRole::User,"Question",10),msg(ReaderAssistantRole::Assistant,"Answer",20)])?;
+        lib.save_reader_assistant(&original,None,&||true)?;
+        let mut destination=key(&source,&text,ReaderAssistantKind::Conversation,"profile new")?;
+        let pair=vec![msg(ReaderAssistantRole::User,"New question",30),msg(ReaderAssistantRole::Assistant,"New answer",40)];
+        destination.anchor=ReaderAssistantAnchor::Markdown{start:1,end:1+text.len() as u64};
+        assert!(original.successor_for_model_transition(Uuid::new_v4().to_string(),destination,digest("config"),pair.clone()).is_err());
+        let proposed=original.successor_for_model_transition(Uuid::new_v4().to_string(),
+            key(&source,&text,ReaderAssistantKind::Conversation,"profile new")?,digest("config"),pair.clone())?;
+        let mut changed=original.clone();changed.append_messages(pair)?;
+        lib.save_reader_assistant(&changed,Some(1),&||true)?;
+        let before=lib.load(&source.unit_id)?;
+        assert!(lib.save_reader_assistant(&proposed,None,&||true).is_err());
+        assert_eq!(lib.load(&source.unit_id)?.revision,before.revision);
+        assert_eq!(lib.load_reader_assistant(&source.unit_id,&original.id)?,changed);
+        assert!(lib.load_reader_assistant(&source.unit_id,&proposed.id).is_err());
+        Ok(())
     }
     #[test]
     fn translation_exact_cache_export_import_and_delete_history()->Result<()>{
