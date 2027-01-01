@@ -142,7 +142,7 @@ struct ReaderState{
     tabs_generation:u64,order:Vec<String>,active:Option<String>,selected:Option<(String,u64)>,
     editor:Option<(Uuid,bool,bool,bool)>,picker_epoch:u64,
     comparison:Option<(PaneId,Option<PaneToken>,Option<PaneToken>)>,
-    media_or_reader_loading:bool,draft_blocked:bool,owner_blocked:bool,
+    media_or_reader_loading:bool,editable_pending:bool,picker_active:bool,draft_blocked:bool,owner_blocked:bool,
 }
 impl ReaderState{
     fn observe(w:&Workbench,window:&Window,cx:&Context<Workbench>)->Self{
@@ -162,9 +162,10 @@ impl ReaderState{
             active:w.tabs.active.clone(),selected:w.item.as_ref().filter(|m|w.selected.as_deref()==Some(m.id.as_str())).map(|m|(m.id.clone(),m.revision)),
             editor,picker_epoch:w.picker_epoch,comparison,
             media_or_reader_loading:w.job.is_some()||w.tabs.pending_location.is_some()||w.comparison.any_loading(),
+            editable_pending:w.editable_text.host_pending(),picker_active:crate::file_picker::active(window),
             draft_blocked,owner_blocked}
     }
-    fn available(&self)->bool{!self.owner_blocked&&!self.media_or_reader_loading&&!self.draft_blocked&&self.tabs_generation!=u64::MAX}
+    fn available(&self)->bool{!self.owner_blocked&&!self.media_or_reader_loading&&!self.editable_pending&&!self.picker_active&&!self.draft_blocked&&self.tabs_generation!=u64::MAX}
     fn dirty(&self)->bool{self.editor.is_some_and(|(_,_,dirty,_)|dirty)}
     fn saving(&self)->bool{self.editor.is_some_and(|(_,_,_,saving)|saving)}
 }
@@ -351,7 +352,7 @@ impl NativeReaderHost{
 mod tests{
     use super::*;
     fn state()->ReaderState{ReaderState{tabs_generation:1,order:vec!["native-tab-a".into()],active:None,selected:None,editor:None,
-        picker_epoch:0,comparison:None,media_or_reader_loading:false,draft_blocked:false,owner_blocked:false}}
+        picker_epoch:0,comparison:None,media_or_reader_loading:false,editable_pending:false,picker_active:false,draft_blocked:false,owner_blocked:false}}
     fn request(owner:Uuid,revision:u64)->ReaderHostRequest{
         ReaderHostRequest{version:1,owner:owner.to_string(),view_revision:revision,command:ReaderHostCommand::PickEditableText}
     }
@@ -375,7 +376,9 @@ mod tests{
         let mut pending=s.clone();pending.media_or_reader_loading=true;
         let mut blocked=s.clone();blocked.owner_blocked=true;
         let mut draft=s.clone();draft.draft_blocked=true;
-        for changed in [dirty,saving,pending,blocked,draft]{
+        let mut editor_open=s.clone();editor_open.editable_pending=true;
+        let mut picker=s.clone();picker.picker_active=true;
+        for changed in [dirty,saving,pending,blocked,draft,editor_open,picker]{
             let rev=ledger.publish(s.clone(),BTreeMap::new(),BTreeMap::new())?;
             assert!(ledger.take(&request(ledger.owner,rev),&changed).is_err());
         }
