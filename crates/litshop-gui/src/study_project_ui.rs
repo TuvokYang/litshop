@@ -2071,7 +2071,7 @@ mod tests {
         // The native disclosure target retains its previous 34px geometry
         // and its two actual expansion states without a separate painted tile.
         for expanded in [false,true]{
-            let mut arrow=research_tree_chevron(("research-test-arrow",0),expanded);
+            let mut arrow=research_tree_chevron(("research-test-arrow",0usize),expanded);
             let style=arrow.style();
             assert_eq!(style.size.width,Some(px(34.).into()));assert_eq!(style.size.height,Some(px(34.).into()));
             assert!(style.background.is_none());assert!(style.border_color.is_none());

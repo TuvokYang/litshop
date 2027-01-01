@@ -490,7 +490,8 @@ impl WorkspaceSyncDialog {
             .as_ref()
             .map(|remote| remote.review().endpoint().to_owned())
             .unwrap_or_default();
-        *self = Self::new(binding, window, cx);
+        let workspace_path=self.workspace_path.clone();
+        *self = Self::new(binding, workspace_path, window, cx);
         self.url
             .update(cx, |state, cx| state.set_value(endpoint, window, cx));
         self.mode = mode;
