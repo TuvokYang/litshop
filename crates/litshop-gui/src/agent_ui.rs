@@ -2685,7 +2685,7 @@ pub(super) fn open_agent_add_owned(library_root:PathBuf,parent:&mut Window,cx:&m
             })();parent.report(r,cx);
         }){v.error=Some(format!("{e:#}"));}
 
-        v.embedded=true;v.add_profile_dialog=true;v.reset_profile_form(None,window,cx);
+        v.embedded=true;v.add_profile_dialog=true;v.reset_profile_form(None,window,cx);v.bind_picker_path_detection(cx);
         let weak=cx.weak_entity();
         window.on_window_should_close(cx,move|window,cx|
             weak.update(cx,|v,cx|v.may_close_add_owned(window,cx))

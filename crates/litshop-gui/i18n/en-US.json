@@ -11539,5 +11539,8 @@
   "agent.rules.review-failed": {"compact": "The Rules review is unavailable. Settings may be busy, changed, or contain disallowed text. Inspect before retrying.", "full": "The Rules review is unavailable. Settings may be busy, changed, or contain disallowed text. Inspect before retrying."},
   "agent.rules.apply-uncertain": {"compact": "Save was not confirmed or the review expired. Close and reopen to inspect the current revision before reviewing again.", "full": "Save was not confirmed or the review expired. Close and reopen to inspect the current revision before reviewing again."},
   "agent.rules.saved": {"compact": "Rules v{revision} saved. Active prompts are unchanged.", "full": "Rules v{revision} saved. Active prompts are unchanged."},
-  "agent.rules.unchanged": {"compact": "Rules v{revision} unchanged.", "full": "Rules v{revision} unchanged."}
+  "agent.rules.unchanged": {"compact": "Rules v{revision} unchanged.", "full": "Rules v{revision} unchanged."},
+  "agent.catalog.path-recognized": {"compact": "Known local ACP component found. Select Test for explicit review.", "full": "Known local ACP component found. Select Test for explicit review."},
+  "agent.catalog.path-not-recognized": {"compact": "No matching ACP component in this path. Check the location; nothing is installed automatically.", "full": "No matching ACP component in this path. Check the location; nothing is installed automatically."},
+  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."}
 }

@@ -633,7 +633,7 @@ impl AgentWindow{
             }))));
         let agy_program=self.form.program.read(cx).value().to_string();
         let is_agy=self.form.managed_pin.as_ref().is_some_and(|p|p.kind==litshop_plugins::agent_catalog::AgentKind::Antigravity)
-            || std::path::Path::new(&agy_program).file_stem().and_then(|v|v.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("agy")||s.eq_ignore_ascii_case("antigravity"));
+            || litshop_plugins::agent_catalog::is_antigravity_launcher_path(std::path::Path::new(&agy_program));
         let pinned_process=self.form.args.iter().any(|f|f.read(cx).value().as_str()=="--process-per-session");
         let show_agy=is_agy || !self.form.agy.is_default() || !self.form.agy_agent.read(cx).value().trim().is_empty();
         let env=div().flex().flex_col().min_w_0().gap_1().px_3().py_2()

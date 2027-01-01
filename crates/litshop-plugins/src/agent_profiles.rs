@@ -270,8 +270,7 @@ impl AgentProfile {
     /// provider-specific workspace checks.
     pub fn is_agy(&self)->bool{
         self.managed_pin.as_ref().is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Antigravity)
-            || self.program.file_stem().and_then(|n|n.to_str()).is_some_and(|n|
-                n.eq_ignore_ascii_case("agy") || n.eq_ignore_ascii_case("antigravity"))
+            || crate::agent_catalog::is_antigravity_launcher_path(&self.program)
     }
 
     /// Allocate one stable identity for an explicitly created profile draft.
@@ -739,7 +738,7 @@ mod tests {
     #[test]
     fn antigravity_aliases_share_workspace_and_argument_identity() -> Result<()> {
         let td = tempfile::tempdir()?;
-        for alias in ["agy", "AgY.exe", "antigravity", "Antigravity.EXE"] {
+        for alias in ["agy", "AgY.exe", "antigravity", "Antigravity.EXE", "cli_windows_x64.exe", "CLI_WINDOWS_ARM64.EXE"] {
             let mut profile = AgentProfile::new("Antigravity".into(), td.path().join(alias))?;
             assert!(profile.is_agy());
             assert!(!profile.agy_launch());
