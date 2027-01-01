@@ -1,5 +1,6 @@
 #include "wte_dependency_topology.hpp"
 #include <iostream>
+#include <limits>
 
 using namespace wte::dependency;
 void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
@@ -69,6 +70,56 @@ int main(){
         deep.push_back(link(20001,20000,1));
         require(validate(deep,true).failure==Failure::AliasCycle,"deep back edge cycle");
         std::cout<<"PASS iterative 20,000-directory topology validation and back-edge rejection\n";
+
+        // Exact visit count: root, two ordinary child dirs, one alias
+        // occurrence of the directory target; its ordinary file is seen
+        // twice, plus a direct file alias. Raw tree has only six nodes.
+        require(valid.expanded==Expansion{4,3},"projected visits, not unique entry count");
+        const auto exact_budget=validate(tree,true,6,7);
+        require(exact_budget.valid()&&exact_budget.expanded==Expansion{4,3},"exact maximum is inclusive");
+        const auto too_many=validate(tree,true,6,6);
+        require(too_many.valid()&&!too_many.expanded,"finite index does not prove bounded expansion");
+        require(validate(tree,true,6,0).valid()&&!validate(tree,true,6,0).expanded,"zero visit budget");
+        require(!validate(tree,false).expanded&&!validate(cycle,true).expanded,"invalid topology has no forecast");
+        facts.immutable_host_store=true;
+        require(candidate(ViewMode::TypedLogical,too_many,facts)==Candidate::SharedVersionIndex,
+            "finite immutable typed index does not require path expansion");
+        require(candidate(ViewMode::NativeReadOnlyLower,too_many,facts)==Candidate::Unavailable&&
+            candidate(ViewMode::NativePrivateMutable,too_many,facts)==Candidate::Unavailable,
+            "native plans held even with otherwise complete synthetic host facts");
+        std::cout<<"PASS exact logical expansion count, inclusive/zero bound and typed vs native gates\n";
+
+        // An acyclic chain with two additional alias entries per ordinary
+        // edge produces 3^depth path visits. Four dirs have exactly 40
+        // directory occurrences and 27 file occurrences, without copying
+        // one physical object. The input remains a small verified graph.
+        auto fanout=[](Id n){
+            std::vector<Node> nodes;
+            nodes.push_back(file(3*n,n));
+            for(Id j=n;j>1;--j){
+                nodes.push_back(dir(j,j-1));
+                nodes.push_back(link(n+2*(j-2)+1,j-1,j));
+                nodes.push_back(link(n+2*(j-2)+2,j-1,j));
+            }
+            nodes.push_back(dir(1,{}));
+            return nodes;
+        };
+        const auto small=fanout(4);
+        require(validate(small,true,small.size(),67).expanded==Expansion{40,27},"parallel alias edges counted independently");
+        require(!validate(small,true,small.size(),66).expanded,"one-entry-over-budget");
+        const auto giant=fanout(70);
+        const auto huge=validate(giant,true);
+        require(huge.valid()&&huge.directories==70&&huge.regular_files==1&&huge.directory_aliases==138&&!huge.expanded,
+            "finite acyclic directory graph exponential expansion held");
+        // 3^69 exceeds both 32- and 64-bit size_t. No overflow or
+        // truncation even with the largest representable caller budget.
+        const auto maximum=validate(giant,true,giant.size(),std::numeric_limits<std::size_t>::max());
+        require(maximum.valid()&&!maximum.expanded,"size_t maximum arithmetic cannot wrap into accepted forecast");
+        // The deep ordinary tree is still cheap to forecast, while a
+        // cycle always refuses before any count is usable.
+        deep.pop_back();
+        require(validate(deep,true).expanded==Expansion{20000,0},"20k iterative expansion no stack recursion");
+        std::cout<<"PASS exponential but acyclic alias fanout bounded without enumeration or integer overflow\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}
 }

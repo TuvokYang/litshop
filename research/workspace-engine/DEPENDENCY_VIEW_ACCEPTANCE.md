@@ -59,3 +59,14 @@ wte_dependency_topology.hpp / wte_dependency_topology_test.cpp 仅接收 already
 GCC C++20 strict standalone test **4/4 PASS**：内部 alias 与 sibling/ancestor 循环拒绝，无效/partial/hardlink/external 拒绝，缺失 immutable lower/真实 native containment/writable alias proof 时拒绝，20,000 层 ordinary directory graph 非递归验证及反向 alias cycle 拒绝。20k 仅算法 stack safety，不是真实目录扫描或百万文件性能。它不解析路径/大小写/Unicode/原生句柄，现有 gate 仍必须证明这些事实。测试假设 native facts 不是物理能力；当前所有 MXC workload admission held。
 
 下一验收顺序：同 journal 持久索引原型 → Windows NTFS/macOS APFS 普通文件真实能力 → Linux actual 分离原生根和只读 lower → 实际包链接与私有 alias semantics → 大规模 metadata/物理存储测试。任一安全证据缺失，不进入生产执行。
+
+
+## Alpha.83 后：目录别名展开的独立预算（纯研究）
+
+已有拓扑校验能拒绝环，但**有限无环 DAG 不意味着递归路径数有限到可接受**：普通目录 A→B，再从 A 添加两个都指向 B 的内部 alias，各层使访问路径乘三，即使每个物理目录/文件只保存一份。不能把 distinct node count 当逻辑展开量或据此声称共享依赖物化无开销。
+
+在原 `wte_dependency_topology.hpp` 复用完整 Kahn 顺序，完整校验后反向 DP，每个 distinct 目录只计算一次，普通目录边和 alias 目录边均贡献完整子树，普通文件和文件 alias 各贡献一个逻辑 file visit。保留 distinct nodes/alias counts 与可选 `Expansion{directory_visits,file_visits}`；每个 projected alias 路径计一次相应目录（不是独立物理对象），普通内容在不同逻辑路径重复出现就计多次。独立 visit cap 默认 1,000,000（与输入 entry limit 分开），精确上限可接受；超过、未知或加法可能溢出则不产生可用 count，不枚举展开路径。此算法 O(V+E) 额外 DP（原验证 ID map 另有 O(N log N)）；不是递归 DFS、也不是磁盘物化/配额估计。
+
+有效但超展开预算的 immutable typed 图仍可作为原 `SharedVersionIndex`（只保共享引用，未给予跟随 alias/执行权限），native 两种规划都明确 Unavailable，即使其他**合成** host facts 为真。无效图依旧全部拒绝。预算是逻辑 projected path visits，不是文件字节、inode 数、RSS、CPU 时间、真实权限或 native 运行保证。未变更原日志与 version store、产品/MXC/OS backend；没有物理文件操作。
+
+在已有 standalone C++20 `wte_dependency_topology_test.cpp` 加两个测试组：6-node 图实际可展开 4 directory + 3 file visits、inclusive/zero bound、typed/native 区别；4 层链每层两个额外 alias 恰为 40+27=67，70 层实际小 DAG 超百万且超 64-bit size_t，不可溢出成小值；20,000 深度无递归。新旧精确源码组合经 GCC C++20 `-Wall -Wextra -Wpedantic -Werror -fsyntax-only` 检查通过；独立可执行 compile/run 仍待完成，不能引用为实际运行/性能结果。
