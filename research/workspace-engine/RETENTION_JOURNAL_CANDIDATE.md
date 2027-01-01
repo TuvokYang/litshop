@@ -197,5 +197,10 @@ stamp with changed metadata, exact metadata-only change, forged stage/recovery/
 terminal and rehashed frames, legacy wire refusal, unchanged registry after SQL
 rollback, competing same-plan and historical same-ID refs differing in content/
 metadata/size, exact immutable ref reuse, metadata Undo/Redo and same-ref ABA.
-Both amended sources passed strict GCC C++20 `-Werror` syntax-only checking;
-actual executable acceptance pending. No native platform claim.
+Exact source `5091d61c5603051ab4b4cc9c8a87e4b5eb1b2531` was independently
+compiled with strict GCC C++20 `-Werror`, linked against actual SQLite 3.46.0
+for the journal fixture, and both executables passed **13/13 actual**
+(7 SQLite journal checks and 6 shared pure retention-layout checks). This
+includes metadata-only change, same-byte metadata drift, immutable full-ref
+identity, rollback/replay/legacy codec and metadata Undo/Redo/ABA fences;
+it is not a real native metadata capture, filesystem or production proof.
