@@ -53,7 +53,7 @@ export class LibraryView {
  private nativeDocuments(s:LibrarySnapshot){
   // The ordinary Browser/VS Code projections omit this capability. Keep
   // their confirmed inspector unchanged; never invent an attachment row.
-  const r=s.nativeReader;if(!r)return undefined;
+  const r=s.nativeReader;if(!r||s.mode!=='list_detail'||!s.canSelect)return undefined;
   const l=labels[s.locale],list=el('div','library-reader-documents');
   list.setAttribute('role','group');list.setAttribute('aria-label',l.attachments);
   for(const document of r.choices){
@@ -61,7 +61,7 @@ export class LibraryView {
    row.title=document.title;row.setAttribute('aria-label',(s.locale==='zh-CN'?'打开附件：':'Open attachment: ')+document.title);
    row.append(this.glyph('attachment'),el('span','library-value',document.title));list.append(row);
   }
-  if(r.truncated)list.append(el('span','library-reader-truncated',s.locale==='zh-CN'?'仅显示当前已核验的部分附件':'Showing only the current verified attachment choices'));
+  if(r.truncated)list.append(el('span','library-reader-truncated',s.locale==='zh-CN'?'仅显示当前部分附件':'Showing part of the current attachment choices'));
   return list;
  }
  private inspector(s:LibrarySnapshot){

@@ -75,9 +75,11 @@ function detail(x:unknown):x is LibraryItemDetail{
 function validNativeReader(x:unknown,s:LibrarySnapshot):x is NativeLibraryReader{
  // A native-only affordance is scoped to one actual selected item. The
  // host must revalidate its physical owner and source; this is merely the
- // closed presentation contract. Never derive choices from attachment count.
+ // closed presentation contract. A detail-only reply may carry this
+ // transport projection into the enclosing list-detail host; only that
+ // actual visible list-detail can issue an open. Never derive from count.
  if(!record(x)||Object.keys(x).some(k=>!['owner','viewRevision','itemId','itemRevision','choices','truncated'].includes(k))
-  ||s.mode!=='list_detail'||!s.canSelect||!s.detail||!s.selectedItemId
+  ||s.mode==='list_detail'&&!s.canSelect||!s.detail||!s.selectedItemId
   ||!readerAlias(x.owner)||!uint(x.viewRevision)||x.viewRevision===0
   ||x.itemId!==s.selectedItemId||x.itemId!==s.detail.summary.id||x.itemRevision!==s.detail.summary.revision
   ||!bool(x.truncated)||!Array.isArray(x.choices)||x.choices.length<1||x.choices.length>64
@@ -156,7 +158,7 @@ export function matchLibraryIntent(s:LibrarySnapshot,raw:unknown):LibraryCommand
  if(c.kind==='select_item'&&s.mode==='list_detail'&&s.canSelect){const row=s.items.find(item=>item.id===c.itemId&&item.revision===c.expectedRevision);if(row)return {kind:c.kind,itemId:row.id,expectedRevision:row.revision};}
  if(c.kind==='search'&&s.mode==='list_detail'&&s.canSearch&&text(c.query,4096))return {kind:c.kind,query:c.query};
  if(c.kind==='load_more'&&s.mode==='list_detail'&&s.hasMore)return {kind:c.kind};
- if(c.kind==='open_native_document'&&s.nativeReader&&validNativeReader(s.nativeReader,s)){
+ if(c.kind==='open_native_document'&&s.mode==='list_detail'&&s.canSelect&&s.nativeReader&&validNativeReader(s.nativeReader,s)){
   // Unlike legacy display-only intents, this owner command rejects every
   // extra field. The independent native host must again check the exact
   // held row, one-use aliases and physical child conceal before admission.

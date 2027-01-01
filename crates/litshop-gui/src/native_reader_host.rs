@@ -10,6 +10,9 @@ use serde::{Deserialize,Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+mod presented;
+pub(super) use presented::{NativePresentedReader,NativePresentedReaderRequest,NativePresentedReaderSnapshot,PreparedPresentedReaderOpen,AdmittedPresentedReaderOpen};
+
 const MAX_WIRE:usize=2048;
 const MAX_SAFE_REVISION:u64=9_007_199_254_740_991;
 const MAX_DOCUMENT_CHOICES:usize=64;

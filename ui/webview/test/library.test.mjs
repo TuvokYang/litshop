@@ -80,7 +80,10 @@ test('native attachment admission is explicitly owner scoped, exact and default 
   {...reader,choices:[{...reader.choices[0],path:'C:/owner/file'}]},{...reader,choices:[{...reader.choices[0],title:'/owner/file'}]},
   {...reader,choices:[{...reader.choices[0],title:'C:\\owner\\file'}]},
  ])assert.equal(decodeLibraryHostMessage(wrap({...readonly,nativeReader:invalid})),undefined);
- assert.equal(decodeLibraryHostMessage(wrap({...scoped,mode:'detail',items:[],canSelect:false,canSearch:false})),undefined);
+ const transportOnly={...scoped,mode:'detail',items:[],canSelect:false,canSearch:false};
+ assert.ok(decodeLibraryHostMessage(wrap(transportOnly)));
+ assert.equal(matchLibraryIntent(transportOnly,intent),undefined);
+ assert.equal(decodeLibraryHostMessage(wrap({...transportOnly,canSelect:true})),undefined);
  assert.equal(decodeLibraryHostMessage(wrap({...scoped,detail:{...readonly.detail,attachments:0}})),undefined);
  for(const change of [{expectedViewRevision:3},{path:'/owner/file'},{command:{...intent.command,itemId:handle}},{command:{...intent.command,expectedRevision:'1'}},
   {command:{...intent.command,readerOwner:handle}},{command:{...intent.command,readerViewRevision:8}},{command:{...intent.command,target:owner}},
