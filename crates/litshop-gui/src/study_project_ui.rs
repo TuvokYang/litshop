@@ -1206,7 +1206,7 @@ impl AgentWindow {
                                         let coordinator_title=self.scheduler_ui.coordinator_tree_title(&root).unwrap_or_else(||i18n::text("study.agent.coordinator").into());
                                         div().flex().flex_col()
                                             .child(ds::tree_row_shell(active&&self.scheduler_ui.coordinator_tree_selected(&root))
-                                                .child(crate::library_reference_tree::guides(1,sidebar_width))
+                                                .child(crate::stable_organization::tree_guides(1,sidebar_width))
                                                 .child(ds::tree_row_body(("study-tree-coordinator",index))
                                                 .child(div().w(px(ds::TREE_CARET_WIDTH)).flex_shrink_0())
                                                 .child(ds::icon("agent-coordinator",ds::MUTED,16.))
@@ -1237,7 +1237,7 @@ impl AgentWindow {
                                                     })).into_any_element()
                                             }else{div().w(px(ds::TREE_CARET_WIDTH)).h_full().flex_shrink_0().into_any_element()};
                                             ds::tree_row_shell(chosen)
-                                                .child(crate::library_reference_tree::guides(depth+1,sidebar_width))
+                                                .child(crate::stable_organization::tree_guides(depth+1,sidebar_width))
                                                 .child(caret)
                                                 .child(ds::tree_row_body(SharedString::from(format!("study-tree-task-{}",task_id)))
                                                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))

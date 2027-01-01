@@ -2495,7 +2495,7 @@ impl AgentWindow{
               let active=!project_visible&&self.active==id;
               let tip=row.full.clone();
               ds::tree_row_shell(active)
-                .children(project.is_some().then(||crate::library_reference_tree::guides(1,if self.floating{142.}else{228.})))
+                .children(project.is_some().then(||crate::stable_organization::tree_guides(1,if self.floating{142.}else{228.})))
                 .child(ds::tree_row_body(SharedString::from(format!("agent-conversation-{id}"))).px_1()
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                 .when(!fixed_origin,|el|el.on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone())))

@@ -532,7 +532,7 @@ impl AgentWindow{
         let mut rows=div().w_full().min_w_0().flex().flex_col();
         for record in self.chat_filing.rows.iter().filter(matches).skip(page*16).take(16){
             let key=record.id.clone();let label=header_label(record);
-            rows=rows.child(ds::tree_row_shell(false).child(crate::library_reference_tree::guides(1,if self.floating{142.}else{228.})).child(ds::tree_row_body(SharedString::from(format!("archived-chat-{key}"))).px_1().child(ds::icon("chat",ds::MUTED,14.)).child(research_sidebar_title().min_w_0().truncate().text_sm().child(label))
+            rows=rows.child(ds::tree_row_shell(false).child(crate::stable_organization::tree_guides(1,if self.floating{142.}else{228.})).child(ds::tree_row_body(SharedString::from(format!("archived-chat-{key}"))).px_1().child(ds::icon("chat",ds::MUTED,14.)).child(research_sidebar_title().min_w_0().truncate().text_sm().child(label))
                  .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_catalog_chat(&key,window,cx);this.report(r,cx);}))))
         }
         if count>16{rows=rows.child(div().flex().items_center()
