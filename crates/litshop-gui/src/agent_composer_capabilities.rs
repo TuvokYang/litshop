@@ -45,7 +45,7 @@ impl AgentWindow{
                                 .on_click(pcx.listener(move|_,_,_,cx|{click.set(kind);cx.notify();}))
                                 .child(label)
                         })))
-                    .child(div().text_xs().text_color(rgb(palette.muted)).px_1().child(i18n::text(if available{"agent.composer.capabilities-frozen"}else{"agent.composer.capabilities-unavailable"})))
+                    .children((!available).then(||div().text_xs().text_color(rgb(palette.muted)).px_1().py_1().child(i18n::text("agent.composer.capabilities-unavailable"))))
                     .child(div().id("composer-capabilities-rows").max_h(px(height)).overflow_y_scroll().flex().flex_col().gap_1()
                         .children((available&&rows.is_empty()).then(||div().px_1().py_2().text_xs().text_color(rgb(palette.muted)).child(i18n::text("agent.composer.capabilities-empty"))))
                         .children(rows.into_iter().map(|row|{
