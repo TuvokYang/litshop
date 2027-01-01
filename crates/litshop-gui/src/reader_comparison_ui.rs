@@ -57,6 +57,18 @@ impl Workbench{
         }
         Ok(())
     }
+    pub(super) fn reopen_comparison_encoding(&mut self,location:reader_tabs::Location,encoding:litshop_publication::text_encoding::TextEncoding,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.comparison_open()&&self.job.is_none()&&self.tabs.contains_location(&location),"Comparison text tab unavailable");
+        self.profiles.require_current()?;
+        let lib=self.library.as_ref().context("Library unavailable")?;
+        let pane=self.comparison.active();let ticket=self.comparison.begin_encoded(pane,lib,location,Some(encoding))?;
+        self.comparison.request_focus_after_load(&ticket);
+        if let Err(e)=self.start_comparison_batch(vec![ticket.clone()],false,cx){
+            if let Some(lib)=self.library.as_ref(){let _=self.comparison.finish(&ticket,Err(anyhow!("Comparison encoding open refused")),lib);}
+            return Err(e);
+        }
+        Ok(())
+    }
     fn start_comparison_batch(&mut self,tickets:Vec<OpenTicket>,initial:bool,cx:&mut Context<Self>)->Result<()>{
         self.start_job(crate::i18n::text("reader.compare.loading"),true,move|lib,control|{
             let results=tickets.into_iter().map(|ticket|{
@@ -73,13 +85,27 @@ impl Workbench{
         if self.comparison.divider_pressed(){return;}
         if self.comparison.focus_ready(token){self.reveal_comparison_focus_tab();cx.notify();}
     }
-    pub(super) fn finish_comparison_batch(&mut self,batch:ComparisonBatch,cx:&mut Context<Self>){
+    pub(super) fn finish_comparison_batch(&mut self,batch:ComparisonBatch,cancelled:bool,cx:&mut Context<Self>){
         let previous=self.comparison.focused_tab_key();
         let mut opened=Vec::new();let mut failed=false;
         for (ticket,result) in batch.results{
             let Some(lib)=self.library.as_ref()else{self.comparison.clear();return};
+            let result=if cancelled{Err(anyhow!("Comparison open cancelled"))}else{result};
             match self.comparison.finish(&ticket,result,lib){
-                Ok(true)=>opened.push(ticket.token()),
+                Ok(true)=>{
+                    opened.push(ticket.token());
+                    if let Some(encoding)=ticket.chosen_encoding(){
+                        let remember=(||->Result<()>{
+                            self.profiles.require_current()?;
+                            anyhow::ensure!(self.root==lib.root(),"Comparison device library changed");
+                            let view=self.comparison.view(ticket.token().pane()).filter(|view|view.token()==ticket.token()).context("Comparison text pane changed")?;
+                            let Document::Publication{publication:p,..}=view.document()else{anyhow::bail!("Comparison text pane changed")};
+                            anyhow::ensure!(p.selected_encoding()==Some(encoding),"Comparison decoder receipt differs");
+                            crate::reader_encoding::remember_encoding(lib.root(),&p.unit_id,&p.attachment_id,p.version,&p.sha256,encoding)
+                        })();
+                        if let Err(e)=remember{self.report(Err(e.context(crate::i18n::text("reader.encoding.preference-failed"))),"");}
+                    }
+                },
                 Ok(false)=>{}, // canceled/replaced actual pane
                 Err(error)=>{failed=true;self.report(Err(error),"");}
             }

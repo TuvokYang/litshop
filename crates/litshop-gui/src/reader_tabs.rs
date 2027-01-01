@@ -454,6 +454,25 @@ impl Workbench {
             });
         }));
         let mut items=vec![MenuItem::submenu(i18n::text("reader.tabs.link-research"),false,studies),MenuItem::separator()];
+        // Explicit owner choice only. The encoding host performs the real
+        // exact-source decode and remembers it only after accepting the view.
+        if let Some(choices)=crate::reader_encoding::encoding_choices(&location){
+            let mut encodings=Vec::with_capacity(choices.len());
+            for &encoding in choices{
+                let weak=cx.weak_entity();let doc=location.clone();let current=current.clone();
+                encodings.push(MenuItem::action(encoding.label(),false,move|_,app|{
+                    let _=weak.update(app,|this,cx|{
+                        if !current(this){return;}
+                        if let Err(e)=this.reopen_reader_with_encoding(doc.clone(),encoding,cx){this.report(Err(e),"");}
+                        cx.notify();
+                    });
+                }));
+            }
+            if !encodings.is_empty(){
+                items.push(MenuItem::submenu(i18n::text("reader.encoding.reopen"),false,encodings));
+                items.push(MenuItem::separator());
+            }
+        }
         let compare_eligible=crate::reader_comparison::supports(&location)
             &&(self.comparison_open()||self.current_location().as_ref().is_some_and(crate::reader_comparison::supports));
         if compare_eligible{

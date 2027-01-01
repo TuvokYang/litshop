@@ -40,6 +40,7 @@ mod reader;
 mod reader_tabs;
 mod reader_cascade_menu;
 mod submenu_aim;
+mod reader_encoding;
 mod reader_comparison;
 mod reader_comparison_ui;
 mod reader_research_link;
@@ -871,8 +872,9 @@ impl Workbench {
                                 self.report(Err(e), "");
                             }
                         }
-                        if let Some(batch)=outcome.reader_comparison.take(){self.finish_comparison_batch(batch,cx);}
+                        if let Some(batch)=outcome.reader_comparison.take(){self.finish_comparison_batch(batch,package_control.cancelled(),cx);}
                         if let Some(update)=outcome.comparison_publication_update.take(){self.finish_comparison_publication_update(update,cx);}
+                        if let Some(result)=outcome.encoding_reopen.take(){self.finish_encoding_reopen(result,package_control.cancelled(),cx);}
                         if let Some(p) = outcome.publication.take() {
                             self.search_source = None;
                             self.media = None;
