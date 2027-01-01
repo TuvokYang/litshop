@@ -8179,6 +8179,22 @@
     "compact": "Unverified",
     "full": "Needs revalidation"
   },
+  "agent.settings.acp-context-choice": {
+    "compact": "ACP context choice",
+    "full": "Actual ACP provider context selection"
+  },
+  "agent.settings.acp-output-choice": {
+    "compact": "ACP output choice",
+    "full": "Actual ACP provider maximum output selection"
+  },
+  "agent.settings.acp-choice-unavailable": {
+    "compact": "No editable choice",
+    "full": "The current ACP provider did not advertise a supported editable choice."
+  },
+  "agent.settings.acp-capacity-note": {
+    "compact": "Choice is not capacity",
+    "full": "Only actual current ACP advertised choices can be selected. These choices are distinct from reported model capacity, catalog references and the Litshop host budget."
+  },
   "agent.settings.options-none": {
     "compact": "None",
     "full": "Agent returned no supported session options"
