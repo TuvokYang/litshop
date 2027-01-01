@@ -302,7 +302,7 @@ impl HeldOuterArchive{
 pub(crate) struct PortableRestoreMembers{
     pub tool:String,pub entry:String,pub manifest:Vec<u8>,pub source:Vec<u8>,
 }
-pub(crate) fn restore_outer_into_new_stage(stage:&crate::research_archive::OuterRestoreStage<'_>,packages:&[PortableRestoreMembers],current:&dyn Fn()->bool)->Result<()>{
+pub(crate) fn restore_outer_into_new_stage(stage:&crate::research_archive::OuterRestoreStage<'_>,packages:&[PortableRestoreMembers],current:&dyn Fn()->bool)->Result<HeldOuterArchive>{
     ensure!(current()&&!packages.is_empty()&&packages.len()<=crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES,"Outer tools restore unavailable");
     let root_path=stage.root();let library_path=stage.library();let parent_path=stage.parent();
     ensure!(root_path.parent()==Some(parent_path)&&root_path.file_name().and_then(|n|n.to_str())==Some(stage.project_id()),"Invalid private outer restore stage");
@@ -351,7 +351,7 @@ pub(crate) fn restore_outer_into_new_stage(stage:&crate::research_archive::Outer
     let captured=HeldOuterArchive::capture(root_path,library_path,current)?;
     ensure!(captured.packages().len()==packages.len()&&captured.packages().iter().zip(packages).all(|(a,b)|
         a.tool==b.tool&&a.entry==b.entry&&a.manifest==b.manifest&&a.source==b.source),"Outer restore inventory changed");
-    captured.revalidate(current)?;verify()?;Ok(())
+    captured.revalidate(current)?;verify()?;Ok(captured)
 }
 #[cfg(test)]
 mod tests{
