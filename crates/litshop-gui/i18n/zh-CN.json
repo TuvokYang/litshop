@@ -12,6 +12,58 @@
   "quick-assistant.material-approve": {"compact":"确认发送","full":"确认发送"},
   "quick-assistant.material-question-rejected": {"compact":"问题或所选资料不符合发送限制，请修改问题后重试。","full":"问题或所选资料不符合发送限制，请修改问题后重试。"},
   "quick-assistant.material-changed": {"compact":"资料或当前会话已变化，未确认发送。请检查并重新选择。","full":"资料或当前会话已变化，未确认发送。请检查并重新选择。"},
+  "reader.annotation.clear-saved": {
+    "compact": "清空批注",
+    "full": "清空当前 PDF 版本的已保存批注"
+  },
+  "reader.annotation.clear-busy": {
+    "compact": "批注操作尚未完成",
+    "full": "请先保存或清除当前批注草稿，并等待批注操作结束。"
+  },
+  "reader.annotation.clear-changed": {
+    "compact": "PDF 来源已变化",
+    "full": "PDF 来源或批注审阅已变化，请重新打开并审阅。"
+  },
+  "reader.annotation.clear-empty": {
+    "compact": "没有已保存批注",
+    "full": "当前 PDF 版本没有已保存批注。"
+  },
+  "reader.annotation.clear-review": {
+    "compact": "确认清空",
+    "full": "清空 {source} 当前版本的全部 {count} 条已保存批注（包括筛选隐藏的批注）？原 PDF 文件、PDF 内嵌批注、其它附件和版本及历史记录均保留。"
+  },
+  "reader.annotation.clear-result": {
+    "compact": "批注已清空",
+    "full": "已从当前 PDF 版本移除 {count} 条已保存批注。"
+  },
+  "reader.annotation.clear-index-warning": {
+    "compact": "索引待重建",
+    "full": "已保存批注已清空，派生检索索引待重建。下次修改批注前请重新打开文献库。"
+  },
+  "library.collection.add": {
+    "compact": "添加分类",
+    "full": "添加分类"
+  },
+  "library.collection.add-stale": {
+    "compact": "分类已变化",
+    "full": "文献库或父分类已变化，请重新打开添加分类菜单。"
+  },
+  "library.collection.parent": {
+    "compact": "父分类",
+    "full": "父分类：{parent}"
+  },
+  "library.collection.root": {
+    "compact": "顶层",
+    "full": "顶层分类"
+  },
+  "library.collection.cancel": {
+    "compact": "取消",
+    "full": "取消"
+  },
+  "library.panel.items": {
+    "compact": "条目",
+    "full": "当前文献条目列表"
+  },
   "reader.inspector.info": {"compact":"信息","full":"信息"},
   "reader.inspector.abstract": {"compact":"原摘要","full":"原摘要"},
   "reader.inspector.activity": {"compact":"阅读活动","full":"阅读活动"},
@@ -4390,8 +4442,8 @@
     "full": "将选区截图保存为新结构化笔记"
   },
   "reader-clear": {
-    "compact": "清空",
-    "full": "清空选区或草稿"
+    "compact": "清除草稿",
+    "full": "清除临时选区或草稿（不删除已保存批注）"
   },
   "reader-close": {
     "compact": "返回",
@@ -4826,8 +4878,8 @@
     "full": "下一处匹配批注所在页"
   },
   "reader-ann-clear": {
-    "compact": "清空",
-    "full": "清空批注搜索"
+    "compact": "清除搜索",
+    "full": "清除批注搜索（不删除已保存批注）"
   },
   "reader-ann-page-only": {
     "compact": "本页",
@@ -10766,8 +10818,8 @@
     "full": "选中的批注数量"
   },
   "reader.annotation-note.clear": {
-    "compact": "清空",
-    "full": "清空批注选择"
+    "compact": "取消选择",
+    "full": "取消批注多选（不删除已保存批注）"
   },
   "reader.annotation-note.select": {
     "compact": "选择",
@@ -11425,6 +11477,46 @@
   "reader.assistant.loading": {
     "full": "处理中…",
     "compact": "处理"
+  },
+  "reader.assistant.context-usage": {
+    "full": "上下文使用量",
+    "compact": "上下文使用量"
+  },
+  "reader.assistant.host-limit": {
+    "full": "本地上限",
+    "compact": "本地上限"
+  },
+  "reader.assistant.context-budget-denied": {
+    "full": "上下文预算不足，本次未发送。请缩短问题或调整模型配置。",
+    "compact": "上下文不足"
+  },
+  "reader.assistant.archive-budget-denied": {
+    "full": "当前对话记录无法容纳完整回答，本次未发送。请缩短问题；仍不足时保留历史并开启新对话。",
+    "compact": "记录容量不足"
+  },
+  "reader.assistant.summarize": {
+    "full": "总结选中内容",
+    "compact": "总结选中内容"
+  },
+  "reader.assistant.summary-source": {
+    "full": "来源：当前文献的选中内容（不是全文摘要）",
+    "compact": "选中内容"
+  },
+  "reader.assistant.translation-window": {
+    "full": "翻译",
+    "compact": "翻译"
+  },
+  "reader.assistant.summary-window": {
+    "full": "选区摘要",
+    "compact": "选区摘要"
+  },
+  "reader.assistant.no-translator-model": {
+    "full": "未配置翻译模型。请在「工具 → Agent 配置」中添加。",
+    "compact": "未配置翻译模型"
+  },
+  "reader.assistant.no-assistant-model": {
+    "full": "未配置助手模型。请在「工具 → Agent 配置」中添加。",
+    "compact": "未配置助手模型"
   },
   "reader.assistant.unavailable": {
     "full": "阅读助手当前不可用",

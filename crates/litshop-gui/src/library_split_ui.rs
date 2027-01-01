@@ -29,7 +29,6 @@ impl Workbench {
         PaneVisibility::from_state(PaneInputs{
             reading:self.reader_in_center(),
             pdf:if self.pdf_reader_in_center(){self.reader.as_ref().map(|r|(r.sidebar_open,r.right_open))}else{None},
-            pdf_in_center:self.pdf_reader_in_center(),
             citation_picker:self.note_citation_picker,
             desktop_reader_left:self.desktop.reader_sidebar,
             desktop_right:self.desktop.inspector_visible,
@@ -50,16 +49,10 @@ impl Workbench {
         if !self.reader_in_center(){return;}
         self.desktop.reader_sidebar=!self.desktop.reader_sidebar;
         self.desktop.split_drag=None;
-        let page=if let Some(r)=self.reader.as_mut(){
-            r.fit_pending=r.auto_fit;
-            if !self.desktop.reader_sidebar{r.cancel_outline();}
-            self.desktop.reader_sidebar.then_some(r.visible_page)
-        }else{None};
-        if self.pdf_reader_in_center(){
-            if let Some(page)=page{
-                let _=self.request_reader_thumbnails(page,cx);let _=self.request_reader_outline(cx);
-            }
-        }
+        self.cancel_library_section_drag();
+        // Closing the outer literature pane never closes/cancels PDF page
+        // navigation inside the reader. It only changes the document width.
+        if let Some(r)=self.reader.as_mut(){r.fit_pending=r.auto_fit;}
         cx.notify();
     }
 

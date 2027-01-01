@@ -1076,6 +1076,7 @@ impl Workbench {
                         }
                         if outcome.clear_record_review { self.records.clear(); }
                         if let Some(completion)=outcome.reader_markup.take(){self.finish_reader_markup(completion,cx);}
+                        if let Some(completion)=outcome.reader_annotation_clear.take(){self.finish_reader_annotation_clear(completion,cx);}
                         if let Some(serial)=outcome.clear_annotation_note_selection {if let Some(r)=self.reader.as_mut().filter(|r|r.open_serial==serial){r.sidebar_ann_selected.clear();}}
                         if outcome.clear_annotation_review {
                             self.annotation_review = None;
@@ -2630,9 +2631,10 @@ impl Render for Workbench {
         let pane_visibility=self.library_pane_visibility();
         let reading=self.reader_in_center();
         let show_left=pane_visibility.left!=library_split::LeftPane::Hidden;
+        if pane_visibility.left!=library_split::LeftPane::Collections||self.notifications.open||!window.is_window_active()||crate::owned_dialog::active(window,cx){self.cancel_library_section_drag();}
         let left=show_left.then(||self.render_library_pane(reading,panes.left,cx));
         let inspector_open=pane_visibility.right;
-        self.reconcile_reader_inspector();
+        self.reconcile_reader_inspector(cx);
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
         let middle = if self.editable_text.active(){
@@ -2668,7 +2670,7 @@ impl Render for Workbench {
         } else if self.publication.is_some() {
             self.render_publication(cx)
         } else if self.reader.is_some() {
-            self.render_reader(cx)
+            self.render_reader((split_total-panes.left-panes.right).max(0.),cx)
         } else if !self.desktop.details {
             self.render_desktop_table(cx)
         } else if let Some(item) = self.item.as_ref() {
@@ -3164,7 +3166,6 @@ impl Render for Workbench {
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(INK))
-            .children((!reading).then(||self.render_desktop_toolbar(false,panes,cx)))
             .children((self.rich_note.is_some() && !self.rich_visible && !self.trash.open && !tombstone_selected).then(|| {
                 button("restore-rich-draft", crate::i18n::action("restore-rich-draft")).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -3188,6 +3189,7 @@ impl Render for Workbench {
                     .child(self.library_split_capture(panes,split_total,rail_width,cx))
                     .children(left)
                     .child(div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col().overflow_hidden()
+                        .children((!reading).then(||self.render_desktop_toolbar(false,panes,cx)))
                         .children(self.render_document_tabs(reading,cx))
                         .child(div().flex_1().min_h_0().min_w_0().flex().overflow_hidden().child(middle)))
                     .children(inspector_open.then_some(right.w(px(panes.right)).h_full().min_h_0().flex_shrink_0().overflow_hidden()))

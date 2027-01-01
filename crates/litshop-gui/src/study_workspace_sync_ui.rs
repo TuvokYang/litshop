@@ -59,6 +59,7 @@ enum Reply {
 }
 struct WorkspaceSyncDialog {
     binding: Binding,
+    workspace_path: PathBuf,
     mode: Mode,
     url: Entity<InputState>,
     user: Entity<InputState>,
@@ -177,9 +178,10 @@ fn retryable(state: WorkspaceOperationState) -> bool {
     )
 }
 impl WorkspaceSyncDialog {
-    fn new(binding: Binding, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(binding: Binding, workspace_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             binding,
+            workspace_path,
             mode: Mode::Sync,
             url: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("https://example.org/dav/workspaces/")
@@ -488,7 +490,8 @@ impl WorkspaceSyncDialog {
             .as_ref()
             .map(|remote| remote.review().endpoint().to_owned())
             .unwrap_or_default();
-        *self = Self::new(binding, window, cx);
+        let workspace_path=self.workspace_path.clone();
+        *self = Self::new(binding, workspace_path, window, cx);
         self.url
             .update(cx, |state, cx| state.set_value(endpoint, window, cx));
         self.mode = mode;
@@ -897,6 +900,16 @@ impl Render for WorkspaceSyncDialog {
                             .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx)))
                     })),
             )
+            // The local path is owner-visible only in this explicitly opened
+            // workspace dialog; it is not sent with sync requests.
+            .child(div().flex().items_center().gap_2().min_w_0()
+                .child(div().flex_1().min_w_0().child(kv("study.workspace",
+                    super::agent_review_view::path_review_text(&self.workspace_path.to_string_lossy()))))
+                .child(ds::chat_action("study-copy-workspace","copy",i18n::action("study.copy"),true)
+                    .on_click(cx.listener(|this,_,_,cx|{
+                        let path=crate::path_display::visible_path(&this.workspace_path);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
+                    }))))
             .child(kv(
                 "workspace.sync.workspace-id",
                 self.binding.id.to_string(),
@@ -983,6 +996,7 @@ impl AgentWindow {
             .project_ui
             .current_binding()
             .context(t("study.stale"))?;
+        let workspace_path=self.project_ui.current_workspace_path().context(t("study.stale"))?.to_path_buf();
         let binding = Binding {
             root: current.root,
             library: self.library_root.clone(),
@@ -993,7 +1007,7 @@ impl AgentWindow {
             window,
             cx,
             DialogSpec::new(t("workspace.sync.title"), 720., 590.).min_size(540., 420.),
-            move |_, window, cx| WorkspaceSyncDialog::new(binding, window, cx),
+            move |_, window, cx| WorkspaceSyncDialog::new(binding, workspace_path, window, cx),
         )
         .map(|_| ())
     }
