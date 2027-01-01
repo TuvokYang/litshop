@@ -140,21 +140,39 @@ impl HostEnvironment {
         Ok(env)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_peer_projection(&self)->Vec<serde_json::Value>{
+        self.inner.lock().unwrap().manager.test_peer_projection()
+    }
     pub fn wants_peers(&self)->bool{self.peers}
+    pub(crate) fn peer_observation_live(&self)->bool{
+        self.peers&&self.lease.as_ref().and_then(Weak::upgrade).is_some_and(|l|l.is_live())
+    }
+    pub(crate) fn needs_schedule_revision(&self,revision:u64)->bool{
+        self.peer_observation_live()&&self.inner.lock().is_ok_and(|s|s.peer_revision.is_none_or(|seen|revision>seen))
+    }
     /// Already-loaded, owner-scoped scheduler projection. No polling disk or serializing task outputs.
     pub fn observe_schedule(&self,root:&Path,project:&str,generation:u64,snapshot:&StudySnapshot){
-        if !self.peers||root!=self.root||Uuid::parse_str(project).ok()!=Some(self.group)||generation!=self.project_revision{return}
+        if !self.peers||root!=self.root||Uuid::parse_str(project).ok()!=Some(self.group)||generation!=self.project_revision
+            ||!self.lease.as_ref().and_then(Weak::upgrade).is_some_and(|l|l.is_live()){return}
         let Ok(mut s)=self.inner.lock()else{return};
         if s.peer_revision.is_some_and(|r|r>=snapshot.revision){return}
         let scope=s.manager.scope().clone();
         // A normal coordinator conversation is anchored at the project root; a scheduled
         // task receives only its siblings. Never expose child/uncle outputs or prompts.
         let parent=if self.scheduled{
-            let Some(current)=snapshot.tasks.iter().find(|t|Uuid::parse_str(&t.id).ok()==Some(self.task))else{return};
+            let Some(current)=snapshot.tasks.iter().find(|t|Uuid::parse_str(&t.id).ok()==Some(self.task))else{
+                if s.manager.retain_peers(&scope,&Default::default()).is_err(){s.limited=true;}
+                s.peer_revision=Some(snapshot.revision);
+                return;
+            };
             current.parent_id.as_deref()
         }else{None};
+        let visible=snapshot.tasks.iter().filter(|t|t.parent_id.as_deref()==parent)
+            .filter_map(|t|Uuid::parse_str(&t.id).ok()).filter(|id|*id!=self.task&&!id.is_nil()).collect();
+        if s.manager.retain_peers(&scope,&visible).is_err(){s.limited=true;return;}
         for t in snapshot.tasks.iter().filter(|t|t.parent_id.as_deref()==parent){
-            let Ok(id)=Uuid::parse_str(&t.id)else{continue};if id==self.task{continue}
+            let Ok(id)=Uuid::parse_str(&t.id)else{continue};if id==self.task||id.is_nil(){continue}
             let status=match t.status{
                 TaskStatus::Pending=>"pending",TaskStatus::Claimed=>"claimed",TaskStatus::Running=>"running",
                 TaskStatus::Succeeded=>"succeeded",TaskStatus::Failed=>"failed",TaskStatus::Cancelled=>"cancelled",

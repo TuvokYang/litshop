@@ -678,6 +678,7 @@ struct Active {
     live_text:String,
     live_text_turn:Option<LiveTaskTurn>,
     transcript_scope:litshop_plugins::turn_transcript::TranscriptScope,
+    environment:Option<Arc<crate::environment_sources::HostEnvironment>>,
     xml:bool,
     xml_job:Option<(String,std::thread::JoinHandle<Result<Option<String>>>)>,
     security_alerts:Option<Arc<crate::execution_security_alerts::SecurityAlertLedger>>,
@@ -773,6 +774,31 @@ struct RunnerState {
     faulted: bool,
 }
 impl RunnerState {
+    /// The sole held scheduler owns sibling changes. Feed only already
+    /// bound scheduled environments and only when their journal revision has
+    /// changed; no GUI selection, new read grant or external scan is involved.
+    fn refresh_peer_environments(&self){
+        // No scheduler identity/head IO for idle or peer-less actors.
+        if !self.active.values().any(|a|!matches!(a.phase,Phase::Closing{..})&&a.environment.as_ref()
+            .is_some_and(|env|env.peer_observation_live())){return}
+        let Some(revision)=self.store.observation_revision_hint()else{return};
+        let interested=|active:&Active|!matches!(active.phase,Phase::Closing{..})&&active.environment.as_ref()
+            .is_some_and(|env|env.needs_schedule_revision(revision));
+        if !self.active.values().any(|a|interested(a)){return}
+        // Only a changed revision needs a full verified path/head snapshot;
+        // the in-memory hint itself never authorizes emission of peer data.
+        let Ok(snapshot)=self.store.snapshot()else{return};
+        if snapshot.revision!=revision{return}
+        let Some(root)=self.store.root().parent()else{return};
+        for (run,active) in self.active.iter().filter(|(_,a)|interested(a)){
+            // A saved historical attempt cannot receive a current peer view.
+            if !snapshot.tasks.iter().any(|t|t.id==active.task_id&&t.status==TaskStatus::Running&&t.active_run.as_deref()==Some(run.as_str())){continue}
+            let scope=&active.transcript_scope;
+            let (Some(project),Some(generation),Some(env))=(scope.project_id.as_deref(),scope.project_revision,active.environment.as_ref())else{continue};
+            if scope.task_id.as_deref()!=Some(active.task_id.as_str())||scope.task_attempt_id.as_deref()!=Some(run.as_str()){continue}
+            env.observe_schedule(root,project,generation,&snapshot);
+        }
+    }
     fn poll_signals(&mut self)->bool{
         let mut changed=false;
         for _ in 0..8{
@@ -1871,12 +1897,14 @@ impl StudyRunner {
                 // Scheduled attempts never implicitly grant workspace automatic reads.
                 let env=crate::environment_sources::HostEnvironment::bind(&s.sessions,&run,root,&scope,grant.as_ref().map(|g|&g.lease),false)?;
                 if env.wants_peers(){env.observe_schedule(root,project_id,scope.project_revision.unwrap(),&s.store.snapshot()?);}
-                Ok(())
+                Ok(Some(env))
             })
-        }else{Ok(())};
+        }else{Ok(None)};
+        let bound_ok=bound.is_ok();
+        let environment=bound.ok().flatten();
         s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
-            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),live_text_turn:None,transcript_scope:scope,xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs,prompt_binding:review.prompt_binding });
-        if bound.is_err(){s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
+            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),live_text_turn:None,transcript_scope:scope,environment,xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs,prompt_binding:review.prompt_binding });
+        if !bound_ok{s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
         Ok(run)
     }
     pub fn cancel(&mut self, id: &str, run: &str) -> Result<()> {
@@ -1975,6 +2003,8 @@ impl StudyRunner {
         let s = self.state_mut();
         if s.faulted { return Ok(s.poll_faulted_reap()); }
         let mut changed = s.poll_signals();
+        // Capture external owner edits before any Opening phase sends.
+        s.refresh_peer_environments();
         if s.checkpoint_writer.is_none(){
             match s.summaries.reap_cancelled_owned(&mut s.store,true){
                 Ok(c)=>changed|=c,
@@ -2014,6 +2044,8 @@ impl StudyRunner {
         changed|=self.poll_native_resident_start();
         changed|=self.poll_native_resident_driver();
         let delegated=self.poll_delegated_runs()?;
+        // Also capture sibling completions/new claims committed in this poll.
+        self.state().refresh_peer_environments();
         Ok(changed||delegated)
     }
 }
@@ -2952,6 +2984,8 @@ time.sleep(30)
             let mut runner=project_runner(&project);
             let id=runner.store_mut().unwrap().add_task(spec("Observation","Record progress",vec![])).unwrap();
             let next=runner.store_mut().unwrap().add_task(spec("Next","Dependency",vec![id.clone()])).unwrap();
+            let peer=runner.store_mut().unwrap().add_task(spec("Former sibling","Private instruction not disclosed",vec![])).unwrap();
+            let parent=runner.store_mut().unwrap().add_task(spec("Remaining sibling","Private parent instruction",vec![])).unwrap();
             let project_grant=StudyToolReview::prepare_scope_only(&project,"checkpoint").unwrap().approve(true).unwrap();
             let todo_review=StudyTodoReview::prepare(&project,"checkpoint",&names).unwrap();
             let pending=Arc::new(AtomicBool::new(false));let release=Arc::new(AtomicBool::new(false));
@@ -2967,6 +3001,34 @@ time.sleep(30)
             let lease=ResearchSessionLease::with_todo(None,Some(project_grant),None,None,None,None,Some(todo)).unwrap();
             let review=bind_review(runner.review(&id,profile.review().unwrap()).unwrap().with_agent_role(project.clone(),binding.clone(),registry_path).unwrap(),&project,&lease);
             let run=runner.approve_with_research(review,lease,true).unwrap();
+            if case=="approve"{
+                // Actual scheduled ACP attempt already owns its scoped
+                // environment, but has not sent its Opening prompt. A real
+                // sibling edit after launch must be observed by runner.poll,
+                // not by a GUI selection or a new grant.
+                let env=runner.state().active[&run].environment.as_ref().unwrap().clone();
+                let initial=env.test_peer_projection();
+                let old_schedule=runner.snapshot().unwrap();
+                assert!(initial.iter().any(|row|row["task"]==peer));
+                assert!(!initial.iter().any(|row|row["task"]==id));
+                let mut reparent=spec("Newly outside sibling scope","Private instruction not disclosed",vec![]);
+                reparent.parent_id=Some(parent.clone());
+                let old=task(&runner,&peer);
+                runner.state_mut().store.edit_task(&peer,old.revision,reparent).unwrap();
+                let remaining=task(&runner,&parent);
+                runner.state_mut().store.cancel(&parent,remaining.revision,"Owner fixture cancellation").unwrap();
+                // A projection with identical tasks but foreign generation is
+                // not current; a correct held scheduler poll supplies it.
+                env.observe_schedule(project.root(),&p.id,p.generation+1,&runner.snapshot().unwrap());
+                assert_eq!(env.test_peer_projection(),initial);
+                runner.poll().unwrap();
+                let current=env.test_peer_projection();
+                assert!(!current.iter().any(|row|row["task"]==peer||row["task"]==id));
+                assert!(current.iter().any(|row|row["task"]==parent&&row["status"]=="cancelled"));
+                assert!(!serde_json::to_string(&current).unwrap().contains("Private instruction"));
+                env.observe_schedule(project.root(),&p.id,p.generation,&old_schedule);
+                assert_eq!(env.test_peer_projection(),current,"older schedule cannot resurrect former peers");
+            }
             let deadline=Instant::now()+Duration::from_secs(12);
             while !pending.load(Ordering::Acquire) {
                 assert!(runner.active_count()>0,"live checkpoint {case} exited before exact owner review: {:?}",task(&runner,&id));

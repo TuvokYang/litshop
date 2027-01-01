@@ -8,7 +8,7 @@
 //! Background entries retain the ordered tail and signal gaps explicitly.
 use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
 // Containing both bounded tails, even with maximally JSON-escaped values, must fit
@@ -109,14 +109,21 @@ pub struct EnvManager {
     events: VecDeque<(u64, Value)>,
     offsets: BTreeMap<Uuid, (u64, String)>,
     evicted_through: u64,
+    // A single monotonic peer projection reset covers any number of removed
+    // siblings without buffering unbounded task IDs or stale private titles.
+    peer_reset:Option<u64>,
     seq: u64, ack: u64, full: bool, pending: Option<EnvFrame>, ack_missing:Option<Value>,
 }
 impl EnvManager {
     pub fn new(scope: EnvScope) -> Self {
         Self {scope, modes: Default::default(), latest: Default::default(), events: Default::default(),
-            offsets: Default::default(), evicted_through: 0, seq: 0, ack: 0, full: true, pending: None, ack_missing:None}
+            offsets: Default::default(), evicted_through: 0, peer_reset:None, seq: 0, ack: 0, full: true, pending: None, ack_missing:None}
     }
     pub fn scope(&self) -> &EnvScope { &self.scope }
+    #[cfg(test)]
+    pub(crate) fn test_peer_projection(&self)->Vec<Value>{
+        self.latest.iter().filter(|((kind,_),_)|*kind==SourceKind::PeerTask).map(|(_,(_,row))|row.clone()).collect()
+    }
     /// Host settings may inspect modes; registration changes never invalidate a frame
     /// that might already be at the transport boundary.
     pub fn registrations(&self) -> impl Iterator<Item=(SourceKind,DisplayMode)> + '_ {
@@ -134,6 +141,7 @@ impl EnvManager {
         self.modes.remove(&kind);
         self.latest.retain(|(k,_),_| *k != kind);
         if kind == SourceKind::MissingLiterature {self.ack_missing=None;}
+        if kind == SourceKind::PeerTask {self.peer_reset=None;}
         if kind == SourceKind::BackgroundExec {
             self.events.clear(); self.offsets.clear(); self.evicted_through = 0;
         }
@@ -236,6 +244,20 @@ impl EnvManager {
         self.latest.insert(key,(seq,data));
         Ok(())
     }
+    /// Reconcile membership against the sole host-owned schedule projection.
+    /// On membership removal, refresh only the bounded current peer subset
+    /// once; never retain old siblings' display data in the next full frame.
+    pub(crate) fn retain_peers(&mut self,scope:&EnvScope,visible:&BTreeSet<Uuid>)->Result<()>{
+        ensure!(scope.valid()&&scope==&self.scope&&self.modes.contains_key(&SourceKind::PeerTask)
+            &&visible.iter().all(|id|!id.is_nil()&&*id!=scope.task),"invalid peer membership projection");
+        let visible=visible.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
+        if self.latest.keys().any(|(kind,id)|*kind==SourceKind::PeerTask&&!visible.contains(id)){
+            let seq=self.bump()?;
+            self.latest.retain(|(kind,id),_|*kind!=SourceKind::PeerTask||visible.contains(id));
+            self.peer_reset=Some(seq);
+        }
+        Ok(())
+    }
     fn bump(&mut self)->Result<u64>{self.seq=self.seq.checked_add(1).ok_or_else(|| anyhow::anyhow!("environment sequence exhausted"))?;Ok(self.seq)}
     /// Freeze a frame. A retry returns identical bytes until acknowledged. Later observations are
     /// not swallowed by an acknowledgement of the earlier watermark.
@@ -243,6 +265,10 @@ impl EnvManager {
         ensure!(self.scope.valid(),"invalid environment scope");
         if let Some(p)=&self.pending{return Ok(p.clone())}
         let mut rows=Vec::new();let mut missing_snapshot=None;
+        let reset_peers=!self.full&&self.peer_reset.is_some_and(|seq|seq>self.ack);
+        if reset_peers{
+            rows.push(json!({"source":"peer_task_reset","semantics":"replace previous peer_task projection with current peer_task rows; absence is not deletion"}));
+        }
         for ((k,_),(seq,row)) in &self.latest {
             if *k==SourceKind::MissingLiterature{
                 missing_snapshot=Some(row.clone());
@@ -251,7 +277,8 @@ impl EnvManager {
                 }else if *seq>self.ack{
                     rows.push(missing_delta(self.ack_missing.as_ref(),row)?);
                 }
-            }else if self.full || *seq>self.ack || self.modes.get(k)==Some(&DisplayMode::Continuous){rows.push(row.clone());}
+            }else if self.full || *seq>self.ack || self.modes.get(k)==Some(&DisplayMode::Continuous)
+                ||(*k==SourceKind::PeerTask&&reset_peers){rows.push(row.clone());}
         }
         let event_full=self.full || self.modes.get(&SourceKind::BackgroundExec)==Some(&DisplayMode::Continuous);
         for (seq,row) in &self.events {if event_full || *seq>self.ack {rows.push(row.clone());}}
@@ -414,6 +441,39 @@ mod tests {
         let f=m.prepare()?;assert_eq!(val(&f)["entries"].as_array().unwrap().len(),1);
         assert_eq!(val(&f)["entries"][0]["status"],"succeeded");
         assert!(!f.text().contains("/home"));Ok(())
+    }
+    #[test]
+    fn peer_membership_reset_preserves_pending_watermark_and_current_full_state()->Result<()>{
+        let s=scope();let mut m=EnvManager::new(s.clone());
+        m.register(SourceKind::PeerTask,DisplayMode::Delta)?;
+        let a=Uuid::new_v4();let b=Uuid::new_v4();
+        let peer=|task,title:&str,status:&str|Observation::PeerTaskNamed{group:s.group,task,title:title.into(),status:status.into()};
+        m.observe(&s,peer(a,"Former sibling","pending"))?;
+        m.observe(&s,peer(b,"Remaining sibling","pending"))?;
+        let full=m.prepare()?;assert!(full.is_full());m.commit(&full)?;
+        m.observe(&s,peer(b,"Remaining sibling","running"))?;
+        let pending=m.prepare()?;
+        assert!(!pending.text().contains("Former sibling"));
+        let foreign=scope();
+        assert!(m.retain_peers(&foreign,&BTreeSet::from([b])).is_err());
+        assert!(m.retain_peers(&s,&BTreeSet::from([s.task])).is_err());
+        m.retain_peers(&s,&BTreeSet::from([b]))?;
+        // A pending frame may already have reached the wire. Its immutable
+        // receipt cannot advance through a concurrent membership reset.
+        assert_eq!(m.prepare()?.text(),pending.text());m.commit(&pending)?;
+        let reset=m.prepare()?;let value=val(&reset);
+        let rows=value["entries"].as_array().unwrap();
+        assert_eq!(value["mode"],"delta");assert_eq!(rows.len(),2);
+        assert_eq!(rows[0]["source"],"peer_task_reset");
+        assert_eq!(rows[1]["task"],b.to_string());assert_eq!(rows[1]["status"],"running");
+        assert!(!reset.text().contains(&a.to_string())&&!reset.text().contains("Former sibling"));
+        m.commit(&reset)?;
+        let empty=m.prepare()?;assert!(empty.text().is_empty());m.commit(&empty)?;
+        let next=Uuid::new_v4();m.after_compaction(&s,next)?;
+        let full=m.prepare()?;assert!(full.is_full());
+        assert!(!full.text().contains("peer_task_reset")&&!full.text().contains("Former sibling"));
+        assert_eq!(val(&full)["entries"][0]["task"],b.to_string());
+        Ok(())
     }
     #[test]
     fn unicode_named_peers_fit_full_frame()->Result<()>{

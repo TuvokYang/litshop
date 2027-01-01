@@ -1834,6 +1834,12 @@ impl StudyStore {
         self.healthy()?;
         Ok(self.state.snapshot())
     }
+    /// In-memory hint ONLY to skip redundant host observation work. This
+    /// is not a journal/path health witness. A consumer publishing new
+    /// observations must take the normal verified `snapshot()` first.
+    pub(crate) fn observation_revision_hint(&self)->Option<u64>{
+        (!self.faulted).then_some(self.state.revision)
+    }
     /// Internal group admission check against the same verified scheduler
     /// projection used for candidate selection. Caller supplies the original
     /// delegation journal sequence plus the exact currently observed task
