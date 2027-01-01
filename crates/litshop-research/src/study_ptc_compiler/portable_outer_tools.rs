@@ -8,7 +8,7 @@ use litshop_plugins::{execution_result_guard::ResultGuard,ptc_wire::is_name};
 use serde::{Deserialize,Serialize};
 use uuid::Uuid;
 use crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES;
-const MAX_SECTION:usize=8*1024*1024;
+pub(crate) const MAX_SECTION:usize=8*1024*1024;
 
 #[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +49,25 @@ pub(crate) struct PortableOuterToolsView{
 pub(crate) struct ValidatedOuterTools{section:Section,view:PortableOuterToolsView}
 impl ValidatedOuterTools{
     pub(crate) fn view(&self)->&PortableOuterToolsView{&self.view}
+    /// Only the checked new research restore stage may select a destination.
+    /// No existing project or generic workspace can receive these bytes.
+    #[cfg(target_os="linux")]
+    pub(crate) fn restore_into(self,stage:&crate::research_archive::OuterRestoreStage<'_>,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<()>{
+        use crate::study_workspace::ptc_outer_transaction::{PortableRestoreMembers,restore_outer_into_new_stage};
+        ensure!(current()&&self.section.project_id==stage.project_id()&&self.section.generation==stage.generation(),"Outer tools restored project differs");
+        let bytes=serde_json::to_vec(&self.section)?;
+        let validated=validate_section(&bytes,stage.project_id(),stage.generation(),guard,current)?;
+        ensure!(validated.view==self.view,"Outer tools section changed");
+        let mut packages=Vec::new();
+        for package in validated.section.packages{
+            let prefix=format!("outer-tools/{}",package.tool);
+            let entry=package.members[1].relative.strip_prefix(&format!("{prefix}/")).ok_or_else(||anyhow::anyhow!("Invalid outer restored entry"))?.to_owned();
+            let manifest=package.members[0].decode(&format!("{prefix}/manifest.json"),16384)?;
+            let source=package.members[1].decode(&format!("{prefix}/{entry}"),65536)?;
+            packages.push(PortableRestoreMembers{tool:package.tool,entry,manifest,source});
+        }
+        restore_outer_into_new_stage(stage,&packages,current)
+    }
 }
 fn validate_document(doc:Section,bytes:&[u8],project:&str,generation:u64,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<ValidatedOuterTools>{
     let parsed=Uuid::parse_str(project)?;
@@ -153,6 +172,19 @@ mod linux{
         held:HeldOuterArchive,bytes:Vec<u8>,view:PortableOuterToolsView,
     }
     impl ApprovedOuterTools{
+        /// Actual archive caller already holds the full project snapshot lock.
+        /// Do not take a nested project lock. Bind the same physical roots
+        /// and exact logical project, then recheck both owner and archive guard.
+        pub(crate) fn section_in_project_fence<'a>(&'a self,project:&StudyProject,scope:&StudySnapshot,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<&'a[u8]>{
+            ensure!(&self.scope==scope&&self.project.root()==project.root()&&self.project.bound_library()==project.bound_library()
+                &&current()&&(self.current)(),"Approved outer archive scope changed");
+            self.project.revalidate()?;project.revalidate()?;
+            let live=||current()&&(self.current)();
+            let (bytes,view)=make_section(scope,&self.held,&self.guard,&live)?;
+            ensure!(bytes==self.bytes&&view==self.view,"Approved outer tools changed");
+            ensure!(validate_section(&bytes,&scope.id,scope.generation,guard,&live)?.view()==&self.view,"Archive approval guard changed");
+            Ok(&self.bytes)
+        }
         pub(crate) fn checked_section(&self)->Result<&[u8]>{
             self.project.try_with_reviewed_snapshot(&self.scope,||{
                 let (bytes,view)=make_section(&self.scope,&self.held,&self.guard,&*self.current)?;
