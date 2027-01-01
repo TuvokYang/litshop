@@ -99,10 +99,17 @@ fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:
 fn composer_primary(o:&AgentOptionView)->bool{
     o.research_control_allowed()&&matches!(o.category.as_deref(),Some("model"|"thought_level"))
 }
+// Some peers report capacity/settings but no model or thought selector.
+// Keep exactly one entry point in that case; other advertised choices still
+// use the existing submenus. No new provider options or synthetic selector.
+fn promote_first_advertised<T>(primary:&mut Vec<T>,additional:&mut Vec<T>){
+    if primary.is_empty()&&!additional.is_empty(){primary.push(additional.remove(0));}
+}
 fn direct_control(option:&AgentOptionView,index:usize,status:&SessionStatus,enabled:bool,compact:bool,weak:WeakEntity<AgentWindow>,additional:Vec<AgentOptionView>,cx:&App)->impl IntoElement{
     let current=exact_current(option);
     let exact=match &option.current{ConfigValue::Boolean(v)=>v.to_string(),ConfigValue::Select(v)=>approval_visible(v)};
-    let tip=format!("{} · {}\n{} = {}{}",approval_visible(&option.label),current,approval_visible(&option.id),exact,option.description.as_ref().map(|v|format!("\n{}",approval_visible(v))).unwrap_or_default());
+    let label=capacity_choice_key(option).map(|key|i18n::text(key).to_owned()).unwrap_or_else(||approval_visible(&option.label));
+    let tip=format!("{} · {}\n{} = {}{}",label,current,approval_visible(&option.id),exact,option.description.as_ref().map(|v|format!("\n{}",approval_visible(v))).unwrap_or_default());
     let id=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
     let icon=option_icon(option.category.as_deref());let option=option.clone();
     let text=preview_visible(&current,16);
@@ -583,8 +590,10 @@ impl AgentWindow{
         for (i,option) in indexed{
             let priority=option_priority(option.category.as_deref());
             if composer_primary(option)&&categories.insert(priority){primary.push((i,option));}
-            else{other.push(option.clone());}
+            else{other.push((i,option));}
         }
+        promote_first_advertised(&mut primary,&mut other);
+        let other=other.into_iter().map(|(_,option)|option.clone()).collect::<Vec<_>>();
         let has_model=primary.iter().any(|(_,o)|o.category.as_deref()==Some("model"));
         let weak=cx.weak_entity();
         div().flex().min_w_0().items_center().gap_1()
@@ -596,6 +605,19 @@ impl AgentWindow{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn capacity_only_peer_keeps_a_real_control_entry_without_third_selector(){
+        let mut primary=Vec::new();let mut other=vec!["contextWindow","maxOutputTokens"];
+        promote_first_advertised(&mut primary,&mut other);
+        assert_eq!(primary,vec!["contextWindow"]);
+        assert_eq!(other,vec!["maxOutputTokens"]);
+        let mut primary=vec!["model","thought"];let mut other=vec!["contextWindow","maxOutputTokens"];
+        promote_first_advertised(&mut primary,&mut other);
+        assert_eq!(primary,vec!["model","thought"]);assert_eq!(other.len(),2);
+        let mut primary:Vec<&str>=vec![];let mut other=vec![];
+        promote_first_advertised(&mut primary,&mut other);
+        assert!(primary.is_empty()&&other.is_empty());
+    }
     #[test]
     fn selected_session_uses_only_its_current_reported_usage(){
         use litshop_plugins::agent_telemetry::{ContextUsage,CumulativeUsage,AccountQuota};
