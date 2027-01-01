@@ -19,3 +19,70 @@ The source can also run its same-process HTTP + genuine daemon verification usin
 ## Live local asset reload
 
 The dev process watches only the official shared `ui/webview/src`, `static` and icon source directories plus `tsconfig.json`, `build.mjs` and `package-lock.json`. CSS-only edits atomically replace the validated static snapshot; TypeScript edits are compiled and bundled by the locked local builder into a temporary output directory and published as one successful bounded production closure. A failed compile preserves the previous bundle without touching the real daemon. The same-origin `GET /api/preview/assets-version` requires the normal preview header and reports only two opaque SHA-256 versions. Fixed CSS assets accept only the `?v=<64hex>` cache-busting query; arbitrary query, path and fixture assets remain denied. The browser checks for these revisions and refreshes CSS or reloads the real page as appropriate; no WebSocket, network listener or daemon restart is involved.
+
+### Standalone conversation preview
+
+Ordinary chat history is separate from the research DAG. For an explicitly
+marked development fixture, set `LITSHOP_PREVIEW_INDEPENDENT_CHATS=read`
+to inspect the real `config/litshop/research-chats.sqlite3` catalog. A
+missing catalog is empty and is not created. For a fixture-only writable
+creation scope, prepare an empty real `chats/` directory beside the
+fixture library and set `LITSHOP_PREVIEW_INDEPENDENT_CHATS=create`.
+The daemon creates the actual standalone record and its independent
+`workspace/tmp/` under that reviewed directory. It never accepts a
+workspace path from the browser.
+
+The ordinary conversation pane pages durable text by exact revision
+and UTF-8 cursor. It does not show research task controls or fabricated
+assistant history. The preview does not attach a live ACP process,
+send prompts, load provider profiles, approve helper execution, or edit
+drafts. Those operations remain in the desktop owner-reviewed runtime.
+Temporary helper activity is live desktop activity; no historical
+helper cards are invented from saved text.
+
+### Standalone conversation ACP acceptance
+
+This is a separate explicit development-only listener, not the ordinary
+browser-preview server. It uses the same standalone conversation and rich
+content components, without a research board or scheduler controls.
+
+Build using the existing locked dependencies, then run with a reviewed daemon
+binary and a new nonexistent fixture directory, whose basename is
+`litshop-independent-agent-fixture-<UUIDv4>`. The parent must already exist
+and the paths must be absolute and canonical (Unix test runtime).
+
+```sh
+LITSHOP_DEV_INDEPENDENT_AGENT=1 \
+LITSHOP_PREVIEW_DAEMON=/absolute/reviewed/litshopd \
+LITSHOP_INDEPENDENT_FIXTURE_ROOT=/absolute/private/parent/litshop-independent-agent-fixture-<UUIDv4> \
+LITSHOP_INDEPENDENT_PORT=4175 \
+node dist/independent-agent-server.cjs
+```
+
+Open the local address using the private 256-bit token from
+`webview-session.token` as the URL fragment. The browser removes the token
+from the visible URL immediately; it is never a URL query, an application
+profile, or a credential sent to a commercial model.
+
+The dedicated listener creates one ordinary conversation by protobuf
+application RPC and exposes only start, send (up to 4,096 UTF-8 bytes), stop,
+close and status/history for this exact conversation. Close then connect
+starts a fresh fixed ACP session while showing existing durable SQLite
+history; it does not claim to resume or reinject prior provider context.
+The normal browser listener never exposes these execution routes.
+No arbitrary executable, workspace selection, role, model profile, network,
+tool, API key, project, or research task is accepted from HTTP. The fixture
+is not a commercial-model integration. Closing the owner process reaps its
+daemon and fixture worker.
+
+```sh
+# Real HTTP → protobuf → compiled-in ACP → durable SQLite tests:
+LITSHOP_PREVIEW_TEST_DAEMON=/absolute/reviewed/litshopd node --test dist/independent-agent.test.cjs
+# Optional real Chromium UI interaction and geometry test:
+LITSHOP_PREVIEW_TEST_DAEMON=/absolute/reviewed/litshopd node test/independent_agent_browser.mjs
+```
+
+Use a canonical temporary directory; the Rust fixture creates private test
+HOME, registry, catalog and workspace under it. Do not point it at existing
+owner storage. A real Windows or commercial ACP connection still requires
+the native owner approval/launch path, not this development fixture.

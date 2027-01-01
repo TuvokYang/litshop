@@ -21,7 +21,7 @@ use crate::{
     research_result::{ResultFileRole,MAX_RESULT_FILE_BYTES,MAX_RESULT_FILES},
     research_result_service::{ArchiveConfirmation,ArchiveCommitOutcome,ArchiveFileRequest,ArchiveRequest,ArchiveReviewView,PendingArchive,prepare_archive},
     study_project::{StudyProject,StudySnapshot},
-    study_scheduler::{read_study_dashboard,StudyDashboard,StudyScheduleBinding,TaskStatus},
+    study_scheduler::{read_result_completion,ResultCompletion,StudyDashboard,StudyScheduleBinding},
     study_workspace::{EntryKind,RelativePath,WorkspaceRights,WorkspaceList},
 };
 
@@ -48,28 +48,22 @@ pub struct ArchiveProject{
     pub snapshot:StudySnapshot,
     pub workspace_path:PathBuf,
     pub dashboard:StudyDashboard,
-}
-fn ready(d:&StudyDashboard)->bool{
-    let (tasks,total)=d.task_progress();
-    let (todos,todo_total)=d.todo_progress(None);
-    total>0&&tasks==total&&todos==todo_total&&d.schedule.tasks.iter().all(|t|t.active_run.is_none()&&
-        (t.status==TaskStatus::Invalidated||t.status==TaskStatus::Succeeded&&t.result_usable&&t.blocked_by.is_empty()))
+    completion:ResultCompletion,
 }
 impl ArchiveProject{
     pub fn inspect(library:&Path,project:&Path,guard:&ArchiveGuard)->Result<Self>{
         ensure!(guard.current(),"Archive closed");
         let p=StudyProject::open(project,library)?;
         let snapshot=p.snapshot()?;
-        let dashboard=read_study_dashboard(&p.root().join("schedule"))?;
+        let completion=read_result_completion(&p.root().join("schedule"),&snapshot.id,snapshot.generation)?;let dashboard=completion.dashboard.clone();
         ensure!(guard.current()&&p.snapshot()?==snapshot,"Research changed during inspection");
-        ensure!(ready(&dashboard),"Research and TODOs must be complete before archiving");
         Ok(Self{library_root:p.bound_library().to_owned(),project_root:p.root().to_owned(),
-            workspace_path:p.workspace().to_owned(),snapshot,dashboard})
+            workspace_path:p.workspace().to_owned(),snapshot,dashboard,completion})
     }
     fn checked_project(&self,guard:&ArchiveGuard)->Result<StudyProject>{
         ensure!(guard.current(),"Archive closed");
         let p=StudyProject::open(&self.project_root,&self.library_root)?;
-        ensure!(p.snapshot()?==self.snapshot&&read_study_dashboard(&p.root().join("schedule"))?==self.dashboard&&
+        ensure!(p.snapshot()?==self.snapshot&&read_result_completion(&p.root().join("schedule"),&self.snapshot.id,self.snapshot.generation)?==self.completion&&
             p.workspace()==self.workspace_path&&guard.current(),"Research changed; inspect again");
         Ok(p)
     }
@@ -86,13 +80,45 @@ impl ArchiveProject{
         self.checked_project(guard)?;
         Ok(page)
     }
+    /// Owner-only candidates from the exact closed main Coordinator's
+    /// verified journal. No pending proposal is executable authority.
+    pub fn completed_proposals(&self,guard:&ArchiveGuard)->Result<Vec<crate::research_result_tools::ResultProposal>>{
+        use crate::study_scheduler::{read_main_coordinator,CoordinatorPhase,TodoStatus};
+        let p=self.checked_project(guard)?;
+        let view=read_main_coordinator(&p,&self.snapshot)?;
+        ensure!(view.schedule_revision==self.dashboard.schedule.revision&&guard.current(),"Research changed; inspect again");
+        let Some(main)=view.main else{return Ok(vec![])};
+        if main.phase!=CoordinatorPhase::Closed||!main.checklist.values().all(|t|matches!(t.status,TodoStatus::Done|TodoStatus::Invalidated)){return Ok(vec![]);}
+        let mut proposals=main.result_proposals.into_values().filter(|proposal|
+            main.actor.as_ref()==Some(&proposal.origin.actor)&&proposal.origin.actor.project_id==self.snapshot.id&&proposal.origin.actor.project_generation==self.snapshot.generation
+        ).collect::<Vec<_>>();
+        proposals.sort_by(|a,b|b.sequence.cmp(&a.sequence));
+        self.checked_project(guard)?;
+        Ok(proposals)
+    }
+    /// Consume no model proof as consent. The application's ordinary review
+    /// modal receives exactly the staged candidate and the existing one-shot
+    /// confirmation pathway. Never automatically retry this operation.
+    pub fn prepare_proposal(&self,library:&Library,proposal:&crate::research_result_tools::ResultProposal,owner_approved:bool,guard:&ArchiveGuard,job_current:&dyn Fn()->bool)->Result<ArchiveReview>{
+        ensure!(owner_approved&&guard.current()&&job_current()&&library.root()==self.library_root,"Archive proposal approval/scope unavailable");
+        ensure!(self.completed_proposals(guard)?.iter().any(|p|p==proposal),"Selected proposal changed; inspect again");
+        let p=self.checked_project(guard)?;
+        let store=StudyScheduleBinding::open(&p.root().join("schedule"))?.open_idle_for_review()?;
+        ensure!(store.result_completion(&self.snapshot.id,self.snapshot.generation)?==self.completion&&p.snapshot()?==self.snapshot&&store.coordinator_progress()?.and_then(|m|m.result_proposals.get(&proposal.id).cloned()).as_ref()==Some(proposal),"Research proposal changed; inspect again");
+        let current=||guard.current()&&job_current();
+        let pending=crate::research_result_tools::prepare_proposed_archive(library,&p,&store,&proposal.id,true,&current)?;
+        ensure!(current()&&pending.view().preview.contents.project_id==self.snapshot.id&&
+            pending.view().preview.contents.project_generation==self.snapshot.generation&&
+            pending.view().preview.contents.schedule_revision==self.dashboard.schedule.revision,"Archive scope changed");
+        Ok(ArchiveReview{project:self.clone(),pending,guard:guard.clone()})
+    }
     /// Stage exact explicit file selections using current, exclusive idle
     /// scheduler authority. No open() recovery, claim, or task execution.
     pub fn prepare(&self,library:&Library,request:ArchiveRequest,owner_approved:bool,guard:&ArchiveGuard,job_current:&dyn Fn()->bool)->Result<ArchiveReview>{
         ensure!(owner_approved&&guard.current()&&job_current()&&library.root()==self.library_root,"Archive approval/scope unavailable");
         let p=self.checked_project(guard)?;
         let store=StudyScheduleBinding::open(&p.root().join("schedule"))?.open_idle_for_review()?;
-        ensure!(store.dashboard()?==self.dashboard&&p.snapshot()?==self.snapshot,"Research changed; inspect again");
+        ensure!(store.result_completion(&self.snapshot.id,self.snapshot.generation)?==self.completion&&p.snapshot()?==self.snapshot,"Research changed; inspect again");
         let current=||guard.current()&&job_current();
         let pending=prepare_archive(library,&p,&store,request,true,&current)?;
         ensure!(current()&&pending.view().preview.contents.project_id==self.snapshot.id&&
@@ -142,14 +168,14 @@ impl ArchiveReview{
         ensure!(library.root()==self.project.library_root,"Library changed; inspect again");
         let p=self.project.checked_project(&self.guard)?;
         let store=StudyScheduleBinding::open(&p.root().join("schedule"))?.open_idle_for_review()?;
-        ensure!(store.dashboard()?==self.project.dashboard&&p.snapshot()?==self.project.snapshot,"Research changed; inspect again");
+        ensure!(store.result_completion(&self.project.snapshot.id,self.project.snapshot.generation)?==self.project.completion&&p.snapshot()?==self.project.snapshot,"Research changed; inspect again");
         self.pending.confirm(library,&p,&store,confirmation,&||self.guard.current()&&job_current())
     }
 }
 #[cfg(all(test,target_os="linux"))]
 mod controller_tests{
     use super::*;
-    use crate::study_scheduler::{StudyStore,TaskSpec,TodoStatus};
+    use crate::study_scheduler::{read_study_dashboard,StudyStore,TaskSpec,TaskStatus,TodoStatus};
     use std::{collections::BTreeMap,fs};
     #[test]
     fn controller_is_send_and_lifetime_is_one_way(){
@@ -166,7 +192,7 @@ mod controller_tests{
         let p=StudyProject::create(&dir.path().join("projects"),lib.root(),"Running research","")?;
         fs::create_dir(p.root().join("schedule"))?;
         let mut store=StudyStore::create(&p.root().join("schedule"),"Fixture","Research")?;
-        let task=store.add_task(TaskSpec{title:"Task".into(),prompt:"Reproduce".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(TaskSpec{prompt_config:None, title:"Task".into(),prompt:"Reproduce".into(),dependencies:vec![],parent_id:None})?;
         let rev=store.snapshot()?.tasks[0].revision;
         let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),rev)]))?.remove(0).run_id;
         store.mark_running(&task,&run)?;
@@ -187,7 +213,7 @@ mod controller_tests{
         let p=StudyProject::create(&dir.path().join("projects"),lib.root(),"Completed research","")?;
         fs::create_dir(p.root().join("schedule"))?;
         let mut store=StudyStore::create(&p.root().join("schedule"),"Fixture","Research")?;
-        let task=store.add_task(TaskSpec{title:"Task".into(),prompt:"Reproduce".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(TaskSpec{prompt_config:None, title:"Task".into(),prompt:"Reproduce".into(),dependencies:vec![],parent_id:None})?;
         let life=ArchiveLifetime::default();let guard=life.guard();
         assert!(ArchiveProject::inspect(lib.root(),p.root(),&guard).is_err());
         // A vanished/stale GUI must not cause scheduler recovery.

@@ -3,7 +3,7 @@ use std::{
     fs::{self, Metadata},
     path::{Component, Path, PathBuf},
 };
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Identity(u64, u64);
 fn plain(m: &Metadata) -> bool {
     if m.file_type().is_symlink() {
@@ -74,6 +74,23 @@ fn identity(_: &Path, _: bool) -> Result<Identity> {
     anyhow::bail!("Storage identity unsupported")
 }
 
+#[cfg(unix)]
+fn plain_handle_identity(file:&fs::File)->Result<Identity>{
+    use std::os::unix::fs::MetadataExt;let m=file.metadata()?;
+    ensure!(plain(&m)&&m.is_file()&&m.nlink()==1,"Invalid owned storage handle");Ok(Identity(m.dev(),m.ino()))
+}
+#[cfg(windows)]
+fn plain_handle_identity(file:&fs::File)->Result<Identity>{
+    use std::{mem::MaybeUninit,os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
+    let m=file.metadata()?;ensure!(plain(&m)&&m.is_file(),"Invalid owned storage handle");
+    let mut info=MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle(),info.as_mut_ptr())}!=0,"Storage identity unavailable");
+    let info=unsafe{info.assume_init()};ensure!(info.dwFileAttributes&0x400==0&&info.nNumberOfLinks==1,"Invalid owned storage handle");
+    Ok(Identity(info.dwVolumeSerialNumber.into(),(u64::from(info.nFileIndexHigh)<<32)|u64::from(info.nFileIndexLow)))
+}
+#[cfg(not(any(unix,windows)))]
+fn plain_handle_identity(_: &fs::File)->Result<Identity>{anyhow::bail!("Storage identity unsupported")}
 fn clear_ancestors(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
@@ -101,6 +118,7 @@ fn clear_ancestors(path: &Path) -> Result<()> {
 /// Retain identity for this owner-reviewed directory for the connection. No
 /// dynamic root strings are accepted from a remote method. Revalidate before
 /// and after dispatch. This is not a hostile concurrent-filesystem sandbox.
+#[derive(Clone)]
 pub(crate) struct RootBinding {
     path: PathBuf,
     id: Identity,
@@ -138,6 +156,13 @@ impl RootBinding {
             Err(e)=>return Err(e.into()),
         }
         Ok(())
+    }
+    /// Trusted fixed copy filename and held generated handle only, never
+    /// a caller path. Validate the on-disk object rather than trusting a name.
+    pub(crate) fn verify_plain_handle(&self,name:&str,file:&fs::File)->Result<()>{
+        self.verify()?;ensure!(!name.is_empty()&&!name.contains(['/', '\\'])&&name!="."&&name!="..","Invalid fixed display filename");
+        ensure!(plain_handle_identity(file)?==identity(&self.path.join(name),false)?,"Owned display copy changed");
+        self.verify()
     }
     pub(crate) fn verify_projection(&self) -> Result<()> {
         self.verify()?;

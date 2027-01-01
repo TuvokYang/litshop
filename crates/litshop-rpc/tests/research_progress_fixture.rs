@@ -12,7 +12,7 @@ use serde_json::json;
 use std::{collections::{BTreeMap,BTreeSet},fs,path::{Path,PathBuf},thread,time::{Duration,Instant}};
 
 fn task(store:&mut StudyStore,title:&str,dependencies:Vec<String>)->Result<String>{
-    store.add_task(TaskSpec{title:title.into(),prompt:"Synthetic local scheduler fixture; no model request.".into(),dependencies,parent_id:None})
+    store.add_task(TaskSpec{prompt_config:None, title:title.into(),prompt:"Synthetic local scheduler fixture; no model request.".into(),dependencies,parent_id:None})
 }
 fn rev(store:&StudyStore,id:&str)->Result<u64>{
     Ok(store.snapshot()?.tasks.into_iter().find(|t|t.id==id).context("Actual fixture task")?.revision)

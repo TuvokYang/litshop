@@ -509,3 +509,29 @@ test('actual Rust daemon read-only study progress mapped into shared WebView pre
     await model.clear();assert.equal(model.snapshot,undefined);
   }finally{await c.dispose();}
 });
+
+test('actual framed native handoff RPC checks held view, same event, cursor and lazy detail',async()=>{
+ await fixture('progress-handoff',async scope=>{
+  const c=await ApplicationClient.connect(scope,noPdf);try{
+   assert(c.canReadHandoffHistory);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+   const a='00000000-0000-4000-8000-000000000021',b='00000000-0000-4000-8000-000000000022';
+   await assert.rejects(c.readHandoffHistory({...view},a),/Handoff scope changed/);
+   const outgoing=await c.readHandoffHistory(view,a),incoming=await c.readHandoffHistory(view,b);
+   assert.equal(outgoing.rows[0].eventId,incoming.rows[0].eventId);assert.equal(outgoing.rows[0].direction,2);assert.equal(incoming.rows[0].direction,1);
+   assert.equal(outgoing.rows[0].detail,undefined);
+   const detail=await c.readHandoffHistory(view,a,0n,1,outgoing.rows[0].eventId);assert.deepEqual(detail.rows[0].detail?.artifacts.map(x=>x.relativePath),['results/data.csv']);
+   assert.equal((await c.readHandoffHistory(view,a,10n)).rows.length,0);
+   await c.releaseResearchProgress(view);await assert.rejects(c.readHandoffHistory(view,a),/Handoff scope changed/);
+  }finally{await c.dispose()}
+ });
+ await fixture('progress-handoff-malformed',async scope=>{
+  const c=await ApplicationClient.connect(scope,noPdf);try{
+   const view=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readHandoffHistory(view,'00000000-0000-4000-8000-000000000021'),/Invalid actual handoff journal row/);assert(c.isClosed);
+  }finally{await c.dispose()}
+ });
+});
+
+test('actual framed project board signal RPC85 pages one frozen route receipt per target, rejects forged endpoint and stale view',async()=>{
+ await fixture('progress-board-signal',async scope=>{const c=await ApplicationClient.connect(scope,noPdf);try{assert(c.canReadBoardSignals);const v=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readBoardSignals({...v}),/Board signal scope changed/);const a=await c.readBoardSignals(v,0n,1);assert.equal(a.rows.length,1);assert.equal(a.nextAfterSequence,10n);assert.equal(a.rows[0].route?.outputPort,'result_ready');assert.equal(a.rows[0].detail,undefined);const b=await c.readBoardSignals(v,a.nextAfterSequence!,1);assert.equal(b.rows.length,1);assert.notEqual(b.rows[0].eventId,a.rows[0].eventId);assert.equal(b.highWaterSequence,12n);assert.equal(b.nextAfterSequence,undefined);assert.equal((await c.readBoardSignals(v,11n)).rows.length,0);await c.releaseResearchProgress(v);await assert.rejects(c.readBoardSignals(v),/Board signal scope changed/)}finally{await c.dispose()}});
+ await fixture('progress-board-signal-malformed',async scope=>{const c=await ApplicationClient.connect(scope,noPdf);try{const v=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readBoardSignals(v),/Invalid board signal receipt/);assert(c.isClosed)}finally{await c.dispose()}});
+});

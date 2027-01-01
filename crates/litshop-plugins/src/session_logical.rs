@@ -8,6 +8,7 @@ pub(super) struct SessionLoop {
     pub(super) boundary:Option<u64>,
     protocol:LoopProtocol,
     task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,
+    independent_workspace_id:Option<String>,
     catalog:Option<(BTreeSet<String>,bool)>,
     live:Option<Arc<dyn Fn()->bool+Send+Sync>>,
     machine:Option<LoopMachine>,
@@ -18,13 +19,34 @@ pub(super) struct SessionLoop {
     awaiting_worker:bool,
 }
 impl SessionLoop {
-    pub(super) fn new(catalog:Option<(BTreeSet<String>,bool)>,native:Option<BTreeSet<String>>,task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,live:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Self{
+    pub(super) fn new(catalog:Option<(BTreeSet<String>,bool)>,native:Option<BTreeSet<String>>,task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,independent_workspace_id:Option<String>,live:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Self{
         let protocol=if native.is_some(){LoopProtocol::Native}else{LoopProtocol::Xml};
         let catalog=native.map(|n|{let required=n.contains("complete");(n,required)}).or(catalog);
-        Self{boundary:None,protocol,task_attempt,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false}
+        Self{boundary:None,protocol,task_attempt,independent_workspace_id,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false}
+    }
+    pub(super) fn permits_research_scope(&self,scope:&TranscriptScope)->bool{
+        self.independent_workspace_id.is_none()||(scope.project_id.is_none()&&scope.task_id.is_none())
+    }
+    // Resident evidence actors are launch-bound and tool-free. A later
+    // transcript association alone cannot qualify an ordinary conversation.
+    pub(super) fn reviewed_tool_free_task(&self,scope:&TranscriptScope)->bool{
+        self.catalog.is_none()&&self.independent_workspace_id.is_none()&&self.task_attempt.as_ref().is_some_and(|task|
+            scope.project_id.as_deref()==Some(task.project_id.as_str())&&scope.project_revision==Some(task.project_revision)
+            &&scope.task_id.as_deref()==Some(task.task_id.as_str())&&scope.task_attempt_id.as_deref()==Some(task.run_id.as_str()))
+    }
+    /// Independent compaction may only observe a real independently launched
+    /// actor. Merely filing an unrelated transcript with the empty scope
+    /// cannot manufacture the workspace identity of a reviewed launch.
+    pub(super) fn reviewed_independent_idle(&self,chat:&str)->bool{
+        self.independent_workspace_id.as_deref()==Some(chat)&&self.task_attempt.is_none()
+            &&self.permits_new_attempt()&&!self.awaiting_worker&&self.provider.is_none()
+            &&self.review.is_none()&&self.disclosure.is_none()
     }
     pub(super) fn enabled(&self)->bool{self.catalog.is_some()}
     pub(super) fn authorized(&self)->bool{self.live.as_ref().is_none_or(|g|g())}
+    // Snapshot the existing host authority only; an observer must call it
+    // outside State locks, not infer a new role/grant from liveness.
+    pub(super) fn authority_guard(&self)->Option<crate::acp::OwnedTurnGuard>{self.live.clone()}
     pub(super) fn config_current(&self,revision:u64)->bool{self.machine.as_ref().is_some_and(|m|m.binding().config_revision==revision)}
     pub(super) fn permits_new_attempt(&self)->bool{self.machine.as_ref().is_none_or(|m|m.phase()==LoopPhase::Terminal)}
     pub(super) fn can_advance(&self,turn:u64)->bool{!self.enabled()||self.boundary==Some(turn)}
@@ -70,7 +92,12 @@ impl SessionLoop {
                 profile_revision:status.binding.profile_revision,config_revision:status.config_revision,protocol:self.protocol,
                 authority_fingerprint:payload_sha256(&serde_json::to_vec(&(&status.binding,scope,&status.session_epoch,tools))?),
                 task_attempt:self.task_attempt.clone(),allowed_tools:tools.clone(),requires_completion_report:*requires};
-            self.machine=Some(LoopMachine::new(binding,LoopPolicy::default(),Instant::now())?);
+            if let Some(chat)=self.independent_workspace_id.as_deref(){
+                ensure!(scope.as_ref().is_none_or(|s|s.project_id.is_none()&&s.task_id.is_none())&&chat==status.local_id,
+                    "Independent workspace authority changed");
+            }
+            let machine=LoopMachine::new(binding,LoopPolicy::default(),Instant::now())?;
+            self.machine=Some(machine.with_independent_workspace(self.independent_workspace_id.clone())?);
             self.apply(LoopEvent::Start{turn,origin,input_sha256:payload_sha256(wire.as_bytes()),input_bytes:wire.len()})?;
         }
         ensure!(self.provider.as_ref().is_some_and(|(t,_)|*t==turn),"Logical turn refused dispatch");self.boundary=None;Ok(())
@@ -84,6 +111,15 @@ impl SessionLoop {
         if self.apply(LoopEvent::ProviderFinished{turn,result}).is_err(){self.stop();}
         if self.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){
             let _=self.apply(LoopEvent::StopAcknowledged{uncertain:true});
+        }
+    }
+    /// The current provider command never entered its transport writer.
+    /// This acknowledges only the local stop; it cannot attest a model reply.
+    pub(super) fn cancel_before_dispatch(&mut self){
+        if !self.enabled(){return;}
+        self.stop();
+        if !self.awaiting_worker&&self.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){
+            let _=self.apply(LoopEvent::StopAcknowledged{uncertain:false});
         }
     }
     pub(super) fn idle_tick(&mut self){if self.enabled(){let _=self.apply(LoopEvent::Tick);}}
@@ -107,7 +143,7 @@ impl SessionManager{
     }
     pub fn xml_pending_call(&self,id:&str,turn:u64)->Option<XmlToolCall>{
         let s=self.entries.get(id)?.shared.lock().ok()?;
-        let(t,c)=s.logical.review.as_ref()?;(t.turn()==turn).then(||c.clone())
+        let(t,c)=s.logical.review.as_ref()?;(t.turn()==turn&&s.result_guard.check_json(&c.arguments).is_ok()).then(||c.clone())
     }
     pub fn xml_authorize_tool(&self,id:&str,call:&XmlToolCall)->Result<XmlExecution>{
         let entry=self.entries.get(id).context("Unknown conversation")?;
@@ -115,15 +151,31 @@ impl SessionManager{
         ensure!(s.runtime_idle()&&s.logical.authorized()&&s.logical.config_current(s.status.config_revision),"XML authority changed");
         let(ticket,expected)=s.logical.review.as_ref().context("No XML tool pending")?;
         ensure!(expected==call,"XML call changed");
+        s.result_guard.check_json(&call.arguments).map_err(|_|crate::acp::native_research_denied())?;
         let t=ticket.clone();let result=s.logical.apply(LoopEvent::DecideXmlTool{ticket:t,approved:true});
         s.publish_logical();let permit=result?.context("XML tool not admitted")?;permit.claim_tool(call)?;
         s.xml_tool_admitted();
-        Ok(XmlExecution{permit,state:entry.shared.clone(),returned:false})
+        Ok(XmlExecution{permit,state:entry.shared.clone(),call:call.clone(),returned:false})
     }
     pub fn send_xml_continuation(&self,id:&str,turn:u64,wire:&str,visible:String,approved:bool)->Result<u64>{
         ensure!(approved&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT&&wire.len()<=MAX_PROMPT,"Explicit bounded result disclosure required");
         let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
-        let r=Self::send_locked(entry,&mut s,wire.into(),visible,vec![],None,Some(turn));
+        let r=Self::send_locked(entry,&mut s,wire.into(),visible,vec![],None,Some(turn),false);
+        s.publish_logical();r
+    }
+    /// Additional host-only release fence for an exact reviewed read result.
+    /// The command worker rechecks this outside state locks and again after
+    /// encoding at the actual ACP writer admission. It cannot admit a new
+    /// tool, fresh prompt, different logical turn or arbitrary wire.
+    pub fn send_xml_continuation_guarded(&self,id:&str,turn:u64,name:&str,wire:&str,visible:String,approved:bool,release:crate::acp::OwnedTurnGuard)->Result<u64>{
+        ensure!(crate::agent_profiles::permission_class(name)==Some(crate::agent_profiles::PermissionClass::ScopedRead)
+            &&crate::research_xml::session_read(name)&&wire.starts_with(&format!("<tool_result name=\"{name}\" id=\"")),
+            "Only an exact scoped read result can carry a release guard");
+        ensure!(approved&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT&&wire.len()<=MAX_PROMPT&&release(),"Scoped read result disclosure unavailable");
+        let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        // Never evaluate a disk-backed host guard while holding this lock.
+        // The existing logical admission binds exact wire bytes and turn.
+        let r=Self::send_locked_reviewed(entry,&mut s,wire.into(),visible,vec![],None,Some(turn),false,false,Some(TurnRelease::XmlRead(release)));
         s.publish_logical();r
     }
     pub fn xml_withhold(&self,id:&str,turn:u64)->Result<()>{
@@ -160,19 +212,26 @@ impl crate::acp::NativeLoopHost for NativeHost{
 
 /// The exact effect follows the worker, not its view: record a completion or
 /// uncertainty even if the dialog closes or its response channel is dropped.
-pub struct XmlExecution{permit:LoopPermit,state:Arc<Mutex<State>>,returned:bool}
+pub struct XmlExecution{permit:LoopPermit,state:Arc<Mutex<State>>,call:XmlToolCall,returned:bool}
 impl XmlExecution{
     pub fn guard(&self)->LoopPermit{self.permit.clone()}
     pub fn finish(mut self,result:ToolResult)->Result<Option<String>>{
         self.returned=true;
         let mut s=self.state.lock().unwrap();s.logical.awaiting_worker=false;
         if !s.logical.authorized()||!s.logical.config_current(s.status.config_revision){let _=s.logical.apply(LoopEvent::AuthorityRevoked);}
+        // Preserve exact, locally committed terminal identity. All other
+        // blocked results stay local and must not be rendered by the GUI
+        // caller (finish returns an error, not a fake successful receipt).
+        let withheld=match &result{ToolResult::Returned(v)=>s.result_guard.check_json(v).is_err(),_=>false};
+        let terminal=matches!(&result,ToolResult::Returned(v) if crate::reference_wire::terminal_receipt(&self.call.name,&self.call.arguments,v).is_some());
+        let result=if withheld&&!terminal{ToolResult::Uncertain}else{result};
         let result=s.logical.apply(LoopEvent::XmlResult{ticket:self.permit.token().clone(),result});
         if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){
             // This API receives a returned tool-worker result, not a cancel-button event.
             let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});
         }
         s.publish_logical();result?;
+        if withheld{return Err(crate::execution_result_guard::Withheld.into());}
         Ok(s.logical.disclosure.as_ref().map(|(_,wire)|wire.clone()))
     }
 }
@@ -185,5 +244,22 @@ impl Drop for XmlExecution{
             if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});}
             s.publish_logical();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod independent_compaction_scope_tests{
+    use super::*;
+    #[test]
+    fn independent_idle_requires_exact_launch_marker_and_no_local_effect(){
+        let chat=uuid::Uuid::new_v4().to_string();let other=uuid::Uuid::new_v4().to_string();
+        let generic=SessionLoop::new(None,None,None,None,None);
+        assert!(!generic.reviewed_independent_idle(&chat));
+        let mut actual=SessionLoop::new(Some((BTreeSet::from(["load".into()]),false)),None,None,Some(chat.clone()),Some(Arc::new(||true)));
+        assert!(actual.reviewed_independent_idle(&chat));
+        assert!(!actual.reviewed_independent_idle(&other));
+        actual.awaiting_worker=true;
+        assert!(!actual.reviewed_independent_idle(&chat));
     }
 }

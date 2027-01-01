@@ -84,6 +84,15 @@ body{display:flex;flex-direction:column}
 .research-view .composer-shell .composer{border:0;border-top:1px solid var(--line);border-radius:14px;padding:7px 10px 1px}
 .research-view .composer-input-actions .iconbtn{width:30px;min-width:30px;height:30px;min-height:30px;color:var(--ink);background:transparent}
 .research-view .composer-input-actions .iconbtn:hover{background:var(--com-hover)}
+/* Same single-card geometry and grid glyph as the native composer. The
+   negative anchor aligns with the existing @/+ row, not a new toolbar. */
+.research-view .composer-capabilities-trigger{flex:none}
+.research-view .composer-capability-card{left:-66px;right:auto;width:324px;max-width:calc(100vw - 32px);min-width:0;padding:8px}
+.research-view .composer-capability-tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px;align-items:center}
+.research-view .composer-capability-tab{min-width:0;min-height:29px;padding:4px;border-radius:5px;background:transparent;color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.research-view .composer-capability-tab:hover,.research-view .composer-capability-tab[aria-selected=true]{background:var(--com-hover);color:var(--ink)}
+.research-view .composer-capability-body{padding:9px 5px 4px;min-height:42px}
+.research-view .composer-capability-unavailable{margin:0;color:var(--muted);font-size:12px;line-height:1.5}
 .research-view .composer-toolbar>.spacer{min-width:0;flex:1}
 .research-view .composer-toolbar .meta-control .wide-value{display:inline!important}
 .research-view .composer-toolbar .meta-control .narrow-value{display:none!important}
@@ -252,7 +261,9 @@ body{display:flex;flex-direction:column}
 .research-view .composer-authority .meta-control .narrow-value{display:none!important}
 .research-view .composer-toolbar .toolbar-left{display:flex;align-items:center;gap:2px;flex:none;min-width:0}
 .research-view .composer-toolbar .toolbar-stats{margin-inline-start:auto;flex:1 1 auto;text-align:right;min-width:0;padding-inline:4px}
-.research-view .composer-toolbar .context-unknown{display:block;width:18px;height:18px;border:1.5px dashed currentColor;border-radius:50%;flex:none}
+.research-view .composer-toolbar .context-unknown{display:block;width:18px;height:18px;border:2px solid currentColor;border-radius:50%;flex:none;opacity:.65}
+.research-view .usage-panel .context-usage-heading{font-size:12px;color:var(--muted);margin-bottom:4px}
+.research-view .usage-panel .usagebar span{background:var(--muted)}
 .research-view .composer-shell button:disabled:hover,.research-view .composer-shell button:disabled:active{background:transparent!important;color:var(--muted)}
 .research-view .composer-input-actions .composer-hint{font-size:11px;color:var(--muted);padding:0 4px;line-height:24px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @container(max-width:700px){
@@ -274,3 +285,45 @@ body{display:flex;flex-direction:column}
 .research-view .api-card-time,.research-view .api-card-outcome{white-space:nowrap}
 .research-view .api-card-statistics{color:var(--muted);font-size:11px;line-height:1.45;font-family:ResearchLatin,system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin-top:2px}
 .research-view .api-card-content{width:100%;min-width:0;box-sizing:border-box;padding:0 11px 8px;overflow-wrap:anywhere;text-align:left;font-size:14px;line-height:1.65}
+/* Handoff is one recorded journal event, not an API response/completion card.
+   Keep both participants left anchored within the established task width. */
+.research-view .conversation>.message{flex-shrink:0}
+.research-view .handoff-card{flex:none;width:40%;max-width:70%;align-self:flex-start;min-width:min(240px,100%);padding:0;overflow:hidden;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink)}
+.research-view .handoff-card.handoff-wide{width:70%}
+.handoff-heading{padding:6px 8px;display:flex;align-items:center;gap:4px;background:var(--com-bg);min-width:0;font-size:12px}
+.handoff-endpoint{display:inline-flex;align-items:center;min-width:0;gap:4px;padding:3px 4px;font:inherit;text-align:left;line-height:1.35}
+button.handoff-endpoint{border-radius:3px}.handoff-endpoint .glyph,.handoff-arrow{width:14px;height:14px;flex:none}.handoff-name{overflow-wrap:anywhere;min-width:0}
+.handoff-arrow{opacity:.65}.handoff-state{font-size:11px;color:var(--muted);white-space:nowrap}
+.handoff-state.exhausted,.handoff-state.uncertain,.handoff-state.api_uncertain{color:var(--danger)}
+.handoff-state.queued,.handoff-state.retry_pending{color:var(--warn)}
+.handoff-summary{display:block;text-align:left;width:100%;padding:8px 10px;color:inherit;background:transparent;line-height:1.5}
+.handoff-kind{display:flex;align-items:center;justify-content:space-between;color:var(--muted);font-size:11px;margin-bottom:3px}
+.handoff-chevron{width:13px;height:13px;transition:transform .15s}.handoff-summary[aria-expanded=true] .handoff-chevron{transform:rotate(180deg)}
+.handoff-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+.handoff-detail{padding:0 10px 8px;display:flex;flex-direction:column;gap:4px}
+.handoff-detail-row{display:flex;align-items:center;gap:8px;font-size:12px;overflow-wrap:anywhere;flex-wrap:wrap}
+.handoff-detail-row small{margin-left:auto}.handoff-file{font:12px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.handoff-verification{font-size:12px;color:var(--muted)}.handoff-verification .handoff-text{color:var(--ink)}
+.handoff-meta{display:flex;align-items:center;gap:8px;padding:0 10px 6px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+@media(max-width:560px){.research-view .handoff-card{width:70%;max-width:90%;min-width:0}.research-view .handoff-card.handoff-wide{width:90%}.handoff-heading{flex-wrap:wrap}.handoff-meta{flex-wrap:wrap}}
+
+.handoff-historical{color:var(--muted);font-size:10px;font-weight:400;white-space:nowrap;flex:none}
+
+.handoff-route{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0;margin:3px 0;color:var(--muted);font-size:11px}.handoff-route-ports{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;min-width:0}.handoff-route small{white-space:nowrap;flex:none}
+.research-view .task-graph-revision{flex:none;font-size:11px;font-weight:400;color:var(--muted);font-family:var(--mono,monospace);margin-left:auto}
+.research-evidence-dialog{border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink);padding:0;width:min(620px,90vw);max-height:min(510px,75vh);overflow:hidden;box-shadow:none}
+.research-evidence-dialog::backdrop{background:rgba(0,0,0,.15)}
+.research-evidence-dialog .graph-records-header,.research-evidence-dialog .graph-records-tabs{display:flex;align-items:center;gap:8px;padding:8px 14px}
+.research-evidence-dialog .graph-records-header{justify-content:space-between;font-size:14px}
+.research-evidence-dialog .graph-records-tab,.research-evidence-dialog .graph-records-close{border:0;background:transparent;color:inherit;padding:6px 10px;border-radius:4px;font:inherit;cursor:pointer}
+.research-evidence-dialog .graph-records-tab.selected,.research-evidence-dialog .graph-records-tab:hover,.research-evidence-dialog .graph-records-close:hover{background:var(--hover)}
+.research-evidence-dialog .graph-records-tab:disabled{opacity:.45;cursor:default}
+.research-evidence-dialog button:focus-visible{outline:1px solid var(--muted);outline-offset:2px}
+.research-evidence-dialog .evidence-records{padding:8px 14px;overflow:auto;max-height:min(340px,50vh)}
+.research-evidence-dialog .evidence-record{padding:8px 1px}
+.research-evidence-dialog .evidence-title,.research-evidence-dialog .evidence-reason{font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.research-evidence-dialog .evidence-meta{font-size:11px;color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
+.research-evidence-dialog .evidence-check{font-size:12px;margin-top:3px}
+.research-evidence-dialog .evidence-pager{display:flex;align-items:center;justify-content:space-between;padding:5px 14px;gap:8px}
+.research-evidence-dialog .evidence-meta{font-size:12px}
+.research-evidence-dialog .evidence-pager:empty{display:none}

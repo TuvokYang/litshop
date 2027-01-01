@@ -13,12 +13,12 @@ static REUSE_REPLACED: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static TEST_REUSE_SETTING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
-fn reuse_unchanged_enabled() -> bool {
+fn reuse_unchanged_enabled(annotation_edit: bool) -> bool {
     #[cfg(test)]
     if let Some(value) = TEST_REUSE_SETTING.with(|v| v.get()) {
         return value;
     }
-    std::env::var("LIT_INDEX_REUSE_UNCHANGED").is_ok_and(|v| v == "1")
+    std::env::var("LIT_INDEX_REUSE_UNCHANGED").map_or(annotation_edit, |v| v == "1")
 }
 
 mod desktop;
@@ -27,7 +27,7 @@ mod negative;
 mod pdf_index;
 mod public_metadata;
 mod scoped_reader;
-pub use scoped_reader::CurrentManifestWitness;
+pub use scoped_reader::{CurrentManifestWitness,ResearchResultCandidateCursor,ResearchResultCandidates,MAX_RESEARCH_RESULT_CANDIDATES};
 pub use public_metadata::public_item_url;
 mod resumable;
 pub use pdf_index::{
@@ -471,11 +471,14 @@ pub(crate) fn begin_mutation(db: &mut Connection, root: &Path) -> Result<()> {
     Ok(())
 }
 fn read_only_db(root: &Path) -> Result<Connection> {
+    read_only_db_with_timeout(root,std::time::Duration::from_secs(3))
+}
+fn read_only_db_with_timeout(root:&Path,timeout:std::time::Duration)->Result<Connection>{
     let db = Connection::open_with_flags(
         root.join("library.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    db.busy_timeout(timeout)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         version == INDEX_SCHEMA_VERSION,
@@ -632,7 +635,7 @@ pub(crate) fn load_current(
 ) -> Result<UnitManifest> {
     Ok(load_current_digest(root, id, previous)?.0)
 }
-fn load_current_digest(
+pub(crate) fn load_current_digest(
     root: &Path,
     id: &str,
     previous: Option<ProjectionState>,
@@ -1832,8 +1835,9 @@ fn prior_reuse_manifest(
     m: &UnitManifest,
     old: &ProjectionState,
     previous: &Generation,
+    annotation_edit: bool,
 ) -> Option<UnitManifest> {
-    if !reuse_unchanged_enabled()
+    if !reuse_unchanged_enabled(annotation_edit)
         || m.deleted
         || !old.complete
         || old.signature.is_empty()
@@ -2416,12 +2420,18 @@ pub(crate) fn project_new_metadata_batch(
 }
 
 pub(crate) fn project(db: &Connection, m: &UnitManifest, root: &Path) -> Result<Vec<String>> {
-    project_inner(db,m,root,None)
+    project_inner(db,m,root,None,false)
+}
+/// A changed annotation should not rewrite identical PDF page postings. The
+/// prior generation, source digest, row contents and FTS closure are still
+/// checked; uncertain, pending or incomplete projections take the full route.
+pub(crate) fn project_annotation(db: &Connection, m: &UnitManifest, root: &Path) -> Result<Vec<String>> {
+    project_inner(db,m,root,None,true)
 }
 pub(crate) fn project_import(db: &Connection, m: &UnitManifest, root: &Path, proof: &sparse::ImportSourceProof<'_>) -> Result<Vec<String>> {
-    project_inner(db,m,root,Some(proof))
+    project_inner(db,m,root,Some(proof),false)
 }
-fn project_inner(db: &Connection, m: &UnitManifest, root: &Path, import_proof:Option<&sparse::ImportSourceProof<'_>>) -> Result<Vec<String>> {
+fn project_inner(db: &Connection, m: &UnitManifest, root: &Path, import_proof:Option<&sparse::ImportSourceProof<'_>>, annotation_edit: bool) -> Result<Vec<String>> {
     import_recovery::guard_unit(root,&m.id)?;
     let tx = db.unchecked_transaction()?;
     let public_seal = public_metadata::begin(&tx, false)?;
@@ -2447,7 +2457,7 @@ fn project_inner(db: &Connection, m: &UnitManifest, root: &Path, import_proof:Op
         .saturating_sub(usize::from(old.as_ref().is_some_and(|o| !o.complete)));
     let prior = old
         .as_ref()
-        .and_then(|old| prior_reuse_manifest(root, &disk, old, &previous));
+        .and_then(|old| prior_reuse_manifest(root, &disk, old, &previous, annotation_edit));
     let reuse = old.as_ref().zip(prior.as_ref());
     let retained_sources = resumable::plan_rebind(&tx, root, &disk, old.as_ref(), &previous)?;
     let (warnings, negative) = project_row(
@@ -3719,6 +3729,12 @@ impl Library {
         }
         Ok(result)
     }
+    /// Sparse read for notification observers. Reports missing expected text and
+    /// any observed original-file corruption, including for metadata-only media.
+    /// Healthy rows and attachment files are not walked or enqueued for retry.
+    pub fn index_actionable_coverage_gaps(&self) -> Result<Vec<(SourceCoverageState, u64)>> {
+        source_coverage::actionable_gap_counts(&self.db)
+    }
     pub fn index_source_coverage_summary(&self) -> Result<SourceCoverageSummary> {
         source_coverage::summary(&self.db)
     }
@@ -4012,6 +4028,54 @@ impl Library {
         Ok(pages)
     }
 }
+impl LibraryReader {
+    /// Host-side immutable historical metadata projection. This does not
+    /// prove identical attachments, nor authorize agent source access.
+    pub fn historical_manifest(&self,id:&str,revision:u64)->Result<UnitManifest>{
+        validate_id(id)?;
+        import_recovery::guard_unit(&self.root,id)?;
+        let current=self.load(id)?;
+        ensure!(revision>0&&revision<=current.revision,"Reference revision is absent");
+        let unit=self.root.join("units").join(id);
+        let m:UnitManifest=read_unit_json(&unit,&revision_path(revision))?;
+        ensure!(m.id==id&&m.revision==revision,"Reference revision identity differs");
+        validate_manifest(&m)?;
+        Ok(m)
+    }
+    /// A missing direct UUID is not equivalent to an unavailable recovery
+    /// unit or lost library volume. Canonical root and guard are checked first.
+    pub fn reference_unit(&self,id:&str)->Result<Option<UnitManifest>>{
+        validate_id(id)?;
+        checked_dir(&self.root)?;
+        checked_dir(&self.root.join("units"))?;
+        import_recovery::guard_unit(&self.root,id)?;
+        match fs::symlink_metadata(self.root.join("units").join(id)){
+            Ok(_)=>{checked_dir(&self.root.join("units").join(id))?;Ok(Some(self.load(id)?))},
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+            Err(e)=>Err(e.into()),
+        }
+    }
+    /// Bind an indexed candidate pass to an exact clean library generation.
+    /// Never implicitly reconstruct the entire library or claim absence from
+    /// stale/missing SQLite metadata. This is a derived index, not authority.
+    pub fn reference_lookup_generation(&self)->Result<String>{
+        self.reference_lookup_generation_with_timeout(std::time::Duration::from_secs(3))
+    }
+    /// Actor environment may check a known background observation without
+    /// waiting on the library SQLite writer. Busy or unclean means unknown.
+    pub fn try_reference_lookup_generation(&self)->Result<String>{
+        self.reference_lookup_generation_with_timeout(std::time::Duration::ZERO)
+    }
+    fn reference_lookup_generation_with_timeout(&self,timeout:std::time::Duration)->Result<String>{
+        let db=read_only_db_with_timeout(&self.root,timeout)?;
+        import_recovery::guard_sync(&self.root)?;
+        let g=generation(&db)?;
+        ensure!(g.pending==0&&!g.dirty&&g.warnings.is_empty()&&!import_retry_needs_reconciliation(&db,&self.root)?,
+            "Library reference lookup index is unavailable or requires reconciliation");
+        Ok(g.generation)
+    }
+}
+
 impl LibraryReader {
     pub fn list_page(&self, after: Option<&ListCursor>, limit: usize) -> Result<ItemPage> {
         self.search_page("", after, limit)

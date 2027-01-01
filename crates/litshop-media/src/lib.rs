@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(any(windows, test))]
+mod windows_media_path;
+
 // Numeric ABI constants verified against mpv 0.40.0 (client API 2.5):
 // https://github.com/mpv-player/mpv/blob/v0.40.0/include/mpv/client.h
 // https://github.com/mpv-player/mpv/blob/v0.40.0/include/mpv/render.h
@@ -305,20 +308,22 @@ fn local_path_utf8(path: &Path) -> Result<String> {
     let text = path.to_str().context("libmpv paths must be valid UTF-8")?;
     #[cfg(windows)]
     {
-        // Canonical drive paths on Windows have a verbatim prefix; mpv's
-        // path parser needs the normal absolute spelling. Refuse a direct
-        // UNC path rather than inadvertently loading an unapproved network
-        // resource through the local playback API.
-        let path = text.strip_prefix(r"\\?\").unwrap_or(text);
+        // media_file() has already validated the authorized canonical input.
+        // Do not strip a verbatim prefix when ordinary Win32 parsing could
+        // change the named object. No UNC/device relaxation or fallback.
+        let projected = windows_media_path::ordinary_drive_path(text)
+            .map_err(anyhow::Error::msg)?;
+        let rebound = Path::new(projected)
+            .canonicalize()
+            .context("Recheck ordinary Windows media path against the authorized canonical attachment")?;
         ensure!(
-            !path.starts_with("UNC\\") && !path.starts_with(r"\\"),
-            "UNC network paths are not supported by local playback"
+            rebound.as_os_str() == path.as_os_str() && rebound.is_file(),
+            "Ordinary Windows media path does not resolve to the authorized canonical attachment"
         );
-        ensure!(
-            path.as_bytes().get(1) == Some(&b':'),
-            "not an absolute local drive path"
-        );
-        return Ok(path.to_owned());
+        // libmpv receives only the independently verified ordinary spelling.
+        // This is a path identity check, not a guarantee against a concurrent
+        // filesystem writer or a native decoder sandbox.
+        return Ok(projected.to_owned());
     }
     #[cfg(not(windows))]
     Ok(text.to_owned())
@@ -887,6 +892,22 @@ mod tests {
         let p = dir.path().join("fake.mp4");
         std::fs::write(&p, b"#EXTM3U\nhttps://example.invalid/audio.mp3\n").unwrap();
         assert!(media_file(&p).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn projected_media_path_roundtrips_authorized_canonical_unicode_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("文献 媒体");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("影片 clip.mp4");
+        std::fs::write(&path, b"\x00\x00\x00\x18ftypmp42blah").unwrap();
+        let (canonical, _) = media_file(&path).unwrap();
+        let projected = local_path_utf8(&canonical).unwrap();
+        assert!(!projected.starts_with(r"\\?\"));
+        assert_eq!(Path::new(&projected).canonicalize().unwrap().as_os_str(), canonical.as_os_str());
+        // No actual device or oddly named path is opened for these refusals.
+        assert!(local_path_utf8(Path::new(r"\\?\C:\directory.\clip.mp4")).is_err());
+        assert!(local_path_utf8(Path::new(r"\\?\UNC\server\share\clip.mp4")).is_err());
     }
     #[test]
     fn valid_container_magic_and_time_bounds() {

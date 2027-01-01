@@ -204,6 +204,9 @@ impl Control {
 pub struct Outcome {
     pub message: String,
     pub import_index_warning_count: usize,
+    /// The converter returned committed results, but the supplementary
+    /// report could not be durably published. This is not a failed import.
+    pub import_report_unverified: bool,
     pub selected: Option<String>,
     pub trash_page: Option<crate::trash_ui::PageUpdate>,
     pub trash_target: Option<crate::trash_ui::TrashTarget>,
@@ -214,6 +217,9 @@ pub struct Outcome {
     pub external_report: Option<(std::path::PathBuf, String)>,
     pub reader: Option<(crate::reader::Source, u32)>,
     pub publication: Option<crate::publication_ui::Publication>,
+    pub encoding_reopen:Option<crate::reader_encoding::Reopen>,
+    pub reader_comparison:Option<crate::reader_comparison_ui::ComparisonBatch>,
+    pub comparison_publication_update:Option<crate::publication_ui::ComparisonPublicationUpdate>,
     pub search_source: Option<crate::workbench_ui::SearchSourceView>,
     pub media: Option<crate::media_ui::MediaSource>,
     pub note_history: Option<(String, Vec<litshop_core::NoteHistoryEntry>)>,
@@ -242,6 +248,7 @@ pub struct Outcome {
     pub annotation_review: Option<crate::annotation_merge_ui::AnnotationReview>,
     pub clear_annotation_review: bool,
     pub clear_annotation_note_selection:Option<u64>,
+    pub reader_markup: Option<crate::reader_ui::MarkupCompletion>,
     pub clear_record_review: bool,
     pub sync_preview: Option<litshop_sync::LibrarySyncPreview>,
     pub sync_result:Option<litshop_sync::LibrarySyncOutcome>,
@@ -306,7 +313,7 @@ pub struct Done {
 }
 pub struct State {
     pub control: Control,
-    pub receiver: mpsc::Receiver<Done>,
+    pub receiver: mpsc::Receiver<(Done, Option<crate::coverage_notice::Snapshot>)>,
     pub cancellable: bool,
     pub last_progress: String,
 }
@@ -325,7 +332,8 @@ impl State {
         // UI detects the disconnected completion channel and offers reopen.
         std::thread::spawn(move || {
             let result = f(library, worker);
-            let _ = tx.send(result);
+            let snapshot = result.library.as_ref().map(crate::coverage_notice::Snapshot::read);
+            let _ = tx.send((result, snapshot));
         });
         Self {
             control,

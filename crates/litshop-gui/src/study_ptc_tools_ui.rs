@@ -17,9 +17,14 @@ struct PtcDialog {
     current:Selection,
     enable:Option<bool>,
     busy:bool,
+    saving:std::rc::Rc<std::cell::Cell<bool>>,
     error:Option<String>,
 }
 impl PtcDialog {
+    fn close(&self,w:&mut Window,cx:&mut Context<Self>){
+        let saving=self.saving.clone();
+        if !saving.get(){w.defer(cx,move|w,cx|{if !saving.get()&&owned_dialog::prepare_child_close(w,cx){w.remove_window();}});}
+    }
     fn refresh(&mut self,window:&mut Window,cx:&mut Context<Self>){
         self.busy=true;self.selected=None;self.enable=None;self.current.clear();self.rows.clear();self.error=None;
         let root=self.binding.root.clone();let expected=self.binding.clone();let library=self.library.clone();let profile=self.profile.clone();
@@ -49,7 +54,7 @@ impl PtcDialog {
         let Some(enable)=self.enable else{return};
         let digest=if enable{let Some(h)=self.digest(&name) else{return};Some(h.to_owned())}else{if !self.current.contains_key(&name){return;}None};
         let expected=self.binding.clone();let library=self.library.clone();
-        self.error=None;self.busy=true;cx.notify();
+        self.error=None;self.saving.set(true);self.busy=true;cx.notify();
         let task=cx.background_executor().spawn(async move{
             let registry=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
             anyhow::ensure!(registry.profiles.iter().any(|p|p.id==profile&&p.enabled),"Profile unavailable");
@@ -60,7 +65,7 @@ impl PtcDialog {
         cx.spawn_in(window,async move|weak,cx|{
             let result=task.await;
             let _=cx.update(|window,app|{let _=weak.update(app,|this,cx|{
-                this.busy=false;match result{Ok(())=>window.remove_window(),Err(e)=>{this.error=Some(e.to_string());cx.notify();}}
+                this.saving.set(false);this.busy=false;match result{Ok(())=>this.close(window,cx),Err(e)=>{this.error=Some(e.to_string());cx.notify();}}
             });});
         }).detach();
     }
@@ -117,7 +122,7 @@ impl Render for PtcDialog{
             .child(div().flex_1().min_h_0().flex().gap_2().child(list).child(details))
             .children(self.error.as_ref().map(|e|div().text_xs().child(approval_visible(e))))
             .child(div().flex().justify_end().gap_2()
-                .child(ds::action("ptc-cancel","close",i18n::action("study.cancel"),true).on_click(cx.listener(|_,_,window,_|window.remove_window())))
+                .child(ds::action("ptc-cancel","close",i18n::action("study.cancel"),true).when(self.saving.get(),|d|d.opacity(0.45)).on_click(cx.listener(|this,_,window,cx|this.close(window,cx))))
                 .child(ds::action("ptc-apply","check",i18n::action("ptc.apply"),true).when(!ready,|d|d.opacity(0.45))
                     .on_click(cx.listener(move|this,_,window,cx|{if ready{this.apply(window,cx);}}))))
     }
@@ -131,7 +136,9 @@ impl AgentWindow{
         owned_dialog::open(window,cx,DialogSpec::new(i18n::text("ptc.title"),640.,440.).min_size(480.,340.),
             move|owner,window,cx|{
                 let profile=profiles.first().map(|p|p.id.clone());
-                let mut dialog=PtcDialog{owner,binding,library,profiles,profile,selected:None,rows:vec![],current:Selection::new(),enable:None,busy:false,error:None};
+                let saving=std::rc::Rc::new(std::cell::Cell::new(false));let veto=saving.clone();
+                window.on_window_should_close(cx,move|w,cx|!veto.get()&&owned_dialog::prepare_child_close(w,cx));
+                let mut dialog=PtcDialog{owner,binding,library,profiles,profile,selected:None,rows:vec![],current:Selection::new(),enable:None,busy:false,saving,error:None};
                 dialog.refresh(window,cx);dialog
             })?;Ok(())
     }

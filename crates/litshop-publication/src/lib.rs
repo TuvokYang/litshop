@@ -16,6 +16,8 @@ use zip::ZipArchive;
 
 mod snapshot;
 pub use snapshot::MAX_HTML_SOURCE_BYTES;
+mod source_text_status;
+pub use source_text_status::{SourceEncoding,SourceLineEnding,SourceTextScan,SourceTextStatus,SOURCE_TEXT_RANGE_BYTES};
 
 const MAX_MARKUP: usize = 16 * 1024 * 1024;
 const MAX_EPUB_ENTRIES: usize = 30_000;
@@ -1169,5 +1171,14 @@ pub use navigation::*;
 mod html_index;
 pub use html_index::*;
 
+mod markdown_layout;
+pub use markdown_layout::*;
+
+mod html_semantic_stream;
+pub use html_semantic_stream::*;
+
 mod caption_index;
 pub use caption_index::*;
+
+// Explicit owner-selected decoding (not an inferred source encoding).
+pub mod text_encoding;

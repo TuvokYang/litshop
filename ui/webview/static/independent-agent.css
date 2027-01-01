@@ -1,0 +1,2 @@
+/* Isolated acceptance marker only; use the shared ordinary chat component. */
+.independent-fixture-mark{display:flex;align-items:center;gap:12px;justify-content:space-between}

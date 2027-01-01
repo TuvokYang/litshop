@@ -40,6 +40,8 @@ enum DesktopDirection {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manually summarize a research conversation; review before preserving an immutable checkpoint.
+    ContextCompact { #[arg(long,default_value_t=1)] keep_recent:usize },
     /// Report owner-local MXC prerequisites without launching a sandbox or opening a library.
     MxcStatus,
     /// Independent study projects, associations and durable task plans.
@@ -1729,6 +1731,9 @@ fn independent_ancestry_directory(root: &Path, path: &Path) -> Result<PathBuf> {
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::ContextCompact{keep_recent}=&cli.command {
+        return litshop_plugins::context_compaction_cli::run(&mut std::io::stdin().lock(),&mut std::io::stdout().lock(),*keep_recent);
+    }
     if matches!(&cli.command, Command::MxcStatus) {
         return print_json(&litshop_research::execution_availability::ExecutionDiagnostic::inspect());
     }
@@ -4954,7 +4959,7 @@ fn main() -> Result<()> {
         | Command::DavReclaimBackupPlan { .. }
         | Command::DavReclaimRestore { .. }
         | Command::Study { .. }
-        | Command::MxcStatus => unreachable!(),
+        | Command::ContextCompact{..} | Command::MxcStatus => unreachable!(),
     }
     Ok(())
 }

@@ -25,15 +25,18 @@ struct Local {
     generation: u64,
 }
 impl Local {
-    fn new() -> Self {
+    fn new() -> Self { Self::new_with_workspace(false) }
+    fn new_with_workspace(external: bool) -> Self {
         let root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let lib = root.path().join("library");
         fs::create_dir(&lib).unwrap();
-        let project = StudyProject::create(
+        let selected = root.path().join("owner-selected-workspace");
+        let project = StudyProject::create_with_workspace(
             &root.path().join("projects"),
             &lib,
             "Controlled research",
             "Evidence",
+            external.then_some(selected.as_path()),
         )
         .unwrap();
         let state = project.snapshot().unwrap();
@@ -92,8 +95,14 @@ fn remote_session(server: &Server) -> Arc<WorkspaceRemoteSession> {
 
 #[test]
 fn owner_exact_approval_new_device_restore_and_no_live_overwrite() {
+    assert_reviewed_roundtrip(Local::new());
+}
+#[test]
+fn selected_workspace_syncs_only_reviewed_files_and_restores_to_fresh_path() {
+    assert_reviewed_roundtrip(Local::new_with_workspace(true));
+}
+fn assert_reviewed_roundtrip(local: Local) {
     let server = Server::start();
-    let local = Local::new();
     let remote = remote_session(&server);
     assert!(remote.review().route_summary().contains("127.0.0.1:9"));
     let mut upload = local.upload(remote.clone(), None);

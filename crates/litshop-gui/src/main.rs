@@ -4,6 +4,8 @@
 //! the UI is not a second data store.
 mod annotation_merge_ui;
 mod agent_ui;
+mod quick_assistant_ui;
+mod quick_assistant_bridge_ui;
 mod prompt_attachment_preview;
 mod backup_ui;
 mod conflict_ui;
@@ -18,8 +20,10 @@ mod mcp_manager_ui;
 mod native_research_review;
 mod research_activity;
 mod research_results_ui;
+mod reference_sync_ui;
 mod media_ui;
 mod native_sync_ui;
+mod coverage_notice;
 mod notify;
 mod notify_ui;
 mod ocr_ui;
@@ -32,9 +36,19 @@ mod plugin_menu_ui;
 mod profiles_ui;
 mod html_attachment;
 mod publication_ui;
+mod reader_assistant_selection;
+mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
+mod reader_cascade_menu;
+mod submenu_aim;
+mod reader_encoding;
+mod reader_text_edit_ui;
+mod reader_comparison;
+mod reader_comparison_ui;
+mod reader_research_link;
 mod reader_ui;
+mod pdf_view_history;
 mod reader_annotation_note;
 mod pdf_external_ui;
 mod records_ui;
@@ -285,6 +299,9 @@ impl WorkbenchMode {
 }
 struct Workbench {
     library: Option<Library>,
+    // Changes on a new writer open, not when the same writer is moved into
+    // a background job. Owner dialogs pin this nonserializable identity.
+    library_open_epoch:Arc<()>,
     root: PathBuf,
     profiles: profiles_ui::Profiles,
     rows: Vec<(String, String)>,
@@ -293,6 +310,8 @@ struct Workbench {
     // One chat workspace per library window; switching away detaches only
     // rendering, not the entity, active session, transcript, or drafts.
     embedded_agent: Option<Entity<agent_ui::AgentWindow>>,
+    embedded_agent_notice: Option<String>,
+    quick_assistant:quick_assistant_ui::QuickAssistantUi,
     research_host: Option<litshop_research::ResearchHost>,
     research_rx: Option<mpsc::Receiver<native_research_review::PendingWrite>>,
     research_writes: VecDeque<native_research_review::PendingWrite>,
@@ -322,11 +341,18 @@ struct Workbench {
     editing_note: Option<String>,
     job: Option<jobs::State>,
     index_status: Option<litshop_core::IndexStatus>,
+    coverage_notifications: coverage_notice::Observer,
     index_autocomplete: bool,
     plaintext_index: plaintext_index_ui::PlaintextIndexUi,
     reader: Option<reader::Reader>,
+    reader_assistant: reader_assistant_ui::ReaderAssistantUi,
+    library_results:Option<research_results_ui::EmbeddedResults>,
     tabs: reader_tabs::Tabs,
+    reader_cascade_menu:Option<gpui::Entity<reader_cascade_menu::CascadeMenu>>,
+    editable_text:reader_text_edit_ui::EditableTextTab,
+    comparison: reader_comparison::ComparisonViews,
     publication: Option<publication_ui::Publication>,
+    publication_viewport: publication_ui::PublicationViewport,
     search_source: Option<workbench_ui::SearchSourceView>,
     media: Option<media_ui::Media>,
     media_serial: u64,
@@ -349,6 +375,8 @@ struct Workbench {
     reader_serial: u64,
     jump_anchor: Option<(String, String, litshop_pdf::PdfAnchor)>,
     reader_page_input: Entity<InputState>,
+    _reader_page_subscription: gpui::Subscription,
+    reset_reader_page_input: bool,
     reader_search_input: Entity<InputState>,
     reader_annotation_search_input: Entity<InputState>,
     _reader_annotation_search_subscription: gpui::Subscription,
@@ -460,6 +488,13 @@ impl Workbench {
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.pdf-page-or-media-time-seconds")));
         let revision_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.historical-revision-number")));
         let reader_page_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.page-number")));
+        let reader_page_subscription=cx.subscribe(&reader_page_input,|this,_entity,event,cx|{
+            if matches!(event,gpui_component::input::InputEvent::PressEnter{..}){
+                let res=this.submit_reader_page(cx);
+                if let Err(error)=res{this.report(Err(error),"");}
+                this.reset_reader_page_input=true;cx.notify();
+            }
+        });
         let reader_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.find-in-pdf")));
         let reader_annotation_search_input = cx.new(|cx| InputState::new(window,cx).placeholder(crate::i18n::text("reader.annotation-search")));
@@ -498,12 +533,15 @@ impl Workbench {
         let stable_org = stable_organization::StableOrg::new(window, cx);
         let mut state = Self {
             library: None,
+            library_open_epoch:Arc::new(()),
             root,
             profiles: profiles_ui::Profiles::new(window,cx),
             rows: Vec::new(),
             desktop: desktop_ui::DesktopState::default(),
             mode: WorkbenchMode::Library,
             embedded_agent: None,
+            embedded_agent_notice: None,
+            quick_assistant:quick_assistant_ui::QuickAssistantUi::default(),
             research_host: None,
             research_rx: None,
             research_writes: VecDeque::new(),
@@ -533,11 +571,18 @@ impl Workbench {
             editing_note: None,
             job: None,
             index_status: None,
+            coverage_notifications: Default::default(),
             plaintext_index: Default::default(),
             index_autocomplete: true,
             reader: None,
+            reader_assistant: Default::default(),
+            library_results:None,
             tabs: reader_tabs::Tabs::default(),
+            reader_cascade_menu:None,
+            editable_text:reader_text_edit_ui::EditableTextTab::default(),
+            comparison: reader_comparison::ComparisonViews::default(),
             publication: None,
+            publication_viewport: publication_ui::PublicationViewport::default(),
             search_source: None,
             media: None,
             media_serial: 0,
@@ -560,6 +605,8 @@ impl Workbench {
             reader_serial: 0,
             jump_anchor: None,
             reader_page_input,
+            _reader_page_subscription:reader_page_subscription,
+            reset_reader_page_input:true,
             reader_search_input,
             reader_annotation_search_input,
             _reader_annotation_search_subscription:reader_annotation_search_subscription,
@@ -642,6 +689,7 @@ impl Workbench {
         if self.job.is_some() || self.library.is_some() {
             return;
         }
+        self.library_open_epoch=Arc::new(());
         self.clear_operation_feedback();
         let root = self.root.clone();
         self.job = Some(jobs::State::start(
@@ -653,6 +701,7 @@ impl Workbench {
                 let library = prepared.map(Ok).unwrap_or_else(||Library::open_metadata_ready(&root));
                 match library {
                     Ok(mut library) => {
+                        let _=reader_research_link::restore(&root);
                         let result = (|| {
                             let mut outcome =
                                 jobs::Outcome::message(crate::i18n::text(if transferred{"library.transfer.handoff"}else{"status.library-opened"}));
@@ -729,7 +778,7 @@ impl Workbench {
             return false;
         };
         match job.receiver.try_recv() {
-            Ok(done) => {
+            Ok((done, index_snapshot)) => {
                 let index_job = job.last_progress.contains("后台补全索引");
                 let package_control = job.control.clone();
                 self.finish_sync_modal_job(&package_control, &done.result);
@@ -738,9 +787,22 @@ impl Workbench {
                 self.job = None;
                 self.profiles.finish_transfer_job();
                 self.library = done.library;
-                self.index_status = self.library.as_ref().and_then(|l| l.index_status().ok());
+                self.index_status = index_snapshot.and_then(|snapshot| {
+                    if let Some(issue) = self.coverage_notifications.observe(snapshot.root, snapshot.observation) {
+                        let message = issue.message();
+                        if issue.is_error() {
+                            self.notifications.record_from(notify::Source::Index, &message, true, Instant::now());
+                        } else {
+                            self.notifications.warn_from(notify::Source::Index, &message, Instant::now());
+                        }
+                    }
+                    snapshot.status
+                });
                 match done.result {
                     Ok(mut outcome) => {
+                        if outcome.skip_refresh && outcome.index_changed {
+                            crate::reference_sync_ui::library_changed(&self.root);
+                        }
                         if let Some(id) = outcome.selected.take() {
                             self.trash.close();
                             self.close_active_view();
@@ -778,10 +840,14 @@ impl Workbench {
                             self.pdf_index_reset_review = None;
                             self.refresh()
                         };
+                        let import_report_warning=package_ui::notify_import_report_warning(&outcome,&mut self.notifications,Instant::now());
+                        if import_report_warning {
+                            self.status=outcome.message.clone();self.error=false;
+                        }
                         if let Err(e) = refresh {
                             if let Some(completion)=package_completion.as_mut(){completion.refresh_warning=Some(format!("{e:#}"));}
                             self.report(Err(e), "");
-                        } else if !outcome.message.is_empty() {
+                        } else if !import_report_warning && !outcome.message.is_empty() {
                             self.report(Ok(()), outcome.message.clone());
                         }
                         if let Some(page) = outcome.trash_page.take() {
@@ -813,10 +879,17 @@ impl Workbench {
                                 self.report(Err(e), "");
                             }
                         }
+                        if let Some(batch)=outcome.reader_comparison.take(){self.finish_comparison_batch(batch,package_control.cancelled(),cx);}
+                        if let Some(update)=outcome.comparison_publication_update.take(){self.finish_comparison_publication_update(update,cx);}
+                        if let Some(result)=outcome.encoding_reopen.take(){self.finish_encoding_reopen(result,package_control.cancelled(),cx);}
                         if let Some(p) = outcome.publication.take() {
                             self.search_source = None;
                             self.media = None;
                             self.reader = None;
+                            // Like a newly installed PDF viewer, a newly
+                            // opened publication invalidates prior history
+                            // completions even if its source ID is unchanged.
+                            self.reader_assistant.clear();
                             self.publication = Some(p);
                             self.finish_reader_open();
                         }
@@ -988,6 +1061,7 @@ impl Workbench {
                             self.annotation_review = Some(review);
                         }
                         if outcome.clear_record_review { self.records.clear(); }
+                        if let Some(completion)=outcome.reader_markup.take(){self.finish_reader_markup(completion,cx);}
                         if let Some(serial)=outcome.clear_annotation_note_selection {if let Some(r)=self.reader.as_mut().filter(|r|r.open_serial==serial){r.sidebar_ann_selected.clear();}}
                         if outcome.clear_annotation_review {
                             self.annotation_review = None;
@@ -1092,6 +1166,7 @@ impl Workbench {
                     Err(error) => {
                         self.trash.invalidate_review();
                         self.tabs.abort();
+                        if self.comparison.any_loading(){self.comparison.clear();}
                         self.plaintext_index.invalidate();
                         if index_job {
                             self.index_autocomplete = false;
@@ -1129,6 +1204,10 @@ impl Workbench {
                 self.package_panel.finish(&package_control,package_ui::Completion::interrupted(),cx);
                 self.job = None;
                 self.profiles.finish_transfer_job();
+                if let Some(r)=self.reader.as_mut().filter(|r|r.markup_pending){
+                    r.markup_pending=false;
+                    r.markup_reopen_required=true;
+                }
                 self.report(
                     Err(anyhow!(
                         "后台工作任务意外退出；数据文件保留。请重新打开库以恢复索引。"
@@ -1504,8 +1583,7 @@ impl Workbench {
                                 .and_then(|entries| Ok(serde_json::to_string_pretty(&entries)?));
                             match result {
                                 Ok(output) => {
-                                    this.services.output = output;
-                                    this.services.output_open = true;
+                                    this.services.mcp_audit_output = Some(output);
                                 }
                                 Err(e) => this.report(Err(e), ""),
                             }
@@ -1898,7 +1976,8 @@ impl Workbench {
             Ok(()) => (success.into(), false),
             Err(err) => (format!("{err:#}"), true),
         };
-        self.notifications.record(&message, error, Instant::now());
+        let source=if self.mode==WorkbenchMode::Library { notify::Source::Library } else { notify::Source::Research };
+        self.notifications.record_from(source, &message, error, Instant::now());
         self.status = message;
         self.error = error;
     }
@@ -1931,6 +2010,10 @@ impl Workbench {
         Ok(())
     }
     fn refresh(&mut self) -> Result<()> {
+        // This host entry point follows committed writes and job completions,
+        // not frame rendering. A generation check in the research observer
+        // discards unchanged pulses; don't mask a durable commit on UI error.
+        crate::reference_sync_ui::library_changed(&self.root);
         self.refresh_facets()?;
         self.refresh_stable_org()?;
         if self
@@ -2263,19 +2346,11 @@ impl Workbench {
                     #[cfg(unix)] std::fs::File::open(lib.root())?.sync_all()?;
                     Ok(())
                 })();
-                saved.context(crate::i18n::text("package.dialog.report-failed"))?;
-                let count = report.index_warnings.len();
-                let mut args = vec![
-                    ("imported",report.imported_units.to_string()),("skipped",report.skipped_units.to_string()),
-                    ("path",crate::path_display::visible_path(&dest)),
-                ];
-                let key = if count == 0 { "package.dialog.zotero-finished" } else {
-                    args.push(("warnings", count.to_string()));
-                    "package.dialog.zotero-index-deferred"
-                };
-                let mut outcome = jobs::Outcome::message(crate::i18n::format_text(key,&args));
-                outcome.import_index_warning_count = count;
-                Ok(outcome)
+                // Conversion and verified reconciliation already committed.
+                // Report-write failure must not become an import failure, or
+                // advertise a report path that was not durably published.
+                Ok(package_ui::zotero_committed_outcome(report.imported_units,report.skipped_units,
+                    report.index_warnings.len(),saved.is_ok().then_some(dest.as_path())))
             },
             cx,
         )
@@ -2372,12 +2447,28 @@ impl Workbench {
             }else{
                 let library_root = self.root.clone();
                 let host = self.native_research_host();
-                self.embedded_agent = Some(cx.new(|cx| {
+                let archive_owner=cx.weak_entity();
+                let agent = cx.new(|cx| {
                     let mut agent = agent_ui::AgentWindow::embedded(library_root, window, cx);
                     agent.set_research_control(host);
+                    agent.bind_research_archive_owner(archive_owner);
                     agent.set_research_context(context);
                     agent
-                }));
+                });
+                // Only new or changed embedded Agent errors become notifications.
+                // Repainting an unmodified error (e.g. provider polling) must not
+                // fill the inbox with the same message.
+                cx.observe(&agent, |this, agent, cx| {
+                    let error=agent.read(cx).notification_error().map(str::to_owned);
+                    if this.embedded_agent_notice!=error {
+                        this.embedded_agent_notice=error.clone();
+                        if let Some(error)=error {
+                            this.notifications.record_from(notify::Source::Research,&error,true,Instant::now());
+                            cx.notify();
+                        }
+                    }
+                }).detach();
+                self.embedded_agent = Some(agent);
             }
         }
         if self.mode!=mode {
@@ -2458,15 +2549,26 @@ impl Workbench {
             .children(self.render_research_review_banner(cx))
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
-                .child(div().relative().flex_1().min_w_0().min_h_0().h_full().child(body)
-                    .children(self.notification_history(cx))))
-            .child(self.notification_footer(cx));
+                .child(div().relative().flex_1().min_w_0().min_h_0().h_full()
+                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
+                        .then(||self.quick_assistant.capture(&self.root,&self.library_open_epoch,cx)))
+                    .child(body)
+                    .children(self.notification_history(cx))
+                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
+                        .then(||self.quick_assistant.overlay(&self.root,&self.library_open_epoch,window,cx)))))
+            .child(self.notification_footer(cx))
+            .children(self.reader_cascade_menu_view(cx));
         crate::owned_dialog::guard_content(shell,window,cx)
     }
 }
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retire_reader_cascade_menu(window,cx);
+        if self.profiles.superseded_target().is_some(){self.quick_assistant.release_owner(cx);}
+        else{self.quick_assistant.reconcile(&self.root,&self.library_open_epoch,cx);}
+        if self.notifications.open||!window.is_window_active()||crate::owned_dialog::active(window,cx){self.quick_assistant.cancel_drag();}
+        agent_ui::register_settings_workbench(window,&self.root,cx);
         if let Some(path) = self.profiles.superseded_target() {
             let message = crate::i18n::format_text(
                 "library.transfer.superseded", &[("path", crate::path_display::visible_path(path))]);
@@ -2493,18 +2595,23 @@ impl Render for Workbench {
             }
             self.mode = WorkbenchMode::Library;
         }
-        if !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
+        if !self.comparison_open() && !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
         self.schedule_desktop_cells(cx);
         self.schedule_tag_facets(cx);
         let busy = self.job.is_some();
         let (panes, split_total, rail_width) = self.library_split_metrics(window);
-        let left = self.render_desktop_navigation(cx).w(px(panes.left)).overflow_hidden();
-        let reading = self.reader.is_some() || self.publication.is_some() || self.media.is_some();
-        let show_left = self.note_citation_picker || (self.reader.is_none() && (!reading || self.desktop.reader_sidebar));
-        let inspector_open=self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open);
+        let pane_visibility=self.library_pane_visibility();
+        let reading=self.reader_in_center();
+        let show_left=pane_visibility.left!=library_split::LeftPane::Hidden;
+        let left=show_left.then(||self.render_library_pane(reading,panes.left,cx));
+        let inspector_open=pane_visibility.right;
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
-        let middle = if self.trash.open {
+        let middle = if self.editable_text.active(){
+            self.render_editable_text(cx)
+        }else if let Some(results)=self.library_results.as_ref(){
+            results.view.clone().into_any_element()
+        }else if self.trash.open {
             self.render_trash(cx)
         } else if tombstone_selected {
             div().id("tombstone-selected").flex_1().h_full().p_4().flex().flex_col().gap_3()
@@ -2524,6 +2631,10 @@ impl Render for Workbench {
             self.render_rich_note(cx)
         } else if self.search_source.is_some() {
             self.render_search_source(cx)
+        } else if self.comparison_open(){
+            let center=(split_total-panes.left-panes.right).max(0.);
+            if self.desktop.split_drag.is_none(){self.fit_reader_comparison(center,cx);}
+            self.render_reader_comparison(center,cx)
         } else if self.media.is_some() {
             self.render_media(cx)
         } else if self.publication.is_some() {
@@ -2590,7 +2701,8 @@ impl Render for Workbench {
                         let external_id=id.clone();
                         let name = a.file_name.clone();
                         let html = html_attachment::is_html(&a.media_type, &name);
-                        let clickable = !html && Self::safe_external_type(&name) && a.media_type != "application/pdf";
+                        let markdown = publication_ui::is_markdown(&a.media_type,&name);
+                        let clickable = !html && !markdown && Self::safe_external_type(&name) && a.media_type != "application/pdf";
                         let mut row = div().flex().items_center().flex_wrap().gap_2().p_2()
                             .border_b_1().border_color(rgb(BORDER))
                             .child(div().flex_1().min_w_0().flex().flex_col()
@@ -2605,7 +2717,7 @@ impl Render for Workbench {
                             })));
                         }
                         let epub = !html && (a.media_type=="application/epub+zip" || a.file_name.to_lowercase().ends_with(".epub"));
-                        if epub || html{
+                        if epub || html || markdown{
                             let id=id.clone();let name=a.file_name.clone();
                             row=row.child(button(SharedString::from(format!("read-pub-{id}")),crate::i18n::action("read-pub")).on_click(cx.listener(move|this,_,_,cx|{
                                 if let Err(e)=this.open_publication(id.clone(),name.clone(),epub,cx){this.report(Err(e),"");}cx.notify();
@@ -2723,6 +2835,8 @@ impl Render for Workbench {
                 .child(muted(
                     crate::i18n::text("ui.main.restore-to-edit"),
                 ))
+        } else if !self.comparison_open() && self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
+            self.render_reader_assistant_history(panes.right,cx)
         } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
             self.render_desktop_inspector(cx)
         } else {
@@ -2733,7 +2847,7 @@ impl Render for Workbench {
                 (matched, notes.into_iter().map(|note| (item, note)).collect::<Vec<_>>())
             }).unwrap_or_default();
             let more = note_rows.len() < matched;
-            let total = active.map_or(0, |item| item.notes.len());
+            let total = active.map_or(0, |item| item.notes.iter().filter(|n|n.reader_assistant.is_none()).count());
             div()
                 .w(px(design_system::INSPECTOR_WIDTH))
                 .flex_shrink_0()
@@ -3016,7 +3130,7 @@ impl Render for Workbench {
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(INK))
-            .child(self.render_desktop_toolbar(reading,panes,cx))
+            .children((!reading).then(||self.render_desktop_toolbar(false,panes,cx)))
             .children((self.rich_note.is_some() && !self.rich_visible && !self.trash.open && !tombstone_selected).then(|| {
                 button("restore-rich-draft", crate::i18n::action("restore-rich-draft")).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -3037,11 +3151,13 @@ impl Render for Workbench {
                     .min_h_0()
                     .relative()
                     .min_w_0()
-                    .on_drag_move(cx.listener(Self::library_drag_move))
-                    .children(show_left.then_some(left))
-                    .child(div().flex_1().min_w_0().h_full().flex().overflow_hidden().child(middle))
-                    .children(inspector_open.then_some(right.w(px(panes.right)).overflow_hidden()))
-                    .children((!self.trash.open && (self.reader.is_none()||inspector_open)).then(||self.desktop_inspector_rail(cx)))
+                    .child(self.library_split_capture(panes,split_total,rail_width,cx))
+                    .children(left)
+                    .child(div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col().overflow_hidden()
+                        .children(self.render_document_tabs(reading,cx))
+                        .child(div().flex_1().min_h_0().min_w_0().flex().overflow_hidden().child(middle)))
+                    .children(inspector_open.then_some(right.w(px(panes.right)).h_full().min_h_0().flex_shrink_0().overflow_hidden()))
+                    .children(pane_visibility.rail.then(||self.desktop_inspector_rail(cx)))
                     .children(show_left.then(||self.library_split_handle(library_split::Edge::Left,panes,split_total,rail_width,cx)))
                     .children(inspector_open.then(||self.library_split_handle(library_split::Edge::Right,panes,split_total,rail_width,cx))),
             );

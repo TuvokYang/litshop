@@ -78,9 +78,13 @@ fn header(p:domain::ProgressHeader)->WireResult<ResearchProgressHeader>{
         total_tasks:count(p.total_tasks)?,total_todos:count(p.total_todos)?,total_attempts:count(p.total_attempts)?,
         task_progress:Some(counts(p.task_progress)?),todo_progress:Some(counts(p.todo_progress)?),
         effective_work_archive:archive(p.effective_work_archive),telemetry_archive:archive(p.telemetry_archive),
-        transcript_text_available:p.transcript_text_available})
+        transcript_text_available:p.transcript_text_available,
+        graph_control:p.graph_control.map(|g|ResearchGraphControlSummary{
+            saved_revision:g.saved_revision,saved_generation:g.saved_generation,saved_grant:g.saved_grant,topology:g.topology,
+            task_rules:g.task_rules,role_template:g.role_template,max_pins:g.max_pins.map(u32::from),
+            child_roles:g.child_roles.into_iter().map(role).collect(),pending_proposals:g.pending_proposals.into_iter().map(|p|ResearchGraphProposalSummary{sequence:p.sequence,source_turn:p.source_turn,base_revision:p.base_revision,edit_count:p.edit_count as u32,pin_count:p.pin_count as u32}).collect()})})
 }
-fn task_status(p:TaskStatus)->i32{
+pub(crate) fn task_status(p:TaskStatus)->i32{
     (match p{
         TaskStatus::Pending=>ResearchTaskStatus::Pending,TaskStatus::Claimed=>ResearchTaskStatus::Claimed,
         TaskStatus::Running=>ResearchTaskStatus::Running,TaskStatus::Succeeded=>ResearchTaskStatus::Succeeded,
@@ -88,7 +92,7 @@ fn task_status(p:TaskStatus)->i32{
         TaskStatus::Interrupted=>ResearchTaskStatus::Interrupted,TaskStatus::Invalidated=>ResearchTaskStatus::Invalidated,
     }) as i32
 }
-fn todo_status(p:TodoStatus)->i32{
+pub(crate) fn todo_status(p:TodoStatus)->i32{
     (match p{
         TodoStatus::Pending=>ResearchTodoStatus::Pending,TodoStatus::Running=>ResearchTodoStatus::Running,
         TodoStatus::Done=>ResearchTodoStatus::Done,TodoStatus::Invalidated=>ResearchTodoStatus::Invalidated,
@@ -99,6 +103,7 @@ fn role(p:StudyAgentRole)->i32{
         StudyAgentRole::Coordinator=>ResearchRole::Coordinator,StudyAgentRole::Executor=>ResearchRole::Executor,
         StudyAgentRole::Verifier=>ResearchRole::Verifier,StudyAgentRole::Writer=>ResearchRole::Writer,
         StudyAgentRole::Reviewer=>ResearchRole::Reviewer,StudyAgentRole::Custom=>ResearchRole::Custom,
+        StudyAgentRole::Researcher=>ResearchRole::Researcher,
     }) as i32
 }
 fn choice(p:TaskAgentChoice)->ResearchAgentChoice{
@@ -107,7 +112,7 @@ fn choice(p:TaskAgentChoice)->ResearchAgentChoice{
 }
 fn agent(p:domain::AgentReceipt)->ResearchAgentReceipt{
     ResearchAgentReceipt{profile_id:p.profile_id,profile_revision:p.profile_revision,profile_name:p.profile_name,
-        executable_sha256:p.executable_sha256,prompt_sha256:p.prompt_sha256,
+        executable_sha256:p.executable_sha256,prompt_sha256:p.prompt_sha256,graph_revision:p.graph_revision,
         role:p.role.map(|r|ResearchRoleReceipt{project_id:r.project_id,project_generation:r.project_generation,
             binding_id:r.binding_id,binding_revision:r.binding_revision,role:role(r.role),name:r.name})}
 }
@@ -144,7 +149,7 @@ fn turn(p:domain::RecordedTurnStatistics)->ResearchRecordedTurn{
     ResearchRecordedTurn{attempt_id:p.attempt_id,session_epoch:p.session_epoch,turn:p.turn,telemetry_id:p.telemetry_id,
         project_generation:p.project_generation,started_ms:p.started_ms,ended_ms:p.ended_ms,
         outcome:(match p.outcome{
-            TurnOutcome::Completed=>ResearchTurnOutcome::Completed,TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,
+            TurnOutcome::Completed=>ResearchTurnOutcome::Completed,TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,TurnOutcome::CancelledBeforeDispatch=>ResearchTurnOutcome::CancelledBeforeDispatch,
             TurnOutcome::Failed=>ResearchTurnOutcome::Failed,TurnOutcome::Interrupted=>ResearchTurnOutcome::Interrupted,
         }) as i32,
         statistics:Some(turn_statistics(stats))}
@@ -201,7 +206,7 @@ fn history_chunk(p:domain::HistoryChunk)->WireResult<CoordinatorHistoryChunk>{
     Ok(CoordinatorHistoryChunk{turn_index:count(p.turn_index)?,session_epoch:p.session_epoch,turn:p.turn,project_generation:p.project_generation,
         profile_name:p.profile_name,started_ms:p.started_ms,ended_ms:p.ended_ms,
         outcome:p.outcome.map(|o|(match o{TurnOutcome::Completed=>ResearchTurnOutcome::Completed,
-            TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,TurnOutcome::Failed=>ResearchTurnOutcome::Failed,
+            TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,TurnOutcome::CancelledBeforeDispatch=>ResearchTurnOutcome::CancelledBeforeDispatch,TurnOutcome::Failed=>ResearchTurnOutcome::Failed,
             TurnOutcome::Interrupted=>ResearchTurnOutcome::Interrupted}) as i32),
         origin:history_origin(p.origin),byte_offset:count(p.byte_offset)?,message_complete:p.message_complete,text:p.text,
         source_truncated:p.source_truncated,telemetry:p.telemetry.map(|t|CoordinatorHistoryTelemetry{
@@ -218,14 +223,19 @@ fn execution(p:domain::ObservedExecution)->ResearchObservedExecution{
         tool_rounds:p.tool_rounds,linked_wall_ms:p.linked_wall_ms,average_wall_tps:p.average_wall_tps,
         peak_reported_tps:p.peak_reported_tps,observed_wall_rpm:p.observed_wall_rpm,cache_hit_percent:p.cache_hit_percent}
 }
+pub(crate) fn valid_permanent_task_title(title:&str)->bool{
+    !title.is_empty()&&title.trim()==title&&title.chars().count()<=16&&!title.chars().any(char::is_control)
+}
 fn task(p:domain::TaskProjection)->WireResult<ResearchTaskProjection>{
-    Ok(ResearchTaskProjection{id:p.id,revision:p.revision,title:p.title,parent_id:p.parent_id,
+    if p.permanent_title.as_deref().is_some_and(|t|!valid_permanent_task_title(t)){return Err(stale())}
+    Ok(ResearchTaskProjection{id:p.id,revision:p.revision,title:p.title,permanent_title:p.permanent_title,parent_id:p.parent_id,
         dependencies:p.dependencies,blocked_by:p.blocked_by,status:task_status(p.status),result_usable:p.result_usable,
         active_run:p.active_run,times:Some(times(p.times)),todo_progress:Some(counts(p.todo_progress)?),
         assigned_agent:p.assigned_agent.map(choice),actual_attempt_agent:p.actual_attempt_agent.map(agent),
         assigned_role:p.assigned_role.map(assigned_role),committed_summary:p.committed_summary.map(committed_summary),
         delegation:p.delegation.map(|d|ResearchDelegationReceipt{event_revision:d.event_revision,parent_task_id:d.parent_task_id,parent_attempt_id:d.parent_attempt_id}),
-        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn),execution:p.execution.map(execution)})
+        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn),execution:p.execution.map(execution),
+        graph_pin:p.graph_pin.map(|g|ResearchTaskGraphPinSummary{project_generation:g.project_generation,graph_revision:g.graph_revision})})
 }
 fn todo(p:domain::TodoProjection)->ResearchTodoProjection{
     ResearchTodoProjection{id:p.id,task_id:p.task_id,title:p.title,revision:p.revision,status:todo_status(p.status),
@@ -264,7 +274,7 @@ fn progress_event(row:litshop_research::study_scheduler::ProgressEvent)->Researc
         task_id:row.task_id,attempt_id:row.attempt_id,parent_task_id:row.parent_task_id,parent_attempt_id:row.parent_attempt_id,
         todo_id:row.todo_id,task_status:row.task_status.map(task_status),todo_status:row.todo_status.map(todo_status),coordinator_conversation_id:row.coordinator_conversation_id,child_task_id:row.child_task_id,coordinator_owner:row.coordinator_owner}
 }
-fn coordinator_role(r:&litshop_research::study_scheduler::AttemptRoleReceipt)->ResearchRoleReceipt{
+pub(crate) fn coordinator_role(r:&litshop_research::study_scheduler::AttemptRoleReceipt)->ResearchRoleReceipt{
     ResearchRoleReceipt{project_id:r.project_id.clone(),project_generation:r.project_generation,binding_id:r.binding_id.clone(),
         binding_revision:r.binding_revision,role:role(r.role),name:r.name.clone()}
 }
@@ -272,6 +282,64 @@ fn coordinator_text(t:&litshop_research::study_scheduler::CoordinatorText)->Coor
     CoordinatorRecordedText{value:t.value.clone(),sequence:t.sequence,committed_ms:t.committed_ms,
         source_project_generation:t.source.actor.project_generation,source_profile_id:t.source.actor.agent.profile_id.clone(),
         source_profile_revision:t.source.actor.agent.profile_revision,source_role:t.source.actor.agent.role.as_ref().map(coordinator_role)}
+}
+fn handoff_endpoint(value:litshop_research::study_scheduler::HandoffEndpoint)->ResearchHandoffEndpoint{
+    use litshop_research::study_scheduler::HandoffEndpoint as E;
+    use ResearchHandoffEndpointKind as K;
+    match value{
+        E::Task{task_id,revision,attempt_id}=>ResearchHandoffEndpoint{kind:K::Task as i32,participant_id:task_id,revision,attempt_id,session_epoch:None},
+        E::Coordinator{conversation_id,revision,session_epoch}=>ResearchHandoffEndpoint{kind:K::Coordinator as i32,participant_id:conversation_id,revision,attempt_id:None,session_epoch:Some(session_epoch)},
+    }
+}
+pub(crate) fn handoff_detail(value:litshop_research::study_scheduler::HandoffSubmission)->ResearchHandoffDetail{
+    use litshop_research::{study_scheduler::{EvidenceLocator as L,VerificationCategory as C,VerificationFindingOutcome as O},study_project::ReferenceStatus as S};
+    use ResearchHandoffReferenceStatus as W;
+    ResearchHandoffDetail{
+        references:value.references.into_iter().map(|r|ResearchHandoffReference{reference_id:r.reference_id,reference_generation:r.reference_generation,
+            unit_id:r.unit_id,unit_revision:r.unit_revision,status:match r.status{S::Attached=>W::Attached,S::Missing=>W::Missing,S::Detached=>W::Detached} as i32,doi:r.doi,
+            locator:r.locator.map(|v|match v{L::PdfPage{page}=>research_handoff_reference::Locator::PdfPage(page),L::Section{title}=>research_handoff_reference::Locator::SectionTitle(title)})}).collect(),
+        artifacts:value.artifacts.into_iter().map(|a|ResearchHandoffArtifact{relative_path:a.relative_path,sha256:a.sha256}).collect(),
+        remaining_todo_ids:value.remaining_todo_ids,
+        verification:value.verification.map(|v|ResearchHandoffVerification{
+            category:match v.category{C::LiteratureAuthenticity=>ResearchHandoffVerificationCategory::LiteratureAuthenticity,
+                C::CitationSupport=>ResearchHandoffVerificationCategory::CitationSupport,C::ExperimentReproduction=>ResearchHandoffVerificationCategory::ExperimentReproduction,
+                C::CodeReproduction=>ResearchHandoffVerificationCategory::CodeReproduction} as i32,
+            outcome:match v.outcome{O::Supported=>ResearchHandoffVerificationOutcome::Supported,O::NotSupported=>ResearchHandoffVerificationOutcome::NotSupported,O::Inconclusive=>ResearchHandoffVerificationOutcome::Inconclusive} as i32,
+            summary:v.summary,reference_ids:v.reference_ids,artifact_paths:v.artifact_paths}),
+    }
+}
+fn handoff_row(value:domain::ResearchHandoffRow)->ResearchHandoffRow{
+    use litshop_research::study_scheduler::{HandoffDirection as D,HandoffKind as K,HandoffState as S};
+    use ResearchHandoffState as W;
+    let r=value.summary;
+    let (state,recipient,turn)=match r.state{
+        S::Queued=>(W::Queued,None,None),S::Offered{..}=>(W::Offered,None,None),
+        S::RetryPending=>(W::RetryPending,None,None),S::Exhausted=>(W::Exhausted,None,None),
+        S::Acknowledged{..}=>(W::HostAcknowledged,None,None),S::Uncertain{..}=>(W::Uncertain,None,None),
+        S::ApiClaimed{claim}=>(W::ApiClaimed,Some(claim.recipient),None),
+        S::ApiAdmitted{claim,turn}=>(W::ApiAdmitted,Some(claim.recipient),Some(turn)),
+        S::ApiUncertain{claim}=>(W::ApiUncertain,Some(claim.recipient),None),
+    };
+    let kind=match r.kind{
+        K::Evidence=>ResearchHandoffKind::Evidence,K::ExperimentPlan=>ResearchHandoffKind::ExperimentPlan,K::Result=>ResearchHandoffKind::Result,
+        K::Verification=>ResearchHandoffKind::Verification,K::ReviewRequest=>ResearchHandoffKind::ReviewRequest,
+        K::ReviewFeedback=>ResearchHandoffKind::ReviewFeedback,K::PhaseReport=>ResearchHandoffKind::PhaseReport,
+    };
+    ResearchHandoffRow{event_id:r.event_id,project_generation:r.project_generation,sequence:r.sequence,revision:r.revision,
+        source:Some(handoff_endpoint(r.source)),target:Some(handoff_endpoint(r.target)),
+        direction:match value.direction{D::Incoming=>ResearchHandoffDirection::Incoming,D::Outgoing=>ResearchHandoffDirection::Outgoing} as i32,
+        kind:kind as i32,summary:r.summary,state:state as i32,created_ms:r.created_ms,updated_ms:r.updated_ms,attempts:u32::from(r.attempts),
+        reference_count:r.reference_count,artifact_count:r.artifact_count,todo_count:r.todo_count,
+        receive_attempt_id:recipient.as_ref().map(|a|a.attempt_id.clone()),receive_session_epoch:recipient.map(|a|a.session_epoch),admitted_turn:turn,
+        detail:value.payload.map(handoff_detail),owner_replacement:r.owner_replacement.map(|v|ResearchHandoffOwnerReplacement{owner_reviewed:v.owner_reviewed,archived_source_status:task_status(v.archived_source_status)}),route:r.route.map(|r|{
+            use litshop_research::{prompt_framework::SignalKind as K,study_scheduler::SignalProtocol as P};
+            ResearchHandoffRoute{output_port:r.route.output_port,input_slot:r.route.input_slot,graph_revision:r.route.graph_revision,
+                schema_kind:match r.route.schema.kind{K::ExperimentPlan=>ResearchSignalKind::ExperimentPlan,K::Result=>ResearchSignalKind::Result,
+                    K::Verification=>ResearchSignalKind::Verification,K::Note=>ResearchSignalKind::Note,K::VerificationFailed=>ResearchSignalKind::VerificationFailed,
+                    K::VerificationSupported=>ResearchSignalKind::VerificationSupported,K::VerificationInconclusive=>ResearchSignalKind::VerificationInconclusive} as i32,
+                schema_version:u32::from(r.route.schema.version),source_turn:r.origin.turn,source_session_epoch:r.origin.session_epoch,
+                origin_protocol:match r.origin.protocol{P::Native=>ResearchSignalProtocol::Native,P::Xml=>ResearchSignalProtocol::Xml} as i32}
+        })}
 }
 struct Entry{
     scope:domain::ProgressScope,
@@ -465,6 +533,51 @@ impl ProgressViews{
             completion:page.completion.map(task_completion).transpose()?};
         if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Task history page exceeds budget"))}
         entry.task_history_next=page.next.map(|next|(req.task_id,req.attempt_id,req.expected_claim_revision,next));
+        entry.touched=Instant::now();Ok(reply)
+    }
+    pub(crate) fn read_handoff_history(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadHandoffHistory)->WireResult<HandoffHistoryPage>{
+        self.authorize(&req.progress_session)?;
+        let studies=studies.ok_or_else(unavailable)?;
+        let scope=scope_from_wire(req.scope)?;
+        if !uuid(&req.participant_id)||!(1..=32).contains(&req.limit)||req.event_id.as_ref().is_some_and(|id|!uuid(id)||req.after_sequence!=0||req.limit!=1){return Err(invalid())}
+        if scope.schedule_revision.is_none_or(|head|req.after_sequence>head){return Err(invalid())}
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;
+        if entry.scope!=scope{return Err(stale())}
+        let current=||roots_current(library,studies,self.archive.as_ref());
+        // All persisted payloads went through the active owner matcher when
+        // enqueued/claimed; this read-only process also applies the baseline
+        // credential/path result guard. No vault opening or new disclosure.
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let page=entry.view.handoff_history(&scope,&req.participant_id,req.after_sequence,req.limit as usize,req.event_id.as_deref(),&guard,&current).map_err(|_|stale())?;
+        let reply=HandoffHistoryPage{scope:Some(scope_to_wire(page.scope)),participant_id:page.participant,
+            rows:page.rows.into_iter().map(handoff_row).collect(),next_after_sequence:page.next_after_sequence};
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Handoff history page exceeds budget"))}
+        entry.touched=Instant::now();Ok(reply)
+    }
+    pub(crate) fn read_board_signals(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadBoardSignals)->WireResult<BoardSignalsPage>{
+        self.authorize(&req.progress_session)?;let studies=studies.ok_or_else(unavailable)?;let scope=scope_from_wire(req.scope)?;
+        if !(1..=32).contains(&req.limit)||scope.schedule_revision.is_none_or(|head|req.after_sequence>head){return Err(invalid())}
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;if entry.scope!=scope{return Err(stale())}
+        let current=||roots_current(library,studies,self.archive.as_ref());let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let page=entry.view.board_signals(&scope,req.after_sequence,req.limit as usize,&guard,&current).map_err(|_|stale())?;
+        let reply=BoardSignalsPage{scope:Some(scope_to_wire(page.scope)),after_sequence:page.after_sequence,high_water_sequence:page.high_water_sequence,rows:page.rows.into_iter().map(handoff_row).collect(),next_after_sequence:page.next_after_sequence};
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Board signal page exceeds budget"))}
+        entry.touched=Instant::now();Ok(reply)
+    }
+    pub(crate) fn read_research_evidence(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadResearchEvidence)->WireResult<ResearchEvidencePage>{
+        self.authorize(&req.progress_session)?;let studies=studies.ok_or_else(unavailable)?;let scope=scope_from_wire(req.scope)?;
+        let selection=ResearchEvidenceSelection::try_from(req.selection).map_err(|_|invalid())?;
+        if selection==ResearchEvidenceSelection::Unspecified||!(1..=16).contains(&req.limit){return Err(invalid())}
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;if entry.scope!=scope{return Err(stale())}
+        let current=||roots_current(library,studies,self.archive.as_ref());let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let page=entry.view.research_evidence(&scope,selection==ResearchEvidenceSelection::Claims,req.offset as usize,req.limit as usize,&guard,&current).map_err(|_|stale())?;
+        let rows=match page.rows{
+            domain::ResearchEvidenceRows::References(rows)=>research_evidence_page::Rows::References(ResearchEvidenceReferenceRows{rows:rows.into_iter().map(crate::evidence_wire::reference).collect()}),
+            domain::ResearchEvidenceRows::Claims(rows)=>research_evidence_page::Rows::Claims(ResearchEvidenceClaimRows{rows:rows.into_iter().map(crate::evidence_wire::claim).collect()}),
+        };
+        let wire_scope=scope_to_wire(page.scope);
+        let reply=ResearchEvidencePage{scope:Some(wire_scope.clone()),offset:req.offset,total:count(page.total)?,rows:Some(rows),next_offset:page.next_offset.map(count).transpose()?};
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES||!crate::evidence_wire::valid_page(&reply,&wire_scope,selection,req.offset,req.limit){return Err(RpcError::new(-32012,"Research evidence representation unavailable"))}
         entry.touched=Instant::now();Ok(reply)
     }
     pub(crate) fn release(&mut self,req:ReleaseResearchProgress)->WireResult<Empty>{

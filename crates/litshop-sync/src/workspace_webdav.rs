@@ -24,10 +24,12 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 const DOMAIN: &str = "litshop-workspaces-v1";
-const MAX_FILES: usize = 4096;
-const MAX_ENTRIES: usize = 16384;
+pub const MAX_WORKSPACE_SNAPSHOT_FILES: usize = 50_000;
+pub const MAX_WORKSPACE_SNAPSHOT_ENTRIES: usize = 100_000;
+const MAX_FILES:usize=MAX_WORKSPACE_SNAPSHOT_FILES;
+const MAX_ENTRIES:usize=MAX_WORKSPACE_SNAPSHOT_ENTRIES;
 const MAX_CHUNKS: usize = 65536;
-const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HEAD_BYTES: usize = 4096;
 /// This initial owner snapshot uses the existing confined workspace read limit.
 pub const MAX_WORKSPACE_SNAPSHOT_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -89,6 +91,149 @@ pub struct WorkspaceSnapshotFile {
     pub sha256: String,
     pub chunks: Vec<WorkspaceChunk>,
 }
+/// Links are metadata only. An external target is NEVER serialized or read.
+/// A target is a workspace-root-relative ordinary inventory entry, not the
+/// raw symlink text. Unavailable/unsafe links remain explicit repair records.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum DependencyLinkIssue{OutsideOrUnavailable,HardLinked,UnsafeEntry,TargetNotIncluded}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceDependencyLink{
+    pub relative_path:String,
+    pub target_path:Option<String>,
+    pub issue:Option<DependencyLinkIssue>,
+}
+impl WorkspaceDependencyLink{
+    pub fn unresolved(relative_path:String,issue:DependencyLinkIssue)->Self{
+        Self{relative_path,target_path:None,issue:Some(issue)}
+    }
+    pub fn internal(relative_path:String,target_path:String)->Self{
+        Self{relative_path,target_path:Some(target_path),issue:None}
+    }
+}
+/// Normalize a symlink's bounded relative spelling without following it.
+/// A lexical escape, absolute/drive/ADS target or sensitive locator has no
+/// portable target. The host must independently prove any returned target.
+pub fn internal_dependency_target(link:&str,target:&str)->Option<String>{
+    if target.is_empty()||target.len()>1024||target.starts_with('/')||target.ends_with('/')||target.ends_with("/.")||target.contains(['\\',':','\0'])
+        ||target.chars().any(char::is_control){return None;}
+    let mut parts:Vec<_>=link.rsplit_once('/').map(|(p,_)|p.split('/').collect()).unwrap_or_default();
+    let mut descended=false;
+    for component in target.split('/'){
+        match component{
+            ""|"."=>{},
+            ".."=>{
+                // Normal/.. could traverse a symlink before climbing. Only
+                // a leading parent run is safely equivalent to this spelling.
+                if descended{return None}
+                parts.pop()?;
+            },
+            other=>{descended=true;parts.push(other)}
+        }
+    }
+    let result=parts.join("/");
+    if result==link||link.strip_prefix(&result).is_some_and(|tail|tail.starts_with('/'))
+        ||validate_workspace_snapshot_path(&result).is_err(){return None}
+    Some(result)
+}
+fn link_parent(path:&str)->Option<&str>{path.rsplit_once('/').map(|(p,_)|p)}
+/// Finalize exact selected closure; targets that weren't selected remain
+/// unresolved (never fetch extra files or follow external dependency stores).
+pub fn finalize_dependency_links(mut links:Vec<WorkspaceDependencyLink>,dirs:&[String],files:&[String])->Result<Vec<WorkspaceDependencyLink>>{
+    let paths:BTreeSet<_>=dirs.iter().chain(files).map(String::as_str).collect();
+    links.sort_by(|a,b|a.relative_path.cmp(&b.relative_path));
+    for link in &mut links{
+        if link.target_path.as_ref().is_some_and(|target|!paths.contains(target.as_str())){
+            link.target_path=None;link.issue=Some(DependencyLinkIssue::TargetNotIncluded);
+        }
+    }
+    validate_dependency_links(&links,dirs,files)?;
+    Ok(links)
+}
+pub fn validate_dependency_links(links:&[WorkspaceDependencyLink],dirs:&[String],files:&[String])->Result<()>{
+    ensure!(links.len().saturating_add(dirs.len()).saturating_add(files.len())<=MAX_ENTRIES,"workspace link inventory too large");
+    let paths:BTreeSet<_>=dirs.iter().chain(files).map(String::as_str).collect();
+    let directory_set:BTreeSet<_>=dirs.iter().map(String::as_str).collect();
+    let mut used:BTreeSet<_>=paths.iter().map(|p|folded(p)).collect();
+    let mut previous="";
+    for link in links{
+        let path=&link.relative_path;
+        validate_workspace_snapshot_path(path)?;
+        ensure!(is_workspace_dependency_path(path)&&previous<path.as_str()
+            &&used.insert(folded(path))&&link_parent(path).is_none_or(|p|directory_set.contains(p)),
+            "invalid or duplicate dependency link path");
+        previous=path;
+        match (&link.target_path,&link.issue){
+            (Some(target),None)=>{
+                validate_workspace_snapshot_path(target)?;
+                ensure!(paths.contains(target.as_str())&&target!=path
+                    &&!path.strip_prefix(target.as_str()).is_some_and(|v|v.starts_with('/')),
+                    "dependency link target is not an ordinary selected workspace entry");
+            }
+            (None,Some(_))=>{},
+            _=>anyhow::bail!("invalid dependency link resolution"),
+        }
+    }
+    Ok(())
+}
+fn relative_link_target(source:&str,target:&str)->PathBuf{
+    let parent:Vec<_>=link_parent(source).map(|p|p.split('/').collect()).unwrap_or_default();
+    let target:Vec<_>=target.split('/').collect();
+    let common=parent.iter().zip(&target).take_while(|(a,b)|a==b).count();
+    let mut path=PathBuf::new();
+    for _ in common..parent.len(){path.push("..")}
+    for part in &target[common..]{path.push(part)}
+    path
+}
+fn ordinary_parent_chain(root:&Path,relative:&str)->Result<()>{
+    let mut dir=root.to_path_buf();
+    let parts:Vec<_>=relative.split('/').collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)){
+        dir.push(part);
+        let meta=fs::symlink_metadata(&dir)?;
+        ensure!(meta.is_dir()&&!is_link(&meta),"dependency link parent is not an ordinary directory");
+    }
+    Ok(())
+}
+/// Materialize only vetted internal links AFTER the ordinary tree has been
+/// staged. No link is traversed during copying, and a failed or external
+/// target is reported as unresolved instead of copying target bytes.
+pub fn restore_dependency_links(root:&Path,links:&[WorkspaceDependencyLink],dirs:&[String],files:&[String])->Result<Vec<String>>{
+    let meta=fs::symlink_metadata(root)?;
+    ensure!(meta.is_dir()&&!is_link(&meta),"invalid dependency restoration root");
+    validate_dependency_links(links,dirs,files)?;
+    let directory_set:BTreeSet<_>=dirs.iter().map(String::as_str).collect();
+    let mut unresolved=Vec::new();
+    for link in links{
+        ordinary_parent_chain(root,&link.relative_path)?;
+        let dest=root.join(&link.relative_path);
+        match fs::symlink_metadata(&dest){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            _=>anyhow::bail!("dependency link destination already exists or is unavailable"),
+        }
+        let Some(target)=&link.target_path else{unresolved.push(link.relative_path.clone());continue};
+        ordinary_parent_chain(root,target)?;
+        let m=fs::symlink_metadata(root.join(target))?;
+        let directory=directory_set.contains(target.as_str());
+        ensure!(!is_link(&m)&&if directory{m.is_dir()}else{m.is_file()},"dependency link target changed");
+        let spelling=relative_link_target(&link.relative_path,target);
+        #[cfg(unix)]
+        let result=std::os::unix::fs::symlink(&spelling,&dest);
+        #[cfg(not(unix))]
+        let result:std::io::Result<()>={
+            let _=spelling;
+            // Windows reparse creation/privilege/readback requires native
+            // acceptance; preserve the verified target as a repair record.
+            Err(std::io::Error::other("portable link restoration unavailable"))
+        };
+        if result.is_err(){
+            ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"failed dependency link left unexpected entry");
+            unresolved.push(link.relative_path.clone());
+        }
+    }
+    Ok(unresolved)
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSnapshotManifest {
@@ -99,6 +244,8 @@ pub struct WorkspaceSnapshotManifest {
     pub chunk_size: usize,
     pub directories: Vec<String>,
     pub files: Vec<WorkspaceSnapshotFile>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub dependency_links:Vec<WorkspaceDependencyLink>,
 }
 fn valid_sha(value: &str) -> Result<()> {
     ensure!(
@@ -122,14 +269,42 @@ fn validate_chunk_size(chunk: usize) -> Result<()> {
 /// output are excluded. Explicit review is still required: no name filter
 /// can find credentials embedded in arbitrary source or data.
 pub fn validate_workspace_snapshot_path(path: &str) -> Result<()> {
+    ensure!(!is_root_temporary_path(path),"ephemeral workspace root is excluded");
+    validate_workspace_snapshot_path_for_read(path)
+}
+/// The designated temporary directory is the FIRST workspace-relative
+/// component only. A user's nested project source directory foo/tmp stays.
+pub fn is_root_temporary_path(path: &str) -> bool {
+    litshop_path_policy::is_root_tmp(path)
+}
+/// A formal dependency directory, at any workspace-relative location. Its
+/// complete ordinary contents are project data, not cache/scratch by name.
+pub fn is_workspace_dependency_path(path:&str)->bool{
+    path.len()<=1024 && path.split('/').any(|part|matches!(folded(part).as_str(),".venv"|"node_modules"))
+}
+/// Compatibility verifier for already published manifests/archives. Older V1
+/// data may contain workspace/tmp; verify its original digest but never
+/// materialize these entries. All new writes use the strict validator above.
+pub fn validate_workspace_snapshot_path_for_read(path: &str) -> Result<()> {
+    litshop_path_policy::reject_sensitive_locator(path)?;
     directory::valid_relative(path)?;
     ensure!(
         path.len() <= 1024 && path.split('/').count() <= 32,
         "workspace path limit exceeded"
     );
     let segments: Vec<_> = path.split('/').collect();
+    let mut in_dependency=false;
     for (index, part) in segments.iter().enumerate() {
         let folded = folded(part);
+        ensure!(!folded.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+            &&!folded.ends_with([' ','.'])&&folded!=".litshop-workspace",
+            "ambiguous or reserved normalized workspace path");
+        directory::valid_relative(&folded)?;
+        in_dependency |= matches!(folded.as_str(),".venv"|"node_modules");
+        // Sensitive locators were independently rejected above. Do not
+        // apply generic hidden/cache/build/credential-stem name heuristics
+        // to real installed dependency source and binary files.
+        if in_dependency{continue;}
         let known_project_dotfile = index + 1 == segments.len()
             && matches!(
                 folded.as_str(),
@@ -205,13 +380,7 @@ pub fn validate_workspace_snapshot_path(path: &str) -> Result<()> {
                 .any(|suffix| folded.ends_with(suffix)),
             "excluded workspace database/lock/credential path"
         );
-        ensure!(
-            !folded.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
-                && !folded.ends_with([' ', '.']),
-            "ambiguous normalized workspace path"
-        );
-        // A normalized compatibility spelling must also be a portable path.
-        directory::valid_relative(&folded)?;
+
     }
     Ok(())
 }
@@ -238,7 +407,7 @@ fn validate_paths(dirs: &[String], files: &[String]) -> Result<()> {
     let mut folded_names = BTreeSet::new();
     let mut seen_dirs = BTreeSet::new();
     let check = |p: &str, last: &str, names: &mut BTreeSet<String>| -> Result<()> {
-        validate_workspace_snapshot_path(p)?;
+        validate_workspace_snapshot_path_for_read(p)?;
         ensure!(
             last < p && names.insert(folded(p)),
             "duplicate, case-fold collision or unsorted workspace path"
@@ -286,6 +455,8 @@ impl WorkspaceSnapshotManifest {
                 .map(|f| f.relative_path.clone())
                 .collect::<Vec<_>>(),
         )?;
+        validate_dependency_links(&self.dependency_links,&self.directories,
+            &self.files.iter().map(|f|f.relative_path.clone()).collect::<Vec<_>>())?;
         let mut total = 0u64;
         let mut chunk_count = 0usize;
         for file in &self.files {
@@ -354,16 +525,22 @@ pub struct PreparedWorkspaceSnapshot {
 impl PreparedWorkspaceSnapshot {
     pub fn prepare(
         workspace_id: Uuid,
-        mut paths: Vec<String>,
+        paths: Vec<String>,
         explicit_dirs: Vec<String>,
         chunk_size: usize,
-        mut read_selected: impl FnMut(&str) -> Result<Vec<u8>>,
+        read_selected: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<Self> {
+        Self::prepare_with_dependency_links(workspace_id,paths,explicit_dirs,Vec::new(),chunk_size,read_selected)
+    }
+    pub fn prepare_with_dependency_links(
+        workspace_id:Uuid,mut paths:Vec<String>,explicit_dirs:Vec<String>,links:Vec<WorkspaceDependencyLink>,
+        chunk_size:usize,mut read_selected:impl FnMut(&str)->Result<Vec<u8>>,
+    )->Result<Self>{
         ensure!(!workspace_id.is_nil(), "invalid workspace UUID");
         validate_chunk_size(chunk_size)?;
         ensure!(
-            paths.len() <= MAX_FILES && explicit_dirs.len() <= MAX_ENTRIES,
-            "workspace selection too large"
+            paths.len() <= MAX_FILES && paths.len().saturating_add(explicit_dirs.len()).saturating_add(links.len()) <= MAX_ENTRIES,
+            "workspace selection too large; use a separately reviewed subset rather than truncated data"
         );
         paths.sort();
         let mut dirs = BTreeSet::new();
@@ -384,8 +561,13 @@ impl PreparedWorkspaceSnapshot {
                 "workspace inventory too large"
             );
         }
+        for link in &links{
+            validate_workspace_snapshot_path(&link.relative_path)?;
+            parent_directories(&link.relative_path,&mut dirs);
+        }
         let directories: Vec<_> = dirs.into_iter().collect();
         validate_paths(&directories, &paths)?;
+        let dependency_links=finalize_dependency_links(links,&directories,&paths)?;
         let spool = tempfile::Builder::new()
             .prefix("litshop-workspace-capture-")
             .tempdir()?;
@@ -433,6 +615,7 @@ impl PreparedWorkspaceSnapshot {
             chunk_size,
             directories,
             files,
+            dependency_links,
         };
         manifest.encode()?;
         Ok(Self { manifest, spool })
@@ -699,6 +882,7 @@ fn same_inventory(a: &WorkspaceSnapshotManifest, b: &WorkspaceSnapshotManifest) 
         && a.revision_id == b.revision_id
         && a.chunk_size == b.chunk_size
         && a.directories == b.directories
+        && a.dependency_links == b.dependency_links
         && a.files.len() == b.files.len()
         && a.files.iter().zip(&b.files).all(|(x, y)| {
             x.relative_path == y.relative_path && x.bytes == y.bytes && x.sha256 == y.sha256
@@ -723,6 +907,9 @@ fn publish(
         "explicit approval of exact workspace snapshot/network publication required"
     );
     prepared.manifest.validate()?;
+    ensure!(!prepared.manifest.directories.iter().any(|p|is_root_temporary_path(p))
+        &&!prepared.manifest.files.iter().any(|f|is_root_temporary_path(&f.relative_path)),
+        "ephemeral workspace root cannot be published");
     let workspace = prepared.manifest.workspace_id;
     let rev = prepared.manifest.revision_id;
     if let Some(expected) = expected {
@@ -858,6 +1045,7 @@ pub struct StagedWorkspaceRestore {
     manifest: WorkspaceSnapshotManifest,
     snapshot: WorkspaceSnapshotRef,
     directory: TempDir,
+    unresolved_links:Vec<String>,
 }
 impl StagedWorkspaceRestore {
     pub fn manifest(&self) -> &WorkspaceSnapshotManifest {
@@ -866,25 +1054,45 @@ impl StagedWorkspaceRestore {
     pub fn snapshot(&self) -> &WorkspaceSnapshotRef {
         &self.snapshot
     }
+    pub fn unresolved_links(&self)->&[String]{&self.unresolved_links}
     pub fn retain(self, approved: bool) -> Result<PathBuf> {
         ensure!(
             approved,
             "explicit staged restore retention approval required"
         );
-        verify_staged_tree(self.directory.path(), &self.manifest)?;
+        verify_staged_tree(self.directory.path(), &self.manifest,&self.unresolved_links)?;
+        if !self.manifest.dependency_links.is_empty(){
+            // Local receipt in the new private workspace only. This reserved
+            // hidden name cannot originate from a remote workspace manifest.
+            let mut report=OpenOptions::new().create_new(true).write(true)
+                .open(self.directory.path().join(".litshop-dependency-links.json"))?;
+            serde_json::to_writer(&mut report,&serde_json::json!({
+                "links":self.manifest.dependency_links,"unresolved":self.unresolved_links
+            }))?;
+            report.sync_all()?;
+        }
         Ok(self.directory.keep())
     }
 }
 // Re-hash the newly created private stage immediately before releasing it.
 // The stage directory itself is never exposed before retention approval.
 // Directory aliases already fail create_dir/create_new during reception.
-fn verify_staged_tree(root: &Path, m: &WorkspaceSnapshotManifest) -> Result<()> {
-    let dirs: BTreeSet<_> = m.directories.iter().map(String::as_str).collect();
+fn verify_staged_tree(root: &Path, m: &WorkspaceSnapshotManifest, unresolved:&[String]) -> Result<()> {
+    let dirs: BTreeSet<_> = m.directories.iter().filter(|p|!is_root_temporary_path(p)).map(String::as_str).collect();
     let files: BTreeMap<_, _> = m
         .files
         .iter()
+        .filter(|f|!is_root_temporary_path(&f.relative_path))
         .map(|f| (f.relative_path.as_str(), f))
         .collect();
+    let unresolved:BTreeSet<_>=unresolved.iter().map(String::as_str).collect();
+    let links:BTreeMap<_,_>=m.dependency_links.iter().filter_map(|link|
+        link.target_path.as_ref().filter(|_|!unresolved.contains(link.relative_path.as_str()))
+            .map(|target|(link.relative_path.as_str(),target.as_str()))).collect();
+    ensure!(m.dependency_links.iter().all(|link|link.target_path.is_some()||unresolved.contains(link.relative_path.as_str())),
+        "unresolved dependency link report incomplete");
+    let mut seen_links=BTreeSet::new();
+    let mut fresh_tmp=false;
     let mut seen_dirs = BTreeSet::new();
     let mut seen_files = BTreeSet::new();
     let mut pending = vec![(String::new(), root.to_path_buf())];
@@ -906,7 +1114,20 @@ fn verify_staged_tree(root: &Path, m: &WorkspaceSnapshotManifest) -> Result<()> 
                 format!("{rel}/{name}")
             };
             let meta = fs::symlink_metadata(item.path())?;
-            ensure!(!is_link(&meta), "staged workspace link/reparse point");
+            if is_link(&meta){
+                let target=links.get(rel.as_str()).context("unexpected staged dependency link")?;
+                ensure!(seen_links.insert(rel.clone())&&fs::read_link(item.path())?==relative_link_target(&rel,target),
+                    "staged dependency link changed");
+                continue;
+            }
+            if is_root_temporary_path(&rel) {
+                ensure!(!fresh_tmp&&rel=="tmp"&&meta.is_dir()
+                    &&fs::read_dir(item.path())?.next().is_none(),"invalid fresh workspace temporary directory");
+                #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;
+                    ensure!(meta.permissions().mode()&0o777==0o700,"workspace temporary directory not private");}
+                fresh_tmp=true;
+                continue;
+            }
             if meta.is_dir() {
                 ensure!(
                     dirs.contains(rel.as_str()) && seen_dirs.insert(rel.clone()),
@@ -941,7 +1162,7 @@ fn verify_staged_tree(root: &Path, m: &WorkspaceSnapshotManifest) -> Result<()> 
         }
     }
     ensure!(
-        seen_dirs.len() == dirs.len() && seen_files.len() == files.len(),
+        fresh_tmp && seen_dirs.len() == dirs.len() && seen_files.len() == files.len()&&seen_links.len()==links.len(),
         "staged workspace inventory incomplete"
     );
     Ok(())
@@ -987,6 +1208,8 @@ fn restore(
         .tempdir()?;
     for dir in &m.directories {
         check(WorkspaceTransferPhase::DownloadFiles)?;
+        // Legacy tmp entries are digest-verified but never materialized.
+        if is_root_temporary_path(dir){continue;}
         // Do not accept already-existing names (including OS aliases).
         fs::create_dir(directory.path().join(dir))?;
     }
@@ -1003,6 +1226,7 @@ fn restore(
         remote,
         &m,
         |path| {
+            if is_root_temporary_path(path){return Ok(Box::new(std::io::sink()));}
             Ok(Box::new(SyncFile(
                 OpenOptions::new()
                     .create_new(true)
@@ -1014,12 +1238,19 @@ fn restore(
         check,
     )?;
     check(WorkspaceTransferPhase::VerifyStage)?;
-    verify_staged_tree(directory.path(), &m)?;
+    let mut fresh=fs::DirBuilder::new();
+    #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;fresh.mode(0o700);}
+    fresh.create(directory.path().join("tmp"))?;
+    let portable_dirs=m.directories.iter().filter(|p|!is_root_temporary_path(p)).cloned().collect::<Vec<_>>();
+    let portable_files=m.files.iter().filter(|f|!is_root_temporary_path(&f.relative_path)).map(|f|f.relative_path.clone()).collect::<Vec<_>>();
+    let unresolved_links=restore_dependency_links(directory.path(),&m.dependency_links,&portable_dirs,&portable_files)?;
+    verify_staged_tree(directory.path(), &m,&unresolved_links)?;
     check(WorkspaceTransferPhase::VerifyStage)?;
     Ok(StagedWorkspaceRestore {
         manifest: m,
         snapshot: pin.clone(),
         directory,
+        unresolved_links,
     })
 }
 impl DavClient {

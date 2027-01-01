@@ -22,7 +22,7 @@ const MAX_SCAN_BYTES:u64=512*1024*1024;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum TurnOutcome {Completed,Cancelled,Failed,Interrupted}
+pub enum TurnOutcome {Completed,Cancelled,Failed,Interrupted,CancelledBeforeDispatch}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum TokenBasis {
@@ -154,7 +154,14 @@ fn quota_receipt(q:&AccountQuota)->QuotaReceipt{
 }
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct EnvironmentReceipt {pub frame_sha256:String,pub acknowledged:bool}
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnTelemetryRecord{
+    /// Digest of the exact host JSON in the untrusted ACP content block; raw filenames
+    /// and task labels are not duplicated into a second archive.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub environment:Option<EnvironmentReceipt>,
     pub id:String,
     pub local_session_id:String,
     /// Opaque local lifetime, independent of conversation label and remote ID.
@@ -293,7 +300,7 @@ impl TurnAccumulator{
         let statistics=self.statistics();let ended_at_unix_ms=unix_ms();
         let native_tool_timing=Some(self.native_timing.finish(self.started_at_unix_ms,ended_at_unix_ms,statistics.elapsed_ms));
         let after=self.after.as_ref();
-        let mut record=TurnTelemetryRecord{id:self.id,local_session_id:self.local_session_id,session_epoch:self.session_epoch,profile_id:self.profile_id,
+        let mut record=TurnTelemetryRecord{environment:None,id:self.id,local_session_id:self.local_session_id,session_epoch:self.session_epoch,profile_id:self.profile_id,
             profile_revision:self.profile_revision,executable_sha256:self.executable_sha256,turn:self.turn,
             started_at_unix_ms:self.started_at_unix_ms,ended_at_unix_ms,outcome,
             config_before:self.config_before,config_after:config_snapshot(status.negotiated.as_deref(),status.config_revision),
@@ -306,6 +313,10 @@ impl TurnAccumulator{
     }
 }
 impl TurnTelemetryRecord{
+    pub(crate) fn set_environment_receipt(&mut self,r:Option<EnvironmentReceipt>){
+        self.environment=r;self.fit_optional_native_timing(MAX_RECORD_BYTES);
+    }
+
     /// The existing immutable envelope budget is authoritative. Additional
     /// optional timing metadata may never be the reason a previously fitting
     /// aggregate receipt becomes unpublishable. First retain explicit missing
@@ -381,6 +392,7 @@ fn read_record(path:&Path)->Result<TurnTelemetryRecord>{
 fn validate(r:&TurnTelemetryRecord)->Result<()>{
     ensure!(valid_uuid(&r.id)&&safe_identity(&r.local_session_id)&&r.session_epoch.as_deref().is_none_or(valid_uuid)&&safe_identity(&r.profile_id)&&r.profile_revision>0&&
         valid_sha(&r.executable_sha256)&&r.turn>0&&r.model_calls.len()<=MAX_CALL_RECORDS&&r.statistics.observed_model_calls>=r.model_calls.len(),"Invalid turn telemetry identity or budget");
+    ensure!(r.environment.as_ref().is_none_or(|e| valid_sha(&e.frame_sha256)), "invalid environment digest");
     for conf in [&r.config_before,&r.config_after]{
         ensure!(conf.model.as_deref().is_none_or(safe_identifier)&&conf.options.len()<=32&&conf.options.iter().all(|o|safe_identifier(&o.id)&&safe_identifier(&o.category)&&safe_value(&o.value)),"Invalid retained configuration identifier");
     }
@@ -484,6 +496,17 @@ impl TurnTelemetryStore{
         let receipt=read_record(&self.root.join(format!("{id}.json")))?;
         ensure!(receipt.id==id&&receipt.session_epoch.as_deref()==Some(epoch)&&receipt.turn==turn,"Telemetry receipt identity mismatch");
         Ok(receipt)
+    }
+    /// Import an inert, sanitized historical receipt only. No profile/account
+    /// binding exists, and exact collision mismatches never overwrite.
+    pub fn restore_archived_record(&self,r:&TurnTelemetryRecord,apply:bool)->Result<()>{
+        validate(r)?;
+        ensure!(r.profile_id=="archived"&&r.profile_revision==1&&r.executable_sha256=="0".repeat(64)
+            &&r.quota_before.is_none()&&r.quota_after.is_none()&&!r.quota_after_observed
+            &&r.config_before.options.is_empty()&&r.config_after.options.is_empty(),"Nonportable telemetry");
+        let p=self.root.join(format!("{}.json",r.id));
+        if p.try_exists()?{ensure!(read_record(&p)?==*r,"Existing telemetry conflicts");return Ok(())}
+        if apply{self.append(r)?;}Ok(())
     }
     /// Bounded newest-first local history. Invalid records fail rather than
     /// silently deleting or hiding corrupt evidence. No private paths returned.
@@ -618,7 +641,7 @@ mod tests{
     }
     fn record_fixture()->TurnTelemetryRecord{
         let a=accumulator();let statistics=a.statistics_at(1000);
-        TurnTelemetryRecord{id:a.id,local_session_id:a.local_session_id,session_epoch:a.session_epoch,profile_id:a.profile_id,profile_revision:a.profile_revision,
+        TurnTelemetryRecord{environment:None,id:a.id,local_session_id:a.local_session_id,session_epoch:a.session_epoch,profile_id:a.profile_id,profile_revision:a.profile_revision,
             executable_sha256:a.executable_sha256,turn:a.turn,started_at_unix_ms:123,ended_at_unix_ms:1123,outcome:TurnOutcome::Completed,
             config_before:a.config_before,config_after:TurnConfigSnapshot::default(),
             context_before:None,context_after:None,cumulative_before:None,cumulative_after:None,cost_before:None,cost_after:None,

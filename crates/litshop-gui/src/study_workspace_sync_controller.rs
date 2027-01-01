@@ -13,7 +13,7 @@ use litshop_research::{
 };
 use litshop_sync::workspace_webdav::{
     validate_workspace_snapshot_path, WorkspacePublication, WorkspaceSnapshotRef,
-    MAX_WORKSPACE_SNAPSHOT_FILE_BYTES,
+    MAX_WORKSPACE_SNAPSHOT_FILE_BYTES,MAX_WORKSPACE_SNAPSHOT_FILES,WorkspaceDependencyLink,
 };
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use uuid::Uuid;
@@ -47,7 +47,7 @@ pub(super) fn accept_publication_head(
     true
 }
 
-pub(super) const SCAN_LIMIT: usize = 4096;
+pub(super) const SCAN_LIMIT: usize = MAX_WORKSPACE_SNAPSHOT_FILES;
 #[derive(Clone)]
 pub(super) struct Binding {
     pub root: PathBuf,
@@ -86,6 +86,7 @@ pub(super) struct Candidate {
     pub path: RelativePath,
     pub kind: EntryKind,
     pub bytes: Option<u64>,
+    pub dependency_link:Option<WorkspaceDependencyLink>,
 }
 #[derive(Debug, Clone, Default)]
 pub(super) struct Scan {
@@ -100,20 +101,28 @@ fn scan_lease(lease: &WorkspaceLease) -> Result<Scan> {
         let mut after = None;
         let mut first = true;
         loop {
-            let page = lease.list_after(dir.as_ref(), after.as_ref(), MAX_LIST_ENTRIES)?;
+            let page = lease.portable_list_after(dir.as_ref(), after.as_ref(), MAX_LIST_ENTRIES)?;
             // The unsafe count applies to the directory, not each page.
             if first {
                 scan.excluded = scan.excluded.saturating_add(page.skipped_unsafe);
                 first = false;
             }
+            scan.excluded=scan.excluded.saturating_add(page.skipped_sensitive);
+            for link in &page.dependency_links{
+                if validate_workspace_snapshot_path(&link.relative_path).is_err(){scan.excluded+=1;continue}
+                if scan.rows.len()>=SCAN_LIMIT{scan.limited=true;break 'scan;}
+                scan.rows.push(Candidate{path:RelativePath::new(&link.relative_path)?,kind:EntryKind::File,
+                    bytes:None,dependency_link:Some(link.clone())});
+            }
             for entry in &page.entries {
-                if validate_workspace_snapshot_path(&entry.path).is_err()
-                    || entry
-                        .size
-                        .is_some_and(|n| n > MAX_WORKSPACE_SNAPSHOT_FILE_BYTES as u64)
-                {
+                if validate_workspace_snapshot_path(&entry.path).is_err(){
                     scan.excluded = scan.excluded.saturating_add(1);
                     continue;
+                }
+                if entry.size.is_some_and(|n|n>MAX_WORKSPACE_SNAPSHOT_FILE_BYTES as u64){
+                    // A normal file exceeds the current bounded sync reader.
+                    // Stop rather than let Select All publish a silent subset.
+                    scan.limited=true;break 'scan;
                 }
                 let path = RelativePath::new(&entry.path)?;
                 if scan.rows.len() == SCAN_LIMIT {
@@ -127,6 +136,7 @@ fn scan_lease(lease: &WorkspaceLease) -> Result<Scan> {
                     path,
                     kind: entry.kind.clone(),
                     bytes: entry.size,
+                    dependency_link:None,
                 });
             }
             if !page.truncated {
@@ -160,14 +170,15 @@ pub(super) fn scan(binding: &Binding) -> Result<Scan> {
 }
 /// The user must select each path (or explicitly select all eligible rows).
 /// The immutable scan prevents adding an unseen hand-typed or excluded path.
-pub(super) fn split_selection(
-    scan: &Scan,
-    selected: &BTreeSet<String>,
-) -> Result<(Vec<RelativePath>, Vec<RelativePath>)> {
+fn split_selection_with_links(scan:&Scan,selected:&BTreeSet<String>)
+    ->Result<(Vec<RelativePath>,Vec<RelativePath>,Vec<WorkspaceDependencyLink>)>{
+    ensure!(!scan.limited,"Workspace inventory exceeds the safe transfer limit; no partial snapshot was prepared");
     let mut files = Vec::new();
     let mut dirs = Vec::new();
+    let mut links=Vec::new();
     for row in &scan.rows {
         if selected.contains(row.path.as_str()) {
+            if let Some(link)=&row.dependency_link{links.push(link.clone());continue}
             match row.kind {
                 EntryKind::File => files.push(row.path.clone()),
                 EntryKind::Directory => dirs.push(row.path.clone()),
@@ -175,10 +186,15 @@ pub(super) fn split_selection(
         }
     }
     ensure!(
-        !selected.is_empty() && files.len() + dirs.len() == selected.len(),
+        !selected.is_empty() && files.len() + dirs.len()+links.len() == selected.len(),
         "Workspace selection is empty or differs from scan"
     );
-    Ok((files, dirs))
+    Ok((files,dirs,links))
+}
+#[cfg(test)]
+fn split_selection(scan:&Scan,selected:&BTreeSet<String>)->Result<(Vec<RelativePath>,Vec<RelativePath>)>{
+    let (files,dirs,links)=split_selection_with_links(scan,selected)?;
+    ensure!(links.is_empty(),"fixture selection contains links");Ok((files,dirs))
 }
 pub(super) fn prepare(
     binding: &Binding,
@@ -188,18 +204,18 @@ pub(super) fn prepare(
     chunk_mib: usize,
     parent: Option<WorkspaceSnapshotRef>,
 ) -> Result<WorkspaceUploadOperation> {
-    let (files, dirs) = split_selection(scan, selected)?;
+    let (files,dirs,links)=split_selection_with_links(scan,selected)?;
     let chunk = chunk_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| anyhow::anyhow!("Invalid workspace chunk size"))?;
-    WorkspaceUploadOperation::prepare(
+    WorkspaceUploadOperation::prepare_with_dependency_links(
         remote,
         binding.open()?,
         binding.id,
         binding.generation,
         files,
         dirs,
-        chunk,
+        links,chunk,
         parent,
         true,
     )
@@ -238,6 +254,8 @@ mod tests {
         );
         assert!(scanned.excluded >= 1);
         assert!(split_selection(&scanned, &BTreeSet::new()).is_err());
+        let mut incomplete=scanned.clone();incomplete.limited=true;
+        assert!(split_selection(&incomplete,&BTreeSet::from(["src/main.rs".into()])).is_err());
         assert!(split_selection(&scanned, &BTreeSet::from([".env".into()])).is_err());
         let (files, dirs) =
             split_selection(&scanned, &BTreeSet::from(["src/main.rs".into()])).unwrap();

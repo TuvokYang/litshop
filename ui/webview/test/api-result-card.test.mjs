@@ -31,23 +31,23 @@ test('closed history DTO accepts exact source counts and rejects malformed or fo
  assert.deepEqual(recordedCardStatistics(undefined),[]);assert.deepEqual(recordedCardStatistics({observedModelCalls:0}),['观测模型调用 0']);
 });
 test('actual archive renderer emits one reply card, keeps incoming neutral child direction separate',()=>dom(()=>{
- const pane=new Node('div'),conversation=new Node('div');ResearchView.prototype.mountRecordedHistory.call({},pane,conversation,history,true);
+ const pane=new Node('div'),conversation=new Node('div');ResearchView.prototype.mountRecordedHistory.call(Object.create(ResearchView.prototype),pane,conversation,history,true);
  assert.equal(conversation.children.length,2);assert.match(conversation.children[0].className,/task-instruction/);assert.equal(conversation.children[1].className,'message api-result api-call-card');
  assert.match(bodyText(conversation.children[1].children[1]),/Report[\s\S]*Verified data/);
 }));
 test('actual complete receipt appears exactly once only with exact archived duplicate witness, commit time distinct',()=>dom(()=>{
  const completion={toolName:'complete',journalSequence:'21',committedMs:1100,outcome:'completed',report:turn.assistantText,checklist:[],dependencies:[],duplicateTurnIndex:0};
  const verified=decodeTaskHistory({...history,completion});assert(verified);
- const pane=new Node('div'),conversation=new Node('div');ResearchView.prototype.mountRecordedHistory.call({},pane,conversation,verified,true);
+ const pane=new Node('div'),conversation=new Node('div');ResearchView.prototype.mountRecordedHistory.call(Object.create(ResearchView.prototype),pane,conversation,verified,true);
  assert.equal(conversation.children.length,2);const card=conversation.children[1];assert.equal(card.dataset.kind,'complete');assert.equal(card.children[0].children[0].children[0].textContent,'完成');assert.match(bodyText(card.children[1]),/Report[\s\S]*Verified data/);
  const timeFields=card.children[0].children[0].children[1].children.map(n=>n.textContent);assert.equal(timeFields.length,3);assert(timeFields[0].startsWith('轮次开始'));assert(timeFields[1].startsWith('轮次结束'));assert(timeFields[2].startsWith('记录时间'));
  for(const forged of [{...completion,report:'not exact'},{...completion,duplicateTurnIndex:1},{...completion,outcome:'unknown'},{...completion,dependencies:[{id:'../bad',resolved:true}]},{...completion,checklist:[{item:'x',done:false}]}])assert.equal(decodeTaskHistory({...history,completion:forged}),undefined);
  assert.equal(decodeTaskHistory({...history,turns:[{...turn,sourceTruncated:true}],completion}),undefined);
  const standalone={...completion};delete standalone.duplicateTurnIndex;const distinct=decodeTaskHistory({...history,completion:{...standalone,report:'Separate report'}});assert(distinct);
- const second=new Node('div');ResearchView.prototype.mountRecordedHistory.call({},new Node('div'),second,distinct,true);assert.equal(second.children.length,3);assert.equal(second.children[1].dataset.kind,'assistant');assert.equal(second.children[2].dataset.kind,'complete');
+ const second=new Node('div');ResearchView.prototype.mountRecordedHistory.call(Object.create(ResearchView.prototype),new Node('div'),second,distinct,true);assert.equal(second.children.length,3);assert.equal(second.children[1].dataset.kind,'assistant');assert.equal(second.children[2].dataset.kind,'complete');
  const times=second.children[2].children[0].children[0].children[1].children;assert.equal(times.length,1);assert(times[0].textContent.startsWith('记录时间'));
  const missing=decodeTaskHistory({...history,availability:'missing',totalTurns:0,turns:[],completion:standalone});assert(missing);
- const third=new Node('div');ResearchView.prototype.mountRecordedHistory.call({},new Node('div'),third,missing,true);assert.equal(third.children[0].textContent,'记录缺失');assert.equal(third.children[1].dataset.kind,'complete');
+ const third=new Node('div');ResearchView.prototype.mountRecordedHistory.call(Object.create(ResearchView.prototype),new Node('div'),third,missing,true);assert.equal(third.children[0].textContent,'记录缺失');assert.equal(third.children[1].dataset.kind,'complete');
 }));
 
 test('only an actual observed completion invocation shows call start and end, not turn timestamps',()=>dom(()=>{
@@ -63,7 +63,7 @@ test('actual synthetic writer report sample renders one complete card with table
  assert.equal(createHash('sha256').update(source).digest('hex'),'d89138569eb38596fa8d08b215c3c497a07ab869ae800a68fef0ccbfe1b91118');
  const completion={toolName:'complete',journalSequence:'21',committedMs:1100,outcome:'completed',report:source,checklist:[],dependencies:[],duplicateTurnIndex:0,actualTiming:{startedMs:1003,endedMs:1013,elapsedMs:10}};
  const verified=decodeTaskHistory({...history,turns:[{...turn,assistantText:source}],completion});assert(verified);
- const conversation=new Node('div');ResearchView.prototype.mountRecordedHistory.call({},new Node('div'),conversation,verified,true);
+ const conversation=new Node('div');ResearchView.prototype.mountRecordedHistory.call(Object.create(ResearchView.prototype),new Node('div'),conversation,verified,true);
  assert.equal(conversation.children.length,2);const card=conversation.children[1];assert.equal(card.dataset.kind,'complete');const nodes=walk(card.children[1]);
  for(const tag of ['table','math','svg','img','section','h3'])assert(nodes.some(n=>n.tagName===tag),tag);
  assert(!walk(card.children[0]).some(n=>n.tagName==='svg'||n.tagName==='img'));assert(!nodes.some(n=>n.className==='rich-fallback'));

@@ -1,0 +1,1 @@
+Follow the owner-defined role and task. Inspect existing workspace-relative paths first. Prefer small, independently testable deliverables and reproducible evidence where appropriate; use `tmp/` only for disposable scratch. Do not force other roles' layouts or claim capabilities or outcomes that are unavailable or unverified.

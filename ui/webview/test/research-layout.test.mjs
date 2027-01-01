@@ -21,10 +21,11 @@ test('observed cumulative header never replaces missing usage with zeros or late
  const x=observedUsageLabels(observed);assert.deepEqual(x.values,['输入 2.35k','输出 0.00','缓存 12.50%']);assert.match(x.coverage,/3 \/ 归档开始 5/);assert(!x.values.join('').includes('*'));
  assert.deepEqual(observedUsageLabels({...observed,inputTotal:undefined,read:2210,write:undefined,cacheHitPercent:undefined}).values,['读取 2.21k']);
 });
-test('verified short committed title wins display only; authored text/legacy remains intact',async()=>{
- const {taskDisplayTitle}=await import('../dist/contracts.js');assert.equal(taskDisplayTitle('Extract evidence',{title:'提取证据',legacyText:false}),'提取证据');
- assert.equal(taskDisplayTitle('Extract evidence',{title:'旧记录标题',legacyText:true}),'Extract evidence');
- assert.equal(taskDisplayTitle('Extract evidence',{title:'研'.repeat(17),legacyText:false}),'Extract evidence');
+test('only replay-proven permanent title wins; authored title and legacy/fresh overview are independent',async()=>{
+ const {taskDisplayTitle,validPermanentTaskTitle}=await import('../dist/contracts.js');
+ assert.equal(taskDisplayTitle('Extract evidence','提取证据'),'提取证据');
+ assert.equal(taskDisplayTitle('Extract evidence','𐀀'.repeat(16)),'𐀀'.repeat(16));
+ for(const bad of [{title:'旧记录标题',legacyText:true},{title:'Fresh but not a permanent receipt',legacyText:false},'研'.repeat(17),' 证据','证据 ','证\u0085据','证\u0000据','\ud800','']){assert(!validPermanentTaskTitle(bad));assert.equal(taskDisplayTitle('Extract evidence',bad),'Extract evidence')}
  assert.equal(taskDisplayTitle('Extract evidence',undefined),'Extract evidence');
 });
 

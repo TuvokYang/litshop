@@ -7,11 +7,16 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
-use std::{collections::BTreeSet,sync::{Arc,Mutex}};
+use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex}};
 use crate::effective_work::{self,WorkRecorder,WorkScope,ReviewedWorkItem,WorkKind};
 
+struct DelegatedReadResultFence{
+    names:BTreeSet<String>,
+    literature:Option<crate::delegated_read_scope::RetainedLiteratureReadFence>,
+}
 pub struct ResearchSessionLease {
     literature: Option<NativeResearchLease>,
+    delegated_read_fence:Option<DelegatedReadResultFence>,
     project: Option<StudyToolLease>,
     // Filing identity is not a grant to read project data or narrow a separately reviewed library grant.
     filing: Option<StudyToolLease>,
@@ -21,6 +26,7 @@ pub struct ResearchSessionLease {
     browser: Option<BrowserToolLease>,
     todo: Option<StudyTodoLease>,
     references: Option<StudyReferenceLease>,
+    acquisition:Option<crate::study_acquisition::AcquisitionLease>,
     lifecycle: Option<crate::lifecycle_tools::LifecycleLease>,
     ptc: Option<crate::study_ptc::PtcSnapshot>,
     definitions: Vec<Value>,
@@ -153,12 +159,12 @@ impl ResearchSessionLease {
             "research catalog exceeds transport budget"
         );
         let result = Self {
-            literature,
+            literature,delegated_read_fence:None,
             project,
             filing:None,
             workspace,
             public_search,
-            outbound_mcp,browser,todo,references,lifecycle:None,ptc:None,
+            outbound_mcp,browser,todo,references,acquisition:None,lifecycle:None,ptc:None,
             definitions,
             names,work_item:Mutex::new(None),work_recorder:Mutex::new(None),
         };
@@ -167,6 +173,60 @@ impl ResearchSessionLease {
         Ok(result)
     }
 
+    /// Mark only the exact independently scoped read providers of a
+    /// native owner group. The immutable tool names allow the transport to
+    /// fence their result release without treating lifecycle/write receipts
+    /// as ordinary read denials.
+    pub(crate) fn with_delegated_read_fence(mut self,fence:Option<crate::delegated_read_scope::RetainedLiteratureReadFence>)->Result<Self>{
+        ensure!(self.delegated_read_fence.is_none()&&self.project.is_some()&&self.filing.is_none()&&self.workspace.is_none()
+            &&self.public_search.is_none()&&self.outbound_mcp.is_none()&&self.browser.is_none()&&self.todo.is_none()
+            &&self.references.is_none()&&self.acquisition.is_none()&&self.ptc.is_none()&&self.lifecycle.is_none()
+            &&!self.names.is_empty()&&self.names.iter().all(|n|litshop_plugins::agent_profiles::permission_class(n)==Some(litshop_plugins::agent_profiles::PermissionClass::ScopedRead)),
+            "Delegated scope is not independently reviewed project read-only");
+        match (&self.literature,&fence){
+            (None,None)=>{},
+            (Some(lit),Some(fence))=>{
+                ensure!(!lit.authority.write&&lit.authority.scope.ids().is_some_and(|ids|fence.matches(&lit.authority.host.root,ids)),
+                    "Delegated literature fence differs from exact selected read lease");
+                fence.verify()?;
+            },
+            _=>bail!("Incomplete delegated literature release fence"),
+        }
+        self.delegated_read_fence=Some(DelegatedReadResultFence{names:self.names.iter().cloned().collect(),literature:fence});
+        Ok(self)
+    }
+    pub(crate) fn delegated_read_tool_names(&self)->Option<&BTreeSet<String>>{
+        self.delegated_read_fence.as_ref().map(|f|&f.names)
+    }
+    pub(crate) fn delegated_read_result_current(&self,name:&str)->bool{
+        let Some(f)=self.delegated_read_fence.as_ref().filter(|f|f.names.contains(name))else{return true};
+        if !self.authorized(){return false}
+        if self.literature.as_ref().is_some_and(|l|l.tool_names().iter().any(|n|n==name)){
+            return f.literature.as_ref().is_some_and(|s|s.verify().is_ok())&&self.authorized();
+        }
+        true
+    }
+    /// All currently advertised acquisition tools are an additional exact
+    /// project+provider lease, not a capability acquired from a staged ID.
+    pub fn with_acquisition(mut self,lease:crate::study_acquisition::AcquisitionLease)->Result<Self>{
+        let project=self.project.as_ref().context("Missing-reference acquisition requires a reviewed project")?;
+        ensure!(self.acquisition.is_none()&&self.public_search.as_ref().is_none_or(|p|p.provider()==lease.provider())&&self.lifecycle.is_none()&&self.ptc.is_none()
+            &&lease.bound_project_root()==project.bound_project_root()&&lease.bound_library()==project.bound_library()
+            &&lease.bound_snapshot()==project.bound_snapshot()&&lease.authorized(),"Mismatched acquisition project or provider scope");
+        self.names.extend_from_slice(lease.tool_names());self.definitions.extend_from_slice(lease.tool_definitions());
+        ensure!(self.names.len()<=64&&self.names.iter().collect::<BTreeSet<_>>().len()==self.names.len()
+            &&serde_json::to_vec(&self.definitions)?.len()<=128*1024,"Acquisition catalogue exceeds reviewed bounds");
+        self.acquisition=Some(lease);self.tool_registrations()?;ensure!(self.authorized(),"Acquisition lease changed");Ok(self)
+    }
+    /// A scope-only project plus a separately reviewed acquisition provider
+    /// is enough. Do not force a broader arbitrary public-query or literature
+    /// grant simply because the exact missing-reference tool was requested.
+    pub fn acquisition_only(project:StudyToolLease,lease:crate::study_acquisition::AcquisitionLease)->Result<Self>{
+        ensure!(project.tool_names().is_empty()&&project.tool_definitions().is_empty(),"Acquisition-only project must be scope-only");
+        Self{ptc:None,literature:None,delegated_read_fence:None,project:Some(project),filing:None,workspace:None,public_search:None,
+            outbound_mcp:None,browser:None,todo:None,references:None,acquisition:None,names:vec![],definitions:vec![],lifecycle:None,
+            work_item:Mutex::new(None),work_recorder:Mutex::new(None)}.with_acquisition(lease)
+    }
     /// Add a separately approved attempt-local lifecycle grant; no expansion
     /// of the existing tool authority or project scope is possible.
     pub fn with_lifecycle(self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
@@ -190,7 +250,7 @@ impl ResearchSessionLease {
         self.attach_lifecycle(lease)
     }
     pub fn filed_lifecycle_only(filing:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
-        Self{ptc:None,literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:vec![],definitions:vec![],lifecycle:None,work_item:Mutex::new(None),work_recorder:Mutex::new(None)}
+        Self{ptc:None,literature:None,delegated_read_fence:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,acquisition:None,names:vec![],definitions:vec![],lifecycle:None,work_item:Mutex::new(None),work_recorder:Mutex::new(None)}
             .with_filed_lifecycle(filing,lease)
     }
     fn attach_lifecycle(mut self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
@@ -204,7 +264,7 @@ impl ResearchSessionLease {
     }
     pub fn lifecycle_only(lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(lease.binding().project.is_none()&&lease.is_live(),"project-bound lifecycle requires reviewed project scope");
-        let result=Self{ptc:None,literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
+        let result=Self{ptc:None,literature:None,delegated_read_fence:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,acquisition:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
         result.tool_registrations()?;Ok(result)
     }
     pub fn project_lifecycle_only(project:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
@@ -212,7 +272,7 @@ impl ResearchSessionLease {
         let mut names=project.tool_names().to_vec();names.extend_from_slice(lease.tool_names());
         let mut definitions=project.tool_definitions().to_vec();definitions.extend_from_slice(lease.tool_definitions());
         ensure!(names.len()<=64&&names.iter().collect::<BTreeSet<_>>().len()==names.len()&&serde_json::to_vec(&definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
-        let result=Self{ptc:None,literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
+        let result=Self{ptc:None,literature:None,delegated_read_fence:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,acquisition:None,names,definitions,lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)};
         result.tool_registrations()?;Ok(result)
     }
     /// An item is attributed only by an explicit scheduler-owned review,
@@ -257,6 +317,16 @@ impl ResearchSessionLease {
     pub fn tool_definitions(&self) -> &[Value] {
         &self.definitions
     }
+    pub(crate) fn pinned_recipe_revisions(&self)->BTreeMap<String,String>{
+        self.ptc.as_ref().map(|pins|pins.preload_revisions()).unwrap_or_default()
+    }
+    /// Require a still-authorized recipe AND already-held workspace scope;
+    /// never acquire a new file capability or reopen a historical grant.
+    pub(crate) fn pinned_recipe_preload_current(&self,name:&str,digest:&str)->bool{
+        if !self.authorized(){return false}
+        self.ptc.as_ref().zip(self.workspace.as_ref())
+            .is_some_and(|(pins,workspace)|pins.preload_source_current(name,digest,workspace))&&self.authorized()
+    }
     pub fn tool_names(&self) -> &[String] {
         &self.names
     }
@@ -273,7 +343,7 @@ impl ResearchSessionLease {
             definitions.extend(l.tool_definitions());
         }}}
         inspect!(literature,Literature);inspect!(project,Project);inspect!(workspace,Workspace);inspect!(public_search,PublicSearch);
-        inspect!(outbound_mcp,OutboundMcp);inspect!(browser,Browser);inspect!(todo,Scheduler);inspect!(references,References);inspect!(lifecycle,Lifecycle);
+        inspect!(outbound_mcp,OutboundMcp);inspect!(browser,Browser);inspect!(todo,Scheduler);inspect!(references,References);inspect!(acquisition,Acquisition);inspect!(lifecycle,Lifecycle);
         if let Some(pins)=&self.ptc{for d in pins.definitions(){let name=d["name"].as_str().context("invalid PTC definition")?;
             ensure!(litshop_plugins::ptc_wire::is_name(name)&&c.get(name).is_none(),"PTC catalog collision");
             out.push(crate::tool_registry::RegisteredTool{surface:ToolSurface::CombinedResearch,owner:ToolOwner::WorkspacePtc,name:name.into(),profile_permission:None});
@@ -299,6 +369,38 @@ impl ResearchSessionLease {
         ensure!(self.names.len()<=64 && serde_json::to_vec(&self.definitions)?.len()<=128*1024,"PTC catalog exceeds session limits");
         self.ptc=Some(pins);self.tool_registrations()?;Ok(self)
     }
+    pub(crate) fn bind_environment_writer(&self,task:uuid::Uuid)->Result<()>{
+        if let Some(w)=&self.workspace{w.bind_environment_writer(task)?;}Ok(())
+    }
+    pub(crate) fn missing_literature_context(&self,receipt:Option<&crate::reference_reconciliation::ReferenceSyncReceipt>)->Result<crate::missing_literature_context::MissingLiteratureContext>{
+        ensure!(self.names.iter().any(|n|n=="list_study_references"||n=="get_study_reference")
+            &&self.authorized(),"missing literature observation unavailable");
+        let project=self.project.as_ref().context("missing reviewed research")?;
+        let data=crate::missing_literature_context::collect_receipt(project.bound_snapshot(),project.bound_library(),&self.names,receipt)?;
+        ensure!(self.authorized(),"research scope changed during literature observation");
+        Ok(data)
+    }
+    /// Background-only refresh: the derived receipt writes a private device
+    /// cache, never a library, study, permissions or transcript. Caller must
+    /// be bounded/cancellable; do not run under the ACP session mutex.
+    pub(crate) fn refresh_missing_literature_observation(&self,guard:&dyn Fn()->bool)->Result<crate::reference_reconciliation::ReferenceSyncReceipt>{
+        ensure!(guard()&&self.names.iter().any(|n|n=="list_study_references"||n=="get_study_reference")
+            &&self.authorized(),"missing literature observation unavailable");
+        let project=self.project.as_ref().context("missing reviewed research")?;
+        let receipt=crate::reference_reconciliation::observe_reference_sync(project.bound_project_root(),project.bound_library(),&||guard()&&self.is_live())?;
+        ensure!(guard()&&self.authorized()&&receipt.project_id==project.project_id()&&receipt.project_generation==project.generation(),
+            "research scope changed during reference reconciliation");
+        Ok(receipt)
+    }
+    /// Host-only reviewed workspace root. A caller separately checks its
+    /// automatic-read setting and never serializes the path into an Agent
+    /// prompt. Workspace metadata does not inherit a library or filing grant.
+    pub(crate) fn environment_workspace_root(&self)->Result<Option<&std::path::Path>>{
+        let Some(w)=self.workspace.as_ref()else{return Ok(None)};
+        if !w.rights().read||!self.names.iter().any(|n|n=="read_workspace_file"){return Ok(None)}
+        ensure!(self.authorized()&&w.is_live(),"workspace environment authority unavailable");
+        Ok(Some(w.workspace_root()))
+    }
     pub fn has_project(&self) -> bool {
         self.project.is_some()
     }
@@ -306,6 +408,20 @@ impl ResearchSessionLease {
         self.project
             .as_ref()
             .map(|p| (p.project_id(), p.generation()))
+    }
+
+    /// Owner-only frozen composer lineage. A scope-only filing lease does
+    /// not confer project data permission; it identifies the actual ordinary
+    /// session's reviewed filing destination. Compare both witnesses if they
+    /// exist, and reject an expired/revoked or mismatched selected context.
+    /// This is cheap presentation state, not live disk/dispatch authorization;
+    /// existing `authorized` polling invalidates the exact physical lease.
+    pub fn composer_scope_matches(&self,root:&std::path::Path,project:&str,generation:u64,conversation:&str)->bool{
+        let matches=|p:&StudyToolLease|p.bound_project_root()==root&&p.project_id()==project&&p.generation()==generation&&p.is_locally_live();
+        self.is_live()&&(self.project.is_some()||self.filing.is_some())
+            &&self.project.as_ref().is_none_or(matches)&&self.filing.as_ref().is_none_or(matches)
+            &&self.lifecycle.as_ref().is_none_or(|l|{let b=l.binding();b.project.as_deref()==Some(project)&&b.task.is_none()&&b.conversation==conversation})
+            &&self.is_live()
     }
 
     /// Local owner review descriptors. Never include the host project or
@@ -334,6 +450,17 @@ impl ResearchSessionLease {
         Some((project,task,generation))
     }
 
+    /// Reuse the exact reviewed session scope for low-disk advice. Without
+    /// an admitted read lease the observer obtains no candidate details.
+    pub(crate) fn cleanup_advice(&self,paths:&[String],guard:&dyn Fn()->bool)
+        ->Result<Vec<crate::workspace_cleanup::CleanupCandidate>>{
+        ensure!(self.authorized()&&guard(),"cleanup observation unavailable");
+        let Some(workspace)=&self.workspace else{return Ok(Vec::new())};
+        let result=workspace.cleanup_advice(paths,&||guard()&&self.authorized())?;
+        ensure!(self.authorized()&&guard(),"cleanup observation authority changed");
+        Ok(result)
+    }
+
     /// Owner-only: no new registered tool or raw filesystem path. A stale
     /// receipt cannot select another revision or widen the reviewed scope.
     pub fn read_workspace_artifact(&self,receipt:litshop_plugins::acp::WorkspaceArtifactReceipt)
@@ -349,6 +476,13 @@ impl ResearchSessionLease {
         self.workspace=Some(workspace.with_read_reviewer(reviewer)?);
         Ok(self)
     }
+    /// Host observation through the session's already granted root. No
+    /// caller-supplied path or process/environment authority is introduced.
+    pub fn workspace_disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
+        if !self.is_live(){return None}
+        let value=self.workspace.as_ref()?.disk_sample()?;
+        self.is_live().then_some(value)
+    }
     pub fn workspace_scope_details(&self) -> Option<Value> {
         self.workspace
             .as_ref()
@@ -358,7 +492,7 @@ impl ResearchSessionLease {
     pub fn has_todo(&self)->bool{self.todo.is_some()}
     pub fn has_outbound_mcp(&self)->bool{self.outbound_mcp.is_some()}
     pub fn has_browser(&self)->bool{self.browser.is_some()}
-    pub fn has_public_search(&self) -> bool { self.public_search.is_some() }
+    pub fn has_public_search(&self) -> bool { self.public_search.is_some()||self.acquisition.is_some() }
     pub fn has_workspace(&self) -> bool {
         self.workspace.is_some()
     }
@@ -376,6 +510,7 @@ impl ResearchSessionLease {
             && self.browser.as_ref().is_none_or(BrowserToolLease::is_live)
             && self.todo.as_ref().is_none_or(StudyTodoLease::is_live)
             && self.references.as_ref().is_none_or(StudyReferenceLease::is_live)
+            && self.acquisition.as_ref().is_none_or(crate::study_acquisition::AcquisitionLease::is_live)
             && self.lifecycle.as_ref().is_none_or(crate::lifecycle_tools::LifecycleLease::is_live)
     }
     /// Exact current grant guard used both before and after each dispatch;
@@ -388,6 +523,7 @@ impl ResearchSessionLease {
             && self.outbound_mcp.as_ref().is_none_or(OutboundMcpLease::authorized)
             && self.todo.as_ref().is_none_or(StudyTodoLease::authorized)
             && self.references.as_ref().is_none_or(StudyReferenceLease::authorized)
+            && self.acquisition.as_ref().is_none_or(crate::study_acquisition::AcquisitionLease::authorized)
             && self.is_live()
     }
 
@@ -400,6 +536,7 @@ impl ResearchSessionLease {
         if let Some(browser)=&self.browser{browser.revoke();}
         if let Some(todo)=&self.todo{todo.revoke();}
         if let Some(references)=&self.references{references.revoke();}
+        if let Some(acquisition)=&self.acquisition{acquisition.revoke();}
         let workspace = self
             .workspace
             .as_ref()
@@ -434,13 +571,13 @@ impl ResearchSessionLease {
     ) -> Result<Value> {
         // Scope-only borrowed callers cannot transfer a guard into an owned
         // evidence write review. Use the explicit owned-turn entry point.
-        if name==litshop_plugins::evidence_note_write_wire::TOOL{return Err(litshop_plugins::acp::native_research_denied());}
+        if name==litshop_plugins::evidence_note_write_wire::TOOL||litshop_plugins::acquisition_wire::is_tool(name){return Err(litshop_plugins::acp::native_research_denied());}
         self.call_tool_inner(name,args,grant_current,None)
     }
 
     /// Host-only: the ACP adapter provides attempt identity and a previously
     /// reviewed candidate pool; these are never accepted from Agent input.
-    pub fn delegate_scheduled(&self,args:&Value,task:&str,run:&str,candidates:&[crate::study_project::RoleCandidate],
+    pub fn delegate_scheduled(&self,args:&Value,task:&str,run:&str,candidates:&crate::study_project::RoleCandidatePool,
         registry:&std::path::Path,guard:&dyn Fn()->bool)->Result<Value>{
         let _dispatch=self.lifecycle.as_ref().map(|l|l.try_dispatch()).transpose()?;
         ensure!(guard() && self.lifecycle.as_ref().is_none_or(|l|l.may_dispatch()) && self.authorized(),"Delegation unavailable");
@@ -475,6 +612,7 @@ impl ResearchSessionLease {
             .as_ref()
             .filter(|l| l.tool_names().iter().any(|n| n == name))
         {
+            if !self.delegated_read_result_current(name){return Err(litshop_plugins::acp::native_research_denied());}
             if let Some(guard)=owned_guard{
                 let project_guard=if name==litshop_plugins::evidence_note_write_wire::TOOL{
                     self.project.as_ref().map(StudyToolLease::evidence_commit_guard)
@@ -495,6 +633,13 @@ impl ResearchSessionLease {
             workspace.call_with_guards(name, args, grant_current, &|| self.authorized())?
         } else if let Some(search) = self.public_search.as_ref().filter(|s|s.tool_names().iter().any(|n|n==name)) {
             search.call(name,args,&|| grant_current() && self.authorized())?
+        } else if let Some(acquisition)=self.acquisition.as_ref().filter(|l|l.tool_names().iter().any(|n|n==name)){
+            let guard=owned_guard.context("Acquisition requires an owned turn guard")?;
+            let result=acquisition.call(name,args,guard)?;
+            if litshop_plugins::reference_wire::terminal_receipt(name,args,&result).is_some(){
+                let _=self.revoke();return Ok(result);
+            }
+            result
         } else if let Some(mcp)=self.outbound_mcp.as_ref().filter(|m|m.tool_names().iter().any(|n|n==name)){
             mcp.call(name,args,&||grant_current()&&self.project.as_ref().is_none_or(StudyToolLease::try_is_live),&||self.authorized())?
         } else if let Some(references)=self.references.as_ref().filter(|r|r.tool_names().iter().any(|n|n==name)){
@@ -515,10 +660,18 @@ impl ResearchSessionLease {
         } else {
             bail!("tool is not authorized")
         };
-        ensure!(
-            grant_current() && self.authorized(),
-            "research authority changed before result release"
-        );
+        if matches!(name,"search_research_results"|"read_research_result")&&(!grant_current()||!self.authorized()){
+            return Err(litshop_plugins::acp::native_research_denied());
+        }
+        let current=grant_current()&&self.authorized();
+        if self.delegated_read_tool_names().is_some_and(|names|names.contains(name)){
+            // The final host turn/scope check may itself observe a change.
+            // Revalidate the exact selected versions after it, not merely
+            // immediately after the provider's own witness verification.
+            if !current||!self.delegated_read_result_current(name){return Err(litshop_plugins::acp::native_research_denied());}
+        }else{
+            ensure!(current,"research authority changed before result release");
+        }
         if !litshop_plugins::lifecycle_wire::is_tool(name){if let Some(lifecycle)=&self.lifecycle{lifecycle.note_activity();}}
         Ok(result)
         })
@@ -553,6 +706,11 @@ mod filed_lifecycle_tests {
         let grant=host.issue(host.prepare(false,"Reviewed library")?,true)?;
         let lease=ResearchSessionLease::new(Some(grant),None)?.with_filed_lifecycle(scope(&p)?,lifecycle(&p,false)?)?;
         assert!(!lease.has_project());
+        let snapshot=p.snapshot()?;
+        assert!(lease.project_binding().is_none());
+        assert!(lease.composer_scope_matches(p.root(),&snapshot.id,snapshot.generation,"chat"));
+        assert!(!lease.composer_scope_matches(p.root(),&snapshot.id,snapshot.generation,"other-chat"));
+        assert!(!lease.composer_scope_matches(library.root(),&snapshot.id,snapshot.generation,"chat"));
         assert!(lease.tool_names().contains(&"search_library".to_owned()));
         assert!(!lease.tool_names().contains(&"get_study_project".to_owned()));
         let registrations=lease.tool_registrations()?;
@@ -565,6 +723,7 @@ mod filed_lifecycle_tests {
         assert!(lease.authorized());
         lease.revoke()?;
         assert!(!lease.authorized());
+        assert!(!lease.composer_scope_matches(p.root(),&snapshot.id,snapshot.generation,"chat"));
         // Metadata is unchanged after revocation. It must never become a
         // new source of authority or reactivate the verified tool handler.
         assert_eq!(lease.tool_registrations()?,registrations);
@@ -576,9 +735,15 @@ mod filed_lifecycle_tests {
         let lease=ResearchSessionLease::filed_lifecycle_only(scope(&p)?,lifecycle(&p,false)?)?;
         assert_eq!(lease.tool_names(),&["complete"]);
         assert!(!lease.has_project()&&lease.authorized());
+        let old=p.snapshot()?;
+        assert!(lease.composer_scope_matches(p.root(),&old.id,old.generation,"chat"));
         let stale=scope(&p)?;
         p.update_metadata(p.snapshot()?.generation,"Renamed","")?;
+        let current=p.snapshot()?;
+        assert!(!lease.composer_scope_matches(p.root(),&current.id,current.generation,"chat"));
         assert!(!lease.authorized());
+        // Existing exact grant verification marks the physical filing stale.
+        assert!(!lease.composer_scope_matches(p.root(),&old.id,old.generation,"chat"));
         assert!(ResearchSessionLease::filed_lifecycle_only(stale,lifecycle(&p,false)?).is_err());
         Ok(())
     }

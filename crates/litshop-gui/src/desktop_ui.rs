@@ -31,6 +31,36 @@ pub enum ServiceTab {
     Capture,
     Agent,
 }
+impl ServiceTab {
+    /// Sync and backup remain separate operational pages so recovery's
+    /// exact owner-gate checks are unchanged. They share one settings group.
+    pub(super) fn sync_backup(self) -> bool {
+        matches!(self, Self::Sync | Self::Recovery)
+    }
+    pub(super) fn same_settings_section(self, other: Self) -> bool {
+        self == other || (self.sync_backup() && other.sync_backup())
+    }
+}
+pub(super) const SETTINGS_PAGES: &[(ServiceTab,&str)] = &[
+    (ServiceTab::General,"settings-general"),
+    (ServiceTab::Sync,"text.sync-and-backup"),
+    (ServiceTab::Plugins,"text.plugins"),
+    (ServiceTab::Citations,"text.citations"),
+    (ServiceTab::Agent,"text.ai-assistant"),
+];
+
+fn native_menu_sections(can_reopen:bool)->[(&'static str,Vec<(&'static str,u8)>);5]{
+    let text=crate::i18n::text;
+    let mut file=vec![(text("text.new-literature-item"),0u8),(text("text.import-literature-package"),1),(text("text.import-from-zotero"),3),(text("text.export-literature-package"),2),("",255),(text("open-library"),20),("",255),(text("reader.text.open"),28)];
+    if can_reopen{file.push((text("reopen-library"),27));}
+    [
+        (text("text.file"),file),
+        (text("text.edit"),vec![(text("text.find"),5),(text("text.advanced-search"),6),(text("text.batch-edit"),7),(text("duplicate.finder"),25)]),
+        (text("text.view"),vec![(text("text.library"),9),("",255),(text("text.toggle-inspector"),10),(text("text.more-default-columns"),11),(text("text.toggle-reader-navigation"),12)]),
+        (text("text.tools"),vec![(text("text.library-configuration"),4),(text("text.sync-and-backup"),13),(text("text.plugins"),15),(text("text.citations"),17),(text("acquisition.open"),18),("",255),(text("workspace.research"),22),(text("agent.config"),19),("",255),(text("text.settings"),8)]),
+        (text("text.help"),vec![(text("text.about-litshop"),21)]),
+    ]
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
     Title,
@@ -59,6 +89,13 @@ impl CellData {
             note_count: m.note_count,
             kind: m.item_type.clone().unwrap_or_default(),
         }
+    }
+    fn from_application(m:litshop_rpc::DesktopCellRow)->Result<(String,u64,Self)>{
+        let identity=m.identity.context("Application desktop cell has no exact identity")?;
+        Ok((identity.id,identity.revision,Self{
+            creator:m.creator,year:m.year,publication:m.publication,attachment_count:m.attachments as usize,
+            note_count:m.notes as usize,kind:m.item_type,
+        }))
     }
     fn from(m: &UnitManifest) -> Self {
         Self {
@@ -181,7 +218,6 @@ mod literature_tree_tests {
 
 pub struct DesktopState {
     pub details: bool,
-    pub menu_open: bool,
     pub(super) operation: Option<OperationKind>,
     pub(super) operation_serial: u64,
     pub(super) pending_operation: Option<OperationKind>,
@@ -194,7 +230,8 @@ pub struct DesktopState {
     pub reader_sidebar: bool,
     pub inspector_visible: bool,
     pub(super) panel_widths: crate::library_split::Widths,
-    pub(super) split_pointer_x: f32,
+    pub(super) reader_library_width: f32,
+    pub(super) split_drag: Option<crate::library_split_ui::SplitDrag>,
     pub inspector: Inspector,
     pub quick_note: bool,
     pub(crate) evidence_receipt_open: Option<crate::evidence_receipt_model::ReceiptKey>,
@@ -209,6 +246,8 @@ pub struct DesktopState {
     tree_entries: BTreeMap<TreeKey, TreeEntry>,
     tree_request: u64,
     pending: bool,
+    read_bridge:Option<Arc<litshop_rpc::native_read::NativeDesktopReadBridge>>,
+    read_failure_notified:bool,
     sort: SortColumn,
     desc: bool,
 }
@@ -216,7 +255,6 @@ impl Default for DesktopState {
     fn default() -> Self {
         Self {
             details: false,
-            menu_open: false,
             operation: None,
             operation_serial: 0,
             pending_operation: None,
@@ -226,10 +264,11 @@ impl Default for DesktopState {
             filter_open: false,
             extra_columns: false,
             show_diagnostics: false,
-            reader_sidebar: false,
+            reader_sidebar: true,
             inspector_visible: true,
             panel_widths: crate::library_split::Widths {left:ds::LEFT_WIDTH, right:ds::INSPECTOR_WIDTH},
-            split_pointer_x: 0.,
+            reader_library_width: 280.,
+            split_drag: None,
             inspector: Inspector::Info,
             quick_note: false,
             evidence_receipt_open: None,
@@ -244,6 +283,7 @@ impl Default for DesktopState {
             tree_entries: BTreeMap::new(),
             tree_request: 0,
             pending: false,
+            read_bridge:None,read_failure_notified:false,
             sort: SortColumn::Title,
             desc: false,
         }
@@ -356,7 +396,7 @@ pub fn filtered_note_page<'a>(notes: &'a [litshop_core::Note], query: &str, limi
     let mut page = Vec::new();
     for index in 0..notes.len() {
         let note = &notes[if reverse { notes.len() - 1 - index } else { index }];
-        if mode.accepts(note) && (query.is_empty() || note.text.to_lowercase().contains(&query)) {
+        if note.reader_assistant.is_none() && mode.accepts(note) && (query.is_empty() || note.text.to_lowercase().contains(&query)) {
             count += 1;
             if page.len() < limit { page.push(note); }
         }
@@ -382,7 +422,7 @@ mod note_filter_tests {
         litshop_core::Note {
             id: id.to_string(), text: text.to_owned(), relative_path: String::new(),
             sha256: String::new(), size: text.len() as u64, document: None,
-            resources: Vec::new(), evidence: None,
+            resources: Vec::new(), evidence: None, reader_assistant:None,
         }
     }
 
@@ -508,6 +548,24 @@ fn small_badge(icon: &'static str, text: impl Into<SharedString>) -> Div {
 }
 
 impl Workbench {
+    /// Every existing inspector control routes the same visible right slot.
+    /// PDF keeps its own viewer flag; publication/library keep the desktop
+    /// preference. Only an actual hide invalidates the history view and
+    /// pending auto-refresh witness. Reopening never resets the saved width.
+    pub(super) fn toggle_inspector_visibility(&mut self){
+        if self.comparison_open(){
+            // The retained ordinary reader and its assistant history are
+            // hidden, not replaced by the comparison's global inspector.
+            self.desktop.inspector_visible=!self.desktop.inspector_visible;return;
+        }
+        if self.pdf_reader_in_center(){
+            let Some(r)=self.reader.as_mut()else{return;};
+            r.right_open=!r.right_open;r.fit_pending=r.auto_fit;
+            self.reader_assistant.sidebar_visibility_changed(r.right_open);return;
+        }
+        self.desktop.inspector_visible=!self.desktop.inspector_visible;
+        self.reader_assistant.sidebar_visibility_changed(self.desktop.inspector_visible);
+    }
     fn desktop_expected(&self) -> Vec<(String, u64)> {
         if let Some(hits) = &self.search_hits {
             let mut seen = BTreeSet::new();
@@ -536,23 +594,35 @@ impl Workbench {
             return;
         }
         let root = self.root.clone();
+        if self.desktop.read_bridge.as_ref().is_none_or(|port|port.root()!=root.as_path()){
+            self.desktop.read_failure_notified=false;
+            self.desktop.read_bridge=match litshop_rpc::native_read::NativeDesktopReadBridge::installed(root.clone()){
+                Ok(bridge)=>Some(Arc::new(bridge)),
+                Err(e)=>{
+                    // No process or direct fallback on a launch error. Missing
+                    // sibling/older protocol are handled explicitly by the
+                    // background port; failure cannot silently widen scope.
+                    for (id,rev) in expected{self.desktop.cells.insert(id,(rev,None));}
+                    if !self.desktop.read_failure_notified{self.report(Err(e),"");self.desktop.read_failure_notified=true;}
+                    cx.notify();return;
+                }
+            };
+        }
+        let bridge=self.desktop.read_bridge.as_ref().expect("read bridge installed").clone();
         let epoch = self.desktop.epoch;
         let input = expected.clone();
+        let reviewed_root=root;
         self.desktop.pending = true;
+        // Process startup, framed RPC, exact manifest projection and any
+        // explicit legacy read path all run outside the GPUI render lane.
         let task = cx.background_executor().spawn(async move {
-            let reader = litshop_core::LibraryReader::open(root)?;
-            let batch = reader.load_many_exact(&input, None, None)?;
-            Ok::<_, anyhow::Error>(
-                batch
-                    .into_iter()
-                    .map(|m| (m.id.clone(), m.revision, CellData::from(&m)))
-                    .collect::<Vec<_>>(),
-            )
+            let batch=bridge.read_cells(input)?;
+            batch.rows.into_iter().map(CellData::from_application).collect::<Result<Vec<_>>>()
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.desktop.epoch != epoch {
+                if this.desktop.epoch != epoch || this.root!=reviewed_root {
                     return;
                 }
                 this.desktop.pending = false;
@@ -562,9 +632,15 @@ impl Workbench {
                             this.desktop.cells.insert(id, (rev, Some(data)));
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         for (id, rev) in expected {
                             this.desktop.cells.insert(id, (rev, None));
+                        }
+                        // A concurrent stale revision already renders as
+                        // unavailable. Report a transport/startup failure once
+                        // rather than cluttering every virtual row.
+                        if e.downcast_ref::<litshop_rpc::RpcError>().is_none()&&!this.desktop.read_failure_notified{
+                            this.desktop.read_failure_notified=true;this.report(Err(e),"");
                         }
                     }
                 }
@@ -576,6 +652,7 @@ impl Workbench {
 
     fn desktop_show_library(&mut self, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(self.guard_switch(cx), "请先保存或关闭当前操作");
+        let right=self.library_pane_visibility().right;
         self.trash.close();
         self.services.open = false;
         self.organization.management = false;
@@ -583,13 +660,14 @@ impl Workbench {
         self.close_note_backlinks();
         self.note_source_view = None;
         self.desktop.details = false;
-        self.desktop.menu_open = false;
-        self.desktop.inspector_visible = true;
+        self.desktop.inspector_visible = right;
         self.desktop.inspector = Inspector::Info;
         Ok(())
     }
     fn desktop_reset_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        self.desktop_show_library(cx)?;
+        // Reset the library query without taking ownership of the open reader.
+        // The full-management view retains its existing explicit switch path.
+        if !self.reader_in_center(){self.desktop_show_library(cx)?;}
         for input in [
             &self.filter_input,
             &self.query_tags,
@@ -617,17 +695,12 @@ impl Workbench {
         // composited next to the brand slot above both Library and Chat.
         let mut bar=div().h_full().flex_shrink_0().min_w_0().flex().items_center().px_1();
         // Native menus route existing reviewed actions; no ambient operations.
-        for (i,(label,entries)) in [
-            (crate::i18n::text("text.file"),vec![(crate::i18n::text("text.new-literature-item"),0u8),(crate::i18n::text("text.import-literature-package"),1),(crate::i18n::text("text.export-literature-package"),2),(crate::i18n::text("text.import-from-zotero"),3),(crate::i18n::text("text.library-configuration"),4)]),
-            (crate::i18n::text("text.edit"),vec![(crate::i18n::text("text.find"),5),(crate::i18n::text("text.advanced-search"),6),(crate::i18n::text("text.batch-edit"),7),(crate::i18n::text("duplicate.finder"),25),(crate::i18n::text("text.settings"),8)]),
-            (crate::i18n::text("text.view"),vec![(crate::i18n::text("text.library"),9),(crate::i18n::text("result.title"),26),(crate::i18n::text("text.toggle-inspector"),10),(crate::i18n::text("text.more-default-columns"),11),(crate::i18n::text("text.toggle-reader-navigation"),12)]),
-            (crate::i18n::text("text.tools"),vec![(crate::i18n::text("text.synchronization"),13),(crate::i18n::text("text.backup-and-recovery"),14),(crate::i18n::text("text.plugins"),15),(crate::i18n::text("text.mcp-authorization"),16),(crate::i18n::text("outmcp.connections"),24),(crate::i18n::text("text.citations"),17),(crate::i18n::text("text.literature-capture"),18),(crate::i18n::text("workspace.research"),22),(crate::i18n::text("agent.floating"),23),(crate::i18n::text("agent.config"),19),(crate::i18n::text("text.advanced-operations"),20)]),
-            (crate::i18n::text("text.help"),vec![(crate::i18n::text("text.about-litshop"),21)]),
-        ].into_iter().enumerate() {
+        for (i,(label,entries)) in native_menu_sections(self.library.is_none()&&self.job.is_none()).into_iter().enumerate(){
             let weak=cx.weak_entity();
             bar=bar.child(Button::new(("lit-app-menu",i)).label(label).ghost().small().dropdown_menu(move |menu,_,_|{
                 let mut menu=menu;
                 for (title,op) in entries.iter().copied() {
+                    if op==255{menu=menu.separator();continue;}
                     let weak=weak.clone();
                     menu=menu.item(PopupMenuItem::new(title).on_click(move|_,window,cx|{
                         let _=weak.update(cx,|this,cx|{
@@ -645,18 +718,18 @@ impl Workbench {
                                 5=>{use gpui::Focusable as _;this.filter_input.read(cx).focus_handle(cx).focus(window);Ok(())},
                                 6=>this.open_operation(OperationKind::Search,window,cx),
                                 7=>this.open_operation(OperationKind::Batch,window,cx),
-                                8|13..=18=>this.open_service_dialog(match op{8=>ServiceTab::General,14=>ServiceTab::Recovery,15=>ServiceTab::Plugins,16=>ServiceTab::Security,17=>ServiceTab::Citations,18=>ServiceTab::Capture,_=>ServiceTab::Sync},window,cx),
+                                8|13|15|17=>this.open_service_dialog(match op{8=>ServiceTab::General,15=>ServiceTab::Plugins,17=>ServiceTab::Citations,_=>ServiceTab::Sync},window,cx),
+                                18=>this.open_literature_search(window,cx),
                                 19=>crate::agent_ui::open_agent_config_owned(this.root.clone(),window,cx),
                                 9=>this.desktop_show_library(cx),
-                                10=>{this.desktop.inspector_visible=!this.desktop.inspector_visible;Ok(())},
+                                10=>{this.toggle_inspector_visibility();Ok(())},
                                 11=>{this.desktop.extra_columns=!this.desktop.extra_columns;Ok(())},
-                                12=>{this.desktop.reader_sidebar=!this.desktop.reader_sidebar;Ok(())},
+                                12=>{this.toggle_reader_navigation(cx);Ok(())},
                                 22=>{this.show_workspace(crate::WorkbenchMode::Chat,window,cx);Ok(())},
-                                23=>crate::agent_ui::open_floating_agent_window_with_control(String::new(),this.root.clone(),window,this.native_research_host(),this.research_context(),cx),
-                                20=>this.open_operation(OperationKind::Advanced,window,cx),
-                                24=>crate::mcp_manager_ui::open_for(window,cx),
+                                20=>{cx.open_with_system(&this.root);Ok(())},
+                                27=>{if this.library.is_none()&&this.job.is_none(){this.begin_open(None,cx);}Ok(())},
+                                28=>this.pick_editable_text(window,cx),
                                 25=>this.open_duplicate_finder(window,cx),
-                                26=>this.open_research_results(window,cx),
                                 _=>{MessageDialog::new().set_title("litshop").set_description("litshop").show();Ok(())},
                             };
                             if let Err(e)=result{this.report(Err(e),"");}
@@ -671,6 +744,7 @@ impl Workbench {
     }
 
     pub fn render_desktop_toolbar(&self, reading: bool, panes: crate::library_split::Widths, cx: &mut Context<Self>) -> Div {
+        let pdf_center=self.pdf_reader_in_center();
         let new_weak = cx.weak_entity();
         let new_menu = Button::new("desktop-new-menu")
             .icon(Icon::empty().path("lit/icons/add.svg"))
@@ -772,13 +846,12 @@ impl Workbench {
         let weak = cx.weak_entity();
         let menu = Button::new("desktop-more-menu")
             .icon(Icon::empty().path("lit/icons/more.svg"))
-            .tooltip(format!("{} · {} · {} · {} · {} · {}",crate::i18n::text("text.library-configuration"),crate::i18n::text("text.local-data-directory"),crate::i18n::text("text.advanced-operations"),crate::i18n::text("text.full-text-index-and-diagnostics"),crate::i18n::text("text.batch-editing-and-classification"),crate::i18n::text("text.trash")))
+            .tooltip(format!("{} · {} · {} · {} · {}",crate::i18n::text("text.library-configuration"),crate::i18n::text("open-library"),crate::i18n::text("text.full-text-index-and-diagnostics"),crate::i18n::text("text.batch-editing-and-classification"),crate::i18n::text("text.trash")))
             .ghost()
             .small()
             .dropdown_menu(move |menu, _, _| {
                 let w1 = weak.clone();
                 let w2 = weak.clone();
-                let w3 = weak.clone();
                 let w4 = weak.clone();
                 let w5 = weak.clone();
                 let w6 = weak.clone();
@@ -789,19 +862,13 @@ impl Workbench {
                     });
                 }))
                 .item(
-                    PopupMenuItem::new(crate::i18n::text("text.local-data-directory")).on_click(move |_, _, cx| {
+                    PopupMenuItem::new(crate::i18n::text("open-library")).on_click(move |_, _, cx| {
                         let _ = w2.update(cx, |this, cx| {
                             cx.open_with_system(&this.root);
                         });
                     }),
                 )
                 .separator()
-                .item(PopupMenuItem::new(crate::i18n::text("text.advanced-operations")).on_click(move |_, window, cx| {
-                    let _ = w3.update(cx, |this, cx| {
-                        if let Err(e)=this.open_operation(OperationKind::Advanced,window,cx){this.report(Err(e),"");}
-                        cx.notify();
-                    });
-                }))
                 .item(
                     PopupMenuItem::new(crate::i18n::text("text.full-text-index-and-diagnostics")).on_click(move |_, window, cx| {
                         let _ = w4.update(cx, |this, cx| {
@@ -843,7 +910,6 @@ impl Workbench {
             .child(export_menu)
             .child(ds::action("desktop-attach-bar","attachment",crate::i18n::action("desktop-attach-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.pick_paths(crate::file_picker::Request::files(),window,cx,|this,paths,_,cx|this.add_attachments(paths,cx)){this.report(Err(e),"");cx.notify();}})))
             .child(ds::action("desktop-note-bar","note",crate::i18n::action("desktop-note-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_rich_note(None,window,cx){this.report(Err(e),"");}cx.notify();})))
-            .child(ds::action("desktop-agent","quote",crate::i18n::action("agent.floating"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=crate::agent_ui::open_floating_agent_window_with_control(String::new(),this.root.clone(),window,this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();})))
             .child(div().flex_1())
             .child(div().w(px(252.)).flex_shrink_0().child(Input::new(
                 self.desktop.parent_search_inputs.as_ref().map(|(filter,_)|filter).unwrap_or(&self.filter_input)
@@ -874,83 +940,94 @@ impl Workbench {
                 )),
             )
             .children((panes.right>0.).then(||div().w(px((panes.right+crate::library_split::INSPECTOR_RAIL-108.).max(0.))).flex_shrink_0().h_full().border_l_1().border_color(rgb(ds::LINE))))
-            .children(reading.then(|| {
-                ds::action("desktop-reader-sidebar", "layout", crate::i18n::action("desktop-reader-sidebar"), false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.desktop.reader_sidebar = !this.desktop.reader_sidebar;
-                        cx.notify();
-                    }),
-                )
+            // The active PDF has its own existing toolbar pair. Other
+            // readers use these two generic controls, not a duplicate pair.
+            .children((reading&&!pdf_center&&!self.editable_text.active()).then(|| {
+                ds::action("desktop-reader-sidebar", "layout", crate::i18n::action("desktop-reader-sidebar"), false)
+                    .bg(rgb(if panes.left>0.{ds::SELECTED}else{ds::APP_BG}))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_reader_navigation(cx)))
             }))
-            .child(
-                ds::action("desktop-inspector", "info", crate::i18n::action("desktop-inspector"), false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.desktop.inspector_visible = !this.desktop.inspector_visible;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .children(
-                self.index_status
-                    .as_ref()
-                    .filter(|s| !s.complete || !s.source_coverage_complete)
-                    .map(|_| {
-                        ds::action("desktop-index-warning", "warning", crate::i18n::action("desktop-index-warning"), false)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Err(e)=this.open_service_dialog(ServiceTab::Recovery,window,cx){this.report(Err(e),"");}
-                                cx.notify();
-                            }))
-                    }),
-            )
+            .children((!pdf_center&&!self.editable_text.active()).then(||{
+                ds::action("desktop-inspector", "info", crate::i18n::action("desktop-inspector"), false)
+                    .bg(rgb(if panes.right>0.{ds::SELECTED}else{ds::APP_BG}))
+                    .on_click(cx.listener(|this, _, _, cx| {this.toggle_inspector_visibility();cx.notify();}))
+            }))
+            .child(ds::action("desktop-services", "sync", crate::i18n::action("text.sync-and-backup"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_service_dialog(ServiceTab::Sync,window,cx){this.report(Err(e),"");}cx.notify();})))
             .child(menu);
-        div().flex().flex_col().flex_shrink_0()
-            .child(div().h(px(36.)).bg(rgb(0xF0F0F0)).border_b_1().border_color(rgb(ds::LINE)).flex().items_center().px_2().gap_1()
-                .child(ds::action("desktop-library","library",crate::i18n::action("desktop-library"),true).w(px(200.)).justify_start().bg(rgb(if reading{ds::SIDEBAR}else{ds::SURFACE})).border_1().border_color(rgb(ds::LINE)).on_click(cx.listener(|this,_,_,cx|{let r=this.desktop_show_library(cx);if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
-                .children(self.render_reader_tabs(cx))
-                .child(div().flex_1())
-                .child(ds::action("desktop-services","sync",crate::i18n::action("desktop-services"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_service_dialog(ServiceTab::Sync,window,cx){this.report(Err(e),"");}cx.notify();}))))
-            .children((!reading).then_some(bar))
+        div().flex().flex_col().flex_shrink_0().child(bar)
+    }
+
+    /// Document tabs are part of the center viewport, never a fixed-width
+    /// literature tab. Keep the existing animated tab contour and scroll.
+    pub(super) fn render_document_tabs(&self,reading:bool,cx:&mut Context<Self>)->Option<Div>{
+        let tabs=self.render_reader_tabs(cx);
+        if !reading&&tabs.is_none(){return None;}
+        Some(div().relative().h(px(36.)).flex_shrink_0().min_w_0().bg(rgb(ds::SIDEBAR)).flex().items_center().px_2().gap_1()
+            .child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(rgb(ds::LINE)))
+            .children((reading&&self.library_pane_visibility().left==crate::library_split::LeftPane::Hidden).then(||
+                ds::action("reader-library-reopen","library",crate::i18n::action("reader.library.show"),false)
+                    .on_click(cx.listener(|this,_,_,cx|this.toggle_library_pane(cx)))))
+            .child(tabs.unwrap_or_else(||div().flex_1()))
+            .children(reading.then(||ds::action("desktop-services","sync",crate::i18n::action("text.sync-and-backup"),false)
+                .on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_service_dialog(ServiceTab::Sync,window,cx){this.report(Err(e),"");}cx.notify();})))))
+    }
+
+    /// The same live collection/facet tree and literature table are reused
+    /// in a compact left reader column. PDF navigation occupies this slot
+    /// when explicitly selected, rather than shrinking the reader twice.
+    pub(super) fn render_library_pane(&self,reading:bool,width:f32,cx:&mut Context<Self>)->Div{
+        use crate::library_split::LeftPane;
+        let pdf_navigation=reading&&self.library_pane_visibility().left==LeftPane::PdfNavigation;
+        let mut header=div().h(px(36.)).flex_shrink_0().min_w_0().px_2().flex().items_center().gap_1()
+            .border_b_1().border_color(rgb(ds::LINE));
+        if reading{
+            header=header.child(ds::action("reader-library-title",if pdf_navigation{"library"}else{"expand"},
+                crate::i18n::action(if pdf_navigation{"reader.library.show"}else{"reader.library.expand"}),false)
+                .on_click(cx.listener(move|this,_,_,cx|{
+                    if pdf_navigation{
+                        if let Some(r)=this.reader.as_mut(){r.sidebar_open=false;r.cancel_outline();}
+                        this.desktop.split_drag=None;cx.notify();
+                    }else{
+                        if let Err(e)=this.desktop_show_library(cx){this.report(Err(e),"");}cx.notify();
+                    }
+                })))
+                .child(div().flex_1().min_w_0().truncate().text_sm().child(crate::i18n::compact(if pdf_navigation{"reader.library.pdf-navigation"}else{"desktop-library"})))
+                .child(ds::action("reader-library-fold","chevron-left",crate::i18n::action("reader.library.hide"),false)
+                    .on_click(cx.listener(|this,_,_,cx|this.toggle_library_pane(cx))));
+        }else{
+            header=header.child(div().flex_1().min_w_0().truncate().text_sm().child(crate::i18n::compact("desktop-library")));
+        }
+        let root=div().w(px(width)).h_full().min_h_0().min_w_0().flex_shrink_0().overflow_hidden().flex().flex_col().bg(rgb(ds::SIDEBAR)).child(header);
+        if pdf_navigation{return root.child(self.render_reader_sidebar(width,cx));}
+        if !reading{return root.child(self.render_desktop_navigation(cx).w_full().flex_1().min_h_0());}
+        root.child(div().h(px(32.)).flex_shrink_0().px_1().flex().items_center().gap_1()
+            .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input)))
+            .child(ds::action("reader-library-search","search",crate::i18n::action("desktop-search"),false)
+                .on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.run_search(cx){this.report(Err(e),"");}cx.notify();}))))
+            .child(self.render_desktop_navigation_mode(cx,true).w_full().h(gpui::relative(0.42)).min_h(px(110.)).max_h(px(278.)).flex_shrink_0())
+            .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().flex().child(self.render_desktop_table_mode(cx,true)))
     }
 
     pub fn desktop_new_panel(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .bg(rgb(ds::SURFACE))
-            .border_b_1()
-            .border_color(rgb(ds::LINE))
-            .p_2()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(ds::icon("document", ds::ACCENT, 20.))
-            .child(div().text_sm().child(crate::i18n::text("ui.desktop-ui.new-literature-item")))
-            .child(div().flex_1().child(Input::new(&self.title_input)))
-            .child(
-                ds::action("desktop-create", "check", crate::i18n::action("desktop-create"), true).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        if !this.guard_switch(cx) {
-                            return;
+        div().size_full().min_h_0().min_w_0().flex().flex_col().bg(rgb(ds::SURFACE))
+            .child(div().flex_1().min_h_0().flex().flex_col().gap_2().p_3()
+                .child(muted(crate::i18n::text("field.title")))
+                .child(Input::new(&self.title_input)))
+            .child(div().w_full().flex_shrink_0().flex().items_center().justify_end()
+                .gap_2().px_3().py_2().border_t_1().border_color(rgb(ds::LINE))
+                .child(ds::dialog_button("desktop-new-close",crate::i18n::action("desktop-new-close"))
+                    .on_click(cx.listener(|this,_,_,cx|{this.desktop.new_open=false;cx.notify();})))
+                .child(ds::dialog_button("desktop-create",crate::i18n::action("desktop-create"))
+                    .on_click(cx.listener(|this,_,window,cx|{
+                        if !this.guard_switch(cx){return;}
+                        let title=this.title_input.read(cx).value().to_string();
+                        let r=this.create_item(&title);
+                        if r.is_ok(){
+                            this.title_input.update(cx,|s,cx|s.set_value("",window,cx));
+                            this.desktop.new_open=false;this.desktop.details=false;
                         }
-                        let title = this.title_input.read(cx).value().to_string();
-                        let r = this.create_item(&title);
-                        if r.is_ok() {
-                            this.title_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.desktop.new_open = false;
-                            this.desktop.details = false;
-                        }
-                        this.report(r, crate::i18n::text("status.literature-item-created"));
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                ds::action("desktop-new-close", "close", crate::i18n::action("desktop-new-close"), false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.desktop.new_open = false;
-                        cx.notify();
-                    },
-                )),
-            )
+                        this.report(r,crate::i18n::text("status.literature-item-created"));cx.notify();
+                    }))))
     }
 
     pub(super) fn desktop_batch_panel(&self,cx:&mut Context<Self>)->gpui::Stateful<Div> {
@@ -958,7 +1035,7 @@ impl Workbench {
         // than relying on clicks on checkboxes behind the dialog.
         let rows=if let Some(hits)=&self.search_hits{hits.iter().map(|h|(h.item_id.clone(),h.title.clone())).collect::<Vec<_>>()}else{self.rows.clone()};
         let count=rows.len();
-        let selection=div().h(px(300.)).min_h_0().border_1().border_color(rgb(ds::LINE))
+        let selection=div().flex_1().min_h_0().min_w_0().border_1().border_color(rgb(ds::LINE))
             .child(gpui::uniform_list("operation-batch-list",count,cx.processor(move|this:&mut Workbench,range:std::ops::Range<usize>,_,cx|{
                 range.filter_map(|i|rows.get(i).cloned().map(|(id,title)|{
                     let selected=this.batch_selected.contains(&id);
@@ -969,35 +1046,23 @@ impl Workbench {
                         .on_click(cx.listener(move|this,_,_,cx|{if !this.batch_selected.insert(id.clone()){this.batch_selected.remove(&id);}this.batch_preview=None;cx.notify();}))
                 })).collect::<Vec<_>>()
             })).size_full());
-        div().id("operation-batch").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2().p_3()
-            .child(ds::section_label(crate::i18n::text("text.batch-operations")))
+        div().id("operation-batch").flex_1().min_h_0().min_w_0().flex().flex_col().gap_2().p_3()
             .child(div().flex().gap_2()
-                .child(ds::action("desktop-batch-loaded","check",crate::i18n::action("desktop-batch-loaded"),true)
+                .child(ds::dialog_button("desktop-batch-loaded",crate::i18n::action("desktop-batch-loaded"))
                     .on_click(cx.listener(|this,_,_,cx|{
                         let ids=if let Some(h)=&this.search_hits{h.iter().map(|x|x.item_id.clone()).collect::<Vec<_>>()}else{this.rows.iter().map(|(id,_)|id.clone()).collect()};
                         this.batch_selected.extend(ids);this.batch_preview=None;cx.notify();
                     })))
-                .child(ds::action("desktop-batch-clear","close",crate::i18n::action("desktop-batch-clear"),true)
+                .child(ds::dialog_button("desktop-batch-clear",crate::i18n::action("desktop-batch-clear"))
                     .on_click(cx.listener(|this,_,_,cx|{this.batch_selected.clear();this.batch_preview=None;cx.notify();}))))
             .child(selection)
             .child(self.batch_controls(cx))
     }
 
-    pub(super) fn render_advanced_operations(&self,cx:&mut Context<Self>)->Div {
-        div().p_3().flex().flex_col().gap_2()
-            .child(ds::section_label(crate::i18n::text("text.advanced-operations")))
-            .children((self.library.is_none()&&self.job.is_none()).then(||button("reopen-library",crate::i18n::action("reopen-library")).on_click(cx.listener(|this,_,_,cx|{this.begin_open(None,cx);cx.notify();}))))
-            .child(button("open-library",crate::i18n::action("open-library")).on_click(cx.listener(|this,_,_,cx|{cx.open_with_system(&this.root);})))
-            .child(button("mcp-toggle",if self.mcp_rx.is_some(){crate::i18n::action("mcp-toggle-stop")}else{crate::i18n::action("mcp-toggle")}).on_click(cx.listener(|this,_,_,cx|{
-                if this.mcp_rx.is_some(){this.stop_mcp();}else{let r=this.start_mcp(cx);this.report(r,crate::i18n::text("status.starting-mcp"));}
-                cx.notify();
-            })))
-            .children(self.mcp_rx.is_none().then(||button("mcp-write-mode",if self.mcp_write_enabled{crate::i18n::action("mcp-write-mode-write")}else{crate::i18n::action("mcp-write-mode")}).on_click(cx.listener(|this,_,_,cx|{
-                if this.mcp_write_enabled{this.mcp_write_enabled=false;}else if MessageDialog::new().set_title(crate::i18n::text("dialog.services-ui.allow-mcp-write-requests")).set_description(crate::i18n::text("dialog.services-ui.every-change-still-requires-reviewing-its-exact-difference-and-co")).set_buttons(MessageButtons::YesNo).show()==MessageDialogResult::Yes{this.mcp_write_enabled=true;}cx.notify();
-            }))))
-    }
-
     pub fn render_desktop_navigation(&self, cx: &mut Context<Self>) -> Div {
+        self.render_desktop_navigation_mode(cx,false)
+    }
+    fn render_desktop_navigation_mode(&self,cx:&mut Context<Self>,compact:bool)->Div{
         div()
             .w(px(ds::LEFT_WIDTH))
             .flex_shrink_0()
@@ -1017,7 +1082,8 @@ impl Workbench {
                 )
                 .justify_start()
                 .bg(rgb(
-                    if self.stable_org.active_collection.is_none()
+                    if self.library_results.is_none()
+                        && self.stable_org.active_collection.is_none()
                         && self.search_hits.is_none()
                         && !self.trash.open
                     {
@@ -1034,6 +1100,11 @@ impl Workbench {
                     cx.notify();
                 })),
             )
+            .child(ds::action("desktop-published-research-results","research",crate::i18n::data(crate::i18n::text("result.title")),true)
+                .justify_start().bg(rgb(if self.library_results.is_some(){ds::SELECTED}else{ds::SIDEBAR}))
+                .on_click(cx.listener(|this,_,window,cx|{
+                    if let Err(e)=this.open_library_research_results(window,cx){this.report(Err(e),"");}cx.notify();
+                })))
             .child(ds::divider())
             .child(
                 div()
@@ -1049,7 +1120,7 @@ impl Workbench {
                     .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();}))),
             )
             .child(ds::divider())
-            .child(self.render_tag_facets(cx))
+            .child(self.render_tag_facets(cx).when(compact,|d|d.h(px(98.))))
     }
 
     fn desktop_row_order(&self) -> Vec<usize> {
@@ -1201,7 +1272,7 @@ impl Workbench {
         cx.notify();
     }
 
-    fn render_tree_child(&self, key: &TreeKey, index: usize, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_tree_child(&self, key: &TreeKey, index: usize, compact:bool, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let child = self.desktop.tree_entries.get(key)?.children.as_ref()?.get(index)?.clone();
         let row_key = key.clone();
         let title = if child.title.is_empty() { crate::i18n::text("text-notes").to_owned() } else { display_untrusted(&child.title, 500) };
@@ -1215,6 +1286,7 @@ impl Workbench {
             .child(div().min_w_0().flex_1().truncate().text_sm().text_color(rgb(ds::INK)).child(title))
             .on_click(cx.listener(move|this,event:&gpui::ClickEvent,window,cx|{
                 if this.tree_key(row_key.row).as_ref()!=Some(&row_key) {return;}
+                if compact&&event.click_count()<2&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
                 if !this.guard_switch(cx) {return;}
                 let result=(|| -> Result<()> {
                     let m=this.lib()?.load(&row_key.id)?;
@@ -1222,6 +1294,7 @@ impl Workbench {
                     match child.kind {
                         TreeKind::Attachment => {
                             let a=m.attachments.iter().find(|a|a.id==child.id && a.version==child.version && a.sha256==child.sha).cloned().context("附件已变化")?;
+                            if compact{return this.open_compact_attachment(m,a,cx);}
                             this.select_loaded(m)?;
                             this.desktop.inspector=Inspector::Attachments;
                             this.desktop.inspector_visible=true;
@@ -1246,6 +1319,9 @@ impl Workbench {
     }
 
     pub fn render_desktop_table(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.render_desktop_table_mode(cx,false)
+    }
+    fn render_desktop_table_mode(&self,cx:&mut Context<Self>,compact:bool)->gpui::AnyElement{
         let order = flatten_tree(self.desktop_row_order().into_iter().map(|ix|(ix,self.tree_key(ix))),&self.desktop.tree_entries);
         let n = order.len();
         let set_name = self
@@ -1289,14 +1365,14 @@ impl Workbench {
                     .border_b_1()
                     .border_color(rgb(ds::LINE))
                     .child(self.desktop_sort_header(SortColumn::Title, "标题", None, cx))
-                    .child(self.desktop_sort_header(SortColumn::Creator, "作者", Some(170.), cx))
-                    .children(self.desktop.extra_columns.then(||self.desktop_sort_header(SortColumn::Year, "年份", Some(62.), cx)))
-                    .children(self.desktop.extra_columns.then(||self.desktop_sort_header(SortColumn::Publication,"来源",Some(138.),cx)))
-                    .children(self.desktop.extra_columns.then(||self.desktop_sort_header(SortColumn::ItemType,"类型",Some(85.),cx)))
+                    .children((!compact).then(||self.desktop_sort_header(SortColumn::Creator, "作者", Some(170.), cx)))
+                    .children((!compact&&self.desktop.extra_columns).then(||self.desktop_sort_header(SortColumn::Year, "年份", Some(62.), cx)))
+                    .children((!compact&&self.desktop.extra_columns).then(||self.desktop_sort_header(SortColumn::Publication,"来源",Some(138.),cx)))
+                    .children((!compact&&self.desktop.extra_columns).then(||self.desktop_sort_header(SortColumn::ItemType,"类型",Some(85.),cx)))
                     .child(self.desktop_sort_header(
                         SortColumn::Attachments,
                         "附件",
-                        Some(50.),
+                        Some(if compact{40.}else{50.}),
                         cx,
                     )),
             );
@@ -1328,7 +1404,7 @@ impl Workbench {
                                 .filter_map(|pos| {
                                     let ix = match order.get(pos)? {
                                         FlatRow::Parent(ix) => *ix,
-                                        FlatRow::Child(key,index) => return this.render_tree_child(key,*index,cx),
+                                        FlatRow::Child(key,index) => return this.render_tree_child(key,*index,compact,cx),
                                     };
                                     let (id, title, rev, hit) = if let Some(hits) =
                                         &this.search_hits
@@ -1387,6 +1463,8 @@ impl Workbench {
                                     // notes and annotations; not a single file/type icon.
                                     let icon = "lit-unit";
                                     let key = this.tree_key(ix);
+                                    let row_binding=key.clone();
+                                    let context_binding=key.clone();
                                     let expanded = key.as_ref().is_some_and(|k|this.desktop.tree_entries.contains_key(k));
                                     let has_children = key.is_some() && (data.as_ref().is_none_or(|c|c.attachment_count+c.note_count>0) || expanded);
                                     let chevron = if has_children {
@@ -1406,9 +1484,8 @@ impl Workbench {
                                         .flex()
                                         .items_center()
                                         .gap_2()
-                                        .px_2()
+                                        .pr_2()
                                         .overflow_hidden()
-                                        .child(chevron)
                                         .child(ds::icon(
                                             icon,
                                             if active { 0xFFFFFF } else { ds::ACCENT },
@@ -1432,7 +1509,7 @@ impl Workbench {
                                                         .truncate()
                                                         .child(display_untrusted(&title, 500)),
                                                 )
-                                                .children(details.map(|x| {
+                                                .children(details.filter(|_|!compact).map(|x| {
                                                     div()
                                                         .min_w_0()
                                                         .max_w(px(180.))
@@ -1452,35 +1529,28 @@ impl Workbench {
                                             .truncate()
                                             .child(value)
                                     };
-                                    Some(
-                                        div()
+                                    // The tree arrow and the row action must be sibling
+                                    // hit targets. GPUI can generate ClickEvent separately
+                                    // for nested elements from the same mouse press/release;
+                                    // stopping one synthetic click does not cancel the other.
+                                    // Keep one visual row and context menu on the outer shell,
+                                    // but no row-wide click listener around the chevron.
+                                    let row_body=div()
                                             .id(("desktop-row", ix))
-                                            .w_full()
-                                            .tab_index(0)
-                                            .h(px(ds::ROW_HEIGHT))
-                                            .flex()
-                                            .items_center()
-                                            .rounded_sm().cursor_pointer()
-                                            .bg(rgb(if active {
-                                                ds::ACCENT
-                                            } else if pos % 2 == 0 {
-                                                ds::SURFACE
-                                            } else {
-                                                0xF1F1F1
-                                            }))
-                                            .hover(|s| s.bg(rgb(if active {ds::ACCENT}else{ds::ACCENT_HOVER})))
+                                            .flex_1().min_w_0().h_full().tab_index(0)
+                                            .flex().items_center()
                                             .focus(|s| {
                                                 s.bg(rgb(if active {ds::ACCENT}else{ds::SELECTED}))
                                                     .border_color(rgb(ds::ACCENT))
                                             })
                                             .child(title_cell)
-                                            .child(col(creator, 170.))
-                                            .children(this.desktop.extra_columns.then(||col(year,62.)))
-                                            .children(this.desktop.extra_columns.then(||col(publication,138.)))
-                                            .children(this.desktop.extra_columns.then(||col(data.as_ref().map(|c| localized_item_type(&c.kind)).unwrap_or_else(|| "…".into()),85.)))
+                                            .children((!compact).then(||col(creator, 170.)))
+                                            .children((!compact&&this.desktop.extra_columns).then(||col(year,62.)))
+                                            .children((!compact&&this.desktop.extra_columns).then(||col(publication,138.)))
+                                            .children((!compact&&this.desktop.extra_columns).then(||col(data.as_ref().map(|c| localized_item_type(&c.kind)).unwrap_or_else(|| "…".into()),85.)))
                                             .child(
                                                 div()
-                                                    .w(px(50.))
+                                                    .w(px(if compact{40.}else{50.}))
                                                     .flex_shrink_0()
                                                     .px_2()
                                                     .flex()
@@ -1493,6 +1563,14 @@ impl Workbench {
                                             )
                                             .on_click(cx.listener(
                                                 move |this, event: &gpui::ClickEvent, _, cx| {
+                                                    if compact{
+                                                        let Some(key)=row_binding.as_ref()else{return;};
+                                                        if this.tree_key(key.row).as_ref()!=Some(key){return;}
+                                                        if event.click_count()<2&&!matches!(event,gpui::ClickEvent::Keyboard(_)){
+                                                            if has_children{this.tree_toggle(key.clone(),cx);}
+                                                        }else if let Err(e)=this.open_compact_parent(key,hit.as_ref(),cx){this.report(Err(e),"");}
+                                                        cx.notify();return;
+                                                    }
                                                     if this.selected.as_ref() != Some(&select_id)
                                                         || this.trash.open
                                                     {
@@ -1528,19 +1606,37 @@ impl Workbench {
                                                     }
                                                     cx.notify();
                                                 },
-                                            ))
+                                            ));
+                                    Some(div()
+                                            .id(("desktop-row-shell", ix))
+                                            .w_full().h(px(ds::ROW_HEIGHT))
+                                            .flex().items_center()
+                                            .rounded_sm().cursor_pointer()
+                                            .bg(rgb(if active {
+                                                ds::ACCENT
+                                            } else if pos % 2 == 0 {
+                                                ds::SURFACE
+                                            } else {
+                                                0xF1F1F1
+                                            }))
+                                            .hover(|s| s.bg(rgb(if active {ds::ACCENT}else{ds::ACCENT_HOVER})))
+                                            .child(div().flex_shrink_0().h_full().px_2().flex().items_center().child(chevron))
+                                            .child(row_body)
                                             .context_menu({
                                                 let weak=cx.weak_entity();
                                                 move|menu,_,_|{
                                                     let w=weak.clone();let id=context_id.clone();
+                                                    let binding=context_binding.clone();
                                                     let w2=weak.clone();let id2=context_id.clone();
                                                     let w3=weak.clone();let id3=context_id.clone();
                                                     menu.item(PopupMenuItem::new(crate::i18n::text("text.open-attachment")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{
+                                                        if compact{if let Some(key)=binding.as_ref(){if let Err(e)=this.open_compact_parent(key,None,cx){this.report(Err(e),"");}}cx.notify();return;}
                                                         if this.selected.as_ref()!=Some(&id){if !this.guard_switch(cx){return}if let Err(e)=this.select(id.clone()){this.report(Err(e),"");return}}
                                                         if let Some(a)=this.item.as_ref().and_then(|m|m.attachments.first()).cloned(){if let Err(e)=this.desktop_open_attachment(a,cx){this.report(Err(e),"");}}else{this.desktop.details=true;}cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.edit-and-history")).on_click(move|_,_,cx|{let _=w2.update(cx,|this,cx|{
                                                         if this.selected.as_ref()!=Some(&id2){if !this.guard_switch(cx){return}if let Err(e)=this.select(id2.clone()){this.report(Err(e),"");return}}
+                                                        if compact&&this.reader_in_center(){if let Err(e)=this.desktop_show_library(cx){this.report(Err(e),"");return;}}
                                                         this.desktop.details=true;this.desktop.inspector_visible=true;cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.toggle-batch-selection")).on_click(move|_,_,cx|{let _=w3.update(cx,|this,cx|{if !this.batch_selected.insert(id3.clone()){this.batch_selected.remove(&id3);}this.batch_preview=None;cx.notify();});}))
@@ -1583,7 +1679,7 @@ impl Workbench {
     }
     pub fn desktop_inspector_rail(&self,cx:&mut Context<Self>)->Div {
         div().w(px(crate::library_split::INSPECTOR_RAIL)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
-            .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}else{this.desktop.inspector_visible=!this.desktop.inspector_visible;}cx.notify();})))
+            .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();cx.notify();})))
             .children([
                 (Inspector::Info,"info",crate::i18n::text("text-information")),
                 (Inspector::Abstract,"document",crate::i18n::text("text.abstract")),
@@ -1594,12 +1690,44 @@ impl Workbench {
                 (Inspector::Related,"link",crate::i18n::text("text-related")),
             ].into_iter().enumerate().map(|(i,(tab,icon,label))|{
                 div().id(("desktop-inspector-rail",i)).tab_index(0).size(px(30.)).flex().items_center().justify_center().cursor_pointer().rounded_sm()
-                    .bg(rgb(if self.desktop.inspector==tab && self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open){ds::SELECTED}else{ds::SIDEBAR}))
+                    .bg(rgb(if self.desktop.inspector==tab && self.library_pane_visibility().right{ds::SELECTED}else{ds::SIDEBAR}))
                     .hover(|s|s.bg(rgb(ds::HOVER)))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(label).build(window,cx))
                     .child(ds::icon(icon,ds::MUTED,18.))
-                    .on_click(cx.listener(move|this,_,_,cx|{this.desktop.inspector=tab;if let Some(r)=this.reader.as_mut(){r.right_open=true;}else{this.desktop.inspector_visible=true;}cx.notify();}))
+                    .on_click(cx.listener(move|this,_,_,cx|{this.desktop.inspector=tab;if this.comparison_open(){this.desktop.inspector_visible=true;}else{this.reader_assistant.hide_history();if let Some(r)=this.reader.as_mut(){if !r.right_open{r.right_open=true;r.fit_pending=r.auto_fit;}}else{this.desktop.inspector_visible=true;}}cx.notify();}))
             }))
+    }
+
+    /// Explicit opening from the compact library uses the same real reader
+    /// path. Never change the current item on a browse/single click.
+    fn open_compact_parent(&mut self,key:&TreeKey,hit:Option<&litshop_core::SearchHit>,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.tree_key(key.row).as_ref()==Some(key),"Literature row changed");
+        anyhow::ensure!(self.guard_switch(cx),"Finish current reader draft or job");
+        let m=self.lib()?.load(&key.id)?;
+        anyhow::ensure!(!m.deleted&&m.revision==key.revision,"Literature revision changed");
+        if let Some(hit)=hit{
+            self.select_loaded(m)?;self.desktop.inspector_visible=true;
+            self.navigate_hit(hit,cx);return Ok(());
+        }
+        if let Some(a)=m.attachments.first().cloned(){self.open_compact_attachment(m,a,cx)}
+        else{self.select_loaded(m)?;self.desktop.details=true;self.desktop.inspector_visible=true;Ok(())}
+    }
+    fn open_compact_attachment(&mut self,m:litshop_core::UnitManifest,a:litshop_core::Attachment,cx:&mut Context<Self>)->Result<()>{
+        // An already registered comparison-compatible tab switches its
+        // focused comparison pane through the existing verified loader.
+        if self.comparison_open(){
+            if let Some(location)=self.tabs.items.iter().find(|loc|loc.unit==m.id&&loc.attachment==a.id&&loc.version==a.version&&crate::reader_comparison::supports(loc)).cloned(){
+                return self.replace_focused_comparison(location,cx);
+            }
+        }
+        self.select_loaded(m)?;
+        self.desktop.inspector=Inspector::Attachments;
+        // Preserve the independently collapsed inspector preference and
+        // pin the selected PDF version through the existing verified loader.
+        if a.media_type=="application/pdf"{
+            self.desktop.inspector=Inspector::Annotations;
+            self.open_pdf_checked(a.id,None,1,Some((a.version,Some(a.sha256))),cx)
+        }else{self.desktop_open_attachment(a,cx)}
     }
 
     fn desktop_open_attachment(
@@ -1607,7 +1735,7 @@ impl Workbench {
         a: litshop_core::Attachment,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if crate::html_attachment::is_html(&a.media_type, &a.file_name) {
+        if crate::html_attachment::is_html(&a.media_type, &a.file_name) || crate::publication_ui::is_markdown(&a.media_type,&a.file_name) {
             self.open_publication(a.id, a.file_name, false, cx)
         } else if a.media_type == "application/pdf" {
             self.desktop.inspector = Inspector::Annotations;
@@ -1821,5 +1949,28 @@ impl Workbench {
         }
         out = out.child(body);
         out
+    }
+}
+
+
+#[cfg(test)]
+mod native_menu_workflow_tests{
+    use super::*;
+    #[test]
+    fn file_tools_and_settings_have_one_intended_entry_for_each_workflow(){
+        for reopen in [false,true]{
+            let sections=native_menu_sections(reopen);
+            let file=sections[0].1.iter().map(|(_,op)|*op).filter(|op|*op!=255).collect::<Vec<_>>();
+            let tools=sections[3].1.iter().map(|(_,op)|*op).filter(|op|*op!=255).collect::<Vec<_>>();
+            assert_eq!(file,if reopen{vec![0,1,3,2,20,28,27]}else{vec![0,1,3,2,20,28]});
+            for op in [4,13,15,17,18,22,19,8]{assert_eq!(tools.iter().filter(|n|**n==op).count(),1);}
+            assert!(!tools.contains(&14)&&!tools.contains(&23));
+            assert!(!sections[2].1.iter().any(|(_,op)|*op==26));
+            assert!(!sections.iter().any(|(_,entries)|entries.iter().any(|(_,op)|*op==23)));
+        }
+        assert!(ServiceTab::Sync.same_settings_section(ServiceTab::Recovery));
+        assert!(!ServiceTab::Sync.same_settings_section(ServiceTab::Capture));
+        assert_eq!(SETTINGS_PAGES.iter().filter(|(page,_)|page.sync_backup()).count(),1);
+        assert!(!SETTINGS_PAGES.iter().any(|(page,_)|*page==ServiceTab::Capture));
     }
 }

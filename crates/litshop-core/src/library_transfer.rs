@@ -421,7 +421,7 @@ pub(crate) fn publish_new_directory(source: &Path, dest: &Path) -> Result<()> {
 
 /// Shared native no-replace rename, valid for a completed regular file or
 /// directory. No replacing rename or copy-to-final-name fallback.
-fn publish_new_path(source: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn publish_new_path(source: &Path, dest: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};

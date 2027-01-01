@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {decodeLibraryHostMessage,metadataRows,writableFields,matchLibraryIntent,isItemRevision,displayItemType} from '../dist/library-contracts.js';
+import {decodeLibraryHostMessage,metadataRows,writableFields,matchLibraryIntent,isItemRevision,displayItemType,researchResultRows} from '../dist/library-contracts.js';
 const item={id:'321e1794-9eeb-4f19-b41a-1aa1ac00c498',title:'Article',revision:'18446744073709551615'};
 const detail={summary:item,creators:['Author'],date:'2026',attachments:2,notes:1,annotations:0,manifestSha256:'a'.repeat(64),editable:{title:item.title,creators:['Author'],date:'2026',tags:['Research'],collections:[],doi:''}};
 const state={viewRevision:2,locale:'en-US',mode:'list_detail',items:[item],selectedItemId:item.id,detail:{...detail,doi:''},canSelect:true,canSearch:true,hasMore:false,canReviewMetadata:true};
@@ -42,4 +42,23 @@ test('native exact item-type labels localize presentation only',()=>{
  assert.equal(displayItemType('researchResult','zh-CN'),'研究成果');assert.equal(displayItemType('researchResult','en-US'),'Research results');
  assert.equal(displayItemType('conferencePaper','zh-CN'),'会议论文');assert.equal(displayItemType('unmappedCustomType','zh-CN'),'unmappedCustomType');
  const d={summary:item,creators:[],itemType:'journalArticle',attachments:0,notes:0,annotations:0};assert.equal(metadataRows(d).find(r=>r.field==='itemType').value,'journalArticle');
+});
+
+
+test('sealed result inspector exposes archived counts/status without inventing current workspace availability or edit',()=>{
+ const result={itemRevision:item.revision,completedTasks:2,invalidatedTasks:1,doneTodos:3,invalidatedTodos:1,pendingTodos:1,runningTodos:1,fileRoles:[{role:'final_report',count:1},{role:'script',count:1}],attachedRefs:1,missingRefs:1,detachedRefs:1,referenceVersions:5,remoteWorkspaceSnapshotRecorded:true,residentService:{status:'failed',attemptCount:'3',reservedBeforeFirstLaunch:false}};
+ const sealed={...state,detail:{summary:item,creators:[],itemType:'researchResult',attachments:2,notes:0,annotations:0,researchResult:result},canReviewMetadata:false};
+ assert(decodeLibraryHostMessage(wrap(sealed)));assert.deepEqual(writableFields(sealed),[]);
+ const rows=researchResultRows(result,'zh-CN');assert(rows.some(x=>x.value.includes('失败')&&x.value.includes('不代表科学验证通过')));assert(rows.some(x=>x.value.includes('不表示当前可用')));assert(rows.some(x=>x.value.includes('未结束运行记录 1')));assert(rows.some(x=>x.value.includes('关联 1')&&x.value.includes('失联 1')&&x.value.includes('历史版本 5')));
+ for(const change of [{residentService:{...result.residentService,actor:'private'}},{residentService:{...result.residentService,status:'completed'}},{remoteWorkspaceSnapshotRecorded:'yes'},{workspacePath:'/private'},{fileRoles:[...result.fileRoles,{role:'script',count:1}]},{fileRoles:[{role:'source',count:2}]},{referenceVersions:2},{itemRevision:'1'},{invalidatedTasks:0}])assert.equal(decodeLibraryHostMessage(wrap({...sealed,detail:{...sealed.detail,researchResult:{...result,...change}}})),undefined);
+ assert.equal(decodeLibraryHostMessage(wrap({...sealed,canReviewMetadata:true})),undefined);
+ assert.equal(decodeLibraryHostMessage(wrap({...sealed,detail:{...sealed.detail,editable:detail.editable,manifestSha256:detail.manifestSha256}})),undefined);
+ const reserved={...result,residentService:{status:'pending',attemptCount:'0',reservedBeforeFirstLaunch:true}};assert(decodeLibraryHostMessage(wrap({...sealed,detail:{...sealed.detail,researchResult:reserved}})));assert(researchResultRows(reserved,'en-US').some(x=>x.value.includes('Reserved, not started')));
+});
+
+test('virtual sealed result list allows a sparse page and next without metadata review or ordinary item fallback',()=>{
+ const sparse={viewRevision:9,locale:'en-US',mode:'list_detail',items:[],canSelect:true,canSearch:false,canReviewMetadata:false,hasMore:true,resultListing:true};
+ assert(decodeLibraryHostMessage({version:1,type:'library.snapshot',snapshot:sparse}));
+ assert.deepEqual(matchLibraryIntent(sparse,{version:1,type:'library.intent',expectedViewRevision:9,requestId:'next',command:{kind:'load_more'}}),{kind:'load_more'});
+ for(const invalid of [{...sparse,canReviewMetadata:true},{...sparse,canSearch:true},{...sparse,resultListing:false},{...sparse,mode:'detail'}])assert.equal(decodeLibraryHostMessage({version:1,type:'library.snapshot',snapshot:invalid}),undefined);
 });
