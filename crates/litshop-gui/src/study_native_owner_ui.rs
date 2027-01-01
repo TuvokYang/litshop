@@ -429,6 +429,8 @@ impl SchedulerUi{
     pub(super) fn poll_native_owner(&mut self)->bool{
         let main_selected=self.native_owner.main_selected;
         let before=self.native_owner.main_stamp();
+        let telemetry_before=self.native_owner.main.as_ref().and_then(|v|v.telemetry.clone());
+        let manual_telemetry_before=self.native_owner.manual.as_ref().and_then(|v|v.telemetry.clone());
         let manual_before=self.native_owner.manual.as_ref().map(|v|(v.epoch.clone(),v.header.chat.revision,v.active_turn,v.phase,v.archive_failed,v.worker_reaped,v.connection_failure));
         let mut changed=false;
         // Read only the actual live native resident view; durable delegation
@@ -478,6 +480,10 @@ impl SchedulerUi{
             }}
         }else{self.native_owner.main=None;self.native_owner.manual=None;self.native_owner.pending_main=false;self.native_owner.pending_manual=None;self.native_owner.group_status=None;self.native_owner.resident_view=None;self.native_owner.group_reviewed_summary=None;self.native_owner.main_live=None;self.native_owner.main_live_human=None;}
         let now=self.native_owner.main_stamp();
+        // Idle usage/config updates on the same admitted actor must repaint,
+        // independently of the exact one-use action/progress stamp.
+        changed|=telemetry_before.as_ref()!=self.native_owner.main.as_ref().and_then(|v|v.telemetry.as_ref());
+        changed|=manual_telemetry_before.as_ref()!=self.native_owner.manual.as_ref().and_then(|v|v.telemetry.as_ref());
         if let Some(v)=self.native_owner.main.as_ref(){self.native_owner.progress=Some(v.progress.clone());}
         let manual_now=self.native_owner.manual.as_ref().map(|v|(v.epoch.clone(),v.header.chat.revision,v.active_turn,v.phase,v.archive_failed,v.worker_reaped,v.connection_failure));
         if manual_before!=manual_now{
@@ -709,13 +715,28 @@ impl AgentWindow{
             .children(action_stamp.map(|stamp|session_controls::composer_action_themed(if main{"native-main-send"}else{"native-manual-send"},if cancel{"stop"}else{"send"},i18n::action(if cancel{"study.task.stop"}else{"agent.send"}),cancel||send&&typed,true,cx)
                 .on_click(cx.listener(move|this,_,w,cx|{if cancel||send&&typed{let r=this.native_owner_submit(&stamp,intent,w,cx);this.report(r,cx);}}))))
             .children(missing_action.then(||session_controls::composer_action_themed("native-owner-send-unavailable","send",i18n::action("agent.send"),false,true,cx)));
+        let telemetry=if main&&present{
+            NativeControlStamp::current(state,true).and_then(|stamp|ui.main.as_ref().filter(|view|
+                stamp.epoch==view.epoch&&view.progress.project_id==selection.project&&matches!(stamp.phase,SessionPhase::Ready|SessionPhase::Running)))
+                .and_then(|view|view.telemetry.as_ref().map(|t|(t,view.epoch.as_str())))
+        }else if !main&&present{
+            // The manually opened terminal-task conversation has its own
+            // actor and reviewed lease. It must never display main/history
+            // observations from a different task or the original attempt.
+            NativeControlStamp::current(state,false).and_then(|stamp|ui.manual.as_ref().filter(|view|
+                stamp.epoch==view.epoch&&view.header.source.project_id==selection.project
+                    &&view.header.source.project_generation==selection.generation
+                    &&selection.task.as_ref().is_some_and(|(id,rev)|id==&view.header.source.task_id&&*rev==view.header.source.task_revision)
+                    &&!view.archive_failed&&!view.worker_reaped&&matches!(stamp.phase,SessionPhase::Ready|SessionPhase::Running)))
+                .and_then(|view|view.telemetry.as_ref().map(|t|(t,view.epoch.as_str())))
+        }else{None};
         let frame=session_controls::canonical_composer_frame(cx).max_w(px(CHAT_COLUMN_WIDTH))
             .child(session_controls::canonical_composer_authority().child(session_controls::study_composer_unknown_authority(cx)))
             .child(session_controls::canonical_composer_surface(cx)
                 .child(Input::new(&input).appearance(false).disabled(!send&&!command_available).w_full())
                 .children(command_available.then(||muted(i18n::text("study.replacement.command-hint"))))
                 .child(actions))
-            .child(session_controls::study_composer_toolbar(agent,if main{"main"}else{"manual"},compact,cx));
+            .child(session_controls::study_composer_toolbar_observed(agent,if main{"main"}else{"manual"},compact,telemetry,cx));
         Some(div().w_full().min_w_0().flex_none().flex().justify_center().px_3().pb_3().child(frame))
     }
     fn native_main_history_page(&mut self,selection:&NativeSelectionStamp,scope:Option<(String,u64,String)>,revision:Option<u64>,page:Option<HistoryCursor>,direction:HistoryMove)->Result<()>{
