@@ -11634,5 +11634,9 @@
   "reader.text.discard": {"compact":"放弃","full":"放弃未保存的修改"},
   "reader.text.close": {"compact":"关闭","full":"关闭文本标签"},
   "reader.text.status-plain-text": {"compact":"纯文本","full":"纯文本"},
-  "reader.text.status-saved-size": {"compact":"已保存 {size}","full":"已保存文件大小 {size}"}
+  "reader.text.status-saved-size": {"compact":"已保存 {size}","full":"已保存文件大小 {size}"},
+  "reader.library.show": {"compact":"文献","full":"显示文献栏"},
+  "reader.library.hide": {"compact":"折叠","full":"折叠文献栏"},
+  "reader.library.expand": {"compact":"展开","full":"展开完整文献管理"},
+  "reader.library.pdf-navigation": {"compact":"PDF 导航","full":"PDF 导航"}
 }

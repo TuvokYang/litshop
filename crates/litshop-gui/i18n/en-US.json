@@ -11634,5 +11634,9 @@
   "reader.text.discard": {"compact":"Discard","full":"Discard unsaved changes"},
   "reader.text.close": {"compact":"Close","full":"Close text tab"},
   "reader.text.status-plain-text": {"compact":"Plain Text","full":"Plain Text"},
-  "reader.text.status-saved-size": {"compact":"Saved {size}","full":"Saved file size {size}"}
+  "reader.text.status-saved-size": {"compact":"Saved {size}","full":"Saved file size {size}"},
+  "reader.library.show": {"compact":"Library","full":"Show literature pane"},
+  "reader.library.hide": {"compact":"Collapse","full":"Collapse literature pane"},
+  "reader.library.expand": {"compact":"Expand","full":"Expand full literature management"},
+  "reader.library.pdf-navigation": {"compact":"PDF navigation","full":"PDF navigation"}
 }

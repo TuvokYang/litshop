@@ -188,7 +188,7 @@ impl Workbench {
             }
             self.reset_reader_page_input=false;
         }
-        if !self.pdf_reader_in_center() || cx.has_active_drag() { return; }
+        if !self.pdf_reader_in_center() || cx.has_active_drag() || self.desktop.split_drag.is_some() { return; }
         let (panes,total,_)=self.library_split_metrics(window);
         let width=panes.reader_fit_width(total);
         let desired=((width/620.*100.).floor() as u32).clamp(35,250);
@@ -271,7 +271,8 @@ impl Workbench {
         if let Some(p)=missing{let _=self.request_viewport_page(p,draft||p!=visible,cx);}
         cx.notify();
     }
-    fn request_reader_thumbnails(&mut self,page:u32,cx:&mut Context<Self>)->Result<()>{
+    pub(super) fn request_reader_thumbnails(&mut self,page:u32,cx:&mut Context<Self>)->Result<()>{
+        if !self.desktop.reader_sidebar{return Ok(());}
         let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
         if !r.sidebar_open||r.sidebar_tab!=reader::ReaderSidebar::Thumbnails{return Ok(());}
         if r.loading||r.thumb_loading{r.requested_thumb=Some(page);return Ok(());}
@@ -296,7 +297,8 @@ impl Workbench {
     /// Schedule one native outline read for the exact current PDF source.
     /// Deferred while page/thumbnail work is active; callbacks check both
     /// open-tab and per-request serial plus the complete exact source proof.
-    fn request_reader_outline(&mut self,cx:&mut Context<Self>)->Result<()>{
+    pub(super) fn request_reader_outline(&mut self,cx:&mut Context<Self>)->Result<()>{
+        if !self.desktop.reader_sidebar{return Ok(());}
         let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
         if !r.sidebar_open||r.sidebar_tab!=reader::ReaderSidebar::Outline||r.outline.is_some()||r.outline_loading||r.loading||r.thumb_loading{return Ok(());}
         let Some(identity)=r.viewport_source.clone()else{return Ok(());};
@@ -325,19 +327,21 @@ impl Workbench {
             });
         }).detach();Ok(())
     }
-    /// Existing View/menu and reader toolbar controls route the one active
-    /// left slot. PDF navigation keeps its actual thumbnail/outline state;
-    /// publication/HTML/Markdown keep their collections preference.
+    /// PDF's existing navigation control switches the contents of the
+    /// single outer left slot. The separate literature-pane control owns
+    /// visibility, so thumbnails/outline/annotations are never a fourth pane.
     pub(super) fn toggle_reader_navigation(&mut self,cx:&mut Context<Self>){
         if self.pdf_reader_in_center(){
             let page=if let Some(r)=self.reader.as_mut(){
-                r.sidebar_open=!r.sidebar_open;r.fit_pending=r.auto_fit;
+                r.sidebar_open=!(r.sidebar_open&&self.desktop.reader_sidebar);r.fit_pending=r.auto_fit;
                 if !r.sidebar_open{r.cancel_outline();}
                 r.visible_page
             }else{return;};
+            self.desktop.reader_sidebar=true;
+            self.desktop.split_drag=None;
             let _=self.request_reader_thumbnails(page,cx);let _=self.request_reader_outline(cx);
         }else{
-            self.desktop.reader_sidebar=!self.desktop.reader_sidebar;
+            self.toggle_library_pane(cx);
         }
         cx.notify();
     }
@@ -1114,10 +1118,10 @@ impl Workbench {
         }
         Ok(())
     }
-    fn render_reader_sidebar(&self,width:f32,cx:&mut Context<Self>)->Div{
+    pub(super) fn render_reader_sidebar(&self,width:f32,cx:&mut Context<Self>)->Div{
         use crate::design_system as ds;
         let Some(r)=self.reader.as_ref()else{return div();};
-        let mut panel=div().w(px(width)).min_w_0().h_full().flex_shrink_0().overflow_hidden().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
+        let mut panel=div().w(px(width)).min_w_0().min_h_0().flex_1().overflow_hidden().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
             .child(div().flex().items_center().gap_1().h(px(40.)).px_1()
                 .child(ds::action("pdf-thumbs","grid",crate::i18n::action("pdf-thumbs"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Thumbnails{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Thumbnails,cx))))
                 .child(ds::action("pdf-annotations","note",crate::i18n::action("pdf-annotations"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Annotations{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Annotations,cx))))
@@ -1214,7 +1218,7 @@ impl Workbench {
         panel
     }
 
-    pub(super) fn render_reader(&self,panes:crate::library_split::Widths,split_total:f32,rail_width:f32,cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_reader(&self,cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = self.reader.as_ref() else {
             return div().into_any_element();
         };
@@ -1406,9 +1410,7 @@ impl Workbench {
             .children(r.error.as_ref().map(|e|div().p_2().text_color(rgb(0xB42318)).child(e.clone())))
              .children((r.loading && r.viewport_source.is_none()).then(||muted(crate::i18n::text("ui.reader-ui.loading-page-in-the-background"))))
             .child(div().flex().flex_1().min_h_0().min_w_0().relative()
-                .children(sidebar_visible.then(||self.render_reader_sidebar(panes.left,cx)))
-                .child(div().id("pdf-horizontal").bg(crate::native_theme::pdf_surround()).flex_1().min_w_0().min_h_0().overflow_x_scroll().flex().child(gpui::list(r.list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_continuous_page(i,cx))).flex_1().min_h_0().min_w(px(r.logical_width()+24.))))
-                .children(sidebar_visible.then(||self.library_split_handle(crate::library_split::Edge::Left,panes,split_total,rail_width,cx))))
+                .child(div().id("pdf-horizontal").bg(crate::native_theme::pdf_surround()).flex_1().min_w_0().min_h_0().overflow_x_scroll().flex().child(gpui::list(r.list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_continuous_page(i,cx))).flex_1().min_h_0().min_w(px(r.logical_width()+24.)))))
             .children((r.composer_open||r.select_region||!self.reader_comment_input.read(cx).value().trim().is_empty()).then(||div().border_t_1().border_color(rgb(BORDER)).p_1().bg(rgb(0xffffff)).flex().flex_col().gap_1()
                 .children(r.select_region.then(||div().flex().flex_col().gap_1()
                     .child(div().flex().gap_1().items_center().child(div().flex_1().min_w_0().child(Input::new(&self.reader_rect_input)))

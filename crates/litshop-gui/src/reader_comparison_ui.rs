@@ -348,40 +348,42 @@ impl Workbench{
         let right=self.comparison.view(PaneId::Right).map(|view|view.token());
         // Keep the same 8px layout band, but paint its handle above both
         // clipped viewports so a document's selection hitbox cannot cover it.
-        let mut divider=div().id("compare-divider").absolute().left(px(layout.left)).top_0()
+        let divider=div().id("compare-divider").absolute().left(px(layout.left)).top_0()
             .w(px(layout.divider)).h_full().cursor(gpui::CursorStyle::ResizeLeftRight)
             .block_mouse_except_scroll().flex().justify_center().child(div().w(px(1.)).h_full().bg(rgb(ds::LINE)));
-        if let (Some(left),Some(right))=(left,right){
-            divider=divider.capture_any_mouse_down(cx.listener(move|this,event:&gpui::MouseDownEvent,window,cx|{
-                if event.button==MouseButton::Left&&!cx.has_active_drag()
-                    &&this.comparison.begin_divider_press(left,right,f32::from(event.position.x),total_center){
-                    // Unlike on_drag, the physical press is now the entire
-                    // admission. Do not run any bubble-phase selection,
-                    // clicking, focus transfer or pending GPUI drag admission.
-                    window.prevent_default();cx.stop_propagation();cx.notify();
-                }
-            }));
-        }
-        // GPUI's capture_any_mouse_* callbacks still require a hovered
-        // hitbox. The divider and document selection hitboxes intentionally
-        // block the parent's hover, and the pointer soon leaves the divider.
-        // Register one real window capture listener before either pane is
-        // painted. Canvas has no hitbox and does not occlude content; it only
-        // acts on an earlier exact hovered divider press.
+        // The drawing band above and the physical capture below share the
+        // same layout offset. GPUI hitbox.hovered can be false even on the
+        // visible seam; use the actual measured/clipped canvas bounds in
+        // window-local coordinates instead. Register before either pane.
         let weak=cx.weak_entity();
         let pressed=self.comparison.divider_pressed();
-        let capture=canvas(|_,_,_|(),move|_,(),window,_|{
+        let capture=canvas(|_,_,_|(),move|bounds,(),window,_|{
             if pressed{window.set_window_cursor_style(gpui::CursorStyle::ResizeLeftRight);}
+            let rectangle=|b:gpui::Bounds<Pixels>|[f32::from(b.left()),f32::from(b.top()),f32::from(b.right()),f32::from(b.bottom())];
+            let measured=rectangle(bounds);
+            let clip=rectangle(window.content_mask().bounds);
             let down=weak.clone();
-            window.on_mouse_event(move|event:&gpui::MouseDownEvent,phase,_,app|{
-                if !phase.capture()||event.button!=MouseButton::Left
-                    ||!down.read_with(app,|this,_|this.comparison.divider_pressed()).unwrap_or(false){return;}
-                // A fresh press recovers a lost release after focus loss.
-                // Always let the new real press reach its own hitbox.
+            window.on_mouse_event(move|event:&gpui::MouseDownEvent,phase,window,app|{
+                if !phase.capture()||event.button!=MouseButton::Left{return;}
+                let point=[f32::from(event.position.x),f32::from(event.position.y)];
+                let hit=compare::pointer_hits_horizontal_band(measured,clip,layout.left,layout.divider,point);
+                if !hit&&!down.read_with(app,|this,_|this.comparison.divider_pressed()).unwrap_or(false){return;}
+                let blocked=app.has_active_drag()||crate::owned_dialog::active(window,app);
                 let _=down.update(app,|this,cx|{
-                    if let Some(id)=this.comparison.divider_press_id(){
-                        if this.comparison.finish_divider_press(id){cx.notify();}
+                    // Recover a lost release before examining this new press.
+                    let retired=this.comparison.divider_press_id().is_some_and(|id|this.comparison.finish_divider_press(id));
+                    let mut armed=false;
+                    if hit&&!blocked&&!this.notifications.open&&this.mode==WorkbenchMode::Library{
+                        if let (Some(left),Some(right))=(left,right){
+                            armed=this.comparison.begin_divider_press(left,right,point[0],total_center);
+                        }
                     }
+                    if armed{
+                        // Only the exact measured band and live pair receive
+                        // pointer ownership. No pane focus or selection.
+                        window.prevent_default();cx.stop_propagation();
+                    }
+                    if armed||retired{cx.notify();}
                 });
             });
             let motion=weak.clone();
