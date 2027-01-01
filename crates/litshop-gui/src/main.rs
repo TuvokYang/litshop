@@ -875,7 +875,7 @@ impl Workbench {
                         if let Some(m) = outcome.media.take() {
                             self.search_source = None;
                             if let Err(e) = self.launch_media(m, cx) {
-                                self.tabs.abort();self.report(Err(e), "");
+                                self.tabs.abort();self.cancel_literature_default();self.report(Err(e), "");
                             }
                         }
                         if let Some(batch)=outcome.reader_comparison.take(){self.finish_comparison_batch(batch,package_control.cancelled(),cx);}
@@ -1174,13 +1174,17 @@ impl Workbench {
                         if self.library.is_some() {
                             let _ = self.refresh();
                         }
-                        if failed_saved.as_ref().is_some_and(|unit| self.selected.as_ref()==Some(unit))&&!jobs::is_cancelled_error(&error){
-                            // A verified reopen failed: show current metadata,
-                            // never paint old bytes/coordinates or retry the same
-                            // invalid remembered source on every unit click.
-                            self.desktop.details=true;self.remember_literature_details();
-                        }
-                        if package_completion.is_some()&&jobs::is_cancelled_error(&error){
+                        let cancelled=jobs::is_cancelled_error(&error);
+                        let retried=if cancelled{
+                            self.cancel_literature_default();false
+                        }else{
+                            match self.retry_failed_literature_open(failed_saved.as_deref(),cx){
+                                Ok(value)=>value,Err(e)=>{self.cancel_literature_default();self.report(Err(e),"");false}
+                            }
+                        };
+                        if retried{
+                            self.notifications.warn_from(notify::Source::Library,"默认阅读附件未能打开，正在尝试当前文献的下一可读附件。",Instant::now());
+                        }else if package_completion.is_some()&&cancelled{
                             // Owner-requested cancellation is a normal partial
                             // completion, not an unrelated red I/O failure.
                             self.report(Ok(()),crate::i18n::text("package.dialog.cancelled"));
@@ -1209,6 +1213,7 @@ impl Workbench {
                 self.sync_modal_worker_disconnected(&package_control);
                 self.package_panel.finish(&package_control,package_ui::Completion::interrupted(),cx);
                 self.job = None;
+                self.tabs.abort();self.cancel_literature_default();
                 self.profiles.finish_transfer_job();
                 if let Some(r)=self.reader.as_mut().filter(|r|r.markup_pending){
                     r.markup_pending=false;

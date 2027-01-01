@@ -93,10 +93,12 @@ fn readable(a:&litshop_core::Attachment)->Option<Kind>{
     else if a.media_type.starts_with("audio/")||a.media_type.starts_with("video/"){Some(Kind::Media)}
     else{None}
 }
-fn default_attachment(m:&UnitManifest)->Option<litshop_core::Attachment>{
-    m.attachments.iter().find(|a|readable(a)==Some(Kind::Pdf))
-        .or_else(||m.attachments.iter().find(|a|readable(a).is_some())).cloned()
+fn default_candidates(m:&UnitManifest)->VecDeque<litshop_core::Attachment>{
+    m.attachments.iter().filter(|a|readable(a)==Some(Kind::Pdf))
+        .chain(m.attachments.iter().filter(|a|readable(a).is_some_and(|k|k!=Kind::Pdf)))
+        .take(32).cloned().collect()
 }
+#[cfg(test)]fn default_attachment(m:&UnitManifest)->Option<litshop_core::Attachment>{default_candidates(m).pop_front()}
 struct Store{directory:PathBuf,library:PathBuf,projected:PathBuf}
 impl Store{
     fn new(directory:PathBuf,root:&Path)->Result<Self>{
@@ -142,7 +144,8 @@ impl Store{
         stage.persist(&target).map_err(|e|e.error)?;Ok(())
     }
 }
-#[derive(Default)]pub(super) struct ViewMemory{last:Option<(PathBuf,String,Memory)>}
+struct DefaultOpen{root:PathBuf,unit:String,remaining:VecDeque<litshop_core::Attachment>}
+#[derive(Default)]pub(super) struct ViewMemory{last:Option<(PathBuf,String,Memory)>,default_open:Option<DefaultOpen>}
 impl ViewMemory{
     fn remember(&mut self,root:&Path,unit:&str,m:Memory){
         // Another window may have changed the same unit record. Reuse a
@@ -193,6 +196,7 @@ impl Workbench{
     }
     pub(super) fn open_literature_last_view(&mut self,m:UnitManifest,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(!m.deleted&&self.guard_switch(cx),"Finish current reader draft or job");
+        self.cancel_literature_default();
         self.remember_literature_view();
         let memory=Store::open(&self.root).and_then(|s|s.read(&m.id)).ok().flatten();
         if let Some(memory)=memory{
@@ -208,17 +212,62 @@ impl Workbench{
         // Changed/missing manifest identity: never apply old coordinates.
         // Native open verifies the selected original; no arbitrary external
         // program is launched for an unsupported first attachment.
-        if let Some(a)=default_attachment(&m){
-            self.select_loaded(m)?;
+        self.begin_fresh_literature_default(m,cx)
+    }
+    fn begin_fresh_literature_default(&mut self,m:UnitManifest,cx:&mut Context<Self>)->Result<()>{
+        let candidates=default_candidates(&m);
+        if candidates.is_empty(){return self.open_literature_details(m);}
+        let unit=m.id.clone();self.select_loaded(m)?;
+        self.reader_view_memory.default_open=Some(DefaultOpen{root:self.root.clone(),unit,remaining:candidates});
+        if self.try_next_literature_default(cx)?{Ok(())}else{
+            self.desktop.details=true;self.remember_literature_details();Ok(())
+        }
+    }
+    fn try_next_literature_default(&mut self,cx:&mut Context<Self>)->Result<bool>{
+        self.tabs.abort();
+        loop{
+            let Some(chain)=self.reader_view_memory.default_open.as_mut()else{return Ok(false)};
+            if self.root!=chain.root||self.selected.as_deref()!=Some(chain.unit.as_str()){
+                self.reader_view_memory.default_open=None;return Ok(false);
+            }
+            let unit=chain.unit.clone();
+            let Some(a)=chain.remaining.pop_front()else{self.reader_view_memory.default_open=None;return Ok(false)};
+            // The next candidate is fresh, and no coordinates from a failed
+            // saved source or a previous candidate can enter its prompt.
+            // Exact current manifest membership is rechecked ahead of the
+            // existing native loader; candidate failure is not success.
+            let m=self.lib()?.load(&unit)?;
+            if m.deleted||!m.attachments.iter().any(|v|v.id==a.id&&v.version==a.version&&v.sha256==a.sha256){continue;}
             let kind=readable(&a);
             self.desktop.inspector=if kind==Some(Kind::Pdf){desktop_ui::Inspector::Annotations}else{desktop_ui::Inspector::Attachments};
-            match kind{
+            let start=match kind{
                 Some(Kind::Pdf)=>self.open_pdf_checked(a.id,None,1,Some((a.version,Some(a.sha256))),cx),
                 Some(Kind::Document|Kind::Epub)=>self.open_publication(a.id,a.file_name,kind==Some(Kind::Epub),cx),
                 Some(Kind::Media)=>self.open_media(a.id,a.file_name,cx),
-                None=>unreachable!()
-            }
-        }else{self.open_literature_details(m)}
+                None=>continue
+            };
+            // Synchronous denial (busy, tab bound, review) must not
+            // be interpreted as an unreadable attachment and retried.
+            if let Err(error)=start{self.reader_view_memory.default_open=None;self.tabs.abort();return Err(error)}
+            return Ok(true)
+        }
+    }
+    pub(super) fn cancel_literature_default(&mut self){self.reader_view_memory.default_open=None;}
+    /// A failed actual native open only retries while the exact owner and
+    /// unit are still selected. Saved coordinates are discarded first.
+    pub(super) fn retry_failed_literature_open(&mut self,failed_saved:Option<&str>,cx:&mut Context<Self>)->Result<bool>{
+        if let Some(unit)=failed_saved{
+            if self.selected.as_deref()!=Some(unit){return Ok(false);}
+            let m=self.lib()?.load(unit)?;
+            self.begin_fresh_literature_default(m,cx)?;
+            return Ok(self.job.is_some())
+        }
+        if self.reader_view_memory.default_open.is_none(){return Ok(false);}
+        if self.try_next_literature_default(cx)?{return Ok(true);}
+        if self.reader.is_none()&&self.publication.is_none()&&self.media.is_none(){
+            self.desktop.details=true;self.remember_literature_details();
+        }
+        Ok(false)
     }
     fn open_literature_details(&mut self,m:UnitManifest)->Result<()>{
         self.select_loaded(m)?;self.desktop.details=true;self.desktop.inspector_visible=true;self.remember_literature_details();Ok(())
@@ -259,6 +308,7 @@ impl Workbench{
         let mut changed=manifest.clone();changed.attachments.retain(|a|a.id!=loc.attachment);assert!(v.location(&changed).is_none());
         let mut preferred=manifest.clone();preferred.attachments.last_mut().unwrap().media_type="application/pdf".into();
         assert_eq!(default_attachment(&preferred).unwrap().media_type,"application/pdf");
+        let candidates=default_candidates(&preferred);assert_eq!(candidates.len(),2);assert_eq!(candidates[0].media_type,"application/pdf");assert_ne!(candidates[1].media_type,"application/pdf");
         let mut pdf=manifest.clone();pdf.attachments[0].media_type="application/pdf".into();
         let a=&pdf.attachments[0];let stale=Memory::attachment(a,Cursor::Pdf{delta:Some("removed-delta".into()),
             delta_sha:Some("c".repeat(64)),page:5,zoom:125,fit:false,offset_milli:500});

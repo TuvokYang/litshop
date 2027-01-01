@@ -13,8 +13,13 @@ launch an external program; the unit metadata is the fallback. A stored
 attachment is accepted only if the active manifest retains the exact
 original ID, version and hash, and for displayed PDF deltas the exact
 delta ID/hash belongs to that original. The actual native loader verifies
-source bytes. If a saved source fails verified open, current details are
-shown with the existing error; it is not endlessly retried. A changed
+source bytes. If a saved source fails verified open, its old cursor is discarded. A
+fresh native default is attempted, PDF first, then other current supported
+attachments; verified-open failures advance an exact manifest candidate
+chain capped at 32. Cancellation never restarts the chain. All attempted
+candidates failing leave current details and the actual error; no external
+program is automatically opened. An attachment whose renderer later
+fails after verified open retains the existing viewer error. A changed
 manifest selection starts with a fresh default, not old offsets.
 
 The record stores PDF page, zoom, fit and logical within-page fraction
@@ -32,6 +37,8 @@ and unit identity, never a serialized filesystem pathname. No title,
 document content, selected text or external credentials are saved; no
 library or sync schema is changed. The record is flushed at actual open,
 view switch/close and normal window disposal when a valid cursor exists.
+Comparison/ordinary editor overlays do not turn a hidden background
+reader into the most recent view.
 Writes are best effort; a failed device preference does not make an
 otherwise successful document open fail. This release does not promise
 crash-perfect scroll position, persistence of comparison split state,

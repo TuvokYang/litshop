@@ -258,8 +258,8 @@ impl Workbench {
         // Actual ordinary document opening (e.g. from an attachment in
         // the global inspector) exits compare. Comparison opens never use
         // this primary reader/tab-history path.
-        self.comparison.clear();
         self.remember_reader_tab();
+        self.comparison.clear();
         if self.tabs.pending_mode.is_none() {
             self.tabs.pending_previous = self.current_location();
             self.tabs.pending_mode = Some(HistoryMode::Normal);
@@ -281,13 +281,15 @@ impl Workbench {
                 }
             }
             self.tabs.commit(loc);
+            self.cancel_literature_default();
             self.remember_literature_view();
         }
     }
     pub fn close_active_view(&mut self) {
+        self.cancel_literature_default();
+        self.remember_reader_tab();
         self.editable_text.deactivate();
         self.comparison.clear();
-        self.remember_reader_tab();
         self.library_results=None;
         self.pdf_index_reset_review = None;
         self.reader_assistant.clear();
