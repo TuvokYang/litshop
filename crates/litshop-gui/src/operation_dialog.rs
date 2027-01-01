@@ -212,12 +212,14 @@ impl Workbench {
                 Some((self.filter_input.clone(), self.query_tags.clone()));
         }
         self.set_operation_flag(kind, true);
-        let (width, height) = if kind == OperationKind::Profiles && self.profiles.has_transfer_review() {
+        let scoped_add=kind==OperationKind::Organization&&self.stable_org.collection_add_scope.is_some();
+        let (width, height) = if scoped_add{(420.,136.)}
+        else if kind == OperationKind::Profiles && self.profiles.has_transfer_review() {
             (700., crate::profiles_ui::LOCATION_REVIEW_HEIGHT)
         } else {
             kind.dimensions()
         };
-        let spec = DialogSpec::new(kind.title(), width, height)
+        let spec = DialogSpec::new(if scoped_add{crate::i18n::text("library.collection.add")}else{kind.title()}, width, height)
             .min_size(width.min(460.), height.min(340.));
         let opened = owned_dialog::open(window, cx, spec, move |owner, window, cx| {
             OperationDialog::new(owner, kind, serial, window, cx)
@@ -334,6 +336,7 @@ impl Workbench {
             self.profiles.cancel_transfer_review();
         }
         if kind==OperationKind::SyncReview { self.discard_sync_modal_review(); }
+        if kind==OperationKind::Organization{self.stable_org.collection_add_scope=None;}
         let preserve_feedback = kind == OperationKind::Profiles && self.desktop.close_operation_for_review;
         self.desktop.close_operation_for_review = false;
         self.set_operation_flag(kind, false);
@@ -567,6 +570,7 @@ impl Workbench {
                 .into_any_element(),
             OperationKind::Batch if self.batch_preview.is_some() => self.render_batch_review(cx),
             OperationKind::Batch => self.desktop_batch_panel(cx).into_any_element(),
+            OperationKind::Organization if self.stable_org.collection_add_scope.is_some() => self.render_scoped_collection_add(cx).into_any_element(),
             OperationKind::Organization if self.batch_preview.is_some() => {
                 self.render_batch_review(cx)
             }
