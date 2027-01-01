@@ -11458,6 +11458,14 @@
     "full": "Selection summary",
     "compact": "Selection summary"
   },
+  "reader.assistant.no-translator-model": {
+    "full": "No translation model configured. Add one under Tools → Agent configuration.",
+    "compact": "No translation model"
+  },
+  "reader.assistant.no-assistant-model": {
+    "full": "No assistant model configured. Add one under Tools → Agent configuration.",
+    "compact": "No assistant model"
+  },
   "reader.assistant.unavailable": {
     "full": "Reading assistant unavailable",
     "compact": "Unavailable"

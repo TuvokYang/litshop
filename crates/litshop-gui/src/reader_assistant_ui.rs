@@ -26,6 +26,12 @@ pub(super) fn reader_selection_actions()->[(ReaderAssistantKind,&'static str,&'s
      (ReaderAssistantKind::Summary,"reader-summary-selection","document","reader.assistant.summarize")]
 }
 fn reader_dialog_has_question(purpose:ReaderAssistantKind)->bool{purpose==ReaderAssistantKind::Conversation}
+fn missing_reader_model_key(purpose:ReaderAssistantKind,profiles_loaded:bool,profile_count:usize)->Option<&'static str>{
+    (profiles_loaded&&profile_count==0).then_some(match purpose{
+        ReaderAssistantKind::Translation=>"reader.assistant.no-translator-model",
+        ReaderAssistantKind::Conversation|ReaderAssistantKind::Summary=>"reader.assistant.no-assistant-model",
+    })
+}
 const TRANSLATION_LANGUAGES:&[(&str,&str)]=&[
     ("zh-CN","简体中文"),("zh-TW","繁體中文"),("en","English"),("ja","日本語"),("ko","한국어"),
     ("fr","Français"),("de","Deutsch"),("es","Español"),("pt","Português"),("it","Italiano"),
@@ -477,23 +483,24 @@ struct Dialog {
     owner:owned_dialog::DialogOwner<Workbench>,
     root:PathBuf,selection:Selection,
     live:Arc<AtomicBool>,sender:mpsc::Sender<Command>,receiver:mpsc::Receiver<Event>,
-    profiles:Vec<ProfileChoice>,selected:Option<usize>,purpose:ReaderAssistantKind,language:&'static str,question:Option<Entity<InputState>>,one_shot_finished:bool,
+    focus:gpui::FocusHandle,profiles_loaded:bool,profiles:Vec<ProfileChoice>,selected:Option<usize>,purpose:ReaderAssistantKind,language:&'static str,question:Option<Entity<InputState>>,one_shot_finished:bool,
     preparing:bool,launch:Option<LaunchSummary>,prompt:Option<(String,Option<String>,Option<String>)>,phase:Option<ReaderPhase>,active_kind:Option<ReaderAssistantKind>,error:bool,
     continuing:bool,continuation_started:bool,budget:ReaderBudgetStatus,admission_denial:Option<AdmissionDenial>,
     result_guard:ResultGuard,stream:String,terminal:Option<ReaderTerminal>,cached:Option<ReaderAssistantRecord>,thread_record:Option<ReaderAssistantRecord>,pending_record:Option<(ReaderAssistantRecord,Option<u64>)>,saved:bool,saving:bool,
 }
 impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);}}
+fn prepare_reader_dialog_close(window:&Window,cx:&mut App,live:&AtomicBool,sender:&mpsc::Sender<Command>)->bool{
+    if !owned_dialog::prepare_child_close(window,cx){return false;}
+    live.store(false,Ordering::Release);let _=sender.send(Command::Shutdown);true
+}
 impl Dialog {
     fn new(owner:owned_dialog::DialogOwner<Workbench>,root:PathBuf,selection:Selection,guard:ResultGuard,purpose:ReaderAssistantKind,retained:Option<ReaderAssistantRecord>,w:&mut Window,cx:&mut Context<Self>)->Self{
         let live=Arc::new(AtomicBool::new(true));let (sender,receiver)=spawn_worker(root.clone(),selection.clone(),guard.clone(),live.clone(),purpose,retained.clone());
-        // The native caption X is the only close affordance. Preserve the
-        // existing owned-window teardown and revoke this exact reader actor
-        // before closing, including a close during provider/approval work.
+        // Caption close and the local Escape shortcut share the exact
+        // owner/worker teardown. No second close control or launch.
         let close_live=live.clone();let close_sender=sender.clone();
-        w.on_window_should_close(cx,move|window,cx|{
-            if !owned_dialog::prepare_child_close(window,cx){return false;}
-            close_live.store(false,Ordering::Release);let _=close_sender.send(Command::Shutdown);true
-        });
+        w.on_window_should_close(cx,move|window,cx|prepare_reader_dialog_close(window,cx,&close_live,&close_sender));
+        let focus=cx.focus_handle();focus.focus(w);
         let continuing=retained.is_some();
         let language=if i18n::locale()==i18n::Locale::ZhCn{"zh-CN"}else{"en"};
         let question=reader_dialog_has_question(purpose).then(||cx.new(|cx|InputState::new(w,cx).placeholder(i18n::text("reader.assistant.question"))));
@@ -501,13 +508,13 @@ impl Dialog {
         cx.spawn(async move|weak,cx|{
             loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
         }).detach();
-        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,purpose,language,question,one_shot_finished:false,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,budget:ReaderBudgetStatus::default(),admission_denial:None,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
+        Self{owner,root,selection,live,sender,receiver,focus,profiles_loaded:false,profiles:vec![],selected:None,purpose,language,question,one_shot_finished:false,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,budget:ReaderBudgetStatus::default(),admission_denial:None,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
     }
     fn poll(&mut self,cx:&mut Context<Self>)->bool{
         let mut changed=false;
         for _ in 0..128{match self.receiver.try_recv(){
             Ok(event)=>{changed=true;match event{
-                Event::Profiles(rows)=>{self.profiles=rows;self.preparing=false;},
+                Event::Profiles(rows)=>{self.profiles=rows;self.profiles_loaded=true;self.preparing=false;},
                 Event::Launch(review)=>{self.launch=Some(review);self.preparing=false;},
                 Event::Prompt(p,history,config)=>{self.prompt=Some((p,history,config));self.preparing=false;},
                 Event::Phase(p)=>{self.phase=Some(p);self.preparing=matches!(p,ReaderPhase::Opening|ReaderPhase::Running|ReaderPhase::Closing);if p==ReaderPhase::Closed{self.active_kind=None;}if p==ReaderPhase::Failed{self.error=true;}},
@@ -671,6 +678,9 @@ impl Render for Dialog{
                 .child(dialog_secondary(selection_width,palette,self.selection.text.clone()).text_color(gpui::rgb(palette.ink))));
         if !self.one_shot_finished&&(self.phase.is_none()||self.phase==Some(ReaderPhase::Closed)){
             if self.continuing{body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.continue-policy")));}
+            if let Some(key)=missing_reader_model_key(self.purpose,self.profiles_loaded,self.profiles.len()){
+                body=body.child(dialog_secondary(g.inner,palette,i18n::text(key)).text_color(gpui::rgb(palette.ink)));
+            }
             body=body.children(self.profiles.iter().enumerate().map(|(i,p)|{
                 div().id(("reader-assistant-profile",i)).w(px(g.inner)).min_w(px(g.inner)).max_w(px(g.inner)).h(px(24.)).flex_shrink_0().px(px(6.)).flex().items_center().gap(px(5.)).rounded_sm()
                     .when(self.selected==Some(i),|d|d.bg(gpui::rgba(palette.selected))).hover(|d|d.bg(gpui::rgba(palette.hover)))
@@ -792,7 +802,21 @@ impl Render for Dialog{
                 }else{div()},
             }
         };
-        div().size_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().bg(frosted).text_color(gpui::rgb(palette.ink))
+        div().id("reader-assistant-dialog").size_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().bg(frosted).text_color(gpui::rgb(palette.ink))
+            .track_focus(&self.focus).tab_index(0)
+            .on_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx|{
+                if event.keystroke.key!="escape"||event.keystroke.modifiers.modified()||window.default_prevented()
+                    ||!this.focus.contains_focused(window,cx){return;}
+                // Let the question input (including IME/selection) and any
+                // active popup handle Escape. Only the bare dialog focus
+                // is an unconditional shortcut to close this owned window.
+                if !this.focus.is_focused(window){return;}
+                let live=this.live.clone();let sender=this.sender.clone();
+                window.defer(cx,move|window,cx|{
+                    if prepare_reader_dialog_close(window,cx,&live,&sender){window.remove_window();}
+                });
+                window.prevent_default();cx.stop_propagation();
+            }))
             .child(div().id("reader-assistant-dialog-body").w(px(g.width)).min_w(px(g.width)).max_w(px(g.width)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().child(body))
             .child(footer)
     }
@@ -801,6 +825,17 @@ impl Render for Dialog{
 #[cfg(test)]
 mod compact_reader_dialog_tests{
     use super::*;
+    #[test]
+    fn missing_model_notice_requires_loaded_empty_role_candidates(){
+        for purpose in [ReaderAssistantKind::Translation,ReaderAssistantKind::Conversation,ReaderAssistantKind::Summary]{
+            assert_eq!(missing_reader_model_key(purpose,false,0),None);
+            assert_eq!(missing_reader_model_key(purpose,true,1),None);
+        }
+        assert_eq!(missing_reader_model_key(ReaderAssistantKind::Translation,true,0),Some("reader.assistant.no-translator-model"));
+        for purpose in [ReaderAssistantKind::Conversation,ReaderAssistantKind::Summary]{
+            assert_eq!(missing_reader_model_key(purpose,true,0),Some("reader.assistant.no-assistant-model"));
+        }
+    }
     #[test]
     fn reader_dialog_modes_split_translation_input_and_selection_actions(){
         let actions=reader_selection_actions();

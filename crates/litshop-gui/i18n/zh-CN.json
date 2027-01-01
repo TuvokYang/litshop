@@ -11458,6 +11458,14 @@
     "full": "选区摘要",
     "compact": "选区摘要"
   },
+  "reader.assistant.no-translator-model": {
+    "full": "未配置翻译模型。请在「工具 → Agent 配置」中添加。",
+    "compact": "未配置翻译模型"
+  },
+  "reader.assistant.no-assistant-model": {
+    "full": "未配置助手模型。请在「工具 → Agent 配置」中添加。",
+    "compact": "未配置助手模型"
+  },
   "reader.assistant.unavailable": {
     "full": "阅读助手当前不可用",
     "compact": "不可用"
