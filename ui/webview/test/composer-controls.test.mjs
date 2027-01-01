@@ -18,7 +18,7 @@ test('read-only layout does not require or accept live provider/policy capabilit
  const snapshot={projectId:'project',taskId:'task',revision:1,taskTitle:'Task',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'task',projectTitle:'Research',taskCounts:{done:0,total:0},todoCounts:{done:0,total:0},transcriptAvailable:false}};
  const decode=s=>decodeHostMessage({version:1,type:'research.snapshot',snapshot:s});
  assert.ok(decode(snapshot));
- for(const injected of [{stats:{quotaRemainingPercent:70,context:{used:1,size:2}}},{agents:{choices:[{id:'fake',label:'Model'}]}},{policy:{mode:'scoped_auto',allowedModes:['scoped_auto'],rows:[{operation:'execute',inside:true,outside:false,editable:true}]}},{canSend:true},{canVoice:true}]){
+ for(const injected of [{stats:{quotaRemainingPercent:70,context:{used:1,size:2}}},{agents:{choices:[{id:'fake',label:'Model'}]}},{policy:{mode:'scoped_auto',allowedModes:['scoped_auto'],rows:[{operation:'execute',inside:true,outside:false,editable:true}]}},{canSend:true},{canVoice:true},{composerCapabilities:{mcp:[{title:'Unauthorized device-wide server'}]}}]){
    assert.equal(decode({...snapshot,...injected}),undefined);
  }
 });
@@ -57,15 +57,44 @@ test('actual ResearchView mounts the entire disabled composer and only authorize
    apply(snapshot);
    let shell=cls(root,'composer-shell')[0],input=shell.querySelector('textarea');
    assert.equal(input.readOnly,true);assert.equal(input.rows,3);assert.equal(input.style.height,'78px');
-   assert.equal(buttons(shell).length,11);assert.ok(buttons(shell).every(n=>n.disabled));assert.deepEqual(cls(shell,'composer-input-actions')[0].children.flatMap(n=>n.tagName==='button'?[n.children[0].src.split('/').at(-1)]:n.className.includes('dropdown')?[n.children[0].children[0].src.split('/').at(-1)]:[]),['at-sign.svg','add.svg','mic.svg','send.svg']);
+   assert.equal(buttons(shell).length,12);assert.deepEqual(buttons(shell).filter(n=>!n.disabled).map(n=>n.className),["iconbtn composer-capability-button","meta-control ring-button"]);assert.deepEqual(cls(shell,'composer-input-actions')[0].children.flatMap(n=>n.tagName==='button'?[n.children[0].src.split('/').at(-1)]:n.className.includes('dropdown')?[n.children[0].children[0].src.split('/').at(-1)]:[]),['at-sign.svg','add.svg','grid.svg','mic.svg','send.svg']);
    assert.equal(cls(shell,'toolbar-stats')[0].textContent,'轮次 — · 工具 — · 速度 — TPS');
    assert.deepEqual(cls(shell,'quota-control').map(n=>n.children[0].textContent),['—%','—']);assert.equal(cls(shell,'context-unknown').length,1);
-   buttons(shell).forEach(n=>n.click());assert.equal(intents.length,0);
+   // Local-only capability display does not imply an empty or selected
+   // directory, and cannot issue host commands.
+   label(shell,'能力').click();shell=cls(root,'composer-shell')[0];
+   let card=cls(shell,'composer-capability-card')[0],tabs=cls(card,'composer-capability-tab');
+   assert.equal(cls(shell,'composer-capability-card').length,1);
+   assert.deepEqual(tabs.map(t=>t.textContent),['MCP','Subagent','Skills','Workflow']);
+   for(let i=0;i<tabs.length;i++){
+     tabs[i].onmouseenter();
+     assert.equal(tabs[i].getAttribute('aria-selected'),'true');
+     assert.equal(cls(card,'composer-capability-unavailable')[0].textContent,'当前会话能力列表暂不可用');
+     assert.equal(buttons(card).length,4);
+   }
+   assert.equal(intents.length,0);label(shell,'能力').click();shell=cls(root,'composer-shell')[0];
+   buttons(shell).filter(n=>n.disabled).forEach(n=>n.click());assert.equal(intents.length,0);
+   cls(shell,'ring-button')[0].click();shell=cls(root,'composer-shell')[0];
+   assert.deepEqual(cls(shell,'context-breakdown')[0].children.filter(n=>n.tagName==='dd').map(n=>n.textContent),['—','—','—','—']);
+   assert.ok(cls(shell,'usage-panel')[0].textContent.includes('— / —'));
+   assert.match(label(shell,'模型').title,/上下文窗口：—\n最大输出：—\n能力：—/);
+   assert.equal(cls(shell,'usage-panel')[0].children.filter(n=>n.tagName==='dl').length,1);
+   cls(shell,'ring-button')[0].click();
    const {progress,...base}=snapshot;
-   const active={...base,revision:2,status:'running',canSend:true,canVoice:true,canAttach:true,contextChoices:[{id:'context',label:'Actual selected reference'}],agents:{currentId:'a',choices:[{id:'a',label:'ACP Agent'}]},models:{currentId:'old',choices:[{id:'old',label:'Model A'},{id:'new',label:'Model B'}]},thinking:{currentId:'high',choices:[{id:'high',label:'高'}]},policy:{mode:'scoped_auto',allowedModes:['manual','scoped_auto'],rows:[{operation:'read',inside:true,outside:false,editable:true},{operation:'edit',inside:true,outside:false,editable:true},{operation:'execute',inside:true,outside:false,editable:true}]},stats:{rounds:8,toolCalls:12,currentTps:42.12,quotaRemainingPercent:92,balance:{amount:12.34,currency:'CNY'},context:{used:53000,size:200000}}};
+   const active={...base,revision:2,status:'running',canSend:true,canVoice:true,canAttach:true,contextChoices:[{id:'context',label:'Actual selected reference'}],agents:{currentId:'a',choices:[{id:'a',label:'ACP Agent'}]},models:{currentId:'old',choices:[{id:'old',label:'Model A'},{id:'new',label:'Model B'}]},thinking:{currentId:'high',choices:[{id:'high',label:'高'}]},policy:{mode:'scoped_auto',allowedModes:['manual','scoped_auto'],rows:[{operation:'read',inside:true,outside:false,editable:true},{operation:'edit',inside:true,outside:false,editable:true},{operation:'execute',inside:true,outside:false,editable:true}]},stats:{rounds:8,toolCalls:12,currentTps:42.12,quotaRemainingPercent:92,balance:{amount:12.34,currency:'CNY'},context:{used:53000,size:200000,conversation:24000,tools:0}}};
    apply(active);shell=cls(root,'composer-shell')[0];
+   label(shell,'能力').click();shell=cls(root,'composer-shell')[0];
+   card=cls(shell,'composer-capability-card')[0];tabs=cls(card,'composer-capability-tab');tabs[2].click();
+   assert.equal(cls(card,'composer-capability-unavailable')[0].textContent,'当前会话能力列表暂不可用');
+   assert.equal(intents.length,0);label(shell,'能力').click();shell=cls(root,'composer-shell')[0];
    assert.equal(cls(shell,'toolbar-stats')[0].textContent,'轮次 8 · 工具 12 · 速度 42.12 TPS');
    assert.deepEqual(cls(shell,'quota-control').map(n=>n.children[0].textContent),['92%','￥12.34']);assert.equal(cls(shell,'ring')[0].style['--used'],'26.5%');
+   cls(shell,'ring-button')[0].click();shell=cls(root,'composer-shell')[0];
+   assert.deepEqual(cls(shell,'context-breakdown')[0].children.filter(n=>n.tagName==='dd').map(n=>n.textContent),['0.00','24.00k','—','—']);
+   assert.match(label(shell,'模型').title,/上下文窗口：200\.00k\n最大输出：—\n能力：—/);
+   assert.equal(cls(shell,'usage-panel')[0].children.filter(n=>n.tagName==='dl').length,1);
+   assert.doesNotMatch(cls(shell,'usage-panel')[0].textContent,/最大输出|TPS|RPM|工具轮次|模型档位/);
+   assert.equal(intents.length,0);cls(shell,'ring-button')[0].click();shell=cls(root,'composer-shell')[0];
    label(shell,'自动授权').click();shell=cls(root,'composer-shell')[0];
    assert.deepEqual(descendants(cls(shell,'policy-scope-grid')[0]).filter(n=>n.tagName==='input').map(n=>n.checked),[true,false,true,false,true,false]);
    const edit=label(shell,'编辑 项目内');edit.checked=false;edit.onchange();assert.equal(edit.checked,true);assert.deepEqual(intents.at(-1).command,{kind:'set_policy',operation:'edit',scope:'inside',enabled:false});
@@ -75,6 +104,6 @@ test('actual ResearchView mounts the entire disabled composer and only authorize
    apply({...active,revision:3,canSend:false,canStop:true,submissionResult:{requestId:submission.requestId,accepted:true}});shell=cls(root,'composer-shell')[0];assert.equal(shell.querySelector('textarea').value,'');label(shell,'暂停').click();assert.deepEqual(intents.at(-1).command,{kind:'stop'});
    const count=intents.length;
    assert.equal(view.applyCoordinatorSnapshot({projectId:snapshot.projectId,generation:'1',viewRevision:4,main:{conversationId:'00000000-0000-4000-8000-000000000003',revision:'1',phase:'closed',name:'Coordinator',todoCounts:{done:0,total:0},todos:[],delegations:[],hasMoreDelegations:false}}),true);
-   shell=cls(root,'composer-shell')[0];assert.ok(buttons(shell).every(n=>n.disabled));buttons(shell).forEach(n=>n.click());assert.equal(intents.length,count);
+   shell=cls(root,'composer-shell')[0];assert.deepEqual(buttons(shell).filter(n=>!n.disabled).map(n=>n.className),["iconbtn composer-capability-button","meta-control ring-button"]);buttons(shell).forEach(n=>n.click());assert.equal(intents.length,count);
  }finally{globalThis.document=oldDocument;globalThis.requestAnimationFrame=oldFrame}
 });

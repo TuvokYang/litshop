@@ -628,6 +628,7 @@ pub(super) struct AgentWindow{
     independent_children:Option<Subagents>,
     workspace_reviews:workspace_review_ui::WorkspaceReviewQueue,
     workspace_policy_open:Option<String>,
+    composer_capability_tab:std::rc::Rc<Cell<litshop_research::lazy_capabilities::ComposerCapabilityKind>>,
     composer_policy_column:research_column::ColumnMeasure,
     transcript_column:research_column::ColumnMeasure,
     study_column:research_column::ColumnMeasure,
@@ -733,7 +734,7 @@ impl AgentWindow{
         let mut session_manager=SessionManager::new();
         session_manager.set_result_guard(secret_requests.guard()).expect("Fresh session manager accepts its host output guard");
         let scheduler_guard=secret_requests.guard();
-        let mut this=Self{manager:session_manager,secret_requests,outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,independent_review:None,independent_prompt:None,independent_children:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,composer_policy_column:Default::default(),transcript_column:Default::default(),study_column:Default::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
+        let mut this=Self{manager:session_manager,secret_requests,outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,independent_review:None,independent_prompt:None,independent_children:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,composer_capability_tab:std::rc::Rc::new(Cell::new(litshop_research::lazy_capabilities::ComposerCapabilityKind::Mcp)),composer_policy_column:Default::default(),transcript_column:Default::default(),study_column:Default::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
@@ -2091,7 +2092,7 @@ impl AgentWindow{
                 }
                 menu
              })))
-             .children((c.connected||c.busy||!c.independent&&!c.messages.is_empty()||c.local_history.is_some()).then(||session_controls::composer_profile(&profile_title,compact_composer,cx)))
+             .children((c.connected||c.busy||!c.independent&&!c.messages.is_empty()||c.local_history.is_some()).then(||session_controls::composer_profile(&profile_title,&c.id,runtime_status.as_ref(),c.connected||c.busy,compact_composer,cx)))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_controls(s,compact_composer,cx)))
              .child(div().flex_1().min_w_0())
              .children((!empty).then_some(connect_failure).flatten().map(|failure|{
@@ -2100,15 +2101,12 @@ impl AgentWindow{
                      .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(key)).build(window,cx))
                      .child(i18n::compact(key))
              }))
-             .children((c.connected||c.busy).then(||session_controls::composer_action_themed("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true,true,cx).on_click(cx.listener(|this,_,_,cx|{
-                 let r=this.disconnect();this.report(r,cx);
-             }))))
              .children(self.can_open_context_compaction().then(||session_controls::composer_action_themed("agent-context-compact","document",i18n::action("agent.compact.title"),true,true,cx)
                  .on_click(cx.listener(|this,_,window,cx|{let result=this.open_context_compaction(window,cx);this.report(result,cx);}))))
-             .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx));
+             ;
         let telemetry_controls=div().flex_shrink_0().flex().items_center().gap_1().h(px(34.))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
-             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected&&session_controls::has_reported_usage(s)).map(|s|self.render_live_session_usage(s,compact_composer,cx)));
+             .child(self.render_live_session_usage(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected),cx));
 
         let research_draft=draft&&!c.independent;
         let grant_controls=div().id("agent-composer-grant-bar").flex_1().min_w_0().flex().items_center().overflow_x_scroll().gap_1().h(px(26.))
@@ -2378,6 +2376,7 @@ impl AgentWindow{
                     .child(self.render_context_picker(c,editable,cx))
                     .child(session_controls::composer_action_themed("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true,cx)
                         .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
+                    .child(self.render_composer_capabilities(c,cx))
                     .child(model_controls)
                     .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()).and_then(|s|
                         session_controls::composer_turn_summary(s,compact_composer,cx)))
@@ -2590,6 +2589,8 @@ mod verification_view;
 mod chat_filing;
 #[path="agent_composer_ui.rs"]
 mod composer_ui;
+#[path="agent_composer_capabilities.rs"]
+mod composer_capabilities;
 #[path="agent_message_width.rs"]
 mod message_width;
 #[path="agent_message_row.rs"]

@@ -288,6 +288,7 @@ fn open_library_window_with(
             let view = cx.new(|cx| Workbench::new(root, startup, prepared, window, cx));
             let weak=view.downgrade();
             window.on_window_should_close(cx,move|window,cx|{
+                if !weak.update(cx,|view,cx|view.editable_text_window_may_close(cx)).unwrap_or(true){return false;}
                 let agent=weak.upgrade().and_then(|view|view.read(cx).embedded_agent.clone());
                 agent.is_none_or(|agent|agent.update(cx,|agent,cx|agent.may_close_filed_window(window,cx)))
             });
@@ -507,6 +508,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        // Ordinary text drafts are retained across normal navigation, but
+        // replacing the library owner can destroy its window directly.
+        self.require_clean_editable_text_for_relocation(cx)?;
         anyhow::ensure!(
             self.guard_switch(cx),
             "Save or discard current drafts before changing libraries"
@@ -571,6 +575,7 @@ impl Workbench {
             cx,
         )?;
         self.profiles.active = true;
+        self.freeze_editable_text_for_relocation(cx);
         Ok(())
     }
     pub(super) fn receive_library_transfer_review(&mut self, review: LibraryTransferReview) {
@@ -582,6 +587,9 @@ impl Workbench {
         self.desktop.pending_operation = Some(crate::operation_dialog::OperationKind::Profiles);
     }
     fn apply_library_transfer(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        // Ordinary text drafts are retained across normal navigation, but
+        // replacing the library owner can destroy its window directly.
+        self.require_clean_editable_text_for_relocation(cx)?;
         anyhow::ensure!(
             self.guard_switch(cx),
             "Save or discard current drafts before changing libraries"
@@ -611,6 +619,7 @@ impl Workbench {
             cx,
         )?;
         self.profiles.active = true;
+        self.freeze_editable_text_for_relocation(cx);
         Ok(())
     }
     fn submit_library_merge(&mut self, cx: &mut Context<Self>) {
@@ -631,6 +640,16 @@ impl Workbench {
         self.profiles.last_report = applied.report;
         if let Some(library) = applied.library {
             let root = library.root().to_owned();
+            // The old source remains intact. If an already queued editor
+            // event bypassed presentation freeze, the copy is not permission
+            // to supersede or destroy this window. Recheck actual Rope and
+            // save state before the durable location preference is committed.
+            if self.require_clean_editable_text_for_relocation(cx).is_err(){
+                let message=crate::i18n::text("reader.text.relocation-copy-not-activated").to_owned();
+                self.profiles.notice=Some(message.clone());
+                self.report(Err(anyhow!(message)),"");
+                return;
+            }
             // Commit and verify the persistent preference BEFORE activating
             // the target. A failed save must not present a target window that
             // appears selected while the next startup goes back to Documents.
@@ -648,6 +667,11 @@ impl Workbench {
             };
             self.profiles.config = config;
             self.profiles.error = None;
+            // Same GPUI owner event as the clean preflight and committed
+            // preference. Retire only the checked clean tab, so stale
+            // InputState callbacks cannot create a new draft before the
+            // direct deferred window removal or the superseded view.
+            self.retire_clean_editable_text_for_relocation(cx);
             self.profiles.superseded = Some(root.clone());
             self.stop_browser_connector();
             self.stop_mcp();

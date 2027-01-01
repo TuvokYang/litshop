@@ -82,7 +82,7 @@ impl Workbench {
             div().id("workbench-statusbar").size_full().min_w_0().pl_2().pr(px(INSET))
                 .flex().items_center().gap(px(INSET))
                 .border_t_1().border_color(rgb(BORDER)).bg(rgb(0xffffff)).text_xs()
-                .child(content).child(bell))
+                .child(content).children(self.editable_text_status(cx).or_else(||self.reader_text_status()).map(|status|status.mr(px(40.)))).child(bell))
     }
 
     pub(super) fn notification_history(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {

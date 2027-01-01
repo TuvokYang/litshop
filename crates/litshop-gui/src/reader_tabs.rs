@@ -73,6 +73,7 @@ pub enum Cursor {
         delta: Option<String>,
         page: u32,
         zoom: u32,
+        fit: bool,
         offset_milli:u16,
     },
     Publication {
@@ -123,6 +124,10 @@ pub struct Tabs {
     pub pending_location: Option<Location>,
 }
 impl Tabs {
+    pub(super) fn reveal_editable_text(&self){self.strip_scroll.scroll_to_item(self.items.len());}
+    pub(super) fn contains_location(&self,location:&Location)->bool{
+        let key=location.key();self.items.iter().any(|item|item.key()==key)
+    }
     /// Count actual open literature, not attachment tabs, history or library rows.
     pub(super) fn open_literature_count(&self) -> usize {
         self.items.iter().map(|location| location.unit.as_str())
@@ -209,6 +214,7 @@ impl Workbench {
                     delta: r.source.delta_id.clone(),
                     page: visible,
                     zoom: r.zoom_percent,
+                    fit: r.auto_fit,
                     offset_milli:(fraction*1000.).round() as u16,
                 },
             });
@@ -245,6 +251,10 @@ impl Workbench {
             self.tabs.items.len() < MAX_TABS || existing,
             "阅读标签已达 32 个，请先关闭一个标签"
         );
+        // Actual ordinary document opening (e.g. from an attachment in
+        // the global inspector) exits compare. Comparison opens never use
+        // this primary reader/tab-history path.
+        self.comparison.clear();
         self.remember_reader_tab();
         if self.tabs.pending_mode.is_none() {
             self.tabs.pending_previous = self.current_location();
@@ -267,6 +277,8 @@ impl Workbench {
         }
     }
     pub fn close_active_view(&mut self) {
+        self.editable_text.deactivate();
+        self.comparison.clear();
         self.remember_reader_tab();
         self.library_results=None;
         self.pdf_index_reset_review = None;
@@ -338,7 +350,16 @@ impl Workbench {
         let Some(clicked) = self.tabs.items.iter().position(|t| t.key() == key) else {
             return Ok(()); // A stale menu cannot close a different tab.
         };
-        if !scope.enabled(clicked,self.tabs.items.len()) { return Ok(()); }
+        let text_index=self.tabs.items.len();
+        if !scope.enabled(clicked,text_index+usize::from(self.editable_text.has_tab())) { return Ok(()); }
+        let closes_text=self.editable_text.has_tab()&&scope.includes(clicked,text_index);
+        if closes_text&&(self.editable_text.dirty(cx)||self.editable_text.saving()){
+            self.request_close_editable_text(cx);
+            // Do not retain an old close-range authority while the editor
+            // is independently reviewed. Explain that a fresh range action
+            // is required after saving or discarding this tab.
+            anyhow::bail!("{}",i18n::text("reader.text.close-range-first"));
+        }
         anyhow::ensure!(self.tabs.pending_mode.is_none() && self.tabs.pending_location.is_none(),
             "正在打开附件，请稍后关闭标签");
         let active_index=self.tabs.items.iter().position(|t|self.tabs.active.as_deref()==Some(t.key().as_str()));
@@ -351,11 +372,13 @@ impl Workbench {
                 .or_else(||self.tabs.items.iter().enumerate().take(old).rev().find(|(i,_)|!scope.includes(clicked,*i)))
                 .map(|(_,location)|location.clone())
         }else{None};
-        if closes_active {
+        if closes_active || self.comparison_open(){
             // Check once, before removing even an inactive tab in the range.
             if !self.guard_switch(cx) { return Ok(()); }
-            self.close_active_view();
+            self.comparison.clear();
+            if closes_active{self.close_active_view();}
         }
+        if closes_text&&!self.request_close_editable_text(cx){return Ok(());}
         let mut i = 0;
         self.tabs.items.retain(|_| {
             let keep = !scope.includes(clicked,i);
@@ -366,15 +389,28 @@ impl Workbench {
         Ok(())
     }
     pub fn cycle_reader_tab(&mut self, reverse: bool, cx: &mut Context<Self>) -> Result<()> {
-        let n = self.tabs.items.len();
-        if n == 0 {
+        if self.comparison_open(){
+            if self.comparison.any_loading(){return Ok(());}
+            let key=self.comparison.focused_tab_key();
+            if let Some(location)=comparison_cycle_target(&self.tabs.items,key.as_deref(),reverse){
+                return self.replace_focused_comparison(location,cx);
+            }
             return Ok(());
         }
+        let n = self.tabs.items.len();
+        if n == 0 {
+            if self.editable_text.has_tab(){return self.activate_editable_text(cx);}
+            return Ok(());
+        }
+        if self.editable_text.active(){return self.navigate_location(self.tabs.items[if reverse{n-1}else{0}].clone(),cx);}
         let i = self
             .tabs
             .active
             .as_ref()
             .and_then(|id| self.tabs.items.iter().position(|l| l.key() == *id));
+        if self.editable_text.has_tab()&&(if reverse{i.is_none_or(|v|v==0)}else{i==Some(n-1)}){
+            return self.activate_editable_text(cx);
+        }
         let next = match i {
             None => {
                 if reverse {
@@ -393,20 +429,149 @@ impl Workbench {
         };
         self.navigate_location(self.tabs.items[next].clone(), cx)
     }
+    pub(super) fn reveal_comparison_focus_tab(&self){
+        if let Some(key)=self.comparison.focused_tab_key(){
+            if let Some(index)=self.tabs.items.iter().position(|location|location.key()==key){
+                self.tabs.strip_scroll.scroll_to_item(index);
+            }
+        }
+    }
     pub(super) fn library_tab_selected(&self,reading:bool)->bool {
         !reading && self.tabs.visual_index(&self.tabs.items.iter().map(Location::key).collect::<Vec<_>>()).is_none()
     }
+    fn open_reader_tab_context(&mut self,key:&str,position:gpui::Point<gpui::Pixels>,window:&mut Window,cx:&mut Context<Self>){
+        use crate::reader_cascade_menu::{CascadeMenu,MenuItem};
+        if self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()||self.pending_native_review(){return;}
+        let Some(index)=self.tabs.items.iter().position(|loc|loc.key()==key)else{return};
+        let location=self.tabs.items[index].clone();let count=self.tabs.items.len()+usize::from(self.editable_text.has_tab());
+        let root=self.root.clone();let order=self.reader_cascade_order();
+        // A later owner project/tab change cannot turn the old row into an
+        // operation against a different document or the new tab order.
+        let binding_root=root.clone();let binding_order=order.clone();
+        let current=move|this:&Workbench|this.mode==WorkbenchMode::Library&&this.root==binding_root
+            &&this.profiles.superseded_target().is_none()&&!this.pending_native_review()
+            &&this.reader_cascade_order()==binding_order;
+        let current=std::rc::Rc::new(current);
+        let mut studies=Vec::new();
+        for (study,title) in self.recent_reader_studies().into_iter().take(5){
+            let weak=cx.weak_entity();let doc=location.clone();let current=current.clone();
+            studies.push(MenuItem::action(display_untrusted(&title,120),false,move|_,app|{
+                let _=weak.update(app,|this,cx|{
+                    if !current(this){return;}
+                    if let Err(e)=this.link_reader_tab_to_study(&doc,&study,cx){this.report(Err(e),"");}cx.notify();
+                });
+            }));
+        }
+        if !studies.is_empty(){studies.push(MenuItem::separator());}
+        let weak=cx.weak_entity();let doc=location.clone();let more_current=current.clone();
+        studies.push(MenuItem::action(i18n::text("reader.tabs.more"),false,move|window,app|{
+            let _=weak.update(app,|this,cx|{
+                if !more_current(this){return;}
+                if let Err(e)=this.add_reader_tab_to_research(&doc,window,cx){this.report(Err(e),"");}cx.notify();
+            });
+        }));
+        let mut items=vec![MenuItem::submenu(i18n::text("reader.tabs.link-research"),false,studies),MenuItem::separator()];
+        // Explicit owner choice only. The encoding host performs the real
+        // exact-source decode and remembers it only after accepting the view.
+        if let Some(choices)=crate::reader_encoding::encoding_choices(&location){
+            let mut encodings=Vec::with_capacity(choices.len());
+            for &encoding in choices{
+                let weak=cx.weak_entity();let doc=location.clone();let current=current.clone();
+                encodings.push(MenuItem::action(encoding.label(),false,move|_,app|{
+                    let _=weak.update(app,|this,cx|{
+                        if !current(this){return;}
+                        if let Err(e)=this.reopen_reader_with_encoding(doc.clone(),encoding,cx){this.report(Err(e),"");}
+                        cx.notify();
+                    });
+                }));
+            }
+            if !encodings.is_empty(){
+                items.push(MenuItem::submenu(i18n::text("reader.encoding.reopen"),false,encodings));
+                items.push(MenuItem::separator());
+            }
+        }
+        let compare_eligible=crate::reader_comparison::supports(&location)
+            &&(self.comparison_open()||self.current_location().as_ref().is_some_and(crate::reader_comparison::supports));
+        if compare_eligible{
+            let weak=cx.weak_entity();let doc=location.clone();let current=current.clone();
+            items.push(MenuItem::action(i18n::text("reader.compare.open"),false,move|_,app|{
+                let _=weak.update(app,|this,cx|{
+                    if !current(this){return;}
+                    if let Err(e)=this.open_reader_comparison(doc.clone(),cx){this.report(Err(e),"");}cx.notify();
+                });
+            }));
+            items.push(MenuItem::separator());
+        }
+        for (scope,label) in CloseScope::MENU{
+            if scope==CloseScope::Others{items.push(MenuItem::separator());}
+            let weak=cx.weak_entity();let key=key.to_owned();let current=current.clone();
+            items.push(MenuItem::action(i18n::text(label),!scope.enabled(index,count),move|_,app|{
+                let _=weak.update(app,|this,cx|{
+                    if !current(this){return;}
+                    if let Err(e)=this.close_reader_tabs(&key,scope,cx){this.report(Err(e),"");}cx.notify();
+                });
+            }));
+        }
+        if let Some(old)=self.reader_cascade_menu.take(){old.update(cx,|menu,cx|menu.dismiss(window,cx));}
+        self.reader_cascade_menu=Some(CascadeMenu::open(root,key.to_owned(),order,items,position,window,cx));cx.notify();
+    }
+    fn open_editable_text_tab_context(&mut self,tab:uuid::Uuid,position:gpui::Point<gpui::Pixels>,window:&mut Window,cx:&mut Context<Self>){
+        use crate::reader_cascade_menu::{CascadeMenu,MenuItem,editable_menu_key};
+        if self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()||self.pending_native_review()
+            ||self.editable_text.stamp()!=Some(tab){return;}
+        let root=self.root.clone();let order=self.reader_cascade_order();
+        let binding_root=root.clone();let binding_order=order.clone();
+        let current=std::rc::Rc::new(move|this:&Workbench|
+            this.mode==WorkbenchMode::Library&&this.root==binding_root
+            &&this.profiles.superseded_target().is_none()&&!this.pending_native_review()
+            &&this.reader_cascade_order()==binding_order&&this.editable_text.stamp()==Some(tab));
+        // The actual editor owns codec eligibility and a source/revision
+        // witness. Dirty or saving drafts cannot change encoding. Every
+        // child callback rechecks this same editor identity and the host
+        // revalidates the opaque encoding witness before any decode/write.
+        let choices=self.editable_text_encoding_choices(tab,cx);
+        let mut encodings=Vec::new();
+        if let Some((stamp,choices))=choices{
+            for &encoding in choices{
+                let weak=cx.weak_entity();let stamp=stamp.clone();let current=current.clone();
+                encodings.push(MenuItem::action(encoding.label(),false,move|window,app|{
+                    let _=weak.update(app,|this,cx|{
+                        if !current(this){return;}
+                        if let Err(e)=this.change_text_encoding(&stamp,encoding,window,cx){this.report(Err(e),"");}
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        let disabled=encodings.is_empty();
+        let weak=cx.weak_entity();
+        let items=vec![
+            MenuItem::submenu(i18n::text("reader.encoding.reopen"),disabled,encodings),
+            MenuItem::separator(),
+            // Preserve the editor's existing guarded close/discard dialog.
+            MenuItem::action(i18n::text("reader.text.close"),false,move|_,app|{
+                let _=weak.update(app,|this,cx|{
+                    if current(this){this.request_close_editable_text(cx);cx.notify();}
+                });
+            }),
+        ];
+        if let Some(old)=self.reader_cascade_menu.take(){old.update(cx,|menu,cx|menu.dismiss(window,cx));}
+        self.reader_cascade_menu=Some(CascadeMenu::open(root,editable_menu_key(tab),order,items,position,window,cx));cx.notify();
+    }
     pub fn render_reader_tabs(&self, cx: &mut Context<Self>) -> Option<Div> {
         use crate::design_system as ds;
-        use gpui_component::{
-            menu::{ContextMenuExt, PopupMenuItem},
-            scroll::{Scrollbar, ScrollbarShow},
-        };
+        use gpui_component::scroll::{Scrollbar, ScrollbarShow};
         let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
-        let target=self.tabs.visual_index(&order);
+        let target=if self.editable_text.active(){None}else if self.comparison_open(){
+            match self.comparison.focused_tab_key(){
+                Some(key)=>order.iter().position(|candidate|candidate==&key),
+                // Initial comparison has not installed either pane yet. The
+                // retained primary is the last genuinely selected reader.
+                None=>self.tabs.visual_index(&order),
+            }
+        }else{self.tabs.visual_index(&order)};
         self.tabs.transition.borrow_mut().retarget(&order,target);
-        if self.tabs.items.is_empty() { return None; }
-        let n = self.tabs.items.len();
+        if self.tabs.items.is_empty()&&!self.editable_text.has_tab() { return None; }
         let selected_surface=target.and_then(|index|self.tabs.items.get(index)).map(reader_tab_surface);
         let scroll=self.tabs.strip_scroll.clone();
         let clock=self.tabs.transition.clone();
@@ -444,9 +609,7 @@ impl Workbench {
                 let icon = match &loc.cursor { Cursor::Pdf{..}=>"pdf", Cursor::Publication{..}=>"book", Cursor::Media{..}=>"document" };
                 let title = loc.title.clone();
                 let open = loc.clone();
-                let reference = loc.clone();
-                let weak = cx.weak_entity();
-                // Stable per-tab parent id also scopes gpui-component's context menu state.
+                // Stable per-tab parent identity retains ordinary tab behavior.
                 div().id(gpui::SharedString::from(format!("reader-tab-host:{key}"))).w(px(TAB_WIDTH)).h(px(TAB_HEIGHT)).flex_shrink_0()
                     .child(div().id(("reader-tab",i)).size_full().flex().items_center().gap_1().px_3()
                         .cursor_pointer().text_sm().line_height(px(TAB_LINE_HEIGHT))
@@ -456,46 +619,36 @@ impl Workbench {
                         .child(div().flex_1().min_w_0().truncate().child(display_untrusted(&title,120)))
                         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(window,cx))
                         .on_click(cx.listener(move|this,_,_,cx|{
-                            if !active { if let Err(e)=this.navigate_location(open.clone(),cx){this.report(Err(e),"");} }
+                            if this.comparison_open()&&crate::reader_comparison::supports(&open){
+                                if let Err(e)=this.replace_focused_comparison(open.clone(),cx){this.report(Err(e),"");}
+                            }else if !active { if let Err(e)=this.navigate_location(open.clone(),cx){this.report(Err(e),"");} }
                             cx.notify();
                         }))
-                        .context_menu(move|menu,window,menu_cx| {
-                            let w = weak.clone();
-                            let doc = reference.clone();
-                            let mut menu=menu.submenu(crate::i18n::text("reader.tabs.link-research"), window,menu_cx,move |mut sub,_,cx| {
-                                // Resolve cached recents when the menu is opened, not while laying out tabs.
-                                let recents=w.upgrade().map(|v|v.read(cx).recent_reader_studies()).unwrap_or_default();
-                                let has_recent=!recents.is_empty();
-                                for (study,title) in recents.into_iter().take(5) {
-                                    let w=w.clone(); let doc=doc.clone();
-                                    sub=sub.item(PopupMenuItem::new(display_untrusted(&title,120)).on_click(move|_,_,cx|{
-                                        let _=w.update(cx,|this,cx|{
-                                            if let Err(e)=this.link_reader_tab_to_study(&doc,&study,cx){this.report(Err(e),"");}
-                                            cx.notify();
-                                        });
-                                    }));
-                                }
-                                if has_recent { sub=sub.separator(); }
-                                let w=w.clone(); let doc=doc.clone();
-                                sub.item(PopupMenuItem::new(crate::i18n::text("reader.tabs.more")).on_click(move|_,window,cx|{
-                                    let _=w.update(cx,|this,cx|{
-                                        if let Err(e)=this.add_reader_tab_to_research(&doc,window,cx){this.report(Err(e),"");}
-                                        cx.notify();
-                                    });
-                                }))
-                            }).separator();
-                            for (scope,label) in CloseScope::MENU {
-                                if scope == CloseScope::Others { menu=menu.separator(); }
-                                let w=weak.clone();
-                                let key=key.clone();
-                                menu=menu.item(PopupMenuItem::new(crate::i18n::text(label)).disabled(!scope.enabled(i,n))
-                                    .on_click(move|_,_,cx|{ let _=w.update(cx,|this,cx|{
-                                        if let Err(e)=this.close_reader_tabs(&key,scope,cx){this.report(Err(e),"");}
-                                        cx.notify();
-                                    }); }));
-                            }
-                            menu
+                        .on_mouse_down(gpui::MouseButton::Right,cx.listener(move|this,event:&gpui::MouseDownEvent,window,cx|{
+                            this.open_reader_tab_context(&key,event.position,window,cx);
+                            cx.stop_propagation();
+                        })))
+            }))
+            .children(self.editable_text.title().zip(self.editable_text.stamp()).map(|(title,stamp)|{
+                let active=self.editable_text.active();let dirty=self.editable_text.dirty(cx);
+                div().id("editable-document-tab-host").relative().w(px(TAB_WIDTH)).h(px(TAB_HEIGHT)).flex_shrink_0()
+                    .children(active.then(||gpui::canvas(|_,_,_|(),|bounds,_,window,_|{
+                        paint_tab_shape(bounds,f32::from(bounds.left()),f32::from(bounds.right()),design_system::SURFACE,window);
+                    }).absolute().left_0().right_0().bottom_0().h(px(TAB_HEIGHT))))
+                    .child(div().id("editable-document-tab").size_full().flex().items_center().gap_1().px_3()
+                        .cursor_pointer().text_sm().line_height(px(TAB_LINE_HEIGHT))
+                        .text_color(rgb(if active{ds::INK}else{ds::MUTED}))
+                        .child(ds::icon("document",ds::ACCENT,14.))
+                        .child(div().flex_1().min_w_0().truncate().child(display_untrusted(&title,120)))
+                        .children(dirty.then(||div().flex_shrink_0().child("*")))
+                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(window,cx))
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            if this.editable_text.stamp()==Some(stamp){let r=this.activate_editable_text(cx);if let Err(e)=r{this.report(Err(e),"");}}
+                            cx.notify();
                         }))
+                        .on_mouse_down(gpui::MouseButton::Right,cx.listener(move|this,event:&gpui::MouseDownEvent,window,cx|{
+                            this.open_editable_text_tab_context(stamp,event.position,window,cx);cx.stop_propagation();
+                        })))
             }));
         Some(div().flex().items_center().gap_1().flex_1().min_w_0().h_full()
             .children((!self.tabs.back.is_empty()).then(||history(true,"read-history-back","chevron-left")))
@@ -509,6 +662,16 @@ impl Workbench {
     }
 
 }
+fn comparison_cycle_target(items:&[Location],current:Option<&str>,reverse:bool)->Option<Location>{
+    let eligible=items.iter().filter(|location|crate::reader_comparison::supports(location)).collect::<Vec<_>>();
+    let n=eligible.len();if n==0{return None;}
+    let active=current.and_then(|key|eligible.iter().position(|location|location.key()==key));
+    let next=match (active,reverse){
+        (Some(i),true)=>(i+n-1)%n,(Some(i),false)=>(i+1)%n,
+        (None,true)=>n-1,(None,false)=>0,
+    };
+    Some((*eligible[next]).clone())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,7 +681,7 @@ mod tests {
         let location = |unit: &str, attachment: &str, version: u64| Location {
             unit: unit.into(), attachment: attachment.into(), version,
             title: "document".into(), cursor: Cursor::Pdf {
-                delta: None, page: 1, zoom: 100, offset_milli: 0,
+                delta: None, page: 1, zoom: 100, fit:false, offset_milli: 0,
             },
         };
         assert_eq!(tabs.open_literature_count(), 0);
@@ -552,7 +715,7 @@ mod tests {
     fn opening_keeps_prior_visual_tab_until_actual_commit_or_abort() {
         let mut tabs=Tabs::default();
         let loc=|unit:&str|Location{unit:unit.into(),attachment:"a".into(),version:1,
-            title:unit.into(),cursor:Cursor::Pdf{delta:None,page:1,zoom:100,offset_milli:0}};
+            title:unit.into(),cursor:Cursor::Pdf{delta:None,page:1,zoom:100,fit:false,offset_milli:0}};
         let a=loc("a");let b=loc("b");
         tabs.record(b.clone());tabs.record(a.clone());
         let order=tabs.items.iter().map(Location::key).collect::<Vec<_>>();
@@ -569,6 +732,20 @@ mod tests {
     }
 
     #[test]
+    fn comparison_keyboard_cycles_only_registered_supported_tabs_in_same_pane(){
+        let location=|unit:&str,cursor:Cursor|Location{unit:unit.into(),attachment:"a".into(),version:1,title:unit.into(),cursor};
+        let pdf=location("pdf",Cursor::Pdf{delta:None,page:1,zoom:100,fit:false,offset_milli:0});
+        let media=location("media",Cursor::Media{time_ms:0});
+        let md=location("md",Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None});
+        let html=location("html",Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None});
+        let items=vec![pdf.clone(),media,md.clone(),html.clone()];
+        assert_eq!(comparison_cycle_target(&items,Some(&pdf.key()),false),Some(md.clone()));
+        assert_eq!(comparison_cycle_target(&items,Some(&pdf.key()),true),Some(html));
+        assert_eq!(comparison_cycle_target(&items,Some(&md.key()),true),Some(pdf.clone()));
+        assert_eq!(comparison_cycle_target(&[pdf.clone()],Some(&pdf.key()),false),Some(pdf));
+    }
+
+    #[test]
     fn tab_key_binds_immutable_version_and_delta() {
         let mut l = Location {
             unit: "u".into(),
@@ -579,6 +756,7 @@ mod tests {
                 delta: None,
                 page: 1,
                 zoom: 100,
+                fit:false,
                 offset_milli:0,
             },
         };
@@ -587,6 +765,7 @@ mod tests {
             delta: None,
             page: 33,
             zoom: 125,
+            fit:true,
             offset_milli:450,
         };
         assert_eq!(l.key(), first);
@@ -597,6 +776,7 @@ mod tests {
             delta: Some("d".into()),
             page: 1,
             zoom: 100,
+            fit:false,
             offset_milli:0,
         };
         assert_ne!(l.key(), first);

@@ -738,10 +738,15 @@ impl Library {
     /// (not a second unbounded raw file read), followed by a version fence.
     /// Stream fallback publishes no viewport until the complete source passes.
     pub fn read_html_publication(&self,id:&str,attachment_id:&str,version:u64,sha:&str,bytes:u64,current:&dyn Fn()->bool)->Result<(PathBuf,litshop_publication::HtmlReaderLayout)>{
-        let path=self.check_html_reader_binding(id,attachment_id,version,sha,bytes)?;
-        let reader=litshop_publication::read_html_for_reader(&path,bytes,sha,current)?;
-        ensure!(current()&&self.check_html_reader_binding(id,attachment_id,version,sha,bytes)?==path,"HTML reader source binding changed or cancelled");
+        let (path,reader,_)=self.read_html_publication_with_text_status(id,attachment_id,version,sha,bytes,current)?;
         Ok((path,reader))
+    }
+    /// Native reader metadata from the same exact verified raw input pass.
+    pub fn read_html_publication_with_text_status(&self,id:&str,attachment_id:&str,version:u64,sha:&str,bytes:u64,current:&dyn Fn()->bool)->Result<(PathBuf,litshop_publication::HtmlReaderLayout,litshop_publication::SourceTextStatus)>{
+        let path=self.check_html_reader_binding(id,attachment_id,version,sha,bytes)?;
+        let (reader,status)=litshop_publication::read_html_for_reader_with_text_status(&path,bytes,sha,current)?;
+        ensure!(current()&&self.check_html_reader_binding(id,attachment_id,version,sha,bytes)?==path,"HTML reader source binding changed or cancelled");
+        Ok((path,reader,status))
     }
     pub fn verified_delta_path(&self, id: &str, delta_id: &str) -> Result<PathBuf> {
         let m = self.load(id)?;

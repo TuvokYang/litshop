@@ -236,6 +236,8 @@ mod tests{
             "agent.settings.acp-context-choice","agent.settings.acp-output-choice",
             "agent.settings.acp-choice-unavailable","agent.settings.acp-capacity-note",
             "agent.live.cache-reuse-warning","agent.live.cache-reuse-warning-label",
+            "agent.live.context-window-choice","agent.live.max-output-choice",
+            "agent.live.context-tier","agent.live.output-tier","agent.live.input-capabilities","agent.disconnect",
         ]{
             for locale in [Locale::ZhCn,Locale::EnUs]{
                 let compact=lookup(key,"compact",locale).expect("localized compact label");
@@ -246,6 +248,9 @@ mod tests{
             }
         }
         assert_eq!(lookup("agent.live.cache-reuse-warning-label","full",Locale::ZhCn),Some("缓存可能不复用"));
+        assert_eq!(lookup("agent.live.context-window-choice","full",Locale::ZhCn),Some("上下文窗口"));
+        assert_eq!(lookup("agent.live.max-output-choice","full",Locale::ZhCn),Some("最大输出"));
+        assert_eq!(lookup("agent.disconnect","full",Locale::ZhCn),Some("断开连接"));
     }
     #[test]
     fn resources_exact_key_parity_and_compact_labels(){
