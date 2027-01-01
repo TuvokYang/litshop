@@ -7,6 +7,7 @@ const MAX_ID:u64=9_007_199_254_740_991;
 fn safe(n:u64)->bool{n>0&&n<=MAX_ID}
 fn decimal(s:&str)->Option<u64>{let n=s.parse::<u64>().ok()?;(n>0&&n.to_string()==s).then_some(n)}
 fn uuid(s:&str)->bool{super::native_reader::canonical_uuid(s,false)}
+pub(crate) fn valid_task_offer_id(id:&str)->bool{super::native_reader::canonical_uuid(id,true)}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum NativeTaskSelection{
  Coordinator{project_id:String,generation:String,view_revision:u64,conversation_id:String,main_revision:String},
@@ -16,7 +17,7 @@ pub enum NativeTaskSelection{
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum NativeTaskOperation{Send,Stop,Close}
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub enum NativeTaskRequest{Select{request_id:u64,selection:NativeTaskSelection},Intent{request_id:u64,revision:u64,operation:NativeTaskOperation}}
+pub enum NativeTaskRequest{Select{request_id:u64,selection:NativeTaskSelection,offer_id:String},Intent{request_id:u64,revision:u64,operation:NativeTaskOperation}}
 impl NativeTaskRequest{pub fn request_id(&self)->u64{match self{Self::Select{request_id,..}|Self::Intent{request_id,..}=>*request_id}}}
 // Small bounded *span* grammar, not general JSON transport. Objects at most
 // 4 levels, keys unescaped ASCII, no duplicate/unknown keys, no arrays/null,
@@ -94,14 +95,15 @@ pub fn parse_task_selection(bytes:&[u8])->Option<NativeTaskSelection>{
 /// Actual Windows ingress additionally decodes the bounded Send text and
 /// native owner performs its existing domain validation. No raw actor identity.
 pub fn parse_native_task_request(bytes:&[u8])->Option<(NativeTaskRequest,&[u8])>{
- let outer=fields(bytes)?;if outer.len()!=4||uint(&outer,"version")?!=1{return None}
+ let outer=fields(bytes)?;if uint(&outer,"version")?!=1{return None}
  let request_id=uint(&outer,"requestId")?;let payload=object(&outer,"payload")?;let request=fields(payload)?;
  if uint(&request,"version")?!=1{return None}
  let result=match simple(&outer,"type")?{
-  "workbench.task.select" if request.len()==3&&simple(&request,"type")?=="nativeOwner.select"=>{
-    NativeTaskRequest::Select{request_id,selection:parse_task_selection(object(&request,"selection")?)?}
+  "workbench.task.select" if outer.len()==5&&request.len()==3&&simple(&request,"type")?=="nativeOwner.select"=>{
+    let offer_id=simple(&outer,"offerId")?;if !valid_task_offer_id(offer_id){return None}
+    NativeTaskRequest::Select{request_id,selection:parse_task_selection(object(&request,"selection")?)?,offer_id:offer_id.into()}
   },
-  "workbench.task.intent" if simple(&request,"type")?=="nativeOwner.intent"=>{
+  "workbench.task.intent" if outer.len()==4&&simple(&request,"type")?=="nativeOwner.intent"=>{
    let revision=uint(&request,"revision")?;
    let operation=match simple(&request,"operation")?{
     "send" if request.len()==5&&matches!(get(&request,"text"),Some(Token::String(_)))=>NativeTaskOperation::Send,
@@ -124,30 +126,40 @@ impl TaskProjection{
 }
 #[derive(Default)]
 pub(crate) struct TaskProjectionGate{
- offered:Option<(u64,NativeTaskSelection)>,last_offered:Option<(u64,NativeTaskSelection)>,selected_serial:u64,publication:Option<TaskProjection>,last:Option<TaskProjection>,consumed_revision:u64,last_request:u64,
+ offered:Option<(u64,NativeTaskSelection,String)>,confirmed:bool,last_offered:Option<(u64,NativeTaskSelection,String)>,selected_serial:u64,publication:Option<TaskProjection>,last:Option<TaskProjection>,consumed_revision:u64,last_request:u64,
 }
 impl TaskProjectionGate{
- pub(crate) fn clear(&mut self){self.offered=None;self.publication=None;}
+ pub(crate) fn clear(&mut self){self.offered=None;self.confirmed=false;self.publication=None;}
  pub(crate) fn withdraw_actions(&mut self){self.publication=None;}
  pub(crate) fn new_document(&mut self){self.clear();self.last_request=0;}
- pub(crate) fn offer_selection(&mut self,selection:NativeTaskSelection,serial:u64)->bool{
-  if serial==0{return false}
-  if self.offered.as_ref()==Some(&(serial,selection.clone())){return true}
-  if self.last_offered.as_ref().is_some_and(|(old,_)|serial<=*old){return false}
-  self.publication=None;self.last_offered=Some((serial,selection.clone()));self.offered=Some((serial,selection));true
+ pub(crate) fn offer_selection(&mut self,selection:NativeTaskSelection,serial:u64,offer_id:&str)->bool{
+  if serial==0||!valid_task_offer_id(offer_id){return false}
+  if self.offered.as_ref()==Some(&(serial,selection.clone(),offer_id.to_owned())){return true}
+  if self.last_offered.as_ref().is_some_and(|(old,_,_)|serial<=*old){return false}
+  self.publication=None;self.confirmed=false;self.last_offered=Some((serial,selection.clone(),offer_id.to_owned()));self.offered=Some((serial,selection,offer_id.to_owned()));true
  }
- pub(crate) fn current(&self,serial:u64)->bool{self.offered.as_ref().is_some_and(|(s,_)|*s==serial)&&self.publication.is_some()}
+ /// Native owner installed the exact retained read receipt after response
+ /// delivery and staged offer; only now may the renderer select this row.
+ pub(crate) fn confirm_offer(&mut self,selection:&NativeTaskSelection,serial:u64,offer_id:&str)->bool{
+  if self.confirmed||self.offered.as_ref()!=Some(&(serial,selection.clone(),offer_id.to_owned())){return false}
+  self.confirmed=true;true
+ }
+ pub(crate) fn offer_current(&self,selection:&NativeTaskSelection,serial:u64,offer_id:&str)->bool{
+  self.confirmed&&self.offered.as_ref()==Some(&(serial,selection.clone(),offer_id.to_owned()))
+ }
+ pub(crate) fn current(&self,serial:u64)->bool{self.confirmed&&self.offered.as_ref().is_some_and(|(s,_,_)|*s==serial)&&self.publication.is_some()}
  pub(crate) fn can_publish(&self,p:&TaskProjection,serial:u64)->bool{
-  self.offered.as_ref().is_some_and(|(s,sel)|*s==serial&&*sel==p.selection)&&p.revision>self.consumed_revision&&
+  self.confirmed&&self.offered.as_ref().is_some_and(|(s,sel,_)|*s==serial&&*sel==p.selection)&&p.revision>self.consumed_revision&&
   self.last.as_ref().is_none_or(|last|p.revision>last.revision||p==last)
  }
  pub(crate) fn publish(&mut self,p:TaskProjection,serial:u64)->bool{
   if !self.can_publish(&p,serial){return false}self.last=Some(p.clone());self.publication=Some(p);true
  }
  pub(crate) fn matches(&self,request:&NativeTaskRequest,serial:u64)->bool{
-  let Some((bound,s))=self.offered.as_ref()else{return false};if *bound!=serial{return false}
+  if !self.confirmed{return false}
+  let Some((bound,s,token))=self.offered.as_ref()else{return false};if *bound!=serial{return false}
   match request{
-   NativeTaskRequest::Select{selection,..}=>selection==s&&self.selected_serial!=serial,
+   NativeTaskRequest::Select{selection,offer_id,..}=>selection==s&&offer_id==token&&self.selected_serial!=serial,
    NativeTaskRequest::Intent{revision,operation,..}=>self.publication.as_ref().is_some_and(|p|p.selection==*s&&p.permits(*revision,*operation)),
   }
  }
@@ -162,9 +174,9 @@ impl TaskProjectionGate{
 }
 #[cfg(test)]mod tests{
  use super::*;
- const CHAT:&str="12345678-aaaa-bbbb-cccc-123456789abc";
+ const CHAT:&str="12345678-aaaa-bbbb-cccc-123456789abc";const OFFER:&str="12345678-aaaa-4bbb-8ccc-123456789abc";const OTHER:&str="12345678-aaaa-4bbb-9ccc-123456789abc";
  fn selection()->String{format!(r#"{{"kind":"independent","chatId":"{CHAT}","catalogRevision":"18446744073709551615"}}"#)}
- fn select(id:u64)->String{format!(r#"{{"version":1,"type":"workbench.task.select","requestId":{id},"payload":{{"version":1,"type":"nativeOwner.select","selection":{}}}}}"#,selection())}
+ fn select(id:u64)->String{format!(r#"{{"version":1,"type":"workbench.task.select","requestId":{id},"offerId":"{OFFER}","payload":{{"version":1,"type":"nativeOwner.select","selection":{}}}}}"#,selection())}
  fn action(id:u64,revision:u64)->String{format!(r#"{{"version":1,"type":"workbench.task.intent","requestId":{id},"payload":{{"version":1,"type":"nativeOwner.intent","revision":{revision},"operation":"stop"}}}}"#)}
  #[test]fn exact_selection_and_original_unicode_send_span(){
   let i=select(1);let (request,_)=parse_native_task_request(i.as_bytes()).unwrap();assert!(matches!(request,NativeTaskRequest::Select{..}));
@@ -177,14 +189,14 @@ impl TaskProjectionGate{
    s.replace("\"operation\":\"stop\"","\"operation\":\"send\",\"text\":\"\\uD800\""),
    s.replace("\"operation\":\"stop\"","\"operation\":\"send\",\"text\":\"x\",\"path\":\"private\""),
    s.replace("\"revision\":1","\"revision\":1,\"revision\":1"),s.replace("\"revision\":1","\"\\u0072evision\":1"),
-   s.replace("\"revision\":1","\"revision\":9007199254740992"),format!("{}{}",s," ".repeat(MAX_TASK_WIRE))]{assert!(parse_native_task_request(bad.as_bytes()).is_none(),"{:.200}",bad)}
+   s.replace("\"revision\":1","\"revision\":9007199254740992"),select(1).replace(OFFER,"private-path"),select(1).replace(format!("\"offerId\":\"{OFFER}\",").as_str(),""),s.replace("\"payload\":",&format!("\"offerId\":\"{OFFER}\",\"payload\":")),format!("{}{}",s," ".repeat(MAX_TASK_WIRE))]{assert!(parse_native_task_request(bad.as_bytes()).is_none(),"{:.200}",bad)}
  }
  #[test]fn actual_offer_serial_rights_and_consumed_revision_cannot_replay(){
   let sel=parse_task_selection(selection().as_bytes()).unwrap();let mut g=TaskProjectionGate::default();
   let s=select(1);let (req,_)=parse_native_task_request(s.as_bytes()).unwrap();assert!(!g.offer_request(&req,1));
-  assert!(g.offer_selection(sel.clone(),2));assert!(!g.offer_request(&req,1));assert!(g.offer_request(&req,2));assert!(g.admit(&req,2));assert!(!g.admit(&req,2));
+  assert!(g.offer_selection(sel.clone(),2,OFFER));assert!(!g.offer_request(&req,2));assert!(!g.confirm_offer(&sel,1,OFFER));assert!(!g.confirm_offer(&sel,2,OTHER));assert!(g.confirm_offer(&sel,2,OFFER));assert!(g.offer_current(&sel,2,OFFER));assert!(!g.confirm_offer(&sel,2,OFFER));assert!(!g.offer_request(&req,1));assert!(g.offer_request(&req,2));assert!(g.admit(&req,2));assert!(!g.admit(&req,2));
   let p=TaskProjection::checked(4,sel.clone(),"independent".into(),false,true,false).unwrap();assert!(g.publish(p.clone(),2));let a=action(2,4);let (intent,_)=parse_native_task_request(a.as_bytes()).unwrap();assert!(g.offer_request(&intent,2));assert!(g.admit(&intent,2));assert!(!g.admit(&intent,2));assert!(!g.publish(p,2));
-  g.clear();assert!(g.offer_selection(sel.clone(),3));assert!(g.publish(TaskProjection::checked(5,sel,"independent".into(),false,true,false).unwrap(),3));
-  assert!(!g.offer_request(&intent,3));g.withdraw_actions();assert!(!g.current(3));assert!(g.offer_request(&parse_native_task_request(select(3).as_bytes()).unwrap().0,3));g.new_document();assert!(!g.current(3));
+  g.clear();assert!(!g.offer_current(&sel,2,OFFER));assert!(g.offer_selection(sel.clone(),3,OTHER));assert!(!g.confirm_offer(&sel,2,OFFER));assert!(g.confirm_offer(&sel,3,OTHER));assert!(g.publish(TaskProjection::checked(5,sel,"independent".into(),false,true,false).unwrap(),3));
+  assert!(!g.offer_request(&intent,3));g.withdraw_actions();assert!(!g.current(3));let stale=select(3);assert!(!g.offer_request(&parse_native_task_request(stale.as_bytes()).unwrap().0,3));let fresh=stale.replace(OFFER,OTHER);assert!(g.offer_request(&parse_native_task_request(fresh.as_bytes()).unwrap().0,3));g.new_document();assert!(!g.current(3));
  }
 }

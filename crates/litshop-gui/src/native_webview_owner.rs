@@ -336,21 +336,26 @@ impl Workbench{
                         completion.reply=ReadReply::Json(amended);
                     }
                     let read_serial=completion.job.selection_serial();
-                    let delivered=runtime.complete_read(completion.job,completion.reply);
+                    let offer_id=completion.task_selection.as_ref().map(|_|uuid::Uuid::new_v4().to_string());
+                    let delivered=runtime.complete_read(completion.job,completion.reply,offer_id.as_deref());
                     if delivered&&runtime.reader_projection_current(){
                         if let Some(staged)=staged{let _=cx.update(|window,app|weak.update(app,|this,cx|{
                             this.native_webview_owner.0.reader.borrow_mut().install(this,window,cx,staged);
                         }));}
                     }
                     if delivered{
-                        if let Some(receipt)=completion.task_selection.take(){
+                        if let (Some(receipt),Some(offer_id))=(completion.task_selection.take(),offer_id.as_deref()){
                             // Exact actual public row offer after this read
                             // response (never infer native route from JS coordinates).
                             if let Ok(public)=serde_json::to_vec(&receipt.public_selection()){
-                                if runtime.offer_task_selection(&public,read_serial){
+                                if runtime.offer_task_selection(&public,read_serial,offer_id){
                                     let installed=cx.update(|window,app|weak.update(app,|this,cx|this.update_native_task(window,cx,|lane,this,window,cx,control|
                                         lane.install_read(this,window,cx,control,receipt)))).ok().and_then(|v|v.ok()).unwrap_or(false);
-                                    if !installed{runtime.clear_task();}
+                                    if !installed||!runtime.publish_task_selection_offer(&public,read_serial,offer_id){
+                                        control.fence_task_route();
+                                        let _=cx.update(|_,app|weak.update(app,|this,_|this.native_webview_owner.0.task.borrow_mut().lose_read()));
+                                        runtime.clear_task();
+                                    }
                                 }
                             }
                         }
@@ -554,9 +559,9 @@ fn wire_route(route:ReadRoute)->(&'static str,NativeWebviewMethod){
     use NativeWebviewMethod::{Get,Post};
     use ReadRoute::*;
     match route{
-        Capabilities=>("capabilities",Get),Library=>("library",Get),SealedResults=>("library/results",Get),
+        Capabilities=>("capabilities",Get),Library=>("library",Get),LibraryPage=>("library/page",Post),SealedResults=>("library/results",Get),
         SealedResultsPage=>("library/results/page",Post),LibrarySelect=>("library/select",Post),
-        Research=>("research",Get),ResearchSelect=>("research/select",Post),Task=>("research/task",Post),
+        Research=>("research",Get),ResearchPage=>("research/page",Post),ResearchSelect=>("research/select",Post),Task=>("research/task",Post),
         TaskDetails=>("research/task-details",Post),Evidence=>("research/evidence",Post),Events=>("research/events",Post),
         Coordinator=>("research/coordinator",Post),CoordinatorHistory=>("research/coordinator-history",Post),
         TaskHistory=>("research/task-history",Post),Handoffs=>("research/handoffs",Post),HandoffDetail=>("research/handoff-detail",Post),
@@ -730,8 +735,8 @@ impl Runtime{
         if let Some(host)=self.host.as_mut(){let _=host.complete_reader(job,reply);}
     }
     fn take_read_completion(&mut self)->Option<NativeReadCompletion>{self.worker.as_mut()?.take_completion()}
-    fn complete_read(&mut self,job:ReadJob,reply:ReadReply)->bool{
-        self.host.as_mut().is_some_and(|host|host.complete_read(job,reply))
+    fn complete_read(&mut self,job:ReadJob,reply:ReadReply,offer_id:Option<&str>)->bool{
+        self.host.as_mut().is_some_and(|host|host.complete_read_with_task_offer(job,reply,offer_id))
     }
     fn take_menu(&mut self)->Option<MenuJob>{
         let host=self.host.as_mut()?;
@@ -786,8 +791,11 @@ impl Runtime{
         let enabled=!control.retiring.get()&&control.visible.get()&&self.host.as_mut().is_some_and(|host|host.visible()&&host.enable_task().unwrap_or(false));
         if !enabled{self.clear_task();return;}self.task_enabled=true;
     }
-    fn offer_task_selection(&mut self,public:&[u8],serial:u64)->bool{
-        self.task_enabled&&self.host.as_mut().is_some_and(|host|host.offer_task_selection(public,serial).unwrap_or(false))
+    fn offer_task_selection(&mut self,public:&[u8],serial:u64,offer_id:&str)->bool{
+        self.task_enabled&&self.host.as_mut().is_some_and(|host|host.offer_task_selection(public,serial,offer_id).unwrap_or(false))
+    }
+    fn publish_task_selection_offer(&mut self,public:&[u8],serial:u64,offer_id:&str)->bool{
+        self.host.as_mut().is_some_and(|host|host.publish_task_selection_offer(public,serial,offer_id).unwrap_or(false))
     }
     fn take_task(&mut self)->Option<TaskJob>{
         if !self.task_enabled{return None}self.host.as_mut()?.take_task()

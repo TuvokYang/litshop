@@ -8,8 +8,8 @@ pub const MAX_PENDING: usize = 8;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ReadRoute {
-    Capabilities, Library, SealedResults, SealedResultsPage, LibrarySelect,
-    Research, ResearchSelect, Task, TaskDetails, Evidence, Events,
+    Capabilities, Library, LibraryPage, SealedResults, SealedResultsPage, LibrarySelect,
+    Research, ResearchPage, ResearchSelect, Task, TaskDetails, Evidence, Events,
     Coordinator, CoordinatorHistory, TaskHistory, Handoffs, HandoffDetail,
     Chats, ChatsPage, ChatHistory, ClearSelection,
 }
@@ -35,6 +35,8 @@ pub fn classify<'a>(method: &str, path: &'a str, query: Option<&str>,
             ("library/results", true, _) => Some(RequestKind::Read(SealedResults)),
             ("research", true, _) => Some(RequestKind::Read(Research)),
             ("chats", true, _) => Some(RequestKind::Read(Chats)),
+            ("library/page", _, true) => Some(RequestKind::Read(LibraryPage)),
+            ("research/page", _, true) => Some(RequestKind::Read(ResearchPage)),
             ("library/results/page", _, true) => Some(RequestKind::Read(SealedResultsPage)),
             ("library/select", _, true) => Some(RequestKind::Read(LibrarySelect)),
             ("research/select", _, true) => Some(RequestKind::Read(ResearchSelect)),
@@ -102,6 +104,18 @@ mod tests {
         assert!(classify("POST","/api/preview/library/select",None,true,true,MAX_BODY).is_some());
         assert_eq!(classify("POST","/api/preview/library/select",None,true,true,MAX_BODY+1),None);
         assert_eq!(classify("GET","/api/preview/library",Some("x=1"),true,false,0),None);
+    }
+    #[test]
+    fn ordinary_paging_only_exact_private_read_shape(){
+        for (path,route) in [("/api/preview/library/page",ReadRoute::LibraryPage),("/api/preview/research/page",ReadRoute::ResearchPage)]{
+            assert_eq!(classify("POST",path,None,true,true,40),Some(RequestKind::Read(route)));
+            assert_eq!(classify("GET",path,None,true,false,0),None);
+            assert_eq!(classify("POST",path,None,false,true,40),None);
+            assert_eq!(classify("POST",path,None,true,false,40),None);
+            assert_eq!(classify("POST",path,Some("x=1"),true,true,40),None);
+            assert_eq!(classify("POST",path,None,true,true,0),None);
+            assert_eq!(classify("POST",path,None,true,true,MAX_BODY+1),None);
+        }
     }
     #[test]
     fn reject_path_aliases_and_queries() {
@@ -249,4 +263,4 @@ pub(crate) use native_reader::{ReaderProjection,ReaderProjectionGate};
 
 mod native_task;
 pub use native_task::{NativeTaskSelection,NativeTaskOperation,NativeTaskRequest,parse_task_selection,parse_native_task_request,MAX_TASK_TEXT,MAX_TASK_WIRE};
-pub(crate) use native_task::{TaskProjection,TaskProjectionGate};
+pub(crate) use native_task::{TaskProjection,TaskProjectionGate,valid_task_offer_id};

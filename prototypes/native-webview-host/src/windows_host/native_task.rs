@@ -55,8 +55,17 @@ impl TaskLane{
  pub(super) fn expire(&mut self){
   if self.queue.as_ref().is_some_and(|j|!j.current())||self.inflight.as_ref().is_some_and(|j|!j.live.load(Ordering::Acquire)||!j.surface.current()||j.serial!=self.read_fence.get()||Instant::now()>=j.deadline){self.invalidate();}
  }
- pub(super) fn offer_selection(&mut self,selection:NativeTaskSelection,serial:u64)->bool{
-  self.active()&&!self.busy.get()&&serial==self.read_fence.get()&&self.projection.offer_selection(selection,serial)
+ pub(super) fn selection_read_current(&self,serial:u64)->bool{self.active()&&!self.busy.get()&&serial==self.read_fence.get()}
+ pub(super) fn offer_selection(&mut self,selection:NativeTaskSelection,serial:u64,offer_id:&str)->bool{
+  self.selection_read_current(serial)&&self.projection.offer_selection(selection,serial,offer_id)
+ }
+ pub(super) fn confirm_offer(&mut self,selection:&NativeTaskSelection,serial:u64,offer_id:&str)->Option<(u64,SurfacePermit)>{
+  if !self.active()||self.busy.get()||self.read_fence.get()!=serial{return None}
+  let surface=self.owner.read_permit()?;
+  if !self.projection.confirm_offer(selection,serial,offer_id){return None}Some((self.document,surface))
+ }
+ pub(super) fn offer_current(&self,selection:&NativeTaskSelection,serial:u64,offer_id:&str,document:u64,surface:&SurfacePermit)->bool{
+  self.active()&&self.document==document&&surface.current()&&self.read_fence.get()==serial&&self.projection.offer_current(selection,serial,offer_id)
  }
  pub(super) fn publication_context(&self,p:&TaskProjection)->Option<(u64,SurfacePermit,u64)>{
   let serial=self.read_fence.get();if !self.active()||self.busy.get()||!self.projection.can_publish(p,serial){return None}
@@ -133,6 +142,7 @@ pub(super) fn post(view:&WebView,value:Value)->Result<bool>{
  let wire=serde_json::to_string(&value)?;if wire.len()>MAX_TASK_SNAPSHOT{return Err(denied("native task response too large").into())}
  unsafe{web.PostWebMessageAsJson(&HSTRING::from(wire))?;}Ok(true)
 }
+pub(super) fn offered_wire(selection:Value,offer_id:&str)->Value{json!({"version":1,"type":"workbench.task.offered","selection":selection,"offerId":offer_id})}
 pub(super) fn ready_wire()->Value{json!({"version":1,"type":"workbench.task.ready"})}
 pub(super) fn withdraw_wire()->Value{json!({"version":1,"type":"workbench.task.withdraw"})}
 pub(super) fn clear_wire()->Value{json!({"version":1,"type":"workbench.task.clear"})}
