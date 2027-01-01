@@ -1,6 +1,6 @@
-//! Private Linux boundary for reviewed outer PTC intent and exact publication.
-//! Neither the journal nor a publication result authorizes execution, source
-//! cleanup, archive export, or automatic recovery. No public caller.
+// Private Linux boundary for reviewed outer PTC intent and exact publication.
+// Neither the journal nor a publication result authorizes execution, source
+// cleanup, archive export, or automatic recovery. No public caller.
 use super::*;
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -197,4 +197,76 @@ fn publish_stage(root:&Path,library:&Path,r:&IntentRecord,current:&dyn Fn()->boo
         Ok(())
     })();
     if result.is_ok(){PublicationBoundary::PublishedAndSynced}else if attempted{PublicationBoundary::PublicationUnknown}else{PublicationBoundary::NotPublished}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
+    const TOOL:&str="ptc_publish";
+    const MANIFEST:&[u8]=b"synthetic manifest";
+    const ENTRY:&[u8]=b"synthetic source";
+    fn private(p:&Path)->Result<()>{fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?;Ok(())}
+    struct F{_temp:tempfile::TempDir,root:PathBuf,library:PathBuf,record:IntentRecord,tools:PathBuf}
+    impl F{
+        fn new()->Result<Self>{
+            let t=tempfile::tempdir_in(std::env::current_dir()?)?;
+            let root=t.path().join("study");let library=t.path().join("library");private(&root)?;private(&library)?;
+            let tools=root.join(".agents/tools");private(&tools)?;
+            let stamp=Parent::open(&root,&library)?.stamp()?;
+            let record=IntentRecord{schema:1,transaction:Uuid::new_v4(),project:Uuid::new_v4(),generation:1,tool:TOOL.into(),
+                workspace_stamp:hash(b"workspace"),parent_stamp:stamp,package_sha256:hash(b"package"),
+                members:[MemberProof{name:"manifest.json".into(),len:MANIFEST.len() as u64,sha256:hash(MANIFEST)},
+                    MemberProof{name:"main.py".into(),len:ENTRY.len() as u64,sha256:hash(ENTRY)}]};
+            // Solely fixture setup, no real owner token or public action.
+            let j=tools.join(record.journal());private(&j)?;
+            let i=j.join("intent.json");fs::write(&i,serde_json::to_vec(&record)?)?;fs::set_permissions(&i,fs::Permissions::from_mode(0o600))?;
+            let stage=tools.join(record.stage());private(&stage)?;
+            fs::write(stage.join("manifest.json"),MANIFEST)?;fs::write(stage.join("main.py"),ENTRY)?;
+            Ok(Self{_temp:t,root,library,record,tools})
+        }
+        fn stage(&self)->PathBuf{self.tools.join(self.record.stage())}
+        fn target(&self)->PathBuf{self.tools.join(TOOL)}
+        fn publish(&self,current:&dyn Fn()->bool)->PublicationBoundary{publish_stage(&self.root,&self.library,&self.record,current)}
+    }
+    #[test]fn outer_ptc_atomic_publication_holds_exact_stage_and_never_overwrites()->Result<()>{
+        let f=F::new()?;assert_eq!(f.publish(&||true),PublicationBoundary::PublishedAndSynced);
+        assert!(!f.stage().exists());assert_eq!(fs::read(f.target().join("main.py"))?,ENTRY);
+        assert_eq!(f.publish(&||true),PublicationBoundary::NotPublished);
+        assert_eq!(fs::read(f.target().join("manifest.json"))?,MANIFEST);Ok(())
+    }
+    #[test]fn outer_ptc_atomic_publication_rejects_collisions_and_unsafe_stage_members()->Result<()>{
+        let f=F::new()?;private(&f.tools.join("PTC_PUBLISH"))?;
+        assert_eq!(f.publish(&||true),PublicationBoundary::NotPublished);
+        fs::rename(f.tools.join("PTC_PUBLISH"),f.tools.join("retained_case"))?;
+        fs::write(f.tools.join("ptc_publish.json"),b"existing recipe")?;
+        assert_eq!(f.publish(&||true),PublicationBoundary::NotPublished);
+        fs::rename(f.tools.join("ptc_publish.json"),f.tools.join("retained_recipe.json"))?;
+        fs::hard_link(f.stage().join("main.py"),f.tools.join("retained_link"))?;
+        assert_eq!(f.publish(&||true),PublicationBoundary::NotPublished);
+        fs::remove_file(f.tools.join("retained_link"))?;
+        fs::write(f.stage().join("main.py"),b"changed bytes")?;
+        assert_eq!(f.publish(&||true),PublicationBoundary::NotPublished);
+        assert!(f.stage().exists()&&!f.target().exists());Ok(())
+    }
+    #[test]fn outer_ptc_atomic_publication_real_rename_collision_is_unknown_and_preserves_both()->Result<()>{
+        let f=F::new()?;let calls=std::cell::Cell::new(0);
+        let result=f.publish(&||{let n=calls.get()+1;calls.set(n);if n==2{
+            private(&f.target()).unwrap();fs::write(f.target().join("canary"),b"retained").unwrap();
+        }true});
+        assert_eq!(result,PublicationBoundary::PublicationUnknown);
+        assert_eq!(fs::read(f.target().join("canary"))?,b"retained");assert!(f.stage().exists());Ok(())
+    }
+    #[test]fn outer_ptc_atomic_publication_post_rename_authority_loss_is_unknown()->Result<()>{
+        let f=F::new()?;assert_eq!(f.publish(&||!f.target().exists()),PublicationBoundary::PublicationUnknown);
+        assert_eq!(fs::read(f.target().join("main.py"))?,ENTRY);assert!(!f.stage().exists());Ok(())
+    }
+    #[test]fn outer_ptc_atomic_publication_refuses_changed_parent_and_lock_contention()->Result<()>{
+        let f=F::new()?;let parent=Parent::open(&f.root,&f.library)?;
+        assert_eq!(f.publish(&||true),PublicationBoundary::NotPublished);drop(parent);
+        let retained=f.tools.with_file_name("retained-tools");fs::rename(&f.tools,&retained)?;private(&f.tools)?;
+        assert_eq!(f.publish(&||true),PublicationBoundary::NotPublished);
+        assert!(retained.join(f.record.stage()).exists()&&!f.target().exists());Ok(())
+    }
 }
