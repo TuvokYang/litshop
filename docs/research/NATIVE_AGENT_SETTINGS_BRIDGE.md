@@ -117,3 +117,41 @@ and path-label rejection, corruption and symlink denial. Actual execution
 requires coordinated locked RPC build; canonical frontend exact optional
 DTO and saved-only UI are independently integrated. No enable/grant
 control is introduced by this projection.
+
+### Actual native serial dispatcher settings read route
+
+A trusted native host explicitly attaches the existing
+`NativeAgentSettingsReadLane` via
+`dispatcher.enable_agent_settings_reads(reviewed_config,guard,current)`.
+The actual reviewed physical config directory must equal the existing
+same dispatcher's dedicated native read-only conversation catalog root
+(and actual local device-default settings root), not just match a path
+label. The existing physical root witness therefore covers the config
+across transient dispatcher retirement; reopening produces a fresh
+ordinary scope without a settings lane. Only the native Workbench owner
+may attach a fresh lane with its real shared result guard after exact
+root/owner revalidation. `NativeWebviewRootWitness::verify_current` is a
+host-only no-reopen physical identity/lifetime check for that handshake,
+not a new path-based review.
+
+Strict GET `agent/settings` accepts no body and returns the existing
+closed read-only SettingsSnapshot using the actual selected host locale.
+`agentSettingsRead:true` is emitted only for an attached lane whose actual
+reviewed config/root and current callback verify; otherwise absent.
+The dispatcher uses its existing serial admission, revocation and response
+size/lifetime fences. It exposes no command, save, permission, process or
+network route. The actual device snapshot contains optional saved-only
+MCP data as documented above. Settings lane retirement/config displacement
+cannot be resurrected by a request. Native UI/physical route and strict
+canonical renderer remain separate host integration steps.
+
+New source tests `native_webview_dispatch_agent_settings` use the actual
+existing settings lane and real persistence on a separately isolated
+fixture root (test-only exact expected device registry selector to avoid
+mutating the process-wide default configuration environment). They cover
+unconfigured/other-root/current guard denial, strict GET and no writes,
+actual saved profile and MCP rows with managed matcher, repeated genuine
+snapshot revision, and retirement/same-root witness rebind with stale
+physical config replacement refused. These are source-only pending the
+coordinated locked actual RPC check; default-device actual host setup is
+also tested separately by the production native physical owner.

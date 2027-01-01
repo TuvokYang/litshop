@@ -186,6 +186,7 @@ pub struct NativeAgentSettingsReadLane{
     guard:ResultGuard,
     revision:u64,
     retired:bool,
+    #[cfg(test)] fixture_registry:Option<std::path::PathBuf>,
 }
 impl NativeAgentSettingsReadLane{
     pub fn open_reviewed_device(reviewed_config:&Path,guard:ResultGuard,current:&dyn Fn()->bool)->Result<Self>{
@@ -201,7 +202,7 @@ impl NativeAgentSettingsReadLane{
         reader.verify_expected_registry(expected_registry)?;
         reviewed.verify()?;
         ensure!(current(),"Native settings owner changed");
-        Ok(Self{reader,reviewed,guard,revision:0,retired:false})
+        Ok(Self{reader,reviewed,guard,revision:0,retired:false,#[cfg(test)] fixture_registry:None})
     }
     fn verify(&mut self,expected_registry:&Path,current:&dyn Fn()->bool)->Result<()>{
         ensure!(!self.retired,"Native settings owner retired");
@@ -215,6 +216,25 @@ impl NativeAgentSettingsReadLane{
         if result.is_err(){self.retired=true;}
         result
     }
+    pub(crate) fn matches_reviewed_root(&self,root:&RootBinding)->bool{&self.reviewed==root}
+    fn expected_registry_path(&self)->Result<std::path::PathBuf>{
+        #[cfg(test)]
+        if let Some(path)=&self.fixture_registry{return Ok(path.clone())}
+        default_registry_path()
+    }
+    /// Same physical device-root/lifetime check for the trusted native
+    /// dispatcher capability observation. Never reads a renderer path.
+    pub(crate) fn verify_current(&mut self,current:&dyn Fn()->bool)->Result<()>{
+        let expected=self.expected_registry_path().inspect_err(|_|self.retire())?;
+        self.verify(&expected,current)
+    }
+    // Only tests may inject the exact isolated fixture registry instead of
+    // the device-default path. The same actual read/verify/lane runs; no
+    // global environment mutation or simulated settings callback.
+    #[cfg(test)]
+    pub(crate) fn open_fixture(reviewed:&Path,registry:&Path,guard:ResultGuard,current:&dyn Fn()->bool)->Result<Self>{
+        let mut lane=Self::bind(reviewed,registry,guard,current)?;lane.fixture_registry=Some(registry.to_owned());Ok(lane)
+    }
     pub fn retired(&self)->bool{self.retired}
     pub fn retire(&mut self){self.retired=true;}
     /// Only a fresh explicit GET agent/settings on the real owner lane
@@ -222,7 +242,7 @@ impl NativeAgentSettingsReadLane{
     /// Fresh registry edits can be observed on later explicit reads, not
     /// used as grants. A revoked owner/root cannot be resurrected here.
     pub fn read(&mut self,locale:&str,current:&dyn Fn()->bool)->Result<Value>{
-        let expected=default_registry_path().inspect_err(|_|self.retire())?;
+        let expected=self.expected_registry_path().inspect_err(|_|self.retire())?;
         self.read_expected(locale,&expected,current)
     }
     fn read_expected(&mut self,locale:&str,expected_registry:&Path,current:&dyn Fn()->bool)->Result<Value>{

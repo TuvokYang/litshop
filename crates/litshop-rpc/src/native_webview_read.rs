@@ -7,6 +7,7 @@ use crate::{application_response::Result as Reply,
     native_webview_library::{NativeWebviewLibrary,NativeWebviewLibraryError,NativeWebviewLocale},
     native_webview_research::{NativeWebviewResearch,NativeWebviewResearchError},
     native_webview_chat::{NativeWebviewChat,NativeWebviewChatError},
+    native_agent_settings_view::NativeAgentSettingsReadLane,roots::RootBinding,
     server::{NativeWebviewRead,NativeWebviewPhysicalRoots},ReadScope,RpcError,MAX_SAFE_ID};
 use serde_json::{json,Map,Value};
 use std::cell::Cell;
@@ -52,12 +53,13 @@ use NativeWebviewReadError as E;
 type Result<T>=std::result::Result<T,E>;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Route{Capabilities,Library(&'static str),Research(&'static str),Chat(&'static str),Clear}
+enum Route{Capabilities,AgentSettings,Library(&'static str),Research(&'static str),Chat(&'static str),Clear}
 impl Route{
     fn parse(method:NativeWebviewMethod,route:&str,body:Option<&[u8]>)->Result<(Self,Option<Value>)>{
         use NativeWebviewMethod::*;
         let (expected,kind)=match route{
             "capabilities"=>(Get,Self::Capabilities),
+            "agent/settings"=>(Get,Self::AgentSettings),
             "library"=>(Get,Self::Library("library")),
             "library/page"=>(Post,Self::Library("library/page")),
             "library/results"=>(Get,Self::Library("library/results")),
@@ -170,6 +172,8 @@ struct Owned{
     research:NativeWebviewResearch,
     chat:NativeWebviewChat,
     task_selection:TaskSelections,
+    settings:Option<NativeAgentSettingsReadLane>,
+    locale:NativeWebviewLocale,
 }
 
 /// Opaque physical roots of an already reviewed ordinary native read
@@ -182,6 +186,15 @@ struct Owned{
 /// filesystem sandbox.
 pub struct NativeWebviewRootWitness{roots:NativeWebviewPhysicalRoots,_pins:Vec<std::fs::File>}
 impl NativeWebviewRootWitness{
+    /// Host-only same reviewed root lifetime check without constructing a
+    /// new reader or selecting anything. Useful when a native UI-owner
+    /// guard must be captured between background worker handshake steps.
+    pub fn verify_current(&self,current:&dyn Fn()->bool)->Result<()>{
+        if !current(){return Err(E::Stale)}
+        self.roots.verify().map_err(|_|E::Stale)?;
+        if !current(){return Err(E::Stale)}
+        Ok(())
+    }
     /// Reconstruct fresh readers/adapters after a transient owner visibility
     /// revocation. The callback is the actual current owner/root epoch guard
     /// (not JavaScript input). A false observation or changed physical root
@@ -208,7 +221,7 @@ impl NativeWebviewReadDispatcher{
         let library=NativeWebviewLibrary::new(&scope,locale);
         let research=NativeWebviewResearch::new(&scope);
         let chat=NativeWebviewChat::new(&scope);
-        Self{owned:Some(Owned{scope,library,research,chat,task_selection:TaskSelections::default()})}
+        Self{owned:Some(Owned{scope,library,research,chat,task_selection:TaskSelections::default(),settings:None,locale})}
     }
     /// Capture exact physical root identities before retirement, only from
     /// the same currently reviewed ordinary scope. Callers must preserve
@@ -252,6 +265,28 @@ impl NativeWebviewReadDispatcher{
     pub fn take_task_selection(&mut self,current:&dyn Fn()->bool)->Option<NativeWebviewTaskSelectionReceipt>{
         self.owned.as_mut()?.task_selection.take(current)
     }
+    /// Explicit native owner opt-in only. The actual device settings root
+    /// must also be the exact physical config already bound to this native
+    /// read scope (dedicated readonly chat catalog); no additional location
+    /// or mutable settings owner is inferred from a browser request. After
+    /// root-witness reopening the fresh dispatcher has no attached settings
+    /// lane until the native owner repeats this exact reviewed binding.
+    pub fn enable_agent_settings_reads(&mut self,reviewed_config:&std::path::Path,guard:litshop_plugins::execution_result_guard::ResultGuard,current:&dyn Fn()->bool)->Result<()>{
+        self.attach_agent_settings(reviewed_config,current,||NativeAgentSettingsReadLane::open_reviewed_device(reviewed_config,guard,current))
+    }
+    fn attach_agent_settings(&mut self,reviewed_config:&std::path::Path,current:&dyn Fn()->bool,open:impl FnOnce()->anyhow::Result<NativeAgentSettingsReadLane>)->Result<()>{
+        if !current(){return Err(E::Stale)}
+        let owned=self.owned.as_mut().ok_or(E::Retired)?;
+        if owned.settings.is_some(){return Err(E::Invalid)}
+        let bound=owned.scope.native_webview_selected_chat_root().map_err(|_|E::Unavailable)?;
+        let reviewed=RootBinding::open(reviewed_config).map_err(|_|E::Unavailable)?;
+        if bound!=reviewed||!current(){return Err(E::Stale)}
+        let mut lane=open().map_err(|_|E::Unavailable)?;
+        if !lane.matches_reviewed_root(&bound)||owned.scope.native_webview_selected_chat_root().map_err(|_|E::Stale)?!=bound||!current(){return Err(E::Stale)}
+        lane.verify_current(current).map_err(|_|E::Stale)?;
+        if !current(){return Err(E::Stale)}
+        owned.settings=Some(lane);Ok(())
+    }
     pub fn retired(&self)->bool{self.owned.is_none()}
     pub fn retire(&mut self){drop(self.owned.take());}
     /// Body bytes must be the exact originally admitted WebView request,
@@ -277,6 +312,7 @@ impl NativeWebviewReadDispatcher{
             }else{None};
             let result=match route{
                 Route::Capabilities=>owned.capabilities(&live),
+                Route::AgentSettings=>owned.read_agent_settings(&live),
                 Route::Library(route)=>owned.library.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
                 Route::Research(route)=>owned.research.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
                 Route::Chat(route)=>owned.chat.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
@@ -307,6 +343,15 @@ impl NativeWebviewReadDispatcher{
     }
 }
 impl Owned{
+    fn read_agent_settings(&mut self,current:&dyn Fn()->bool)->Result<Value>{
+        let bound=self.scope.native_webview_selected_chat_root().map_err(|_|E::Unavailable)?;
+        let lane=self.settings.as_mut().ok_or(E::Unavailable)?;
+        if !lane.matches_reviewed_root(&bound)||!current(){lane.retire();return Err(E::Stale)}
+        let locale=match self.locale{NativeWebviewLocale::ZhCn=>"zh-CN",NativeWebviewLocale::EnUs=>"en-US"};
+        let value=lane.read(locale,current).map_err(|_|E::Unavailable)?;
+        if self.scope.native_webview_selected_chat_root().map_err(|_|E::Stale)?!=bound||!current(){lane.retire();return Err(E::Stale)}
+        Ok(value)
+    }
     fn clear(&mut self,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
         let map=body.and_then(Value::as_object).ok_or(E::Invalid)?;
         if map.len()!=1{return Err(E::Invalid)}
@@ -349,6 +394,12 @@ impl Owned{
         if r.keys().any(|k|k!="researchProgress"&&!flags.iter().any(|(name,_)|*name==k)){return Err(E::Unavailable)}
         let mut base=json!({"version":1,"readOnly":true,"library":true,"libraryPagination":true,"researchProgress":ready});
         if ready{base["researchPagination"]=json!(true)}
+        if let Some(lane)=self.settings.as_mut(){
+            let bound=self.scope.native_webview_selected_chat_root().ok();
+            if bound.as_ref().is_some_and(|root|lane.matches_reviewed_root(root))&&lane.verify_current(current).is_ok(){
+                base["agentSettingsRead"]=json!(true);
+            }else{lane.retire();}
+        }
         if c.sealed_research_result_list{base["sealedResearchResultList"]=json!(true)}
         for (flag,supported) in flags{
             if let Some(v)=r.get(flag){
@@ -373,6 +424,75 @@ mod tests{
     use super::*;
     use litshop_core::Library;
     use litshop_research::{study_project::StudyProject,study_scheduler::{StudyStore,TaskSpec}};
+
+    #[test]
+    fn native_webview_dispatch_agent_settings_actual_read_lane_exact_shared_root()->anyhow::Result<()>{
+        use litshop_plugins::{agent_profiles::{AgentProfile,AgentRegistry},execution_result_guard::ResultGuard,
+            mcp_presets::{McpPreset,McpPresetStore},mcp_client::McpProtocol};
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let config=base.join("litshop");let unrelated=base.join("unrelated");
+        drop(Library::open(&library)?);std::fs::create_dir(&config)?;std::fs::create_dir(&unrelated)?;
+        let registry=config.join("agent-profiles.json");let mut profiles=AgentRegistry::default();
+        profiles.insert(AgentProfile::new("Actual saved profile".into(),config.join("private-executable"))?)?;profiles.save(&registry)?;
+        let presets_path=config.join("outbound-mcp-presets.json");let mut presets=McpPresetStore::load(&presets_path)?;
+        presets.insert(McpPreset::new("private-id","Actual saved connector","https://example.com/mcp",McpProtocol::V2025_11_25)?)?;presets.save()?;
+        let before=std::fs::read(&registry)?;let mcp_before=std::fs::read(&presets_path)?;let file_count=std::fs::read_dir(&config)?.count();
+        let guard=ResultGuard::default();let opened=Cell::new(0);
+        let open=||{opened.set(opened.get()+1);NativeAgentSettingsReadLane::open_fixture(&config,&registry,guard.clone(),&||true)};
+        let mut plain=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?,NativeWebviewLocale::EnUs);
+        assert!(get(&mut plain,"capabilities")?.get("agentSettingsRead").is_none());
+        assert_eq!(get(&mut plain,"agent/settings"),Err(E::Unavailable));
+        assert_eq!(plain.attach_agent_settings(&config,&||true,open),Err(E::Unavailable));assert_eq!(opened.get(),0);
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&config)?,NativeWebviewLocale::ZhCn);
+        assert!(get(&mut d,"capabilities")?.get("agentSettingsRead").is_none());
+        assert_eq!(d.attach_agent_settings(&unrelated,&||true,open),Err(E::Stale));assert_eq!(opened.get(),0);
+        assert_eq!(d.attach_agent_settings(&config,&||false,open),Err(E::Stale));assert_eq!(opened.get(),0);
+        d.attach_agent_settings(&config,&||true,open)?;assert_eq!(opened.get(),1);
+        assert_eq!(d.attach_agent_settings(&config,&||true,open),Err(E::Invalid));assert_eq!(opened.get(),1);
+        assert_eq!(get(&mut d,"capabilities")?["agentSettingsRead"],true);
+        assert_eq!(d.dispatch(&||true,NativeWebviewMethod::Get,"agent/settings",Some(b"{}")),Err(E::Invalid));
+        assert_eq!(post(&mut d,"agent/settings",json!({})),Err(E::Invalid));assert_eq!(post(&mut d,"agent/settings/update",json!({})),Err(E::Unsupported));
+        let first=get(&mut d,"agent/settings")?;let next=get(&mut d,"agent/settings")?;
+        assert_eq!(first["locale"],"zh-CN");assert_eq!(first["revision"],1);assert_eq!(next["revision"],2);assert_ne!(first["viewId"],next["viewId"]);
+        assert_eq!(first["profiles"][0]["name"],"Actual saved profile");
+        assert_eq!(first["mcpPresets"],json!([{"name":"Actual saved connector","kind":"outbound","state":"saved"}]));
+        assert!(first["capabilities"].as_object().unwrap().values().all(|v|v==false));
+        for hidden in ["private-id","example.com","private-executable"]{assert!(!first.to_string().contains(hidden));}
+        assert_eq!(std::fs::read(&registry)?,before);assert_eq!(std::fs::read(&presets_path)?,mcp_before);assert_eq!(std::fs::read_dir(&config)?.count(),file_count);
+        // Actual managed matcher guards the optional saved MCP projection,
+        // but this lane remains purely read-only and no connection starts.
+        guard.replace_matcher(std::sync::Arc::new(|bytes|bytes.windows(b"Actual saved connector".len()).any(|v|v==b"Actual saved connector")));
+        let guarded=get(&mut d,"agent/settings")?;assert!(guarded.get("mcpPresets").is_none());assert_eq!(guarded["profiles"][0]["name"],"Actual saved profile");
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn native_webview_dispatch_agent_settings_retirement_rebind_requires_same_config()->anyhow::Result<()>{
+        use litshop_plugins::execution_result_guard::ResultGuard;
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let config=base.join("litshop");drop(Library::open(&library)?);std::fs::create_dir(&config)?;
+        let registry=config.join("agent-profiles.json");let guard=ResultGuard::default();
+        let open=||NativeAgentSettingsReadLane::open_fixture(&config,&registry,guard.clone(),&||true);
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&config)?,NativeWebviewLocale::EnUs);
+        d.attach_agent_settings(&config,&||true,open)?;
+        let witness=d.root_witness(&||true)?;
+        witness.verify_current(&||true)?;assert_eq!(witness.verify_current(&||false),Err(E::Stale));
+        assert_eq!(get(&mut d,"capabilities")?["agentSettingsRead"],true);
+        let checks=Cell::new(0);let revoke=||{let n=checks.get();checks.set(n+1);n<2};
+        assert_eq!(d.dispatch(&revoke,NativeWebviewMethod::Get,"agent/settings",None),Err(E::Retired));assert!(d.retired());
+        let mut fresh=witness.reopen(&||true,NativeWebviewLocale::EnUs)?;
+        assert!(get(&mut fresh,"capabilities")?.get("agentSettingsRead").is_none());
+        assert_eq!(get(&mut fresh,"agent/settings"),Err(E::Unavailable));
+        fresh.attach_agent_settings(&config,&||true,open)?;assert_eq!(get(&mut fresh,"agent/settings")?["revision"],1);
+        // Physical identity replacement defeats both the current lane and
+        // any attempt to use the old retained view's same-path witness.
+        std::fs::rename(&config,base.join("old-config"))?;std::fs::create_dir(&config)?;
+        assert!(get(&mut fresh,"agent/settings").is_err());fresh.retire();
+        assert_eq!(witness.verify_current(&||true),Err(E::Stale));
+        assert!(matches!(witness.reopen(&||true,NativeWebviewLocale::EnUs),Err(E::Stale)));
+        assert_eq!(std::fs::read_dir(&config)?.count(),0);
+        Ok(())
+    }
 
     #[test]
     fn native_webview_dispatch_index_pages_actual_library_and_research_beyond_first_sixty_four()->anyhow::Result<()>{
