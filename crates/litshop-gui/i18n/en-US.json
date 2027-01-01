@@ -1,4 +1,10 @@
 {
+  "reader.inspector.info": {"compact":"Info","full":"Info"},
+  "reader.inspector.abstract": {"compact":"Abstract","full":"Abstract"},
+  "reader.inspector.activity": {"compact":"Reading activity","full":"Reading activity"},
+  "reader.inspector.ai-summary": {"compact":"AI summary","full":"AI summary"},
+  "reader.inspector.assistant": {"compact":"Assistant","full":"Assistant"},
+  "reader.inspector.no-ai-summary": {"compact":"No saved AI summary","full":"No saved AI summary"},
   "quick-assistant.review-configuration": {"compact":"Configuration","full":"Configuration"},
   "quick-assistant.review-program": {"compact":"Program","full":"Program"},
   "quick-assistant.review-full-program": {"compact":"Local program path","full":"Local program path"},
@@ -1917,6 +1923,10 @@
   "desktop-library": {
     "compact": "Library",
     "full": "Open my literature library"
+  },
+  "library-reference-load": {
+    "compact": "Load",
+    "full": "Load references"
   },
   "desktop-load-more": {
     "compact": "More",
@@ -8658,6 +8668,22 @@
   "agent.catalog.failed": {
     "compact": "Failed",
     "full": "Agent verification failed"
+  },
+  "agent.catalog.managed-integrity": {
+    "compact": "Managed issue",
+    "full": "Managed installation integrity check failed."
+  },
+  "agent.catalog.managed-integrity-local": {
+    "compact": "Managed issue",
+    "full": "Managed installation integrity check failed. An independent local program was found."
+  },
+  "agent.catalog.managed-unsupported": {
+    "compact": "Managed issue",
+    "full": "Managed installation launch configuration is unsupported."
+  },
+  "agent.catalog.managed-unsupported-local": {
+    "compact": "Managed issue",
+    "full": "Managed launch configuration is unsupported. An independent local program was found."
   },
   "agent.catalog.review": {
     "compact": "Review",

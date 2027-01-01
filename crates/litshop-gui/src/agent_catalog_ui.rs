@@ -5,7 +5,7 @@
 use super::*;
 use gpui_component::{Disableable, Sizable};
 use litshop_plugins::agent_catalog::{
-    AgentCandidate, AgentCandidateReview, AgentDetection, AgentKind, AgentProbe, AgentStatus,
+    AgentCandidate, AgentCandidateReview, AgentDetection, AgentKind, AgentProbe, AgentStatus, ManagedInstallIssue,
     builtin_agent_catalog, default_managed_root, discover_agents, discover_selected_agent, discover_selected_agents, probe_reviewed,
 };
 use litshop_plugins::agent_installer::{InstallPlan, InstallProgress, install, plan_install};
@@ -405,6 +405,9 @@ impl CatalogUi {
                 let installed=install(&root,&plan,true,&worker_cancel,|progress|{let _=tx.try_send(progress);})?;
                 let found=discover_agents(&root);
                 let review=found.iter().find(|d|d.entry.kind==kind)
+                    // If the managed install failed verification, a separately
+                    // found local program is not the just-installed receipt.
+                    .filter(|d|d.managed_issue.is_none())
                     .and_then(|d|d.candidate.as_ref())
                     .filter(|c|same_install(&c.program,&c.args,&installed.program,&installed.args))
                     .filter(|_|!worker_cancel.load(Ordering::Acquire))
@@ -796,6 +799,17 @@ impl AgentWindow{
                     .on_click(cx.listener(move|this,_,_,cx|{
                         let r=this.prepare_picker_selection(kind,cx);this.report(r,cx);
                     }))));
+            if let Some((issue,independent))=hit.and_then(|d|d.managed_issue.map(|issue|(issue,d.candidate.is_some()))){
+                // Diagnostic only; no automatic repair, modal, probe or
+                // replacement of the current saved profile.
+                let notice=match (issue,independent){
+                    (ManagedInstallIssue::IntegrityFailure,true)=>"agent.catalog.managed-integrity-local",
+                    (ManagedInstallIssue::IntegrityFailure,false)=>"agent.catalog.managed-integrity",
+                    (ManagedInstallIssue::UnsupportedLaunch,true)=>"agent.catalog.managed-unsupported-local",
+                    (ManagedInstallIssue::UnsupportedLaunch,false)=>"agent.catalog.managed-unsupported",
+                };
+                body=body.child(muted(i18n::text(notice)));
+            }
             if let Some(candidate)=state.picker_candidate.as_ref().filter(|c|
                 crate::path_display::visible_path(&c.program)==self.form.program.read(cx).value().as_str()
             ){

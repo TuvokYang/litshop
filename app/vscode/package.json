@@ -2,7 +2,7 @@
   "name": "litshop-vscode",
   "displayName": "Litshop",
   "description": "Litshop library and research views with explicitly reviewed metadata edits over local application RPC.",
-  "version": "0.1.0-alpha.79",
+  "version": "0.1.0-alpha.82",
   "publisher": "litshop",
   "private": true,
   "engines": { "vscode": "^1.96.0" },
@@ -10,7 +10,7 @@
   "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": { "supported": false } },
   "categories": ["Other"],
   "main": "./dist/extension.js",
-  "activationEvents": ["onView:litshop.library", "onView:litshop.research", "onView:litshop.researchWorkbench", "onView:litshop.libraryInspector", "onCommand:litshop.connect", "onCommand:litshop.openAgentSettings", "onCommand:litshop.openIndependentChat", "onCommand:litshop.openInboundMcp", "onCommand:litshop.stopInboundMcp"],
+  "activationEvents": ["onView:litshop.library", "onView:litshop.research", "onView:litshop.researchWorkbench", "onView:litshop.libraryInspector", "onCommand:litshop.connect", "onCommand:litshop.openAgentSettings", "onCommand:litshop.openIndependentChat", "onCommand:litshop.openQuickAssistantHistory", "onCommand:litshop.openInboundMcp", "onCommand:litshop.stopInboundMcp"],
   "contributes": {
     "viewsContainers": { "activitybar": [{ "id": "litshop", "title": "Litshop", "icon": "media/litshop.svg" }] },
     "views": { "litshop": [{ "id": "litshop.library", "name": "Literature" }, { "id": "litshop.libraryInspector", "name": "Literature Details", "type": "webview" }, { "id": "litshop.research", "name": "Research" }, { "id": "litshop.researchWorkbench", "name": "Research Workbench", "type": "webview" }]  },
@@ -31,6 +31,7 @@
       {"command": "litshop.submitOriginalEvidence", "title": "Litshop: Submit Selected Evidence"},
       {"command": "litshop.openLibraryInspector", "title": "Litshop: Open Literature Details"},
       {"command": "litshop.openIndependentChat", "title": "Litshop: Standalone Conversation", "icon": "$(comment-discussion)"},
+      {"command": "litshop.openQuickAssistantHistory", "title": "Litshop: Assistant History"},
       {"command": "litshop.openAgentSettings", "title": "Litshop: Agent Settings", "icon": "$(settings-gear)"},
       {"command": "litshop.openInboundMcp", "title": "Litshop: Embedded MCP"},
       {"command": "litshop.stopInboundMcp", "title": "Litshop: Stop Embedded MCP"}
@@ -65,13 +66,14 @@
         {"command": "litshop.submitOriginalEvidence", "when": "litshop.originalDisplayActive && editorHasSelection && resourceScheme == file"},
         {"command": "litshop.openLibraryInspector", "when": "false"},
         {"command": "litshop.openIndependentChat", "when": "litshop.connected"},
+        {"command": "litshop.openQuickAssistantHistory", "when": "litshop.connected"},
         {"command": "litshop.openAgentSettings", "when": "litshop.connected"},
         {"command": "litshop.openInboundMcp", "when": "litshop.connected"},
         {"command": "litshop.stopInboundMcp", "when": "litshop.connected"}
       ]
     }
   },
-  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js dist/library_inspector.test.js dist/agent_settings_native.test.js dist/native_owner_rules.test.js dist/inbound_mcp_native.test.js dist/native_independent_agent.test.js dist/native_research_agent.test.js dist/native_task_replacement.test.js dist/replacement_handoff_provenance.test.js dist/native_graph_model.test.js dist/native_resident_model.test.js dist/native_resident_selection.test.js dist/native_resident_original_model.test.js" },
+  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js dist/library_inspector.test.js dist/agent_settings_native.test.js dist/native_owner_rules.test.js dist/inbound_mcp_native.test.js dist/native_independent_agent.test.js dist/quick_assistant_history.test.js dist/native_research_agent.test.js dist/native_task_replacement.test.js dist/replacement_handoff_provenance.test.js dist/native_graph_model.test.js dist/native_resident_model.test.js dist/native_resident_selection.test.js dist/native_resident_original_model.test.js" },
   "dependencies": { "@bufbuild/protobuf": "2.2.5" },
   "devDependencies": { "@types/node": "22.10.0", "@types/vscode": "1.96.0", "esbuild": "0.24.2", "typescript": "5.7.3" }
 }
