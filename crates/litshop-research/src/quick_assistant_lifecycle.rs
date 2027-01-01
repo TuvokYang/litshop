@@ -436,6 +436,12 @@ impl QuickAssistantConversation{
         if result.is_err()&&self.state().phase!=QuickAssistantPhase::Created{self.outcome=QuickChatOutcome::Failed;}
         result
     }
+    pub fn can_review_materials(&self)->bool{
+        self.can_send()&&self.actor_status().is_some_and(|status|self.host.sessions.quick_material_review_ready(&self.state().chat_id.to_string(),&status))
+    }
+    pub fn material_review_current(&self,review:&crate::quick_assistant_materials::QuickMaterialReview)->bool{
+        self.can_review_materials()&&self.actor_status().is_some_and(|status|review.current_for(self.state(),&status,&self.guard))
+    }
     /// Native owner-only material review. A draft holds the exact selected
     /// source evidence; no model requested file open or attachment upload.
     pub fn prepare_material_review(&self,draft:crate::quick_assistant_materials::QuickMaterialDraft,question:&str)->Result<crate::quick_assistant_materials::QuickMaterialReview>{

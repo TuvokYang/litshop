@@ -1,10 +1,10 @@
-# Quick Assistant selected material review (native host transport, no UI activation)
+# Quick Assistant selected material review (native compact picker and host transport)
 
 Native owner-selected literature/material context is separate from a file tool,
 attachment upload, workspace access or sandbox. The new marked, exact tool-free
-Quick owner route uses the existing SessionManager. UI @/+ remain disabled in
-this checkpoint; no accessible button is claimed before native picker and
-owner-consent integration and actual tests.
+Quick owner route uses the existing SessionManager. Native @/+ now use the actual owner command path; controls remain disabled
+when the actor or source is not eligible. Actual desktop/provider verification
+remains pending in this source checkpoint.
 
 ## Owner selection and review
 
@@ -77,3 +77,40 @@ writer admission. It requires no second provider prompt and no fabricated
 assistant answer. No tests were executed in this source checkpoint.
 Windows physical behavior, production native picker/consent and further
 providers remain unverified.
+
+## Native compact picker
+
+@ opens a small chooser inside the Quick panel. It filters actual loaded
+library/search rows and current exact selected manifest, capped at 32 shown
+from the first 512 already-loaded rows; no invented search results or hidden
+full-library scan. More literature can be found using the ordinary library
+search. Clicking a row adds an exact metadata selection only.
+
++ uses a completed literal UTF-8 *original source* selection in the ordinary
+managed publication view (actual source-page offset + exact selection bytes,
+manifest unit/version/SHA), or an explicitly opened saved ordinary UTF-8
+editor with actual native UTF-16 selection converted to exact UTF-8
+boundaries, unchanged clean Rope and no active IME range. Whole text, dirty
+ordinary editor, escaped/converted sources, PDF rendered text and unsupported
+selections cannot be substituted. No upload/path picker or tool is offered.
+The local source proof itself remains opaque to the native command projection.
+
+Chips can be removed before sending. With nonempty chips the ordinary Send
+button only prepares a one-use material review. The compact scrollable review
+presents the complete exact approved human-visible question and selected
+sources/excerpts, with separate cancel/confirm actions. Cancel consumes the old
+review nonce and returns the original selected draft; stale review ID or
+ordinary text bypass never sends. Actual positive approval invokes the guarded
+host path, and the composer clears only the exact question on actual correlated
+admission. Closing/root epoch replacement revokes the owner immediately;
+no automatic send, upload, grant or retry.
+
+Additional actual command-path controlled fixture:
+`quick_assistant_bridge_ui::tests::actual_native_quick_material_picker_review_send`
+(ignored, isolated child) operates the same @/+ commands, denied ordinary
+bypass, cancel/review recurrence, stale review ID, actual approved ACP material
+prompt, exact archive and explicit shutdown. It tests the real native bridge,
+not physical mouse/GUI interaction; root acceptance should separately click
+the actual compact picker, original-source selection, chip remove, cancel
+and confirm on the controlled peer. The UTF-16→UTF-8 helper also tests
+surrogate-pair boundaries. No heavy build or actual GUI run was made here.

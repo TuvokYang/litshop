@@ -237,12 +237,17 @@ impl QuickMaterialDraft{
         Ok(Self{library:LibraryWitness::open(library)?,items:vec![]})
     }
     pub fn previews(&self)->impl Iterator<Item=&QuickMaterialPreview>{self.items.iter().map(|item|&item.preview)}
+    pub fn display_safe(&self,guard:&ResultGuard)->bool{self.items.iter().all(|item|validate_preview(&item.preview,guard).is_ok())}
+    pub fn is_empty(&self)->bool{self.items.is_empty()}
     pub fn remove(&mut self,index:usize)->bool{if index>=self.items.len(){false}else{self.items.remove(index);true}}
     fn add(&mut self,source:MaterialSource,guard:&ResultGuard)->Result<()>{
         ensure!(self.items.len()<MAX_MATERIAL_ITEMS,"Too many selected materials");
         self.library.check()?;
         let preview=source.read(&self.library,guard)?;
-        self.library.check()?;self.items.push(Candidate{source,preview});Ok(())
+        self.library.check()?;
+        let mut prospective:Vec<&QuickMaterialPreview>=self.previews().collect();prospective.push(&preview);
+        ensure!(serde_json::to_vec(&prospective)?.len()<=MAX_MATERIAL_PROMPT_BYTES,"Selected material list exceeds prompt budget");
+        self.items.push(Candidate{source,preview});Ok(())
     }
     /// @ selects an existing item at its exact live revision. No attachment
     /// or abstract is loaded into the disclosure projection.
@@ -350,6 +355,14 @@ impl QuickMaterialReview{
     pub fn wire(&self)->&str{&self.wire}
     pub fn visible(&self)->&str{&self.visible}
     pub fn review_sha256(&self)->&str{&self.digest}
+    /// Local cancellation consumes the old nonce/digest, retaining only
+    /// the originally selected source draft for a separate future review.
+    pub fn cancel(self)->QuickMaterialDraft{self.draft}
+    pub fn current_for(&self,state:&QuickAssistantState,status:&SessionStatus,guard:&ResultGuard)->bool{
+        Instant::now()<self.deadline&&ActorBinding::from_actual(state,status).is_ok_and(|b|b==self.binding)
+            &&self.draft.display_safe(guard)&&checked_text(&self.question,MAX_MATERIAL_QUESTION_BYTES,guard).is_ok()
+            &&guard.check_bytes(self.visible.as_bytes()).is_ok()&&guard.check_bytes(self.wire.as_bytes()).is_ok()
+    }
     /// Consumes the owner review (even on denial). It grants no worker
     /// permission; the host must next atomically admit the exact actor/turn.
     pub fn consume(self,state:&QuickAssistantState,status:&SessionStatus,approved_digest:&str,approved:bool,guard:&ResultGuard)->Result<QuickMaterialAdmission>{
