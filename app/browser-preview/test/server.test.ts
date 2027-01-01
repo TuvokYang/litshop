@@ -68,7 +68,7 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
     assert.equal((await request(port,'/api/preview/library','GET',{...header,Host:'127.0.0.1:4173','Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,'Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library/select','POST',{...header,'Content-Type':'application/json'},'{}')).status,403);
-    const caps=await ok(get('capabilities'));assert(caps.researchProgressEvents===undefined||caps.researchProgressEvents===true);assert.deepEqual(caps,{version:1,readOnly:true,library:true,researchProgress:true,researchTaskDetails:true,...(caps.researchProgressEvents===true?{researchProgressEvents:true}:{}),...(caps.researchCoordinatorProgress===true?{researchCoordinatorProgress:true}:{}),...(caps.researchCoordinatorHistory===true?{researchCoordinatorHistory:true}:{}),...(caps.researchTaskHistory===true?{researchTaskHistory:true}:{}),...(caps.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true}:{}),...(caps.sealedResearchResultList===true?{sealedResearchResultList:true}:{}),...(caps.researchHandoffHistory===true?{researchHandoffHistory:true}:{}),...(caps.researchBoardSignals===true?{researchBoardSignals:true}:{}),...(caps.researchEvidence===true?{researchEvidence:true}:{})});
+    const caps=await ok(get('capabilities'));assert(caps.researchProgressEvents===undefined||caps.researchProgressEvents===true);assert.deepEqual(caps,{version:1,readOnly:true,library:true,libraryMetadataSearch:true,researchProgress:true,researchTaskDetails:true,...(caps.researchProgressEvents===true?{researchProgressEvents:true}:{}),...(caps.researchCoordinatorProgress===true?{researchCoordinatorProgress:true}:{}),...(caps.researchCoordinatorHistory===true?{researchCoordinatorHistory:true}:{}),...(caps.researchTaskHistory===true?{researchTaskHistory:true}:{}),...(caps.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true}:{}),...(caps.sealedResearchResultList===true?{sealedResearchResultList:true}:{}),...(caps.researchHandoffHistory===true?{researchHandoffHistory:true}:{}),...(caps.researchBoardSignals===true?{researchBoardSignals:true}:{}),...(caps.researchEvidence===true?{researchEvidence:true}:{})});
     if(journalReceipt?.actualSchedulerOnly===true)assert.equal(caps.researchProgressEvents,true,'known native RPC75 fixture requires event capability');
     const listed=await ok(get('library'));assert(listed.items.length>0);if(receipt?.items)assert.deepEqual([...listed.items].map((i:any)=>i.id).sort(),receipt.items.map((i:any)=>i.id).sort());const item=receipt?.items?listed.items.find((i:any)=>i.id===receipt.items[0].id):listed.items[0];assert(item);assert.match(item.revision,/^\d+$/);assert(item.title);
     assert.equal((await post('library/select',{itemId:item.id,revision:(BigInt(item.revision)+1n).toString()})).status,409);
@@ -307,5 +307,28 @@ test('actual ordinary library page 65 and 129 can open exact detail, earlier pag
   const reset=await ok(get('library'));assert.deepEqual(reset.items,first.items);assert.notEqual(reset.nextToken,first.nextToken);
   assert.deepEqual(await ok(post('clear',{view:'library'})),{ok:true});
   assert.equal((await post('library/page',{token:reset.nextToken})).status,409);
+ }finally{await server.close()}
+});
+
+test('actual scoped metadata search finds beyond first page; result paging, reset and exact selection retain real authority',{skip:!(daemon&&ordinaryPagedRoot)},async()=>{
+ const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,locale:'en-US'});
+ const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
+ const get=(name:string)=>request(port,'/api/preview/'+name,'GET',header);
+ const post=(name:string,x:unknown)=>request(port,'/api/preview/'+name,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
+ const ok=async(p:Promise<Awaited<ReturnType<typeof request>>>)=>{const r=await p;assert.equal(r.status,200,r.body);assert(!r.body.includes(ordinaryPagedRoot!));return JSON.parse(r.body)};
+ const select=(item:any)=>post('library/select',{itemId:item.id,revision:item.revision});
+ try{
+  assert.equal((await ok(get('capabilities'))).libraryMetadataSearch,true);
+  const initial=await ok(get('library'));assert(initial.nextToken);assert(!initial.items.some((i:any)=>i.title==='Fixture literature 129'));
+  const narrow=await ok(post('library/search',{query:'Fixture literature 129'}));assert.equal(narrow.query,'Fixture literature 129');assert.equal(narrow.items.length,1);assert.equal(narrow.items[0].title,'Fixture literature 129');assert.equal(narrow.hasMore,false);assert.equal((await select(initial.items[0])).status,409);assert.equal((await post('library/page',{token:initial.nextToken})).status,409);
+  assert.deepEqual((await ok(select(narrow.items[0]))).snapshot.detail.summary,narrow.items[0]);
+  for(const q of ['', ' ', ' padded ', 'x\0y', '中'.repeat(1366)])assert.equal((await post('library/search',{query:q})).status,400);
+  assert.equal((await post('library/search',{query:'Fixture',path:'/private'})).status,400);
+  const first=await ok(post('library/search',{query:'Fixture literature'}));assert.equal(first.items.length,64);assert.equal(first.query,'Fixture literature');assert(first.nextToken);
+  const second=await ok(post('library/page',{token:first.nextToken}));assert.equal(second.query,first.query);assert.equal(second.items[0].title,'Fixture literature 065');assert.equal(second.items.length,64);
+  assert.equal((await post('library/page',{token:first.nextToken})).status,409);
+  const last=await ok(post('library/page',{token:second.nextToken}));assert.equal(last.query,first.query);assert.equal(last.items.length,2);assert.deepEqual(last.items[0],narrow.items[0]);assert.equal(last.hasMore,false);
+  const absent=await ok(post('library/search',{query:'不存在的文献'}));assert.deepEqual(absent,{items:[],hasMore:false,query:'不存在的文献'});assert.equal((await select(last.items[0])).status,409);
+  const reset=await ok(get('library'));assert.equal(reset.query,undefined);assert.deepEqual(reset.items,initial.items);
  }finally{await server.close()}
 });

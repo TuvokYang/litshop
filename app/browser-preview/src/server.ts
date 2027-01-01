@@ -54,11 +54,11 @@ const headers=(res:ServerResponse)=>{
   res.setHeader('Cross-Origin-Resource-Policy','same-origin');
 };
 const json=(res:ServerResponse,status:number,body:unknown)=>{const b=Buffer.from(JSON.stringify(body));if(b.length>MAX_JSON)throw unavailable();res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Length':b.length});res.end(b);};
-async function body(req:IncomingMessage){
+async function body(req:IncomingMessage,maxBody=MAX_BODY){
   if(!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type']??''))throw bad();
-  if(req.headers['content-length']&&(!/^\d+$/.test(req.headers['content-length'])||Number(req.headers['content-length'])>MAX_BODY))throw bad();
+  if(req.headers['content-length']&&(!/^\d+$/.test(req.headers['content-length'])||Number(req.headers['content-length'])>maxBody))throw bad();
   const chunks:Buffer[]=[];let count=0;
-  for await(const b of req){const chunk=Buffer.isBuffer(b)?b:Buffer.from(b);count+=chunk.length;if(count>MAX_BODY)throw bad();chunks.push(chunk);}
+  for await(const b of req){const chunk=Buffer.isBuffer(b)?b:Buffer.from(b);count+=chunk.length;if(count>maxBody)throw bad();chunks.push(chunk);}
   let text:string,value:unknown;try{text=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks));value=JSON.parse(text);}catch{throw bad();}
   if(!safeObject(value)||Object.keys(value).length!==(text.match(/"(?:[^"\\]|\\.)*"\s*:/g)??[]).length)throw bad(); // Flat selected IDs only; reject duplicate keys.
   return value;
@@ -77,7 +77,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   }
   let library=new Map<string,ItemSummary>(),projects=new Map<string,ResearchSummary>(),chats=new Map<string,IndependentChatSummary>();
   let chatCursor:bigint|undefined;
-  let ordinaryCursor:{token:string;cursor:ItemCursor}|undefined;
+  let ordinaryCursor:{token:string;cursor:ItemCursor;query?:string}|undefined;
   let libraryResultScope=false,resultCursor:{token:string;cursor:SealedResultCursor}|undefined;
   const safeChat=(r:IndependentChatSummary)=>({id:r.chatId,title:r.title,revision:r.revision.toString(),messageCount:r.messageCount,workspaceReady:r.workspaceState===IndependentWorkspaceState.READY});
   async function chatPage(before?:bigint){
@@ -94,21 +94,22 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   const locale=options.locale??'zh-CN';
   // Single explicit local preview owner, serial selection state, bounded admission.
   let tail:Promise<unknown>=Promise.resolve();
-  async function ordinaryPage(token?:string){
+  async function ordinaryPage(token?:string,newQuery?:string){
     if(token!==undefined&&(libraryResultScope||ordinaryCursor?.token!==token))throw stale();
     const cursor=token===undefined?undefined:ordinaryCursor?.cursor;
+    const query=token===undefined?newQuery:ordinaryCursor?.query;
     // The actual RPC keyset cursor stays private. Each new page replaces the
     // preceding selection scope and consumes the opaque token exactly once.
     ordinaryCursor=undefined;resultCursor=undefined;library.clear();literature.clear();libraryResultScope=false;
     try{
-      const page=await client.list(cursor);const rows=exactRows(page.items);
+      const page=query===undefined?await client.list(cursor):await client.search(query,cursor);const rows=exactRows(page.items);
       if(page.next){
         const last=page.items.at(-1);
         if(page.items.length!==64||!last||last.id!==page.next.id||last.title!==page.next.title||cursor&&cursor.id===page.next.id&&cursor.title===page.next.title)throw stale();
-        ordinaryCursor={token:randomUUID(),cursor:page.next};
+        ordinaryCursor={token:randomUUID(),cursor:page.next,query};
       }
       library=rows;
-      return {items:page.items.map(i=>({id:i.id,title:i.title,revision:i.revision.toString()})),hasMore:!!ordinaryCursor,...(ordinaryCursor?{nextToken:ordinaryCursor.token}:{})};
+      return {items:page.items.map(i=>({id:i.id,title:i.title,revision:i.revision.toString()})),hasMore:!!ordinaryCursor,...(ordinaryCursor?{nextToken:ordinaryCursor.token}:{}),...(query!==undefined?{query}:{})};
     }catch{ordinaryCursor=undefined;library.clear();throw token===undefined?unavailable():stale()}
   }
   async function resultPage(token?:string){
@@ -127,7 +128,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   async function api(req:IncomingMessage,url:string){
     if(client.isClosed)throw unavailable();
     const method=req.method;
-    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,researchProgress:client.canReadProgress,...(client.canReadSealedResults?{sealedResearchResultList:true}:{}),...(client.canReadIndependentChats?{independentChatRead:true}:{}),...(client.canCreateIndependentChat?{independentChatCreate:true}:{}),...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadHandoffHistory?{researchHandoffHistory:true}:{}),...(client.canReadBoardSignals&&client.canReadProgressEvents?{researchBoardSignals:true}:{}),...(client.canReadResearchEvidence?{researchEvidence:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
+    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,libraryMetadataSearch:true,researchProgress:client.canReadProgress,...(client.canReadSealedResults?{sealedResearchResultList:true}:{}),...(client.canReadIndependentChats?{independentChatRead:true}:{}),...(client.canCreateIndependentChat?{independentChatCreate:true}:{}),...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadHandoffHistory?{researchHandoffHistory:true}:{}),...(client.canReadBoardSignals&&client.canReadProgressEvents?{researchBoardSignals:true}:{}),...(client.canReadResearchEvidence?{researchEvidence:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
     if(method==='GET'&&url==='/api/preview/library')return ordinaryPage();
     if(method==='GET'&&url==='/api/preview/library/results')return resultPage();
     if(method==='GET'&&url==='/api/preview/research'){
@@ -137,8 +138,9 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     }
     if(method==='GET'&&url==='/api/preview/chats')return chatPage();
     if(method!=='POST')throw new Problem(404,'not_found');
-    if(!['/api/preview/library/page','/api/preview/library/results/page','/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/evidence','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/research/handoffs','/api/preview/research/handoff-detail','/api/preview/chats/page','/api/preview/chats/read','/api/preview/chats/create','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
-    const data=await body(req);
+    if(!['/api/preview/library/search','/api/preview/library/page','/api/preview/library/results/page','/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/evidence','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/research/handoffs','/api/preview/research/handoff-detail','/api/preview/chats/page','/api/preview/chats/read','/api/preview/chats/create','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
+    const data=await body(req,url==='/api/preview/library/search'?24576:MAX_BODY);
+    if(url==='/api/preview/library/search'){if(!exact(data,['query'])||typeof data.query!=='string'||!data.query.trim()||data.query!==data.query.trim()||data.query.includes('\0')||Buffer.byteLength(data.query,'utf8')>4096)throw bad();return ordinaryPage(undefined,data.query);}
     if(url==='/api/preview/library/page'){if(!exact(data,['token'])||!isUuid(data.token))throw bad();return ordinaryPage(data.token);}
     if(url==='/api/preview/library/results/page'){if(!exact(data,['token'])||!isUuid(data.token))throw bad();return resultPage(data.token);}
     if(url==='/api/preview/chats/page'){
