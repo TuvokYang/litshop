@@ -500,8 +500,10 @@ impl Workbench {
         if !target.owner.comparison()&&self.comparison_open(){return None}
         self.publication_owned_mut(target.owner).filter(|p|target.matches(p))
     }
-    fn focus_publication(&mut self,owner:PublicationOwner){
-        if let PublicationOwner::Comparison(token,_)=owner{self.comparison.focus(token.pane());}
+    fn focus_publication(&mut self,owner:PublicationOwner,cx:&mut Context<Self>){
+        if let PublicationOwner::Comparison(token,_)=owner{
+            if self.publication_owned(owner).is_some(){self.focus_reader_comparison(token,cx);}
+        }
     }
     pub(super) fn finish_comparison_publication_update(&mut self,update:ComparisonPublicationUpdate,cx:&mut Context<Self>){
         let Some(p)=self.publication_at_mut(update.target)else{return};
@@ -520,7 +522,7 @@ impl Workbench {
         cx.notify();
     }
     fn publication_chapter_at(&mut self,target:PublicationTarget,page:u32,cx:&mut Context<Self>)->Result<()>{
-        self.focus_publication(target.owner);
+        self.focus_publication(target.owner,cx);
         let current=self.publication_at(target).context("Stale publication viewport")?.clone();
         if !target.owner.comparison(){return self.publication_chapter(page,cx)}
         anyhow::ensure!(!current.epub&&current.is_streamed()&&(1..=current.count).contains(&page),"Invalid comparison document page");
@@ -819,7 +821,7 @@ impl Workbench {
         )
     }
     fn publication_image_at(&mut self,target:PublicationTarget,resource:String,cx:&mut Context<Self>)->Result<()>{
-        self.focus_publication(target.owner);
+        self.focus_publication(target.owner,cx);
         let mut current=self.publication_at(target).context("Stale publication viewport")?.clone();
         self.start_job(i18n::text("reader-label.publication.image-job"),false,move|lib,_|{
                 let data = if current.epub {
@@ -885,7 +887,7 @@ impl Workbench {
     }
     fn publication_source_page_at(&mut self,target:PublicationTarget,offset:u64,cx:&mut Context<Self>)->Result<()>{
         self.profiles.require_current()?;
-        self.focus_publication(target.owner);
+        self.focus_publication(target.owner,cx);
         let root=self.root.clone();let root_for_job=root.clone();
         let p=self.publication_at_mut(target).context("Publication not open")?;
         anyhow::ensure!(!p.epub&&offset%SOURCE_VIEW_BYTES==0&&(offset<p.bytes||p.bytes==0&&offset==0),"Invalid publication source page");
@@ -946,7 +948,7 @@ impl Workbench {
             .child(div().id((SharedString::from(format!("publication-selectable-{}",target.owner.view())),index)).w_full().min_w_0().cursor(gpui::CursorStyle::IBeam)
                 .child(styled)
                 .on_mouse_down(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
-                    this.focus_publication(target.owner);
+                    this.focus_publication(target.owner,cx);
                     let Some(p)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==source))else{return;};
                     let at=valid_layout_index(&layout,event.position,&text);
                     p.assistant_selection=Some(BlockSelection{block:index,start:at,end:at,dragging:true});cx.notify();
@@ -1153,7 +1155,7 @@ impl Workbench {
         row.child(div().id(SharedString::from(format!("compare-source-select-{}-{}",target.owner.view(),page.offset))).w_full().min_w_0().whitespace_normal().cursor(gpui::CursorStyle::IBeam)
             .child(styled)
             .on_mouse_down(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
-                this.focus_publication(target.owner);
+                this.focus_publication(target.owner,cx);
                 let Some(p)=this.publication_at_mut(target).filter(|p|p.source_view.page.as_ref().is_some_and(|pg|!pg.escaped))else{return};
                 let at=valid_layout_index(&layout,event.position,&text);
                 p.source_view.selection=Some(SourceSelection{start:at,end:at,dragging:true});cx.notify();
@@ -1194,21 +1196,24 @@ impl Workbench {
         }else{Some(p.blocks[start..end].iter().map(|block|block.runs.iter().map(|run|run.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n"))};
         let can_copy=copied.is_some();
         let (toggle_icon,toggle_label)=publication_mode_toggle_spec(source);
-        let toolbar=div().w_full().min_w_0().h(px(36.)).flex_shrink_0().px_3().flex().items_center().gap_1()
+        let toolbar=div().w_full().min_w_0().when(owner.comparison(),|d|d.min_w(px(320.)))
+            .h(px(36.)).flex_shrink_0().px_3().flex().items_center().gap_1()
             .border_b_1().border_color(rgb(ds::LINE))
-            .child(div().min_w_0().max_w(px(180.)).truncate().text_sm().child(p.name.clone()))
+            .child(div().min_w_0().max_w(px(180.)).when(owner.comparison(),|d|d.flex_1()).truncate().text_sm().child(p.name.clone()))
             .child(publication_toolbar_icon("publication-previous","chevron-left",i18n::action(previous_label),prev,false)
                 .when(prev,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    if this.publication_at(target).is_none(){return;}this.focus_publication(owner);
+                    if this.publication_at(target).is_none(){return;}this.focus_publication(owner,cx);
                     if source{let result=this.publication_source_page_at(target,offset.saturating_sub(SOURCE_VIEW_BYTES),cx);this.report(result,"");}
                     else if streamed{let result=this.publication_chapter_at(target,previous_page,cx);this.report(result,"");}
                     else if let Some(p)=this.publication_at_mut(target){p.offset=start.saturating_sub(BLOCK_PAGE);p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
                     cx.notify();
                 }))))
-             .child(div().min_w_0().max_w(px(250.)).truncate().text_xs().text_color(rgb(ds::MUTED)).child(indicator))
+             .child(div().min_w_0().text_xs().text_color(rgb(ds::MUTED))
+                .when(owner.comparison(),|d|d.flex_shrink_0().whitespace_nowrap())
+                .when(!owner.comparison(),|d|d.max_w(px(250.)).truncate()).child(indicator))
             .child(publication_toolbar_icon("publication-next","chevron-right",i18n::action(next_label),next,false)
                 .when(next,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    if this.publication_at(target).is_none(){return;}this.focus_publication(owner);
+                    if this.publication_at(target).is_none(){return;}this.focus_publication(owner,cx);
                     if source{let result=this.publication_source_page_at(target,offset+SOURCE_VIEW_BYTES,cx);this.report(result,"");}
                     else if streamed{let result=this.publication_chapter_at(target,next_page,cx);this.report(result,"");}
                     else if let Some(p)=this.publication_at_mut(target){p.offset=end;p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
@@ -1232,7 +1237,7 @@ impl Workbench {
                     // replacement, page or same-offset mode cycle is inert.
                     if this.publication_at_mut(target).is_none(){return;}
                     if source{
-                        this.focus_publication(owner);
+                        this.focus_publication(owner,cx);
                         if let Some(p)=this.publication_at_mut(target){p.set_rendered();cx.notify();}
                     }else{
                         let result=this.publication_source_page_at(target,offset,cx);this.report(result,"");
@@ -1260,7 +1265,7 @@ impl Workbench {
                 .child(div().id(SharedString::from(format!("compare-publication-toolbar-{view}"))).flex_1().min_w_0().overflow_x_scroll().child(toolbar))
                 .children(matches!(owner,PublicationOwner::Comparison(token,_) if token.pane()==crate::reader_comparison::PaneId::Right)
                     .then(||ds::action("compare-publication-close","close",i18n::action("reader.compare.close"),false)
-                        .on_click(cx.listener(|this,_,_,cx|{this.comparison.clear();cx.notify();}))))
+                        .on_click(cx.listener(move|this,_,_,cx|{if this.publication_at(target).is_some(){this.comparison.clear();cx.notify();}}))))
         }else{toolbar};
         div().id(SharedString::from(format!("publication-reader-{view}"))).min_w_0().min_h_0().flex_1().h_full().flex().flex_col().bg(rgb(ds::SURFACE)).overflow_hidden()
             .child(toolbar)

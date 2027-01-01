@@ -133,10 +133,10 @@ impl PaneView{
         let LoadedDocument{ticket,content}=loaded;
         let document=match content{
             LoadedContent::Pdf(source)=>{
-                let Cursor::Pdf{page,zoom,offset_milli,..}=&ticket.location.cursor else{unreachable!()};
+                let Cursor::Pdf{page,zoom,fit,offset_milli,..}=&ticket.location.cursor else{unreachable!()};
                 let mut r=reader::Reader::new(source,*page,ticket.token.generation);
                 r.zoom_percent=(*zoom).clamp(25,400);
-                r.restore_fraction=(*offset_milli).min(1000);r.fit_pending=false;r.auto_fit=false;
+                r.restore_fraction=(*offset_milli).min(1000);r.fit_pending=*fit;r.auto_fit=*fit;
                 Document::Pdf(r)
             }
             LoadedContent::Publication(publication)=>Document::Publication{
@@ -175,7 +175,7 @@ impl PaneView{
         location.cursor=match &self.document{
             Document::Pdf(r)=>{
                 let view=r.view();
-                Cursor::Pdf{delta:r.source.delta_id.clone(),page:view.page,zoom:view.zoom,
+                Cursor::Pdf{delta:r.source.delta_id.clone(),page:view.page,zoom:view.zoom,fit:view.fit,
                     offset_milli:if r.viewport_source.is_none(){r.restore_fraction}else{(view.offset_millionths/1000).min(1000) as u16}}
             }
             Document::Publication{publication:p,..}=>Cursor::Publication{
@@ -245,10 +245,10 @@ pub(super) struct PdfViewportJob{
 #[derive(Default)]
 struct Slot{pending:Option<OpenTicket>,ready:Option<PaneView>}
 pub(super) struct ComparisonViews{
-    controller:uuid::Uuid,next:u64,slots:[Slot;2],active:PaneId,ratio:f32,root:Option<PathBuf>,
+    controller:uuid::Uuid,next:u64,slots:[Slot;2],active:PaneId,focus_after_load:Option<PaneToken>,ratio:f32,root:Option<PathBuf>,
 }
 impl Default for ComparisonViews{
-    fn default()->Self{Self{controller:uuid::Uuid::new_v4(),next:0,slots:Default::default(),active:PaneId::Left,ratio:0.5,root:None}}
+    fn default()->Self{Self{controller:uuid::Uuid::new_v4(),next:0,slots:Default::default(),active:PaneId::Left,focus_after_load:None,ratio:0.5,root:None}}
 }
 impl ComparisonViews{
     fn slot(&self,pane:PaneId)->&Slot{&self.slots[pane.index()]}
@@ -259,6 +259,7 @@ impl ComparisonViews{
         self.next=self.next.checked_add(1).context("Comparison open sequence exhausted")?;
         let ticket=OpenTicket{token:PaneToken{controller:self.controller,pane,generation:self.next},stamp,location,cancel:Arc::new(AtomicBool::new(false))};
         self.root=Some(lib.root().to_path_buf());
+        if self.focus_after_load.is_some_and(|token|token.pane==pane){self.focus_after_load=None;}
         let slot=self.slot_mut(pane);
         if let Some(old)=slot.ready.as_mut(){old.suspend();}
         if let Some(old)=slot.pending.take(){old.cancel();}
@@ -268,23 +269,47 @@ impl ComparisonViews{
     /// Adopt only the exact outstanding load. Failure/cancel keeps the
     /// prior viewed document and never silently substitutes another version.
     pub(super) fn finish(&mut self,ticket:&OpenTicket,result:Result<LoadedDocument>,lib:&Library)->Result<bool>{
+        if self.slot(ticket.token.pane).pending.as_ref()!=Some(ticket)||ticket.cancelled(){return Ok(false)}
+        let focus=self.focus_after_load==Some(ticket.token);
+        if focus{self.focus_after_load=None;}
         let slot=self.slot_mut(ticket.token.pane);
-        if slot.pending.as_ref()!=Some(ticket)||ticket.cancelled(){return Ok(false)}
         slot.pending=None;
         let loaded=result?;
         ensure!(&loaded.ticket==ticket,"Comparison loader returned a different pane or attachment");
         ticket.stamp.recheck(lib,&ticket.location)?;
         slot.ready=Some(PaneView::install(loaded));
+        if focus{self.active=ticket.token.pane;}
         Ok(true)
     }
     pub(super) fn close(&mut self,pane:PaneId){
+        if self.focus_after_load.is_some_and(|token|token.pane==pane){self.focus_after_load=None;}
         let slot=self.slot_mut(pane);
         if let Some(pending)=slot.pending.take(){pending.cancel();}
         *slot=Slot::default();
-        if self.slots.iter().all(|slot|slot.pending.is_none()&&slot.ready.is_none()){self.root=None;}
+        if self.slots.iter().all(|slot|slot.pending.is_none()&&slot.ready.is_none()){
+            self.root=None;self.active=PaneId::Left;self.focus_after_load=None;
+        }else if self.active==pane{
+            self.active=match pane{PaneId::Left=>PaneId::Right,PaneId::Right=>PaneId::Left};
+        }
     }
     pub(super) fn clear(&mut self){self.close(PaneId::Left);self.close(PaneId::Right);}
-    pub(super) fn focus(&mut self,pane:PaneId){self.active=pane;}
+    /// A loading request does not become the selected visual tab. Keep the
+    /// last ready focus until this exact ticket is accepted, unless an
+    /// explicit newer focus choice supersedes it.
+    pub(super) fn request_focus_after_load(&mut self,ticket:&OpenTicket){
+        if self.slot(ticket.token.pane).pending.as_ref()==Some(ticket){self.focus_after_load=Some(ticket.token);}
+    }
+    pub(super) fn focus_ready(&mut self,token:PaneToken)->bool{
+        if self.loading(token.pane)||!self.view(token.pane).is_some_and(|view|view.token()==token){return false;}
+        self.focus_after_load=None;
+        let changed=self.active!=token.pane;self.active=token.pane;changed
+    }
+    pub(super) fn focused_tab_key(&self)->Option<String>{self.view(self.active).map(|view|view.ticket.location.key())}
+    pub(super) fn matching_ready_token(&self,pane:PaneId,location:&Location)->Option<PaneToken>{
+        if self.loading(pane){return None;}
+        self.view(pane).filter(|view|view.ticket.location.key()==location.key()).map(PaneView::token)
+    }
+    pub(super) fn pending_token(&self,pane:PaneId)->Option<PaneToken>{self.slot(pane).pending.as_ref().map(OpenTicket::token)}
     pub(super) fn active(&self)->PaneId{self.active}
     pub(super) fn is_open(&self)->bool{self.slots.iter().any(|slot|slot.pending.is_some()||slot.ready.is_some())}
     pub(super) fn any_loading(&self)->bool{self.slots.iter().any(|slot|slot.pending.is_some())}
@@ -307,6 +332,26 @@ impl ComparisonViews{
         let result=view.request_pdf_viewport(page,true);
         if result.is_err(){
             if let Document::Pdf(r)=view.document_mut(){(r.zoom_percent,r.fit_pending,r.auto_fit)=previous;}
+        }
+        result
+    }
+    /// Width fit is independent per pane and preserves the page-relative
+    /// scroll anchor. Manual zoom switches that pane out of this mode.
+    pub(super) fn request_pdf_fit(&mut self,token:PaneToken,zoom:u32)->Result<PdfViewportJob>{
+        let view=self.view_mut(token).context("Stale comparison pane")?;
+        let Document::Pdf(r)=view.document_mut()else{anyhow::bail!("Not a PDF comparison pane")};
+        ensure!(r.auto_fit&&!r.loading&&(25..=250).contains(&zoom),"Comparison fit unavailable");
+        let page=r.visible_page;let fraction=r.view().offset_millionths as f32/1_000_000.;
+        let previous=r.zoom_percent;let changed=previous!=zoom;
+        r.zoom_percent=zoom;r.fit_pending=false;
+        let result=view.request_pdf_viewport(page,false);
+        let Document::Pdf(r)=view.document_mut()else{unreachable!()};
+        if result.is_err(){
+            // Do not retry a rejected worker submission on every render.
+            r.zoom_percent=previous;r.auto_fit=false;r.fit_pending=false;
+        }else if changed&&r.pages>0{
+            r.list.reset(r.pages as usize);
+            r.list.scroll_to(gpui::ListOffset{item_ix:(page-1) as usize,offset_in_item:gpui::px(fraction*r.page_size(page).1)});
         }
         result
     }
@@ -351,6 +396,12 @@ impl ComparisonViews{
             self.ratio=(left_pixels/available).clamp(MIN_PANE/available,1.-MIN_PANE/available);
         }
     }
+}
+/// Match Reader::logical_width (620px at 100%) and the comparison page row's
+/// explicit 24px horizontal gutter; do not subtract global panes twice.
+pub(super) fn fit_zoom_for_pane(width:f32)->u32{
+    let available=((if width.is_finite(){width}else{0.})-24.).max(0.);
+    ((available/620.*100.).floor() as u32).clamp(25,250)
 }
 const MIN_PANE:f32=240.;
 const DIVIDER:f32=5.;
@@ -404,7 +455,7 @@ mod tests{
         let unit=lib.create("Comparison fixture")?;lib.add_attachment(&unit,&source)?;
         let m=lib.load(&unit)?;let a=m.attachments.first().context("Fixture attachment missing")?;
         let location=Location{unit,attachment:a.id.clone(),version:a.version,title:m.title.clone(),
-            cursor:Cursor::Pdf{delta:None,page:1,zoom:100,offset_milli:0}};
+            cursor:Cursor::Pdf{delta:None,page:1,zoom:100,fit:false,offset_milli:0}};
         Ok((dir,lib,location,bytes))
     }
     fn open(views:&mut ComparisonViews,lib:&Library,pane:PaneId,location:Location)->Result<PaneToken>{
@@ -416,10 +467,70 @@ mod tests{
         match view.document(){Document::Pdf(r)=>r,_=>panic!("Expected native PDF reader")}
     }
     #[test]
+    fn comparison_focus_follows_only_accepted_exact_ready_tabs_and_repeated_key_preserves_view()->Result<()>{
+        let (_tmp,mut lib,a,bytes)=library()?;
+        let path=_tmp.path().join("second.pdf");std::fs::write(&path,&bytes)?;
+        let unit=lib.create("Other fixture")?;lib.add_attachment(&unit,&path)?;
+        let manifest=lib.load(&unit)?;let attachment=manifest.attachments.first().unwrap();
+        let mut b=a.clone();b.unit=unit;b.attachment=attachment.id.clone();b.version=attachment.version;
+        let mut views=ComparisonViews::default();
+        let left=open(&mut views,&lib,PaneId::Left,a.clone())?;
+        let pending=views.begin(PaneId::Right,&lib,b.clone())?;
+        views.request_focus_after_load(&pending);
+        assert_eq!(views.focused_tab_key(),Some(a.key()));
+        assert!(!views.focus_ready(pending.token()),"pending must not select a tab");
+        let loaded=pending.clone().load(&lib,&||true)?;
+        assert!(views.finish(&pending,Ok(loaded),&lib)?);
+        let right=pending.token();assert_eq!(views.active(),PaneId::Right);
+        assert_eq!(views.focused_tab_key(),Some(b.key()));
+        assert!(views.focus_ready(left));assert_eq!(views.focused_tab_key(),Some(a.key()));
+        let replacement=views.begin(PaneId::Right,&lib,a.clone())?;
+        views.request_focus_after_load(&replacement);
+        assert_eq!(views.focused_tab_key(),Some(a.key()));
+        // An explicit newer click on the ready left pane cancels requested
+        // right autofocus, even if left is already the focused pane.
+        assert!(!views.focus_ready(left));
+        let loaded=replacement.clone().load(&lib,&||true)?;
+        assert!(views.finish(&replacement,Ok(loaded),&lib)?);
+        assert_eq!(views.active(),PaneId::Left);
+        assert!(!views.focus_ready(right));
+        assert!(views.focus_ready(replacement.token()));
+        assert_eq!(views.focused_tab_key(),Some(a.key()));
+        let Document::Pdf(r)=views.view_mut(replacement.token()).unwrap().document_mut()else{unreachable!()};
+        r.zoom_percent=137;r.selected_text="Local selection".into();
+        assert_eq!(views.matching_ready_token(PaneId::Right,&a),Some(replacement.token()));
+        let r=pdf_reader(views.view(PaneId::Right).unwrap());
+        assert_eq!(r.zoom_percent,137);assert_eq!(r.selected_text,"Local selection");
+        views.clear();assert_eq!(views.focused_tab_key(),None);assert!(!views.is_open());
+        Ok(())
+    }
+    #[test]
+    fn comparison_auto_fit_uses_own_page_gutter_and_retains_manual_zoom_intent()->Result<()>{
+        let (_tmp,lib,manual,_)=library()?;
+        let mut auto=manual.clone();auto.cursor=Cursor::Pdf{delta:None,page:2,zoom:183,fit:true,offset_milli:320};
+        assert_eq!(auto.key(),manual.key());
+        let mut views=ComparisonViews::default();
+        let left=open(&mut views,&lib,PaneId::Left,auto)?;
+        let right=open(&mut views,&lib,PaneId::Right,manual)?;
+        let l=pdf_reader(views.view(PaneId::Left).unwrap());
+        let r=pdf_reader(views.view(PaneId::Right).unwrap());
+        assert!(l.auto_fit&&l.fit_pending);assert_eq!(l.restore_fraction,320);
+        assert!(!r.auto_fit&&!r.fit_pending);assert_eq!(r.zoom_percent,100);
+        assert_ne!(left,right);
+        // Default fixture app center is 410px per pane; 183% was a
+        // full-window fit, not a deliberately selected enlarged view.
+        assert_eq!(fit_zoom_for_pane(410.),62);
+        assert!(620.*fit_zoom_for_pane(410.) as f32/100.+24.<=410.);
+        assert_eq!(fit_zoom_for_pane(900.),141);
+        assert_eq!(fit_zoom_for_pane(f32::NAN),25);
+        assert_eq!(fit_zoom_for_pane(0.),25);
+        Ok(())
+    }
+    #[test]
     fn actual_verified_same_attachment_has_independent_native_panes()->Result<()>{
         let (_tmp,lib,location,bytes)=library()?;let mut views=ComparisonViews::default();
         let left=open(&mut views,&lib,PaneId::Left,location.clone())?;
-        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,offset_milli:320};
+        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,fit:false,offset_milli:320};
         let right=open(&mut views,&lib,PaneId::Right,other.clone())?;
         assert_ne!(left,right);
         assert_eq!(views.view(PaneId::Right).unwrap().location(),other);
@@ -534,16 +645,19 @@ mod tests{
         let (_tmp,lib,location,bytes)=library()?;
         let revision=lib.load(&location.unit)?.revision;
         let mut views=ComparisonViews::default();
-        let left=open(&mut views,&lib,PaneId::Left,location.clone())?;
-        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,offset_milli:0};
+        let mut fit_location=location.clone();fit_location.cursor=Cursor::Pdf{delta:None,page:1,zoom:183,fit:true,offset_milli:0};
+        let left=open(&mut views,&lib,PaneId::Left,fit_location)?;
+        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,fit:false,offset_milli:0};
         let right=open(&mut views,&lib,PaneId::Right,other)?;
-        let a=views.request_pdf_viewport(left,1,true)?;
+        let a=views.request_pdf_fit(left,fit_zoom_for_pane(410.))?;
         let b=views.request_pdf_viewport(right,2,true)?;
         assert!(views.finish_pdf_viewport(a.ticket,block_on(a.receiver)?)?);
         assert!(views.finish_pdf_viewport(b.ticket,block_on(b.receiver)?)?);
         let l=pdf_reader(views.view(PaneId::Left).unwrap());
         let r=pdf_reader(views.view(PaneId::Right).unwrap());
         assert_eq!((l.page,r.page),(1,2));assert!(l.text.contains("First source page")&&r.text.contains("Second source page"));
+        assert_eq!(l.zoom_percent,62);assert!(l.auto_fit&&l.logical_width()+24.<=410.);
+        assert_eq!(r.zoom_percent,80);assert!(!r.auto_fit);
         let a=views.request_pdf_selection(left,1,SelectionGeometry::Region([0.,0.,1.,1.]))?;
         let b=views.request_pdf_selection(right,2,SelectionGeometry::Region([0.,0.,1.,1.]))?;
         assert!(views.finish_pdf_selection(a.ticket,block_on(a.receiver)?)?);

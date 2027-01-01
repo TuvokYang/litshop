@@ -73,6 +73,7 @@ pub enum Cursor {
         delta: Option<String>,
         page: u32,
         zoom: u32,
+        fit: bool,
         offset_milli:u16,
     },
     Publication {
@@ -123,6 +124,9 @@ pub struct Tabs {
     pub pending_location: Option<Location>,
 }
 impl Tabs {
+    pub(super) fn contains_location(&self,location:&Location)->bool{
+        let key=location.key();self.items.iter().any(|item|item.key()==key)
+    }
     /// Count actual open literature, not attachment tabs, history or library rows.
     pub(super) fn open_literature_count(&self) -> usize {
         self.items.iter().map(|location| location.unit.as_str())
@@ -209,6 +213,7 @@ impl Workbench {
                     delta: r.source.delta_id.clone(),
                     page: visible,
                     zoom: r.zoom_percent,
+                    fit: r.auto_fit,
                     offset_milli:(fraction*1000.).round() as u16,
                 },
             });
@@ -372,6 +377,14 @@ impl Workbench {
         Ok(())
     }
     pub fn cycle_reader_tab(&mut self, reverse: bool, cx: &mut Context<Self>) -> Result<()> {
+        if self.comparison_open(){
+            if self.comparison.any_loading(){return Ok(());}
+            let key=self.comparison.focused_tab_key();
+            if let Some(location)=comparison_cycle_target(&self.tabs.items,key.as_deref(),reverse){
+                return self.replace_focused_comparison(location,cx);
+            }
+            return Ok(());
+        }
         let n = self.tabs.items.len();
         if n == 0 {
             return Ok(());
@@ -399,6 +412,13 @@ impl Workbench {
         };
         self.navigate_location(self.tabs.items[next].clone(), cx)
     }
+    pub(super) fn reveal_comparison_focus_tab(&self){
+        if let Some(key)=self.comparison.focused_tab_key(){
+            if let Some(index)=self.tabs.items.iter().position(|location|location.key()==key){
+                self.tabs.strip_scroll.scroll_to_item(index);
+            }
+        }
+    }
     pub(super) fn library_tab_selected(&self,reading:bool)->bool {
         !reading && self.tabs.visual_index(&self.tabs.items.iter().map(Location::key).collect::<Vec<_>>()).is_none()
     }
@@ -409,7 +429,14 @@ impl Workbench {
             scroll::{Scrollbar, ScrollbarShow},
         };
         let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
-        let target=self.tabs.visual_index(&order);
+        let target=if self.comparison_open(){
+            match self.comparison.focused_tab_key(){
+                Some(key)=>order.iter().position(|candidate|candidate==&key),
+                // Initial comparison has not installed either pane yet. The
+                // retained primary is the last genuinely selected reader.
+                None=>self.tabs.visual_index(&order),
+            }
+        }else{self.tabs.visual_index(&order)};
         self.tabs.transition.borrow_mut().retarget(&order,target);
         if self.tabs.items.is_empty() { return None; }
         let n = self.tabs.items.len();
@@ -528,6 +555,16 @@ impl Workbench {
     }
 
 }
+fn comparison_cycle_target(items:&[Location],current:Option<&str>,reverse:bool)->Option<Location>{
+    let eligible=items.iter().filter(|location|crate::reader_comparison::supports(location)).collect::<Vec<_>>();
+    let n=eligible.len();if n==0{return None;}
+    let active=current.and_then(|key|eligible.iter().position(|location|location.key()==key));
+    let next=match (active,reverse){
+        (Some(i),true)=>(i+n-1)%n,(Some(i),false)=>(i+1)%n,
+        (None,true)=>n-1,(None,false)=>0,
+    };
+    Some((*eligible[next]).clone())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,7 +574,7 @@ mod tests {
         let location = |unit: &str, attachment: &str, version: u64| Location {
             unit: unit.into(), attachment: attachment.into(), version,
             title: "document".into(), cursor: Cursor::Pdf {
-                delta: None, page: 1, zoom: 100, offset_milli: 0,
+                delta: None, page: 1, zoom: 100, fit:false, offset_milli: 0,
             },
         };
         assert_eq!(tabs.open_literature_count(), 0);
@@ -571,7 +608,7 @@ mod tests {
     fn opening_keeps_prior_visual_tab_until_actual_commit_or_abort() {
         let mut tabs=Tabs::default();
         let loc=|unit:&str|Location{unit:unit.into(),attachment:"a".into(),version:1,
-            title:unit.into(),cursor:Cursor::Pdf{delta:None,page:1,zoom:100,offset_milli:0}};
+            title:unit.into(),cursor:Cursor::Pdf{delta:None,page:1,zoom:100,fit:false,offset_milli:0}};
         let a=loc("a");let b=loc("b");
         tabs.record(b.clone());tabs.record(a.clone());
         let order=tabs.items.iter().map(Location::key).collect::<Vec<_>>();
@@ -588,6 +625,20 @@ mod tests {
     }
 
     #[test]
+    fn comparison_keyboard_cycles_only_registered_supported_tabs_in_same_pane(){
+        let location=|unit:&str,cursor:Cursor|Location{unit:unit.into(),attachment:"a".into(),version:1,title:unit.into(),cursor};
+        let pdf=location("pdf",Cursor::Pdf{delta:None,page:1,zoom:100,fit:false,offset_milli:0});
+        let media=location("media",Cursor::Media{time_ms:0});
+        let md=location("md",Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None});
+        let html=location("html",Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None});
+        let items=vec![pdf.clone(),media,md.clone(),html.clone()];
+        assert_eq!(comparison_cycle_target(&items,Some(&pdf.key()),false),Some(md.clone()));
+        assert_eq!(comparison_cycle_target(&items,Some(&pdf.key()),true),Some(html));
+        assert_eq!(comparison_cycle_target(&items,Some(&md.key()),true),Some(pdf.clone()));
+        assert_eq!(comparison_cycle_target(&[pdf.clone()],Some(&pdf.key()),false),Some(pdf));
+    }
+
+    #[test]
     fn tab_key_binds_immutable_version_and_delta() {
         let mut l = Location {
             unit: "u".into(),
@@ -598,6 +649,7 @@ mod tests {
                 delta: None,
                 page: 1,
                 zoom: 100,
+                fit:false,
                 offset_milli:0,
             },
         };
@@ -606,6 +658,7 @@ mod tests {
             delta: None,
             page: 33,
             zoom: 125,
+            fit:true,
             offset_milli:450,
         };
         assert_eq!(l.key(), first);
@@ -616,6 +669,7 @@ mod tests {
             delta: Some("d".into()),
             page: 1,
             zoom: 100,
+            fit:false,
             offset_milli:0,
         };
         assert_ne!(l.key(), first);

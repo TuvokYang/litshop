@@ -2609,7 +2609,9 @@ impl Render for Workbench {
         } else if self.search_source.is_some() {
             self.render_search_source(cx)
         } else if self.comparison_open(){
-            self.render_reader_comparison((split_total-panes.left-panes.right).max(0.),cx)
+            let center=(split_total-panes.left-panes.right).max(0.);
+            self.fit_reader_comparison(center,cx);
+            self.render_reader_comparison(center,cx)
         } else if self.media.is_some() {
             self.render_media(cx)
         } else if self.publication.is_some() {
