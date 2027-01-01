@@ -87,6 +87,75 @@ fn actual_changes(wire:&Wire)->Result<Vec<serde_json::Value>>{
 }
 
 #[test]
+fn reserved_did_open_close_before_writer_admission_retires_then_explicit_new_source()->Result<()>{
+    use litshop_lsp::{editor_host::EditorWorker,launch_reservation::EditorLaunchSlot};
+    let (_temp,root,file,registry)=synthetic()?;
+    let slot=std::rc::Rc::new(std::cell::RefCell::new(EditorLaunchSlot::default()));
+    let id=Uuid::new_v4();
+    let withheld="WITHDRAWN reserved dirty document";
+    let spec=launch(&registry,&[root.clone()])?;
+    let mut token=slot.borrow_mut().reserve(id,&file,LanguageId::Fortran,withheld)?;
+    token.begin_start(&spec,&registry)?;
+    let (memory,wire,before_io,_)=hook_memory()?;
+    let mut service=LspService::start(spec,&registry,|_|Ok(memory))?;
+    assert!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(_)));
+    // Actual native reservation is invalidated while the reviewed service
+    // acquires I/O, before its final bounded didOpen frame admission.
+    let owner=slot.clone();
+    *before_io.borrow_mut()=Some(Box::new(move||owner.borrow_mut().invalidate()));
+    assert!(EditorWorker::attach_reserved(service,&registry,&mut token,1,withheld.into()).is_err());
+    assert!(before_io.borrow().is_none());
+    assert!(!actual_notifications(&wire)?.iter().any(|(method,_)|method=="textDocument/didOpen"));
+    assert!(!String::from_utf8(wire.borrow().clone())?.contains(withheld));
+    assert!(slot.borrow().clear_to_review(),"actual same in-memory transport retired");
+    // New source requires a fresh explicit reservation/approval; the
+    // withdrawn first attempt is not silently replayed.
+    let spec=launch(&registry,&[root])?;
+    let mut next=slot.borrow_mut().reserve(id,&file,LanguageId::Fortran,NEW)?;
+    next.begin_start(&spec,&registry)?;
+    let (memory,wire,_,_)=hook_memory()?;
+    let mut service=LspService::start(spec,&registry,|_|Ok(memory))?;
+    assert!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(_)));
+    let (mut worker,port)=EditorWorker::attach_reserved(service,&registry,&mut next,2,NEW.into())?;
+    assert!(next.bind_actual_port(&port)?);
+    let opens=actual_notifications(&wire)?.into_iter().filter(|(method,_)|method=="textDocument/didOpen").collect::<Vec<_>>();
+    assert_eq!(opens.len(),1);assert_eq!(opens[0].1["textDocument"]["version"],1);
+    assert_eq!(opens[0].1["textDocument"]["text"],NEW);
+    assert!(!String::from_utf8(wire.borrow().clone())?.contains(withheld));
+    assert_eq!(fs::read_to_string(&file)?,OLD);
+    worker.retire()?;assert!(slot.borrow().clear_to_review());Ok(())
+}
+
+#[test]
+fn reserved_did_open_admitted_writer_finishes_but_invalidated_owner_cannot_attach()->Result<()>{
+    use litshop_lsp::{editor_host::{EditorWorker,WorkerStatus},launch_reservation::EditorLaunchSlot};
+    let (_temp,root,file,registry)=synthetic()?;
+    let slot=std::rc::Rc::new(std::cell::RefCell::new(EditorLaunchSlot::default()));
+    let spec=launch(&registry,&[root])?;
+    let admitted="ADMITTED reserved dirty document";
+    let mut token=slot.borrow_mut().reserve(Uuid::new_v4(),&file,LanguageId::Fortran,admitted)?;
+    token.begin_start(&spec,&registry)?;
+    let (memory,wire,_before_io,before_write)=hook_memory()?;
+    let mut service=LspService::start(spec,&registry,|_|Ok(memory))?;
+    assert!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(_)));
+    // First real writer call after the final didOpen admission. Invalidate
+    // the actual reservation synchronously; no lock is held across writing,
+    // admitted frame completes, but the stale native port cannot attach.
+    let owner=slot.clone();
+    *before_write.borrow_mut()=Some(Box::new(move||owner.borrow_mut().invalidate()));
+    let (mut worker,mut port)=EditorWorker::attach_reserved(service,&registry,&mut token,1,admitted.into())?;
+    let opens=actual_notifications(&wire)?.into_iter().filter(|(method,_)|method=="textDocument/didOpen").collect::<Vec<_>>();
+    assert_eq!(opens.len(),1);assert_eq!(opens[0].1["textDocument"]["text"],admitted);
+    assert!(!token.bind_actual_port(&port)?,"invalidated real port cannot attach");
+    assert!(!slot.borrow().clear_to_review(),"same actor still requires retirement");
+    port.close();assert_eq!(port.status(),WorkerStatus::Closing);
+    worker.commands(&registry)?;assert_eq!(worker.phase(),LspPhase::ShuttingDown);
+    assert!(actual_notifications(&wire)?.iter().any(|(method,_)|method=="textDocument/didClose"));
+    assert!(actual_changes(&wire)?.is_empty());assert_eq!(fs::read_to_string(&file)?,OLD);
+    worker.retire()?;assert!(slot.borrow().clear_to_review());Ok(())
+}
+
+#[test]
 fn editor_did_change_newer_owner_snapshot_at_transport_admission_has_no_old_wire()->Result<()>{
     use litshop_lsp::editor_host::{EditorWorker,WorkerStatus};
     let (_temp,root,file,registry)=synthetic()?;

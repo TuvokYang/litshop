@@ -165,11 +165,6 @@ impl LspClient{
         let id=self.request(writer,"initialize",Some(params),PendingKind::Initialize)?;
         self.phase=LspPhase::Initializing;Ok(id)
     }
-    fn allocate_version(&mut self)->Result<i32>{
-        let version=version_for_wire(self.next_version)?;
-        self.next_version=self.next_version.checked_add(1).context("LSP document version exhausted")?;
-        Ok(version)
-    }
     fn check_doc_budget(&self,new:&TextSnapshot,replacing:Option<&str>)->Result<()>{
         let mut bytes=new.byte_len();let mut lines=new.line_count();
         for (uri,doc) in &self.docs{
@@ -182,6 +177,13 @@ impl LspClient{
     /// Owner-selected source and monotonic host buffer revision, never a
     /// server request for a file. This sends the bounded actual editor text.
     pub fn did_open(&mut self,writer:&mut impl Write,uri:DocumentUri,language_id:&str,revision:u64,text:String)->Result<DocumentStamp>{
+        self.did_open_guarded(writer,uri,language_id,revision,text,&||true)?.context("LSP document open not admitted")
+    }
+    /// Reserved owner launch may become invalid while preparing the
+    /// snapshot or serializing the dirty didOpen. The same final framed
+    /// writer guard as didChange protects the exact reviewed first source.
+    /// None is not an opened document and consumes no wire version.
+    pub(crate) fn did_open_guarded(&mut self,writer:&mut impl Write,uri:DocumentUri,language_id:&str,revision:u64,text:String,current:&dyn Fn()->bool)->Result<Option<DocumentStamp>>{
         let caps=self.capabilities.as_ref().filter(|_|self.phase==LspPhase::Ready).context("LSP not initialized")?;
         ensure!(caps.open_close&&revision>0&&self.docs.len()<MAX_DOCUMENTS&&!self.docs.contains_key(uri.as_str()),
             "LSP document open unavailable");
@@ -189,10 +191,21 @@ impl LspClient{
         valid_language_id(language_id)?;
         let snapshot=TextSnapshot::from_text(text)?;
         self.check_doc_budget(&snapshot,None)?;
-        let version=self.allocate_version()?;
+        let version=version_for_wire(self.next_version)?;
+        let next=self.next_version.checked_add(1).context("LSP document version exhausted")?;
         let stamp=DocumentStamp{session_id:self.session_id,uri,version,revision};
-        self.notify(writer,"textDocument/didOpen",Some(json!({"textDocument":{"uri":stamp.uri.as_str(),"languageId":language_id,"version":version,"text":snapshot.text()}})))?;
-        self.docs.insert(stamp.uri.as_str().into(),OpenDocument{stamp:stamp.clone(),snapshot,semantic_base:None});Ok(stamp)
+        let frame=json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":stamp.uri.as_str(),"languageId":language_id,"version":version,"text":snapshot.text()}}});
+        match write_frame_guarded(writer,&frame,current){
+            Ok(false)=>return Ok(None),
+            Ok(true)=>{},
+            Err(error)=>{self.fail();return Err(error)}
+        }
+        // A later owner invalidation cannot roll back an admitted frame.
+        // The reserved native attachment must still recheck its actual
+        // returned port and retire/close rather than attach stale source.
+        self.next_version=next;
+        self.docs.insert(stamp.uri.as_str().into(),OpenDocument{stamp:stamp.clone(),snapshot,semantic_base:None});Ok(Some(stamp))
     }
     /// Full-buffer host edits are translated to negotiated full sync or
     /// one exact full-range incremental replacement. No offset guesses.
@@ -391,5 +404,36 @@ impl LspClient{
             Err(error)=>Err(error),
         };
         if result.is_err(){self.fail();}result
+    }
+}
+
+
+#[cfg(test)]
+mod reserved_open_writer_tests{
+    use super::*;
+    use std::{cell::Cell,io::Cursor};
+    #[test]
+    fn did_open_final_guard_none_has_no_wire_version_or_document()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
+        let uri=DocumentUri::from_absolute_path(&root.join("probe.f90"))?;
+        let mut client=LspClient::new(Some(DocumentUri::from_absolute_path(&root)?));
+        let mut wire=Vec::new();client.initialize(&mut wire)?;
+        let mut response=Vec::new();write_frame(&mut response,&json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":{"textDocumentSync":1}}}))?;
+        assert!(matches!(client.receive(&mut Cursor::new(response),&mut wire)?,LspEvent::Initialized(_)));
+        let before=wire.len();let calls=Cell::new(0);
+        let current=||{calls.set(calls.get()+1);false};
+        assert!(client.did_open_guarded(&mut wire,uri.clone(),"fortran",1,"WITHDRAWN prewrite document".into(),&current)?.is_none());
+        assert_eq!(calls.get(),1);assert_eq!(wire.len(),before);
+        assert!(client.stamp(&uri).is_none());assert_eq!(client.phase(),LspPhase::Ready);
+        let stamp=client.did_open(&mut wire,uri.clone(),"fortran",2,"new current document".into())?;
+        assert_eq!(stamp.version,1);assert_eq!(stamp.revision,2);assert_eq!(client.stamp(&uri),Some(&stamp));
+        let mut reader=Cursor::new(wire);let mut opens=vec![];
+        while let Some(message)=read_frame(&mut reader)?{
+            if let Message::Notification{method,params:Some(params)}=message{
+                if method=="textDocument/didOpen"{opens.push(params);}
+            }
+        }
+        assert_eq!(opens.len(),1);assert_eq!(opens[0]["textDocument"]["version"],1);
+        assert_eq!(opens[0]["textDocument"]["text"],"new current document");Ok(())
     }
 }

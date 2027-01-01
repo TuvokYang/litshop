@@ -208,9 +208,8 @@ impl<T:OwnedLspStdio>LspService<T>{
         let uri=DocumentUri::from_absolute_path(file.path())?;
         ensure!(!self.documents.values().any(|d|d.protocol.uri==uri),"This file already belongs to an active editor in this connection");
         let result={let (_,writer)=self.transport.io();
-            ensure!(current(),"Editor launch reservation invalidated before didOpen writer admission");
-            self.client.did_open(writer,uri,self.launch.language().wire(),revision,text)};
-        let protocol=self.protocol_result(result)?;
+            self.client.did_open_guarded(writer,uri,self.launch.language().wire(),revision,text,current)};
+        let protocol=self.protocol_result(result)?.context("Editor launch reservation invalidated before didOpen writer admission")?;
         let editor=editor_stamp(id,&protocol);
         self.documents.insert(id,DocumentOwner{file,protocol,editor:editor.clone(),text_hash:hash,status:DiagnosticStatus::Awaiting,frame:None,semantic_status:SemanticStatus::Awaiting,semantic_frame:None});
         self.check_authority(registry)?;Ok(editor)
