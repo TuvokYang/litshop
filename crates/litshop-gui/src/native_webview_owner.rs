@@ -12,6 +12,9 @@ use litshop_native_webview_host_poc::{
 use crate::desktop_ui::menu_owner::{DesktopMenuAction,NativeMenuOwner,NativeMenuIntent,NativeMenuAdmission,NativeMenuDispatchOutcome};
 use litshop_rpc::{ReadScope,native_webview_library::NativeWebviewLocale,native_webview_read::{NativeWebviewReadDispatcher,NativeWebviewMethod,NativeWebviewReadError}};
 use gpui::Global;
+mod reader;
+use reader::NativePresentedReaderLane;
+use litshop_rpc::native_webview_library::NativeLibrarySelectionReceipt;
 
 #[derive(Default)]
 struct Control{
@@ -26,15 +29,18 @@ struct Control{
     scope_live:RefCell<Option<Arc<AtomicBool>>>,
     bound_epoch:RefCell<Option<Arc<()>>>,
     menu:RefCell<Option<NativeMenuOwner>>,
+    reader:RefCell<NativePresentedReaderLane>,
 }
 impl Control{
     fn conceal(&self)->Result<()>{
         self.binding.conceal_surface().map_err(|_|anyhow!("Native WebView is busy; retry the native operation"))?;
+        self.reader.borrow_mut().retire();
         self.visible.set(false);self.suspend.set(true);Ok(())
     }
     fn retire(&self){
         self.retiring.set(true);self.visible.set(false);
         if let Some(mut menu)=self.menu.borrow_mut().take(){menu.retire();}
+        self.reader.borrow_mut().retire();
         if let Some(scope)=self.scope_live.borrow().as_ref(){scope.store(false,Ordering::Release);}
         let _=self.binding.conceal_surface(); // actual foreground retirement follows, never claim this closes.
     }
@@ -205,6 +211,27 @@ impl Workbench{
                     let user_close=control.binding.deferred_close_pending();
                     control.retire();control.takeover.set(true);if !user_close{runtime.failure=true;}
                 }
+                // Move-only selected-row receipt travels with its actual
+                // read reply. Prepare the native projection in a short
+                // owner update, post OUTSIDE the App borrow, and retain the
+                // exact same native owner only on an accepted physical reply.
+                while let Some(mut completion)=runtime.take_read_completion(){
+                    let mut staged=cx.update(|window,app|weak.update(app,|this,cx|{
+                        this.native_webview_owner.0.reader.borrow_mut().stage(
+                            this,window,cx,&completion.job,&completion.reply,completion.selection.take())
+                    })).ok().and_then(|v|v.ok()).flatten();
+                    if let Some(amended)=staged.as_mut().and_then(|view|view.take_amended()){
+                        completion.reply=ReadReply::Json(amended);
+                    }
+                    let delivered=runtime.complete_read(completion.job,completion.reply);
+                    if delivered{
+                        if let Some(staged)=staged{let _=cx.update(|window,app|weak.update(app,|this,cx|{
+                            this.native_webview_owner.0.reader.borrow_mut().install(this,window,cx,staged);
+                        }));}
+                    }
+                    // A failed delivery or failed native update drops the
+                    // unpresented move-only receipt. No fabricated open.
+                }
                 // Menu jobs are a distinct actual top-frame owner channel,
                 // never forwarded to the serial read worker.
                 if !control.retiring.get(){
@@ -301,10 +328,12 @@ fn wire_route(route:ReadRoute)->(&'static str,NativeWebviewMethod){
 fn safe_reply(error:NativeWebviewReadError)->ReadReply{match error.status(){400=>ReadReply::Invalid,404=>ReadReply::Unsupported,409=>ReadReply::Stale,_=>ReadReply::Unavailable}}
 /// Actual serial read scope worker. It constructs/drops ReadScope itself, never
 /// shares Core's writer and never receives a raw path from the WebView.
+struct NativeReadCompletion{job:ReadJob,reply:ReadReply,selection:Option<NativeLibrarySelectionReceipt>}
 struct Worker{
     live:Arc<AtomicBool>,
     jobs:Option<mpsc::SyncSender<ReadJob>>,
-    replies:mpsc::Receiver<(ReadJob,ReadReply)>,
+    replies:mpsc::Receiver<NativeReadCompletion>,
+    active:bool,
     ready:mpsc::Receiver<bool>,
     join:Option<JoinHandle<()>>,
     opened:bool,
@@ -343,31 +372,74 @@ impl Worker{
             })();
             let scope=match scope{Ok(s)=>s,Err(_)=>{let _=opened.send(false);return}};
             let mut dispatcher=NativeWebviewReadDispatcher::new(scope,locale);
+            // Retain only the actual startup-reviewed physical roots for
+            // transient surface revocation. Reopened readers are fresh
+            // scopes with no previous selected row or alias.
+            let root_current=||current.load(Ordering::Acquire);
+            let reviewed=match dispatcher.root_witness(&root_current){
+                Ok(witness)=>witness,Err(_)=>{let _=opened.send(false);return}
+            };
+            // This worker belongs solely to an explicitly opted-in real
+            // native host. Selection receipts remain internal until its
+            // actual physical reader action lane is enabled.
+            if dispatcher.enable_reader_selection_receipts(&root_current).is_err(){let _=opened.send(false);return}
             if opened.send(true).is_err(){return}
             while current.load(Ordering::Acquire){
                 let job=match rx.recv_timeout(Duration::from_millis(100)){Ok(job)=>job,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(_)=>break};
                 let (route,method)=wire_route(job.route());
                 let body=if method==NativeWebviewMethod::Get{None}else{Some(job.body())};
                 let live=||current.load(Ordering::Acquire)&&job.current();
+                if dispatcher.retired(){
+                    // Real child hide can revoke a read while it is running.
+                    // Do not restart from a pathname or reuse the retired
+                    // read scope. A fresh current physical job may reopen
+                    // only the retained original reviewed root witness.
+                    let reopened=reviewed.reopen(&live,locale);
+                    match reopened{
+                        Ok(mut fresh) if live()=>{
+                            if fresh.enable_reader_selection_receipts(&live).is_err(){
+                                if answers.try_send(NativeReadCompletion{job,reply:ReadReply::Stale,selection:None}).is_err(){break}
+                                continue
+                            }
+                            dispatcher=fresh;
+                        },
+                        _ if !live()=>{
+                            if answers.try_send(NativeReadCompletion{job,reply:ReadReply::Stale,selection:None}).is_err(){break}
+                            continue
+                        },
+                        _=>{
+                            let _=answers.try_send(NativeReadCompletion{job,reply:ReadReply::Unavailable,selection:None});
+                            break
+                        },
+                    }
+                }
                 let reply=match dispatcher.dispatch(&live,method,route,body){
                     Ok(value)=>serde_json::to_vec(&value).map(ReadReply::Json).unwrap_or(ReadReply::Unavailable),
                     Err(error)=>safe_reply(error),
                 };
-                if answers.try_send((job,reply)).is_err()||dispatcher.retired(){break}
+                let selection=if job.route()==ReadRoute::LibrarySelect&&matches!(&reply,ReadReply::Json(_)){
+                    dispatcher.take_library_selection(&live)
+                }else{None};
+                if answers.try_send(NativeReadCompletion{job,reply,selection}).is_err(){break}
             }
             dispatcher.retire();current.store(false,Ordering::Release);
         })?;
-        Ok(Self{live,jobs:Some(tx),replies,ready,join:Some(join),opened:false})
+        Ok(Self{live,jobs:Some(tx),replies,ready,join:Some(join),opened:false,active:false})
     }
     fn poll_ready(&mut self)->Result<bool>{
         if self.opened{return Ok(true)}
         match self.ready.try_recv(){Ok(true)=>{self.opened=true;Ok(true)},Err(mpsc::TryRecvError::Empty)=>Ok(false),_=>Err(anyhow!("Native read scope unavailable"))}
     }
-    fn pump(&mut self,host:&mut NativeWebViewHost)->Result<()>{
-        while let Ok((job,reply))=self.replies.try_recv(){host.complete_read(job,reply);}
+    fn take_completion(&mut self)->Option<NativeReadCompletion>{
+        let result=self.replies.try_recv().ok()?;self.active=false;Some(result)
+    }
+    fn send_next(&mut self,host:&mut NativeWebViewHost,control:&Control)->Result<()>{
         if !self.live.load(Ordering::Acquire){return Err(anyhow!("Native read scope retired"))}
+        if self.active{return Ok(())} // one actual serial job through reply publication
         if let Some(job)=host.take_read(){
+            control.reader.borrow_mut().read_taken(job.route());
             self.jobs.as_ref().ok_or_else(||anyhow!("Read worker stopped"))?.try_send(job).map_err(|_|anyhow!("Read worker unavailable"))?;
+            self.active=true;
         }
         Ok(())
     }
@@ -391,6 +463,10 @@ struct Runtime{
 }
 impl Runtime{
     fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,failure:false,reported:false}}
+    fn take_read_completion(&mut self)->Option<NativeReadCompletion>{self.worker.as_mut()?.take_completion()}
+    fn complete_read(&mut self,job:ReadJob,reply:ReadReply)->bool{
+        self.host.as_mut().is_some_and(|host|host.complete_read(job,reply))
+    }
     fn take_menu(&mut self)->Option<MenuJob>{
         let host=self.host.as_mut()?;
         if !host.visible()||!host.enable_menu().ok()?{return None;}
@@ -419,6 +495,7 @@ impl Runtime{
         }
         let Some(input)=input else{return Ok(())};
         if !input.allow{
+            control.reader.borrow_mut().retire();
             if let Some(host)=&mut self.host{
                 if !self.suspended||control.suspend.replace(false){host.suspend().map_err(|_|anyhow!("Native child suspension failed"))?;self.suspended=true;}
             }
@@ -453,7 +530,7 @@ impl Runtime{
                 .map_err(|_|anyhow!("Native WebView measured layout failed"))?;
             self.geometry=Some(shape);self.suspended=false;
         }
-        worker.pump(host)?;
+        worker.send_next(host,control)?;
         if host.ready(){
             if !host.visible(){host.resume(&input.pinned,&control.binding,input.rect,input.scale).map_err(|_|anyhow!("Native WebView presentation failed"))?;}
             control.visible.set(host.visible());self.boot=None;

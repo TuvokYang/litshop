@@ -54,6 +54,35 @@ fn exact_projection(lib:&Library,receipt:&NativeLibrarySelectionReceipt)->Result
     Ok((targets,truncated))
 }
 
+/// Augment only the actual corresponding detail transport response; the
+/// typed selected-row receipt (not its JSON echo) is the authority. Bounds
+/// match the existing native response/LibraryView snapshot limits.
+fn bind_projection_to_reply(receipt:&NativeLibrarySelectionReceipt,projection:&NativePresentedReaderSnapshot,bytes:&[u8])->Result<Vec<u8>>{
+    const MAX_SNAPSHOT:usize=512*1024;
+    const MAX_REPLY:usize=1024*1024;
+    ensure!(!bytes.is_empty()&&bytes.len()<=MAX_REPLY&&projection.item_id==receipt.item_id()
+        &&projection.item_revision==receipt.item_revision().to_string(),"Native reader response changed");
+    let mut message:serde_json::Value=serde_json::from_slice(bytes)?;
+    ensure!(message.get("version").and_then(|v|v.as_u64())==Some(1)
+        &&message.get("type").and_then(|v|v.as_str())==Some("library.snapshot"),"Native reader response changed");
+    let snapshot=message.get_mut("snapshot").and_then(|v|v.as_object_mut()).context("Native reader detail unavailable")?;
+    ensure!(snapshot.get("mode").and_then(|v|v.as_str())==Some("detail")
+        &&snapshot.get("canSelect").and_then(|v|v.as_bool())==Some(false)
+        &&snapshot.get("viewRevision").and_then(|v|v.as_u64())==Some(receipt.read_view_revision())
+        &&snapshot.get("selectedItemId").and_then(|v|v.as_str())==Some(receipt.item_id())
+        &&!snapshot.contains_key("nativeReader"),"Native reader response changed");
+    let detail=snapshot.get("detail").context("Native reader detail unavailable")?;
+    let revision=receipt.item_revision().to_string();
+    ensure!(detail.pointer("/summary/id").and_then(|v|v.as_str())==Some(receipt.item_id())
+        &&detail.pointer("/summary/revision").and_then(|v|v.as_str())==Some(revision.as_str())
+        &&detail.get("attachments").and_then(|v|v.as_u64())==Some(u64::from(receipt.attachment_count())),
+        "Native reader response changed");
+    snapshot.insert("nativeReader".into(),serde_json::to_value(projection)?);
+    ensure!(serde_json::to_vec(&serde_json::Value::Object(snapshot.clone()))?.len()<=MAX_SNAPSHOT,"Native reader view exceeds bound");
+    let bytes=serde_json::to_vec(&message)?;
+    ensure!(bytes.len()<=MAX_REPLY,"Native reader response exceeds bound");Ok(bytes)
+}
+
 /// One still-presented successful read receipt, attached to exactly the
 /// current native owner. The future physical host must discard this on
 /// failed read reply publication, genuine owner change or new view.
@@ -79,6 +108,22 @@ impl NativePresentedReader{
         let snapshot=NativePresentedReaderSnapshot{owner:host.ledger.owner.to_string(),view_revision:revision,
             item_id:receipt.item_id().into(),item_revision:receipt.item_revision().to_string(),choices,truncated};
         Ok(Some((Self{host,receipt},snapshot)))
+    }
+    /// Before posting the exact read reply to the same current native
+    /// child, append only the projection made by this same held owner.
+    pub(crate) fn bind_read_reply(&self,projection:&NativePresentedReaderSnapshot,bytes:&[u8],w:&Workbench,window:&Window,cx:&Context<Workbench>)->Result<Vec<u8>>{
+        ensure!(self.presentation_current(w,window,cx)
+            &&projection.owner==self.host.ledger.owner.to_string()
+            &&self.host.ledger.held.as_ref().is_some_and(|held|held.revision==projection.view_revision),
+            "Native reader presentation expired");
+        bind_projection_to_reply(&self.receipt,projection,bytes)
+    }
+    pub(crate) fn presentation_current(&self,w:&Workbench,window:&Window,cx:&Context<Workbench>)->bool{
+        self.host.verify_owner(w,window,cx).is_ok()&&self.receipt.verify_current(&w.root).is_ok()
+            &&self.host.ledger.held.as_ref().is_some_and(|held|{
+                let state=ReaderState::observe(w,window,cx);
+                state==held.state&&state.available()&&!state.dirty()&&!state.saving()
+            })
     }
     /// Take the exact alias once before the separate physical transport
     /// admits its current surface job. A mismatched or stale alias cannot
@@ -194,6 +239,37 @@ mod tests{
         let late=t.path().join("late.md");std::fs::write(&late,b"# Late")?;lib.add_attachment(&chosen,&late)?;
         assert!(exact_projection(&lib,&changed).is_err());
         assert_eq!(lib.load(&chosen)?.attachments.len(),4);
+        Ok(())
+    }
+    #[test]
+    fn exact_native_reader_projection_only_augments_its_actual_selected_read_reply()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().canonicalize()?.join("library");let mut lib=Library::open(&root)?;
+        let item=lib.create("Exact receipt")?;
+        let path=t.path().join("paper.md");std::fs::write(&path,b"# Actual")?;lib.add_attachment(&item,&path)?;
+        let revision=lib.load(&item)?.revision;
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&root,None)?,NativeWebviewLocale::EnUs);
+        d.enable_reader_selection_receipts(&||true)?;
+        d.dispatch(&||true,NativeWebviewMethod::Get,"library",None)?;
+        let body=serde_json::to_vec(&serde_json::json!({"itemId":item,"revision":revision.to_string()}))?;
+        let reply=d.dispatch(&||true,NativeWebviewMethod::Post,"library/select",Some(&body))?;
+        let receipt=d.take_library_selection(&||true).context("Missing actual selection")?;
+        let (sources,truncated)=exact_projection(&lib,&receipt)?;
+        let projection=NativePresentedReaderSnapshot{owner:Uuid::new_v4().to_string(),view_revision:1,
+            item_id:item.clone(),item_revision:revision.to_string(),choices:sources.iter().map(|(location,_)|
+                ReaderHostDocument{handle:Uuid::new_v4().to_string(),title:location.title.clone(),kind:location_kind(location)}).collect(),truncated};
+        let augmented=bind_projection_to_reply(&receipt,&projection,&serde_json::to_vec(&reply)?)?;
+        let mut received:serde_json::Value=serde_json::from_slice(&augmented)?;
+        assert_eq!(received["snapshot"]["nativeReader"]["itemId"],item);
+        assert_eq!(received["snapshot"]["nativeReader"]["choices"].as_array().unwrap().len(),1);
+        received["snapshot"].as_object_mut().unwrap().remove("nativeReader");
+        assert_eq!(received,reply);
+        for (pointer,value) in [("/snapshot/viewRevision",serde_json::json!(999)),
+            ("/snapshot/selectedItemId",serde_json::json!(Uuid::new_v4().to_string())),
+            ("/snapshot/detail/summary/revision",serde_json::json!("1")),
+            ("/snapshot/detail/attachments",serde_json::json!(0))]{
+            let mut forged=reply.clone();*forged.pointer_mut(pointer).unwrap()=value;
+            assert!(bind_projection_to_reply(&receipt,&projection,&serde_json::to_vec(&forged)?).is_err());
+        }
         Ok(())
     }
     #[test]
