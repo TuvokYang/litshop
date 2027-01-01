@@ -59,12 +59,36 @@ The executable TS/Python package compiler/runtime remains **unavailable**
 in product task dispatch. This feature does not check, run, install,
 migrate or grant executable code or introduce new external permissions.
 
-New controlled actual fixture (source pending linked acceptance):
-`cargo test --locked --offline -p litshop-research --lib study_runner::tests::actual_scheduled_owner_pinned_recipe_uses_same_reviewed_native_xml_lease -- --exact --nocapture`.
-It requires Linux, actual local Python 3 and isolated HOME/XDG/TMPDIR.
-Both transports test declined launch, stale saved pin (no spawn),
-an eligible recipe calling the real reviewed project reader, an
-ineligible pinned recipe with an unselected dependency, dynamic loading,
-exact result and lifecycle completion after real worker reap. Existing
-recipe pin/preload, Native/XML lazy transport, scheduled lifecycle and
-ordinary launches must also pass. No external provider or credential.
+### Linked acceptance on Alpha 84
+
+The exact integrated source commit `1677aedd5783c9e682d3d0618a4fb68264f74317`
+was built locally with the locked offline dependency graph on Linux.
+The controlled tests executed successfully: **16 passed, 0 failed**.
+
+| Test filter | Actual passed | Scope |
+| --- | ---: | --- |
+| `study_ptc::tests::` | 10 | Recipe pins, held workspace/source identity, read-only dispatch, preload and revocation |
+| `study_runner::tests::actual_scheduled_owner_pinned_recipe_uses_same_reviewed_native_xml_lease` | 1 | Physical local Native and XML ACP subprocess sessions |
+| `lazy_transport::tests::` | 5 | Actual dynamic dispatch fences, selected aliases, Native and XML loading |
+
+The scheduled fixture uses an actual local Python 3 protocol **peer**, not
+a Python PTC plugin. Both transports verify declined launch, stale saved
+pin and modified recipe source (no process spawn), an eligible reviewed
+recipe calling the real project reader, an ineligible pinned recipe with
+an unselected dependency, dynamic loading, exact returned data, and
+lifecycle completion after the worker is reaped. The run used isolated
+local test configuration and temporary storage, without an external
+provider, network grant or real credential.
+
+Reproduction (Linux, local Python 3, isolated `HOME`, `XDG_CONFIG_HOME`,
+and a physically valid `TMPDIR` outside the literature library):
+
+```sh
+cargo test --locked --offline -p litshop-research --lib study_ptc::tests::
+cargo test --locked --offline -p litshop-research --lib study_runner::tests::actual_scheduled_owner_pinned_recipe_uses_same_reviewed_native_xml_lease -- --exact --nocapture
+cargo test --locked --offline -p litshop-research --lib lazy_transport::tests::
+```
+
+These receipts verify reviewed declarative recipe admission/dispatch; they
+do not verify executable TypeScript/Python PTC, MXC sandbox execution,
+commercial ACP providers, Windows physical runtime, or native GUI appearance.
