@@ -546,7 +546,7 @@ fn text_status_size(bytes:u64)->String{
     format!("{value:.2} {}",units[unit])
 }
 fn text_status_cursor(position:Option<(u64,u64)>)->String{
-    position.map_or_else(||"L —    C —".into(),|(line,column)|format!("L {line}    C {column}"))
+    position.map_or_else(||"Ln —, Col —".into(),|(line,column)|format!("Ln {line}, Col {column}"))
 }
 impl Publication{
     fn source_cursor_position(&self)->Option<(u64,u64)>{
@@ -577,7 +577,10 @@ impl Workbench {
         let lines=status.and_then(SourceTextStatus::lines).map_or_else(||"—".into(),|n|n.to_string());
         let cursor=text_status_cursor(p.source_cursor_position());
         let line_label=i18n::format_text("reader.text-status.lines",&[("count",lines.clone())]);
-        let visible=format!("{encoding}    {line_label}    {cursor}    {}",text_status_size(p.bytes));
+        let language=if p.markdown{"Markdown"}else{"HTML"};
+        // A read-only source view has no editor indentation setting. Avoid
+        // guessing Spaces/Tab Size from content; show actual line endings.
+        let visible=format!("{cursor}    {encoding}    {ending}    {language}    {line_label}    {}",text_status_size(p.bytes));
         let tip=i18n::format_text("reader.text-status.tooltip",&[("encoding",encoding.into()),("ending",ending.into()),
             ("lines",lines),("cursor",cursor),("bytes",p.bytes.to_string())]);
         Some(div().id("reader-text-status").min_w_0().max_w(gpui::relative(0.60)).flex_shrink_0().truncate().text_xs()
@@ -1629,8 +1632,8 @@ impl Workbench {
         Ok(())
     }
     #[test]fn reader_text_status_cursor_is_unambiguous(){
-        assert_eq!(text_status_cursor(Some((3,15))),"L 3    C 15");
-        assert_eq!(text_status_cursor(None),"L —    C —");
+        assert_eq!(text_status_cursor(Some((3,15))),"Ln 3, Col 15");
+        assert_eq!(text_status_cursor(None),"Ln —, Col —");
     }
     #[test]fn reader_text_status_uses_decimal_bytes_two_decimals(){
         for (bytes,label) in [(0,"0.00 B"),(514,"514.00 B"),(1234,"1.23 kB"),(1_000_000,"1.00 MB"),
