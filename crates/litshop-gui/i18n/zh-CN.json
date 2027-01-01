@@ -11622,5 +11622,7 @@
   "reader.text.status-plain-text": {"compact":"纯文本","full":"纯文本"},
   "reader.text.status-saved-size": {"compact":"已保存 {size}","full":"已保存文件大小 {size}"},
   "reader.text.preference-failed": {"compact":"编码偏好","full":"无法读取或保存文本编码偏好，文档字节未改变。"},
-  "reader.text.preference-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其编码偏好。"}
+  "reader.text.preference-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其编码偏好。"},
+  "reader.text.indent-preference-failed": {"compact":"缩进偏好","full":"无法读取或保存缩进偏好，文档内容未改变。"},
+  "reader.text.indent-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其缩进偏好。"}
 }

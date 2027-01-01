@@ -11622,5 +11622,7 @@
   "reader.text.status-plain-text": {"compact":"Plain Text","full":"Plain Text"},
   "reader.text.status-saved-size": {"compact":"Saved {size}","full":"Saved file size {size}"},
   "reader.text.preference-failed": {"compact":"Encoding preference","full":"The text encoding preference could not be read or saved. The document bytes are unchanged."},
-  "reader.text.preference-save-failed": {"compact":"Saved","full":"The file was saved successfully; its encoding preference could not be saved."}
+  "reader.text.preference-save-failed": {"compact":"Saved","full":"The file was saved successfully; its encoding preference could not be saved."},
+  "reader.text.indent-preference-failed": {"compact":"Indentation preference","full":"The indentation preference could not be read or saved. Document contents are unchanged."},
+  "reader.text.indent-save-failed": {"compact":"Saved","full":"The file was saved successfully; its indentation preference could not be saved."}
 }

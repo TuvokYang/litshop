@@ -3,8 +3,8 @@
 //! records remain unchanged. Switching to another document retains the
 //! unsaved buffer; only an explicit Save can publish the selected file.
 use super::*;
-use gpui::AnyElement;
-use gpui_component::{Sizable,Disableable,button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem},input::RopeExt};
+use gpui::{AnyElement,Focusable as _};
+use gpui_component::{Sizable,Disableable,button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem},input::{RopeExt,TabSize}};
 use litshop_core::editable_text::{EditableTextSource,EDITABLE_TEXT_TYPES,editable_text_language};
 use litshop_publication::text_encoding::{TextEncoding,DecodedText};
 use uuid::Uuid;
@@ -15,8 +15,38 @@ pub(super) struct EditableTextTab{
 }
 struct TextDocument{
     id:Uuid,source:Arc<EditableTextSource>,decoded:Option<DecodedText>,input:Entity<InputState>,
-    encoding:TextEncoding,encoding_revision:Uuid,remember_encoding:bool,editing:bool,dirty:bool,saving:bool,error:Option<String>,
+    encoding:TextEncoding,encoding_revision:Uuid,remember_encoding:bool,
+    indentation:EditorIndent,indent_revision:Uuid,remember_indent:bool,indent_warning:Option<String>,
+    editing:bool,dirty:bool,saving:bool,error:Option<String>,
 }
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum EditorIndent{
+    #[default] Spaces2,Spaces4,Tab,
+}
+impl EditorIndent{
+    const ALL:[Self;3]=[Self::Spaces2,Self::Spaces4,Self::Tab];
+    fn label(self)->&'static str{match self{Self::Spaces2=>"Spaces: 2",Self::Spaces4=>"Spaces: 4",Self::Tab=>"Tab"}}
+    fn id(self)->&'static str{match self{Self::Spaces2=>"spaces-2",Self::Spaces4=>"spaces-4",Self::Tab=>"tab"}}
+    fn parse(value:&str)->Option<Self>{Self::ALL.into_iter().find(|s|s.id()==value)}
+    fn native(self)->TabSize{
+        match self{Self::Spaces2=>TabSize{tab_size:2,hard_tabs:false},Self::Spaces4=>TabSize{tab_size:4,hard_tabs:false},
+            Self::Tab=>TabSize{tab_size:2,hard_tabs:true}}
+    }
+}
+/// gpui-component 0.5.1 exposes its actual TabSize builder but no &mut
+/// setter. Move the live native state through that exact builder, without
+/// replacing the entity, copying text, rebuilding the selection or touching
+/// its undo/IME/focus. The never-installed temporary state owns its own
+/// focus handle and RAII subscriptions; dropping it cancels them.
+fn set_native_indentation(state:&mut InputState,indent:EditorIndent,window:&mut Window,cx:&mut Context<InputState>){
+    let temporary=InputState::new(window,cx);
+    let live=std::mem::replace(state,temporary);
+    *state=live.tab_size(indent.native());
+    cx.notify();
+}
+#[derive(Clone)]
+struct IndentStamp{id:Uuid,root:PathBuf,source:Arc<EditableTextSource>,revision:Uuid}
+
 /// Opaque native menu binding. Path/source identity cannot be reconstructed
 /// from menu labels or transferred to a different root or editor receipt.
 #[derive(Clone)]
@@ -34,6 +64,9 @@ impl EditableEncodingStore{
     }
     fn open(root:&Path)->Result<Self>{
         Self::new(litshop_plugins::agent_profiles::default_registry_path()?.with_file_name("editable-text-encodings"),root)
+    }
+    fn open_indent(root:&Path)->Result<Self>{
+        Self::new(litshop_plugins::agent_profiles::default_registry_path()?.with_file_name("editable-text-indentation"),root)
     }
     fn checked_directory(&self,create:bool)->Result<Option<PathBuf>>{
         let mut ancestor=self.directory.as_path();
@@ -56,7 +89,7 @@ impl EditableEncodingStore{
             &&!directory.ancestors().any(|p|p.join("units").is_dir()),"Invalid ordinary text preference directory");
         Ok(Some(directory))
     }
-    fn read(&self,source:&EditableTextSource)->Result<Option<TextEncoding>>{
+    fn read_id(&self,source:&EditableTextSource)->Result<Option<String>>{
         use std::io::Read;
         let Some(directory)=self.checked_directory(false)?else{return Ok(None)};
         let path=directory.join(source.encoding_preference_key());
@@ -64,14 +97,24 @@ impl EditableEncodingStore{
         anyhow::ensure!(md.is_file()&&!preference_link(&md)&&md.len()<=64,"Invalid ordinary encoding preference");
         let mut text=String::new();std::fs::File::open(path)?.take(65).read_to_string(&mut text)?;
         anyhow::ensure!(text.len()<=64,"Invalid ordinary encoding preference");
-        Ok(Some(TextEncoding::parse(text.trim()).context("Unknown ordinary text encoding preference")?))
+        Ok(Some(text.trim().to_owned()))
+    }
+    fn read(&self,source:&EditableTextSource)->Result<Option<TextEncoding>>{
+        self.read_id(source)?.map(|id|TextEncoding::parse(&id).context("Unknown ordinary text encoding preference")).transpose()
+    }
+    fn read_indent(&self,source:&EditableTextSource)->Result<Option<EditorIndent>>{
+        self.read_id(source)?.map(|id|EditorIndent::parse(&id).context("Unknown ordinary text indentation preference")).transpose()
     }
     fn write(&self,source:&EditableTextSource,encoding:TextEncoding)->Result<()>{
+        // Independently strict even if a future caller forgets the exact codec.
+        source.decode(encoding)?;self.write_id(source,encoding.id())
+    }
+    fn write_indent(&self,source:&EditableTextSource,indent:EditorIndent)->Result<()>{
+        self.write_id(source,indent.id())
+    }
+    fn write_id(&self,source:&EditableTextSource,value:&str)->Result<()>{
         use std::io::Write;
-        // Keep this durable port independently strict even if a future host
-        // caller forgets to validate the selected codec or current source.
         source.check_current()?;
-        source.decode(encoding)?;
         let directory=self.checked_directory(true)?.context("Ordinary encoding preference directory unavailable")?;
         let target=directory.join(source.encoding_preference_key());
         match std::fs::symlink_metadata(&target){
@@ -79,7 +122,7 @@ impl EditableEncodingStore{
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())
         }
         let mut staging=tempfile::NamedTempFile::new_in(&directory)?;
-        writeln!(staging,"{}",encoding.id())?;staging.as_file().sync_all()?;
+        writeln!(staging,"{}",value)?;staging.as_file().sync_all()?;
         anyhow::ensure!(self.checked_directory(false)?.as_ref()==Some(&directory),"Ordinary encoding preference destination changed");
         staging.persist(&target).map_err(|e|e.error)?;
         Ok(())
@@ -186,7 +229,8 @@ impl Workbench{
         let task=cx.background_executor().spawn(async move{
             let source=EditableTextSource::open(&path,&protected)?;
             let preferred=EditableEncodingStore::open(&protected).and_then(|store|store.read(&source));
-            Ok::<_,anyhow::Error>((source,preferred))
+            let indentation=EditableEncodingStore::open_indent(&protected).and_then(|store|store.read_indent(&source));
+            Ok::<_,anyhow::Error>((source,preferred,indentation))
         });
         cx.spawn_in(window,async move|weak,cx|{
             let result=task.await;
@@ -195,13 +239,13 @@ impl Workbench{
                 this.editable_text.opening=None;
                 if this.editable_text.dirty(cx)||this.editable_text.saving()||!this.guard_switch(cx){return;}
                 match result{
-                    Ok((source,preferred))=>this.install_editable_text(source,preferred,window,cx),
+                    Ok((source,preferred,indentation))=>this.install_editable_text(source,preferred,indentation,window,cx),
                     Err(error)=>{this.report(Err(error),"");cx.notify();}
                 }
             }));
         }).detach();cx.notify();Ok(())
     }
-    fn install_editable_text(&mut self,source:EditableTextSource,preferred:Result<Option<TextEncoding>>,window:&mut Window,cx:&mut Context<Self>){
+    fn install_editable_text(&mut self,source:EditableTextSource,preferred:Result<Option<TextEncoding>>,indent_preferred:Result<Option<EditorIndent>>,window:&mut Window,cx:&mut Context<Self>){
         let selected=preferred.as_ref().ok().copied().flatten();
         let encoding=selected.unwrap_or_else(||TextEncoding::default_for_bytes(source.bytes()));
         let decoded=source.decode(encoding).ok();
@@ -209,7 +253,10 @@ impl Workbench{
         let initial=decoded.as_ref().map_or("",|d|d.text.as_str()).to_owned();
         let error=if decoded.is_none(){Some(i18n::text("reader.text.decode-failed").to_owned())}
             else if preferred.is_err(){Some(i18n::text("reader.text.preference-failed").to_owned())}else{None};
-        let input=cx.new(|cx|InputState::new(window,cx).multi_line(true).rows(20).soft_wrap(true).default_value(initial));
+        let selected_indent=indent_preferred.as_ref().ok().copied().flatten();
+        let indentation=selected_indent.unwrap_or_default();
+        let indent_warning=indent_preferred.is_err().then(||i18n::text("reader.text.indent-preference-failed").to_owned());
+        let input=cx.new(|cx|InputState::new(window,cx).multi_line(true).tab_size(indentation.native()).rows(20).soft_wrap(true).default_value(initial));
         let id=Uuid::new_v4();
         cx.subscribe(&input,move|this,_,event,cx|{
             if matches!(event,gpui_component::input::InputEvent::Change){
@@ -222,7 +269,8 @@ impl Workbench{
         cx.observe(&input,move|this,_,cx|{if this.editable_text.active()&&this.editable_text.stamp()==Some(id){cx.notify();}}).detach();
         self.close_active_view();self.mode=WorkbenchMode::Library;
         self.editable_text=EditableTextTab{document:Some(TextDocument{id,source:Arc::new(source),decoded,input,encoding,
-            encoding_revision:Uuid::new_v4(),remember_encoding,editing:false,dirty:false,saving:false,error}),active:true,opening:None,close_review:false};
+            encoding_revision:Uuid::new_v4(),remember_encoding,indentation,indent_revision:Uuid::new_v4(),
+            remember_indent:selected_indent.is_some(),indent_warning,editing:false,dirty:false,saving:false,error}),active:true,opening:None,close_review:false};
         self.tabs.reveal_editable_text();cx.notify();
     }
     pub(super) fn activate_editable_text(&mut self,cx:&mut Context<Self>)->Result<()>{
@@ -289,12 +337,33 @@ impl Workbench{
         }
         cx.notify();Ok(())
     }
+    fn indentation_stamp(&self,doc:&TextDocument)->Option<IndentStamp>{
+        // Unlike encoding, indentation is an input behavior setting and
+        // may change a dirty draft without touching its bytes or undo stack.
+        if !self.editable_text.active()||self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()
+            ||self.pending_native_review()||doc.saving||doc.decoded.is_none(){return None;}
+        Some(IndentStamp{id:doc.id,root:self.root.clone(),source:doc.source.clone(),revision:doc.indent_revision})
+    }
+    fn change_indentation(&mut self,stamp:&IndentStamp,indent:EditorIndent,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let exact=self.editable_text.document.as_ref().and_then(|doc|self.indentation_stamp(doc)).is_some_and(|now|
+            now.id==stamp.id&&now.root==stamp.root&&now.revision==stamp.revision&&Arc::ptr_eq(&now.source,&stamp.source));
+        anyhow::ensure!(exact,"{}",i18n::text("reader.text.finish-first"));
+        self.profiles.require_current()?;stamp.source.check_current()?;
+        let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==stamp.id&&d.indent_revision==stamp.revision&&!d.saving)else{return Ok(())};
+        if doc.indentation!=indent{doc.input.update(cx,|state,cx|set_native_indentation(state,indent,window,cx));doc.indentation=indent;}
+        doc.indent_revision=Uuid::new_v4();doc.remember_indent=true;
+        doc.indent_warning=EditableEncodingStore::open_indent(&stamp.root).and_then(|store|store.write_indent(&doc.source,indent)).is_err()
+            .then(||i18n::text("reader.text.indent-preference-failed").to_owned());
+        // This is a UI behavior choice, not a document mutation: don't set
+        // dirty, replace text or change the encoding/undo history.
+        cx.notify();Ok(())
+    }
     fn save_editable_text(&mut self,id:Uuid,cx:&mut Context<Self>){
         if !self.editable_text.dirty(cx){return;}
         let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&d.editing&&!d.saving)else{return};
         let Some(decoded)=doc.decoded.as_ref()else{return;};let draft=doc.input.read(cx).value().to_string();
         let source=doc.source.clone();let codec=decoded.clone();
-        let remember=doc.remember_encoding;let root=self.root.clone();
+        let remember=doc.remember_encoding;let indent=doc.indentation;let remember_indent=doc.remember_indent;let root=self.root.clone();
         doc.saving=true;doc.error=None;
         let task=cx.background_executor().spawn(async move{
             let bytes=codec.encode_strict(&draft).map_err(|_|anyhow!(i18n::text("reader.text.encode-failed")))?;
@@ -303,7 +372,8 @@ impl Workbench{
             // physical identity. Failure here must never undo that save or
             // turn a confirmed source write into an uncertain write.
             let preference_failed=remember&&EditableEncodingStore::open(&root).and_then(|store|store.write(&receipt,codec.encoding)).is_err();
-            Ok::<_,anyhow::Error>((receipt,decoded,preference_failed))
+            let indent_failed=remember_indent&&EditableEncodingStore::open_indent(&root).and_then(|store|store.write_indent(&receipt,indent)).is_err();
+            Ok::<_,anyhow::Error>((receipt,decoded,preference_failed,indent_failed))
         });
         cx.spawn(async move|weak,cx|{
             let result=task.await;
@@ -311,7 +381,11 @@ impl Workbench{
                 let Some(doc)=this.editable_text.document.as_mut().filter(|d|d.id==id&&d.saving)else{return};
                 doc.saving=false;
                 match result{
-                    Ok((receipt,decoded,preference_failed))=>{doc.source=Arc::new(receipt);doc.decoded=Some(decoded);doc.encoding_revision=Uuid::new_v4();doc.update_dirty(cx);doc.error=preference_failed.then(||i18n::text("reader.text.preference-save-failed").to_owned());},
+                    Ok((receipt,decoded,preference_failed,indent_failed))=>{
+                        doc.source=Arc::new(receipt);doc.decoded=Some(decoded);doc.encoding_revision=Uuid::new_v4();doc.indent_revision=Uuid::new_v4();
+                        doc.update_dirty(cx);doc.error=preference_failed.then(||i18n::text("reader.text.preference-save-failed").to_owned());
+                        doc.indent_warning=indent_failed.then(||i18n::text("reader.text.indent-save-failed").to_owned());
+                    },
                     Err(error)=>{doc.error=Some(format!("{error:#}"));doc.update_dirty(cx);}
                 }
                 // A receipt applies only to the exact tab and its saved
@@ -349,6 +423,7 @@ impl Workbench{
             .child(toolbar)
             .child(div().flex_1().min_h_0().min_w_0().w_full().child(Input::new(&doc.input).h_full().w_full().appearance(false).disabled(!doc.editing||!editable)))
             .children(doc.error.as_ref().map(|error|div().w_full().flex_shrink_0().px_3().text_sm().whitespace_normal().child(display_untrusted(error,1024))))
+            .children(doc.indent_warning.as_ref().map(|warning|div().w_full().flex_shrink_0().px_3().text_sm().whitespace_normal().child(warning.clone())))
             .into_any_element()
     }
 
@@ -369,8 +444,22 @@ impl Workbench{
         let dirty=doc.exact_dirty(cx);
         let saved_size=editable_size(doc.source.bytes().len());
         let size=if dirty||doc.saving{i18n::format_text("reader.text.status-saved-size",&[("size",saved_size)])}else{saved_size};
-        // InputState's current tab-size getter is private in the locked
-        // component. Do not guess Spaces or Tab Size from its contents.
+        // This is the setting installed on the live native InputState
+        // (both construction and explicit update), not inferred from text.
+        let indent_stamp=self.indentation_stamp(doc);let indent_weak=weak.clone();
+        let indent_focus=doc.editing.then(||input.focus_handle(cx));
+        let indentation=Button::new("editable-text-indent").small().ghost().label(doc.indentation.label()).disabled(indent_stamp.is_none())
+            .dropdown_menu(move|mut menu,_,_|{
+                if let Some(focus)=&indent_focus{menu=menu.action_context(focus.clone());}
+                if let Some(stamp)=&indent_stamp{
+                    for setting in EditorIndent::ALL{
+                        let stamp=stamp.clone();let weak=indent_weak.clone();
+                        menu=menu.item(PopupMenuItem::new(setting.label()).on_click(move|_,window,app|{
+                            let _=weak.update(app,|this,cx|{let result=this.change_indentation(&stamp,setting,window,cx);if let Err(e)=result{this.report(Err(e),"");}cx.notify();});
+                        }));
+                    }
+                }menu
+            });
         let encoding=Button::new("editable-text-encoding").small().ghost().label(editable_encoding(doc.decoded.as_ref())).disabled(choices.is_none())
             .dropdown_menu(move|mut menu,_,_|{
                 if let Some((stamp,choices))=&choices{
@@ -385,6 +474,7 @@ impl Workbench{
         Some(div().id("editable-text-status").min_w_0().max_w(gpui::relative(0.60)).flex_shrink_0().overflow_hidden()
             .flex().items_center().gap_2().text_xs().text_color(rgb(design_system::MUTED))
             .child(div().flex_shrink_0().whitespace_nowrap().child(cursor))
+            .child(indentation)
             .child(encoding)
             .child(div().min_w_0().truncate().child(details)))
     }
@@ -453,6 +543,46 @@ impl Workbench{
         assert!(store.write(&next,TextEncoding::Gbk).is_err());
         assert_eq!(store.read(&EditableTextSource::open(&a,&library)?)?,None);
         assert!(EditableEncodingStore::new(library.join("preferences"),&library).is_err());
+        Ok(())
+    }
+
+    #[test]fn native_indent_choices_map_to_actual_component_tab_size_without_text_conversion(){
+        let two=EditorIndent::Spaces2.native();let four=EditorIndent::Spaces4.native();let tab=EditorIndent::Tab.native();
+        assert_eq!((two.tab_size,two.hard_tabs),(2,false));
+        assert_eq!((four.tab_size,four.hard_tabs),(4,false));
+        assert!(tab.hard_tabs);
+        assert_eq!(EditorIndent::default(),EditorIndent::Spaces2);
+        for (setting,label) in [(EditorIndent::Spaces2,"Spaces: 2"),(EditorIndent::Spaces4,"Spaces: 4"),(EditorIndent::Tab,"Tab")]{
+            assert_eq!(setting.label(),label);assert_eq!(EditorIndent::parse(setting.id()),Some(setting));
+        }
+        assert!(EditorIndent::parse("spaces-8").is_none());
+    }
+    #[cfg(target_os="linux")]
+    #[test]fn indent_preference_is_distinct_per_exact_file_and_migrates_only_after_save()->Result<()>{
+        let t=tempfile::tempdir()?;let library=t.path().join("library");std::fs::create_dir(&library)?;
+        let folder=t.path().join("ordinary");std::fs::create_dir(&folder)?;
+        let a=folder.join("a.ts");let b=folder.join("b.ts");
+        let raw=b"const value = 1;\n";std::fs::write(&a,raw)?;std::fs::write(&b,raw)?;
+        let source=EditableTextSource::open(&a,&library)?;let other=EditableTextSource::open(&b,&library)?;
+        let encoding=EditableEncodingStore::new(t.path().join("encoding"),&library)?;
+        let indentation=EditableEncodingStore::new(t.path().join("indentation"),&library)?;
+        assert_eq!(indentation.read_indent(&source)?,None);
+        indentation.write_indent(&source,EditorIndent::Spaces4)?;
+        assert_eq!(std::fs::read(&a)?,raw);assert_eq!(source.bytes(),raw);
+        assert_eq!(indentation.read_indent(&source)?,Some(EditorIndent::Spaces4));
+        assert_eq!(indentation.read_indent(&other)?,None);
+        assert_eq!(encoding.read(&source)?,None);
+        indentation.write_indent(&source,EditorIndent::Tab)?;
+        assert_eq!(indentation.read_indent(&source)?,Some(EditorIndent::Tab));
+        let selected=source.decode(TextEncoding::Utf8)?;
+        let edited="\tconst value = 2;\n";let bytes=selected.encode_strict(edited)?;
+        let (receipt,_)=source.save_encoded_text(&selected,&bytes,edited,&||true)?;
+        assert_eq!(indentation.read_indent(&receipt)?,None);
+        assert!(indentation.write_indent(&source,EditorIndent::Spaces2).is_err());
+        indentation.write_indent(&receipt,EditorIndent::Tab)?;
+        assert_eq!(indentation.read_indent(&EditableTextSource::open(&a,&library)?)?,Some(EditorIndent::Tab));
+        assert_eq!(std::fs::read(&a)?,bytes);
+        assert_eq!(indentation.read_indent(&other)?,None);assert_eq!(encoding.read(&receipt)?,None);
         Ok(())
     }
 
