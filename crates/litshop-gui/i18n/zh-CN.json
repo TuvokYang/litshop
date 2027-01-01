@@ -11567,5 +11567,9 @@
   "reader.publication.source-loading": {"compact": "正在校验原始文件并读取源代码片段…", "full": "正在校验原始文件并读取源代码片段…"},
   "reader.publication.source-unavailable": {"compact": "未能校验此原文片段；如需重试请再次点击源代码图标。", "full": "未能校验此原文片段；如需重试请再次点击源代码图标。"},
   "reader.publication.source-escaped": {"compact": "非完整 UTF-8 文本；以下为可逆原始字节转义（非渲染内容）。", "full": "非完整 UTF-8 文本；以下为可逆原始字节转义（非渲染内容）。"},
-  "reader.publication.source-empty": {"compact": "空原文", "full": "空原文"}
+  "reader.publication.source-empty": {"compact": "空原文", "full": "空原文"},
+  "reader.compare.open": {"compact": "并行阅读", "full": "并行阅读"},
+  "reader.compare.close": {"compact": "结束并行阅读", "full": "结束并行阅读"},
+  "reader.compare.loading": {"compact": "正在核验并打开对照文档…", "full": "正在核验并打开对照文档…"},
+  "reader.compare.copy-selection": {"compact": "复制选区", "full": "复制选区"}
 }

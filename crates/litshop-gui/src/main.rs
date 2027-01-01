@@ -38,6 +38,8 @@ mod reader_assistant_selection;
 mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
+mod reader_comparison;
+mod reader_comparison_ui;
 mod reader_research_link;
 mod reader_ui;
 mod pdf_view_history;
@@ -339,6 +341,8 @@ struct Workbench {
     reader_assistant: reader_assistant_ui::ReaderAssistantUi,
     library_results:Option<research_results_ui::EmbeddedResults>,
     tabs: reader_tabs::Tabs,
+    comparison: reader_comparison::ComparisonViews,
+    comparison_drag_x: f32,
     publication: Option<publication_ui::Publication>,
     publication_viewport: publication_ui::PublicationViewport,
     search_source: Option<workbench_ui::SearchSourceView>,
@@ -565,6 +569,8 @@ impl Workbench {
             reader_assistant: Default::default(),
             library_results:None,
             tabs: reader_tabs::Tabs::default(),
+            comparison: reader_comparison::ComparisonViews::default(),
+            comparison_drag_x: 0.,
             publication: None,
             publication_viewport: publication_ui::PublicationViewport::default(),
             search_source: None,
@@ -863,6 +869,7 @@ impl Workbench {
                                 self.report(Err(e), "");
                             }
                         }
+                        if let Some(batch)=outcome.reader_comparison.take(){self.finish_comparison_batch(batch,cx);}
                         if let Some(p) = outcome.publication.take() {
                             self.search_source = None;
                             self.media = None;
@@ -1147,6 +1154,7 @@ impl Workbench {
                     Err(error) => {
                         self.trash.invalidate_review();
                         self.tabs.abort();
+                        if self.comparison.any_loading(){self.comparison.clear();}
                         self.plaintext_index.invalidate();
                         if index_job {
                             self.index_autocomplete = false;
@@ -2565,14 +2573,14 @@ impl Render for Workbench {
             }
             self.mode = WorkbenchMode::Library;
         }
-        if !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
+        if !self.comparison_open() && !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
         self.schedule_desktop_cells(cx);
         self.schedule_tag_facets(cx);
         let busy = self.job.is_some();
         let (panes, split_total, rail_width) = self.library_split_metrics(window);
         let pane_visibility=self.library_pane_visibility();
         let left=self.render_desktop_navigation(cx).w(px(panes.left)).h_full().min_h_0().flex_shrink_0().overflow_hidden();
-        let reading=self.reader.is_some()||self.publication.is_some()||self.media.is_some();
+        let reading=self.comparison_open()||self.reader.is_some()||self.publication.is_some()||self.media.is_some();
         let show_left=pane_visibility.left==library_split::LeftPane::Collections;
         let inspector_open=pane_visibility.right;
 
@@ -2599,6 +2607,8 @@ impl Render for Workbench {
             self.render_rich_note(cx)
         } else if self.search_source.is_some() {
             self.render_search_source(cx)
+        } else if self.comparison_open(){
+            self.render_reader_comparison((split_total-panes.left-panes.right).max(0.),cx)
         } else if self.media.is_some() {
             self.render_media(cx)
         } else if self.publication.is_some() {
@@ -2799,7 +2809,7 @@ impl Render for Workbench {
                 .child(muted(
                     crate::i18n::text("ui.main.restore-to-edit"),
                 ))
-        } else if self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
+        } else if !self.comparison_open() && self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
             self.render_reader_assistant_history(panes.right,cx)
         } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
             self.render_desktop_inspector(cx)
