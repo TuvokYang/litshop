@@ -440,7 +440,7 @@ impl TaskManualRuntime{
                     // ID; no arbitrary user data or secret in the reminder.
                     permit.attempted_delivery=true;
                     let text=format!("Terminal task reclaim request {}. Call list_task_reclaims to inspect this request, then decide_task_reclaim. Approval does not launch a new attempt.",record.request.request_id);
-                    let turn=coordinator.send_reclaim_notification(coordinator_sessions,text)?;
+                    let turn=coordinator.send_reclaim_notification(store,coordinator_sessions,text)?;
                     self.reclaim=Some(permit);
                     return Ok(Some(ManualReclaimUpdate::Sent{request_id:record.request.request_id,turn}));
                 }

@@ -136,6 +136,7 @@ impl NativeResearchOwnerRuntime{
             NativeMainAction::Send(raw) if current.can_send()=>{
                 ensure!(!raw.trim().is_empty()&&raw.len()<=512*1024,"Invalid Coordinator prompt");
                 let text=self.guard.project_prompt(&raw)?;
+                coordinator.refresh_peer_environment(store,&self.coordinator_sessions)?;
                 Ok(Some(coordinator.send(&self.coordinator_sessions,text,true)?))
             },
             NativeMainAction::Cancel if current.can_cancel()=>{
