@@ -68,3 +68,43 @@ mode denial, physical non-adoption of existing or mixed-startup roots, and
 real initialize/stream/completion/cancel/EOF with exact persisted transcript
 and scheduler closure, plus explicit Close with observed worker reap and denied second actor. The test does not imply commercial model or native
 browser UI acceptance.
+
+### Dedicated fixture read-scope correction
+
+The opt-in synthetic browser integration actually failed during initialize
+at `SyntheticAgentApplicationClient.connect`'s strict capability check
+before the first controlled ACP session. The preexisting Alpha85 source
+and later native workbench source both constructed the same dedicated
+fixture with `ReadScope::open(library, Some(studies))` and the progress
+archive attached. That granted ordinary research progress and advertised
+`researchHandoffHistory`, `researchEvidence`, and `researchBoardSignals`
+while the synthetic-only client explicitly requires those capabilities to
+be absent. Rebuilding without correcting that scope would not solve the
+mismatch. The dedicated daemon now binds only its exact fixture library to
+ordinary read scope; its actual fixed `SyntheticAgentRuntime` exclusively
+retains internal project, physical studies/config bindings, scheduler,
+controlled peer, and actual transcript persistence. No client predicate
+or RPC authority check is relaxed. Ordinary research/project/progress/
+history/evidence/handoff requests on the synthetic daemon are actually
+denied, not merely hidden by capability values.
+
+The existing real Rust daemon test now asserts all ordinary research
+capabilities absent and ten corresponding RPC requests refused while
+preserving controlled real Connect/Send/Stop/EOF/close and archive checks.
+Following actual reap, it opens a separate explicitly reviewed ordinary
+read-only daemon over the generated fixture library/studies and checks
+the same real project ID/generation, without synthetic authority. The
+existing cross-language browser test already reopens that separate
+read-only daemon after close and remains unchanged. These are isolated
+acceptance fixtures only, not a production native user authority change.
+Exact coordinated commands after building the matching locked daemon:
+
+```sh
+cargo test --locked --offline -p litshop-rpc --test synthetic_agent_runtime -- --nocapture
+LITSHOP_TEST_SYNTHETIC_DAEMON=/absolute/path/to/exact/litshopd \
+  node --test app/browser-preview/dist/synthetic-agent.test.cjs
+```
+
+No actual rerun is claimed until the integrated matching daemon build
+and tests are performed. Do not substitute an obsolete binary or any
+external/commercial provider.
