@@ -16,6 +16,8 @@ pub mod study_ptc_compiler;
 pub mod task_summary;
 pub mod task_summary_provider;
 pub mod reader_assistant_runtime;
+pub mod reader_resident_host;
+pub mod reader_maintenance_ledger;
 pub mod environment_awareness;
 pub mod workspace_resources;
 pub mod toolchain_awareness;
