@@ -7175,6 +7175,8 @@
     "compact": "配置",
     "full": "Agent 配置"
   },
+  "agent.live.context-window-choice": {"compact":"窗口","full":"上下文窗口"},
+  "agent.live.max-output-choice": {"compact":"输出","full":"最大输出"},
   "agent.live.context": {
     "compact": "窗口",
     "full": "上下文用量与容量"
