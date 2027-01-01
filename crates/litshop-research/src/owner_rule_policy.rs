@@ -360,6 +360,27 @@ impl OwnerRuleEditReview{
     pub(crate) fn reject(self)->OwnerRuleEditFailure{
         OwnerRuleEditFailure::BeforeCommit{cancelled:self.cancellation.settle(),catalog_initialization_attempted:false}
     }
+    /// Inert owner-side preflight for an exact held edit; never refresh
+    /// its original row, mutate SQLite, or grant an apply. Commit independently
+    /// repeats the exact scope and row checks under its write transaction.
+    fn verify_row_current(&self,guard:&ResultGuard)->Result<()>{
+        self.cancellation.check()?;
+        let (identity,rows)=read_rows_with_wait(&self.path,&self.root,&[self.scope],guard,self.wait)?;
+        ensure!(self.expected==Rows{identity,rows},"Owner rules changed; review again");
+        self.cancellation.check()
+    }
+    pub fn verify_global_edit_current(&self,guard:&ResultGuard)->Result<()>{
+        ensure!(self.project.is_none(),"Owner global rule review required");
+        self.verify_row_current(guard)
+    }
+    pub(crate) fn verify_project_edit_current(&self,store:&StudyStore,guard:&ResultGuard)->Result<()>{
+        let fence=self.project.as_ref().context("Owner research/task review required")?;
+        fence.project.try_with_reviewed_snapshot(&fence.snapshot,||{
+            ensure!(project_scope(&fence.project,&fence.snapshot,store,fence.task.as_deref())?==(self.scope,fence.task_revision),
+                "Owner rule scope or task revision changed");
+            self.verify_row_current(guard)
+        })
+    }
     pub fn current_rules(&self)->&[String]{&self.expected.rows[0].rules}
     pub fn proposed_rules(&self)->&[String]{&self.next}
     pub fn expected_revision(&self)->u64{self.expected.rows[0].revision}

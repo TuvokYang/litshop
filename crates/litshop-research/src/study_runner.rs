@@ -1395,6 +1395,13 @@ impl StudyRunner {
         let review=crate::owner_rule_policy::OwnerRuleEditReview::prepare_project_interactive(registry,project,snapshot,&s.store,task,next,&s.sessions.result_guard())?;
         Ok(NativeOwnerRuleReview{owner:s.owner.clone(),registry:registry.to_owned(),review})
     }
+    /// Nonmutating exact original row and scope check for a native held
+    /// edit, using the same sole scheduler and its current disclosure guard.
+    pub fn verify_owner_rules_project_review(&self,registry:&Path,review:&NativeOwnerRuleReview)->Result<()>{
+        let s=self.state();
+        ensure!(!s.faulted&&s.checkpoint_writer.is_some()&&Arc::ptr_eq(&s.owner,&review.owner)&&registry==review.registry.as_path(),"Owner rule edit binding changed");
+        review.review.verify_project_edit_current(&s.store,&s.sessions.result_guard())
+    }
     pub fn set_owner_rules_draft(&self,registry:&Path,review:&mut NativeOwnerRuleReview,next:Vec<String>)->Result<()>{
         let s=self.state();ensure!(!s.faulted&&s.checkpoint_writer.is_some()&&Arc::ptr_eq(&s.owner,&review.owner)&&registry==review.registry.as_path(),"Owner rule edit binding changed");
         review.review.set_proposed_rules(next,&s.sessions.result_guard())
