@@ -74,6 +74,25 @@ billing time. The only implemented tier basis is verified total input.
 If local time, timezone, source citation, exact tariff identity, rate or
 meter semantics are missing/ambiguous, reject rather than use the machine
 clock or choose a price. Time-limited rows are not treated as all-day rates.
+Additionally a host must pin the actual current catalog version, generation
+and explicitly reviewed absolute price-validity interval. Every planned
+call must fall inside that half-open interval, and the catalog generation
+must not be more than seven days old at the forecasted call. A changed
+version, stale catalog, unknown effective instant/zone or uncertain
+interval refuses the estimate. This is separate from the daily/weekday
+price tiers. No automatic inference of a cutover is performed.
+
+Google Gemini 4 official caching note:
+[Gemini 4 caching pricing changes](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes).
+The announced effective date is 2027-01-12 for non-Batch Gemini 4 paid
+cache writes at 1.25× base input, reads at 0.05×, minimum default TTL five
+minutes; Batch excluded. The cited page does not establish an exact
+effective UTC hour/timezone. Do not infer an exact cutover (or ACP support
+for a cache-control request); leave the uncertain interval unpriced and
+review actual provider route and fresh effective source separately.
+The fixed-time arithmetic fixture's UTC boundary is synthetic, not a
+claim about Google's real instant. No bundled catalog price is changed.
+
 No rate is inferred from TTL reference notes (including the current catalog
 cache-write reference-only entries).
 
@@ -130,7 +149,7 @@ worker writer-admission fence.
 
 ## Source acceptance
 
-`reader_maintenance::tests::`: five deterministic tests check exact
+`reader_maintenance::tests::`: six deterministic tests check exact
 fixed-point arithmetic, full-miss upper bound, budget and cadence,
 provider/cache evidence, fresh/inclusive count normalization, all four
 meters including unknown cache writes, exact two-dimensional tariff
