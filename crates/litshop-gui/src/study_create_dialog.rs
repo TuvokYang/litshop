@@ -162,6 +162,8 @@ impl CreateDialog {
                                 parent.project_ui.open_task_requested=None;
                                 parent.project_ui.selected_tree_task=None;
                                 parent.project_ui.graph_project=None;
+                                parent.project_ui.group_references_open=false;
+                                parent.project_ui.open_coordinator_requested=None;
                                 parent.project_ui.error=None;
                                 parent.project_ui.upsert(project);
                                 cx.notify();
