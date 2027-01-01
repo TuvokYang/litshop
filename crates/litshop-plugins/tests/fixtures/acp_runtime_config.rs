@@ -242,6 +242,37 @@ fn capacity_controls(){
                 }
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":controls(context,output)}}));
             },
+            Some("session/prompt")=>{
+                assert_eq!(p["sessionId"],"capacities");
+                match p["prompt"][0]["text"].as_str().unwrap(){
+                    "refuse without starting"=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"refusal"}})),
+                    "change during active turn"=>{
+                        assert_eq!(context,"1m");context="200k";
+                        update("capacities",controls(context,output));
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                    },
+                    "finish reviewed configuration"=>{
+                        // Same effective choices, different labels. This must
+                        // neither invalidate the captured cache notice nor
+                        // create a fresh notice while the turn ends.
+                        let mut rows=controls(context,output);
+                        rows[0]["name"]=json!("Context window (display)");
+                        rows[0]["options"][0]["name"]=json!("200K (display)");
+                        update("capacities",rows);
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                    },
+                    "candidate-only update"=>{
+                        // The accepted 200k value does not change; one extra
+                        // option appears. No false pending warning.
+                        let mut rows=controls(context,output);
+                        rows[0]["options"].as_array_mut().unwrap().push(json!({"value":"2m","name":"2M"}));
+                        update("capacities",rows);
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                    },
+                    _=>panic!("Unexpected or pre-cancelled capacity prompt reached the peer"),
+                }
+            },
+            Some("session/close")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{}})),
             _=>panic!("Unexpected capacity fixture RPC"),
         }
     }
