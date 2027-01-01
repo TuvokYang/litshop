@@ -2797,7 +2797,7 @@ impl Render for Workbench {
                     crate::i18n::text("ui.main.restore-to-edit"),
                 ))
         } else if self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
-            self.render_reader_assistant_history(cx)
+            self.render_reader_assistant_history(panes.right,cx)
         } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
             self.render_desktop_inspector(cx)
         } else {

@@ -26,6 +26,21 @@ fn assistant_message(message:&ReaderAssistantMessage)->Div{
         .child(assistant_muted(i18n::text(match message.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
         .child(assistant_text(message.text.clone()))
 }
+// The inspector receives its actual pixel width from library_split. In a
+// nested scrolling flex column a percentage-only text parent is measured at
+// min-content and can cache a one-glyph wrap. Give each model text block a
+// definite logical width so both measurement and painting agree.
+fn history_text(width:f32,text:impl Into<SharedString>)->Div{
+    assistant_text(text).w(px(width)).min_w(px(width)).max_w(px(width)).flex().flex_col().items_stretch()
+}
+fn history_muted(width:f32,text:impl Into<SharedString>)->Div{
+    history_text(width,text).text_color(rgb(ds::MUTED))
+}
+fn history_message(width:f32,message:&ReaderAssistantMessage)->Div{
+    div().w(px(width)).flex_shrink_0().flex().flex_col().gap_1()
+        .child(history_muted(width,i18n::text(match message.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
+        .child(history_text(width,message.text.clone()))
+}
 fn assistant_history_button(id:impl Into<ElementId>,text:i18n::ActionText)->Stateful<Div>{
     button(id,text).flex_shrink_0().whitespace_nowrap().line_height(px(18.))
 }
@@ -186,17 +201,20 @@ impl Workbench {
         }).detach();
         Ok(())
     }
-    pub(super) fn render_reader_assistant_history(&self,cx:&mut Context<Self>)->Div{
+    pub(super) fn render_reader_assistant_history(&self,pane_width:f32,cx:&mut Context<Self>)->Div{
+        let pane_width=pane_width.max(32.);
+        let content_width=(pane_width-17.).max(16.);
+        let row_width=(content_width-8.).max(8.);
         let v=&self.reader_assistant;let current=self.reader_assistant_current_source();
         let valid=v.source.as_ref()==current.as_ref();
-        let mut out=div().size_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE))
+        let mut out=div().w(px(pane_width)).flex_shrink_0().h_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE))
             .child(div().w_full().min_w_0().h(px(34.)).flex_shrink_0().px_2().flex().items_center().gap_1().child(div().flex_1().min_w_0().truncate().text_sm().child(i18n::text("reader.assistant.history")))
                 .child(ds::action("reader-assistant-refresh","refresh",i18n::action("reader.assistant.refresh"),false).on_click(cx.listener(|this,_,_,cx|this.refresh_reader_assistant_history(cx))))
                 .child(ds::action("reader-assistant-close-history","close",i18n::action("reader.assistant.close"),false).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.hide_history();cx.notify();}))));
-        let mut body=div().w_full().min_w_0().flex_shrink_0().p_2().flex().flex_col().gap_2();
-        if v.loading&&valid{body=body.child(assistant_muted(i18n::text("reader.assistant.loading")));}
-        else if !valid||v.error{body=body.child(assistant_muted(i18n::text("reader.assistant.unavailable")));}
-        else if v.rows.is_empty(){body=body.child(assistant_muted(i18n::text("reader.assistant.empty")));}
+        let mut body=div().w(px(pane_width-1.)).min_w_0().flex_shrink_0().p_2().flex().flex_col().gap_2();
+        if v.loading&&valid{body=body.child(history_muted(content_width,i18n::text("reader.assistant.loading")));}
+        else if !valid||v.error{body=body.child(history_muted(content_width,i18n::text("reader.assistant.unavailable")));}
+        else if v.rows.is_empty(){body=body.child(history_muted(content_width,i18n::text("reader.assistant.empty")));}
         else if let Some(record)=v.record.as_ref().filter(|r|Some(&r.key.source)==current.as_ref()){
             body=body.child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().gap_2()
                 .child(assistant_history_button("reader-assistant-back",i18n::action("reader.assistant.back")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.back();cx.notify();})))
@@ -206,25 +224,25 @@ impl Workbench {
                         let result=this.continue_reader_assistant(&id,revision,window,cx);this.report(result,"");
                     }))
                 })))
-                .child(assistant_selection(record.selected_text.clone()))
-                .children(record.messages.iter().map(assistant_message));
+                .child(history_muted(content_width,record.selected_text.clone()).text_xs().line_height(px(18.)))
+                .children(record.messages.iter().map(|m|history_message(content_width,m)));
         }else{
             body=body.children(v.rows.iter().filter(|r|Some(&r.key.source)==current.as_ref()).enumerate().map(|(i,r)|{
                 let id=r.id.clone();let revision=r.revision;let key=r.key.clone();
                 let delete_id=id.clone();let confirm_id=id.clone();
                 let confirm=v.pending_delete.as_ref()==Some(&(id.clone(),revision));
-                div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_1().border_b_1().border_color(rgb(ds::LINE))
+                div().w(px(content_width)).min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_1().border_b_1().border_color(rgb(ds::LINE))
                     .child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().gap_1()
                         .child(div().text_xs().flex_1().min_w_0().truncate().child(i18n::text(if r.key.kind==ReaderAssistantKind::Translation{"reader.assistant.translate"}else{"reader.assistant.chat"})))
                         .child(ds::action(("read-assistant-jump",i),"search",i18n::action("reader.assistant.locate"),false).on_click(cx.listener(move|this,_,_,cx|{let result=this.jump_reader_assistant_record(&key,cx);this.report(result,"");})))
                         .child(ds::action(("read-assistant-delete",i),"trash",i18n::action("reader.assistant.delete"),false).on_click(cx.listener(move|this,_,_,cx|{this.reader_assistant.pending_delete=Some((delete_id.clone(),revision));cx.notify();}))))
-                    .child(assistant_text(r.selection_preview.clone()).id(("reader-assistant-open-record",i)).cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER))).on_click(cx.listener(move|this,_,_,cx|this.open_reader_assistant_record(id.clone(),revision,cx))))
+                    .child(history_text(row_width,r.selection_preview.clone()).id(("reader-assistant-open-record",i)).cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER))).on_click(cx.listener(move|this,_,_,cx|this.open_reader_assistant_record(id.clone(),revision,cx))))
                     .children(confirm.then(||div().w_full().min_w_0().flex_shrink_0().flex().justify_end().gap_2()
                         .child(assistant_history_button(("reader-assistant-delete-cancel",i),i18n::action("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.pending_delete=None;cx.notify();})))
                         .child(assistant_history_button(("reader-assistant-delete-confirm",i),i18n::action("reader.assistant.delete")).on_click(cx.listener(move|this,_,_,cx|{let res=this.remove_reader_assistant_record(confirm_id.clone(),revision,cx);this.report(res,"");cx.notify();})))))
             }));
         }
-        out=out.child(div().id("reader-assistant-history-list").w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().child(body));out
+        out=out.child(div().id("reader-assistant-history-list").w(px(pane_width-1.)).min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().child(body));out
     }
 }
 
