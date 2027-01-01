@@ -27,4 +27,6 @@ LITSHOP_NATIVE_GRAPH_SIGNAL_FIXTURE_ROOT=/absolute/actual/litshop-graph-signal-f
   cargo test --locked --offline -p litshop-rpc --lib actual_native_webview_research_retained_graph_signal_and_both_handoffs -- --ignored
 ```
 
-These fixture selectors additionally check the actual five-child task identity/title/dependencies/history and the genuine Native graph event ID, source/recipient attempts, route, both participant projections and archived endpoint evidence. They hash the synthetic scheduler and existing archive members before/after to reject writeback. Their source is prepared; their execution result is not claimed here until the root runs the actual combined candidate. Physical native WebView visual/transport acceptance remains a separate gate.
+At root combined `106043f` the locked native read suite actually passed 10 tests (3 ignored by default). Both new explicitly retained fixtures were then run independently and passed: genuine five-child DAG/visible history 1/1 (0.38 s) and Native graph signal/both handoffs 1/1 (0.18 s). Their original scheduler/archive byte witnesses matched before and after; no fixture was rewritten.
+
+These fixture selectors additionally check the actual five-child task identity/title/dependencies/history and the genuine Native graph event ID, source/recipient attempts, route, both participant projections and archived endpoint evidence. They hash the synthetic scheduler and existing archive members before/after to reject writeback. Physical native WebView visual/transport acceptance remains a separate gate.
