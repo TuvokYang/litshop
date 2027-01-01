@@ -38,6 +38,7 @@ mod reader_assistant_selection;
 mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
+mod reader_view_memory;
 mod reader_cascade_menu;
 mod submenu_aim;
 mod reader_encoding;
@@ -345,6 +346,7 @@ struct Workbench {
     reader_assistant: reader_assistant_ui::ReaderAssistantUi,
     library_results:Option<research_results_ui::EmbeddedResults>,
     tabs: reader_tabs::Tabs,
+    reader_view_memory:reader_view_memory::ViewMemory,
     reader_cascade_menu:Option<gpui::Entity<reader_cascade_menu::CascadeMenu>>,
     editable_text:reader_text_edit_ui::EditableTextTab,
     comparison: reader_comparison::ComparisonViews,
@@ -574,6 +576,7 @@ impl Workbench {
             reader_assistant: Default::default(),
             library_results:None,
             tabs: reader_tabs::Tabs::default(),
+            reader_view_memory:Default::default(),
             reader_cascade_menu:None,
             editable_text:reader_text_edit_ui::EditableTextTab::default(),
             comparison: reader_comparison::ComparisonViews::default(),
@@ -872,7 +875,7 @@ impl Workbench {
                         if let Some(m) = outcome.media.take() {
                             self.search_source = None;
                             if let Err(e) = self.launch_media(m, cx) {
-                                self.report(Err(e), "");
+                                self.tabs.abort();self.report(Err(e), "");
                             }
                         }
                         if let Some(batch)=outcome.reader_comparison.take(){self.finish_comparison_batch(batch,package_control.cancelled(),cx);}
@@ -930,7 +933,7 @@ impl Workbench {
                                 u == &source.unit_id && a == &source.attachment_id && v.page == page
                             });
                             if let Err(e) = self.launch_reader(source, page, cx) {
-                                self.report(Err(e), "");
+                                self.tabs.abort();self.report(Err(e), "");
                             } else if let (Some((_, _, anchor)), Some(r)) =
                                 (anchor, self.reader.as_mut())
                             {
@@ -1160,6 +1163,7 @@ impl Workbench {
                         }
                     }
                     Err(error) => {
+                        let failed_saved=self.tabs.pending_memory.is_some().then(||self.tabs.pending_location.as_ref().map(|l|l.unit.clone())).flatten();
                         self.trash.invalidate_review();
                         self.tabs.abort();
                         if self.comparison.any_loading(){self.comparison.clear();}
@@ -1169,6 +1173,12 @@ impl Workbench {
                         }
                         if self.library.is_some() {
                             let _ = self.refresh();
+                        }
+                        if failed_saved.as_ref().is_some_and(|unit| self.selected.as_ref()==Some(unit))&&!jobs::is_cancelled_error(&error){
+                            // A verified reopen failed: show current metadata,
+                            // never paint old bytes/coordinates or retry the same
+                            // invalid remembered source on every unit click.
+                            self.desktop.details=true;self.remember_literature_details();
                         }
                         if package_completion.is_some()&&jobs::is_cancelled_error(&error){
                             // Owner-requested cancellation is a normal partial
@@ -2398,6 +2408,7 @@ impl Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        self.remember_literature_view();
         self.package_panel.cancel_on_owner_drop();
         self.browser_connector.stop();
         for pending in self.research_writes.drain(..) {

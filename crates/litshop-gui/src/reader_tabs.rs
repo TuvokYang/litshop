@@ -122,6 +122,7 @@ pub struct Tabs {
     pending_previous: Option<Location>,
     pending_mode: Option<HistoryMode>,
     pub pending_location: Option<Location>,
+    pub(super) pending_memory:Option<crate::reader_view_memory::Memory>,
 }
 impl Tabs {
     pub(super) fn reveal_editable_text(&self){self.strip_scroll.scroll_to_item(self.items.len());}
@@ -188,6 +189,7 @@ impl Tabs {
             self.forward.remove(0);
         }
         self.pending_location = None;
+        self.pending_memory = None;
         self.record(location);
         if let Some(index) = self.items.iter().position(|t| self.active.as_deref() == Some(t.key().as_str())) {
             self.strip_scroll.scroll_to_item(index);
@@ -197,6 +199,7 @@ impl Tabs {
         self.pending_previous = None;
         self.pending_mode = None;
         self.pending_location = None;
+        self.pending_memory = None;
     }
 }
 impl Workbench {
@@ -236,6 +239,7 @@ impl Workbench {
         self.media.as_ref().map(|m| m.location())
     }
     pub fn remember_reader_tab(&mut self) {
+        self.remember_literature_view();
         if let Some(location) = self.current_location() {
             self.tabs.record(location);
         }
@@ -263,6 +267,9 @@ impl Workbench {
         Ok(())
     }
     pub fn finish_reader_open(&mut self) {
+        if let (Some(memory),Some(p))=(self.tabs.pending_memory.as_ref(),self.publication.as_ref()){
+            if let Some(scroll)=memory.publication_scroll(p){self.publication_viewport.restore_memory_scroll(p,scroll);}
+        }
         if let Some(mut loc) = self.current_location() {
             if let Some(pending) = self.tabs.pending_location.as_ref() {
                 if let (Cursor::Media { time_ms }, Cursor::Media { time_ms: expected }) =
@@ -274,6 +281,7 @@ impl Workbench {
                 }
             }
             self.tabs.commit(loc);
+            self.remember_literature_view();
         }
     }
     pub fn close_active_view(&mut self) {
@@ -288,6 +296,7 @@ impl Workbench {
         self.search_source = None;
         self.media = None;
         self.tabs.active = None;
+        if self.desktop.details{self.remember_literature_details();}
     }
     pub fn navigate_location(&mut self, location: Location, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(self.guard_switch(cx), "先处理当前草稿或后台任务");

@@ -74,6 +74,7 @@ impl Workbench {
         let unit_id = self.selected_id()?;
         let tab_part = format!("pdf:{}", delta_id.as_deref().unwrap_or("original"));
         self.prepare_reader_open(&unit_id, &attachment_id, &tab_part)?;
+        let memory=self.tabs.pending_memory.clone();
         if !self.reader_comment_input.read(cx).value().trim().is_empty() {
             return Err(anyhow!("{}",crate::i18n::text("reader-label.reader.pending-draft")));
         }
@@ -109,6 +110,7 @@ impl Workbench {
                         a.file_name.clone(),a.sha256.clone(),a.size,
                     )
                 };
+                if let Some(memory)=&memory{memory.match_original(&unit_id,&attachment_id,a,delta_id.as_deref(),&sha256)?;}
                 let source = reader::Source {
                     unit_id,
                     attachment_id,

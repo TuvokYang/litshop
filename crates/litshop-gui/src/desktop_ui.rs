@@ -1566,44 +1566,24 @@ impl Workbench {
                                                     if compact{
                                                         let Some(key)=row_binding.as_ref()else{return;};
                                                         if this.tree_key(key.row).as_ref()!=Some(key){return;}
-                                                        if event.click_count()<2&&!matches!(event,gpui::ClickEvent::Keyboard(_)){
-                                                            if has_children{this.tree_toggle(key.clone(),cx);}
-                                                        }else if let Err(e)=this.open_compact_parent(key,hit.as_ref(),cx){this.report(Err(e),"");}
+                                                        // The chevron above remains the independent
+                                                        // disclosure control; opening a unit uses its
+                                                        // actual remembered/default native view.
+                                                        if let Err(e)=this.open_compact_parent(key,hit.as_ref(),cx){this.report(Err(e),"");}
                                                         cx.notify();return;
                                                     }
-                                                    if this.selected.as_ref() != Some(&select_id)
-                                                        || this.trash.open
-                                                    {
-                                                        if !this.guard_switch(cx) {
-                                                            return;
+                                                    if !this.guard_switch(cx){return;}
+                                                    this.desktop.inspector_visible=true;
+                                                    let result=(|| -> Result<()>{
+                                                        let manifest=this.lib()?.load(&select_id)?;
+                                                        anyhow::ensure!(!manifest.deleted,"Literature is deleted");
+                                                        if let Some(h)=hit.as_ref(){
+                                                            this.select_loaded(manifest)?;this.navigate_hit(h,cx);Ok(())
+                                                        }else{
+                                                            this.open_literature_last_view(manifest,cx)
                                                         }
-                                                        if let Err(e) =
-                                                            this.select(select_id.clone())
-                                                        {
-                                                            this.report(Err(e), "");
-                                                            cx.notify();
-                                                            return;
-                                                        }
-                                                    }
-                                                    this.desktop.inspector_visible = true;
-                                                    if let Some(h) = hit.as_ref() {
-                                                        this.navigate_hit(h, cx);
-                                                    } else if event.click_count() >= 2 {
-                                                        if let Some(a) = this
-                                                            .item
-                                                            .as_ref()
-                                                            .and_then(|m| m.attachments.first())
-                                                            .cloned()
-                                                        {
-                                                            if let Err(e) =
-                                                                this.desktop_open_attachment(a, cx)
-                                                            {
-                                                                this.report(Err(e), "");
-                                                            }
-                                                        } else {
-                                                            this.desktop.details = true;
-                                                        }
-                                                    }
+                                                    })();
+                                                    if let Err(e)=result{this.report(Err(e),"");}
                                                     cx.notify();
                                                 },
                                             ));
@@ -1631,13 +1611,14 @@ impl Workbench {
                                                     let w3=weak.clone();let id3=context_id.clone();
                                                     menu.item(PopupMenuItem::new(crate::i18n::text("text.open-attachment")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{
                                                         if compact{if let Some(key)=binding.as_ref(){if let Err(e)=this.open_compact_parent(key,None,cx){this.report(Err(e),"");}}cx.notify();return;}
-                                                        if this.selected.as_ref()!=Some(&id){if !this.guard_switch(cx){return}if let Err(e)=this.select(id.clone()){this.report(Err(e),"");return}}
-                                                        if let Some(a)=this.item.as_ref().and_then(|m|m.attachments.first()).cloned(){if let Err(e)=this.desktop_open_attachment(a,cx){this.report(Err(e),"");}}else{this.desktop.details=true;}cx.notify();
+                                                        if !this.guard_switch(cx){return;}
+                                                        let result=this.lib().and_then(|lib|lib.load(&id)).and_then(|manifest|this.open_literature_last_view(manifest,cx));
+                                                        if let Err(e)=result{this.report(Err(e),"");}cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.edit-and-history")).on_click(move|_,_,cx|{let _=w2.update(cx,|this,cx|{
                                                         if this.selected.as_ref()!=Some(&id2){if !this.guard_switch(cx){return}if let Err(e)=this.select(id2.clone()){this.report(Err(e),"");return}}
-                                                        if compact&&this.reader_in_center(){if let Err(e)=this.desktop_show_library(cx){this.report(Err(e),"");return;}}
-                                                        this.desktop.details=true;this.desktop.inspector_visible=true;cx.notify();
+                                                        if this.reader_in_center(){if !this.guard_switch(cx){return;}if let Err(e)=this.desktop_show_library(cx){this.report(Err(e),"");return;}}
+                                                        this.desktop.details=true;this.desktop.inspector_visible=true;this.remember_literature_details();cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.toggle-batch-selection")).on_click(move|_,_,cx|{let _=w3.update(cx,|this,cx|{if !this.batch_selected.insert(id3.clone()){this.batch_selected.remove(&id3);}this.batch_preview=None;cx.notify();});}))
                                                 }
@@ -1709,8 +1690,7 @@ impl Workbench {
             self.select_loaded(m)?;self.desktop.inspector_visible=true;
             self.navigate_hit(hit,cx);return Ok(());
         }
-        if let Some(a)=m.attachments.first().cloned(){self.open_compact_attachment(m,a,cx)}
-        else{self.select_loaded(m)?;self.desktop.details=true;self.desktop.inspector_visible=true;Ok(())}
+        self.open_literature_last_view(m,cx)
     }
     fn open_compact_attachment(&mut self,m:litshop_core::UnitManifest,a:litshop_core::Attachment,cx:&mut Context<Self>)->Result<()>{
         // An already registered comparison-compatible tab switches its

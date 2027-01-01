@@ -70,6 +70,24 @@ struct PublicationScrollState{
     saved_source:Option<(u64,gpui::Point<gpui::Pixels>)>,
 }
 impl PublicationViewport{
+    /// Existing mounted handle only. Do not manufacture a position for a
+    /// loading page or a viewport that has not been rendered yet.
+    pub(super) fn memory_scroll(&self,p:&Publication)->Option<u32>{
+        if p.epub{return None;}
+        let slot=self.state.borrow();let state=slot.as_ref()?;
+        if state.view!=p.view_id||state.render_key!=(p.page,p.offset,p.render_scroll_epoch){return None;}
+        let handle=if p.source_mode(){
+            if p.memory_source_offset()!=Some(state.source_offset)||state.source_ready_epoch!=Some(p.source_view.epoch){return None;}
+            &state.source
+        }else{&state.render};
+        let y=-f32::from(handle.offset().y);
+        (y.is_finite()&&y>=0.&&y<=100_000_000.).then_some(y.round() as u32)
+    }
+    pub(super) fn restore_memory_scroll(&self,p:&Publication,scroll:u32){
+        if !p.epub&&scroll<=100_000_000{
+            self.handle(p).set_offset(gpui::point(px(0.),px(-(scroll as f32))));
+        }
+    }
     pub(super) fn handle(&self,p:&Publication)->gpui::ScrollHandle{
         let render_key=(p.page,p.offset,p.render_scroll_epoch);
         let source_offset=p.source_view.offset;
@@ -314,6 +332,10 @@ enum SearchLocator {
 impl Publication {
     pub(super) fn is_streamed(&self)->bool{self.html_pages.is_some()}
     pub(super) fn source_mode(&self)->bool{self.source_view.active}
+    pub(super) fn memory_source_offset(&self)->Option<u64>{
+        let s=&self.source_view;
+        (s.active&&s.pending.is_none()&&!s.error&&s.page.as_ref().is_some_and(|page|page.offset==s.offset&&page.length==self.source_display_bytes().saturating_sub(s.offset).min(SOURCE_VIEW_BYTES))).then_some(s.offset)
+    }
     /// The selected strict decoder's actual content, not an inferred encoding
     /// or original byte coordinate. Editing and footer may use this DTO.
     pub(super) fn decoded_text(&self)->Option<&DecodedText>{self.encoded_text.as_deref()}
@@ -911,6 +933,7 @@ impl Workbench {
     ) -> Result<()> {
         let unit_id = self.selected_id()?;
         self.prepare_reader_open(&unit_id, &id, &format!("publication:{epub}"))?;
+        let memory=self.tabs.pending_memory.clone();
         let (offset, fragment, prior_stream) = self
             .tabs
             .pending_location
@@ -938,13 +961,16 @@ impl Workbench {
                     .find(|a| a.id == id)
                     .context("缺少出版物附件")?;
                 let version = attachment.version;
+                if let Some(memory)=&memory{memory.match_original(&unit_id,&id,attachment,None,&attachment.sha256)?;}
                 let markdown=!epub&&is_markdown(&attachment.media_type,&attachment.file_name);
                 let html=!epub&&!markdown&&crate::html_attachment::is_html(&attachment.media_type,&attachment.file_name);
                 if (markdown||html)&&let Some(encoding)=crate::reader_encoding::preferred_encoding(lib.root(),&unit_id,&id,version,&attachment.sha256)?{
                     anyhow::ensure!(expected.is_none(),"Open the attachment directly; indexed locations are unavailable for an explicit alternate decoding");
                     let location=reader_tabs::Location{unit:unit_id.clone(),attachment:id.clone(),version,title:name.clone(),cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset,fragment:None}};
                     let mut p=Publication::open_with_encoding(lib,&location,&attachment.sha256,encoding,&||!control.cancelled())?;
-                    p.offset=offset.min(p.blocks.len().saturating_sub(1));control.check()?;
+                    p.offset=offset.min(p.blocks.len().saturating_sub(1));
+                    if let Some(memory)=&memory{let (source,_)=memory.publication_state(&p)?;if let Some(source)=source{p=p.load_source_view(lib.root(),source,&||!control.cancelled())?;}}
+                    control.check()?;
                     return Ok(jobs::Outcome{publication:Some(p),skip_refresh:true,..Default::default()});
                 }
                 let html_publication=if html{
@@ -1050,6 +1076,8 @@ impl Workbench {
                         fragment.strip_prefix('#').unwrap_or(fragment).to_owned(),
                     ));
                 }
+                if let Some(memory)=&memory{let (source,_)=memory.publication_state(&publication)?;if let Some(source)=source{publication=publication.load_source_view(lib.root(),source,&||!control.cancelled())?;}}
+                control.check()?;
                 Ok(jobs::Outcome {
                     publication: Some(publication),
                     skip_refresh: true,
