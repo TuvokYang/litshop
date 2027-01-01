@@ -947,6 +947,11 @@ impl Workbench {
                 // selected contour can erase it instead of closing its base.
                 .child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(rgb(ds::LINE)))
                 .child(div().relative().h_full().w(px(200.)).flex_shrink_0().flex().items_end()
+                    // Fixed library entrance and document-history/tabs form
+                    // distinct header sections. Use the existing 4px gap,
+                    // outside the 200px tab and its open-bottom flare. The
+                    // common seam below remains behind the active contour.
+                    .child(div().absolute().top_0().bottom_0().right(px(-2.)).w(px(1.)).bg(rgb(ds::LINE)))
                     .children(self.library_tab_selected(reading).then(crate::reader_tabs::library_tab_background))
                     .child(div().id("desktop-library").tab_index(0).w_full().h(px(crate::reader_tabs::TAB_HEIGHT))
                         .flex().items_center().px_3().text_sm().line_height(px(20.)).cursor_pointer()
