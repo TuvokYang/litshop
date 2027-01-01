@@ -8,6 +8,7 @@ mod actions;
 mod transition;
 use actions::CloseScope;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Instant;
 /// A 20px line box with 20% vertical padding; all tab titles stay fixed.
 pub(super) const TAB_HEIGHT: f32 = 24.;
@@ -114,7 +115,7 @@ pub struct Tabs {
     pub items: Vec<Location>,
     pub active: Option<String>,
     strip_scroll: gpui::ScrollHandle,
-    transition: RefCell<transition::Transition>,
+    transition: Rc<RefCell<transition::Transition>>,
     back: Vec<Location>,
     forward: Vec<Location>,
     pending_previous: Option<Location>,
@@ -403,13 +404,18 @@ impl Workbench {
         };
         let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
         let target=self.tabs.visual_index(&order);
-        let sample=self.tabs.transition.borrow_mut().sample(&order,target,Instant::now());
+        self.tabs.transition.borrow_mut().retarget(&order,target);
         if self.tabs.items.is_empty() { return None; }
         let n = self.tabs.items.len();
         let selected_surface=target.and_then(|index|self.tabs.items.get(index)).map(reader_tab_surface);
         let scroll=self.tabs.strip_scroll.clone();
-        let contour=sample.zip(selected_surface).map(|(sample,surface)|
+        let clock=self.tabs.transition.clone();
+        let contour=selected_surface.map(|surface|
             gpui::canvas(|_,_,_|(),move|bounds,_,window,_| {
+                // Retained GPUI elements receive a fresh paint after the
+                // native request_animation_frame invalidates their view.
+                // Read the shared clock here, not a stale render-time sample.
+                let Some(sample)=clock.borrow_mut().paint(Instant::now())else{return;};
                 // GPUI records these unscrolled child rectangles in prepaint.
                 // Sample them and the current offset during paint, after
                 // any scroll-to-active or resize. Do not cache pixel x.
