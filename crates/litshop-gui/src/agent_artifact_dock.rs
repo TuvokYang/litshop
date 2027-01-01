@@ -2,7 +2,7 @@
 //! host bridge. Every snapshot is tied to a live reviewed workspace READ
 //! grant and exact committed mutation digest.
 use super::*;
-use litshop_plugins::acp::WorkspaceArtifactReceipt;
+use litshop_plugins::acp::{WorkspaceArtifactKind,WorkspaceArtifactReceipt};
 use litshop_research::workspace_artifact::ArtifactSnapshot;
 use std::sync::{Arc,Weak};
 #[path="artifact_popout_window.rs"]
@@ -31,7 +31,10 @@ fn fit_dock_max(viewport:f32,embedded:bool,side:f32)->Option<f32>{
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum ViewMode{Source,Preview,Diff}
+enum ViewMode{Source,Preview,Diff,Split}
+/// Different editor pages may hold the same immutable committed snapshot.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+enum ArtifactPage{File,Diff}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum FileKind{Svg,Html,Code,Text}
 impl FileKind {
@@ -57,7 +60,11 @@ impl PreparedArtifact{
         // Already in the artifact background worker. No re-comparison or
         // line formatting per frame, and no second read of workspace bytes.
         let source=safe_lines(snapshot.bytes()).map(Arc::new);
-        let diff=snapshot.previous_bytes().map(|old|artifact_diff::compare(old,snapshot.bytes()).map(Arc::new));
+        // A real durable Create receipt proves absence, not unknown old
+        // content. Replace without retained bytes and Restore never infer it.
+        let baseline=snapshot.previous_bytes().or_else(||(snapshot.receipt().kind==WorkspaceArtifactKind::Create
+            &&snapshot.receipt().before_sha256.is_none()).then_some(&[][..]));
+        let diff=baseline.map(|old|artifact_diff::compare(old,snapshot.bytes()).map(Arc::new));
         match NativeArtifactRenderer.preview(&snapshot){
             Preview::SourceOnly(blocker)=>Self{snapshot,preview:None,html:None,blocker:Some(blocker),source,diff},
             Preview::NativeHtml(html)=>Self{snapshot,preview:None,html:Some(html),blocker:None,source,diff},
@@ -74,19 +81,23 @@ impl PreparedArtifact{
     }
 }
 struct ArtifactTab {
-    artifact:PreparedArtifact,
+    artifact:Arc<PreparedArtifact>,
+    page:ArtifactPage,
     mode:ViewMode,
     superseded:Option<WorkspaceArtifactReceipt>,
     source_list:gpui::ListState,
     diff_list:gpui::ListState,
+    split_list:gpui::ListState,
 }
 impl ArtifactTab {
-    fn new(artifact:PreparedArtifact)->Self{
+    fn new(artifact:Arc<PreparedArtifact>,page:ArtifactPage)->Self{
         let source_count=artifact.source.as_ref().map_or(0,|lines|lines.len());
-        let diff_count=artifact.diff.as_ref().and_then(|d|d.as_ref().ok()).map_or(0,|d|d.rows.len());
-        Self{artifact,mode:ViewMode::Source,superseded:None,
+        let diff=artifact.diff.as_ref().and_then(|d|d.as_ref().ok());
+        let diff_count=diff.map_or(0,|d|d.rows.len());let split_count=diff.map_or(0,|d|d.split.len());
+        Self{artifact,page,mode:if page==ArtifactPage::Diff{ViewMode::Diff}else{ViewMode::Source},superseded:None,
             source_list:gpui::ListState::new(source_count,gpui::ListAlignment::Top,px(140.)),
-            diff_list:gpui::ListState::new(diff_count,gpui::ListAlignment::Top,px(140.))}
+            diff_list:gpui::ListState::new(diff_count,gpui::ListAlignment::Top,px(140.)),
+            split_list:gpui::ListState::new(split_count,gpui::ListAlignment::Top,px(140.))}
     }
     fn tooltip(&self)->String{
         let r=self.artifact.snapshot.receipt();
@@ -129,7 +140,8 @@ pub(super) struct ArtifactDock {
     graph_selected:bool,
     graph_hovered:bool,
     width:Option<f32>,
-    pending:Option<mpsc::Receiver<Result<PreparedArtifact>>>,
+    owner_lease:Option<Weak<litshop_research::ResearchSessionLease>>,
+    pending:Option<mpsc::Receiver<Result<(PreparedArtifact,ArtifactPage)>>>,
     error:Option<&'static str>,
     popout:Option<PopoutBinding>,
 }
@@ -141,28 +153,35 @@ impl ArtifactDock{
         if !self.popout.as_ref().is_some_and(|p|Arc::ptr_eq(&p.token,token)){return false;}
         self.popout=None;self.hovered=None;self.graph_hovered=false;true
     }
-    fn clear(&mut self){self.tabs.clear();self.selected=None;self.hovered=None;self.pending=None;self.error=None;}
+    fn content_current(&self,lease:Option<&Arc<litshop_research::ResearchSessionLease>>)->bool{
+        self.owner_lease.as_ref().zip(lease).is_some_and(|(held,live)|held.ptr_eq(&Arc::downgrade(live))&&live.is_live())
+    }
+    fn clear(&mut self){self.tabs.clear();self.selected=None;self.hovered=None;self.pending=None;self.error=None;self.owner_lease=None;}
     fn close(&mut self,index:usize){
         if index>=self.tabs.len(){return;}
         self.tabs.remove(index);self.hovered=None;
         self.selected=if self.tabs.is_empty(){None}else{Some(match self.selected.unwrap_or(0){s if s>index=>s-1,s=>s.min(self.tabs.len()-1)})};
         if self.tabs.is_empty(){self.pending=None;self.error=None;}
     }
-    fn insert(&mut self,artifact:PreparedArtifact){
+    fn insert(&mut self,artifact:PreparedArtifact,page:ArtifactPage){
+        self.insert_shared(Arc::new(artifact),page);
+    }
+    fn insert_shared(&mut self,artifact:Arc<PreparedArtifact>,page:ArtifactPage){
         let snapshot=&artifact.snapshot;
+        let superseded=self.tabs.iter().find(|tab|tab.artifact.snapshot.receipt()==snapshot.receipt()).and_then(|tab|tab.superseded.clone());
         let existing=self.tabs.iter().position(|tab|{
             let a=tab.artifact.snapshot.receipt();let b=snapshot.receipt();
-            a.project_id==b.project_id&&a.generation==b.generation&&a.path==b.path
+            tab.page==page&&a.project_id==b.project_id&&a.generation==b.generation&&a.path==b.path
         });
         if let Some(i)=existing{
             let tab=&mut self.tabs[i];
             if tab.artifact.snapshot.receipt()!=snapshot.receipt() {
-                *tab=ArtifactTab::new(artifact);
+                *tab=ArtifactTab::new(artifact,page);tab.superseded=superseded;
             }
             self.selected=Some(i);return;
         }
         if self.tabs.len()>=MAX_TABS{self.error=Some(tr("Close a tab first","请先关闭一个标签"));return;}
-        self.tabs.push(ArtifactTab::new(artifact));
+        let mut tab=ArtifactTab::new(artifact,page);tab.superseded=superseded;self.tabs.push(tab);
         self.selected=Some(self.tabs.len()-1);
     }
     fn observe_latest(&mut self,receipts:&[WorkspaceArtifactReceipt])->bool{
@@ -178,7 +197,9 @@ impl ArtifactDock{
         }
         changed
     }
-    fn open(&mut self,lease:Arc<litshop_research::ResearchSessionLease>,receipt:WorkspaceArtifactReceipt){
+    fn open(&mut self,lease:Arc<litshop_research::ResearchSessionLease>,receipt:WorkspaceArtifactReceipt,page:ArtifactPage){
+        if !self.content_current(Some(&lease)){self.clear();}
+        self.owner_lease=Some(Arc::downgrade(&lease));
         self.error=None;
         self.graph_selected=false;
         if self.pending.is_some(){return;}
@@ -188,18 +209,18 @@ impl ArtifactDock{
             let result=lease.read_workspace_artifact(receipt).map(PreparedArtifact::new);
             // Do not release prepared content after revocation, even during
             // the optional preview conversion.
-            let result=result.and_then(|artifact|{anyhow::ensure!(lease.authorized(),"artifact authority changed");Ok(artifact)});
+            let result=result.and_then(|artifact|{anyhow::ensure!(lease.authorized(),"artifact authority changed");Ok((artifact,page))});
             let _=tx.send(result);
         });
     }
-    fn poll(&mut self,live:bool)->bool{
-        if !live{
+    fn poll(&mut self,lease:Option<&Arc<litshop_research::ResearchSessionLease>>)->bool{
+        if !self.content_current(lease){
             let changed=self.dock_width().is_some();self.clear();return changed;
         }
         let Some(rx)=&self.pending else{return false};
         let result=match rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return false,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("artifact worker unavailable"))};
         self.pending=None;
-        match result{Ok(artifact)=>self.insert(artifact),Err(_)=>self.error=Some(tr("Artifact unavailable or changed","文件不可用或已变更"))}
+        match result{Ok((artifact,page))=>self.insert(artifact,page),Err(_)=>self.error=Some(tr("Artifact unavailable or changed","文件不可用或已变更"))}
         true
     }
 }
@@ -236,7 +257,7 @@ impl AgentWindow{
     pub(super) fn poll_artifact_docks(&mut self)->bool{
         let mut changed=false;
         for c in self.conversations.values_mut(){
-            changed|=c.artifacts.poll(c.research_lease.as_ref().is_some_and(|l|l.is_live()));
+            changed|=c.artifacts.poll(c.research_lease.as_ref());
             if !c.artifacts.tabs.is_empty(){
                 let receipts=c.activity.cards.iter().filter_map(receipt_for).collect::<Vec<_>>();
                 changed|=c.artifacts.observe_latest(&receipts);
@@ -248,23 +269,30 @@ impl AgentWindow{
         let receipt=receipt_for(card)?;
         let lease=c.research_lease.as_ref()?.clone();
         if !lease.is_live()||!lease.tool_names().iter().any(|n|n=="read_workspace_file"){return None;}
-        let path=approval_visible(&receipt.path);let id=c.id.clone();let call=card.id.clone();
-        let name=receipt.path.rsplit('/').next().unwrap_or(&receipt.path);
-        Some(div().flex().min_w_0().items_center()
-            .child(div().id((ElementId::from("artifact-link"),SharedString::from(call))).flex().items_center().gap_1().text_sm().text_color(rgb(ds::ACCENT)).cursor_pointer()
-                .hover(|s|s.bg(rgb(0xEAF0F8))).child(ds::icon(FileKind::from_name(name).icon(),ds::ACCENT,14.))
-                .child(div().truncate().child(approval_visible(name)))
-                .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(path.clone()).build(window,cx))
+        let path=approval_visible(&receipt.path);let name=receipt.path.rsplit('/').next().unwrap_or(&receipt.path);
+        let mut row=div().flex().min_w_0().items_center().gap_2();
+        for page in [ArtifactPage::File,ArtifactPage::Diff]{
+            let id=c.id.clone();let call=card.id.clone();let lease=lease.clone();let receipt=receipt.clone();
+            let title=if page==ArtifactPage::File{approval_visible(name)}else{tr("Diff","差异").into()};
+            let icon=if page==ArtifactPage::File{FileKind::from_name(name).icon()}else{"diff"};
+            let tip=if page==ArtifactPage::File{path.clone()}else{tr("Open verified change in the right editor","在右侧编辑器打开已验证差异").into()};
+            row=row.child(div().id((ElementId::from(if page==ArtifactPage::File{"artifact-link"}else{"artifact-diff-link"}),SharedString::from(call)))
+                .flex().items_center().min_w_0().gap_1().text_sm().text_color(rgb(ds::ACCENT)).cursor_pointer()
+                .hover(|s|s.bg(rgb(0xEAF0F8))).child(ds::icon(icon,ds::ACCENT,14.))
+                .child(div().truncate().child(title))
+                .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                 .on_click(cx.listener(move|this,_,_,cx|{
                     if this.active==id{
                         if let Some(c)=this.conversations.get_mut(&id){
                             if c.research_lease.as_ref().is_some_and(|l|Arc::ptr_eq(l,&lease)&&l.is_live()){
-                                c.artifacts.open(lease.clone(),receipt.clone());
+                                c.artifacts.open(lease.clone(),receipt.clone(),page);
                             }
                         }
                     }
                     cx.notify();
-                }))))
+                })));
+        }
+        Some(row)
     }
     fn research_dock_max(&self,viewport:f32)->Option<f32>{
         let side=if self.sidebar_collapsed{0.}else{228.};
@@ -359,9 +387,9 @@ impl AgentWindow{
         });cx.notify();Ok(())
     }
     fn render_dock_body(&self,c:&Conversation,width:f32,floating:bool,cx:&mut Context<Self>)->Div{
-        let artifact_live=c.research_lease.as_ref().is_some_and(|l|l.is_live());
-        let graph_binding=self.research_graph_binding();let graph=graph_binding.is_some();
         let dock=&c.artifacts;
+        let artifact_live=dock.content_current(c.research_lease.as_ref());
+        let graph_binding=self.research_graph_binding();let graph=graph_binding.is_some();
         let view_token=if floating{dock.popout.as_ref().map(|p|p.token.clone())}else{None};
         let graph_active=graph&&(dock.graph_selected||!artifact_live||dock.selected.is_none()&&dock.pending.is_none()&&dock.error.is_none());
         let mut body=div().flex_1().min_w_0().h_full().min_h_0().flex().flex_col().bg(rgb(EDITOR_BG));
@@ -384,20 +412,21 @@ impl AgentWindow{
                 let active=!graph_active&&dock.selected==Some(i);let show_close=active||dock.hovered==Some(i);
                 let snapshot=&tab.artifact.snapshot;let path=tab.tooltip();let id=c.id.clone();let hover_id=id.clone();let close_id=id.clone();
                 let hover_token=view_token.clone();let select_token=view_token.clone();let close_token=view_token.clone();
-                let receipt=snapshot.receipt().receipt_id.clone();let close_receipt=receipt.clone();
+                let receipt=snapshot.receipt().receipt_id.clone();let close_receipt=receipt.clone();let page=tab.page;
+                let hover_receipt=receipt.clone();
                 div().id(("artifact-tab",i)).flex().items_center().h_full().w(px(156.)).flex_shrink_0().px_1().gap_1().bg(rgb(if active{EDITOR_BG}else{TAB_BG}))
                     .border_r_1().border_color(rgb(LINE)).on_hover(cx.listener(move|this,inside:&bool,_,cx|{
-                        if this.dock_view_current(&hover_id,hover_token.as_ref()){if let Some(c)=this.conversations.get_mut(&hover_id){if *inside{c.artifacts.hovered=Some(i);}else if c.artifacts.hovered==Some(i){c.artifacts.hovered=None;}cx.notify();}}
+                        if this.dock_view_current(&hover_id,hover_token.as_ref()){if let Some(c)=this.conversations.get_mut(&hover_id){if c.artifacts.tabs.get(i).is_some_and(|t|t.page==page&&t.artifact.snapshot.receipt().receipt_id==hover_receipt){if *inside{c.artifacts.hovered=Some(i);}else if c.artifacts.hovered==Some(i){c.artifacts.hovered=None;}cx.notify();}}}
                     }))
                     .child(div().id(("artifact-tab-select",i)).flex_1().min_w_0().flex().items_center().gap_1().text_xs().cursor_pointer()
-                        .child(ds::icon(FileKind::from_name(snapshot.file_name()).icon(),ds::ACCENT,13.))
-                        .child(div().flex_1().min_w_0().truncate().child(approval_visible(snapshot.file_name())))
+                        .child(ds::icon(if page==ArtifactPage::Diff{"diff"}else{FileKind::from_name(snapshot.file_name()).icon()},ds::ACCENT,13.))
+                        .child(div().flex_1().min_w_0().truncate().child(if page==ArtifactPage::Diff{format!("{} · {}",tr("Diff","差异"),approval_visible(snapshot.file_name()))}else{approval_visible(snapshot.file_name())}))
                         .children(tab.superseded.as_ref().map(|_|div().text_color(rgb(0xB45309)).child(tr("Old","旧版"))))
                         .children(tab.superseded.is_none().then(||snapshot.change_mark()).flatten().map(|mark|div().text_color(rgb(0x177245)).child(mark)))
                         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(path.clone()).build(window,cx))
-                        .on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&id,select_token.as_ref()){if let Some(c)=this.conversations.get_mut(&id){if c.artifacts.tabs.get(i).is_some_and(|t|t.artifact.snapshot.receipt().receipt_id==receipt){c.artifacts.selected=Some(i);c.artifacts.graph_selected=false;}}cx.notify();}})))
+                        .on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&id,select_token.as_ref()){if let Some(c)=this.conversations.get_mut(&id){if c.artifacts.tabs.get(i).is_some_and(|t|t.page==page&&t.artifact.snapshot.receipt().receipt_id==receipt){c.artifacts.selected=Some(i);c.artifacts.graph_selected=false;}}cx.notify();}})))
                     .child(div().w(px(24.)).children(show_close.then(||mini(("artifact-tab-close",i),"close",tr("Close tab","关闭标签"),false)
-                        .on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&close_id,close_token.as_ref()){if let Some(c)=this.conversations.get_mut(&close_id){if c.artifacts.tabs.get(i).is_some_and(|t|t.artifact.snapshot.receipt().receipt_id==close_receipt){c.artifacts.close(i);}}cx.notify();}})))))
+                        .on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&close_id,close_token.as_ref()){if let Some(c)=this.conversations.get_mut(&close_id){if c.artifacts.tabs.get(i).is_some_and(|t|t.page==page&&t.artifact.snapshot.receipt().receipt_id==close_receipt){c.artifacts.close(i);}}cx.notify();}})))))
             })));
         if !floating&&(graph||artifact_live&&!dock.tabs.is_empty()){
             let popout_id=c.id.clone();
@@ -408,12 +437,39 @@ impl AgentWindow{
             body=body.child(strip).children(self.render_research_graph_body(cx));
         }else if let Some(i)=dock.selected.filter(|i|artifact_live&&*i<dock.tabs.len()){
             let tab=&dock.tabs[i];let mode=tab.mode;
-            for (view,icon,label,available) in [(ViewMode::Source,"code-file",tr("Source","源码"),true),(ViewMode::Preview,"region",tr("Preview","预览"),tab.artifact.preview.is_some()||tab.artifact.html.is_some()||tab.artifact.blocker.is_some_and(|b|b!=PreviewBlocker::UnsupportedType)),(ViewMode::Diff,"diff",tr("Diff","差异"),tab.artifact.snapshot.previous_bytes().is_some())]{
-                if !available{continue;}
-                let id=c.id.clone();let mode_token=view_token.clone();let receipt=tab.artifact.snapshot.receipt().receipt_id.clone();
-                strip=strip.child(mini(("artifact-mode",view as usize),icon,label,mode==view).on_click(cx.listener(move|this,_,_,cx|{
-                    if this.dock_view_current(&id,mode_token.as_ref()){if let Some(c)=this.conversations.get_mut(&id){if let Some(tab)=c.artifacts.tabs.get_mut(i).filter(|tab|tab.artifact.snapshot.receipt().receipt_id==receipt){tab.mode=view;cx.notify();}}}
+            let page=tab.page;
+            if page==ArtifactPage::File{
+                for (view,icon,label,available) in [(ViewMode::Source,"code-file",tr("Source","源码"),true),(ViewMode::Preview,"region",tr("Preview","预览"),tab.artifact.preview.is_some()||tab.artifact.html.is_some()||tab.artifact.blocker.is_some_and(|b|b!=PreviewBlocker::UnsupportedType))]{
+                    if !available{continue;}
+                    let id=c.id.clone();let mode_token=view_token.clone();let receipt=tab.artifact.snapshot.receipt().receipt_id.clone();
+                    strip=strip.child(mini(("artifact-mode",view as usize),icon,label,mode==view).on_click(cx.listener(move|this,_,_,cx|{
+                        if this.dock_view_current(&id,mode_token.as_ref()){if let Some(c)=this.conversations.get_mut(&id){
+                            if c.artifacts.content_current(c.research_lease.as_ref()){if let Some(tab)=c.artifacts.tabs.get_mut(i).filter(|tab|tab.page==page&&tab.artifact.snapshot.receipt().receipt_id==receipt){tab.mode=view;cx.notify();}}
+                        }}
+                    })));
+                }
+                let id=c.id.clone();let token=view_token.clone();let receipt=tab.artifact.snapshot.receipt().receipt_id.clone();
+                strip=strip.child(mini("artifact-open-diff","diff",tr("Open Diff tab","打开差异标签"),false).on_click(cx.listener(move|this,_,_,cx|{
+                    if this.dock_view_current(&id,token.as_ref()){if let Some(c)=this.conversations.get_mut(&id){
+                        if c.artifacts.content_current(c.research_lease.as_ref()){
+                            if let Some(artifact)=c.artifacts.tabs.get(i).filter(|tab|tab.page==ArtifactPage::File&&tab.artifact.snapshot.receipt().receipt_id==receipt).map(|tab|tab.artifact.clone()){
+                                c.artifacts.graph_selected=false;c.artifacts.insert_shared(artifact,ArtifactPage::Diff);cx.notify();
+                            }
+                        }
+                    }}
                 })));
+            }else{
+                for (view,label) in [(ViewMode::Diff,tr("Unified","统一")),(ViewMode::Split,tr("Split","并排"))]{
+                    if !tab.artifact.diff.as_ref().is_some_and(|v|v.is_ok()){continue;}
+                    let id=c.id.clone();let mode_token=view_token.clone();let receipt=tab.artifact.snapshot.receipt().receipt_id.clone();
+                    strip=strip.child(div().id(("artifact-mode",view as usize)).h_full().flex_shrink_0().px_2().flex().items_center().text_xs()
+                        .bg(rgb(if mode==view{EDITOR_BG}else{TAB_BG})).cursor_pointer().hover(|d|d.bg(rgb(0xE2E6EA))).child(label)
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            if this.dock_view_current(&id,mode_token.as_ref()){if let Some(c)=this.conversations.get_mut(&id){
+                                if c.artifacts.content_current(c.research_lease.as_ref()){if let Some(tab)=c.artifacts.tabs.get_mut(i).filter(|tab|tab.page==page&&tab.artifact.snapshot.receipt().receipt_id==receipt){tab.mode=view;cx.notify();}}
+                            }}
+                        })));
+                }
             }
             body=body.child(strip);
             let r=tab.artifact.snapshot.receipt();
@@ -436,7 +492,7 @@ impl AgentWindow{
                         }));
                     }
                 }
-                ViewMode::Diff=>{
+                ViewMode::Diff|ViewMode::Split=>{
                     match tab.artifact.diff.as_ref(){
                         Some(Ok(diff))=>{
                             let view=diff.clone();let hex=view.mode==artifact_diff::Mode::Hex;let label=if hex{tr("Blocks","分块")}else{tr("Lines","行数")};
@@ -446,18 +502,40 @@ impl AgentWindow{
                             let row_width=artifact_row_width(width);
                             content=content.overflow_hidden().gap_1()
                                 .child(div().h(px(22.)).flex_shrink_0().flex().items_center().gap_1().text_xs().text_color(rgb(ds::MUTED))
-                                    .child(div().w(px(34.)).child(if hex{tr("Old","旧址")}else{tr("Old","旧行")}))
-                                    .child(div().w(px(34.)).child(if hex{tr("New","新址")}else{tr("New","新行")}))
                                     .child(div().id("artifact-diff-counts").flex_1().child(counts).tooltip(move|window,cx|{
                                         gpui_component::tooltip::Tooltip::new(if hex{tr("Exact 16-byte blocks; hexadecimal offsets","精确16字节块；十六进制偏移")}else{tr("Exact line insertions/removals; LF/CRLF/EOF distinguish line endings","精确增删行；LF、CRLF、EOF 区分行尾")}).build(window,cx)
-                                    })))
-                                .child(gpui::list(tab.diff_list.clone(),move|index,_,_|{
-                                    view.rows.get(index).map(|row|diff_line(row,view.mode,row_width)).unwrap_or_else(div).into_any_element()
-                                }).flex_1().min_h_0().w_full());
+                                    })));
+                            if mode==ViewMode::Split{
+                                let half=split_cell_width(row_width);
+                                content=content.child(div().w(px(row_width)).h(px(22.)).flex_shrink_0().flex().items_center().gap(px(SPLIT_GAP)).text_xs().text_color(rgb(ds::MUTED))
+                                    .child(div().w(px(half)).child(tr("Before","修改前")))
+                                    .child(div().w(px(half)).child(tr("After","修改后"))))
+                                    .child(gpui::list(tab.split_list.clone(),move|index,_,_|{
+                                        view.split.get(index).map(|pair|split_line(pair,&view,row_width)).unwrap_or_else(div).into_any_element()
+                                    }).flex_1().min_h_0().w_full());
+                            }else{
+                                content=content.child(div().h(px(22.)).flex_shrink_0().flex().items_center().gap_1().text_xs().text_color(rgb(ds::MUTED))
+                                    .child(div().w(px(DIFF_NUMBER_WIDTH)).child(if hex{tr("Old","旧址")}else{tr("Old","旧行")}))
+                                    .child(div().w(px(DIFF_NUMBER_WIDTH)).child(if hex{tr("New","新址")}else{tr("New","新行")})))
+                                    .child(gpui::list(tab.diff_list.clone(),move|index,_,_|{
+                                        view.rows.get(index).map(|row|diff_line(row,view.mode,row_width)).unwrap_or_else(div).into_any_element()
+                                    }).flex_1().min_h_0().w_full());
+                            }
                         }
-                        Some(Err(artifact_diff::Unavailable::Rows))=>{content=content.child(muted(tr("Diff exceeds line/block budget.","差异超出行数或分块上限。")));}
-                        Some(Err(artifact_diff::Unavailable::Cost))=>{content=content.child(muted(tr("Exact diff exceeds comparison budget.","精确差异超出比较预算。")));}
-                        None=>{}
+                        unavailable=>{
+                            let message=match unavailable{
+                                Some(Err(artifact_diff::Unavailable::Rows))=>tr("Diff exceeds line/block budget.","差异超出行数或分块上限。"),
+                                Some(Err(artifact_diff::Unavailable::Cost))=>tr("Exact diff exceeds comparison budget.","精确差异超出比较预算。"),
+                                _=>tr("Verified prior bytes unavailable; no before/after comparison.","无法取得已验证的修改前内容，不能进行前后比较。"),
+                            };
+                            content=content.child(muted(message)).child(muted(tr("Verified current snapshot only","仅显示已验证的当前快照")));
+                            if let Some(lines)=tab.artifact.source.as_ref(){
+                                let lines=lines.clone();let row_width=artifact_row_width(width);
+                                content=content.overflow_hidden().child(gpui::list(tab.source_list.clone(),move|index,_,_|{
+                                    lines.get(index).map(|s|code_line(&(index+1).to_string(),s,EDITOR_BG,row_width)).unwrap_or_else(div).into_any_element()
+                                }).flex_1().min_h_0().w_full());
+                            }else{content=content.child(muted(tr("Source exceeds line budget.","源码超出行数上限。")));}
+                        }
                     }
                 }
                 ViewMode::Source=>{
@@ -561,6 +639,29 @@ fn diff_line(row:&artifact_diff::Row,mode:artifact_diff::Mode,row_width:f32)->Di
         // Reserve the same fixed gutter on every row, even without a badge.
         .child(div().w(px(DIFF_END_WIDTH)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(ending))
 }
+const SPLIT_GAP:f32=8.;
+fn split_cell_width(row_width:f32)->f32{((row_width-SPLIT_GAP)/2.).max(0.)}
+fn split_line(pair:&artifact_diff::SplitRow,view:&artifact_diff::View,row_width:f32)->Div{
+    let width=split_cell_width(row_width);
+    div().w(px(row_width)).flex().items_start().gap(px(SPLIT_GAP))
+        .child(split_cell(pair.old.and_then(|i|view.rows.get(i)),true,view.mode,width))
+        .child(split_cell(pair.new.and_then(|i|view.rows.get(i)),false,view.mode,width))
+}
+fn split_cell(row:Option<&artifact_diff::Row>,old:bool,mode:artifact_diff::Mode,width:f32)->Div{
+    use artifact_diff::{Ending,Kind,Mode};
+    let cell=div().w(px(width)).min_h(px(18.)).flex_shrink_0().flex().items_start().gap(px(DIFF_GAP)).font_family("monospace").text_xs().line_height(px(18.));
+    let Some(row)=row else{return cell.bg(rgb(TAB_BG))};
+    let index=if old{row.old}else{row.new};
+    let number=index.map(|n|if mode==Mode::Hex{format!("{:04x}",n*16)}else{(n+1).to_string()}).unwrap_or_default();
+    let(mark,bg,color)=match row.kind{Kind::Equal=>(" ",EDITOR_BG,ds::MUTED),Kind::Remove=>("-",0xFDECEC,0xB42318),Kind::Add=>("+",0xE9F6ED,0x177245)};
+    let ending=row.ending.and_then(|e|match e{Ending::Lf if row.kind==Kind::Equal=>None,Ending::Lf=>Some("LF"),Ending::Crlf=>Some("CRLF"),Ending::None=>Some("EOF")}).unwrap_or_default();
+    let body_width=(width-DIFF_NUMBER_WIDTH-DIFF_MARK_WIDTH-DIFF_END_WIDTH-3.*DIFF_GAP).max(0.);
+    cell.bg(rgb(bg))
+        .child(div().w(px(DIFF_NUMBER_WIDTH)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(number))
+        .child(div().w(px(DIFF_MARK_WIDTH)).flex_shrink_0().text_color(rgb(color)).child(mark))
+        .child(div().w(px(body_width)).min_w_0().flex_shrink_0().flex().flex_col().whitespace_normal().child(row.text.clone()))
+        .child(div().w(px(DIFF_END_WIDTH)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(ending))
+}
 fn code_line(prefix:&str,text:&str,bg:u32,row_width:f32)->Div{
     div().w(px(row_width)).flex().items_start().min_w_0().bg(rgb(bg)).gap(px(SOURCE_GAP)).font_family("monospace").text_xs().line_height(px(18.))
         .child(div().w(px(SOURCE_NUMBER_WIDTH)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(prefix.to_owned()))
@@ -577,6 +678,7 @@ mod tests{
             assert!(body>0.);
             assert_eq!(body+2.*DIFF_NUMBER_WIDTH+DIFF_MARK_WIDTH+DIFF_END_WIDTH+4.*DIFF_GAP,row);
             assert_eq!(source_body_width(row)+SOURCE_NUMBER_WIDTH+SOURCE_GAP,row);
+            let split=split_cell_width(row);assert_eq!(2.*split+SPLIT_GAP,row);assert!(split-DIFF_NUMBER_WIDTH-DIFF_MARK_WIDTH-DIFF_END_WIDTH-3.*DIFF_GAP>0.);
             assert!(row<=dock-20.);
         }
     }
@@ -620,6 +722,12 @@ mod tests{
         let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
         let library=temp.path().join("library");std::fs::create_dir(&library)?;
         let project=StudyProject::create(&temp.path().join("projects"),&library,"Owned artifacts","")?;
+        // Real prior bytes just over the view cap, written only to the
+        // disposable fixture before its workspace review.
+        let large_prior="x".repeat(litshop_research::workspace_artifact::MAX_ARTIFACT_BYTES+1);
+        std::fs::write(project.workspace().join("large-before.py"),&large_prior)?;
+        use sha2::{Digest,Sha256};
+        let large_sha=format!("{:x}",Sha256::digest(large_prior.as_bytes()));
         let names=["read_workspace_file","write_workspace_file"].into_iter().map(str::to_owned).collect();
         let workspace=StudyWorkspaceToolReview::prepare(&project,"owned artifact fixture",&names)?.approve(true,|_|Ok(true))?;
         let project_scope=StudyToolReview::prepare_scope_only(&project,"owned artifact fixture")?.approve(true)?;
@@ -632,7 +740,7 @@ mod tests{
         let mut dock=ArtifactDock::default();
         let svg=prepare("graph.svg","missing",r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#)?;
         assert!(svg.preview.is_some());let old=svg.snapshot.receipt().sha256.clone();
-        dock.insert(svg);assert_eq!(dock.selected,Some(0));assert_eq!(dock.dock_width(),Some(DEFAULT_WIDTH));
+        dock.insert(svg,ArtifactPage::File);assert_eq!(dock.selected,Some(0));assert_eq!(dock.dock_width(),Some(DEFAULT_WIDTH));
         let next=prepare("graph.svg",&old,r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="blue"/></svg>"#)?;
         assert!(next.snapshot.previous_bytes().is_some());
         let latest=next.snapshot.receipt().clone();
@@ -640,10 +748,14 @@ mod tests{
         assert_eq!(dock.tabs[0].superseded.as_ref(),Some(&latest));
         assert_eq!(dock.tabs[0].artifact.snapshot.receipt().sha256,old);
         assert!(!dock.observe_latest(&[latest.clone()]));
-        dock.insert(next);assert_eq!(dock.tabs.len(),1);
+        dock.insert(next,ArtifactPage::File);assert_eq!(dock.tabs.len(),1);
         assert!(!dock.observe_latest(&[latest]));assert!(dock.tabs[0].superseded.is_none());
         let code=prepare("verify.py","missing","import math\na = 1\nkeep = math.pi\nb = 2\nprint(keep)\n")?;
+        let creation=code.diff.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!((creation.additions,creation.removals),(5,0));
+        assert!(creation.split.iter().all(|pair|pair.old.is_none()&&pair.new.is_some()));
         let code_sha=code.snapshot.receipt().sha256.clone();
+        let created_receipt=code.snapshot.receipt().clone();
         let changed=prepare("verify.py",&code_sha,"import math\na = 3\nkeep = math.pi\nb = 4\nprint(keep)\n")?;
         let diff=changed.diff.as_ref().unwrap().as_ref().unwrap();
         assert_eq!((diff.additions,diff.removals),(2,2));
@@ -656,7 +768,7 @@ mod tests{
         assert!(!format!("{doc:?}").contains("not executed"),"script text must not execute or appear in static projection");
         let js=prepare("demo.js","missing","throw Error('not executed')")?;
         assert_eq!(js.blocker,Some(PreviewBlocker::InteractiveDriverUnavailable));assert!(js.html.is_none());
-        dock.graph_selected=true;dock.insert(html);assert_eq!(dock.tabs.len(),2);assert!(dock.graph_selected);
+        dock.graph_selected=true;dock.insert(html,ArtifactPage::File);assert_eq!(dock.tabs.len(),2);assert!(dock.graph_selected);
         dock.tabs[1].mode=ViewMode::Preview;
         let prior=Arc::downgrade(&lease);
         assert!(same_popout_lease(Some(&prior),Some(&lease)));
@@ -668,13 +780,39 @@ mod tests{
         assert_eq!(dock.selected,Some(1));
         assert_eq!(dock.tabs[1].mode,ViewMode::Preview);
         dock.close(1);assert_eq!(dock.selected,Some(0));dock.close(0);assert!(dock.dock_width().is_none());
+        assert!(lease.read_workspace_artifact(created_receipt).is_err(),"old receipt must not select the new revision");
+        let exact=changed.snapshot.receipt().clone();
+        // Use the very same background open/poll entry as the real card.
+        dock.open(lease.clone(),exact.clone(),ArtifactPage::Diff);
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        while dock.pending.is_some(){
+            dock.poll(Some(&lease));anyhow::ensure!(std::time::Instant::now()<deadline,"diff receipt worker timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(dock.content_current(Some(&lease)));assert_eq!(dock.tabs.len(),1);
+        assert_eq!((dock.tabs[0].page,dock.tabs[0].mode),(ArtifactPage::Diff,ViewMode::Diff));
+        assert_eq!(dock.tabs[0].artifact.snapshot.receipt(),&exact);
+        assert_eq!(dock.tabs[0].artifact.snapshot.text(),changed.snapshot.text());
+        let shared=dock.tabs[0].artifact.clone();dock.tabs[0].mode=ViewMode::Split;
+        dock.insert_shared(shared.clone(),ArtifactPage::File);assert_eq!(dock.tabs.len(),2);
+        assert_eq!(dock.tabs[0].mode,ViewMode::Split);assert_eq!(dock.tabs[1].mode,ViewMode::Source);
+        assert!(Arc::ptr_eq(&dock.tabs[0].artifact,&dock.tabs[1].artifact));
+        // A real replacement whose before bytes exceed the bounded view
+        // must retain current source, but never invent additions/deletions.
+        let unavailable=prepare("large-before.py",&large_sha,"new\n")?;
+        assert!(unavailable.snapshot.previous_bytes().is_none());
+        assert!(unavailable.diff.is_none());
+        assert_eq!(unavailable.snapshot.text(),Some("new\n"));
+        dock.insert(unavailable,ArtifactPage::Diff);
+        assert_eq!(dock.tabs.last().unwrap().page,ArtifactPage::Diff);
         lease.revoke()?;
+        assert!(dock.poll(Some(&lease)));assert!(dock.tabs.is_empty());assert!(dock.owner_lease.is_none());
         assert!(!same_popout_lease(Some(&prior),Some(&lease)));
         Ok(())
     }
     #[test]fn artifact_dock_empty_state_and_file_kind(){
         assert_eq!(FileKind::from_name("a.SVG"),FileKind::Svg);
         let mut dock=ArtifactDock::default();assert!(dock.dock_width().is_none());
-        dock.error=Some("error");assert_eq!(dock.dock_width(),Some(DEFAULT_WIDTH));assert!(dock.poll(false));assert!(dock.dock_width().is_none());
+        dock.error=Some("error");assert_eq!(dock.dock_width(),Some(DEFAULT_WIDTH));assert!(dock.poll(None));assert!(dock.dock_width().is_none());
     }
 }

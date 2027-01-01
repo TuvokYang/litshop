@@ -15,13 +15,47 @@ verified snapshot, not a live editor or filesystem handle. No direct edits are
 authorized; normal workspace writes still require their exact separate owner
 review, revision and retained-history checks.
 
-A replacement may expose a bounded contiguous line diff of the complete prior
-and current verified content. Unavailable historical bytes disable the diff.
-The M/U labels refer to the committed workspace replacement/creation receipt,
-not inferred Git status. They are shown only when the durable record matches
-the current digest; restore has no M/U claim. Each artifact tab uses its real
-relative filename, type and verified revision. The graph is a virtual tab in the
-same optional dock. Closing the final file and graph tab hides the dock.
+## Dedicated source change page
+
+A committed artifact link now offers an explicit Diff entry, opening a
+separate right-editor tab (`Diff · filename`) alongside its normal Source /
+Preview tab and graph. A Source tab can open its Diff sibling without a
+second read: both share the exact immutable verified snapshot. The editor
+has separate Unified / Split display modes, virtual rows, original line
+numbers (or exact hexadecimal block offsets), red removals / green additions,
+and LF / CRLF / EOF indicators. Split alignment is only a presentation of
+the same bounded insertion/deletion script: a missing cell is not a made-up
+line or a claim of semantic correspondence. Neither mode changes bytes.
+
+A durable Create receipt with an absent before digest establishes an empty
+baseline. Replace compares only the complete digest-verified retained
+previous bytes, never Agent prose or a guessed Git revision. Restore does
+not establish a prior baseline for this display. If old bytes are absent,
+too large, or comparison is outside the exact line/block or cost budget,
+show the explicit unavailable reason and the verified current source only;
+do not display it as all-added or invent a before revision. Large/current
+unavailable source is refused. The existing per-side 64 KiB,
+4096-line/block and bounded edit-script cost limits remain.
+
+The M/U labels refer to the committed workspace replacement/creation
+receipt, not inferred Git status. An opened superseded tab remains a
+labeled immutable older snapshot, never a read of current bytes under an
+old receipt. Both normal and Diff tabs remain bound to the same exact live
+reviewed lease (including asynchronous reply and render); a revoked or
+replaced lease clears them. The graph stays a separate virtual tab in
+the same optional dock. Closing the final file and graph tab hides the dock.
+This is native GPUI owner-local review of recorded workspace mutations, not
+an editor write path, arbitrary exec filesystem tracking, or WebView parity.
+
+Source acceptance: `artifact_diff::tests::` checks exact old/new sequence
+reconstruction, disjoint edit alignment, empty cells, creation, BOM,
+CRLF/EOF, binary and budgets. Existing
+`artifact_dock_tabs_actual_workspace_receipts` uses only a synthetic
+reviewed workspace and real committed create/replace receipts, exercises
+background open/poll and sibling tabs, stale receipt denial, an actual
+>64 KiB prior unavailable fallback, and lease revocation. A separate
+native GUI/typecheck run is required; this source checkpoint does not
+claim a physical platform UI acceptance.
 
 ## Renderer
 
