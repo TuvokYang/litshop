@@ -3,7 +3,7 @@ use crate::design_system as ds;
 use gpui::{AnyElement, ClipboardItem, img};
 use litshop_pdf::publication::{
     EpubLinkTarget, EpubNavigation, EpubReader, LayoutBlock, LayoutKind, read_html_image, parse_markdown_layout,
-    HtmlReaderLayout,VerifiedHtmlPages,
+    HtmlReaderLayout,VerifiedHtmlPages,SourceEncoding,SourceLineEnding,SourceTextStatus,SOURCE_TEXT_RANGE_BYTES,
 };
 use std::collections::BTreeMap;
 use sha2::{Digest,Sha256};
@@ -21,6 +21,7 @@ pub struct Publication {
     pub version: u64,
     pub sha256: String,
     bytes:u64,
+    text_status:Option<SourceTextStatus>,
     html_pages:Option<Arc<VerifiedHtmlPages>>,
     pub markdown: bool,
     markdown_ranges: Arc<Vec<(usize,usize)>>,
@@ -124,7 +125,7 @@ enum ComparisonPublicationChange{Page(Publication),Image(String,reader::PageImag
 pub(super) struct ComparisonPublicationUpdate{target:PublicationTarget,change:ComparisonPublicationChange}
 
 const BLOCK_PAGE: usize = 48;
-const SOURCE_VIEW_BYTES:u64=32*1024;
+const SOURCE_VIEW_BYTES:u64=SOURCE_TEXT_RANGE_BYTES;
 #[derive(Clone)]
 struct SourceViewPage{offset:u64,length:u64,display:String,escaped:bool}
 #[derive(Clone)]
@@ -297,7 +298,7 @@ impl Publication {
     fn fresh(path:PathBuf,name:String,epub:bool,unit_id:String,attachment_id:String,version:u64,sha256:String,bytes:u64,markdown:bool)->Self{
         Self{path,name,page:1,count:1,epub,unit_id,attachment_id,version,sha256,bytes,html_pages:None,markdown,
             markdown_ranges:Arc::new(vec![]),markdown_raw:Arc::new(String::new()),assistant_selection:None,
-            source_view:PublicationSourceView::default(),view_id:Uuid::new_v4(),render_scroll_epoch:0,offset:0,blocks:Arc::new(vec![]),
+            text_status:None,source_view:PublicationSourceView::default(),view_id:Uuid::new_v4(),render_scroll_epoch:0,offset:0,blocks:Arc::new(vec![]),
             fragments:Arc::new(BTreeMap::new()),navigation:None,navigation_issue:None,navigation_visible:false,anchor_hint:None,search_excerpt:None,images:BTreeMap::new()}
     }
     /// Verified independent comparison loader; never installs into the
@@ -311,10 +312,10 @@ impl Publication {
         let markdown=!*epub&&is_markdown(&a.media_type,&a.file_name);
         let html=!*epub&&!markdown&&crate::html_attachment::is_html(&a.media_type,&a.file_name);
         anyhow::ensure!(*epub||markdown||html,"Unsupported comparison publication source");
-        let (path,layout)=if html{let (path,layout)=lib.read_html_publication(&location.unit,&location.attachment,a.version,&a.sha256,a.size,current)?;(path,Some(layout))}
+        let (path,layout)=if html{let (path,layout,status)=lib.read_html_publication_with_text_status(&location.unit,&location.attachment,a.version,&a.sha256,a.size,current)?;(path,Some((layout,status)))}
             else{(lib.verified_attachment_path(&location.unit,&location.attachment)?,None)};
         let p=Self::fresh(path,a.file_name.clone(),*epub,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,markdown);
-        let mut p=if let Some(layout)=layout{p.install_html(layout,*chapter,current)?}else{p.load(*chapter)?};
+        let mut p=if let Some((layout,status))=layout{p.install_html(layout,status,*chapter,current)?}else{p.load(*chapter)?};
         anyhow::ensure!(current()&&(!*streamed||p.is_streamed()),"Comparison viewport changed or cancelled");
         if p.is_streamed(){anyhow::ensure!(fragment.is_none(),"Streamed document has no native fragment coordinate");}
         p.offset=if let Some(fragment)=fragment.as_ref(){p.fragments.get(fragment.strip_prefix('#').unwrap_or(fragment)).copied().filter(|i|*i<p.blocks.len()).context("Comparison fragment unavailable")?}
@@ -394,7 +395,8 @@ impl Publication {
         self.assistant_selection=Some(BlockSelection{block:index,start:range.start,end:range.end,dragging:false});
         self.offset=index;self.render_scroll_epoch=self.render_scroll_epoch.wrapping_add(1);self.anchor_hint=None;self.search_excerpt=None;Ok(())
     }
-    fn install_html(mut self,layout:HtmlReaderLayout,page:u32,current:&dyn Fn()->bool)->Result<Self>{
+    fn install_html(mut self,layout:HtmlReaderLayout,status:SourceTextStatus,page:u32,current:&dyn Fn()->bool)->Result<Self>{
+        anyhow::ensure!(status.bytes()==self.bytes,"HTML text status source mismatch");self.text_status=Some(status);
         match layout{
             HtmlReaderLayout::Native(layout)=>{
                 anyhow::ensure!(page==1,"HTML native layout has one document section");
@@ -424,7 +426,8 @@ impl Publication {
             anyhow::ensure!(raw.len() as u64<=cap,"Markdown exceeds native reader limit");
             let base=self.path.file_name().and_then(|s|s.to_str()).unwrap_or("document.md");
             let parsed=parse_markdown_layout(raw.as_bytes(),base)?;
-            anyhow::ensure!(parsed.source_sha256==self.sha256&&parsed.source_bytes==raw.len(),"Markdown selection source changed");
+            anyhow::ensure!(parsed.source_sha256==self.sha256&&parsed.source_bytes==raw.len()&&raw.len() as u64==self.bytes,"Markdown selection source changed");
+            self.text_status=Some(SourceTextStatus::from_bytes(raw.as_bytes()));
             anyhow::ensure!(parsed.layout.blocks.len()==parsed.locations.len(),"Markdown source map unavailable");
             self.blocks=Arc::new(parsed.layout.blocks);
             self.markdown_ranges=Arc::new(parsed.locations.iter().map(|l|(l.byte_start,l.byte_end)).collect());
@@ -505,7 +508,65 @@ fn publication_toolbar_icon(id:impl Into<ElementId>,icon:&'static str,label:i18n
         .child(ds::icon(icon,if current{ds::INK}else{ds::MUTED},17.));
     if enabled{row.tab_index(0).cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER)))}else{row}
 }
+fn text_status_encoding(encoding:SourceEncoding)->&'static str{
+    match encoding{
+        SourceEncoding::Utf8=>"UTF-8",SourceEncoding::Utf8Bom=>"UTF-8 BOM",
+        SourceEncoding::Utf16LeBom=>"UTF-16 LE BOM",SourceEncoding::Utf16BeBom=>"UTF-16 BE BOM",
+        SourceEncoding::Utf32LeBom=>"UTF-32 LE BOM",SourceEncoding::Utf32BeBom=>"UTF-32 BE BOM",
+        SourceEncoding::InvalidUtf8=>i18n::compact("reader.text-status.invalid-utf8"),
+        SourceEncoding::InvalidUtf8Bom=>i18n::compact("reader.text-status.invalid-utf8-bom"),
+        SourceEncoding::Unknown=>"—",
+    }
+}
+fn text_status_line_ending(ending:Option<SourceLineEnding>)->&'static str{
+    match ending{
+        Some(SourceLineEnding::Lf)=>"LF",Some(SourceLineEnding::Crlf)=>"CRLF",Some(SourceLineEnding::Cr)=>"CR",
+        Some(SourceLineEnding::Mixed)=>i18n::compact("reader.text-status.mixed-endings"),
+        Some(SourceLineEnding::None)=>i18n::compact("reader.text-status.no-endings"),None=>"—",
+    }
+}
+fn text_status_size(bytes:u64)->String{
+    let mut value=bytes as f64;let mut unit=0;
+    let units=["B","kB","MB","GB","TB","PB"];
+    while unit+1<units.len()&&(value*100.).round()>=100_000.{value/=1000.;unit+=1;}
+    format!("{value:.2} {}",units[unit])
+}
+impl Publication{
+    fn source_cursor_position(&self)->Option<(u64,u64)>{
+        if !self.source_mode()||self.source_view.pending.is_some()||self.source_view.error{return None;}
+        let page=self.source_view.page.as_ref().filter(|page|!page.escaped&&page.offset==self.source_view.offset)?;
+        let selection=self.source_view.selection.as_ref()?;
+        self.text_status.as_ref()?.cursor(page.offset,&page.display,selection.end)
+    }
+}
 impl Workbench {
+    /// Native, read-only projection of the *actual focused* publication.
+    /// No document-body or index scan/IO here; reuse the existing exact
+    /// visible-pane check and never map rendered text
+    /// coordinates onto the original source. A clicked source endpoint
+    /// requires a verified literal range and a strict UTF-8 checkpoint.
+    pub(super) fn reader_text_status(&self)->Option<Stateful<Div>>{
+        if self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some(){return None;}
+        let p=if self.comparison_open(){
+            let pane=self.comparison.active();if self.comparison.loading(pane){return None;}
+            let view=self.comparison.view(pane)?;
+            let crate::reader_comparison::Document::Publication{publication,..}=view.document()else{return None};
+            publication
+        }else{self.publication.as_ref()?};
+        if p.epub{return None;}
+        let status=p.text_status.as_ref().filter(|meta|meta.bytes()==p.bytes);
+        let encoding=text_status_encoding(status.map_or(SourceEncoding::Unknown,SourceTextStatus::encoding));
+        let ending=text_status_line_ending(status.and_then(SourceTextStatus::line_ending));
+        let lines=status.and_then(SourceTextStatus::lines).map_or_else(||"—".into(),|n|n.to_string());
+        let cursor=p.source_cursor_position().map_or_else(||"—:—".into(),|(line,column)|format!("{line}:{column}"));
+        let line_label=i18n::format_text("reader.text-status.lines",&[("count",lines.clone())]);
+        let visible=format!("{encoding}  ·  {line_label}  ·  {cursor}  ·  {}",text_status_size(p.bytes));
+        let tip=i18n::format_text("reader.text-status.tooltip",&[("encoding",encoding.into()),("ending",ending.into()),
+            ("lines",lines),("cursor",cursor),("bytes",p.bytes.to_string())]);
+        Some(div().id("reader-text-status").min_w_0().max_w(gpui::relative(0.60)).flex_shrink_0().truncate().text_xs()
+            .text_color(rgb(ds::MUTED)).child(visible)
+            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)))
+    }
     fn publication_owned(&self,owner:PublicationOwner)->Option<&Publication>{
         let p=match owner{
             PublicationOwner::Primary(_)=>self.publication.as_ref()?,
@@ -683,8 +744,8 @@ impl Workbench {
                 let markdown=!epub&&is_markdown(&attachment.media_type,&attachment.file_name);
                 let html=!epub&&!markdown&&crate::html_attachment::is_html(&attachment.media_type,&attachment.file_name);
                 let (path,html_layout)=if html{
-                    let result=lib.read_html_publication(&unit_id,&id,version,&attachment.sha256,attachment.size,&||!control.cancelled());
-                    control.check()?;let (path,layout)=result?;(path,Some(layout))
+                    let result=lib.read_html_publication_with_text_status(&unit_id,&id,version,&attachment.sha256,attachment.size,&||!control.cancelled());
+                    control.check()?;let (path,layout,status)=result?;(path,Some((layout,status)))
                 }else{(lib.verified_attachment_path(&unit_id,&id)?,None)};
                 match expected.as_ref() {
                     Some(SearchLocator::Epub {
@@ -716,7 +777,7 @@ impl Workbench {
                 }
                 let publication=Publication::fresh(path,name,epub,unit_id,id,version,attachment.sha256.clone(),attachment.size,markdown);
                 let mut publication=match html_layout{
-                    Some(layout)=>{let result=publication.install_html(layout,chapter,&||!control.cancelled());control.check()?;result?},
+                    Some((layout,status))=>{let result=publication.install_html(layout,status,chapter,&||!control.cancelled());control.check()?;result?},
                     None=>publication.load(chapter)?,
                 };
                 control.check()?;anyhow::ensure!(!prior_stream||publication.is_streamed(),"HTML streaming reading location no longer available");
@@ -1180,7 +1241,7 @@ impl Workbench {
         // Only exact UTF-8 source bytes. Escaped malformed/split data stays
         // visible literal text, never selected/copied as though it were UTF-8.
         let row=div().w_full().min_w_0().flex_shrink_0().font_family("monospace").text_sm().line_height(px(20.)).whitespace_normal();
-        if !target.owner.comparison()||page.escaped{return row.child(gpui::StyledText::new(page.display.clone()))}
+        if page.escaped{return row.child(gpui::StyledText::new(page.display.clone()))}
         let highlights=p.source_view.selection.as_ref().map(SourceSelection::range).filter(|range|
             !range.is_empty()&&page.display.get(range.clone()).is_some()).map(|range|vec![(range,gpui::HighlightStyle{
                 background_color:Some(rgb(ds::SELECTED).into()),..Default::default()
@@ -1191,6 +1252,7 @@ impl Workbench {
         row.child(div().id(SharedString::from(format!("compare-source-select-{}-{}",target.owner.view(),page.offset))).w_full().min_w_0().whitespace_normal().cursor(gpui::CursorStyle::IBeam)
             .child(styled)
             .on_mouse_down(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
+                if this.publication_at_mut(target).is_none(){return;}
                 this.focus_publication(target.owner,cx);
                 let Some(p)=this.publication_at_mut(target).filter(|p|p.source_view.page.as_ref().is_some_and(|pg|!pg.escaped))else{return};
                 let at=valid_layout_index(&layout,event.position,&text);
@@ -1227,8 +1289,7 @@ impl Workbench {
         let previous_page=p.page.saturating_sub(1);let next_page=p.page.saturating_add(1);
         let streamed=p.is_streamed();
         let copied=if source{
-            p.source_view.page.as_ref().filter(|page|!page.escaped).map(|page|
-                if owner.comparison(){p.source_view.selected_text().unwrap_or(&page.display).to_owned()}else{page.display.clone()})
+            p.source_view.page.as_ref().filter(|page|!page.escaped).map(|page|p.source_view.selected_text().unwrap_or(&page.display).to_owned())
         }else{Some(p.blocks[start..end].iter().map(|block|block.runs.iter().map(|run|run.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n"))};
         let can_copy=copied.is_some();
         let (toggle_icon,toggle_label)=publication_mode_toggle_spec(source);
@@ -1258,10 +1319,10 @@ impl Workbench {
             .child(div().flex_1().min_w_0())
             .children(p.assistant_source().filter(|_|!owner.comparison()).map(|_|publication_toolbar_icon("publication-reader-assistant-history","list",i18n::action("reader.assistant.history"),true,false)
                 .on_click(cx.listener(move|this,_,_,cx|{if this.publication.as_ref().is_some_and(|p|p.view_id==view){this.toggle_reader_assistant_history(cx);}}))))
-            .child(publication_toolbar_icon("copy-pub","copy",i18n::action(if source&&owner.comparison()&&p.source_view.selected_text().is_some(){"reader.compare.copy-selection"}else if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
+            .child(publication_toolbar_icon("copy-pub","copy",i18n::action(if source&&p.source_view.selected_text().is_some(){"reader.compare.copy-selection"}else if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
                 .when(can_copy,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if let Some(p)=this.publication_at(target).filter(|p|!source||p.source_view.page.as_ref().is_some_and(|page|page.offset==offset&&!page.escaped)){
-                        let current=if source&&owner.comparison(){p.source_view.page.as_ref().filter(|page|!page.escaped)
+                        let current=if source{p.source_view.page.as_ref().filter(|page|!page.escaped)
                             .map(|page|p.source_view.selected_text().unwrap_or(&page.display).to_owned())}else{copied.clone()};
                         if let Some(text)=current{cx.write_to_clipboard(ClipboardItem::new_string(text));}
                     }
@@ -1508,6 +1569,12 @@ impl Workbench {
         assert_eq!(viewport.handle(&other).offset(),pos(0.));
         Ok(())
     }
+    #[test]fn reader_text_status_uses_decimal_bytes_two_decimals(){
+        for (bytes,label) in [(0,"0.00 B"),(514,"514.00 B"),(1234,"1.23 kB"),(1_000_000,"1.00 MB"),
+            (1_000_000_000,"1.00 GB"),(1_000_000_000_000,"1.00 TB"),(1_000_000_000_000_000,"1.00 PB")]{
+            assert_eq!(text_status_size(bytes),label);
+        }
+    }
     #[test]fn publication_worker_data_stays_send(){
         fn require_send<T:Send>(){}require_send::<Publication>();
     }
@@ -1522,6 +1589,10 @@ impl Workbench {
         let p=Publication::open_comparison(&lib,&loc,&a.sha256,&||true)?;
         let second=Publication::open_comparison(&lib,&loc,&a.sha256,&||true)?;
         assert_ne!(p.view_id,second.view_id);assert!(!p.source_mode()&&!second.source_mode());
+        let metadata=p.text_status.as_ref().context("Missing verified Markdown text metadata")?;
+        assert_eq!(metadata.encoding(),SourceEncoding::Utf8);assert_eq!(metadata.bytes(),raw.len() as u64);
+        assert_eq!(metadata.lines(),Some(raw.bytes().filter(|b|*b==b'\n').count() as u64+1));
+        assert!(p.source_cursor_position().is_none());
         let (index,rendered)=p.comparison_blocks().iter().enumerate().find_map(|(i,b)|block_text(b).filter(|x|x.contains("重复")).map(|x|(i,x))).unwrap();
         let at=rendered.rfind("重复").unwrap();let selection=key(&p,index,at..at+"重复".len())?;
         let mut p=p;p.assistant_jump(&selection)?;
@@ -1529,7 +1600,12 @@ impl Workbench {
         let (text,escaped,offset,length)=source.source_view_text().unwrap();
         assert_eq!(text,raw);assert!(!escaped);assert_eq!(offset,0);assert_eq!(length,raw.len() as u64);
         assert!(source.assistant_selection(index).is_none());assert!(!second.source_mode()&&second.assistant_selection(index).is_none());
+        assert!(source.source_cursor_position().is_none());
+        let at=raw.find("重复").unwrap();source.source_view.selection=Some(SourceSelection{start:at,end:at,dragging:false});
+        assert_eq!(source.source_cursor_position(),Some((3,11)));
+        assert!(second.source_cursor_position().is_none());
         source.set_rendered();assert_eq!(source.assistant_selection(index).unwrap().anchor,selection.anchor);
+        assert!(source.source_cursor_position().is_none());
         assert!(source.clone().load_source_view(&root,1,&||true).is_err());
         assert!(source.clone().load_source_view(&root,0,&||false).is_err());
         assert!(Publication::open_comparison(&lib,&loc,&"a".repeat(64),&||true).is_err());
@@ -1541,6 +1617,8 @@ impl Workbench {
         let p=Publication::open_comparison(&lib,&loc,&a.sha256,&||true)?;
         let visible=p.comparison_blocks().iter().flat_map(|b|b.runs.iter().map(|r|r.text.as_str())).collect::<String>();
         assert!(visible.contains("Visible paragraph")&&!visible.contains("inert script"));
+        let status=p.text_status.as_ref().context("Missing verified HTML text metadata")?;
+        assert_eq!(status.bytes(),bytes.len() as u64);assert_eq!(status.lines(),Some(1));assert_eq!(status.encoding(),SourceEncoding::Utf8);
         let source=p.load_source_view(&root,0,&||true)?;
         assert_eq!(source.source_view_text().unwrap().0,std::str::from_utf8(bytes)?);
         let escaped=source_view_page(16,vec![0x80,0x00,0x41]);assert!(escaped.escaped);assert_eq!(escaped.display,"\\x80\\x00A");
