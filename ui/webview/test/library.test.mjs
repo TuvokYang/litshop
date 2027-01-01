@@ -72,7 +72,8 @@ test('detail selection retains exact row focus and scroll, never retargets a cha
   replaceChildren(...nodes){if(this.contains(this.ownerDocument.activeElement))this.ownerDocument.activeElement=null;this.nodes=[];this.append(...nodes)}
   setAttribute(){}
   focus(){this.ownerDocument.activeElement=this}
-  querySelectorAll(selector){const matches=n=>selector==='button.lit-row'?n.tag==='button'&&n.className.split(' ').includes('lit-row'):n.className.split(' ').includes(selector.slice(1));const out=[];for(const n of this.nodes){if(matches(n))out.push(n);out.push(...n.querySelectorAll(selector))}return out}
+  setSelectionRange(start,end,direction){this.selectionStart=start;this.selectionEnd=end;this.selectionDirection=direction}
+  querySelectorAll(selector){const matches=n=>selector==='input[type=search]'?n.tag==='input'&&n.type==='search':selector==='form.lib-tools'?n.tag==='form'&&n.className.split(' ').includes('lib-tools'):selector==='button.lit-row'?n.tag==='button'&&n.className.split(' ').includes('lit-row'):n.className.split(' ').includes(selector.slice(1));const out=[];for(const n of this.nodes){if(matches(n))out.push(n);out.push(...n.querySelectorAll(selector))}return out}
   querySelector(selector){return this.querySelectorAll(selector)[0]??null}
  }
  class Button extends Node{}
@@ -92,6 +93,11 @@ test('detail selection retains exact row focus and scroll, never retargets a cha
   const paged={...basic,viewRevision:6,pageListing:true,hasMore:true};
   assert(view.applyHostMessage(wrap(paged)));const next=root.querySelector('.library-more');assert.equal(next.textContent,'Next page');next.onclick();assert.deepEqual(intents.at(-1).command,{kind:'load_more'});
   const issued=intents.length;assert(view.applyHostMessage(wrap({...paged,viewRevision:7,items:[second],hasMore:false})));assert.equal(root.querySelector('.library-more'),null);next.onclick();assert.equal(intents.length,issued);
-  for(const invalid of [{...paged,canSearch:true},{...paged,canReviewMetadata:true},{...paged,resultListing:true},{...paged,pageListing:false}])assert.equal(decodeLibraryHostMessage(wrap(invalid)),undefined);
+  const searching={...paged,viewRevision:8,canSearch:true,query:'Fixture',hasMore:true};
+  assert(view.applyHostMessage(wrap(searching)));const inp=root.querySelector('input[type=search]');assert.equal(inp.value,'Fixture');assert.equal(inp.placeholder,'Search literature metadata');inp.value='Fixture new';inp.focus();inp.setSelectionRange(8,11,'backward');
+  assert(view.applyHostMessage(wrap({...searching,viewRevision:9})));const restored=root.querySelector('input[type=search]');assert.equal(doc.activeElement,restored);assert.equal(restored.value,'Fixture new');assert.deepEqual([restored.selectionStart,restored.selectionEnd,restored.selectionDirection],[8,11,'backward']);
+  root.querySelector('form.lib-tools').onsubmit({preventDefault(){}});assert.deepEqual(intents.at(-1).command,{kind:'search',query:'Fixture new'});
+
+  for(const invalid of [{...paged,query:'test'},{...paged,canReviewMetadata:true},{...paged,resultListing:true},{...paged,pageListing:false}])assert.equal(decodeLibraryHostMessage(wrap(invalid)),undefined);
  }finally{globalThis.document=previousDoc;globalThis.HTMLButtonElement=previousButton}
 });

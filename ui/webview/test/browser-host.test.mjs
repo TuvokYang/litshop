@@ -98,3 +98,17 @@ test('ordinary library uses exact opaque continuation and keeps each page bounde
  await assert.rejects(()=>new BrowserReadHost(async()=>Response.json(first)).library(undefined,token));
  await assert.rejects(()=>host.library(undefined,'untrusted'));
 });
+
+test('ordinary metadata search is explicitly advertised; continuation retains exact query without sending a raw cursor',async()=>{
+ const query='Fixture literature',token='10000000-0000-4000-8000-000000000004';
+ const items=Array.from({length:64},(_,i)=>({...summary,id:'21000000-0000-4000-8000-'+String(i+1).padStart(12,'0')}));
+ const requests=[];
+ const host=new BrowserReadHost(async(url,options)=>{requests.push([url,options.body]);if(url.endsWith('/capabilities'))return Response.json({version:1,readOnly:true,library:true,libraryMetadataSearch:true,researchProgress:false});if(url.endsWith('/search'))return Response.json({items,hasMore:true,nextToken:token,query});return Response.json({items:[],hasMore:false,query})});
+ await assert.rejects(()=>host.library(undefined,undefined,query));
+ assert.equal((await host.capabilities()).libraryMetadataSearch,true);
+ assert.deepEqual(await host.library(undefined,undefined,query),{items,hasMore:true,nextToken:token,query});
+ assert.deepEqual(await host.library(undefined,token,query),{items:[],hasMore:false,query});
+ assert.deepEqual(requests.slice(1),[['/api/preview/library/search',JSON.stringify({query})],['/api/preview/library/page',JSON.stringify({token})]]);
+ await assert.rejects(()=>host.library(undefined,token,'different query'));
+ for(const q of ['','  ',' trimmed ','\0','中'.repeat(1366)])await assert.rejects(()=>host.library(undefined,undefined,q));
+});
