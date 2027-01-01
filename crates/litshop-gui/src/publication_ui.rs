@@ -47,19 +47,55 @@ pub(super) struct PublicationViewport{state:std::cell::RefCell<Option<Publicatio
 struct PublicationScrollState{
     view:Uuid,render_key:(u32,usize,u64),source_offset:u64,
     render:gpui::ScrollHandle,source:gpui::ScrollHandle,
+    source_ready_epoch:Option<u64>,
+    saved_source:Option<(u64,gpui::Point<gpui::Pixels>)>,
 }
 impl PublicationViewport{
     pub(super) fn handle(&self,p:&Publication)->gpui::ScrollHandle{
         let render_key=(p.page,p.offset,p.render_scroll_epoch);
         let source_offset=p.source_view.offset;
+        let source_ready=p.source_mode()&&p.source_view.pending.is_none()&&!p.source_view.error
+            &&p.source_view.page.as_ref().is_some_and(|page|page.offset==source_offset
+                &&page.length==p.bytes.saturating_sub(source_offset).min(SOURCE_VIEW_BYTES));
+        let ready_epoch=source_ready.then_some(p.source_view.epoch);
         let mut slot=self.state.borrow_mut();
         if slot.as_ref().is_none_or(|state|state.view!=p.view_id){
-            *slot=Some(PublicationScrollState{view:p.view_id,render_key,source_offset,render:Default::default(),source:Default::default()});
+            *slot=Some(PublicationScrollState{view:p.view_id,render_key,source_offset,render:Default::default(),source:Default::default(),
+                source_ready_epoch:None,saved_source:None});
         }
         let state=slot.as_mut().expect("Publication viewport initialized");
         if state.render_key!=render_key{state.render_key=render_key;state.render=Default::default();}
-        if state.source_offset!=source_offset{state.source_offset=source_offset;state.source=Default::default();}
-        if p.source_mode(){state.source.clone()}else{state.render.clone()}
+        if state.source_offset!=source_offset{
+            // Navigating to another byte range starts a different scroll
+            // position; never apply a retained offset to that range.
+            state.source_offset=source_offset;state.source=Default::default();
+            state.source_ready_epoch=None;state.saved_source=None;
+        }
+        if state.source_ready_epoch!=ready_epoch{
+            if let Some(epoch)=state.source_ready_epoch.take(){
+                // Capture the actual last mounted source position before
+                // leaving this exact view/range/epoch. Detach the old
+                // handle so late prepaint/scroll input cannot change it.
+                state.saved_source=Some((epoch,state.source.offset()));
+                state.source=Default::default();
+            }
+            if let Some(epoch)=ready_epoch{
+                if let Some((old_epoch,position))=state.saved_source.take(){
+                    if old_epoch!=epoch{state.source.set_offset(position);}
+                }
+                state.source_ready_epoch=Some(epoch);
+            }
+        }
+        if source_ready{
+            // GPUI's first prepaint clamps to the actual new content and
+            // container geometry. It receives the remembered position only
+            // on the exact verified *ready* byte range, never a loading row.
+            state.source.clone()
+        }else if p.source_mode(){
+            // Loading/unavailable content is short. Mounting it on the
+            // real source handle would clamp the retained offset to zero.
+            gpui::ScrollHandle::default()
+        }else{state.render.clone()}
     }
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -1411,6 +1447,60 @@ impl Workbench {
         assert_eq!(viewport.handle(p).offset().y,px(-12.));
         views.close(PaneId::Left);
         assert!(views.view_mut(left.token()).is_none()&&views.view_mut(right.token()).is_some());
+        Ok(())
+    }
+    #[test]fn verified_source_scroll_survives_loading_error_and_stale_handle_clamp()->Result<()>{
+        let td=tempfile::tempdir()?;let mut lib=Library::open(td.path().join("library"))?;
+        let unit=lib.create("Scroll fixture")?;let path=td.path().join("fixture.md");
+        let raw=(0..1600).map(|i|format!("Paragraph {i:04}: Exact source scroll fixture.\n\n")).collect::<String>();
+        assert!(raw.len() as u64>SOURCE_VIEW_BYTES);
+        std::fs::write(&path,&raw)?;lib.add_attachment(&unit,&path)?;
+        let a=lib.load(&unit)?.attachments[0].clone();
+        let location=reader_tabs::Location{unit,attachment:a.id,version:a.version,title:a.file_name,
+            cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
+        let mut p=Publication::open_comparison(&lib,&location,&a.sha256,&||true)?;
+        let other=Publication::open_comparison(&lib,&location,&a.sha256,&||true)?;
+        let viewport=PublicationViewport::default();let other_viewport=PublicationViewport::default();
+        let pos=|y|gpui::point(px(0.),px(y));
+        viewport.handle(&p).set_offset(pos(-48.));
+        other_viewport.handle(&other).set_offset(pos(-12.));
+        p=p.load_source_view(lib.root(),0,&||true)?;
+        let old_ready=viewport.handle(&p);old_ready.set_offset(pos(-562.));
+        p.set_rendered();assert_eq!(viewport.handle(&p).offset(),pos(-48.));
+        // A stale previous element can be clamped without touching the
+        // now saved position. Model the actual GPUI loading-row clamp.
+        old_ready.set_offset(pos(0.));
+        let pending=p.source_view.request(0);
+        let loading=viewport.handle(&p);assert_eq!(loading.offset(),pos(0.));
+        loading.set_offset(pos(0.));
+        let page=read_source_view(lib.root(),&p.unit_id,&p.attachment_id,p.version,&p.sha256,p.bytes,0,&||true)?;
+        assert!(p.source_view.finish(pending.request,0,Ok(page)));
+        let restored=viewport.handle(&p);assert_eq!(restored.offset(),pos(-562.));
+        loading.set_offset(pos(0.));assert_eq!(viewport.handle(&p).offset(),pos(-562.));
+        p.set_rendered();assert_eq!(viewport.handle(&p).offset(),pos(-48.));
+        let failed=p.source_view.request(0);assert_eq!(viewport.handle(&p).offset(),pos(0.));
+        assert!(p.source_view.finish(failed.request,0,Err(anyhow::anyhow!("fixture read failure"))));
+        let error=viewport.handle(&p);assert_eq!(error.offset(),pos(0.));
+        p.set_rendered();assert_eq!(viewport.handle(&p).offset(),pos(-48.));
+        let cancelled=p.source_view.request(0);let _=viewport.handle(&p);
+        p.set_rendered();let _=viewport.handle(&p);
+        let fresh=p.source_view.request(0);let _=viewport.handle(&p);
+        assert!(!p.source_view.finish(cancelled.request,0,Ok(source_view_page(0,b"stale".to_vec()))));
+        let page=read_source_view(lib.root(),&p.unit_id,&p.attachment_id,p.version,&p.sha256,p.bytes,0,&||true)?;
+        assert!(p.source_view.finish(fresh.request,0,Ok(page)));
+        assert_eq!(viewport.handle(&p).offset(),pos(-562.));
+        error.set_offset(pos(0.));restored.set_offset(pos(0.));
+        assert_eq!(viewport.handle(&p).offset(),pos(-562.));
+        // Different exact byte range starts at zero; other view is untouched.
+        let next=p.source_view.request(SOURCE_VIEW_BYTES);assert_eq!(viewport.handle(&p).offset(),pos(0.));
+        let page=read_source_view(lib.root(),&p.unit_id,&p.attachment_id,p.version,&p.sha256,p.bytes,SOURCE_VIEW_BYTES,&||true)?;
+        assert!(p.source_view.finish(next.request,SOURCE_VIEW_BYTES,Ok(page)));
+        assert_eq!(viewport.handle(&p).offset(),pos(0.));
+        assert_eq!(other_viewport.handle(&other).offset(),pos(-12.));
+        assert!(!other.source_mode());
+        // A different actual publication view cannot inherit source or
+        // render positions even when it has the exact same attachment.
+        assert_eq!(viewport.handle(&other).offset(),pos(0.));
         Ok(())
     }
     #[test]fn publication_worker_data_stays_send(){
