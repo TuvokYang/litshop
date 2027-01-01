@@ -65,7 +65,7 @@ impl ContinuationReview{
         let mut custom=input.profile.prompt().unwrap_or_default();custom.push_str(extensions.text());
         let prompt=compose_research_prompt(input.mode,input.lease.tool_definitions(),Some(&custom))?;
         let lease=input.lease.clone();let mode=input.mode;
-        let lazy=litshop_research::lazy_transport::LazyTransport::new(uuid::Uuid::parse_str(&input.project.id)?,Some(uuid::Uuid::parse_str(&input.local)?),lease.tool_definitions(),Some(extensions))?;
+        let lazy=litshop_research::lazy_transport::LazyTransport::for_research_lease(uuid::Uuid::parse_str(&input.project.id)?,Some(uuid::Uuid::parse_str(&input.local)?),&lease,Some(extensions))?;
         let dispatch=lease.clone();
         let native=if mode.xml(){None}else{Some(lazy.native(AcpNativeTools::new_owned_guarded(lease.tool_definitions().to_vec(),move|n,a,g|dispatch.call_tool_owned_guarded(n,a,g))?)?)};
         let live=lease.clone();let lifecycle=lease.lifecycle().context("ordinary lifecycle unavailable")?.clone();
@@ -250,7 +250,9 @@ impl CompactionDialog {
             owner.reload()?;Self::continuation_current(owner,&staged.review)?;
             let input=&staged.review.input;let scope=staged.candidate.status().context("continuation actor missing")?;
             let expected=owner.conversations[&input.local].accepted_compaction.as_ref().context("summary changed")?.plan().scope().clone();
-            let env=litshop_research::environment_sources::HostEnvironment::bind_compaction(&staged.candidate,&input.project.root,&expected,Some(&input.lease),input.policy.inside.read)?;
+            // The staged candidate clones this exact source owner's live
+            // ResultGuard during stage_prepared_compacted_continuation.
+            let env=litshop_research::environment_sources::HostEnvironment::bind_compaction(&staged.candidate,&input.project.root,&expected,Some(&input.lease),input.policy.inside.read,owner.manager.result_guard())?;
             owner.manager.commit_compacted_continuation(staged.candidate,&input.receipt,&scope.session_epoch,true)?;
             // All previous messages, attachment links and activity cards stay
             // in the existing conversation. Only transient actor state resets.

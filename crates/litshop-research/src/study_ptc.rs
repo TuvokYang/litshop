@@ -145,6 +145,18 @@ impl PtcReview {
 pub struct PtcSnapshot { entries:Vec<Entry>,pub(crate) project:StudyProject,pub(crate) generation:u64 }
 impl PtcSnapshot {
     pub fn definitions(&self)->impl Iterator<Item=&Value>{self.entries.iter().map(|e|&e.definition)}
+    /// Private exact implementation witnesses. Do not put recipe hashes in
+    /// the model-facing tool definition or extension directory.
+    pub(crate) fn preload_revisions(&self)->BTreeMap<String,String>{
+        self.entries.iter().map(|e|(e.recipe.name.clone(),e.digest.clone())).collect()
+    }
+    /// A fresh context may restore a frequently used recipe only if the
+    /// already-held workspace read boundary can verify the exact source.
+    /// The old actor still runs its original immutable recipe snapshot.
+    pub(crate) fn preload_source_current(&self,name:&str,digest:&str,workspace:&crate::study_workspace_tools::StudyWorkspaceToolLease)->bool{
+        if !self.entries.iter().any(|e|e.recipe.name==name&&e.digest==digest){return false}
+        workspace.verify_reviewed_recipe_source(&self.project,self.generation,name,digest).is_ok()
+    }
     pub(crate) fn dependencies(&self)->impl Iterator<Item=&str>{self.entries.iter().flat_map(|e|e.recipe.steps.iter().map(|s|s.call.as_str()))}
     pub(crate) fn run(&self,name:&str,input:&Value,dispatch:impl FnMut(&str,&Value)->Result<Value>)->Result<Value>{
         self.entries.iter().find(|e|e.recipe.name==name).context("PTC tool not registered")?.recipe.run(input,dispatch)
@@ -187,6 +199,178 @@ mod tests {
         assert!(litshop_plugins::research_xml::encode_tool_result(&frame,&from_xml)?.contains("Study literature"));
         assert!(s.call_tool(name,&json!({"unexpected":"value"})).is_err());assert!(s.call_tool_guarded(name,&json!({}),&||false).is_err());
         s.revoke()?;assert!(s.call_tool(name,&json!({})).is_err());Ok(())
+    }
+    fn held_recipe_session(p:&StudyProject,with_workspace:bool)->Result<std::sync::Arc<ResearchSessionLease>>{
+        use crate::study_workspace_tools::StudyWorkspaceToolReview;
+        use std::sync::Arc;
+        // Discovery/review happens before acquiring the existing
+        // research workspace control lock; restore never reacquires it.
+        let review=PtcReview::discover(p)?;
+        let pins=recipe_hashes(&review);
+        let pins=review.approve(&pins)?;
+        if with_workspace{
+            let workspace=StudyWorkspaceToolReview::prepare(p,"fixture",&BTreeSet::from(["read_workspace_file".into(),"list_workspace".into()]))?
+                .approve(true,|_|Ok(false))?;
+            let project=StudyToolReview::prepare(p,"fixture",&BTreeSet::from(["get_study_project".into()]))?.approve(true)?;
+            Ok(Arc::new(ResearchSessionLease::with_workspace(None,Some(project),Some(workspace))?.with_ptc_tools(pins)?))
+        }else{Ok(Arc::new(session(p,"get_study_project")?.with_ptc_tools(pins)?))}
+    }
+    #[test]
+    fn real_pinned_recipe_preload_requires_same_task_implementation_and_held_source()->Result<()>{
+        use crate::lazy_transport::LazyTransport;
+        use litshop_plugins::acp::LazyNativeView;
+        let (_t,p)=setup()?;
+        let name="ptc_project_brief";
+        let project=uuid::Uuid::parse_str(&p.snapshot()?.id)?;
+        let task=Some(uuid::Uuid::new_v4());
+        let lease=held_recipe_session(&p,true)?;
+        let source_surface=LazyTransport::for_research_lease(project,task,&lease,None)?;
+        let private=lease.pinned_recipe_revisions()[name].clone();
+        assert!(source_surface.is_active(crate::lazy_capabilities::READER));
+        assert!(!source_surface.is_active(name));
+        let schema=source_surface.load(&json!({"name":name}))?;
+        assert!(!schema.to_string().contains(&private)&&!schema.to_string().contains("litshop-reviewed-recipe"));
+        // A successfully loaded schema or one result is not frequent use.
+        let cold=LazyTransport::for_research_lease(project,task,&lease,None)?;
+        assert!(cold.restore_preload(source_surface.make_preload()?)?.is_empty());
+        let execute=|surface:&LazyTransport,lease:&ResearchSessionLease|surface.xml_call(name,&json!({}),||lease.authorized(),
+            ||lease.call_tool_guarded(name,&json!({}),&||true));
+        assert_eq!(execute(&source_surface,&lease)?["data"],"Study literature");
+        assert_eq!(execute(&source_surface,&lease)?["data"],"Study literature");
+        let destination=LazyTransport::for_research_lease(project,task,&lease,None)?;
+        assert_eq!(destination.restore_preload(source_surface.make_preload()?)?,[name]);
+        assert!(destination.is_active(name));
+        let visible=destination.preloaded_definitions(&[name.into()])?;
+        assert_eq!(visible.len(),1);assert!(!visible[0].to_string().contains(&private));
+        assert!(destination.restore_preload(source_surface.make_preload()?).is_err());
+        let wrong_task=LazyTransport::for_research_lease(project,Some(uuid::Uuid::new_v4()),&lease,None)?;
+        assert!(wrong_task.restore_preload(source_surface.make_preload()?).is_err());
+
+        // Raw schemas, even identical ones and successful read receipts, do
+        // not prove an implementation or receive the pinned preload.
+        let raw=LazyTransport::new(project,task,lease.tool_definitions(),None)?;
+        raw.load(&json!({"name":name}))?;
+        for _ in 0..2{execute(&raw,&lease)?;}
+        let unpinned_target=LazyTransport::new(project,task,lease.tool_definitions(),None)?;
+        assert!(unpinned_target.restore_preload(raw.make_preload()?)?.is_empty());
+        let unpinned_target=LazyTransport::new(project,task,lease.tool_definitions(),None)?;
+        assert!(unpinned_target.restore_preload(source_surface.make_preload()?)?.is_empty());
+
+        // A temporarily absent exact source cannot be auto-restored, even
+        // though the old actor still holds its immutable recipe.
+        let source_file=p.workspace().join(DIR).join(format!("{name}.json"));
+        let held_file=p.workspace().join(DIR).join("held.fixture");
+        fs::rename(&source_file,&held_file)?;
+        let removed=LazyTransport::for_research_lease(project,task,&lease,None)?;
+        assert!(removed.restore_preload(source_surface.make_preload()?)?.is_empty());
+        fs::rename(&held_file,&source_file)?;
+        let returned=LazyTransport::for_research_lease(project,task,&lease,None)?;
+        assert_eq!(returned.restore_preload(source_surface.make_preload()?)?,[name]);
+        // Same public definition, different actual recipe body. Old active
+        // execution remains its pinned approved behavior, but a new context
+        // must not automatically restore the now-changed source.
+        let mut changed=source();
+        changed["result"]=json!({"literal":"new reviewed implementation"});
+        fs::write(p.workspace().join(DIR).join(format!("{name}.json")),serde_json::to_vec(&changed)?)?;
+        assert_eq!(execute(&source_surface,&lease)?["data"],"Study literature");
+        let stale=LazyTransport::for_research_lease(project,task,&lease,None)?;
+        assert!(stale.restore_preload(source_surface.make_preload()?)?.is_empty());
+        let old_ticket=source_surface.make_preload()?;
+        let old_defs=lease.tool_definitions().to_vec();
+        lease.revoke()?;
+        drop(lease);
+        // Surfaces hold only a Weak reference: a new independently reviewed
+        // workspace can now acquire the actual project lock.
+        let new_lease=held_recipe_session(&p,true)?;
+        assert_eq!(new_lease.tool_definitions(),old_defs.as_slice());
+        let new=LazyTransport::for_research_lease(project,task,&new_lease,None)?;
+        assert!(new.restore_preload(old_ticket)?.is_empty());
+        new.load(&json!({"name":name}))?;
+        assert_eq!(execute(&new,&new_lease)?["data"],"new reviewed implementation");
+        assert_eq!(execute(&new,&new_lease)?["data"],"new reviewed implementation");
+        let revoked_target=LazyTransport::for_research_lease(project,task,&new_lease,None)?;
+        let ticket=new.make_preload()?;
+        let old_generation_ticket=new.make_preload()?;
+        new_lease.revoke()?;
+        assert!(revoked_target.restore_preload(ticket)?.is_empty());
+        drop(new_lease);
+        // Same byte-for-byte recipe in a changed project generation must
+        // not inherit an old generation's implementation receipt.
+        let generation=p.snapshot()?.generation;
+        p.update_metadata(generation,"Updated study","New exact review scope")?;
+        let changed_generation=held_recipe_session(&p,true)?;
+        let target=LazyTransport::for_research_lease(project,task,&changed_generation,None)?;
+        assert!(target.restore_preload(old_generation_ticket)?.is_empty());
+        changed_generation.revoke()?;
+        drop(changed_generation);
+
+        // No live workspace read/list capability: recipe execution remains
+        // approved, but the automatic source proof is unavailable.
+        let recipe_only=held_recipe_session(&p,false)?;
+        let surface=LazyTransport::for_research_lease(project,task,&recipe_only,None)?;
+        surface.load(&json!({"name":name}))?;
+        for _ in 0..2{execute(&surface,&recipe_only)?;}
+        let no_read=LazyTransport::for_research_lease(project,task,&recipe_only,None)?;
+        assert!(no_read.restore_preload(surface.make_preload()?)?.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn real_pinned_recipe_ticket_cannot_transfer_across_physical_roots_or_new_approval()->Result<()>{
+        use crate::lazy_transport::LazyTransport;
+        use litshop_plugins::acp::LazyNativeView;
+        let (t,p)=setup()?;
+        let snapshot=p.snapshot()?;
+        let project=uuid::Uuid::parse_str(&snapshot.id)?;
+        let task=Some(uuid::Uuid::new_v4());
+        let name="ptc_project_brief";
+        let lease=held_recipe_session(&p,true)?;
+        let surface=LazyTransport::for_research_lease(project,task,&lease,None)?;
+        surface.load(&json!({"name":name}))?;
+        for _ in 0..2{
+            assert_eq!(surface.xml_call(name,&json!({}),||lease.authorized(),
+                ||lease.call_tool_guarded(name,&json!({}),&||true))?["data"],"Study literature");
+        }
+        let exact=LazyTransport::for_research_lease(project,task,&lease,None)?;
+        assert_eq!(exact.restore_preload(surface.make_preload()?)?,[name]);
+        // Construct the same immutable study state at a distinct physical
+        // root, as a portable restore would, with its own control lock and
+        // exact independent approved workspace (no live file hard links).
+        let new_base=crate::study_project::archive_create_base(&t.path().join("restored"),p.bound_library())?;
+        let new_root=new_base.join(&snapshot.id);
+        let new_workspace=new_root.join("workspace");
+        for path in [&new_root,&new_workspace,&new_workspace.join("tmp")]{
+            let mut builder=fs::DirBuilder::new();
+            #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+            builder.create(path)?;
+        }
+        fs::copy(p.root().join("study.json"),new_root.join("study.json"))?;
+        fs::create_dir_all(new_workspace.join(DIR))?;
+        let relative=format!("{DIR}/{name}.json");
+        fs::copy(p.workspace().join(&relative),new_workspace.join(&relative))?;
+        let restored=StudyProject::archive_bind(&new_root,p.bound_library())?;
+        assert_eq!(restored.snapshot()?,snapshot);
+        assert_ne!(restored.root(),p.root());
+        let clone_lease=held_recipe_session(&restored,true)?;
+        assert_eq!(clone_lease.pinned_recipe_revisions(),lease.pinned_recipe_revisions());
+        assert_eq!(clone_lease.tool_definitions(),lease.tool_definitions());
+        let cloned=LazyTransport::for_research_lease(project,task,&clone_lease,None)?;
+        assert!(cloned.restore_preload(surface.make_preload()?)?.is_empty());
+        assert!(!cloned.is_active(name));
+        // Revocation does not permit another identical same-root approval
+        // to use the old ticket. Neither ticket nor surface retains the old
+        // workspace lock/authority.
+        let ticket=surface.make_preload()?;
+        let old_pins=lease.pinned_recipe_revisions();
+        let old_defs=lease.tool_definitions().to_vec();
+        lease.revoke()?;
+        drop(lease);
+        let renewed=held_recipe_session(&p,true)?;
+        assert_eq!(renewed.pinned_recipe_revisions(),old_pins);
+        assert_eq!(renewed.tool_definitions(),old_defs.as_slice());
+        let new=LazyTransport::for_research_lease(project,task,&renewed,None)?;
+        assert!(new.restore_preload(ticket)?.is_empty());
+        assert!(!new.is_active(name));
+        Ok(())
     }
     #[test]
     fn executable_package_directories_do_not_displace_reviewed_recipes()->Result<()>{

@@ -67,6 +67,27 @@ impl ReferenceRefresh {
         });
     }
 }
+/// A peer title is display metadata, not a broader task-data grant.
+/// Match the complete original before any transformation: cutting a known
+/// secret at 128 characters must not reveal its prefix. Also recheck the
+/// projected value (removing controls may join a known protected pattern).
+fn safe_peer_title(title:&str,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Option<String>{
+    if title.contains(['/', '\\'])||guard.check_bytes(title.as_bytes()).is_err(){return None}
+    let projected=title.chars().filter(|c|!c.is_control()).take(128).collect::<String>();
+    (!projected.trim().is_empty()&&!projected.contains(['/', '\\'])&&guard.check_bytes(projected.as_bytes()).is_ok()).then_some(projected)
+}
+#[cfg(test)]
+#[test]
+fn safe_peer_title_checks_source_and_sanitized_projection(){
+    const KNOWN:&str="SYNTHETIC_CUTOFF_LITERAL";
+    let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+    guard.replace_matcher(Arc::new(|bytes|bytes.windows(KNOWN.len()).any(|w|w==KNOWN.as_bytes())));
+    assert!(safe_peer_title(&format!("{}{KNOWN}","q".repeat(120)),&guard).is_none());
+    assert!(safe_peer_title("SYNTHETIC_CUTOFF_\nLITERAL",&guard).is_none());
+    assert!(safe_peer_title(&format!("{}/private/synthetic","q".repeat(130)),&guard).is_none());
+    assert_eq!(safe_peer_title("Safe sibling",&guard).as_deref(),Some("Safe sibling"));
+    assert_eq!(safe_peer_title(&"字".repeat(130),&guard).unwrap().chars().count(),128);
+}
 struct Sources {
     manager: EnvManager,
     peer_revision: Option<u64>,
@@ -81,6 +102,7 @@ pub struct HostEnvironment {
     inner:Arc<Mutex<Sources>>,
     reference_refresh:ReferenceRefresh,
     platform:Option<PlatformRefresh>,
+    result_guard:litshop_plugins::execution_result_guard::ResultGuard,
 }
 static RECEIPT_READERS:OnceLock<Mutex<Vec<Weak<HostEnvironment>>>>=OnceLock::new();
 
@@ -90,17 +112,18 @@ impl HostEnvironment {
     pub fn bind(sessions:&SessionManager,local:&str,root:&Path,scope:&TranscriptScope,
         lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool)->Result<Arc<Self>> {
         let status=sessions.status(local).context("research actor missing")?;
-        Self::bind_epoch(local,&status.session_epoch,root,scope,lease,allow_workspace_read,|env|sessions.bind_turn_environment(local,&status.session_epoch,scope,env))
+        Self::bind_epoch(local,&status.session_epoch,root,scope,lease,allow_workspace_read,sessions.result_guard(),|env|sessions.bind_turn_environment(local,&status.session_epoch,scope,env))
     }
     /// Same observation policy, bound before the private staged actor can be
     /// committed. Initial sampling failure leaves the source untouched.
     pub fn bind_compaction(candidate:&litshop_plugins::acp_sessions::CompactionContinuation,root:&Path,scope:&TranscriptScope,
-        lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool)->Result<Arc<Self>> {
+        lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool,
+        result_guard:litshop_plugins::execution_result_guard::ResultGuard)->Result<Arc<Self>> {
         let status=candidate.status().context("staged research actor missing")?;
-        Self::bind_epoch(&status.local_id,&status.session_epoch,root,scope,lease,allow_workspace_read,|env|candidate.bind_environment(env))
+        Self::bind_epoch(&status.local_id,&status.session_epoch,root,scope,lease,allow_workspace_read,result_guard,|env|candidate.bind_environment(env))
     }
     fn bind_epoch(local:&str,session_epoch:&str,root:&Path,scope:&TranscriptScope,lease:Option<&Arc<ResearchSessionLease>>,allow_workspace_read:bool,
-        bind:impl FnOnce(Arc<Self>)->Result<()>)->Result<Arc<Self>> {
+        result_guard:litshop_plugins::execution_result_guard::ResultGuard,bind:impl FnOnce(Arc<Self>)->Result<()>)->Result<Arc<Self>> {
         let group=Uuid::parse_str(scope.project_id.as_deref().context("missing research group")?)?;
         let task=Uuid::parse_str(scope.task_id.as_deref().unwrap_or(local))?;
         let generation=scope.project_revision.context("missing project revision")?;
@@ -128,7 +151,7 @@ impl HostEnvironment {
         if literature {manager.observe(&env_scope,Observation::MissingLiterature{group,summary:lease.context("missing research lease")?.missing_literature_context(None)?})?;}
         if let Some(p)=&platform{for metadata in p.metadata(){manager.observe(&env_scope,Observation::HostMetadata{group,metadata})?;}}
         let env=Arc::new(Self{root:root.to_owned(),project_revision:generation,group,task,scheduled:scope.task_id.is_some(),files,peers,literature,
-            lease:lease.map(Arc::downgrade),reference_refresh:ReferenceRefresh::new(),platform,inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))});
+            lease:lease.map(Arc::downgrade),reference_refresh:ReferenceRefresh::new(),platform,result_guard,inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))});
         if project_matches{if let Some(l)=lease{l.bind_environment_writer(task)?;}}
         bind(env.clone())?;
         if literature{if let Some(l)=lease{env.reference_refresh.schedule(l);}}
@@ -177,7 +200,11 @@ impl HostEnvironment {
                 TaskStatus::Pending=>"pending",TaskStatus::Claimed=>"claimed",TaskStatus::Running=>"running",
                 TaskStatus::Succeeded=>"succeeded",TaskStatus::Failed=>"failed",TaskStatus::Cancelled=>"cancelled",
                 TaskStatus::Interrupted=>"interrupted",TaskStatus::Invalidated=>"invalidated"};
-            if s.manager.observe(&scope,Observation::PeerTaskNamed{group:self.group,task:id,status:status.into(),title:t.title.chars().filter(|c|!c.is_control()).take(128).collect()}).is_err(){s.limited=true;}
+            let observation=match safe_peer_title(&t.title,&self.result_guard){
+                Some(title)=>Observation::PeerTaskNamed{group:self.group,task:id,status:status.into(),title},
+                None=>Observation::PeerTask{group:self.group,task:id,status:status.into()},
+            };
+            if s.manager.observe(&scope,observation).is_err(){s.limited=true;}
         }
         s.peer_revision=Some(snapshot.revision);
     }
@@ -314,7 +341,7 @@ mod missing_literature_tests {
         manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
         manager.register(SourceKind::Usage,DisplayMode::Delta)?;
         manager.register(SourceKind::MissingLiterature,DisplayMode::Delta)?;
-        let env=HostEnvironment{root:p.root().into(),project_revision:s.generation,group,task,scheduled:false,files:false,peers:false,literature:true,lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:None,
+        let env=HostEnvironment{root:p.root().into(),project_revision:s.generation,group,task,scheduled:false,files:false,peers:false,literature:true,lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:None,result_guard:Default::default(),
             inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))};
         let usage=SessionUsageSnapshot::default();
         let a=env.prepare(&usage)?;let v=data(&a);let row=missing(&v).unwrap();
@@ -373,7 +400,7 @@ mod platform_host_tests{
         for (k,m) in platform.kinds(){manager.register(k,m)?;}
         let env=HostEnvironment{root:project.root().into(),project_revision:snapshot.generation,
             group,task,scheduled:false,files:false,peers:false,literature:false,
-            lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:Some(platform),
+            lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:Some(platform),result_guard:Default::default(),
             inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))};
         let deadline=Instant::now()+Duration::from_secs(15);
         let mut measured=false;let mut python=false;

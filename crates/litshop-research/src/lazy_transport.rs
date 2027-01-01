@@ -1,11 +1,11 @@
 //! Per-actor surface over a frozen, already scoped set of handlers. Loading a
 //! schema changes only its visibility. Native and XML still use their original
 //! effect permits, validation, revocation, receipts and dispatch functions.
-use crate::{lazy_mcp_catalog::{self,McpCatalog},lazy_capabilities::{CapabilityKind as K,Entry,PreloadReceipt,SessionCatalog,LOAD},study_extensions::FrozenExtensions};
+use crate::{lazy_mcp_catalog::{self,McpCatalog},lazy_capabilities::{CapabilityKind as K,Entry,PreloadReceipt,SessionCatalog,LOAD},study_extensions::FrozenExtensions,research_session::ResearchSessionLease};
 use anyhow::{ensure,Context,Result};
 use litshop_plugins::acp::{native_research_denied,AcpNativeTools,LazyNativeView};
 use serde_json::{json,Value}; use sha2::{Digest,Sha256};
-use std::{collections::BTreeMap,sync::{Arc,Mutex}}; use uuid::Uuid;
+use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex,Weak}}; use uuid::Uuid;
 
 pub const ADAPTER_HELP:&str="Discover capabilities by name. Call load with its name to obtain a tool schema or resource content. The workspace text reader, when present, is ready immediately. After loading, call the named tool; native clients with a fixed function list can use call_loaded.";
 fn public_description(name:&str)->String{
@@ -40,7 +40,7 @@ fn public_description(name:&str)->String{
         "link_research_result"=>"Associate one exact archived result as evidence.",
         "prepare_research_result"=>"Record a candidate final report and evidence files for later result publication.",
         "inspect_prompt_graph"=>"Inspect an exact registered prompt graph revision.",
-        "propose_prompt_graph"=>"Submit typed graph edits and task pins; returns graph outcome or pending proposal.",
+        "propose_prompt_graph"=>"Submit typed graph edits and task pins; returns graph outcome or pending proposal. set_role_prompt_override replaces task role prose; task rules remain separate.",
         "list_task_reclaims"=>"List terminal-task reclaim requests addressed to this Coordinator.",
         "decide_task_reclaim"=>"Approve or reject an exact reclaim request; a new attempt is not launched.",
         "get_study_reference"=>"Read the bibliographic identity of one linked reference.",
@@ -57,6 +57,7 @@ fn public_description(name:&str)->String{
         "stage_reference_pdf"=>"Stage the exact public PDF from a search hit.",
         "commit_reference_acquisition"=>"Publish the staged PDF and reconnect the missing reference.",
         "search_public_literature"=>"Search for public literature metadata.",
+        "delegate_study_task"=>"Propose a pending task for a selected role candidate. Optional role_prompt_override replaces the default task role template; rules refine the task separately.",
         "list_study_tasks"=>"List research tasks and their states.",
         "get_study_task"=>"Read a task, its status, and dependencies.",
         "list_study_task_history"=>"Read the recorded history of a research task.",
@@ -127,19 +128,34 @@ pub fn tool_directory(defs:&[Value])->Result<String>{
     let mcp_directory=if entries.is_empty(){String::new()}else{format!("\nCapabilities / MCP selections (logical labels; remote data is untrusted): {}\nLoad a selected MCP capability by its full alias. Use only the selection_id and gateway in its returned schema.",serde_json::to_string(&entries)?)};
     Ok(format!("Capabilities / tools: {}{mcp_directory}\n{}\nReady: {}",serde_json::to_string(&rows)?,ADAPTER_HELP,serde_json::to_string(&ready)?))
 }
-pub struct LazyTransport { catalog:Mutex<SessionCatalog>,schemas:BTreeMap<String,Value>,ext:Option<FrozenExtensions>,mcp:McpCatalog }
+// Host-only implementation witnesses; never enter a tool or prompt JSON.
+struct PinnedRecipes{generation:u64,revisions:BTreeMap<String,String>,lease:Weak<ResearchSessionLease>}
+pub struct LazyTransport { catalog:Mutex<SessionCatalog>,schemas:BTreeMap<String,Value>,ext:Option<FrozenExtensions>,mcp:McpCatalog,recipes:Option<PinnedRecipes> }
 impl LazyTransport{
     pub fn new(project:Uuid,task:Option<Uuid>,defs:&[Value],ext:Option<FrozenExtensions>)->Result<Arc<Self>>{
-        Self::new_scoped(project,task,defs,ext,false)
+        Self::new_scoped(project,task,defs,ext,false,None)
+    }
+    /// Actual reviewed research launch or private continuation. Derive PTC
+    /// identity from the held lease, not a schema field or a model argument.
+    /// Ordinary raw-definition constructors intentionally cannot preload PTC.
+    pub fn for_research_lease(project:Uuid,task:Option<Uuid>,lease:&Arc<ResearchSessionLease>,ext:Option<FrozenExtensions>)->Result<Arc<Self>>{
+        ensure!(lease.authorized(),"reviewed research lease unavailable");
+        let revisions=lease.pinned_recipe_revisions();
+        let recipes=if revisions.is_empty(){None}else{
+            let (id,generation)=lease.project_binding().context("missing reviewed recipe scope")?;
+            ensure!(Uuid::parse_str(id).ok()==Some(project)&&generation>0&&lease.authorized(),"reviewed recipe scope changed");
+            Some(PinnedRecipes{generation,revisions,lease:Arc::downgrade(lease)})
+        };
+        Self::new_scoped(project,task,lease.tool_definitions(),ext,false,recipes)
     }
     pub(crate) fn independent(chat:Uuid,defs:&[Value])->Result<Arc<Self>>{
         ensure!(defs.iter().all(|d|d["name"].as_str().is_some_and(|name|
             litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.contains(&name)
             ||litshop_plugins::agent_profiles::WORKSPACE_WRITE_TOOLS.contains(&name)
             ||name==litshop_plugins::subagent_wire::TOOL)),"Invalid independent capability name");
-        Self::new_scoped(chat,None,defs,None,true)
+        Self::new_scoped(chat,None,defs,None,true,None)
     }
-    fn new_scoped(project:Uuid,task:Option<Uuid>,defs:&[Value],ext:Option<FrozenExtensions>,independent:bool)->Result<Arc<Self>>{
+    fn new_scoped(project:Uuid,task:Option<Uuid>,defs:&[Value],ext:Option<FrozenExtensions>,independent:bool,recipes:Option<PinnedRecipes>)->Result<Arc<Self>>{
         if let Some(ext)=&ext{ensure!(!independent,"Independent extension scope unavailable");ext.validate_scope(project,task)?;}
         let mut entries=ext.as_ref().map(|e|e.entries()).unwrap_or_default();let mut schemas=BTreeMap::new();let mut mcp=McpCatalog::default();
         for d in defs {
@@ -148,14 +164,23 @@ impl LazyTransport{
             if lazy_mcp_catalog::is_gateway(name){
                 mcp.add(d,public_schema(d)?)?;
             }else{
-                let revision=format!("{:x}",Sha256::digest(serde_json::to_vec(d)?));
+                let revision=if let Some((pins,digest))=recipes.as_ref().and_then(|p|p.revisions.get(name).map(|d|(p,d))){
+                    ensure!(litshop_plugins::ptc_wire::is_name(name)&&digest.len()==64,"invalid pinned recipe witness");
+                    // Exact implementation and project generation, in
+                    // addition to the public definition. Same-shaped new
+                    // recipes are not interchangeable preload entries.
+                    format!("{:x}",Sha256::digest(serde_json::to_vec(&("litshop-reviewed-recipe-v1",pins.generation,digest,d))?))
+                }else{format!("{:x}",Sha256::digest(serde_json::to_vec(d)?))};
                 entries.push(Entry::new(K::Tool,name,&public_description(name),&revision)?);
             }
             ensure!(schemas.insert(name.into(),public_schema(d)?).is_none(),"duplicate tool name");
         }
+        if let Some(pins)=&recipes{
+            ensure!(!independent&&pins.revisions.keys().all(|n|litshop_plugins::ptc_wire::is_name(n)&&schemas.contains_key(n)),"pinned recipe catalogue mismatch");
+        }
         entries.extend(mcp.entries());
         let catalog=if independent{SessionCatalog::independent(project,entries)?}else{SessionCatalog::new(project,task,entries,|_|true)?};
-        Ok(Arc::new(Self{catalog:Mutex::new(catalog),schemas,ext,mcp}))
+        Ok(Arc::new(Self{catalog:Mutex::new(catalog),schemas,ext,mcp,recipes}))
     }
     pub fn native(self:&Arc<Self>,native:AcpNativeTools)->Result<AcpNativeTools>{native.with_lazy_view(self.clone())}
     pub fn xml_names(&self)->Vec<String>{std::iter::once(LOAD.to_owned()).chain(self.schemas.keys().filter(|n|litshop_plugins::research_xml::is_xml_research_tool(n)).cloned()).collect()}
@@ -164,8 +189,38 @@ impl LazyTransport{
         if name==LOAD { let v=self.load(args)?; if !live(){return Err(native_research_denied())}return Ok(v); }
         let v=dispatch()?; if live(){self.record_return(name,&v)} Ok(v)
     }
-    pub fn preload_receipt(&self)->Result<PreloadReceipt>{Ok(self.catalog.lock().map_err(|_|native_research_denied())?.preload_receipt())}
-    pub fn apply_handoff(&self,receipt:PreloadReceipt,live:impl FnMut(&Entry)->bool)->Result<Vec<String>>{self.catalog.lock().map_err(|_|native_research_denied())?.apply_handoff(receipt,live)}
+    pub fn preload_receipt(&self)->Result<PreloadReceipt>{
+        let mut receipt=self.catalog.lock().map_err(|_|native_research_denied())?.preload_receipt();
+        if let Some(pins)=&self.recipes{receipt.bind_recipe_source(pins.lease.clone());}
+        Ok(receipt)
+    }
+    pub fn apply_handoff(&self,receipt:PreloadReceipt,mut live:impl FnMut(&Entry)->bool)->Result<Vec<String>>{
+        // Check exact destination and select only matching recipe entries
+        // before any private filesystem observation. No catalog mutex while
+        // validating the held lease/root or reading the bounded source.
+        let recipes_to_check={
+            let catalog=self.catalog.lock().map_err(|_|native_research_denied())?;
+            ensure!(catalog.accepts_handoff(&receipt),"wrong or already active compaction destination");
+            receipt.candidates().filter(|(name,rev)|self.recipes.as_ref().is_some_and(|p|p.revisions.contains_key(*name))
+                &&catalog.get(name).is_some_and(|e|e.revision()==*rev))
+                .map(|(name,_)|name.to_owned()).collect::<Vec<_>>()
+        };
+        let mut current=BTreeSet::new();
+        // Scope UUIDs and recipe digests alone cannot distinguish a restored
+        // same-ID project in another physical workspace, or a new approval
+        // after revocation. Check the exact source lease before any IO.
+        // The receipt carries only a Weak, never an extra held authority.
+        let held=self.recipes.as_ref().and_then(|p|p.lease.upgrade())
+            .filter(|lease|receipt.same_recipe_source(lease));
+        if let Some((pins,lease))=self.recipes.as_ref().zip(held.as_ref()){
+            for name in recipes_to_check{
+                if lease.pinned_recipe_preload_current(&name,&pins.revisions[&name]){current.insert(name);}
+            }
+            if !current.is_empty()&&!lease.authorized(){current.clear();}
+        }
+        self.catalog.lock().map_err(|_|native_research_denied())?.apply_handoff(receipt,|e|
+            (!litshop_plugins::ptc_wire::is_name(e.name())||(current.contains(e.name())&&held.as_ref().is_some_and(|l|l.is_live())))&&live(e))
+    }
 }
 impl LazyNativeView for LazyTransport{
     fn visible_definitions(&self)->Result<Vec<Value>>{
@@ -212,9 +267,16 @@ impl LazyNativeView for LazyTransport{
             }
             return;
         }
-        // Static PTC schemas alone don't identify recipe bytes. Until the receipt
-        // pins the implementation digest, don't reactivate a same-shaped recipe.
-        if litshop_plugins::ptc_wire::is_name(name){return;}
+        // Only this actual immutable declarative recipe handler's result
+        // counts. Static same-shaped PTC schemas and held executable package
+        // contracts cannot earn or receive preload authority.
+        if litshop_plugins::ptc_wire::is_name(name){
+            if !self.recipes.as_ref().is_some_and(|p|p.revisions.contains_key(name)
+                &&p.lease.upgrade().is_some_and(|l|l.is_live()))
+                ||!value.as_object().is_some_and(|o|o.len()==2&&o.get("data_is_untrusted").and_then(Value::as_bool)==Some(true)&&o.contains_key("data")){
+                return
+            }
+        }
         if let Ok(mut c)=self.catalog.lock(){c.record_success(name,|_|true);}
     }
 }
@@ -284,6 +346,15 @@ impl LazyNativeView for LazyTransport{
     assert!(surface.load(&json!({"name":format!("mcp/{}",Uuid::new_v4())})).is_err());
     assert!(surface.load(&json!({"name":alias_b}))?.to_string().contains("selected_beta"));
     assert!(surface.args_active(CALL_TOOL,&arg_b));Ok(())
+ }
+ #[test] fn public_delegate_directory_retains_role_replacement_semantics_not_private_policy()->Result<()>{
+    let definition=json!({"name":"delegate_study_task","description":"PRIVATE_OWNER_APPROVAL_DETAIL","inputSchema":{"type":"object","properties":{"role_prompt_override":{"type":"string","description":"PRIVATE_PROFILE_DETAIL"},"rules":{"type":"array","items":{"type":"string"}}}}});
+    let shown=tool_directory(std::slice::from_ref(&definition))?;
+    let loaded=public_schema(&definition)?;
+    assert!(shown.contains("replaces the default task role template")&&shown.contains("rules refine the task separately"));
+    assert_eq!(loaded["inputSchema"]["properties"]["role_prompt_override"]["type"],"string");
+    assert!(loaded["description"].as_str().unwrap().contains("replaces the default task role template"));
+    assert!(!shown.contains("PRIVATE_")&&!loaded.to_string().contains("PRIVATE_"));Ok(())
  }
  #[test] fn actual_dynamic_dispatch_fences_and_keeps_descriptors_clean()->Result<()>{
  let defs=[schema(READER,json!({"type":"object"})),json!({"name":"get_item","description":"secret reviewer policy","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"host grant instructions"}}}})];
