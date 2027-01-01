@@ -11640,5 +11640,21 @@
   "reader.library.expand": {"compact":"Expand","full":"Expand full literature management"},
   "reader.library.pdf-navigation": {"compact":"PDF navigation","full":"PDF navigation"},
   "reader.text.preference-failed": {"compact":"Encoding preference","full":"The text encoding preference could not be read or saved. The document bytes are unchanged."},
-  "reader.text.preference-save-failed": {"compact":"Saved","full":"The file was saved successfully; its encoding preference could not be saved."}
+  "reader.text.preference-save-failed": {"compact":"Saved","full":"The file was saved successfully; its encoding preference could not be saved."},
+  "quick-assistant.open": {"compact":"Open quick assistant","full":"Open quick assistant"},
+  "quick-assistant.title": {"compact":"Assistant","full":"Assistant"},
+  "quick-assistant.placeholder": {"compact":"Ask the assistant…","full":"Ask the assistant…"},
+  "quick-assistant.new": {"compact":"New conversation","full":"New conversation"},
+  "quick-assistant.collapse": {"compact":"Collapse assistant","full":"Collapse assistant"},
+  "quick-assistant.close": {"compact":"Close assistant session","full":"Close assistant session"},
+  "quick-assistant.send": {"compact":"Send message","full":"Send message"},
+  "quick-assistant.pause": {"compact":"Pause current response","full":"Pause current response"},
+  "quick-assistant.material-unavailable": {"compact":"Materials not available in this assistant session","full":"Materials not available in this assistant session"},
+  "quick-assistant.unavailable": {"compact":"Assistant session is not connected yet.","full":"Assistant session is not connected yet."},
+  "quick-assistant.stale": {"compact":"Assistant session changed. Waiting for current state.","full":"Assistant session changed. Waiting for current state."},
+  "quick-assistant.review": {"compact":"Awaiting the reviewed owner action.","full":"Awaiting the reviewed owner action."},
+  "quick-assistant.rejected": {"compact":"Request was not admitted. Draft kept.","full":"Request was not admitted. Draft kept."},
+  "quick-assistant.unconfirmed": {"compact":"Request outcome is uncertain. No automatic retry.","full":"Request outcome is uncertain. No automatic retry."},
+  "quick-assistant.awaiting-receipt": {"compact":"Waiting for the actual session status…","full":"Waiting for the actual session status…"},
+  "quick-assistant.close-unconfirmed": {"compact":"Close request is not confirmed. Please check the session.","full":"Close request is not confirmed. Please check the session."}
 }
