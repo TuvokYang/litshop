@@ -6,6 +6,7 @@ use litshop_research::effective_work::{EffectiveWorkSummary,WorkCoverage};
 use super::work_cache::{WorkCache,WorkLookup,WorkOwner};
 
 const CARD_W:f32=164.;
+const BOARD_CANVAS_MIN_W:f32=1200.;
 const X_STEP:f32=188.;
 const LAYER_GAP:f32=38.;
 const PAD:f32=12.;
@@ -137,24 +138,81 @@ fn positions(tasks:&[StudyTask],heights:&BTreeMap<String,f32>)->BTreeMap<String,
         *row+=1;(task.id.clone(),pos)
     }).collect()
 }
-fn ring(done:usize,total:usize)->impl IntoElement{
+#[derive(Clone,Copy)]
+struct ProgressRingStyle{extent:f32,radius:f32,stroke:f32,track:u32,complete:u32}
+// Only the progress-table title row uses the compact typography-aligned
+// ring. Board graph nodes and aggregate toolbar retain their prior geometry.
+const BOARD_RING:ProgressRingStyle=ProgressRingStyle{extent:26.,radius:10.,stroke:2.8,track:0xE0E1E5,complete:0x278757};
+const TODO_HEADER_RING:ProgressRingStyle=ProgressRingStyle{extent:14.,radius:5.8,stroke:1.8,track:ds::LINE,complete:0x278757};
+fn ring_fraction(done:usize,total:usize)->f32{
+    if total==0{0.}else{(done as f32/total as f32).clamp(0.,1.)}
+}
+fn styled_ring(done:usize,total:usize,style:ProgressRingStyle)->impl IntoElement{
     gpui::canvas(|_,_,_|(),move|bounds,_,window,_|{
-        let cx=f32::from(bounds.origin.x)+13.;
-        let cy=f32::from(bounds.origin.y)+13.;
+        let cx=f32::from(bounds.origin.x)+style.extent/2.;
+        let cy=f32::from(bounds.origin.y)+style.extent/2.;
         let draw=|window:&mut Window,fraction:f32,color:u32|{
             if fraction<=0.{return;}
-            let mut path=gpui::PathBuilder::stroke(px(2.8));
+            let mut path=gpui::PathBuilder::stroke(px(style.stroke));
             let n=(fraction*48.).ceil().max(1.) as usize;
             for i in 0..=n{
                 let a=-std::f32::consts::FRAC_PI_2+std::f32::consts::TAU*fraction*i as f32/n as f32;
-                let pt=gpui::point(px(cx+10.*a.cos()),px(cy+10.*a.sin()));
+                let pt=gpui::point(px(cx+style.radius*a.cos()),px(cy+style.radius*a.sin()));
                 if i==0{path.move_to(pt)}else{path.line_to(pt)}
             }
             if let Ok(path)=path.build(){window.paint_path(path,rgb(color));}
         };
-        draw(window,1.,0xE0E1E5);
-        if total>0{draw(window,done as f32/total as f32,0x278757)}
-    }).size(px(26.)).flex_shrink_0()
+        draw(window,1.,style.track);
+        draw(window,ring_fraction(done,total),style.complete);
+    }).size(px(style.extent)).flex_shrink_0()
+}
+fn ring(done:usize,total:usize)->impl IntoElement{styled_ring(done,total,BOARD_RING)}
+fn todo_header_ring(done:usize,total:usize)->impl IntoElement{styled_ring(done,total,TODO_HEADER_RING)}
+#[derive(Debug,PartialEq,Eq)]
+enum TodoHeaderSummary { Current(String), Complete }
+fn todo_header_summary(data:&StudyDashboard,task:Option<&str>)->Option<TodoHeaderSummary>{
+    let (done,total)=data.todo_progress(task);
+    if total==0{return None;}
+    if done==total{return Some(TodoHeaderSummary::Complete);}
+    let current=data.schedule.tasks.iter().filter(|t|t.status!=TaskStatus::Invalidated).map(|t|t.id.as_str()).collect::<BTreeSet<_>>();
+    let matches=|item:&&litshop_research::study_scheduler::StudyTodo|
+        current.contains(item.task_id.as_str())&&task.is_none_or(|id|item.task_id==id);
+    let items=data.todos.iter().filter(matches);
+    items.clone().find(|item|item.status==TodoStatus::Running)
+        .or_else(||items.clone().find(|item|item.status==TodoStatus::Pending))
+        .map(|item|TodoHeaderSummary::Current(item.title.clone()))
+}
+// Popover supplies its actual open state through Selectable. Keep the
+// one-line projection out of the open list, without resizing the header.
+struct TodoProgressTrigger{
+    done:usize,total:usize,summary:Option<TodoHeaderSummary>,preview_width:f32,selected:bool,
+}
+impl gpui_component::Selectable for TodoProgressTrigger{
+    fn selected(mut self,selected:bool)->Self{self.selected=selected;self}
+    fn is_selected(&self)->bool{self.selected}
+}
+impl IntoElement for TodoProgressTrigger{
+    type Element=Div;
+    fn into_element(self)->Div{
+        let Self{done,total,summary,preview_width,selected}=self;
+        let button=gpui_component::Selectable::selected(Button::new("study-todo-collapse").ghost().small().h(px(30.)),selected)
+            .child(div().flex().items_center().gap_2()
+                .child(ds::icon("chevron-down",ds::MUTED,15.))
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("study.progress.table")))
+                .child(todo_header_ring(done,total)).child(muted(format!("{done}/{total}"))));
+        let preview=summary.filter(|_|preview_width>0.).map(|summary|{
+            let mut cell=div().w(px(preview_width)).h(px(30.)).flex().items_center().min_w_0();
+            if !selected{
+                let (label,color)=match summary{
+                    TodoHeaderSummary::Current(title)=>(approval_visible(&title),ds::MUTED),
+                    TodoHeaderSummary::Complete=>(i18n::text("study.native.todos-complete").to_string(),0x278757),
+                };
+                cell=cell.child(div().w_full().min_w_0().text_sm().truncate().text_color(rgb(color)).child(label));
+            }
+            cell
+        });
+        div().flex().items_center().gap_1().h(px(30.)).child(button).children(preview)
+    }
 }
 pub(in crate::agent_ui) fn render_task_todo(measured:research_column::ColumnMeasure,data:&StudyDashboard,task:Option<&str>,_collapsed:bool,editable:bool,history:Option<project_review::ProjectBinding>,cx:&mut Context<AgentWindow>,_toggle:impl Fn(&mut AgentWindow,&mut Context<AgentWindow>)+'static)->Div{
     let lookups=data.schedule.tasks.iter().filter_map(|t|WorkLookup::task(data,t).map(|lookup|(t.id.as_str(),lookup))).collect::<BTreeMap<_,_>>();
@@ -165,11 +223,8 @@ pub(in crate::agent_ui) fn render_task_todo(measured:research_column::ColumnMeas
     let weak=cx.weak_entity();
     let popup_id=SharedString::from(format!("study-progress-{}-{}",history.as_ref().map(|b|b.id.as_str()).unwrap_or(""),task.unwrap_or("all")));
     let popup_history=history.clone();
-    let trigger=Button::new("study-todo-collapse").ghost().small().h(px(30.))
-        .child(div().flex().items_center().gap_2()
-            .child(ds::icon("chevron-down",ds::MUTED,15.))
-            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("study.progress.table")))
-            .child(ring(done,total)).child(muted(format!("{done}/{total}"))));
+    let trigger=TodoProgressTrigger{done,total,summary:todo_header_summary(data,task),
+        preview_width:(measured.width()-250.-if editable&&task_id.is_some(){38.}else{0.}).clamp(0.,340.),selected:false};
     // A real GPUI overlay, not a child in the column. Closing (Escape, click
     // outside or trigger) never changes the transcript/composer geometry.
     div().w_full().flex().items_center().gap_1().border_b_1().border_color(rgb(ds::LINE))
@@ -397,7 +452,6 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
         .child({
             let root=root.to_owned();let id=project_id.to_owned();
             div().flex().flex_shrink_0().justify_end().items_center().gap_1().p_2()
-                .children(data.map(|d|{let(done,total)=d.progress();div().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}")))}))
                 .children(publish.map(|target|Button::new("board-publish-results").small().ghost().label(i18n::compact("result.publish-action")).disabled(!enabled).on_click(cx.listener(move|this,_,window,cx|{
                     if enabled{let result=this.publish_board_result(&target,window,cx);this.report(result,cx);}
                 }))))
@@ -406,14 +460,15 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                         if enabled {let result=this.open_board_role_routing(&root,&id,window,cx);this.report(result,cx);}
                     })))
         });
-    let Some(data)=data else{return shell.child(div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint")));};
+    let Some(data)=data else{return shell.child(div().id("study-graph-scroll").flex_1().min_h_0().min_w_0().overflow_scroll()
+        .child(div().w(px(BOARD_CANVAS_MIN_W)).min_h(px(100.)).p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint"))));};
     let card_heights=data.schedule.tasks.iter().map(|task|{
         let has_todo=data.todos.iter().any(|item|item.task_id==task.id&&matches!(item.status,TodoStatus::Running|TodoStatus::Pending));
         let height=card_height(has_todo,statistics.contains_key(&task.id));
         (task.id.clone(),height)
     }).collect::<BTreeMap<_,_>>();
     let points=positions(&data.schedule.tasks,&card_heights);
-    let width=points.values().map(|p|p.0+CARD_W+PAD).fold(390.,f32::max);
+    let width=points.values().map(|p|p.0+CARD_W+PAD).fold(BOARD_CANVAS_MIN_W,f32::max);
     let height=points.iter().map(|(id,p)|p.1+card_heights[id]+PAD).fold(100.,f32::max);
     let mut edges=Vec::new();
     for task in &data.schedule.tasks{
@@ -451,6 +506,7 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
     }).absolute().top(px(0.)).left(px(0.)).w(px(width)).h(px(height));
     shell=shell.child(div().flex().flex_1().min_h_0().min_w_0().child(render_graph_task_history(data,root,project_id,bindings,selected,enabled,cx)).child(div().id("study-graph-scroll").min_h_0().min_w_0().flex_1().overflow_scroll()
         .child(div().relative().w(px(width)).h(px(height)).child(arrows)
+            .children(data.schedule.tasks.is_empty().then(||div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.none"))))
             .children(data.schedule.tasks.iter().map(|task|{
                 let (x,y)=points[&task.id];
                 let stats=statistics.get(&task.id);
@@ -508,6 +564,42 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn central_board_canvas_keeps_full_requested_baseline(){assert_eq!(BOARD_CANVAS_MIN_W,1200.);}
+
+    #[test]
+    fn todo_header_summary_uses_current_scoped_checklist_only(){
+        use litshop_research::study_scheduler::{StudySnapshot,StudyTodo};
+        let mut invalid=task("invalid",&[]);invalid.status=TaskStatus::Invalidated;
+        let mut data=StudyDashboard{schedule:StudySnapshot{title:String::new(),goal:String::new(),revision:1,tasks:vec![task("a",&[]),task("b",&[]),invalid]},
+            timelines:Default::default(),todos:vec![],task_summaries:Default::default(),permanent_task_titles:Default::default()};
+        let todo=|name:&str,task_id:&str,status|StudyTodo{id:name.into(),task_id:task_id.into(),title:name.into(),status,revision:1,created_ms:1,updated_ms:1,
+            started_ms:None,ended_ms:None,invalidated_ms:None,invalidated_reason:None};
+        assert_eq!(todo_header_summary(&data,Some("a")),None);
+        data.todos=vec![todo("other running","b",TodoStatus::Running),todo("invalid task","invalid",TodoStatus::Running),
+            todo("next","a",TodoStatus::Pending),todo("running","a",TodoStatus::Running),todo("prior","a",TodoStatus::Done),todo("removed","a",TodoStatus::Invalidated)];
+        assert_eq!(todo_header_summary(&data,Some("a")),Some(TodoHeaderSummary::Current("running".into())));
+        assert_eq!(todo_header_summary(&data,Some("invalid")),None);
+        data.todos[3].status=TodoStatus::Done;
+        assert_eq!(todo_header_summary(&data,Some("a")),Some(TodoHeaderSummary::Current("next".into())));
+        data.todos[2].status=TodoStatus::Done;
+        assert_eq!(todo_header_summary(&data,Some("a")),Some(TodoHeaderSummary::Complete));
+        assert_eq!(todo_header_summary(&data,None),Some(TodoHeaderSummary::Current("other running".into())));
+        data.todos.retain(|item|item.status==TodoStatus::Invalidated);
+        assert_eq!(todo_header_summary(&data,Some("a")),None);
+    }
+
+    #[test]
+    fn todo_progress_title_ring_is_compact_and_empty_has_no_completion_arc(){
+        let r=TODO_HEADER_RING;
+        assert!((13. ..=14.).contains(&(2.*r.radius+r.stroke)));
+        assert!((1.5..=2.).contains(&r.stroke));
+        assert_eq!(r.extent,14.);
+        assert_eq!(r.track,ds::LINE);assert_eq!(r.complete,0x278757);
+        assert_eq!(ring_fraction(0,0),0.);assert_eq!(ring_fraction(0,3),0.);
+        assert_eq!(ring_fraction(1,2),0.5);assert_eq!(ring_fraction(3,3),1.);
+        assert_eq!(BOARD_RING.extent,26.);assert_eq!(BOARD_RING.stroke,2.8);
+    }
     use super::*;
     fn task(id:&str,deps:&[&str])->StudyTask{
         StudyTask{prompt_config:None, id:id.into(),title:id.into(),prompt:String::new(),dependencies:deps.iter().map(|d|d.to_string()).collect(),parent_id:None,

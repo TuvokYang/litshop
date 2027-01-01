@@ -233,6 +233,7 @@ struct Conversation{
     /// Explicit local-only viewer: never attached to the process manager.
     local_history:Option<SavedConversation>,
     catalog_readonly:bool,
+    quick_origin_title:Option<String>, // exact persisted quick archive, never a live task/actor
     independent:bool,
     independent_workspace:Option<PathBuf>,
     independent_lease:Option<Arc<litshop_research::study_workspace_tools::IndependentWorkspaceToolLease>>,
@@ -352,7 +353,7 @@ impl Conversation{
             if matches!(event,gpui_component::input::InputEvent::Change|gpui_component::input::InputEvent::Focus|gpui_component::input::InputEvent::Blur){cx.notify();}
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,suggested_coordinator:None,test_only:false,composer,
-            source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),prompt_draft:Default::default(),voice:Default::default(),messages:vec![],scroll:ChatScroll::default(),local_history:None,catalog_readonly:false,independent:false,independent_workspace:None,independent_lease:None,independent_tools:None,subagents:None,retired_subagents:vec![],child_cards:vec![],response:String::new(),
+            source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),prompt_draft:Default::default(),voice:Default::default(),messages:vec![],scroll:ChatScroll::default(),local_history:None,catalog_readonly:false,quick_origin_title:None,independent:false,independent_workspace:None,independent_lease:None,independent_tools:None,subagents:None,retired_subagents:vec![],child_cards:vec![],response:String::new(),
             status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,environment:None,lazy:None,accepted_compaction:None,compaction_first_send:false,research_lease:None,workspace_auto:None,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session(),xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
     pub(super) fn stable_id(&self)->&str{&self.id}
@@ -394,6 +395,7 @@ fn revoke_on_turn_cancel(mode:ResearchMode,additional_scope:bool)->bool{
     mode.write()||additional_scope
 }
 fn conversation_title(c:&Conversation)->String{
+    if let Some(title)=c.quick_origin_title.as_ref(){return approval_visible(title);}
     // The first human prompt is a display-only title. Ignore supplemental
     // source text and fold whitespace; never rename a persisted binding.
     c.messages.iter().find(|(human,_)|*human).and_then(|(_,s)|{
@@ -628,6 +630,7 @@ pub(super) struct AgentWindow{
     independent_children:Option<Subagents>,
     workspace_reviews:workspace_review_ui::WorkspaceReviewQueue,
     workspace_policy_open:Option<String>,
+    composer_capability_tab:std::rc::Rc<Cell<litshop_research::lazy_capabilities::ComposerCapabilityKind>>,
     composer_policy_column:research_column::ColumnMeasure,
     transcript_column:research_column::ColumnMeasure,
     study_column:research_column::ColumnMeasure,
@@ -733,7 +736,7 @@ impl AgentWindow{
         let mut session_manager=SessionManager::new();
         session_manager.set_result_guard(secret_requests.guard()).expect("Fresh session manager accepts its host output guard");
         let scheduler_guard=secret_requests.guard();
-        let mut this=Self{manager:session_manager,secret_requests,outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,independent_review:None,independent_prompt:None,independent_children:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,composer_policy_column:Default::default(),transcript_column:Default::default(),study_column:Default::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
+        let mut this=Self{manager:session_manager,secret_requests,outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,independent_review:None,independent_prompt:None,independent_children:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,composer_capability_tab:std::rc::Rc::new(Cell::new(litshop_research::lazy_capabilities::ComposerCapabilityKind::Mcp)),composer_policy_column:Default::default(),transcript_column:Default::default(),study_column:Default::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
@@ -818,7 +821,7 @@ impl AgentWindow{
     fn new_conversation_in(&mut self,owner:Option<project_review::ProjectBinding>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         // Consume the nonpersistent window placeholder, including source material
         // explicitly sent to a floating window, only after choosing a destination.
-        if let Some(initial)=self.conversations.get_mut(&self.active).filter(|c|!c.independent&&c.owner_project.is_none()&&c.local_history.is_none()&&c.profile_id.is_none()&&!c.busy&&c.messages.is_empty()){
+        if let Some(initial)=self.conversations.get_mut(&self.active).filter(|c|!c.catalog_readonly&&!c.independent&&c.owner_project.is_none()&&c.local_history.is_none()&&c.profile_id.is_none()&&!c.busy&&c.messages.is_empty()){
             if owner.is_some(){
                 initial.owner_project=owner;let id=self.active.clone();self.select_conversation(&id);return Ok(());
             }
@@ -833,7 +836,7 @@ impl AgentWindow{
         anyhow::ensure!(self.conversation_navigation_enabled(),i18n::text("study.busy"));
         // Reuse only the unowned, unsaved initial placeholder. Test and
         // imported read-only histories never acquire independent authority.
-        if !self.conversations.get(&self.active).is_some_and(|c|!c.independent&&c.owner_project.is_none()&&c.local_history.is_none()&&c.profile_id.is_none()&&!c.busy&&c.messages.is_empty()){
+        if !self.conversations.get(&self.active).is_some_and(|c|!c.catalog_readonly&&!c.independent&&c.owner_project.is_none()&&c.local_history.is_none()&&c.profile_id.is_none()&&!c.busy&&c.messages.is_empty()){
             self.new_conversation_in(None,window,cx)?;
         }
         self.conversations.get_mut(&self.active).context("Conversation missing")?.independent=true;
@@ -1517,7 +1520,7 @@ impl AgentWindow{
         anyhow::ensure!(live_conversation_count(&self.conversations,&self.closing_conversations)>1,i18n::text("agent.keep-chat"));
         let id=self.active.clone();
         let c=self.conversations.get(&id).context("conversation missing")?;
-        if c.local_history.is_none()&&(c.busy||!c.messages.is_empty())&&MessageDialog::new()
+        if c.local_history.is_none()&&c.quick_origin_title.is_none()&&(c.busy||!c.messages.is_empty())&&MessageDialog::new()
             .set_title(i18n::text("agent.close-chat")).set_description(i18n::text("agent.close-warning"))
             .set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(())}
         self.chat_filing.cancel_open();
@@ -2181,7 +2184,7 @@ impl AgentWindow{
                 .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=false;cx.notify();}))))
              .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
                  .child(c.owner_project.as_ref().map(|p|approval_visible(&p.name)).unwrap_or_else(||conversation_title(c))))
-             .children((!c.independent).then(||self.verification_button(c,cx)).flatten())
+             .children((!c.independent&&c.quick_origin_title.is_none()).then(||self.verification_button(c,cx)).flatten())
              .children(c.independent_workspace.is_some().then(||div().flex().items_center().gap_1().text_xs().text_color(rgb(ds::MUTED)).child(ds::icon("folder",ds::MUTED,15.)).child("workspace/")))
              .children(((c.local_history.is_some()||self.manager.status(&c.id).is_some_and(|s|s.remote_id.is_some()))&&!c.busy).then(||ds::chat_action("agent-history-save","export",i18n::action("agent.history-save"),true).on_click(cx.listener(|this,_,window,cx|{
                  let r=this.save_history(window,cx);this.report(r,cx);
@@ -2195,7 +2198,7 @@ impl AgentWindow{
                         }))
                     })
              }))
-             .children((c.local_history.is_some()||c.catalog_readonly).then(||self.render_conversation_settings(None,cx)))
+             .children((c.quick_origin_title.is_none()&&(c.local_history.is_some()||c.catalog_readonly)).then(||self.render_conversation_settings(None,cx)))
              .children((live_conversation_count(&self.conversations,&self.closing_conversations)>1).then(||ds::chat_action("agent-chat-close","close",i18n::action("agent.close-chat"),true).on_click(cx.listener(|this,_,_,cx|{let r=this.close_conversation();this.report(r,cx);})) ))
              ))
           .child(div().id(scroll_id).flex_1().min_h_0().overflow_y_scroll().track_scroll(&c.scroll.handle)
@@ -2375,6 +2378,7 @@ impl AgentWindow{
                     .child(self.render_context_picker(c,editable,cx))
                     .child(session_controls::composer_action_themed("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true,cx)
                         .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
+                    .child(self.render_composer_capabilities(c,cx))
                     .child(model_controls)
                     .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()).and_then(|s|
                         session_controls::composer_turn_summary(s,compact_composer,cx)))
@@ -2465,7 +2469,7 @@ impl AgentWindow{
                 Some((root,id))=>c.sidebar_project().is_some_and(|b|b.root==root&&b.id==id),
                 // Only expose the actual read-only legacy record opened by the
                 // owner so it can be recovered by dragging. No loose draft list.
-                None=>c.independent || c.id==self.active && c.local_history.is_some() &&
+                None=>c.independent || c.quick_origin_title.is_some() || c.id==self.active && c.local_history.is_some() &&
                     c.sidebar_project().is_none_or(|b|!self.project_ui.contains_sidebar_project(b)),
             }
         }).collect::<Vec<_>>();
@@ -2473,7 +2477,7 @@ impl AgentWindow{
         div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
             .children(ordered.into_iter().rev().map(|c|{
               let id=c.id.clone();
-              let drag = study_project_ui::ChatDrag::new(c);let ordinary=c.independent;
+              let drag = study_project_ui::ChatDrag::new(c);let fixed_origin=c.independent||c.quick_origin_title.is_some();let quick=c.quick_origin_title.is_some();
               let closing=self.closing_conversations.contains(&id);
               let phase=self.manager.status(&id).map(|s|s.phase);
               let state=if closing{"agent.closing"}else{conversation_phase_key(c.local_history.is_some(),phase)};
@@ -2482,14 +2486,15 @@ impl AgentWindow{
                   format!("{} · {}",approval_visible(&binding.name),title)
               }else{title.clone()};
               let mut row=i18n::data(conversation_title_preview(&display_title,if self.floating{70}else if project.is_some(){115}else{145}));
-              row.full=format!("{}\n{} {} · {}{}",display_title,i18n::text("agent.chat"),id,i18n::text(state),c.profile_name.as_ref().map(|p|format!(" · {}",approval_visible(p))).unwrap_or_default()).into();
+              row.full=if quick{format!("{}\n{}",display_title,i18n::text("agent.chat.quick-origin")).into()}
+                  else{format!("{}\n{} {} · {}{}",display_title,i18n::text("agent.chat"),id,i18n::text(state),c.profile_name.as_ref().map(|p|format!(" · {}",approval_visible(p))).unwrap_or_default()).into()};
               let active=!project_visible&&self.active==id;
               let tip=row.full.clone();
               div().id(SharedString::from(format!("agent-conversation-{id}"))).tab_index(0).min_w_0().flex_shrink_0()
                 .h(px(27.)).flex().items_center().gap_1().px_1().rounded_md().cursor_pointer()
                 .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                .when(!ordinary,|el|el.on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone())))
+                .when(!fixed_origin,|el|el.on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone())))
                 .child(ds::state_icon("chat", match state { "agent.running" => ds::ACCENT, "agent.failed" => ds::DANGER, _ => ds::MUTED }, 15.))
                 .child(research_sidebar_title().flex_1().min_w_0().text_sm().truncate().child(row.label))
                 .when(!navigation_enabled,|el|el.opacity(0.55))
@@ -2587,10 +2592,23 @@ mod verification_view;
 mod chat_filing;
 #[path="agent_composer_ui.rs"]
 mod composer_ui;
+#[path="agent_composer_capabilities.rs"]
+mod composer_capabilities;
 #[path="agent_message_width.rs"]
 mod message_width;
 #[path="agent_message_row.rs"]
 mod message_row;
+/// Quick assistant is deliberately direct dialogue text only, using the
+/// same control-escaping/responsive row renderer as the native transcript.
+pub(super) fn quick_assistant_text(window:&Window,human:bool,text:&str)->Div{
+    message_row::text(window,if human{message_row::Origin::ConversationUser}else{message_row::Origin::ApiResponse},text)
+}
+pub(super) fn quick_assistant_ring(used:Option<u64>,size:Option<u64>,cx:&App)->gpui::AnyElement{
+    session_controls::quick_assistant_ring(used,size,cx)
+}
+pub(super) fn refresh_quick_assistant_history(agent:&Entity<AgentWindow>,cx:&mut App){
+    agent.update(cx,|view,cx|{view.invalidate_quick_conversation_history();cx.notify();});
+}
 #[path="agent_voice_ui.rs"]
 mod agent_voice_ui;
 #[path="agent_workspace_policy_ui.rs"]

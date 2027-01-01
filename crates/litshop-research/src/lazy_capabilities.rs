@@ -16,6 +16,26 @@ pub const READER: &str = "read_workspace_file";
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CapabilityKind {Tool, Mcp, Skill, Workflow}
 
+/// Owner-only display of the frozen reviewed directory. Loaded is a catalogue
+/// observation, not an effect grant. No stable alias, revision or schema.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ComposerCapabilityKind{Mcp,Subagent,Skill,Workflow}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ComposerCapability{pub kind:ComposerCapabilityKind,pub title:String,pub description:String,pub loaded:bool}
+/// Only descriptive fields from an actual reviewed helper directory. No
+/// candidate token, profile identity, path or child tool grant is included.
+fn composer_row(kind:ComposerCapabilityKind,title:&str,description:&str,loaded:bool)->Option<ComposerCapability>{
+    if crate::prompt_framework::portable_text_has_local_path(title)||crate::prompt_framework::portable_text_has_local_path(description){return None}
+    Some(ComposerCapability{kind,title:short_public_description(title).ok()?,description:short_public_description(description).ok()?,loaded})
+}
+pub fn composer_subagents(directory:&[serde_json::Value])->Vec<ComposerCapability>{
+    directory.iter().take(128).filter_map(|v|{
+        let title=v.get("label").or_else(||v.get("alias"))?.as_str()?;
+        let description=v.get("description").or_else(||v.get("purpose"))?.as_str()?;
+        composer_row(ComposerCapabilityKind::Subagent,title,description,false)
+    }).collect()
+}
+
 fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.len() <= 192
         && value.split('/').all(|s| !s.is_empty() && s.bytes().all(|b|
@@ -145,6 +165,21 @@ impl SessionCatalog {
     pub fn descriptors(&self,kind:CapabilityKind)->impl Iterator<Item=PublicEntry<'_>> {
         self.frozen.values().filter(move |e| e.kind==kind).map(Entry::public)
     }
+    pub(crate) fn composer_research_rows(&self,project:Uuid,task:Uuid)->Option<Vec<ComposerCapability>>{
+        if self.scope!=(CatalogScope::Research{workspace:project,task:Some(task)}){return None}
+        Some(self.frozen.values().filter_map(|e|{
+            let (kind,title)=match e.kind{
+                CapabilityKind::Mcp=>(ComposerCapabilityKind::Mcp,e.description.clone()),
+                CapabilityKind::Skill=>(ComposerCapabilityKind::Skill,e.name.rsplit('/').next()?.to_owned()),
+                CapabilityKind::Workflow=>(ComposerCapabilityKind::Workflow,e.name.rsplit('/').next()?.to_owned()),
+                CapabilityKind::Tool=>return None,
+            };
+            // Distinguish built-in and workspace documents without revealing
+            // file paths; opaque MCP transport selection IDs stay private.
+            let description=if e.kind==CapabilityKind::Mcp{if e.description.starts_with("MCP resource:"){"MCP resource".into()}else{"MCP tool".into()}}else{format!("{} · {}",if e.name.starts_with("builtin/"){"Built-in"}else{"Workspace"},e.description)};
+            composer_row(kind,&title,&description,self.active.contains(&e.name))
+        }).collect())
+    }
     /// Validate both the original fingerprint and current host eligibility in the
     /// callback. Do not touch the effective rights; dispatch always rechecks them.
     pub fn load(&mut self,name:&str,mut live:impl FnMut(&Entry)->bool)->Result<&Entry>{
@@ -203,6 +238,25 @@ mod tests{
         vec![e(CapabilityKind::Tool,READER,'a'),e(CapabilityKind::Tool,"find",'b'),
              e(CapabilityKind::Mcp,"mcp_search",'c'),e(CapabilityKind::Skill,"workspace/skills/report",'d'),
              e(CapabilityKind::Workflow,"builtin/workflows/verify",'e'),e(CapabilityKind::Tool,"other",if ready{'f'}else{'0'})]
+    }
+    #[test]
+    fn composer_rows_exact_scope_and_load_observation_not_grant(){
+        let workspace=Uuid::new_v4();let task=Uuid::new_v4();
+        let mut c=SessionCatalog::new(workspace,Some(task),mk(true),|_|true).unwrap();
+        assert!(c.composer_research_rows(workspace,Uuid::new_v4()).is_none());
+        assert!(c.composer_research_rows(Uuid::new_v4(),task).is_none());
+        let before=c.composer_research_rows(workspace,task).unwrap();
+        assert_eq!(before.len(),3);
+        assert!(before.iter().all(|r|!r.loaded));
+        assert!(before.iter().all(|r|!r.title.contains("mcp_search")&&!r.title.contains("workspace/")));
+        c.load("mcp_search",|_|true).unwrap();
+        let after=c.composer_research_rows(workspace,task).unwrap();
+        assert_eq!(after.iter().filter(|r|r.loaded).count(),1);
+        assert!(!c.is_active("mcp_search",|_|false)); // display is not authority
+        let helpers=composer_subagents(&[serde_json::json!({"candidate_id":"opaque","alias":"Executor 1","purpose":"Perform research","profile_id":"private"})]);
+        assert_eq!(helpers[0].title,"Executor 1");assert_eq!(helpers[0].description,"Perform research");
+        assert!(!helpers[0].loaded);
+        assert!(composer_subagents(&[serde_json::json!({"label":"Helper","description":"/home/owner/private"})]).is_empty());
     }
     #[test]
     fn defaults_and_real_success_control_preload_and_live_revocation(){

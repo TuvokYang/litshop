@@ -139,6 +139,17 @@ impl LazyTransport{
     /// identity from the held lease, not a schema field or a model argument.
     /// Ordinary raw-definition constructors intentionally cannot preload PTC.
     pub fn for_research_lease(project:Uuid,task:Option<Uuid>,lease:&Arc<ResearchSessionLease>,ext:Option<FrozenExtensions>)->Result<Arc<Self>>{
+        Self::for_lease_surface(project,task,lease,ext,None)
+    }
+    /// Scheduled signal is the only extra handler outside this same held
+    /// ResearchSessionLease. It cannot masquerade as a pinned recipe.
+    pub(crate) fn for_scheduled_lease(project:Uuid,task:Uuid,lease:&Arc<ResearchSessionLease>,ext:Option<FrozenExtensions>,signal:Option<&Value>)->Result<Arc<Self>>{
+        if let Some(d)=signal{
+            ensure!(d["name"]==litshop_plugins::signal_wire::TOOL,"Unexpected scheduled extra schema");
+        }
+        Self::for_lease_surface(project,Some(task),lease,ext,signal)
+    }
+    fn for_lease_surface(project:Uuid,task:Option<Uuid>,lease:&Arc<ResearchSessionLease>,ext:Option<FrozenExtensions>,signal:Option<&Value>)->Result<Arc<Self>>{
         ensure!(lease.authorized(),"reviewed research lease unavailable");
         let revisions=lease.pinned_recipe_revisions();
         let recipes=if revisions.is_empty(){None}else{
@@ -146,7 +157,9 @@ impl LazyTransport{
             ensure!(Uuid::parse_str(id).ok()==Some(project)&&generation>0&&lease.authorized(),"reviewed recipe scope changed");
             Some(PinnedRecipes{generation,revisions,lease:Arc::downgrade(lease)})
         };
-        Self::new_scoped(project,task,lease.tool_definitions(),ext,false,recipes)
+        let mut definitions=lease.tool_definitions().to_vec();
+        definitions.extend(signal.cloned());
+        Self::new_scoped(project,task,&definitions,ext,false,recipes)
     }
     pub(crate) fn independent(chat:Uuid,defs:&[Value])->Result<Arc<Self>>{
         ensure!(defs.iter().all(|d|d["name"].as_str().is_some_and(|name|
@@ -181,6 +194,11 @@ impl LazyTransport{
         entries.extend(mcp.entries());
         let catalog=if independent{SessionCatalog::independent(project,entries)?}else{SessionCatalog::new(project,task,entries,|_|true)?};
         Ok(Arc::new(Self{catalog:Mutex::new(catalog),schemas,ext,mcp,recipes}))
+    }
+    /// Read-only, non-blocking snapshot of this exact frozen research task.
+    /// Never performs a live policy/source review or activates any item.
+    pub fn composer_capabilities(&self,project:Uuid,task:Uuid)->Option<Vec<crate::lazy_capabilities::ComposerCapability>>{
+        self.catalog.try_lock().ok()?.composer_research_rows(project,task)
     }
     pub fn native(self:&Arc<Self>,native:AcpNativeTools)->Result<AcpNativeTools>{native.with_lazy_view(self.clone())}
     pub fn xml_names(&self)->Vec<String>{std::iter::once(LOAD.to_owned()).chain(self.schemas.keys().filter(|n|litshop_plugins::research_xml::is_xml_research_tool(n)).cloned()).collect()}

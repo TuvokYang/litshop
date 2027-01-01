@@ -20,6 +20,7 @@ pub use agent_pdf_original::{AgentPdfOriginalProof,AgentPdfOriginalStage,MAX_AGE
 pub use agent_source::{AgentSourceLocator, AgentSourceSelection, AgentSourceSnapshot};
 mod evidence_note;
 pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSourceCheck, EvidenceVerificationReport, RecordedAnnotationLocation};
+pub mod editable_text;
 mod attachment_resources;
 mod attachment_ingest;
 mod import_unit;
@@ -70,6 +71,8 @@ pub use semantic_merge::{
 pub mod ocr_corrections;
 mod rich_notes;
 pub mod reader_assistant;
+mod reader_annotation_clear;
+pub use reader_annotation_clear::{reader_annotation_scope_matches,ReaderAnnotationClearRequest,ReaderAnnotationClearReceipt};
 pub mod literature_validation;
 mod note_backlinks;
 pub use note_backlinks::{BacklinkIndexReport,NoteLinkTarget, NoteBacklinkQuery, NoteBacklinkCursor, NoteBacklink, NoteBacklinkPage};

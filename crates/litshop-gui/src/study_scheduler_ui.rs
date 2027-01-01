@@ -666,6 +666,11 @@ impl SchedulerUi {
                             scope,
                             grant.owner_project()?,
                         )?;
+                        // Existing owner-selected future-session recipe pins
+                        // may contribute only over these exact selected base
+                        // tools. The full recipe is shown in this same
+                        // launch consent; delegated/plain launch paths do not attach.
+                        review=review.with_scheduled_pinned_recipes()?;
                         self.grant_review = Some(grant);
                     }
                     review=self.runner.as_ref().context("Study unavailable")?.review_pending_handoffs(review)?;
@@ -1011,6 +1016,13 @@ impl AgentWindow {
     /// Actual local retained inbox, not an ACP send. Unsolicited mid-turn
     /// delivery is unnegotiated; never cast this as an ordinary chat queue
     /// or a lifecycle question answer. Existing ask_question remains exact.
+    fn task_capability_button(&self,binding:TaskInputBinding,cx:&mut Context<Self>)->Div{
+        self.composer_capabilities_button("task-composer-capabilities",move|this|{
+            let state=&this.scheduler_ui;
+            if state.native_owner.main_selected||state.group_overview||state.input_binding().as_ref()!=Some(&binding){return None}
+            state.runner.as_ref()?.composer_task_capabilities(&binding.project_id,binding.project_generation,&binding.task_id,binding.run.as_deref()?)
+        },cx)
+    }
     fn retain_task_composer(&mut self,binding:&TaskInputBinding,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let state=&mut self.scheduler_ui;
         anyhow::ensure!(state.owner_input_editable()&&state.input_binding().as_ref()==Some(binding),"Task attempt input review changed");
@@ -1682,10 +1694,12 @@ impl AgentWindow {
                 let ready=can_run&&!draft.trim().is_empty()&&editable;
                 let changed=editable&&!draft.trim().is_empty()&&draft!=t.prompt;
                 let save_binding=binding.clone();let grant_binding=binding.clone();let run_binding=binding;
+                let capability_binding=run_binding.clone();
                 div().w_full().flex_none().flex().flex_col().items_center().pb_3()
                     .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
                         .child(Input::new(&c.input).appearance(false).disabled(!editable).w_full())
                         .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
+                            .child(self.task_capability_button(capability_binding,cx))
                             .child(session_controls::composer_action("task-grant-run","shield",i18n::action("study.task.grant-tools"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
                                 if ready{let r=this.submit_task_composer(&grant_binding,true,window,cx);this.scheduler_ui.report(r);cx.notify();}
                             })))
@@ -1703,10 +1717,13 @@ impl AgentWindow {
                 let editable=state.owner_input_editable();
                 let save=active.as_ref().is_some_and(|(c,_)|editable&&!c.input.read(cx).value().trim().is_empty());
                 let binding=active.as_ref().map(|(_,b)|b.clone());
+                let capability_binding=state.input_binding();
                 div().w_full().flex_none().flex().flex_col().items_center().pb_3()
                     .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
                         .children(active.map(|(c,_)|Input::new(&c.input).appearance(false).disabled(!editable).w_full()))
                         .child(div().h(px(34.)).flex().items_center().gap_1().justify_end()
+                            .children(capability_binding.map(|b|self.task_capability_button(b,cx)))
+                            .child(div().flex_1())
                             .children(binding.filter(|_|save).map(|binding|button("task-retain-input",i18n::action("study.task.retain-input")).on_click(cx.listener(move|this,_,window,cx|{
                                 let r=this.retain_task_composer(&binding,window,cx);this.scheduler_ui.report(r);cx.notify();
                             }))))
@@ -2703,6 +2720,12 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
             review_lines(rows, i18n::compact("study.task.project-disclosure"), i18n::text("study.task.review-retained"), false);
         }
     }
+    // Complete inert recipe dataflow in the ordinary approval view (not
+    // hidden behind expanded diagnostics); previous pins alone do not
+    // authorize this task's launch or any additional base tool.
+    for recipe in r.scheduled_recipe_descriptors(){
+        review_value(rows,i18n::text("ptc.title"),recipe);
+    }
     review_field(rows, "study.task.scope", i18n::text(if r.research().is_some() {
         "study.task.granted-scope-value"
     } else {
@@ -2761,6 +2784,9 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
         if let Ok(definitions) = serde_json::to_value(&scope.definitions) {
             review_value(rows, i18n::text("study.task.tool-definitions"), &definitions);
         }
+    }
+    for recipe in r.scheduled_recipe_descriptors(){
+        review_value(rows,i18n::text("ptc.title"),recipe);
     }
     if let Ok(Some(prompt)) = r.native_system_prompt() {
         review_field(rows, "study.task.system-instructions", &prompt);

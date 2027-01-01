@@ -662,10 +662,21 @@ impl AgentWindow{
         let transition=if pending{Some(SessionPhase::Opening)}else if present{stamp.as_ref().map(|v|v.phase)}else{None};
         let close_stamp=stamp.clone();let reclaim_stamp=stamp.clone();let action_stamp=stamp;
         let intent=if cancel{NativeComposerIntent::Cancel}else{NativeComposerIntent::Send};
+        let capability_scope=selection.clone();
+        let capability_epoch=NativeControlStamp::current(state,main).map(|s|s.epoch);
+        let capability_id=ui.main_id().map(str::to_owned);
         Some(div().w_full().flex_none().flex().justify_center().pb_3().child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).flex().flex_col().p_3()
             .child(Input::new(&input).appearance(false).disabled(!send&&!command_available).w_full())
             .children(command_available.then(||muted(i18n::text("study.replacement.command-hint"))))
             .child(div().h(px(34.)).flex().items_center().gap_1()
+                .child(self.composer_capabilities_button(if main{"native-main-capabilities"}else{"native-manual-capabilities"},move|this|{
+                    let s=&this.scheduler_ui;capability_scope.check(s).ok()?;
+                    let epoch=capability_epoch.as_deref()?;
+                    let current=NativeControlStamp::current(s,main)?;
+                    if current.epoch!=epoch||!matches!(current.phase,SessionPhase::Ready|SessionPhase::Running){return None}
+                    if !main{return Some(vec![])} // historical manual dialogue is tool-free
+                    s.runner.as_ref()?.composer_main_capabilities(&capability_scope.project,capability_scope.generation,capability_id.as_deref()?,epoch)
+                },cx))
                 .children(can_connect.then(||button(if main{"native-main-connect"}else{"native-manual-connect"},i18n::action("study.native.connect")).on_click(cx.listener(move|this,_,w,cx|{let r=this.open_native_launch(&selection,w,cx);this.report(r,cx);}))))
                 .children(transition.filter(|p|matches!(p,SessionPhase::Opening|SessionPhase::Closing)).map(|p|muted(i18n::text(if p==SessionPhase::Opening{"study.native.connecting"}else{"study.native.closing"}))))
                 .children(other_manual.then(||muted(i18n::text("study.native.other-manual-active"))))

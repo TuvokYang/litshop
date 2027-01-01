@@ -145,6 +145,19 @@ impl PtcReview {
 pub struct PtcSnapshot { entries:Vec<Entry>,pub(crate) project:StudyProject,pub(crate) generation:u64 }
 impl PtcSnapshot {
     pub fn definitions(&self)->impl Iterator<Item=&Value>{self.entries.iter().map(|e|&e.definition)}
+    /// Host-only exact immutable recipe disclosure. Never add this manifest
+    /// to the model's capability directory or accept it as a grant by itself.
+    pub(crate) fn descriptors(&self)->Vec<Value>{self.entries.iter().map(|e|json!({
+        "name":e.recipe.name,"sha256":e.digest,"definition":e.definition,"manifest":e.recipe
+    })).collect()}
+    /// Select only recipes whose complete concrete local-read dependency
+    /// set is included in the exact already reviewed task grant. The
+    /// original recipe parser has already rejected scripts, network,
+    /// writes, recursion and dynamic names.
+    pub(crate) fn retain_reviewed_dependencies(mut self,available:&BTreeSet<String>)->Option<Self>{
+        self.entries.retain(|e|e.recipe.steps.iter().all(|step|available.contains(&step.call)));
+        (!self.entries.is_empty()).then_some(self)
+    }
     /// Private exact implementation witnesses. Do not put recipe hashes in
     /// the model-facing tool definition or extension directory.
     pub(crate) fn preload_revisions(&self)->BTreeMap<String,String>{
@@ -215,6 +228,28 @@ mod tests {
             Ok(Arc::new(ResearchSessionLease::with_workspace(None,Some(project),Some(workspace))?.with_ptc_tools(pins)?))
         }else{Ok(Arc::new(session(p,"get_study_project")?.with_ptc_tools(pins)?))}
     }
+
+    #[test]
+    fn scheduled_recipe_source_rechecks_under_the_already_held_workspace()->Result<()>{
+        use crate::study_workspace_tools::StudyWorkspaceToolReview;
+        let (_t,p)=setup()?;
+        let review=PtcReview::discover(&p)?;let selected=recipe_hashes(&review);let pins=review.approve(&selected)?;
+        let workspace=StudyWorkspaceToolReview::prepare(&p,"scheduled owner recipe",&BTreeSet::from(["read_workspace_file".into(),"list_workspace".into()]))?
+            .approve(true,|_|Ok(false))?;
+        let project=StudyToolReview::prepare(&p,"scheduled owner recipe",&BTreeSet::from(["get_study_project".into()]))?.approve(true)?;
+        let lease=ResearchSessionLease::with_workspace(None,Some(project),Some(workspace))?;
+        lease.verify_scheduled_recipe_snapshot(&pins)?;
+        let path=p.workspace().join(DIR).join("ptc_project_brief.json");
+        let mut changed=source();changed["result"]=json!({"literal":"edited"});
+        fs::write(&path,serde_json::to_vec(&changed)?)?;
+        assert!(lease.verify_scheduled_recipe_snapshot(&pins).is_err());
+        fs::write(&path,serde_json::to_vec(&source())?)?;
+        lease.verify_scheduled_recipe_snapshot(&pins)?;
+        let lease=lease.with_ptc_tools(pins)?;
+        assert_eq!(lease.call_tool("ptc_project_brief",&json!({}))?["data"],"Study literature");
+        Ok(())
+    }
+
     #[test]
     fn real_pinned_recipe_preload_requires_same_task_implementation_and_held_source()->Result<()>{
         use crate::lazy_transport::LazyTransport;

@@ -8,12 +8,6 @@ use gpui::{AnyElement,MouseButton,Point,Pixels,canvas,img,rgba,ClipboardItem};
 pub(super) struct ComparisonBatch{
     initial:bool,results:Vec<(OpenTicket,Result<LoadedDocument>)>,
 }
-#[derive(Clone,Copy)]
-struct DividerDrag{left:PaneToken,right:PaneToken,total:f32,visible_left:f32}
-struct DividerGhost;
-impl Render for DividerGhost{
-    fn render(&mut self,_:&mut Window,_:&mut Context<Self>)->impl IntoElement{div()}
-}
 impl Workbench{
     pub(super) fn comparison_open(&self)->bool{self.comparison.is_open()}
     /// Explicit compare with the current actual PDF tab. Initial left/right
@@ -57,6 +51,18 @@ impl Workbench{
         }
         Ok(())
     }
+    pub(super) fn reopen_comparison_encoding(&mut self,location:reader_tabs::Location,encoding:litshop_publication::text_encoding::TextEncoding,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.comparison_open()&&self.job.is_none()&&self.tabs.contains_location(&location),"Comparison text tab unavailable");
+        self.profiles.require_current()?;
+        let lib=self.library.as_ref().context("Library unavailable")?;
+        let pane=self.comparison.active();let ticket=self.comparison.begin_encoded(pane,lib,location,Some(encoding))?;
+        self.comparison.request_focus_after_load(&ticket);
+        if let Err(e)=self.start_comparison_batch(vec![ticket.clone()],false,cx){
+            if let Some(lib)=self.library.as_ref(){let _=self.comparison.finish(&ticket,Err(anyhow!("Comparison encoding open refused")),lib);}
+            return Err(e);
+        }
+        Ok(())
+    }
     fn start_comparison_batch(&mut self,tickets:Vec<OpenTicket>,initial:bool,cx:&mut Context<Self>)->Result<()>{
         self.start_job(crate::i18n::text("reader.compare.loading"),true,move|lib,control|{
             let results=tickets.into_iter().map(|ticket|{
@@ -73,13 +79,27 @@ impl Workbench{
         if self.comparison.divider_pressed(){return;}
         if self.comparison.focus_ready(token){self.reveal_comparison_focus_tab();cx.notify();}
     }
-    pub(super) fn finish_comparison_batch(&mut self,batch:ComparisonBatch,cx:&mut Context<Self>){
+    pub(super) fn finish_comparison_batch(&mut self,batch:ComparisonBatch,cancelled:bool,cx:&mut Context<Self>){
         let previous=self.comparison.focused_tab_key();
         let mut opened=Vec::new();let mut failed=false;
         for (ticket,result) in batch.results{
             let Some(lib)=self.library.as_ref()else{self.comparison.clear();return};
+            let result=if cancelled{Err(anyhow!("Comparison open cancelled"))}else{result};
             match self.comparison.finish(&ticket,result,lib){
-                Ok(true)=>opened.push(ticket.token()),
+                Ok(true)=>{
+                    opened.push(ticket.token());
+                    if let Some(encoding)=ticket.chosen_encoding(){
+                        let remember=(||->Result<()>{
+                            self.profiles.require_current()?;
+                            anyhow::ensure!(self.root==lib.root(),"Comparison device library changed");
+                            let view=self.comparison.view(ticket.token().pane()).filter(|view|view.token()==ticket.token()).context("Comparison text pane changed")?;
+                            let Document::Publication{publication:p,..}=view.document()else{anyhow::bail!("Comparison text pane changed")};
+                            anyhow::ensure!(p.selected_encoding()==Some(encoding),"Comparison decoder receipt differs");
+                            crate::reader_encoding::remember_encoding(lib.root(),&p.unit_id,&p.attachment_id,p.version,&p.sha256,encoding)
+                        })();
+                        if let Err(e)=remember{self.report(Err(e.context(crate::i18n::text("reader.encoding.preference-failed"))),"");}
+                    }
+                },
                 Ok(false)=>{}, // canceled/replaced actual pane
                 Err(error)=>{failed=true;self.report(Err(error),"");}
             }
@@ -252,7 +272,7 @@ impl Workbench{
         let token=view.token();
         root=root.on_mouse_down(MouseButton::Left,cx.listener(move|this,_,_,cx|this.focus_reader_comparison(token,cx)));
         if let Document::Publication{publication,viewport}=view.document(){
-            return root.child(self.render_comparison_publication(token,publication,viewport,cx)).into_any_element();
+            return root.child(self.render_comparison_publication(token,publication,viewport,width,cx)).into_any_element();
         }
         let Document::Pdf(r)=view.document()else{unreachable!()};
         let idx=pane.index();let current=r.visible_page;let pages=r.pages;let zoom=r.zoom_percent;
@@ -322,63 +342,85 @@ impl Workbench{
                     .flex_1().min_h_0().min_w(px(r.logical_width()+24.))));
         root.into_any_element()
     }
-    fn release_comparison_divider_after_dispatch(&mut self,cx:&mut Context<Self>){
-        let Some(id)=self.comparison.divider_press_id()else{return;};
-        // Keep the fence through both native event phases. For a real drag,
-        // consuming capture is safe: GPUI already took pending_mouse_down at
-        // drag start and clears active_drag after every MouseUp regardless of
-        // propagation. For a press without movement, allow GPUI's pending
-        // capture cleanup, then consume bubble; content callbacks are fenced.
-        if cx.has_active_drag(){cx.stop_propagation();}
-        let weak=cx.weak_entity();cx.defer(move|app|{
-            let _=weak.update(app,|this,cx|{if this.comparison.finish_divider_press(id){cx.notify();}});
-        });
-    }
     pub(super) fn render_reader_comparison(&self,total_center:f32,cx:&mut Context<Self>)->AnyElement{
         let layout=self.comparison.split_layout(total_center);
         let left=self.comparison.view(PaneId::Left).map(|view|view.token());
         let right=self.comparison.view(PaneId::Right).map(|view|view.token());
-        let mut divider=div().id("compare-divider").flex_shrink_0().w(px(layout.divider)).h_full().cursor(gpui::CursorStyle::ResizeLeftRight)
+        // Keep the same 8px layout band, but paint its handle above both
+        // clipped viewports so a document's selection hitbox cannot cover it.
+        let divider=div().id("compare-divider").absolute().left(px(layout.left)).top_0()
+            .w(px(layout.divider)).h_full().cursor(gpui::CursorStyle::ResizeLeftRight)
             .block_mouse_except_scroll().flex().justify_center().child(div().w(px(1.)).h_full().bg(rgb(ds::LINE)));
-        if let (Some(left),Some(right))=(left,right){
-            divider=divider.capture_any_mouse_down(cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
-                if event.button==MouseButton::Left&&this.comparison.begin_divider_press(left,right,f32::from(event.position.x)){cx.notify();}
-            }))
-                // GPUI registers its on_drag pending mouse-down listener
-                // after explicit listeners, and dispatches bubble in reverse.
-                // Therefore the native drag has already armed before we
-                // consume the press, while content behind the divider is blocked.
-                .on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx|{if this.comparison.divider_pressed(){cx.stop_propagation();}}))
-                .on_mouse_up(MouseButton::Left,cx.listener(|this,_,_,cx|{if this.comparison.divider_pressed(){cx.stop_propagation();}}))
-                .on_drag(DividerDrag{left,right,total:total_center,visible_left:layout.left},|_,_,_,cx|cx.new(|_|DividerGhost));
-        }
-        div().size_full().min_w_0().min_h_0().flex().overflow_hidden()
-            .capture_any_mouse_down(cx.listener(|this,event:&gpui::MouseDownEvent,_,cx|{
-                // A new physical press recovers a lost mouse-up (for example
-                // after native focus loss); the divider capture below will
-                // arm a fresh ID, if the press really belongs to the handle.
-                if event.button==MouseButton::Left&&!cx.has_active_drag(){
-                    if let Some(id)=this.comparison.divider_press_id(){this.comparison.finish_divider_press(id);}
-                }
-            }))
-            .capture_any_mouse_up(cx.listener(|this,event:&gpui::MouseUpEvent,_,cx|{
-                if event.button==MouseButton::Left{this.release_comparison_divider_after_dispatch(cx);}
-            }))
-            .on_mouse_up_out(MouseButton::Left,cx.listener(|this,_,_,cx|this.release_comparison_divider_after_dispatch(cx)))
-            .on_mouse_up(MouseButton::Left,cx.listener(|this,_,_,cx|{if this.comparison.divider_pressed(){cx.stop_propagation();}}))
-            .on_drag_move(cx.listener(|this,event:&gpui::DragMoveEvent<DividerDrag>,_,cx|{
-                let drag=event.drag(cx);
-                if let Some(origin)=this.comparison.divider_origin(drag.left,drag.right){
-                    this.comparison.drag_divider(drag.total,drag.visible_left+f32::from(event.event.position.x)-origin);
-                    cx.notify();
-                }
-                // This capture callback belongs exclusively to DividerDrag;
-                // never deliver its moving pointer to a text selection.
-                cx.stop_propagation();
-            }))
+        // The drawing band above and the physical capture below share the
+        // same layout offset. GPUI hitbox.hovered can be false even on the
+        // visible seam; use the actual measured/clipped canvas bounds in
+        // window-local coordinates instead. Register before either pane.
+        let weak=cx.weak_entity();
+        let pressed=self.comparison.divider_pressed();
+        let capture=canvas(|_,_,_|(),move|bounds,(),window,_|{
+            if pressed{window.set_window_cursor_style(gpui::CursorStyle::ResizeLeftRight);}
+            let rectangle=|b:gpui::Bounds<Pixels>|[f32::from(b.left()),f32::from(b.top()),f32::from(b.right()),f32::from(b.bottom())];
+            let measured=rectangle(bounds);
+            let clip=rectangle(window.content_mask().bounds);
+            let down=weak.clone();
+            window.on_mouse_event(move|event:&gpui::MouseDownEvent,phase,window,app|{
+                if !phase.capture()||event.button!=MouseButton::Left{return;}
+                let point=[f32::from(event.position.x),f32::from(event.position.y)];
+                let covered=down.read_with(app,|this,_|this.quick_assistant_blocks_divider(point)).unwrap_or(false);
+                let hit=!covered&&compare::pointer_hits_horizontal_band(measured,clip,layout.left,layout.divider,point);
+                if !hit&&!down.read_with(app,|this,_|this.comparison.divider_pressed()).unwrap_or(false){return;}
+                let blocked=app.has_active_drag()||crate::owned_dialog::active(window,app);
+                let _=down.update(app,|this,cx|{
+                    // Recover a lost release before examining this new press.
+                    let retired=this.comparison.divider_press_id().is_some_and(|id|this.comparison.finish_divider_press(id));
+                    let mut armed=false;
+                    if hit&&!blocked&&!this.notifications.open&&this.mode==WorkbenchMode::Library{
+                        if let (Some(left),Some(right))=(left,right){
+                            armed=this.comparison.begin_divider_press(left,right,point[0],total_center);
+                        }
+                    }
+                    if armed{
+                        // Only the exact measured band and live pair receive
+                        // pointer ownership. No pane focus or selection.
+                        window.prevent_default();cx.stop_propagation();
+                    }
+                    if armed||retired{cx.notify();}
+                });
+            });
+            let motion=weak.clone();
+            window.on_mouse_event(move|event:&gpui::MouseMoveEvent,phase,_,app|{
+                if !phase.capture()||!motion.read_with(app,|this,_|this.comparison.divider_pressed()).unwrap_or(false){return;}
+                let _=motion.update(app,|this,cx|{
+                    if let Some(id)=this.comparison.divider_press_id(){
+                        if event.dragging(){this.comparison.drag_pressed_divider(f32::from(event.position.x));}
+                        else{this.comparison.finish_divider_press(id);}
+                        // This move belonged to the held divider, never to
+                        // a PDF, rendered publication or raw-source selection.
+                        cx.stop_propagation();cx.notify();
+                    }
+                });
+            });
+            window.on_mouse_event(move|event:&gpui::MouseUpEvent,phase,_,app|{
+                if !phase.capture()||event.button!=MouseButton::Left
+                    ||!weak.read_with(app,|this,_|this.comparison.divider_pressed()).unwrap_or(false){return;}
+                let _=weak.update(app,|this,cx|{
+                    if let Some(id)=this.comparison.divider_press_id(){
+                        this.comparison.drag_pressed_divider(f32::from(event.position.x));
+                        // We never armed GPUI's on_drag or a click, so there
+                        // is no native pending-down cleanup to allow through.
+                        // Consume release before any document callback runs.
+                        this.comparison.finish_divider_press(id);
+                        cx.stop_propagation();cx.notify();
+                    }
+                });
+            });
+        }).absolute().top_0().left_0().size_full();
+        div().relative().size_full().min_w_0().min_h_0().flex().overflow_hidden()
+            .child(capture)
             .child(self.render_comparison_pane(PaneId::Left,layout.left,cx))
-            .child(divider)
+            .child(div().flex_shrink_0().w(px(layout.divider)).h_full())
             .child(self.render_comparison_pane(PaneId::Right,layout.right,cx))
+            .child(divider)
             .into_any_element()
     }
 }

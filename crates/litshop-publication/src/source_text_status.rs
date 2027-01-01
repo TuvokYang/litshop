@@ -66,11 +66,11 @@ impl SourceTextStatus{
 /// checkpoint count is bounded by the existing 10 GiB HTML source limit.
 /// Neither the decoded text nor a second full copy of the file is retained.
 pub struct SourceTextScan{
-    bytes:u64,prefix:[u8;4],prefix_len:usize,tail:Vec<u8>,invalid:bool,overflow:bool,
+    bytes:u64,prefix:[u8;4],prefix_len:usize,tail:Vec<u8>,invalid:bool,overflow:bool,decoded:bool,
     position:Position,first_scalar:bool,ending:u8,checkpoints:Vec<Option<Position>>,
 }
 impl Default for SourceTextScan{
-    fn default()->Self{Self{bytes:0,prefix:[0;4],prefix_len:0,tail:Vec::new(),invalid:false,overflow:false,
+    fn default()->Self{Self{bytes:0,prefix:[0;4],prefix_len:0,tail:Vec::new(),invalid:false,overflow:false,decoded:false,
         position:Position::default(),first_scalar:true,ending:0,checkpoints:vec![Some(Position::default())]}}
 }
 impl SourceTextScan{
@@ -117,6 +117,7 @@ impl SourceTextScan{
         let prefix=&self.prefix[..self.prefix_len];
         let valid=!self.invalid&&!self.overflow&&self.tail.is_empty();
         let encoding=if self.overflow{SourceEncoding::Unknown}
+            else if self.decoded{if valid{SourceEncoding::Utf8}else{SourceEncoding::InvalidUtf8}}
             else if prefix.starts_with(&[0xff,0xfe,0,0]){SourceEncoding::Utf32LeBom}
             else if prefix.starts_with(&[0,0,0xfe,0xff]){SourceEncoding::Utf32BeBom}
             else if prefix.starts_with(&[0xff,0xfe]){SourceEncoding::Utf16LeBom}
@@ -135,11 +136,27 @@ impl SourceTextScan{
 impl SourceTextStatus{
     /// Small already verified in-memory input (e.g. native Markdown parser).
     pub fn from_bytes(bytes:&[u8])->Self{let mut scan=SourceTextScan::default();scan.update(bytes);scan.finish()}
+    /// A strictly decoded in-memory Unicode buffer. The real source codec
+    /// has already consumed any physical BOM. A leading U+FEFF *remaining*
+    /// in this buffer is therefore a content character and occupies a
+    /// column; the internal UTF-8 byte coordinates are not original bytes.
+    pub fn from_decoded_text(text:&str)->Self{
+        let mut scan=SourceTextScan{decoded:true,first_scalar:false,..Default::default()};
+        scan.update(text.as_bytes());scan.finish()
+    }
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn decoded_buffer_does_not_reinterpret_remaining_bom_as_original_signature(){
+        let text="\u{feff}甲😀\r\nB";
+        let status=SourceTextStatus::from_decoded_text(text);
+        assert_eq!(status.encoding(),SourceEncoding::Utf8);assert_eq!(status.bytes(),text.len() as u64);
+        assert_eq!(status.lines(),Some(2));
+        assert_eq!(status.cursor(0,text,"\u{feff}".len()),Some((1,2)));
+        assert_eq!(status.cursor(0,text,"\u{feff}甲😀".len()),Some((1,4)));
+    }
     #[test]fn exact_utf8_bom_line_col_and_split_crlf(){
         let raw="\u{feff}甲😀\r\nA\rB\n";
         let mut scan=SourceTextScan::default();
