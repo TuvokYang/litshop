@@ -437,6 +437,52 @@ mod tests{
         Ok(())
     }
     #[test]
+    fn actual_markdown_html_comparison_has_independent_render_source_scroll_and_verified_bytes()->Result<()>{
+        let dir=tempfile::tempdir()?;let mut lib=Library::open(dir.path().join("library"))?;
+        let unit=lib.create("Publication comparison")?;
+        let raw="# 研究
+
+中**译**文 😀
+";let md=dir.path().join("paper.md");std::fs::write(&md,raw)?;
+        lib.add_attachment(&unit,&md)?;
+        let html_raw="<p>Visible comparison</p><script>inert script</script>";
+        let html=dir.path().join("page.html");std::fs::write(&html,html_raw)?;lib.add_attachment(&unit,&html)?;
+        let manifest=lib.load(&unit)?;let revision=manifest.revision;
+        let location=|name:&str|->Location{
+            let a=manifest.attachments.iter().find(|a|a.file_name==name).unwrap();
+            Location{unit:unit.clone(),attachment:a.id.clone(),version:a.version,title:name.into(),
+                cursor:Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}}
+        };
+        let mut views=ComparisonViews::default();
+        let left=open(&mut views,&lib,PaneId::Left,location("paper.md"))?;
+        let right=open(&mut views,&lib,PaneId::Right,location("paper.md"))?;
+        let Document::Publication{publication:p,viewport}=views.view_mut(left).unwrap().document_mut()else{unreachable!()};
+        viewport.handle(p).set_offset(gpui::point(gpui::px(0.),gpui::px(-48.)));
+        let mut next=p.clone().load_source_view(lib.root(),0,&||true)?;
+        assert_eq!(next.source_view_text().unwrap().0,raw);
+        viewport.handle(&next).set_offset(gpui::point(gpui::px(0.),gpui::px(-16.)));
+        next.set_rendered();
+        assert_eq!(viewport.handle(&next).offset().y,gpui::px(-48.));*p=next;
+        let Document::Publication{publication:p,viewport}=views.view_mut(right).unwrap().document_mut()else{unreachable!()};
+        assert!(!p.source_mode());assert_eq!(viewport.handle(p).offset().y,gpui::px(0.));
+        viewport.handle(p).set_offset(gpui::point(gpui::px(0.),gpui::px(-12.)));
+        let next=p.clone().load_source_view(lib.root(),0,&||true)?;
+        assert!(next.source_mode());*p=next;
+        let Document::Publication{publication:p,viewport}=views.view(PaneId::Left).unwrap().document()else{unreachable!()};
+        assert!(!p.source_mode());assert_eq!(viewport.handle(p).offset().y,gpui::px(-48.));
+        let replacement=open(&mut views,&lib,PaneId::Right,location("page.html"))?;
+        assert!(views.view_mut(right).is_none()&&views.view_mut(left).is_some());
+        let Document::Publication{publication:p,..}=views.view_mut(replacement).unwrap().document_mut()else{unreachable!()};
+        let visible=p.comparison_blocks().iter().flat_map(|block|block.runs.iter().map(|run|run.text.as_str())).collect::<String>();
+        assert!(visible.contains("Visible comparison")&&!visible.contains("inert script"));
+        let next=p.clone().load_source_view(lib.root(),0,&||true)?;assert_eq!(next.source_view_text().unwrap().0,html_raw);*p=next;
+        assert_eq!(lib.load(&unit)?.revision,revision);
+        for (name,expected) in [("paper.md",raw),("page.html",html_raw)]{
+            let loc=location(name);assert_eq!(std::fs::read(lib.verified_attachment_path(&loc.unit,&loc.attachment)?)?,expected.as_bytes());
+        }
+        Ok(())
+    }
+    #[test]
     fn comparison_denies_stale_cross_pane_and_changed_physical_source()->Result<()>{
         let (_tmp,lib,location,bytes)=library()?;let mut views=ComparisonViews::default();
         let first=views.begin(PaneId::Left,&lib,location.clone())?;

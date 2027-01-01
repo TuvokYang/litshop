@@ -49,7 +49,7 @@ struct PublicationScrollState{
     render:gpui::ScrollHandle,source:gpui::ScrollHandle,
 }
 impl PublicationViewport{
-    fn handle(&self,p:&Publication)->gpui::ScrollHandle{
+    pub(super) fn handle(&self,p:&Publication)->gpui::ScrollHandle{
         let render_key=(p.page,p.offset,p.render_scroll_epoch);
         let source_offset=p.source_view.offset;
         let mut slot=self.state.borrow_mut();
@@ -73,15 +73,15 @@ impl PublicationOwner{
 }
 #[derive(Clone,Copy)]
 struct PublicationTarget{
-    owner:PublicationOwner,page:u32,offset:usize,render_epoch:u64,source:bool,source_offset:u64,
+    owner:PublicationOwner,page:u32,offset:usize,render_epoch:u64,source:bool,source_offset:u64,source_epoch:u64,
 }
 impl PublicationTarget{
     fn new(owner:PublicationOwner,p:&Publication)->Self{
-        Self{owner,page:p.page,offset:p.offset,render_epoch:p.render_scroll_epoch,source:p.source_mode(),source_offset:p.source_view.offset}
+        Self{owner,page:p.page,offset:p.offset,render_epoch:p.render_scroll_epoch,source:p.source_mode(),source_offset:p.source_view.offset,source_epoch:p.source_view.epoch}
     }
     fn matches(self,p:&Publication)->bool{
         p.view_id==self.owner.view()&&p.page==self.page&&p.offset==self.offset&&p.render_scroll_epoch==self.render_epoch
-            &&p.source_mode()==self.source&&p.source_view.offset==self.source_offset
+            &&p.source_mode()==self.source&&p.source_view.offset==self.source_offset&&p.source_view.epoch==self.source_epoch
     }
 }
 enum ComparisonPublicationChange{Page(Publication),Image(String,reader::PageImage)}
@@ -93,13 +93,25 @@ const SOURCE_VIEW_BYTES:u64=32*1024;
 struct SourceViewPage{offset:u64,length:u64,display:String,escaped:bool}
 #[derive(Clone)]
 struct SourceViewPending{request:Uuid,offset:u64,live:Arc<AtomicBool>}
+#[derive(Clone)]
+struct SourceSelection{start:usize,end:usize,dragging:bool}
+impl SourceSelection{fn range(&self)->std::ops::Range<usize>{self.start.min(self.end)..self.start.max(self.end)}}
 #[derive(Clone,Default)]
-struct PublicationSourceView{active:bool,error:bool,offset:u64,page:Option<SourceViewPage>,pending:Option<SourceViewPending>}
+struct PublicationSourceView{
+    active:bool,error:bool,offset:u64,page:Option<SourceViewPage>,pending:Option<SourceViewPending>,epoch:u64,
+    selection:Option<SourceSelection>,
+}
 impl PublicationSourceView{
     fn cancel(&mut self){if let Some(p)=self.pending.take(){p.live.store(false,Ordering::Release);}}
-    fn rendered(&mut self){self.cancel();self.active=false;self.error=false;}
+    fn rendered(&mut self){if self.active{self.epoch=self.epoch.wrapping_add(1);}self.cancel();self.active=false;self.error=false;}
+    fn selected_text(&self)->Option<&str>{
+        let selection=self.selection.as_ref().filter(|s|!s.dragging&&!s.range().is_empty())?;
+        let page=self.page.as_ref().filter(|p|self.active&&!p.escaped&&p.offset==self.offset)?;
+        page.display.get(selection.range())
+    }
     fn request(&mut self,offset:u64)->SourceViewPending{
-        self.cancel();self.active=true;self.error=false;self.offset=offset;self.page=None;
+        self.cancel();self.active=true;self.error=false;self.offset=offset;self.page=None;self.selection=None;
+        self.epoch=self.epoch.wrapping_add(1);
         let p=SourceViewPending{request:Uuid::new_v4(),offset,live:Arc::new(AtomicBool::new(true))};
         self.pending=Some(p.clone());p
     }
@@ -1119,6 +1131,40 @@ impl Workbench {
                 })),
         )
     }
+    fn selectable_comparison_source(&self,p:&Publication,page:&SourceViewPage,target:PublicationTarget,cx:&mut Context<Self>)->Div{
+        // Only exact UTF-8 source bytes. Escaped malformed/split data stays
+        // visible literal text, never selected/copied as though it were UTF-8.
+        let mut row=div().w_full().min_w_0().flex_shrink_0().font_family("monospace").text_sm().line_height(px(20.)).whitespace_normal();
+        if !target.owner.comparison()||page.escaped{return row.child(gpui::StyledText::new(page.display.clone()))}
+        let highlights=p.source_view.selection.as_ref().map(SourceSelection::range).filter(|range|
+            !range.is_empty()&&page.display.get(range.clone()).is_some()).map(|range|vec![(range,gpui::HighlightStyle{
+                background_color:Some(rgb(ds::SELECTED).into()),..Default::default()
+            })]).unwrap_or_default();
+        let styled=gpui::StyledText::new(page.display.clone()).with_highlights(highlights);
+        let layout=styled.layout().clone();let move_layout=layout.clone();let end_layout=layout.clone();let out_layout=layout.clone();
+        let text=Arc::new(page.display.clone());let moved=text.clone();let ended=text.clone();let outside=text.clone();
+        row.child(div().id(SharedString::from(format!("compare-source-select-{}-{}",target.owner.view(),page.offset))).w_full().min_w_0().whitespace_normal().cursor(gpui::CursorStyle::IBeam)
+            .child(styled)
+            .on_mouse_down(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
+                this.focus_publication(target.owner);
+                let Some(p)=this.publication_at_mut(target).filter(|p|p.source_view.page.as_ref().is_some_and(|pg|!pg.escaped))else{return};
+                let at=valid_layout_index(&layout,event.position,&text);
+                p.source_view.selection=Some(SourceSelection{start:at,end:at,dragging:true});cx.notify();
+            }))
+            .on_mouse_move(cx.listener(move|this,event:&gpui::MouseMoveEvent,_,cx|{
+                if !event.dragging(){return}
+                let Some(s)=this.publication_at_mut(target).and_then(|p|p.source_view.selection.as_mut()).filter(|s|s.dragging)else{return};
+                s.end=valid_layout_index(&move_layout,event.position,&moved);cx.notify();
+            }))
+            .on_mouse_up(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
+                let Some(s)=this.publication_at_mut(target).and_then(|p|p.source_view.selection.as_mut()).filter(|s|s.dragging)else{return};
+                s.end=valid_layout_index(&end_layout,event.position,&ended);s.dragging=false;cx.notify();
+            }))
+            .on_mouse_up_out(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
+                let Some(s)=this.publication_at_mut(target).and_then(|p|p.source_view.selection.as_mut()).filter(|s|s.dragging)else{return};
+                s.end=valid_layout_index(&out_layout,event.position,&outside);s.dragging=false;cx.notify();
+            })))
+    }
     fn render_document_publication(&self,p:&Publication,owner:PublicationOwner,viewport:&PublicationViewport,cx:&mut Context<Self>)->AnyElement{
         let view=p.view_id;let source=p.source_mode();let target=PublicationTarget::new(owner,p);
         let start=p.offset.min(p.blocks.len());let end=(start+BLOCK_PAGE).min(p.blocks.len());
@@ -1136,7 +1182,8 @@ impl Workbench {
         let previous_page=p.page.saturating_sub(1);let next_page=p.page.saturating_add(1);
         let streamed=p.is_streamed();
         let copied=if source{
-            p.source_view.page.as_ref().filter(|page|!page.escaped).map(|page|page.display.clone())
+            p.source_view.page.as_ref().filter(|page|!page.escaped).map(|page|
+                if owner.comparison(){p.source_view.selected_text().unwrap_or(&page.display).to_owned()}else{page.display.clone()})
         }else{Some(p.blocks[start..end].iter().map(|block|block.runs.iter().map(|run|run.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n"))};
         let can_copy=copied.is_some();
         let source_action=!source||p.source_view.error;
@@ -1163,10 +1210,12 @@ impl Workbench {
             .child(div().flex_1().min_w_0())
             .children(p.assistant_source().filter(|_|!owner.comparison()).map(|_|publication_toolbar_icon("publication-reader-assistant-history","list",i18n::action("reader.assistant.history"),true,false)
                 .on_click(cx.listener(move|this,_,_,cx|{if this.publication.as_ref().is_some_and(|p|p.view_id==view){this.toggle_reader_assistant_history(cx);}}))))
-            .child(publication_toolbar_icon("copy-pub","copy",i18n::action(if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
+            .child(publication_toolbar_icon("copy-pub","copy",i18n::action(if source&&owner.comparison()&&p.source_view.selected_text().is_some(){"reader.compare.copy-selection"}else if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
                 .when(can_copy,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    if this.publication_at(target).is_some_and(|p|!source||p.source_view.page.as_ref().is_some_and(|page|page.offset==offset&&!page.escaped)){
-                        if let Some(text)=copied.as_ref(){cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));}
+                    if let Some(p)=this.publication_at(target).filter(|p|!source||p.source_view.page.as_ref().is_some_and(|page|page.offset==offset&&!page.escaped)){
+                        let current=if source&&owner.comparison(){p.source_view.page.as_ref().filter(|page|!page.escaped)
+                            .map(|page|p.source_view.selected_text().unwrap_or(&page.display).to_owned())}else{copied.clone()};
+                        if let Some(text)=current{cx.write_to_clipboard(ClipboardItem::new_string(text));}
                     }
                 }))))
             .child(publication_toolbar_icon("publication-source-mode","publication-code",i18n::action("reader.publication.view-source"),source_action,source)
@@ -1185,8 +1234,7 @@ impl Workbench {
             else if let Some(page)=p.source_view.page.as_ref(){
                 if page.escaped{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-escaped")));}
                 if page.length==0{content=content.child(muted(i18n::text("reader.publication.source-empty")));}
-                else{content=content.child(div().w_full().min_w_0().flex_shrink_0().font_family("monospace").text_sm().line_height(px(20.)).whitespace_normal()
-                    .child(gpui::StyledText::new(page.display.clone())));}
+                else{content=content.child(self.selectable_comparison_source(p,page,target,cx));}
             }
         }else{
             content=content.children(p.search_excerpt.as_ref().filter(|(block,_)|*block>=start&&*block<end)
@@ -1277,6 +1325,21 @@ impl Workbench {
         p.assistant_selection=Some(BlockSelection{block,start:range.start,end:range.end,dragging:false});
         let s=p.assistant_selection(block).context("Exact selection unavailable")?;
         ReaderAssistantKey::new(s.source,s.anchor,&s.text,None,"a".repeat(64),ReaderAssistantKind::Conversation)
+    }
+    #[test]fn comparison_source_selection_preserves_exact_utf8_and_retires_same_offset_callbacks()->Result<()>{
+        let raw="A 中 😀 B";let mut state=PublicationSourceView::default();let old=state.request(0);
+        assert!(state.finish(old.request,0,Ok(source_view_page(0,raw.as_bytes().to_vec()))));
+        let start=raw.find('中').unwrap();let end=start+"中 😀".len();
+        state.selection=Some(SourceSelection{start,end,dragging:false});
+        assert_eq!(state.selected_text(),Some("中 😀"));
+        state.selection=Some(SourceSelection{start:start+1,end,dragging:false});assert!(state.selected_text().is_none());
+        state.selection=Some(SourceSelection{start,end,dragging:true});assert!(state.selected_text().is_none());
+        let old_epoch=state.epoch;state.rendered();let request=state.request(0);
+        assert_ne!(state.epoch,old_epoch);assert!(state.selection.is_none());
+        assert!(!state.finish(old.request,0,Ok(source_view_page(0,b"stale".to_vec()))));
+        assert!(state.finish(request.request,0,Ok(source_view_page(0,vec![0x80]))));
+        state.selection=Some(SourceSelection{start:0,end:1,dragging:false});assert!(state.selected_text().is_none());
+        Ok(())
     }
     #[test]fn publication_worker_data_stays_send(){
         fn require_send<T:Send>(){}require_send::<Publication>();
