@@ -6,6 +6,8 @@ use crate::{application_response::Result as Reply, research_progress_page::Rows,
     research_progress_selection::Kind, server::{NativeWebviewRead as Op,ReadScope}, *};
 use anyhow::{anyhow,ensure,Context,Result};
 use serde_json::{json,Map,Value};
+use prost::Message;
+use sha2::{Digest,Sha256};
 use std::collections::{BTreeMap,BTreeSet};
 use uuid::Uuid;
 
@@ -173,22 +175,23 @@ fn presentation(h:&Held,todos:&PageSet<ResearchTodoProjection>,task:Option<&Rese
 }
 #[derive(Clone,PartialEq,Eq)]
 struct EventCheckpoint{project:String,generation:u64,watermark:u64,coordinator:bool,signals:bool}
+struct IssuedHandoffs{scope:ResearchProgressScope,participant:String,rows:BTreeMap<String,ResearchHandoffRow>}
 
 /// Construct one per native serial desktop owner. Never transfer a retained
 /// read view or cursor to another ReadScope, even with the same root bytes.
 pub struct NativeWebviewResearch{
-    epoch:Uuid, projects:BTreeMap<String,ResearchSummary>, held:Option<Held>, session:Option<String>, journal:Option<EventCheckpoint>,
+    epoch:Uuid, projects:BTreeMap<String,ResearchSummary>, held:Option<Held>, session:Option<String>, journal:Option<EventCheckpoint>, handoffs:Option<IssuedHandoffs>,
 }
 impl NativeWebviewResearch{
-    pub fn new(scope:&ReadScope)->Self{Self{epoch:scope.native_webview_epoch(),projects:BTreeMap::new(),held:None,session:None,journal:None}}
+    pub fn new(scope:&ReadScope)->Self{Self{epoch:scope.native_webview_epoch(),projects:BTreeMap::new(),held:None,session:None,journal:None,handoffs:None}}
     fn cap(&self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Capabilities>{capabilities(scope,current,self.epoch)}
     pub fn capabilities(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Value>{
         let c=self.cap(scope,current)?;
         let ready=c.research_read&&c.research_progress&&!c.research_progress_session.is_empty();
-        output(json!({"researchProgress":ready,"researchTaskDetails":ready.then_some(true),"researchProgressEvents":(ready&&c.research_progress_events).then_some(true),"researchCoordinatorProgress":(ready&&c.research_coordinator_progress).then_some(true),"researchCoordinatorHistory":(ready&&c.research_coordinator_history&&c.research_coordinator_progress).then_some(true),"researchTaskHistory":(ready&&c.research_task_history).then_some(true),"researchProgressCoordinatorEvents":(ready&&c.research_progress_events&&c.research_coordinator_progress&&c.research_progress_coordinator_events).then_some(true)}))
+        output(json!({"researchProgress":ready,"researchTaskDetails":ready.then_some(true),"researchProgressEvents":(ready&&c.research_progress_events).then_some(true),"researchCoordinatorProgress":(ready&&c.research_coordinator_progress).then_some(true),"researchCoordinatorHistory":(ready&&c.research_coordinator_history&&c.research_coordinator_progress).then_some(true),"researchTaskHistory":(ready&&c.research_task_history).then_some(true),"researchEvidence":(ready&&c.research_evidence).then_some(true),"researchHandoffHistory":(ready&&c.research_handoff_history).then_some(true),"researchBoardSignals":(ready&&c.research_handoff_history&&c.research_progress_events&&c.research_board_signals).then_some(true),"researchProgressCoordinatorEvents":(ready&&c.research_progress_events&&c.research_coordinator_progress&&c.research_progress_coordinator_events).then_some(true)}))
     }
     fn release(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<()>{
-        let old=self.held.take();
+        self.handoffs=None;let old=self.held.take();
         if let Some(h)=old{let session=self.session.as_ref().ok_or_else(stale)?.clone();let r=rpc(scope,current,self.epoch,Op::ReleaseResearchProgress(ReleaseResearchProgress{progress_session:session,scope:Some(h.scope()?.clone())}))?;
             ensure!(matches!(r,Reply::Completed(_)),"Research release receipt unavailable");}
         self.session=None;Ok(())
@@ -219,7 +222,7 @@ impl NativeWebviewResearch{
             let todos=if h.header.total_todos>0{read_todos(scope,current,self.epoch,&session,&wire,None)?}else{PageSet::default()};
             ensure!(tasks.total==h.header.total_tasks&&todos.total==h.header.total_todos,"Research counts changed");
             let mut h=h;h.tasks=tasks.rows;h.tasks_total=tasks.total;
-            let out=presentation(&h,&todos,None,None,false)?;self.held=Some(h);Ok(out)})();
+            let out=presentation(&h,&todos,None,None,c.research_evidence)?;self.held=Some(h);Ok(out)})();
         if result.is_err(){let _=self.release(scope,current);}result
     }
     fn task(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
@@ -227,7 +230,7 @@ impl NativeWebviewResearch{
         let mut h=self.held.as_ref().ok_or_else(stale)?.clone();h.matching(m,false)?;ensure!(h.selected.is_none(),"Select the current board first");
         let task=h.tasks.iter().find(|t|t.id==task_id).ok_or_else(stale)?.clone();let session=self.session.as_ref().ok_or_else(stale)?.clone();let wire=h.scope()?.clone();
         let result=(||{let todos=read_todos(scope,current,self.epoch,&session,&wire,Some(task.id.clone()))?;let attempts=read_attempts(scope,current,self.epoch,&session,&wire,&task.id)?;
-            let out=presentation(&h,&todos,Some(&task),Some(&attempts),false)?;h.selected=Some(task.id.clone());h.attempts=attempts.rows;self.held=Some(h);Ok(out)})();
+            let out=presentation(&h,&todos,Some(&task),Some(&attempts),false)?;self.handoffs=None;h.selected=Some(task.id.clone());h.attempts=attempts.rows;self.held=Some(h);Ok(out)})();
         if result.is_err(){let _=self.release(scope,current);}result
     }
     fn task_detail(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
@@ -247,6 +250,9 @@ impl NativeWebviewResearch{
             "research/select"=>self.select(scope,current,body),
             "research/task"=>self.task(scope,current,body),
             "research/task-details"=>self.task_detail(scope,current,body),
+            "research/evidence"=>self.evidence(scope,current,body),
+            "research/handoffs"=>self.handoffs(scope,current,body,false),
+            "research/handoff-detail"=>self.handoffs(scope,current,body,true),
             "research/coordinator"=>self.coordinator(scope,current,body),
             "research/coordinator-history"=>self.coordinator_history(scope,current,body),
             "research/task-history"=>self.task_history(scope,current,body),
@@ -334,9 +340,9 @@ impl NativeWebviewResearch{
         let h=self.held.as_ref().ok_or_else(stale)?;h.matching(m,true)?;ensure!(h.selected.is_none(),"Select the current board first");
         let wire=h.scope()?.clone();let revision=h.revision()?;let session=self.session.as_ref().ok_or_else(stale)?.clone();
         let c=self.cap(scope,current)?;ensure!(c.research_progress_events,"Research event read unavailable");
-        let coordinator=c.research_progress_coordinator_events&&c.research_coordinator_progress;
+        let coordinator=c.research_progress_coordinator_events&&c.research_coordinator_progress;let signals=c.research_handoff_history&&c.research_board_signals;
         let after=decimal(m,"afterSequence",true)?;let high=wire.schedule_revision.unwrap_or(0);ensure!(after<=high,"Research event cursor changed");
-        let earlier=EventCheckpoint{project:wire.project_id.clone(),generation:wire.project_generation,watermark:after,coordinator,signals:false};
+        let earlier=EventCheckpoint{project:wire.project_id.clone(),generation:wire.project_generation,watermark:after,coordinator,signals};
         ensure!(after==0||self.journal.as_ref()==Some(&earlier),"Research event cursor was not issued by this owner");
         self.journal=None;
         let mut cursor=after;let mut discarded=None;let mut gap=false;let mut rows=Vec::new();let mut last=after;let mut ended=false;
@@ -350,7 +356,8 @@ impl NativeWebviewResearch{
             if let Some(n)=p.next_after_sequence{ensure!(n>cursor&&n<=high,"Research event cursor changed");cursor=n;}else{ended=true;break}
         }
         let discarded=discarded.ok_or_else(unavailable)?;ensure!(ended&&gap==(after<discarded)&&discarded<=high,"Research event suffix incomplete");
-        let out=output(json!({"projectId":wire.project_id,"generation":wire.project_generation.to_string(),"revision":revision,"afterSequence":after.to_string(),"highWaterSequence":high.to_string(),"discardedThrough":discarded.to_string(),"historyGap":gap,"events":rows,"includesCoordinator":coordinator.then_some(true)}))?;
+        let routed=if signals{Some(read_signals(scope,current,self.epoch,&session,&wire,after,high,&rows)?)}else{None};
+        let out=output(json!({"projectId":wire.project_id,"generation":wire.project_generation.to_string(),"revision":revision,"afterSequence":after.to_string(),"highWaterSequence":high.to_string(),"discardedThrough":discarded.to_string(),"historyGap":gap,"events":rows,"includesCoordinator":coordinator.then_some(true),"signals":routed}))?;
         self.journal=Some(EventCheckpoint{watermark:high,..earlier});Ok(out)
     }
 }
@@ -434,7 +441,7 @@ fn assemble_history(mut read:impl FnMut(Option<CoordinatorHistoryCursor>)->Resul
 #[cfg(test)]
 mod tests{
     use super::*;
-    use litshop_research::{study_project::StudyProject,study_scheduler::{StudyStore,TaskSpec,TaskStatus}};
+    use litshop_research::{study_project::{StudyProject,LiteratureSnapshot},study_scheduler::{StudyStore,TaskSpec,TaskStatus,HandoffArtifact,HandoffEndpoint,HandoffKind,HandoffSubmission}};
     use std::sync::atomic::{AtomicBool,Ordering};
     #[test]
     fn actual_native_webview_research_scope_projects_tasks_events_and_history()->Result<()>{
@@ -451,7 +458,12 @@ mod tests{
         let child=store.add_task(TaskSpec{prompt_config:None,title:"Verify evidence".into(),prompt:"PRIVATE CHILD PROMPT".into(),dependencies:vec![task.clone()],parent_id:Some(task.clone())})?;
         let claim=store.snapshot()?.tasks.iter().find(|t|t.id==task).unwrap().revision;
         let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),claim)]))?.pop().unwrap().run_id;
-        store.mark_running(&task,&run)?;store.finish(&task,&run,TaskStatus::Failed,"PRIVATE TERMINAL")?;
+        store.mark_running(&task,&run)?;
+        let current_task_revision=store.snapshot()?.tasks.iter().find(|t|t.id==task).unwrap().revision;
+        let child_revision=store.snapshot()?.tasks.iter().find(|t|t.id==child).unwrap().revision;
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let event=store.enqueue_handoff(&project,&p,HandoffSubmission{idempotency_key:Uuid::new_v4().to_string(),source:HandoffEndpoint::Task{task_id:task.clone(),revision:current_task_revision,attempt_id:Some(run.clone())},target:HandoffEndpoint::Task{task_id:child.clone(),revision:child_revision,attempt_id:None},kind:HandoffKind::Evidence,summary:"Retained evidence".into(),references:vec![],artifacts:vec![HandoffArtifact{relative_path:"results/verified.md".into(),sha256:"a".repeat(64)}],remaining_todo_ids:vec![todo.clone()],verification:None},&guard,&||true)?;
+        store.finish(&task,&run,TaskStatus::Failed,"PRIVATE TERMINAL")?;
         let before=store.dashboard()?;
         let mut scope=ReadScope::open(&library,Some(&studies))?.with_reviewed_progress_archive_base(&archive)?;
         let mut state=NativeWebviewResearch::new(&scope);let live=AtomicBool::new(true);let current=||live.load(Ordering::SeqCst);
@@ -467,6 +479,8 @@ mod tests{
         assert_eq!(tasks.len(),2);assert!(tasks.iter().any(|r|r["id"]==child&&r["parentId"]==task));
         let query=json!({"projectId":p.id,"generation":p.generation.to_string(),"revision":revision});
         let main=state.dispatch(&mut scope,&current,"research/coordinator",Some(&query))?;
+        let evidence=state.dispatch(&mut scope,&current,"research/evidence",Some(&json!({"projectId":p.id,"generation":p.generation.to_string(),"viewRevision":revision,"selection":"references","offset":0})))?;
+        assert_eq!(evidence["rows"],json!([]));assert_eq!(evidence["total"],0);
         assert!(main.get("main").is_none(),"legacy tasks cannot invent a Coordinator");
         let mut detail=query.clone();merge(&mut detail,json!({"taskId":task}));
         let card=state.dispatch(&mut scope,&current,"research/task-details",Some(&detail))?;
@@ -474,7 +488,7 @@ mod tests{
         let mut events=query.clone();merge(&mut events,json!({"afterSequence":"0"}));
         let batch=state.dispatch(&mut scope,&current,"research/events",Some(&events))?;
         assert!(!batch["events"].as_array().unwrap().is_empty());
-        assert_eq!(batch["highWaterSequence"],revision.to_string());
+        assert_eq!(batch["highWaterSequence"],revision.to_string());assert_eq!(batch["signals"],json!([]));
         merge(&mut events,json!({"afterSequence":revision.to_string()}));
         assert!(state.dispatch(&mut scope,&current,"research/events",Some(&events))?["events"].as_array().unwrap().is_empty());
         let bad=json!({"projectId":p.id,"taskId":Uuid::new_v4().to_string(),"revision":revision});
@@ -485,8 +499,21 @@ mod tests{
         let mut history=query.clone();merge(&mut history,json!({"taskId":task,"attemptId":run}));
         // Empty reviewed archive cannot synthesize terminal assistant text.
         let history=state.dispatch(&mut scope,&current,"research/task-history",Some(&history))?;
+        let mut handoff=query.clone();merge(&mut handoff,json!({"participantId":task,"participantKind":"task"}));
+        let outgoing=state.dispatch(&mut scope,&current,"research/handoffs",Some(&handoff))?;
+        assert_eq!(outgoing["rows"][0]["eventId"],event.id);assert_eq!(outgoing["rows"][0]["direction"],"outgoing");
+        let mut detail=handoff.clone();merge(&mut detail,json!({"eventId":event.id}));
+        let detail_value=state.dispatch(&mut scope,&current,"research/handoff-detail",Some(&detail))?;
+        assert_eq!(detail_value["artifacts"],json!(["results/verified.md"]));
+        state.dispatch(&mut scope,&current,"research/select",Some(&selection))?;
+        let child_select=json!({"projectId":p.id,"taskId":child,"revision":revision});
+        state.dispatch(&mut scope,&current,"research/task",Some(&child_select))?;
+        assert!(state.dispatch(&mut scope,&current,"research/handoff-detail",Some(&detail)).is_err());
+        let mut incoming_query=query.clone();merge(&mut incoming_query,json!({"participantId":child,"participantKind":"task"}));
+        let incoming=state.dispatch(&mut scope,&current,"research/handoffs",Some(&incoming_query))?;
+        assert_eq!(incoming["rows"][0]["eventId"],event.id);assert_eq!(incoming["rows"][0]["direction"],"incoming");assert_eq!(incoming["rows"][0]["endpointWitness"],outgoing["rows"][0]["endpointWitness"]);
         assert_ne!(history["availability"],"available");assert_eq!(history["turns"],json!([]));
-        for view in [&board,&card,&batch,&selected,&history,&caps]{
+        for view in [&board,&card,&batch,&selected,&history,&caps,&incoming,&outgoing,&detail_value]{
             let json=view.to_string();
             for private in ["viewId","progressSession","sessionEpoch","scheduleSha256","PRIVATE PROMPT","PRIVATE CHILD PROMPT","PRIVATE TERMINAL","PRIVATE DESCRIPTION","private-library","private-research","private-archive"]{assert!(!json.contains(private),"Unexpected private data: {private}");}
         }
@@ -501,6 +528,25 @@ mod tests{
         assert_eq!(empty_board["snapshot"]["progress"]["tasks"],json!([]));
         assert!(!empty.root().join("schedule").exists());
         state.clear(&mut scope,&current)?;Ok(())
+    }
+
+    #[test]
+    fn actual_native_webview_research_reference_evidence_rejects_old_generation()->Result<()>{
+        let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");let studies=tmp.path().join("studies");
+        let mut lib=litshop_core::Library::open(&library)?;
+        let project=StudyProject::create(&studies,&library,"Evidence fixture","")?;
+        let mut p=project.snapshot()?;
+        for i in 0..17{let id=lib.create(&format!("Fixture reference {i}"))?;p=project.link(p.generation,LiteratureSnapshot::from_manifest(&lib.load(&id)?)?)?;}
+        let mut scope=ReadScope::open(&library,Some(&studies))?;let mut state=NativeWebviewResearch::new(&scope);let live=||true;
+        state.dispatch(&mut scope,&live,"research",None)?;
+        let board=state.dispatch(&mut scope,&live,"research/select",Some(&json!({"projectId":p.id,"generation":p.generation.to_string()})))?;
+        let rev=board["snapshot"]["revision"].as_u64().unwrap();
+        let mut q=json!({"projectId":p.id,"generation":p.generation.to_string(),"viewRevision":rev,"selection":"references","offset":0});
+        let a=state.dispatch(&mut scope,&live,"research/evidence",Some(&q))?;assert_eq!(a["total"],17);assert_eq!(a["rows"].as_array().unwrap().len(),16);assert_eq!(a["nextOffset"],16);
+        merge(&mut q,json!({"offset":16}));let b=state.dispatch(&mut scope,&live,"research/evidence",Some(&q))?;assert_eq!(b["rows"].as_array().unwrap().len(),1);assert!(b.get("nextOffset").is_none());
+        let new=lib.create("Later reference")?;project.link(p.generation,LiteratureSnapshot::from_manifest(&lib.load(&new)?)?)?;
+        assert!(state.dispatch(&mut scope,&live,"research/evidence",Some(&q)).is_err());
+        state.clear(&mut scope,&live)?;Ok(())
     }
 
     #[test]
@@ -528,5 +574,180 @@ mod tests{
         let mut event=q;merge(&mut event,json!({"afterSequence":"0"}));let actual=state.dispatch(&mut scope,&current,"research/events",Some(&event))?;
         assert_eq!(actual["includesCoordinator"],true);assert!(actual["events"].as_array().unwrap().iter().any(|r|r["kind"]==21));
         state.clear(&mut scope,&current)?;Ok(())
+    }
+}
+
+fn enum_text(n:i32,items:&[&'static str])->Result<&'static str>{items.get(n as usize).copied().filter(|v|!v.is_empty()).ok_or_else(unavailable)}
+impl NativeWebviewResearch{
+    fn evidence(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
+        let m=object(body,&["projectId","generation","viewRevision","selection","offset"],&[])?;
+        let h=self.held.as_ref().ok_or_else(stale)?;let wire=h.scope()?.clone();
+        ensure!(h.selected.is_none()&&identifier(m,"projectId")?==wire.project_id&&decimal(m,"generation",false)?==wire.project_generation&&revision(m,"viewRevision")?==h.revision()?,"Evidence view changed");
+        let selection=match string(m,"selection")?{"references"=>1,"claims"=>2,_=>return Err(invalid())};
+        let offset=m.get("offset").and_then(Value::as_u64).and_then(|n|u32::try_from(n).ok()).ok_or_else(invalid)?;
+        let session=self.session.as_ref().ok_or_else(stale)?;
+        let Reply::ResearchEvidencePage(page)=rpc(scope,current,self.epoch,Op::ReadResearchEvidence(ReadResearchEvidence{progress_session:session.clone(),scope:Some(wire.clone()),selection,offset,limit:16}))?else{return Err(unavailable())};
+        ensure!(page.scope.as_ref()==Some(&wire)&&page.offset==offset,"Evidence page changed");
+        let rows=match page.rows.ok_or_else(unavailable)?{
+            research_evidence_page::Rows::References(rows) if selection==1=>rows.rows.into_iter().map(|r|{
+                let association=enum_text(r.association,&["","attached_exact","missing","detached","exact_unavailable"])?;
+                let verification=r.verification.as_ref().map(|v|->Result<Value>{
+                    ensure!(association=="attached_exact"&&v.unit_revision==r.unit_revision,"Evidence verification scope changed");
+                    Ok(json!({"unitRevision":v.unit_revision.to_string(),"bibliography":enum_text(v.bibliography,&["","pending_record","claimed_unconfirmed","metadata_match","conflict","insufficient_evidence"])?,"original":enum_text(v.original,&["","not_established","limited_html_integrity","integrity_conflict"])?,"officialReceipts":v.official_receipts,"htmlOriginals":v.html_originals,"updatedMs":v.updated_ms.and_then(time)}))
+                }).transpose()?;
+                Ok(json!({"referenceId":r.reference_id,"referenceGeneration":r.reference_generation.to_string(),"unitId":r.unit_id,"unitRevision":r.unit_revision.to_string(),"title":r.title,"doi":r.doi,"association":association,"verification":verification,"claimCount":r.claim_count}))
+            }).collect::<Result<Vec<_>>>()?,
+            research_evidence_page::Rows::Claims(rows) if selection==2=>rows.rows.into_iter().map(|r|{
+                let locator=match r.locator.ok_or_else(unavailable)?{
+                    claim_evidence_row::Locator::Plaintext(v)=>json!({"kind":"plaintext","attachmentVersion":v.attachment_version.to_string(),"offset":v.offset.to_string(),"length":v.length}),
+                    claim_evidence_row::Locator::Pdf(v)=>json!({"kind":"pdf","attachmentVersion":v.attachment_version.to_string(),"page":v.page}),
+                };
+                Ok(json!({"sequence":r.sequence.to_string(),"revision":r.revision.to_string(),"projectGeneration":r.project_generation.to_string(),"referenceId":r.reference_id,"unitId":r.unit_id,"unitRevision":r.unit_revision.to_string(),"sourceTitle":r.source_title,"sourceDoi":r.source_doi,"locator":locator,"sourceAvailability":enum_text(r.source_availability,&["","current_exact_manifest","historical_locator_metadata_only","unresolved"])?,"claimPreview":r.claim_preview,"state":enum_text(r.state,&["","assessed","unassessed"])?,"grade":r.grade.map(|v|enum_text(v,&["","supported","partial","contradicted","insufficient","unassessed"])).transpose()?,"reasonPreview":r.reason_preview,"unavailable":r.unavailable.map(|v|enum_text(v,&["","source_unavailable","owner_cancelled","dispatch_uncertain","invalid_reply"])).transpose()?,"observedTurn":r.observed_turn.map(|v|v.to_string())}))
+            }).collect::<Result<Vec<_>>>()?,
+            _=>return Err(stale())
+        };
+        let end=offset.checked_add(u32::try_from(rows.len())?).ok_or_else(unavailable)?;
+        ensure!(rows.len()<=16&&end<=page.total&&page.next_offset==(end<page.total).then_some(end)&&(end==page.total||rows.len()==16),"Evidence page cursor changed");
+        output(json!({"projectId":wire.project_id,"generation":wire.project_generation.to_string(),"viewRevision":h.revision()?,"selection":if selection==1{"references"}else{"claims"},"offset":offset,"total":page.total,"rows":rows,"nextOffset":page.next_offset}))
+    }
+}
+
+fn signal_route(r:&ResearchHandoffRoute)->Result<Value>{
+    let port=|p:&str|!p.is_empty()&&p.len()<=64&&p.as_bytes()[0].is_ascii_lowercase()&&p.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_');
+    ensure!(port(&r.output_port)&&port(&r.input_slot)&&r.graph_revision>0&&(1..=7).contains(&r.schema_kind)&&r.schema_version==1&&r.source_turn>0,"Invalid signal route");
+    Ok(json!({"outputPort":r.output_port,"inputSlot":r.input_slot,"graphRevision":r.graph_revision.to_string(),"schemaKind":r.schema_kind,"schemaVersion":r.schema_version,"sourceTurn":r.source_turn.to_string(),"protocol":enum_text(r.origin_protocol,&["","native","xml"])?}))
+}
+fn read_signals(scope:&mut ReadScope,current:&dyn Fn()->bool,epoch:Uuid,session:&str,wire:&ResearchProgressScope,after:u64,high:u64,events:&[Value])->Result<Vec<Value>>{
+    // An uninitialized project has no scheduler journal or routed events.
+    if wire.schedule_revision.is_none(){return Ok(vec![])}
+    let mut cursor=after;let mut last=after;let mut rows=Vec::new();let mut seen=BTreeSet::new();
+    let structural=events.iter().filter_map(|v|v.get("sequence").and_then(Value::as_str)).collect::<BTreeSet<_>>();
+    for _ in 0..128{
+        let Reply::BoardSignalsPage(p)=rpc(scope,current,epoch,Op::ReadBoardSignals(ReadBoardSignals{progress_session:session.to_owned(),scope:Some(wire.clone()),after_sequence:cursor,limit:LIMIT}))?else{return Err(unavailable())};
+        ensure!(p.scope.as_ref()==Some(wire)&&p.after_sequence==cursor&&p.high_water_sequence==high,"Signal page changed");
+        for row in p.rows{
+            let a=row.source.as_ref().ok_or_else(unavailable)?;let b=row.target.as_ref().ok_or_else(unavailable)?;
+            ensure!(rows.len()+events.len()<4096&&row.sequence>last&&row.sequence<=high&&!structural.contains(row.sequence.to_string().as_str())&&id(&row.event_id)&&seen.insert(row.event_id.clone())&&row.project_generation==wire.project_generation&&a.kind==1&&b.kind==1&&a.participant_id!=b.participant_id&&a.revision>0&&a.revision<=row.sequence&&b.revision>0&&b.revision<=row.sequence&&id(&a.participant_id)&&id(&b.participant_id)&&row.detail.is_none()&&row.direction==2,"Invalid signal event");
+            let attempt=a.attempt_id.as_ref().filter(|v|id(v)).ok_or_else(unavailable)?;last=row.sequence;
+            rows.push(json!({"eventId":row.event_id,"sequence":row.sequence.to_string(),"generation":row.project_generation.to_string(),"timeMs":time(row.created_ms).ok_or_else(unavailable)?,"sourceTaskId":a.participant_id,"sourceTaskRevision":a.revision.to_string(),"sourceAttemptId":attempt,"targetTaskId":b.participant_id,"targetTaskRevision":b.revision.to_string(),"receiveAttemptId":row.receive_attempt_id,"summary":row.summary,"route":signal_route(row.route.as_ref().ok_or_else(unavailable)?)?}));
+        }
+        if let Some(n)=p.next_after_sequence{ensure!(n>cursor&&n<=high,"Signal cursor changed");cursor=n;}else{return Ok(rows)}
+    }
+    Err(unavailable())
+}
+fn received(r:&ResearchHandoffRow,target:bool,e:&ResearchHandoffEndpoint)->bool{target&&e.kind==1&&[7,8,9].contains(&r.state)&&r.receive_attempt_id.is_some()&&r.receive_session_epoch.is_some()}
+fn actual_attempt<'a>(r:&'a ResearchHandoffRow,target:bool,e:&'a ResearchHandoffEndpoint)->Option<&'a str>{e.attempt_id.as_deref().or_else(||received(r,target,e).then(||r.receive_attempt_id.as_deref()).flatten())}
+fn actual_epoch<'a>(r:&'a ResearchHandoffRow,target:bool,e:&'a ResearchHandoffEndpoint)->Option<&'a str>{
+    e.session_epoch.as_deref().or_else(||if !target{r.route.as_ref().map(|r|r.source_session_epoch.as_str())}else if received(r,target,e)&&actual_attempt(r,target,e)==r.receive_attempt_id.as_deref(){r.receive_session_epoch.as_deref()}else{None})
+}
+fn archive_candidate<'a>(r:&'a ResearchHandoffRow,target:bool,e:&'a ResearchHandoffEndpoint,t:&ResearchTaskProjection)->Option<(&'a str,&'a str)>{
+    let attempt=actual_attempt(r,target,e)?;let epoch=actual_epoch(r,target,e)?;
+    if ![4,5,6,7,8].contains(&t.status)||t.revision<e.revision||t.times.as_ref().and_then(|t|t.last_run.as_deref())!=Some(attempt){return None}
+    if target&&(r.receive_attempt_id.is_some()||r.receive_session_epoch.is_some())&&(!received(r,target,e)||r.receive_attempt_id.as_deref()!=Some(attempt)||r.receive_session_epoch.as_deref()!=Some(epoch)){return None}
+    Some((attempt,epoch))
+}
+fn endpoint_projection(r:&ResearchHandoffRow,target:bool,e:&ResearchHandoffEndpoint,h:&Held,proofs:&BTreeMap<(String,String),(String,u64)>)->Result<Value>{
+    let wire=h.scope()?;let generation=r.project_generation==wire.project_generation;
+    ensure!(id(&e.participant_id)&&e.participant_id!=wire.project_id,"Invalid handoff endpoint");
+    if e.kind==1{
+        let task=h.tasks.iter().find(|t|t.id==e.participant_id);
+        let physical=task.and_then(|t|archive_candidate(r,target,e,t).map(|(a,epoch)|(t,a,epoch))).is_some_and(|(t,a,epoch)|proofs.get(&(e.participant_id.clone(),a.to_owned())).is_some_and(|(actual,claim)|actual==epoch&&*claim>0&&*claim<=t.revision&&(if e.attempt_id.is_some(){*claim<=e.revision}else{received(r,target,e)&&*claim>e.revision})));
+        let direct=actual_attempt(r,target,e).is_none()&&actual_epoch(r,target,e).is_none()&&(!target||r.receive_attempt_id.is_none()&&r.receive_session_epoch.is_none())
+          &&task.is_some_and(|t|t.revision==e.revision&&t.times.as_ref().and_then(|t|t.last_run.as_deref()).is_none());
+        let exact=generation&&(physical||direct);
+        let role=if exact{task.and_then(|t|if physical{t.actual_attempt_agent.as_ref().and_then(|a|agent(wire,a)).and_then(|v|v.get("role").and_then(Value::as_str).map(str::to_owned))}
+            else{metadata(wire,t).ok().and_then(|v|v.get("assignedRole").and_then(|a|a.get("role")).and_then(Value::as_str).map(str::to_owned))}).filter(|r|r!="coordinator")}else{None};
+        let title=task.map(|t|if exact{t.permanent_title.as_deref().unwrap_or(&t.title)}else{t.title.as_str()});
+        Ok(json!({"kind":"task","id":e.participant_id,"location":if exact{"exact"}else if task.is_some(){"historical"}else{"unavailable"},"title":title,"role":role}))
+    }else{
+        ensure!(e.kind==2,"Unknown handoff endpoint");
+        let main=h.main.as_ref().filter(|m|m.conversation_id==e.participant_id);
+        let exact=generation&&main.is_some_and(|m|m.revision==e.revision)&&e.session_epoch.is_none();
+        let title=main.and_then(|m|if exact{m.title.as_ref().map(|t|t.value.as_str()).or_else(||m.role.as_ref().map(|r|r.name.as_str()))}else{m.role.as_ref().map(|r|r.name.as_str())});
+        Ok(json!({"kind":"coordinator","id":e.participant_id,"role":"coordinator","location":if exact{"exact"}else if main.is_some(){"historical"}else{"unavailable"},"title":title}))
+    }
+}
+fn handoff_witness(r:&ResearchHandoffRow)->Result<String>{
+    let a=r.source.as_ref().ok_or_else(unavailable)?.encode_to_vec();let b=r.target.as_ref().ok_or_else(unavailable)?.encode_to_vec();
+    let mut hash=Sha256::new();hash.update(format!("{}:",a.len()).as_bytes());hash.update(a);hash.update(format!("{}:",b.len()).as_bytes());hash.update(b);
+    hash.update(serde_json::to_vec(&json!([r.receive_attempt_id,r.receive_session_epoch,r.admitted_turn.map(|v|v.to_string())]))?);
+    if let Some(r)=&r.route{hash.update(r.encode_to_vec())}if let Some(o)=&r.owner_replacement{hash.update(o.encode_to_vec())}
+    Ok(hex::encode(hash.finalize()))
+}
+impl NativeWebviewResearch{
+    fn handoffs(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>,detail:bool)->Result<Value>{
+        let keys=if detail{vec!["projectId","generation","revision","participantId","participantKind","eventId"]}else{vec!["projectId","generation","revision","participantId","participantKind"]};
+        let m=object(body,&keys,&[])?;let h=self.held.as_ref().ok_or_else(stale)?.clone();h.matching(m,true)?;
+        let wire=h.scope()?.clone();let session=self.session.as_ref().ok_or_else(stale)?.clone();
+        let participant=identifier(m,"participantId")?;let kind=string(m,"participantKind")?;
+        let p_kind=match kind{"task"=>{ensure!(h.selected.as_deref()==Some(participant)&&h.tasks.iter().any(|t|t.id==participant),"Handoff task view changed");1},"coordinator"=>{ensure!(h.selected.is_none()&&h.main.as_ref().is_some_and(|m|m.conversation_id==participant),"Handoff Coordinator view changed");2},_=>return Err(invalid())};
+        let mut base=json!({"projectId":wire.project_id,"generation":wire.project_generation.to_string(),"viewRevision":h.revision()?,"participant":{"kind":kind,"id":participant}});
+        let read=|scope:&mut ReadScope,cursor:u64,event:Option<String>|->Result<HandoffHistoryPage>{
+            let limit=if event.is_some(){1}else{LIMIT};
+            let Reply::HandoffHistoryPage(page)=rpc(scope,current,self.epoch,Op::ReadHandoffHistory(ReadHandoffHistory{progress_session:session.clone(),scope:Some(wire.clone()),participant_id:participant.to_owned(),after_sequence:cursor,limit,event_id:event}))?else{return Err(unavailable())};
+            ensure!(page.scope.as_ref()==Some(&wire)&&page.participant_id==participant,"Handoff view changed");Ok(page)
+        };
+        if detail{
+            let event=identifier(m,"eventId")?;
+            let issued=self.handoffs.as_ref().filter(|v|v.scope==wire&&v.participant==participant).ok_or_else(stale)?;
+            let previous=issued.rows.get(event).ok_or_else(stale)?;
+            let mut page=read(scope,0,Some(event.to_owned()))?;
+            ensure!(page.rows.len()==1&&page.next_after_sequence.is_none(),"Invalid handoff detail page");
+            let mut row=page.rows.pop().ok_or_else(stale)?;let d=row.detail.take().ok_or_else(stale)?;
+            // Compare the entire typed retained row, not just its event UUID or
+            // display summary; epochs stay host-private.
+            ensure!(&row==previous&&d.references.len()==row.reference_count as usize&&d.artifacts.len()==row.artifact_count as usize&&d.remaining_todo_ids.len()==row.todo_count as usize,"Handoff detail changed");
+            let refs=d.references.iter().map(|v|->Result<Value>{
+                let (page,section)=match v.locator.as_ref(){Some(research_handoff_reference::Locator::PdfPage(n))=>(Some(*n),None),Some(research_handoff_reference::Locator::SectionTitle(s))=>(None,Some(s)),None=>(None,None)};
+                Ok(json!({"status":enum_text(v.status,&["","attached","missing","detached"])?,"doi":v.doi,"page":page,"section":section}))
+            }).collect::<Result<Vec<_>>>()?;
+            let verification=d.verification.as_ref().map(|v|->Result<Value>{Ok(json!({"category":enum_text(v.category,&["","literature_authenticity","citation_support","experiment_reproduction","code_reproduction"])?,"outcome":enum_text(v.outcome,&["","supported","not_supported","inconclusive"])?,"summary":v.summary,"referenceCount":v.reference_ids.len(),"artifactCount":v.artifact_paths.len()}))}).transpose()?;
+            merge(&mut base,json!({"eventId":event,"references":refs,"artifacts":d.artifacts.iter().map(|v|&v.relative_path).collect::<Vec<_>>(),"todoCount":d.remaining_todo_ids.len(),"verification":verification}));
+            return output(base)
+        }
+        self.handoffs=None;
+        if wire.schedule_revision.is_none(){return Err(stale())}
+        let mut cursor=0;let mut last=0;let mut raw=Vec::new();let mut seen=BTreeSet::new();let mut more=false;
+        for _ in 0..8{
+            let page=read(scope,cursor,None)?;
+            for row in page.rows{
+                let own=match row.direction{1=>row.target.as_ref(),2=>row.source.as_ref(),_=>None}.ok_or_else(stale)?;
+                ensure!(own.kind==p_kind&&own.participant_id==participant&&row.detail.is_none()&&id(&row.event_id)&&seen.insert(row.event_id.clone())&&row.sequence>last&&row.sequence<=wire.schedule_revision.unwrap_or(0)&&raw.len()<ROWS,"Invalid handoff row");
+                last=row.sequence;raw.push(row);
+            }
+            more=page.next_after_sequence.is_some();
+            if let Some(n)=page.next_after_sequence{ensure!(n>cursor,"Handoff cursor changed");cursor=n}else{break}
+        }
+        let mut candidates=BTreeSet::new();let mut proofs=BTreeMap::new();
+        for r in &raw{if r.project_generation!=wire.project_generation{continue}for (target,e) in [(false,r.source.as_ref()),(true,r.target.as_ref())]{
+            let Some(e)=e.filter(|e|e.kind==1)else{continue};
+            let Some(task)=h.tasks.iter().find(|t|t.id==e.participant_id)else{continue};
+            if let Some((a,_))=archive_candidate(r,target,e,task){if candidates.len()<16{candidates.insert((e.participant_id.clone(),a.to_owned()));}}
+        }}
+        if self.cap(scope,current)?.research_task_history{
+            for (task_identity,attempt_id) in candidates{
+                let proof=(||->Result<(String,u64)>{
+                    let attempts=read_attempts(scope,current,self.epoch,&session ,&wire,&task_identity)?;
+                    let a=attempts.rows.iter().find(|a|a.attempt_id==attempt_id&&[4,5,6,7,8].contains(&a.status)).ok_or_else(stale)?;
+                    let Reply::TaskHistoryPage(page)=rpc(scope,current,self.epoch,Op::ReadTaskHistory(ReadTaskHistory{progress_session:session.clone(),scope:Some(wire.clone()),task_id:task_identity.clone(),attempt_id:attempt_id.clone(),expected_claim_revision:a.claim_revision,cursor:None,limit:1}))?else{return Err(unavailable())};
+                    ensure!(page.scope.as_ref()==Some(&wire)&&page.task_id==task_identity&&page.attempt_id==attempt_id&&page.claim_revision==a.claim_revision&&page.availability==1,"Archive endpoint proof unavailable");
+                    Ok((page.session_epoch.filter(|v|id(v)).ok_or_else(stale)?,a.claim_revision))
+                })();
+                if let Ok(p)=proof{proofs.insert((task_identity,attempt_id),p);}
+                ensure!(current(),"Native research owner retired");
+            }
+        }
+        let mut rows=Vec::new();let mut retained=BTreeMap::new();
+        for r in raw{
+            let a=r.source.as_ref().ok_or_else(unavailable)?;let b=r.target.as_ref().ok_or_else(unavailable)?;
+            let replacement=r.owner_replacement.as_ref().map(|o|->Result<Value>{
+                ensure!(o.owner_reviewed&&[4,5,6,7].contains(&o.archived_source_status)&&r.route.is_none()&&r.kind==7&&a.kind==1&&b.kind==1&&a.attempt_id.is_some()&&b.attempt_id.is_none()&&a.revision<r.sequence&&b.revision==r.sequence,"Invalid replacement handoff");
+                Ok(json!({"ownerReviewed":true,"archivedSourceStatus":task_status(o.archived_source_status)?}))
+            }).transpose()?;
+            rows.push(json!({"eventId":r.event_id,"sequence":r.sequence.to_string(),"generation":r.project_generation.to_string(),"revision":r.revision.to_string(),"endpointWitness":handoff_witness(&r)?,"source":endpoint_projection(&r,false,a,&h,&proofs)?,"target":endpoint_projection(&r,true,b,&h,&proofs)?,"direction":enum_text(r.direction,&["","incoming","outgoing"])?,"kind":enum_text(r.kind,&["","evidence","experiment_plan","result","verification","review_request","review_feedback","phase_report"])?,"state":enum_text(r.state,&["","queued","offered","retry_pending","exhausted","host_acknowledged","uncertain","api_claimed","api_admitted","api_uncertain"])?,"summary":r.summary,"createdMs":time(r.created_ms).ok_or_else(unavailable)?,"updatedMs":time(r.updated_ms).ok_or_else(unavailable)?,"attempts":r.attempts,"referenceCount":r.reference_count,"artifactCount":r.artifact_count,"todoCount":r.todo_count,"route":r.route.as_ref().map(signal_route).transpose()?,"ownerReplacement":replacement}));
+            retained.insert(r.event_id.clone(),r);
+        }
+        merge(&mut base,json!({"rows":rows,"hasMore":more}));let result=output(base)?;
+        self.handoffs=Some(IssuedHandoffs{scope:wire,participant:participant.to_owned(),rows:retained});Ok(result)
     }
 }
