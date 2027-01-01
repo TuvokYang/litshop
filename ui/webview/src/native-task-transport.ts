@@ -11,7 +11,7 @@ const rev=(value:unknown):value is number=>typeof value==='number'&&Number.isSaf
 export const isNativeTaskOfferId=(value:unknown):value is string=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 const same=(a:NativeTaskSelection|undefined,b:NativeTaskSelection|undefined)=>JSON.stringify(a)===JSON.stringify(b);
 const key=(s:NativeTaskSelection|NativeTaskSelectionHint)=>s.kind==='independent'?'chat/'+s.chatId:s.kind+'/'+s.projectId+'/'+s.generation+'/'+(s.kind==='task'?s.taskId:s.conversationId);
-type Pending={id:number;epoch:number;selection:NativeTaskSelection;operation:'select'|'send'|'stop'|'close';revision?:number;resolve:(raw:unknown)=>void;timer:ReturnType<typeof setTimeout>};
+type Pending={id:number;epoch:number;selection:NativeTaskSelection;operation:'select'|'connect'|'send'|'stop'|'close';revision?:number;resolve:(raw:unknown)=>void;timer:ReturnType<typeof setTimeout>};
 interface Permit{epoch:number;key:string;deadline:number}
 interface OfferWait{selection:NativeTaskSelection;proof:Permit;offerId:string;resolve:(armed:boolean)=>void;timer:ReturnType<typeof setTimeout>}
 export class NativeTaskTransport implements NativeTaskPort{
@@ -125,11 +125,14 @@ export class NativeTaskTransport implements NativeTaskPort{
    this.settle(p,value,false);return
   }
   const p=this.pendingRequest;if(!p||raw.requestId!==p.id||p.epoch!==this.epoch())return;
-  if(raw.type==='workbench.task.unavailable'&&exact(raw,['version','type','requestId'])){this.snapshot=undefined;this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.offered.clear();this.settle(p,undefined,true);return}
+  if(raw.type==='workbench.task.unavailable'&&exact(raw,['version','type','requestId'])){this.snapshot=undefined;this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.offered.clear();this.settle(p,undefined,p.operation!=='connect');return}
   if(raw.type==='workbench.task.result'&&exact(raw,['version','type','requestId','receipt'])&&p.operation!=='select'){
    const receipt=decodeNativeTaskReceipt(raw.receipt);
-   if(!receipt||receipt.revision!==p.revision||receipt.outcome!=='unknown'&&receipt.outcome!==(p.operation==='send'?'prompt_admitted':'requested'))return;
-   this.settle(p,receipt,true);
+   if(!receipt||receipt.revision!==p.revision||receipt.outcome!=='unknown'&&receipt.outcome!==(p.operation==='send'?'prompt_admitted':p.operation==='connect'?'review_opened':'requested'))return;
+   // Connect is review-only. Do not poll or infer a running actor from
+   // opening the native review. Physical clear/ready after actual return
+   // is the only automatic resumption; otherwise the user may reselect.
+   this.settle(p,receipt,p.operation!=='connect');
   }
  }
  private post(selection:NativeTaskSelection,operation:Pending['operation'],payload:NativeTaskSelectIntent|NativeTaskActionIntent,timeout=this.timeoutMs,offerId?:string):Promise<unknown>{
@@ -137,7 +140,7 @@ export class NativeTaskTransport implements NativeTaskPort{
   const id=++this.request;
   return new Promise(resolve=>{
    const p:Pending={id,epoch,selection,operation,revision:'revision' in payload?payload.revision:undefined,resolve,timer:setTimeout(()=>{
-    this.snapshot=undefined;this.armed=undefined;this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.offered.clear();this.settle(p,undefined,true)
+    this.snapshot=undefined;this.armed=undefined;this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.offered.clear();this.settle(p,undefined,p.operation!=='connect')
    },timeout)};
    this.pendingRequest=p;
    try{this.channel.postMessage({version:1,type:operation==='select'?'workbench.task.select':'workbench.task.intent',requestId:id,...(operation==='select'?{offerId}:{}),payload})}
@@ -156,7 +159,7 @@ export class NativeTaskTransport implements NativeTaskPort{
   if(!this.gesture()||!selection||!p||this.epoch()===undefined||this.pending()||!record(intent)||intent.version!==1||intent.type!=='nativeOwner.intent'||intent.revision!==p.revision||p.revision<=this.consumed)return Promise.resolve(undefined);
   let payload:NativeTaskActionIntent;
   if(intent.operation==='send'&&p.canSend&&exact(intent,['version','type','revision','operation','text'])&&validNativeTaskInput(intent.text,selection.kind))payload={version:1,type:'nativeOwner.intent',revision:p.revision,operation:'send',text:intent.text};
-  else if((intent.operation==='stop'&&p.canStop||intent.operation==='close'&&p.canClose)&&exact(intent,['version','type','revision','operation']))payload={version:1,type:'nativeOwner.intent',revision:p.revision,operation:intent.operation};
+  else if((intent.operation==='connect'&&p.canConnect||intent.operation==='stop'&&p.canStop||intent.operation==='close'&&p.canClose)&&exact(intent,['version','type','revision','operation']))payload={version:1,type:'nativeOwner.intent',revision:p.revision,operation:intent.operation};
   else return Promise.resolve(undefined);
   this.consumed=p.revision;this.snapshot=undefined;this.armed=undefined;return this.post(selection,payload.operation,payload)
  }

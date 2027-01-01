@@ -145,3 +145,39 @@ host sources checked read-only by pinned TypeScript no-emit against the
 actual integrated checkout `052923b6`: **0 diagnostics**. Physical
 pagination, combined settings/task source and full canonical UI acceptance
 are still separate integration gates. No real user library altered.
+
+Integrated pagination/settings union local `b3ecfb47` (tree prefix
+`f4e89d50`) ran the complete shared WebView suite: **179 passed,
+0 failed, 1 skipped (180 total)** in 7.68 s, including the four new
+pagination tests. Log `native-host-pagination-settings-union-webview.log`.
+This is not a physical Windows application acceptance.
+
+### Native connection review, not launch
+
+The canonical ResearchView's existing Agent menu now offers its existing
+“连接 Agent” action only on an actual Coordinator/manual
+`canConnect:true` snapshot, mutually exclusive with send, stop and close.
+The private typed action is `connect` with exact current positive native
+action revision and no text or provider/profile information. The host
+opens the existing owner review, not a provider session. The independent
+and scheduled task projections cannot advertise this right. No new
+composer, prompt, permission selector, launch, approve, cancellation or
+automatic reconnect is introduced.
+
+Only the exact `review_opened` or `unknown` receipt is valid for the
+review request, and opening a review is never reported as an admitted
+prompt or running actor. A physical conceal may forfeit the reply. The
+renderer consumes the exact action revision, retains any draft, and
+does not poll on a connect receipt/timeout or infer a new actor. A genuine
+native clear/ready after return can reissue the read-only exact actor
+projection; no automatic selection, retry or provider start follows.
+
+Exact source in-memory pinned esbuild/Node acceptance: **5/5** controller
+and original canonical ResearchView/IndependentChatView shell tests
+(including the existing Agent menu on both manual and Coordinator with
+no second composer), **6/6** physical-message-shaped transport tests
+(including trusted text-free connect, wrong outcome, no optimistic poll,
+and conceal/late reply). Exact changed sources checked with pinned
+TypeScript no-emit against actual integrated dependencies: **0
+diagnostics**. These are controlled renderer tests; native real modal
+and physical Windows acceptance still require the integrated owner host.

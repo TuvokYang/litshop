@@ -249,8 +249,8 @@ export class ResearchView {
     const locale=s.locale??(this.root.ownerDocument?.documentElement?.lang==='en-US'?'en-US':'zh-CN');
     const task=this.nativeTask?.ui(locale);if(!task)return this.composer(s);
     const owner:ComposerOwnerBinding={identity:task.identity,locale,draft:task.draft,busy:task.busy,readOnly:task.readOnly,
-      canStart:false,canClose:task.canClose,canReplaceTask:false,isCurrent:task.isCurrent,onDraft:task.onDraft,
-      onIntent:(op,text)=>{if(op==='send'||op==='stop'||op==='close')task.onIntent(op,text)},operation:task.operation,statusHint:task.statusHint,desktop:true};
+      canStart:task.canConnect,canClose:task.canClose,canReplaceTask:false,isCurrent:task.isCurrent,onDraft:task.onDraft,
+      onIntent:(op,text)=>{if(op==='start')task.onIntent('connect');else if(op==='send'||op==='stop'||op==='close')task.onIntent(op,text)},operation:task.operation,statusHint:task.statusHint,desktop:true};
     // Unknown provider settings/telemetry remain neutral. No historical task
     // profile or read-only archive statistics are repurposed as live facts.
     return this.composer({locale,canSend:task.canSend,canStop:task.canStop,canAttach:false,attachments:[],queueModes:[]},owner);
