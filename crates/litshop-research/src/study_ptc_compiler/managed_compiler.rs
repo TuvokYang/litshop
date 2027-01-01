@@ -195,6 +195,12 @@ impl<'a> ManagedCompilerReview<'a>{
             summary:ManagedCompilerSummary{language,executable_sha256,pinned_library_sha256,source_sha256,driver_sha256,review_sha256}};
         value.revalidate(current)?;Ok(value)
     }
+    // Cross-module joined *fixture* only. Never let a runtime caller
+    // select an interpreter root or bypass the fixed managed production slot.
+    #[cfg(all(test,any(target_arch="x86_64",target_arch="aarch64")))]
+    pub(super) fn prepare_fixture_at(root:&Path,project:&StudyProject,workspace:&'a WorkspaceLease,language:PtcLanguage,source:&[u8],guard:&ResultGuard,current:&dyn Fn()->bool)->Result<Self>{
+        Self::prepare_at(root,project,workspace,language,source,guard,current)
+    }
     fn revalidate(&self,current:&dyn Fn()->bool)->Result<()>{
         ensure!(current()&&Instant::now()<self.expires,"managed compiler review unavailable");
         ensure!(Self::scope(&self.project,self.workspace,&self.toolchain.path)?==self.generation,"managed compiler research changed");
@@ -226,7 +232,7 @@ enum FixturePurpose{
 enum FixtureRun{Report(super::Report),Probe(ChildOutcome)}
 #[cfg(all(test,any(target_arch="x86_64",target_arch="aarch64")))]
 impl ManagedCompilerAdmission<'_>{
-    fn fixture_check_receipt(self,current:&dyn Fn()->bool)->Result<super::compile_receipt::CompileOnlyReceipt>{
+    pub(super) fn fixture_check_receipt(self,current:&dyn Fn()->bool)->Result<super::compile_receipt::CompileOnlyReceipt>{
         // Copy only inert exact review metadata; this actual admission is
         // consumed by one fixed driver call before strict receipt parsing.
         let reviewed=self.review.summary();

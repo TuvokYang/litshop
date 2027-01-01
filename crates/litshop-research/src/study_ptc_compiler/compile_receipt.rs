@@ -69,6 +69,13 @@ impl CompileOnlyReceipt{
     pub(super) fn reported_compiler(&self)->&str{&self.reported_compiler}
     pub(super) fn diagnostics(&self)->&[FixedDiagnostic]{&self.diagnostics}
     pub(super) fn emitted(&self)->Option<&EmittedDigest>{self.emitted.as_ref()}
+    /// Binds the terminal receipt to exactly the independently approved
+    /// fixture compiler review, not just a matching source hash or status.
+    pub(super) fn matches_review(&self,review:&ManagedCompilerSummary)->bool{
+        self.language==review.language&&self.executable_sha256==review.executable_sha256
+            &&self.pinned_library_sha256==review.pinned_library_sha256&&self.source_sha256==review.source_sha256
+            &&self.driver_sha256==review.driver_sha256&&self.review_sha256==review.review_sha256
+    }
     /// This private constructor belongs only to the controlled fixed-driver
     /// fixture after actual terminal process receipt and current review
     /// verification. Unit tests use synthetic reports to attack its decoder.
@@ -223,6 +230,12 @@ mod tests{
         let error=CompileOnlyReceipt::from_report(r(),&scope,SOURCE,&guard).err().expect("decoded emitted text withheld");
         assert!(!error.to_string().contains("SYNTHETIC_GUARDED_OUTPUT"));
         let guard=ResultGuard::default();let receipt=CompileOnlyReceipt::from_report(r(),&scope,SOURCE,&guard)?;
+        assert!(receipt.matches_review(&scope));
+        let mut other=review(PtcLanguage::TypeScript);other.review_sha256="d".repeat(64);
+        assert!(!receipt.matches_review(&other),"same source is not a different compiler review");
+        let mut other=review(PtcLanguage::TypeScript);other.executable_sha256="e".repeat(64);
+        assert!(!receipt.matches_review(&other));
+        assert!(!receipt.matches_review(&review(PtcLanguage::Python)));
         assert!(!format!("{receipt:?}").contains("SYNTHETIC_GUARDED_OUTPUT"));
         guard.block();assert!(receipt.validate_disclosure(&guard).is_err());
         Ok(())
