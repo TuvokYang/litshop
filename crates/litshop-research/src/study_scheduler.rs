@@ -39,6 +39,7 @@ pub use result_completion::ResidentResultWitness;
 pub(crate) use result_completion::{read_result_completion,ResultCompletion};
 #[path="study_handoff.rs"] mod handoff;
 #[path="study_task_replacement.rs"] pub(crate) mod task_replacement;
+#[path="study_interactive_mode.rs"] mod interactive_mode;
 pub use task_replacement::{TaskReplacementDraft,TaskReplacementReceipt,ReplacementHandoffOrigin,TaskReplacementPreview,ReplacementTaskView,ReplacementTodoView};
 pub use handoff::*;
 #[path="study_prompt_graph_controls.rs"] mod graph_controls;
@@ -465,6 +466,8 @@ enum Action {
     Coordinator { operation: coordinator::CoordinatorEvent },
     Handoff { operation: handoff::HandoffEvent },
     TaskReplacement{operation:task_replacement::TaskReplacementEvent},
+    InteractiveAttempt{receipt:interactive_mode::InteractiveAttemptReceipt},
+    InteractiveOwnerTurn{task:String,run:String,operation:interactive_mode::OwnerTurnEvent},
     PromptGraphPin{id:String,expected:u64,pin:SavedTaskGraphPin},
     GraphProposal{operation:graph_controls::GraphProposalEvent},
     Create {
@@ -567,6 +570,8 @@ impl Action {
             Self::ClaimAssessment {..}=>(None,"claim_assessment"),
             Self::Handoff { .. } => (None, "handoff"),
             Self::TaskReplacement{operation}=>(Some(operation.old()),"task_replacement"),
+            Self::InteractiveAttempt{receipt}=>(Some(receipt.task_id.as_str()),"interactive_attempt"),
+            Self::InteractiveOwnerTurn{task,..}=>(Some(task),"interactive_owner_turn"),
             Self::PromptGraphPin{id,..}=>(Some(id),"prompt_graph_pin"),
             Self::GraphProposal{..}=>(None,"graph_proposal"),
             Self::Create { .. } => (None, "create"),
@@ -638,6 +643,7 @@ struct Projection {
     typed_resident_task:Option<String>,
     handoffs: handoff::HandoffProjection,
     replacements:task_replacement::TaskReplacementProjection,
+    interactive:interactive_mode::InteractiveProjection,
     claims:BTreeMap<String,crate::claim_assessment::ClaimAssessmentRecord>,
     graph_proposals:BTreeMap<String,GraphProposalRecord>,
     graph_control_scope:Option<GraphControlScopeRecord>,
@@ -881,7 +887,7 @@ impl Projection {
             Action::Coordinator { operation } => { self.observe_coordinator(operation,time); return; },
             Action::Handoff { operation } => { self.observe_handoff(operation,time); return; },
             Action::TaskReplacement{operation}=>{self.observe_task_replacement(operation,time);return;},
-            Action::PromptGraphPin{..}|Action::SummaryDispatch{..}=>return, // configuration/derived work, not task execution time
+            Action::PromptGraphPin{..}|Action::SummaryDispatch{..}|Action::InteractiveAttempt{..}|Action::InteractiveOwnerTurn{..}=>return, // configuration/derived work, not task execution time
             Action::GraphProposal{operation}=>{self.observe_graph_proposal(operation,time);return;}
             Action::OwnerTaskInput{message_id,..}=>{
                 if let Some(input)=self.owner_task_inputs.get_mut(message_id){input.created_ms=time;}
@@ -951,6 +957,9 @@ impl Projection {
         self.todos.values().any(|t|t.task_id==task&&matches!(t.status,TodoStatus::Pending|TodoStatus::Running))
     }
     fn apply(&mut self, seq: u64, action: &Action,current:bool) -> Result<()> {
+        self.apply_with_launch(seq,action,current,None)
+    }
+    fn apply_with_launch(&mut self,seq:u64,action:&Action,current:bool,launch:Option<&interactive_mode::InteractiveLaunchAdmission>)->Result<()>{
         ensure!(
             seq == self.revision + 1 && seq <= MAX_STUDY_EVENTS,
             "Research journal sequence mismatch/limit"
@@ -962,6 +971,8 @@ impl Projection {
         match action {
             Action::Coordinator { operation } => self.apply_coordinator(seq, operation, current)?,
             Action::Handoff { operation } => self.apply_handoff(seq, operation,current)?,
+            Action::InteractiveAttempt{receipt}=>self.apply_interactive_mode(seq,receipt,current,launch)?,
+            Action::InteractiveOwnerTurn{task,run,operation}=>self.apply_interactive_owner_turn(seq,task,run,operation,current)?,
             Action::TaskReplacement{operation}=>self.apply_task_replacement(seq,operation)?,
             Action::ClaimAssessment {operation}=>self.apply_claim(seq,operation)?,
             Action::PromptGraphPin{id,expected,pin}=>{ensure!(!self.resident_task(id,current),"Dedicated resident cannot have a prompt graph pin");self.apply_graph_pin(seq,id,*expected,pin)?;},
@@ -1142,6 +1153,9 @@ impl Projection {
             } => {
                 let record = self.attempt(id, run)?;
                 ensure!(!self.resident_task(id,current)||*status!=TaskStatus::Succeeded,"Persistent verifier cannot complete as one-shot success");
+                // Stage-one schema cannot attest an actual interactive final
+                // receipt. No legacy finish can promote it to success.
+                ensure!(*status!=TaskStatus::Succeeded||!self.interactive.contains(run),"Interactive final completion receipt not supported");
                 ensure!(
                     status.finishable()
                         && (*status != TaskStatus::Succeeded
@@ -1168,6 +1182,7 @@ impl Projection {
                     })
                 }else{None};
                 if let Some(s)=&descriptor{s.validate()?;}
+                self.interactive.owner_turns.retire(run,seq);
                 self.update(id, seq, |r| {
                     r.task.status = *status;
                     r.task.last_output = Some(output.clone());
@@ -1245,6 +1260,7 @@ impl Projection {
                     ensure!(record.permanent_descriptor_title.as_ref().is_none_or(|t|t==&value.title),"Permanent task title differs");
                     self.tasks.get_mut(id).expect("checked task").attempt_descriptor=Some(value.clone());
                 }
+                self.interactive.owner_turns.observe_lifecycle(run,*index,event)?;
                 self.tasks.get_mut(id).expect("checked task").lifecycle_next+=1;
             }
             Action::TodoAdd{id,task,expected_task,run,title}=>{
@@ -1323,6 +1339,7 @@ impl Projection {
             },
             Action::Recover { id, run } => {
                 self.attempt(id, run)?;
+                self.interactive.owner_turns.retire(run,seq);
                 self.update(id, seq, |r| {
                     r.task.status = TaskStatus::Interrupted;
                     r.task.active_run = None;
@@ -1331,7 +1348,7 @@ impl Projection {
         }
         // Summary commits are derived output, not a new summary signal
         // and not a dependency/result or task-revision mutation.
-        if !matches!(action,Action::OwnerTaskInput{..}|Action::SummaryCommit{..}|Action::SummaryDispatch{..}|Action::PromptGraphPin{..}|Action::Lifecycle{event:
+        if !matches!(action,Action::OwnerTaskInput{..}|Action::SummaryCommit{..}|Action::SummaryDispatch{..}|Action::PromptGraphPin{..}|Action::InteractiveAttempt{..}|Action::InteractiveOwnerTurn{..}|Action::Lifecycle{event:
             crate::lifecycle_tools::LifecycleEvent::Question{..}|crate::lifecycle_tools::LifecycleEvent::Answer{..}
             |crate::lifecycle_tools::LifecycleEvent::QuestionDenied{..}|crate::lifecycle_tools::LifecycleEvent::QuestionInterrupted{..},..}) {
             if let Some(record)=action.parts().0.and_then(|id|self.tasks.get_mut(id)){
@@ -1754,7 +1771,15 @@ impl StudyStore {
         self.append_guarded(actions, &|| true)
     }
     fn append_guarded(&mut self, actions: Vec<Action>, guard: &dyn Fn() -> bool) -> Result<()> {
+        self.append_guarded_with_launch(actions,guard,None)
+    }
+    fn append_guarded_with_launch(&mut self,actions:Vec<Action>,guard:&dyn Fn()->bool,
+        launch:Option<&interactive_mode::InteractiveLaunchAdmission>)->Result<()>{
         self.healthy()?;
+        #[cfg(not(test))]
+        ensure!(launch.is_none(),"Interactive task launch is not enabled");
+        #[cfg(test)]
+        if let Some(launch)=launch{launch.validate_batch(&self.head,&actions)?;}
         ensure!(guard(), "Reviewed scheduler edit revoked");
         if actions.is_empty() {
             return Ok(());
@@ -1765,7 +1790,7 @@ impl StudyStore {
         for action in actions {
             let previous = head.digest.clone();
             let seq = head.seq + 1;
-            next.apply(seq, &action,true)?;
+            next.apply_with_launch(seq,&action,true,launch)?;
             let body = serde_json::to_string(&action)?;
             ensure!(
                 body.len() <= MAX_EVENT && head.bytes + body.len() as u64 <= MAX_JOURNAL,

@@ -299,6 +299,15 @@ impl FrozenOwnerRules{
         })
     }
     pub(crate) fn layers(&self)->&OwnerRuleLayers{&self.layers}
+    /// Digest exact frozen scope revisions and rule content; no local path
+    /// or raw rule text enters the interactive journal receipt.
+    #[cfg(test)]
+    pub(crate) fn launch_commitment(&self)->Result<String>{
+        let rows=self.scopes.iter().zip(&self.saved.rows).map(|(scope,row)|
+            Ok((scope.key(),row.revision,digest(&payload(&row.rules)?)))).collect::<Result<Vec<_>>>()?;
+        ensure!(rows.len()==3,"Incomplete frozen owner rules");
+        Ok(digest(&serde_json::to_string(&("litshop.interactive.owner-rules.v1",rows))?))
+    }
     /// Recheck exact versions once at start, not on every turn. A changed
     /// owner layer requires a new review instead of silently rebuilding.
     pub(crate) fn validate_for_launch(&self,guard:&ResultGuard)->Result<()>{

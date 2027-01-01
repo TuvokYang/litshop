@@ -220,6 +220,22 @@ pub(crate) trait NativeLoopHost:Send+Sync{
     fn returned(&self,permit:&crate::agent_loop::LoopPermit,result:crate::agent_loop::ToolResult)->Result<crate::agent_loop::LoopPermit>;
     fn sent(&self,permit:&crate::agent_loop::LoopPermit)->Result<()>;
 }
+/// Move-only exact task setup review, holding the original setup itself.
+/// It is host metadata, not a scheduler admission, role/permission grant,
+/// provider receipt or serializable model capability.
+pub struct ReviewedTaskSetup{setup:AcpSessionSetup,digest:String,task:crate::agent_loop::TaskAttemptBinding}
+impl ReviewedTaskSetup{
+    pub fn digest(&self)->&str{&self.digest}
+    pub fn task_binding(&self)->&crate::agent_loop::TaskAttemptBinding{&self.task}
+    /// Revalidate the exact owned setup before a host journal CAS. The
+    /// existing actual launch/worker repeats this check; no permission,
+    /// dynamic load or provider dispatch is performed here.
+    pub fn revalidate(&self,guard:&crate::execution_result_guard::ResultGuard)->Result<()>{
+        self.setup.check_reviewed_task_setup(guard)
+    }
+    pub fn into_setup(self)->AcpSessionSetup{self.setup}
+}
+
 /// Fresh, native-reviewed setup specific to a single ACP session.
 #[derive(Default)]
 pub struct AcpSessionSetup {
@@ -238,6 +254,7 @@ pub struct AcpSessionSetup {
     xml_main_coordinator_id:Option<String>,
     expected_tool_transport:Option<crate::transport_probe::ObservedToolCapabilities>,
     reviewed_compaction_digest:Option<String>,
+    reviewed_task_setup_digest:Option<String>,
 }
 impl AcpSessionSetup {
     pub fn new(
@@ -251,7 +268,7 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,xml_main_coordinator_id:None,expected_tool_transport:None,reviewed_compaction_digest:None,native_loop:None,project_launch:None,independent_workspace_id:None,task_attempt:None,security_alerts:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,xml_main_coordinator_id:None,expected_tool_transport:None,reviewed_compaction_digest:None,reviewed_task_setup_digest:None,native_loop:None,project_launch:None,independent_workspace_id:None,task_attempt:None,security_alerts:None })
     }
 
     /// Bind an app-launched research conversation before any process spawn.
@@ -365,6 +382,82 @@ impl AcpSessionSetup {
     pub(crate) fn check_compaction_review(&self,expected:&str)->Result<()>{
         self.check_compaction_review_with(expected,&self.compaction_visible()?)
     }
+    fn task_setup_digest_for(&self,visible:&[Value])->Result<String>{
+        let task=self.task_attempt.as_ref().context("Exact task setup binding missing")?;
+        let native_ceiling=self.native_loop_names(); // immutable reviewed names, NOT all dynamic schema bodies
+        ensure!(self.project_launch.as_ref().is_some_and(|scope|
+            scope.project_id.as_deref()==Some(task.project_id.as_str())&&scope.project_revision==Some(task.project_revision)
+                &&scope.task_id.is_none()&&scope.task_attempt_id.is_none())
+            &&self.independent_workspace_id.is_none()&&self.reviewed_compaction_digest.is_none()
+            &&self.system_prompt.as_ref().is_some_and(|prompt|!prompt.is_empty())
+            &&(native_ceiling.as_ref().is_some_and(|names|names.contains("complete"))
+                ||self.xml_catalog.as_ref().is_some_and(|(names,complete)|*complete&&names.contains("complete")))
+            &&self.native.is_some()!=self.xml_catalog.is_some(),
+            "Sealed task setup requires exact fresh completion-bound project actor");
+        let materialized=serde_json::to_vec(visible)?;
+        ensure!(visible.len()<=66&&materialized.len()<=128*1024,"Initial task schema exceeds review budget");
+        Ok(crate::agent_loop::payload_sha256(&serde_json::to_vec(&(
+            "litshop.reviewed-task-setup.v1",&self.system_prompt,&self.project_launch,
+            (&task.project_id,task.project_revision,&task.task_id,task.task_revision,&task.run_id),
+            &native_ceiling,&self.xml_catalog,visible,self.native.is_some(),&self.expected_tool_transport
+        ))?))
+    }
+    /// Opt-in fresh task setup proof for a reviewed host launch. Freeze exact
+    /// safe system text, initial materialized schemas and immutable name
+    /// ceiling independently. Dynamic loads after actual attach still use
+    /// existing lazy view/authority, not this initial snapshot as a grant.
+    /// No session is opened and no interactive mode is enabled here.
+    pub fn freeze_reviewed_task_setup(mut self,transport:crate::transport_probe::EffectiveToolTransport,
+        guard:&crate::execution_result_guard::ResultGuard)->Result<ReviewedTaskSetup>{
+        ensure!(self.reviewed_task_setup_digest.is_none()&&self.session_authorized(),"Reviewed task setup changed");
+        self.validate_workload_catalog()?;
+        self=self.with_effective_tool_transport(transport)?;
+        let task=self.task_attempt.as_ref().context("Exact task setup binding missing")?.clone();
+        let prompt=self.system_prompt.as_ref().context("Reviewed task instructions missing")?;
+        let project=uuid::Uuid::parse_str(&task.project_id)?;
+        // Decline a seal that would silently rewrite the reviewed system text.
+        // A later credential rotation must still revalidate before wire send.
+        ensure!(guard.project_prompt_for_scope(prompt,Some(project))?==*prompt,"Task instructions require exact safe projection");
+        let visible=self.compaction_visible()?;
+        guard.check_json(&json!(&visible))?;
+        let digest=self.task_setup_digest_for(&visible)?;
+        self.reviewed_task_setup_digest=Some(digest.clone());
+        Ok(ReviewedTaskSetup{setup:self,digest,task})
+    }
+    fn check_task_setup_with(&self,visible:&[Value])->Result<()>{
+        let expected=self.reviewed_task_setup_digest.as_deref().context("Reviewed task setup missing")?;
+        ensure!(self.session_authorized()&&self.task_setup_digest_for(visible)?==expected,
+            "Reviewed task setup prompt, binding, transport or initial catalogue changed");
+        Ok(())
+    }
+    pub(crate) fn has_reviewed_task_setup(&self)->bool{self.reviewed_task_setup_digest.is_some()}
+    pub(crate) fn check_reviewed_task_setup(&self,guard:&crate::execution_result_guard::ResultGuard)->Result<()>{
+        let visible=self.compaction_visible()?;
+        self.check_task_setup_with(&visible)?;
+        let prompt=self.system_prompt.as_ref().context("Reviewed task instructions missing")?;
+        let project=uuid::Uuid::parse_str(&self.task_attempt.as_ref().context("Reviewed task binding missing")?.project_id)?;
+        ensure!(guard.project_prompt_for_scope(prompt,Some(project))?==*prompt,"Reviewed task instructions changed under disclosure policy");
+        guard.check_json(&json!(&visible))?;
+        Ok(())
+    }
+    /// Validate the already materialized outgoing session/new data; never
+    /// substitute a second lazy schema snapshot into the actual request.
+    fn check_reviewed_task_wire(&self,params:&Value,guard:&crate::execution_result_guard::ResultGuard)->Result<()>{
+        self.check_reviewed_task_setup(guard)?; // current live initial view after configuration waits
+        let prompt=self.system_prompt.as_ref().context("Reviewed task instructions missing")?;
+        let generic=params.get("systemPrompt");
+        let agy=params.pointer("/_meta/antigravity/systemPrompt/append");
+        let expected=json!({"mode":"append","content":[{"type":"text","text":prompt}]});
+        ensure!((generic==Some(&expected)&&agy.is_none())||(generic.is_none()&&agy.and_then(Value::as_str)==Some(prompt.as_str())),
+            "Reviewed task instruction carrier unavailable or changed");
+        let tools=params.get("_meta").and_then(|m|m.get(RESEARCH_EXTENSION)).and_then(|m|m.get("tools"));
+        if self.native.is_some(){
+            let exact=tools.and_then(Value::as_array).context("Reviewed native initial schemas missing")?;
+            self.check_task_setup_with(exact)?;
+            guard.check_json(&json!(exact))?;
+        }else{ensure!(tools.is_none(),"Reviewed XML task cannot send native tool schema");}
+        Ok(())
+    }
     /// Research-only control never belongs to a stand-alone conversation.
     /// Use the host-owned launch scope, NOT the user/model's prompt or a
     /// profile capability flag. Both raw and lazy native names are checked
@@ -466,9 +559,15 @@ impl AcpSessionSetup {
         ensure!(self.session_authorized(),"Reviewed research session authority unavailable");
         // For a reviewed continuation one materialized catalogue snapshot
         // serves both the digest check and the actual session/new wire.
-        let visible=if self.native.is_some()||self.reviewed_compaction_digest.is_some(){Some(self.compaction_visible()?)}else{None};
+        let visible=if self.native.is_some()||self.reviewed_compaction_digest.is_some()||self.has_reviewed_task_setup(){Some(self.compaction_visible()?)}else{None};
         if let Some(digest)=&self.reviewed_compaction_digest{
             self.check_compaction_review_with(digest,visible.as_deref().context("Missing reviewed catalogue")?)?;
+        }
+        if self.has_reviewed_task_setup(){
+            self.check_task_setup_with(visible.as_deref().context("Missing reviewed task catalogue")?)?;
+            // This seal is intentionally only for a real supported fresh
+            // instruction carrier, not the separate first-message fallback.
+            ensure!(crate::agy_session::supports_new_session_instructions(caps),"Sealed task requires actual system instruction carrier");
         }
         if self.native.is_some() {
             ensure!(research_capability(caps), "Agent lacks direct native research tool extension");
@@ -948,6 +1047,20 @@ impl CancelHandle {
     }
     pub(crate) fn prompt_enqueued(&self)->bool{
         self.enqueued.lock().map(|state|*state).unwrap_or(true)
+    }
+    /// Host-only nonblocking observation of this exact generation's actual
+    /// local ACP writer queue admission. Unknown (busy/poisoned) is not a
+    /// positive receipt; false is not proof against a future enqueue.
+    /// Keep the existing conservative cancellation getter separate.
+    #[cfg_attr(not(test),allow(dead_code))]
+    pub(crate) fn observed_writer_admission(&self)->Option<bool>{
+        self.enqueued.try_lock().ok().map(|state|*state)
+    }
+    /// Identity only, not authority or liveness. Retirement replaces both
+    /// Arcs, and old clones may still observe their original generation.
+    #[cfg_attr(not(test),allow(dead_code))]
+    pub(crate) fn same_prompt_generation(&self,other:&Self)->bool{
+        Arc::ptr_eq(&self.flag,&other.flag)&&Arc::ptr_eq(&self.enqueued,&other.enqueued)
     }
 }
 #[derive(Debug)]
@@ -1897,6 +2010,10 @@ impl AcpClient {
             setup.check_compaction_review(digest)?;
             self.result_guard.check_json(&json!(setup.compaction_visible()?))?;
         }
+        if setup.has_reviewed_task_setup(){
+            ensure!(crate::agy_session::supports_new_session_instructions(&self.capabilities),"Sealed task requires actual system instruction carrier");
+            setup.check_reviewed_task_setup(&self.result_guard)?;
+        }
         self.session_setup=setup;
         self.setup_consumed=false;
         self.agy_append_attached=false;
@@ -2219,6 +2336,9 @@ impl AcpClient {
                 self.result_guard.check_json(tools)?;
             }
         }
+        if self.session_setup.has_reviewed_task_setup(){
+            self.session_setup.check_reviewed_task_wire(&p,&self.result_guard)?;
+        }
         let (result, _) = self.exchange("session/new", p, None, &mut |_| {})?;
         let Some(id) = result["sessionId"].as_str().map(str::to_owned) else {
             self.stop();
@@ -2347,6 +2467,7 @@ impl AcpClient {
         choices: &[AcpConfigChoice],
         mut on_event: impl FnMut(AcpEvent),
     ) -> Result<Value> {
+        ensure!(!self.session_setup.has_reviewed_task_setup(),"Sealed reviewed task requires a fresh session");
         if !self.capability("/loadSession"){return Err(AcpConnectFailure::LoadUnsupported.into());}
         check_session_id(id)?;
         ensure!(!self.sessions.contains(id), "ACP session already attached");
@@ -2392,6 +2513,7 @@ impl AcpClient {
         id: &str,
         choices: &[AcpConfigChoice],
     ) -> Result<Value> {
+        ensure!(!self.session_setup.has_reviewed_task_setup(),"Sealed reviewed task requires a fresh session");
         if !self.capability("/sessionCapabilities/resume"){return Err(AcpConnectFailure::ResumeUnsupported.into());}
         check_session_id(id)?;
         ensure!(!self.sessions.contains(id), "ACP session already attached");
@@ -2754,6 +2876,31 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn writer_admission_observation_never_promotes_busy_or_poison(){
+        let original=CancelHandle{flag:Arc::new(AtomicBool::new(false)),enqueued:Arc::new(Mutex::new(false))};
+        let same=original.clone();
+        assert!(original.same_prompt_generation(&same));
+        assert_eq!(original.observed_writer_admission(),Some(false));
+        {
+            let held=original.enqueued.lock().unwrap();
+            assert_eq!(same.observed_writer_admission(),None,"busy original generation is unknown");
+            assert!(!*held);
+        }
+        assert_eq!(same.observed_writer_admission(),Some(false));
+        let wrong_flag=CancelHandle{flag:Arc::new(AtomicBool::new(false)),enqueued:original.enqueued.clone()};
+        let wrong_admission=CancelHandle{flag:original.flag.clone(),enqueued:Arc::new(Mutex::new(false))};
+        assert!(!original.same_prompt_generation(&wrong_flag));
+        assert!(!original.same_prompt_generation(&wrong_admission));
+        let poisoned=same.clone();
+        assert!(std::thread::spawn(move||{
+            let _held=poisoned.enqueued.lock().unwrap();
+            panic!("Controlled writer admission poison");
+        }).join().is_err());
+        assert_eq!(original.observed_writer_admission(),None,"poison cannot prove enqueue");
+        assert!(original.prompt_enqueued(),"preserve conservative cancellation classification");
+        assert!(original.same_prompt_generation(&same),"identity alone proves neither health nor admission");
+    }
+    #[test]
     fn reviewed_native_setup_capability_and_append_only() {
         let defs=vec![json!({"name":"search_library","inputSchema":{"type":"object"}})];
         let setup=AcpSessionSetup::new(Some(AcpNativeTools::new(defs.clone(),|_,_|Ok(json!(null))).unwrap()),Some("Trusted instructions".into())).unwrap();
@@ -2765,6 +2912,74 @@ mod tests {
         assert_eq!(p["_meta"][RESEARCH_EXTENSION]["tools"],json!(defs));
         assert_eq!(p["systemPrompt"],json!({"mode":"append","content":[{"type":"text","text":"Trusted instructions"}]}));
     }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn reviewed_task_setup_seals_actual_initial_snapshot_and_exact_instruction_wire()->Result<()>{
+        use crate::{agent_loop::TaskAttemptBinding,agent_profiles::{AgentProfile,ResearchTransport}};
+        struct FlappingTaskView{armed:AtomicBool,calls:std::sync::atomic::AtomicUsize}
+        impl LazyNativeView for FlappingTaskView{
+            fn visible_definitions(&self)->Result<Vec<Value>>{
+                let changed=self.armed.load(Ordering::Acquire)&&self.calls.fetch_add(1,Ordering::AcqRel)>0;
+                Ok(vec![json!({"name":"load","inputSchema":{"type":if changed{"string"}else{"object"}}})])
+            }
+            fn is_active(&self,_:&str)->bool{true}
+            fn load(&self,_:&Value)->Result<Value>{bail!("No fixture calls")}
+            fn record_return(&self,_:&str,_:&Value){}
+            fn make_preload(&self)->Result<Box<dyn std::any::Any+Send+Sync>>{bail!("No fixture preload")}
+            fn restore_preload(&self,_:Box<dyn std::any::Any+Send+Sync>)->Result<Vec<String>>{bail!("No fixture preload")}
+        }
+        let task=TaskAttemptBinding{project_id:uuid::Uuid::new_v4().to_string(),project_revision:2,
+            task_id:uuid::Uuid::new_v4().to_string(),task_revision:3,run_id:uuid::Uuid::new_v4().to_string()};
+        let guard=crate::execution_result_guard::ResultGuard::default();
+        let mut profile=AgentProfile::new("Owned setup fixture".into(),std::path::Path::new("/usr/bin/python3").canonicalize()?)?;
+        profile.research_transport=ResearchTransport::Native;
+        let native_transport=profile.review()?.effective_tool_transport()?;
+        let view=Arc::new(FlappingTaskView{armed:AtomicBool::new(false),calls:std::sync::atomic::AtomicUsize::new(0)});
+        let native=AcpNativeTools::new_guarded(vec![crate::lifecycle_wire::definition("complete").context("Missing completion definition")?],
+            |_,_,_|bail!("No fixture dispatch"))?.with_lazy_view(view.clone())?;
+        let setup=AcpSessionSetup::new(Some(native),Some("Reviewed exact task instructions".into()))?.for_task(task.clone())?;
+        let sealed=setup.freeze_reviewed_task_setup(native_transport,&guard)?;
+        assert!(sealed.task_binding()==&task);assert_eq!(sealed.digest().len(),64);
+        let mut setup=sealed.into_setup();
+        let caps=json!({"_meta":{(RESEARCH_EXTENSION):{"version":1}},"sessionCapabilities":{"systemPrompt":{}}});
+        let mut params=json!({});
+        setup.params(&caps,&mut params)?;
+        setup.check_reviewed_task_wire(&params,&guard)?;
+        let mut wrong=params.clone();wrong["_meta"][RESEARCH_EXTENSION]["tools"][0]["inputSchema"]["type"]=json!("number");
+        assert!(setup.check_reviewed_task_wire(&wrong,&guard).is_err());
+        let mut wrong=params.clone();wrong["systemPrompt"]["content"][0]["text"]=json!("Changed instructions");
+        assert!(setup.check_reviewed_task_wire(&wrong,&guard).is_err());
+        let mut wrong=params.clone();wrong["_meta"]["antigravity"]["systemPrompt"]["append"]=json!("Reviewed exact task instructions");
+        assert!(setup.check_reviewed_task_wire(&wrong,&guard).is_err(),"duplicate carrier rejected");
+        setup.task_attempt.as_mut().unwrap().task_revision+=1;
+        assert!(setup.params(&caps,&mut json!({})).is_err(),"exact frozen pending launch revision changed");
+        setup.task_attempt=Some(task.clone());
+
+        view.armed.store(true,Ordering::Release);
+        setup.params(&caps,&mut params)?;
+        assert_eq!(view.calls.load(Ordering::Acquire),1,"one snapshot is checked then serialized");
+        assert_eq!(params["_meta"][RESEARCH_EXTENSION]["tools"][0]["inputSchema"]["type"],"object");
+        assert!(setup.check_reviewed_task_wire(&params,&guard).is_err(),"changed live catalogue rejected, never replaced on wire");
+        assert_eq!(params["_meta"][RESEARCH_EXTENSION]["tools"][0]["inputSchema"]["type"],"object");
+
+        profile.research_transport=ResearchTransport::Xml;
+        let xml_transport=profile.review()?.effective_tool_transport()?;
+        let xml_setup=||AcpSessionSetup::new(None,Some("Reviewed exact XML instructions".into()))?.for_task(task.clone())?
+            .with_xml_loop(&["complete".into()],true);
+        assert!(xml_setup()?.freeze_reviewed_task_setup(native_transport,&guard).is_err(),"wrong reviewed transport");
+        let xml=xml_setup()?.freeze_reviewed_task_setup(xml_transport,&guard)?.into_setup();
+        assert!(xml.params(&json!({}),&mut json!({})).is_err(),"no sealed prompt fallback without actual carrier");
+        let mut params=json!({});
+        xml.params(&json!({"sessionCapabilities":{"systemPrompt":{}}}),&mut params)?;
+        xml.check_reviewed_task_wire(&params,&guard)?;
+        assert!(params.pointer("/_meta/litshop.researchTools").is_none());
+        let caps=json!({"_meta":{"antigravity":{"systemPrompt":{"append":true}}}});
+        let mut params=json!({});xml.params(&caps,&mut params)?;
+        assert!(crate::agy_session::append_on_new(&caps,xml.system_prompt.as_deref(),&mut params));
+        xml.check_reviewed_task_wire(&params,&guard)?;
+        Ok(())
+    }
+
     #[test]
     fn compacted_native_params_serialize_the_same_catalogue_snapshot_that_was_checked(){
         struct FlappingView{armed:AtomicBool,calls:std::sync::atomic::AtomicUsize}
