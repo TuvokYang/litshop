@@ -138,9 +138,9 @@ impl PartialEq for IndependentIdle{
 }
 /// Retained native-only chooser proof. It is checked again at the original
 /// affirmative launch review, before the original forget_closed/start path.
-pub(super) struct IndependentApproval{selected:NativeWebviewOwnerSelection,expected:IndependentIdle,current:Rc<dyn Fn()->bool>}
+pub(in crate::agent_ui) struct IndependentApproval{selected:NativeWebviewOwnerSelection,expected:IndependentIdle,current:Rc<dyn Fn()->bool>}
 impl IndependentApproval{
-    pub(super) fn verify(&self,agent:&AgentWindow)->Result<()>{
+    pub(in crate::agent_ui) fn verify(&self,agent:&AgentWindow)->Result<()>{
         anyhow::ensure!((self.current)()&&exact_independent_idle(agent,&self.selected).as_ref()==Some(&self.expected)
             &&(self.current)(),"Native independent reconnect review changed");
         Ok(())
