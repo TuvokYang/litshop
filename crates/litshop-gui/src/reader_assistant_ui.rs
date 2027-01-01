@@ -522,7 +522,10 @@ fn terminal_already_displayed(record:Option<&ReaderAssistantRecord>,terminal:&Re
         &&pair[1].role==ReaderAssistantRole::Assistant&& &pair[1].text==answer&&pair[1].created_at_ms==terminal.finished_at_ms
 }
 impl Render for Dialog{
-    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+    fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let dialog_width=f32::from(window.viewport_size().width).max(1.);
+        let footer_width=(dialog_width-16.).max(1.);
+        let field_width=(footer_width-68.).max(1.);
         let busy=self.preparing||self.saving;
         let mut body=div().w_full().min_w_0().flex_shrink_0().px_3().py_2().flex().flex_col().gap_2()
             .child(assistant_selection(self.selection.text.clone()));
@@ -582,21 +585,21 @@ impl Render for Dialog{
         let enable_assistant=self.can_action(ReaderAssistantKind::Conversation);
         // A review has one exact pair of actions, not disabled composer
         // controls below a second scrolling confirmation row.
-        let footer=div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_2().border_t_1().border_color(rgb(ds::LINE));
+        let footer=div().w(px(dialog_width)).min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_2().border_t_1().border_color(rgb(ds::LINE));
         let footer=if self.launch.is_some(){
-            footer.child(div().w_full().min_w_0().flex().items_center().justify_end().gap_2()
+            footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
                 .child(Button::new("reader-assistant-deny-launch").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(false,cx))))
                 .child(Button::new("reader-assistant-allow-launch").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(true,cx)))))
         }else if self.prompt.is_some(){
-            footer.child(div().w_full().min_w_0().flex().items_center().justify_end().gap_2()
+            footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
                 .child(Button::new("reader-assistant-deny-prompt").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(false,cx))))
                 .child(Button::new("reader-assistant-allow-prompt").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(true,cx)))))
         }else{
-            footer.child(div().w_full().min_w_0().flex().items_center().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.lang).disabled(!enable_translate)))
+            footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().gap_2().child(div().w(px(field_width)).flex_shrink_0().min_w_0().child(Input::new(&self.lang).disabled(!enable_translate)))
                 .child(Button::new("reader-assistant-translate").small().disabled(!enable_translate).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(true,cx)))))
-                .child(div().w_full().min_w_0().flex().items_center().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.question).disabled(!enable_assistant)))
+                .child(div().w(px(footer_width)).min_w_0().flex().items_center().gap_2().child(div().w(px(field_width)).flex_shrink_0().min_w_0().child(Input::new(&self.question).disabled(!enable_assistant)))
                     .child(Button::new("reader-assistant-chat").small().disabled(!enable_assistant).label(i18n::compact("reader.assistant.chat")).on_click(cx.listener(|this,_,_,cx|this.action(false,cx)))))
-                .child(div().w_full().min_w_0().flex().items_center().justify_end().gap_2()
+                .child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
                     .children((self.phase==Some(ReaderPhase::Running)).then(||Button::new("reader-assistant-stop").small().label(i18n::compact("reader.assistant.stop")).on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);}))))
                     .child(Button::new("reader-assistant-close").small().label(i18n::compact("reader.assistant.close")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx)))))
         };
