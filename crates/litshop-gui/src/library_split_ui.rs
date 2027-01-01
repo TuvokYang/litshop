@@ -18,7 +18,7 @@ impl Workbench {
     /// reader behind a note/record/result view does not allocate a hidden
     /// internal PDF navigation column.
     pub(super) fn pdf_reader_in_center(&self)->bool{
-        self.reader.is_some()&&self.library_results.is_none()&&!self.trash.open
+        !self.comparison_open()&&self.reader.is_some()&&self.library_results.is_none()&&!self.trash.open
             &&self.item.as_ref().is_none_or(|m|!m.deleted)&&!self.records.active()
             &&self.note_source_view.is_none()&&self.note_backlink_view.is_none()
             &&!(self.note_citation_picker&&self.rich_note.is_some())
@@ -27,8 +27,8 @@ impl Workbench {
     }
     pub(super) fn library_pane_visibility(&self)->PaneVisibility{
         PaneVisibility::from_state(PaneInputs{
-            reading:self.reader.is_some()||self.publication.is_some()||self.media.is_some(),
-            pdf:self.reader.as_ref().map(|r|(r.sidebar_open,r.right_open)),
+            reading:self.comparison_open()||self.reader.is_some()||self.publication.is_some()||self.media.is_some(),
+            pdf:if self.comparison_open(){None}else{self.reader.as_ref().map(|r|(r.sidebar_open,r.right_open))},
             pdf_in_center:self.pdf_reader_in_center(),
             citation_picker:self.note_citation_picker,
             desktop_reader_left:self.desktop.reader_sidebar,

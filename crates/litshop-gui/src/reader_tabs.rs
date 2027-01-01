@@ -165,6 +165,10 @@ impl Workbench {
             self.tabs.items.len() < MAX_TABS || existing,
             "阅读标签已达 32 个，请先关闭一个标签"
         );
+        // Actual ordinary document opening (e.g. from an attachment in
+        // the global inspector) exits compare. Comparison opens never use
+        // this primary reader/tab-history path.
+        self.comparison.clear();
         self.remember_reader_tab();
         if self.tabs.pending_mode.is_none() {
             self.tabs.pending_previous = self.current_location();
@@ -187,6 +191,7 @@ impl Workbench {
         }
     }
     pub fn close_active_view(&mut self) {
+        self.comparison.clear();
         self.remember_reader_tab();
         self.library_results=None;
         self.pdf_index_reset_review = None;
@@ -271,10 +276,11 @@ impl Workbench {
                 .or_else(||self.tabs.items.iter().enumerate().take(old).rev().find(|(i,_)|!scope.includes(clicked,*i)))
                 .map(|(_,location)|location.clone())
         }else{None};
-        if closes_active {
+        if closes_active || self.comparison_open(){
             // Check once, before removing even an inactive tab in the range.
             if !self.guard_switch(cx) { return Ok(()); }
-            self.close_active_view();
+            self.comparison.clear();
+            if closes_active{self.close_active_view();}
         }
         let mut i = 0;
         self.tabs.items.retain(|_| {
@@ -333,6 +339,8 @@ impl Workbench {
             .children(self.tabs.items.iter().enumerate().map(|(i,loc)| {
                 let key = loc.key();
                 let active = self.tabs.active.as_deref() == Some(&key);
+                let compare_eligible=crate::reader_comparison::supports(loc)
+                    &&(self.comparison_open()||self.current_location().as_ref().is_some_and(crate::reader_comparison::supports));
                 let icon = match &loc.cursor { Cursor::Pdf{..}=>"pdf", Cursor::Publication{..}=>"book", Cursor::Media{..}=>"document" };
                 let title = loc.title.clone();
                 let open = loc.clone();
@@ -348,7 +356,9 @@ impl Workbench {
                         .child(div().flex_1().min_w_0().truncate().child(display_untrusted(&title,120)))
                         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(window,cx))
                         .on_click(cx.listener(move|this,_,_,cx|{
-                            if !active { if let Err(e)=this.navigate_location(open.clone(),cx){this.report(Err(e),"");} }
+                            if this.comparison_open()&&crate::reader_comparison::supports(&open){
+                                if let Err(e)=this.replace_focused_comparison(open.clone(),cx){this.report(Err(e),"");}
+                            }else if !active { if let Err(e)=this.navigate_location(open.clone(),cx){this.report(Err(e),"");} }
                             cx.notify();
                         }))
                         .context_menu(move|menu,window,menu_cx| {
@@ -376,6 +386,15 @@ impl Workbench {
                                     });
                                 }))
                             }).separator();
+                            if compare_eligible{
+                                let w=weak.clone();let doc=reference.clone();
+                                menu=menu.item(PopupMenuItem::new(crate::i18n::text("reader.compare.open")).on_click(move|_,_,cx|{
+                                    let _=w.update(cx,|this,cx|{
+                                        if let Err(e)=this.open_reader_comparison(doc.clone(),cx){this.report(Err(e),"");}
+                                        cx.notify();
+                                    });
+                                })).separator();
+                            }
                             for (scope,label) in CloseScope::MENU {
                                 if scope == CloseScope::Others { menu=menu.separator(); }
                                 let w=weak.clone();
