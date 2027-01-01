@@ -62,7 +62,57 @@ fn update_state(db:&Connection,id:&str,next:&State)->Result<()>{
         "Quick archive actor changed");
     Ok(())
 }
+/// Bounded owner-read projection of a finalized Quick Assistant archive.
+/// Never contains the private actor nonce, epoch, profile or workspace path.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct FinalizedQuickChat{pub header:ChatHeader,pub outcome:QuickChatOutcome}
+fn finalized_quick_chat(db:&Connection,id:&str)->Result<Option<FinalizedQuickChat>>{
+    let Some(state)=state(db,id)?else{return Ok(None)};
+    let Some(outcome)=state.final_outcome else{return Ok(None)};
+    let header=ChatCatalog::read_header(db,id)?.context("Missing finalized quick archive")?;
+    check_header(&header)?;
+    Ok(Some(FinalizedQuickChat{header,outcome}))
+}
 impl ChatCatalog{
+    /// Verify the held physical catalog identity for an owner-read scope.
+    /// No path, identity token, mutable port or actor authority is exposed.
+    pub fn verify_quick_archive_read_scope(&self)->Result<()>{
+        self.quick_catalog_binding()?;Ok(())
+    }
+    /// Archival list only. Neither active/pending quick threads nor ordinary,
+    /// imported or research-owned conversations appear in this projection.
+    pub fn list_finalized_quick_chats_page(&self,before:Option<i64>,limit:usize)->Result<(Vec<FinalizedQuickChat>,Option<i64>)>{
+        ensure!((1..=MAX_ROWS).contains(&limit)&&before.is_none_or(|n|n>0),"Invalid quick archive page");
+        let binding=self.quick_catalog_binding()?;let tx=self.db.unchecked_transaction()?;
+        if !has_table(&tx)?{tx.commit()?;self.verify_quick_binding(&binding)?;return Ok((Vec::new(),None));}
+        let mut ids={
+            let mut q=tx.prepare("SELECT chat.id,changed FROM chat JOIN quick_chat_origin origin ON origin.id=chat.id
+                WHERE chat.owner IS NULL AND origin.final_outcome IS NOT NULL AND (?1 IS NULL OR changed<?1)
+                ORDER BY changed DESC,chat.id LIMIT ?2")?;
+            let rows=q.query_map(params![before,limit+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;rows
+        };
+        let more=ids.len()>limit;ids.truncate(limit);
+        let next=if more{ids.last().map(|(_,n)|*n)}else{None};
+        let rows=ids.iter().map(|(id,_)|finalized_quick_chat(&tx,id)?.context("Finalized quick archive changed")).collect::<Result<Vec<_>>>()?;
+        tx.commit()?;self.verify_quick_binding(&binding)?;Ok((rows,next))
+    }
+    pub fn finalized_quick_chat(&self,id:&str)->Result<Option<FinalizedQuickChat>>{
+        uuid(id)?;let binding=self.quick_catalog_binding()?;let tx=self.db.unchecked_transaction()?;
+        let row=finalized_quick_chat(&tx,id)?;tx.commit()?;self.verify_quick_binding(&binding)?;Ok(row)
+    }
+    /// The origin/final outcome/exact revision and bounded text chain page
+    /// are read in the same SQLite transaction. No active actor or grant can
+    /// be opened by an archive read, even with a syntactically valid chat ID.
+    pub fn read_finalized_quick_message_page(&self,id:&str,revision:u64,cursor:ChatMessageCursor,limit:usize)->Result<Option<(FinalizedQuickChat,ChatMessagePage)>>{
+        uuid(id)?;ensure!(revision>0&&(1..=MAX_CHAT_PAGE_CHUNKS).contains(&limit),"Invalid quick archive message page");
+        let binding=self.quick_catalog_binding()?;let tx=self.db.unchecked_transaction()?;
+        let Some(row)=finalized_quick_chat(&tx,id)?.filter(|r|r.header.revision==revision)else{tx.commit()?;self.verify_quick_binding(&binding)?;return Ok(None)};
+        let h=message_storage::page_header(&tx,id)?.context("Missing quick archive message header")?;
+        ensure!(h.header==row.header,"Quick archive revision changed");
+        let page=message_storage::page(&tx,h,cursor,limit)?;
+        ensure!(page.header==row.header,"Quick archive page changed");
+        tx.commit()?;self.verify_quick_binding(&binding)?;Ok(Some((row,page)))
+    }
     /// Native local read only. The existing ordinary RPC list stays
     /// unchanged; neither this marker nor a history view is live authority.
     pub fn is_quick_conversation(&self,id:&str)->Result<bool>{
@@ -278,6 +328,46 @@ impl QuickChatArchiveWitness{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(unix)]
+    #[test]fn held_finalized_quick_history_refuses_physical_catalog_replacement()->Result<()>{
+        let td=tempfile::tempdir()?;let path=td.path().join("chat.sqlite3");let mut db=ChatCatalog::open(&path)?;
+        let guard=ResultGuard::default();let id=ChatCatalog::new_id();
+        let archive=QuickChatWriter::create(&mut db,&id,"Final archive",&guard)?.finish(&mut db,QuickChatOutcome::Closed)?;
+        drop(db);let reader=ChatCatalog::open_readonly(&path)?;reader.verify_quick_archive_read_scope()?;
+        assert_eq!(reader.finalized_quick_chat(&id)?.unwrap().header.revision,archive.revision());
+        let old=td.path().join("old.sqlite3");std::fs::rename(&path,&old)?;std::fs::copy(&old,&path)?;
+        assert!(reader.verify_quick_archive_read_scope().is_err());
+        assert!(reader.list_finalized_quick_chats_page(None,1).is_err());
+        assert!(reader.finalized_quick_chat(&id).is_err());
+        assert!(reader.read_finalized_quick_message_page(&id,archive.revision(),ChatMessageCursor::default(),1).is_err());
+        assert!(reader.list_quick_artifacts(&id,archive.revision()).is_err());
+        // A separately reviewed, newly opened catalog can read the same
+        // copied bytes. The existing held physical scope must never do so.
+        let fresh=ChatCatalog::open_readonly(&path)?;assert!(fresh.finalized_quick_chat(&id)?.is_some());
+        Ok(())
+    }
+    #[test]fn finalized_quick_history_is_origin_scoped_paged_and_readonly()->Result<()>{
+        let td=tempfile::tempdir()?;let path=td.path().join("chat.sqlite3");let mut db=ChatCatalog::open(&path)?;
+        let guard=ResultGuard::default();
+        let legacy=ChatCatalog::new_id();db.import_legacy(&legacy,&ChatBody{title:"Legacy".into(),..Default::default()})?;
+        let active=ChatCatalog::new_id();let mut pending=QuickChatWriter::create(&mut db,&active,"Pending",&guard)?;
+        let epoch=ChatCatalog::new_id();pending.bind_actor(&mut db,&epoch)?;pending.append_admitted_user(&mut db,&epoch,1,"Not archived",&guard)?;
+        let mut ids=Vec::new();for title in ["First", "Second"]{
+            let id=ChatCatalog::new_id();let actor=ChatCatalog::new_id();let mut w=QuickChatWriter::create(&mut db,&id,title,&guard)?;
+            w.bind_actor(&mut db,&actor)?;w.append_admitted_user(&mut db,&actor,1,title,&guard)?;
+            w.complete_turn(&mut db,&actor,1,QuickChatOutcome::Completed,"Answer",&guard)?;
+            let receipt=w.finish(&mut db,QuickChatOutcome::Closed)?;ids.push((id,receipt.revision()));
+        }
+        let reader=ChatCatalog::open_readonly(&path)?;
+        let (page,cursor)=reader.list_finalized_quick_chats_page(None,1)?;assert_eq!(page.len(),1);assert_eq!(page[0].header.id,ids[1].0);assert_eq!(page[0].outcome,QuickChatOutcome::Closed);
+        let (next,end)=reader.list_finalized_quick_chats_page(cursor,1)?;assert_eq!(next[0].header.id,ids[0].0);assert!(end.is_none());
+        assert!(reader.finalized_quick_chat(&active)?.is_none());assert!(reader.finalized_quick_chat(&legacy)?.is_none());
+        let (id,rev)=&ids[0];assert!(reader.read_finalized_quick_message_page(id,rev+1,ChatMessageCursor::default(),1)?.is_none());
+        let (header,page)=reader.read_finalized_quick_message_page(id,*rev,ChatMessageCursor::default(),1)?.unwrap();
+        assert_eq!(header.header.id,*id);assert_eq!(page.chunks.len(),1);assert!(page.chunks[0].human);assert_eq!(page.chunks[0].text,"First");
+        let (_,page)=reader.read_finalized_quick_message_page(id,*rev,page.next.unwrap(),1)?.unwrap();assert!(!page.chunks[0].human);assert_eq!(page.chunks[0].text,"Answer");assert!(page.next.is_none());
+        Ok(())
+    }
     #[test]fn quick_origin_retains_exact_transcript_without_ordinary_workspace_or_write_authority()->Result<()>{
         let td=tempfile::tempdir()?;let path=td.path().join("chat.sqlite3");let mut db=ChatCatalog::open(&path)?;
         let guard=ResultGuard::default();let id=ChatCatalog::new_id();let epoch=ChatCatalog::new_id();
