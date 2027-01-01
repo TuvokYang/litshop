@@ -440,13 +440,13 @@ impl Workbench {
         if self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()||self.pending_native_review(){return;}
         let Some(index)=self.tabs.items.iter().position(|loc|loc.key()==key)else{return};
         let location=self.tabs.items[index].clone();let count=self.tabs.items.len()+usize::from(self.editable_text.has_tab());
-        let root=self.root.clone();let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
+        let root=self.root.clone();let order=self.reader_cascade_order();
         // A later owner project/tab change cannot turn the old row into an
         // operation against a different document or the new tab order.
-        let binding_root=root.clone();let binding_order=order.clone();let binding_editable=self.editable_text.stamp();
+        let binding_root=root.clone();let binding_order=order.clone();
         let current=move|this:&Workbench|this.mode==WorkbenchMode::Library&&this.root==binding_root
             &&this.profiles.superseded_target().is_none()&&!this.pending_native_review()
-            &&this.tabs.items.iter().map(Location::key).eq(binding_order.iter().cloned())&&this.editable_text.stamp()==binding_editable;
+            &&this.reader_cascade_order()==binding_order;
         let current=std::rc::Rc::new(current);
         let mut studies=Vec::new();
         for (study,title) in self.recent_reader_studies().into_iter().take(5){
@@ -511,12 +511,52 @@ impl Workbench {
         if let Some(old)=self.reader_cascade_menu.take(){old.update(cx,|menu,cx|menu.dismiss(window,cx));}
         self.reader_cascade_menu=Some(CascadeMenu::open(root,key.to_owned(),order,items,position,window,cx));cx.notify();
     }
+    fn open_editable_text_tab_context(&mut self,tab:uuid::Uuid,position:gpui::Point<gpui::Pixels>,window:&mut Window,cx:&mut Context<Self>){
+        use crate::reader_cascade_menu::{CascadeMenu,MenuItem,editable_menu_key};
+        if self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()||self.pending_native_review()
+            ||self.editable_text.stamp()!=Some(tab){return;}
+        let root=self.root.clone();let order=self.reader_cascade_order();
+        let binding_root=root.clone();let binding_order=order.clone();
+        let current=std::rc::Rc::new(move|this:&Workbench|
+            this.mode==WorkbenchMode::Library&&this.root==binding_root
+            &&this.profiles.superseded_target().is_none()&&!this.pending_native_review()
+            &&this.reader_cascade_order()==binding_order&&this.editable_text.stamp()==Some(tab));
+        // The actual editor owns codec eligibility and a source/revision
+        // witness. Dirty or saving drafts cannot change encoding. Every
+        // child callback rechecks this same editor identity and the host
+        // revalidates the opaque encoding witness before any decode/write.
+        let choices=self.editable_text_encoding_choices(tab,cx);
+        let mut encodings=Vec::new();
+        if let Some((stamp,choices))=choices{
+            for &encoding in choices{
+                let weak=cx.weak_entity();let stamp=stamp.clone();let current=current.clone();
+                encodings.push(MenuItem::action(encoding.label(),false,move|window,app|{
+                    let _=weak.update(app,|this,cx|{
+                        if !current(this){return;}
+                        if let Err(e)=this.change_text_encoding(&stamp,encoding,window,cx){this.report(Err(e),"");}
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        let disabled=encodings.is_empty();
+        let weak=cx.weak_entity();
+        let items=vec![
+            MenuItem::submenu(i18n::text("reader.encoding.reopen"),disabled,encodings),
+            MenuItem::separator(),
+            // Preserve the editor's existing guarded close/discard dialog.
+            MenuItem::action(i18n::text("reader.text.close"),false,move|_,app|{
+                let _=weak.update(app,|this,cx|{
+                    if current(this){this.request_close_editable_text(cx);cx.notify();}
+                });
+            }),
+        ];
+        if let Some(old)=self.reader_cascade_menu.take(){old.update(cx,|menu,cx|menu.dismiss(window,cx));}
+        self.reader_cascade_menu=Some(CascadeMenu::open(root,editable_menu_key(tab),order,items,position,window,cx));cx.notify();
+    }
     pub fn render_reader_tabs(&self, cx: &mut Context<Self>) -> Option<Div> {
         use crate::design_system as ds;
-        use gpui_component::{
-            menu::{ContextMenuExt,PopupMenuItem},
-            scroll::{Scrollbar, ScrollbarShow},
-        };
+        use gpui_component::scroll::{Scrollbar, ScrollbarShow};
         let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
         let target=if self.editable_text.active(){None}else if self.comparison_open(){
             match self.comparison.focused_tab_key(){
@@ -586,7 +626,7 @@ impl Workbench {
                         })))
             }))
             .children(self.editable_text.title().zip(self.editable_text.stamp()).map(|(title,stamp)|{
-                let active=self.editable_text.active();let dirty=self.editable_text.dirty(cx);let weak=cx.weak_entity();
+                let active=self.editable_text.active();let dirty=self.editable_text.dirty(cx);
                 div().id("editable-document-tab-host").relative().w(px(TAB_WIDTH)).h(px(TAB_HEIGHT)).flex_shrink_0()
                     .children(active.then(||gpui::canvas(|_,_,_|(),|bounds,_,window,_|{
                         paint_tab_shape(bounds,f32::from(bounds.left()),f32::from(bounds.right()),design_system::SURFACE,window);
@@ -602,12 +642,9 @@ impl Workbench {
                             if this.editable_text.stamp()==Some(stamp){let r=this.activate_editable_text(cx);if let Err(e)=r{this.report(Err(e),"");}}
                             cx.notify();
                         }))
-                        .context_menu(move|menu,_,_|{
-                            let weak=weak.clone();menu.item(PopupMenuItem::new(i18n::text("reader.text.close"))
-                                .on_click(move|_,_,cx|{let _=weak.update(cx,|this,cx|{
-                                    if this.editable_text.stamp()==Some(stamp){this.request_close_editable_text(cx);}
-                                });}))
-                        }))
+                        .on_mouse_down(gpui::MouseButton::Right,cx.listener(move|this,event:&gpui::MouseDownEvent,window,cx|{
+                            this.open_editable_text_tab_context(stamp,event.position,window,cx);cx.stop_propagation();
+                        })))
             }));
         Some(div().flex().items_center().gap_1().flex_1().min_w_0().h_full()
             .children((!self.tabs.back.is_empty()).then(||history(true,"read-history-back","chevron-left")))
