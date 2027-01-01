@@ -214,35 +214,82 @@ impl<'a> ManagedCompilerReview<'a>{
 /// native UI is entitled to invoke a compiler.
 #[allow(dead_code)]
 pub(super) struct ManagedCompilerAdmission<'a>{review:ManagedCompilerReview<'a>}
+#[cfg(all(test,any(target_arch="x86_64",target_arch="aarch64")))]
+use super::compiler_containment::{self,ChildOutcome,PythonProbe};
+#[cfg(all(test,any(target_arch="x86_64",target_arch="aarch64")))]
+#[derive(Clone,Copy)]
+enum FixturePurpose{
+    Check,
+    Probe{kind:PythonProbe,timeout:Duration,cancel_after:Option<Duration>,limit:usize},
+}
+#[cfg(all(test,any(target_arch="x86_64",target_arch="aarch64")))]
+enum FixtureRun{Report(super::Report),Probe(ChildOutcome)}
+#[cfg(all(test,any(target_arch="x86_64",target_arch="aarch64")))]
 impl ManagedCompilerAdmission<'_>{
-    #[cfg(test)]
     fn fixture_check(self,current:&dyn Fn()->bool)->Result<super::Report>{
+        match self.fixture_run(FixturePurpose::Check,current)?{
+            FixtureRun::Report(report)=>Ok(report),
+            FixtureRun::Probe(_)=>anyhow::bail!("invalid compiler fixture result"),
+        }
+    }
+    fn fixture_probe(self,kind:PythonProbe,timeout:Duration,cancel_after:Option<Duration>,limit:usize)->Result<ChildOutcome>{
+        match self.fixture_run(FixturePurpose::Probe{kind,timeout,cancel_after,limit},&||true)?{
+            FixtureRun::Probe(result)=>Ok(result),
+            FixtureRun::Report(_)=>anyhow::bail!("invalid compiler probe result"),
+        }
+    }
+    fn fixture_run(self,purpose:FixturePurpose,current:&dyn Fn()->bool)->Result<FixtureRun>{
         use std::{os::unix::process::CommandExt,process::{Command,Stdio}};
         self.review.revalidate(current)?;
         let ManagedCompilerReview{project,workspace,generation,toolchain,scratch,source,guard,expires,..}=self.review;
         // Execute the exact still-held native ELF descriptor, not a second
-        // pathname resolution of the original program. Preserve its actual
-        // reviewed argv[0] for trusted runtime/stdlib discovery. The FD is
-        // CLOEXEC; it must not remain open in the interpreter after exec.
+        // pathname resolution. The reviewed argv[0] preserves trusted local
+        // runtime/stdlib discovery.
         let mut command=Command::new(format!("/proc/self/fd/{}",toolchain.program.file.as_raw_fd()));
         command.arg0(toolchain.path.join(slot(toolchain.language)));
-        match toolchain.language{
-            PtcLanguage::TypeScript=>{command.args(["--max-old-space-size=128","--no-addons","--no-global-search-paths","-e",TS])
-                .arg(toolchain.path.join(TS_DIR));}
-            PtcLanguage::Python=>{command.args(["-I","-S","-B","-c",PY]);}
+        match (toolchain.language,purpose){
+            (PtcLanguage::TypeScript,FixturePurpose::Check)=>{
+                command.args(["--max-old-space-size=128","--no-addons","--no-global-search-paths","-e",TS]).arg(toolchain.path.join(TS_DIR));
+            },
+            (PtcLanguage::Python,FixturePurpose::Check)=>{command.args(["-I","-S","-B","-c",PY]);}
+            (PtcLanguage::Python,FixturePurpose::Probe{kind,..})=>{command.args(["-I","-S","-B","-c",kind.script()]);}
+            _=>anyhow::bail!("probe requires fixed managed Python"),
         }
         command.env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        if toolchain.language==PtcLanguage::Python{compiler_containment::fence_fixed_python(&mut command);}
+        // The TypeScript fixture is explicitly test-only and still has no
+        // dedicated Node containment capability; do not apply a Python
+        // no-thread policy to it or claim filesystem confinement.
         let bound=scratch.bind(command)?;
         toolchain.revalidate()?;guard.check_bytes(&source)?;
         ensure!(ManagedCompilerReview::scope(&project,workspace,&toolchain.path)?==generation&&current()&&Instant::now()<expires,
             "managed compiler fixture review unavailable");
+        let started=Instant::now();
         let child=bound.fixture_spawn(&||current()&&Instant::now()<expires)?;
         // Keep the actual toolchain handles live until the child has reaped.
-        let result=super::read_fixed_compiler_report(child,source.clone());
+        let result=match (toolchain.language,purpose){
+            (PtcLanguage::TypeScript,FixturePurpose::Check)=>{
+                FixtureRun::Report(super::read_fixed_compiler_report(child,source.clone())?)
+            }
+            (PtcLanguage::Python,FixturePurpose::Check)=>{
+                let deadline=expires.min(started+Duration::from_secs(10));
+                match compiler_containment::read_bounded_python(child,&source,deadline,current,super::OUTPUT_MAX)?{
+                    ChildOutcome::Completed(bytes)=>FixtureRun::Report(super::decode_fixed_compiler_report(&bytes)?),
+                    ChildOutcome::Stopped{reason,..}=>anyhow::bail!("fixed Python compiler fixture stopped: {:?}",reason),
+                }
+            }
+            (PtcLanguage::Python,FixturePurpose::Probe{timeout,cancel_after,limit,..})=>{
+                let deadline=expires.min(started+timeout);
+                let running_since=Instant::now();
+                let live=||current()&&cancel_after.is_none_or(|duration|running_since.elapsed()<duration);
+                FixtureRun::Probe(compiler_containment::read_bounded_python(child,&[],deadline,&live,limit)?)
+            }
+            _=>unreachable!("invalid fixture rejected before spawn"),
+        };
         toolchain.revalidate()?;guard.check_bytes(&source)?;
         ensure!(ManagedCompilerReview::scope(&project,workspace,&toolchain.path)?==generation&&current()&&Instant::now()<expires,
             "managed compiler fixture result review changed");
-        Ok(result?)
+        Ok(result)
     }
 }
 
@@ -353,6 +400,38 @@ mod tests{
         fs::rename(f.project.workspace().join("tmp"),f.project.workspace().join("retained-tmp"))?;
         fs::DirBuilder::new().mode(0o700).create(f.project.workspace().join("tmp"))?;
         assert!(admission.fixture_check(&||true).is_err());
+        Ok(())
+    }
+    #[test]
+    fn compiler_filesystem_isolation_observation_is_not_a_launch_grant(){
+        let observation=compiler_containment::file_isolation_observation();
+        println!("Fixed compiler filesystem: {:?}; no installed allowlist / no production admission",observation);
+        assert!(!crate::execution_availability::ExecutionAvailability::current_build().program_available());
+        assert!(!crate::execution_availability::ExecutionAvailability::current_build().network_available());
+        assert_eq!(crate::study_ptc_runtime::admission(),crate::study_ptc_runtime::Admission::Unavailable);
+    }
+    #[test]
+    #[ignore="Requires explicit trusted LITSHOP_TEST_PTC_PYTHON; actual fixed interpreter containment probe"]
+    fn real_fixed_python_fence_denies_socket_process_creation_and_reaps_cancel_deadline_output()->Result<()>{
+        use compiler_containment::{ChildOutcome,PythonProbe,StopReason};
+        let f=Fixture::new()?;let ws=f.lease()?;
+        let path=PathBuf::from(std::env::var_os("LITSHOP_TEST_PTC_PYTHON").context("trusted Python test fixture required")?);
+        f.copy_slot(slot(PtcLanguage::Python),&path)?;
+        let guard=ResultGuard::default();
+        let probe=|kind,timeout,cancel,limit|->Result<ChildOutcome>{
+            let review=f.review(&ws,PtcLanguage::Python,PY_SOURCE,&guard)?;
+            let digest=review.summary().review_sha256.clone();
+            review.approve(true,&digest,&||true)?.fixture_probe(kind,timeout,cancel,limit)
+        };
+        let fence=probe(PythonProbe::Fence,Duration::from_secs(5),None,256)?;
+        assert!(matches!(fence,ChildOutcome::Completed(bytes) if bytes.as_slice()==b"FIXED_PYTHON_FENCE_OK\n"));
+        let cancelled=probe(PythonProbe::Wait,Duration::from_secs(5),Some(Duration::from_secs(1)),256)?;
+        assert!(matches!(cancelled,ChildOutcome::Stopped{reason:StopReason::Cancelled,observed_bytes} if observed_bytes>0));
+        let expired=probe(PythonProbe::Wait,Duration::from_secs(1),None,256)?;
+        assert!(matches!(expired,ChildOutcome::Stopped{reason:StopReason::Deadline,observed_bytes} if observed_bytes>0));
+        let oversized=probe(PythonProbe::ExcessOutput,Duration::from_secs(5),None,1024)?;
+        assert!(matches!(oversized,ChildOutcome::Stopped{reason:StopReason::OutputLimit,observed_bytes} if observed_bytes<=1024));
+        assert_eq!(fs::read_dir(f.project.workspace().join("tmp"))?.count(),0);
         Ok(())
     }
     #[test]

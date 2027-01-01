@@ -18,6 +18,8 @@ mod compiler_scratch;
 mod managed_compiler;
 #[cfg(all(test,target_os="linux"))]
 mod outer_diagnostic_log;
+#[cfg(all(test,target_os="linux",any(target_arch="x86_64",target_arch="aarch64")))]
+mod compiler_containment;
 mod public_contract;
 pub use public_contract::DeclaredPtcContract;
 mod owner_compile_preview;
@@ -280,9 +282,12 @@ fn read_fixed_compiler_report(mut child:std::process::Child,src:Vec<u8>)->Result
         ensure!(status.is_some_and(|s|s.success()),"trusted compiler failed or timed out");
         wr.map_err(|_|anyhow!("compiler input unavailable"))??;
         let out=rd.map_err(|_|anyhow!("compiler output unavailable"))??;
-        ensure!(out.len()<=OUTPUT_MAX,"compiler output too large");
-        let r:Report=serde_json::from_slice(&out)?;
-        ensure!(r.issues.len()<=20&&r.compiler.len()<=32,"invalid compiler result");Ok(r)
+        decode_fixed_compiler_report(&out)
+}
+fn decode_fixed_compiler_report(out:&[u8])->Result<Report>{
+    ensure!(out.len()<=OUTPUT_MAX,"compiler output too large");
+    let r:Report=serde_json::from_slice(out)?;
+    ensure!(r.issues.len()<=20&&r.compiler.len()<=32,"invalid compiler result");Ok(r)
 }
 fn command(path:Option<&Path>)->Result<Command> { Ok(Command::new(path.context("managed compiler runtime unavailable")?)) }
 

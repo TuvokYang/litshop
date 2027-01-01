@@ -235,10 +235,61 @@ test build took 2m48s. All five diagnostic fixtures passed, along with
 scratch 2/2, outer package inspection 6/6, managed compiler ordinary
 2/2 and the real held-FD Python 3.13 check 1/1: **16 distinct actual
 tests passed, 0 failed**. The diagnostic fixtures use synthetic
-diagnostics, not real compiler results. The genuine pinned TypeScript
-5.7.3 fixture remained unavailable, so no actual TypeScript check is
-claimed. These are not Windows physical tests.
+diagnostics, not real compiler results. At that initial gate the genuine pinned TypeScript 5.7.3 fixture was
+unavailable. A later offline cache lookup found the exact existing
+`typescript-5.7.3.tgz`; `npm pack --offline --ignore-scripts` and extraction
+of only the five fixed regular files confirmed every required SHA-256.
+The existing Node 24.24.0 runtime was copied into its private managed
+fixture slot. On the same exact `c40ac80` source, the real
+`real_managed_typescript_fixed_driver_checks_pinned_library_without_running_source`
+test passed in 51.51s (valid/invalid source, top-level source never
+evaluated, late library tamper denied). Thus **17 distinct actual tests
+passed** in total. No production compiler/process containment or Windows
+physical acceptance is claimed.
 The production log/compile action requires the actual managed compiler
 outcome, exact package/owner review and a guarded native action instead
 of these test-only constructors. No executable permission, plugin runtime,
 new Agent grant, production compile UI or Windows claim is introduced.
+
+### Fixed Python child network/process fence and bounded completion (source)
+
+On the attached Linux x86_64 host (kernel 6.18.64), the query-only
+Landlock ABI syscall returned ENOSYS (errno 38); existing process status
+reported NoNewPrivs=1 and Seccomp=2. Those observations do not prove an
+installed compiler-specific filter or filesystem rules. No Landlock
+policy is installed or claimed, even if another host reports an ABI:
+an exact reviewed filesystem allowlist remains required before production.
+
+The new test-only `compiler_containment` applies a dedicated fixed-Python
+child BPF seccomp filter with no-new-privileges and inherited-descriptor
+CLOEXEC fencing, blocking socket/network and io_uring calls and all
+process/thread creation. The initial held reviewed ELF exec and fixed
+Python parser/compiler driver are the only admitted test purpose, not
+arbitrary commands. Child setup error aborts spawn, with no unfiltered
+fallback. Process-group termination and actual child wait/reap accompany
+cancellation, deadline and output-limit handling. Nonblocking bounded
+stdin/stdout avoids pipe reader threads that can hang on retained FDs;
+a failed wait is not a confirmed stop. This is deliberately not an
+arbitrary process or filesystem sandbox; it does not admit PTC execution,
+MXC, an Agent permission, or a production compiler action. The separate
+TypeScript fixture has no dedicated Node containment policy and remains
+test-only; the Python no-thread policy is not applied to Node.
+
+The managed Python fixed-driver fixture now uses this narrower real
+child fence and bounded I/O. An additional controlled static Python
+probe (never project/plugin source) tests actual local socket and process
+creation denial, bounded output, cancellation and deadline with observed
+child startup and confirmed reaping. It makes no network connection or
+external program launch. Run with the existing explicit trusted absolute
+fixture:
+`LITSHOP_TEST_PTC_PYTHON=... cargo test --locked --offline -p litshop-research --lib study_ptc_compiler::managed_compiler::tests::real_fixed_python_fence_denies_socket_process_creation_and_reaps_cancel_deadline_output -- --ignored --exact --nocapture`.
+Re-run the actual `real_managed_python_fixed_driver_uses_held_compiler_and_scratch`
+and ordinary `managed_compiler::tests::` filters. The query-only
+`compiler_filesystem_isolation_observation_is_not_a_launch_grant`
+test verifies that no production program/network admission changed.
+
+These are source additions pending the next actual Linux test gate.
+Missing OS setup or absent trusted compiler must deny, not trigger an
+unsafe fallback. Full filesystem containment, exact owner package and
+compiler receipt into the real diagnostic port, and native explicit
+owner approval are still production prerequisites.
