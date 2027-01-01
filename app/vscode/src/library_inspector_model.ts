@@ -1,3 +1,4 @@
+import {WebviewRequestSequence} from './webview_request_sequence';
 import {decodeLibraryHostMessage,matchLibraryIntent,type LibrarySnapshot,type LibraryHostMessage,type LibraryCommand,type Locale} from '../../../ui/webview/src/library-contracts';
 import type {ItemDetail,ItemSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {projectVerification} from './research_evidence_model';
@@ -63,23 +64,26 @@ const keys=(r:Record<string,unknown>,expected:string[])=>Object.keys(r).sort().j
 export class LibraryInspectorBridge{
   private ready=false;
   private snapshot?:LibrarySnapshot;
-  private accepted=new Set<string>();
+  private accepted=new WebviewRequestSequence('library-');
+  private disposed=false;
   constructor(private readonly send:(message:LibraryHostMessage)=>void,private readonly review:(command:FieldReview,viewRevision:number)=>void){}
   publish(snapshot:LibrarySnapshot){
+    if(this.disposed)return false;
     const decoded=decodeLibraryHostMessage({version:1,type:'library.snapshot',snapshot:structuredClone(snapshot)});
     if(!decoded||decoded.type!=='library.snapshot'||decoded.snapshot.mode!=='detail'){this.clear();return false;}
     this.snapshot=decoded.snapshot;if(this.ready)this.send(decoded);return true;
   }
   receive(raw:unknown){
+    if(this.disposed)return false;
     if(record(raw)&&keys(raw,['version','type'])&&raw.version===1&&raw.type==='library.ready'&&!this.ready){
       this.ready=true;this.send(this.snapshot?{version:1,type:'library.snapshot',snapshot:this.snapshot}:{version:1,type:'library.clear'});return true;
     }
-    if(!this.ready||!this.snapshot||!record(raw)||!keys(raw,['version','type','expectedViewRevision','requestId','command'])||typeof raw.requestId!=='string'||this.accepted.has(raw.requestId)||this.accepted.size>=256||!record(raw.command)||
+    if(!this.ready||!this.snapshot||!record(raw)||!keys(raw,['version','type','expectedViewRevision','requestId','command'])||typeof raw.requestId!=='string'||!record(raw.command)||
       !keys(raw.command,['kind','itemId','expectedRevision','expectedManifestSha256','field','action'])||raw.command.kind!=='review_field')return false;
     const command=matchLibraryIntent(this.snapshot,raw);
-    if(!command||command.kind!=='review_field')return false;
-    this.accepted.add(raw.requestId);this.review(command,this.snapshot.viewRevision);return true;
+    if(!command||command.kind!=='review_field'||!this.accepted.admit(raw.requestId))return false;
+    this.review(command,this.snapshot.viewRevision);return true;
   }
   clear(){this.snapshot=undefined;if(this.ready)this.send({version:1,type:'library.clear'});}
-  dispose(){this.ready=false;this.snapshot=undefined;this.accepted.clear();}
+  dispose(){this.ready=false;this.snapshot=undefined;this.disposed=true;}
 }

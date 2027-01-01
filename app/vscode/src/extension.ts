@@ -202,9 +202,12 @@ class Workbench implements vscode.Disposable {
       if(!await this.sharedResearch.openArchivedReplacement(project,receipt))return false;
       await vscode.commands.executeCommand(SharedResearchViewProvider.viewId+'.focus');return true;
     },()=>this.nativeAgentSettings.invalidateScopedRules());
-    const sharedView=vscode.window.registerWebviewViewProvider(SharedResearchViewProvider.viewId,this.sharedResearch,{webviewOptions:{retainContextWhenHidden:false}});
+    // The bridge and its document-local request counters have one lifespan.
+    // Collapsing the two small inspectors must not restart their scripts while
+    // retaining the same host bridge and its exact replay fence.
+    const sharedView=vscode.window.registerWebviewViewProvider(SharedResearchViewProvider.viewId,this.sharedResearch,{webviewOptions:{retainContextWhenHidden:true}});
     this.libraryInspector=new SharedLibraryInspectorProvider(context.extensionUri,()=>this.client,()=>this.mayReviewMetadata(),(command,revision)=>this.inspectFieldReview(command,revision));
-    const inspector=vscode.window.registerWebviewViewProvider(SharedLibraryInspectorProvider.viewId,this.libraryInspector,{webviewOptions:{retainContextWhenHidden:false}});
+    const inspector=vscode.window.registerWebviewViewProvider(SharedLibraryInspectorProvider.viewId,this.libraryInspector,{webviewOptions:{retainContextWhenHidden:true}});
     this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs,sharedView,this.sharedResearch,inspector,this.libraryInspector,this.nativeAgentSettings,this.nativeInboundMcp,this.nativeIndependent,this.nativeResearch,this.quickAssistantHistory);
     const handle=(func:()=>unknown)=>()=>Promise.resolve().then(func).catch(e=>report(userError(e)));
     this.disposables.push(
