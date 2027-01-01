@@ -3,6 +3,7 @@
 //! records remain unchanged. Switching to another document retains the
 //! unsaved buffer; only an explicit Save can publish the selected file.
 use super::*;
+use crate::reader_encoding::{check_device_preference_directory,preference_link};
 use gpui::AnyElement;
 use gpui_component::{Sizable,Disableable,button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem},input::RopeExt};
 use litshop_core::editable_text::{EditableTextSource,EDITABLE_TEXT_TYPES,editable_text_language};
@@ -25,34 +26,24 @@ pub(super) struct EditableTextEncodingStamp{
 }
 /// Host-only file preference, separate from all immutable attachment keys.
 /// Contents are just one exact codec ID and the filename is only a digest.
-struct EditableEncodingStore{directory:PathBuf,library:PathBuf}
+struct EditableEncodingStore{directory:PathBuf,library:PathBuf,projected:PathBuf}
 impl EditableEncodingStore{
     fn new(directory:PathBuf,root:&Path)->Result<Self>{
         let library=std::fs::canonicalize(root)?;
-        anyhow::ensure!(directory.is_absolute()&&!directory.starts_with(&library),"Ordinary text encoding preferences must stay outside the library");
-        Ok(Self{directory,library})
+        let projected=check_device_preference_directory(&directory,&library)?;
+        anyhow::ensure!(!projected.ancestors().any(|p|p.join("units").is_dir()),"Preferences cannot be written in managed literature storage");
+        Ok(Self{directory,library,projected})
     }
     fn open(root:&Path)->Result<Self>{
         Self::new(litshop_plugins::agent_profiles::default_registry_path()?.with_file_name("editable-text-encodings"),root)
     }
     fn checked_directory(&self,create:bool)->Result<Option<PathBuf>>{
-        let mut ancestor=self.directory.as_path();
-        loop{
-            match std::fs::symlink_metadata(ancestor){
-                Ok(md)=>{
-                    anyhow::ensure!(md.is_dir()&&!preference_link(&md),"Invalid ordinary text preference directory");
-                    let canonical=std::fs::canonicalize(ancestor)?;
-                    anyhow::ensure!(!canonical.starts_with(&self.library)&&!canonical.ancestors().any(|p|p.join("units").is_dir()),"Preferences cannot be written in managed literature storage");
-                    break;
-                }
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if !create{return Ok(None);}ancestor=ancestor.parent().context("No preference directory ancestor")?;}
-                Err(e)=>return Err(e.into()),
-            }
-        }
-        if create{std::fs::create_dir_all(&self.directory)?;}
-        let md=std::fs::symlink_metadata(&self.directory)?;
+        let projected=check_device_preference_directory(&self.directory,&self.library)?;
+        anyhow::ensure!(projected==self.projected&&!projected.ancestors().any(|p|p.join("units").is_dir()),"Ordinary encoding preference destination changed or is in managed literature storage");
+        if create{std::fs::create_dir_all(&projected)?;}
+        let md=match std::fs::symlink_metadata(&self.directory){Ok(md)=>md,Err(e) if e.kind()==std::io::ErrorKind::NotFound&&!create=>return Ok(None),Err(e)=>return Err(e.into())};
         let directory=std::fs::canonicalize(&self.directory)?;
-        anyhow::ensure!(md.is_dir()&&!preference_link(&md)&&!directory.starts_with(&self.library)
+        anyhow::ensure!(md.is_dir()&&!preference_link(&md)&&directory==projected&&!directory.starts_with(&self.library)
             &&!directory.ancestors().any(|p|p.join("units").is_dir()),"Invalid ordinary text preference directory");
         Ok(Some(directory))
     }
@@ -84,13 +75,6 @@ impl EditableEncodingStore{
         staging.persist(&target).map_err(|e|e.error)?;
         Ok(())
     }
-}
-fn preference_link(md:&std::fs::Metadata)->bool{
-    #[cfg(windows)]{
-        use std::os::windows::fs::MetadataExt;
-        md.file_type().is_symlink()||md.file_attributes()&0x400!=0
-    }
-    #[cfg(not(windows))]{md.file_type().is_symlink()}
 }
 impl EditableTextTab{
     pub(super) fn has_tab(&self)->bool{self.document.is_some()}
@@ -453,6 +437,9 @@ impl Workbench{
         assert!(store.write(&next,TextEncoding::Gbk).is_err());
         assert_eq!(store.read(&EditableTextSource::open(&a,&library)?)?,None);
         assert!(EditableEncodingStore::new(library.join("preferences"),&library).is_err());
+        let alias=folder.join("..").join("library").join("preferences");
+        assert!(EditableEncodingStore::new(alias,&library).is_err());
+        assert!(!library.join("preferences").exists());
         Ok(())
     }
 
