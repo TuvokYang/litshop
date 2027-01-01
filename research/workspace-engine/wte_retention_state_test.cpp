@@ -11,7 +11,7 @@ namespace {
 using namespace wte::fs;
 using namespace wte::retention;
 void require(bool b,const char* what){if(!b)throw std::runtime_error(what);}
-Object object(U64 inode,std::string_view bytes,U64 ctime=1){return {{{Host::Linux,{7,0},{inode,0}},bytes.size(),0600,{1,0},{static_cast<std::int64_t>(ctime),0}},wte::proof::sha256_bytes(bytes)};}
+Object object(U64 inode,std::string_view bytes,U64 ctime=1){return {{{Host::Linux,{7,0},{inode,0}},bytes.size(),0600,{1,0},{static_cast<std::int64_t>(ctime),0}},wte::proof::sha256_bytes(bytes),wte::proof::sha256_bytes("synthetic ordinary metadata")};}
 Object relocated(Object x,U64 ctime){x.stamp.changed={static_cast<std::int64_t>(ctime),0};return x;}
 }
 int main(){try{
@@ -54,5 +54,22 @@ int main(){try{
         !cleanup_candidate(create,create_done,create_after.retained,authorized)&&!cleanup_candidate(swap,swap_done,drift.stage,authorized)&&!cleanup_candidate(swap,swap_done,held.stage,authorized)&&
         !cleanup_candidate(swap,swap_done,swapped.stage,not_terminal)&&!cleanup_candidate(swap,swap_done,swapped.stage,not_scope)&&!cleanup_candidate(two,two_gap,gap.retained,authorized),"cleanup candidate escaped exact durable terminal + owned retention slot");
     std::cout<<"PASS recorded-state drift, unknown/alias/sync/phase errors freeze; only exact retained object of verified terminal a cleanup candidate\n";
+    // Same content and exact native stamp do not prove metadata; separate
+    // supported metadata digest is necessary both before and after moves.
+    auto stage_metadata=stage;stage_metadata.metadata_hash=wte::proof::sha256_bytes("changed metadata");
+    auto moved_metadata=relocated(stage_metadata,2);
+    auto retained_metadata=original_moved;retained_metadata.metadata_hash=stage_metadata.metadata_hash;
+    const Plan metadata_create{Primitive::InstallAbsent,{},stage};
+    require(decide(metadata_create,create_pre,{present(moved_metadata),{},{}},fresh)==Next::Hold&&
+        classify(metadata_create,{present(moved_metadata),{},{}})!=Position::After,
+        "same bytes/stamp but changed stage metadata accepted");
+    require(decide(two,two_gap,{present(stage_moved),{},present(retained_metadata)},fresh)==Next::Hold&&
+        decide(two,two_done,{present(stage_moved),{},present(retained_metadata)},active)==Next::Hold&&
+        !cleanup_candidate(two,two_done,present(retained_metadata),authorized),"retained metadata drift accepted");
+    auto empty_metadata=stage;empty_metadata.metadata_hash.clear();
+    auto zero_metadata=stage;zero_metadata.metadata_hash=std::string(64,'0');
+    require(!valid(empty_metadata)&&!valid(zero_metadata)&&classify(create,{{},present(empty_metadata),{}})==Position::Uncertain,
+        "absent/zero metadata digest accepted");
+    std::cout<<"PASS separate metadata proof required at before/after/gap and cleanup despite equal bytes and native stamps\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}

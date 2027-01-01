@@ -9,7 +9,12 @@
 #include <utility>
 namespace wte::retention {
 using namespace wte::fs;
-struct Object {FileStamp stamp;std::string hash;bool operator==(const Object&)const=default;};
+// Exact synthetic ordinary metadata commitment is separate from content
+// and the native stamp. It represents an independently re-proved canonical
+// supported metadata witness (e.g. ACL/xattr/attributes), NOT a caller
+// declaration of platform support, and excludes rename-volatile ctime.
+// No physical metadata capture is implemented by this pure classifier.
+struct Object {FileStamp stamp;std::string hash,metadata_hash;bool operator==(const Object&)const=default;};
 enum class Kind {Absent,Ordinary,Unproved};
 struct Slot {Kind kind=Kind::Absent;std::optional<Object> object;bool operator==(const Slot&)const=default;};
 inline Slot present(Object o){return {Kind::Ordinary,std::move(o)};}
@@ -19,11 +24,13 @@ enum class Primitive {InstallAbsent,SwapReplace,RetainThenInstall,RetainDelete};
 struct Plan {Primitive method;std::optional<Object> before,after;bool operator==(const Plan&)const=default;};
 enum class Position {Before,GapRetained,After,NameConflict,ConflictHeld,Uncertain};
 inline bool hash_shape(std::string_view x){return x.size()==64&&x.find_first_not_of("0123456789abcdef")==x.npos;}
-inline bool valid(const Object& x){return hash_shape(x.hash)&&x.stamp.id.object!=std::array<U64,2>{};}
+inline bool valid(const Object& x){return hash_shape(x.hash)&&hash_shape(x.metadata_hash)&&
+    x.metadata_hash.find_first_not_of('0')!=std::string::npos&&x.stamp.id.object!=std::array<U64,2>{};}
 inline bool ordinary(const Slot& s){return s.kind==Kind::Ordinary&&s.object&&valid(*s.object);}
 inline bool absent(const Slot& s){return s.kind==Kind::Absent&&!s.object;}
 inline bool exact(const Slot& s,const std::optional<Object>& expected){return expected?ordinary(s)&&s.object==expected:absent(s);}
-inline bool moved(const Slot& s,const std::optional<Object>& expected){return expected?ordinary(s)&&same_renamed_object(expected->stamp,s.object->stamp)&&expected->hash==s.object->hash:absent(s);}
+inline bool moved(const Slot& s,const std::optional<Object>& expected){return expected?ordinary(s)&&same_renamed_object(expected->stamp,s.object->stamp)&&expected->hash==s.object->hash&&
+    expected->metadata_hash==s.object->metadata_hash:absent(s);}
 inline bool valid(const Plan& p){
     if((p.before&&!valid(*p.before))||(p.after&&!valid(*p.after))||(p.before&&p.after&&(p.before->stamp.id==p.after->stamp.id||!p.before->stamp.id.same_volume(p.after->stamp.id))))return false;
     switch(p.method){case Primitive::InstallAbsent:return !p.before&&p.after;case Primitive::SwapReplace:case Primitive::RetainThenInstall:return p.before&&p.after;case Primitive::RetainDelete:return p.before&&!p.after;}return false;

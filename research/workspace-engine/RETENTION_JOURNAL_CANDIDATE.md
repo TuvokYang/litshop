@@ -163,3 +163,39 @@ No real OS publication or power-loss guarantee is demonstrated. These are strict
 candidate admission/replay semantics, not a migration of any existing product
 journal or authority. Previously admitted exhausting synthetic histories may
 now be rejected rather than assigned fictional free capacity.
+
+
+## Metadata commitment and immutable version ID (candidate v2)
+
+The prior candidate compared content bytes and a native stamp but only
+required that the logical VersionRef metadata digest be nonzero. It also
+lacked a global replay-derived identity check for a version ID used later or
+on another path. The standalone candidate now records an independently
+observed **synthetic** supported-metadata digest in every present ordinary
+Object. Exact/moved layout comparison (including retained slot, fresh
+recovery and cleanup predicate) and logical VersionRef matching require
+that commitment as well as the separate content SHA and native stamp.
+The digest represents canonical accepted metadata excluding rename-volatile
+ctime/location; real ACL/xattr/fork/ADS/link/flags capture and immutable
+object storage must independently verify supported data on each OS or refuse.
+No physical metadata capture, kernel or workspace operation is added.
+
+Wire format explicitly bumped from v1 to v2, with separate v2 review digest
+domains; v1 is rejected rather than reconstructed from source claims or
+silently upgraded. This affects only the isolated research candidate, not
+existing Engine/production journals or original protected files. The capacity
+budget derives sizes from the amended encoder including both object hashes.
+The same reducer derives an ID → complete VersionRef map by replaying Genesis
+and durable Prepared (before/after refs); same ID is allowed only if full
+content SHA, metadata digest, byte length and ID are exact. Held/pending and
+completed/reversed history retain all prior bindings, logical reuse across
+independent physical files remains possible; rejected drafts or SQL rollback
+never publish a new ID binding. No second index store or new grant.
+
+Added deterministic pure layout and SQLite v2 fixtures: identical bytes and
+stamp with changed metadata, exact metadata-only change, forged stage/recovery/
+terminal and rehashed frames, legacy wire refusal, unchanged registry after SQL
+rollback, competing same-plan and historical same-ID refs differing in content/
+metadata/size, exact immutable ref reuse, metadata Undo/Redo and same-ref ABA.
+Both amended sources passed strict GCC C++20 `-Werror` syntax-only checking;
+actual executable acceptance pending. No native platform claim.

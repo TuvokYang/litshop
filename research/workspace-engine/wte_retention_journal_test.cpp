@@ -124,9 +124,11 @@ std::string witness(std::string_view v){return wte::proof::sha256_bytes(v);}
 h::Binding owner(U64 actor,U64 epoch){
     return {h::Subject::Study,id(1),id(2),id(actor),id(actor+100),id(actor+200),id(actor+300),7,8,epoch};
 }
-h::VersionRef version(U64 i,std::string_view bytes){return {id(i),hash(bytes),hash("synthetic supported metadata"),bytes.size()};}
+h::VersionRef version(U64 i,std::string_view bytes,std::string_view metadata="synthetic supported metadata"){
+    return {id(i),hash(bytes),hash(metadata),bytes.size()};
+}
 r::Object object(const h::VersionRef& v,U64 inode,wte::fs::Host platform=wte::fs::Host::Linux){
-    return {{{platform,{7,0},{inode,0}},v.bytes,0600,{1,0},{1,0}},j::hex(v.sha256)};
+    return {{{platform,{7,0},{inode,0}},v.bytes,0600,{1,0},{1,0}},j::hex(v.sha256),j::hex(v.metadata_digest)};
 }
 r::Object moved_object(r::Object o){o.stamp.changed={2,0};return o;}
 j::PathPlan path(std::string name,std::optional<h::VersionRef> before,std::optional<h::VersionRef> after,U64 rev,j::Disposition disposition,r::Primitive primitive,U64 seed,wte::fs::Host platform=wte::fs::Host::Linux){
@@ -286,7 +288,9 @@ void held_and_tamper(){
         s=append(db,s,hld);check(s.pending->held==hld&&s.head.pending==1&&s.head.generation==0&&s.completed.empty(),"conflict-held became successful terminal");
         reject([&]{static_cast<void>(append(db,s,terminal(s)));},"held published");
         auto obs=observations(s);reject([&]{static_cast<void>(append(db,s,review_recovery(s,b,102,obs)));},"held auto-recovered");
-        db=db.snapshot_reopen();s=db.replay();check(s.pending->held==hld&&s.paths.at("source").version==old&&s.head.generation==0,"held evidence lost");
+        db=db.snapshot_reopen();s=db.replay();check(s.pending->held==hld&&s.paths.at("source").version==old&&s.head.generation==0&&
+            s.immutable_refs.size()==2&&s.immutable_refs.at(old.version)==old&&s.immutable_refs.at(next.version)==next,
+            "held evidence or reviewed immutable refs lost");
     }
     std::cout<<"PASS unknown/foreign retained identities freeze same pending operation; canonical malformed and rehashed illegal step rejected on actual SQLite replay (synthetic Windows/macOS identities)\n";
 }
@@ -317,7 +321,7 @@ void receipt_capacity(){
     --boundary.head.sequence;++boundary.logical_bytes;
     check(!j::capacity_fits(boundary),"canonical logical-byte reservation overflow");
     // Same canonical predicate, actual smaller SQLite fixture limits
-    // (not a changed v1 wire format). Rejected admission cannot append
+    // (not a changed v2 wire format). Rejected admission cannot append
     // even when the Prepared frame itself fits both remaining caps.
     for(const auto limit:{j::CapacityLimits{exact.frames-1,exact.bytes},j::CapacityLimits{exact.frames,exact.bytes-1}}){
         MemoryJournal db(true,limit);
@@ -398,8 +402,109 @@ void receipt_capacity(){
     }
     std::cout<<"PASS finite recovery reservation survives SQLite rollback/reopen; no replayed approval; exact remaining steps and terminal OR durable held receipt preserved\n";
 }
+
+void exact_metadata_and_immutable_refs(){
+    // Synthetic metadata-only edit: identical content bytes, independent
+    // supported metadata commitments, immutable before/after version IDs.
+    const auto a=owner(3,9),b=owner(4,10);
+    const auto original=version(10,"unchanged payload","metadata A"),updated=version(11,"unchanged payload","metadata B");
+    check(original.sha256==updated.sha256&&original.metadata_digest!=updated.metadata_digest,"fixture metadata-only edit");
+    MemoryJournal db;const auto empty=db.replay();
+    auto g=j::Genesis{a,{wte::fs::Host::Linux,{7,0},{99,0}},{{"source",original,object(original,700)}}};
+    // Same ID with a different full ref, even inside one Genesis frame.
+    auto bad_genesis=g;auto reused=original;reused.metadata_digest=updated.metadata_digest;
+    bad_genesis.protected_heads.push_back({"z-other",reused,object(reused,701)});
+    reject([&]{static_cast<void>(db.append(empty.head,frame(empty,bad_genesis),{}));},"rebound genesis immutable ID");
+    check(db.replay().head==empty.head&&db.replay().immutable_refs.empty(),"rejected genesis leaked ref");
+    auto s=db.append(empty.head,frame(empty,g),{});
+    auto p=prepare(s,a,100,101,{path("source",original,updated,0,j::Disposition::Tracked,r::Primitive::RetainThenInstall,80)});
+    auto bad=p;bad.paths[0].physical.after->metadata_hash=j::hex(original.metadata_digest);
+    bad.paths[0].initial.stage=r::present(*bad.paths[0].physical.after);bad.review_digest=j::review_digest(bad);
+    auto rejected=frame(s,bad);
+    reject([&]{static_cast<void>(db.append(s.head,rejected,permit(s,rejected)));},"stage metadata not bound to version ref");
+    auto forged_replay=db.snapshot_reopen();forged_replay.fixture_inject_frame(rejected);
+    reject([&]{static_cast<void>(forged_replay.replay());},"rehash-valid metadata mismatch accepted in replay");
+    // A v1 frame never supplies metadata evidence. No implicit upgrade by
+    // copying a ref's claimed metadata into the physical observation.
+    auto old_wire=j::encode(frame(s,p));
+    const auto version_offset=8+std::string_view("WTE-RETENTION-CANDIDATE").size();
+    check(old_wire.at(version_offset)==2,"fixture current v2 codec");old_wire.at(version_offset)=1;
+    reject([&]{static_cast<void>(j::decode(old_wire));},"legacy v1 decoded as metadata-aware");
+    auto pf=frame(s,p);
+    reject([&]{static_cast<void>(db.append(s.head,pf,permit(s,pf),Fault::BeforeCommit));},"prepare registry SQL rollback");
+    check(db.replay().head==s.head&&db.replay().immutable_refs.size()==1&&!db.replay().immutable_refs.contains(updated.version),
+        "rolled-back prepare leaked immutable ref");
+    s=db.append(s.head,pf,permit(s,pf));
+    check(s.immutable_refs.size()==2&&s.immutable_refs.at(updated.version)==updated,"exact durable prepared ref missing");
+    auto real_gap=gap(p.paths[0]);auto false_gap=real_gap;
+    false_gap.retained.object->metadata_hash=j::hex(updated.metadata_digest);
+    reject([&]{static_cast<void>(append(db,s,step(s,0,r::Position::GapRetained,false_gap)));},"same-byte prior metadata drift admitted");
+    // Fresh physical observations are also checked, not just owned steps.
+    auto observed=observations(s);observed[0].layout=false_gap;
+    reject([&]{static_cast<void>(append(db,s,review_recovery(s,b,102,observed)));},"fresh recovery accepted changed prior metadata");
+    s=append(db,s,step(s,0,r::Position::GapRetained,real_gap));
+    auto real_after=after(p.paths[0]);auto false_after=real_after;
+    false_after.live.object->metadata_hash=j::hex(original.metadata_digest);
+    reject([&]{static_cast<void>(append(db,s,step(s,0,r::Position::After,false_after)));},"same-byte after metadata drift admitted");
+    false_after=real_after;false_after.retained.object->metadata_hash=j::hex(updated.metadata_digest);
+    reject([&]{static_cast<void>(append(db,s,step(s,0,r::Position::After,false_after)));},"untouched retained metadata drift admitted");
+    s=append(db,s,step(s,0,r::Position::After,real_after));
+    auto wrong_terminal=terminal(s);wrong_terminal.current[0].layout.live.object->metadata_hash=j::hex(original.metadata_digest);
+    reject([&]{static_cast<void>(append(db,s,wrong_terminal));},"terminal drifted metadata");
+    s=append(db,s,terminal(s));auto first=s.completed.at(p.request);
+    check(s.head.generation==1&&s.paths.at("source").version==updated&&s.paths.at("source").live->metadata_hash==j::hex(updated.metadata_digest),
+        "metadata-only exact update did not commit");
+    std::cout<<"PASS metadata-only update; same-content mismatch denied at prepared/gap/recovery/after/terminal, rollback and legacy codec fail closed\n";
+
+    // Later attempts can be self-consistent physically but must never
+    // assign an existing immutable ID to different content, size, metadata.
+    std::vector<h::VersionRef> aliases;
+    auto metadata_alias=updated;metadata_alias.metadata_digest=original.metadata_digest;aliases.push_back(metadata_alias);
+    auto content_alias=updated;content_alias.sha256=hash("different payload");aliases.push_back(content_alias);
+    auto length_alias=updated;++length_alias.bytes;aliases.push_back(length_alias);
+    for(const auto& changed:aliases){
+        auto bad_ref=prepare(s,a,200,201,{path("copy",{},changed,0,j::Disposition::ExplicitCreate,r::Primitive::InstallAbsent,90)});
+        auto f=frame(s,bad_ref);bool identity_denied=false;
+        try{static_cast<void>(db.append(s.head,f,permit(s,f)));}
+        catch(const std::exception& e){identity_denied=std::string_view(e.what())=="immutable version ID rebound to different complete ref";}
+        check(identity_denied&&db.replay().head==s.head&&db.replay().immutable_refs==s.immutable_refs,"historical version ID rebound/leaked");
+        auto tampered=db.snapshot_reopen();tampered.fixture_inject_frame(f);
+        reject([&]{static_cast<void>(tampered.replay());},"rehash-valid historical version alias replayed");
+    }
+    const auto fresh=version(12,"same fresh content","fresh A");auto fresh_conflict=fresh;fresh_conflict.metadata_digest=updated.metadata_digest;
+    auto duplicate_plan=prepare(s,a,202,203,{path("copy-a",{},fresh,0,j::Disposition::ExplicitCreate,r::Primitive::InstallAbsent,91),
+        path("copy-b",{},fresh_conflict,0,j::Disposition::ExplicitCreate,r::Primitive::InstallAbsent,92)});
+    reject([&]{static_cast<void>(append(db,s,duplicate_plan));},"same plan rebound fresh immutable ID");
+    check(!db.replay().immutable_refs.contains(fresh.version),"partially rejected plan leaked first ref");
+    // Legitimate exact immutable ref reuse across separate paths/inodes is
+    // still possible; it does not share mutable file identity or create grant.
+    auto shared=prepare(s,a,204,205,{path("copy",{},updated,0,j::Disposition::ExplicitCreate,r::Primitive::InstallAbsent,93)});
+    s=append(db,s,shared);s=finish(db,s);
+    check(s.immutable_refs.size()==2&&s.paths.at("copy").version==updated&&
+        s.paths.at("copy").live->stamp.id!=s.paths.at("source").live->stamp.id,"valid exact immutable ref sharing lost");
+    const auto ref=j::Original{p.request,p.operation,first.terminal_digest};
+    auto undo=prepare(s,b,300,301,{path("source",updated,original,1,j::Disposition::Tracked,r::Primitive::SwapReplace,94)},j::Direction::Undo,ref);
+    auto wrong_undo=undo;wrong_undo.paths[0].change.after->metadata_digest=updated.metadata_digest;
+    wrong_undo.paths[0].physical.after->metadata_hash=j::hex(updated.metadata_digest);
+    wrong_undo.paths[0].initial.stage=r::present(*wrong_undo.paths[0].physical.after);wrong_undo.review_digest=j::review_digest(wrong_undo);
+    reject([&]{static_cast<void>(append(db,s,wrong_undo));},"undo rebound original metadata ref");
+    s=append(db,s,undo);s=finish(db,s);check(s.paths.at("source").version==original&&s.completed.at(p.request).undone,"exact metadata undo");
+    auto redo=prepare(s,a,302,303,{path("source",original,updated,3,j::Disposition::Tracked,r::Primitive::SwapReplace,95)},j::Direction::Redo,ref);
+    s=append(db,s,redo);s=finish(db,s);check(s.paths.at("source").version==updated&&!s.completed.at(p.request).undone,"exact metadata redo");
+    auto away=prepare(s,a,304,305,{path("source",updated,original,4,j::Disposition::Tracked,r::Primitive::SwapReplace,96)});
+    s=append(db,s,away);s=finish(db,s);
+    auto back=prepare(s,a,306,307,{path("source",original,updated,5,j::Disposition::Tracked,r::Primitive::SwapReplace,97)});
+    s=append(db,s,back);s=finish(db,s);
+    auto aba=prepare(s,b,308,309,{path("source",updated,original,6,j::Disposition::Tracked,r::Primitive::SwapReplace,98)},j::Direction::Undo,ref);
+    reject([&]{static_cast<void>(append(db,s,aba));},"metadata same-ref ABA accepted");
+    auto reopened=db.snapshot_reopen().replay();
+    check(reopened.head==s.head&&reopened.immutable_refs==s.immutable_refs&&reopened.immutable_refs.size()==2&&reopened.paths==s.paths&&
+        reopened.completed.at(p.request).plan==p&&reopened.completed.at(p.request).terminal_digest==first.terminal_digest&&
+        reopened.paths.at("copy").version==updated,"registry or original actor/ref lost on replay");
+    std::cout<<"PASS immutable version ID whole-ref binding in same plan/history/replay; exact reuse, metadata Undo/Redo and same-ref ABA fence\n";
+}
 }
 int main(){try{
     std::cout<<"SQLite runtime "<<sqlite3_libversion()<<"; isolated portable candidate, in-memory only\n";
-    reviewed_forward_recovery_undo_redo();held_and_tamper();receipt_capacity();return 0;
+    reviewed_forward_recovery_undo_redo();held_and_tamper();receipt_capacity();exact_metadata_and_immutable_refs();return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}

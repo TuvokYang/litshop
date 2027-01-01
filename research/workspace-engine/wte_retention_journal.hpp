@@ -79,6 +79,11 @@ struct State {
     Head head;std::optional<Genesis> genesis;std::map<std::string,PathHead> paths;
     std::map<Id,Completed> completed;std::optional<Pending> pending;
     U64 logical_bytes{};
+    // Derived solely by canonical replay, not a second journal or version
+    // store. Same immutable ID may be shared only with its full exact ref.
+    // Includes Genesis and all durably reviewed Prepared before/after refs,
+    // including held/pending operations; terminal/undo/redo never remove it.
+    std::map<Id,VersionRef> immutable_refs;
 };
 
 // Canonical bounded fixture bytes. No JSON coercion, paths outside existing
@@ -122,8 +127,8 @@ inline FileStamp stamp(Decoder& d){
     for(auto& v:s.changed)v=std::bit_cast<std::int64_t>(d.word());
     return s;
 }
-inline void put(Encoder& e,const Object& o){put(e,o.stamp);e.str(o.hash);}
-inline Object object(Decoder& d){return {stamp(d),d.str(64)};}
+inline void put(Encoder& e,const Object& o){put(e,o.stamp);e.str(o.hash);e.str(o.metadata_hash);}
+inline Object object(Decoder& d){return {stamp(d),d.str(64),d.str(64)};}
 inline void put(Encoder& e,const Slot& s){e.word(static_cast<U64>(s.kind));opt_put(e,s.object,[](Encoder& w,const Object& x){put(w,x);});}
 inline Slot slot(Decoder& d){return {static_cast<Kind>(d.word()),opt_get<Object>(d,object)};}
 inline void put(Encoder& e,const Layout& l){put(e,l.live);put(e,l.stage);put(e,l.retained);}
@@ -168,12 +173,12 @@ inline Held held(Decoder& d){return {binding(d),d.arr<16>(),d.arr<16>(),d.word()
 inline void put(Encoder& e,const Terminal& t){put(e,t.actor);e.arr(t.request);e.arr(t.review);e.word(t.operation);e.str(t.plan_digest);vector_put(e,t.current,[](Encoder& w,const Observation& o){put(w,o);});e.str(t.sync_digest);}
 inline Terminal terminal(Decoder& d){return {binding(d),d.arr<16>(),d.arr<16>(),d.word(),d.str(64),vector_get<Observation>(d,observation),d.str(64)};}
 inline std::string encode(const Frame& f){
-    Encoder e;e.str("WTE-RETENTION-CANDIDATE");e.word(1);e.word(f.sequence);e.str(f.previous);e.word(f.body.index()+1);
+    Encoder e;e.str("WTE-RETENTION-CANDIDATE");e.word(2);e.word(f.sequence);e.str(f.previous);e.word(f.body.index()+1);
     std::visit([&](const auto& b){put(e,b);},f.body);require(e.bytes.size()<=MAX_FRAME_BYTES,"retention frame bound");return e.bytes;
 }
 inline Frame decode(std::string_view bytes){
     require(bytes.size()<=MAX_FRAME_BYTES,"retention frame bound");Decoder d{bytes};
-    require(d.str(32)=="WTE-RETENTION-CANDIDATE"&&d.word()==1,"unknown retention wire version");
+    require(d.str(32)=="WTE-RETENTION-CANDIDATE"&&d.word()==2,"unknown retention wire version");
     Frame f{d.word(),d.str(64),Genesis{}};switch(d.word()){
         case 1:f.body=genesis(d);break;case 2:f.body=prepared(d);break;case 3:f.body=recovery(d);break;
         case 4:f.body=step(d);break;case 5:f.body=held(d);break;case 6:f.body=terminal(d);break;
@@ -181,14 +186,20 @@ inline Frame decode(std::string_view bytes){
     }
     d.end();require(encode(f)==bytes,"noncanonical retention frame");return f;
 }
-inline std::string review_digest(Prepared p){p.review_digest.clear();Encoder e;e.str("retention-prepared-review-v1");put(e,p);return proof::sha256_bytes(e.bytes);}
-inline std::string review_digest(Recovery r){r.review_digest.clear();Encoder e;e.str("retention-recovery-review-v1");put(e,r);return proof::sha256_bytes(e.bytes);}
+inline std::string review_digest(Prepared p){p.review_digest.clear();Encoder e;e.str("retention-prepared-review-v2");put(e,p);return proof::sha256_bytes(e.bytes);}
+inline std::string review_digest(Recovery r){r.review_digest.clear();Encoder e;e.str("retention-recovery-review-v2");put(e,r);return proof::sha256_bytes(e.bytes);}
 inline std::string hex(const Digest& v){constexpr char digits[]="0123456789abcdef";std::string s;s.reserve(64);for(auto b:v){s.push_back(digits[b>>4]);s.push_back(digits[b&15]);}return s;}
 inline bool nonzero_digest(const Digest& d){return std::any_of(d.begin(),d.end(),[](auto b){return b!=0;});}
 inline bool good_identity(const Identity& id){return (id.host==Host::Linux||id.host==Host::Windows||id.host==Host::Darwin)&&id.object!=std::array<U64,2>{}&&id.volume!=std::array<U64,2>{};}
 inline bool good_version(const VersionRef& v){return host::valid(v.version)&&nonzero_digest(v.sha256)&&nonzero_digest(v.metadata_digest);}
 inline bool object_matches(const std::optional<Object>& o,const std::optional<VersionRef>& v){
-    return o.has_value()==v.has_value()&&(!o||(valid(*o)&&good_identity(o->stamp.id)&&good_version(*v)&&o->stamp.bytes==v->bytes&&o->hash==hex(v->sha256)));
+    return o.has_value()==v.has_value()&&(!o||(valid(*o)&&good_identity(o->stamp.id)&&good_version(*v)&&
+        o->stamp.bytes==v->bytes&&o->hash==hex(v->sha256)&&o->metadata_hash==hex(v->metadata_digest)));
+}
+inline void remember_ref(State& s,const VersionRef& v){
+    require(good_version(v),"invalid immutable version ref");
+    const auto [it,inserted]=s.immutable_refs.emplace(v.version,v);
+    require(inserted||it->second==v,"immutable version ID rebound to different complete ref");
 }
 inline bool good_slot(const Slot& s){
     if(s.kind==Kind::Absent||s.kind==Kind::Unproved)return !s.object;
@@ -261,7 +272,7 @@ inline void validate_plan(const State& s,const Prepared& p){
     }
 }
 
-// Conservative encoded receipt bounds, derived from the actual v1 encoder:
+// Conservative encoded receipt bounds, derived from the actual v2 encoder:
 // fixed-width numbers/IDs, a present optional task, every layout slot
 // present and every digest exactly 64 hex characters. No raw path or
 // variable-length fields occur in Step/Held/Recovery/Terminal. Synthetic
@@ -272,7 +283,7 @@ inline const ReceiptSizes& receipt_sizes(std::size_t paths){
     static const auto sizes=[]{
         std::array<ReceiptSizes,MAX_PATHS+1> result{};
         const std::string digest(64,'f');Binding actor{};actor.task=Id{};
-        const auto slot=present(Object{FileStamp{},digest});const Layout full{slot,slot,slot};
+        const auto slot=present(Object{FileStamp{},digest,digest});const Layout full{slot,slot,slot};
         auto count=[&](Body body){return static_cast<U64>(encode(Frame{0,digest,std::move(body)}).size());};
         const auto step=count(Step{actor,{},{},0,0,0,digest,StepKind::OwnedObservation,Position::After,full,digest});
         const auto held=count(Held{actor,{},{},0,0,0,digest,Position::Uncertain,full});
@@ -307,7 +318,7 @@ inline ReceiptReserve remaining_receipts(const State& s){
     return {steps+fresh+2,steps*sizes.step+fresh*sizes.recovery+sizes.terminal+sizes.held};
 }
 struct CapacityLimits {U64 frames=MAX_FRAMES,bytes=MAX_LOG_BYTES;};
-// Reducer uses canonical v1 maxima. The isolated SQLite fixture may apply
+// Reducer uses canonical v2 maxima. The isolated SQLite fixture may apply
 // smaller limits using this exact predicate to exercise both boundaries;
 // no caller may enlarge the real bounds and no limits are persisted as a grant.
 inline bool capacity_fits(const State& s,CapacityLimits limit={}){
@@ -325,10 +336,19 @@ inline void reduce_draft(State& s,const Frame& f){
         std::string previous;std::vector<Identity> identities;
         for(const auto& x:g->protected_heads){require(host::relative_shape(x.relative)&&(previous.empty()||previous<x.relative)&&good_version(x.version)&&
                 object_matches(x.live,x.version)&&x.live.stamp.id.same_volume(g->root)&&std::find(identities.begin(),identities.end(),x.live.stamp.id)==identities.end(),"invalid or aliased protected baseline");
-            previous=x.relative;identities.push_back(x.live.stamp.id);s.paths.emplace(x.relative,PathHead{x.version,0,x.live});}
+            previous=x.relative;identities.push_back(x.live.stamp.id);remember_ref(s,x.version);
+            s.paths.emplace(x.relative,PathHead{x.version,0,x.live});}
         s.genesis=*g;
     }else if(auto* p=std::get_if<Prepared>(&f.body)){
-        validate_plan(s,*p);Pending q{*p,{},Attempt{p->origin,p->review,p->review_digest},{},{p->review},{}};
+        validate_plan(s,*p);
+        // Check every full immutable ref, including repeated IDs within the
+        // same plan, prior history and concurrent path reuse. No map entry
+        // can escape a rejected reducer draft or failed SQLite commit.
+        for(const auto& path:p->paths){
+            if(path.change.before)remember_ref(s,*path.change.before);
+            if(path.change.after)remember_ref(s,*path.change.after);
+        }
+        Pending q{*p,{},Attempt{p->origin,p->review,p->review_digest},{},{p->review},{}};
         for(const auto& path:p->paths)q.paths.push_back({DurableStep{Position::Before,path.initial,true},f.sequence});
         s.head.last_operation=p->operation;s.head.pending=p->operation;s.pending=std::move(q);
     }else if(auto* r=std::get_if<Recovery>(&f.body)){
