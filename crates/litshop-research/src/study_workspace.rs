@@ -473,6 +473,17 @@ impl WorkspaceLease {
         #[cfg(not(any(target_os="linux",windows)))]
         {bail!("secure workspace identity unavailable")}
     }
+    /// Bounded owner-only count of additional names in one exact legacy PTC
+    /// package. Unlike generic listing this includes hidden/invalid/reserved
+    /// entries, without exposing names or opening their contents.
+    pub(crate) fn ptc_package_extra_member_count(&self,tool:&str,entry:&str)->Result<usize>{
+        self.allow(self.rights.read&&self.rights.list)?;
+        ensure!(litshop_plugins::ptc_wire::is_name(tool)&&matches!(entry,"index.ts"|"main.py"),"Invalid PTC package members");
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.ptc_package_extra_member_count(self,tool,entry)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {bail!("Secure PTC package inspection unavailable")}
+    }
     /// Only the reviewed workspace's backing filesystem. No pathname,
     /// mount table, drive list, or project content is returned.
     pub(crate) fn disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
@@ -1634,6 +1645,19 @@ mod linux {
                 self.binding.path.as_os_str().as_encoded_bytes(),self.binding.literature.as_os_str().as_encoded_bytes(),
                 self.binding.root_id,self.binding.library_id,self.binding.mounts,id(&self.control.metadata()?) ))?);
             self.verify(lease)?;Ok(stamp)
+        }
+        pub(super) fn ptc_package_extra_member_count(&self,lease:&WorkspaceLease,tool:&str,entry:&str)->Result<usize>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let path=format!(".agents/tools/{tool}");
+            let held=dir_at(&self.binding.root,&path)?;
+            let first=names(&held,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
+            ensure!(first.iter().any(|n|n=="manifest.json")&&first.iter().any(|n|n==entry),"PTC package members unavailable");
+            self.verify(lease)?;
+            let reopened=dir_at(&self.binding.root,&path)?;
+            ensure!(id(&ordinary_dir(&held)?)==id(&ordinary_dir(&reopened)?)&&
+                names(&reopened,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?==first,"PTC package changed");
+            self.verify(lease)?;Ok(first.len()-2)
         }
         pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
             let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;
