@@ -33,7 +33,24 @@ pub(super) struct QuickAssistantMessage{pub human:bool,pub text:String}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub(super) struct QuickProfileChoice{pub id:Uuid,pub label:String}
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub(super) struct QuickLaunchProjection{pub id:Uuid,pub details:String}
+pub(super) struct QuickLaunchProjection{pub id:Uuid,pub details:QuickLaunchDetails}
+/// Plain typed review only. No arbitrary serialized internal object is
+/// rendered and no real environment values are part of the projection.
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
+pub(super) enum QuickLaunchChoiceValue{Select(String),Boolean(bool)}
+#[derive(Debug,Clone,PartialEq,Eq,serde::Serialize)]
+pub(super) struct QuickLaunchDetails{
+    pub configuration:String,pub program_name:String,pub program_path:String,pub sha256:String,
+    pub arguments:Vec<String>,pub auxiliary:Vec<(String,String)>,pub environment_refs:Vec<String>,
+    pub choices:Vec<(String,QuickLaunchChoiceValue)>,pub route:String,pub persistent_auth:bool,
+}
+impl QuickLaunchDetails{
+    pub(super) fn bounded(&self)->bool{
+        !self.configuration.is_empty()&&!self.program_name.is_empty()&&!self.program_path.is_empty()
+            &&self.sha256.len()==64&&self.sha256.bytes().all(|b|b.is_ascii_hexdigit())
+            &&serde_json::to_vec(self).is_ok_and(|bytes|bytes.len()<=32*1024)
+    }
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct QuickArchiveStamp{pub chat:Uuid,pub revision:u64}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -41,7 +58,7 @@ pub(super) enum QuickAckOutcome{Accepted,Rejected,Unconfirmed}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct QuickAck{pub request:Uuid,pub outcome:QuickAckOutcome}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub(super) enum QuickHostNotice{ChooseProfile,NoProfiles,ProfileChanged,ReviewFailed,Opening,AuthenticationNeeded,Failed,ArchiveUncertain,CleanupPending,Stopped,Withheld,Pausing}
+pub(super) enum QuickHostNotice{ChooseProfile,NoProfiles,ProfileChanged,ReviewFailed,Opening,AuthenticationNeeded,Failed,ArchiveUncertain,CleanupPending,Stopped,Withheld,Pausing,LaunchNotAdmitted}
 impl QuickHostNotice{
     fn key(self)->&'static str{match self{
         Self::ChooseProfile=>"quick-assistant.choose-profile",Self::NoProfiles=>"quick-assistant.no-profiles",
@@ -49,6 +66,7 @@ impl QuickHostNotice{
         Self::AuthenticationNeeded=>"quick-assistant.authentication",Self::Failed=>"quick-assistant.failed",
         Self::ArchiveUncertain=>"quick-assistant.archive-uncertain",Self::CleanupPending=>"quick-assistant.cleanup-pending",
         Self::Stopped=>"quick-assistant.stopped",Self::Withheld=>"quick-assistant.withheld",Self::Pausing=>"quick-assistant.pausing",
+        Self::LaunchNotAdmitted=>"quick-assistant.launch-not-admitted",
     }}
 }
 /// All IDs are host-local binding witnesses; no model/provider or user
@@ -72,7 +90,7 @@ impl QuickAssistantSnapshot{
             &&self.profiles.len()<=64&&self.profiles.iter().all(|p|p.label.len()<=1024)
             &&self.profiles.iter().map(|p|p.id).collect::<std::collections::BTreeSet<_>>().len()==self.profiles.len()
             &&(self.profiles.is_empty()||self.phase==QuickAssistantPhase::Idle)
-            &&self.launch_review.as_ref().is_none_or(|r|r.details.len()<=32*1024&&self.phase==QuickAssistantPhase::AwaitingReview)
+            &&self.launch_review.as_ref().is_none_or(|r|r.details.bounded()&&self.phase==QuickAssistantPhase::AwaitingReview)
             &&self.archive.is_none_or(|v|v.revision>0)
             &&(!self.can_send||self.can_edit&&self.phase==QuickAssistantPhase::Ready)
             &&(!self.can_pause||self.phase==QuickAssistantPhase::Responding)
@@ -201,7 +219,7 @@ struct QuickAssistantView{
     owner:gpui::WeakEntity<Workbench>,id:Uuid,draft:Entity<InputState>,
     _draft_subscription:gpui::Subscription,scroll:ScrollHandle,
     port:Option<Box<dyn QuickAssistantUiPort>>,projection:Option<QuickAssistantSnapshot>,
-    pending:Option<PendingAction>,clear_draft:Option<String>,notice:Option<&'static str>,retired:bool,read_fault:bool,last_archive:Option<QuickArchiveStamp>,
+    pending:Option<PendingAction>,clear_draft:Option<String>,notice:Option<&'static str>,retired:bool,read_fault:bool,last_archive:Option<QuickArchiveStamp>,expanded_review:Option<Uuid>,
 }
 impl QuickAssistantView{
     fn new(owner:gpui::WeakEntity<Workbench>,id:Uuid,window:&mut Window,cx:&mut Context<Self>)->Self{
@@ -209,7 +227,7 @@ impl QuickAssistantView{
         let sub=cx.subscribe(&draft,|_:&mut Self,_,event:&gpui_component::input::InputEvent,cx|{
             if matches!(event,gpui_component::input::InputEvent::Change){cx.notify();}
         });
-        Self{owner,id,draft,_draft_subscription:sub,scroll:ScrollHandle::default(),port:None,projection:None,pending:None,clear_draft:None,notice:None,retired:false,read_fault:false,last_archive:None}
+        Self{owner,id,draft,_draft_subscription:sub,scroll:ScrollHandle::default(),port:None,projection:None,pending:None,clear_draft:None,notice:None,retired:false,read_fault:false,last_archive:None,expanded_review:None}
     }
     fn attach(&mut self,port:Box<dyn QuickAssistantUiPort>,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.port.is_none()&&!self.retired,"Assistant view already bound");
@@ -257,6 +275,7 @@ impl QuickAssistantView{
             });});
         }
         let follow=self.projection.is_none()||f32::from(self.scroll.max_offset().height+self.scroll.offset().y)<=24.;
+        if next.launch_review.as_ref().map(|r|r.id)!=self.expanded_review{self.expanded_review=None;}
         self.projection=Some(next);
         if follow{self.scroll.scroll_to_bottom();}
         cx.notify();
@@ -299,6 +318,48 @@ impl QuickAssistantView{
 impl Drop for QuickAssistantView{
     fn drop(&mut self){let _=self.retire(QuickAssistantRetire::OwnerReleased);}
 }
+fn quick_review_overview(label:&'static str,value:&str)->Div{
+    div().min_w_0().flex().items_center().gap_2().text_xs()
+        .child(div().flex_shrink_0().text_color(rgb(ds::MUTED)).child(label))
+        .child(div().min_w_0().flex_1().truncate().child(approval_visible(value)))
+}
+fn quick_review_value(value:&str)->Div{
+    let lines=if value.is_empty(){vec![i18n::text("quick-assistant.review-empty").into()]}else{approval_chunks(value)};
+    div().min_w_0().flex().flex_col().children(lines.into_iter().map(|line|div().min_w_0().text_xs().child(line)))
+}
+fn quick_review_field(label:impl Into<SharedString>,value:&str)->Div{
+    div().min_w_0().flex().flex_col().gap_1()
+        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(label.into()))
+        .child(quick_review_value(value))
+}
+fn quick_review_details(d:&QuickLaunchDetails)->impl IntoElement{
+    let t=i18n::text;
+    // Existing approval escaping/chunking preserves complete content and
+    // distinguishes invisible characters without truncating an authority
+    // suffix. Only this one opt-in scroller expands the technical evidence.
+    div().id("quick-assistant-launch-details").min_w_0().max_h(px(154.)).overflow_y_scroll().flex().flex_col().gap_2()
+        .child(quick_review_field(t("quick-assistant.review-configuration"),&d.configuration))
+        .child(quick_review_field(t("quick-assistant.review-full-program"),&d.program_path))
+        .child(quick_review_field(t("quick-assistant.review-digest"),&d.sha256))
+        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(t("quick-assistant.review-arguments")))
+        .children(d.arguments.is_empty().then(||quick_review_value(t("quick-assistant.review-none"))))
+        .children(d.arguments.iter().enumerate().map(|(i,v)|quick_review_field(format!("#{}",i+1),v)))
+        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(t("quick-assistant.review-auxiliary")))
+        .children(d.auxiliary.is_empty().then(||quick_review_value(t("quick-assistant.review-none"))))
+        .children(d.auxiliary.iter().map(|(path,digest)|div().flex().flex_col().gap_1().child(quick_review_value(path)).child(quick_review_field(t("quick-assistant.review-digest"),digest))))
+        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(t("quick-assistant.review-environment")))
+        .children(d.environment_refs.is_empty().then(||quick_review_value(t("quick-assistant.review-none"))))
+        .children(d.environment_refs.iter().map(|name|quick_review_value(name)))
+        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(t("quick-assistant.review-choices")))
+        .children(d.choices.is_empty().then(||quick_review_value(t("quick-assistant.review-none"))))
+        .children(d.choices.iter().map(|(id,value)|{
+            let v=match value{QuickLaunchChoiceValue::Select(s)=>s.as_str(),QuickLaunchChoiceValue::Boolean(true)=>"true",QuickLaunchChoiceValue::Boolean(false)=>"false"};
+            div().flex().flex_col().gap_1().child(quick_review_value(id)).child(quick_review_value(v))
+        }))
+        .child(quick_review_field(t("quick-assistant.review-route"),&d.route))
+        .child(quick_review_field(t("quick-assistant.review-auth"),t(if d.persistent_auth{"quick-assistant.review-yes"}else{"quick-assistant.review-no"})))
+}
+
 impl Render for QuickAssistantView{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         // GPUI does not offer an in-window backdrop filter. Use a neutral
@@ -344,7 +405,17 @@ impl Render for QuickAssistantView{
                     let id=review.id;
                     div().min_w_0().flex().flex_col().gap_2().p_2().rounded(px(8.)).bg(rgb(ds::SURFACE))
                         .child(div().text_sm().child(i18n::text("quick-assistant.launch-review")))
-                        .child(div().min_w_0().text_xs().child(review.details.clone()))
+                        .child(quick_review_overview(i18n::text("quick-assistant.review-configuration"),&review.details.configuration))
+                        .child(quick_review_overview(i18n::text("quick-assistant.review-program"),&review.details.program_name))
+                        .child(div().min_w_0().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("quick-assistant.text-only-review")))
+                        .child(Button::new("quick-assistant-review-details-toggle").small().ghost()
+                            .label(i18n::compact(if self.expanded_review==Some(id){"quick-assistant.review-hide-details"}else{"quick-assistant.review-show-details"}))
+                            .on_click(cx.listener(move|this,_,_,cx|{
+                                if this.projection.as_ref().and_then(|s|s.launch_review.as_ref()).is_some_and(|r|r.id==id)&&!this.read_fault{
+                                    this.expanded_review=if this.expanded_review==Some(id){None}else{Some(id)};cx.notify();
+                                }
+                            })))
+                        .children((self.expanded_review==Some(id)).then(||quick_review_details(&review.details)))
                         .child(div().flex().justify_end().gap_2()
                             .child(Button::new("quick-assistant-launch-deny").small().ghost().disabled(!idle)
                                 .label(i18n::compact("quick-assistant.launch-deny"))
@@ -385,6 +456,14 @@ impl Render for QuickAssistantView{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn typed_launch_review_retains_complete_evidence_and_rejects_oversize(){
+        let mut d=QuickLaunchDetails{configuration:"Configured model".into(),program_name:"agent.exe".into(),
+            program_path:r"C:\Program Files\agent.exe".into(),sha256:"a".repeat(64),arguments:vec!["a b".into(),"".into()],
+            auxiliary:vec![("exact file".into(),"b".repeat(64))],environment_refs:vec!["API_KEY".into()],
+            choices:vec![("bool".into(),QuickLaunchChoiceValue::Boolean(false))],route:"Direct".into(),persistent_auth:false};
+        assert!(d.bounded());assert_eq!(approval_chunks(&d.program_path).concat(),approval_visible(&d.program_path));
+        assert_eq!(d.arguments[1],"");d.arguments.push("x".repeat(32*1024));assert!(!d.bounded());
+    }
     #[test]fn overlay_size_is_clamped_without_a_fixed_main_column(){
         for (w,h) in [(220.,260.),(380.,500.),(1240.,820.)]{
             let p=PanelSize::fit(w,h);assert!(p.width+2.*INSET<=w&&p.height+2.*INSET<=h);

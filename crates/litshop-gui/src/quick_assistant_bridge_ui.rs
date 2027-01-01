@@ -7,7 +7,7 @@ use super::quick_assistant_ui::*;
 use anyhow::{Context,Result,ensure};
 use litshop_plugins::{
     acp::AcpConnectFailure,acp_sessions::{SessionStatus,SessionPhase},
-    agent_profiles::{AgentRegistry,AgentProfile,AgentRoleKind,AgentLaunchReview,ProfileUseLease,default_registry_path},
+    agent_profiles::{AgentRegistry,AgentProfile,AgentRoleKind,AgentLaunchReview,ProfileUseLease,ConfigValue,default_registry_path},
     execution_result_guard::ResultGuard,
 };
 use litshop_research::quick_assistant_lifecycle::{QuickAssistantConversation,QuickAssistantHost,QuickAssistantPhase as OwnerPhase};
@@ -76,7 +76,7 @@ fn empty(panel:Uuid)->QuickAssistantSnapshot{
         ack:None,archive:None,notice:None,history_truncated:false,live_incomplete:false}
 }
 struct SavedProfile{alias:Uuid,profile:AgentProfile}
-struct PreparedLaunch{id:Uuid,profile:AgentProfile,review:AgentLaunchReview,details:String,deadline:Instant}
+struct PreparedLaunch{id:Uuid,profile:AgentProfile,review:AgentLaunchReview,details:QuickLaunchDetails,deadline:Instant}
 struct DurableDisplay{chat:Uuid,revision:u64,messages:Vec<(bool,String)>,verified_at:Instant}
 struct Worker{
     panel:Uuid,guard:ResultGuard,title:String,registry:Option<PathBuf>,profiles:Vec<SavedProfile>,selecting:bool,
@@ -117,6 +117,7 @@ impl Worker{
     }
     fn actual_poll(&mut self){
         if self.prepared.as_ref().is_some_and(|p|Instant::now()>=p.deadline){self.stop();self.notice=Some(QuickHostNotice::ReviewFailed);}
+        else if self.prepared.as_ref().is_some_and(|p|launch_details(&p.review,&self.guard).ok().as_ref()!=Some(&p.details)){self.stop();self.notice=Some(QuickHostNotice::Withheld);}
         let Some(conversation)=self.conversation.as_mut()else{return;};
         // A final poll can physically reap the failed actor and return no
         // status. Preserve only the actual earlier typed failure, never its
@@ -180,6 +181,7 @@ impl Worker{
         let prepared=self.prepared.take().unwrap();
         if Instant::now()>=prepared.deadline{self.stop();self.notice=Some(QuickHostNotice::ReviewFailed);return QuickAckOutcome::Rejected;}
         if !approved{return if self.stop(){self.notice=Some(QuickHostNotice::Stopped);QuickAckOutcome::Accepted}else{QuickAckOutcome::Unconfirmed};}
+        if launch_details(&prepared.review,&self.guard).ok().as_ref()!=Some(&prepared.details){self.stop();self.notice=Some(QuickHostNotice::Withheld);return QuickAckOutcome::Rejected;}
         if self.exact_profile(&prepared.profile).is_err(){self.stop();self.notice=Some(QuickHostNotice::ProfileChanged);return QuickAckOutcome::Rejected;}
         let Some(registry)=self.registry.as_ref()else{self.stop();return QuickAckOutcome::Rejected;};
         let lease=match ProfileUseLease::shared_at(registry,&prepared.profile.id){
@@ -190,8 +192,10 @@ impl Worker{
         // review_launch changes only the private CWD projection, never the
         // configured profile. The SessionManager re-verifies binary/route.
         self.profile_lease=Some(lease);
+        let mut entered_launch=false;
         let result=AgentRegistry::with_reviewed_profiles(registry,&[prepared.profile],||{
             ensure!(!close.load(Ordering::Acquire),"Quick Assistant view closed before launch admission");
+            entered_launch=true;
             conversation.open_reviewed(prepared.review,true,|_|None)
         });
         // This text-only lane does not silently select an authentication
@@ -199,6 +203,7 @@ impl Worker{
         // the existing Agent settings/login workflow.
         match result{
             Ok(())=>{self.notice=Some(QuickHostNotice::Opening);QuickAckOutcome::Accepted},
+            Err(_) if !entered_launch=>{self.stop();self.notice=Some(QuickHostNotice::LaunchNotAdmitted);QuickAckOutcome::Rejected},
             Err(_)=>{self.notice=Some(QuickHostNotice::Failed);self.stop();QuickAckOutcome::Unconfirmed},
         }
     }
@@ -381,11 +386,10 @@ fn bounded_suffix(messages:&[(bool,String)],live_bytes:usize)->(Vec<QuickAssista
 fn unsafe_label_char(c:char)->bool{
     c.is_control()||matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
 }
-fn launch_details(review:&AgentLaunchReview,guard:&ResultGuard)->Result<String>{
+fn launch_details(review:&AgentLaunchReview,guard:&ResultGuard)->Result<QuickLaunchDetails>{
     let p=review.profile();
-    // This is a local native approval view, not the ordinary dialogue.
-    // Only exact reviewed nonsecret launch fields; no real environment
-    // values, provider session ID, or filesystem/tool grant.
+    // Retain the same complete original disclosure check, now with a
+    // typed view instead of an opaque JSON blob handed to the renderer.
     let auxiliary=review.auxiliary_hashes().iter().map(|(path,hash)|serde_json::json!({"path":path,"sha256":hash})).collect::<Vec<_>>();
     let values=serde_json::json!({
         "configuration":p.name,"executable":review.program(),"sha256":review.sha256(),"arguments":p.args,
@@ -393,9 +397,24 @@ fn launch_details(review:&AgentLaunchReview,guard:&ResultGuard)->Result<String>{
         "route":review.network_summary(),"persistent agent authentication":p.persistent_auth_home,
     });
     guard.check_json(&values)?;
-    let detail=format!("{}\n{}",crate::i18n::text("quick-assistant.text-only-review"),serde_json::to_string_pretty(&values)?);
-    ensure!(detail.len()<=32*1024&&!detail.chars().any(|c|unsafe_label_char(c)&&c!='\n'&&c!='\t'),"Quick Assistant launch review invalid or too large");
-    guard.check_bytes(detail.as_bytes())?;Ok(detail)
+    let original=format!("{}\n{}",crate::i18n::text("quick-assistant.text-only-review"),serde_json::to_string_pretty(&values)?);
+    ensure!(original.len()<=32*1024&&!original.chars().any(|c|unsafe_label_char(c)&&c!='\n'&&c!='\t'),"Quick Assistant launch review invalid or too large");
+    guard.check_bytes(original.as_bytes())?;
+    let exact_path=|path:&std::path::Path|->Result<String>{Ok(path.to_str().context("Reviewed executable path is not UTF-8")?.to_owned())};
+    let details=QuickLaunchDetails{
+        configuration:p.name.clone(),program_name:review.program().file_name().and_then(|v|v.to_str()).context("Missing reviewed executable name")?.to_owned(),
+        program_path:exact_path(review.program())?,sha256:review.sha256().to_owned(),arguments:p.args.clone(),
+        auxiliary:review.auxiliary_hashes().iter().map(|(path,sha)|Ok((exact_path(path)?,sha.clone()))).collect::<Result<Vec<_>>>()?,
+        environment_refs:p.environment_refs.clone(),
+        choices:p.config_choices.iter().map(|c|(c.id.clone(),match &c.value{ConfigValue::Select(s)=>QuickLaunchChoiceValue::Select(s.clone()),ConfigValue::Boolean(v)=>QuickLaunchChoiceValue::Boolean(*v)})).collect(),
+        route:review.network_summary(),persistent_auth:p.persistent_auth_home,
+    };
+    ensure!(details.bounded(),"Quick Assistant typed review is too large");
+    // The derived basename and all projected strings are separately
+    // checked by the live owner-held guard; environment values never read.
+    guard.check_json(&serde_json::to_value(&details)?)?;
+    guard.check_bytes(&serde_json::to_vec(&details)?)?;
+    Ok(details)
 }
 
 #[cfg(test)]
@@ -484,7 +503,12 @@ mod tests{
         let rejected=request(&mut port,&idle,QuickAssistantAction::SelectProfile(choice),QuickAckOutcome::Rejected)?;
         assert!(!catalog_path.exists()&&!root.join("spawned").exists());
         let reviewed=request(&mut port,&rejected,QuickAssistantAction::SelectProfile(choice),QuickAckOutcome::Accepted)?;
-        let review=reviewed.launch_review.as_ref().context("Missing actual launch review")?.id;
+        let review=reviewed.launch_review.as_ref().context("Missing actual launch review")?;
+        assert_eq!(review.details.configuration,"Controlled native assistant");
+        assert_eq!(review.details.program_name,"quick-native-peer");
+        assert_eq!(review.details.program_path,root.join("quick-native-peer").to_str().unwrap());
+        assert!(review.details.bounded()&&review.details.arguments.is_empty()&&review.details.environment_refs.is_empty());
+        let review=review.id;
         assert!(catalog_path.exists()&&!root.join("spawned").exists());
         request(&mut port,&reviewed,QuickAssistantAction::ApproveLaunch(review),QuickAckOutcome::Accepted)?;
         let ready=wait(&mut port,|s|s.can_send)?;
