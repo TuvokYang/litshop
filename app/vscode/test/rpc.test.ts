@@ -588,7 +588,17 @@ test('native shared read facade uses held framed board, actual Coordinator and e
    const batch=await facade.readBoardEvents();
    assert(batch?.includesCoordinator);
    assert.equal(batch.projectId,board.projectId);assert.equal(batch.revision,board.revision);
-   assert(batch.events.some(e=>e.coordinatorConversationId===offer.snapshot.main!.conversationId&&e.childTaskId));
+   const recordedDelegations=batch.events.filter(e=>e.kind===ResearchProgressEventKind.COORDINATOR_DELEGATED);
+   assert.equal(recordedDelegations.length,1);
+   const edge=offer.snapshot.main.delegations[0];assert(edge);
+   assert.equal(recordedDelegations[0].coordinatorConversationId,offer.snapshot.main.conversationId);
+   assert.equal(recordedDelegations[0].childTaskId,edge.childTaskId);
+   assert.equal(recordedDelegations[0].sequence,edge.sequence);
+   assert.equal(recordedDelegations[0].taskId,'','Coordinator is not an ordinary task');
+   assert(board.progress!.tasks!.some(t=>t.id===edge.childTaskId));
+   const todo=batch.events.find(e=>e.kind===ResearchProgressEventKind.COORDINATOR_TODO_STATUS);
+   assert.equal(todo?.coordinatorConversationId,offer.snapshot.main.conversationId);
+   assert(offer.snapshot.main.todos.some(t=>t.id===todo?.todoId));
    const repeated=await facade.readBoardEvents();assert.equal(repeated?.afterSequence,batch.highWaterSequence);assert.equal(repeated?.events.length,0);
    const main={version:1,type:'research.coordinator.select',projectId:board.projectId,viewRevision:board.revision,
     conversationId:offer.snapshot.main.conversationId,mainRevision:offer.snapshot.main.revision};
