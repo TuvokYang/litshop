@@ -897,6 +897,8 @@ impl WorkspaceLease {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux::ptc_outer_transaction;
+#[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(windows)]
 #[path = "study_workspace_windows.rs"]
@@ -911,6 +913,7 @@ pub(crate) use windows::EnvironmentMetadataDir;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    pub(crate) mod ptc_outer_transaction { include!("study_workspace_linux_ptc_transaction.rs"); }
     use anyhow::{anyhow, Context};
     use std::{
         ffi::{CStr, CString},
