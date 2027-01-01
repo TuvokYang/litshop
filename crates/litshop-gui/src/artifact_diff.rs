@@ -17,7 +17,23 @@ pub(super) struct Row{
 }
 #[derive(Debug)]
 pub(super) struct View{
-    pub mode:Mode,pub rows:Vec<Row>,pub additions:usize,pub removals:usize,
+    pub mode:Mode,pub rows:Vec<Row>,pub split:Vec<SplitRow>,pub additions:usize,pub removals:usize,
+}
+/// Display alignment only. Equal lines share an index; changed runs align
+/// their removed/added lines independently in original order. Empty cells
+/// are missing lines, not fabricated source or semantic replacement pairs.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct SplitRow{pub old:Option<usize>,pub new:Option<usize>}
+fn split_rows(rows:&[Row])->Vec<SplitRow>{
+    let mut out=Vec::with_capacity(rows.len());let mut i=0;
+    while i<rows.len(){
+        if rows[i].kind==Kind::Equal{out.push(SplitRow{old:Some(i),new:Some(i)});i+=1;continue}
+        let start=i;while i<rows.len()&&rows[i].kind!=Kind::Equal{i+=1;}
+        let old=(start..i).filter(|j|rows[*j].kind==Kind::Remove).collect::<Vec<_>>();
+        let new=(start..i).filter(|j|rows[*j].kind==Kind::Add).collect::<Vec<_>>();
+        for j in 0..old.len().max(new.len()){out.push(SplitRow{old:old.get(j).copied(),new:new.get(j).copied()});}
+    }
+    out
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Unavailable{Rows,Cost}
@@ -93,7 +109,7 @@ pub(super) fn compare(before:&[u8],after:&[u8])->Result<View,Unavailable>{
         }
     }
     for k in 0..suffix{emit(&mut rows,Kind::Equal,Some(a.len()-suffix+k),Some(b.len()-suffix+k),&a,&b,mode);}
-    Ok(View{mode,rows,additions,removals})
+    let split=split_rows(&rows);Ok(View{mode,rows,split,additions,removals})
 }
 
 #[cfg(test)]
@@ -109,7 +125,12 @@ mod tests{
         }
         assert_eq!(old,a);assert_eq!(new,b);
         assert_eq!(v.additions,v.rows.iter().filter(|r|r.kind==Kind::Add).count());
-        assert_eq!(v.removals,v.rows.iter().filter(|r|r.kind==Kind::Remove).count());v
+        assert_eq!(v.removals,v.rows.iter().filter(|r|r.kind==Kind::Remove).count());
+        assert_eq!(v.split.iter().filter_map(|r|r.old).collect::<Vec<_>>(),
+            v.rows.iter().enumerate().filter_map(|(i,r)|r.old.map(|_|i)).collect::<Vec<_>>());
+        assert_eq!(v.split.iter().filter_map(|r|r.new).collect::<Vec<_>>(),
+            v.rows.iter().enumerate().filter_map(|(i,r)|r.new.map(|_|i)).collect::<Vec<_>>());
+        v
     }
     #[test]fn disjoint_edits_keep_middle_lines_neutral(){
         let v=check(b"same\nalpha=1\nunchanged\nbeta=2\nend\n",b"same\nalpha=3\nunchanged\nbeta=4\nend\n");
@@ -118,6 +139,15 @@ mod tests{
         assert_eq!((middle.kind,middle.old,middle.new),(Kind::Equal,Some(2),Some(2)));
         assert!(v.rows.iter().filter(|r|r.kind==Kind::Equal).count()==3);
         let v=check(b"x\nx\ny\nx\n",b"x\ny\nx\nx\n");assert_eq!((v.additions,v.removals),(1,1));
+    }
+    #[test]fn split_aligns_disjoint_edits_and_never_invents_missing_lines(){
+        let v=check(b"start\na\nb\nkeep\nend\n",b"start\nc\nkeep\nx\ny\nend\n");
+        let old=v.split.iter().map(|r|r.old.map(|i|v.rows[i].text.as_str())).collect::<Vec<_>>();
+        let new=v.split.iter().map(|r|r.new.map(|i|v.rows[i].text.as_str())).collect::<Vec<_>>();
+        assert_eq!(old,vec![Some("start"),Some("a"),Some("b"),Some("keep"),None,None,Some("end")]);
+        assert_eq!(new,vec![Some("start"),Some("c"),None,Some("keep"),Some("x"),Some("y"),Some("end")]);
+        let create=check(b"",b"x\ny");assert!(create.split.iter().all(|r|r.old.is_none()&&r.new.is_some()));
+        assert_eq!(create.additions,2);assert_eq!(create.removals,0);
     }
     #[test]fn raw_crlf_final_newline_empty_and_mixed_binary_are_exact(){
         let v=check(b"one\r\ntwo\n",b"one\ntwo");
