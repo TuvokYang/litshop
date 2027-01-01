@@ -40,6 +40,7 @@ impl NotifyLane{
             queue:VecDeque::new(),inflight:None,projection:Default::default()}
     }
     fn active(&self)->bool{self.enabled&&self.visible&&!self.closed&&self.owner.read_current()&&self.owner.menu_surface_visible()}
+    pub(super) fn projection_current(&self)->bool{self.active()&&self.projection.current()}
     pub(super) fn enable(&mut self)->bool{
         if self.closed||!self.visible||!self.owner.read_current()||!self.owner.menu_surface_visible(){return false}
         self.enabled=true;true

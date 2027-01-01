@@ -441,6 +441,12 @@ impl NativeWebViewHost {
         if !native_menu::current_document(view){self.notify.borrow_mut().disable();return Ok(false)}
         Ok(self.notify.borrow_mut().enable())
     }
+    /// The existing view still holds an actual Notify projection. Repeated
+    /// identical updates are unnecessary, but a new hidden/reloaded document
+    /// must be re-projected even when the underlying Notify has not changed.
+    pub fn notify_projection_current(&self)->bool{
+        self.menu_view().is_some()&&self.notify.borrow().projection_current()
+    }
     /// Owner STA only; not part of the serial read dispatcher.
     pub fn take_notify(&mut self)->Option<NotifyJob>{
         let Some(view)=self.menu_view()else{self.notify.borrow_mut().disable();return None};

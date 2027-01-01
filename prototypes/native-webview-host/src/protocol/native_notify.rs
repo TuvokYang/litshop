@@ -79,6 +79,7 @@ impl NotifyReceipt{pub(crate) fn checked(scope:String,epoch:u64,revision:u64,can
 #[derive(Default)]
 pub(crate) struct NotifyProjectionGate{current:bool,last:Option<NotifyReceipt>,last_request:u64}
 impl NotifyProjectionGate{
+ pub(crate) fn current(&self)->bool{self.current}
  pub(crate) fn clear(&mut self){self.current=false;}
  pub(crate) fn new_document(&mut self){self.clear();self.last_request=0;}
  pub(crate) fn matches(&self,intent:&NativeNotifyIntent)->bool{self.current&&self.last.as_ref().is_some_and(|last|
@@ -107,12 +108,12 @@ impl NotifyProjectionGate{
  }
  #[test]fn projection_same_scope_epoch_and_revision_monotonic_no_replay(){
   let mut gate=NotifyProjectionGate::default();let i=parse_native_notify_request(intent(2,1).as_bytes()).unwrap();
-  assert!(!gate.offer(&i));assert!(gate.publish(receipt(1)));assert!(gate.offer(&i));assert!(!gate.offer(&i));
-  gate.clear();let newer=parse_native_notify_request(intent(3,1).as_bytes()).unwrap();assert!(!gate.offer(&newer));
+  assert!(!gate.offer(&i));assert!(gate.publish(receipt(1)));assert!(gate.current());assert!(gate.offer(&i));assert!(!gate.offer(&i));
+  gate.clear();assert!(!gate.current());let newer=parse_native_notify_request(intent(3,1).as_bytes()).unwrap();assert!(!gate.offer(&newer));
   assert!(gate.publish(receipt(1)));assert!(!gate.offer(&i));assert!(gate.offer(&newer));
   let mut changed=receipt(1);changed.canonical.push(2);assert!(!gate.publish(changed));
   let mut foreign=receipt(2);foreign.epoch=4;assert!(!gate.publish(foreign));
   assert!(gate.publish(receipt(2)));assert!(!gate.publish(receipt(1)));assert!(!gate.offer(&newer));
-  gate.new_document();assert!(!gate.offer(&newer));assert!(gate.publish(receipt(2)));assert!(gate.offer(&parse_native_notify_request(intent(1,2).as_bytes()).unwrap()));
+  gate.new_document();assert!(!gate.current());assert!(!gate.offer(&newer));assert!(gate.publish(receipt(2)));assert!(gate.offer(&parse_native_notify_request(intent(1,2).as_bytes()).unwrap()));
  }
 }
