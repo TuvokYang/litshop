@@ -265,6 +265,7 @@ impl NativeResearchOwner{
     pub(crate) fn enable_rules_writer(&mut self,startup:bool,review_host:bool,cancellable_input:bool){
         let active=self.rules_read_enabled();self.rules_write.activate(active,startup,review_host,cancellable_input);
     }
+    pub(crate) fn rules_writer_enabled(&self)->bool{self.rules_read_enabled()&&self.rules_write.enabled()}
     fn check_rules_write_scope(&self,scope:&NativeOwnerRuleScope)->Wire<StudySnapshot>{
         use crate::owner_rules_read as rules;
         if !self.rules_read_enabled()||!self.rules_write.enabled(){return Err(rules::unavailable())}

@@ -81,6 +81,7 @@ pub(crate) struct PreparedRulesCommit{
 }
 impl PreparedRulesCommit{
     pub(crate) fn challenge(&self)->&RulesChallenge{&self.challenge}
+    pub(crate) fn deadline(&self)->Instant{self.deadline}
     /// The sole input reader may hold only this actual cancel-only handle.
     pub(crate) fn cancellation(&self)->OwnerRuleEditCancellation{self.review.cancellation()}
 }

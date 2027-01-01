@@ -10,7 +10,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-type WireResult<T> = std::result::Result<T, RpcError>;
+pub(crate) type WireResult<T> = std::result::Result<T, RpcError>;
 fn invalid() -> RpcError {
     RpcError::new(-32602, "Invalid parameters")
 }
@@ -200,6 +200,64 @@ impl ReadScope {
         ensure!(self.studies.is_none()&&self.writer.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none()&&self.research_archive.is_none()&&self.synthetic_agent.is_none()&&self.independent_agent.is_none()&&self.native_independent_agent.is_none()&&self.independent_chat.is_none()&&self.native_research_owner.is_none(),"Native Research owner requires separate private daemon");
         self.native_research_owner=Some(crate::native_research_owner::NativeResearchOwner::open(project,config,self.library.path(),project_id,generation)?);Ok(self)
     }
+
+    fn rules_pumped_owner_selected(&self)->bool{
+        self.agent_settings.is_some()!=self.native_research_owner.is_some()
+            &&self.writer.is_none()&&self.studies.is_none()&&self.progress.is_none()&&self.research_archive.is_none()
+            &&self.independent_chat.is_none()&&self.independent_agent.is_none()&&self.native_independent_agent.is_none()
+            &&self.synthetic_agent.is_none()&&self.inbound_mcp.is_none()
+    }
+    fn rules_writer_enabled(&self)->bool{
+        self.agent_settings.as_ref().is_some_and(|o|o.rules_writer_enabled())||
+            self.native_research_owner.as_ref().is_some_and(|o|o.rules_writer_enabled())
+    }
+    fn rules_enable(&mut self,enabled:bool){
+        if let Some(o)=self.agent_settings.as_mut(){o.enable_rules_writer(enabled,enabled,enabled);}
+        if let Some(o)=self.native_research_owner.as_mut(){o.enable_rules_writer(enabled,enabled,enabled);}
+    }
+    fn rules_host_selected(&self,host:Option<&HostCapabilities>)->bool{
+        self.rules_pumped_owner_selected()&&host.is_some_and(|h|h.native_owner_rules_read&&h.native_owner_rules_review&&h.native_review_cancellation
+            &&if self.agent_settings.is_some(){h.agent_settings_owner}else{h.native_research_review})
+    }
+    fn rules_open(&mut self,request:NativeOwnerRulesOpenEdit)->WireResult<Reply>{
+        use crate::{native_rules_wire as wire,owner_rules_read as rules};
+        if !self.rules_writer_enabled(){return Err(rules::unavailable())}
+        let req=wire::open_request(request)?;
+        let view=match rules::scope_level(&req.scope)?{
+            NativeOwnerRuleLevel::Global=>{
+
+                let owner=self.agent_settings.as_mut().filter(|o|o.rules_writer_enabled()).ok_or_else(rules::unavailable)?;
+                let guard=owner.rules_guard();owner.open_rules_edit(req,&guard)?
+            }
+            NativeOwnerRuleLevel::Research|NativeOwnerRuleLevel::Task=>self.native_research_owner.as_mut()
+                .filter(|o|o.rules_writer_enabled()).ok_or_else(rules::unavailable)?.open_rules_edit(req)?,
+            _=>return Err(rules::invalid()),
+        };
+        Ok(Reply::NativeOwnerRulesEditView(wire::view(&view)))
+    }
+    fn rules_prepare(&mut self,request:&NativeOwnerRulesCommitEdit)->WireResult<crate::native_owner_rules_write::PreparedRulesCommit>{
+        use crate::{native_rules_wire as wire,owner_rules_read as rules};
+        if !self.rules_writer_enabled(){return Err(rules::unavailable())}
+        let req=wire::commit_request(request)?;
+        match rules::scope_level(&req.scope)?{
+            NativeOwnerRuleLevel::Global=>self.agent_settings.as_mut().filter(|o|o.rules_writer_enabled()).ok_or_else(rules::unavailable)?.prepare_rules_commit(req),
+            NativeOwnerRuleLevel::Research|NativeOwnerRuleLevel::Task=>self.native_research_owner.as_mut()
+                .filter(|o|o.rules_writer_enabled()).ok_or_else(rules::unavailable)?.prepare_rules_commit(req),
+            _=>Err(rules::invalid()),
+        }
+    }
+    fn rules_apply(&mut self,prepared:crate::native_owner_rules_write::PreparedRulesCommit,key:NativeReviewCancellationKey,answer:Option<HostResponse>)->WireResult<Reply>{
+        use crate::{native_rules_wire as wire,owner_rules_read as rules};
+        let scope=prepared.challenge().view.scope.clone();
+        let decision=wire::decision(&prepared,&key,answer);
+        let result=match rules::scope_level(&scope)?{
+            NativeOwnerRuleLevel::Global=>self.agent_settings.as_mut().ok_or_else(rules::unavailable)?.apply_rules_commit(prepared,&decision)?,
+            NativeOwnerRuleLevel::Research|NativeOwnerRuleLevel::Task=>self.native_research_owner.as_mut()
+                .ok_or_else(rules::unavailable)?.apply_rules_commit(prepared,&decision)?,
+            _=>return Err(rules::invalid()),
+        };
+        Ok(Reply::NativeOwnerRulesCommitResult(wire::result(scope,key,result)))
+    }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,
@@ -234,7 +292,7 @@ impl ReadScope {
             native_resident_original_selection:self.native_research_owner.as_ref().is_some_and(|r|r.resident_original_enabled()),
             native_task_replacement:self.native_research_owner.as_ref().is_some_and(|r|r.replacement_enabled()),
             native_owner_rules_read:self.agent_settings.as_ref().is_some_and(|r|r.rules_read_enabled())||self.native_research_owner.as_ref().is_some_and(|r|r.rules_read_enabled()),
-            native_owner_rules_write:false,native_review_cancellation:false,
+            native_owner_rules_write:self.rules_writer_enabled(),native_review_cancellation:self.rules_writer_enabled(),
             desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
@@ -576,7 +634,7 @@ impl ReadScope {
         }
     }
 }
-fn reply(id: u64, result: WireResult<Reply>) -> Frame {
+pub(crate) fn reply(id: u64, result: WireResult<Reply>) -> Frame {
     let result = result.unwrap_or_else(Reply::Error);
     let mut frame = Frame {
         direction: Some(Direction::ApplicationResponse(ApplicationResponse {
@@ -603,7 +661,14 @@ fn reply(id: u64, result: WireResult<Reply>) -> Frame {
 /// *before* writing its HostRequest and admit the next application request
 /// only after the current operation has settled. This boundary does not
 /// grant authority or promise cancellation, delivery, or a commit outcome.
-trait ServerTransport {
+pub(crate) trait ServerTransport {
+    fn rules_transport(&self)->bool{false}
+    fn admit_rules_cancellation(&mut self)->Result<()>{anyhow::bail!("Native Rules cancellation transport unavailable")}
+    fn abort(&mut self){}
+    fn reverse_rules(&mut self,_id:u64,_method:HostMethod,_key:NativeReviewCancellationKey,
+        _token:litshop_research::owner_rule_policy::OwnerRuleEditCancellation,_deadline:std::time::Instant)->Result<Option<HostResponse>>{
+        anyhow::bail!("Native Rules cancellation transport unavailable")
+    }
     fn next_application(&mut self) -> Result<Option<ApplicationRequest>>;
     fn reverse(&mut self, id: u64, method: HostMethod, disconnected: &'static str,
         mismatched: &'static str) -> Result<HostResponse>;
@@ -640,7 +705,25 @@ impl<R:Read,W:Write> ServerTransport for DirectTransport<R,W>{
 pub fn serve(scope:ReadScope,input:impl Read,output:impl Write)->Result<()>{
     dispatch_transport(scope,DirectTransport{input,output})
 }
+/// Explicit private native daemon startup only. Reader locks stdin inside
+/// its dedicated thread; stdout and the sole owner remain on this thread.
+pub fn serve_native_rules_stdio(scope:ReadScope)->Result<()>{
+    ensure!(scope.rules_pumped_owner_selected(),"Native Rules require a separately selected owner daemon");
+    dispatch_transport(scope,crate::native_review_pump::PumpedTransport::stdin(std::io::stdout().lock())?)
+}
 fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->Result<()>{
+    let pumped=transport.rules_transport();
+    let result=dispatch_loop(&mut scope,&mut transport);
+    // Direct keeps its original normal-EOF cleanup / unexpected-error Drop.
+    if !pumped{result?;return shutdown_owners(&mut scope)}
+    // In the pumped lane every exit revokes ingress before the actual sole
+    // owner is reaped. No blocking stdin join while owning a StudyRunner.
+    if result.is_err(){transport.abort();}
+    scope.rules_enable(false);
+    let cleanup=shutdown_owners(&mut scope);
+    result.and(cleanup)
+}
+fn dispatch_loop(scope:&mut ReadScope,transport:&mut impl ServerTransport)->Result<()>{
     let mut initialized = false;
     let mut last = 0;
     let mut preview = PreviewAvailability::Unspecified;
@@ -674,6 +757,7 @@ fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->R
                         Err(invalid())
                     }
                     Method::Initialize(p) => {
+                        if transport.rules_transport(){ensure!(scope.rules_host_selected(p.host.as_ref()),"Native Rules owner and cancellable consent required at initialization");}
                         if let Some(settings)=scope.agent_settings.as_mut(){settings.activate(p.host.as_ref());}
                         if let Some(mcp)=scope.inbound_mcp.as_mut(){mcp.activate(p.host.as_ref());}
                         if let Some(agent)=scope.synthetic_agent.as_mut(){agent.activate(p.host.as_ref());}
@@ -681,6 +765,11 @@ fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->R
                         if let Some(agent)=scope.independent_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if let Some(agent)=scope.native_independent_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if let Some(owner)=scope.native_research_owner.as_mut(){owner.activate(p.host.as_ref())?;}
+                        if transport.rules_transport(){
+                            transport.admit_rules_cancellation()?;
+                            scope.rules_enable(true);
+                            ensure!(scope.rules_writer_enabled(),"Reviewed native Rules owner unavailable");
+                        }
                         if p.host.as_ref().is_some_and(|h| h.preview_capability) {
                             host_id+=1;
                             // This is a daemon-originated Host request, not a
@@ -711,6 +800,20 @@ fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->R
                         -32002,
                         "Initialize application protocol first",
                     )),
+                }
+            } else if let Method::NativeOwnerRulesOpenEdit(request)=method{
+                scope.rules_open(request)
+            } else if let Method::NativeOwnerRulesCommitEdit(request)=method {
+                match scope.rules_prepare(&request){
+                    Err(e)=>Err(e),
+                    Ok(prepared)=>{
+                        host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
+                        ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                        let (challenge,key)=crate::native_rules_wire::build_review(request,&prepared,req.request_id,host_id)?;
+                        let answer=transport.reverse_rules(host_id,HostMethod::ReviewNativeOwnerRules(challenge),key.clone(),
+                            prepared.cancellation(),prepared.deadline())?;
+                        scope.rules_apply(prepared,key,answer)
+                    }
                 }
             } else if let Method::NativeTaskReplacement(request)=method {
                 match scope.native_research_owner.as_mut().filter(|o|o.replacement_enabled()){
@@ -837,6 +940,9 @@ fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->R
         };
         transport.application_reply(req.request_id,result)?;
     }
+    Ok(())
+}
+fn shutdown_owners(scope:&mut ReadScope)->Result<()>{
     // On normal inherited-stdio EOF, report the actual cleanup result.
     // Drop still attempts cancellation/reap on an unexpected transport
     // error, but a failed synthetic close must not report clean exit.

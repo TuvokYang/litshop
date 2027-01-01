@@ -92,12 +92,13 @@ pub(crate) struct AgentSettingsOwner{
     role_review_active:bool,
     rules_read_active:bool,
     rules_write:crate::native_owner_rules_write::OwnerRulesWriteLane,
+    rules_guard:litshop_plugins::execution_result_guard::ResultGuard,
     view:Option<View>,
 }
 impl AgentSettingsOwner{
     pub(crate) fn open(root:&Path,allow_role_writes:bool)->Result<Self>{
         let value=Self{root:RootBinding::open(root)?,session:uuid(),startup_role_writes:allow_role_writes,
-            owner_active:false,role_review_active:false,rules_read_active:false,rules_write:Default::default(),view:None};
+            owner_active:false,role_review_active:false,rules_read_active:false,rules_write:Default::default(),rules_guard:Default::default(),view:None};
         // Read and validate only; absent registry is a truthful empty catalog,
         // not creation. Root must already exist and be physically bound.
         value.read_registry()?;
@@ -130,6 +131,10 @@ impl AgentSettingsOwner{
     pub(crate) fn enable_rules_writer(&mut self,startup:bool,review_host:bool,cancellable_input:bool){
         let active=self.rules_read_enabled();self.rules_write.activate(active,startup,review_host,cancellable_input);
     }
+    /// Actual settings-only disclosure policy. There is no Agent execution
+    /// credential registry/secret lease in this native configuration daemon.
+    pub(crate) fn rules_guard(&self)->litshop_plugins::execution_result_guard::ResultGuard{self.rules_guard.clone()}
+    pub(crate) fn rules_writer_enabled(&self)->bool{self.rules_read_enabled()&&self.rules_write.enabled()}
     fn check_rules_write_scope(&self,scope:&NativeOwnerRuleScope)->Wire<()>{
         use crate::owner_rules_read as rules;
         if !self.rules_read_enabled()||!self.rules_write.enabled(){return Err(rules::unavailable())}

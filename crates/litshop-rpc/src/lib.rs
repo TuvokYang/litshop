@@ -27,11 +27,14 @@ mod native_resident_original;
 mod native_task_replacement;
 mod owner_rules_read;
 mod native_owner_rules_write;
+mod native_rules_wire;
+mod native_review_pump;
 #[doc(hidden)] pub use independent_agent_runtime::serve_independent_agent_fixture;
 mod roots;
 mod server;
 pub use framing::{read_frame, write_frame};
 pub use server::{serve, ReadScope};
+#[doc(hidden)] pub use server::serve_native_rules_stdio;
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/litshop.application.v1.rs"));
 }

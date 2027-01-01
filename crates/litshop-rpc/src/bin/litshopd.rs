@@ -28,6 +28,7 @@ fn run() -> anyhow::Result<()> {
     let mut independent_chat_root=None;let mut independent_workspace_base=None;
     let mut native_independent_agent_root=None;let mut native_research_root=None;let mut native_research_config_root=None;let mut native_research_project_id=None;let mut native_research_project_generation=None;
     let mut agent_role_writes=false;
+    let mut native_owner_rules_writes=false;
     let mut write_metadata = false;
     let mut mcp_store=None;
     let mut mcp_port=None;
@@ -43,6 +44,10 @@ fn run() -> anyhow::Result<()> {
             );
             write_metadata = true;
             continue;
+        }
+        if flag == OsStr::new("--native-owner-rules-writes"){
+            anyhow::ensure!(!native_owner_rules_writes&&value==OsStr::new("allow"),"Explicit native Rules authoring startup required");
+            native_owner_rules_writes=true;continue;
         }
         if flag == OsStr::new("--agent-role-writes") {
             anyhow::ensure!(!agent_role_writes&&value==OsStr::new("allow"),"Explicit agent role review option required");
@@ -89,6 +94,10 @@ fn run() -> anyhow::Result<()> {
         &&mcp_store.is_none()&&independent_chat_root.is_none()),"Native independent Agent requires a separate private owner daemon");
     anyhow::ensure!([native_research_config_root.is_some(),native_research_project_id.is_some(),native_research_project_generation.is_some()].into_iter().all(|v|v==native_research_root.is_some()),"Native research requires explicit project/config roots and exact selected project identity");
     anyhow::ensure!(native_research_root.is_none()||(!write_metadata&&research.is_none()&&archive.is_none()&&research_archive.is_none()&&research_history.is_none()&&agent_settings_root.is_none()&&!agent_role_writes&&mcp_store.is_none()&&independent_chat_root.is_none()&&native_independent_agent_root.is_none()&&independent_workspace_base.is_none()),"Native Research requires separate private owner daemon");
+    anyhow::ensure!(!native_owner_rules_writes||((agent_settings_root.is_some()!=native_research_root.is_some())
+        &&!write_metadata&&research.is_none()&&archive.is_none()&&research_archive.is_none()&&research_history.is_none()
+        &&mcp_store.is_none()&&independent_chat_root.is_none()&&native_independent_agent_root.is_none()
+        &&independent_workspace_base.is_none()),"Native Rules require a separately selected local native owner daemon");
     let scope = if write_metadata {
         ReadScope::open_metadata_writer(&library, research.as_deref())?
     } else {
@@ -105,7 +114,10 @@ fn run() -> anyhow::Result<()> {
     let scope=if let Some(root)=independent_chat_root{scope.with_reviewed_independent_chat_root(&root,independent_workspace_base.as_deref())?}else{scope};
     let scope=if let Some(root)=native_independent_agent_root{scope.with_reviewed_native_independent_agent_root(&root,independent_workspace_base.as_deref())?}else{scope};
     let scope=if let (Some(project),Some(config),Some(id),Some(generation))=(native_research_root,native_research_config_root,native_research_project_id,native_research_project_generation){scope.with_reviewed_native_research_root(&project,&config,&id,generation)?}else{scope};
-    serve(scope, io::stdin().lock(), io::stdout().lock())
+    if native_owner_rules_writes{
+        // Do not lock stdin here: exactly one dedicated input reader owns it.
+        litshop_rpc::serve_native_rules_stdio(scope)
+    }else{serve(scope, io::stdin().lock(), io::stdout().lock())}
 }
 fn main() {
     if run().is_err() {
