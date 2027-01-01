@@ -38,21 +38,22 @@ impl OpenSelection{
     }
 }
 struct LoadedChat{
-    record:ChatRecord,lease:Option<Arc<ChatPresence>>,workspace:Option<PathBuf>,
+    record:ChatRecord,lease:Option<Arc<ChatPresence>>,workspace:Option<PathBuf>,quick_origin:bool,
 }
 /// Exactly one selected header reaches disk. A stale row, failed presence
 /// acquisition or changed association never installs a partial conversation.
 fn load_exact_chat(db:&ChatCatalog,header:&ChatHeader)->Result<LoadedChat>{
     anyhow::ensure!(db.get_header(&header.id)?.as_ref()==Some(header),i18n::text("study.stale"));
-    let writable=header.is_independent()||(!header.readonly&&header.message_count==0);
+    let quick_origin=db.is_quick_conversation(&header.id)?;
+    let writable=!quick_origin&&(header.is_independent()||(!header.readonly&&header.message_count==0));
     let lease=if writable{Some(Arc::new(db.hold(&header.id)?))}else{None};
     let record=db.get(&header.id)?.context(i18n::text("study.stale"))?;
     anyhow::ensure!(header_of(&record)==*header,i18n::text("study.stale"));
     let workspace=if header.is_independent(){Some(db.independent_workspace(&header.id)?)}else{None};
     // Read-only project rows can also be refiled in another process; compare
     // again after loading so the UI does not accept a superseded association.
-    anyhow::ensure!(db.get_header(&header.id)?.as_ref()==Some(header),i18n::text("study.stale"));
-    Ok(LoadedChat{record,lease,workspace})
+    anyhow::ensure!(db.get_header(&header.id)?.as_ref()==Some(header)&&db.is_quick_conversation(&header.id)?==quick_origin,i18n::text("study.stale"));
+    Ok(LoadedChat{record,lease,workspace,quick_origin})
 }
 /// The open Conversation is the sole full in-memory transcript. Persisted
 /// bookkeeping holds metadata and a compact immutable prefix witness only.
@@ -126,7 +127,8 @@ pub(super) struct Filing {
     listed:Option<ChatProject>,
     rows:Vec<ChatHeader>,
     independent_rows:Vec<ChatHeader>,
-    independent_listing:Option<mpsc::Receiver<Result<Vec<ChatHeader>>>>,
+    independent_listing:Option<(u64,mpsc::Receiver<Result<Vec<ChatHeader>>>)>,
+    independent_refresh_epoch:u64,
     pending_open:Option<OpenSelection>,
     open_worker:bool,
     independent_listed:bool,
@@ -143,7 +145,10 @@ impl Filing {
         std::thread::Builder::new().name("research-chat-save".into()).spawn(move||{let _=tx.send(f());})?;
         self.inflight.insert(id.to_owned(),Flight{rx,stamp,destination:dest});Ok(())
     }
-    fn invalidate_list(&mut self){self.listed=None;self.independent_listed=false;}
+    fn invalidate_independent(&mut self){
+        self.independent_listed=false;self.independent_refresh_epoch=self.independent_refresh_epoch.wrapping_add(1);
+    }
+    fn invalidate_list(&mut self){self.listed=None;self.invalidate_independent();}
     /// User navigation supersedes an outstanding load. Keep the physical
     /// worker reserved until it returns; any next click becomes the one
     /// pending selection rather than launching N parallel disk reads.
@@ -153,13 +158,43 @@ impl Filing {
 fn stamp(c:&Conversation,cx:&App)->Stamp{
     Stamp{draft:c.composer.read(cx).value().to_string(),count:c.messages.len(),last_len:c.messages.last().map_or(0,|m|m.1.len()),workspace_policy:Some(c.workspace_policy)}
 }
-fn body_title(c:&Conversation,marker:&Stamp)->String{
-    c.messages.first().map(|_|conversation_title(c)).or_else(||marker.draft.split_whitespace().next().map(|t|t.chars().take(32).collect())).unwrap_or_else(||i18n::compact("agent.chat").to_string())
+/// Project the full candidate before shortening a title. Truncating a raw
+/// key first could defeat prefix/known-value matching. Keep the editor and
+/// immutable transcript untouched; only this projected copy enters SQLite.
+fn filing_metadata(guard:&litshop_plugins::execution_result_guard::ResultGuard,raw_draft:&str,first_human:Option<&str>,has_messages:bool)->Result<(String,String)>{
+    let draft=guard.project_prompt(raw_draft)?;
+    let title=if let Some(first)=first_human{
+        let safe=guard.project_prompt(first)?;
+        let prompt=safe.split("\n\n[S1]\n").next().unwrap_or("");
+        let one=prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.is_empty(){i18n::compact("agent.chat").to_owned()}else{
+            let mut title=one.chars().take(48).collect::<String>();
+            if one.chars().nth(48).is_some(){title.push('…');}
+            approval_visible(&title)
+        }
+    }else if !has_messages{
+        draft.split_whitespace().next().map(|t|t.chars().take(32).collect()).unwrap_or_else(||i18n::compact("agent.chat").to_string())
+    }else{i18n::compact("agent.chat").to_owned()};
+    // A complete safe alias may become syntactically invalid when a UI
+    // title is shortened (e.g. API_KEY=secret:...). Use a plain title rather
+    // than rejecting an otherwise safe draft/history or exposing a fragment.
+    let title=if guard.check_bytes(title.as_bytes()).is_ok(){title}else{i18n::compact("agent.chat").to_owned()};
+    guard.check_bytes(title.as_bytes())?;guard.check_bytes(draft.as_bytes())?;
+    Ok((title,draft))
 }
-fn body(c:&Conversation,marker:&Stamp)->ChatBody{
-    ChatBody{title:body_title(c,marker),draft:marker.draft.clone(),messages:c.messages.clone(),workspace_policy:Some(c.workspace_policy)}
+fn filing_metadata_for(c:&Conversation,marker:&Stamp,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<(String,String)>{
+    filing_metadata(guard,&marker.draft,c.messages.iter().find(|(human,_)|*human).map(|(_,s)|s.as_str()),!c.messages.is_empty())
+}
+fn filing_safe_messages(guard:&litshop_plugins::execution_result_guard::ResultGuard,messages:&[(bool,String)])->Result<()>{
+    // Never silently rewrite an immutable append prefix. A newly attempted
+    // raw value must be withheld before persistence instead.
+    for (_,text) in messages{guard.check_bytes(text.as_bytes())?;}
+    Ok(())
 }
 impl AgentWindow{
+    /// Called by the actual quick-assistant owner after a durable create or
+    /// append. An older in-flight listing must not overwrite this request.
+    pub(super) fn invalidate_quick_conversation_history(&mut self){self.chat_filing.invalidate_independent();}
     /// Poll independently of paint. An in-flight read is not a new frame:
     /// publish its completion/error or a change in the pending indicator.
     pub(super) fn update_filing(&mut self,cx:&mut Context<Self>)->bool{
@@ -232,20 +267,24 @@ impl AgentWindow{
                 }
             }
         }
-        if let Some(rx)=&self.chat_filing.independent_listing{
+        if let Some((epoch,rx))=&self.chat_filing.independent_listing{
             let result=match rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Disconnected)=>Some(Err(anyhow::anyhow!(i18n::text("study.worker-failed")))),Err(mpsc::TryRecvError::Empty)=>None};
             if let Some(result)=result{
-                changed=true;self.chat_filing.independent_listing=None;self.chat_filing.independent_listed=true;
-                match result{Ok(mut rows)=>{
-                    overlay_live_headers(&mut rows,&self.chat_filing.saved,None);
-                    self.chat_filing.independent_rows=rows;
-                },Err(e)=>{self.chat_filing.independent_rows.clear();self.error=Some(format!("{e:#}"));}}
+                let current=*epoch==self.chat_filing.independent_refresh_epoch;
+                changed=true;self.chat_filing.independent_listing=None;
+                if current{
+                    self.chat_filing.independent_listed=true;
+                    match result{Ok(mut rows)=>{
+                        overlay_live_headers(&mut rows,&self.chat_filing.saved,None);
+                        self.chat_filing.independent_rows=rows;
+                    },Err(e)=>{self.chat_filing.independent_rows.clear();self.error=Some(format!("{e:#}"));}}
+                }
             }
         }
         if !self.chat_filing.independent_listed&&self.chat_filing.independent_listing.is_none(){
-            let(tx,rx)=mpsc::sync_channel(1);
-            match std::thread::Builder::new().name("independent-chat-list".into()).spawn(move||{let _=tx.send(ChatCatalog::device().and_then(|db|db.list_independent_headers_page(None,128).map(|v|v.0)));}){
-                Ok(_)=>self.chat_filing.independent_listing=Some(rx),Err(_)=>{self.chat_filing.independent_listed=true;changed=true;}
+            let(tx,rx)=mpsc::sync_channel(1);let epoch=self.chat_filing.independent_refresh_epoch;
+            match std::thread::Builder::new().name("independent-chat-list".into()).spawn(move||{let _=tx.send(ChatCatalog::device().and_then(|db|db.list_native_conversation_headers_page(None,128).map(|v|v.0)));}){
+                Ok(_)=>self.chat_filing.independent_listing=Some((epoch,rx)),Err(_)=>{self.chat_filing.independent_listed=true;changed=true;}
             }
         }
         self.chat_filing.leases.retain(|id,_|self.conversations.contains_key(id));
@@ -279,16 +318,22 @@ impl AgentWindow{
             let cursor=saved.map(|r|(r.header.revision,r.header.message_count,r.prefix,r.last_len));
             let count=cursor.map_or(0,|(_,count,_,_)|count);
             let tail=c.messages[count..].to_vec();
-            let p=owner.map(project);let mut title=body_title(c,&marker);let mut draft=marker.draft.clone();
+            let p=owner.map(project);
             let policy=Some(c.workspace_policy);let key=id.clone();let library=self.library_root.clone();
-            // Drafts remain unmodified in the editor. Persist only a projected
-            // copy, never an unregistered raw key while the owner is typing.
-            if c.independent{
-                let guard=self.manager.result_guard();
-                let safe=guard.project_prompt(&draft).and_then(|safe_draft|guard.project_prompt(&title).map(|safe_title|(safe_draft,safe_title)));
-                match safe{Ok((safe_draft,safe_title))=>{draft=safe_draft;title=safe_title;},Err(_)=>{if self.chat_filing.force_flush{self.chat_filing.failed.insert(id.clone());}else{self.chat_filing.dirty.insert(id.clone(),now);}continue;}}
+            let guard=self.manager.result_guard();
+            let (title,draft)=match filing_metadata_for(c,&marker,&guard){
+                Ok(v)=>v,
+                Err(_)=>{if self.chat_filing.force_flush{self.chat_filing.failed.insert(id.clone());}else{self.chat_filing.dirty.insert(id.clone(),now);}continue;}
+            };
+            if filing_safe_messages(&guard,&tail).is_err(){
+                changed=true;self.chat_filing.failed.insert(id.clone());self.error=Some(i18n::text("secret.save-failed").into());continue;
             }
             if let Err(e)=self.chat_filing.start(id,marker,None,move||{
+                // The owner can add or revoke secrets while the worker waits.
+                // Recheck exactly the safe metadata and the unsaved suffix
+                // at the storage boundary; no registration or policy change.
+                guard.check_bytes(title.as_bytes())?;guard.check_bytes(draft.as_bytes())?;
+                filing_safe_messages(&guard,&tail)?;
                 let mut db=ChatCatalog::device()?;
                 let lease=match existing{Some(lease)=>lease,None=>Arc::new(db.hold(&key)?)};
                 let row=if let Some((rev,count,previous,last_len))=cursor{
@@ -348,16 +393,27 @@ impl AgentWindow{
         use litshop_plugins::acp_queue::QueueEntryState as Q;
         anyhow::ensure!(self.conversation_navigation_enabled()&&!self.closing_conversations.contains(id)&&self.project_ui.contains_sidebar_project(&target),i18n::text("study.stale"));
         let c=self.conversations.get(id).context(i18n::text("study.not-found"))?;
-        anyhow::ensure!(!c.independent,i18n::text("agent.independent.move-workspace"));
+        anyhow::ensure!(!c.independent&&c.quick_origin_title.is_none(),i18n::text("agent.independent.move-workspace"));
         let queued=self.manager.queue_status(id).is_some_and(|q|q.entries.iter().any(|e|matches!(e.state,Q::Pending|Q::Retained|Q::Dispatching{..}|Q::Uncertain{..})));
         anyhow::ensure!(!c.busy&&!c.connected&&!queued&&!c.prompt_draft.busy&&c.xml_worker.is_none()&&c.turn.is_none()&&!self.chat_filing.frozen(id)&&!self.chat_filing.dirty.contains_key(id)&&!self.chat_filing.inflight.contains_key(id),i18n::text("agent.chat.move-idle"));
         let current=self.chat_filing.saved.get(id).cloned();
         anyhow::ensure!(current.is_some()||c.local_history.is_some(),i18n::text("study.busy"));
         let marker=current.as_ref().map(SavedChat::stamp).unwrap_or_default();
-        let payload=if let Some(saved)=current.as_ref(){saved.association_body(&c.messages)?}else{body(c,&marker)};
+        let guard=self.manager.result_guard();
+        let payload=if let Some(saved)=current.as_ref(){saved.association_body(&c.messages)?}else{
+            let(title,draft)=filing_metadata_for(c,&marker,&guard)?;
+            ChatBody{title,draft,messages:c.messages.clone(),workspace_policy:Some(c.workspace_policy)}
+        };
+        // Never clone a known unsafe old record into another project. Its
+        // already-persisted source remains untouched for explicit owner
+        // inspection rather than silently rewriting the historic body.
+        guard.check_bytes(payload.title.as_bytes())?;guard.check_bytes(payload.draft.as_bytes())?;
+        filing_safe_messages(&guard,&payload.messages)?;
         let readonly=c.catalog_readonly||c.local_history.is_some()||c.profile_id.is_some()||!c.messages.is_empty();
         let existing=self.chat_filing.leases.get(id).cloned();let to=project(&target);let library=self.library_root.clone();let key=id.to_owned();
         self.chat_filing.start(id,marker,Some(target),move||{
+            guard.check_bytes(payload.title.as_bytes())?;guard.check_bytes(payload.draft.as_bytes())?;
+            filing_safe_messages(&guard,&payload.messages)?;
             let store=StudyProject::open(&to.root,&library)?;
             let snapshot=store.snapshot()?;
             anyhow::ensure!(snapshot.id==to.id&&snapshot.generation==to.generation,i18n::text("study.stale"));
@@ -418,24 +474,29 @@ impl AgentWindow{
     }
     fn install_open_chat(&mut self,selected:OpenSelection,loaded:LoadedChat,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(selected.current(self)&&self.conversations.len()<MAX_CONVERSATIONS,i18n::text("study.stale"));
-        let LoadedChat{record:row,lease,workspace}=loaded;
+        let LoadedChat{record:row,lease,workspace,quick_origin}=loaded;
         anyhow::ensure!(header_of(&row)==selected.header&&!self.conversations.contains_key(&row.id),i18n::text("study.stale"));
         let id=row.id.clone();let mut c=Conversation::new(id.clone(),"",window,cx);
         if let Some(owner)=selected.owner{
             let p=row.project.as_ref().filter(|p|bound(p,&owner)).context(i18n::text("study.stale"))?;
             c.owner_project=Some(project_review::ProjectBinding{generation:p.generation,..owner});
             c.catalog_readonly=row.readonly||!row.body.messages.is_empty();
+        }else if quick_origin{
+            anyhow::ensure!(row.readonly&&row.project.is_none()&&lease.is_none()&&workspace.is_none(),i18n::text("study.stale"));
+            c.catalog_readonly=true;c.quick_origin_title=Some(selected.header.title.clone());
         }else{
             anyhow::ensure!(row.is_independent()&&lease.is_some()&&workspace.is_some(),i18n::text("study.stale"));
             c.independent=true;c.independent_workspace=workspace;
         }
-        let saved=SavedChat::from_record(&row);
+        let saved=(!quick_origin).then(||SavedChat::from_record(&row));
         let marker=Stamp::from_body(&row.body);
         c.workspace_policy=row.body.workspace_policy.unwrap_or_else(litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy);
         c.composer.update(cx,|s,cx|s.set_value(row.body.draft,window,cx));
         c.messages=row.body.messages;
         if let Some(lease)=lease{self.chat_filing.leases.insert(id.clone(),lease);}
-        self.chat_filing.snapshot.insert(id.clone(),marker);self.chat_filing.saved.insert(id.clone(),saved);
+        if let Some(saved)=saved{
+            self.chat_filing.snapshot.insert(id.clone(),marker);self.chat_filing.saved.insert(id.clone(),saved);
+        }
         self.conversations.insert(id.clone(),c);self.select_conversation(&id);self.leave_project_view();Ok(())
     }
     pub(super) fn open_catalog_chat(&mut self,id:&str,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
@@ -446,15 +507,20 @@ impl AgentWindow{
     }
     pub(super) fn open_independent_chat(&mut self,id:&str,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         if self.conversations.contains_key(id){self.select_conversation(id);self.leave_project_view();return Ok(());}
-        let header=self.chat_filing.independent_rows.iter().find(|r|r.id==id&&r.is_independent()).cloned().context(i18n::text("study.stale"))?;
+        let header=self.chat_filing.independent_rows.iter().find(|r|r.id==id&&(r.is_independent()||r.readonly&&r.project.is_none())).cloned().context(i18n::text("study.stale"))?;
         self.request_open_chat(header,None,window,cx)
     }
     pub(super) fn render_independent_history(&self,cx:&mut Context<Self>)->Div{
         let mut rows=div().w_full().min_w_0().flex().flex_col();
-        for row in self.chat_filing.independent_rows.iter().filter(|r|r.is_independent()&&!self.conversations.contains_key(&r.id)){
+        for row in self.chat_filing.independent_rows.iter().filter(|r|(r.is_independent()||r.readonly&&r.project.is_none())&&!self.conversations.contains_key(&r.id)){
             let id=row.id.clone();let label=header_label(row);
+            // The native union list independently checked the durable quick
+            // marker for every unowned readonly row (not legacy imports).
+            let quick=row.readonly;
+            let tip=format!("{} · {}",label,i18n::text("agent.chat.quick-origin"));
             rows=rows.child(div().id(SharedString::from(format!("independent-chat-{id}"))).tab_index(0).h(px(26.)).flex().items_center().gap_1().px_1().min_w_0().rounded_sm().cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER)))
-                .child(ds::icon("chat",ds::MUTED,14.)).child(div().min_w_0().truncate().text_sm().child(label))
+                .when(quick,|el|el.tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)))
+                .child(ds::icon("chat",ds::MUTED,14.)).child(research_sidebar_title().min_w_0().truncate().text_sm().child(label))
                 .on_click(cx.listener(move|this,_,window,cx|{if this.conversation_navigation_enabled(){let r=this.open_independent_chat(&id,window,cx);this.report(r,cx);}})));
         }
         rows
@@ -467,7 +533,7 @@ impl AgentWindow{
         for record in self.chat_filing.rows.iter().filter(matches).skip(page*16).take(16){
             let key=record.id.clone();let label=header_label(record);
             rows=rows.child(div().id(SharedString::from(format!("archived-chat-{key}"))).tab_index(0).h(px(26.)).flex().items_center().gap_1().px_1().min_w_0().rounded_sm().cursor_pointer()
-                .hover(|s|s.bg(rgb(ds::HOVER))).child(ds::icon("chat",ds::MUTED,14.)).child(div().min_w_0().truncate().text_sm().child(label))
+                .hover(|s|s.bg(rgb(ds::HOVER))).child(ds::icon("chat",ds::MUTED,14.)).child(research_sidebar_title().min_w_0().truncate().text_sm().child(label))
                 .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_catalog_chat(&key,window,cx);this.report(r,cx);})));
         }
         if count>16{rows=rows.child(div().flex().items_center()
@@ -525,6 +591,25 @@ mod tests{
         Ok(())
     }
     #[test]
+    fn quick_history_uses_same_sidebar_and_never_gets_ordinary_presence()->Result<()>{
+        use litshop_research::agent_chat_catalog::{QuickChatWriter,QuickChatOutcome};
+        let td=tempfile::tempdir()?;let mut db=ChatCatalog::open(&td.path().join("chats.db"))?;
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let id=ChatCatalog::new_id();let epoch=ChatCatalog::new_id();
+        let mut writer=QuickChatWriter::create(&mut db,&id,"Quick",&guard)?;
+        let old=db.list_native_conversation_headers_page(None,16)?.0.pop().unwrap();
+        writer.bind_actor(&mut db,&epoch)?;
+        writer.append_admitted_user(&mut db,&epoch,1,"Question",&guard)?;
+        assert!(load_exact_chat(&db,&old).is_err());
+        writer.complete_turn(&mut db,&epoch,1,QuickChatOutcome::Completed,"Actual answer",&guard)?;
+        writer.finish(&mut db,QuickChatOutcome::Closed)?.verify(&db)?;
+        let header=db.list_native_conversation_headers_page(None,16)?.0.pop().unwrap();
+        let loaded=load_exact_chat(&db,&header)?;
+        assert!(loaded.quick_origin&&loaded.lease.is_none()&&loaded.workspace.is_none()&&loaded.record.readonly);
+        assert_eq!(loaded.record.body.messages,vec![(true,"Question".into()),(false,"Actual answer".into())]);
+        Ok(())
+    }
+    #[test]
     fn lightweight_sidebar_load_requires_exact_record_and_presence()->Result<()>{
         let temp=tempfile::tempdir()?;
         let root=temp.path().canonicalize()?;
@@ -558,4 +643,19 @@ mod tests{
         assert_eq!(archived.record.body,changed);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn filing_full_draft_projected_before_title_truncation()->Result<()>{
+    let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+    let raw="sk-proj-FixtureSuperLongCredential0123456789SyntheticXYZ";
+    let (title,draft)=filing_metadata(&guard,raw,None,false)?;
+    assert!(!title.contains("FixtureSuperLongCredential")&&!draft.contains("FixtureSuperLongCredential"));
+    assert!(filing_safe_messages(&guard,&[(true,raw.into())]).is_err());
+    filing_safe_messages(&guard,&[(true,draft)])?;
+    let alias=format!("API_KEY=secret:{}",uuid::Uuid::new_v4());
+    let (safe_title,safe_text)=filing_metadata(&guard,&alias,None,false)?;
+    assert_eq!(safe_text,alias);guard.check_bytes(safe_title.as_bytes())?;
+    Ok(())
 }

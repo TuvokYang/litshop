@@ -11,11 +11,34 @@ The service is not a plugin executor or auto-grant. The existing declarative `pt
   log/execution.log # reserved for the execution service, not a compiler output
 ```
 
-Minimal manifest:
+Legacy compile-only manifest (schema 1 remains unchanged):
 
 ```json
 {"schema":1,"id":"ptc_item_title","version":"0.1.0","language":"typescript","entry":"index.ts","allowed_tools":["get_item"]}
 ```
+
+Version 2 adds a declared, exact public tool contract, still compile-only:
+
+```json
+{"schema":2,"id":"ptc_item_title","version":"0.1.0","language":"typescript","entry":"index.ts","allowed_tools":["get_item"],"description":"Return a selected literature item","input_schema":{"type":"object","properties":{"id":{"type":"string","maxLength":128}},"required":["id"],"additionalProperties":false}}
+```
+
+Both new fields are mandatory for schema 2 and prohibited for schema 1.
+Descriptions are nonempty, single-line, ≤1024 UTF-8 bytes; all metadata
+is authored and untrusted. The supported JSON Schema subset requires a
+closed top-level object and closed nested objects with explicit `properties`,
+`required` (unique members), and `additionalProperties:false`. Arrays need
+`items` and `maxItems` ≤64; strings need `maxLength` ≤4096 Unicode scalar
+values; integers need `minimum`/`maximum` within ±(2^53−1); booleans/null
+have only `type`. No `$ref`, external resolver, union, pattern, arbitrary
+extension, floating-point input, default or implicit extra property. Maximum
+12 properties per object, depth 6, 96 schema nodes, 12 KiB schema, 1024
+input nodes and 8 KiB serialized input. This subset is validated locally
+without loading external schemas. A checked declaration has a canonical
+sorted-key descriptor digest, not a proof that TS/Python code implements
+its semantic contract. Future actual registration still requires owner review,
+ResultGuard, exact executable identity and containment; the current string-only
+recipe native/XML parser must not be reused as a typed executable grant.
 
 ```ts
 export async function run(input: {id: string}, ctx: ToolContext) {
@@ -25,8 +48,185 @@ export async function run(input: {id: string}, ctx: ToolContext) {
 
 For Python, specify `"language":"python","entry":"main.py"` and define `def run(input,ctx): ...`. Python receives a syntax/bytecode-formation check, not type checking. No test, top-level expression, import or plugin build script is run by the compiler.
 
-The host calls `discover_executable_tools`, then `PtcCompiler::compile` with a confined workspace lease and explicit diagnostic-write approval. This version is single-file, UTF-8, 64 KiB maximum. TypeScript performs semantic type checking against pinned ES5/Promise declarations and ToolContext using an in-memory compiler host and emits CommonJS. Project tsconfigs, external typing lookup and npm installation are not consulted. Compiler directives suppressing diagnostics are rejected. Checked bytes and dependency names are returned to the host, not installed. A version fingerprint covers exact manifest and source bytes, the driver, compiler version and checked output. A child tool invocation still needs the same authorized host handler as any other call.
+The host calls `discover_executable_tools`, then `PtcCompiler::compile` with a confined workspace lease and explicit diagnostic-write approval. This version is single-file, UTF-8, 64 KiB maximum. TypeScript performs semantic type checking against pinned ES5/Promise declarations and ToolContext using an in-memory compiler host and emits CommonJS. Project tsconfigs, external typing lookup and npm installation are not consulted. Compiler directives suppressing diagnostics are rejected. Checked bytes and dependency names are returned to the host, not installed. A version fingerprint covers exact manifest and source bytes, the driver,
+reported compiler version and checked output (legacy hash calculation
+preserved). A separate package digest binds the local project UUID, reviewed
+root/library identity stamp, exact relative manifest/entry names and raw bytes;
+manifest/source/artifact/driver digests are individually available to the host.
+The same project UUID attached to a different workspace or library does not
+match. Foreign artifacts fail before any execution log write. The compiler
+version is reported by the fixed driver, not an authenticated Node/Python binary
+identity. TS compiler/declaration bytes remain content pinned; actual managed
+interpreter/executable installation verification is still required. A child tool invocation still needs the same authorized host handler as any other call.
 
 Compiler distribution is separate: an installer-owned root contains `node/bin/node`, `python/bin/python3` (Windows: `node/node.exe`, `python/python.exe`) and `typescript-5.7.3/lib`. The fixed driver verifies the actual compiler JS and standard declarations before use; neither PATH nor project files can select a compiler. Missing or mismatching trusted packages fail closed. The published Windows installer is not asserted to contain these components. Host deployments may supply equivalent explicit trusted slots. Diagnostics retain codes, fixed descriptions, line and column, never source excerpts or absolute paths. Compilation does not imply a secure backend for running the checked code.
 
 To run controlled compiler Rust integration tests, provide absolute trusted test-only `LITSHOP_TEST_PTC_NODE`, `LITSHOP_TEST_PTC_TS_LIB` and `LITSHOP_TEST_PTC_PYTHON` paths and run `cargo test --locked -p litshop-research --lib study_ptc_compiler::tests -- --include-ignored`.
+
+## Coexistence and activation boundary
+
+Declarative recipes and executable source packages share `.agents/tools`.
+Discovery limits the visible directory to 64 entries and retains the separate
+16-recipe ceiling. A package directory does not consume a recipe slot or
+register a callable tool. Truncated or unsafe directory listings still fail
+closed. The compiler's candidate discovery is not proof of a valid manifest,
+checked source or a runtime grant.
+
+The existing UI and combined research tool registry only consume approved
+`PtcSnapshot` declarative recipe pins. `PtcCompiler::compile` is currently a
+host-side service, not wired to production UI/ACP/CLI load; its dedicated
+`manifest.json` supports both the original compile-only schema 1 and
+schema 2 with a bounded declared public schema and description. Neither
+is a selected tool or a verified compatible dispatcher contract.
+The executable broker's `admission()` is still `Unavailable`. No compile
+success, same-name recipe, or tool schema may stand in for a separately checked
+artifact pin, registered public contract and actual contained worker admission.
+A future Litshop or Dline owner adapter must reject cross-kind name collisions
+at registration, use the same live guarded domain handler for declared child
+calls, and separately approve any executable lease. There must be no implicit
+Node/Python fallback, automatic tool installation or silent prompt refresh.
+The current fixed compiler driver uses an empty host temporary CWD and does
+not execute source. Before wiring a production project compiler entry, review
+its scratch-directory handling against the workspace `tmp/` requirement and
+confirm the installer-owned compiler/interpreter identities; the current
+host API is not proof of OS containment or a production installation.
+
+Invalid public declarations are rejected before a compiler starts with the
+fixed `INVALID_PUBLIC_CONTRACT` diagnostic (structural manifest failures use
+`INVALID_PACKAGE`). Dependencies, unavailable compiler, sanitized TS/Python
+diag codes/positions and `PACKAGE_CHANGED` are separately classified under
+`log/compile.log`. No source snippet, path, schema prose or raw compiler stderr
+is emitted. The exact local workspace stamp is host-only and device-specific;
+it is not a replacement for reviewed current task/generation/transport authority.
+
+## Owner preparation, not compiler execution
+
+`PtcCompilePreparation` accepts the actual already-held reviewed workspace
+lease, a host-selected `StudyProject`, one package ID, the current owner guard
+and the existing `ResultGuard`. It independently compares the physical reviewed
+workspace/library binding even for a matching project UUID, re-observes the
+project generation and exact manifest/source/package identity, and guards raw
+manifest bytes, decoded manifest (including escaped strings and all fields),
+source bytes and the exact owner preview. The displayed decoded authored
+manifest keys and strings must also pass the existing portable-text local
+locator check; recognized POSIX, drive, UNC, file and home locators are refused
+with a fixed error rather than rewritten. Relative paths, normal scientific
+text and public HTTPS references remain unchanged. This is a recognizable
+locator check and not exhaustive path detection; code is not displayed and
+is not subject to the display-only path rule. It never acquires a fresh competing
+workspace lease or grants write rights; review expires within 120 seconds and
+revalidation rejects changed scope/package or a withdrawn owner. The preview
+shows bounded manifest and digests, not source, local absolute paths or credentials.
+
+The application has no accepted managed compiler installation/worker witness or
+production compiler callsite. Therefore `available()` is false and a consumed
+approved `acknowledge_unavailable` returns only `PTC_MANAGED_TOOLCHAIN_UNVERIFIED`
+with `attempted=false` and the exact package digest. It creates **no** log,
+artifact, persistent execution receipt or authority. It cannot be reused as
+permission to compile or execute later. The planned relative log location is
+shown for review, not fabricated as an existing compiler result. Future real
+compile must use a fresh exact owner review including authenticated installed
+runtime/driver/compiler files, bounded safe parser/scratch environment and
+exact diagnostic-write grant/version attribution; no arbitrary interpreter
+paths or automatic native/XML registration. Existing direct compiler fixture
+APIs and declarative recipe behavior are unchanged.
+
+## Dual-root observation and scratch boundary
+
+Intended canonical layout for research extensions:
+
+```text
+<research-id>/
+  .agents/tools/ptc_demo/manifest.json
+  .agents/tools/ptc_demo/index.ts  # or main.py
+  .agents/tools/ptc_demo/log/compile.log  # future exact owner-reviewed diagnostics
+  workspace/tmp/  # only if the execution workspace is the default nested one
+```
+
+An explicitly selected execution workspace retains its own `tmp/` in that
+actual workspace, not in the outer project metadata. The new
+`observe_outer_ptc_package` authenticates the actual host-bound project and
+already-held inner workspace lease, then requires the existing exact
+`temporary_directory_proof` for that workspace. It neither creates `tmp/`
+nor returns a path/launch capability. If missing, an owner may separately use
+the existing reviewed workspace `prepare_temporary_directory`, or observation
+fails; no system temp or sibling fallback. The outer read opens only fixed
+private `.agents/tools/<selected-id>/manifest.json` plus its declared single
+entry through physical Linux handle-relative no-link/no-mount-crossing or
+NTFS pinned read handles. No outer generic WorkspaceLease is created, no
+research-control/scheduler file can be selected, no directory enumeration or
+write authority is returned. It rejects same-name inner recipe/package or
+inconclusive bounded legacy listing rather than shadowing/mixing sources.
+Project root, package identities, generation, complete raw manifest and source
+bytes, canonical contract plus independently reviewed inner workspace/tmp
+stamp are rechecked and bound to inert evidence. Guarded relative names refer
+only to the outer package (planned log included); no raw body, host path,
+artifact, persisted execution receipt or compiler invocation is returned.
+
+This is a read-only foundation, **not a migration or product compile route**.
+The existing legacy direct compiler fixture still resolves its source/log from
+the inner `WorkspaceLease` and currently uses an empty host `tempfile::tempdir`
+CWD. It is not invoked by production and does not meet the new dual-root or
+scratch requirement. Do not wire it unchanged to the outer observation or
+claim that a read-only proof was a compiler working-directory capability.
+The future real compiler/worker launch must hold the independently reviewed
+inner `workspace/tmp` proof, create a unique private reviewed child under
+that exact directory, pin its identity immediately before launch through a
+real OS-specific accepted launcher, and set CWD and all temporary environment
+variables to that child. Deny stale/missing scratch rather than falling back.
+The separately approved outer package/log writer must use fixed permitted
+members and version attribution, never the inner workspace writer or a generic
+outer research-control lease. Existing source files/pins remain untouched;
+explicit owner migration resolves name collisions and archive/sync versions
+before activating a single canonical outer loader. Compilation or an outer
+observation does not make executable PTC callable.
+
+## Explicit legacy package migration preview
+
+`preview_legacy_ptc_migration` accepts a current host-bound project and already
+held inner workspace lease. It inspects the selected legacy executable package
+and hashes the exact manifest and declared entry, without creating/copying a
+file, changing a pin, launching code or granting access. It checks complete raw
+and decoded source metadata/source and the relative display against the
+existing guard, rejects ambiguous same-name legacy declarations, and uses an
+existing private outer `.agents/tools` directory. A bounded handle-relative
+name scan and exact existence checks classify vacant, case/recipe/unsafe
+collision or exact existing package. Safely readable existing manifest/entry
+hashes are included; unsafe/unreadable conflicting files are not inspected via
+fallback. An identical existing destination is **no-op**, never cleanup or
+proof that this application completed a transfer. Additional source entries
+(including tests/logs or skipped protected names) are counted and must be
+preserved/reviewed separately; this two-file preview cannot authorize removing
+the legacy package. Vacancy and byte/identity checks are observations, not
+reservations. Each member read verifies its physical file, but later reread
+compares exact full bytes, so an intervening same-byte replacement need not be
+distinguishable; no continuous OS-proof or immunity to post-check recreation
+is claimed. Re-pin immediately at any actual future admission.
+
+Future migration needs a dedicated fixed outer extension writer (never the
+project control directory as a generic workspace), exact owner consent for
+source/destination identity, explicit conflict resolution, current generation,
+selected member list and copy-only policy. Prepare a durable owner-local intent
+bound to original member hashes and exact target vacancy, stage immutable
+copies using create-new, private handle-relative writes and required file/dir
+flushes; verify all destination bytes, then publish atomically without replace
+and persist a committed receipt with actual source/destination identities and
+hashes. A crash or already-occupied destination is uncertainty/no-op to inspect,
+not permission to retry over existing data. Retain legacy bytes/history and
+pins until a separately reviewed next-format loader/owner migration selection
+proves the new revision usable. Any eventual cleanup requires a new explicit
+source revision/identity review and no running/session/archive pin; extra
+legacy files or logs must never be silently removed. Preserve old declaration
+runtime until explicit migration; never enable a dual-root lookup or same-name
+shadow. These commit/write/cleanup capabilities are not implemented here.
+
+Future portable archive/sync schema must represent outer `.agents` source
+resources separately from independent execution workspace data, retain logical
+relative names and exact byte manifests, detach device-local trust/pins, and
+restore only after conflict validation and a new local owner scope. Old archive
+layout with inner `.agents` is explicitly legacy, not auto-promoted or merged.
+Staging for the migration's future filesystem commit uses its own reviewed
+metadata transaction boundary; temporary execution/compiler files are still
+only in the independently reviewed execution workspace `tmp/`, never the outer
+package or system temp. A read-only migration observation does not use or
+create scratch and cannot supply a runtime grant.

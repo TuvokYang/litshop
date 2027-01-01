@@ -695,6 +695,67 @@ fn ids(dir: &Directory) -> Result<Vec<Identity>> {
         .chain(std::iter::once(Ok(dir.id)))
         .collect()
 }
+pub(super) fn probe_outer_ptc_destination(project_path:&Path,library_path:&Path,tool:&str)->Result<OuterPtcDestinationProbe>{
+    let observe=||->Result<OuterPtcDestinationProbe>{
+        let project=absolute_dir(project_path,false)?;project.check_private()?;
+        let library=absolute_dir(library_path,false)?;
+        ensure!(!ids(&project)?.contains(&library.id)&&!ids(&library)?.contains(&project.id),"Outer PTC root overlaps library");
+        let agents=dir_child(&project,".agents",false,true,false)?;
+        let tools=dir_child(&agents,"tools",false,true,false)?;
+        let visible=names_pinned(&tools,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
+        let presence=ptc_destination_presence(&visible,tool,|name|match entry_at(&tools,name){
+            Ok(_)=>Ok(true),Err(e)if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(_)=>bail!("Outer PTC destination lookup unavailable")
+        })?;
+        let stamp=hash(&serde_json::to_vec(&("litshop-outer-ptc-tools-windows-v1",project_path.as_os_str().as_encoded_bytes(),library_path.as_os_str().as_encoded_bytes(),ids(&tools)?,ids(&library)?))?);
+        Ok(OuterPtcDestinationProbe{stamp,presence})
+    };
+    let first=observe()?;ensure!(observe()?==first,"Outer PTC destination changed during observation");Ok(first)
+}
+pub(super) struct OuterPtcPackageReader {
+    project_path:PathBuf,library_path:PathBuf,tool:String,
+    project:Directory,agents:Directory,tools:Directory,package:Directory,library:Directory,
+}
+impl OuterPtcPackageReader {
+    pub(super) fn open(project_path:&Path,library_path:&Path,tool:&str)->Result<Self>{
+        // Existing-only, read handles. Unlike WorkspaceRootReview, this
+        // deliberately never requests generic write or creates control data.
+        let project=absolute_dir(project_path,false)?;project.check_private()?;
+        let library=absolute_dir(library_path,false)?;
+        ensure!(!ids(&project)?.contains(&library.id)&&!ids(&library)?.contains(&project.id),"Outer PTC root overlaps library");
+        let agents=dir_child(&project,".agents",false,true,false)?;
+        let tools=dir_child(&agents,"tools",false,true,false)?;
+        let package=dir_child(&tools,tool,false,true,false)?;
+        let reader=Self{project_path:project_path.to_owned(),library_path:library_path.to_owned(),tool:tool.to_owned(),project,agents,tools,package,library};
+        reader.verify()?;Ok(reader)
+    }
+    pub(super) fn verify(&self)->Result<()> {
+        let project=absolute_dir(&self.project_path,false)?;project.check_private()?;
+        let library=absolute_dir(&self.library_path,false)?;
+        ensure!(ids(&project)?==ids(&self.project)?&&ids(&library)?==ids(&self.library)?,"Outer PTC root changed");
+        let agents=dir_child(&project,".agents",false,true,false)?;
+        let tools=dir_child(&agents,"tools",false,true,false)?;
+        let package=dir_child(&tools,&self.tool,false,true,false)?;
+        for(current,held) in [(&agents,&self.agents),(&tools,&self.tools),(&package,&self.package)]{
+            held.check_private()?;ensure!(ids(current)?==ids(held)?,"Outer PTC package location changed");
+        }
+        Ok(())
+    }
+    pub(super) fn stamp(&self)->Result<String>{
+        self.verify()?;
+        let stamp=hash(&serde_json::to_vec(&("litshop-outer-ptc-windows-v1",self.project_path.as_os_str().as_encoded_bytes(),
+            self.library_path.as_os_str().as_encoded_bytes(),self.tool.as_str(),ids(&self.package)?,ids(&self.library)?))?);
+        self.verify()?;Ok(stamp)
+    }
+    pub(super) fn read_member(&self,leaf:&str,limit:usize)->Result<Vec<u8>>{
+        self.verify()?;
+        let mut file=open_file(&self.package,leaf,false)?;let before=attrs(&file)?;
+        ensure!(before.1<=limit as u64,"Outer PTC source exceeds budget");
+        let mut bytes=Vec::new();(&mut file).take(limit as u64+1).read_to_end(&mut bytes)?;
+        let named=open_file(&self.package,leaf,false)?;
+        ensure!(bytes.len()<=limit&&bytes.len() as u64==before.1&&attrs(&file)?==before&&attrs(&named)?==before,"Outer PTC source changed");
+        self.verify()?;Ok(bytes)
+    }
+}
 #[derive(Debug)]
 pub(super) struct RootBinding {
     root: Directory,
@@ -1214,6 +1275,22 @@ impl Lease {
             "project root binding changed"
         );
         Ok(())
+    }
+    pub(super) fn verify_ptc_root_review(&self,lease:&WorkspaceLease,review:&WorkspaceRootReview)->Result<()>{
+        let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+        self.verify(lease)?;review.root.verify()?;
+        ensure!(self.binding.path==review.root.path&&self.binding.literature==review.root.literature
+            &&ids(&self.binding.root)?==ids(&review.root.root)?&&ids(&self.binding.library)?==ids(&review.root.library)?,
+            "PTC workspace binding differs");
+        self.verify(lease)
+    }
+    pub(super) fn ptc_workspace_stamp(&self,lease:&WorkspaceLease)->Result<String>{
+        let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+        self.verify(lease)?;
+        let stamp=hash(&serde_json::to_vec(&("litshop-ptc-workspace-windows-v1",lease.project_id,
+            self.binding.path.as_os_str().as_encoded_bytes(),self.binding.literature.as_os_str().as_encoded_bytes(),
+            ids(&self.binding.root)?,ids(&self.binding.library)?,self.control.id))?);
+        self.verify(lease)?;Ok(stamp)
     }
     pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
         use std::os::windows::ffi::OsStrExt;

@@ -7,6 +7,9 @@ use sha2::{Digest,Sha256};
 use uuid::Uuid;
 use zip::{ZipArchive,ZipWriter,write::SimpleFileOptions,CompressionMethod};
 use litshop_core::Library;
+use litshop_plugins::execution_result_guard::ResultGuard;
+use crate::agent_chat_catalog::{ManualArchiveLease,export_manual_history,restore_manual_history,MAX_PORTABLE_MANUAL_BYTES};
+use crate::prompt_framework::{PromptGraphRegistry,MAX_PORTABLE_PROMPT_GRAPH_BYTES};
 use crate::{study_project::{StudyProject,StudySnapshot,LiteratureSnapshot},study_scheduler::StudyStore,study_workspace::{RelativePath,WorkspaceLease,WorkspaceRights,EntryKind,MAX_LIST_ENTRIES}};
 
 const MAX_ENTRIES:usize=50_000;
@@ -15,6 +18,8 @@ const MAX_MANIFEST:u64=32*1024*1024;
 const STATE:&str="study.json";
 const SCHED:&str="schedule/study-scheduler.sqlite3";
 const HISTORY:&str="history.sqlite3";
+const MANUAL_HISTORY:&str="control/manual-history.sqlite3";
+const PROMPT_GRAPHS:&str="control/prompt-graphs.json";
 const HISTORY_PENDING:&str=".history-restore-pending.json";
 const RESTORE_WARNINGS:&str="archive-restore-warnings.json";
 const DEPENDENCY_LINK_REPORT:&str="archive-dependency-links.json";
@@ -73,7 +78,7 @@ fn valid_payload_read(name:&str)->Result<()>{
     valid_payload(name)
 }
 fn valid_payload(name:&str)->Result<()>{
-    if [STATE,SCHED,HISTORY].contains(&name){return Ok(())}
+    if [STATE,SCHED,HISTORY,MANUAL_HISTORY,PROMPT_GRAPHS].contains(&name){return Ok(())}
     if let Some(path)=name.strip_prefix("workspace/"){
         ensure!(allow_workspace(path),"invalid workspace archive path");return Ok(())
     }
@@ -192,7 +197,10 @@ pub fn export_research(library:&Library,project:&StudyProject,destination:&Path,
     export_research_with_progress(library,project,destination,guard,&mut |_|{})
 }
 pub fn export_research_with_progress(library:&Library,project:&StudyProject,destination:&Path,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
-    export_research_inner(library,project,destination,None,guard,progress)
+    export_research_with_result_guard(library,project,destination,&ResultGuard::default(),guard,progress)
+}
+pub fn export_research_with_result_guard(library:&Library,project:&StudyProject,destination:&Path,result_guard:&ResultGuard,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
+    export_research_inner(library,project,destination,None,result_guard,guard,progress)
 }
 /// The host chooses and retains the explicit history root. The default GUI
 /// wrapper continues to resolve its own device configuration locally.
@@ -201,9 +209,9 @@ pub fn export_research_from_device(library:&Library,project:&StudyProject,destin
     crate::study_project::validate_disjoint(&base,library.root())?;
     crate::study_project::validate_disjoint(&base,project.root())?;
     crate::study_project::validate_disjoint(&base,project.workspace())?;
-    export_research_inner(library,project,destination,Some(&base),guard,progress)
+    export_research_inner(library,project,destination,Some(&base),&ResultGuard::default(),guard,progress)
 }
-fn export_research_inner(library:&Library,project:&StudyProject,destination:&Path,history_base:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
+fn export_research_inner(library:&Library,project:&StudyProject,destination:&Path,history_base:Option<&Path>,result_guard:&ResultGuard,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
     ensure!(destination.extension().is_some_and(|e|e=="research"),".research suffix required");
     let parent=plain_dir(destination.parent().context("missing destination")?)?;
     ensure!(![project.root(),project.workspace(),library.root()].iter().any(|p|parent.starts_with(p)),"destination inside source data");
@@ -213,6 +221,7 @@ fn export_research_inner(library:&Library,project:&StudyProject,destination:&Pat
     let snapshot=project.snapshot()?;
     let lease=project.review_workspace()?.approve(true,WorkspaceRights::READ_ONLY)?;
     let scheduler=if project.root().join("schedule").exists(){Some(StudyStore::archive_quiescent(&project.root().join("schedule"))?)}else{None};
+    let manual_lease=ManualArchiveLease::take(project,&snapshot)?;
     project.with_reviewed_snapshot(&snapshot,||{
         current(guard)?;
         let mut b=Builder{zip:ZipWriter::new(File::create_new(&tmp)?),dependency_captures:BTreeMap::new(),bytes:0,guard,progress,
@@ -222,6 +231,17 @@ fn export_research_inner(library:&Library,project:&StudyProject,destination:&Pat
         let history=stage.path().join(HISTORY);
         match history_base{Some(base)=>crate::archive_history::export_history_from_device(project,&history,base,guard)?,None=>crate::archive_history::export_history(project,&history,guard)?}
         b.add(HISTORY,&mut File::open(&history)?,MAX_TOTAL)?;
+        let manual=stage.path().join("manual-history.sqlite3");
+        if export_manual_history(project,&snapshot,&manual,&history,&manual_lease,result_guard,guard)?{
+            b.add(MANUAL_HISTORY,&mut File::open(&manual)?,MAX_PORTABLE_MANUAL_BYTES)?;
+            b.manifest.version=2;
+            b.manifest.limitations.push("手工历史保持原会话及任务来源；本机执行权限和凭据不迁移。".into());
+        }
+        if let Some(graphs)=PromptGraphRegistry::export_portable(project,&snapshot,result_guard,guard)?{
+            b.add(PROMPT_GRAPHS,&mut graphs.as_slice(),MAX_PORTABLE_PROMPT_GRAPH_BYTES as u64)?;
+            b.manifest.version=2;
+            b.manifest.limitations.push("拓扑提示词历史保留；恢复后需要重新绑定本机角色才能运行。".into());
+        }
         b.walk(&lease,None,true)?;
         let mut ids=referenced_ids(&snapshot);
         // Results are separately sealed literature units, not files in the
@@ -303,7 +323,9 @@ fn inspect(source:&Path,stage:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut 
         ensure!(bytes.len() as u64<=MAX_MANIFEST,"archive metadata oversized");serde_json::from_slice(&bytes)?
     };
     uuid(&m.project_id)?;
-    ensure!(m.version==1&&m.generation>0&&m.name.len()<=4096&&m.items.len()+m.directories.len()+m.dependency_links.len()<=MAX_ENTRIES,"unsupported research archive");
+    let has_control=m.items.contains_key(MANUAL_HISTORY)||m.items.contains_key(PROMPT_GRAPHS);
+    ensure!(((m.version==1&&!has_control)||(m.version==2&&has_control))&&m.generation>0&&m.name.len()<=4096&&m.items.len()+m.directories.len()+m.dependency_links.len()<=MAX_ENTRIES,"unsupported research archive");
+    ensure!(m.items.get(MANUAL_HISTORY).is_none_or(|x|x.bytes<=MAX_PORTABLE_MANUAL_BYTES) && m.items.get(PROMPT_GRAPHS).is_none_or(|x|x.bytes<=MAX_PORTABLE_PROMPT_GRAPH_BYTES as u64),"Control history exceeds portable bounds");
     let (dirs,files)=portable_inventory(&m);
     litshop_sync::workspace_webdav::validate_dependency_links(&m.dependency_links,&dirs,&files)?;
     ensure!(m.results.len()+m.result_references.len()<=crate::study_project::MAX_REFERENCE_VERSIONS,"result inventory too large");
@@ -351,15 +373,18 @@ pub fn restore_research(library:&mut Library,source:&Path,studies_base:&Path,exp
     restore_research_with_progress(library,source,studies_base,expected_sha256,guard,&mut |_|{})
 }
 pub fn restore_research_with_progress(library:&mut Library,source:&Path,studies_base:&Path,expected_sha256:&str,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<StudyProject>{
-    restore_research_inner(library,source,studies_base,expected_sha256,None,guard,progress)
+    restore_research_with_result_guard(library,source,studies_base,expected_sha256,&ResultGuard::default(),guard,progress)
+}
+pub fn restore_research_with_result_guard(library:&mut Library,source:&Path,studies_base:&Path,expected_sha256:&str,result_guard:&ResultGuard,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<StudyProject>{
+    restore_research_inner(library,source,studies_base,expected_sha256,None,result_guard,guard,progress)
 }
 pub fn restore_research_into_device(library:&mut Library,source:&Path,studies_base:&Path,expected_sha256:&str,history_base:&Path,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<StudyProject>{
     let base=plain_dir(history_base)?;
     crate::study_project::validate_disjoint(&base,library.root())?;
     crate::study_project::validate_disjoint(studies_base,&base)?;
-    restore_research_inner(library,source,studies_base,expected_sha256,Some(&base),guard,progress)
+    restore_research_inner(library,source,studies_base,expected_sha256,Some(&base),&ResultGuard::default(),guard,progress)
 }
-fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,expected_sha256:&str,history_base:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<StudyProject>{
+fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,expected_sha256:&str,history_base:Option<&Path>,result_guard:&ResultGuard,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<StudyProject>{
     let base=crate::study_project::archive_create_base(studies_base,library.root())?;
     let stage=tempfile::tempdir_in(&base)?;
     let extracted=stage.path().join("extracted");private_dir(&extracted)?;
@@ -404,6 +429,16 @@ fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,e
     let history=extracted.join(HISTORY);
     crate::archive_history::validate_history(&s.id,&history)?;
     match history_base{Some(base)=>crate::archive_history::preflight_history_from_device(&s.id,&target,s.generation,&history,base,guard)?,None=>crate::archive_history::preflight_history(&s.id,&target,s.generation,&history,guard)?}
+    // Import private control histories only inside the uncommitted project.
+    // No library mutation or target publication on invalid control data.
+    if m.items.contains_key(MANUAL_HISTORY){
+        restore_manual_history(&project,&s,&target,&extracted.join(MANUAL_HISTORY),&history,result_guard,guard)?;
+    }
+    if m.items.contains_key(PROMPT_GRAPHS){
+        let graphs=fs::read(extracted.join(PROMPT_GRAPHS))?;
+        let validated=PromptGraphRegistry::validate_portable(&graphs,&s.id,s.generation,result_guard,guard)?;
+        PromptGraphRegistry::import_portable(&project,&s,&validated,true,result_guard,guard)?;
+    }
     let collection_plan=crate::archive_collections::prepare(library,&m.collections)?;
     let mut warnings=collection_plan.warnings().to_vec();
     if !unresolved_links.is_empty(){warnings.push(format!("{} 个依赖链接未恢复；详见研究的依赖链接恢复记录。",unresolved_links.len()));}
@@ -537,6 +572,20 @@ fn rename_new(_: &Path,_:&Path)->Result<()>{bail!("atomic no-replace research pu
 mod tests{
     use super::*;
     #[test]
+    fn refuse_incomplete_archive_before_touching_manual_or_graph_history()->Result<()>{
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let library_root=temp.path().join("library");let library=Library::open(&library_root)?;
+        let project=StudyProject::create(&temp.path().join("studies"),&library_root,"Archive", "Evidence")?;
+        let target=temp.path().join("incomplete.research");
+        for name in ["task-manual-chats.sqlite3","prompt-graphs.sqlite3"]{
+            let file=project.root().join(name);fs::write(&file,b"retained history witness")?;
+            assert!(export_research(&library,&project,&target,&||true).is_err());
+            assert!(!target.exists());assert_eq!(fs::read(&file)?,b"retained history witness");
+            fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+    #[test]
     fn old_research_archive_tmp_is_verified_then_discarded()->Result<()>{
         let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
         let source=temp.path().join("old.research");
@@ -598,7 +647,7 @@ mod tests{
         let p=project.link(project.snapshot()?.generation,LiteratureSnapshot::from_manifest(&lib.load(&id)?)?)?;
         private_dir(&project.root().join("schedule"))?;
         let mut store=StudyStore::create(&project.root().join("schedule"),"Test archive","Stable metadata")?;
-        let task=store.add_task(crate::study_scheduler::TaskSpec{title:"Read paper".into(),prompt:"Study source".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(crate::study_scheduler::TaskSpec{prompt_config:None, title:"Read paper".into(),prompt:"Study source".into(),dependencies:vec![],parent_id:None})?;
         let schedule=store.snapshot()?;
         drop(store);
         let target=temp.path().join("export.research");

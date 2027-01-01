@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::{Path,PathBuf}, time::Duration};
 use uuid::Uuid;
+use litshop_plugins::execution_result_guard::{ResultGuard,Withheld};
+use zeroize::Zeroizing;
 
 pub const MAX_FILE_BYTES:u64 = 16 * 1024 * 1024;
 pub const MAX_TEXT_BYTES:u64 = 2 * 1024 * 1024;
@@ -191,6 +193,12 @@ fn read_selected(path:&Path)->Result<Vec<u8>>{
     Ok(bytes)
 }
 
+fn check_attachment_locator(path:&Path,guard:&ResultGuard)->Result<()>{
+    let path=path.to_str().ok_or(Withheld)?;
+    litshop_plugins::sensitive_locator::reject_sensitive_locator(path).map_err(|_|Withheld)?;
+    guard.check_bytes(path.as_bytes())
+}
+
 #[derive(Clone,Debug)]
 pub struct AttachmentStore { root:PathBuf }
 impl AttachmentStore {
@@ -235,16 +243,31 @@ impl AttachmentStore {
         }
         tx.commit()?;Ok(db)
     }
-    pub fn import_file(&self,conversation_id:&str,selected:&Path)->Result<DraftAttachment>{
+    /// The host supplies its live disclosure guard. A sensitive selection is
+    /// not a prompt attachment or implicit credential registration. Check the
+    /// selected and resolved locators (including credential directories) before
+    /// reading; then persist only the exact admitted buffer, never reopen it.
+    pub fn import_file(&self,conversation_id:&str,selected:&Path,guard:&ResultGuard)->Result<DraftAttachment>{
         id(conversation_id)?;
+        check_attachment_locator(selected,guard)?;
         let name=selected.file_name().and_then(|s|s.to_str()).context("Attachment must have UTF-8 file name")?;
         name_validate(name)?;
-        let bytes=read_selected(selected)?;
-        self.import_bytes(conversation_id,name,&bytes)
+        regular(selected,true)?;
+        let resolved=fs::canonicalize(selected)?;
+        check_attachment_locator(&resolved,guard)?;
+        let bytes=Zeroizing::new(read_selected(&resolved)?);
+        ensure!(fs::canonicalize(selected)?==resolved,"Selected attachment changed during read");
+        regular(selected,true)?;
+        self.import_bytes(conversation_id,name,&bytes,guard)
     }
-    pub fn import_bytes(&self,conversation_id:&str,display_name:&str,bytes:&[u8])->Result<DraftAttachment>{
+    /// Every composer ingress (file, long paste, voice) must use the caller's
+    /// guard before any SQLite row or payload is created. A refusal never
+    /// rewrites, truncates or removes original selected content.
+    pub fn import_bytes(&self,conversation_id:&str,display_name:&str,bytes:&[u8],guard:&ResultGuard)->Result<DraftAttachment>{
         id(conversation_id)?;
         let (kind,media)=identify(display_name,bytes)?;
+        check_attachment_locator(Path::new(display_name),guard)?;
+        guard.check_bytes(bytes)?;
         let meta=DraftAttachment{id:Uuid::new_v4().to_string(),conversation_id:conversation_id.into(),kind,display_name:display_name.into(),media_type:media.into(),size:bytes.len() as u64,sha256:digest(bytes)};
         let mut db=self.connect(conversation_id)?;
         let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -252,6 +275,10 @@ impl AttachmentStore {
             "SELECT count(*),coalesce(sum(CASE WHEN state=0 THEN length(payload) ELSE 0 END),0),coalesce(sum(length(payload)),0),coalesce(sum(CASE WHEN state=0 THEN 1 ELSE 0 END),0) FROM attachment",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         ensure!(count<MAX_RECORDS as u64 && draft<MAX_DRAFT_ITEMS as u64 && active.saturating_add(meta.size)<=MAX_DRAFT_BYTES
             && stored.saturating_add(meta.size)<=MAX_CONVERSATION_BYTES,"Attachment storage limit reached");
+        // Recheck after storage setup against the same live guard; never
+        // validate a separate copy of a mutable file or just its hash.
+        guard.check_bytes(display_name.as_bytes())?;
+        guard.check_bytes(bytes)?;
         tx.execute("INSERT INTO attachment(id,metadata,payload,state) VALUES(?1,?2,?3,0)",params![meta.id,serde_json::to_vec(&meta)?,bytes])?;
         tx.commit()?;Ok(meta)
     }
@@ -447,11 +474,55 @@ mod tests {
         Ok((parent,s,Uuid::new_v4().to_string()))
     }
     #[test]
+    fn credential_ingress_never_creates_a_payload_or_mutates_selected_source()->Result<()>{
+        let (tmp,s,c)=fixture()?;
+        let db_path=s.root.join(format!("{c}.sqlite3"));
+        let token="sk-test0123456789abcdefghijklmnopqrstuvwxyz";
+        let long=format!("{}\n{token}\n","科研原文 ".repeat(4096));
+        let baseline=ResultGuard::default();
+        // The large paste uses precisely this import entry before any send.
+        assert!(long.len()>16*1024);
+        assert!(s.import_bytes(&c,"pasted.txt",long.as_bytes(),&baseline).is_err());
+        assert!(!db_path.exists());
+        let source=tmp.path().join("selected.txt");
+        fs::write(&source,token)?;
+        assert!(s.import_file(&c,&source,&baseline).is_err());
+        assert_eq!(fs::read_to_string(&source)?,token);
+        assert!(!db_path.exists());
+        let sensitive=tmp.path().join(".ssh");
+        fs::create_dir(&sensitive)?;
+        let stored=sensitive.join("notes.txt");
+        fs::write(&stored,b"ordinary-looking bytes")?;
+        assert!(s.import_file(&c,&stored,&baseline).is_err());
+        assert!(s.import_bytes(&c,"credentials.txt",b"opaque",&baseline).is_err());
+        #[cfg(unix)] {
+            let alias=tmp.path().join("public-alias");
+            std::os::unix::fs::symlink(&sensitive,&alias)?;
+            assert!(s.import_file(&c,&alias.join("notes.txt"),&baseline).is_err());
+        }
+        assert!(!db_path.exists());
+        let guard=ResultGuard::default();
+        let known=b"private-fixture-value";
+        guard.replace_matcher(std::sync::Arc::new(move|bytes|bytes.windows(known.len()).any(|w|w==known)));
+        let mut binary=b"%PDF-1.7\n\xff".to_vec();binary.extend_from_slice(known);
+        assert!(s.import_bytes(&c,"normal.pdf",&binary,&guard).is_err());
+        assert!(!db_path.exists());
+        let clean="研究正文\n 末尾换行\n".as_bytes();
+        let permitted=s.import_bytes(&c,"safe.txt",clean,&guard)?;
+        assert_eq!(permitted.sha256,digest(clean));
+        assert_eq!(s.read_verified(&c,&permitted.id)?.bytes,clean);
+        assert_eq!(s.list_draft(&c)?,vec![permitted]);
+        guard.block();
+        assert!(s.import_bytes(&c,"blocked.txt",b"plain text",&guard).is_err());
+        assert_eq!(s.list_draft(&c)?.len(),1);
+        Ok(())
+    }
+    #[test]
     fn exact_copied_bytes_survive_source_changes_and_reopen()->Result<()>{
         let (tmp,s,c)=fixture()?;
         let source=tmp.path().join("long text.txt");
         fs::write(&source,"Unicode 原始正文")?;
-        let d=s.import_file(&c,&source)?;
+        let d=s.import_file(&c,&source, &ResultGuard::default())?;
         fs::write(&source,"changed")?;
         let reopen=AttachmentStore::open(&s.root)?;
         assert_eq!(reopen.list_draft(&c)?,vec![d.clone()]);
@@ -465,8 +536,8 @@ mod tests {
     #[test]
     fn stale_snapshot_remove_and_retained_history_are_distinct()->Result<()>{
         let (_tmp,s,c)=fixture()?;
-        let first=s.import_bytes(&c,"request.txt",b"evidence")?;
-        let second=s.import_bytes(&c,"data.txt",b"another")?;
+        let first=s.import_bytes(&c,"request.txt",b"evidence", &ResultGuard::default())?;
+        let second=s.import_bytes(&c,"data.txt",b"another", &ResultGuard::default())?;
         let attempt=Uuid::new_v4().to_string();
         assert!(s.mark_sent(&c,&[first.clone()],&attempt).is_err());
         s.remove_draft(&c,&second.id)?;
@@ -483,7 +554,7 @@ mod tests {
         let reopen=AttachmentStore::open(&s.root)?;
         assert_eq!(reopen.list_turn(&c,&attempt)?[0].message_index,Some(3));
         assert_eq!(reopen.list_history(&c)?.len(),1);
-        let other=s.import_bytes(&c,"more.txt",b"other")?;
+        let other=s.import_bytes(&c,"more.txt",b"other", &ResultGuard::default())?;
         let other_id=Uuid::new_v4().to_string();
         s.mark_sent(&c,&[other],&other_id)?;
         assert!(s.bind_attempt_message(&c,&other_id,3).is_err());
@@ -492,8 +563,8 @@ mod tests {
     #[test]
     fn fail_closed_on_forged_metadata_corruption_or_media()->Result<()>{
         let (_tmp,s,c)=fixture()?;
-        for (n,b) in [("../bad.txt",b"secret".as_slice()),("not.pdf",b"random".as_slice()),("code.svg",b"<svg>".as_slice()),("bad.txt",b"\0binary".as_slice()),("bad.txt",&[0xff])]{assert!(s.import_bytes(&c,n,b).is_err());}
-        let d=s.import_bytes(&c,"valid.pdf",b"%PDF-1.7\nfixture")?;
+        for (n,b) in [("../bad.txt",b"secret".as_slice()),("not.pdf",b"random".as_slice()),("code.svg",b"<svg>".as_slice()),("bad.txt",b"\0binary".as_slice()),("bad.txt",&[0xff])]{assert!(s.import_bytes(&c,n,b, &ResultGuard::default()).is_err());}
+        let d=s.import_bytes(&c,"valid.pdf",b"%PDF-1.7\nfixture", &ResultGuard::default())?;
         let mut forged=d.clone();forged.sha256="0".repeat(64);
         assert!(s.mark_sent(&c,&[forged],&Uuid::new_v4().to_string()).is_err());
         let db=s.connect(&c)?;db.execute("UPDATE attachment SET payload=?1 WHERE id=?2",params![b"%PDF-1.7\nchanged".as_slice(),d.id])?;
@@ -504,21 +575,21 @@ mod tests {
     #[test]
     fn draft_limit_and_concurrent_attempt_are_fenced()->Result<()>{
         let (_tmp,s,c)=fixture()?;
-        for i in 0..MAX_DRAFT_ITEMS {s.import_bytes(&c,&format!("p{i}.txt"),b"text")?;}
-        assert!(s.import_bytes(&c,"one-more.txt",b"text").is_err());
+        for i in 0..MAX_DRAFT_ITEMS {s.import_bytes(&c,&format!("p{i}.txt"),b"text", &ResultGuard::default())?;}
+        assert!(s.import_bytes(&c,"one-more.txt",b"text", &ResultGuard::default()).is_err());
         let draft=s.list_draft(&c)?;
         let s2=s.clone();let c2=c.clone();let d2=draft.clone();
         let join=std::thread::spawn(move||s2.mark_sent(&c2,&d2,&Uuid::new_v4().to_string()).is_ok());
         let winner=s.mark_sent(&c,&draft,&Uuid::new_v4().to_string()).is_ok();
         assert_ne!(winner,join.join().unwrap());
         assert_eq!(s.list_history(&c)?.len(),MAX_DRAFT_ITEMS);
-        assert!(s.import_bytes(&c,"huge.txt",&vec![b'x';MAX_TEXT_BYTES as usize+1]).is_err());
+        assert!(s.import_bytes(&c,"huge.txt",&vec![b'x';MAX_TEXT_BYTES as usize+1], &ResultGuard::default()).is_err());
         Ok(())
     }
     #[test]
     fn queue_binding_retains_pending_and_links_exact_dispatched_message()->Result<()>{
         let (_tmp,s,c)=fixture()?;
-        let a=s.import_bytes(&c,"queue.txt",b"retained pending queue")?;
+        let a=s.import_bytes(&c,"queue.txt",b"retained pending queue", &ResultGuard::default())?;
         let attempt=Uuid::new_v4().to_string();let queue=Uuid::new_v4().to_string();
         s.mark_sent(&c,&[a],&attempt)?;
         s.bind_attempt_queue(&c,&attempt,&queue)?;
@@ -547,7 +618,7 @@ mod tests {
         let info=inspect_pcm_audio(&bytes)?;
         assert_eq!((info.channels,info.sample_rate,info.frame_count,info.duration_ms),(2,16_000,16_000,1000));
         assert_eq!(&info.peaks[..16],&[0;16]);assert_eq!(&info.peaks[16..],&[32768;16]);
-        let a=s.import_bytes(&c,"voice.wav",&bytes)?;
+        let a=s.import_bytes(&c,"voice.wav",&bytes, &ResultGuard::default())?;
         assert_eq!((a.kind,a.media_type.as_str()),(AttachmentKind::Audio,"audio/wav"));
         assert_eq!(s.read_verified(&c,&a.id)?.bytes,bytes);
         let turn=Uuid::new_v4().to_string();
@@ -563,11 +634,11 @@ mod tests {
     fn malformed_or_misnamed_audio_is_never_imported()->Result<()>{
         let (_tmp,s,c)=fixture()?;
         let data=pcm_fixture(1,16_000,2000);
-        for bad_name in ["voice.mp3","voice.pdf","voice.txt","voice.png"]{assert!(s.import_bytes(&c,bad_name,&data).is_err());}
-        let mut bad=data.clone();bad[20]=3;assert!(s.import_bytes(&c,"voice.wav",&bad).is_err());
-        let mut trailing=data.clone();trailing.push(0);assert!(s.import_bytes(&c,"voice.wav",&trailing).is_err());
-        let mut truncated=data.clone();truncated.pop();assert!(s.import_bytes(&c,"voice.wav",&truncated).is_err());
-        assert!(s.import_bytes(&c,"huge.wav",&vec![0;litshop_plugins::prompt_content::MAX_ATTACHMENT_BYTES+1]).is_err());
+        for bad_name in ["voice.mp3","voice.pdf","voice.txt","voice.png"]{assert!(s.import_bytes(&c,bad_name,&data, &ResultGuard::default()).is_err());}
+        let mut bad=data.clone();bad[20]=3;assert!(s.import_bytes(&c,"voice.wav",&bad, &ResultGuard::default()).is_err());
+        let mut trailing=data.clone();trailing.push(0);assert!(s.import_bytes(&c,"voice.wav",&trailing, &ResultGuard::default()).is_err());
+        let mut truncated=data.clone();truncated.pop();assert!(s.import_bytes(&c,"voice.wav",&truncated, &ResultGuard::default()).is_err());
+        assert!(s.import_bytes(&c,"huge.wav",&vec![0;litshop_plugins::prompt_content::MAX_ATTACHMENT_BYTES+1], &ResultGuard::default()).is_err());
         assert!(s.list_draft(&c)?.is_empty());
         Ok(())
     }
@@ -578,7 +649,7 @@ mod tests {
         let path=tmp.path().join("link.txt");let data=tmp.path().join("data.txt");
         fs::write(&data,b"secret")?;
         std::os::unix::fs::symlink(&data,&path)?;
-        assert!(s.import_file(&c,&path).is_err());
+        assert!(s.import_file(&c,&path, &ResultGuard::default()).is_err());
         let alias=tmp.path().join("other-store");
         std::os::unix::fs::symlink(&s.root,&alias)?;
         assert!(AttachmentStore::open(&alias).is_err());

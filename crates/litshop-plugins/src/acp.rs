@@ -60,7 +60,7 @@ pub const RESEARCH_CALL: &str = "_litshop/research/call";
 fn valid_tool_name(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
-fn research_capability(caps: &Value) -> bool {
+pub(crate) fn research_capability(caps: &Value) -> bool {
     caps.get("_meta").and_then(|m|m.get(RESEARCH_EXTENSION)) == Some(&json!({"version":1}))
 }
 // The guard is borrowed only for this synchronous call. It is not a token,
@@ -90,20 +90,49 @@ type NativeDispatch = dyn Fn(&str, &Value, OwnedTurnGuard, Option<NativeInvocati
 pub trait LazyNativeView: Send + Sync {
     fn visible_definitions(&self) -> Result<Vec<Value>>;
     fn is_active(&self,name:&str)->bool;
+    /// Some gateway tools carry a selected capability identity in args.
+    /// Activation of one target must not activate a sibling target.
+    fn args_active(&self,name:&str,_args:&Value)->bool{self.is_active(name)}
     fn load(&self,args:&Value)->Result<Value>;
     fn record_return(&self,name:&str,value:&Value);
     fn make_preload(&self)->Result<Box<dyn std::any::Any+Send+Sync>>;
     fn restore_preload(&self,receipt:Box<dyn std::any::Any+Send+Sync>)->Result<Vec<String>>;
+    /// Loaded aliases may map to a common wire function. Each adapter
+    /// projects only the exactly restored selections into the preview.
+    fn preloaded_definitions(&self,names:&[String])->Result<Vec<Value>>{
+        Ok(self.visible_definitions()?.into_iter().filter(|d|d["name"].as_str().is_some_and(|n|names.iter().any(|s|s==n))).collect())
+    }
 
 }
 /// Local callback, never serialized into ACP history or delivered to the agent.
+struct NativeReadReleaseGuard{
+    names:std::collections::BTreeSet<String>,
+    current:Arc<dyn Fn(&str)->bool+Send+Sync>,
+}
 pub struct AcpNativeTools {
     definitions: Vec<Value>,
     names: HashSet<String>,
     dispatch: Arc<NativeDispatch>,
     lazy: Option<Arc<dyn LazyNativeView>>,
+    read_release:Option<NativeReadReleaseGuard>,
 }
 impl AcpNativeTools {
+    /// Owner-only release predicate for an exact subset of already
+    /// registered read tools. It cannot grant or register anything, and
+    /// cannot participate in a write/terminal receipt classification.
+    pub fn with_scoped_read_result_guard(mut self,names:std::collections::BTreeSet<String>,
+        current:impl Fn(&str)->bool+Send+Sync+'static)->Result<Self>{
+        ensure!(self.read_release.is_none()&&!names.is_empty()&&names.iter().all(|n|
+            self.names.contains(n)&&crate::agent_profiles::permission_class(n)==Some(crate::agent_profiles::PermissionClass::ScopedRead)),
+            "Invalid native scoped read result guard");
+        self.read_release=Some(NativeReadReleaseGuard{names,current:Arc::new(current)});Ok(self)
+    }
+    fn has_scoped_read_result_guard(&self,name:&str)->bool{
+        self.read_release.as_ref().is_some_and(|g|g.names.contains(name))
+    }
+    fn read_result_current(&self,name:&str)->bool{
+        self.read_release.as_ref().is_none_or(|g|!g.names.contains(name)||(g.current)(name))
+    }
     pub fn with_lazy_view(mut self,view:Arc<dyn LazyNativeView>)->Result<Self>{
         ensure!(!self.names.contains("load") && !self.names.contains("call_loaded") && self.names.len()<=64,"invalid dynamic catalog");
         self.names.insert("load".to_owned());
@@ -120,7 +149,7 @@ impl AcpNativeTools {
             ensure!(!matches!(name,"load"|"call_loaded"),"invalid dynamic target");
             (name,&args["arguments"])
         }else{(wire,args)};
-        if !self.names.contains(name)||self.lazy.as_ref().is_some_and(|v|!v.is_active(name)){return Err(native_research_denied())}
+        if !self.names.contains(name)||self.lazy.as_ref().is_some_and(|v|!v.args_active(name,args)){return Err(native_research_denied())}
         Ok((name,args))
     }
     pub fn new(
@@ -130,7 +159,7 @@ impl AcpNativeTools {
         // Old literature-only callers retain their exact behavior. Workspace
         // calls must explicitly pass the current turn guard into the typed
         // dispatcher (in particular after a blocking owner approval).
-        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::acquisition_wire::is_tool(n)||n==crate::execution_secret_wire::TOOL||crate::lifecycle_wire::is_tool(n)||n=="run_subagent")),
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::agent_profiles::RESULT_PROPOSAL_TOOLS.contains(&n)||crate::acquisition_wire::is_tool(n)||n==crate::execution_secret_wire::TOOL||crate::lifecycle_wire::is_tool(n)||n=="run_subagent"||n==crate::signal_wire::TOOL)),
             "Workspace, external and TODO tools require the guarded native dispatcher");
         Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
     }
@@ -149,6 +178,9 @@ impl AcpNativeTools {
         definitions: Vec<Value>,
         dispatch: impl Fn(&str, &Value, OwnedTurnGuard) -> Result<Value> + Send + Sync + 'static,
     ) -> Result<Self> {
+        ensure!(!definitions.iter().any(|d|d["name"]==crate::signal_wire::TOOL),"Signal tools require actual invocation receipts");
+        ensure!(!definitions.iter().any(|d|matches!(d["name"].as_str(),Some("list_task_reclaims"|"decide_task_reclaim"|"inspect_prompt_graph"|"propose_prompt_graph"))),
+            "Main Coordinator graph/reclaim controls require exact native invocation");
         Self::build(definitions,move|name,args,guard,_|dispatch(name,args,guard))
     }
     /// Requires the SessionManager-owned claimed logical permit; a direct
@@ -175,6 +207,7 @@ impl AcpNativeTools {
             definitions,
             names,
             lazy: None,
+            read_release:None,
             dispatch: Arc::new(dispatch),
         })
     }
@@ -198,10 +231,14 @@ pub struct AcpSessionSetup {
     pub(crate) task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,
     pub(crate) project_launch:Option<crate::turn_transcript::TranscriptScope>,
     pub(crate) independent_workspace_id:Option<String>,
+    pub(crate) reader_history_actor:Option<String>,
     pub(crate) security_alerts:Option<crate::execution_security_signal::SecurityAlertChannel>,
     pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
     pub(crate) xml_lazy:Option<Arc<dyn LazyNativeView>>,
     pub(crate) xml_catalog:Option<(std::collections::BTreeSet<String>,bool)>,
+    xml_main_coordinator_id:Option<String>,
+    expected_tool_transport:Option<crate::transport_probe::ObservedToolCapabilities>,
+    reviewed_compaction_digest:Option<String>,
 }
 impl AcpSessionSetup {
     pub fn new(
@@ -215,9 +252,17 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,native_loop:None,project_launch:None,independent_workspace_id:None,task_attempt:None,security_alerts:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,xml_main_coordinator_id:None,expected_tool_transport:None,reviewed_compaction_digest:None,native_loop:None,project_launch:None,independent_workspace_id:None,reader_history_actor:None,task_attempt:None,security_alerts:None })
     }
 
+    /// Only a new, tool-free reading assistant may accept a separately
+    /// reviewed saved-history first turn. This is an identity label, never
+    /// a workspace, research task, MCP or native tool grant.
+    pub fn for_reviewed_reader_history(mut self,local:&str)->Result<Self>{
+        let id=uuid::Uuid::parse_str(local)?;
+        ensure!(!id.is_nil()&&id.get_version_num()==4&&id.to_string()==local&&self.reader_history_actor.is_none(),"Invalid reviewed reader actor");
+        self.reader_history_actor=Some(local.to_owned());self.validate_workload_catalog()?;Ok(self)
+    }
     /// Bind an app-launched research conversation before any process spawn.
     /// This labels ownership; it grants no library or workspace access.
     pub fn for_project(mut self,project_id:&str,project_revision:u64)->Result<Self>{
@@ -267,6 +312,17 @@ impl AcpSessionSetup {
         ensure!(self.native.is_none()&&!catalog.is_empty()&&catalog.len()<=64+usize::from(catalog.contains("load"))&&(!requires_complete||catalog.contains("complete")),"Invalid reviewed XML loop setup");
         self.xml_catalog=Some((catalog,requires_complete));Ok(self)
     }
+    /// Host labels the explicitly reviewed XML main Coordinator's local
+    /// conversation before launch. A generic project/child XML catalogue
+    /// cannot activate main workflow by merely listing tool names.
+    pub fn with_xml_main_coordinator(mut self,conversation_id:&str)->Result<Self>{
+        let id=uuid::Uuid::parse_str(conversation_id)?;
+        ensure!(id.get_version_num()==4&&id.to_string()==conversation_id&&self.xml_catalog.is_some()&&self.native.is_none()
+            &&self.project_launch.as_ref().is_some_and(|scope|scope.project_id.is_some()&&scope.task_id.is_none()&&scope.task_attempt_id.is_none())
+            &&self.task_attempt.is_none()&&self.independent_workspace_id.is_none()
+            &&self.xml_main_coordinator_id.as_deref().is_none_or(|old|old==conversation_id),"Invalid XML main Coordinator launch binding");
+        self.xml_main_coordinator_id=Some(conversation_id.into());Ok(self)
+    }
     pub fn with_xml_lazy(mut self,view:Arc<dyn LazyNativeView>)->Result<Self>{
         ensure!(self.xml_catalog.is_some()&&self.native.is_none(),"not XML");self.xml_lazy=Some(view);Ok(self)
     }
@@ -278,22 +334,81 @@ impl AcpSessionSetup {
         let view=self.lazy_view().context("fresh catalog unavailable")?;
         let names=view.restore_preload(receipt)?;
         if !names.is_empty(){
-            let definitions=view.visible_definitions()?.into_iter().filter(|d|d["name"].as_str().is_some_and(|n|names.iter().any(|s|s==n))).collect::<Vec<_>>();
+            let definitions=view.preloaded_definitions(&names)?;
             let prompt=self.system_prompt.get_or_insert_with(String::new);
             prompt.push_str("\nAlready loaded in this context: ");prompt.push_str(&serde_json::to_string(&definitions)?);
             ensure!(prompt.len()<=32*1024,"restored prompt exceeds budget");
         }
         Ok(())
     }
+    pub(crate) fn compaction_prompt(&self)->Option<&str>{self.system_prompt.as_deref()}
+    fn compaction_visible(&self)->Result<Vec<Value>>{
+        if let Some(view)=self.lazy_view(){view.visible_definitions()}
+        else if let Some(native)=&self.native{native.visible()}else{Ok(vec![])}
+    }
+    fn compaction_digest_for(&self,visible:&[Value])->Result<String>{
+        Ok(crate::agent_loop::payload_sha256(&serde_json::to_vec(&(
+            "litshop.reviewed-compaction-setup.v1",&self.system_prompt,&self.project_launch,
+            &self.xml_catalog,visible,self.native.is_some(),&self.expected_tool_transport
+        ))?))
+    }
+    /// Seal the exact model-facing prompt and visible schemas before the
+    /// owner's continuation review. No prompt or tool call is sent here.
+    pub(crate) fn freeze_compaction_review(&mut self,guard:&crate::execution_result_guard::ResultGuard)->Result<String>{
+        ensure!(self.reviewed_compaction_digest.is_none()&&self.session_authorized(),"Continuation setup changed");
+        if let Some(prompt)=self.system_prompt.take(){
+            let project=self.project_launch.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
+            let projected=guard.project_prompt_for_scope(&prompt,project)?;
+            // A private credential projection must not silently erase or
+            // rewrite the restored capability description in this preview.
+            ensure!(projected==prompt&&projected.len()<=32*1024,"Continuation prompt requires safe profile text before review");
+            self.system_prompt=Some(projected);
+        }
+        let visible=self.compaction_visible()?;
+        guard.check_json(&json!(visible))?;
+        let digest=self.compaction_digest_for(&visible)?;self.reviewed_compaction_digest=Some(digest.clone());Ok(digest)
+    }
+    fn check_compaction_review_with(&self,expected:&str,visible:&[Value])->Result<()>{
+        ensure!(self.reviewed_compaction_digest.as_deref()==Some(expected)&&self.compaction_digest_for(visible)?==expected&&self.session_authorized(),"Reviewed continuation prompt or schemas changed");Ok(())
+    }
+    pub(crate) fn check_compaction_review(&self,expected:&str)->Result<()>{
+        self.check_compaction_review_with(expected,&self.compaction_visible()?)
+    }
     /// Research-only control never belongs to a stand-alone conversation.
     /// Use the host-owned launch scope, NOT the user/model's prompt or a
     /// profile capability flag. Both raw and lazy native names are checked
     /// against the full immutable ceiling; XML checks its full reviewed list.
     pub(crate) fn validate_workload_catalog(&self)->Result<()> {
+        if self.reader_history_actor.is_some(){
+            ensure!(self.native.is_none()&&self.system_prompt.is_none()&&self.project_launch.is_none()&&self.task_attempt.is_none()
+                &&self.independent_workspace_id.is_none()&&self.security_alerts.is_none()&&self.native_loop.is_none()&&self.xml_lazy.is_none()
+                &&self.xml_catalog.is_none()&&self.lifecycle_renewal.is_none()&&self.reviewed_compaction_digest.is_none(),"Reader history requires exact tool-free native owner actor");
+        }
         let has_child=self.native.as_ref().is_some_and(|n|n.names.contains("run_subagent"))
             ||self.xml_catalog.as_ref().is_some_and(|(n,_)|n.contains("run_subagent"));
         ensure!(!has_child||(self.independent_workspace_id.is_some()&&self.project_launch.is_none()&&self.task_attempt.is_none()),
             "Temporary subagent requires an independent parent conversation");
+        let result_scope=|name:&str|matches!(name,"search_research_results"|"read_research_result"|"link_research_result");
+        let has_result=self.native.as_ref().is_some_and(|n|n.names.iter().any(|name|result_scope(name)))
+            ||self.xml_catalog.as_ref().is_some_and(|(n,_)|n.iter().any(|name|result_scope(name)));
+        let has_proposal=self.native.as_ref().is_some_and(|n|n.names.contains("prepare_research_result"))
+            ||self.xml_catalog.as_ref().is_some_and(|(n,_)|n.contains("prepare_research_result"));
+        ensure!(!has_result||self.project_launch.is_some(),"Result tools require reviewed project scope");
+        ensure!(!has_proposal||(self.project_launch.is_some()&&self.task_attempt.is_none()&&self.independent_workspace_id.is_none()),"Result preparation requires main Coordinator scope");
+        let reclaim=|name:&str|matches!(name,"list_task_reclaims"|"decide_task_reclaim");
+        let has_reclaim=self.native.as_ref().is_some_and(|n|n.names.iter().any(|name|reclaim(name)))
+            ||self.xml_catalog.as_ref().is_some_and(|(n,_)|n.iter().any(|name|reclaim(name)));
+        ensure!(!has_reclaim||(self.project_launch.is_some()&&self.task_attempt.is_none()&&self.independent_workspace_id.is_none()),
+            "Reclaim controls require exact main Coordinator scope");
+        let xml_descriptor=self.xml_catalog.as_ref().is_some_and(|(n,_)|n.contains(crate::lifecycle_wire::TASK_DESCRIPTOR));
+        ensure!(!xml_descriptor||(self.task_attempt.is_some()&&self.project_launch.is_some()&&self.independent_workspace_id.is_none()),"XML descriptor requires an exact reviewed scheduled attempt");
+        let main_workflow=|name:&str|matches!(name,"read_coordinator_progress"|"set_coordinator_title"|"report_coordinator_progress"|"add_coordinator_todo"|"set_coordinator_todo"|"inspect_prompt_graph"|"propose_prompt_graph"|"list_task_reclaims"|"decide_task_reclaim"|"prepare_research_result");
+        let xml_main_selected=self.xml_catalog.as_ref().is_some_and(|(n,_)|n.iter().any(|name|main_workflow(name)));
+        let main_selected=self.native.as_ref().is_some_and(|n|n.names.iter().any(|name|main_workflow(name)))||xml_main_selected;
+        ensure!(!main_selected||self.project_launch.is_some(),"Independent conversation cannot use main Coordinator workflow");
+        ensure!(!main_selected||(self.task_attempt.is_none()&&self.independent_workspace_id.is_none()),"Main workflow requires the reviewed main Coordinator project scope");
+        ensure!(xml_main_selected==self.xml_main_coordinator_id.is_some(),"Main XML workflow requires exact reviewed local Coordinator binding");
+
         if self.project_launch.is_some(){
             ensure!(self.independent_workspace_id.is_none(),"Independent workspace cannot be a research project");
             return Ok(())
@@ -314,8 +429,17 @@ impl AcpSessionSetup {
         let workspace=self.native.as_ref().is_some_and(|n|n.names.iter().any(|v|crate::workspace_wire::is_workspace_tool(v)))
             ||self.xml_catalog.as_ref().is_some_and(|(names,_)|names.iter().any(|v|crate::workspace_wire::is_workspace_tool(v)));
         self.independent_workspace_id.as_deref().is_none_or(|id|id==local)
+            &&self.reader_history_actor.as_deref().is_none_or(|id|id==local)
+            &&self.xml_main_coordinator_id.as_deref().is_none_or(|id|id==local)
             &&(!workspace||self.project_launch.is_some()||self.independent_workspace_id.is_some())
     }
+    /// Bind the already-reviewed exact mode. No new schemas, fallback,
+    /// tool grant or provider calls are introduced by this stamp.
+    pub fn with_effective_tool_transport(mut self,transport:crate::transport_probe::EffectiveToolTransport)->Result<Self>{
+        ensure!((transport.uses_xml()&&self.xml_catalog.is_some()&&self.native.is_none())||(!transport.uses_xml()&&self.native.is_some()&&self.xml_catalog.is_none()),"Reviewed tool mode differs from the exact session catalogue");
+        self.expected_tool_transport=transport.expected();Ok(self)
+    }
+    pub(crate) fn has_tool_catalog(&self)->bool{self.native.is_some()||self.xml_catalog.is_some()}
     pub(crate) fn native_loop_names(&self)->Option<std::collections::BTreeSet<String>>{self.native.as_ref().map(|n|n.names.iter().cloned().collect())}
     pub(crate) fn xml_guard(&self)->Option<Arc<dyn Fn()->bool+Send+Sync>>{self.session_guard.clone()}
     /// Compose guards instead of replacing an existing host revocation check.
@@ -355,10 +479,16 @@ impl AcpSessionSetup {
 
     fn params(&self, caps: &Value, params: &mut Value) -> Result<()> {
         ensure!(self.session_authorized(),"Reviewed research session authority unavailable");
-        if let Some(native) = &self.native {
+        // For a reviewed continuation one materialized catalogue snapshot
+        // serves both the digest check and the actual session/new wire.
+        let visible=if self.native.is_some()||self.reviewed_compaction_digest.is_some(){Some(self.compaction_visible()?)}else{None};
+        if let Some(digest)=&self.reviewed_compaction_digest{
+            self.check_compaction_review_with(digest,visible.as_deref().context("Missing reviewed catalogue")?)?;
+        }
+        if self.native.is_some() {
             ensure!(research_capability(caps), "Agent lacks direct native research tool extension");
             params["_meta"] = json!({(RESEARCH_EXTENSION): {
-                "version": 1, "tools": native.visible()?
+                "version": 1, "tools": visible.context("Missing native catalogue")?
             }});
         }
         if let Some(prompt) = &self.system_prompt {
@@ -434,7 +564,7 @@ impl std::error::Error for AcpRemoteError {}
 /// provider errors, paths, stderr, credentials, or arbitrary response text.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum AcpConnectFailure{
-    Launch,Handshake,NativeToolsUnavailable,AuthenticationRequired,AuthenticationUnavailable,
+    Launch,Handshake,NativeToolsUnavailable,ToolTransportChanged,AuthenticationRequired,AuthenticationUnavailable,
     AuthenticationDeclined,AuthenticationFailed,LoadUnsupported,ResumeUnsupported,ConfigRejected,Attach,
 }
 impl AcpConnectFailure{
@@ -442,6 +572,7 @@ impl AcpConnectFailure{
         Self::Launch=>"Cannot start the reviewed agent. Check its installation and profile.",
         Self::Handshake=>"ACP handshake failed. Check the selected agent and protocol version.",
         Self::NativeToolsUnavailable=>"Agent does not advertise the required native tool protocol. Review the profile.",
+        Self::ToolTransportChanged=>"Advertised tool transport changed. Review the exact profile and reconnect; no fallback was attempted.",
         Self::AuthenticationRequired=>"Agent still requires authentication. Review its login method and reconnect.",
         Self::AuthenticationUnavailable=>"Agent requires authentication but offers no supported agent-handled login. Review the agent profile.",
         Self::AuthenticationDeclined=>"Authentication was not approved. Reconnect when ready.",
@@ -1136,8 +1267,15 @@ impl AcpClient {
         self.writer.try_send(Self::encode_request(value)?).map_err(|_| anyhow!("ACP input queue unavailable"))?;
         Ok(())
     }
-    fn send_prompt(&mut self,value:Value)->Result<()>{
+    fn send_prompt(&mut self,value:Value,release:Option<&(dyn Fn()->bool+Send+Sync)>)->Result<()>{
         let line=Self::encode_request(value)?;
+        // The optional exact reviewed disclosure guard runs in the actual
+        // ACP worker after encoding, outside the short admission mutex.
+        if release.is_some()&&self.cancel.load(Ordering::Acquire){return Err(CancelledBeforeWriterAdmission.into());}
+        // An existing reviewed session/profile may have changed during a
+        // bounded full source proof. Recheck it too, still outside the
+        // prompt mutex; the mutex then fences the actual cancellation/enqueue.
+        ensure!(release.is_none_or(|f|f()&&self.session_setup.authorized()),"Reviewed disclosure became stale before ACP writer admission");
         let mut admission=self.prompt_enqueued.lock().map_err(|_|anyhow!("ACP prompt admission unavailable"))?;
         ensure!(!*admission,"ACP prompt generation already enqueued");
         if self.cancel.load(Ordering::Acquire){return Err(CancelledBeforeWriterAdmission.into());}
@@ -1223,6 +1361,7 @@ impl AcpClient {
                 if name==crate::execution_secret_wire::TOOL{crate::execution_secret_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,args).map_err(|_|native_research_denied())?;}
                 if crate::lifecycle_wire::is_tool(name){crate::lifecycle_wire::parse(name,args).map_err(|_|native_research_denied())?;}
+                if name==crate::signal_wire::TOOL{crate::signal_wire::parse(args).map_err(|_|native_research_denied())?;ensure!(self.session_setup.task_attempt.is_some(),"Signal tool needs exact task binding");}
                 if name==crate::subagent_wire::TOOL{
                     if self.session_setup.independent_workspace_id.is_none(){return Err(native_research_denied())}
                     crate::subagent_wire::parse(args).map_err(|_|native_research_denied())?;
@@ -1259,7 +1398,15 @@ impl AcpClient {
                 if let Ok(value)=&result{if let Some(r)=crate::reference_wire::terminal_receipt(name,args,value){self.reference_terminal=Some(r);}}
                 // Capture a real local terminal receipt first; a withheld
                 // output must never be reclassified as an unperformed mutation.
-                let result=result.and_then(|value|{self.result_guard.check_json(&value)?;Ok(value)});
+                let result=result.and_then(|value|{
+                    self.result_guard.check_json(&value)?;
+                    // A selected local read can become stale while the
+                    // provider result is being checked. Withhold it before
+                    // recording a successful logical return; this guard
+                    // cannot classify a mutation or terminal receipt.
+                    if !native.read_result_current(name){return Err(native_research_denied());}
+                    Ok(value)
+                });
                 if let (Some(host),Some(p))=(&self.session_setup.native_loop,&permit){
                     use crate::agent_loop::ToolResult;
                     let msg=match &result{Ok(v)=>ToolResult::Returned(v.clone()),Err(e) if is_definite_precommit_denial(e)=>ToolResult::Denied,Err(_)=>ToolResult::Uncertain};
@@ -1283,10 +1430,30 @@ impl AcpClient {
                 if crate::lifecycle_wire::is_tool(name){lifecycle_args=Some(args.clone());}
                 Ok(json!({"value":value}))
             })();
-            let success=response.is_ok();
+            let mut success=response.is_ok();
             let definite_denial=response.as_ref().err().is_some_and(is_definite_precommit_denial);
             let sent=match response {
-                Ok(result)=>self.send(json!({"jsonrpc":"2.0","id":id,"result":result})),
+                Ok(result)=>{
+                    let envelope=json!({"jsonrpc":"2.0","id":id,"result":result});
+                    if let Some((_,name))=accepted.as_ref().filter(|(_,name)|
+                        self.session_setup.native.as_ref().is_some_and(|n|n.has_scoped_read_result_guard(name))){
+                        // Prepare the exact wire frame first. Do not mark a
+                        // previous logical Returned receipt as sent if the
+                        // selected read became stale before writer admission.
+                        let admitted=(||->Result<bool>{
+                            let line=Self::encode_request(envelope)?;
+                            let current=self.session_setup.native.as_ref().is_some_and(|n|n.read_result_current(name))
+                                &&!cancelled&&Instant::now()<turn_deadline&&!self.cancel.load(Ordering::Acquire)&&self.session_setup.authorized();
+                            if !current{
+                                self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Scoped read result unavailable before transmission"}}))?;
+                                return Ok(false)
+                            }
+                            self.writer.try_send(line).map_err(|_|anyhow!("ACP input queue unavailable"))?;
+                            Ok(true)
+                        })();
+                        match admitted{Ok(value)=>{success=value;Ok(())},Err(e)=>Err(e)}
+                    }else{self.send(envelope)}
+                },
                 // A cancelled turn after confirmed publication cannot send
                 // its receipt, but should not tell the child to retry a
                 // mutation that is already committed. Close instead.
@@ -1334,13 +1501,21 @@ impl AcpClient {
         self.exchange_events(method, params, session, on_chunk, &mut |_| {})
     }
     fn exchange_events(
+        &mut self,method:&str,params:Value,session:Option<&str>,
+        on_chunk:&mut dyn FnMut(&str),on_event:&mut dyn FnMut(AcpEvent),
+    )->Result<(Value,String)>{
+        self.exchange_events_reviewed(method,params,session,on_chunk,on_event,None)
+    }
+    fn exchange_events_reviewed(
         &mut self,
         method: &str,
         params: Value,
         session: Option<&str>,
         on_chunk: &mut dyn FnMut(&str),
         on_event: &mut dyn FnMut(AcpEvent),
+        release:Option<&(dyn Fn()->bool+Send+Sync)>,
     ) -> Result<(Value, String)> {
+        ensure!(method=="session/prompt"||release.is_none(),"Reviewed disclosure guard applies only to a session prompt");
         ensure!(!self.terminated, "ACP transport closed; start a new agent");
         let id = self.next_id;
         self.next_id = self
@@ -1354,7 +1529,7 @@ impl AcpClient {
             }
             self.result_guard.check_json(&params)?;
             let envelope=json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-            if method=="session/prompt"{self.send_prompt(envelope)?;}else{self.send(envelope)?;}
+            if method=="session/prompt"{self.send_prompt(envelope,release)?;}else{self.send(envelope)?;}
             let deadline = Instant::now() + self.timeout;
             let mut cancellation_deadline = None;
             let mut output = String::new();
@@ -1721,12 +1896,21 @@ impl AcpClient {
             "Security observation boundary unavailable");
         ensure!(self.initialized && !self.terminated && self.sessions.is_empty(),
             "ACP setup requires initialized connection without attached sessions");
+        if setup.expected_tool_transport.is_some_and(|expected|expected!=crate::transport_probe::ObservedToolCapabilities::from_initialize(&self.capabilities)){
+            // The reviewed Both choice is stale. Never switch modes after
+            // the owner approved a different prompt/catalogue.
+            return Err(AcpConnectFailure::ToolTransportChanged.into())
+        }
         if setup.native.is_some() && !research_capability(&self.capabilities) { return Err(AcpConnectFailure::NativeToolsUnavailable.into()); }
         if let Some(prompt)=setup.system_prompt.take(){
             let project=setup.project_launch.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
             let projected=self.result_guard.project_prompt_for_scope(&prompt,project)?;
             ensure!(projected.len()<=32*1024,"Projected prompt exceeds budget");
             setup.system_prompt=Some(projected);
+        }
+        if let Some(digest)=&setup.reviewed_compaction_digest{
+            setup.check_compaction_review(digest)?;
+            self.result_guard.check_json(&json!(setup.compaction_visible()?))?;
         }
         self.session_setup=setup;
         self.setup_consumed=false;
@@ -2039,6 +2223,17 @@ impl AcpClient {
             p["configOptions"] = serde_json::to_value(choices)?;
         }
         ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
+        if let Some(digest)=&self.session_setup.reviewed_compaction_digest{
+            // Config discovery may have waited for a provider. Recheck the
+            // live reviewed view, but do not replace the exact serialized
+            // snapshot. Check the actual outgoing schema/text against the
+            // current credential filter.
+            self.session_setup.check_compaction_review(digest)?;
+            if let Some(prompt)=&self.session_setup.system_prompt{self.result_guard.check_bytes(prompt.as_bytes())?;}
+            if let Some(tools)=p.get("_meta").and_then(|m|m.get(RESEARCH_EXTENSION)).and_then(|m|m.get("tools")){
+                self.result_guard.check_json(tools)?;
+            }
+        }
         let (result, _) = self.exchange("session/new", p, None, &mut |_| {})?;
         let Some(id) = result["sessionId"].as_str().map(str::to_owned) else {
             self.stop();
@@ -2167,6 +2362,7 @@ impl AcpClient {
         choices: &[AcpConfigChoice],
         mut on_event: impl FnMut(AcpEvent),
     ) -> Result<Value> {
+        ensure!(self.session_setup.reader_history_actor.is_none(),"Reviewed reader history requires a new session, not load");
         if !self.capability("/loadSession"){return Err(AcpConnectFailure::LoadUnsupported.into());}
         check_session_id(id)?;
         ensure!(!self.sessions.contains(id), "ACP session already attached");
@@ -2212,6 +2408,7 @@ impl AcpClient {
         id: &str,
         choices: &[AcpConfigChoice],
     ) -> Result<Value> {
+        ensure!(self.session_setup.reader_history_actor.is_none(),"Reviewed reader history requires a new session, not resume");
         if !self.capability("/sessionCapabilities/resume"){return Err(AcpConnectFailure::ResumeUnsupported.into());}
         check_session_id(id)?;
         ensure!(!self.sessions.contains(id), "ACP session already attached");
@@ -2275,7 +2472,7 @@ impl AcpClient {
         text: &str,
         mut on_chunk: impl FnMut(&str),
     ) -> Result<PromptResult> {
-        self.prompt_inner(session_id, text, &[], None, &mut on_chunk, &mut |_| {})
+        self.prompt_inner(session_id, text, &[], None, &mut on_chunk, &mut |_| {},None)
     }
 
     pub fn prompt_with_events(
@@ -2284,14 +2481,15 @@ impl AcpClient {
         text: &str,
         mut on_event: impl FnMut(AcpEvent),
     ) -> Result<PromptResult> {
-        self.prompt_inner(session_id, text, &[], None, &mut |_| {}, &mut on_event)
+        self.prompt_inner(session_id, text, &[], None, &mut |_| {}, &mut on_event,None)
     }
 
     pub fn prompt_with_attachments(&mut self,session_id:&str,text:&str,attachments:&[crate::prompt_content::PromptAttachment],mut on_event:impl FnMut(AcpEvent))->Result<PromptResult>{
-        self.prompt_inner(session_id,text,attachments,None,&mut |_|{},&mut on_event)
+        self.prompt_inner(session_id,text,attachments,None,&mut |_|{},&mut on_event,None)
     }
-    pub(crate) fn prompt_with_environment(&mut self,session_id:&str,text:&str,attachments:&[crate::prompt_content::PromptAttachment],environment:Option<&str>,mut on_event:impl FnMut(AcpEvent))->Result<PromptResult>{
-        self.prompt_inner(session_id,text,attachments,environment,&mut |_|{},&mut on_event)
+    pub(crate) fn prompt_with_environment(&mut self,session_id:&str,text:&str,attachments:&[crate::prompt_content::PromptAttachment],environment:Option<&str>,
+        release:Option<&(dyn Fn()->bool+Send+Sync)>,mut on_event:impl FnMut(AcpEvent))->Result<PromptResult>{
+        self.prompt_inner(session_id,text,attachments,environment,&mut |_|{},&mut on_event,release)
     }
     pub fn prompt_capabilities(&self)->crate::prompt_content::PromptCapabilities{
         crate::prompt_content::PromptCapabilities::from_agent(&self.capabilities)
@@ -2305,6 +2503,7 @@ impl AcpClient {
         environment:Option<&str>,
         on_chunk: &mut dyn FnMut(&str),
         on_event: &mut dyn FnMut(AcpEvent),
+        release:Option<&(dyn Fn()->bool+Send+Sync)>,
     ) -> Result<PromptResult> {
         ensure!(
             !self.lifecycle_terminal && !self.terminated && self.initialized && self.sessions.contains(session_id),
@@ -2321,7 +2520,11 @@ impl AcpClient {
         if self.cancel.load(Ordering::Acquire){return self.finish_unsent_cancel();}
         ensure!(authorized,"Reviewed research session authority unavailable");
         let project=self.session_setup.project_launch.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
-        let projected=if self.session_setup.native_loop.is_some()||self.session_setup.xml_catalog.is_some(){
+        let projected=if self.session_setup.reader_history_actor.is_some()&&release.is_some(){
+            // Exact owner-reviewed history cannot be silently rewritten under a changed credential policy.
+            self.result_guard.check_bytes(text.as_bytes())?;
+            ensure!(self.result_guard.project_prompt_for_scope(text,project)?==text,"Reviewed reader history changed under disclosure policy");text.to_owned()
+        }else if self.session_setup.native_loop.is_some()||self.session_setup.xml_catalog.is_some(){
             self.result_guard.check_bytes(text.as_bytes())?;text.to_owned()
         }else{self.result_guard.project_prompt_for_scope(text,project)?};
         let prompt=crate::prompt_content::scoped_blocks(&projected,attachments,self.prompt_capabilities(),environment)?;
@@ -2334,12 +2537,13 @@ impl AcpClient {
         if self.session_setup.native.is_some() && self.setup_consumed {
             params["_meta"]=json!({(RESEARCH_EXTENSION):{"turnId":uuid::Uuid::new_v4().to_string()}});
         }
-        let exchanged = self.exchange_events(
+        let exchanged = self.exchange_events_reviewed(
             "session/prompt",
             params,
             Some(session_id),
             on_chunk,
             on_event,
+            release,
         );
         // Retire this handle even after a remote error or protocol failure.
         // A late cancel from the previous UI task cannot cancel a new turn.
@@ -2541,6 +2745,34 @@ fn draft_prompt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xml_main_workflow_requires_exact_reviewed_local_coordinator_scope(){
+        let project=uuid::Uuid::new_v4().to_string();
+        let main=uuid::Uuid::new_v4().to_string();
+        let other=uuid::Uuid::new_v4().to_string();
+        let names=vec!["load".into(),"inspect_prompt_graph".into(),"propose_prompt_graph".into()];
+        let standalone=super::AcpSessionSetup::default().with_xml_loop(&names,false).unwrap();
+        assert!(standalone.validate_workload_catalog().is_err());
+        let generic_project=super::AcpSessionSetup::default().for_project(&project,1).unwrap().with_xml_loop(&names,false).unwrap();
+        assert!(generic_project.validate_workload_catalog().is_err());
+        let exact=generic_project.with_xml_main_coordinator(&main).unwrap();
+        assert!(exact.validate_workload_catalog().is_ok());
+        assert!(exact.manager_workspace_binding_current(&main));
+        assert!(!exact.manager_workspace_binding_current(&other));
+        let child=super::AcpSessionSetup::default().for_task(crate::agent_loop::TaskAttemptBinding{
+            project_id:project.clone(),project_revision:1,task_id:uuid::Uuid::new_v4().to_string(),task_revision:1,run_id:other.clone()
+        }).unwrap().with_xml_loop(&names,false).unwrap();
+        assert!(child.with_xml_main_coordinator(&main).is_err());
+        for name in ["decide_task_reclaim","list_task_reclaims","prepare_research_result"]{
+            let names=vec![name.to_owned()];
+            let generic=super::AcpSessionSetup::default().for_project(&project,1).unwrap().with_xml_loop(&names,false).unwrap();
+            assert!(generic.xml_catalog.as_ref().unwrap().0.contains(name));
+            assert!(generic.validate_workload_catalog().is_err());
+            let exact=generic.with_xml_main_coordinator(&main).unwrap();
+            assert!(exact.validate_workload_catalog().is_ok());
+            assert!(!exact.manager_workspace_binding_current(&other));
+        }
+    }
     use super::*;
     #[test]
     fn reviewed_native_setup_capability_and_append_only() {
@@ -2553,6 +2785,47 @@ mod tests {
         assert_eq!(p["mcpServers"],json!([]));
         assert_eq!(p["_meta"][RESEARCH_EXTENSION]["tools"],json!(defs));
         assert_eq!(p["systemPrompt"],json!({"mode":"append","content":[{"type":"text","text":"Trusted instructions"}]}));
+    }
+    #[test]
+    fn compacted_native_params_serialize_the_same_catalogue_snapshot_that_was_checked(){
+        struct FlappingView{armed:AtomicBool,calls:std::sync::atomic::AtomicUsize}
+        impl LazyNativeView for FlappingView{
+            fn visible_definitions(&self)->Result<Vec<Value>>{
+                let changed=self.armed.load(Ordering::Acquire)&&self.calls.fetch_add(1,Ordering::AcqRel)>0;
+                Ok(vec![json!({"name":"get_item","inputSchema":{"type":if changed{"string"}else{"object"}}})])
+            }
+            fn is_active(&self,_:&str)->bool{true}
+            fn load(&self,_:&Value)->Result<Value>{bail!("No fixture calls")}
+            fn record_return(&self,_:&str,_:&Value){}
+            fn make_preload(&self)->Result<Box<dyn std::any::Any+Send+Sync>>{bail!("No fixture preload")}
+            fn restore_preload(&self,_:Box<dyn std::any::Any+Send+Sync>)->Result<Vec<String>>{bail!("No fixture preload")}
+        }
+        let v=Arc::new(FlappingView{armed:AtomicBool::new(false),calls:std::sync::atomic::AtomicUsize::new(0)});
+        let def=json!({"name":"get_item","inputSchema":{"type":"object"}});
+        let native=AcpNativeTools::new(vec![def.clone()],|_,_|bail!("No fixture dispatch")).unwrap().with_lazy_view(v.clone()).unwrap();
+        let mut setup=AcpSessionSetup::new(Some(native),Some("Reviewed exact prompt".into())).unwrap();
+        setup.freeze_compaction_review(&crate::execution_result_guard::ResultGuard::default()).unwrap();
+        v.armed.store(true,Ordering::Release);
+        let mut p=json!({});
+        setup.params(&json!({"_meta":{(RESEARCH_EXTENSION):{"version":1}}}),&mut p).unwrap();
+        assert_eq!(v.calls.load(Ordering::Acquire),1);
+        assert_eq!(p["_meta"][RESEARCH_EXTENSION]["tools"],json!([def]));
+        assert!(setup.params(&json!({"_meta":{(RESEARCH_EXTENSION):{"version":1}}}),&mut json!({})).is_err());
+    }
+    #[test]
+    fn native_read_release_guard_only_fences_exact_registered_reads(){
+        let defs=vec![
+            json!({"name":"get_item","inputSchema":{"type":"object"}}),
+            json!({"name":"search_library","inputSchema":{"type":"object"}}),
+            json!({"name":"add_note","inputSchema":{"type":"object"}}),
+        ];
+        let live=Arc::new(AtomicBool::new(true));let lease=live.clone();
+        let native=AcpNativeTools::new_guarded(defs.clone(),|_,_,_|Ok(json!({}))).unwrap()
+            .with_scoped_read_result_guard(["get_item".to_owned()].into_iter().collect(),move |_|lease.load(Ordering::Acquire)).unwrap();
+        assert!(native.read_result_current("get_item"));live.store(false,Ordering::Release);
+        assert!(!native.read_result_current("get_item"));assert!(native.read_result_current("search_library"));assert!(native.read_result_current("add_note"));
+        assert!(AcpNativeTools::new_guarded(defs,|_,_,_|Ok(json!({}))).unwrap()
+            .with_scoped_read_result_guard(["add_note".to_owned()].into_iter().collect(),|_|false).is_err());
     }
     #[test]
     fn authority_guards_compose_and_cannot_override_revocation() {

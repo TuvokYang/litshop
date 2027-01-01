@@ -187,16 +187,17 @@ test('actual reaped child title metadata becomes the visible graph title without
   const snapshot=(await ok(post('research/select',{projectId:project.id,generation:project.generation}))).snapshot;
   const main=await ok(post('research/coordinator',{projectId:project.id,generation:project.generation,revision:snapshot.revision}));
   const {projectBoardProjection}=await import('../../../ui/webview/src/research-board-shell');const {taskDisplayTitle}=await import('../../../ui/webview/src/contracts');const {boardCardPresentation}=await import('../../../ui/webview/src/research-board-graph');
+  const expectPermanent=expected.permanentTitles===true||process.env.LITSHOP_PREVIEW_EXPECT_PERMANENT_TITLES==='1';
   const board=projectBoardProjection(project,snapshot,main)!;assert.equal(board.nodes.length,6);
-  for(const e of expected.children){const task=snapshot.progress.tasks.find((t:any)=>t.id===e.id);assert(task);assert.equal(task.title,e.title);assert.equal(task.status,'completed');assert.equal(task.actualAgent.role,e.role);assert.equal(task.committedSummary.title,e.titleCommitted);assert.equal(task.committedSummary.overview,e.summary);assert.equal(taskDisplayTitle(task.title,task.committedSummary),e.titleCommitted);assert.equal(board.nodes.find(n=>n.task?.id===e.id)?.title,e.titleCommitted);assert.equal(task.execution.linkedPhysicalTurns,1);assert.equal(boardCardPresentation(task,board,'zh-CN').summary,e.summary)}
-  const e=expected.children[0],detail=(await ok(post('research/task',{projectId:project.id,revision:snapshot.revision,taskId:e.id}))).snapshot;assert.equal(detail.taskTitle,e.title);assert.equal(taskDisplayTitle(detail.taskTitle,detail.progress.committedSummary),e.titleCommitted);
+  for(const e of expected.children){const task=snapshot.progress.tasks.find((t:any)=>t.id===e.id);assert(task);assert.equal(task.title,e.title);assert.equal(task.status,'completed');assert.equal(task.actualAgent.role,e.role);assert.equal(task.committedSummary.title,e.titleCommitted);assert.equal(task.permanentTitle,expectPermanent?e.titleCommitted:undefined);assert.equal(task.committedSummary.overview,e.summary);assert.equal(taskDisplayTitle(task.title,task.permanentTitle),expectPermanent?e.titleCommitted:e.title);assert.equal(board.nodes.find(n=>n.task?.id===e.id)?.title,expectPermanent?e.titleCommitted:e.title);assert.equal(task.execution.linkedPhysicalTurns,1);assert.equal(boardCardPresentation(task,board,'zh-CN').summary,e.summary)}
+  const e=expected.children[0],detail=(await ok(post('research/task',{projectId:project.id,revision:snapshot.revision,taskId:e.id}))).snapshot;assert.equal(detail.taskTitle,e.title);assert.equal(taskDisplayTitle(detail.taskTitle,detail.progress.permanentTitle),expectPermanent?e.titleCommitted:e.title);
   const caps=await ok(get('capabilities'));if(process.env.LITSHOP_PREVIEW_REQUIRE_CHILD_HISTORY==='1')assert.equal(caps.researchTaskHistory,true);if(caps.researchTaskHistory===true){
     for(const child of expected.children){
       const scoped=(await ok(post('research/select',{projectId:project.id,generation:project.generation}))).snapshot;
       const selected=(await ok(post('research/task',{projectId:project.id,revision:scoped.revision,taskId:child.id}))).snapshot;
       const attempt=selected.progress.attempts.find((a:any)=>a.id===child.run);assert(attempt);
       const query={projectId:project.id,generation:project.generation,revision:selected.revision,taskId:child.id,attemptId:child.run};
-      const history=await ok(post('research/task-history',query));assert.equal(history.availability,'available');assert.equal(history.totalTurns,1);assert.equal(history.turns.length,1);assert.equal(history.taskId,child.id);assert.equal(history.attemptId,child.run);assert.equal(history.turns[0].userText,'Validate method');if(expected.richWriter?.taskId===child.id){const actual=expected.richWriter;assert.equal(actual.run,child.run);assert.equal(createHash('sha256').update(history.turns[0].assistantText).digest('hex'),actual.reportSha256);assert.equal(Buffer.byteLength(history.turns[0].assistantText),actual.utf8Bytes);assert.equal(history.completion.toolName,'complete');assert.equal(history.completion.report,history.turns[0].assistantText);assert.equal(history.completion.duplicateTurnIndex,0);assert.deepEqual(history.completion.actualTiming,{startedMs:actual.completionTiming.startedMs,endedMs:actual.completionTiming.endedMs,elapsedMs:actual.completionTiming.elapsedMs});}else{assert(history.turns[0].assistantText.startsWith('SYNTHETIC-RESULT-'));}assert.equal(history.turns[0].outcome,'completed');assert(history.turns[0].metrics);assert.equal(history.hasMore,false);const {taskReference,taskHeaderMetrics}=await import('../../../ui/webview/src/research-view');const ref=taskReference(selected);assert(ref&&ref.kind==='task');assert.equal(ref.taskId,child.id);assert.equal(ref.title,child.titleCommitted);assert.equal(ref.taskRevision,selected.progress.taskRevision);const m=taskHeaderMetrics(selected,history);assert(m.metrics.some(metric=>metric.label==='轮次'&&metric.value==='1'));
+      const history=await ok(post('research/task-history',query));assert.equal(history.availability,'available');assert.equal(history.totalTurns,1);assert.equal(history.turns.length,1);assert.equal(history.taskId,child.id);assert.equal(history.attemptId,child.run);assert.equal(history.turns[0].userText,'Validate method');if(expected.richWriter?.taskId===child.id){const actual=expected.richWriter;assert.equal(actual.run,child.run);assert.equal(createHash('sha256').update(history.turns[0].assistantText).digest('hex'),actual.reportSha256);assert.equal(Buffer.byteLength(history.turns[0].assistantText),actual.utf8Bytes);assert.equal(history.completion.toolName,'complete');assert.equal(history.completion.report,history.turns[0].assistantText);assert.equal(history.completion.duplicateTurnIndex,0);assert.deepEqual(history.completion.actualTiming,{startedMs:actual.completionTiming.startedMs,endedMs:actual.completionTiming.endedMs,elapsedMs:actual.completionTiming.elapsedMs});}else{assert(history.turns[0].assistantText.startsWith('SYNTHETIC-RESULT-'));}assert.equal(history.turns[0].outcome,'completed');assert(history.turns[0].metrics);assert.equal(history.hasMore,false);const {taskReference,taskHeaderMetrics}=await import('../../../ui/webview/src/research-view');const ref=taskReference(selected);assert(ref&&ref.kind==='task');assert.equal(ref.taskId,child.id);assert.equal(ref.title,expectPermanent?child.titleCommitted:child.title);assert.equal(ref.taskRevision,selected.progress.taskRevision);const m=taskHeaderMetrics(selected,history);assert(m.metrics.some(metric=>metric.label==='轮次'&&metric.value==='1'));
       const other=expected.children.find((x:any)=>x.id!==child.id);assert.equal((await post('research/task-history',{...query,attemptId:other.run})).status,409);assert.equal((await post('research/task-history',{...query,generation:(BigInt(project.generation)+1n).toString()})).status,409);assert.equal((await post('research/task-history',{...query,claimRevision:'1'})).status,400);
     }
   }
@@ -236,4 +237,31 @@ test('actual marked standalone preview creates one real catalog row, exposes no 
     const readCaps=JSON.parse((await get('capabilities')).body);assert.equal(readCaps.independentChatRead,true);assert.equal(readCaps.independentChatCreate,undefined);
     assert.equal((await post('chats/create',{chatId:randomUUID()})).status,503);
   }finally{await preview?.close();await rm(base,{recursive:true,force:true});}
+});
+
+// Real, explicitly marked disposable preview root containing imported sealed
+// results. No mock provider or production library can supply this fixture.
+const sealedDaemon=process.env.LITSHOP_PREVIEW_SEALED_DAEMON,sealedRoot=process.env.LITSHOP_PREVIEW_SEALED_ROOT,sealedItem=process.env.LITSHOP_PREVIEW_SEALED_ITEM,sealedLookalike=process.env.LITSHOP_PREVIEW_SEALED_LOOKALIKE;
+test('actual preview sealed-result root lists only verified seals and gates continuation and selection',{skip:!(sealedDaemon||sealedRoot||sealedItem||sealedLookalike)},async()=>{
+ assert(sealedDaemon&&sealedRoot&&sealedItem&&sealedLookalike,'Incomplete sealed-result preview fixture');
+ const server=await openPreview({root:sealedRoot,daemon:sealedDaemon,assets,port:0,locale:'en-US'}),port=server.port,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
+ const get=(route:string)=>request(port,'/api/preview/'+route,'GET',header);
+ const post=(route:string,x:unknown)=>request(port,'/api/preview/'+route,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
+ const ok=async(response:ReturnType<typeof request>)=>{const r=await response;assert.equal(r.status,200,r.body);assert(!r.body.includes(sealedRoot));return JSON.parse(r.body)};
+ try{
+  const caps=await ok(get('capabilities'));assert(caps.readOnly&&caps.sealedResearchResultList);
+  assert.equal((await request(port,'/api/preview/library/results')).status,403);
+  assert.equal((await post('library/results/page',{token:randomUUID()})).status,409);
+  let page=await ok(get('library/results')),seen:string[]=[],pageCount=0,selected=false;
+  for(;;){
+   assert(!JSON.stringify(page).includes(sealedLookalike));assert(page.examined<=12&&page.items.length+page.unverified<=page.examined);
+   assert(!page.generation&&!page.afterId&&!page.cursor);
+   for(const item of page.items){assert(!seen.includes(item.id));seen.push(item.id);if(item.id===sealedItem){const detail=await ok(post('library/select',{itemId:item.id,revision:item.revision}));assert(detail.snapshot.detail.researchResult);assert(!detail.snapshot.canReviewMetadata&&!detail.snapshot.detail.editable&&!detail.snapshot.detail.manifestSha256);selected=true}}
+   assert.equal((await post('library/select',{itemId:sealedLookalike,revision:'1'})).status,409);
+   pageCount++;if(!page.hasMore)break;assert(page.nextToken&&pageCount<16);
+   const once=page.nextToken;page=await ok(post('library/results/page',{token:once}));assert.equal((await post('library/results/page',{token:once})).status,409);
+  }
+  assert(selected);assert.deepEqual(seen,[sealedItem]);if(process.env.LITSHOP_PREVIEW_SEALED_MUST_PAGE==='1')assert(pageCount>1);
+  const first=await ok(get('library/results'));if(first.nextToken){await ok(get('library'));assert.equal((await post('library/results/page',{token:first.nextToken})).status,409);}
+ }finally{await server.close()}
 });

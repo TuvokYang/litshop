@@ -4,10 +4,12 @@
 //! This observer never writes the study, changes citation history, grants a
 //! candidate library ID, downloads anything, or reads attachment content.
 //! A stable clean library generation and unchanged reference set skip identity
-//! resolution entirely. An unavailable library/index is not evidence of deletion.
+//! a new indexed resolution; direct retained-unit witnesses still protect
+//! the cached view against an external folder move. An unavailable
+//! library/index is not evidence of deletion.
 use crate::{
     literature_identity::{
-        probe_reference_generation, resolve_reference_identities, IdentityResolution, IdentityStatus,
+        probe_reference_generation, recheck_cached_identity, resolve_reference_identities, IdentityResolution, IdentityStatus,
         LibraryIdentityGeneration,
     },
     prompt_attachments::{private_dir, regular},
@@ -60,8 +62,10 @@ pub struct ReferenceSyncReceipt {
     pub project_generation: u64,
     pub availability: ReferenceSyncAvailability,
     pub index_generation: Option<String>,
-    /// Whether actual resolution was required, rather than using a matching
-    /// persisted observation. Not a claim that any association changed.
+    /// Whether fresh resolution was required, rather than reusing a
+    /// matching persisted lookup plus direct physical witnesses. Cached
+    /// rows can be conservatively withheld without a new durable transition.
+    /// Not a claim that any association changed.
     pub refreshed: bool,
     /// Durable local event cursor. Multiple observers may consume the same
     /// current rows without racing to consume another observer's delta.
@@ -227,7 +231,10 @@ fn observations(db: &Connection) -> Result<(Option<(String,String)>, BTreeMap<St
 
 fn source_state(source: &LibraryIdentityGeneration) -> (String, ReferenceSyncAvailability, Option<String>) {
     match source {
-        LibraryIdentityGeneration::Ready(generation) => (format!("ready:{generation}"),ReferenceSyncAvailability::Ready,Some(generation.clone())),
+        // Derived lookup policy only: keep the same cache key and history,
+        // but refresh old no-DOI observations once even at the same index
+        // generation. Canonical citation hashes and project bytes are unchanged.
+        LibraryIdentityGeneration::Ready(generation) => (format!("ready:citation-candidates-v2:{generation}"),ReferenceSyncAvailability::Ready,Some(generation.clone())),
         LibraryIdentityGeneration::LibraryUnavailable => ("library-unavailable".into(),ReferenceSyncAvailability::LibraryUnavailable,None),
         LibraryIdentityGeneration::IndexUnavailable => ("index-unavailable".into(),ReferenceSyncAvailability::IndexUnavailable,None),
     }
@@ -238,6 +245,29 @@ fn valid_cache(project:&ReviewedProject, rows:&BTreeMap<String,ReferenceSyncRow>
         reference.current().is_some_and(|current|rows.get(&reference.id).is_some_and(|row|
             row.original_unit_id==current.literature.unit_id && row.original_revision==current.literature.revision
                 && row.reference_status==current.status)))
+}
+
+// Only the retained project UUIDs and a bounded number of previously
+// indexed candidate IDs are checked on the fast path. No whole-library pass,
+// SQLite mutation or new resolution receipt is fabricated when external
+// filesystem moves invalidate the past observation. The persisted lookup
+// history remains intact; the rows returned to this reader are current,
+// conservative observations.
+fn recheck_cached_rows(project:&ReviewedProject,library:&Path,source:&LibraryIdentityGeneration,
+    mut rows:BTreeMap<String,ReferenceSyncRow>,guard:&dyn Fn()->bool)->Result<BTreeMap<String,ReferenceSyncRow>>{
+    ensure!(guard(),"reference observation canceled");
+    if *source==LibraryIdentityGeneration::LibraryUnavailable{return Ok(rows)}
+    let reader=litshop_core::LibraryReader::open(library)?;
+    let mut budget=MAX_PROJECT_REFERENCES.saturating_mul(2);
+    for reference in &project.snapshot.references{
+        ensure!(guard(),"reference observation canceled");
+        let current=reference.current().context("invalid reference history")?;
+        let row=rows.get_mut(&reference.id).context("cached reference missing")?;
+        if let Some(cached)=row.resolution.as_ref(){
+            row.resolution=Some(recheck_cached_identity(&reader,&current.literature,cached,&mut budget,guard)?);
+        }
+    }
+    Ok(rows)
 }
 
 fn resolve(project: &ReviewedProject, library: &Path, source:&LibraryIdentityGeneration, guard: &dyn Fn() -> bool) -> Result<BTreeMap<String,ReferenceSyncRow>> {
@@ -300,6 +330,7 @@ pub(crate) fn observe_at(dir:&Path, root:&Path, library:&Path, guard:&dyn Fn()->
         tx.commit()?;
         if stored.as_ref()==Some(&checkpoint) {
             ensure!(valid_cache(&project,&rows),"cached relation source mismatch");
+            let rows=recheck_cached_rows(&project,library,&source,rows,guard)?;
             project.current(guard)?;
             ensure!(probe_reference_generation(library)==source,"literature generation changed during observation");
             return Ok(receipt(&project,&source,false,sequence,rows,Vec::new()));
@@ -321,6 +352,10 @@ pub(crate) fn observe_at(dir:&Path, root:&Path, library:&Path, guard:&dyn Fn()->
     if stored.as_ref()==Some(&checkpoint) {
         ensure!(valid_cache(&project,&old),"cached relation source mismatch");
         tx.commit()?;
+        // Do not probe unit files while holding the observer writer lock.
+        let old=recheck_cached_rows(&project,library,&source,old,guard)?;
+        project.current(guard)?;
+        ensure!(probe_reference_generation(library)==source,"literature generation changed during observation");
         return Ok(receipt(&project,&source,false,sequence,old,Vec::new()));
     }
     let checked_at=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -468,6 +503,195 @@ mod tests {
         assert!(!stable.refreshed);
         assert_eq!(stable.project_generation,edited.generation);
         assert_eq!(stable.sequence,4);
+        Ok(())
+    }
+
+    #[test]
+    fn same_index_generation_external_pack_member_move_withholds_cached_link_and_return_restores_it()->Result<()>{
+        let (td,library,studies,cache)=fixture()?;
+        let mut lib=Library::open(&library)?;
+        let id=lib.create_with_metadata("Retained paper",Metadata{doi:Some("10.1234/retained".into()),
+            creators:vec!["First Author".into()],date:Some("2025".into()),..Default::default()})?;
+        let project=StudyProject::create(&studies,&library,"Research","")?;
+        let retained=LiteratureSnapshot::from_manifest(&lib.load(&id)?)?;
+        let saved=project.link(1,retained.clone())?;
+        let initial=observe_at(&cache,project.root(),&library,&||true)?;
+        assert_eq!(status(&initial.rows[0]),IdentityStatus::ExactVersion);
+        let generation=LibraryIdentityGeneration::Ready(initial.index_generation.clone().unwrap());
+        drop(lib);
+        // Preserve the top-level units directory ctime as well as mtime.
+        // A whole unit rename is separately detected by the Core marker.
+        // Actual new units are packed V2: leave unit.head in place while
+        // the selected immutable data pack is physically unavailable.
+        let dir=library.join("units").join(&id);
+        let unit=dir.join("unit.meta");
+        let head=fs::read(dir.join("unit.head"))?;
+        let exact_bytes=fs::read(&unit)?;
+        let moved=td.path().join("held-original-meta");
+        fs::rename(&unit,&moved)?;
+        assert!(!unit.exists());assert_eq!(fs::read(dir.join("unit.head"))?,head);
+        // No Litshop writer or index rebuild occurred.
+        assert_eq!(probe_reference_generation(&library),generation);
+        let absent=observe_at(&cache,project.root(),&library,&||true)?;
+        assert!(!absent.refreshed);
+        assert_eq!(absent.index_generation,initial.index_generation);
+        assert_eq!(absent.sequence,initial.sequence);
+        assert!(absent.changes.is_empty());
+        assert_eq!(status(&absent.rows[0]),IdentityStatus::UnitUnavailable);
+        let withheld=absent.rows[0].resolution.as_ref().unwrap();
+        assert!(withheld.local_id.is_none()&&withheld.local_revision.is_none()&&withheld.candidates.is_empty());
+        let env=crate::missing_literature_context::collect_receipt(&saved,&library,
+            &[litshop_plugins::acquisition_wire::SEARCH.into()],Some(&absent))?.projection()?;
+        assert_eq!(env["snapshot"]["issues"][0]["status"],"unit_unverified");
+        assert_eq!(env["snapshot"]["issues"][0]["retained"]["doi"],"10.1234/retained");
+        assert_eq!(env["snapshot"]["issues"][0]["retained"]["first_author"],"First Author");
+        assert_eq!(env["snapshot"]["issues"][0]["retained"]["year"],"2025");
+        assert_eq!(env["snapshot"]["recovery_tools"],serde_json::json!([litshop_plugins::acquisition_wire::SEARCH]));
+        assert_eq!(project.snapshot()?,saved);
+        fs::rename(&moved,&unit)?;
+        assert_eq!(fs::read(&unit)?,exact_bytes);assert_eq!(fs::read(dir.join("unit.head"))?,head);
+        assert_eq!(probe_reference_generation(&library),generation);
+        let returned=observe_at(&cache,project.root(),&library,&||true)?;
+        assert_eq!(returned.rows,initial.rows);
+        assert!(!returned.refreshed&&returned.changes.is_empty());
+        assert_eq!(returned.sequence,initial.sequence);
+        assert_eq!(probe_reference_generation(&library),generation);
+        assert_eq!(changes_at(&cache,project.root(),&library,0,10)?.len(),1);
+        assert_eq!(project.snapshot()?.references[0].current().unwrap().literature,retained);
+        Ok(())
+    }
+    #[test]
+    fn same_index_generation_vanished_relocation_candidate_is_not_a_verified_match()->Result<()>{
+        let (td,library,studies,cache)=fixture()?;
+        let mut lib=Library::open(&library)?;
+        let id=lib.create_with_metadata("Ａuthoritative Title",Metadata{
+            creators:vec!["First Author".into()],date:Some("2025".into()),..Default::default()})?;
+        let mut retained=LiteratureSnapshot::from_manifest(&lib.load(&id)?)?;
+        retained.unit_id=Uuid::new_v4().to_string();
+        retained.title="authoritative title".into();
+        let p=StudyProject::create(&studies,&library,"Portable reference","")?;
+        let saved=p.link(1,retained)?;
+        let initial=observe_at(&cache,p.root(),&library,&||true)?;
+        assert_eq!(status(&initial.rows[0]),IdentityStatus::RelocatedIdentity);
+        assert_eq!(initial.rows[0].resolution.as_ref().unwrap().basis,Some(crate::literature_identity::IdentityBasis::CitationSha256));
+        drop(lib);
+        let dir=library.join("units").join(&id);
+        let unit=dir.join("unit.meta");
+        let exact_bytes=fs::read(&unit)?;let head=fs::read(dir.join("unit.head"))?;
+        let generation=LibraryIdentityGeneration::Ready(initial.index_generation.clone().unwrap());
+        let moved=td.path().join("relocated-candidate-meta-away");
+        fs::rename(&unit,&moved)?;
+        assert!(!unit.exists());assert_eq!(fs::read(dir.join("unit.head"))?,head);
+        assert_eq!(probe_reference_generation(&library),generation);
+        let absent=observe_at(&cache,p.root(),&library,&||true)?;
+        assert_eq!(absent.index_generation,initial.index_generation);
+        assert_eq!(status(&absent.rows[0]),IdentityStatus::IndexUnavailable);
+        assert!(absent.rows[0].resolution.as_ref().unwrap().local_id.is_none());
+        assert_eq!(absent.sequence,initial.sequence);
+        fs::rename(&moved,&unit)?;
+        assert_eq!(fs::read(&unit)?,exact_bytes);assert_eq!(fs::read(dir.join("unit.head"))?,head);
+        assert_eq!(probe_reference_generation(&library),generation);
+        let returned=observe_at(&cache,p.root(),&library,&||true)?;
+        assert_eq!(returned.rows,initial.rows);
+        assert!(!returned.refreshed);
+        assert_eq!(p.snapshot()?,saved);
+        Ok(())
+    }
+
+    #[test]
+    fn doi_enrichment_policy_rechecks_old_same_generation_cache_and_physical_candidate()->Result<()>{
+        use crate::literature_identity::IdentityBasis;
+        let (td,library,studies,cache)=fixture()?;
+        let mut lib=Library::open(&library)?;
+        let md=Metadata{creators:vec!["Author".into()],date:Some("2025".into()),..Default::default()};
+        let id=lib.create_with_metadata("Retained citation",md.clone())?;
+        let retained=LiteratureSnapshot::from_manifest(&lib.load(&id)?)?;
+        let p=StudyProject::create(&studies,&library,"Study","")?;
+        let saved=p.link(1,retained)?;
+        lib.delete(&id)?;
+        let previous=observe_at(&cache,p.root(),&library,&||true)?;
+        assert_eq!(status(&previous.rows[0]),IdentityStatus::Deleted);
+        assert!(previous.rows[0].resolution.as_ref().unwrap().candidates.is_empty());
+        // Emulate the old observer's checkpoint at the same index generation
+        // after a DOI-enriched import. Its tombstone row was unchanged.
+        let candidate=lib.create_with_metadata("Retained citation",Metadata{doi:Some("10.1000/enriched".into()),..md})?;
+        let LibraryIdentityGeneration::Ready(generation)=probe_reference_generation(&library)else{panic!("index not ready")};
+        let project=reviewed(p.root(),&library)?;
+        let db=connect(&cache,&project.key,true)?.unwrap();
+        db.execute("UPDATE observed SET source_stamp=?1 WHERE singleton=1",[format!("ready:{generation}")])?;
+        drop(db);
+        let updated=observe_at(&cache,p.root(),&library,&||true)?;
+        assert!(updated.refreshed);
+        assert_eq!(updated.index_generation.as_deref(),Some(generation.as_str()));
+        assert_eq!(updated.sequence,previous.sequence+1);
+        let r=updated.rows[0].resolution.as_ref().unwrap();
+        assert_eq!(r.status,IdentityStatus::Deleted);
+        assert_eq!(r.basis,Some(IdentityBasis::CitationCandidate));
+        assert_eq!(r.candidates,vec![candidate.clone()]);
+        assert!(r.local_id.is_none()&&r.local_revision.is_none());
+        let cached=observe_at(&cache,p.root(),&library,&||true)?;
+        assert!(!cached.refreshed&&cached.changes.is_empty());assert_eq!(cached.rows,updated.rows);
+        drop(lib);
+        let dir=library.join("units").join(&candidate);
+        let unit=dir.join("unit.meta");let moved=td.path().join("moved-candidate-meta");
+        let exact_bytes=fs::read(&unit)?;let head=fs::read(dir.join("unit.head"))?;
+        fs::rename(&unit,&moved)?;
+        assert!(!unit.exists());assert_eq!(fs::read(dir.join("unit.head"))?,head);
+        assert_eq!(probe_reference_generation(&library),LibraryIdentityGeneration::Ready(generation.clone()));
+        let withheld=observe_at(&cache,p.root(),&library,&||true)?;
+        assert_eq!(withheld.index_generation,updated.index_generation);
+        let r=withheld.rows[0].resolution.as_ref().unwrap();
+        assert_eq!(r.status,IdentityStatus::Deleted);assert!(r.candidates.is_empty()&&r.local_id.is_none());
+        fs::rename(&moved,&unit)?;
+        assert_eq!(fs::read(&unit)?,exact_bytes);assert_eq!(fs::read(dir.join("unit.head"))?,head);
+        assert_eq!(probe_reference_generation(&library),LibraryIdentityGeneration::Ready(generation));
+        let returned=observe_at(&cache,p.root(),&library,&||true)?;
+        assert_eq!(returned.rows,updated.rows);assert_eq!(returned.sequence,updated.sequence);
+        assert_eq!(p.snapshot()?,saved);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_whole_unit_folder_move_requires_current_index_before_restored_link()->Result<()>{
+        let (td,library,studies,cache)=fixture()?;
+        let mut lib=Library::open(&library)?;
+        let id=lib.create_with_metadata("Physical move",Metadata{doi:Some("10.1234/move".into()),..Default::default()})?;
+        let retained=LiteratureSnapshot::from_manifest(&lib.load(&id)?)?;
+        let p=StudyProject::create(&studies,&library,"Study","")?;
+        let saved=p.link(1,retained.clone())?;
+        let initial=observe_at(&cache,p.root(),&library,&||true)?;
+        assert_eq!(status(&initial.rows[0]),IdentityStatus::ExactVersion);
+        let generation=LibraryIdentityGeneration::Ready(initial.index_generation.clone().unwrap());
+        drop(lib);
+        let unit=library.join("units").join(&id);let moved=td.path().join("held-whole-unit");
+        let meta=fs::read(unit.join("unit.meta"))?;let head=fs::read(unit.join("unit.head"))?;
+        let marker=library.join("index-projection.json");let marker_bytes=fs::read(&marker)?;
+        fs::rename(&unit,&moved)?;
+        // A genuine top-level folder move changes the index root proof.
+        // Read-only observation must not replace the marker or declare a
+        // fresh missing/candidate result based on that old derived index.
+        assert_eq!(probe_reference_generation(&library),LibraryIdentityGeneration::IndexUnavailable);
+        let withheld=observe_at(&cache,p.root(),&library,&||true)?;
+        assert_eq!(withheld.availability,ReferenceSyncAvailability::IndexUnavailable);
+        assert_eq!(withheld.index_generation,None);
+        let row=withheld.rows[0].resolution.as_ref().unwrap();
+        assert_eq!(row.status,IdentityStatus::IndexUnavailable);
+        assert!(row.local_id.is_none()&&row.local_revision.is_none()&&row.candidates.is_empty());
+        assert_eq!(fs::read(&marker)?,marker_bytes);assert_eq!(p.snapshot()?,saved);
+        fs::rename(&moved,&unit)?;
+        assert_eq!(fs::read(unit.join("unit.meta"))?,meta);assert_eq!(fs::read(unit.join("unit.head"))?,head);
+        assert_eq!(probe_reference_generation(&library),LibraryIdentityGeneration::IndexUnavailable);
+        // An actual authorized local writer reconciles the dirty projection;
+        // the observer itself never rebuilds the index or changes a reference.
+        drop(Library::open(&library)?);
+        let now=probe_reference_generation(&library);
+        assert!(matches!(now,LibraryIdentityGeneration::Ready(_)));assert_ne!(now,generation);
+        let restored=observe_at(&cache,p.root(),&library,&||true)?;
+        assert_eq!(restored.availability,ReferenceSyncAvailability::Ready);
+        assert_eq!(restored.rows,initial.rows);
+        assert_eq!(p.snapshot()?,saved);
+        assert_eq!(p.snapshot()?.references[0].current().unwrap().literature,retained);
+        assert_eq!(fs::read(unit.join("unit.meta"))?,meta);assert_eq!(fs::read(unit.join("unit.head"))?,head);
         Ok(())
     }
 

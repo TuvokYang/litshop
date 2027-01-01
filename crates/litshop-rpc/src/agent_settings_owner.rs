@@ -5,7 +5,8 @@ use crate::{roots::RootBinding, *};
 use anyhow::Result;
 use litshop_plugins::{
     agent_profiles::{AgentRegistry,AgentRoleKind,ResearchTransport},
-    agent_settings_projection::{profile_rows,network_rows,PreparedRoleChange},
+    agent_settings_projection::{profile_rows,profile_rows_with_catalog,open_existing_model_catalog,network_rows,PreparedRoleChange,
+        AgentModelOverview as ProjectedModelOverview,ModelInformationSource,PriceMeter,ReadTokenBasis,Catalog},
     approval_policy::ApprovalMode,
 };
 use sha2::{Digest,Sha256};
@@ -19,7 +20,8 @@ fn uuid()->String{uuid::Uuid::new_v4().to_string()}
 fn role_to_wire(role:AgentRoleKind)->i32{
     (match role{AgentRoleKind::Coordinator=>AgentSettingsRole::Coordinator,AgentRoleKind::Executor=>AgentSettingsRole::Executor,
         AgentRoleKind::Verifier=>AgentSettingsRole::Verifier,AgentRoleKind::Writer=>AgentSettingsRole::Writer,
-        AgentRoleKind::Reviewer=>AgentSettingsRole::Reviewer}) as i32
+        AgentRoleKind::Reviewer=>AgentSettingsRole::Reviewer,AgentRoleKind::Translator=>AgentSettingsRole::Translator,
+        AgentRoleKind::Assistant=>AgentSettingsRole::Assistant,AgentRoleKind::Researcher=>AgentSettingsRole::Researcher}) as i32
 }
 fn wire_to_role(role:i32)->Wire<AgentRoleKind>{
     Ok(match AgentSettingsRole::try_from(role).map_err(|_|invalid())?{
@@ -28,6 +30,9 @@ fn wire_to_role(role:i32)->Wire<AgentRoleKind>{
         AgentSettingsRole::Verifier=>AgentRoleKind::Verifier,
         AgentSettingsRole::Writer=>AgentRoleKind::Writer,
         AgentSettingsRole::Reviewer=>AgentRoleKind::Reviewer,
+        AgentSettingsRole::Translator=>AgentRoleKind::Translator,
+        AgentSettingsRole::Assistant=>AgentRoleKind::Assistant,
+        AgentSettingsRole::Researcher=>AgentRoleKind::Researcher,
         AgentSettingsRole::Unspecified=>return Err(invalid()),
     })
 }
@@ -39,6 +44,44 @@ fn transport(t:ResearchTransport)->i32{
     (match t{ResearchTransport::Native=>AgentSettingsTransport::Native,ResearchTransport::Xml=>AgentSettingsTransport::Xml,
         ResearchTransport::Both=>AgentSettingsTransport::Both}) as i32
 }
+fn model_source(s:ModelInformationSource)->i32{
+    (match s{ModelInformationSource::Acp=>AgentModelInformationSource::Acp,
+        ModelInformationSource::CatalogReference=>AgentModelInformationSource::CatalogReference,
+        ModelInformationSource::AcpWithCatalogReference=>AgentModelInformationSource::AcpWithCatalogReference}) as i32
+}
+fn model_price_wire(p:litshop_plugins::agent_settings_projection::ModelPriceInfo)->AgentModelPriceInfo{
+    AgentModelPriceInfo{
+        meter:(match p.meter{PriceMeter::Input=>AgentModelPriceMeter::Input,PriceMeter::Output=>AgentModelPriceMeter::Output,PriceMeter::CacheRead=>AgentModelPriceMeter::CacheRead,PriceMeter::CacheWrite=>AgentModelPriceMeter::CacheWrite}) as i32,
+        rate_micros_per_million_tokens:p.rate_micros_per_million_tokens,currency:p.currency,
+        read_basis:p.read_basis.map(|v|(match v{ReadTokenBasis::Fresh=>AgentModelReadTokenBasis::Fresh,ReadTokenBasis::Inclusive=>AgentModelReadTokenBasis::Inclusive}) as i32),
+        context_min_tokens:p.context_min_tokens,context_max_tokens_exclusive:p.context_max_tokens_exclusive,
+        time_start_minute:p.time_start_minute.map(u32::from),time_end_minute:p.time_end_minute.map(u32::from),weekday_mask:p.weekday_mask.map(u32::from),source:model_source(p.source),timezone:p.timezone,
+    }
+}
+fn long_decode_wire(v:litshop_plugins::agent_settings_projection::LongDecodeOutputReference)->AgentModelLongDecodeReference{
+    AgentModelLongDecodeReference{default_max_output_tokens:v.default_max_output_tokens,conditional_max_output_tokens:v.conditional_max_output_tokens,shared_context_tokens:v.shared_context_tokens}
+}
+fn model_overview_wire(value:ProjectedModelOverview)->Option<AgentModelOverview>{
+    let result=AgentModelOverview{
+        model:value.model,context_window:value.context_window,context_source:value.context_source.map(model_source),
+        max_input_tokens:value.max_input_tokens,max_input_source:value.max_input_source.map(model_source),
+        max_output_tokens:value.max_output_tokens,max_output_source:value.max_output_source.map(model_source),source:model_source(value.source),
+        capabilities:value.capabilities.into_iter().collect(),capability_source:value.capability_source.map(model_source),
+        acp_prompt_capabilities:value.acp_prompt_capabilities.map(|p|AgentModelPromptCapabilities{text:p.text,image:p.image,audio:p.audio,embedded_context:p.embedded_context}),
+        price_info:value.price_info.into_iter().map(model_price_wire).collect(),
+        offer_id:value.offer_id.map(|o|AgentModelOfferIdentity{provider_id:o.provider_id,api_model_id:o.api_model_id}),
+        catalog_long_decode:value.catalog_long_decode.map(long_decode_wire),
+        catalog_reference:value.catalog_reference.map(|r|AgentModelCatalogReference{model_vendor:r.model_vendor,model_name:r.model_name,ambiguous:r.ambiguous,truncated:r.truncated,
+            offers:r.offers.into_iter().map(|o|AgentModelCatalogOfferReference{provider_id:o.provider_id,provider_name:o.provider_name,public_base_url:o.public_base_url,api_model_id:o.api_model_id,
+                context_window:o.context_window,max_input_tokens:o.max_input_tokens,max_output_tokens:o.max_output_tokens,capability_overrides:o.capability_overrides.into_iter().collect(),
+                price_info:o.price_info.into_iter().map(model_price_wire).collect(),prices_truncated:o.prices_truncated,catalog_long_decode:o.catalog_long_decode.map(long_decode_wire)}).collect()}),
+    };
+    // This separate settings daemon has no live SessionStatus. A reference
+    // cannot masquerade as a negotiated result, even if future projection
+    // changes accidentally produce one. Optional overview failure hides only
+    // model metadata rather than disabling unrelated owner settings.
+    (result.source==AgentModelInformationSource::CatalogReference as i32&&crate::client::valid_model_overview(&result)).then_some(result)
+}
 struct View{id:String,registry:AgentRegistry}
 pub(crate) struct PreparedReview{pub(crate) challenge:ReviewAgentSettingsRole,change:PreparedRoleChange}
 pub(crate) struct AgentSettingsOwner{
@@ -47,12 +90,13 @@ pub(crate) struct AgentSettingsOwner{
     startup_role_writes:bool,
     owner_active:bool,
     role_review_active:bool,
+    rules_read_active:bool,
     view:Option<View>,
 }
 impl AgentSettingsOwner{
     pub(crate) fn open(root:&Path,allow_role_writes:bool)->Result<Self>{
         let value=Self{root:RootBinding::open(root)?,session:uuid(),startup_role_writes:allow_role_writes,
-            owner_active:false,role_review_active:false,view:None};
+            owner_active:false,role_review_active:false,rules_read_active:false,view:None};
         // Read and validate only; absent registry is a truthful empty catalog,
         // not creation. Root must already exist and be physically bound.
         value.read_registry()?;
@@ -61,10 +105,24 @@ impl AgentSettingsOwner{
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>){
         self.owner_active=host.is_some_and(|h|h.agent_settings_owner);
         self.role_review_active=self.owner_active&&self.startup_role_writes&&host.is_some_and(|h|h.agent_role_review);
+        self.rules_read_active=self.owner_active&&host.is_some_and(|h|h.native_owner_rules_read);
     }
     pub(crate) fn active(&self)->bool{self.owner_active}
     pub(crate) fn session(&self)->&str{if self.owner_active{&self.session}else{""}}
     pub(crate) fn can_review(&self)->bool{self.role_review_active}
+    pub(crate) fn rules_read_enabled(&self)->bool{self.owner_active&&self.rules_read_active}
+    pub(crate) fn owner_rules_read(&self,request:NativeOwnerRulesRead)->Wire<NativeOwnerRulesView>{
+        use crate::owner_rules_read as rules;
+        if !self.rules_read_enabled(){return Err(rules::unavailable())}
+        let scope=request.scope.ok_or_else(rules::invalid)?;
+        if rules::scope_level(&scope)?!=NativeOwnerRuleLevel::Global||scope.owner_session!=self.session{return Err(rules::invalid())}
+        rules::verify_rules_store(&self.root).map_err(|_|rules::stale())?;
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let review=litshop_research::owner_rule_policy::OwnerRuleEditReview::prepare_global(&self.registry_path(),vec![],&guard).map_err(|_|rules::stale())?;
+        let view=rules::checked_view(scope,review.expected_revision(),review.current_rules(),&guard).map_err(|_|rules::stale())?;
+        rules::verify_rules_store(&self.root).map_err(|_|rules::stale())?;
+        Ok(view) // inert read; drop review without approval or write
+    }
     fn registry_path(&self)->std::path::PathBuf{self.root.path().join("agent-profiles.json")}
     fn verify_controls(&self,profile_id:Option<&str>)->Result<()>{
         self.root.verify_optional_plain_file("agent-profiles.json")?;
@@ -82,7 +140,30 @@ impl AgentSettingsOwner{
     }
     fn issue_view(&mut self)->Wire<AgentSettingsProfiles>{
         let registry=self.read_registry().map_err(|_|changed())?;
-        let rows=profile_rows(&registry).map_err(|_|changed())?;
+        let rows=(||->Result<_>{
+            let verify=||->Result<()>{
+                for file in ["model-catalog.sqlite3","model-catalog.sqlite3-wal","model-catalog.sqlite3-shm","model-catalog.sqlite3-journal"]{
+                    self.root.verify_optional_plain_file(file)?;
+                }Ok(())
+            };
+            verify()?;
+            // Only this exact reviewed local configuration directory; no
+            // initialization, seed writes, provider calls, or arbitrary paths.
+            let path=self.root.path().join("model-catalog.sqlite3");
+            let missing=|p:&Path|matches!(std::fs::symlink_metadata(p),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+            let absent=||missing(&path)&&["model-catalog.sqlite3-wal","model-catalog.sqlite3-shm","model-catalog.sqlite3-journal"].iter().all(|f|missing(&self.root.path().join(f)));
+            let use_bundled=absent();
+            let catalog=if use_bundled{
+                // A true first run has no catalog or recovery sidecars;
+                // validated embedded seed remains an immutable reference in
+                // memory. Never create/change files in a reviewed read root.
+                Catalog::bundled_reference()?
+            }else{open_existing_model_catalog(&path)?};
+            let rows=profile_rows_with_catalog(&registry,Some(&catalog))?;
+            verify()?;
+            anyhow::ensure!(!use_bundled||absent(),"Catalog appeared during reference lookup");
+            Ok(rows)
+        })().or_else(|_|profile_rows(&registry)).map_err(|_|changed())?;
         let routes=(||->Result<_>{
             self.root.verify_optional_plain_file("network-routes.json")?;
             let routes=network_rows(&registry,&self.root.path().join("network-routes.json"))?;
@@ -116,7 +197,7 @@ impl AgentSettingsOwner{
                 working_directory:p.connection.working_directory.into(),environment_ref_count:u32::try_from(p.connection.environment_ref_count).map_err(|_|changed())?,
                 persistent_auth:p.connection.persistent_auth,require_os_isolation:p.connection.require_os_isolation,os_isolation_available:p.connection.os_isolation_available}),
             prompt:Some(AgentSettingsPrompt{template:p.prompt.template.into(),custom_configured:p.prompt.custom_configured}),
-            network,
+            network,model_overview:p.model_overview.and_then(model_overview_wire),
         })}).collect::<Wire<Vec<_>>>()?;
         let id=uuid();
         let reply=AgentSettingsProfiles{settings_session:self.session.clone(),view_id:id.clone(),

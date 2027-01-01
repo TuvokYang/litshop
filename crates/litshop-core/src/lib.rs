@@ -20,6 +20,7 @@ pub use agent_pdf_original::{AgentPdfOriginalProof,AgentPdfOriginalStage,MAX_AGE
 pub use agent_source::{AgentSourceLocator, AgentSourceSelection, AgentSourceSnapshot};
 mod evidence_note;
 pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSourceCheck, EvidenceVerificationReport, RecordedAnnotationLocation};
+pub mod editable_text;
 mod attachment_resources;
 mod attachment_ingest;
 mod import_unit;
@@ -70,6 +71,7 @@ pub use semantic_merge::{
 pub mod ocr_corrections;
 mod rich_notes;
 pub mod reader_assistant;
+pub mod literature_validation;
 mod note_backlinks;
 pub use note_backlinks::{BacklinkIndexReport,NoteLinkTarget, NoteBacklinkQuery, NoteBacklinkCursor, NoteBacklink, NoteBacklinkPage};
 pub use ocr_corrections::OcrCorrectionRecord;
@@ -79,7 +81,7 @@ mod unit_pack;
 pub use backup::{
     verify_library_snapshot, LibraryRestoreReport, LibrarySnapshotCatalog, SnapshotUnit,
 };
-pub use index::{CurrentManifestWitness,DesktopSortField,DesktopSortDirection,DesktopSort,DesktopCursor,DesktopItemRow,DesktopItemPage,TagFacetCursor,TagFacetPage,
+pub use index::{ResearchResultCandidateCursor,ResearchResultCandidates,MAX_RESEARCH_RESULT_CANDIDATES,CurrentManifestWitness,DesktopSortField,DesktopSortDirection,DesktopSort,DesktopCursor,DesktopItemRow,DesktopItemPage,TagFacetCursor,TagFacetPage,
     public_item_url,
     InitialProjectionProfile, IndexProfile, IndexRefresh, IndexStatus, ItemPage, DeletedItemPage, ListCursor, PageText, PdfIndexOptions, PdfIndexOcrOptions, PdfIndexCursor, PdfIndexProgress, PdfPageReceipt, PdfPageReceiptKind, SearchHit, SearchKind,
     SearchQuery, PlaintextIndexCursor, PlaintextIndexProgress, SemanticIndexCursor, SemanticIndexProgress, SemanticPosition, SourceCoverage, SourceCoverageKind, SourceCoverageState, SourceCoverageRange, SourceCoverageSummary,
@@ -206,6 +208,22 @@ pub struct AnnotationInput {
     #[serde(default)]
     pub color: Option<String>,
 }
+/// Exact authority-publication receipt for a PDF reader gesture. A failed
+/// derived-index projection is not a failed annotation publication.
+pub struct ReaderMarkupReceipt {
+    pub annotation_id: String,
+    pub manifest: UnitManifest,
+    pub changed: bool,
+    pub projection_warning: Option<anyhow::Error>,
+}
+impl ReaderMarkupReceipt {
+    fn legacy_result(self) -> Result<String> {
+        match self.projection_warning {
+            Some(error) => Err(error),
+            None => Ok(self.annotation_id),
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Annotation {
     pub id: String,
@@ -291,6 +309,7 @@ impl LibraryReader {
     pub fn list(&self) -> Result<Vec<ItemSummary>> {
         self.search("")
     }
+    pub fn validation_status(&self,id:&str)->Result<Option<literature_validation::ValidationStatus>>{literature_validation::current_status(&self.root,id)}
     pub fn search(&self, query: &str) -> Result<Vec<ItemSummary>> {
         if let Some(db) = index::reader_db(&self.root) {
             return index::search_items(&db, query);
@@ -301,6 +320,8 @@ impl LibraryReader {
     }
 }
 pub struct Library {
+    // Stop the bounded local worker before releasing the writer/root handles.
+    validation_worker:Option<literature_validation::ValidationWorker>,
     root: PathBuf,
     // Declaration order is teardown order: the SQLite connection MUST
     // close before releasing the lifetime writer lock.
@@ -359,6 +380,7 @@ impl Library {
             }
         }
         let mut lib = Self {
+            validation_worker:None,
             root,
             db,
             _writer_lock: lock,
@@ -389,8 +411,20 @@ impl Library {
                 lib.warnings.push(format!("canonical adoption for {} rolled back; staged evidence preserved in recovery/rolled-back",recovery.unit_id));
             }
         }
+        lib.validation_worker=literature_validation::ValidationWorker::start(lib.root.clone());
         Ok(lib)
     }
+
+    pub fn validation_worker_state(&self)->literature_validation::ValidationWorkerState{
+        self.validation_worker.as_ref().map_or(literature_validation::ValidationWorkerState::Unavailable,|w|w.state())
+    }
+    pub fn validation_status(&self,id:&str)->Result<Option<literature_validation::ValidationStatus>>{literature_validation::current_status(&self.root,id)}
+    /// Request a durable pause/resume for the single library validator. Wait
+    /// for the returned acknowledgment on a background lane, not the writer.
+    pub fn request_validation_pause(&self,paused:bool)->Result<std::sync::mpsc::Receiver<Result<()>>>{
+        self.validation_worker.as_ref().context("Validation worker unavailable")?.request_pause(paused)
+    }
+    fn notify_validation(&self,m:&UnitManifest){if !m.deleted&&!self.private_import_stage{if let Some(w)=&self.validation_worker{w.notice(&m.id,m.revision);}}}
 
     pub fn root(&self) -> &Path {
         &self.root
@@ -794,7 +828,10 @@ impl Library {
         let m = self.load_live_for_edit(id)?;
         self.append_reader_annotation(m, input)
     }
-    fn append_reader_annotation(&mut self, mut m: UnitManifest, input: AnnotationInput) -> Result<String> {
+    fn append_reader_annotation(&mut self, m: UnitManifest, input: AnnotationInput) -> Result<String> {
+        self.append_reader_annotation_receipt(m,input)?.legacy_result()
+    }
+    fn append_reader_annotation_receipt(&mut self, mut m: UnitManifest, input: AnnotationInput) -> Result<ReaderMarkupReceipt> {
         let root = self.unit_path(&m.id)?;
         let attachment = m
             .attachments
@@ -823,8 +860,8 @@ impl Library {
             sha256: f.sha256,
             size: f.size,
         });
-        self.commit(m)?;
-        Ok(aid)
+        let (manifest,projection)=self.commit_revision(m)?;
+        Ok(ReaderMarkupReceipt{annotation_id:aid,manifest,changed:true,projection_warning:projection.err()})
     }
 
     /// Insert a completed gesture, or edit the same sidecar ID without rebinding
@@ -832,21 +869,58 @@ impl Library {
     /// source against the *same manifest* that is committed, not a stale UI copy.
     pub fn save_reader_markup(&mut self, id: &str, existing: Option<&str>, input: AnnotationInput,
         source_matches: impl FnOnce(&UnitManifest) -> bool) -> Result<String> {
+        self.save_reader_markup_receipt(id,existing,input,source_matches)?.legacy_result()
+    }
+
+    /// Background reader admission: verify the *actual* bytes of the
+    /// exact attachment/delta before writing any annotation sidecar. The
+    /// verified path must be the same path originally displayed, and the
+    /// existing same-manifest source predicate is checked again at commit.
+    /// This is a fresh bounded streaming proof, not a lock against unrelated
+    /// external writers after verification.
+    pub fn save_verified_reader_markup_receipt(&mut self,id:&str,existing:Option<&str>,
+        input:AnnotationInput,expected_path:&Path,
+        source_matches:impl Fn(&UnitManifest)->bool)->Result<ReaderMarkupReceipt>{
+        let delta=match input.anchor.get("delta_id"){
+            None|Some(serde_json::Value::Null)=>None,
+            Some(v)=>Some(v.as_str().context("invalid PDF display delta")?.to_owned()),
+        };
+        let attachment=input.attachment_id.clone();
+        let matches=|m:&UnitManifest|source_matches(m)&&delta.as_ref().is_none_or(|delta|m.deltas.iter().any(|d|
+            &d.id==delta&&d.attachment_id==attachment&&m.attachments.iter().any(|a|
+                a.id==attachment&&a.version==d.attachment_version)));
+        ensure!(matches(&self.load_live_for_edit(id)?),"PDF annotation source has changed");
+        let path=match &delta{
+            Some(delta)=>self.verified_delta_path(id,delta)?,
+            None=>self.verified_attachment_path(id,&input.attachment_id)?,
+        };
+        ensure!(path.as_os_str()==expected_path.as_os_str(),"PDF annotation display path changed");
+        self.save_reader_markup_receipt(id,existing,input,matches)
+    }
+
+    /// Like save_reader_markup, but retains the exact committed manifest even
+    /// if SQLite projection or its publication marker fails after authority
+    /// publication. A returned Err establishes no receipt; callers must
+    /// reconcile the library before retrying an uncertain publication.
+    pub fn save_reader_markup_receipt(&mut self, id: &str, existing: Option<&str>, input: AnnotationInput,
+        source_matches: impl FnOnce(&UnitManifest) -> bool) -> Result<ReaderMarkupReceipt> {
         let m = self.load_live_for_edit(id)?;
         ensure!(source_matches(&m), "PDF annotation source has changed");
-        let Some(existing) = existing else { return self.append_reader_annotation(m, input) };
+        let Some(existing) = existing else { return self.append_reader_annotation_receipt(m, input) };
         let a = m.annotations.iter().find(|a|a.id==existing).context("PDF annotation has been removed")?;
         ensure!(a.attachment_id==input.attachment_id && a.page==input.page
             && a.anchor.get("delta_id")==input.anchor.get("delta_id")
             && m.attachments.iter().any(|t|t.id==a.attachment_id && t.version==a.attachment_version),
             "PDF annotation target has changed");
         let comment=if input.comment.is_empty(){a.comment.clone()}else{input.comment};
-        if a.color==input.color && a.comment==comment{return Ok(existing.into());}
+        if a.color==input.color && a.comment==comment {
+            return Ok(ReaderMarkupReceipt{annotation_id:existing.into(),manifest:m,changed:false,projection_warning:None});
+        }
         let update=AnnotationInput{attachment_id:a.attachment_id.clone(),kind:a.kind.clone(),
             text:a.text.clone(),comment,page:a.page,timestamp_ms:a.timestamp_ms,
             anchor:a.anchor.clone(),color:input.color};
-        self.update_annotation_in_manifest(m,existing,update,&||true)?;
-        Ok(existing.into())
+        let (manifest,projection)=self.update_annotation_receipt(m,existing,update,&||true)?;
+        Ok(ReaderMarkupReceipt{annotation_id:existing.into(),manifest,changed:true,projection_warning:projection.err()})
     }
 
     /// Edit a stable annotation ID; write a new immutable annotation record.
@@ -864,7 +938,10 @@ impl Library {
         ensure!(!m.deleted, "unit is deleted");
         self.update_annotation_in_manifest(m,annotation_id,input,guard)
     }
-    fn update_annotation_in_manifest(&mut self,mut m:UnitManifest,annotation_id:&str,input:AnnotationInput,guard:&dyn Fn()->bool)->Result<()> {
+    fn update_annotation_in_manifest(&mut self,m:UnitManifest,annotation_id:&str,input:AnnotationInput,guard:&dyn Fn()->bool)->Result<()> {
+        self.update_annotation_receipt(m,annotation_id,input,guard)?.1
+    }
+    fn update_annotation_receipt(&mut self,mut m:UnitManifest,annotation_id:&str,input:AnnotationInput,guard:&dyn Fn()->bool)->Result<(UnitManifest,Result<()>)> {
         let root = self.unit_path(&m.id)?;
         let av = m
             .attachments
@@ -901,7 +978,7 @@ impl Library {
             sha256: f.sha256,
             size: f.size,
         };
-        self.commit(m)
+        self.commit_revision(m)
     }
     pub fn remove_annotation(&mut self, id: &str, annotation_id: &str) -> Result<()> {
         let mut m = self.load(id)?;
@@ -1455,10 +1532,14 @@ impl Library {
         if self.private_import_stage {
             return Ok(());
         }
+        self.notify_validation(m);
         self.warnings=index::project(&self.db,m,&self.root)?;
         Ok(())
     }
-    fn commit(&mut self, mut m: UnitManifest) -> Result<()> {
+    fn commit(&mut self, m: UnitManifest) -> Result<()> {
+        self.commit_revision(m)?.1
+    }
+    fn commit_revision(&mut self, mut m: UnitManifest) -> Result<(UnitManifest,Result<()>)> {
         let root = self.unit_path(&m.id)?;
         let prior = self.load(&m.id)?;
         ensure!(prior.revision == m.revision, "stale unit revision");
@@ -1477,11 +1558,12 @@ impl Library {
             && !m.deleted && !prior.deleted
             && prior.annotations != m.annotations && prior.attachments == m.attachments
         {
+            self.notify_validation(&m);
             index::project_annotation(&self.db, &m, &self.root).map(|warnings| self.warnings = warnings)
         } else {
             self.project(&m)
         };
-        result.context("revision stored safely, SQLite projection needs rebuilding")
+        Ok((m,result.context("revision stored safely, SQLite projection needs rebuilding")))
     }
 
     fn install_stage(
@@ -2604,4 +2686,58 @@ fn sync_dir(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn sync_dir(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod reader_markup_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn projection_failure_keeps_exact_published_annotation_receipt() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let mut lib=Library::open(dir.path().join("lib"))?;
+        let unit=lib.create("PDF reader receipt")?;
+        let input_path=dir.path().join("source.pdf");
+        let original=b"%PDF-1.7\nimmutable original\n";
+        fs::write(&input_path,original)?;
+        lib.add_attachment(&unit,&input_path)?;
+        let before=lib.load(&unit)?;
+        let attachment=before.attachments[0].clone();
+        let input=AnnotationInput{attachment_id:attachment.id.clone(),kind:"highlight".into(),
+            text:"quote".into(),comment:String::new(),page:Some(0),timestamp_ms:None,
+            anchor:serde_json::json!({"delta_id":null,"rect":[0.1,0.2,0.5,0.3]}),
+            color:Some("#F6CB38".into())};
+        // Actual SQLite fault only when publishing a newer projection: the
+        // source revision must already have been durably published first.
+        lib.db.execute_batch(&format!(
+            "CREATE TEMP TRIGGER reject_reader_insert BEFORE INSERT ON unit_projection
+                 WHEN NEW.revision>{0} BEGIN SELECT RAISE(ABORT,'reader projection test'); END;
+             CREATE TEMP TRIGGER reject_reader_update BEFORE UPDATE OF revision ON unit_projection
+                 WHEN NEW.revision>{0} BEGIN SELECT RAISE(ABORT,'reader projection test'); END;",
+            before.revision))?;
+        let check=|m:&UnitManifest|m.attachments.iter().any(|a|a.id==attachment.id
+            &&a.version==attachment.version&&a.sha256==attachment.sha256);
+        let receipt=lib.save_reader_markup_receipt(&unit,None,input.clone(),check)?;
+        assert!(receipt.changed&&receipt.projection_warning.is_some());
+        assert_eq!(receipt.manifest.revision,before.revision+1);
+        assert_eq!(receipt.manifest.annotations.len(),1);
+        let saved=receipt.annotation_id;
+        assert_eq!(receipt.manifest.annotations[0].id,saved);
+        let actual=lib.load_revision(&unit,receipt.manifest.revision)?;
+        assert_eq!(actual.annotations[0].id,saved);
+        assert_eq!(fs::read(lib.verified_attachment_path(&unit,&attachment.id)?)?,original);
+        drop(lib); // drops TEMP triggers, re-open repairs the dirty index
+        let mut lib=Library::open(dir.path().join("lib"))?;
+        let unchanged=lib.save_reader_markup_receipt(&unit,Some(&saved),input.clone(),check)?;
+        assert!(!unchanged.changed&&unchanged.projection_warning.is_none());
+        assert_eq!(unchanged.annotation_id,saved);
+        assert_eq!(unchanged.manifest.annotations.len(),1);
+        let mut recolor=input;recolor.color=Some("#112233".into());
+        let changed=lib.save_reader_markup_receipt(&unit,Some(&saved),recolor,check)?;
+        assert!(changed.changed&&changed.projection_warning.is_none());
+        assert_eq!(changed.annotation_id,saved);
+        assert_eq!(changed.manifest.annotations.len(),1);
+        assert_eq!(changed.manifest.revision,actual.revision+1);
+        Ok(())
+    }
 }

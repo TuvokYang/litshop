@@ -770,6 +770,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         anyhow::ensure!((1..=500).contains(&query.limit), "本机查询上限须为1–500");
+        if self.library_results.is_some(){
+            anyhow::ensure!(self.guard_switch(cx),"Finish current library operation");
+            self.library_results=None;
+        }
         self.tag_facets.bind_root(&self.root);
         // A search within the selected collection retains that exact UUID
         // only if its typed query still contains the corresponding key.

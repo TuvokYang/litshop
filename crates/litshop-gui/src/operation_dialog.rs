@@ -238,6 +238,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        anyhow::ensure!(tab!=ServiceTab::Capture,crate::i18n::text("operation.close-first"));
         if self.desktop.operation == Some(OperationKind::Services) {
             self.desktop.service_tab = tab;
             self.services.output_open = false;
@@ -278,9 +279,9 @@ impl Workbench {
         match kind {
             OperationKind::New => self.desktop.new_open,
             OperationKind::Search => self.desktop.filter_open,
-            // The batch interaction has an intentional in-panel toggle.
-            // It must not close the native window; its explicit close button does.
-            OperationKind::Batch => true,
+            // The former inline toggle is gone; the owned footer's Cancel
+            // sets this flag false to close the exact child.
+            OperationKind::Batch => self.batch_panel_open,
             OperationKind::Organization => self.organization.management,
             OperationKind::Profiles => self.profiles.show,
             OperationKind::Services => self.services.open,
@@ -410,7 +411,6 @@ impl Workbench {
             OperationKind::Profiles => self.profiles.rebind_inputs(window, cx),
             OperationKind::Services => {
                 self.services.rebind_inputs(window, cx);
-                self.browser_connector.rebind_inputs(window, cx);
                 if self.desktop.service_tab==ServiceTab::Security {rebind_input(&mut self.mcp_port_input, window, cx, "", false);}
             }
             _ => {}

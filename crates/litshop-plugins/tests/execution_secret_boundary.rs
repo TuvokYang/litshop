@@ -5,6 +5,8 @@ use serde_json::json;
 use std::{path::PathBuf,sync::{Arc,atomic::{AtomicUsize,Ordering}},time::Duration};
 
 const SENTINEL:&str="synthetic-host-key-3c5f0192";
+const NUMERIC_SENTINEL:&str="73926410582739"; // synthetic decimal, not a real credential
+const NUMERIC_VALUE:u64=73926410582739;
 const PEER:&str=r#"
 import sys,json
 def read():return json.loads(sys.stdin.readline())
@@ -56,8 +58,57 @@ fn real_acp_masks_prompt_denies_native_credentials_and_never_streams_split_secre
 }
 
 #[test]
+fn actual_native_known_numeric_scalar_denied_before_dispatch_and_result_wire()->Result<()> {
+    const SCRIPT:&str=r#"
+import json,sys
+number=73926410582739
+def read():return json.loads(sys.stdin.readline())
+def emit(v):print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def reply(r,v):emit(dict(id=r['id'],result=v))
+r=read();reply(r,dict(protocolVersion=1,agentCapabilities={'_meta':{'litshop.researchTools':{'version':1}},'sessionCapabilities':{'systemPrompt':{}}}))
+r=read();reply(r,dict(sessionId='S'))
+r=read();turn=r['params']['_meta']['litshop.researchTools']['turnId']
+def call(id,args):
+ emit(dict(id=id,method='_litshop/research/call',params={'sessionId':'S','turnId':turn,'callId':id,'name':'search_library','arguments':args}))
+ response=read()
+ assert str(number) not in json.dumps(response)
+ return response
+assert 'error' in call('bad-input',{'nested':[{'count':number}]})
+assert 'error' in call('bad-result',{'query':'numeric result'})
+x=call('ordinary',{'query':'ordinary'})
+assert x['result']['value']=={'count':42,'ratio':3.25,'flags':[True,False,None]}
+emit(dict(method='session/update',params={'sessionId':'S','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'SCALAR_GUARD_OK'}}}))
+reply(r,dict(stopReason='end_turn'))
+"#;
+    let guard=ResultGuard::default();
+    guard.replace_matcher(Arc::new(|bytes|bytes.windows(NUMERIC_SENTINEL.len()).any(|b|b==NUMERIC_SENTINEL.as_bytes())));
+    let calls=Arc::new(AtomicUsize::new(0));let n=calls.clone();
+    let native=AcpNativeTools::new(vec![json!({"name":"search_library","inputSchema":{"type":"object"}})],move|_,args|{
+        n.fetch_add(1,Ordering::SeqCst);
+        if args["query"]=="ordinary"{Ok(json!({"count":42,"ratio":3.25,"flags":[true,false,null]}))}
+        else{Ok(json!({"nested":[{"count":NUMERIC_VALUE}]}))}
+    })?;
+    let mut cfg=AcpConfig::new(PathBuf::from("/usr/bin/python3"),vec!["-B".into(),"-c".into(),SCRIPT.into()]);
+    cfg.trusted_external_process=true;cfg.timeout=Duration::from_secs(5);
+    let mut client=AcpClient::spawn(cfg)?;client.set_result_guard(guard);client.initialize()?;
+    client.set_session_setup(AcpSessionSetup::new(Some(native),Some("Research fixture".into()))?)?;
+    let id=client.new_session()?;let mut events=vec![];
+    assert_eq!(client.prompt_with_events(&id,"Inspect ordinary measurements",|e|events.push(e))?.text,"SCALAR_GUARD_OK");
+    assert_eq!(calls.load(Ordering::SeqCst),2);
+    assert!(!serde_json::to_string(&events)?.contains(NUMERIC_SENTINEL));Ok(())
+}
+
+#[test]
 #[ignore="requires isolated XDG_CONFIG_HOME for the real transcript journal"]
 fn real_xml_result_is_withheld_before_review_or_continuation_and_prompt_history_is_masked()->Result<()>{
+    xml_guarded_result_fixture(json!({"title":SENTINEL}),SENTINEL)
+}
+#[test]
+#[ignore="requires isolated XDG_CONFIG_HOME for the real transcript journal"]
+fn actual_xml_known_numeric_scalar_result_withheld_before_continuation()->Result<()> {
+    xml_guarded_result_fixture(json!({"nested":[{"count":NUMERIC_VALUE}]}),NUMERIC_SENTINEL)
+}
+fn xml_guarded_result_fixture(result:serde_json::Value,forbidden:&'static str)->Result<()> {
     use litshop_plugins::{acp_sessions::{SessionManager,SessionPhase},agent_profiles::AgentProfile,agent_loop::ToolResult};
     let td=tempfile::tempdir()?;
     let script=td.path().join("peer.py");let marker=td.path().join("peer-stage");
@@ -81,10 +132,11 @@ for line in sys.stdin:
  if 'id' in r:print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
 "#)?;
     let mut profile=AgentProfile::new("Credential XML fixture".into(),PathBuf::from("/usr/bin/python3").canonicalize()?)?;
+    profile.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Xml;
     profile.args=vec![script.to_string_lossy().into_owned(),marker.to_string_lossy().into_owned()];
     profile.cwd=Some(td.path().to_owned());profile.timeout_seconds=10;
     let guard=ResultGuard::default();
-    guard.replace_matcher(Arc::new(|bytes|bytes.windows(SENTINEL.len()).any(|b|b==SENTINEL.as_bytes())));
+    guard.replace_matcher(Arc::new(move|bytes|bytes.windows(forbidden.len()).any(|b|b==forbidden.as_bytes())));
     let mut manager=SessionManager::new();manager.set_result_guard(guard)?;
     let id=uuid::Uuid::new_v4().to_string();
     let setup=AcpSessionSetup::default().with_xml_loop(&["get_item".into()],false)?;
@@ -103,9 +155,9 @@ for line in sys.stdin:
     wait(Some(turn))?;
     let call=manager.xml_pending_call(&id,turn).expect("reviewable safe XML call");
     let effect=manager.xml_authorize_tool(&id,&call)?;
-    assert!(effect.finish(ToolResult::Returned(json!({"title":SENTINEL}))).is_err());
+    assert!(effect.finish(ToolResult::Returned(result)).is_err());
     let saved=serde_json::to_string(&manager.history(&id)?)?;
-    assert!(!saved.contains(SENTINEL)&&!saved.contains("0123456789")&&saved.contains("******"));
+    assert!(!saved.contains(forbidden)&&!saved.contains("0123456789")&&saved.contains("******"));
     assert!(manager.send_xml_continuation(&id,turn,"invented","result".into(),true).is_err());
     manager.close(&id)?;
     Ok(())
@@ -138,6 +190,7 @@ emit(dict(method='session/update',params={'sessionId':'S','update':{'sessionUpda
 reply(r,dict(stopReason='end_turn'))
 "#)?;
     let mut profile=AgentProfile::new("Security signal fixture".into(),"/usr/bin/python3".into())?;
+    profile.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Native;
     profile.args=vec!["-B".into(),script.to_string_lossy().into_owned()];
     profile.timeout_seconds=5;
     let project=uuid::Uuid::new_v4().to_string();let task=uuid::Uuid::new_v4().to_string();let run=uuid::Uuid::new_v4().to_string();

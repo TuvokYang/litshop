@@ -44,6 +44,7 @@ fn main() {
     if std::env::args().any(|v|v=="--queue-proof"||v=="--cancel-dispatch-proof"||v=="--prompt-attachments"||v=="--prompt-audio"||v=="--prompt-audio-wrong-cap"||v=="--prompt-audio-pre-cancel"){queue_proof();return;}
     if std::env::args().any(|v|v=="--legacy-config"){legacy();return;}
     if std::env::args().any(|v|v=="--restricted-config"){restricted();return;}
+    if std::env::args().any(|v|v=="--capacity-controls"){capacity_controls();return;}
     let (mut model, mut thought, mut context) = (
         String::from("small"),
         String::from("low"),
@@ -211,6 +212,71 @@ fn restricted(){
 }
 
 
+/// Exact non-standard ACP capacity selections. No arbitrary numeric
+/// setters: only the actual select values this controlled peer reports.
+fn capacity_controls(){
+    let(mut context,mut output)=("200k","4096");
+    let controls=|context:&str,output:&str|json!([
+        {"id":"contextWindow","name":"Context window","category":"context_window","type":"select","currentValue":context,"options":[{"value":"200k","name":"200K"},{"value":"1m","name":"1M"}]},
+        {"id":"maxOutputTokens","name":"Max output tokens","category":"max_output_tokens","type":"select","currentValue":output,"options":[{"value":"4096","name":"4K"},{"value":"8192","name":"8K"}]},
+        {"id":"approvalMode","name":"Max output tokens","category":"max_output_tokens","type":"select","currentValue":"a","options":[{"value":"a","name":"A"}]},
+        {"id":"outputLimit","name":"Max output tokens","category":"output_token_limit","type":"boolean","currentValue":false},
+        {"id":"arbitrary","name":"Max output tokens","category":"max_output_tokens","type":"select","currentValue":"a","options":[{"value":"a","name":"A"}]}
+    ]);
+    for line in io::stdin().lock().lines(){
+        let req:Value=serde_json::from_str(&line.unwrap()).unwrap();let id=req["id"].clone();let p=&req["params"];
+        match req["method"].as_str(){
+            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"options":{}}}}})),
+            Some("session/options")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":controls(context,output)}})),
+            Some("session/new")=>{
+                assert_eq!(p["configOptions"],json!([{"configId":"contextWindow","value":"1m"},{"configId":"maxOutputTokens","value":"8192"}]));
+                context="1m";output="8192";
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"capacities","configOptions":controls(context,output)}}));
+            },
+            Some("session/set_config_option")=>{
+                assert_eq!(p["sessionId"],"capacities");
+                match p["configId"].as_str(){
+                    Some("maxOutputTokens")=>{assert_eq!(p["value"],"4096");output="4096";},
+                    Some("contextWindow")=>{assert_eq!(p["value"],"200k");context="200k";},
+                    _=>panic!("Unadvertised or forbidden capacity reached actual wire"),
+                }
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":controls(context,output)}}));
+            },
+            Some("session/prompt")=>{
+                assert_eq!(p["sessionId"],"capacities");
+                match p["prompt"][0]["text"].as_str().unwrap(){
+                    "refuse without starting"=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"refusal"}})),
+                    "change during active turn"=>{
+                        assert_eq!(context,"1m");context="200k";
+                        update("capacities",controls(context,output));
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                    },
+                    "finish reviewed configuration"=>{
+                        // Same effective choices, different labels. This must
+                        // neither invalidate the captured cache notice nor
+                        // create a fresh notice while the turn ends.
+                        let mut rows=controls(context,output);
+                        rows[0]["name"]=json!("Context window (display)");
+                        rows[0]["options"][0]["name"]=json!("200K (display)");
+                        update("capacities",rows);
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                    },
+                    "candidate-only update"=>{
+                        // The accepted 200k value does not change; one extra
+                        // option appears. No false pending warning.
+                        let mut rows=controls(context,output);
+                        rows[0]["options"].as_array_mut().unwrap().push(json!({"value":"2m","name":"2M"}));
+                        update("capacities",rows);
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                    },
+                    _=>panic!("Unexpected or pre-cancelled capacity prompt reached the peer"),
+                }
+            },
+            Some("session/close")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{}})),
+            _=>panic!("Unexpected capacity fixture RPC"),
+        }
+    }
+}
 fn queue_proof(){
     let cancellation_proof=std::env::args().any(|v|v=="--cancel-dispatch-proof");
     let mut actual_prompt_count=0usize;
@@ -291,7 +357,7 @@ fn queue_proof(){
                 if text=="abnormal-fixture"{
                     emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"max_tokens"}}));continue;
                 }
-                let response=match text{"scratch-identity"=>std::env::current_dir().unwrap().to_str().unwrap().into(),"xml-queued"=>r#"<tool_call name="get_item" id="read-1"><arguments>{&quot;id&quot;:&quot;entry&quot;}</arguments></tool_call>"#.into(),s if s.starts_with("<tool_result")=>"XML final".into(),other=>format!("ACK:{other}")};
+                let response=match text{"scratch-identity"=>std::env::current_dir().unwrap().to_str().unwrap().into(),"xml-queued"=>r#"<tool_call name="get_item" id="read-1"><arguments>{&quot;id&quot;:&quot;entry&quot;}</arguments></tool_call>"#.into(),"xml-main-idle-proof"=>r#"<tool_call name="read_coordinator_progress" id="read-idle-1"><arguments>{}</arguments></tool_call>"#.into(),s if s.starts_with("<tool_result")=>"XML final".into(),other=>format!("ACK:{other}")};
                 emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":response}}}}));
                 emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"usage_update","used":11,"size":100}}}));
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));

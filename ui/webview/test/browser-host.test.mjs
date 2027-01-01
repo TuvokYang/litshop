@@ -58,3 +58,28 @@ test('hot reload retains only opaque selection identities and fixed revision-qua
  assert.deepEqual(await host.assetsVersion(),{version:1,cssRevision:rev,jsRevision:'b'.repeat(64)});
  await assert.rejects(()=>new BrowserReadHost(async()=>Response.json({version:1,cssRevision:'bad',jsRevision:rev})).assetsVersion());
 });
+
+test('sidebar typography is independently scoped to proportional UI text, not research content',async()=>{
+ const css=await readFile(new URL('../dist/browser.css',import.meta.url),'utf8');
+ assert.match(css,/\.browser-sidebar\{font-family:"Segoe UI","Microsoft YaHei UI",system-ui,"PingFang SC","Noto Sans CJK SC",sans-serif;font-weight:400;letter-spacing:normal\}/);
+ assert.match(css,/\.browser-sidebar \.browser-row-title\{font-family:inherit;font-weight:400;font-size:14px;letter-spacing:normal\}/);
+ assert.ok(!/\.browser-content\{[^}]*font-family:/.test(css));
+});
+
+test('sealed result root requires actual capability, uses opaque continuation, accepts sparse pages and denies hidden fields',async()=>{
+ const token='10000000-0000-4000-8000-000000000002',ticket='10000000-0000-4000-8000-000000000003',rid='10000000-0000-4000-8000-000000000001';
+ const cap={version:1,readOnly:true,library:true,researchProgress:false,sealedResearchResultList:true};
+ const sparse={items:[],examined:12,unverified:1,hasMore:true,nextToken:token};
+ let calls=[];
+ const host=new BrowserReadHost(async(url,options)=>{calls.push(url);if(url.endsWith('/capabilities'))return Response.json(cap);if(url.endsWith('/results'))return Response.json(sparse);assert.deepEqual(JSON.parse(options.body),{token});return Response.json({items:[{id:rid,title:'Actual sealed',revision:'2'}],examined:2,unverified:0,hasMore:false});});
+ assert((await host.capabilities()).sealedResearchResultList);assert.deepEqual(await host.sealedResults(),sparse);
+ assert.deepEqual((await host.sealedResults(token)).items,[{id:rid,title:'Actual sealed',revision:'2'}]);
+ assert.equal(calls.length,3);
+ const old=new BrowserReadHost(async()=>Response.json({...cap,sealedResearchResultList:undefined}));await old.capabilities();await assert.rejects(old.sealedResults());
+ for(const bad of [{...sparse,path:'/private'}, {...sparse,examined:13}, {...sparse,unverified:13},{...sparse,hasMore:false},{...sparse,nextToken:'not-token'},{...sparse,items:[{id:rid,title:'Lookalike',revision:'1'}]},{...sparse,items:[{id:rid,title:'Seal',revision:'2',rawProof:'secret'}]}]){
+  const h=new BrowserReadHost(async(url)=>Response.json(url.endsWith('/capabilities')?cap:bad));await h.capabilities();await assert.rejects(h.sealedResults());
+ }
+ const replay=new BrowserReadHost(async(url)=>Response.json(url.endsWith('/capabilities')?cap:{...sparse,nextToken:ticket}));await replay.capabilities();await assert.rejects(replay.sealedResults(ticket));
+ assert.deepEqual(parsePreviewSelection({mode:'library',sealedResults:true,itemId:rid}),{mode:'library',sealedResults:true,itemId:rid});
+ assert.equal(parsePreviewSelection({mode:'library',sealedResults:true,cursor:token}),undefined);
+});

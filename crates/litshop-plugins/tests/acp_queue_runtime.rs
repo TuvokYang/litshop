@@ -11,8 +11,9 @@ fn complete(m:&SessionManager,id:&str,turn:u64){
 }
 fn profile()->AgentProfile{
  let mut p=AgentProfile::new("Owned queue fixture".into(),PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture"))).unwrap();
- p.args=vec!["--queue-proof".into()];p.timeout_seconds=10;p
+ p.args=vec!["--queue-proof".into()];p.timeout_seconds=10;p.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Native;p
 }
+fn xml_profile()->AgentProfile{let mut p=profile();p.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Xml;p}
 fn start(m:&mut SessionManager,id:&str,root:&std::path::Path,scope:QueueScope){
  m.open_new(id.into(),profile().review().unwrap(),vec![],true,|_|None).unwrap();
  wait(m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.join("queues"),scope).unwrap();
@@ -134,7 +135,7 @@ fn close(m:&mut SessionManager,id:&str){
  use litshop_plugins::{acp::AcpSessionSetup,agent_loop::ToolResult};
  let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="xml-queue";let scope=QueueScope::default();
  let setup=AcpSessionSetup::new(None,None).unwrap().with_xml_loop(&["get_item".into()],false).unwrap();
- m.open_new_with_setup(id.into(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ m.open_new_with_setup(id.into(),xml_profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
  wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
  let t=m.send(id,"initial".into(),true).unwrap();
  let a=m.enqueue_after(id,t,"xml-queued".into(),"show".into(),true).unwrap();
@@ -154,11 +155,168 @@ fn close(m:&mut SessionManager,id:&str){
  assert_eq!(snapshot.entries.len(),1);assert_eq!(snapshot.entries[0].id,b.id);assert_eq!(snapshot.entries[0].after_turn,t);
  let tail=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();assert_eq!(tail.entry_id,b.id);complete(&m,id,tail.turn);close(&mut m,id);
 }
+#[test]fn actual_xml_scoped_read_release_rechecks_after_worker_admission(){
+ use litshop_plugins::{acp::{AcpSessionSetup,OwnedTurnGuard},agent_loop::ToolResult,turn_telemetry::TurnOutcome,
+  turn_transcript::TurnTranscriptStore};
+ use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+ for admitted in [false,true]{
+  let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();
+  let setup=AcpSessionSetup::default().with_xml_loop(&["get_item".into()],false).unwrap();
+  m.open_new_with_setup(id.clone(),xml_profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+  wait(&m,&id,|s|s.phase==SessionPhase::Ready);
+  let epoch=m.status(&id).unwrap().session_epoch;
+  let first=m.send(&id,"xml-queued".into(),true).unwrap();complete(&m,&id,first);
+  let call=m.xml_pending_call(&id,first).unwrap();
+  let wire=m.xml_authorize_tool(&id,&call).unwrap().finish(ToolResult::Returned(serde_json::json!({"title":"reviewed selected source"}))).unwrap().unwrap();
+  let calls=Arc::new(AtomicUsize::new(0));let c=calls.clone();
+  // Queue admission and the worker's pre-journal check pass. The exact
+  // post-encoding writer admission then observes authority loss.
+  let guard:OwnedTurnGuard=Arc::new(move||c.fetch_add(1,Ordering::SeqCst)<2||admitted);
+  assert!(m.send_xml_continuation_guarded(&id,first,"add_note",&wire,"read result".into(),true,guard.clone()).is_err());
+  assert_eq!(calls.load(Ordering::SeqCst),0);
+  let next=m.send_xml_continuation_guarded(&id,first,"get_item",&wire,"read result".into(),true,guard).unwrap();
+  if admitted{
+   complete(&m,&id,next);assert_eq!(m.last_turn(&id).unwrap().result.text,"XML final");
+   let receipt=m.logical_terminal(&id).unwrap();assert!(receipt.provider_end_turn_verified);
+   close(&mut m,&id);
+  }else{
+   wait(&m,&id,|s|s.phase==SessionPhase::Failed&&s.active_turn.is_none());
+   let receipt=m.logical_terminal(&id).unwrap();assert!(!receipt.provider_end_turn_verified);
+   assert_eq!(m.last_turn(&id).unwrap().turn,first);
+   let record=TurnTranscriptStore::default_device().unwrap().read(&epoch,next).unwrap();
+   let terminal=record.terminal.unwrap();assert_eq!(terminal.outcome,TurnOutcome::Failed);
+   assert!(terminal.assistant_text.is_empty(),"a provider result arrived despite refused admission");
+   let deadline=Instant::now()+Duration::from_secs(10);
+   while m.forget_closed(&id).is_err(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));}
+  }
+  assert_eq!(calls.load(Ordering::SeqCst),3);
+ }
+}
+#[test]fn actual_guarded_task_evidence_uses_separate_source_proof_once_at_writer(){
+ use litshop_plugins::{acp::AcpSessionSetup,acp_sessions::ReviewedTaskEvidenceGuard,
+  agent_loop::TaskAttemptBinding,turn_telemetry::TurnOutcome,turn_transcript::{TranscriptScope,TurnTranscriptStore}};
+ use std::sync::{Arc,atomic::{AtomicUsize,AtomicBool,Ordering}};
+ for (cheap_worker,full_ok,revoke_after_full) in [(true,true,false),(true,false,false),(false,true,false),(true,true,true)]{
+  let mut m=SessionManager::new();
+  let id=uuid::Uuid::new_v4().to_string();let project=uuid::Uuid::new_v4().to_string();let task=uuid::Uuid::new_v4().to_string();
+  let scope=TranscriptScope{project_id:Some(project.clone()),project_revision:Some(1),task_id:Some(task.clone()),task_attempt_id:Some(id.clone())};
+  let authority=Arc::new(AtomicBool::new(true));let live=authority.clone();
+  let setup=AcpSessionSetup::default().for_task(TaskAttemptBinding{project_id:project,project_revision:1,task_id:task,task_revision:1,run_id:id.clone()}).unwrap()
+   .with_session_authority_guard(move||live.load(Ordering::Acquire));
+  m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+  wait(&m,&id,|s|s.phase==SessionPhase::Ready);let epoch=m.status(&id).unwrap().session_epoch;
+  let cheap=Arc::new(AtomicUsize::new(0));let full=Arc::new(AtomicUsize::new(0));
+  let make=||{
+   let c=cheap.clone();let f=full.clone();let live=authority.clone();
+   ReviewedTaskEvidenceGuard::new(Arc::new(move||c.fetch_add(1,Ordering::SeqCst)==0||cheap_worker),
+    Arc::new(move||{f.fetch_add(1,Ordering::SeqCst);if revoke_after_full{live.store(false,Ordering::Release);}full_ok}))
+  };
+  let prompt="selected original excerpt: test proof";
+  assert!(m.send_exact_task_visible_guarded(&id,"stale-epoch",&scope,prompt.into(),"reviewed excerpt".into(),make()).is_err());
+  let mut stale=scope.clone();stale.project_revision=Some(2);
+  assert!(m.send_exact_task_visible_guarded(&id,&epoch,&stale,prompt.into(),"reviewed excerpt".into(),make()).is_err());
+  assert_eq!(cheap.load(Ordering::SeqCst),0);assert_eq!(full.load(Ordering::SeqCst),0);
+  let turn=m.send_exact_task_visible_guarded(&id,&epoch,&scope,prompt.into(),"reviewed excerpt".into(),make()).unwrap();
+  if cheap_worker&&full_ok&&!revoke_after_full{
+   complete(&m,&id,turn);assert_eq!(m.last_turn(&id).unwrap().result.text,format!("ACK:{prompt}"));close(&mut m,&id);
+  }else{
+   wait(&m,&id,|s|s.phase==SessionPhase::Failed&&s.active_turn.is_none());
+   assert!(m.last_turn(&id).is_none(),"no provider response on refused disclosure");
+   let record=TurnTranscriptStore::default_device().unwrap().read(&epoch,turn);
+   if cheap_worker{
+    let terminal=record.unwrap().terminal.unwrap();assert_eq!(terminal.outcome,TurnOutcome::Failed);assert!(terminal.assistant_text.is_empty());
+   }else{assert!(record.is_err(),"cheap failure must precede journaling");}
+   assert!(m.send_exact_task_visible_guarded(&id,&epoch,&scope,prompt.into(),"reviewed excerpt".into(),make()).is_err(),"failed actor must not replay");
+   let deadline=Instant::now()+Duration::from_secs(10);
+   while m.forget_closed(&id).is_err(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));}
+  }
+  assert_eq!(cheap.load(Ordering::SeqCst),2);
+  assert_eq!(full.load(Ordering::SeqCst),usize::from(cheap_worker));
+ }
+ // Retrospective transcript scope association is not a reviewed launch.
+ let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();
+ let scope=TranscriptScope{project_id:Some(uuid::Uuid::new_v4().to_string()),project_revision:Some(1),
+  task_id:Some(uuid::Uuid::new_v4().to_string()),task_attempt_id:Some(id.clone())};
+ m.open_new(id.clone(),profile().review().unwrap(),vec![],true,|_|None).unwrap();m.bind_transcript_scope(&id,&scope).unwrap();
+ wait(&m,&id,|s|s.phase==SessionPhase::Ready);let epoch=m.status(&id).unwrap().session_epoch;
+ let no_call=ReviewedTaskEvidenceGuard::new(Arc::new(||panic!("ordinary actor cannot run reviewed evidence guard")),Arc::new(||panic!("ordinary actor cannot run source proof")));
+ assert!(m.send_exact_task_visible_guarded(&id,&epoch,&scope,"source".into(),"reviewed".into(),no_call).is_err());
+ assert_eq!(m.status(&id).unwrap().started_turn_count,Some(0));close(&mut m,&id);
+}
+
+#[test]fn actual_project_main_observer_is_exact_nonowning_and_cannot_reanimate(){
+ use litshop_plugins::acp::AcpSessionSetup;
+ use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+ let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();let project=uuid::Uuid::new_v4().to_string();
+ let current=Arc::new(AtomicBool::new(true));
+ let setup=||{let live=current.clone();AcpSessionSetup::default().for_project(&project,1).unwrap().with_session_authority_guard(move||live.load(Ordering::Acquire))};
+ m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup(),true,|_|None).unwrap();
+ wait(&m,&id,|s|s.phase==SessionPhase::Ready);let old_epoch=m.status(&id).unwrap().session_epoch;
+ assert!(m.live_project_main_actor_guard(&id,&project,2,&old_epoch).is_err());
+ assert!(m.project_main_ready_status(&id,&project,2,&old_epoch).is_none());
+ assert!(m.project_main_ready_status(&id,&project,1,"wrong-epoch").is_none());
+ assert!(m.live_project_main_actor_guard(&id,&project,1,"wrong-epoch").is_err());
+ let until=Instant::now()+Duration::from_secs(5);
+ let original=loop{if let Ok(g)=m.live_project_main_actor_guard(&id,&project,1,&old_epoch){break g}
+  assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));};
+ // Busy snapshots fail closed, so require an actual observable live instant.
+ let until=Instant::now()+Duration::from_secs(5);
+ while !original()||m.project_main_ready_status(&id,&project,1,&old_epoch).is_none(){assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));}
+ current.store(false,Ordering::Release);assert!(!original(),"existing reviewed actor authority revoked");
+ m.close(&id).unwrap();assert!(!original());assert!(m.project_main_ready_status(&id,&project,1,&old_epoch).is_none());close(&mut m,&id);assert!(!original());
+ current.store(true,Ordering::Release);
+ m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup(),true,|_|None).unwrap();
+ wait(&m,&id,|s|s.phase==SessionPhase::Ready);let new_epoch=m.status(&id).unwrap().session_epoch;
+ assert_ne!(old_epoch,new_epoch);assert!(!original());assert!(m.project_main_ready_status(&id,&project,1,&old_epoch).is_none());
+ assert!(m.live_project_main_actor_guard(&id,&project,1,&old_epoch).is_err());
+ let until=Instant::now()+Duration::from_secs(5);
+ let new=loop{if let Ok(g)=m.live_project_main_actor_guard(&id,&project,1,&new_epoch){break g}
+  assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));};
+ close(&mut m,&id);assert!(!new());assert!(!original());
+}
+#[test]fn actual_project_main_logical_idle_fence_rejects_xml_intermediate_ready_and_accepts_native_terminal(){
+ use litshop_plugins::{acp::{AcpNativeTools,AcpSessionSetup},agent_loop::ToolResult,agent_profiles::ResearchTransport};
+ use serde_json::json;
+ let project=uuid::Uuid::new_v4().to_string();
+ let wait_idle=|manager:&SessionManager,id:&str,epoch:&str|{
+  let until=Instant::now()+Duration::from_secs(5);
+  while manager.project_main_ready_status(id,&project,1,epoch).is_none(){assert!(Instant::now()<until,"No exact logical idle actor");thread::sleep(Duration::from_millis(5));}
+ };
+ // Actual project main XML workflow, not an independent generic session.
+ let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();let mut p=profile();p.research_transport=ResearchTransport::Xml;
+ let setup=AcpSessionSetup::default().for_project(&project,1).unwrap().with_xml_loop(&["read_coordinator_progress".into()],false).unwrap().with_xml_main_coordinator(&id).unwrap().with_session_authority_guard(||true);
+ m.open_new_with_setup(id.clone(),p.review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ let epoch=wait(&m,&id,|s|s.phase==SessionPhase::Ready).session_epoch;wait_idle(&m,&id,&epoch);
+ let t=m.send(&id,"xml-main-idle-proof".into(),true).unwrap();complete(&m,&id,t);
+ let call=m.xml_pending_call(&id,t).expect("Actual pending Coordinator tool frame");assert_eq!(call.name,"read_coordinator_progress");
+ assert!(m.logical_terminal(&id).is_none());assert!(m.project_main_ready_status(&id,&project,1,&epoch).is_none(),"Physical Ready is not logical idle");
+ // Exact same live actor authority is still available; it cannot stand in
+ // for the stricter owner-mutation idle observation.
+ let until=Instant::now()+Duration::from_secs(5);
+ loop{if m.live_project_main_actor_guard(&id,&project,1,&epoch).is_ok(){break}assert!(Instant::now()<until);thread::sleep(Duration::from_millis(5));}
+ let effect=m.xml_authorize_tool(&id,&call).unwrap();assert!(m.project_main_ready_status(&id,&project,1,&epoch).is_none());
+ let wire=effect.finish(ToolResult::Returned(json!({"tasks":[]}))).unwrap().unwrap();
+ assert!(m.project_main_ready_status(&id,&project,1,&epoch).is_none(),"Awaiting exact disclosure is not idle");
+ let terminal=m.send_xml_continuation(&id,t,&wire,"Reviewed Coordinator result".into(),true).unwrap();complete(&m,&id,terminal);
+ assert!(m.logical_terminal(&id).unwrap().provider_end_turn_verified);wait_idle(&m,&id,&epoch);close(&mut m,&id);
+ // Real native tool-capable project actor; actual native completion remains
+ // admissible once its logical machine is terminal, not just handshake-ready.
+ let id=uuid::Uuid::new_v4().to_string();let mut p=profile();p.args=vec!["--queue-lifecycle".into()];p.research_transport=ResearchTransport::Native;
+ let tools=AcpNativeTools::new_guarded(vec![litshop_plugins::lifecycle_wire::definition("complete").unwrap()],|name,_,current|{
+  assert!(current());assert_eq!(name,"complete");Ok(json!({"report_recorded":true,"terminal":true,"success_verified":false}))
+ }).unwrap();
+ let setup=AcpSessionSetup::new(Some(tools),Some("Owned native idle fixture".into())).unwrap().for_project(&project,1).unwrap().with_session_authority_guard(||true);
+ m.open_new_with_setup(id.clone(),p.review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ let epoch=wait(&m,&id,|s|s.phase==SessionPhase::Ready).session_epoch;wait_idle(&m,&id,&epoch);
+ let t=m.send(&id,"first lifecycle".into(),true).unwrap();assert!(m.project_main_ready_status(&id,&project,1,&epoch).is_none());complete(&m,&id,t);
+ assert!(m.logical_terminal(&id).unwrap().provider_end_turn_verified);wait_idle(&m,&id,&epoch);close(&mut m,&id);
+}
+
 #[test]fn withholding_xml_call_stops_original_queued_claim_not_next(){
  use litshop_plugins::acp::AcpSessionSetup;
  let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="xml-denied";let scope=QueueScope::default();
  let setup=AcpSessionSetup::default().with_xml_loop(&["get_item".into()],false).unwrap();
- m.open_new_with_setup(id.into(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ m.open_new_with_setup(id.into(),xml_profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
  wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
  let t=m.send(id,"first".into(),true).unwrap();m.enqueue_after(id,t,"xml-queued".into(),"xml".into(),true).unwrap();
  let b=m.enqueue_after(id,t,"must not run".into(),"next".into(),true).unwrap();complete(&m,id,t);

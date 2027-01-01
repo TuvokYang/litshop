@@ -8,6 +8,7 @@ pub const MAX_HTML_SOURCE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const INLINE_PREFIX: &[u8] = b";base64,";
 const MARKER: &str = "litshopinertpayloadmarker";
 const KEEP: usize = 8192;
+pub(super) const SEMANTIC_MARKUP_LIMIT:&str="HTML semantic markup exceeds 16 MiB after bounded inline-media projection";
 
 pub(super) struct Snapshot {
     pub bytes: Vec<u8>,
@@ -78,7 +79,7 @@ pub(super) fn project(reader: impl Read, size: u64, available: u64) -> Result<Pr
             Projection::Budget
         } else {
             Projection::Unsupported(
-                "HTML semantic markup exceeds 16 MiB after bounded inline-media projection",
+                SEMANTIC_MARKUP_LIMIT,
             )
         }
     };

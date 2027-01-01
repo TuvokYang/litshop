@@ -6,7 +6,7 @@ use crate::owned_dialog::{self,DialogOwner,DialogSpec};
 use gpui_component::{Disableable,Sizable};
 use gpui_component::button::{Button,ButtonVariants};
 use litshop_plugins::{execution_secret_wire::{Receipt,Request},execution_result_guard::ResultGuard};
-use litshop_research::{execution_secrets::{SecretManager,SecretDraft,SecretDescriptor,SecretValue,SecretStatus,StorageMode,ReviewedSecretFile},lifecycle_tools::{LifecycleLease,SecretRequestReview}};
+use litshop_research::{execution_secrets::{SecretManager,SecretDraft,SecretDescriptor,SecretValue,SecretStatus,StorageMode,ReviewedSecretFile,SessionSecretRegistry,SessionSecretFile},lifecycle_tools::{LifecycleLease,SecretRequestReview}};
 use std::sync::Mutex;
 use litshop_research::execution_secrets::{DotenvImportReview,DotenvEntryState,DotenvImportStatus};
 use uuid::Uuid;
@@ -108,30 +108,43 @@ impl Render for SecretField{
 struct SharedSecrets {
     manager:Arc<Mutex<Option<SecretManager>>>,
     guard:ResultGuard,
+    sessions:SessionSecretRegistry,
     ready:Arc<AtomicBool>,
     os_vault:Arc<AtomicBool>,
 }
 struct SecretGlobal(SharedSecrets);
 impl gpui::Global for SecretGlobal{}
-fn refresh_guard(manager:&SecretManager,guard:&ResultGuard)->Result<()>{
-    let matcher=Arc::new(manager.matcher_for_host().map_err(|_|denied())?);
-    let projector=matcher.clone();let max_pattern_bytes=matcher.max_pattern_bytes();
-    guard.replace_matcher_and_projector_with_bound(Arc::new(move|bytes:&[u8]|matcher.contains_bytes(bytes)),Arc::new(move|text:&str,scope|projector.project_text_for_scope(text,scope)),max_pattern_bytes);Ok(())
+fn refresh_guard(manager:Option<&SecretManager>,guard:&ResultGuard,sessions:&SessionSecretRegistry)->Result<()>{
+    // The old persistent catalog is retained exclusively for explicit owner
+    // operations and literature provider access. Its values can be redacted
+    // globally, but it is never an execution-session alias source.
+    let legacy=manager.map(|m|m.matcher_for_host().map(Arc::new)).transpose().map_err(|_|denied())?;
+    let legacy_projection=legacy.clone();let legacy_max=legacy.as_ref().map_or(0,|m|m.max_pattern_bytes());
+    let match_sessions=sessions.clone();let project_sessions=sessions.clone();let bound_sessions=sessions.clone();
+    guard.replace_matcher_and_projector_with_dynamic_bound(
+        Arc::new(move|bytes:&[u8]|legacy.as_ref().is_some_and(|m|m.contains_bytes(bytes))||match_sessions.contains_bytes(bytes)),
+        Arc::new(move|text:&str,_scope|{
+            let text=match &legacy_projection{Some(m)=>m.project_text_for_scope(text,None)?,None=>text.to_owned()};
+            project_sessions.project_text(&text)
+        }),
+        Arc::new(move||legacy_max.max(bound_sessions.max_pattern_bytes()))
+    );Ok(())
 }
 impl SharedSecrets{
     fn global(cx:&mut App)->Self{
         if !cx.has_global::<SecretGlobal>(){
-            let shared=Self{manager:Arc::new(Mutex::new(None)),guard:ResultGuard::default(),ready:Arc::new(AtomicBool::new(false)),os_vault:Arc::new(AtomicBool::new(false))};
+            let shared=Self{manager:Arc::new(Mutex::new(None)),guard:ResultGuard::default(),sessions:SessionSecretRegistry::default(),ready:Arc::new(AtomicBool::new(false)),os_vault:Arc::new(AtomicBool::new(false))};
             // No loaded secret catalog yet. Keep ordinary nonsecret research
             // usable on a cold device; baseline ResultGuard still masks known
             // credential prefixes and rejects sensitive fields/locators. Only
             // a verified matcher can advertise secret requests or aliases.
+            let _=refresh_guard(None,&shared.guard,&shared.sessions);
             let worker=shared.clone();
             let _=std::thread::Builder::new().name("owner-secret-manager".into()).spawn(move||{
                 if let Ok(manager)=SecretManager::open_default(){
                     if let Ok(mut slot)=worker.manager.lock(){
                         worker.os_vault.store(manager.storage_available(StorageMode::OsVault),Ordering::Release);
-                        let protected=refresh_guard(&manager,&worker.guard).is_ok();
+                        let protected=refresh_guard(Some(&manager),&worker.guard,&worker.sessions).is_ok();
                         *slot=Some(manager);worker.ready.store(protected,Ordering::Release);
                     }
                 }
@@ -151,7 +164,7 @@ impl SharedSecrets{
         let manager=slot.as_mut().ok_or_else(denied)?;
         self.guard.block();
         let result=f(manager).map_err(|_|denied());
-        if refresh_guard(manager,&self.guard).is_err(){
+        if refresh_guard(Some(manager),&self.guard,&self.sessions).is_err(){
             self.ready.store(false,Ordering::Release);
             // Commit may already have occurred. Do not claim credentials are
             // safe to use when the output guard could not be re-established.
@@ -162,42 +175,15 @@ impl SharedSecrets{
     }
 }
 pub(super) fn shared_result_guard(cx:&mut App)->ResultGuard{SharedSecrets::global(cx).guard}
-/// Only called for an explicit owner Compose/Send or task-instruction save.
-/// Typing, draft rendering, AI output and provider callbacks cannot enroll a
-/// credential. Detected unknown API tokens remain scoped and session-only.
-pub(super) fn project_prompt(text:&str,project:Option<&str>,cx:&App)->Result<String>{
-    let scope=project.map(Uuid::parse_str).transpose().map_err(|_|denied())?;
-    let shared=&cx.try_global::<SecretGlobal>().ok_or_else(denied)?.0;
-    if let Some(scope)=scope.filter(|id|!id.is_nil()).filter(|_|shared.ready()){
-        let ranges=litshop_plugins::execution_result_guard::potential_credential_spans(text);
-        // A malicious pasted document must not fill an unbounded owner catalog.
-        // Known values in another scope are deliberately never enrolled again.
-        if !ranges.is_empty(){
-            let unknown=shared.read(|m|{let matcher=m.matcher_for_host()?;Ok(ranges.iter().take(4).any(|r|text.get(r.clone()).is_some_and(|t|!matcher.contains_bytes(t.as_bytes()))))}).unwrap_or(false);
-            if unknown{
-                let _=shared.write(|m|{
-                    for range in ranges.into_iter().take(4){
-                        let Some(token)=text.get(range)else{continue};
-                        if token.contains('*')||token.contains("[credential")||m.matcher_for_host()?.contains_bytes(token.as_bytes()){continue}
-                        let id=Uuid::new_v4().simple().to_string();
-                        let draft=SecretDraft{name:format!("User API input {}",&id[..8]),purpose:"Owner-supplied API credential".into(),variable:format!("API_INPUT_{}",id[..16].to_ascii_uppercase()),projects:vec![scope]};
-                        // Explicit user send is the enrollment action. No
-                        // persistent value or network/execution grant follows.
-                        if let Ok(value)=SecretValue::from_owned(token.to_owned()){
-                            let _=m.register_ingress_session_secret(scope,draft,value,true);
-                        }
-                    }Ok(())
-                }); // Always project, even if registration failed/capacity reached.
-            }
-        }
-    }
-    shared.guard.project_prompt_for_scope(text,scope)
+/// Project-level auto-enrollment previously mixed different sessions and
+/// persisted metadata. Before an actual session binding exists, only project
+/// a safe masked copy; the original UI field is not modified.
+pub(super) fn project_prompt(text:&str,_project:Option<&str>,cx:&App)->Result<String>{
+    cx.try_global::<SecretGlobal>().ok_or_else(denied)?.0.guard.project_prompt_for_scope(text,None)
 }
-/// Recheck the materialized request/display without enrolling referenced or
-/// generated material. The session guard independently repeats this at send.
-pub(super) fn project_outgoing(text:&str,project:Option<&str>,cx:&App)->Result<String>{
-    let scope=project.map(Uuid::parse_str).transpose().map_err(|_|denied())?;
-    cx.try_global::<SecretGlobal>().ok_or_else(denied)?.0.guard.project_prompt_for_scope(text,scope)
+/// Recheck materialized request/display before persistence and API delivery.
+pub(super) fn project_outgoing(text:&str,_project:Option<&str>,cx:&App)->Result<String>{
+    cx.try_global::<SecretGlobal>().ok_or_else(denied)?.0.guard.project_prompt_for_scope(text,None)
 }
 struct Pending{
     review:SecretRequestReview,live:Arc<AtomicBool>,reply:mpsc::SyncSender<Option<Receipt>>,
@@ -208,14 +194,10 @@ pub(super) struct SecretRequests{
 impl SecretRequests{
     pub(super) fn new(cx:&mut App)->Self{let(tx,rx)=mpsc::sync_channel(MAX_PENDING);Self{shared:SharedSecrets::global(cx),tx,rx,pending:VecDeque::new(),attempted:None}}
     pub(super) fn guard(&self)->ResultGuard{self.shared.guard.clone()}
-    pub(super) fn available(&self)->bool{self.shared.ready()}
+    pub(super) fn available(&self)->bool{self.shared.sessions.available()}
     pub(super) fn attach(&self,life:LifecycleLease)->Result<LifecycleLease>{
-        anyhow::ensure!(self.available(),"Private secret manager unavailable");
-        let shared=self.shared.clone();let tx=self.tx.clone();
-        life.with_secret_requests(move|review,current|{
-            if !current()||!shared.ready(){return Err(denied())}
-            let draft=draft_for(&review)?;
-            shared.read(|m|m.validate_draft(&draft))?;
+        let tx=self.tx.clone();
+        let life=life.with_secret_requests(move|review,current|{
             if !current(){return Err(denied())}
             let (reply,rx)=mpsc::sync_channel(1);let live=Arc::new(AtomicBool::new(true));
             let deadline=review.deadline;
@@ -227,7 +209,9 @@ impl SecretRequests{
                 }
             }
             live.store(false,Ordering::Release);Err(denied())
-        })
+        })?;
+        life.register_secret_redaction(&self.shared.sessions)?;
+        Ok(life)
     }
     pub(super) fn poll(&mut self)->bool{
         let mut changed=false;
@@ -243,20 +227,12 @@ impl SecretRequests{
 }
 impl Drop for SecretRequests{fn drop(&mut self){for pending in &self.pending{pending.live.store(false,Ordering::Release);}}}
 fn current(p:&Pending)->bool{p.live.load(Ordering::Acquire)&&Instant::now()<p.review.deadline}
-fn draft_for(review:&SecretRequestReview)->Result<SecretDraft>{
-    Ok(SecretDraft{name:review.request.name.clone(),purpose:review.request.purpose.clone(),variable:review.request.variable.clone(),
-        projects:vec![Uuid::parse_str(review.binding.project.as_deref().ok_or_else(denied)?).map_err(|_|denied())?]})
-}
-fn receipt(d:SecretDescriptor)->Receipt{
-    let status=match d.status{SecretStatus::Available=>"available",SecretStatus::Missing=>"missing",SecretStatus::Disabled=>"disabled",SecretStatus::BackendUnavailable=>"backend_unavailable"};
-    Receipt{alias:d.alias,name:d.name,purpose:d.purpose,variable:d.variable,status:status.into(),available:d.enabled&&d.status==SecretStatus::Available}
-}
 struct RequestDialog{
-    owner:DialogOwner<AgentWindow>,review:SecretRequestReview,live:Arc<AtomicBool>,shared:SharedSecrets,field:Entity<SecretField>,
-    storage:StorageMode,saving:std::rc::Rc<Cell<bool>>,error:Option<&'static str>,file:Option<ReviewedSecretFile>,
+    owner:DialogOwner<AgentWindow>,review:SecretRequestReview,live:Arc<AtomicBool>,field:Entity<SecretField>,
+    saving:std::rc::Rc<Cell<bool>>,error:Option<&'static str>,file:Option<SessionSecretFile>,
 }
 impl RequestDialog{
-    fn new(owner:DialogOwner<AgentWindow>,review:SecretRequestReview,live:Arc<AtomicBool>,shared:SharedSecrets,window:&mut Window,cx:&mut Context<Self>)->Self{
+    fn new(owner:DialogOwner<AgentWindow>,review:SecretRequestReview,live:Arc<AtomicBool>,window:&mut Window,cx:&mut Context<Self>)->Self{
         let close=review.clone();
         let _=owner.on_closed(cx,move|agent,_,cx|{let _=agent.secret_requests.decide(&close,None);cx.notify();});
         let field=cx.new(|cx|SecretField::new(window,cx));
@@ -270,7 +246,7 @@ impl RequestDialog{
             let result=cx.update(|window,app|weak.update(app,|d,cx|{if !d.current()&&!d.saving.get(){window.remove_window();return false}cx.notify();true}));
             if !matches!(result,Ok(Ok(true))){break}
         }).detach();
-        Self{owner,review,live,shared,field,storage:StorageMode::SessionOnly,saving,error:None,file:None}
+        Self{owner,review,live,field,saving,error:None,file:None}
     }
     fn current(&self)->bool{self.live.load(Ordering::Acquire)&&Instant::now()<self.review.deadline}
     fn close(&self,window:&mut Window,cx:&mut Context<Self>){
@@ -282,8 +258,8 @@ impl RequestDialog{
         let _=crate::file_picker::request(crate::file_picker::Request::file().title(i18n::text("secret.file")),window,cx,|d,result,w,cx|{
             let Ok(Some(paths))=result else{return};let Some(path)=paths.into_iter().next() else{return};
             if !d.current()||d.saving.get(){return}
-            let Ok(draft)=draft_for(&d.review)else{return};let shared=d.shared.clone();let busy=d.saving.clone();busy.set(true);
-            let task=cx.background_executor().spawn(async move{shared.read(|m|m.prepare_secret_file(&path,draft))});
+            let review=d.review.clone();let busy=d.saving.clone();busy.set(true);
+            let task=cx.background_executor().spawn(async move{review.prepare_file(&path)});
             cx.spawn_in(w,async move|weak,cx|{let result=task.await;
                 let _=cx.update(|_,app|weak.update(app,|d,cx|{
                     d.saving.set(false);if !d.current(){return}
@@ -297,17 +273,15 @@ impl RequestDialog{
         if !self.current()||self.saving.get()||!(self.field.read(cx).ready()||self.file.is_some()){return}
         let current=self.owner.update_entity(cx,|agent,_|agent.lifecycle_question_current(&self.review.binding)).unwrap_or(false);
         if !current{return}
-        let Ok(draft)=draft_for(&self.review)else{return};
         let file=self.file.take();
         let value=if file.is_none(){match self.field.update(cx,|f,cx|f.take(cx)){Ok(v)=>Some(v),Err(_)=>{self.error=Some("secret.invalid");cx.notify();return}}}else{None};
         self.field.update(cx,|f,cx|f.set_enabled(false,cx));
-        let shared=self.shared.clone();let storage=self.storage;let live=self.live.clone();let deadline=self.review.deadline;
+        let review=self.review.clone();let live=self.live.clone();let deadline=self.review.deadline;
         self.saving.set(true);self.error=None;
         let task=cx.background_executor().spawn(async move{
-            shared.write(|m|{
-                anyhow::ensure!(live.load(Ordering::Acquire)&&Instant::now()<deadline,"Request expired");
-                match file{Some(review)=>m.import_reviewed_secret_file(review,true,storage),None=>m.insert(draft,value.ok_or_else(denied)?,storage)}
-            }).map(receipt)
+            let current=||live.load(Ordering::Acquire)&&Instant::now()<deadline;
+            anyhow::ensure!(current(),"Request expired");
+            match file{Some(file)=>review.accept_file(file,true,&current),None=>review.accept_value(value.ok_or_else(denied)?,true,&current)}
         });
         cx.spawn_in(window,async move|weak,cx|{
             let result=task.await;
@@ -344,7 +318,7 @@ impl Render for RequestDialog{
             .child(div().text_xs().font_family("monospace").child(approval_visible(&r.variable)))
             .child(div().flex().items_center().gap_2().child(div().flex_1().child(if self.file.is_some(){div().text_sm().child(i18n::text("secret.file-selected")).into_any_element()}else{self.field.clone().into_any_element()}))
                 .child(Button::new("secret-file").small().ghost().disabled(self.saving.get()).label(i18n::compact("secret.file")).on_click(cx.listener(|d,_,w,cx|d.choose_file(w,cx)))))
-            .child(storage_controls(self.storage,self.shared.os_vault.load(Ordering::Acquire),self.saving.get(),|d:&mut RequestDialog,mode,cx|{d.storage=mode;cx.notify();},cx))
+            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("secret.session-private")))
             .children(self.error.map(|e|div().text_xs().text_color(rgb(ds::DANGER)).child(i18n::text(e))))
             .child(div().flex_1())
             .child(div().flex().items_center().justify_end().gap_2()
@@ -364,9 +338,9 @@ impl AgentWindow{
     }
     fn open_secret_request(&mut self,id:&str,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let p=self.secret_requests.pending.iter().find(|p|p.review.review_id==id&&current(p)&&self.lifecycle_question_current(&p.review.binding)).ok_or_else(denied)?;
-        let review=p.review.clone();let live=p.live.clone();let shared=self.secret_requests.shared.clone();
+        let review=p.review.clone();let live=p.live.clone();
         owned_dialog::open(window,cx,DialogSpec::new(i18n::text("secret.request"),460.,275.).min_size(390.,250.).icon("shield"),
-            move|owner,w,cx|RequestDialog::new(owner,review,live,shared,w,cx))?;
+            move|owner,w,cx|RequestDialog::new(owner,review,live,w,cx))?;
         Ok(())
     }
     pub(super) fn render_secret_request(&self,cx:&mut Context<Self>)->Option<Div>{
@@ -517,5 +491,68 @@ impl AgentWindow{
         assert_eq!(b.masked(),"•".repeat(15));assert!(!b.append("\n"));
         b.backspace();assert_eq!(b.masked(),"•".repeat(14));b.clear();assert!(!b.ready());assert_eq!(b.masked(),"");
         assert!(b.append("abcd"));assert!(b.take().is_ok());assert!(!b.ready());
+    }
+}
+
+// Dedicated native-only literature API credential acquisition. Reuses the
+// private input buffer and single owner-held SecretManager; never an ordinary
+// text field or a model-facing tool credential.
+#[derive(Clone)]
+pub(crate) struct LiteratureApiAccess(SharedSecrets);
+impl LiteratureApiAccess {
+    pub(crate) fn new(cx:&mut App)->Self{Self(SharedSecrets::global(cx))}
+    pub(crate) fn prepare(&self,query:litshop_capture::literature_search::LiteratureQuery,route:litshop_network::ResolvedRoute)->Result<litshop_research::execution_secrets::LiteratureApiReview>{
+        anyhow::ensure!(self.0.ready(),i18n::text("acquisition.api.unavailable"));
+        self.0.read(|m|m.prepare_literature_search(query,route)).map_err(|_|anyhow!(i18n::text("acquisition.api.unavailable")))
+    }
+    pub(crate) fn execute(&self,review:litshop_research::execution_secrets::LiteratureApiReview,cancel:&AtomicBool)->Result<litshop_capture::literature_search::SearchPage>{
+        anyhow::ensure!(self.0.ready()&&!cancel.load(Ordering::Acquire),i18n::text("acquisition.cancelled"));
+        let grant=self.0.read(|m|m.approve_literature_search(review,true))?;
+        let page=grant.execute(cancel)?;
+        self.0.guard.check_json(&serde_json::to_value(&page)?)?;Ok(page)
+    }
+}
+pub(crate) fn open_literature_api_key<T:'static>(provider:litshop_capture::literature_search::SearchProvider,library:PathBuf,window:&mut Window,cx:&mut Context<T>)->Result<()> {
+    anyhow::ensure!(provider.requires_api_key(),"Provider credential not required");
+    let shared=SharedSecrets::global(cx);
+    owned_dialog::open(window,cx,DialogSpec::new(i18n::text("acquisition.api.credential"),470.,285.).min_size(390.,250.).icon("shield"),move|_,w,cx|LiteratureCredentialDialog::new(provider,library,shared,w,cx))?;Ok(())
+}
+struct LiteratureCredentialDialog{
+    provider:litshop_capture::literature_search::SearchProvider,library:PathBuf,shared:SharedSecrets,field:Entity<SecretField>,storage:StorageMode,busy:bool,error:bool,
+}
+impl LiteratureCredentialDialog{
+    fn new(provider:litshop_capture::literature_search::SearchProvider,library:PathBuf,shared:SharedSecrets,window:&mut Window,cx:&mut Context<Self>)->Self{
+        let field=cx.new(|cx|SecretField::new(window,cx));cx.observe(&field,|_,_,cx|cx.notify()).detach();field.read(cx).focus.focus(window);
+        let weak=cx.weak_entity();window.on_window_should_close(cx,move|w,cx|weak.update(cx,|d,_|!d.busy).unwrap_or(false)&&owned_dialog::prepare_child_close(w,cx));
+        Self{provider,library,shared,field,storage:StorageMode::SessionOnly,busy:false,error:false}
+    }
+    fn save(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if self.busy||!self.field.read(cx).ready(){return}let Ok(value)=self.field.update(cx,|f,cx|f.take(cx))else{self.error=true;cx.notify();return};
+        self.busy=true;self.error=false;let provider=self.provider;let shared=self.shared.clone();let storage=self.storage;
+        self.field.update(cx,|f,cx|f.set_enabled(false,cx));
+        let task=cx.background_executor().spawn(async move{shared.write(|m|m.register_literature_api_key(provider,value,storage,true).map(|_|()))});
+        cx.spawn_in(window,async move|weak,cx|{let result=task.await;let _=cx.update(|window,app|weak.update(app,|d,cx|{
+            d.busy=false;d.field.update(cx,|f,cx|f.set_enabled(true,cx));if result.is_ok(){window.defer(cx,|w,cx|{if owned_dialog::prepare_child_close(w,cx){w.remove_window();}})}else{d.error=true;cx.notify();}
+        }));}).detach();cx.notify();
+    }
+    fn manage(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if self.busy{return}let shared=self.shared.clone();let library=self.library.clone();self.field.update(cx,|f,cx|f.clear(cx));
+        let _=owned_dialog::open(window,cx,DialogSpec::new(i18n::text("secret.manager"),520.,420.).min_size(420.,340.).icon("shield"),move|_,w,cx|SecretListDialog::new(shared,None,library,w,cx));
+    }
+}
+impl Render for LiteratureCredentialDialog{
+    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        div().size_full().flex().flex_col().gap_2().p_3().bg(rgb(ds::SURFACE))
+            .child(div().text_sm().child(self.provider.label()))
+            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(self.provider.endpoint()))
+            .child(div().text_sm().child(i18n::text("acquisition.api.credential.help")))
+            .child(self.field.clone())
+            .child(storage_controls(self.storage,self.shared.os_vault.load(Ordering::Acquire),self.busy,|d:&mut LiteratureCredentialDialog,mode,cx|{d.storage=mode;cx.notify();},cx))
+            .children(self.error.then(||div().text_xs().text_color(rgb(ds::DANGER)).child(i18n::text("acquisition.api.unavailable"))))
+            .child(div().flex_1())
+            .child(div().flex().items_center().justify_end().gap_2()
+                .child(Button::new("literature-api-manage").small().outline().disabled(self.busy).label(i18n::compact("secret.manager")).on_click(cx.listener(|d,_,w,cx|d.manage(w,cx))))
+                .child(Button::new("literature-api-cancel").small().outline().disabled(self.busy).label(i18n::compact("study.cancel")).on_click(cx.listener(|d,_,w,cx|{if !d.busy{w.defer(cx,|w,cx|{if owned_dialog::prepare_child_close(w,cx){w.remove_window();}});}})))
+                .child(Button::new("literature-api-apply").small().outline().disabled(self.busy||!self.field.read(cx).ready()).label(i18n::compact("study.create.apply")).on_click(cx.listener(|d,_,w,cx|d.save(w,cx)))))
     }
 }

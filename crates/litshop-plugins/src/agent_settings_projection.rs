@@ -8,6 +8,103 @@ use crate::{
     approval_policy::{ApprovalMode,ApprovalPolicies,WorkspaceAccessPolicy},
 };
 use serde::Serialize;
+use crate::acp_sessions::{NegotiatedCapabilities,SessionPhase,SessionStatus};
+use std::{collections::BTreeMap,path::Path};
+pub use litshop_model_catalog::{Catalog,LongDecodeOutputReference,PriceMeter,ReadTokenBasis,KNOWN_CAPABILITY_KEYS as CATALOG_CAPABILITY_KEYS};
+
+/// This projection is deliberately separate from catalog rows (which may
+/// contain service URLs, internal keys or additional metadata) and from the
+/// peer's exact mutable ACP configuration.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum ModelInformationSource { Acp, CatalogReference, AcpWithCatalogReference }
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct AcpPromptOverview {
+    pub text:bool,pub image:bool,pub audio:bool,pub embedded_context:bool,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ModelOfferIdentity { pub provider_id:String,pub api_model_id:String }
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ModelPriceInfo {
+    pub meter:PriceMeter,
+    pub rate_micros_per_million_tokens:Option<u64>,
+    pub currency:Option<String>,
+    pub timezone:Option<String>,
+    pub read_basis:Option<ReadTokenBasis>,
+    pub context_min_tokens:Option<u64>,
+    pub context_max_tokens_exclusive:Option<u64>,
+    pub time_start_minute:Option<u16>,
+    pub time_end_minute:Option<u16>,
+    pub weekday_mask:Option<u8>,
+    pub source:ModelInformationSource,
+}
+/// Catalog reference only: no selected deployment, model configuration, or
+/// provider usage/billing association. All candidate/price rows are bounded.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ModelCatalogOfferReference {
+    pub provider_id:String,pub provider_name:Option<String>,pub public_base_url:Option<String>,
+    pub api_model_id:String,pub context_window:Option<u64>,pub max_input_tokens:Option<u64>,pub max_output_tokens:Option<u64>,
+    pub capability_overrides:BTreeMap<String,bool>,pub price_info:Vec<ModelPriceInfo>,pub prices_truncated:bool,
+    pub catalog_long_decode:Option<LongDecodeOutputReference>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ModelCatalogReference {
+    pub model_vendor:Option<String>,pub model_name:Option<String>,pub ambiguous:bool,pub truncated:bool,
+    pub offers:Vec<ModelCatalogOfferReference>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct AgentModelOverview {
+    pub model:Option<String>,
+    pub context_window:Option<u64>,
+    pub context_source:Option<ModelInformationSource>,
+    pub max_input_tokens:Option<u64>,
+    pub max_input_source:Option<ModelInformationSource>,
+    pub max_output_tokens:Option<u64>,
+    pub max_output_source:Option<ModelInformationSource>,
+    pub source:ModelInformationSource,
+    /// Intrinsic reference claims only. A missing key is unknown, NOT false.
+    /// Never use this map to enable a transport, command or permission.
+    pub capabilities:BTreeMap<String,bool>,
+    pub capability_source:Option<ModelInformationSource>,
+    /// Actual ACP transport support. False remains false even when the model
+    /// catalog describes a capable underlying model.
+    pub acp_prompt_capabilities:Option<AcpPromptOverview>,
+    pub price_info:Vec<ModelPriceInfo>,
+    pub offer_id:Option<ModelOfferIdentity>,
+    pub catalog_reference:Option<ModelCatalogReference>,
+    pub catalog_long_decode:Option<LongDecodeOutputReference>,
+}
+
+/// The trusted native host initializes the device-local catalog once on a
+/// background lane. It is not a provider connection or automatic update.
+/// No caller/model-provided root, provider URL or workspace is used.
+pub fn open_default_model_catalog()->anyhow::Result<Catalog>{
+    let path=crate::agent_profiles::default_registry_path()?.with_file_name("model-catalog.sqlite3");
+    let parent=path.parent().ok_or_else(||anyhow::anyhow!("Missing device model catalog directory"))?;
+    let mut b=std::fs::DirBuilder::new();b.recursive(true);
+    #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}
+    b.create(parent)?;
+    let meta=std::fs::symlink_metadata(parent)?;
+    anyhow::ensure!(meta.is_dir()&&!meta.file_type().is_symlink(),"Invalid device model catalog directory");
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        anyhow::ensure!(meta.file_attributes()&0x400==0,"Invalid device model catalog directory");
+    }
+    Catalog::open_seeded(&path)
+}
+/// Owner RPC may read only an already reviewed exact device-local file. No
+/// initialization/migration is performed against an arbitrary root.
+pub fn open_existing_model_catalog(path:&Path)->anyhow::Result<Catalog>{
+    Catalog::open_existing(path)
+}
+
 
 #[derive(Debug,Serialize)]
 #[serde(rename_all="camelCase")]
@@ -32,6 +129,8 @@ pub struct AgentProfileRow {
     pub thinking:Option<String>,
     pub model_configured:bool,
     pub thinking_configured:bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub model_overview:Option<AgentModelOverview>,
     pub connection:ConnectionSummary,
     pub prompt:PromptSummary,
 }
@@ -59,7 +158,11 @@ pub fn public_model_label(value:&str)->bool{
         suffix=true;
         let version=token.strip_prefix('v').or_else(||token.strip_prefix('r')).unwrap_or(token);
         let number=!version.is_empty()&&version.len()<=10&&version.split('.').all(|p|!p.is_empty()&&p.len()<=4&&p.bytes().all(|b|b.is_ascii_digit()));
-        if !number&&!matches!(token,"mini"|"nano"|"codex"|"pro"|"astra"|"preview"|"turbo"|"chat"|"latest"|"max"|"medium"|"low"|"high"|"sonnet"|"haiku"|"opus"|"flash"|"lite"|"thinking"|"reasoner"|"large"|"small"|"instruct"){return false}
+        let dated=token.len()==8&&token.bytes().all(|b|b.is_ascii_digit())&&
+            token[..4].parse::<u16>().is_ok_and(|y|(2020..=2099).contains(&y))&&
+            token[4..6].parse::<u8>().is_ok_and(|m|(1..=12).contains(&m))&&
+            token[6..].parse::<u8>().is_ok_and(|d|(1..=31).contains(&d));
+        if !number&&!dated&&!matches!(token,"mini"|"nano"|"codex"|"pro"|"astra"|"preview"|"turbo"|"chat"|"latest"|"max"|"medium"|"low"|"high"|"sonnet"|"haiku"|"opus"|"flash"|"lite"|"thinking"|"reasoner"|"large"|"small"|"instruct"|"sol"|"carbon"|"neon"|"helium"|"fable"|"transcribe"|"realtime"|"tts"){return false}
     }
     suffix||matches!(family,"o1"|"o3"|"o4")
 }
@@ -83,6 +186,207 @@ pub fn saved_model_choice(profile:&AgentProfile)->(bool,Option<String>){
 pub fn saved_thinking_choice(profile:&AgentProfile)->(bool,Option<String>){
     selected(profile,&["thinking","thinking_level","thinkingLevel","thought_level","thoughtLevel","reasoning","reasoning_effort","reasoningEffort","effort"],public_thinking_label)
 }
+fn live_status<'a>(profile:&AgentProfile,status:Option<&'a SessionStatus>)->Option<&'a SessionStatus>{
+    status.filter(|s|s.binding.profile_id==profile.id&&s.binding.profile_revision==profile.revision&&
+        matches!(s.phase,SessionPhase::Ready|SessionPhase::Running)&&s.negotiated.is_some())
+}
+
+/// A model selection is information, not a provider identity. Accept only an
+/// unambiguous currently negotiated selector or read-only legacy value, never
+/// an arbitrary provider label or cached earlier selection.
+fn actual_model(caps:&NegotiatedCapabilities)->Option<&str>{
+    let mut candidates=caps.options.iter().filter(|o|
+        o.category.as_deref()==Some("model")||
+        o.legacy==Some(crate::acp::LegacySelector::Model)||
+        (o.category.is_none()&&matches!(o.id.as_str(),"model"|"modelId"|"model_id"|"modelSelection"|"model_selection")&&o.research_control_allowed()));
+    let first=candidates.next();
+    if candidates.next().is_some(){return None;}
+    let value=match first{
+        Some(o)=>match &o.current{
+            ConfigValue::Select(value) if o.values.iter().any(|(v,_)|v==&o.current)=>{
+                // A retained read-only legacy ID may conflict with a
+                // category-less modern selector. Do not select either.
+                if caps.reported_current_model().is_some_and(|legacy|legacy!=value.as_str()){return None;}
+                Some(value.as_str())
+            },
+            _=>None,
+        },
+        None=>caps.reported_current_model(),
+    }?;
+    public_model_label(value).then_some(value)
+}
+fn selected_public_model(profile:&AgentProfile,status:Option<&SessionStatus>)->Option<String>{
+    if let Some(status)=live_status(profile,status){
+        // A change is in flight; do not show old model's reference or quote.
+        if status.config_pending{return None;}
+        return actual_model(status.negotiated.as_deref()?).map(str::to_owned);
+    }
+    saved_model_choice(profile).1
+}
+fn catalog_capabilities(raw:&serde_json::Value)->BTreeMap<String,bool>{
+    CATALOG_CAPABILITY_KEYS.iter().filter_map(|key|raw.get(*key)?.as_bool().map(|v|((*key).to_owned(),v))).collect()
+}
+
+fn actual_overview(profile:&AgentProfile,status:Option<&SessionStatus>)->Option<AgentModelOverview>{
+    let status=live_status(profile,status)?;
+    let caps=status.negotiated.as_ref()?.prompt_capabilities;
+    let context=(!status.config_pending).then_some(status.usage.context.as_ref()).flatten()
+        .filter(|c|c.size>0&&c.size<=9_007_199_254_740_991&&c.used<=c.size).map(|c|c.size);
+    Some(AgentModelOverview{
+        model:selected_public_model(profile,Some(status)),context_window:context,
+        context_source:context.map(|_|ModelInformationSource::Acp),
+        max_input_tokens:None,max_input_source:None,max_output_tokens:None,max_output_source:None,
+        source:ModelInformationSource::Acp,capabilities:BTreeMap::new(),capability_source:None,
+        acp_prompt_capabilities:Some(AcpPromptOverview{text:caps.text,image:caps.image,audio:caps.audio,embedded_context:caps.embedded_resource}),
+        price_info:vec![],offer_id:None,catalog_reference:None,catalog_long_decode:None,
+    })
+}
+/// No filesystem, catalog, prices or provider identity is inferred from ACP.
+pub fn model_overview(profile:&AgentProfile,status:Option<&SessionStatus>)->Option<AgentModelOverview>{
+    actual_overview(profile,status)
+}
+fn reference_shell(model:Option<String>)->AgentModelOverview{
+    AgentModelOverview{model,context_window:None,context_source:None,max_input_tokens:None,
+        max_input_source:None,max_output_tokens:None,max_output_source:None,source:ModelInformationSource::CatalogReference,
+        capabilities:BTreeMap::new(),capability_source:None,acp_prompt_capabilities:None,price_info:vec![],offer_id:None,catalog_reference:None,catalog_long_decode:None}
+}
+fn overlay_reference(out:&mut AgentModelOverview,context:Option<u64>,max_input:Option<u64>,max_output:Option<u64>,capabilities:BTreeMap<String,bool>){
+    let reference=ModelInformationSource::CatalogReference;
+    if out.source==ModelInformationSource::Acp{
+        out.source=ModelInformationSource::AcpWithCatalogReference;
+    }
+    if out.context_window.is_none(){out.context_window=context;out.context_source=context.map(|_|reference);}
+    // No actual ACP max-input or max-output negotiated field in this host.
+    if out.max_input_tokens.is_none(){out.max_input_tokens=max_input;out.max_input_source=max_input.map(|_|reference);}
+    if out.max_output_tokens.is_none(){out.max_output_tokens=max_output;out.max_output_source=max_output.map(|_|reference);}
+    out.capability_source=(!capabilities.is_empty()).then_some(reference);
+    out.capabilities=capabilities;
+}
+
+/// Display labels from the validated catalog, not arbitrary ACP selectors.
+pub fn public_catalog_label(value:&str)->bool{
+    !value.is_empty()&&value.len()<=128&&value.trim()==value&&crate::execution_result_guard::ResultGuard::default().check_bytes(value.as_bytes()).is_ok()&&value.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,' '|'-'|'_'|'.'|'('|')'|'+'|'&'|'\u{00C0}'..='\u{00D6}'|'\u{00D8}'..='\u{00F6}'|'\u{00F8}'..='\u{017F}'|'\u{3041}'..='\u{3096}'|'\u{30A1}'..='\u{30FA}'|'\u{3400}'..='\u{4DBF}'|'\u{4E00}'..='\u{9FFF}'|'\u{AC00}'..='\u{D7A3}'))
+}
+pub fn public_catalog_provider_id(value:&str)->bool{
+    !value.is_empty()&&value.len()<=128&&value.as_bytes()[0].is_ascii_alphanumeric()&&crate::execution_result_guard::ResultGuard::default().check_bytes(value.as_bytes()).is_ok()&&
+        value.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||matches!(c,b'-'|b'_'|b'.'))
+}
+/// Only the known public service endpoints in the reference catalog are
+/// exposed. A new or locally configured/private URL is never guessed to be
+/// public from syntax, and is not fetched/resolved. Extend this verified map
+/// when adding new official public catalog deployments.
+pub fn public_catalog_endpoint(provider_id:&str,base_url:&str)->bool{
+    match provider_id{
+        "openai"|"openai-audio"|"openai-realtime"=>base_url=="https://api.openai.com/v1",
+        "google"=>base_url=="https://generativelanguage.googleapis.com/v1beta",
+        "anthropic"=>base_url=="https://api.anthropic.com",
+        "deepseek"=>base_url=="https://api.deepseek.com",
+        "deepseek-anthropic"=>base_url=="https://api.deepseek.com/anthropic",
+        _=>false,
+    }
+}
+fn reference_price(p:litshop_model_catalog::Price,provider:&litshop_model_catalog::Provider)->ModelPriceInfo{
+    ModelPriceInfo{meter:p.meter,rate_micros_per_million_tokens:p.rate_micros_per_million_tokens,
+        currency:provider.currency.clone(),timezone:provider.timezone.clone(),read_basis:provider.read_basis,
+        context_min_tokens:p.context_min_tokens,context_max_tokens_exclusive:p.context_max_tokens_exclusive,
+        time_start_minute:p.time_start_minute,time_end_minute:p.time_end_minute,weekday_mask:p.weekday_mask,
+        source:ModelInformationSource::CatalogReference}
+}
+const SAFE_REFERENCE_NUMBER:u64=9_007_199_254_740_991;
+fn safe_long_decode(v:Option<LongDecodeOutputReference>)->Option<LongDecodeOutputReference>{
+    v.filter(|r|r.default_max_output_tokens<=SAFE_REFERENCE_NUMBER&&r.conditional_max_output_tokens<=SAFE_REFERENCE_NUMBER&&r.shared_context_tokens.is_none_or(|n|n<=SAFE_REFERENCE_NUMBER))
+}
+fn catalog_reference(page:litshop_model_catalog::CatalogReferencePage)->ModelCatalogReference {
+    let label=|value:&str|public_catalog_label(value).then(||value.to_owned());
+    let mut truncated=page.truncated;
+    let mut offers=Vec::new();
+    if let Some(model)=page.model.as_ref(){
+        for entry in page.offers{
+            let provider=&entry.provider;let offer=entry.offer;
+            if !public_catalog_provider_id(&provider.id){truncated=true;continue}
+            let mut prices_truncated=entry.prices_truncated;
+            let mut price_info=Vec::new();
+            for p in entry.prices{
+                // Do not turn an unrepresentably large interval into a
+                // different tier when bridging to JS numbers.
+                if p.context_min_tokens.is_some_and(|n|n>SAFE_REFERENCE_NUMBER)||p.context_max_tokens_exclusive.is_some_and(|n|n>SAFE_REFERENCE_NUMBER){
+                    prices_truncated=true;continue
+                }
+                let mut row=reference_price(p,provider);
+                if row.rate_micros_per_million_tokens.is_some_and(|n|n>SAFE_REFERENCE_NUMBER){row.rate_micros_per_million_tokens=None}
+                price_info.push(row);
+            }
+            truncated|=prices_truncated;
+            let limits=litshop_model_catalog::reference_output_limits(model,Some(&offer));
+            offers.push(ModelCatalogOfferReference{provider_id:provider.id.clone(),provider_name:label(&provider.name),
+                public_base_url:provider.base_url.as_ref().filter(|url|public_catalog_endpoint(&provider.id,url)).cloned(),
+                api_model_id:offer.api_model_id,context_window:offer.context_override.or(model.context_window).filter(|n|*n<=SAFE_REFERENCE_NUMBER),
+                max_input_tokens:offer.input_override.or(model.max_input).filter(|n|*n<=SAFE_REFERENCE_NUMBER),
+                max_output_tokens:limits.ordinary.filter(|n|*n<=SAFE_REFERENCE_NUMBER),
+                capability_overrides:catalog_capabilities(&offer.capabilities),price_info,prices_truncated,catalog_long_decode:safe_long_decode(limits.long_decode)});
+        }
+    }
+    ModelCatalogReference{model_vendor:page.model.as_ref().and_then(|m|label(&m.vendor)),
+        model_name:page.model.as_ref().and_then(|m|label(&m.name)),ambiguous:page.ambiguous,truncated,offers}
+}
+/// Exact case-sensitive catalog match to a single canonical model only. Many
+/// commercial offers may refer to that model; none identifies this ACP peer's
+/// actual endpoint or tariff. The directory only fills missing observations.
+/// Errors should hide the reference metadata; callers can use model_overview
+/// directly without blocking ACP or settings.
+pub fn model_overview_with_catalog(profile:&AgentProfile,status:Option<&SessionStatus>,catalog:Option<&Catalog>)->anyhow::Result<Option<AgentModelOverview>>{
+    let actual=actual_overview(profile,status);
+    let selected=selected_public_model(profile,status);
+    let Some((catalog,selected))=catalog.zip(selected.as_ref())else{return Ok(actual)};
+    let Some(page)=catalog.reference_candidates(selected,litshop_model_catalog::MAX_REFERENCE_ROWS)?else{return Ok(actual)};
+    let mut out=actual.unwrap_or_else(||reference_shell(Some(selected.clone())));
+    if let Some(reference)=page.model.as_ref(){
+        let limits=litshop_model_catalog::reference_output_limits(reference,None);
+        overlay_reference(&mut out,reference.context_window.filter(|n|*n<=SAFE_REFERENCE_NUMBER),reference.max_input.filter(|n|*n<=SAFE_REFERENCE_NUMBER),limits.ordinary.filter(|n|*n<=SAFE_REFERENCE_NUMBER),catalog_capabilities(&reference.capabilities));
+        out.catalog_long_decode=safe_long_decode(limits.long_decode);
+    }else if out.source==ModelInformationSource::Acp{out.source=ModelInformationSource::AcpWithCatalogReference;}
+    out.catalog_reference=Some(catalog_reference(page));
+    Ok(Some(out))
+}
+
+/// A host-only owner review token for a specific offer, separate from an
+/// automatic intrinsic model match. No profile mutation, provider credential
+/// access, network activity or parameter/permission grant is possible here.
+/// Until a frontend explicitly implements this owner flow, no offer/price is
+/// included in either profile_rows or ordinary model_overview.
+pub struct ReviewedModelOffer {
+    profile_id:String,profile_revision:u64,selection:String,live_identity:Option<(String,u64)>,
+    overview:litshop_model_catalog::ModelOverview,
+}
+fn live_identity(profile:&AgentProfile,status:Option<&SessionStatus>)->Option<(String,u64)>{
+    live_status(profile,status).map(|s|(s.session_epoch.clone(),s.config_revision))
+}
+pub fn prepare_model_offer_reference(profile:&AgentProfile,status:Option<&SessionStatus>,catalog:&Catalog,provider_id:&str,api_model_id:&str)->anyhow::Result<ReviewedModelOffer>{
+    let selection=selected_public_model(profile,status).ok_or_else(||anyhow::anyhow!("Current public model selection unavailable"))?;
+    anyhow::ensure!(selection==api_model_id,"Reviewed offer must match the exact selected model ID");
+    let overview=catalog.resolve(provider_id,api_model_id)?.ok_or_else(||anyhow::anyhow!("Reviewed model offer unavailable"))?;
+    Ok(ReviewedModelOffer{profile_id:profile.id.clone(),profile_revision:profile.revision,
+        selection,live_identity:live_identity(profile,status),overview})
+}
+pub fn model_overview_with_reviewed_offer(profile:&AgentProfile,status:Option<&SessionStatus>,catalog:&Catalog,review:ReviewedModelOffer,owner_confirmed:bool)->anyhow::Result<Option<AgentModelOverview>>{
+    if !owner_confirmed{return model_overview_with_catalog(profile,status,Some(catalog));}
+    anyhow::ensure!(review.profile_id==profile.id&&review.profile_revision==profile.revision&&
+        selected_public_model(profile,status).as_deref()==Some(review.selection.as_str())&&
+        live_identity(profile,status)==review.live_identity,"Model selection or session changed; review again");
+    let current=catalog.resolve(&review.overview.offer.provider_id,&review.selection)?
+        .ok_or_else(||anyhow::anyhow!("Reviewed model offer unavailable"))?;
+    anyhow::ensure!(current==review.overview,"Model offer changed; review again");
+    let mut out=actual_overview(profile,status).unwrap_or_else(||reference_shell(Some(review.selection)));
+    let mut capabilities=catalog_capabilities(&current.model.capabilities);
+    capabilities.extend(catalog_capabilities(&current.offer.capabilities));
+    let limits=litshop_model_catalog::reference_output_limits(&current.model,Some(&current.offer));
+    overlay_reference(&mut out,current.context_window(),current.max_input(),limits.ordinary,capabilities);
+    out.catalog_long_decode=safe_long_decode(limits.long_decode);
+    out.offer_id=Some(ModelOfferIdentity{provider_id:current.offer.provider_id.clone(),api_model_id:current.offer.api_model_id.clone()});
+    out.price_info=current.prices.into_iter().map(|p|reference_price(p,&current.provider)).collect();
+    Ok(Some(out))
+}
+
 fn template(value:ResearchTemplate)->&'static str{match value{
     ResearchTemplate::None=>"none",ResearchTemplate::DeepRead=>"deep_read",ResearchTemplate::Review=>"review",
     ResearchTemplate::Evidence=>"evidence",ResearchTemplate::Methods=>"methods",ResearchTemplate::Gaps=>"gaps",
@@ -110,11 +414,24 @@ pub fn network_rows(registry:&AgentRegistry,path:&std::path::Path)->anyhow::Resu
 /// The caller may separately present actual negotiated model/thinking/caps
 /// only with an independently held session receipt.
 pub fn profile_rows(registry:&AgentRegistry)->anyhow::Result<Vec<AgentProfileRow>>{
+    profile_rows_with_catalog(registry,None)
+}
+pub fn profile_rows_with_catalog(registry:&AgentRegistry,catalog:Option<&Catalog>)->anyhow::Result<Vec<AgentProfileRow>>{
     registry.validate()?;
-    Ok(registry.profiles.iter().map(|profile|{
+    // The native settings protocol returns one bounded profile page. Avoid
+    // multiplying a 64-row reference view by every configured profile.
+    let mut reference_bytes=64*1024usize;
+    registry.profiles.iter().map(|profile|{
         let (model_configured,model)=saved_model_choice(profile);
         let (thinking_configured,thinking)=saved_thinking_choice(profile);
-        AgentProfileRow{
+        let mut model_overview=model_overview_with_catalog(profile,None,catalog)?;
+        if let Some(reference)=model_overview.as_mut().and_then(|v|v.catalog_reference.as_mut()){
+            let length=serde_json::to_vec(reference)?.len();
+            if length>reference_bytes{
+                if !reference.offers.is_empty(){reference.offers.clear();reference.truncated=true;}
+            }else{reference_bytes-=length;}
+        }
+        Ok(AgentProfileRow{
         id:profile.id.clone(),revision:profile.revision,name:profile.name.clone(),
         enabled:profile.enabled,
         // Eligibility remains a configured preference even for a disabled
@@ -128,6 +445,7 @@ pub fn profile_rows(registry:&AgentRegistry)->anyhow::Result<Vec<AgentProfileRow
         require_os_isolation:profile.require_os_isolation,
         os_isolation_available:crate::agent_profiles::AgentProfile::os_isolation_available(),
         model,thinking,model_configured,thinking_configured,
+        model_overview,
         connection:ConnectionSummary{
             kind:if profile.managed_pin.is_some(){"managed"}else{"custom"},timeout_seconds:profile.timeout_seconds,
             working_directory:if profile.cwd.is_some(){"configured"}else{"temporary"},environment_ref_count:profile.environment_refs.len(),
@@ -135,7 +453,7 @@ pub fn profile_rows(registry:&AgentRegistry)->anyhow::Result<Vec<AgentProfileRow
             os_isolation_available:AgentProfile::os_isolation_available(),
         },
         prompt:PromptSummary{template:template(profile.research_template),custom_configured:!profile.custom_prompt.trim().is_empty()},
-    }}).collect())
+    })}).collect()
 }
 
 // Preferences and grants are never merged. This is a read-only projection
@@ -238,7 +556,7 @@ mod tests{
         let data=row.to_string();
         assert!(!data.contains("private")&&!data.contains("PRIVATE_SYSTEM_PROMPT")&&!data.contains("program")&&!data.contains("configChoices")&&!data.contains("provider")&&!data.contains("\"model\""));
         assert_eq!(row[0]["contextBudget"],128000);
-        assert_eq!(row[0]["roles"],serde_json::json!(["coordinator","executor","reviewer"]));
+        assert_eq!(row[0]["roles"],serde_json::json!(["coordinator","executor","reviewer","translator","assistant","researcher"]));
         Ok(())
     }
     #[test]
@@ -279,6 +597,209 @@ mod tests{
         assert!(!serde_json::to_string(&routes)?.contains("private-proxy"));
         std::fs::write(&path,"invalid PRIVATE_ROUTE")?;
         assert!(network_rows(&registry,&path).is_err());
+        Ok(())
+    }
+    fn live_model_fixture(profile:&AgentProfile,state:&serde_json::Value,caps:&serde_json::Value)->SessionStatus{
+        use crate::acp_sessions::{SessionBinding,SessionUsageSnapshot};
+        use crate::agent_telemetry::{ContextUsage,CumulativeUsage};
+        use std::sync::Arc;
+        SessionStatus{
+            local_id:"local-owner".into(),session_epoch:"exact-test-epoch".into(),
+            binding:SessionBinding{profile_id:profile.id.clone(),profile_revision:profile.revision,executable_sha256:"0".repeat(64),
+                auxiliary_fingerprint:None,cwd_fingerprint:None,managed:None},
+            phase:SessionPhase::Ready,active_turn:None,completed_turn:None,started_turn_count:Some(0),cumulative_tool_calls:Some(0),
+            remote_id:None,error:None,connection_failure:None,updates_truncated:false,
+            negotiated:Some(Arc::new(NegotiatedCapabilities::from_attach(caps,state,0))),
+            transport_observation:Some(crate::transport_probe::ObservedToolCapabilities::from_initialize(caps)),
+            config_revision:1,cache_reuse_warning_revision:None,runtime_revision:1,config_pending:false,quota_pending:false,supports_account_quota:false,
+            usage:Arc::new(SessionUsageSnapshot{context:Some(ContextUsage{used:42,size:128_000,breakdown:None,cost:None,cumulative:CumulativeUsage::Unchanged}),..Default::default()}),
+            host_context_budget:profile.context_budget,turn_statistics:None,last_turn_telemetry:None,
+            telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None,
+        }
+    }
+    #[test]
+    fn actual_acp_model_projection_never_guesses_provider_limits_or_transport()->anyhow::Result<()>{
+        use crate::agent_profiles::ProfileChoice;
+        use serde_json::json;
+        let mut profile=AgentProfile::new("Owner agent".into(),std::env::current_exe()?)?;
+        profile.context_budget=crate::agent_runtime_options::ContextBudget::parse("256k")?;
+        profile.config_choices=vec![ProfileChoice{id:"model".into(),value:ConfigValue::Select("gpt-4.1".into())}];
+        let state=json!({"configOptions":[{"id":"model","category":"model","name":"Model","type":"select",
+            "currentValue":"gpt-5.2-codex","options":[{"value":"gpt-5.2-codex","name":"Current"}]}]});
+        let mut status=live_model_fixture(&profile,&state,&json!({"promptCapabilities":{"image":false,"audio":true}}));
+        let actual=model_overview(&profile,Some(&status)).unwrap();
+        assert_eq!(actual.model.as_deref(),Some("gpt-5.2-codex"));
+        assert_eq!(actual.context_window,Some(128_000));assert_eq!(actual.context_source,Some(ModelInformationSource::Acp));
+        assert_eq!(actual.source,ModelInformationSource::Acp);
+        assert_eq!(actual.max_input_tokens,None);assert_eq!(actual.max_output_tokens,None);
+        assert!(actual.offer_id.is_none()&&actual.price_info.is_empty()&&actual.capabilities.is_empty());
+        assert_eq!(actual.acp_prompt_capabilities,Some(AcpPromptOverview{text:true,image:false,audio:true,embedded_context:false}));
+        status.config_pending=true;
+        let pending=model_overview(&profile,Some(&status)).unwrap();
+        assert!(pending.model.is_none()&&pending.context_window.is_none());
+        status.config_pending=false;status.binding.profile_revision+=1;
+        assert!(model_overview(&profile,Some(&status)).is_none());
+        status.binding.profile_revision=profile.revision;status.phase=SessionPhase::Closed;
+        assert!(model_overview(&profile,Some(&status)).is_none());
+        let opaque=live_model_fixture(&profile,&json!({"models":{"currentModelId":"/private/account/model"}}),&json!({}));
+        let actual=model_overview(&profile,Some(&opaque)).unwrap();
+        assert!(actual.model.is_none(),"never substitute saved gpt-4.1 for an unknown current ACP value");
+        assert!(!serde_json::to_string(&actual)?.contains("/private/"));
+        let conflict=live_model_fixture(&profile,&json!({"models":{"currentModelId":"gpt-4.1"},
+            "configOptions":[{"id":"model","name":"Model","type":"select","currentValue":"gpt-5.2-codex",
+            "options":[{"value":"gpt-5.2-codex","name":"Current"}]}]}),&json!({}));
+        assert!(model_overview(&profile,Some(&conflict)).unwrap().model.is_none());
+        assert!(model_overview(&profile,None).is_none(),"saved byte budget and model ID alone do not negotiate anything");
+        assert!(public_model_label("claude-sonnet-4-20250514")&&!public_model_label("gpt-00000000000000"));
+        for public in ["gpt-6.2-sol","gemini-4-carbon","gemini-4-neon","gemini-helium","claude-fable-5-2","gpt-transcribe","gpt-realtime-2.1-mini","gemini-3.8-flash-tts"]{assert!(public_model_label(public),"{public}");}
+        Ok(())
+    }
+    #[test]
+    fn acp_actual_context_wins_and_reference_capabilities_are_not_transport(){
+        use serde_json::json;
+        let mut overview=reference_shell(Some("gpt-4.1".into()));
+        overview.source=ModelInformationSource::Acp;
+        overview.context_window=Some(64_000);overview.context_source=Some(ModelInformationSource::Acp);
+        overview.acp_prompt_capabilities=Some(AcpPromptOverview{text:true,image:false,audio:false,embedded_context:false});
+        overlay_reference(&mut overview,Some(1_000_000),None,Some(32_000),catalog_capabilities(&json!({
+            "image_input":true,"audio_input":null,"reasoning":false,"unknown":"not a display value"
+        })));
+        assert_eq!(overview.source,ModelInformationSource::AcpWithCatalogReference);
+        assert_eq!(overview.context_window,Some(64_000));assert_eq!(overview.context_source,Some(ModelInformationSource::Acp));
+        assert_eq!(overview.max_output_tokens,Some(32_000));assert_eq!(overview.max_output_source,Some(ModelInformationSource::CatalogReference));
+        assert_eq!(overview.max_input_tokens,None);
+        assert_eq!(overview.capabilities,BTreeMap::from([("image_input".into(),true),("reasoning".into(),false)]));
+        assert!(!overview.acp_prompt_capabilities.unwrap().image);
+        assert!(overview.offer_id.is_none()&&overview.price_info.is_empty());
+    }
+    #[test]
+    fn gemini_reference_output_ordinary_conditional_and_actual_acp_context_are_distinct()->anyhow::Result<()>{
+        use crate::agent_profiles::ProfileChoice;
+        use serde_json::json;
+        let catalog=Catalog::bundled_reference()?;
+        for id in ["gemini-4-carbon","gemini-4-neon","gemini-helium"]{
+            let mut profile=AgentProfile::new("Gemini fixture".into(),std::env::current_exe()?)?;
+            profile.config_choices=vec![ProfileChoice{id:"model".into(),value:ConfigValue::Select(id.into())}];
+            let expected=LongDecodeOutputReference{default_max_output_tokens:65_536,conditional_max_output_tokens:1_048_576,shared_context_tokens:Some(1_048_576)};
+            let view=model_overview_with_catalog(&profile,None,Some(&catalog))?.unwrap();
+            assert_eq!(view.context_window,Some(1_048_576));assert_eq!(view.max_output_tokens,Some(65_536));
+            assert_eq!(view.catalog_long_decode.as_ref(),Some(&expected));assert_eq!(view.max_output_source,Some(ModelInformationSource::CatalogReference));
+            let google=view.catalog_reference.as_ref().unwrap().offers.iter().find(|v|v.provider_id=="google").unwrap();
+            assert_eq!(google.max_output_tokens,Some(65_536));assert_eq!(google.catalog_long_decode.as_ref(),Some(&expected));assert!(view.offer_id.is_none());
+            let status=live_model_fixture(&profile,&json!({"models":{"currentModelId":id}}),&json!({}));
+            let live=model_overview_with_catalog(&profile,Some(&status),Some(&catalog))?.unwrap();
+            assert_eq!(live.context_window,Some(128_000));assert_eq!(live.context_source,Some(ModelInformationSource::Acp));
+            assert_eq!(live.max_output_tokens,Some(65_536));assert_eq!(live.catalog_long_decode.as_ref(),Some(&expected));
+            let exact=prepare_model_offer_reference(&profile,Some(&status),&catalog,"google",id)?;
+            let exact=model_overview_with_reviewed_offer(&profile,Some(&status),&catalog,exact,true)?.unwrap();
+            assert_eq!(exact.context_window,Some(128_000));assert_eq!(exact.max_output_tokens,Some(65_536));assert_eq!(exact.catalog_long_decode.as_ref(),Some(&expected));
+            // Future actual ACP max-output facts must likewise take priority.
+            let mut observed=live.clone();observed.max_output_tokens=Some(4096);observed.max_output_source=Some(ModelInformationSource::Acp);
+            overlay_reference(&mut observed,Some(1_048_576),None,Some(65_536),BTreeMap::new());
+            assert_eq!(observed.max_output_tokens,Some(4096));assert_eq!(observed.catalog_long_decode.as_ref(),Some(&expected));
+        }
+        Ok(())
+    }
+    #[test]
+    fn exact_catalog_reference_only_and_reviewed_offer_are_separate()->anyhow::Result<()>{
+        use crate::agent_profiles::ProfileChoice;
+        use litshop_model_catalog::{CatalogDocument,CatalogMeta,Model,Offer,Provider,Price};
+        use serde_json::json;
+        let temp=tempfile::tempdir()?;
+        let mut catalog=Catalog::open(temp.path().join("fixture.sqlite3"))?;
+        let provider=|id:&str|Provider{id:id.into(),name:id.into(),base_url:Some("https://fixture.invalid/private-route".into()),
+            protocol:"openai".into(),currency:Some("USD".into()),timezone:Some("UTC".into()),read_basis:Some(ReadTokenBasis::Inclusive),source_url:None};
+        let mut doc=CatalogDocument{
+            meta:CatalogMeta{schema_version:1,catalog_version:1,generated_at_ms:1,source_url:None},
+            models:vec![Model{id:"canonical/model-a".into(),vendor:"Fixture vendor".into(),name:"Fixture Model".into(),family:None,
+                context_window:Some(1_000_000),max_input:Some(100_000),max_output:Some(32_000),description:None,
+                capabilities:json!({"image_input":true,"reasoning":false,"extra_info":true}),parameters:json!({}),source_url:None}],
+            providers:vec![provider("direct"),provider("broker")],
+            offers:vec![
+                Offer{provider_id:"direct".into(),api_model_id:"gpt-4.1".into(),model_id:"canonical/model-a".into(),context_override:Some(200_000),
+                    input_override:Some(80_000),output_override:Some(2048),capabilities:json!({"image_input":false}),parameters:json!({}),source_url:None},
+                Offer{provider_id:"broker".into(),api_model_id:"gpt-4.1".into(),model_id:"canonical/model-a".into(),context_override:None,
+                    input_override:None,output_override:None,capabilities:json!({}),parameters:json!({}),source_url:None},
+            ],
+            // Synthetic reference tariff, never a real-provider price claim.
+            prices:vec![Price{id:"fixture-price".into(),provider_id:"direct".into(),api_model_id:"gpt-4.1".into(),meter:PriceMeter::Output,
+                rate_micros_per_million_tokens:Some(123_456),context_min_tokens:None,context_max_tokens_exclusive:None,
+                time_start_minute:None,time_end_minute:None,weekday_mask:None,source_url:Some("https://fixture.invalid/price".into())}],
+        };
+        catalog.apply_snapshot(None,&doc)?;
+        let mut profile=AgentProfile::new("Owner agent".into(),std::env::current_exe()?)?;
+        profile.config_choices=vec![ProfileChoice{id:"model".into(),value:ConfigValue::Select("gpt-4.1".into())}];
+        let mut registry=AgentRegistry::default();registry.insert(profile.clone())?;
+        let static_rows=profile_rows_with_catalog(&registry,Some(&catalog))?;
+        let reference=static_rows[0].model_overview.as_ref().unwrap();
+        assert_eq!(reference.source,ModelInformationSource::CatalogReference);
+        assert_eq!(reference.context_window,Some(1_000_000),"canonical reference, not direct or broker deployment override");
+        assert_eq!(reference.max_output_tokens,Some(32_000));
+        assert_eq!(reference.capabilities.get("image_input"),Some(&true));
+        assert!(!reference.capabilities.contains_key("extra_info"));
+        assert!(reference.offer_id.is_none()&&reference.price_info.is_empty()&&reference.acp_prompt_capabilities.is_none());
+        let offers=reference.catalog_reference.as_ref().unwrap();
+        assert_eq!(offers.model_vendor.as_deref(),Some("Fixture vendor"));
+        assert_eq!(offers.offers.len(),2);assert!(!offers.ambiguous&&!offers.truncated);
+        let direct=offers.offers.iter().find(|o|o.provider_id=="direct").unwrap();
+        assert_eq!(direct.max_output_tokens,Some(2048));
+        assert_eq!(direct.price_info[0].rate_micros_per_million_tokens,Some(123_456));
+        assert!(offers.offers.iter().all(|o|o.public_base_url.is_none()),"unknown or private route never projected as a public URL");
+        assert!(!serde_json::to_string(reference)?.contains("private-route"));
+        assert!(public_catalog_label("公开模型 Café カタカナ"));
+        assert!(!public_catalog_label("e\u{0301}"));
+        assert!(!public_catalog_label("foo\u{202E}"));
+        assert!(public_catalog_endpoint("openai","https://api.openai.com/v1"));
+        assert!(!public_catalog_endpoint("openai","https://api.openai.com/v1?token=private"));
+        assert!(!public_catalog_endpoint("openai","https://127.0.0.1/v1"));
+        let status=live_model_fixture(&profile,&json!({"models":{"currentModelId":"gpt-4.1"}}),&json!({"promptCapabilities":{"image":false}}));
+        let actual=model_overview_with_catalog(&profile,Some(&status),Some(&catalog))?.unwrap();
+        assert_eq!(actual.context_window,Some(128_000));assert_eq!(actual.context_source,Some(ModelInformationSource::Acp));
+        assert_eq!(actual.max_output_tokens,Some(32_000));assert_eq!(actual.max_output_source,Some(ModelInformationSource::CatalogReference));
+        assert_eq!(actual.acp_prompt_capabilities.as_ref().unwrap().image,false);
+        assert!(actual.price_info.is_empty()&&actual.offer_id.is_none());
+        let prepare=||prepare_model_offer_reference(&profile,Some(&status),&catalog,"direct","gpt-4.1");
+        let denied=model_overview_with_reviewed_offer(&profile,Some(&status),&catalog,prepare()?,false)?.unwrap();
+        assert!(denied.offer_id.is_none()&&denied.price_info.is_empty());
+        let stale=prepare()?;let mut changed_status=status.clone();changed_status.config_revision+=1;
+        assert!(model_overview_with_reviewed_offer(&profile,Some(&changed_status),&catalog,stale,true).is_err());
+        let exact=model_overview_with_reviewed_offer(&profile,Some(&status),&catalog,prepare()?,true)?.unwrap();
+        assert_eq!(exact.context_window,Some(128_000),"even selected offer cannot overwrite measured ACP context");
+        assert_eq!(exact.max_output_tokens,Some(2048));assert_eq!(exact.capabilities.get("image_input"),Some(&false));
+        assert_eq!(exact.offer_id.as_ref().unwrap().provider_id,"direct");
+        assert_eq!(exact.price_info[0].rate_micros_per_million_tokens,Some(123_456));
+        assert!(!serde_json::to_string(&exact)?.contains("https://"),"no endpoint or source URL in the owner projection");
+        let _=exact;
+        // Add another canonical model under the exact same API model name.
+        // Neither a familiar family prefix nor a provider preference can
+        // choose one automatically.
+        doc.meta.catalog_version=2;
+        let mut other=doc.models[0].clone();other.id="canonical/model-b".into();doc.models.push(other);
+        doc.offers[1].model_id="canonical/model-b".into();
+        catalog.apply_snapshot(Some(1),&doc)?;
+        let ambiguous_rows=profile_rows_with_catalog(&registry,Some(&catalog))?;
+        let ambiguous=ambiguous_rows[0].model_overview.as_ref().expect("explicit catalog ambiguity marker");
+        assert_eq!(ambiguous.source,ModelInformationSource::CatalogReference);
+        assert_eq!(ambiguous.model.as_deref(),Some("gpt-4.1"));
+        assert!(ambiguous.context_window.is_none()&&ambiguous.context_source.is_none()
+            &&ambiguous.max_input_tokens.is_none()&&ambiguous.max_input_source.is_none()
+            &&ambiguous.max_output_tokens.is_none()&&ambiguous.max_output_source.is_none()
+            &&ambiguous.capabilities.is_empty()&&ambiguous.capability_source.is_none()
+            &&ambiguous.acp_prompt_capabilities.is_none()&&ambiguous.catalog_long_decode.is_none()
+            &&ambiguous.offer_id.is_none()&&ambiguous.price_info.is_empty());
+        let candidates=ambiguous.catalog_reference.as_ref().unwrap();
+        assert!(candidates.ambiguous&&!candidates.truncated&&candidates.model_vendor.is_none()
+            &&candidates.model_name.is_none()&&candidates.offers.is_empty());
+        let still_actual=model_overview_with_catalog(&profile,Some(&status),Some(&catalog))?.unwrap();
+        assert_eq!(still_actual.source,ModelInformationSource::AcpWithCatalogReference);
+        assert_eq!(still_actual.context_window,Some(128_000));
+        assert_eq!(still_actual.context_source,Some(ModelInformationSource::Acp));
+        assert_eq!(still_actual.acp_prompt_capabilities,actual.acp_prompt_capabilities);
+        assert_eq!(still_actual.catalog_reference.as_ref(),Some(candidates));
+        assert!(still_actual.max_input_tokens.is_none()&&still_actual.max_input_source.is_none()
+            &&still_actual.max_output_tokens.is_none()&&still_actual.max_output_source.is_none()
+            &&still_actual.capabilities.is_empty()&&still_actual.capability_source.is_none()
+            &&still_actual.catalog_long_decode.is_none()&&still_actual.price_info.is_empty()&&still_actual.offer_id.is_none());
         Ok(())
     }
     #[test]

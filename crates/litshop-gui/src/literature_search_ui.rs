@@ -25,6 +25,8 @@ use litshop_capture::{
     provider_handoff::{IeeeResultHandoff, ManualProvider, ProviderHandoff},
 };
 use litshop_core::{LibraryOrganization, LibraryReader};
+use litshop_research::execution_secrets::LiteratureApiReview;
+use crate::agent_ui::{LiteratureApiAccess,open_literature_api_key};
 use std::collections::BTreeMap;
 
 const MAX_REVIEW: usize = 256 * 1024;
@@ -43,18 +45,26 @@ impl Source {
             Self::Public(SearchProvider::CrossrefIeee) => "acquisition.provider.ieee",
             Self::Public(SearchProvider::EuropePmc) => "acquisition.provider.pmc",
             Self::Public(SearchProvider::Arxiv) => "acquisition.provider.arxiv",
+            Self::Public(SearchProvider::WebOfScience) => "acquisition.provider.wos.api",
+            Self::Public(SearchProvider::IeeeXplore) => "acquisition.provider.xplore.api",
             Self::Manual(ManualProvider::Cnki) => "acquisition.provider.cnki",
             Self::Manual(ManualProvider::Ieee) => "acquisition.provider.xplore",
+            Self::Manual(ManualProvider::GoogleScholar) => "acquisition.provider.scholar",
+            Self::Manual(ManualProvider::WebOfScience) => "acquisition.provider.wos.browser",
         }
     }
 }
-const SOURCES: [Source; 6] = [
+const SOURCES: [Source; 10] = [
     Source::Public(SearchProvider::Crossref),
     Source::Public(SearchProvider::CrossrefIeee),
     Source::Public(SearchProvider::EuropePmc),
     Source::Public(SearchProvider::Arxiv),
+    Source::Public(SearchProvider::WebOfScience),
+    Source::Public(SearchProvider::IeeeXplore),
     Source::Manual(ManualProvider::Cnki),
     Source::Manual(ManualProvider::Ieee),
+    Source::Manual(ManualProvider::GoogleScholar),
+    Source::Manual(ManualProvider::WebOfScience),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +142,11 @@ enum Phase {
     Publishing,
     Complete,
 }
+fn section_switch_phase(phase:Phase,pending:bool)->bool{
+    !pending&&matches!(phase,Phase::Idle|Phase::Results|Phase::Complete)
+}
 enum Reply {
+    ApiReview(LiteratureApiReview),
     Search(SearchPage, String),
     Prepared(AcquisitionReview),
     Staged(AcquisitionFinalReview),
@@ -185,6 +199,8 @@ impl ReviewDocument {
 }
 struct LiteratureSearchDialog {
     owner: DialogOwner<Workbench>,
+    // Both real acquisition workflows share one native owned window.
+    capture_tools: bool,
     root: PathBuf,
     owner_root: PathBuf,
     org: LibraryOrganization,
@@ -211,6 +227,8 @@ struct LiteratureSearchDialog {
     error: Option<String>,
     capture_port: Option<u16>,
     bound_capture_generation: Option<u64>,
+    api: LiteratureApiAccess,
+    api_review: Option<LiteratureApiReview>,
 }
 impl LiteratureSearchDialog {
     fn new(
@@ -222,6 +240,11 @@ impl LiteratureSearchDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if let Some(model)=owner.weak_entity().upgrade(){
+            // Capture jobs and connector status are still owned by the
+            // Workbench. Observe their actual changes in this same window.
+            cx.observe(&model,|_,_,cx|cx.notify()).detach();
+        }
         let query =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::text("acquisition.query")));
         let filter = cx.new(|cx| {
@@ -268,6 +291,7 @@ impl LiteratureSearchDialog {
         .detach();
         Self {
             owner,
+            capture_tools: false,
             root,
             owner_root,
             org,
@@ -294,6 +318,8 @@ impl LiteratureSearchDialog {
             error: None,
             capture_port: None,
             bound_capture_generation: None,
+            api: LiteratureApiAccess::new(cx),
+            api_review: None,
         }
     }
     fn busy(&self) -> bool {
@@ -331,6 +357,55 @@ impl LiteratureSearchDialog {
             Ok(())
         })?
     }
+    fn section_switch_allowed(&self,cx:&App)->bool{
+        section_switch_phase(self.phase,self.busy())
+            &&self.owner.is_current(cx)
+            &&self.owner.weak_entity().upgrade().is_some_and(|view|view.read(cx).job.is_none())
+    }
+    fn switch_section(&mut self,capture:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        if self.capture_tools==capture{return Ok(());}
+        anyhow::ensure!(self.section_switch_allowed(cx),i18n::text("acquisition.busy"));
+        self.matches_owner(cx,false)?;
+        let (org,preferred)=self.owner.update_entity(cx,|workbench,cx|{
+            // The original Workbench is still the sole library writer.
+            anyhow::ensure!(workbench.job.is_none()&&workbench.lib()?.root()==self.root,
+                i18n::text("acquisition.stale"));
+            let org=workbench.stable_org.state.clone().context(i18n::text("acquisition.collection.required"))?;
+            let preferred=workbench.stable_org.active_collection.clone();
+            if capture{
+                workbench.services.rebind_capture_inputs(window,cx);
+                workbench.browser_connector.rebind_inputs(window,cx);
+                workbench.services.output_open=false;
+            }
+            Ok::<_,anyhow::Error>((org,preferred))
+        })??;
+        if !capture{
+            // Do not carry a stale ready badge after the owner may have
+            // explicitly stopped the connector in Capture tools.
+            self.capture_port=None;
+            if org.revision!=self.org.revision{
+                self.reset_query(cx);
+                self.target=None;
+                self.org=org;
+                self.preferred_collection=preferred;
+            }
+        }
+        self.capture_tools=capture;
+        Ok(())
+    }
+    fn render_sections(&self,cx:&mut Context<Self>)->Div{
+        let can_switch=self.section_switch_allowed(cx);
+        div().w_full().flex_shrink_0().flex().items_center().gap_2().pb_2().border_b_1().border_color(rgb(ds::LINE))
+            .children([(false,"acquisition.section.search"),(true,"acquisition.section.capture")].into_iter().enumerate().map(|(i,(capture,key))|{
+                let selected=self.capture_tools==capture;
+                ds::dialog_button(("acquisition-section",i),i18n::selected(i18n::action(key),selected))
+                    .when(!can_switch&&!selected,|d|d.opacity(0.45))
+                    .when(can_switch&&!selected,|d|d.on_click(cx.listener(move|this,_,window,cx|{
+                        let result=this.switch_section(capture,window,cx);
+                        this.report(result,cx);
+                    })))
+            }))
+    }
     fn clear_review(&mut self) {
         self.prepared = None;
         self.document = None;
@@ -361,6 +436,7 @@ impl LiteratureSearchDialog {
             job.cancel.store(true, Ordering::Release);
         }
         self.page = None;
+        self.api_review = None;
         self.search_route = None;
         self.selected = None;
         self.clear_review();
@@ -439,6 +515,7 @@ impl LiteratureSearchDialog {
         let result = reply.and_then(|response| {
             self.matches_owner(cx, !matches!(&response, Reply::Published(_)))?;
             match response {
+                Reply::ApiReview(review) => {self.api_review=Some(review);self.phase=Phase::Idle;}
                 Reply::Search(page, route) => {
                     self.page_generation = self.generation;
                     self.search_route = Some(route);
@@ -509,12 +586,21 @@ impl LiteratureSearchDialog {
         self.page = None;
         self.search_route = None;
         self.selected = None;
-        self.clear_review();
+        self.clear_review(); self.api_review=None;
+        let api=self.api.clone();
         self.spawn(Phase::Searching, move |cancel| {
             let route = resolve_literature_route()?;
+            if query.provider().requires_api_key(){anyhow::ensure!(!cancel.load(Ordering::Acquire),i18n::text("acquisition.cancelled"));return Ok(Reply::ApiReview(api.prepare(query,route)?));}
             let page = search_literature(&query, &route, cancel)?;
             Ok(Reply::Search(page, route.summary()))
         })
+    }
+    fn approve_api(&mut self,cx:&mut Context<Self>)->Result<()> {
+        self.matches_owner(cx,true)?;anyhow::ensure!(self.result_controls(),i18n::text("acquisition.busy"));
+        let review=self.api_review.take().context(i18n::text("acquisition.stale"))?;
+        anyhow::ensure!(self.source==Source::Public(review.query().provider())&&self.query.read(cx).value().trim()==review.query().text(),i18n::text("acquisition.stale"));
+        let api=self.api.clone();let route=review.route_summary();
+        self.spawn(Phase::Searching,move|cancel|Ok(Reply::Search(api.execute(review,cancel)?,route)))
     }
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.result_controls() && self.page.as_ref().is_some_and(|p| index < p.hits.len()) {
@@ -645,7 +731,7 @@ impl LiteratureSearchDialog {
             cx.notify();
         } else {
             self.clear_review();
-            window.remove_window();
+            window.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});
         }
     }
     fn manual_handoff(&self, cx: &mut Context<Self>) -> Result<ProviderHandoff> {
@@ -676,6 +762,15 @@ impl LiteratureSearchDialog {
         cx.open_url(handoff.url());
         Ok(())
     }
+    fn open_api_result(&mut self,cx:&mut Context<Self>)->Result<()> {
+        self.matches_owner(cx,false)?;anyhow::ensure!(self.result_controls(),i18n::text("acquisition.busy"));
+        let hit=self.selected_hit().context(i18n::text("acquisition.select"))?;
+        anyhow::ensure!(hit.provider().requires_api_key()&&self.source==Source::Public(hit.provider()),i18n::text("acquisition.stale"));
+        let url=hit.record().metadata.url.as_ref().context(i18n::text("acquisition.stale"))?;
+        // These URLs are constructed only by the fixed provider normalizer.
+        // Browser navigation and subscription/robot verification are the owner action.
+        cx.open_url(url);Ok(())
+    }
     fn capture(&mut self, copy: bool, cx: &mut Context<Self>) -> Result<()> {
         self.matches_owner(cx, true)?;
         anyhow::ensure!(self.result_controls(), i18n::text("acquisition.busy"));
@@ -683,17 +778,13 @@ impl LiteratureSearchDialog {
             .target
             .as_ref()
             .context(i18n::text("acquisition.collection.required"))?;
-        let selected_ieee = if self.source == Source::Public(SearchProvider::CrossrefIeee) {
-            let hit = self
-                .selected_hit()
-                .context(i18n::text("acquisition.select"))?;
-            IeeeResultHandoff::prepare(hit)?;
-            Some(hit)
+        let selected_ieee = if matches!(self.source, Source::Public(SearchProvider::CrossrefIeee | SearchProvider::IeeeXplore)) {
+            let hit = self.selected_hit().context(i18n::text("acquisition.select"))?;
+            if hit.provider()==SearchProvider::IeeeXplore && hit.record().metadata.doi.is_none(){None}
+            else{IeeeResultHandoff::prepare(hit)?;Some(hit)}
         } else {
-            anyhow::ensure!(
-                matches!(self.source, Source::Manual(_)),
-                i18n::text("acquisition.manual")
-            );
+            anyhow::ensure!(matches!(self.source, Source::Manual(_) | Source::Public(SearchProvider::WebOfScience)),i18n::text("acquisition.manual"));
+            if self.source==Source::Public(SearchProvider::WebOfScience){self.selected_hit().context(i18n::text("acquisition.select"))?;}
             None
         };
         let is_ieee = selected_ieee.is_some();
@@ -843,7 +934,8 @@ impl LiteratureSearchDialog {
                 this.report(result, cx);
             }))
         });
-        div()
+        let credentials=match self.source{Source::Public(p) if p.requires_api_key()=>Some(p),_=>None};
+        let row=div()
             .flex()
             .items_center()
             .gap_2()
@@ -856,6 +948,18 @@ impl LiteratureSearchDialog {
                     .child(Input::new(&self.query).disabled(!editable)),
             )
             .children(public.then(|| div().w(px(90.)).flex_shrink_0().child(search)))
+            .children(credentials.map(|provider|action_control("literature-api-key","shield","acquisition.api.credential",editable).when(editable,|d|d.on_click(cx.listener(move|this,_,w,cx|{let result=open_literature_api_key(provider,this.root.clone(),w,cx);this.report(result,cx);})))));
+        div().flex().flex_col().gap_2().flex_shrink_0().child(row).children(self.api_review.as_ref().map(|review|{
+            div().flex().flex_col().gap_1().p_2().border_1().border_color(rgb(ds::LINE)).rounded_md()
+                .child(heading(i18n::text("acquisition.api.review")))
+                .child(muted(approval_visible(review.endpoint())))
+                .child(muted(approval_visible(&review.route_summary())))
+                .child(muted(approval_visible(review.credential_name())))
+                .child(div().text_sm().child(approval_visible(review.query().text())))
+                .child(div().flex().justify_end().gap_2()
+                    .child(action_control("literature-api-cancel","close","study.cancel",true).on_click(cx.listener(|this,_,_,cx|{this.api_review=None;cx.notify();})))
+                    .child(action_control("literature-api-confirm","search","acquisition.api.confirm",true).on_click(cx.listener(|this,_,_,cx|{let result=this.approve_api(cx);this.report(result,cx);}))))
+        }))
     }
     fn render_target(&self, cx: &mut Context<Self>) -> Div {
         let editable = self.result_controls();
@@ -1121,11 +1225,18 @@ impl LiteratureSearchDialog {
                         (!pdf_available).then(|| muted(i18n::text("acquisition.pdf.unavailable"))),
                     )
                     .children(
-                        (self.source == Source::Public(SearchProvider::CrossrefIeee))
+                        (matches!(self.source, Source::Public(SearchProvider::CrossrefIeee | SearchProvider::IeeeXplore)))
                             .then(|| IeeeResultHandoff::prepare(hit).ok())
                             .flatten()
                             .map(|handoff| self.render_ieee_handoff(&handoff, cx)),
                     )
+                    .children((hit.provider().requires_api_key() && IeeeResultHandoff::prepare(hit).is_err()).then(||{
+                        let can_capture=editable&&self.target.is_some();
+                        div().flex().flex_col().gap_1().child(muted(i18n::text("acquisition.api.manual.fulltext")))
+                            .child(action_control("api-result-open","popout","acquisition.open.browser",editable).when(editable,|d|d.on_click(cx.listener(|this,_,_,cx|{let r=this.open_api_result(cx);this.report(r,cx);}))))
+                            .child(action_control("api-result-capture","plug","acquisition.capture",can_capture).when(can_capture,|d|d.on_click(cx.listener(|this,_,_,cx|{let r=this.capture(false,cx);this.report(r,cx);}))))
+                            .children(self.capture_port.map(|_|action_control("api-result-token","copy","acquisition.copy.token",can_capture).when(can_capture,|d|d.on_click(cx.listener(|this,_,_,cx|{let r=this.capture(true,cx);this.report(r,cx);})))) )
+                    }))
             }))
             .children(
                 selected
@@ -1604,6 +1715,20 @@ impl LiteratureSearchDialog {
 }
 impl Render for LiteratureSearchDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sections=self.render_sections(cx);
+        if self.capture_tools{
+            // Render the same original DOI/feed/connector controls using
+            // their real owning entity and the current child window.
+            let capture=self.owner.update_entity(cx,|workbench,cx|workbench.render_capture_services(cx))
+                .unwrap_or_else(|_|muted(i18n::text("acquisition.stale")).into_any_element());
+            return div().size_full().min_h_0().min_w_0().flex().flex_col().bg(rgb(ds::SURFACE)).p_3().gap_2()
+                .child(sections)
+                .child(div().flex_1().min_h_0().min_w_0().flex().flex_col().child(capture))
+                .children(self.error.as_ref().map(|e|div().text_sm().text_color(rgb(ds::DANGER)).child(e.clone())))
+                .child(div().w_full().flex_shrink_0().flex().items_center().justify_end().pt_2().border_t_1().border_color(rgb(ds::LINE))
+                    .child(ds::dialog_button("acquisition-capture-close",i18n::action("acquisition.close"))
+                        .on_click(cx.listener(|this,_,window,cx|this.cancel_or_close(window,cx)))));
+        }
         let content = if self.busy() {
             self.render_busy()
         } else if matches!(self.phase, Phase::Preview | Phase::Review) {
@@ -1623,6 +1748,7 @@ impl Render for LiteratureSearchDialog {
             .bg(rgb(ds::SURFACE))
             .p_3()
             .gap_2()
+            .child(sections)
             .child(self.render_provider(cx))
             .child(self.render_target(cx))
             .child(content)
@@ -1661,6 +1787,17 @@ impl Render for LiteratureSearchDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_capture_tab_may_never_discard_pending_or_exact_review(){
+        for phase in [Phase::Idle,Phase::Results,Phase::Complete]{
+            assert!(section_switch_phase(phase,false));
+            assert!(!section_switch_phase(phase,true));
+        }
+        for phase in [Phase::Searching,Phase::Preparing,Phase::Preview,Phase::Staging,Phase::Review,Phase::Publishing]{
+            assert!(!section_switch_phase(phase,false));
+            assert!(!section_switch_phase(phase,true));
+        }
+    }
     #[test]
     fn choices_only_live_hierarchical_stable_collection_ids() {
         use litshop_core::CollectionDefinition;

@@ -24,7 +24,11 @@ await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const base='http://127.0.0.1:'+server.address().port;
 let browser,ws,next=0;const errors=[],requests=[];let chromeExited=false;
 const caps={editRoles:true,editWorkspacePolicy:false,editResource:false,reviewPending:false,addProfile:true,editProfile:true,deleteProfile:true};
-const profiles=Array.from({length:24},(_,i)=>({id:'p-'+i,revision:1,name:i?'测试配置 '+i:'ACP 科研配置',enabled:true,roles:['coordinator','executor','verifier','reviewer','writer'],provider:'codex',model:'gpt-5',thinking:'high',capabilities:['ACP','Native'],transport:'both',contextBudget:128000,toolCount:6,connection:{kind:'managed',timeoutSeconds:90,workingDirectory:'temporary',environmentRefCount:2,persistentAuth:true,requireOsIsolation:true,osIsolationAvailable:false},prompt:{template:'evidence',customConfigured:true},network:{mode:'direct',source:'profile'},policies:{edit:'reviewer'}}));
+const profiles=Array.from({length:24},(_,i)=>({id:'p-'+i,revision:1,name:i?'测试配置 '+i:'ACP 科研配置',enabled:true,roles:['coordinator','executor','verifier','reviewer','writer','translator','assistant','researcher'],provider:'codex',model:'gpt-5',thinking:'high',capabilities:['ACP','Native'],transport:'both',contextBudget:128000,toolCount:6,connection:{kind:'managed',timeoutSeconds:90,workingDirectory:'temporary',environmentRefCount:2,persistentAuth:true,requireOsIsolation:true,osIsolationAvailable:false},prompt:{template:'evidence',customConfigured:true},network:{mode:'direct',source:'profile'},policies:{edit:'reviewer'}}));
+// Isolated typed fixture: model sources are intentionally mixed to prove
+// source labels and ACP override; no actual provider/model invocation.
+profiles[0].modelOverview={model:'gpt-5',contextWindow:200000,contextSource:'acp',maxInputTokens:180000,maxInputSource:'catalog_reference',maxOutputTokens:32000,maxOutputSource:'catalog_reference',source:'acp_with_catalog_reference',capabilities:{image_input:true,image_output:false,audio_input:true,pdf_input:true,tool_calling:true,reasoning:true,prompt_cache:true,web_search:false,asr:true},capabilitySource:'catalog_reference',acpPromptCapabilities:{text:true,image:false,audio:true,embeddedContext:false},priceInfo:[]};
+profiles[1].modelOverview={model:'gpt-5',source:'catalog_reference',contextWindow:128000,contextSource:'catalog_reference',capabilities:{image_input:true,audio_input:false,web_fetch:true,parallel_tool_calling:true,embedding:true,rerank:true},capabilitySource:'catalog_reference',priceInfo:[]};
 const snapshot={version:1,viewId:'owner-view-1',revision:1,locale:'zh-CN',profiles,resources:[{id:'skill',revision:1,name:'Research evidence',module:'skills',level:'global',selected:true,effective:true,editable:false}],capabilities:caps};
 try{
  browser=spawn(process.env.CHROMIUM??'/usr/bin/chromium',['--headless=new','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--disable-background-networking','--disable-component-update','--disable-extensions','--no-first-run','--disk-cache-size=1024','--remote-debugging-port=0','--user-data-dir='+temporary,'about:blank'],{stdio:['ignore','ignore','ignore']});browser.on('exit',()=>{chromeExited=true});
@@ -44,27 +48,75 @@ try{
  await push(snapshot);
  assert.deepEqual(await evaluate('[...document.querySelectorAll(".agent-settings-nav button")].map(b=>b.textContent)'),['模型配置','MCP','Skills','Workflows','Rules']);
  assert.equal(await evaluate('document.querySelectorAll(".agent-profile-row[open]").length'),0);
- const dimensions=await evaluate('(()=>{const list=document.querySelector(".agent-settings-list"),footer=document.querySelector(".agent-settings-footer"),before=footer.getBoundingClientRect().top;list.scrollTop=400;return {overflow:list.scrollHeight>list.clientHeight,before,after:footer.getBoundingClientRect().top,footer:footer.getBoundingClientRect().bottom}})()');
- assert.ok(dimensions.overflow&&dimensions.before===dimensions.after&&dimensions.footer<=620,JSON.stringify(dimensions));
- await evaluate('document.querySelector(".agent-settings-list").scrollTop=0');await capture('profiles.png');
+ const wholeRows='(()=>{const l=document.querySelector(".agent-settings-list"),b=l.getBoundingClientRect(),rows=[...l.querySelectorAll(".agent-profile-row:not([open]):not([hidden]),.agent-settings-add")],painted=rows.filter(r=>getComputedStyle(r).opacity!=="0");return painted.length>0&&painted.every(r=>{const x=r.getBoundingClientRect();return x.top>=b.top-.5&&x.bottom<=b.top+l.clientHeight+.5})})()';
+ const barGeometry=async()=>evaluate('(()=>{const l=document.querySelector(".agent-settings-list"),b=l.getBoundingClientRect(),a=l.querySelector(".agent-settings-add"),r=a.getBoundingClientRect(),i=a.firstElementChild.getBoundingClientRect(),prev=[...l.querySelectorAll(".agent-profile-row:not([hidden])")].at(-1).getBoundingClientRect();return {direct:a.parentElement===l,fill:Math.abs(r.width-l.clientWidth)<.5&&Math.abs(r.left-b.left)<.5,center:Math.abs(i.left+i.width/2-r.left-r.width/2)<.5&&Math.abs(i.top+i.height/2-r.top-r.height/2)<.5,after:Math.abs(r.top-prev.bottom-4)<.5,left:document.elementFromPoint(r.left+5,r.top+r.height/2)?.closest(".agent-settings-add")===a,right:document.elementFromPoint(r.right-5,r.top+r.height/2)?.closest(".agent-settings-add")===a,transparent:getComputedStyle(a).backgroundColor==="rgba(0, 0, 0, 0)",noBorder:getComputedStyle(a).borderTopWidth==="0px"}})()');
+ const expectedBar={direct:true,fill:true,center:true,after:true,left:true,right:true,transparent:true,noBorder:true};
+ const alignment=async()=>evaluate('(()=>{const d=document.querySelector(".agent-settings-detail").getBoundingClientRect(),n=document.querySelector(".agent-settings-nav button").getBoundingClientRect(),s=document.querySelector(".agent-settings-search").getBoundingClientRect(),l=document.querySelector(".agent-settings-list").getBoundingClientRect(),row=document.querySelector(".agent-profile-row:not([hidden])"),head=row.querySelector("summary").getBoundingClientRect(),range=el=>{const r=document.createRange();r.selectNodeContents(el);const b=r.getBoundingClientRect();return {x:b.x,y:b.y,w:b.width,h:b.height}},name=range(row.querySelector(".agent-profile-name")),role=range(row.querySelector(".agent-role-tag")),subtitle=range(row.querySelector(".agent-profile-subtitle")),cap=range(row.querySelector(".agent-cap-tag")),icon=document.querySelector(".agent-settings-search img").getBoundingClientRect();return {controls:Math.abs(n.top-s.top)<.5&&Math.abs(n.height-s.height)<.5,padding:Math.abs(s.top-d.top-(d.bottom-l.bottom))<.5,lines:name.x===role.x&&role.x===subtitle.x&&name.y<role.y&&role.y<subtitle.y,border:getComputedStyle(row).borderBottomWidth,fonts:{name:getComputedStyle(row.querySelector(".agent-profile-name")).fontFamily,role:getComputedStyle(row.querySelector(".agent-role-tag")).fontFamily,subtitle:getComputedStyle(row.querySelector(".agent-profile-subtitle")).fontFamily},bounds:{name,role,subtitle,cap,head:{y:head.y,h:head.height},icon:{x:icon.x,y:icon.y,w:icon.width,h:icon.height},search:{x:s.x,y:s.y,w:s.width,h:s.height},nav:{x:n.x,y:n.y,w:n.width,h:n.height}}}})()');
+ assert.equal(await evaluate('document.querySelector(".agent-settings-search").querySelectorAll("button").length'),0);
+ await wait(wholeRows);
+ const condensed=await evaluate('[...document.querySelectorAll(".agent-profile-row")].slice(0,3).map(row=>[...row.querySelectorAll(".agent-model-badge-group")].map(g=>({source:g.getAttribute("aria-label"),text:g.textContent})))');
+ assert.ok(condensed[0].some(g=>g.source==='ACP 报告'&&g.text.includes('音频'))&&condensed[0].some(g=>g.source==='目录参考'&&g.text.includes('推理'))&&!condensed[0].some(g=>g.text.includes('图像')||g.text.includes('PDF')||g.text.includes('搜索')));
+ assert.ok(condensed[1].some(g=>g.source==='目录参考'&&g.text.includes('图像')&&g.text.includes('网页获取'))&&!condensed[1].some(g=>g.source==='ACP 报告'));
+ assert.equal(condensed[2].length,0);
+ let a=await alignment();assert.ok(a.controls&&a.padding&&a.lines&&a.border==='0px',JSON.stringify(a));
+ const collapsedBackground=await evaluate('getComputedStyle(document.querySelector(".agent-profile-row")).backgroundColor');
+ assert.notEqual(collapsedBackground,'rgba(0, 0, 0, 0)');
+ assert.ok(await evaluate('(()=>{const i=document.querySelector(".agent-settings-add img");return i.complete&&i.naturalWidth>0&&i.src.endsWith("/icons/model-add.svg")})()'));
+ await writeFile(path.join(evidence,'alignment-730.json'),JSON.stringify(a,null,2));
+ assert.ok(await evaluate('document.querySelector(".agent-settings-add").getBoundingClientRect().top>document.querySelector(".agent-settings-list").getBoundingClientRect().bottom'));
+ const dimensions=await evaluate('(()=>{const list=document.querySelector(".agent-settings-list"),add=list.querySelector(".agent-settings-add"),before=add.getBoundingClientRect().top;list.scrollTop=400;return {overflow:list.scrollHeight>list.clientHeight,before,after:add.getBoundingClientRect().top}})()');
+ assert.ok(dimensions.overflow&&dimensions.before>dimensions.after,JSON.stringify(dimensions));
+ await wait(wholeRows);await capture('scrolled.png');
+ await evaluate('document.querySelector(".agent-settings-list").scrollTop=0');await wait(wholeRows);await capture('profiles.png');
+ await call('Emulation.setDeviceMetricsOverride',{width:1280,height:1080,deviceScaleFactor:1,mobile:false});await wait(wholeRows);await pause(100);
+ a=await alignment();assert.ok(a.controls&&a.padding&&a.lines&&a.border==='0px',JSON.stringify(a));await writeFile(path.join(evidence,'alignment-1080.json'),JSON.stringify(a,null,2));
+ await capture('profiles-1080.png');
+ await evaluate('(()=>{const l=document.querySelector(".agent-settings-list");l.scrollTop=l.scrollHeight})()');
+ await wait('document.querySelector(".agent-settings-add").getBoundingClientRect().bottom<=document.querySelector(".agent-settings-list").getBoundingClientRect().bottom+.5&&getComputedStyle(document.querySelector(".agent-settings-add")).opacity!=="0"');
+ await wait(wholeRows);
+ assert.ok(await evaluate('(()=>{const l=document.querySelector(".agent-settings-list"),first=[...l.querySelectorAll(".agent-profile-row")].find(r=>getComputedStyle(r).opacity!=="0");return !!first&&Math.abs(first.getBoundingClientRect().top-l.getBoundingClientRect().top)<1})()'));
+ await capture('last-row-1080.png');assert.deepEqual(await barGeometry(),expectedBar);
+ await call('Emulation.setDeviceMetricsOverride',{width:730,height:620,deviceScaleFactor:1,mobile:false});
  await evaluate('(()=>{const s=document.querySelector("input[type=search]");s.focus();s.value="ACP 科研";s.dispatchEvent(new Event("input",{bubbles:true}))})()');
  assert.equal(await evaluate('document.querySelectorAll(".agent-profile-row:not([hidden])").length'),1);
  assert.equal(await evaluate('document.activeElement===document.querySelector("input[type=search]")'),true);
+ assert.equal(await evaluate('document.querySelector(".agent-settings-list").style.getPropertyValue("--agent-list-tail")'),"0.00px");
+ await wait(wholeRows);assert.deepEqual(await barGeometry(),expectedBar);await capture('short-list.png');
+ const hoverEdges=await evaluate('(()=>{const r=document.querySelector(".agent-settings-add").getBoundingClientRect();return [{x:r.left+8,y:r.top+r.height/2},{x:r.right-8,y:r.top+r.height/2}]})()');
+ for(const [i,edge] of hoverEdges.entries()){
+   await call('Input.dispatchMouseEvent',{type:'mouseMoved',...edge});
+   await wait('document.querySelector(".agent-settings-add").matches(":hover")&&getComputedStyle(document.querySelector(".agent-settings-add")).backgroundColor!=="rgba(0, 0, 0, 0)"');
+   await capture(i?'short-list-add-hover-right.png':'short-list-add-hover-left.png');
+ }
+ await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:5,y:300});
+
  await evaluate('document.querySelector(".agent-profile-row summary").click()');
  await wait('!!document.querySelector(".agent-profile-row[open]")');
+ assert.equal(await evaluate('getComputedStyle(document.querySelector(".agent-profile-row[open]")).backgroundColor'),collapsedBackground);
+ assert.equal(await evaluate('getComputedStyle(document.querySelector(".agent-profile-row[open]")).borderTopWidth'),'0px');
+ assert.equal(await evaluate('getComputedStyle(document.querySelector(".agent-profile-row[open] .agent-profile-details")).backgroundColor'),'rgba(0, 0, 0, 0)');
  assert.deepEqual(await evaluate('[...document.querySelectorAll(".agent-profile-row[open] [role=tab]")].map(b=>b.textContent)'),['连接','能力','工具','提示','高级','网络','日志']);
+ await evaluate('document.querySelector(".agent-profile-row[open] [data-tab=capabilities]").click()');
+ const model=await evaluate('document.querySelector(".agent-profile-row[open] [role=tabpanel]").textContent');
+ for(const text of ['宿主预算（估算）','200.00k tokens','ACP 报告','180.00k tokens','32.00k tokens','目录参考','模型能力','ACP 输入通道','语音识别'])assert.ok(model.includes(text),text);
+ assert.ok(!model.includes('价格参考')&&!model.includes('最大输入 200.00k'));
+ assert.ok(model.includes('提供方档位：此处仅显示参考/报告容量')&&model.includes('只有 ACP 实际报告支持的可编辑档位'));
+ await capture('model-capabilities.png');
  await evaluate('document.querySelector(".agent-profile-row[open] [data-tab=prompt]").click()');
  assert.ok(await evaluate('document.querySelector(".agent-profile-row[open] [role=tabpanel]").textContent.includes("证据")'));
  await evaluate('document.querySelector(".agent-profile-row[open] [data-tab=network]").click()');
  assert.ok(await evaluate('document.querySelector(".agent-profile-row[open] [role=tabpanel]").textContent.includes("直连")'));
- await evaluate('document.querySelector(".agent-profile-row[open] [data-tab=connection]").click()');await capture('expanded.png');
- await evaluate('document.querySelector(".agent-profile-row[open] [aria-label=写作]").click()');
+ await evaluate('document.querySelector(".agent-profile-row[open] [data-tab=connection]").click()');
+ const roles=await evaluate('[...document.querySelectorAll(".agent-profile-row[open] .agent-settings-role-grid label")].map(l=>{const c=l.querySelector("input").getBoundingClientRect(),text=[...l.childNodes].find(n=>n.nodeType===3),r=document.createRange();r.selectNode(text);const b=r.getBoundingClientRect();return {name:l.textContent,check:{x:c.x,y:c.y,w:c.width,h:c.height},text:{x:b.x,y:b.y,w:b.width,h:b.height}}})');
+ assert.ok(roles.length===8&&roles.every(c=>Math.abs(c.check.y+c.check.h/2-c.text.y-c.text.h/2)<=2&&Math.abs(c.check.x+c.check.w+6-c.text.x)<1),JSON.stringify(roles));
+ await writeFile(path.join(evidence,'role-alignment.json'),JSON.stringify(roles,null,2));await capture('expanded.png');
+ await evaluate('document.querySelector(".agent-profile-row[open] [aria-label=研究器]").click()');
  await wait('window.testIntents.some(m=>m.type==="agent.settings.review")');
  const intent=await evaluate('window.testIntents.find(m=>m.type==="agent.settings.review")');
- assert.equal(intent.viewId,'owner-view-1');assert.deepEqual(intent.command,{kind:'set_role',profileId:'p-0',profileRevision:1,role:'writer',enabled:false});
- assert.equal(await evaluate('document.querySelector(".agent-profile-row[open] [aria-label=写作]").checked'),true); // pending not optimistic
- const fresh=structuredClone(snapshot);fresh.viewId='owner-view-2';fresh.revision=2;fresh.profiles[0].revision=2;fresh.profiles[0].roles=fresh.profiles[0].roles.filter(r=>r!=='writer');
- await push(fresh);await wait('document.querySelector(".agent-profile-row[open] [aria-label=写作]")?.checked===false');
+ assert.equal(intent.viewId,'owner-view-1');assert.deepEqual(intent.command,{kind:'set_role',profileId:'p-0',profileRevision:1,role:'researcher',enabled:false});
+ assert.equal(await evaluate('document.querySelector(".agent-profile-row[open] [aria-label=研究器]").checked'),true); // pending not optimistic
+ const fresh=structuredClone(snapshot);fresh.viewId='owner-view-2';fresh.revision=2;fresh.profiles[0].revision=2;fresh.profiles[0].roles=fresh.profiles[0].roles.filter(r=>r!=='researcher');
+ await push(fresh);await wait('document.querySelector(".agent-profile-row[open] [aria-label=研究器]")?.checked===false');
  assert.equal(await evaluate('document.querySelector("input[type=search]").value'),'ACP 科研');
  await evaluate('[...document.querySelectorAll(".agent-settings-nav button")].find(b=>b.textContent==="MCP").click()');
  assert.equal(await evaluate('document.querySelector(".agent-settings-list").textContent'),'不可用');
@@ -76,14 +128,35 @@ try{
  await call('Emulation.setDeviceMetricsOverride',{width:390,height:500,deviceScaleFactor:1,mobile:false});await pause(150);
  assert.ok(await evaluate('document.body.scrollWidth<=390 && document.querySelector(".agent-settings-list").scrollWidth<=document.querySelector(".agent-settings-list").clientWidth+1'));
  await capture('narrow.png');
- await evaluate('document.querySelector(".agent-settings-add").click()');await wait('window.testIntents.some(m=>m.command?.kind==="add_profile")');
+ await evaluate('(()=>{const l=document.querySelector(".agent-settings-list");l.scrollTop=l.scrollHeight})()');
+ await wait('document.querySelector(".agent-settings-add").getBoundingClientRect().bottom<=document.querySelector(".agent-settings-list").getBoundingClientRect().bottom+.5&&getComputedStyle(document.querySelector(".agent-settings-add")).opacity!=="0"');
+ assert.deepEqual(await barGeometry(),expectedBar);await capture('narrow-last.png');
+ const edge=await evaluate('(()=>{const r=document.querySelector(".agent-settings-add").getBoundingClientRect();return {x:r.right-8,y:r.top+r.height/2}})()');
+ // Real pointer click far from the plus icon proves the entire strip is the
+ // one owner-reviewed button, rather than a small nested target.
+ await call('Input.dispatchMouseEvent',{type:'mousePressed',...edge,button:'left',clickCount:1});
+ await call('Input.dispatchMouseEvent',{type:'mouseReleased',...edge,button:'left',clickCount:1});
+ await wait('window.testIntents.some(m=>m.command?.kind==="add_profile")');
  // Same entry point without native bridge: no owner data or command can appear.
  await call('Page.addScriptToEvaluateOnNewDocument',{source:'delete window.acquireVsCodeApi;'});
  await call('Page.navigate',{url:base+'/settings-test.html'});await wait('!!document.querySelector(".agent-settings-nav")');
  await evaluate('window.postMessage('+JSON.stringify({version:1,type:'agent.settings.snapshot',snapshot})+',"*")');
  assert.equal(await evaluate('document.querySelectorAll(".agent-profile-row").length'),0);
  assert.equal(await evaluate('!!document.querySelector(".agent-settings-add")'),false);
+ // The production native conversation entry point renders the same approved
+ // researcher glyph from a typed isolated host snapshot. No actual provider
+ // or permission is fabricated by the component.
+ await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.researchIntents=[];window.acquireVsCodeApi=()=>({postMessage:m=>window.researchIntents.push(m)});'});
+ await call('Emulation.setDeviceMetricsOverride',{width:1140,height:780,deviceScaleFactor:1,mobile:false});
+ await call('Page.navigate',{url:base+'/index.html'});await wait('window.researchIntents?.some(m=>m.type==="research.ready")');
+ const projectId='10000000-0000-4000-8000-000000000001',taskId='10000000-0000-4000-8000-000000000002';
+ const researcher={projectId,taskId,revision:1,locale:'zh-CN',taskTitle:'研究器文献核验',role:'researcher',status:'running',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],
+   progress:{selection:'task',projectTitle:'科研验证',taskCounts:{done:0,total:2},todoCounts:{done:0,total:0},transcriptAvailable:false,actualAgent:{name:'Researcher A',role:'researcher'}}};
+ await evaluate('window.postMessage('+JSON.stringify({version:1,type:'research.snapshot',snapshot:researcher})+',"*")');
+ await wait('(()=>{const glyph=[...document.querySelectorAll(".task-title img")].find(i=>i.src.endsWith("/agent-researcher.svg"));return !!glyph&&glyph.complete&&glyph.naturalWidth>0&&glyph.title==="研究器"})()');
+ await capture('researcher-task.png');
+
  assert.equal(errors.length,0,JSON.stringify(errors));
  assert.ok(requests.every(url=>url.startsWith(base)||url==='about:blank'),JSON.stringify(requests));
- console.log('Agent settings Chromium acceptance passed: layout/search/scroll/roles/typed owner intent/resources/narrow/empty unauthenticated');
+ console.log('Agent settings Chromium acceptance passed: eight profile roles/researcher glyph/full-width add/model provenance/unknown hidden/layout/search/scroll/roles/typed owner intent/resources/narrow/empty unauthenticated');
 }finally{ws?.close();if(browser&&!chromeExited){browser.kill();await Promise.race([new Promise(r=>browser.once('exit',r)),pause(1000)])}server.close();await rm(temporary,{recursive:true,force:true})}

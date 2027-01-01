@@ -221,6 +221,84 @@ fn valid_sha(value: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum OuterPtcDestinationPresence{Vacant,ExactPackageName,Collision}
+#[derive(PartialEq,Eq)]
+pub(crate) struct OuterPtcDestinationProbe{pub(crate) stamp:String,pub(crate) presence:OuterPtcDestinationPresence}
+/// Bounded names only, no sibling contents. A direct lookup also checks for
+/// filesystem aliases not captured by portable ASCII case comparison.
+fn ptc_destination_presence(names:&[String],tool:&str,exists:impl Fn(&str)->Result<bool>)->Result<OuterPtcDestinationPresence>{
+    ensure!(!names.iter().any(String::is_empty),"Outer PTC destination names unavailable");
+    let recipe=format!("{tool}.json");
+    let matching=names.iter().filter(|n|n.eq_ignore_ascii_case(tool)||n.eq_ignore_ascii_case(&recipe)).collect::<Vec<_>>();
+    if matching.is_empty(){
+        return Ok(if exists(tool)?||exists(&recipe)?{OuterPtcDestinationPresence::Collision}else{OuterPtcDestinationPresence::Vacant});
+    }
+    if matching.len()==1&&matching[0].as_str()==tool&&!exists(&recipe)?{
+        Ok(OuterPtcDestinationPresence::ExactPackageName)
+    }else{Ok(OuterPtcDestinationPresence::Collision)}
+}
+/// Owner-only existing, private outer tools parent probe. No directory
+/// creation, arbitrary names, source disclosure, filesystems writes or grant.
+pub(crate) fn probe_outer_ptc_destination(project:&crate::study_project::StudyProject,tool:&str)->Result<OuterPtcDestinationProbe>{
+    ensure!(litshop_plugins::ptc_wire::is_name(tool),"Invalid outer PTC package ID");
+    project.revalidate()?;let scope=project.snapshot()?;
+    #[cfg(any(target_os="linux",windows))]
+    {
+        let probe=platform::probe_outer_ptc_destination(project.root(),project.bound_library(),tool)?;
+        project.revalidate()?;let now=project.snapshot()?;
+        ensure!(now.id==scope.id&&now.generation==scope.generation,"Outer PTC destination research changed");Ok(probe)
+    }
+    #[cfg(not(any(target_os="linux",windows)))]
+    {let _=scope;bail!("Secure outer PTC destination observation unavailable")}
+}
+
+/// Strict owner-side existing-only observation of one outer research PTC
+/// source package. No generic WorkspaceLease, directory enumeration, log
+/// write, arbitrary relative read or storage initialization is available.
+pub(crate) struct OuterPtcPackageRead {
+    project:crate::study_project::StudyProject,id:Uuid,generation:u64,
+    #[cfg(any(target_os="linux",windows))]
+    reader:platform::OuterPtcPackageReader,
+}
+impl OuterPtcPackageRead {
+    pub(crate) fn open(project:&crate::study_project::StudyProject,tool:&str)->Result<Self>{
+        ensure!(litshop_plugins::ptc_wire::is_name(tool),"Invalid outer PTC package ID");
+        project.revalidate()?;let scope=project.snapshot()?;
+        #[cfg(any(target_os="linux",windows))]
+        {
+            let reader=platform::OuterPtcPackageReader::open(project.root(),project.bound_library(),tool)?;
+            let result=Self{project:project.clone(),id:Uuid::parse_str(&scope.id)?,generation:scope.generation,reader};
+            result.revalidate()?;Ok(result)
+        }
+        #[cfg(not(any(target_os="linux",windows)))]
+        {let _=scope;bail!("Secure outer PTC package access unavailable")}
+    }
+    pub(crate) fn revalidate(&self)->Result<()>{
+        self.project.revalidate()?;let scope=self.project.snapshot()?;
+        ensure!(Uuid::parse_str(&scope.id)?==self.id&&scope.generation==self.generation,"Outer PTC research changed");
+        #[cfg(any(target_os="linux",windows))]
+        {self.reader.verify()}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {bail!("Secure outer PTC package access unavailable")}
+    }
+    pub(crate) fn scope_stamp(&self)->Result<String>{
+        self.revalidate()?;
+        #[cfg(any(target_os="linux",windows))]
+        {self.reader.stamp()}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {bail!("Secure outer PTC package access unavailable")}
+    }
+    pub(crate) fn read_member(&self,leaf:&str,limit:usize)->Result<Vec<u8>>{
+        ensure!(match leaf{"manifest.json"=>limit>0&&limit<=16384,"index.ts"|"main.py"=>limit>0&&limit<=65536,_=>false},"Invalid outer PTC source member");
+        self.revalidate()?;
+        #[cfg(any(target_os="linux",windows))]
+        {let bytes=self.reader.read_member(leaf,limit)?;self.revalidate()?;Ok(bytes)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {bail!("Secure outer PTC package access unavailable")}
+    }
+}
+
 /// A prospective root and reviewed permission ceiling. Merely constructing the
 /// review never creates project files. It is consumed on explicit approval.
 pub struct WorkspaceRootReview {
@@ -375,6 +453,26 @@ impl WorkspaceLease {
             bail!("secure workspace operations unavailable")
         }
     }
+    /// Compare a caller-held lease with an independently observed, exact
+    /// owner project workspace. This does not acquire another exclusive
+    /// lease, create workspace control files or grant write rights.
+    pub(crate) fn verify_ptc_root_review(&self,review:&WorkspaceRootReview)->Result<()>{
+        self.allow(self.rights.read&&self.rights.list)?;
+        ensure!(self.project_id==review.project_id,"PTC workspace belongs to another project");
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.verify_ptc_root_review(self,review)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {bail!("secure workspace identity unavailable")}
+    }
+    /// Device-local identity for immutable PTC source evidence; no paths,
+    /// raw file identities or transferable authority leave this boundary.
+    pub(crate) fn ptc_workspace_stamp(&self)->Result<String>{
+        self.allow(self.rights.read)?;
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.ptc_workspace_stamp(self)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {bail!("secure workspace identity unavailable")}
+    }
     /// Only the reviewed workspace's backing filesystem. No pathname,
     /// mount table, drive list, or project content is returned.
     pub(crate) fn disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
@@ -424,6 +522,19 @@ impl WorkspaceLease {
         bail!("secure temporary directory unavailable on this platform")
     }
 
+    /// Host-only identity evidence for the exact independently reviewed
+    /// inner workspace scratch root. This exposes neither a path nor an
+    /// executable working-directory capability.
+    pub(crate) fn ptc_temporary_stamp(&self,proof:&TemporaryDirectoryProof)->Result<String>{
+        self.revalidate_temporary_directory(proof)?;
+        #[cfg(any(target_os="linux",windows))]
+        {
+            let stamp=hash(&serde_json::to_vec(&("litshop-ptc-inner-tmp-v1",self.project_id,self.lease_id,proof.identity))?);
+            self.revalidate_temporary_directory(proof)?;Ok(stamp)
+        }
+        #[cfg(not(any(target_os="linux",windows)))]
+        {bail!("Secure workspace temporary identity unavailable")}
+    }
     pub fn revalidate_temporary_directory(&self,proof:&TemporaryDirectoryProof)->Result<()>{
         self.allow(self.rights.read||self.rights.list||self.rights.write)?;
         ensure!(proof.lease_id==self.lease_id,"temporary directory proof belongs to another lease");
@@ -1100,6 +1211,63 @@ mod linux {
         );
         Ok((root_mount, library_mount))
     }
+    pub(super) fn probe_outer_ptc_destination(project_path:&Path,library_path:&Path,tool:&str)->Result<OuterPtcDestinationProbe>{
+        let observe=||->Result<OuterPtcDestinationProbe>{
+            let project=absolute_dir(project_path)?;private_dir(&project)?;local_fs(&project)?;
+            let library=absolute_dir(library_path)?;let mounts=verify_volume_separation(&project,&library,library_path)?;
+            let agents=dir_at(&project,".agents")?;private_dir(&agents)?;let tools=dir_at(&agents,"tools")?;private_dir(&tools)?;
+            let visible=names(&tools,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
+            let presence=ptc_destination_presence(&visible,tool,|name|match entry_at(&tools,name){
+                Ok(_)=>Ok(true),Err(e)if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(_)=>bail!("Outer PTC destination lookup unavailable")
+            })?;
+            let stamp=hash(&serde_json::to_vec(&("litshop-outer-ptc-tools-linux-v1",project_path.as_os_str().as_encoded_bytes(),library_path.as_os_str().as_encoded_bytes(),
+                mounts,id(&private_dir(&project)?),id(&library.metadata()?),id(&private_dir(&agents)?),id(&private_dir(&tools)?)))?);
+            Ok(OuterPtcDestinationProbe{stamp,presence})
+        };
+        let first=observe()?;ensure!(observe()?==first,"Outer PTC destination changed during observation");Ok(first)
+    }
+    pub(super) struct OuterPtcPackageReader {
+        project_path:PathBuf,library_path:PathBuf,tool:String,
+        project:File,agents:File,tools:File,package:File,library:File,mounts:(u64,u64),
+    }
+    impl OuterPtcPackageReader {
+        pub(super) fn open(project_path:&Path,library_path:&Path,tool:&str)->Result<Self>{
+            let project=absolute_dir(project_path)?;private_dir(&project)?;local_fs(&project)?;
+            let library=absolute_dir(library_path)?;
+            let mounts=verify_volume_separation(&project,&library,library_path)?;
+            let agents=dir_at(&project,".agents")?;private_dir(&agents)?;
+            let tools=dir_at(&agents,"tools")?;private_dir(&tools)?;
+            let package=dir_at(&tools,tool)?;private_dir(&package)?;
+            let reader=Self{project_path:project_path.to_owned(),library_path:library_path.to_owned(),tool:tool.to_owned(),project,agents,tools,package,library,mounts};
+            reader.verify()?;Ok(reader)
+        }
+        pub(super) fn verify(&self)->Result<()>{
+            let project=absolute_dir(&self.project_path)?;let library=absolute_dir(&self.library_path)?;
+            ensure!(id(&private_dir(&project)?)==id(&private_dir(&self.project)?)&&id(&library.metadata()?)==id(&self.library.metadata()?)
+                &&verify_volume_separation(&project,&library,&self.library_path)?==self.mounts,"Outer PTC root changed");
+            let agents=dir_at(&project,".agents")?;let tools=dir_at(&agents,"tools")?;let package=dir_at(&tools,&self.tool)?;
+            for(current,held) in [(&agents,&self.agents),(&tools,&self.tools),(&package,&self.package)]{
+                ensure!(id(&private_dir(current)?)==id(&private_dir(held)?),"Outer PTC package location changed");
+            }
+            Ok(())
+        }
+        pub(super) fn stamp(&self)->Result<String>{
+            self.verify()?;
+            let stamp=hash(&serde_json::to_vec(&("litshop-outer-ptc-linux-v1",self.project_path.as_os_str().as_encoded_bytes(),
+                self.library_path.as_os_str().as_encoded_bytes(),self.tool.as_str(),self.mounts,id(&private_dir(&self.project)?),
+                id(&self.library.metadata()?),id(&private_dir(&self.agents)?),id(&private_dir(&self.tools)?),id(&private_dir(&self.package)?)))?);
+            self.verify()?;Ok(stamp)
+        }
+        pub(super) fn read_member(&self,leaf:&str,limit:usize)->Result<Vec<u8>>{
+            self.verify()?;
+            let mut file=file_at(&self.package,leaf)?;let before=ordinary_file(&file)?;
+            ensure!(before.len()<=limit as u64,"Outer PTC source exceeds budget");
+            let mut bytes=Vec::new();(&mut file).take(limit as u64+1).read_to_end(&mut bytes)?;
+            let after=ordinary_file(&file)?;let named=file_at(&self.package,leaf)?;
+            ensure!(bytes.len()<=limit&&bytes.len() as u64==before.len()&&unchanged(&before,&after)&&unchanged(&after,&ordinary_file(&named)?),"Outer PTC source changed");
+            self.verify()?;Ok(bytes)
+        }
+    }
     #[derive(Debug)]
     pub(super) struct RootBinding {
         root: File,
@@ -1450,6 +1618,22 @@ mod linux {
                 "project root binding changed"
             );
             Ok(())
+        }
+        pub(super) fn verify_ptc_root_review(&self,lease:&WorkspaceLease,review:&WorkspaceRootReview)->Result<()>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;review.root.verify()?;
+            ensure!(self.binding.path==review.root.path&&self.binding.literature==review.root.literature
+                &&self.binding.root_id==review.root.root_id&&self.binding.library_id==review.root.library_id
+                &&self.binding.mounts==review.root.mounts,"PTC workspace binding differs");
+            self.verify(lease)
+        }
+        pub(super) fn ptc_workspace_stamp(&self,lease:&WorkspaceLease)->Result<String>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let stamp=hash(&serde_json::to_vec(&("litshop-ptc-workspace-linux-v1",lease.project_id,
+                self.binding.path.as_os_str().as_encoded_bytes(),self.binding.literature.as_os_str().as_encoded_bytes(),
+                self.binding.root_id,self.binding.library_id,self.binding.mounts,id(&self.control.metadata()?) ))?);
+            self.verify(lease)?;Ok(stamp)
         }
         pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
             let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;
