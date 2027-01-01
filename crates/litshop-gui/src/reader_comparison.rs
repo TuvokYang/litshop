@@ -150,7 +150,7 @@ impl PaneView{
             Document::Pdf(r)=>{
                 let view=r.view();
                 Cursor::Pdf{delta:r.source.delta_id.clone(),page:view.page,zoom:view.zoom,
-                    offset_milli:(view.offset_millionths/1000).min(1000) as u16}
+                    offset_milli:if r.viewport_source.is_none(){r.restore_fraction}else{(view.offset_millionths/1000).min(1000) as u16}}
             }
             Document::Publication{publication:p,..}=>Cursor::Publication{
                 epub:p.epub,streamed:p.is_streamed(),chapter:p.page,offset:p.offset,fragment:p.current_fragment(),
@@ -161,7 +161,7 @@ impl PaneView{
     /// Start the same bounded PDFium viewport request as the ordinary PDF
     /// reader. Worker, selection cache, ListState and cancellation are per
     /// pane even when both panes view the same attachment/version.
-    fn request_pdf_viewport(&mut self,page:u32)->Result<PdfViewportJob>{
+    fn request_pdf_viewport(&mut self,page:u32,jump:bool)->Result<PdfViewportJob>{
         let Document::Pdf(r)=&mut self.document else{anyhow::bail!("Not a PDF comparison pane")};
         ensure!(page>0&&(r.pages==0||page<=r.pages),"Comparison page out of range");
         let serial=r.viewport_request_serial.checked_add(1).context("Comparison viewport sequence exhausted")?;
@@ -174,11 +174,44 @@ impl PaneView{
         if self.worker.is_none(){self.worker=Some(reader::Worker::start()?);}
         let receiver=self.worker.as_ref().expect("comparison worker").submit(job)?;
         r.active_viewport_cancel=Some(cancel);r.loading=true;
-        Ok(PdfViewportJob{ticket:PdfViewportTicket{pane:self.ticket.token,request:serial,page,zoom:r.zoom_percent},receiver})
+        Ok(PdfViewportJob{ticket:PdfViewportTicket{pane:self.ticket.token,request:serial,page,zoom:r.zoom_percent,jump},receiver})
+    }
+    fn request_pdf_selection(&mut self,page:u32,geometry:SelectionGeometry)->Result<PdfSelectionJob>{
+        let Document::Pdf(r)=&mut self.document else{anyhow::bail!("Not a PDF comparison pane")};
+        ensure!(!r.loading&&r.viewport_source.is_some()&&r.image_for(page).is_some(),"Comparison page not rendered");
+        let (rect,start,end,region)=match geometry{
+            SelectionGeometry::Region(rect)=>{
+                ensure!(reader::valid_rect(rect),"Invalid comparison selection area");
+                (rect,[rect[0],rect[1]],[rect[2],rect[3]],true)
+            }
+            SelectionGeometry::Between{start,end}=>{
+                ensure!(start!=end&&start.into_iter().chain(end).all(|v|v.is_finite()&&(0.0..=1.0).contains(&v)),
+                    "Invalid comparison text selection");
+                // Only Between endpoints reach the existing PDF engine for
+                // text selection; the preview rectangle is not source evidence.
+                let rect=reader::drag_rect(start,end).unwrap_or([0.,0.,1.,1.]);
+                (rect,start,end,false)
+            }
+        };
+        ensure!(r.show_cached(page),"Comparison page no longer cached");
+        r.clear_selection();r.markup_armed=false;r.claim_region_mode=false;r.select_region=region;
+        if region{r.selection=Some(rect);r.selection_rects=vec![rect];}
+        let job=reader::Job::Select{source:r.source.clone(),page,rect,start,end,region,claim:None,claim_required:false};
+        let receiver=self.worker.as_ref().context("Comparison PDF worker unavailable")?.submit(job)?;
+        r.region_loading=true;
+        Ok(PdfSelectionJob{ticket:PdfSelectionTicket{pane:self.ticket.token,viewport:r.viewport_request_serial,
+            gesture:r.selection_token,page,zoom:r.zoom_percent,region},receiver})
     }
 }
+/// Ephemeral local region/text selection only. No annotation, evidence
+/// claim, export or write request can be created by the comparison controller.
+#[derive(Clone,Copy,Debug)]
+pub(super) enum SelectionGeometry{Region(reader::Rect),Between{start:[f32;2],end:[f32;2]}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) struct PdfViewportTicket{pane:PaneToken,request:u64,page:u32,zoom:u32}
+pub(super) struct PdfSelectionTicket{pane:PaneToken,viewport:u64,gesture:u64,page:u32,zoom:u32,region:bool}
+pub(super) struct PdfSelectionJob{pub ticket:PdfSelectionTicket,pub receiver:oneshot::Receiver<Result<reader::Reply>>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct PdfViewportTicket{pane:PaneToken,request:u64,page:u32,zoom:u32,jump:bool}
 pub(super) struct PdfViewportJob{
     pub ticket:PdfViewportTicket,pub receiver:oneshot::Receiver<Result<reader::Reply>>,
 }
@@ -226,17 +259,46 @@ impl ComparisonViews{
         if slot.pending.is_some(){return None}
         slot.ready.as_mut().filter(|view|view.token()==token)
     }
-    pub(super) fn request_pdf_viewport(&mut self,token:PaneToken,page:u32)->Result<PdfViewportJob>{
-        self.view_mut(token).context("Stale comparison pane")?.request_pdf_viewport(page)
+    pub(super) fn request_pdf_viewport(&mut self,token:PaneToken,page:u32,jump:bool)->Result<PdfViewportJob>{
+        self.view_mut(token).context("Stale comparison pane")?.request_pdf_viewport(page,jump)
+    }
+    pub(super) fn request_pdf_zoom(&mut self,token:PaneToken,zoom:u32)->Result<PdfViewportJob>{
+        let view=self.view_mut(token).context("Stale comparison pane")?;
+        let Document::Pdf(r)=view.document_mut()else{anyhow::bail!("Not a PDF comparison pane")};
+        ensure!((25..=400).contains(&zoom),"Comparison zoom out of range");
+        let page=r.visible_page;
+        r.zoom_percent=zoom;r.fit_pending=false;r.auto_fit=false;
+        view.request_pdf_viewport(page,true)
     }
     pub(super) fn finish_pdf_viewport(&mut self,ticket:PdfViewportTicket,result:Result<reader::Reply>)->Result<bool>{
         let Some(view)=self.view_mut(ticket.pane)else{return Ok(false)};
         let Document::Pdf(r)=view.document_mut()else{return Ok(false)};
-        if r.viewport_request_serial!=ticket.request||r.zoom_percent!=ticket.zoom{return Ok(false)}
+        if !r.loading||r.viewport_request_serial!=ticket.request||r.zoom_percent!=ticket.zoom{return Ok(false)}
         r.active_viewport_cancel=None;r.loading=false;
         let reader::Reply::Viewport(reply)=result? else{anyhow::bail!("Invalid comparison viewport reply")};
         ensure!(!reply.thumbnails&&reply.focus==ticket.page,"Unexpected comparison page or thumbnail reply");
+        let initial=r.viewport_source.is_none();
         r.accept_viewport(reply,false)?;
+        if ticket.jump&&!initial{r.jump_to(ticket.page);}
+        Ok(true)
+    }
+    pub(super) fn request_pdf_selection(&mut self,token:PaneToken,page:u32,geometry:SelectionGeometry)->Result<PdfSelectionJob>{
+        self.view_mut(token).context("Stale comparison pane")?.request_pdf_selection(page,geometry)
+    }
+    pub(super) fn finish_pdf_selection(&mut self,ticket:PdfSelectionTicket,result:Result<reader::Reply>)->Result<bool>{
+        let Some(view)=self.view_mut(ticket.pane)else{return Ok(false)};
+        let Document::Pdf(r)=view.document_mut()else{return Ok(false)};
+        if !r.region_loading||r.loading||r.viewport_request_serial!=ticket.viewport||r.selection_token!=ticket.gesture
+            ||r.page!=ticket.page||r.zoom_percent!=ticket.zoom{return Ok(false)}
+        r.region_loading=false;
+        let reader::Reply::Region{anchor,claim:None}=result? else{anyhow::bail!("Invalid comparison selection reply")};
+        ensure!(anchor.page==ticket.page,"Comparison selection belongs to a different page");
+        if !ticket.region{
+            ensure!(reader::valid_rect(anchor.rect)&&anchor.effective_rects().iter().all(|rect|reader::valid_rect(*rect)),
+                "Invalid returned comparison selection geometry");
+            r.selection=Some(anchor.rect);r.selection_rects=anchor.effective_rects().to_vec();
+        }
+        r.selected_text=anchor.quote.unwrap_or_default();
         Ok(true)
     }
     /// Only the center width after global pane/rail layout. Dragging this
@@ -261,5 +323,143 @@ impl SplitLayout{
         let min=MIN_PANE.min(available*0.5);
         let left=(available*ratio.clamp(0.,1.)).clamp(min,available-min);
         Self{left,divider,right:available-left}
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::io::Write;
+    /// Minimal two-page PDF with real distinct native text, used only in an
+    /// isolated temporary test library. Never modifies a user document.
+    fn pdf()->Vec<u8>{
+        let stream=|text:&str|{
+            let commands=format!("BT /F1 12 Tf 10 70 Td ({text}) Tj ET\n");
+            format!("<< /Length {} >>\nstream\n{}endstream",commands.len(),commands)
+        };
+        let objects=[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 160 140] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>".to_owned(),
+            stream("First source page"),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 160 140] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".to_owned(),
+            stream("Second source page"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        ];
+        let mut out=b"%PDF-1.4\n".to_vec();let mut offsets=Vec::new();
+        for (i,obj) in objects.iter().enumerate(){
+            offsets.push(out.len());writeln!(&mut out,"{} 0 obj\n{}\nendobj",i+1,obj).unwrap();
+        }
+        let xref=out.len();write!(&mut out,"xref\n0 {}\n0000000000 65535 f \n",objects.len()+1).unwrap();
+        for offset in offsets{writeln!(&mut out,"{offset:010} 00000 n ").unwrap();}
+        write!(&mut out,"trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",objects.len()+1).unwrap();
+        out
+    }
+    fn library()->Result<(tempfile::TempDir,Library,Location,Vec<u8>)>{
+        let dir=tempfile::tempdir()?;
+        let source=dir.path().join("paper.pdf");let bytes=pdf();
+        std::fs::write(&source,&bytes)?;
+        let mut lib=Library::open(dir.path().join("library"))?;
+        let unit=lib.create("Comparison fixture")?;lib.add_attachment(&unit,&source)?;
+        let m=lib.load(&unit)?;let a=m.attachments.first().context("Fixture attachment missing")?;
+        let location=Location{unit,attachment:a.id.clone(),version:a.version,title:m.title.clone(),
+            cursor:Cursor::Pdf{delta:None,page:1,zoom:100,offset_milli:0}};
+        Ok((dir,lib,location,bytes))
+    }
+    fn open(views:&mut ComparisonViews,lib:&Library,pane:PaneId,location:Location)->Result<PaneToken>{
+        let t=views.begin(pane,lib,location)?;
+        let loaded=t.clone().load(lib,&||true)?;
+        assert!(views.finish(&t,Ok(loaded),lib)?);Ok(t.token())
+    }
+    fn pdf_reader(view:&PaneView)->&reader::Reader{
+        match view.document(){Document::Pdf(r)=>r,_=>panic!("Expected native PDF reader")}
+    }
+    #[test]
+    fn actual_verified_same_attachment_has_independent_native_panes()->Result<()>{
+        let (_tmp,lib,location,bytes)=library()?;let mut views=ComparisonViews::default();
+        let left=open(&mut views,&lib,PaneId::Left,location.clone())?;
+        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,offset_milli:320};
+        let right=open(&mut views,&lib,PaneId::Right,other.clone())?;
+        assert_ne!(left,right);
+        assert_eq!(views.view(PaneId::Right).unwrap().location(),other);
+        let right_before=views.view(PaneId::Right).unwrap().location();
+        let r=views.view_mut(left).unwrap();
+        let Document::Pdf(r)=r.document_mut()else{unreachable!()};
+        r.zoom_percent=140;r.selected_text="Left local selection".into();r.selection=Some([0.,0.,0.5,0.5]);
+        assert_eq!(views.view(PaneId::Right).unwrap().location(),right_before);
+        assert!(pdf_reader(views.view(PaneId::Right).unwrap()).selected_text.is_empty());
+        assert!(pdf_reader(views.view(PaneId::Right).unwrap()).selection.is_none());
+        assert_eq!(pdf_reader(views.view(PaneId::Left).unwrap()).source,pdf_reader(views.view(PaneId::Right).unwrap()).source);
+        assert_eq!(std::fs::read(lib.verified_attachment_path(&location.unit,&location.attachment)?)?,bytes);
+        views.close(PaneId::Left);
+        assert!(views.view_mut(left).is_none()&&views.view_mut(right).is_some());
+        Ok(())
+    }
+    #[test]
+    fn comparison_denies_stale_cross_pane_and_changed_physical_source()->Result<()>{
+        let (_tmp,lib,location,bytes)=library()?;let mut views=ComparisonViews::default();
+        let first=views.begin(PaneId::Left,&lib,location.clone())?;
+        let prior=first.clone().load(&lib,&||true)?;
+        let newer=views.begin(PaneId::Left,&lib,location.clone())?;
+        assert!(!views.finish(&first,Ok(prior),&lib)?);
+        assert!(views.view(PaneId::Left).is_none());
+        let against_right=newer.clone().load(&lib,&||true)?;
+        let right=views.begin(PaneId::Right,&lib,location.clone())?;
+        assert!(views.finish(&right,Ok(against_right),&lib).is_err());
+        assert!(views.view(PaneId::Right).is_none());
+        let loaded=newer.clone().load(&lib,&||true)?;
+        assert!(views.finish(&newer,Ok(loaded),&lib)?);
+        let mut wrong=location.clone();wrong.version+=1;
+        assert!(views.begin(PaneId::Right,&lib,wrong).is_err());
+        let t=views.begin(PaneId::Right,&lib,location.clone())?;
+        let path=lib.verified_attachment_path(&location.unit,&location.attachment)?;
+        let mut changed=bytes.clone();changed[8]^=1;
+        std::fs::write(&path,&changed)?;
+        assert!(t.clone().load(&lib,&||true).is_err(),"same-size changed PDF must fail actual hash");
+        assert_eq!(std::fs::read(&path)?,changed,"comparison never repairs/modifies source");
+        assert!(views.finish(&t,Err(anyhow::anyhow!("Source verification failed")),&lib).is_err());
+        assert!(views.view(PaneId::Right).is_none());
+        assert!(views.view_mut(newer.token()).is_some());
+        Ok(())
+    }
+    #[test]
+    fn center_divider_clamps_without_modifying_global_panes(){
+        let mut views=ComparisonViews::default();
+        for total in [0.,4.,220.,485.,800.,1600.]{
+            let p=views.split_layout(total);
+            assert!((p.left+p.divider+p.right-total).abs()<0.01&&p.left>=0.&&p.right>=0.);
+        }
+        views.drag_divider(1000.,650.);let p=views.split_layout(1000.);
+        assert!((p.left-650.).abs()<0.01&&(p.right-345.).abs()<0.01);
+        let narrow=views.split_layout(300.);assert_eq!(narrow.left,narrow.right);
+        assert!((views.split_layout(1000.).left-650.).abs()<0.01);
+        views.drag_divider(1000.,900.);assert_eq!(views.split_layout(1000.).right,MIN_PANE);
+    }
+    #[test]
+    #[ignore="requires actual pinned PDFium runtime"]
+    fn actual_native_comparison_workers_render_and_select_two_pages_without_writes()->Result<()>{
+        use futures::executor::block_on;
+        let (_tmp,lib,location,bytes)=library()?;
+        let revision=lib.load(&location.unit)?.revision;
+        let mut views=ComparisonViews::default();
+        let left=open(&mut views,&lib,PaneId::Left,location.clone())?;
+        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,offset_milli:0};
+        let right=open(&mut views,&lib,PaneId::Right,other)?;
+        let a=views.request_pdf_viewport(left,1,true)?;
+        let b=views.request_pdf_viewport(right,2,true)?;
+        assert!(views.finish_pdf_viewport(a.ticket,block_on(a.receiver)?)?);
+        assert!(views.finish_pdf_viewport(b.ticket,block_on(b.receiver)?)?);
+        let l=pdf_reader(views.view(PaneId::Left).unwrap());
+        let r=pdf_reader(views.view(PaneId::Right).unwrap());
+        assert_eq!((l.page,r.page),(1,2));assert!(l.text.contains("First source page")&&r.text.contains("Second source page"));
+        let a=views.request_pdf_selection(left,1,SelectionGeometry::Region([0.,0.,1.,1.]))?;
+        let b=views.request_pdf_selection(right,2,SelectionGeometry::Region([0.,0.,1.,1.]))?;
+        assert!(views.finish_pdf_selection(a.ticket,block_on(a.receiver)?)?);
+        assert!(views.finish_pdf_selection(b.ticket,block_on(b.receiver)?)?);
+        assert!(pdf_reader(views.view(PaneId::Left).unwrap()).selected_text.contains("First source page"));
+        assert!(pdf_reader(views.view(PaneId::Right).unwrap()).selected_text.contains("Second source page"));
+        assert_eq!(lib.load(&location.unit)?.revision,revision);
+        assert_eq!(std::fs::read(lib.verified_attachment_path(&location.unit,&location.attachment)?)?,bytes);
+        Ok(())
     }
 }
