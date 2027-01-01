@@ -620,6 +620,13 @@ fn directory_chain(path: &Path, allow_missing: bool) -> Result<Vec<Identity>> {
     Ok(ids)
 }
 
+/// The same local no-link directory identity chain used by study storage.
+/// Device-local owner settings may hold this immutable witness without
+/// exposing internal project identity types or requiring a workspace lease.
+pub(crate) fn existing_directory_identity_chain(path:&Path)->Result<Vec<(u64,u64)>>{
+    Ok(directory_chain(path,false)?.into_iter().map(|i|(i.0,i.1)).collect())
+}
+
 #[cfg(unix)]
 fn metadata_identity(metadata: &Metadata, dir: bool) -> Result<Identity> {
     use std::os::unix::fs::MetadataExt;

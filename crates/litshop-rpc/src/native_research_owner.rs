@@ -73,7 +73,7 @@ pub(crate) struct NativeResearchOwner{
     graph:crate::native_graph_control::GraphLane,
     resident:crate::native_resident_verification::ResidentLane,
     originals:crate::native_resident_original::OriginalLane,
-    replacement_enabled:bool,
+    replacement_enabled:bool,rules_read_enabled:bool,
 }
 impl NativeResearchOwner{
     pub(crate) fn open(root:&Path,config:&Path,library:&Path,expected_project:&str,expected_generation:u64)->Result<Self>{
@@ -83,7 +83,7 @@ impl NativeResearchOwner{
         litshop_research::study_project::validate_disjoint(root.path(),config.path())?;litshop_research::study_project::validate_disjoint(config.path(),library.path())?;
         config.verify_optional_plain_file("agent-profiles.json")?;let project=StudyProject::open(root.path(),library.path())?;library.verify()?;
         let reviewed_project=project.snapshot()?;ensure!(reviewed_project.id==expected_project&&reviewed_project.generation==expected_generation,"Selected research identity differs from reviewed root");
-        Ok(Self{root,config,library,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default(),resident:Default::default(),originals:Default::default(),replacement_enabled:false})
+        Ok(Self{root,config,library,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default(),resident:Default::default(),originals:Default::default(),replacement_enabled:false,rules_read_enabled:false})
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>)->Result<()>{
         if host.is_some_and(|h|h.native_research_review){self.root.verify()?;self.config.verify()?;self.library.verify()?;self.project.revalidate()?;
@@ -91,6 +91,7 @@ impl NativeResearchOwner{
             // ordinary read clients never open/recover a scheduler.
             self.runner=Some(StudyRunner::new_with_result_guard(self.project.open_reviewed_native_schedule(&self.reviewed_project)?,8,self.guard.clone())?);
             self.replacement_enabled=host.is_some_and(|h|h.native_task_replacement_review);
+            self.rules_read_enabled=host.is_some_and(|h|h.native_owner_rules_read);
             self.graph.enable(host.is_some_and(|h|h.native_graph_review));
             self.resident.enable(host.is_some_and(|h|h.native_resident_review));
             self.originals.enable(host.is_some_and(|h|h.native_resident_review&&h.native_resident_original_editor));
@@ -238,6 +239,26 @@ impl NativeResearchOwner{
         let result=self.runner_mut()?.apply_native_task_replacement_at(&project,prepared.review,true,&registry).map_err(|_|replacement::uncertain())?;
         replacement::result(&prepared.challenge,result)
     }
+    pub(crate) fn rules_read_enabled(&self)->bool{self.active()&&self.rules_read_enabled}
+    pub(crate) fn owner_rules_read(&self,request:NativeOwnerRulesRead)->Wire<NativeOwnerRulesView>{
+        use crate::owner_rules_read as rules;
+        if !self.rules_read_enabled(){return Err(rules::unavailable())}
+        let scope=request.scope.ok_or_else(rules::invalid)?;
+        let level=rules::scope_level(&scope)?;
+        if level==NativeOwnerRuleLevel::Global||scope.owner_session!=self.session{return Err(rules::invalid())}
+        let research_scope=NativeResearchScope{owner_session:scope.owner_session.clone(),project_id:scope.project_id.clone().ok_or_else(rules::invalid)?,
+            project_generation:scope.project_generation.ok_or_else(rules::invalid)?,target:NativeResearchTarget::Main as i32,task_id:None,task_revision:None};
+        let snapshot=self.authorize(&research_scope).map_err(|_|rules::stale())?;
+        rules::verify_rules_store(&self.config).map_err(|_|rules::stale())?;
+        let review=self.runner()?.prepare_owner_rules_project(&self.config.path().join("agent-profiles.json"),&self.project,&snapshot,scope.task_id.as_deref(),vec![]).map_err(|_|rules::stale())?;
+        // Exact requested task revision must equal the revision held by the
+        // runner's read fence, not a stale task title or current session guess.
+        if review.task_revision()!=scope.task_revision{return Err(rules::stale())}
+        let view=rules::checked_view(scope,review.expected_revision(),review.current_rules(),&self.guard).map_err(|_|rules::stale())?;
+        self.authorize(&research_scope).map_err(|_|rules::stale())?;
+        rules::verify_rules_store(&self.config).map_err(|_|rules::stale())?;
+        Ok(view) // same sole runner, no reopened scheduler/no active reassembly
+    }
     pub(crate) fn graph_enabled(&self)->bool{self.active()&&self.graph.enabled()}
     pub(crate) fn graph_view(&mut self,request:NativeGraphViewRequest)->Wire<NativeGraphView>{
         if !self.graph_enabled(){return Err(RpcError::new(-32160,"Native GraphControl unavailable"))}let scope=request.scope.as_ref().ok_or_else(invalid)?;if target(scope)?!=NativeResearchTarget::Main{return Err(invalid())}
@@ -289,6 +310,6 @@ impl NativeResearchOwner{
         self.authorize_current(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
         self.resident.finish(&self.project,runner,prepared,decision,&self.guard)
     }
-    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.originals.enable(false);self.replacement_enabled=false;self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
+    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.originals.enable(false);self.replacement_enabled=false;self.rules_read_enabled=false;self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
 }
 impl Drop for NativeResearchOwner{fn drop(&mut self){let _=self.shutdown();}}

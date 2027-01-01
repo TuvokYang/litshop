@@ -54,6 +54,31 @@ fn change(view:&AgentSettingsProfiles)->ChangeAgentSettingsRole{
         role:AgentSettingsRole::Writer as i32,enabled:false}
 }
 #[test]
+fn native_global_saved_rules_read_is_exact_and_never_initializes_or_grants_write()->Result<()>{
+    use litshop_research::owner_rule_policy::OwnerRuleEditReview;
+    use litshop_plugins::execution_result_guard::ResultGuard;
+    struct RulesHost;
+    impl HostBridge for RulesHost{
+        fn capabilities(&self)->HostCapabilities{HostCapabilities{agent_settings_owner:true,native_owner_rules_read:true,..Default::default()}}
+        fn preview_capability(&mut self,_:DocumentKind)->PreviewAvailability{PreviewAvailability::Unsupported}
+    }
+    let (_tmp,lib,config,_)=fixture()?;
+    let path=config.join("study-owner-rules.sqlite3");
+    let mut ordinary=Client::connect_with_host(opts(&lib),Box::new(RulesHost))?;assert!(!ordinary.capabilities().native_owner_rules_read);ordinary.stop();
+    let mut client=Client::connect_with_agent_settings(opts(&lib),Box::new(RulesHost),config.clone(),false)?;
+    assert!(client.capabilities().native_owner_rules_read&&!client.capabilities().agent_role_review);
+    let scope=NativeOwnerRuleScope{owner_session:client.capabilities().agent_settings_session.clone(),level:NativeOwnerRuleLevel::Global as i32,..Default::default()};
+    let empty=client.native_owner_rules_read(scope.clone())?;assert_eq!(empty.saved_revision,0);assert!(empty.rules.is_empty()&&!path.exists());
+    let guard=ResultGuard::default();
+    OwnerRuleEditReview::prepare_global(&config.join("agent-profiles.json"),vec!["Use local workspace relative paths.".into()],&guard)?.approve_global(true,&guard)?;
+    let before=std::fs::read(&path)?;
+    let view=client.native_owner_rules_read(scope.clone())?;assert_eq!(view.saved_revision,1);assert_eq!(view.rules,vec!["Use local workspace relative paths."]);
+    assert_eq!(std::fs::read(&path)?,before);
+    let mut foreign=scope.clone();foreign.project_id=Some(uuid::Uuid::new_v4().to_string());assert!(client.native_owner_rules_read(foreign).is_err());
+    client.stop();Ok(())
+}
+
+#[test]
 fn native_owner_read_role_review_deny_approve_and_stale_view()->Result<()>{
     let (_tmp,lib,config,profile)=fixture()?;
     let registry=config.join("agent-profiles.json");let before=std::fs::read(&registry)?;
@@ -137,12 +162,15 @@ fn forged_host_capability_without_startup_root_stays_disabled()->Result<()>{
         let response=read_frame(&mut output)?.expect("response");
         match response.direction{Some(Direction::ApplicationResponse(r))=>{assert_eq!(r.request_id,id);Ok(r.result.unwrap())},_=>panic!("unexpected reverse review")}
     };
-    let init=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged progress".into(),host:Some(HostCapabilities{agent_settings_owner:true,agent_role_review:true,..Default::default()})}))?;
-    assert!(matches!(init,Reply::Capabilities(c) if !c.agent_settings_owner&&!c.agent_role_review&&c.agent_settings_session.is_empty()));
+    let init=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged progress".into(),host:Some(HostCapabilities{agent_settings_owner:true,agent_role_review:true,native_owner_rules_read:true,..Default::default()})}))?;
+    assert!(matches!(init,Reply::Capabilities(c) if !c.agent_settings_owner&&!c.agent_role_review&&!c.native_owner_rules_read&&c.agent_settings_session.is_empty()));
     let request=ListAgentSettingsProfiles{settings_session:uuid::Uuid::new_v4().to_string()};
     assert!(matches!(exchange(2,Method::ListAgentSettingsProfiles(request.clone()))?,Reply::Error(e) if e.code==-32070));
     let write=ChangeAgentSettingsRole{settings_session:request.settings_session,view_id:"made-up".into(),profile_id:"made-up".into(),expected_profile_revision:1,role:AgentSettingsRole::Writer as i32,enabled:false};
     assert!(matches!(exchange(3,Method::ChangeAgentSettingsRole(write))?,Reply::Error(e) if e.code==-32070));
+    let rules=NativeOwnerRulesRead{scope:Some(NativeOwnerRuleScope{owner_session:uuid::Uuid::new_v4().to_string(),level:NativeOwnerRuleLevel::Global as i32,..Default::default()})};
+    assert!(matches!(exchange(4,Method::NativeOwnerRulesRead(rules))?,Reply::Error(e) if e.code==-32172));
+
     drop(exchange);drop(input);assert!(child.wait()?.success());assert_eq!(std::fs::read(&path)?,before);
     Ok(())
 }

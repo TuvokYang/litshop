@@ -84,6 +84,7 @@ message Capabilities {
   bool native_resident_verification = 162; // exact private Research owner + separate host review
   bool native_resident_original_selection = 164; // private native owner only, checked display copies
   bool native_task_replacement = 166; // reviewed native owner only; no launch or provider grant
+  bool native_owner_rules_read = 167; // exact local owner only; no authoring authority
   // Exact bounded metadata enrichment for native virtual literature rows.
   uint32 desktop_cell_max_batch = 130; // 0 means unavailable
 }
@@ -107,6 +108,7 @@ message HostCapabilities {
   bool native_resident_review = 162;
   bool native_resident_original_editor = 164; // actual native editor HostBridge
   bool native_task_replacement_review = 166; // trusted native owner review dialog
+  bool native_owner_rules_read = 167; // trusted native owner read presentation
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -256,6 +258,7 @@ message ApplicationRequest {
     NativeResidentOriginalListRequest native_resident_original_list = 164;
     NativeResidentOriginalOpenRequest native_resident_original_open = 165;
     NativeTaskReplacementRequest native_task_replacement = 166;
+    NativeOwnerRulesRead native_owner_rules_read = 167;
     ReadDesktopCells read_desktop_cells = 130;
   }
 }
@@ -310,6 +313,7 @@ message ApplicationResponse {
     NativeResidentOriginalList native_resident_original_list = 164;
     NativeResidentOriginalDisplay native_resident_original_display = 165;
     NativeTaskReplacementResult native_task_replacement_result = 166;
+    NativeOwnerRulesView native_owner_rules_view = 167;
     DesktopCells desktop_cells = 130;
   }
 }
@@ -2791,4 +2795,28 @@ message NativeTaskReplacementResult {
   string handoff_id = 11;
   uint64 sequence = 12; // old archived revision as well
   uint64 created_ms = 13;
+}
+
+
+// Exact native owner Rules read only. A separate authoring capability/reverse
+// review is required in a later lane; a read view is not an edit approval.
+enum NativeOwnerRuleLevel {
+  NATIVE_OWNER_RULE_LEVEL_UNSPECIFIED = 0;
+  NATIVE_OWNER_RULE_LEVEL_GLOBAL = 1;
+  NATIVE_OWNER_RULE_LEVEL_RESEARCH = 2;
+  NATIVE_OWNER_RULE_LEVEL_TASK = 3;
+}
+message NativeOwnerRuleScope {
+  string owner_session = 1;
+  NativeOwnerRuleLevel level = 2;
+  optional string project_id = 3;
+  optional uint64 project_generation = 4;
+  optional string task_id = 5;
+  optional uint64 task_revision = 6;
+}
+message NativeOwnerRulesRead { NativeOwnerRuleScope scope = 1; }
+message NativeOwnerRulesView {
+  NativeOwnerRuleScope scope = 1;
+  uint64 saved_revision = 2; // zero only for a verified absent scope
+  repeated string rules = 3; // at most 8 * 1024 UTF-8 bytes
 }

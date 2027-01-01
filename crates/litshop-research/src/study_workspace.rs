@@ -375,6 +375,17 @@ impl WorkspaceLease {
             bail!("secure workspace operations unavailable")
         }
     }
+    /// Compare a caller-held lease with an independently observed, exact
+    /// owner project workspace. This does not acquire another exclusive
+    /// lease, create workspace control files or grant write rights.
+    pub(crate) fn verify_ptc_root_review(&self,review:&WorkspaceRootReview)->Result<()>{
+        self.allow(self.rights.read&&self.rights.list)?;
+        ensure!(self.project_id==review.project_id,"PTC workspace belongs to another project");
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.verify_ptc_root_review(self,review)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {bail!("secure workspace identity unavailable")}
+    }
     /// Device-local identity for immutable PTC source evidence; no paths,
     /// raw file identities or transferable authority leave this boundary.
     pub(crate) fn ptc_workspace_stamp(&self)->Result<String>{
@@ -1459,6 +1470,14 @@ mod linux {
                 "project root binding changed"
             );
             Ok(())
+        }
+        pub(super) fn verify_ptc_root_review(&self,lease:&WorkspaceLease,review:&WorkspaceRootReview)->Result<()>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;review.root.verify()?;
+            ensure!(self.binding.path==review.root.path&&self.binding.literature==review.root.literature
+                &&self.binding.root_id==review.root.root_id&&self.binding.library_id==review.root.library_id
+                &&self.binding.mounts==review.root.mounts,"PTC workspace binding differs");
+            self.verify(lease)
         }
         pub(super) fn ptc_workspace_stamp(&self,lease:&WorkspaceLease)->Result<String>{
             let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;

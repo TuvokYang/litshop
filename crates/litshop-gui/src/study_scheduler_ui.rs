@@ -479,6 +479,35 @@ impl SchedulerUi {
         self.handoff_history=Some((scope,snapshot.generation,journal,after,page));self.invalidate_archive_tail();Ok(())
     }
     fn invalidate_archive_tail(&mut self){if let Some(a)=self.archive.as_mut(){let i=a.records.len()+1;a.list.splice(i..i+1,1);}}
+    /// Exact current native Rules scope, using only this SchedulerUi's held
+    /// runner. No secondary writer, workspace scan, or synthetic project.
+    pub(super) fn scope_owner_rules_target(&self,binding:&project_review::ProjectBinding,scope:super::owner_rules_ui::RuleScope)->Result<super::owner_rules_ui::RuleProjectTarget>{
+        use super::owner_rules_ui::{RuleScope,RuleProjectTarget,RuleTaskTarget};
+        anyhow::ensure!(scope!=RuleScope::Global&&self.root.as_deref()==Some(binding.root.as_path())&&self.project_id.as_ref()==Some(&binding.id)&&self.project_generation==binding.generation,"Rules research selection changed");
+        let runner=self.runner.as_ref().context("Owner Rules requires the held research scheduler")?;
+        let task=if scope==RuleScope::Research{None}else if self.native_owner.main_selected{
+            let main=runner.native_coordinator_progress()?.context("Coordinator task unavailable")?;
+            anyhow::ensure!(main.project_id==binding.id&&self.native_owner.main_id()==Some(main.conversation_id.as_str()),"Selected Coordinator changed");
+            Some(RuleTaskTarget{id:main.conversation_id,revision:main.revision,title:main.title.map(|v|v.value).unwrap_or_else(||i18n::text("study.agent.coordinator").into()),main:true})
+        }else{
+            let t=self.selected_task().context("Selected task unavailable")?;
+            let title=runner.permanent_task_descriptor_title(&t.id)?.unwrap_or_else(||t.title.clone());
+            Some(RuleTaskTarget{id:t.id.clone(),revision:t.revision,title,main:false})
+        };
+        Ok(RuleProjectTarget{binding:binding.clone(),task})
+    }
+    pub(super) fn prepare_scoped_owner_rules(&self,registry:&Path,target:&super::owner_rules_ui::RuleProjectTarget)->Result<litshop_research::study_runner::NativeOwnerRuleReview>{
+        anyhow::ensure!(self.scope_owner_rules_target(&target.binding,target.scope())?==*target,"Rules selection changed");
+        let project=self.assert_project()?;let snapshot=project.snapshot()?;
+        let review=self.runner.as_ref().context("Rules scheduler unavailable")?.prepare_owner_rules_project_interactive(registry,&project,&snapshot,target.task.as_ref().map(|t|t.id.as_str()),vec![])?;
+        anyhow::ensure!(review.task_revision()==target.task.as_ref().map(|t|t.revision),"Rules task revision changed");Ok(review)
+    }
+    pub(super) fn set_scoped_owner_rules_draft(&self,registry:&Path,review:&mut litshop_research::study_runner::NativeOwnerRuleReview,next:Vec<String>)->Result<()>{
+        self.runner.as_ref().context("Rules scheduler unavailable")?.set_owner_rules_draft(registry,review,next)
+    }
+    pub(super) fn apply_scoped_owner_rules(&self,registry:&Path,review:litshop_research::study_runner::NativeOwnerRuleReview)->Result<litshop_research::owner_rule_policy::OwnerRuleEditReceipt>{
+        self.runner.as_ref().context("Rules scheduler unavailable")?.approve_owner_rules_project(registry,review,true)
+    }
     fn assert_project(&self) -> Result<StudyProject> {
         let p = StudyProject::open(
             self.root.as_ref().context("Project unavailable")?,
@@ -1422,6 +1451,7 @@ impl AgentWindow {
                     let _=edit_roles.update(cx,|this,cx|{let r=this.open_study_agents(window,cx);this.report(r,cx);});
                 }));
                 let mut m=menu.item(PopupMenuItem::new(i18n::text("study.task.history")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{let r=this.scheduler_ui.load_history(0);this.scheduler_ui.report(r);cx.notify();});}));
+                let rules_owner=settings_weak.clone();m=m.item(PopupMenuItem::new(i18n::text("agent.rules.research")).on_click(move|_,window,cx|{let _=rules_owner.update(cx,|this,cx|{let r=this.open_owner_rules(super::owner_rules_ui::RuleScope::Research,window,cx);this.report(r,cx);});}));
                 for n in [1usize,2,4]{
                     let w=settings_weak.clone();
                     m=m.item(PopupMenuItem::new(format!("{}: {}{}",i18n::text("study.task.cap"),n,if cap==n{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){let r=this.scheduler_ui.current_runner().and_then(|r|r.set_max_active(n));this.scheduler_ui.report(r);cx.notify();}});}));
@@ -1587,10 +1617,13 @@ impl AgentWindow {
         let can_run=state.selected_ready()&&t.assigned_agent.as_ref().is_some_and(|a|state.choices_for_task(&self.registry,Some(a)).iter().any(|p|&p.assignment==a))&&state.active_count()<state.runner.as_ref().map_or(0,StudyRunner::max_active);
         let task_id=t.id.clone();let token=t.active_run.clone();let task_status=t.status;
         let deps=t.dependencies.iter().filter_map(|id|snap.tasks.iter().find(|p|&p.id==id).map(|p|approval_visible(&p.title))).collect::<Vec<_>>();
-        let weak=cx.weak_entity();
+        let weak=cx.weak_entity();let rule_task=(t.id.clone(),t.revision,state.root.clone(),state.project_generation);
         let action_menu=Button::new("task-more").small().ghost().child(ds::icon("more",ds::MUTED,16.)).tooltip(i18n::text("agent.more"))
             .dropdown_menu(move|menu,_,_|{
-                let mut m=menu;
+                let rules_owner=weak.clone();let expected=rule_task.clone();
+                let mut m=menu.item(PopupMenuItem::new(i18n::text("agent.rules.task")).on_click(move|_,window,cx|{let _=rules_owner.update(cx,|this,cx|{
+                    let r=if this.scheduler_ui.root==expected.2&&this.scheduler_ui.project_generation==expected.3&&this.scheduler_ui.selected_task().is_some_and(|t|t.id==expected.0&&t.revision==expected.1){this.open_owner_rules(super::owner_rules_ui::RuleScope::Task,window,cx)}else{Err(anyhow!(i18n::text("agent.rules.unavailable")))};this.report(r,cx);
+                });}));
                 if task_status==TaskStatus::Pending{
                     let w=weak.clone();m=m.item(PopupMenuItem::new(i18n::text("study.edit")).disabled(!idle).on_click(move|_,window,cx|{let _=w.update(cx,|this,cx|this.task_form(true,window,cx));}));
                     let w=weak.clone();m=m.item(PopupMenuItem::new(i18n::text("study.task.cancel")).disabled(!idle).on_click(move|_,window,cx|{let _=w.update(cx,|this,cx|this.task_mutation(Mutation::Cancel,window,cx));}));

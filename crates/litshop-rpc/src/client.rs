@@ -404,6 +404,7 @@ impl Client {
             native_graph_review:native_research.is_some()&&declared.native_research_review&&declared.native_graph_review,
             native_resident_review:native_research.is_some()&&declared.native_research_review&&declared.native_resident_review,
             native_task_replacement_review:native_research.is_some()&&declared.native_research_review&&declared.native_task_replacement_review,
+            native_owner_rules_read:declared.native_owner_rules_read&&((settings.is_some()&&declared.agent_settings_owner)||(native_research.is_some()&&declared.native_research_review)),
             native_resident_original_editor:native_research.is_some()&&declared.native_research_review&&declared.native_resident_review&&declared.native_resident_original_editor,
             ..Default::default()
         };
@@ -418,6 +419,7 @@ impl Client {
         ensure!(caps.native_graph_control==(native_research.is_some()&&declared.native_research_review&&declared.native_graph_review),"Unexpected native GraphControl scope");
         ensure!(caps.native_resident_verification==(native_research.is_some()&&declared.native_research_review&&declared.native_resident_review),"Unexpected native resident verification scope");
         ensure!(caps.native_task_replacement==(native_research.is_some()&&declared.native_research_review&&declared.native_task_replacement_review),"Unexpected native task replacement scope");
+        ensure!(caps.native_owner_rules_read==(declared.native_owner_rules_read&&((settings.is_some()&&declared.agent_settings_owner)||(native_research.is_some()&&declared.native_research_review))),"Unexpected native owner Rules scope");
         ensure!(caps.native_resident_original_selection==(native_research.is_some()&&declared.native_research_review&&declared.native_resident_review&&declared.native_resident_original_editor),"Unexpected native original source scope");
         ensure!(caps.native_research_owner==native_research.is_some()&&(if caps.native_research_owner{crate::native_independent_agent::uuid(&caps.native_research_session)}else{caps.native_research_session.is_empty()}),"Unexpected native Research owner scope");
         ensure!(!caps.independent_agent_runtime&&caps.independent_agent_session.is_empty()
@@ -971,6 +973,22 @@ impl Client {
                 valid_agent_settings_view(s,&session,true)&&(!result.applied||s.profiles.iter().any(|p|
                     p.id==expected.profile_id&&expected.expected_profile_revision.checked_add(1)==Some(p.revision)&&p.roles.contains(&expected.role)==expected.enabled)))=>Ok(result),
             _=>self.unexpected(),
+        }
+    }
+    /// Read saved owner Rules on the exact explicitly reviewed native lane.
+    /// No edit or activation capability follows from this typed view.
+    pub fn native_owner_rules_read(&mut self,scope:NativeOwnerRuleScope)->Result<NativeOwnerRulesView>{
+        use crate::owner_rules_read as rules;
+        let level=rules::scope_level(&scope).map_err(|_|anyhow::anyhow!("Invalid native owner Rules scope"))?;
+        let caps=self.capabilities();
+        ensure!(caps.native_owner_rules_read&&match level{
+            NativeOwnerRuleLevel::Global=>caps.agent_settings_owner&&scope.owner_session==caps.agent_settings_session,
+            NativeOwnerRuleLevel::Research|NativeOwnerRuleLevel::Task=>caps.native_research_owner&&scope.owner_session==caps.native_research_session,_=>false},"Exact native owner Rules unavailable");
+        match self.request(Method::NativeOwnerRulesRead(NativeOwnerRulesRead{scope:Some(scope.clone())}))?{
+            Reply::NativeOwnerRulesView(v)=>{
+                let expected=rules::checked_view(scope,v.saved_revision,&v.rules,&litshop_plugins::execution_result_guard::ResultGuard::default())?;
+                ensure!(v==expected,"Native owner Rules scope changed");Ok(v)
+            },_=>self.unexpected()
         }
     }
     fn require_research_scope(&self,scope:&NativeResearchScope)->Result<()>{ensure!(self.capabilities().native_research_owner&&scope.owner_session==self.capabilities().native_research_session,"Native Research owner unavailable");Ok(())}

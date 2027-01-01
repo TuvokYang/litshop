@@ -400,6 +400,36 @@ mod tests {
     Ok(())
  }
  #[test]
+ fn packaged_authoring_starters_load_exact_body_and_keep_prior_disabled_choice()->Result<()>{
+    let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+    let library=temp.path().join("library");private(&library);
+    let project=crate::study_project::StudyProject::create(&temp.path().join("studies"),&library,"Authoring fixtures","")?;
+    let w=Uuid::parse_str(&project.snapshot()?.id)?;
+    let registry=temp.path().join("agent-profiles.json");
+    let catalog=global_catalog();
+    let ids=catalog.entries.iter().map(|r|r.id.as_str()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids,std::collections::BTreeSet::from(["builtin/skills/author-skill","builtin/skills/author-workflow","builtin/skills/author-ptc","builtin/workflows/verify-extension","builtin/workflows/publish-extension"]));
+    assert!(global_builtin_selections(&registry)?.iter().all(|r|r.selected));
+    let id="builtin/skills/author-ptc";
+    let current=catalog.entries.iter().find(|r|r.id==id).unwrap();
+    let frozen=Policy::for_launch(&registry,&project,w,None)?;
+    assert!(frozen.text().contains(id));assert!(!frozen.text().contains("export function run")&&!frozen.text().contains("manifest.json"));
+    let body=frozen.load_body(id,&current.digest)?;assert_eq!(body,current.content());
+    assert!(body.contains("TypeScript 5.7.3")&&body.contains("语法及字节码形成检查")&&body.contains("当前不可用"));
+    let old_text=frozen.text().to_owned();let old_hash=frozen.sha256().to_owned();
+    // A packaged update changes its body hash, not the previously saved
+    // global OFF preference of the same stable built-in name.
+    let old=Resource::parse(id.to_owned(),"skills",None,"# Prior packaged authoring\nDescription: Older body")?;
+    assert_ne!(old.digest,current.digest);
+    let policy=Policy::open(&registry)?;
+    policy.set(&Catalog{entries:vec![old.clone()],..Default::default()},id,Scope::Global,false,&old.digest)?;
+    assert!(!policy.selected(current,Scope::Global)?);
+    assert!(frozen.load_body(id,&current.digest).is_err());
+    assert_eq!(frozen.text(),old_text);assert_eq!(frozen.sha256(),old_hash);
+    assert!(!Policy::for_launch(&registry,&project,w,None)?.revisions().contains_key(id));
+    Ok(())
+ }
+ #[test]
  fn catalog_and_new_session_snapshot_apply_only_reviewed_content()->Result<()>{
     let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
     let ws=temp.path().join("research");private(&ws);

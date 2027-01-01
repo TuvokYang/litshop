@@ -133,3 +133,11 @@ test('every exact Gemini catalog identity separates ordinary max output from lon
   assert.equal(validAgentModelOverview({...ref,source:'acp'}),false);
  }
 });
+
+test('saved Rules display only in native owner channel; no guessed empty or edit authority',()=>{
+ const s=snapshot();s.capabilities=Object.fromEntries(Object.keys(s.capabilities).map(k=>[k,false]));delete s.profiles;delete s.resources;delete s.workspacePolicy;delete s.scope;
+ assert.ok(decodeAgentSettings(s,false));
+ s.ownerRules=[{level:'global',savedRevision:'0',rules:[]},{level:'research',savedRevision:'3',title:'Research A',rules:['Keep relative workspace paths.']},{level:'task',savedRevision:'1',title:'Selected task',rules:['Rule 1\nRule 2']}];
+ assert.ok(decodeAgentSettings(s,true));assert.equal(decodeAgentSettings(s,false),undefined);
+ for(const layers of [[{...s.ownerRules[0],rules:['False absent']}],[{...s.ownerRules[2],rules:['a'.repeat(1025)]}],[{...s.ownerRules[1],ownerSession:'private'}],[s.ownerRules[0],s.ownerRules[0]]])assert.equal(decodeAgentSettings({...s,ownerRules:layers},true),undefined);
+});

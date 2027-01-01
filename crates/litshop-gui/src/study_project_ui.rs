@@ -194,6 +194,7 @@ impl ProjectUi {
     }
     /// An owner selection, never an agent grant. A busy project mutation or
     /// selection must not be reused as the current reviewed context.
+    pub(super) fn rules_notice_owner(&self)->Option<gpui::WeakEntity<crate::Workbench>>{self.archive_owner.clone()}
     pub(super) fn current_binding(&self) -> Option<project_review::ProjectBinding> {
         let (root,snapshot)=self.current_for_grant()?;
         Some(project_review::ProjectBinding::from_snapshot(root,snapshot))

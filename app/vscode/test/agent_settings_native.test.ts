@@ -105,6 +105,7 @@ test('actual Rust owner daemon receives native TS list and review on isolated sy
   }
 
 
+  const globalRules=await reader.readOwnerRules();assert.deepEqual(globalRules,{level:'global',savedRevision:'0',rules:[]});
   await assert.rejects(reader.changeRole(read,profileId,1,'writer',false));assert.equal(prompts,0);await reader.dispose();reader=undefined;
   writer=await NativeAgentSettingsClient.connect(await canonicalAgentSettingsLaunch({executable,library},configRoot,true),host);
   const first=await writer.list(),denied=await writer.changeRole(first,profileId,1,'writer',false);

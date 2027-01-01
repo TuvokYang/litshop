@@ -1,3 +1,4 @@
+import type {OwnerRuleLayer} from '../../../ui/webview/src/agent-settings-contract';
 import * as vscode from 'vscode';
 import {randomBytes} from 'node:crypto';
 import {lstat,realpath} from 'node:fs/promises';
@@ -27,7 +28,7 @@ type Current={project:ResearchSummary;read:ApplicationClient;client:NativeResear
 export class NativeResearchPanel implements vscode.Disposable{
  private current?:Current;private draining?:NativeResearchAgentClient;private opening?:AbortController;private disposed=false;
  private readonly editorSubscriptions:vscode.Disposable[];
- constructor(private readonly extensionUri:vscode.Uri,private readonly openReplacementHistory?:(project:ResearchSummary,receipt:NativeTaskReplacementResult)=>Promise<boolean>){
+ constructor(private readonly extensionUri:vscode.Uri,private readonly openReplacementHistory?:(project:ResearchSummary,receipt:NativeTaskReplacementResult)=>Promise<boolean>,private readonly rulesScopeChanged?:()=>void){
   this.editorSubscriptions=[vscode.window.onDidChangeActiveTextEditor(()=>this.originalContext()),vscode.workspace.onDidChangeTextDocument(e=>{if(e.document===vscode.window.activeTextEditor?.document)this.originalContext()}),vscode.workspace.onDidCloseTextDocument(()=>this.originalContext())];
   this.originalContext();
  }
@@ -115,14 +116,23 @@ export class NativeResearchPanel implements vscode.Disposable{
    if(!alive())return;
    const root=vscode.Uri.joinPath(this.extensionUri,'dist','webview');panel=vscode.window.createWebviewPanel('litshop.nativeResearch',project.name,vscode.ViewColumn.Active,{enableScripts:true,enableCommandUris:false,localResourceRoots:[root],retainContextWhenHidden:true});
    const owned:Current={project,read,client,panel,subs:[],generation:0};this.current=owned;
-   owned.subs.push(panel.onDidDispose(()=>{if(this.current===owned)void this.closeCurrent()}));client.onClose(()=>{if(this.current===owned)owned.bridge?.unavailable()});this.mount(owned,selection,locale);
+   owned.subs.push(panel.onDidDispose(()=>{if(this.current===owned)void this.closeCurrent()}));client.onClose(()=>{if(this.current===owned){this.rulesScopeChanged?.();owned.bridge?.unavailable()}});this.mount(owned,selection,locale);
   }catch(e){if(this.current?.client===client&&client)await this.closeCurrent();else{panel?.dispose();await client?.dispose()}if(alive())throw e}
   finally{if(this.opening===abort)this.opening=undefined;if(client&&this.current?.client!==client)await client.dispose()}
+ }
+ /** Exact current native-selected project/task from the same reviewed
+  * configuration directory. This is invoked only from the owner settings
+  * panel host, never a WebView-supplied project ID or file path. */
+ async readOwnerRuleLayers(configRoot:string):Promise<OwnerRuleLayer[]>{
+  const c=this.current,generation=c?.generation;
+  if(!c?.bridge||this.disposed||!vscode.workspace.isTrusted)return [];
+  try{const rows=await c.bridge.runNativeRead(()=>c.client.readOwnerRules(configRoot,c.project.name,vscode.env.language.startsWith('zh')?'协调器':'Coordinator'));return this.current===c&&c.generation===generation&&!this.disposed?rows??[]:[]}
+  catch{return []}
  }
  private mount(current:Current,selection:NativeResearchSelection,locale:'zh-CN'|'en-US'){
   // Select before disposing the old bridge; if an exact review is in progress,
   // this rejects and leaves the existing actor/view intact.
-  current.client.select(selection);current.original=undefined;current.pendingOriginal=undefined;this.originalContext();current.bridge?.dispose();current.messageSub?.dispose();const gen=++current.generation;
+  current.client.select(selection);this.rulesScopeChanged?.();current.original=undefined;current.pendingOriginal=undefined;this.originalContext();current.bridge?.dispose();current.messageSub?.dispose();const gen=++current.generation;
   const zh=locale==='zh-CN',t=(a:string,b:string)=>zh?a:b,live=()=>this.current===current&&current.generation===gen&&!this.disposed&&vscode.workspace.isTrusted;
   const bridge=new NativeResearchBridge(current.client,locale,async choices=>{
    if(!live())return;if(!choices.length){void vscode.window.showInformationMessage(t('没有可用的 Agent 配置。','No eligible Agent profile.'));return}
@@ -150,7 +160,7 @@ export class NativeResearchPanel implements vscode.Disposable{
    if([-32168,-32169,-32170,-32602].includes(code??0)){
     if(code!==-32170&&live())void vscode.window.showWarningMessage(t('续接未执行，研究状态已变化或不可用。','Replacement not admitted; research changed or is unavailable.'));return 'cancelled';
    }
-   if(live())void vscode.window.showWarningMessage(t('续接结果未确认，请检查历史，勿重复操作。','Replacement outcome unconfirmed; inspect history, do not replay.'));return 'uncertain';
+   this.rulesScopeChanged?.();if(live())void vscode.window.showWarningMessage(t('续接结果未确认，请检查历史，勿重复操作。','Replacement outcome unconfirmed; inspect history, do not replay.'));return 'uncertain';
   }
   // Durable receipt already independently verified. History navigation is
   // a separate read; its failure must never downgrade a committed result.
@@ -163,7 +173,7 @@ export class NativeResearchPanel implements vscode.Disposable{
     if(live())void vscode.window.showWarningMessage(t('后继任务已保存；旧任务历史暂无法定位，请在研究看板查看。','Successor saved; archived history cannot be located from this view. Inspect the research board.'));
    });else void vscode.window.showInformationMessage(notice);
   }
-  return 'applied';
+  this.rulesScopeChanged?.();return 'applied';
  }
  private async openOriginalDisplay(c:Current,display:NativeResidentOriginalDisplay,live:()=>boolean){
   if(!live()||!c.client.canOpenOriginalSource||!display.choice||!display.source)return;c.original=undefined;this.originalContext();
@@ -209,7 +219,7 @@ export class NativeResearchPanel implements vscode.Disposable{
   const t=(a:string,b:string)=>zh?a:b,l=review.launch!;const w=review.workflow;
   return [l.profileName,t('可执行文件：','Executable: ')+l.program,'SHA-256: '+l.executableSha256,t('参数：','Arguments: ')+JSON.stringify(l.argv),t('工作区：','Reviewed workspace: ')+l.workspace,t('工作目录：','Working directory: ')+(l.workingDirectory??t('临时目录','Disposable directory')),t('环境变量引用（无值）：','Environment references (no values): ')+l.environmentRefs.join(', '),t('网络：','Network: ')+l.networkSummary,t('输入文件：','Auxiliary inputs: ')+l.auxiliaryInputs.map(x=>x.path+' · '+x.sha256).join('\n'),t('配置：','Configuration: ')+l.configChoices.map(c=>c.id+': '+String(c.value.value)).join('\n'),...(l.customPrompt?[t('自定义提示词：','Custom prompt: ')+l.customPrompt]:[]),...(w?[t('工作能力：','Workflow capabilities: ')+[w.metadata?t('标题概要','Title and summary'):'',w.checklist?t('进度事项','Checklist'):'',w.delegate?t('任务分配及收回','Delegate and reclaim'):'',w.resultProposal?t('成果提案','Result proposal'):''].filter(Boolean).join(' / ')]:[]),...(review.systemPrompt?[t('系统提示词：','System prompt: ')+review.systemPrompt]:[]),...(review.sourceAttemptId?[t('历史任务（原记录保持不变）','Historical task (original record unchanged)')]:[]),...(review.priorManualRevision?[t('保留的后续对话版本：','Retained follow-up revision: ')+review.priorManualRevision]:[]),t('超时：','Timeout: ')+l.timeoutSeconds+' s',t('持续认证目录：','Persistent auth home: ')+(l.persistentAuthHome?t('是','Yes'):t('否','No')),t('ACP 是受信任本地程序，并非 OS 沙箱；当前认证挑战直接拒绝。','ACP is a trusted local program, not an OS sandbox; authentication challenges are denied by this lane.')].join('\n');
  }
- async closeCurrent(){const c=this.current;this.current=undefined;this.originalContext();if(!c)return;c.bridge?.dispose();c.messageSub?.dispose();c.subs.forEach(x=>x.dispose());c.panel.dispose();this.draining=c.client;void c.client.whenExited().finally(()=>{if(this.draining===c.client)this.draining=undefined});await c.client.dispose()}
+ async closeCurrent(){const c=this.current;this.current=undefined;this.originalContext();if(!c)return;this.rulesScopeChanged?.();c.bridge?.dispose();c.messageSub?.dispose();c.subs.forEach(x=>x.dispose());c.panel.dispose();this.draining=c.client;void c.client.whenExited().finally(()=>{if(this.draining===c.client)this.draining=undefined});await c.client.dispose()}
  close(){this.opening?.abort();this.opening=undefined;return this.closeCurrent()}
  dispose(){this.disposed=true;this.editorSubscriptions.forEach(s=>s.dispose());void this.close()}
 }
