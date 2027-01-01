@@ -89,7 +89,7 @@ fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:
 }
 fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>,window:&mut Window,cx:&mut Context<PopupMenu>)->PopupMenu{
     for option in options.iter().cloned(){
-        let source=capacity_choice_key(&option).map(|key|format!("{} · ",i18n::compact(key))).unwrap_or_default();
+        let source=capacity_choice_key(&option).map(|key|format!("ACP {} · ",i18n::compact(key))).unwrap_or_default();
         let title=format!("{source}{} · {}",preview(&option.label,28),preview_visible(&exact_current(&option),20));
         let id=session.to_owned();let epoch=epoch.to_owned();let weak=weak.clone();
         menu=menu.submenu(title,window,cx,move|menu,_,_|choice_items(menu,&option,&id,&epoch,revision,&weak));
@@ -604,7 +604,7 @@ impl AgentWindow{
                 div().id("agent-cache-reuse-warning").flex_shrink_0().flex().items_center().gap_1().h(px(COMPOSER_CONTROL_SIZE))
                     .text_xs().text_color(rgb(0xB45309))
                     .child(ds::state_icon("warning",0xB45309,15.))
-                    .children((!compact).then(||i18n::compact("agent.live.cache-reuse-warning")))
+                    .children((!compact).then(||i18n::text("agent.live.cache-reuse-warning-label")))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text("agent.live.cache-reuse-warning")).build(window,cx))
             }))
             .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent","agent.settings.model",v,compact,composer_palette(cx)))).flatten())
