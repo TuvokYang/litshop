@@ -10,7 +10,7 @@ license-file = "LICENSE"
 resolver = "2"
 members = ["crates/litshop-path-policy", "crates/litshop-network", "crates/litshop-research", "crates/litshop-core", "crates/litshop-index-native", "crates/litshop-external", "crates/litshop-import", "crates/litshop-sync", "crates/litshop-sync-native", "crates/litshop-plugins", "crates/litshop-mcp", "crates/litshop-gui", "crates/litshop-capture", "crates/litshop-citations", "crates/litshop-plugin-host", "crates/litshop-pdf", "crates/litshop-media", "crates/litshop-publication", "crates/litshop-native-runtime-build", "crates/litshop-cua", "crates/litshop-rpc", "crates/litshop-model-catalog"]
 default-members = ["."]
-exclude = ["crates/litshop-gui/vendor/xattr", "crates/litshop-gui/vendor/gpui", "crates/litshop-mxc"]
+exclude = ["crates/litshop-gui/vendor/xattr", "crates/litshop-gui/vendor/gpui", "crates/litshop-mxc", "prototypes/native-webview-host"]
 
 [workspace.package]
 license-file = "LICENSE"

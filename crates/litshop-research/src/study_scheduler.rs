@@ -24,6 +24,8 @@ use std::{
     sync::{Mutex, OnceLock, mpsc},
 };
 use uuid::Uuid;
+#[path="study_board_snapshot.rs"] mod board_snapshot;
+pub use board_snapshot::{read_study_board,StudyBoardSnapshot,BoardCoordinator,BoardCoordinatorText,BoardDelegation,BoardDelegationOrigin};
 #[path="study_progress_replay.rs"] mod progress_replay;
 #[path="study_progress_events.rs"] mod progress_events;
 pub use progress_events::{ProgressEvent,ProgressEventKind};
@@ -596,6 +598,8 @@ impl Action {
 #[derive(Clone)]
 struct TaskRecord {
     task: StudyTask,
+    /// Immutable replay-derived legacy delegation origin; never inferred from edited parent_id.
+    legacy_board_delegation:Option<board_snapshot::LegacyBoardDelegation>,
     /// Pending revision consumed by the current attempt; replay-derived.
     claim_from_revision:Option<u64>,
     graph_pin:Option<SavedTaskGraphPin>,
@@ -973,6 +977,7 @@ impl Projection {
                 self.goal = goal.clone();
             }
             Action::Add { id, spec } | Action::Delegate { id, spec, .. } => {
+                let mut legacy_board_delegation=None;
                 let assigned=if let Action::Delegate { agent, parent_run, .. }=action {
                     agent.validate()?;
                     let parent=spec.parent_id.as_deref().context("Missing parent task")?;
@@ -981,8 +986,10 @@ impl Projection {
                         record.timeline.last_agent.as_ref().and_then(|a|a.role.as_ref()).is_some_and(|r|r.role==crate::study_project::StudyAgentRole::Coordinator),
                         "Delegation requires the exact running coordinator");
                     ensure!(agent.binding.is_some(),"Child requires a saved project role");
+                    let origin=record.timeline.last_agent.as_ref().and_then(|a|a.role.as_ref()).context("Missing Coordinator provenance")?;
+                    legacy_board_delegation=Some(board_snapshot::LegacyBoardDelegation{parent_task_id:parent.to_owned(),
+                        parent_attempt_id:parent_run.clone(),event_sequence:seq,project_id:origin.project_id.clone(),project_generation:origin.project_generation});
                     if let Some(config)=&spec.prompt_config{
-                        let origin=record.timeline.last_agent.as_ref().and_then(|a|a.role.as_ref()).context("Missing Coordinator provenance")?;
                         let (binding,revision)=agent.binding.as_ref().context("Missing child binding")?;
                         config.validate_origin(&origin.project_id,origin.project_generation,parent,binding,*revision,None)?;
                     }
@@ -1012,6 +1019,7 @@ impl Projection {
                             blocked_by: vec![],
                             result_usable:false, assigned_agent:assigned,
                         },
+                        legacy_board_delegation,
                         claim_from_revision:None,
                         graph_pin:None,
                         last_non_graph_pin_revision:seq,

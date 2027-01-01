@@ -8,6 +8,10 @@ edition = "2024"
 name = "litshop-gui"
 path = "src/main.rs"
 
+[features]
+default = []
+native-webview-host = ["dep:litshop-native-webview-host-poc"]
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22.1"
@@ -45,3 +49,4 @@ litshop-sync-native = { path = "../litshop-sync-native" }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "=0.6.2"
+litshop-native-webview-host-poc = { path = "../../prototypes/native-webview-host", optional = true, features = ["windows-host"] }
