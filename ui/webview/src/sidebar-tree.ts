@@ -42,3 +42,14 @@ export function projectSidebarTaskRows<T extends SidebarTaskNode>(
  return result;
 }
 export const sidebarVisualDepth=(depth:number):number=>Math.min(6,Math.max(0,depth));
+
+// The splitter changes presentation only. Preserve the user's requested
+// ratio across folds/resizes, but constrain each visible section to enough
+// room for its header plus a few rows whenever the actual viewport permits.
+export function sidebarSectionSplit(availableHeight:number,requested:number):{fraction:number;min:number;max:number}{
+ const height=Number.isFinite(availableHeight)?Math.max(0,availableHeight):0;
+ const min=height>0?Math.min(.5,72/height):.5;
+ const max=height>0?Math.max(.5,(height-72)/height):.5;
+ const fraction=Math.max(min,Math.min(max,Number.isFinite(requested)?requested:.5));
+ return {fraction,min,max};
+}

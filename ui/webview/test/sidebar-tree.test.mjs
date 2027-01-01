@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {projectSidebarTaskRows,sidebarVisualDepth} from '../dist/sidebar-tree.js';
+import {projectSidebarTaskRows,sidebarSectionSplit,sidebarVisualDepth} from '../dist/sidebar-tree.js';
 
 const rows=[
  {id:'a',title:'Researcher'},
@@ -34,4 +34,15 @@ test('missing parents, self links and cycles remain bounded without invented row
  const projected=projectSidebarTaskRows(deep,new Set());assert.equal(projected.length,256);assert.equal(projected.at(-1).depth,255);
  assert.equal(sidebarVisualDepth(projected.at(-1).depth+1),6);
  assert.deepEqual([-1,0,1,6,7].map(sidebarVisualDepth),[0,0,1,6,6]);
+});
+
+test('section splitter bounds actual viewport and restores requested share on resize',()=>{
+ assert.deepEqual(sidebarSectionSplit(400,.5),{fraction:.5,min:.18,max:.82});
+ assert.equal(sidebarSectionSplit(400,-1).fraction,.18);
+ assert.equal(sidebarSectionSplit(400,2).fraction,.82);
+ assert.equal(sidebarSectionSplit(400,NaN).fraction,.5);
+ assert.equal(sidebarSectionSplit(100,.8).fraction,.5);
+ assert.equal(sidebarSectionSplit(0,.2).fraction,.5);
+ assert.equal(sidebarSectionSplit(Infinity,.2).fraction,.5);
+ assert.equal(sidebarSectionSplit(800,.8).fraction,.8);
 });
