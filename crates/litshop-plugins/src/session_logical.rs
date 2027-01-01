@@ -17,12 +17,60 @@ pub(super) struct SessionLoop {
     disclosure:Option<(ReviewToken,String)>,
     receipt:Option<LoopTerminal>,
     awaiting_worker:bool,
+    #[cfg(test)] fixture_interactive:bool,
+    #[cfg(test)] fixture_reservation:Option<(String,String)>, // request, next logical id
+    #[cfg(test)] fixture_dispatch:Option<String>,
+
 }
 impl SessionLoop {
     pub(super) fn new(catalog:Option<(BTreeSet<String>,bool)>,native:Option<BTreeSet<String>>,task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,independent_workspace_id:Option<String>,live:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Self{
         let protocol=if native.is_some(){LoopProtocol::Native}else{LoopProtocol::Xml};
         let catalog=native.map(|n|{let required=n.contains("complete");(n,required)}).or(catalog);
-        Self{boundary:None,protocol,task_attempt,independent_workspace_id,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false}
+        Self{boundary:None,protocol,task_attempt,independent_workspace_id,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false,
+            #[cfg(test)] fixture_interactive:false,
+            #[cfg(test)] fixture_reservation:None,
+            #[cfg(test)] fixture_dispatch:None}
+    }
+    #[cfg(test)]
+    pub(super) fn enable_interactive_fixture(&mut self)->Result<()>{
+        ensure!(!self.fixture_interactive&&self.machine.is_none()&&self.task_attempt.is_some()
+            &&self.independent_workspace_id.is_none()&&self.catalog.as_ref().is_some_and(|(names,required)|*required&&names.contains("complete")),
+            "Fixture requires reviewed task-bound completion catalogue");
+        self.fixture_interactive=true;Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_interactive(&self)->bool{self.fixture_interactive}
+    #[cfg(test)]
+    pub(super) fn fixture_task_binding(&self)->Option<crate::agent_loop::TaskAttemptBinding>{self.task_attempt.clone()}
+
+    #[cfg(test)]
+    pub(super) fn fixture_ready(&self)->Option<LoopTerminal>{
+        if !self.fixture_interactive||self.awaiting_worker||self.provider.is_some()||self.review.is_some()||self.disclosure.is_some()
+            ||!self.authorized(){return None}
+        self.machine.as_ref()?.terminal().filter(|t|t.reason==crate::agent_loop::TerminalReason::AwaitingOwnerInput
+            &&t.provider_end_turn_verified&&t.lifecycle_report.is_none()).cloned()
+    }
+    #[cfg(test)]
+    pub(super) fn reserve_fixture(&mut self,request:String,logical:String)->Result<()>{
+        ensure!(self.fixture_ready().is_some()&&self.fixture_reservation.is_none()&&self.fixture_dispatch.is_none(),"Fixture Ready window already reserved or unavailable");
+        self.fixture_reservation=Some((request,logical));Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_reservation_available(&self)->bool{
+        self.fixture_reservation.is_none()&&self.fixture_dispatch.is_none()
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_reserved(&self,request:&str,logical:&str)->bool{
+        self.fixture_reservation.as_ref().is_some_and(|(r,l)|r==request&&l==logical)
+    }
+    #[cfg(test)]
+    pub(super) fn consume_fixture(&mut self,request:&str,logical:&str)->Result<()>{
+        ensure!(self.fixture_ready().is_some()&&self.fixture_reserved(request,logical)&&self.fixture_dispatch.is_none(),"Stale fixture intent");
+        self.fixture_reservation.take();self.fixture_dispatch=Some(logical.into());Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_logical_is(&self,logical:&str)->bool{
+        self.machine.as_ref().is_some_and(|m|m.key().logical_id==logical)
     }
     pub(super) fn permits_research_scope(&self,scope:&TranscriptScope)->bool{
         self.independent_workspace_id.is_none()||(scope.project_id.is_none()&&scope.task_id.is_none())
@@ -97,6 +145,13 @@ impl SessionLoop {
                     "Independent workspace authority changed");
             }
             let machine=LoopMachine::new(binding,LoopPolicy::default(),Instant::now())?;
+            #[cfg(test)]
+            let machine=if self.fixture_interactive{
+                let machine=machine.with_interactive_owner_input()?;
+                if self.machine.is_some(){
+                    machine.with_fixture_logical_id(self.fixture_dispatch.take().context("Exact later fixture input is not reserved")?)?
+                }else{machine}
+            }else{machine};
             self.machine=Some(machine.with_independent_workspace(self.independent_workspace_id.clone())?);
             self.apply(LoopEvent::Start{turn,origin,input_sha256:payload_sha256(wire.as_bytes()),input_bytes:wire.len()})?;
         }

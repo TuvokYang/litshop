@@ -393,6 +393,8 @@ pub enum QueueResumeReadiness{Running,Completed,NeedsNewCompletedTurn,Unavailabl
 #[derive(Clone,Debug)]
 pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpEvent}
 #[path="session_logical.rs"] mod session_logical;
+#[cfg(test)]
+#[path="session_interactive_fixture.rs"] mod interactive_fixture;
 use session_logical::SessionLoop;
 pub use session_logical::XmlExecution;
 use crate::agent_loop::{LoopEvent,LoopEffect,LoopPermit,LoopPhase,ProviderEnd,ToolResult,TerminalReason};
@@ -682,13 +684,16 @@ impl ReviewedTaskEvidenceGuard{
 enum TurnRelease{
     XmlRead(crate::acp::OwnedTurnGuard),
     ExactTaskEvidence(ReviewedTaskEvidenceGuard),
+    #[cfg(test)] InteractiveFixture(interactive_fixture::FixtureRelease),
 }
 impl TurnRelease{
     fn before_journal(&self)->&crate::acp::OwnedTurnGuard{match self{
         Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_journal,
+        #[cfg(test)] Self::InteractiveFixture(r)=>&r.before_journal,
     }}
     fn before_writer(&self)->&crate::acp::OwnedTurnGuard{match self{
         Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_writer,
+        #[cfg(test)] Self::InteractiveFixture(r)=>&r.before_writer,
     }}
 }
 enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,release:Option<TurnRelease>},Close,
@@ -1630,10 +1635,21 @@ impl SessionManager{
         Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false,None)
     }
     fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool,release:Option<TurnRelease>)->Result<u64>{
+        #[cfg(test)]
+        let mut release=release;
+        #[cfg(test)]
+        if s.logical.fixture_interactive()&&fresh&&s.status.started_turn_count.is_some_and(|n|n>0){
+            ensure!(matches!(&release,Some(TurnRelease::InteractiveFixture(_))),"Later interactive fixture input needs its exact reserved intent");
+        }
         match &release{
             Some(TurnRelease::XmlRead(_))=>ensure!(continuation.is_some()&&!fresh&&!exact&&attachments.is_empty()&&queue_claim.is_none(),"Read result release guard requires an exact continuation"),
             Some(TurnRelease::ExactTaskEvidence(_))=>ensure!(continuation.is_none()&&fresh&&exact&&attachments.is_empty()&&queue_claim.is_none()&&s.queue.is_none()
                 &&s.transcript_scope.as_ref().is_some_and(|scope|s.logical.reviewed_tool_free_task(scope))&&!s.compacted_pending,"Evidence release guard requires exact reviewed tool-free research task"),
+            #[cfg(test)]
+            Some(TurnRelease::InteractiveFixture(r))=>ensure!(continuation.is_none()&&fresh&&exact
+                &&attachments.is_empty()&&queue_claim.is_none()&&r.ready.matches(s)
+                &&s.logical.fixture_reserved(&r.request,&r.logical_id)&&!s.compacted_pending&&s.fallback_prompt.is_none(),
+                "Stale exact interactive fixture input"),
             None=>{},
         }
         ensure!(s.runtime_idle(),"conversation is not idle and ready");
@@ -1656,6 +1672,11 @@ impl SessionManager{
         s.result_guard.check_json(&serde_json::to_value(&attachments)?)?;
         #[cfg(target_os="linux")] ensure!(s.verification_job.is_none(),"verification in progress");
         let turn=s.next_turn;ensure!(turn<u64::MAX,"conversation turn limit");
+        #[cfg(test)]
+        let delivery=if let Some(TurnRelease::InteractiveFixture(r))=&mut release{
+            r.environment.take() // exact already prepared host observation
+        }else if fresh{s.environment.as_ref().map(|e|e.prepare(&s.status.usage)).transpose()?}else{None};
+        #[cfg(not(test))]
         let delivery = if fresh { s.environment.as_ref().map(|e|e.prepare(&s.status.usage)).transpose()? }else{None};
         let environment_data=delivery.as_ref().filter(|d|!d.data.is_empty()).map(|d|d.data.as_str());
         let wire=s.fallback_prompt.as_deref().map(|p|fallback_wire(p,compacted_wire.as_deref().unwrap_or(&text))).transpose()?.or(compacted_wire);
@@ -1665,6 +1686,11 @@ impl SessionManager{
         s.result_guard.check_bytes(bound.as_bytes())?;
         let reported=s.status.usage.context.as_ref().map(|v|(v.used,v.size));
         s.status.host_context_budget.admit(reported,bound.len())?;
+        #[cfg(test)]
+        if let Some(TurnRelease::InteractiveFixture(r))=release.as_ref(){
+            ensure!(r.bound==bound,"Prepared interactive fixture wire or environment changed");
+            s.logical.consume_fixture(&r.request,&r.logical_id)?;
+        }
         let (status,scope)=(s.status.clone(),s.transcript_scope.clone());
         s.logical.begin(&status,&scope,turn,&bound,queue_claim.as_deref(),continuation)?;
         s.transcript_scope_frozen=true;s.status.transcript_persist_failed=false;s.next_turn+=1;s.cancel_requested=false;s.status.phase=SessionPhase::Running;s.status.active_turn=Some(turn);
