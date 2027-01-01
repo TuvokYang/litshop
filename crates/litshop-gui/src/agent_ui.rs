@@ -19,6 +19,7 @@ const MAX_CONVERSATIONS:usize=8;
 // Same reading measure and bounded row-based sizing for research chats and tasks.
 const CHAT_COLUMN_WIDTH:f32=780.;
 #[path="research_column.rs"] mod research_column;
+#[path="agent_sidebar_sections.rs"] mod sidebar_sections;
 const COMPOSER_MIN_ROWS:usize=3;
 const COMPOSER_MAX_ROWS:usize=6;
 struct ProfileRegistryChanged;
@@ -682,6 +683,7 @@ pub(super) struct AgentWindow{
     sidebar_collapsed:bool,
     research_section_collapsed:bool,
     chats_section_collapsed:bool,
+    sidebar_section_resize:sidebar_sections::SectionResize,
     error:Option<String>,
     review:Option<(String,AgentLaunchReview,String,ReviewToken)>,
     launch_review_job:Option<LaunchReviewJob>,
@@ -744,7 +746,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,research_section_collapsed:false,chats_section_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,research_section_collapsed:false,chats_section_collapsed:false,sidebar_section_resize:Default::default(),error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -2512,7 +2514,7 @@ impl Render for AgentWindow{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         if !self.config_open && !self.sidebar_collapsed && !self.project_navigation_blocked() {
             self.ensure_project_catalog();
-        }
+        }else{self.sidebar_section_resize.cancel();}
         self.ensure_prompt_draft(window,cx);
         self.open_selected_task_if_requested(window,cx);
         self.ensure_task_composer(window,cx);
@@ -2522,26 +2524,7 @@ impl Render for AgentWindow{
         let weak=cx.weak_entity();
         let side=div().w(px(if self.floating{142.}else{228.})).h_full().min_h_0().flex_shrink_0()
           .bg(rgb(ds::SIDEBAR)).border_r_1().border_color(rgb(ds::LINE)).flex().flex_col().py_1()
-          .child(study_project_ui::research_sidebar_heading()
-              .child(ds::section_title("agent-research-section",i18n::action("workspace.research"),!self.research_section_collapsed,false)
-                .font_family(RESEARCH_SIDEBAR_FONT).font_weight(gpui::FontWeight::NORMAL)
-                .on_click(cx.listener(|this,_,_,cx|{this.research_section_collapsed=!this.research_section_collapsed;cx.notify();})))
-              .child(self.render_research_create_menu(navigation_enabled, cx))
-              .children((!project_visible).then(||ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
-                .size(px(study_project_ui::RESEARCH_HEADER_HEIGHT))
-                .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))))
-          .children((!self.research_section_collapsed).then(||div().id("agent-research-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col()
-            .child(self.render_project_sidebar(cx))))
-          .child(study_project_ui::research_sidebar_heading()
-            .child(ds::section_title("agent-chats-section",i18n::action("agent.chats"),!self.chats_section_collapsed,false)
-                .font_family(RESEARCH_SIDEBAR_FONT).font_weight(gpui::FontWeight::NORMAL)
-                .on_click(cx.listener(|this,_,_,cx|{this.chats_section_collapsed=!this.chats_section_collapsed;cx.notify();})))
-            .child(ds::chat_action("agent-independent-new","add",i18n::action("agent.independent.new"),navigation_enabled)
-                .size(px(study_project_ui::RESEARCH_HEADER_HEIGHT))
-                .on_click(cx.listener(|this,_,window,cx|{let r=this.new_independent_conversation(window,cx);this.report(r,cx);}))))
-          .children((!self.chats_section_collapsed).then(||div().id("agent-independent-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col()
-            .child(self.render_conversation_rows(None,cx)).child(self.render_independent_history(cx))))
-          .children((self.research_section_collapsed&&self.chats_section_collapsed).then(||div().flex_1()))
+          .child(self.render_sidebar_sections(project_visible,navigation_enabled,cx))
           .child(div().flex().items_center().gap_1()
             .child(Button::new("agent-history-menu").ghost().small().child(ds::icon("history",0x66666B,18.)).tooltip(i18n::text("agent.more"))
              .dropdown_menu(move|menu,_,_|{

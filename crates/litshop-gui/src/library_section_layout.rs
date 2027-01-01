@@ -1,7 +1,7 @@
 //! Measured, host-local vertical layout for the library sidebar.
 //! Closed sections retain their preferred weights, never their body height.
 pub(crate) const HEADER:f32=28.;
-pub(super) const HANDLE:f32=6.;
+pub(crate) const HANDLE:f32=6.;
 const MIN_BODY:[f32;3]=[96.,114.,88.];
 pub(super) const TREE:usize=0;
 pub(crate) const TAGS:usize=1;
@@ -20,13 +20,22 @@ impl SectionState{
     pub fn update(&mut self,compact:bool,weights:[f32;3]){if compact{self.compact=weights}else{self.wide=weights}}
 }
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub(super) struct Layout{
+pub(crate) struct Layout{
     pub present:[bool;3],pub open:[bool;3],pub weights:[f32;3],
     pub minimum:f32,pub free:f32,pub height:f32,
     pub section_heights:[f32;3],pub handles:[Option<(usize,f32)>;3],
+    min_body:[f32;3],
 }
 impl Layout{
-    pub fn new(compact:bool,open:[bool;3],mut weights:[f32;3],height:f32)->Self{
+    pub fn new(compact:bool,open:[bool;3],weights:[f32;3],height:f32)->Self{
+        Self::with_min_body(compact,open,weights,height,MIN_BODY)
+    }
+    /// Same measured splitter math as the library; two real research/chat
+    /// sections have a smaller 72px open minimum (header + usable body).
+    pub(crate) fn research(open:[bool;2],weights:[f32;2],height:f32)->Self{
+        Self::with_min_body(false,[open[0],open[1],false],[weights[0],weights[1],0.],height,[44.,44.,0.])
+    }
+    fn with_min_body(compact:bool,open:[bool;3],mut weights:[f32;3],height:f32,min_body:[f32;3])->Self{
         let present=[true,true,compact];
         let open=std::array::from_fn(|i|present[i]&&open[i]);
         for w in &mut weights{if !w.is_finite()||*w<0.{*w=0.;}}
@@ -34,20 +43,20 @@ impl Layout{
             for i in 0..3{if open[i]{weights[i]=1.;}}
         }
         let count=open.iter().filter(|&&on|on).count();
-        let minimum=(0..3).map(|i|if present[i]{HEADER+if open[i]{MIN_BODY[i]}else{0.}}else{0.}).sum::<f32>()
+        let minimum=(0..3).map(|i|if present[i]{HEADER+if open[i]{min_body[i]}else{0.}}else{0.}).sum::<f32>()
             +count.saturating_sub(1)as f32*HANDLE;
         let height=if height.is_finite(){height.max(minimum)}else{minimum};
         let free=(height-minimum).max(0.);
         let sum=(0..3).filter(|&i|open[i]).map(|i|weights[i]).sum::<f32>();
-        let section_heights=std::array::from_fn(|i|if !present[i]{0.}else if open[i]{HEADER+MIN_BODY[i]+free*weights[i]/sum}else{HEADER});
+        let section_heights=std::array::from_fn(|i|if !present[i]{0.}else if open[i]{HEADER+min_body[i]+free*weights[i]/sum}else{HEADER});
         let mut handles=[None;3];let mut top=0.;
         for i in 0..3{
             top+=section_heights[i];
             if open[i]{if let Some(next)=((i+1)..3).find(|&j|open[j]){handles[i]=Some((next,top));top+=HANDLE;}}
         }
-        Self{present,open,weights,minimum,free,height,section_heights,handles}
+        Self{present,open,weights,minimum,free,height,section_heights,handles,min_body}
     }
-    pub fn basis(&self,i:usize)->f32{if self.present[i]{HEADER+if self.open[i]{MIN_BODY[i]}else{0.}}else{0.}}
+    pub fn basis(&self,i:usize)->f32{if self.present[i]{HEADER+if self.open[i]{self.min_body[i]}else{0.}}else{0.}}
     /// Match the pure geometry exactly with CSS/Taffy flex allocation. The
     /// factor sum exceeds one (CSS otherwise may leave free space unfilled).
     pub fn grow(&self,i:usize)->f32{
@@ -115,6 +124,31 @@ mod tests{
         let reopened=Layout::new(true,[true;3],updated.weights,800.);
         assert_layout(reopened);
         assert_eq!(state.wide,[0.72,0.28,0.]);
+    }
+    #[test]
+    fn research_split_uses_measured_two_section_geometry_and_keeps_fold_weights(){
+        let original=[0.5,0.5];
+        let open=Layout::research([true,true],original,500.);
+        assert_eq!(open.present,[true,true,false]);assert_eq!(open.minimum,150.);
+        assert_eq!(open.section_heights,[247.,247.,0.]);assert_eq!(open.handles[0],Some((1,247.)));
+        let bounds=[0.,34.,228.,534.];
+        assert_eq!(open.hit(bounds,bounds,[50.,282.]),Some(0));
+        assert_eq!(open.hit(bounds,[0.,34.,228.,281.],[50.,282.]),None);
+        let moved=open.resized(0,50.).unwrap();
+        let weights=[moved[0],moved[1]];
+        let moved=Layout::research([true,true],weights,500.);
+        assert!((moved.section_heights[0]-297.).abs()<0.01);
+        assert!((moved.section_heights[1]-197.).abs()<0.01);
+        for (visible,heights) in [([true,false],[472.,28.,0.]),([false,true],[28.,472.,0.])]{
+            let folded=Layout::research(visible,weights,500.);
+            assert!(folded.section_heights.into_iter().zip(heights).all(|(actual,expected)|(actual-expected).abs()<0.01));assert_eq!(folded.handles,[None;3]);
+            assert_eq!(folded.weights,[weights[0],weights[1],0.]);
+            assert!(folded.resized(0,12.).is_none());
+        }
+        assert_eq!(Layout::research([true,true],weights,500.),moved);
+        let tight=Layout::research([true,true],weights,120.);assert_eq!(tight.free,0.);assert!(tight.resized(0,40.).is_none());
+        let edge=moved.resized(0,10000.).unwrap();
+        assert_eq!(Layout::research([true,true],[edge[0],edge[1]],500.).section_heights[1],72.);
     }
     #[test]
     fn measured_hit_is_clipped_and_no_room_cannot_move(){
