@@ -84,13 +84,21 @@ impl AnnotationClearDialog{
     }
 }
 impl Render for AnnotationClearDialog{
-    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+    fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         use crate::design_system as ds;
-        div().size_full().min_w_0().flex().flex_col().p_3().gap_2()
-            .child(div().text_sm().child(crate::i18n::text("reader.annotation.clear-saved")))
-            .child(div().id("annotation-clear-review-text").w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().text_sm().whitespace_normal().child(self.message.clone()))
-            .children(self.error.as_ref().map(|e|div().w_full().min_w_0().text_xs().text_color(rgb(ds::DANGER)).child(display_untrusted(e,512))))
-            .child(div().w_full().flex_shrink_0().flex().items_center().justify_end().gap_2()
+        use crate::desktop_ui::{inner_width,measured_width};
+        // Keep the reviewed dialog's cross-axis allocation definite even
+        // inside native Root's flex/scroll layout. This is the actual viewport
+        // less the same physical padding applied below, not a modal-size guess.
+        let width=f32::from(window.viewport_size().width);
+        let padding=12.;
+        let inner=inner_width(width,padding*2.);
+        measured_width(div().h_full(),width).flex().flex_col().p(px(padding)).gap_2()
+            .child(measured_width(div(),inner).text_sm().child(crate::i18n::text("reader.annotation.clear-saved")))
+            .child(measured_width(div().id("annotation-clear-review-text"),inner).flex_1().min_h_0().overflow_y_scroll()
+                .child(measured_width(div(),inner).text_sm().whitespace_normal().child(self.message.clone())))
+            .children(self.error.as_ref().map(|e|measured_width(div(),inner).text_xs().text_color(rgb(ds::DANGER)).whitespace_normal().child(display_untrusted(e,512))))
+            .child(measured_width(div(),inner).flex_shrink_0().flex().items_center().justify_end().gap_2()
                 .child(ds::dialog_button("annotation-clear-cancel",crate::i18n::data(crate::i18n::compact("pdf.external.cancel")))
                     .on_click(cx.listener(|_,_,w,cx|w.defer(cx,|w,cx|if crate::owned_dialog::prepare_child_close(w,cx){w.remove_window()}))))
                 .child(ds::dialog_button("annotation-clear-confirm",crate::i18n::action("reader.annotation.clear-saved"))
