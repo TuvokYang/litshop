@@ -8,9 +8,25 @@ import os from 'node:os';
 import http from 'node:http';
 import {openPreview,previewScope} from '../src/server';
 import {launchOptions} from '../src/launch_options';
+import {LiveAssets} from '../src/assets';
 import {decodeBoardEventBatch} from '../../../ui/webview/src/research-board-events';
 const daemon=process.env.LITSHOP_PREVIEW_DAEMON,root=process.env.LITSHOP_PREVIEW_ROOT;
 const assets=path.resolve(__dirname,'../../../ui/webview/dist');
+test('canonical browser modules form a complete explicitly served closure',async()=>{
+  const live=await LiveAssets.open(assets);
+  try{
+    const seen=new Set<string>(),pending=['browser.js'];
+    while(pending.length){
+      const name=pending.pop()!;if(seen.has(name))continue;seen.add(name);
+      const asset=live.get('/'+name);assert(asset,`Missing canonical browser module: ${name}`);
+      assert.equal(asset.type,'text/javascript; charset=utf-8');
+      const source=asset.body.toString('utf8');
+      for(const match of source.matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/([a-zA-Z0-9_-]+\.js)['"]/g))pending.push(match[1]);
+    }
+    for(const name of ['browser-notifications.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js'])assert(seen.has(name));
+    assert.equal(live.get('/package.json'),undefined);assert.equal(live.get('/../package.json'),undefined);
+  }finally{await live.close();}
+});
 test('managed strict port arguments honor loopback only and fail conflicts',()=>{
   assert.deepEqual(launchOptions(['--host','127.0.0.1','--port','3000','--strictPort'],{}),{port:3000});
   assert.deepEqual(launchOptions([],{PORT:'4174'}),{port:4174});assert.deepEqual(launchOptions(['--port','3000'],{PORT:'3000'}),{port:3000});
