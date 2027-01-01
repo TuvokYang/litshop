@@ -17,6 +17,20 @@ use task_selection::{TaskSelections,CatalogPin};
 
 const MAX_BODY:usize=2048;
 const MAX_RESPONSE:usize=1024*1024;
+/// One bounded browser continuation for one actual typed index page. The
+/// cursor never crosses the WebView boundary. Replacement/clear/drop retire
+/// it and a successful matching request consumes it before any I/O.
+pub(crate) struct NativeIndexCursor<T>{token:String,issued:std::time::Instant,cursor:T}
+impl<T> NativeIndexCursor<T>{
+    pub(crate) fn new(cursor:T)->Self{Self{token:uuid::Uuid::new_v4().to_string(),issued:std::time::Instant::now(),cursor}}
+    pub(crate) fn token(&self)->&str{&self.token}
+    pub(crate) fn consume(slot:&mut Option<Self>,token:&str)->Option<T>{
+        if slot.as_ref().is_none_or(|p|p.token!=token){return None}
+        let prior=slot.take()?;
+        (prior.issued.elapsed()<std::time::Duration::from_secs(300)).then_some(prior.cursor)
+    }
+}
+
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum NativeWebviewMethod{Get,Post}
@@ -45,10 +59,12 @@ impl Route{
         let (expected,kind)=match route{
             "capabilities"=>(Get,Self::Capabilities),
             "library"=>(Get,Self::Library("library")),
+            "library/page"=>(Post,Self::Library("library/page")),
             "library/results"=>(Get,Self::Library("library/results")),
             "library/results/page"=>(Post,Self::Library("library/results/page")),
             "library/select"=>(Post,Self::Library("library/select")),
             "research"=>(Get,Self::Research("research")),
+            "research/page"=>(Post,Self::Research("research/page")),
             "research/select"=>(Post,Self::Research("research/select")),
             "research/task"=>(Post,Self::Research("research/task")),
             "research/task-details"=>(Post,Self::Research("research/task-details")),
@@ -331,7 +347,8 @@ impl Owned{
             ("researchProgressCoordinatorEvents",ready&&c.research_progress_events&&c.research_coordinator_progress&&c.research_progress_coordinator_events),
         ];
         if r.keys().any(|k|k!="researchProgress"&&!flags.iter().any(|(name,_)|*name==k)){return Err(E::Unavailable)}
-        let mut base=json!({"version":1,"readOnly":true,"library":true,"researchProgress":ready});
+        let mut base=json!({"version":1,"readOnly":true,"library":true,"libraryPagination":true,"researchProgress":ready});
+        if ready{base["researchPagination"]=json!(true)}
         if c.sealed_research_result_list{base["sealedResearchResultList"]=json!(true)}
         for (flag,supported) in flags{
             if let Some(v)=r.get(flag){
@@ -356,6 +373,80 @@ mod tests{
     use super::*;
     use litshop_core::Library;
     use litshop_research::{study_project::StudyProject,study_scheduler::{StudyStore,TaskSpec}};
+
+    #[test]
+    fn native_webview_dispatch_index_pages_actual_library_and_research_beyond_first_sixty_four()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let studies=base.join("studies");
+        let mut writer=Library::open(&library)?;
+        let mut books=std::collections::BTreeMap::new();let mut projects=std::collections::BTreeMap::new();
+        for i in 0..66{
+            let id=writer.create(&format!("Actual paper {i:03}"))?;books.insert(id.clone(),writer.load(&id)?.revision.to_string());
+            let project=StudyProject::create(&studies,&library,&format!("Research {i:03}"),"Actual reviewed project")?;
+            let snap=project.snapshot()?;projects.insert(snap.id,snap.generation.to_string());
+        }
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&library,Some(&studies))?,NativeWebviewLocale::EnUs);
+        d.enable_reader_selection_receipts(&||true)?;d.enable_task_selection_receipts(&||true)?;
+        let caps=get(&mut d,"capabilities")?;assert_eq!(caps["libraryPagination"],true);assert_eq!(caps["researchPagination"],true);
+        let first=get(&mut d,"library")?;let list=first["items"].as_array().unwrap();
+        assert_eq!(list.len(),64);assert_eq!(first["hasMore"],true);let token=first["nextToken"].as_str().unwrap();
+        assert!(uuid::Uuid::parse_str(token).is_ok());
+        let pfirst=get(&mut d,"research")?;let plist=pfirst["projects"].as_array().unwrap();
+        assert_eq!(plist.len(),64);let ptoken=pfirst["nextToken"].as_str().unwrap();assert_eq!(pfirst["hasMore"],true);
+        assert_ne!(token,ptoken);
+        // Different scope or index/type cannot redeem a token. Invalid
+        // token does not consume the actually issued one.
+        assert_eq!(post(&mut d,"research/page",json!({"token":token})),Err(E::Stale));
+        assert_eq!(post(&mut d,"library/page",json!({"token":ptoken})),Err(E::Stale));
+        assert_eq!(post(&mut d,"library/page",json!({"token":token,"after":"arbitrary"})),Err(E::Invalid));
+        let mut other=NativeWebviewReadDispatcher::new(ReadScope::open(&library,Some(&studies))?,NativeWebviewLocale::EnUs);
+        assert_eq!(post(&mut other,"library/page",json!({"token":token})),Err(E::Stale));
+        let previous=&list[0];let prior=json!({"itemId":previous["id"],"revision":previous["revision"]});
+        post(&mut d,"library/select",prior.clone())?;let old=d.take_library_selection(&||true).unwrap();
+        let next=post(&mut d,"library/page",json!({"token":token}))?;
+        assert_eq!(next["items"].as_array().unwrap().len(),2);assert_eq!(next["hasMore"],false);assert!(next.get("nextToken").is_none());
+        assert!(old.verify_current(&library).is_err());assert_eq!(post(&mut d,"library/select",prior),Err(E::Stale));
+        assert_eq!(post(&mut d,"library/page",json!({"token":token})),Err(E::Stale));
+        let mut seen=std::collections::BTreeMap::new();
+        for item in list.iter().chain(next["items"].as_array().unwrap()){
+            assert!(seen.insert(item["id"].as_str().unwrap().to_owned(),item["revision"].as_str().unwrap().to_owned()).is_none());
+        }
+        assert_eq!(seen,books);
+        let item=&next["items"][1];let detail=post(&mut d,"library/select",json!({"itemId":item["id"],"revision":item["revision"]}))?;
+        assert_eq!(detail["snapshot"]["selectedItemId"],item["id"]);
+        let previous=&plist[0];let prior=json!({"projectId":previous["id"],"generation":previous["generation"]});
+        post(&mut d,"research/select",prior.clone())?;
+        let pnext=post(&mut d,"research/page",json!({"token":ptoken}))?;
+        assert_eq!(pnext["projects"].as_array().unwrap().len(),2);assert_eq!(pnext["hasMore"],false);assert!(pnext.get("nextToken").is_none());
+        assert_eq!(post(&mut d,"research/select",prior),Err(E::Stale));
+        assert_eq!(post(&mut d,"research/page",json!({"token":ptoken})),Err(E::Stale));
+        let mut seen=std::collections::BTreeMap::new();
+        for p in plist.iter().chain(pnext["projects"].as_array().unwrap()){
+            assert!(seen.insert(p["id"].as_str().unwrap().to_owned(),p["generation"].as_str().unwrap().to_owned()).is_none());
+        }
+        assert_eq!(seen,projects);
+        let p=&pnext["projects"][1];let selected=post(&mut d,"research/select",json!({"projectId":p["id"],"generation":p["generation"]}))?;
+        assert_eq!(selected["snapshot"]["projectId"],p["id"]);
+        // Clear or replace a root listing, or retire the owner; never reuse
+        // the old opaque cursor or carry a previous-page selection over.
+        let renewed=get(&mut d,"library")?;let token=renewed["nextToken"].as_str().unwrap();
+        post(&mut d,"clear",json!({"view":"library"}))?;assert_eq!(post(&mut d,"library/page",json!({"token":token})),Err(E::Stale));
+        let renewed=get(&mut d,"research")?;let token=renewed["nextToken"].as_str().unwrap();
+        post(&mut d,"clear",json!({"view":"research"}))?;assert_eq!(post(&mut d,"research/page",json!({"token":token})),Err(E::Stale));
+        let mut library_only=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?,NativeWebviewLocale::EnUs);
+        assert!(get(&mut library_only,"capabilities")?.get("researchPagination").is_none());
+        assert_eq!(get(&mut library_only,"research")?,json!({"projects":[],"hasMore":false}));
+        Ok(())
+    }
+    #[test]
+    fn native_webview_dispatch_index_cursor_expiry_and_one_use(){
+        let mut slot=Some(NativeIndexCursor::new(17u64));let token=slot.as_ref().unwrap().token().to_owned();
+        assert!(NativeIndexCursor::consume(&mut slot,"other").is_none());
+        assert_eq!(NativeIndexCursor::consume(&mut slot,&token),Some(17));assert!(NativeIndexCursor::consume(&mut slot,&token).is_none());
+        let mut expired=NativeIndexCursor::new(19u64);let token=expired.token().to_owned();
+        expired.issued=std::time::Instant::now()-std::time::Duration::from_secs(301);let mut slot=Some(expired);
+        assert!(NativeIndexCursor::consume(&mut slot,&token).is_none());assert!(slot.is_none());
+    }
 
     #[test]
     fn native_webview_dispatch_raw_flat_json_rejects_duplicate_utf8_and_method_alias()->anyhow::Result<()>{
