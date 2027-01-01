@@ -3067,6 +3067,167 @@ exit 97
         Ok(())
     }
 
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_controlled_interactive_workers_park_and_hold_scheduler_slots_until_reaped()->Result<()>{
+        use crate::study_scheduler::TaskAgentChoice;
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::{AgentRegistry,AgentRoles,ResearchAccess,ResearchTransport};
+        const PEER:&[u8]=br#"#!/usr/bin/env python3
+import json,sys,os,html
+mode=sys.argv[1]
+with open(sys.argv[2],'a') as f:f.write('spawn\n')
+remote='held-researcher'
+ext='litshop.researchTools'
+rounds=0
+def emit(msg):print(json.dumps(dict(jsonrpc='2.0',**msg)),flush=True)
+def chunk(text):
+    emit(dict(method='session/update',params={'sessionId':remote,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}))
+def xml(name,ident,args):
+    chunk('<tool_call name="'+name+'" id="'+ident+'"><arguments>'+html.escape(json.dumps(args),quote=True)+'</arguments></tool_call>')
+def native(turn,ident,name,args):
+    i=301 if ident=='load' else 302
+    emit(dict(id=i,method='_litshop/research/call',params={'sessionId':remote,'turnId':turn,'callId':ident,'name':name,'arguments':args}))
+    result=json.loads(sys.stdin.readline())
+    assert result['id']==i and 'result' in result,result
+    return result['result']['value']
+for line in sys.stdin:
+    msg=json.loads(line);m=msg['method'];p=msg.get('params',{})
+    i=msg.get('id')
+    if m=='initialize':
+        caps={'sessionCapabilities':{'systemPrompt':{}}}
+        if mode=='native':caps['_meta']={ext:{'version':1}}
+        r={'protocolVersion':1,'agentCapabilities':caps,'authMethods':[]}
+    elif m=='session/new':
+        assert os.path.isabs(p['cwd']) and not os.listdir(p['cwd'])
+        assert p['systemPrompt']['mode']=='append'
+        assert 'Default role-specific workspace guidance' in p['systemPrompt']['content'][0]['text'] or 'testable hypotheses' in p['systemPrompt']['content'][0]['text']
+        if mode=='native':assert {d['name'] for d in p['_meta'][ext]['tools']}=={'load','call_loaded'}
+        else:assert ext not in p.get('_meta',{})
+        r={'sessionId':remote}
+    elif m=='session/prompt':
+        rounds+=1
+        with open(sys.argv[2],'a') as f:f.write('prompt\n')
+        text=p['prompt'][-1]['text']
+        if mode=='native':
+            assert rounds==1,"unexpected second owner input"
+            turn=p['_meta'][ext]['turnId']
+            assert native(turn,'load','load',{'name':'phase_report'})['tool']['name']=='phase_report'
+            native(turn,'phase','phase_report',{'phase':'Review','report':'Actual held native first turn'})
+            chunk('Actual intermediate native response')
+        elif rounds==1:
+            xml('load','load',{'name':'phase_report'})
+        elif rounds==2:
+            assert text.startswith('<tool_result') and 'phase_report' in text
+            xml('phase_report','phase',{'phase':'Review','report':'Actual held XML first logical turn'})
+        elif rounds==3:
+            assert text.startswith('<tool_result')
+            chunk('Actual intermediate XML response')
+        else:raise ValueError('unexpected second owner input')
+        r={'stopReason':'end_turn'}
+    elif m=='session/close':r={}
+    else:raise ValueError(m)
+    if i is not None:emit(dict(id=i,result=r))
+"#;
+        for transport in ["native","xml"]{
+            let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");
+            let _library=Library::open(&library)?;
+            let project=StudyProject::create(&tmp.path().join("projects"),&library,"Controlled interactive workers","")?;
+            let trace=tmp.path().join("actual-worker-trace");
+            let mut profile=executable_fixture(tmp.path(),PEER);
+            profile.args=vec![transport.into(),trace.to_str().context("Fixture trace path")?.into()];
+            profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:false,translator:false,assistant:false,researcher:true};
+            profile.research_access=ResearchAccess::Off;
+            profile.research_transport=if transport=="native"{ResearchTransport::Native}else{ResearchTransport::Xml};
+            let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();
+            registry.insert(profile)?;registry.save(&registry_path)?;
+            let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+            let p=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Researcher,"Research",&profile.id,&profile.name)?;
+            let role=p.agent_bindings[0].clone();
+            let mut runner=project_runner(&project); // actual max_active=2
+            let a=runner.store_mut()?.add_task(spec("A","First reviewed independent plan",vec![]))?;
+            let b=runner.store_mut()?.add_task(spec("B","Second reviewed independent plan",vec![]))?;
+            let c=runner.store_mut()?.add_task(spec("C","Third reviewed independent plan",vec![]))?;
+            let d=runner.store_mut()?.add_task(spec("D","Consume A only after actual success",vec![a.clone()]))?;
+            for id in [&a,&b,&c,&d]{
+                let revision=task(&runner,id).revision;
+                runner.assign_agent(id,revision,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,
+                    binding:Some((role.id.clone(),role.revision))})?;
+            }
+            let review=|runner:&StudyRunner,id:&str|->Result<StudyAttemptReview>{
+                runner.review(id,profile.review()?)?.with_agent_role(project.clone(),role.clone(),registry_path.clone())?
+                    .with_lifecycle(project.clone(),vec![])?.with_interactive_worker_fixture()
+            };
+            let factory=|binding|LifecycleLease::new(binding,&litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect(),|_,_|Ok(None));
+            let run_a=runner.approve_with_lifecycle(review(&runner,&a)?,None,true,factory)?;
+            let run_b=runner.approve_with_lifecycle(review(&runner,&b)?,None,true,factory)?;
+            let parked=|runner:&StudyRunner,run:&str|runner.state().active.get(run).is_some_and(|active|
+                matches!(&active.phase,Phase::InteractiveAwaiting{ready} if runner.state().sessions.controlled_interactive_ready_current(run,ready)));
+            poll_until(&mut runner,|r|parked(r,&run_a)&&parked(r,&run_b));
+            assert_eq!(runner.active_count(),2);assert_eq!(runner.state().sessions.owned_worker_count(),2);
+            let state=runner.state();
+            let check_parked=|run:&str,id:&str|->Result<String>{
+                let active=state.active.get(run).context("Held worker missing")?;
+                let Phase::InteractiveAwaiting{ready}=&active.phase else{anyhow::bail!("Actual first logical Ready missing");};
+                state.store.validate_controlled_interactive_ready(id,run,ready)?;
+                assert_eq!(ready.binding().task_attempt.as_ref().unwrap().run_id,run);
+                assert!(ready.terminal().lifecycle_report.is_none()&&ready.terminal().provider_end_turn_verified);
+                assert_eq!(ready.terminal().provider_rounds,if transport=="native"{1}else{3});
+                assert!(state.sessions.take_controlled_interactive_ready(run)?.is_none(),"actual ready witness consumed once");
+                assert!(state.sessions.send(run,"Generic second input must be denied".into(),true).is_err());
+                Ok(ready.terminal().key.session_epoch.clone())
+            };
+            let epoch_a=check_parked(&run_a,&a)?;let epoch_b=check_parked(&run_b,&b)?;
+            assert_ne!(epoch_a,epoch_b);
+            for id in [&a,&b]{assert_eq!(task(&runner,id).status,TaskStatus::Running);assert!(!task(&runner,id).result_usable);}
+            assert!(runner.approve_with_lifecycle(review(&runner,&c)?,None,true,factory).is_err());
+            assert!(review(&runner,&d).is_err(),"No dependency success from parked A");
+            for _ in 0..3{runner.poll()?;assert_eq!(runner.active_count(),2);}
+            assert_eq!(task(&runner,&c).status,TaskStatus::Pending);
+            // Advance A's original monotonic lifetime. The actual runner
+            // requests close, but must retain both durable and owned slots
+            // until a later real join/terminal poll.
+            {
+                let state=runner.state();
+                let Phase::InteractiveAwaiting{ready}=&state.active[&run_a].phase else{unreachable!()};
+                state.sessions.expire_controlled_interactive_ready(&run_a,ready)?;
+            }
+            runner.poll()?;
+            assert_eq!(runner.active_count(),2);
+            assert_eq!(task(&runner,&a).status,TaskStatus::Running);
+            assert!(runner.attempts_closing().contains(&run_a));
+            assert!(runner.approve_with_lifecycle(review(&runner,&c)?,None,true,factory).is_err(),"close request must not release scheduler slot");
+            poll_until(&mut runner,|r|r.active_count()==1);
+            assert_eq!(runner.state().sessions.owned_worker_count(),1);
+            assert_eq!(task(&runner,&a).status,TaskStatus::Interrupted);
+            assert!(!task(&runner,&a).result_usable);
+            assert!(parked(&runner,&run_b));
+            assert_eq!(runner.state().sessions.status(&run_b).unwrap().session_epoch,epoch_b);
+            assert_eq!(task(&runner,&c).status,TaskStatus::Pending);
+            let run_c=runner.approve_with_lifecycle(review(&runner,&c)?,None,true,factory)?;
+            poll_until(&mut runner,|r|parked(r,&run_c));
+            assert_eq!(runner.active_count(),2);assert_eq!(runner.state().sessions.owned_worker_count(),2);
+            for _ in 0..3{runner.poll()?;assert_eq!(runner.active_count(),2);}
+            assert!(review(&runner,&d).is_err());
+            assert_eq!(runner.history(0,200)?.iter().filter(|e|e.task_id.as_deref()==Some(c.as_str())&&e.kind=="claim").count(),1);
+            runner.cancel(&b,&run_b)?;runner.cancel(&c,&run_c)?;
+            // Durable termination only after existing actual reaper.
+            poll_until(&mut runner,|r|r.active_count()==0);
+            assert_eq!(runner.state().sessions.owned_worker_count(),0);
+            assert_eq!(task(&runner,&b).status,TaskStatus::Cancelled);
+            assert_eq!(task(&runner,&c).status,TaskStatus::Cancelled);
+            assert_eq!(task(&runner,&d).status,TaskStatus::Pending);
+            let trace=std::fs::read_to_string(&trace)?;
+            assert_eq!(trace.lines().filter(|line|*line=="spawn").count(),3);
+            assert_eq!(trace.lines().filter(|line|*line=="prompt").count(),if transport=="native"{3}else{9});
+            let history=runner.history(0,200)?;
+            assert_eq!(history.iter().filter(|e|e.kind=="interactive_attempt").count(),3);
+            assert!(!history.iter().any(|e|e.kind=="interactive_owner_turn"),"owner continuation is not admitted");
+            assert!(runner.snapshot()?.tasks.iter().all(|task|!task.result_usable));
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn actual_scheduled_lifecycle_checks_exact_todo_and_retains_owner_question(){
