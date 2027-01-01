@@ -412,8 +412,9 @@ fn launch_details(review:&AgentLaunchReview,guard:&ResultGuard)->Result<QuickLau
     ensure!(details.bounded(),"Quick Assistant typed review is too large");
     // The derived basename and all projected strings are separately
     // checked by the live owner-held guard; environment values never read.
-    guard.check_json(&serde_json::to_value(&details)?)?;
-    guard.check_bytes(&serde_json::to_vec(&details)?)?;
+    let projected=details.guard_value();
+    guard.check_json(&projected)?;
+    guard.check_bytes(&serde_json::to_vec(&projected)?)?;
     Ok(details)
 }
 
