@@ -17,6 +17,9 @@ use litshop_plugins::{
 use serde_json::json;
 use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
 const READ:&str="read_coordinator_progress";
+/// The existing reviewed metadata tool and ambient child observation share
+/// this read bound; the latter deliberately projects a smaller root subset.
+pub(crate) const COORDINATOR_METADATA_TASK_LIMIT:usize=32;
 const TITLE:&str="set_coordinator_title";
 const SUMMARY:&str="report_coordinator_progress";
 const ADD:&str="add_coordinator_todo";
@@ -258,6 +261,7 @@ pub struct MainCoordinatorSession{
     reclaim_enabled:bool,
     xml_surface:Option<Arc<crate::lazy_transport::LazyTransport>>,
     selection:MainWorkflowSelection,
+    environment:Option<Arc<crate::environment_sources::CoordinatorEnvironment>>,
 }
 impl MainCoordinatorSession{
     /// Trusted host only; the owner separately reviewed the exact launch.
@@ -303,7 +307,7 @@ impl MainCoordinatorSession{
         let (id,launch)=AgentRegistry::with_reviewed_profiles(&registry,std::slice::from_ref(&profile),||{
             store.reserve_main_coordinator(&project,review,true,&||live.load(Ordering::Acquire))
         })?;
-        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None,reclaim_enabled:selection.delegate,xml_surface,selection};
+        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None,reclaim_enabled:selection.delegate,xml_surface,selection,environment:None};
         let choices=this.profile.config_choices.iter().map(|c|c.acp()).collect();
         if let Err(e)=sessions.open_new_with_setup(id,launch,choices,setup,true,|_|None){
             this.live.store(false,Ordering::Release);this.closing=true;
@@ -315,8 +319,9 @@ impl MainCoordinatorSession{
         // reserved actor if an optional environment projection cannot bind.
         if selection.metadata{
             let scope=litshop_plugins::turn_transcript::TranscriptScope{project_id:Some(this.snapshot.id.clone()),project_revision:Some(this.snapshot.generation),task_id:None,task_attempt_id:None};
-            if crate::environment_sources::bind_coordinator_environment(sessions,&this.id,&scope,authority).is_err(){
-                eprintln!("Coordinator host environment unavailable");
+            match crate::environment_sources::bind_coordinator_environment(sessions,&this.id,this.project.root(),&scope,authority){
+                Ok(environment)=>this.environment=Some(environment),
+                Err(_)=>eprintln!("Coordinator host environment unavailable"),
             }
         }
         Ok(this)
@@ -357,8 +362,27 @@ impl MainCoordinatorSession{
     pub(crate) fn fresh_turn_ready(&self,sessions:&SessionManager,notification:bool)->bool{
         self.live_main_actor(sessions).is_ok_and(|actor|sessions.project_main_fresh_turn_ready(&self.id,&self.snapshot.id,self.snapshot.generation,&actor.session_epoch,notification))
     }
-    pub(crate) fn send_reclaim_notification(&self,sessions:&SessionManager,text:String)->Result<u64>{
+    /// Feed committed child metadata to the already-held Coordinator
+    /// environment, only on a changed verified scheduler head. No new turn
+    /// or transport admission is made here. Call before an already
+    /// authorized fresh turn to include changes committed since last poll.
+    pub(crate) fn refresh_peer_environment(&self,store:&StudyStore,sessions:&SessionManager)->Result<()>{
+        let Some(environment)=self.environment.as_ref()else{return Ok(())};
+        if !self.selection.metadata||self.closing||self.finished{return Ok(())}
+        ensure!(store.root()==self.project.root().join("schedule"),"Coordinator observation supplied wrong sole writer");
+        let Some(revision)=store.observation_revision_hint()else{return Ok(())};
+        if !environment.needs_schedule_revision(revision){return Ok(())}
+        let Ok(actor)=self.live_main_actor(sessions)else{return Ok(())};
+        let progress=store.coordinator_progress()?.context("Coordinator journal unavailable")?;
+        if progress.phase!=CoordinatorPhase::RecordedActive||progress.actor.as_ref()!=Some(&actor){return Ok(())}
+        let snapshot=store.snapshot()?;
+        ensure!(snapshot.revision==revision,"Coordinator task observation revision changed");
+        environment.observe_schedule(self.project.root(),&self.snapshot.id,self.snapshot.generation,&actor.conversation_id,&actor.session_epoch,&snapshot);
+        Ok(())
+    }
+    pub(crate) fn send_reclaim_notification(&self,store:&StudyStore,sessions:&SessionManager,text:String)->Result<u64>{
         let actor=self.live_reclaim_actor(sessions)?;
+        self.refresh_peer_environment(store,sessions)?;
         sessions.send_project_main_notification(&self.id,&self.snapshot.id,self.snapshot.generation,&actor.session_epoch,text,true)
     }
     /// Direct owner message, no automatic prompts or invisible dispatch.
@@ -399,10 +423,11 @@ impl MainCoordinatorSession{
                 store.activate_main_coordinator(&self.project,&self.snapshot,sessions,&||self.live.load(Ordering::Acquire))
             });
             match actor{
-                Ok(actor)=>{self.actor=Some(actor);return Ok(true)},
+                Ok(actor)=>{self.actor=Some(actor);self.refresh_peer_environment(store,sessions)?;return Ok(true)},
                 Err(e)=>{self.close(sessions)?;return Err(e)}
             }
         }
+        self.refresh_peer_environment(store,sessions)?;
         if self.xml_surface.is_some(){return self.poll_xml(store,sessions,&status);}
         let req=match self.receiver.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return Ok(false),Err(mpsc::TryRecvError::Disconnected)=>return Ok(false)};
         let result=self.execute(store,&status,&req.operation,&req.invocation,&req.guard,&sessions.result_guard());
@@ -480,7 +505,7 @@ impl MainCoordinatorSession{
         // credentials are returned to the model.
         if matches!(operation,Operation::Read){
             let snap=store.snapshot()?;
-            let tasks=snap.tasks.iter().take(32).map(|t|json!({"id":t.id,"title":t.title,"status":t.status,"revision":t.revision})).collect::<Vec<_>>();
+            let tasks=snap.tasks.iter().take(COORDINATOR_METADATA_TASK_LIMIT).map(|t|json!({"id":t.id,"title":t.title,"status":t.status,"revision":t.revision})).collect::<Vec<_>>();
             let routes=self.project.role_routing()?;
             let pool=RoleCandidatePool::new(routes.revision,routes.candidates(&self.snapshot,&registry));
             let roles=crate::study_runner::subagent_directory(&pool,&registry)?;self.candidate_pool=Some(pool);
@@ -660,6 +685,14 @@ for line in sys.stdin:
         elif text=='Build XML graph':
             reply=tool('load',{'name':'read_coordinator_progress'},'load-read')
         elif text in ('XML outside','XML revoked','XML stale','XML stale base'):
+            env=[json.loads(b['text'].split('\n',1)[1]) for b in p['prompt'][:-1] if b.get('type')=='text' and b['text'].startswith('Litshop host environment (')]
+            peers=[e for f in env for e in f['entries'] if e['source']=='peer_task']
+            if text=='XML outside':
+                assert len(peers)==3 and all(e['status']=='pending' for e in peers)
+                assert set(e['task'] for e in peers)==set(tasks.values())
+                assert all(set(e)=={'source','task','status','title'} for e in peers)
+            else:
+                assert not peers,'Unchanged XML peer metadata must not repeat'
             reply=tool('read_coordinator_progress',{},text)
         elif text.startswith('<tool_result '):
             frame=ET.fromstring(text);name=frame.attrib['name'];data=json.loads(frame.find('untrusted_json').text)
@@ -773,6 +806,7 @@ for line in sys.stdin:
         assert!(sessions.xml_authorize_tool(actor.id(),&old).is_err(),"Consumed old XML permit cannot be claimed again");
         assert_eq!(PromptGraphRegistry::latest_revision(&project,&snapshot)?,0);
         let send=|actor:&mut MainCoordinatorSession,store:&mut StudyStore,sessions:&mut SessionManager,text:&str,expected:&str|->Result<()>{
+            actor.refresh_peer_environment(store,sessions)?; // actual owner fresh-input boundary
             let initial=actor.send(sessions,text.into(),true)?;
             until(actor,store,sessions,|a,s|s.logical_terminal(a.id()).is_some_and(|r|r.final_turn.is_some_and(|t|t>=initial)&&r.reason==TerminalReason::Completed))?;
             assert_eq!(sessions.last_turn(actor.id()).unwrap().result.text,expected);Ok(())
@@ -798,6 +832,7 @@ for line in sys.stdin:
         assert!(main.delegations.values().all(|d|d.origin.xml.is_some()&&d.origin.native.is_none()));
         send(&mut actor,&mut store,&mut sessions,"XML outside","XML graph pending")?;
         for text in ["XML stale","XML stale base"]{
+            actor.refresh_peer_environment(&store,&sessions)?;
             let turn=actor.send(&sessions,text.into(),true)?;
             until(&mut actor,&mut store,&mut sessions,|a,s|s.logical_terminal(a.id()).is_some_and(|r|r.final_turn.is_some_and(|t|t>=turn)&&r.reason==TerminalReason::Denied))?;
         }
@@ -834,6 +869,7 @@ for line in sys.stdin:
 import json,sys,os
 session='synthetic-main-coordinator'
 call_number=900
+graph_prompts=0
 ext='litshop.researchTools'
 def emit(v): print(json.dumps(v,ensure_ascii=False),flush=True)
 def call(turn,cid,name,args,ok=True):
@@ -945,10 +981,20 @@ for line in sys.stdin:
             old_schedule=writer['schedule_revision']
             reply='Child pending independent review'
         elif prompt=='Propose graph':
+            peers=[e for e in entries if e['source']=='peer_task']
+            if graph_prompts==0:
+                assert len(peers)==5 and all(e['status']=='pending' for e in peers)
+                assert set(e['title'] for e in peers)=={'Extract evidence','Analyze evidence','Verify analysis','Review analysis','Synthesize report'}
+                assert all(set(e)=={'source','task','status','title'} for e in peers)
+            else:
+                assert not peers, 'Unchanged child metadata must not repeat'
+            graph_prompts+=1
             for op in ('inspect_prompt_graph','propose_prompt_graph'):
                 call(t,'load-'+op,'load',{'name':op})
             a=call(t,'graph-progress','read_coordinator_progress',{})
             tasks={r['title']:r['id'] for r in a['tasks']}
+            if graph_prompts==1:
+                assert {e['title']:e['task'] for e in peers}==tasks
             src=tasks['Analyze evidence'];dst=tasks['Verify analysis']
             request={'base_revision':0,'edits':[
                 {'operation':'include_task','task_id':src},
@@ -1167,6 +1213,7 @@ for line in sys.stdin:
         use crate::prompt_framework::PromptGraphRegistry;
         let result_guard=sessions.result_guard();
         for approved in [false,true]{
+            actor.refresh_peer_environment(&store,&sessions)?; // actual owner fresh-input boundary
             let turn=actor.send(&sessions,"Propose graph".into(),true)?;
             until(&mut actor,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready&&v.completed_turn==Some(turn)))?;
             assert_eq!(sessions.last_turn(&id).unwrap().result.text,"Graph awaiting review");

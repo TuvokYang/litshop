@@ -45,6 +45,7 @@ pub use handoff::*;
 pub use graph_controls::*;
 #[path="coordinator_runtime.rs"] mod coordinator_runtime;
 pub use coordinator_runtime::*;
+pub(crate) use coordinator_runtime::COORDINATOR_METADATA_TASK_LIMIT;
 #[cfg(test)] pub(crate) use coordinator_runtime::tests::PEER as COORDINATOR_TEST_PEER;
 #[cfg(all(test,target_os="linux"))] pub(crate) use coordinator_runtime::tests::XML_GRAPH_PEER as COORDINATOR_XML_GRAPH_TEST_PEER;
 pub(crate) use progress_replay::{ProgressCapture, ProgressAttempt, RecordedDelegation};
