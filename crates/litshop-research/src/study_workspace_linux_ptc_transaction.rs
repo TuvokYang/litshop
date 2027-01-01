@@ -115,7 +115,8 @@ impl Parent{
 /// Set attempted before mkdir so every possible effect is conservatively Unknown.
 /// The callback must only revalidate separate held source and owner state; no
 /// recursive project lock or external wait is permitted.
-pub(crate) fn record_intent(root:&Path,library:&Path,r:&IntentRecord,current:&dyn Fn()->bool)->IntentWrite{
+pub(crate) fn record_intent(root:&Path,library:&Path,token:crate::study_ptc_compiler::outer_copy_intent::ApprovedIntent,current:&dyn Fn()->bool)->IntentWrite{
+    let r=token.record();
     let mut attempted=false;
     let result=(||->Result<()>{
         r.validate()?;ensure!(current(),"Owner review unavailable");
@@ -176,7 +177,7 @@ impl Stage{
 /// No-replace filesystem publication of an already prepared stage. NOT a
 /// migration transaction commit. No caller may make a package loadable based
 /// on this alone; durable settlement/repair/archive gating are separate.
-pub(crate) fn publish_stage(root:&Path,library:&Path,r:&IntentRecord,current:&dyn Fn()->bool)->PublicationBoundary{
+fn publish_stage(root:&Path,library:&Path,r:&IntentRecord,current:&dyn Fn()->bool)->PublicationBoundary{
     let mut attempted=false;
     let result=(||->Result<()>{
         r.validate()?;ensure!(current(),"Outer PTC review unavailable");
