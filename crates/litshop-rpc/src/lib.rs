@@ -6,6 +6,7 @@ pub mod client;
 pub mod native_read;
 mod framing;
 mod agent_settings_owner;
+pub mod native_agent_settings_view;
 mod inbound_mcp_owner;
 mod synthetic_agent_runtime;
 mod synthetic_acp_peer;

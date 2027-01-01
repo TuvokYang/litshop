@@ -83,6 +83,14 @@ fn model_overview_wire(value:ProjectedModelOverview)->Option<AgentModelOverview>
     (result.source==AgentModelInformationSource::CatalogReference as i32&&crate::client::valid_model_overview(&result)).then_some(result)
 }
 struct View{id:String,registry:AgentRegistry}
+/// Shared, already scope-checked display inputs. Raw registry is retained
+/// only as a private local freshness witness, never serialized to UI.
+pub(crate) struct AgentSettingsDisplay {
+    pub(crate) registry:AgentRegistry,
+    pub(crate) rows:Vec<litshop_plugins::agent_settings_projection::AgentProfileRow>,
+    pub(crate) routes:Option<std::collections::BTreeMap<String,litshop_plugins::agent_settings_projection::NetworkSummary>>,
+    pub(crate) resources:Option<Vec<AgentSettingsGlobalResource>>,
+}
 pub(crate) struct PreparedReview{pub(crate) challenge:ReviewAgentSettingsRole,change:PreparedRoleChange}
 pub(crate) struct AgentSettingsOwner{
     root:RootBinding,
@@ -123,8 +131,8 @@ impl AgentSettingsOwner{
         rules::verify_rules_store(&self.root).map_err(|_|rules::stale())?;
         Ok(view) // inert read; drop review without approval or write
     }
-    fn registry_path(&self)->std::path::PathBuf{self.root.path().join("agent-profiles.json")}
-    fn verify_controls(&self,profile_id:Option<&str>)->Result<()>{
+    pub(crate) fn registry_path(&self)->std::path::PathBuf{self.root.path().join("agent-profiles.json")}
+    pub(crate) fn verify_controls(&self,profile_id:Option<&str>)->Result<()>{
         self.root.verify_optional_plain_file("agent-profiles.json")?;
         self.root.verify_optional_plain_file("agent-profiles.json.lock")?;
         if let Some(id)=profile_id{
@@ -132,13 +140,13 @@ impl AgentSettingsOwner{
         }
         Ok(())
     }
-    fn read_registry(&self)->Result<AgentRegistry>{
+    pub(crate) fn read_registry(&self)->Result<AgentRegistry>{
         self.verify_controls(None)?;
         let registry=AgentRegistry::load(&self.registry_path())?;
         self.verify_controls(None)?;
         Ok(registry)
     }
-    fn issue_view(&mut self)->Wire<AgentSettingsProfiles>{
+    pub(crate) fn read_display(&self)->Wire<AgentSettingsDisplay>{
         let registry=self.read_registry().map_err(|_|changed())?;
         let rows=(||->Result<_>{
             let verify=||->Result<()>{
@@ -184,6 +192,19 @@ impl AgentSettingsOwner{
         // Optional categories fail independently; they never invent a
         // default on corruption or enable a new settings capability.
         self.verify_controls(None).map_err(|_|changed())?;
+        Ok(AgentSettingsDisplay{registry,rows,routes,resources})
+    }
+    pub(crate) fn read_global_rules_display(&self,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<(u64,Vec<String>)>{
+        use crate::owner_rules_read as rules;
+        rules::verify_rules_store(&self.root)?;
+        let review=litshop_research::owner_rule_policy::OwnerRuleEditReview::prepare_global(&self.registry_path(),vec![],guard)?;
+        let scope=NativeOwnerRuleScope{owner_session:self.session.clone(),level:NativeOwnerRuleLevel::Global as i32,..Default::default()};
+        let view=rules::checked_view(scope,review.expected_revision(),review.current_rules(),guard)?;
+        rules::verify_rules_store(&self.root)?;
+        Ok((view.saved_revision,view.rules))
+    }
+    fn issue_view(&mut self)->Wire<AgentSettingsProfiles>{
+        let AgentSettingsDisplay{registry,rows,routes,resources}=self.read_display()?;
         let profiles=rows.into_iter().map(|p| {
             let network=routes.as_ref().and_then(|rows|rows.get(&p.id)).map(|n|AgentSettingsNetwork{mode:n.mode.into(),source:n.source.into()});
             Ok(AgentSettingsProfile{
