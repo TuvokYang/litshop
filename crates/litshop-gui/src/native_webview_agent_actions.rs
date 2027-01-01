@@ -9,6 +9,7 @@ use litshop_research::agent_chat_catalog::{ChatCatalog,ChatPresence};
 use serde::{Deserialize,Serialize};
 use std::{marker::PhantomData,rc::Rc,cell::Cell,sync::{Weak as ArcWeak,Arc,atomic::Ordering}};
 use uuid::Uuid;
+use gpui_component::Disableable;
 
 const MAX_TEXT:usize=128*1024;
 const MAX_WIRE:usize=MAX_TEXT*6+1024;
@@ -92,7 +93,7 @@ impl NativeWebviewOwnerProjection{
         self.rights.can_connect=false;self.rights.can_review_task=false;self.rights.can_cancel_task=false;self
     }
     pub(crate) fn live_with_connect_review(mut self)->Self{
-        if !matches!(self.kind,NativeWebviewOwnerKind::Coordinator|NativeWebviewOwnerKind::Manual){self.rights.can_connect=false;}
+        if !matches!(self.kind,NativeWebviewOwnerKind::Coordinator|NativeWebviewOwnerKind::Manual|NativeWebviewOwnerKind::Independent)||self.rights.can_send||self.rights.can_stop||self.rights.can_close{self.rights.can_connect=false;}
         self.rights.can_review_task=false;self.rights.can_cancel_task=false;self
     }
 }
@@ -127,11 +128,18 @@ impl PartialEq for IndependentActor{
             &&self.turn==b.turn&&self.completed_turn==b.completed_turn&&self.config_revision==b.config_revision
     }
 }
+#[derive(Clone)]
+struct IndependentIdle{id:String,workspace:PathBuf,catalog_revision:u64,presence:ArcWeak<ChatPresence>}
+impl PartialEq for IndependentIdle{
+    fn eq(&self,other:&Self)->bool{self.id==other.id&&self.workspace==other.workspace&&self.catalog_revision==other.catalog_revision
+        &&self.presence.ptr_eq(&other.presence)&&self.presence.strong_count()>0}
+}
 #[derive(Clone,PartialEq)]
 enum Actor{
     Research{stamp:NativeSelectionStamp,control:Option<NativeControlStamp>},
     Task(TaskInputBinding),
     Independent(IndependentActor),
+    IndependentDisconnected(IndependentIdle),
 }
 #[derive(Clone,PartialEq)]
 struct Observed{
@@ -213,11 +221,11 @@ impl NativeWebviewOwnerActions{
         // or routine telemetry poll. A new revision always advances.
         if self.current_owner(owner,window){self.cancel_navigation();self.connect_review=None;self.views.rearm()}
     }
-    pub(crate) fn issue(&mut self,owner:Uuid,current:&dyn Fn()->bool,selected:&NativeWebviewOwnerSelection,agent:&AgentWindow,window:&Window,cx:&App)->Option<NativeWebviewOwnerProjection>{
+    pub(crate) fn issue(&mut self,owner:Uuid,current:&dyn Fn()->bool,independent_review_current:&dyn Fn()->bool,selected:&NativeWebviewOwnerSelection,agent:&AgentWindow,window:&Window,cx:&App)->Option<NativeWebviewOwnerProjection>{
         if !self.current_owner(owner,window){return None}
         if !current(){self.views.hide();return None}
         let Some(observed)=observe(agent,selected,cx)else{self.views.hide();return None};
-        if !current(){self.views.hide();return None}
+        if !current()||observed.kind==NativeWebviewOwnerKind::Independent&&observed.rights.can_connect&&!independent_review_current(){self.views.hide();return None}
         // Only the actual exact native review child closed callback can
         // rearm identical consumed Connect. A fresh verified current owner
         // observation is still mandatory, and the revision advances.
@@ -225,10 +233,11 @@ impl NativeWebviewOwnerActions{
         let revision=self.views.issue(observed.clone())?;
         Some(NativeWebviewOwnerProjection{revision,kind:observed.kind,rights:observed.rights})
     }
-    pub(crate) fn dispatch(&mut self,owner:Uuid,current:&dyn Fn()->bool,selected:&NativeWebviewOwnerSelection,agent:&mut AgentWindow,intent:NativeWebviewOwnerIntent,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionReceipt>{
+    pub(crate) fn dispatch(&mut self,owner:Uuid,current:&dyn Fn()->bool,review_lifetime:Rc<dyn Fn()->bool>,selected:&NativeWebviewOwnerSelection,agent:&mut AgentWindow,intent:NativeWebviewOwnerIntent,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionReceipt>{
         anyhow::ensure!(self.current_owner(owner,window)&&current()&&intent.valid(),"Native WebView action unavailable");
         let observed=observe(agent,selected,cx).context("Current native owner selection unavailable")?;
         anyhow::ensure!(observed.rights.permits(intent.operation),"Native action unavailable for this actor");
+        anyhow::ensure!(observed.kind!=NativeWebviewOwnerKind::Independent||intent.operation!=NativeWebviewOwnerOperation::Connect||review_lifetime(),"Native independent chooser root changed");
         // Validate the exact draft before consuming the view. Never overwrite
         // hidden native text, source, attachment or context as part of a
         // WebView Send, even if the user selects the same physical actor.
@@ -242,7 +251,7 @@ impl NativeWebviewOwnerActions{
         anyhow::ensure!(current(),"Native WebView owner retired before admission");
         let connect_closed=(intent.operation==NativeWebviewOwnerOperation::Connect).then(||Rc::new(Cell::new(false)));
         let connect_selected=connect_closed.as_ref().map(|_|held.selected.clone());
-        let outcome=match perform(agent,held,intent.operation,intent.text,connect_closed.clone(),window,cx){
+        let outcome=match perform(agent,held,intent.operation,intent.text,connect_closed.clone(),review_lifetime,window,cx){
             Ok(result)=>result,
             Err(e)=>{agent.report(Err(e),cx);NativeWebviewActionOutcome::Unknown}
         };
@@ -325,6 +334,17 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
             let db=ChatCatalog::open_readonly(&device).ok()?;
             let row=db.get_header(chat_id).ok()??;
             if !row.is_independent()||row.revision!=*catalog_revision||db.independent_workspace(chat_id).ok().as_ref()!=Some(&workspace){return None}
+            // Absence of the actual owned manager entry, not a missing or
+            // busy status projection, is the disconnected proof. A returned
+            // but not yet reaped worker is not a new Connect opportunity.
+            if !agent.manager.owned_worker_present(chat_id){
+                if c.connected||c.busy||c.turn.is_some()||c.subagent_worker_active()||c.local_history.is_some()
+                    ||agent.closing_conversations.contains(chat_id)||!c.chat_scope_current(agent.project_ui.current_binding().as_ref())
+                    ||agent.webview_requires_native_attention()||!agent.conversation_navigation_enabled(){return None}
+                let stamp=IndependentIdle{id:chat_id.clone(),workspace,catalog_revision:*catalog_revision,presence:Arc::downgrade(&presence)};
+                return Some(Observed{selected:selected.clone(),library:agent.library_root.clone(),kind:NativeWebviewOwnerKind::Independent,
+                    actor:Actor::IndependentDisconnected(stamp),rights:Rights{can_connect:true,..Default::default()}})
+            }
             let status=agent.manager.try_observed_status(chat_id)?;
             if status.local_id!=*chat_id||agent.manager.owned_worker_returned(chat_id){return None}
             let stamp=IndependentActor{id:chat_id.clone(),workspace,catalog_revision:*catalog_revision,presence:Arc::downgrade(&presence),binding:status.binding.clone(),epoch:status.session_epoch.clone(),phase:status.phase,turn:status.active_turn,completed_turn:status.completed_turn,config_revision:status.config_revision};
@@ -384,10 +404,10 @@ fn input_for(agent:&AgentWindow,actor:&Actor)->Option<Entity<InputState>>{
         Actor::Research{stamp,..} if stamp.main=>agent.scheduler_ui.native_owner.main_input.clone(),
         Actor::Research{..}=>agent.scheduler_ui.native_owner.manual_input.as_ref().map(|(_,_,_,input)|input.clone()),
         Actor::Independent(stamp)=>agent.conversations.get(&stamp.id).map(|c|c.composer.clone()),
-        Actor::Task(_)=>None,
+        Actor::IndependentDisconnected(_)|Actor::Task(_)=>None,
     }
 }
-fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOperation,text:Option<String>,connect_closed:Option<Rc<Cell<bool>>>,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionOutcome>{
+fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOperation,text:Option<String>,connect_closed:Option<Rc<Cell<bool>>>,review_lifetime:Rc<dyn Fn()->bool>,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionOutcome>{
     use NativeWebviewOwnerOperation as Op;use NativeWebviewActionOutcome as Outcome;
     match (&held.actor,operation){
         (Actor::Research{stamp,control:None},Op::Connect)=>{
@@ -425,6 +445,10 @@ fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOper
             agent.task_cancel_active(&binding.task_id,binding.run.as_deref().context("No active task attempt")?)?;
             Ok(Outcome::Requested)
         }
+        (Actor::IndependentDisconnected(stamp),Op::Connect)=>{
+            agent.open_independent_native_picker(held.selected.clone(),stamp.clone(),review_lifetime,connect_closed.context("Native chooser receipt missing")?,window,cx)?;
+            Ok(Outcome::ReviewOpened)
+        }
         (Actor::Independent(stamp),Op::Send)=>{
             let input=input_for(agent,&held.actor).context("Independent composer unavailable")?;let text=text.context("Owner input missing")?;
             anyhow::ensure!(draft_compatible(input.read(cx).value().as_ref(),&text),"Native draft changed");
@@ -441,6 +465,84 @@ fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOper
         (Actor::Independent(_),Op::Stop)=>{agent.cancel()?;Ok(Outcome::Requested)}
         (Actor::Independent(_),Op::Close)=>{agent.disconnect()?;Ok(Outcome::Requested)}
         _=>Ok(Outcome::Unknown),
+    }
+}
+
+
+// Actual compact owned chooser for the existing disconnected independent
+// conversation. Same real AgentPickerChoice source and existing reviewed
+// launch preparation; no model/profile identity crosses the WebView wire.
+#[derive(Clone)]
+enum IndependentPickerChoice{Profile(AgentProfile),Configure}
+struct IndependentNativePicker{
+    owner:crate::owned_dialog::DialogOwner<AgentWindow>,choices:Vec<IndependentPickerChoice>,
+    decision:Rc<std::cell::RefCell<Option<IndependentPickerChoice>>>,registered:bool,
+}
+impl IndependentNativePicker{
+    fn choose(&self,choice:Option<IndependentPickerChoice>,window:&mut Window,cx:&mut Context<Self>){
+        if !self.owner.is_current(cx)||self.decision.borrow().is_some()||choice.is_some()&&!self.registered{return}
+        *self.decision.borrow_mut()=choice;
+        let decision=self.decision.clone();
+        window.defer(cx,move|window,cx|{
+            if crate::owned_dialog::prepare_child_close(window,cx){window.remove_window();}
+            else{decision.borrow_mut().take();}
+        });
+    }
+}
+impl Render for IndependentNativePicker{
+    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let enabled=self.registered&&self.owner.is_current(cx)&&self.decision.borrow().is_none();
+        div().size_full().min_h_0().flex().flex_col().p_3().gap_2().bg(rgb(ds::SURFACE))
+            .child(div().text_sm().child(i18n::text("agent.choose")))
+            .child(div().id("native-independent-picker-choices").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
+                .children(self.choices.iter().cloned().enumerate().map(|(i,choice)|{
+                    let label=match &choice{IndependentPickerChoice::Profile(p)=>approval_visible(&p.name),IndependentPickerChoice::Configure=>i18n::compact("agent.add-agent").to_owned()};
+                    Button::new(("native-independent-choice",i)).small().ghost().w_full().label(label).disabled(!enabled)
+                        .on_click(cx.listener(move|this,_,window,cx|this.choose(Some(choice.clone()),window,cx)))
+                })))
+            .child(div().flex().justify_end().child(button("native-independent-picker-cancel",i18n::action("agent.cancel"))
+                .on_click(cx.listener(|this,_,window,cx|this.choose(None,window,cx)))))
+    }
+}
+impl AgentWindow{
+    fn open_independent_native_picker(&mut self,selected:NativeWebviewOwnerSelection,expected:IndependentIdle,current:Rc<dyn Fn()->bool>,
+        closed:Rc<Cell<bool>>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(current()&&observe(self,&selected,cx).is_some_and(|view|view.actor==Actor::IndependentDisconnected(expected.clone())&&view.rights.can_connect),"Native independent chooser unavailable");
+        self.reload()?;
+        // Original picker order, only profiles that the ordinary independent
+        // launch path can actually review. Add/Cancel are the same native
+        // actions; no automatic default or suggested profile selection.
+        let choices=agent_picker_choices(&self.registry).into_iter().filter_map(|choice|match choice{
+            AgentPickerChoice::Profile{id,no_fixed_cwd:true,..}=>self.registry.profiles.iter().find(|p|p.id==id&&p.enabled&&p.cwd.is_none()).cloned().map(IndependentPickerChoice::Profile),
+            AgentPickerChoice::Configure=>Some(IndependentPickerChoice::Configure),_=>None,
+        }).collect::<Vec<_>>();
+        anyhow::ensure!(current(),"Native independent chooser owner changed");
+        let decision=Rc::new(std::cell::RefCell::new(None));
+        let spec=crate::owned_dialog::DialogSpec::new(i18n::text("agent.choose"),420.,340.).min_size(320.,240.);
+        crate::owned_dialog::open(window,cx,spec,move|owner,_window,cx|{
+            let receipt=decision.clone();
+            let registered=owner.on_closed(cx,move|parent,window,cx|{
+                // Actual child close; the previous physical WebView route
+                // is intentionally revoked during native review. The exact
+                // same native owner root lifetime, live held presence, DB
+                // revision and disconnected manager state are re-observed.
+                closed.set(true);
+                let Some(choice)=receipt.borrow_mut().take()else{return};
+                let result=(||{
+                    anyhow::ensure!(current()&&observe(parent,&selected,cx).is_some_and(|view|view.actor==Actor::IndependentDisconnected(expected)&&view.rights.can_connect),"Native independent chooser changed");
+                    match choice{
+                        IndependentPickerChoice::Profile(profile)=>{
+                            anyhow::ensure!(current(),"Native independent chooser owner changed");
+                            parent.reviewed_history=None;parent.test_review=false;
+                            parent.review_profile_inner_exact(&profile.id,None,Some(&profile))
+                        }
+                        IndependentPickerChoice::Configure=>open_agent_add_owned(parent.library_root.clone(),window,cx),
+                    }
+                })();
+                parent.report(result,cx);
+            }).is_ok();
+            IndependentNativePicker{owner,choices,decision,registered}
+        })?;Ok(())
     }
 }
 
@@ -498,7 +600,9 @@ mod tests{
         assert!(!cancel.live_or_connect_review());
         let rights=Rights{can_connect:true,can_review_task:true,can_cancel_task:true,..Default::default()};
         assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Coordinator,rights}.live_with_connect_review().rights.can_connect);
-        assert!(!NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Independent,rights}.live_with_connect_review().rights.can_connect);
+        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Independent,rights}.live_with_connect_review().rights.can_connect);
+        let invalid=Rights{can_connect:true,can_send:true,..Default::default()};
+        assert!(!NativeWebviewOwnerProjection{revision:3,kind:NativeWebviewOwnerKind::Independent,rights:invalid}.live_with_connect_review().rights.can_connect);
         let first=NativeWebviewOwnerSelection::Coordinator{root:"p".into(),project_id:"p".into(),generation:1,conversation_id:Some("one".into()),main_revision:Some(1)};
         let other=NativeWebviewOwnerSelection::Coordinator{root:"p".into(),project_id:"p".into(),generation:1,conversation_id:Some("two".into()),main_revision:Some(1)};
         let closed=Rc::new(Cell::new(false));let mut slot=Some(ConnectReviewSettlement{selected:first.clone(),closed:closed.clone()});

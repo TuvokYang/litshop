@@ -1052,6 +1052,9 @@ impl AgentWindow{
                 (h.local_id.clone(),h.remote_id.clone(),h.binding.clone(),*resume))})
     }
     fn review_profile_inner(&mut self,id:&str,managed_root:Option<PathBuf>)->Result<()>{
+        self.review_profile_inner_exact(id,managed_root,None)
+    }
+    fn review_profile_inner_exact(&mut self,id:&str,managed_root:Option<PathBuf>,expected:Option<&AgentProfile>)->Result<()>{
         self.chat_filing.cancel_open();
         anyhow::ensure!(self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
         self.review=None;self.grant_review=None;self.reviewed_workspace_policy=None;self.independent_review=None;self.independent_prompt=None;self.independent_children=None;self.lifecycle_launch=None;
@@ -1059,6 +1062,7 @@ impl AgentWindow{
 
         self.reload()?;
         let profile=self.registry.profiles.iter().find(|p|p.id==id).context("profile unavailable")?.clone();
+        anyhow::ensure!(expected.is_none_or(|saved|saved==&profile&&profile.enabled),"Native profile choice changed; review again");
         if !self.test_review{anyhow::ensure!(profile.cwd.is_none(),i18n::text("agent.history.project-cwd"));}
         let binding=self.launch_review_binding(&profile)?;
         let preparation=if binding.mode!=ResearchMode::None {

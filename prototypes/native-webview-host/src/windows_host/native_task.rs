@@ -156,6 +156,11 @@ pub(super) fn unavailable_wire(request_id:u64)->Value{json!({"version":1,"type":
     "projection":{"revision":2,"kind":"independent","canConnect":false,"canSend":true,"canStop":false,"canClose":true,"canReviewTask":false,"canCancelTask":false}});
   assert!(checked_snapshot(&serde_json::to_vec(&s).unwrap()).is_some());
   for key in ["canConnect","canReviewTask","canCancelTask"]{let mut bad=s.clone();bad["projection"][key]=json!(true);assert!(checked_snapshot(&serde_json::to_vec(&bad).unwrap()).is_none())}
+  let mut disconnected=s.clone();disconnected["projection"]["canConnect"]=json!(true);
+  disconnected["projection"]["canSend"]=json!(false);disconnected["projection"]["canClose"]=json!(false);
+  assert!(checked_snapshot(&serde_json::to_vec(&disconnected).unwrap()).is_some());
+  disconnected["projection"]["canStop"]=json!(true);
+  assert!(checked_snapshot(&serde_json::to_vec(&disconnected).unwrap()).is_none());
   let mut bad=s.clone();bad["projection"]["profile"]=json!("private");assert!(checked_snapshot(&serde_json::to_vec(&bad).unwrap()).is_none());
   let request=NativeTaskRequest::Intent{request_id:1,revision:2,operation:NativeTaskOperation::Send};let p=serde_json::to_vec(&json!({"text":"a".repeat(MAX_TASK_TEXT+1)})).unwrap();
   assert!(!checked_payload(&request,&p));assert!(!checked_payload(&request,br#"{"text":"\u0000"}"#));assert!(checked_payload(&request,br#"{"text":"new\nline"}"#));

@@ -170,7 +170,7 @@ impl NativeTaskLane{
         control:&Control,admitted:AdmittedNativeTaskAction,job:&TaskJob)->TaskReply{
         if !job.current()||!owner_scope(w,window,cx,control){return TaskReply::Unavailable}
         let Some(owner)=self.owner.as_mut()else{return TaskReply::Unavailable};
-        owner.dispatch(w,window,cx,admitted).and_then(|receipt|serde_json::to_vec(&receipt).ok())
+        owner.dispatch(w,window,cx,admitted,control.chat_root_guard()).and_then(|receipt|serde_json::to_vec(&receipt).ok())
             .map(TaskReply::Receipt).unwrap_or(TaskReply::Unavailable)
     }
     pub(super) fn poll(&mut self,w:&mut Workbench,window:&mut Window,cx:&mut Context<Workbench>,control:&Rc<Control>,pending_current:&dyn Fn()->bool)->TaskPresentation{
@@ -190,7 +190,7 @@ impl NativeTaskLane{
             offered.bound=true;self.explicit_target=Some(offered.target.clone());if let Some(p)=self.pending.as_mut(){p.started=true;}
         }
         if !offered.bound{return TaskPresentation::Unavailable}
-        match owner.projection(w,window,cx){
+        match owner.projection(w,window,cx,control.chat_root_guard()){
             NativeTaskOwnerState::Ready(projection)=>{
                 self.pending=None;
                 serde_json::to_vec(&serde_json::json!({"version":1,"type":"nativeOwner.snapshot","selection":offered.public,"projection":projection}))

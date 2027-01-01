@@ -169,14 +169,14 @@ impl NativeWebviewTaskOwner{
     /// Drive the native selection/composer and publish rights only from the
     /// currently observed physical actor. Native review/secret/lifecycle
     /// attention remains an actual takeover, never a fake action result.
-    pub(super) fn projection(&mut self,wb:&mut Workbench,window:&mut Window,cx:&mut Context<Workbench>)->NativeTaskOwnerState{
+    pub(super) fn projection(&mut self,wb:&mut Workbench,window:&mut Window,cx:&mut Context<Workbench>,chat_root:Option<Arc<dyn Fn()->bool+Send+Sync>>)->NativeTaskOwnerState{
         if self.attention_required(wb,window,cx){self.gate.hide_observation();return NativeTaskOwnerState::NativeReviewRequired}
         let Some(agent)=self.available(wb,window,cx)else{self.gate.hide_observation();return NativeTaskOwnerState::Unavailable};
         let Some(route)=self.route.as_ref().filter(|r|r.current()).cloned()else{self.gate.hide_observation();return NativeTaskOwnerState::Unavailable};
         agent.update(cx,|agent,cx|agent.webview_drive_existing_selection(&route.selected,window,cx));
         if self.attention_required(wb,window,cx){self.gate.hide_observation();return NativeTaskOwnerState::NativeReviewRequired}
         if self.available(wb,window,cx).is_none()||!route.current(){self.gate.hide_observation();return NativeTaskOwnerState::Unavailable}
-        self.gate.issue(self.owner,&||route.current(),&route.selected,agent.read(cx),window,cx)
+        self.gate.issue(self.owner,&||route.current(),&||chat_root.as_ref().is_some_and(|root|root()),&route.selected,agent.read(cx),window,cx)
             .map(|v|NativeTaskOwnerState::Ready(v.live_with_connect_review())).unwrap_or(NativeTaskOwnerState::Unavailable)
     }
     /// Decode strict original bytes, not raw model text or an authority-bearing
@@ -191,11 +191,13 @@ impl NativeWebviewTaskOwner{
     /// object, Workbench, embedded entity, actor and action revision again.
     /// Domain send/stop/close remains the one existing native handler.
     pub(super) fn dispatch(&mut self,wb:&mut Workbench,window:&mut Window,cx:&mut Context<Workbench>,
-        action:AdmittedNativeTaskAction)->Option<NativeWebviewActionReceipt>{
+        action:AdmittedNativeTaskAction,chat_root:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Option<NativeWebviewActionReceipt>{
         let PreparedNativeTaskAction{route,intent}=action.0;
         if !route.current()||!self.route.as_ref().is_some_and(|r|Rc::ptr_eq(r,&route)){return None}
         let agent=self.available(wb,window,cx)?;
-        agent.update(cx,|agent,cx|self.gate.dispatch(self.owner,&||route.current(),&route.selected,agent,intent,window,cx)).ok()
+        let lifetime=self.current.clone();
+        let review_current:Rc<dyn Fn()->bool>=Rc::new(move||lifetime()&&chat_root.as_ref().is_some_and(|root|root()));
+        agent.update(cx,|agent,cx|self.gate.dispatch(self.owner,&||route.current(),review_current,&route.selected,agent,intent,window,cx)).ok()
     }
 }
 impl Drop for NativeWebviewTaskOwner{fn drop(&mut self){self.retire();}}

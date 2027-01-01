@@ -67,6 +67,16 @@ impl Control{
         if let Some(scope)=self.scope_live.borrow().as_ref(){scope.store(false,Ordering::Release);}
         let _=self.binding.conceal_surface(); // actual foreground retirement follows, never claim this closes.
     }
+    fn chat_root_guard(&self)->Option<NativeChatGuard>{
+        let (witness,path)=self.chat_root.borrow().as_ref()?.clone();
+        let live=self.scope_live.borrow().as_ref()?.clone();
+        Some(Arc::new(move||{
+            let current=||live.load(Ordering::Acquire);
+            let actual=litshop_plugins::agent_profiles::default_registry_path().ok().and_then(|p|p.parent().map(Path::to_path_buf));
+            actual.is_some_and(|actual|witness.verify_native_chat_root(&path,&current).is_ok()
+                &&witness.verify_native_chat_root(&actual,&current).is_ok())
+        }))
+    }
     fn may_remove(&self)->bool{!self.runtime_live.get()&&self.binding.may_remove_window()}
 }
 #[derive(Clone,Default)]
@@ -209,15 +219,7 @@ impl Workbench{
         let control=&self.native_webview_owner.0;
         if control.independent_create.borrow().is_some()||!control.bound_epoch.borrow().as_ref().is_some_and(|e|Arc::ptr_eq(e,&self.library_open_epoch))
             ||self.embedded_agent.as_ref().is_some_and(|agent|!agent.read(cx).webview_can_create_independent()){return None}
-        let (witness,path)=control.chat_root.borrow().as_ref()?.clone();
-        let live=control.scope_live.borrow().as_ref()?.clone();
-        let guard:NativeChatGuard=Arc::new(move||{
-            let current=||live.load(Ordering::Acquire);
-            let actual=litshop_plugins::agent_profiles::default_registry_path().ok().and_then(|p|p.parent().map(Path::to_path_buf));
-            actual.is_some_and(|actual|witness.verify_native_chat_root(&path,&current).is_ok()
-                &&witness.verify_native_chat_root(&actual,&current).is_ok())
-        });
-        guard().then_some(guard)
+        let guard=control.chat_root_guard()?;guard().then_some(guard)
     }
     fn poll_independent_created(&self,window:&Window,cx:&App)->Option<bool>{
         let control=&self.native_webview_owner.0;

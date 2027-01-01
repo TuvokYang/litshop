@@ -122,7 +122,7 @@ impl TaskProjection{
   let kind_ok=match &selection{NativeTaskSelection::Coordinator{..}=>kind=="coordinator",NativeTaskSelection::Independent{..}=>kind=="independent",
     NativeTaskSelection::Task{..}=>matches!(kind.as_str(),"manual"|"pending_task"|"running_task")};
   if !safe(revision)||!kind_ok||matches!(kind.as_str(),"pending_task"|"running_task")&&(connect||send||stop||close)
-   ||connect&&(!matches!(kind.as_str(),"coordinator"|"manual")||send||stop||close){return None}Some(Self{revision,selection,kind,connect,send,stop,close})
+   ||connect&&(!matches!(kind.as_str(),"coordinator"|"manual"|"independent")||send||stop||close){return None}Some(Self{revision,selection,kind,connect,send,stop,close})
  }
  fn permits(&self,revision:u64,operation:NativeTaskOperation)->bool{self.revision==revision&&match operation{NativeTaskOperation::Connect=>self.connect,NativeTaskOperation::Send=>self.send,NativeTaskOperation::Stop=>self.stop,NativeTaskOperation::Close=>self.close}}
 }
@@ -198,7 +198,8 @@ impl TaskProjectionGate{
   assert!(matches!(request,NativeTaskRequest::Intent{operation:NativeTaskOperation::Connect,..}));
   assert!(parse_native_task_request(raw.replace("\"operation\":\"connect\"","\"operation\":\"connect\",\"text\":\"launch\"").as_bytes()).is_none());
   let independent=parse_task_selection(selection().as_bytes()).unwrap();
-  assert!(TaskProjection::checked(1,independent,"independent".into(),true,false,false,false).is_none());
+  assert!(TaskProjection::checked(1,independent.clone(),"independent".into(),true,false,false,false).is_some());
+  assert!(TaskProjection::checked(1,independent,"independent".into(),true,true,false,false).is_none());
   let coordinator=NativeTaskSelection::Coordinator{project_id:CHAT.into(),generation:"1".into(),view_revision:1,conversation_id:CHAT.into(),main_revision:"1".into()};
   let live=TaskProjection::checked(1,coordinator.clone(),"coordinator".into(),true,false,false,false).unwrap();
   assert!(live.permits(1,NativeTaskOperation::Connect));assert!(!live.permits(1,NativeTaskOperation::Send));
