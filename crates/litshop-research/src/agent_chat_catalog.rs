@@ -11,7 +11,7 @@ use uuid::Uuid;
 mod message_storage;
 #[path="quick_chat_archive.rs"]
 mod quick_chat_archive;
-pub use quick_chat_archive::{QuickChatArchiveWitness,QuickChatOutcome,QuickChatWriter};
+pub use quick_chat_archive::{FinalizedQuickChat,QuickChatArchiveWitness,QuickChatOutcome,QuickChatWriter};
 #[path="quick_chat_artifact.rs"]
 mod quick_chat_artifact;
 pub use quick_chat_artifact::{QuickArtifactHeader,QuickArtifactReview,QuickArtifactSeal,MAX_QUICK_ARTIFACT_BYTES,MAX_QUICK_ARTIFACTS,MAX_QUICK_ARTIFACT_TOTAL_BYTES};
