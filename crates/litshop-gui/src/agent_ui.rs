@@ -680,6 +680,8 @@ pub(super) struct AgentWindow{
     embedded:bool,
     caption_minimizable:bool,
     sidebar_collapsed:bool,
+    research_section_collapsed:bool,
+    chats_section_collapsed:bool,
     error:Option<String>,
     review:Option<(String,AgentLaunchReview,String,ReviewToken)>,
     launch_review_job:Option<LaunchReviewJob>,
@@ -742,7 +744,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,research_section_collapsed:false,chats_section_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -2474,7 +2476,7 @@ impl AgentWindow{
             }
         }).collect::<Vec<_>>();
         ordered.sort_by_key(|c|c.id.parse::<u64>().unwrap_or(u64::MAX));
-        div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+        div().w_full().min_w_0().flex_shrink_0().flex().flex_col()
             .children(ordered.into_iter().rev().map(|c|{
               let id=c.id.clone();
               let drag = study_project_ui::ChatDrag::new(c);let fixed_origin=c.independent||c.quick_origin_title.is_some();let quick=c.quick_origin_title.is_some();
@@ -2490,9 +2492,9 @@ impl AgentWindow{
                   else{format!("{}\n{} {} · {}{}",display_title,i18n::text("agent.chat"),id,i18n::text(state),c.profile_name.as_ref().map(|p|format!(" · {}",approval_visible(p))).unwrap_or_default()).into()};
               let active=!project_visible&&self.active==id;
               let tip=row.full.clone();
-              div().id(SharedString::from(format!("agent-conversation-{id}"))).tab_index(0).min_w_0().flex_shrink_0()
-                .h(px(27.)).flex().items_center().gap_1().px_1().rounded_md().cursor_pointer()
-                .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+              ds::tree_row_shell(active)
+                .children(project.is_some().then(||crate::library_reference_tree::guides(1,if self.floating{142.}else{228.})))
+                .child(ds::tree_row_body(SharedString::from(format!("agent-conversation-{id}"))).px_1()
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                 .when(!fixed_origin,|el|el.on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone())))
                 .child(ds::state_icon("chat", match state { "agent.running" => ds::ACCENT, "agent.failed" => ds::DANGER, _ => ds::MUTED }, 15.))
@@ -2502,7 +2504,7 @@ impl AgentWindow{
                     if this.conversation_navigation_enabled()&&!this.closing_conversations.contains(&id){
                         this.select_conversation(&id);this.leave_project_view();cx.notify();
                     }
-                }))
+                })))
             }))
     }
 }
@@ -2519,17 +2521,27 @@ impl Render for AgentWindow{
         let navigation_enabled=self.conversation_navigation_enabled();
         let weak=cx.weak_entity();
         let side=div().w(px(if self.floating{142.}else{228.})).h_full().min_h_0().flex_shrink_0()
-          .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().px_2().py_2().gap_2()
+          .bg(rgb(ds::SIDEBAR)).border_r_1().border_color(rgb(ds::LINE)).flex().flex_col().py_1()
           .child(study_project_ui::research_sidebar_heading()
-              .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().px_1().child(i18n::compact("workspace.research")))
+              .child(ds::section_title("agent-research-section",i18n::action("workspace.research"),!self.research_section_collapsed,false)
+                .font_family(RESEARCH_SIDEBAR_FONT).font_weight(gpui::FontWeight::NORMAL)
+                .on_click(cx.listener(|this,_,_,cx|{this.research_section_collapsed=!this.research_section_collapsed;cx.notify();})))
               .child(self.render_research_create_menu(navigation_enabled, cx))
               .children((!project_visible).then(||ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
+                .size(px(study_project_ui::RESEARCH_HEADER_HEIGHT))
                 .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))))
-          .child(div().id("agent-research-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
-            .child(self.render_project_sidebar(cx))
-            .child(study_project_ui::research_sidebar_heading().child(research_sidebar_title().flex_1().min_w_0().px_1().text_sm().child(i18n::compact("agent.chats")))
-                .child(ds::chat_action("agent-independent-new","add",i18n::action("agent.independent.new"),navigation_enabled).on_click(cx.listener(|this,_,window,cx|{let r=this.new_independent_conversation(window,cx);this.report(r,cx);}))))
-            .child(self.render_conversation_rows(None,cx)).child(self.render_independent_history(cx)))
+          .children((!self.research_section_collapsed).then(||div().id("agent-research-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col()
+            .child(self.render_project_sidebar(cx))))
+          .child(study_project_ui::research_sidebar_heading()
+            .child(ds::section_title("agent-chats-section",i18n::action("agent.chats"),!self.chats_section_collapsed,false)
+                .font_family(RESEARCH_SIDEBAR_FONT).font_weight(gpui::FontWeight::NORMAL)
+                .on_click(cx.listener(|this,_,_,cx|{this.chats_section_collapsed=!this.chats_section_collapsed;cx.notify();})))
+            .child(ds::chat_action("agent-independent-new","add",i18n::action("agent.independent.new"),navigation_enabled)
+                .size(px(study_project_ui::RESEARCH_HEADER_HEIGHT))
+                .on_click(cx.listener(|this,_,window,cx|{let r=this.new_independent_conversation(window,cx);this.report(r,cx);}))))
+          .children((!self.chats_section_collapsed).then(||div().id("agent-independent-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col()
+            .child(self.render_conversation_rows(None,cx)).child(self.render_independent_history(cx))))
+          .children((self.research_section_collapsed&&self.chats_section_collapsed).then(||div().flex_1()))
           .child(div().flex().items_center().gap_1()
             .child(Button::new("agent-history-menu").ghost().small().child(ds::icon("history",0x66666B,18.)).tooltip(i18n::text("agent.more"))
              .dropdown_menu(move|menu,_,_|{

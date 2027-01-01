@@ -518,10 +518,10 @@ impl AgentWindow{
             // marker for every unowned readonly row (not legacy imports).
             let quick=row.readonly;
             let tip=format!("{} · {}",label,i18n::text("agent.chat.quick-origin"));
-            rows=rows.child(div().id(SharedString::from(format!("independent-chat-{id}"))).tab_index(0).h(px(26.)).flex().items_center().gap_1().px_1().min_w_0().rounded_sm().cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER)))
+            rows=rows.child(ds::tree_row_shell(false).child(ds::tree_row_body(SharedString::from(format!("independent-chat-{id}"))).px_1()
                 .when(quick,|el|el.tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)))
                 .child(ds::icon("chat",ds::MUTED,14.)).child(research_sidebar_title().min_w_0().truncate().text_sm().child(label))
-                .on_click(cx.listener(move|this,_,window,cx|{if this.conversation_navigation_enabled(){let r=this.open_independent_chat(&id,window,cx);this.report(r,cx);}})));
+                 .on_click(cx.listener(move|this,_,window,cx|{if this.conversation_navigation_enabled(){let r=this.open_independent_chat(&id,window,cx);this.report(r,cx);}}))));
         }
         rows
     }
@@ -532,9 +532,8 @@ impl AgentWindow{
         let mut rows=div().w_full().min_w_0().flex().flex_col();
         for record in self.chat_filing.rows.iter().filter(matches).skip(page*16).take(16){
             let key=record.id.clone();let label=header_label(record);
-            rows=rows.child(div().id(SharedString::from(format!("archived-chat-{key}"))).tab_index(0).h(px(26.)).flex().items_center().gap_1().px_1().min_w_0().rounded_sm().cursor_pointer()
-                .hover(|s|s.bg(rgb(ds::HOVER))).child(ds::icon("chat",ds::MUTED,14.)).child(research_sidebar_title().min_w_0().truncate().text_sm().child(label))
-                .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_catalog_chat(&key,window,cx);this.report(r,cx);})));
+            rows=rows.child(ds::tree_row_shell(false).child(crate::library_reference_tree::guides(1,if self.floating{142.}else{228.})).child(ds::tree_row_body(SharedString::from(format!("archived-chat-{key}"))).px_1().child(ds::icon("chat",ds::MUTED,14.)).child(research_sidebar_title().min_w_0().truncate().text_sm().child(label))
+                 .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_catalog_chat(&key,window,cx);this.report(r,cx);}))))
         }
         if count>16{rows=rows.child(div().flex().items_center()
             .children((page>0).then(||ds::chat_action("chat-archive-prev","chevron-left",i18n::action("agent.history-view"),true).on_click(cx.listener(move|this,_,_,cx|{this.chat_filing.page=page-1;cx.notify();}))))
