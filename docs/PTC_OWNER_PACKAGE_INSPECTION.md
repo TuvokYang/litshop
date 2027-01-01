@@ -53,3 +53,57 @@ mutation, revoked disclosure and invalid-ID refusal, missing/ambiguous/
 invalid package distinctions. These are source additions pending actual
 linked tests; physical desktop interaction, compiler execution, and
 executable tool activation are not claimed.
+
+## Compile-only implementation boundary (Alpha 82 merge)
+
+The fixed host drivers in `study_ptc_compiler/compiler.cjs` and
+`compiler.py` already implement real checks: TypeScript 5.7.3 verifies the
+compiler JS and four declaration file hashes, uses only an in-memory source
+and declaration map with no project imports/plugins/install, then emits
+CommonJS bytes. Python uses isolated `-I -S -B`, parses and compiles the
+source without running module code. Neither driver executes the checked
+plugin. The existing opt-in Rust integration tests are:
+`study_ptc_compiler::tests::` with exact absolute trusted test-only
+`LITSHOP_TEST_PTC_NODE`, `LITSHOP_TEST_PTC_TS_LIB`, and
+`LITSHOP_TEST_PTC_PYTHON` paths and `--include-ignored`.
+These fixtures are not installation receipts or a native owner action.
+
+The current outer inspector cannot invoke those checks yet:
+
+* `PtcCompiler::from_managed_root` computes the prospective managed slot
+  paths; it does not authenticate a current installed executable or consume
+  an owner launch review. The existing ACP Agent installer verifies its own
+  per-Agent installed packages, not this standalone PTC Python/TypeScript
+  layout. The TS driver hashes its library contents but this does not
+  authenticate the interpreter that runs it.
+* `PtcCompiler::compile` uses the legacy INNER workspace package and
+  diagnostic writer. Reusing it on an outer research directory would
+  bypass the intended independent `OuterPtcPackageRead` boundary. That
+  boundary currently supports only fixed source members, not a
+  no-follow, current-package-bound write of `log/compile.log`.
+* The legacy compiler creates an OS temporary directory for its CWD.
+  `WorkspaceLease::temporary_directory_proof` verifies the existing
+  exact inner `workspace/tmp` but deliberately supplies no executable
+  CWD capability. Substituting a pathname is not a held-directory proof.
+
+The next native compile-only action must bind the exact inspected outer
+manifest/source bytes and owner/project/generation, existing scratch identity,
+and a genuinely reviewed installed interpreter plus pinned TS library.
+It must use the existing fixed drivers on the immutable reviewed bytes,
+obtain a safe process working-directory witness for `workspace/tmp`, and
+persist only the bounded fixed diagnostic codes/positions to the exact
+outer package's `log/compile.log` through a dedicated guarded write port.
+Recheck package/root/guard before spawn and diagnostic publication; report
+unconfirmed storage separately from check outcome. A changed package, a
+declined/expired review, missing compiler, unsafe log location, or absent
+scratch must not spawn or silently fall back. A checked artifact is still
+not an execution or registration grant. No automatic installer, network,
+arbitrary command, plugin execution, new tool grant, or production compile
+button is introduced by this merge.
+
+Acceptance for that action must use real host-selected compiler identities,
+valid and invalid TS/Python source with side-effect sentinels never executed,
+and verify exact OUTER log contents, unchanged sources, no INNER shadow/log
+or OS temporary fallback, declined/stale/unavailable no-spawn, and unsafe
+log/scratch paths denied. The owner UI must distinguish a completed check
+from a failed check, a failure to publish diagnostics, and no attempt.
