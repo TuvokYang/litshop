@@ -85,7 +85,7 @@ export class FrameDecoder {
   private headerUsed = 0;
   private payload?: Buffer;
   private used = 0;
-  constructor(private readonly onFrame: (frame: Frame) => void) {}
+  constructor(private readonly onFrame: (frame: Frame) => void,private readonly validateRaw?: (frame:Frame,raw:Uint8Array)=>void,private readonly allowRulesAuthoring=false) {}
   feed(chunk: Buffer) {
     let offset = 0;
     while (offset < chunk.length) {
@@ -107,6 +107,13 @@ export class FrameDecoder {
         verifyEnvelope(payload);
         const frame = fromBinary(FrameSchema, payload);
         demand(frame.direction.case !== undefined, 'Missing RPC direction');
+        // Only the dedicated explicitly reviewed native client admits these
+        // new authority capabilities. Every existing decoder remains denied.
+        if(frame.direction.case==='applicationResponse'&&frame.direction.value.result.case==='capabilities'&&!this.allowRulesAuthoring){
+          const c=frame.direction.value.result.value;
+          demand(!c.nativeOwnerRulesWrite&&!c.nativeReviewCancellation,'Unexpected native Rules authoring capability');
+        }
+        this.validateRaw?.(frame,payload);
         this.onFrame(frame);
       }
     }
