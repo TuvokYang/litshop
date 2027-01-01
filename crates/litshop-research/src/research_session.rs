@@ -320,6 +320,15 @@ impl ResearchSessionLease {
     pub(crate) fn pinned_recipe_revisions(&self)->BTreeMap<String,String>{
         self.ptc.as_ref().map(|pins|pins.preload_revisions()).unwrap_or_default()
     }
+    /// Owner launch fence: check selected immutable recipe source against
+    /// this already-held physical workspace, never open a second lease.
+    /// This is metadata proof only; no additional tool is registered.
+    pub(crate) fn verify_scheduled_recipe_snapshot(&self,pins:&crate::study_ptc::PtcSnapshot)->Result<()>{
+        let workspace=self.workspace.as_ref().context("Reviewed workspace unavailable")?;
+        ensure!(self.authorized()&&pins.preload_revisions().iter().all(|(name,digest)|
+            pins.preload_source_current(name,digest,workspace))&&self.authorized(),"Scheduled pinned recipe source changed");
+        Ok(())
+    }
     /// Require a still-authorized recipe AND already-held workspace scope;
     /// never acquire a new file capability or reopen a historical grant.
     pub(crate) fn pinned_recipe_preload_current(&self,name:&str,digest:&str)->bool{
