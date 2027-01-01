@@ -49,7 +49,7 @@ impl CopyPreparation{
         let result=self.project.try_with_reviewed_snapshot(&self.basis.scope,||{
             // No nested project snapshot lock. Revalidate held source bytes,
             // physical workspace identity and live owner guard at each step.
-            let current=||self.live()&&source_current(&self.ws,&self.guard,token.record());
+            let current=||self.live()&&source_current(&self.ws,&self.guard,&self.basis.record);
             outcome=record_intent(self.project.root(),self.project.bound_library(),token,&current);
             Ok(())
         });
