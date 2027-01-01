@@ -18,6 +18,53 @@ const MAX_MESSAGES:usize=512;
 const MAX_RECORD_BYTES:usize=4*1024*1024;
 const PROJECTION:&str="阅读助手记录";
 const DOCUMENT_KEY:&str="reader_assistant";
+const MAX_CONTEXT_PARAGRAPH:usize=8*1024;
+
+/// Bounded local candidate bibliographic fields for host review. Never
+/// serialize a manifest, attachment locator, metadata.extra, URLs from links,
+/// or a filesystem identity. These are retained metadata, not verified claims.
+#[derive(Clone,Serialize,PartialEq,Eq)]
+pub struct ReaderDocumentMetadata{
+    #[serde(skip_serializing_if="Option::is_none")] pub title:Option<String>,
+    #[serde(skip_serializing_if="Vec::is_empty")] pub authors:Vec<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub date:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub doi:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub abstract_text:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub section:Option<String>,
+}
+#[derive(Clone,Serialize,PartialEq,Eq)]
+pub struct ReaderAdjacentContext{
+    #[serde(skip_serializing_if="Option::is_none")] pub before:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub selected_paragraph:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub after:Option<String>,
+}
+#[derive(Clone,Serialize,PartialEq,Eq)]
+pub struct ReaderDocumentContext{
+    pub document:ReaderDocumentMetadata,
+    pub context:ReaderAdjacentContext,
+}
+/// Bound complete local candidate fields without transforming their text.
+/// Do not apply a second prose/path classifier here. This is an untrusted
+/// local projection; the Research reader host must check every complete
+/// field against its shared path and credential boundary before review/egress.
+fn bounded_context_text(text:&str,max:usize)->Option<String>{
+    if text.trim().is_empty()||text.len()>max||text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')){return None}
+    Some(text.to_owned())
+}
+impl ReaderDocumentMetadata{
+    /// Pure bounded projection; does not authorize a source read or egress.
+    pub fn from_manifest(manifest:&UnitManifest)->Self{
+        let m=&manifest.metadata;
+        let authors=if m.creators.len()<=16{
+            m.creators.iter().map(|v|bounded_context_text(v,256)).collect::<Option<Vec<_>>>().unwrap_or_default()
+        }else{vec![]};
+        Self{title:bounded_context_text(&manifest.title,1024),authors,
+            date:m.date.as_deref().and_then(|v|bounded_context_text(v,128)),
+            doi:m.doi.as_deref().and_then(|v|bounded_context_text(v,512)),
+            abstract_text:m.abstract_text.as_deref().and_then(|v|bounded_context_text(v,MAX_CONTEXT_PARAGRAPH)),section:None}
+    }
+}
+
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -304,8 +351,8 @@ fn check_current_source(manifest:&UnitManifest,key:&ReaderAssistantKey)->Result<
 /// read referenced images/links or rely on untrusted UI-supplied source spans.
 /// Legacy literal anchors are unchanged; PDF/HTML still use their dedicated
 /// viewer selection proof, not a different text extractor.
-fn verify_rendered_source(unit:&Path,manifest:&UnitManifest,key:&ReaderAssistantKey,selected:Option<&str>)->Result<()>{
-    let ReaderAssistantAnchor::MarkdownRendered{block_ordinal,..}=&key.anchor else{return Ok(())};
+fn load_rendered_source(unit:&Path,manifest:&UnitManifest,key:&ReaderAssistantKey,selected:Option<&str>)->Result<litshop_publication::MarkdownPublication>{
+    let ReaderAssistantAnchor::MarkdownRendered{block_ordinal,..}=&key.anchor else{bail!("Rendered Markdown source required")};
     check_current_source(manifest,key)?;
     let attachment=source_attachment(manifest,&key.source).context("Rendered Markdown source changed")?;
     let (relative,size)=if let Some(delta_id)=&key.source.delta_id{
@@ -326,7 +373,34 @@ fn verify_rendered_source(unit:&Path,manifest:&UnitManifest,key:&ReaderAssistant
     let visible=block.runs.iter().map(|run|run.text.as_str()).collect::<String>();
     let exact=key.verify_markdown_rendered_block(*block_ordinal,range.start as u64,range.end as u64,&visible)?;
     if let Some(selected)=selected{ensure!(selected==exact,"Rendered Markdown selected bytes differ");}
+    Ok(publication)
+}
+fn verify_rendered_source(unit:&Path,manifest:&UnitManifest,key:&ReaderAssistantKey,selected:Option<&str>)->Result<()>{
+    if matches!(&key.anchor,ReaderAssistantAnchor::MarkdownRendered{..}){load_rendered_source(unit,manifest,key,selected)?;}
     Ok(())
+}
+fn markdown_document_context(manifest:&UnitManifest,publication:&litshop_publication::MarkdownPublication,index:usize)->Result<ReaderDocumentContext>{
+    use litshop_publication::LayoutKind;
+    let blocks=&publication.layout.blocks;
+    let selected=blocks.get(index).context("Reader block unavailable")?;
+    let heading=blocks[..=index].iter().rev().find(|b|matches!(&b.kind,LayoutKind::Heading{..}));
+    let complete=|b:&litshop_publication::LayoutBlock|->Option<String>{
+        let text=b.runs.iter().map(|run|run.text.as_str()).collect::<String>();
+        bounded_context_text(&text,MAX_CONTEXT_PARAGRAPH)
+    };
+    // Only immediate paragraph neighbors, never skip a table/code/heading
+    // across section boundaries or infer a chapter from a repeated phrase.
+    let paragraph=|b:&litshop_publication::LayoutBlock|{
+        if matches!(&b.kind,LayoutKind::Paragraph){complete(b)}else{None}
+    };
+    let mut document=ReaderDocumentMetadata::from_manifest(manifest);
+    document.section=heading.and_then(|block|complete(block));
+    let context=ReaderAdjacentContext{
+        before:if matches!(&selected.kind,LayoutKind::Heading{..}){None}else{index.checked_sub(1).and_then(|i|blocks.get(i)).and_then(paragraph)},
+        selected_paragraph:paragraph(selected),
+        after:blocks.get(index+1).and_then(paragraph),
+    };
+    Ok(ReaderDocumentContext{document,context})
 }
 pub(crate) fn validate_note_manifest(note:&Note)->Result<()>{
     if let Some(desc)=&note.reader_assistant{
@@ -412,6 +486,22 @@ fn find_record(manifest:&UnitManifest,unit:&Path,record_id:&str)->Result<ReaderA
     read_record(unit,note)
 }
 impl LibraryReader {
+    /// Read actual current rendered Markdown context from the same exact
+    /// attachment/delta proof as the saved selection. No linked resource is
+    /// loaded and no other attachment is read. Non-rendered anchors do not
+    /// acquire fabricated surroundings.
+    pub fn reader_markdown_document_context(&self,key:&ReaderAssistantKey,selected:&str)->Result<ReaderDocumentContext>{
+        key.validate_selection(selected)?;
+        let ReaderAssistantAnchor::MarkdownRendered{block_ordinal,..}=&key.anchor else{bail!("Verified rendered Markdown anchor required")};
+        let manifest=self.load(&key.source.unit_id)?;
+        let publication=load_rendered_source(&self.root().join("units").join(&key.source.unit_id),&manifest,key,Some(selected))?;
+        let context=markdown_document_context(&manifest,&publication,usize::try_from(*block_ordinal)?)?;
+        let current=self.load(&key.source.unit_id)?;
+        check_current_source(&current,key)?;
+        ensure!(ReaderDocumentMetadata::from_manifest(&current)==ReaderDocumentMetadata::from_manifest(&manifest),
+            "Reader document metadata changed during proof");
+        Ok(context)
+    }
     pub fn list_reader_assistant(&self,source:&ReaderAssistantSource)->Result<Vec<ReaderAssistantDescriptor>>{
         list_records(&self.load(&source.unit_id)?,source)
     }
@@ -649,6 +739,44 @@ mod tests{
         let mut document:serde_json::Value=read_unit_json(&lib.unit_path(&source.unit_id)?,&note.document.as_ref().unwrap().relative_path)?;
         document[DOCUMENT_KEY]["selected_text"]="Changed".into();
         assert!(verify_document_value(&document,note).is_err());
+        Ok(())
+    }
+    #[test]
+    fn reader_context_exact_rendered_markdown_neighbors_and_metadata()->Result<()>{
+        let td=tempfile::tempdir()?;let mut lib=Library::open(td.path().join("library"))?;
+        let meta=Metadata{creators:vec!["Ada Example".into()],date:Some("2024".into()),doi:Some("https://doi.org/10.1234/fixture".into()),
+            abstract_text:Some("Actual abstract of retained document".into()),..Metadata::default()};
+        let id=lib.create_with_metadata("Observed paper",meta.clone())?;
+        let raw="# Earlier\n\nUnrelated previous section.\n\n# Methods\n\nImmediate preceding paragraph.\n\nWe measured **42 units**.\n\nImmediate following paragraph.\n\n# Later\n\nUnrelated next section.\n";
+        let path=td.path().join("source.md");fs::write(&path,raw)?;lib.add_attachment(&id,&path)?;
+        let manifest=lib.load(&id)?;let attachment=&manifest.attachments[0];
+        let source=ReaderAssistantSource{unit_id:id.clone(),attachment_id:attachment.id.clone(),attachment_version:attachment.version,delta_id:None,sha256:attachment.sha256.clone()};
+        let parsed=litshop_publication::parse_markdown_layout(raw.as_bytes(),"source.md")?;
+        let visible=|i:usize|parsed.layout.blocks[i].runs.iter().map(|run|run.text.as_str()).collect::<String>();
+        let selected="42 units";let (index,block)=parsed.layout.blocks.iter().enumerate().map(|(i,_)|(i,visible(i))).find(|(_,v)|v=="We measured 42 units.").unwrap();
+        let start=block.find(selected).unwrap();let range=parsed.source_range(index).unwrap();
+        let key=ReaderAssistantKey::new(source.clone(),ReaderAssistantAnchor::MarkdownRendered{block_ordinal:index as u64,
+           source_start:range.start as u64,source_end:range.end as u64,rendered_start:start as u64,rendered_end:(start+selected.len()) as u64,rendered_block_sha256:digest(&block)},
+           selected,Some("zh-CN".into()),digest("context fixture"),ReaderAssistantKind::Translation)?;
+        let reader=LibraryReader::open(lib.root())?;let ctx=reader.reader_markdown_document_context(&key,selected)?;
+        assert_eq!(ctx.document.section.as_deref(),Some("Methods"));assert_eq!(ctx.document.title.as_deref(),Some("Observed paper"));
+        assert_eq!(ctx.document.authors,vec!["Ada Example"]);assert_eq!(ctx.document.date.as_deref(),Some("2024"));
+        assert_eq!(ctx.document.doi.as_deref(),Some("https://doi.org/10.1234/fixture"));assert_eq!(ctx.document.abstract_text,meta.abstract_text);
+        assert_eq!(ctx.context.before.as_deref(),Some("Immediate preceding paragraph."));
+        assert_eq!(ctx.context.selected_paragraph.as_deref(),Some("We measured 42 units."));
+        assert_eq!(ctx.context.after.as_deref(),Some("Immediate following paragraph."));
+        let json=serde_json::to_string(&ctx)?;assert!(!json.contains("Unrelated")&&!json.contains(&source.unit_id)&&!json.contains(&source.sha256));
+        assert!(reader.reader_markdown_document_context(&key,"incorrect").is_err());
+        let mut forged=key.clone();if let ReaderAssistantAnchor::MarkdownRendered{source_start,..}=&mut forged.anchor{*source_start+=1;}
+        assert!(reader.reader_markdown_document_context(&forged,selected).is_err());
+        let changed=Metadata{abstract_text:Some("Private file /home/example/internal.txt".into()),..meta};
+        lib.set_metadata(&id,changed)?;
+        let changed=reader.reader_markdown_document_context(&key,selected)?;
+        // Core returns the exact local candidate. The Research disclosure
+        // boundary must reject this complete field before digest or egress.
+        assert_eq!(changed.document.abstract_text.as_deref(),Some("Private file /home/example/internal.txt"));assert!(ctx!=changed);
+        assert_eq!(bounded_context_text("Unicode and \\alpha, DOI 10.1234/fixture",128).as_deref(),Some("Unicode and \\alpha, DOI 10.1234/fixture"));
+        assert!(bounded_context_text(&"x".repeat(MAX_CONTEXT_PARAGRAPH+1),MAX_CONTEXT_PARAGRAPH).is_none());
         Ok(())
     }
     #[test]
