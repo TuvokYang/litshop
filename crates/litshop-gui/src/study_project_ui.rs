@@ -182,6 +182,9 @@ impl ProjectUi {
     fn sidebar_project_index(&self,binding:&project_review::ProjectBinding)->Option<usize>{
         self.rows.iter().position(|r|r.root==binding.root&&r.id==binding.id)
     }
+    fn toggle_sidebar_project(&mut self,root:&Path)->bool{
+        if self.expanded_projects.remove(root){false}else{self.expanded_projects.insert(root.to_owned());true}
+    }
     pub(super) fn reveal_sidebar_project(&mut self,binding:&project_review::ProjectBinding){
         if let Some(index)=self.sidebar_project_index(binding){
             self.expanded_projects.insert(binding.root.clone());
@@ -711,6 +714,19 @@ fn compact(
 ) -> Stateful<Div> {
     ds::chat_action(id, icon, i18n::action(key), enabled)
 }
+// A disclosure chevron belongs to the research row, not the generic
+// chat toolbar button. Keep the established hitbox and keyboard activation,
+// but paint no independent background, border, rounding or hover treatment.
+// Actual focus has only a thin neutral underline (no floating bright tile).
+fn research_tree_chevron(id:impl Into<ElementId>,expanded:bool)->Stateful<Div>{
+    div().id(id).tab_index(0).cursor_pointer()
+        .size(px(34.)).flex_shrink_0().flex().items_center().justify_center()
+        // Same pointer-focus suppression used by GPUI component Button;
+        // its actual on_click still handles mouse and keyboard activation.
+        .on_mouse_down(gpui::MouseButton::Left,|_,window,_|window.prevent_default())
+        .focus(|s|s.border_b_1().border_color(rgb(ds::MUTED)))
+        .child(ds::icon(if expanded{"chevron-down"}else{"chevron-right"},ds::MUTED,19.))
+}
 fn label_action(
     enabled: bool,
     id: impl Into<ElementId>,
@@ -1105,9 +1121,10 @@ impl AgentWindow {
                                 div().flex_shrink_0().flex().flex_col().gap_1()
                                     .child(div().flex().items_center().gap_1().rounded_md()
                                         .when(active||folded_conversation,|d|d.bg(rgb(0xE6E7E9)))
-                                        .child(compact(true,("study-tree-toggle",index),if expanded{"chevron-down"}else{"chevron-right"},"study.projects")
+                                        .when(!active&&!folded_conversation,|d|d.hover(|s|s.bg(rgb(ds::HOVER))))
+                                        .child(research_tree_chevron(("study-tree-toggle",index),expanded)
                                             .on_click(cx.listener(move|this,_,_,cx|{
-                                                if !this.project_ui.expanded_projects.remove(&root_toggle){this.project_ui.expanded_projects.insert(root_toggle.clone());}
+                                                this.project_ui.toggle_sidebar_project(&root_toggle);
                                                 cx.notify();
                                             })))
                                         .child(div().id(("study-project-row",index)).h(px(27.)).flex_1().min_w_0().tab_index(0)
@@ -1117,7 +1134,7 @@ impl AgentWindow {
                                             }))
                                             .flex().items_center().gap_1().cursor_pointer().px_1().py_1()
                                             .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                                            .child(ds::icon("folder",if active{ds::ACCENT}else{ds::MUTED},16.))
+                                            .child(ds::icon("research",if active{ds::ACCENT}else{ds::MUTED},16.))
                                             .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(title))
                                             .children(data.as_ref().map(|d|{let (done,total)=d.progress();muted(format!("{done}/{total}"))}))
                                             .on_click(cx.listener(move|this,_,_,cx|{
@@ -2061,6 +2078,21 @@ impl AgentWindow {
 mod tests {
     use super::*;
 
+    #[test]
+    fn research_tree_chevron_has_transparent_base_and_toggles_only_its_group(){
+        // The native disclosure target retains its previous 34px geometry
+        // and its two actual expansion states without a separate painted tile.
+        for expanded in [false,true]{
+            let mut arrow=research_tree_chevron(("research-test-arrow",0),expanded);
+            let style=arrow.style();
+            assert_eq!(style.size.width,Some(px(34.).into()));assert_eq!(style.size.height,Some(px(34.).into()));
+            assert!(style.background.is_none());assert!(style.border_color.is_none());
+            assert!(style.border_widths.top.is_none()&&style.border_widths.bottom.is_none()&&style.border_widths.left.is_none()&&style.border_widths.right.is_none());
+        }
+        let mut ui=ProjectUi::entry(true);let a=Path::new("fixture/a");let b=Path::new("fixture/b");
+        assert!(ui.toggle_sidebar_project(a));assert!(ui.toggle_sidebar_project(b));assert!(!ui.toggle_sidebar_project(a));
+        assert!(!ui.expanded_projects.contains(a)&&ui.expanded_projects.contains(b));
+    }
     #[test]
     fn research_header_keeps_its_size_and_selection_while_worker_is_pending() {
         let mut heading=research_sidebar_heading();
