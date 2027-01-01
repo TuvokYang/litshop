@@ -352,7 +352,7 @@ class BrowserWorkbench{
   if(!this.libraryPage||!this.libraryView)return;
   if(this.locale!==locale){this.locale=locale;document.documentElement.lang=locale;this.renderNav();this.renderMenu()}
   if(this.resultRoot&&detail&&!detail.researchResult)throw Error('Selected result no longer sealed');
-  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:!!this.libraryPage.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{pageListing:true})};
+  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:!this.resultRoot&&this.caps?.libraryMetadataSearch===true,...(!this.resultRoot&&this.libraryPage.query!==undefined?{query:this.libraryPage.query}:{}),hasMore:!!this.libraryPage.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{pageListing:true})};
   if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;this.rememberSelection();this.renderLibraryNavigation();
  }
  private rememberSidebarScroll(){
@@ -420,15 +420,16 @@ class BrowserWorkbench{
   if(this.mode!=='library'||!this.caps?.sealedResearchResultList)return;
   await this.work((signal,c)=>this.loadResultPage(undefined,signal,c));
  }
- private async loadOrdinaryPage(token:string,signal:AbortSignal,c:AbortController){
+ private async loadOrdinaryPage(token:string|undefined,signal:AbortSignal,c:AbortController,query?:string){
   // Retire old DOM selection before the current-page authority changes.
   this.libraryPage=undefined;this.librarySnapshot=undefined;
   const focused=this.content.contains(document.activeElement);
+  const searchFocused=focused&&document.activeElement?.matches('input[type=search]');
   this.libraryView?.applyHostMessage({version:1,type:'library.clear'});
-  const page=await this.backend.library(signal,token);if(!this.current(c))return;
+  const page=await this.backend.library(signal,token,query);if(!this.current(c))return;
   this.libraryPage=page;this.publishLibrary();
   if(page.items[0])await this.fetchLibraryItem(page.items[0],signal,c);
-  if(this.current(c)&&focused&&document.activeElement===document.body)this.content.querySelector<HTMLButtonElement>('button.lit-row')?.focus();
+  if(this.current(c)&&focused&&document.activeElement===document.body)this.content.querySelector<HTMLElement>(searchFocused?'input[type=search]':'button.lit-row')?.focus();
  }
  private async loadResultPage(token:string|undefined,signal:AbortSignal,c:AbortController,restoreId?:string){
   this.resultRoot=true;this.libraryResults=undefined;this.libraryPage=undefined;this.librarySnapshot=undefined;this.libraryView?.applyHostMessage({version:1,type:'library.clear'});this.renderLibraryNavigation();
@@ -446,7 +447,8 @@ class BrowserWorkbench{
  private onLibraryIntent(intent:LibraryIntent){
   const state=this.librarySnapshot;if(this.mode!=='library'||!state)return;
   const command=matchLibraryIntent(state,intent);
-  if(command?.kind==='load_more'){const token=this.libraryPage?.nextToken;if(token)void this.work((signal,c)=>this.resultRoot?this.loadResultPage(token,signal,c):this.loadOrdinaryPage(token,signal,c));return;}
+  if(command?.kind==='load_more'){const token=this.libraryPage?.nextToken,query=this.libraryPage?.query;if(token)void this.work((signal,c)=>this.resultRoot?this.loadResultPage(token,signal,c):this.loadOrdinaryPage(token,signal,c,query));return;}
+  if(command?.kind==='search'){const query=command.query.trim()||undefined;void this.work((signal,c)=>this.loadOrdinaryPage(undefined,signal,c,query));return;}
   if(command?.kind!=='select_item')return;
   const item=state.items.find(x=>x.id===command.itemId&&x.revision===command.expectedRevision);if(item)void this.work((signal,c)=>this.fetchLibraryItem(item,signal,c));
  }
