@@ -3040,6 +3040,10 @@ mod tests {
             .clone();
         let snapshot = project.mark_missing(snapshot.generation, &missing_ref)?;
         let mut profile = AgentProfile::new("Synthetic".into(), td.path().join("agent.exe"))?;
+        // This fixture asserts the explicit Native grant projection below.
+        // The default Both mode requires a real current transport probe,
+        // which this synthetic unlaunched profile deliberately does not have.
+        profile.research_transport = ResearchTransport::Native;
         profile.research_access = ResearchAccess::ReadWrite;
         profile.research_tools = Some(
             [
