@@ -11565,5 +11565,6 @@
   "reader.assistant.full-pdf-review": {"compact":"Review","full":"Full PDF native text: {bytes} source bytes, {pages} physical pages, {blank} pages without native text. Only text and metadata are reviewed for disclosure."},
   "reader.assistant.full-pdf-file-api": {"compact":"Upload","full":"Raw whole-file upload above 10 MiB requires a dedicated verified File API; this sends only extracted text, not the PDF."},
   "reader.assistant.full-pdf-unavailable": {"compact":"Unavailable","full":"Full-text review unavailable: the source, disclosure policy, actual model capacity or complete-text budget could not be established. No automatic upload or truncated fallback. Reopen with the selected passage if needed."},
-  "reader.assistant.full-pdf-capacity": {"compact":"Capacity","full":"Actual provider-reported context occupancy and limit. Pending UTF-8 bytes are a conservative host estimate, not a measured token count."}
+  "reader.assistant.full-pdf-capacity": {"compact":"Capacity","full":"Actual provider-reported context occupancy and limit. Pending UTF-8 bytes are a conservative host estimate, not a measured token count."},
+  "reader.assistant.pdf-save-refused": {"compact":"Unsaved","full":"The provider completed the reply, but its reviewed PDF source or metadata could no longer be verified. The reply was not attached to the document; reopen the source for a new review."}
 }

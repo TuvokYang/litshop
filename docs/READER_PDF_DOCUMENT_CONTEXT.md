@@ -86,3 +86,12 @@ New source tests (not executed by the authoring agent):
 - Retain existing original/delta/PDF text/privacy, Markdown context/legacy continuation/translation role, exact history configuration, direct transport and GPUI visual tests.
 
 These synthetic local fixtures require isolated HOME, XDG_CONFIG_HOME, TMPDIR and pinned LIT_PDFIUM_PATH where noted; no commercial provider or authentic file upload is tested. Authoring validation is Rust/Python syntax and locale JSON only, actual compile/runtime/GUI acceptance remains a separate gate.
+
+
+## Post-dispatch persistence fence
+
+An actual successful provider reply and the permission to attach it to a literature unit are independent. After the real terminal, a full-PDF note candidate holds an opaque, exact-key persistence witness for the originally reviewed physical original/delta and bibliographic context. If the provider did complete but that witness fails, the response remains an actual completed reply; the UI marks it **not saved**, creates no candidate, and retires the actor. This does not retry or replay the request.
+
+The sole-library-writer's existing guarded save rechecks the same exact source handle identity/full SHA, stable library/units/unit identity, source metadata and current disclosure policy before staging, after sidecar write, and immediately before manifest commit. Legitimate unrelated note staging may change directory timestamps and manifest revision; it is not a substitute for the same physical file and exact metadata. A writer-time refusal clears the pending candidate and displays a source-change message instead of a retry action. A previously committed identical durable record remains an idempotent receipt, not a new mutation.
+
+The existing ignored actual full-PDF fixture now verifies the real first guarded save, then same-length tamper after an actual second terminal (no new record or unit revision), and a third actual wire held by a local peer until physical source tamper before terminal (true provider Completed response, explicit save refusal, unchanged prior record). No commercial provider or real user material is used. Source syntax validation only until the separate actual gate.

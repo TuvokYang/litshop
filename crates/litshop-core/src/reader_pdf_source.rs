@@ -41,6 +41,19 @@ impl ReaderPdfSourceProof{
         ensure!(&fresh==self,ReaderPdfSourceIssue::Changed);
         Ok(())
     }
+    /// Post-dispatch persistence proof only. A sole-writer note staging
+    /// operation can legitimately change a directory's revision/timestamp.
+    /// Require the exact previously reviewed physical source file identity
+    /// and bytes from one new handle; return the fresh manifest revision so
+    /// the Reader host can verify its retained metadata and stable physical
+    /// root/units/unit scope. This never grants another outbound prompt.
+    pub fn revalidate_save_source(&self,reader:&LibraryReader,current:&dyn Fn()->bool)->Result<u64>{
+        ensure!(reader.root()==self.root,ReaderPdfSourceIssue::Changed);
+        let (fresh,_)=capture(reader,&self.source,false,current)?;
+        ensure!(fresh.root==self.root&&fresh.source==self.source&&fresh.stored==self.stored
+            &&fresh.presence.file==self.presence.file,ReaderPdfSourceIssue::Changed);
+        Ok(fresh.revision)
+    }
 }
 /// Byte-exact, bounded in-memory native-reader input. Only the local host
 /// invokes PDFium with these bytes. Consume it to discard the raw PDF after

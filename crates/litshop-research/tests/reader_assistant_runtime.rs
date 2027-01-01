@@ -551,10 +551,10 @@ fn actual_full_pdf_text_requires_reported_capacity_and_fresh_owner_review()->Res
     let executable=root.path().join("full-pdf-peer");let script=r#"#!/usr/bin/python3
 import json,sys,pathlib,threading,time
 base=pathlib.Path(__file__).parent
-sid='full-pdf-fixture'
+sid='full-pdf-fixture'; count=0
 def send(o): print(json.dumps(dict(jsonrpc='2.0',**o)),flush=True)
 def report():
- for flag,size,used in [('small-context',32,0),('large-context',120000,0),('after-first-save',120000,1200)]:
+ for flag,size,used in [('small-context',32,0),('large-context',120000,0),('after-first-save',120000,1200),('after-second-turn',120000,2400)]:
   deadline=time.monotonic()+15
   while not (base/flag).exists() and time.monotonic()<deadline: time.sleep(.005)
   if not (base/flag).exists(): return
@@ -576,6 +576,12 @@ for line in sys.stdin:
   assert pages[0]['label']=='i' and 'A selected reading passage.' in pages[0]['text'] and 'Exact second page.' in pages[1]['text']
   assert data['pdf_text']['pages_without_native_text']==0
   with (base/'actual-wire').open('a') as f: f.write(json.dumps(data)+'\n')
+  count+=1
+  if count==3:
+   (base/'held-wire-reached').write_text('actual third prompt received')
+   deadline=time.monotonic()+10
+   while not (base/'release-held-terminal').exists() and time.monotonic()<deadline:time.sleep(.005)
+   assert (base/'release-held-terminal').exists()
   send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Exact full text response.'}}}})
   result={'stopReason':'end_turn'}
  elif m=='session/close':result={}
@@ -620,19 +626,55 @@ for line in sys.stdin:
     assert!(review.outgoing_prompt().contains("Exact second page.")&&!review.outgoing_prompt().contains(&unit));
     let request=runtime.submit(review,true)?;let first=finish(&mut runtime,request)?;
     assert_eq!(first.disposition,ReaderDisposition::Completed);
+    assert!(first.save_authority.requires_full_pdf_proof());
+    let first_proof=first.save_authority.clone();
     let record=ReaderAssistantRecord::new(first.key.clone(),first.selected_text,vec![
         ReaderAssistantMessage{role:ReaderAssistantRole::User,text:first.user_text,created_at_ms:first.admitted_at_ms},
         ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:first.answer.context("No full PDF answer")?,created_at_ms:first.finished_at_ms}])?;
-    lib.save_reader_assistant(&record,None,&||true)?;
+    let library_root=lib.root().to_owned();
+    lib.save_reader_assistant(&record,None,&||first_proof.check(&library_root,&record.key,&guard,&||true).is_ok())?;
     // Initial occupancy is historical now; no fresh report for the first
     // completed turn has arrived. Autosave alone is not context telemetry.
     assert!(runtime.prepare_request(session,action()).is_err());
     fs::write(root.path().join("after-first-save"),b"report current completed turn")?;
     let next=prepare(&runtime)?;assert_eq!(next.key(),&first_key);
-    let request=runtime.submit(next,true)?;assert_eq!(finish(&mut runtime,request)?.disposition,ReaderDisposition::Completed);
+    let request=runtime.submit(next,true)?;let second=finish(&mut runtime,request)?;
+    assert_eq!(second.disposition,ReaderDisposition::Completed);
+    assert!(second.save_authority.requires_full_pdf_proof());
+    let second_proof=second.save_authority.clone();let mut unsaved=record.clone();
+    unsaved.append_messages(vec![
+        ReaderAssistantMessage{role:ReaderAssistantRole::User,text:second.user_text,created_at_ms:second.admitted_at_ms},
+        ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:second.answer.context("Expected actual response")?,created_at_ms:second.finished_at_ms}])?;
+    let authority_revision=lib.load(&unit)?.revision;
+    // Post-terminal same-size source tamper before sole-writer save: the
+    // previously valid candidate cannot become a new record revision.
+    fs::write(&stored,&changed)?;
+    assert!(second_proof.check(&library_root,&unsaved.key,&guard,&||true).is_err());
+    assert!(lib.save_reader_assistant(&unsaved,Some(record.revision),&||second_proof.check(&library_root,&unsaved.key,&guard,&||true).is_ok()).is_err());
+    assert_eq!(lib.load(&unit)?.revision,authority_revision);
+    assert_eq!(reader.load_reader_assistant(&unit,&record.id)?,record);
+    fs::write(&stored,&bytes)?;
+    // Real provider gets the third independently reviewed request, then
+    // withholds its genuine terminal until the exact physical PDF differs.
+    fs::write(root.path().join("after-second-turn"),b"fresh actual context")?;
+    let third=prepare(&runtime)?;let request=runtime.submit(third,true)?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    while !root.path().join("held-wire-reached").exists(){
+        ensure!(Instant::now()<deadline,"Actual third wire not received");thread::sleep(Duration::from_millis(5));
+    }
+    fs::write(&stored,&changed)?;fs::write(root.path().join("release-held-terminal"),b"owner fixture releases actual terminal")?;
+    let third=finish(&mut runtime,request)?;
+    assert_eq!(third.disposition,ReaderDisposition::Completed);
+    assert_eq!(third.answer.as_deref(),Some("Exact full text response."));
+    assert!(!third.save_authority.permits_save(),"Observed actual reply cannot be attached to tampered source");
+    assert!(third.save_authority.check(&library_root,&third.key,&guard,&||true).is_err());
+    assert_eq!(lib.load(&unit)?.revision,authority_revision);
+    assert_eq!(reader.load_reader_assistant(&unit,&record.id)?,record);
+    fs::write(&stored,&bytes)?;
     let actual=fs::read_to_string(root.path().join("actual-wire"))?;
-    assert_eq!(actual.lines().count(),2);assert_eq!(fs::read(&stored)?,bytes);
-    runtime.close(session)?;reap(&mut runtime,session)?;Ok(())
+    assert_eq!(actual.lines().count(),3);assert_eq!(fs::read(&stored)?,bytes);
+    // The refused-save actor is already closing; wait for real teardown.
+    reap(&mut runtime,session)?;Ok(())
 }
 
 

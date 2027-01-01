@@ -289,6 +289,19 @@ impl ReaderFullPdfLease{
             &&ReaderFullPdfScope::capture(&reader,self.prepared.source())?==self.scope,"Reviewed full PDF context changed");Ok(())
     }
 }
+impl ReaderFullPdfLease{
+    fn check_save_current(&self,root:&Path,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<()>{
+        let reader=litshop_core::LibraryReader::open(root)?;
+        ensure!(current()&&reader.root()==self.root&&ReaderFullPdfScope::capture(&reader,self.prepared.source())?==self.scope,"Full PDF physical library/unit changed before persistence");
+        let revision=self.prepared.verify_save_source(&reader,guard,current)?;
+        let manifest=reader.load(&self.prepared.source().unit_id)?;
+        ensure!(manifest.revision==revision&&!manifest.deleted&&ReaderDocumentMetadata::from_manifest(&manifest)==self.metadata,
+            "Reviewed full PDF metadata changed before persistence");
+        let bytes=checked_reader_context_bytes(&self.body,guard,MAX_HISTORY_WIRE)?;
+        ensure!(format!("{:x}",Sha256::digest(&bytes))==self.digest&&current()&&ReaderFullPdfScope::capture(&reader,self.prepared.source())?==self.scope,"Full PDF save proof expired");
+        Ok(())
+    }
+}
 struct RetainedReaderHistory{root:PathBuf,record:ReaderAssistantRecord}
 impl RetainedReaderHistory{
     fn current(&self)->bool{
@@ -331,7 +344,29 @@ impl ReaderPromptReview {
     pub fn includes_retained_history(&self)->bool{self.history.is_some()}
     pub fn reviewed_history_configuration(&self)->Option<&str>{self.history_config.as_deref()}
 }
-/// Completed response is an admissible *candidate* for the host-owned reader
+/// A completed provider reply and its right to attach a note are distinct.
+/// The full-PDF witness cannot be constructed from a DTO or extended to a
+/// different key. It only checks exact local persistence, never egress.
+#[derive(Clone)]
+pub struct ReaderFullPdfSaveProof{lease:Arc<ReaderFullPdfLease>,key:ReaderAssistantKey}
+#[derive(Clone)]
+pub enum ReaderSaveAuthority{Ordinary,FullPdf(ReaderFullPdfSaveProof),SourceChanged}
+impl ReaderSaveAuthority{
+    pub fn permits_save(&self)->bool{!matches!(self,Self::SourceChanged)}
+    pub fn requires_full_pdf_proof(&self)->bool{matches!(self,Self::FullPdf(_))}
+    pub fn check(&self,root:&Path,key:&ReaderAssistantKey,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<()>{
+        ensure!(current(),"Reader record save cancelled");
+        match self{
+            Self::Ordinary=>Ok(()),
+            Self::SourceChanged=>anyhow::bail!("Reviewed PDF source changed; response not saved"),
+            Self::FullPdf(proof)=>{
+                ensure!(key==&proof.key,"Reader record key does not match completed PDF review");
+                proof.lease.check_save_current(root,guard,current)
+            }
+        }
+    }
+}
+/// Completed response is a potential *candidate* for the host-owned reader
 /// record, never a library mutation. Partial/cancelled/failed text is not a
 /// reusable translation. The host must still revalidate source before saving.
 pub struct ReaderTerminal {
@@ -342,6 +377,7 @@ pub struct ReaderTerminal {
     pub answer: Option<String>,
     pub disposition: ReaderDisposition,
     pub cache_reusable: bool,
+    pub save_authority: ReaderSaveAuthority,
     pub admitted_at_ms: u64,
     pub finished_at_ms: u64,
 }
@@ -608,15 +644,28 @@ impl ReaderAssistantRuntime {
                 else if matches!(reply, Some("end_turn" | "refusal")) || s.phase == SessionPhase::Failed { ReaderDisposition::Failed }
                 else { ReaderDisposition::Interrupted };
             let answer = if completed { candidate.cloned() } else { None };
+            // Provider success is not falsified by a later locally stale
+            // PDF. Keep the actual completed answer while explicitly
+            // refusing a note candidate if its physical source is no longer
+            // provably the same. The writer must recheck this witness again.
+            let save_authority=if completed{
+                match active.review.full_pdf.as_ref(){
+                    Some(pdf) if pdf.check_save_current(&pdf.root,&self.guard,&|| (e.authority)()).is_ok()=>
+                        ReaderSaveAuthority::FullPdf(ReaderFullPdfSaveProof{lease:pdf.clone(),key:active.review.key.clone()}),
+                    Some(_)=>ReaderSaveAuthority::SourceChanged,
+                    None=>ReaderSaveAuthority::Ordinary,
+                }
+            }else{ReaderSaveAuthority::Ordinary};
             Some(ReaderTerminal { request: active.request, key: active.review.key, selected_text: active.review.selected,
-                user_text: active.review.user_text, answer, disposition, cache_reusable: completed && active.review.cache_reusable,
+                user_text: active.review.user_text, answer, disposition, cache_reusable: completed && active.review.cache_reusable,save_authority,
                 admitted_at_ms: active.admitted_at_ms, finished_at_ms: now_ms().max(active.admitted_at_ms) })
         } else { None };
+        let refused_pdf_save=terminal.as_ref().is_some_and(|t|!t.save_authority.permits_save());
         let failed_history_first=e.sequence==1&&e.launch.history.is_some()&&terminal.as_ref().is_some_and(|t|t.disposition!=ReaderDisposition::Completed);
         let retained_config_drift=e.accepted_configuration.as_ref().is_some_and(|(revision,model)|s.config_revision!=*revision
             ||!s.negotiated.as_ref().is_some_and(|caps|caps.reviewed_reader_model()==model.as_deref()
                 &&caps.reviewed_reader_accepts_choices(&e.launch.launch.profile().config_choices)));
-        if (terminal.is_some()&&e.launch.purpose==ReaderAssistantKind::Translation||failed_history_first||retained_config_drift)
+        if (terminal.is_some()&&e.launch.purpose==ReaderAssistantKind::Translation||failed_history_first||retained_config_drift||refused_pdf_save)
             &&!matches!(phase,ReaderPhase::Closed|ReaderPhase::Failed|ReaderPhase::Closing){
             // Translation is one-shot. A failed first rehydration likewise
             // must not reuse an actor whose history admission is uncertain.

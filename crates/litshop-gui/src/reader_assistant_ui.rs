@@ -5,7 +5,7 @@ use crate::reader_assistant_selection::Selection;
 use gpui_component::{Disableable,Sizable,button::Button};
 use crate::{design_system as ds,i18n,owned_dialog};
 use litshop_core::reader_assistant::{ReaderAssistantAnchor,ReaderAssistantDescriptor,ReaderAssistantKind,ReaderAssistantKey,ReaderAssistantMessage,ReaderAssistantRecord,ReaderAssistantRole,ReaderAssistantSource};
-use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal,reader_profile_eligible};
+use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal,ReaderSaveAuthority,reader_profile_eligible};
 use litshop_plugins::{agent_profiles::{AgentRegistry,ConfigValue},execution_result_guard::ResultGuard};
 
 #[derive(Default)]
@@ -372,7 +372,7 @@ impl Dialog {
                     // selected literature unit. Persist automatically; no
                     // extra Save required. Keep the exact retry candidate if
                     // the sole writer is busy, fails, or reports conflict.
-                    let completed=t.disposition==ReaderDisposition::Completed&&t.answer.is_some();
+                    let completed=t.disposition==ReaderDisposition::Completed&&t.answer.is_some()&&t.save_authority.permits_save();
                     self.terminal=Some(t);self.preparing=false;self.saved=false;self.pending_record=None;
                     if completed{self.save(cx);}
                 },
@@ -421,8 +421,9 @@ impl Dialog {
     }
     fn save(&mut self,cx:&mut Context<Self>){
         if self.saved||self.saving{return;}
-        let Some(t)=self.terminal.as_ref().filter(|t|t.disposition==ReaderDisposition::Completed)else{return;};
+        let Some(t)=self.terminal.as_ref().filter(|t|t.disposition==ReaderDisposition::Completed&&t.save_authority.permits_save())else{return;};
         let Some(answer)=t.answer.clone()else{return;};
+        let save_authority=t.save_authority.clone();
         let mut messages=vec![];
         if t.key.kind==ReaderAssistantKind::Conversation{messages.push(ReaderAssistantMessage{role:ReaderAssistantRole::User,text:t.user_text.clone(),created_at_ms:t.admitted_at_ms});}
         messages.push(ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:answer,created_at_ms:t.finished_at_ms});
@@ -442,6 +443,9 @@ impl Dialog {
             anyhow::ensure!(this.root==root&&this.reader_assistant_current_source().as_ref()==Some(&source),"Reader selection expired");
             let stamp=this.reader_assistant.stamp(&this.root,&source);
             this.start_job(i18n::text("reader.assistant.save"),true,move|lib,control|{
+                let refused=AtomicBool::new(false);
+                let pinned_root=lib.root().to_owned();
+                let current=||live.load(Ordering::Acquire)&&!control.cancelled();
                 let r=guard.check_bytes(record.selected_text.as_bytes()).and_then(|_|{
                     for m in &record.messages{guard.check_bytes(m.text.as_bytes())?;}
                     // The exact same stable ID and immutable body may already
@@ -449,16 +453,27 @@ impl Dialog {
                     // A retry recognizes the identical receipt, never creates
                     // a duplicate record or replaces a conflicting revision.
                     if lib.load_reader_assistant(&record.key.source.unit_id,&record.id).is_ok_and(|prior|prior==record){return Ok(());}
-                    lib.save_reader_assistant(&record,expected,&||live.load(Ordering::Acquire)&&!control.cancelled())
-                });let _=tx.send(r.is_ok());
+                    // Existing sole-writer save checks this guard before
+                    // staging, after sidecar write and before manifest commit.
+                    lib.save_reader_assistant(&record,expected,&||{
+                        if !current(){return false;}
+                        let valid=save_authority.check(&pinned_root,&record.key,&guard,&current).is_ok();
+                        if !valid&&current()&&save_authority.requires_full_pdf_proof(){refused.store(true,Ordering::Release);}
+                        valid
+                    })
+                });let _=tx.send((r.is_ok(),refused.load(Ordering::Acquire)));
                 r?;Ok(jobs::Outcome::default())
             },cx)?;Ok(stamp)
         });
         let stamp=match started{Ok(Ok(stamp))=>stamp,_=>{self.error=true;cx.notify();return;}};
         self.saving=true;
         cx.spawn(async move|weak,cx|{
-            let saved=rx.await.unwrap_or(false);let _=weak.update(cx,|this,cx|{
-                this.saving=false;this.saved=saved;this.error=!saved;
+            let (saved,refused)=rx.await.unwrap_or((false,false));let _=weak.update(cx,|this,cx|{
+                this.saving=false;this.saved=saved;this.error=!saved&&!refused;
+                if refused{
+                    if let Some(t)=this.terminal.as_mut(){t.save_authority=ReaderSaveAuthority::SourceChanged;}
+                    this.pending_record=None;
+                }
                 if saved{this.pending_record=None;if retained.key.kind==ReaderAssistantKind::Conversation{this.thread_record=Some(retained);}}
                 if saved{let _=this.owner.update_entity(cx,|owner,cx|{
                     // Durable save is independent of the current UI. Do
@@ -557,7 +572,9 @@ impl Render for Dialog{
                     body=body.children(t.answer.as_ref().map(|answer|div().text_sm().child(answer.clone())));
                 }
                 if t.disposition==ReaderDisposition::Completed&&t.answer.is_some(){
-                    if self.saved||self.saving{
+                    if !t.save_authority.permits_save(){
+                        body=body.child(muted(i18n::text("reader.assistant.pdf-save-refused")));
+                    }else if self.saved||self.saving{
                         body=body.child(muted(i18n::text(if self.saved{"reader.assistant.saved"}else{"reader.assistant.saving"})));
                     }else{
                         body=body.child(div().flex().justify_end().child(Button::new("reader-assistant-retry").small().label(i18n::compact("reader.assistant.retry")).on_click(cx.listener(|this,_,_,cx|this.save(cx)))));
@@ -668,7 +685,7 @@ mod persistent_history_tests{
         let source=source();let mut thread=record(&source,"First question")?;
         let terminal=ReaderTerminal{request:ReaderRequestId{session:uuid::Uuid::new_v4(),request:uuid::Uuid::new_v4(),turn:2},
             key:thread.key.clone(),selected_text:thread.selected_text.clone(),user_text:"Second question".into(),answer:Some("Second answer".into()),
-            disposition:ReaderDisposition::Completed,cache_reusable:false,admitted_at_ms:3,finished_at_ms:4};
+            disposition:ReaderDisposition::Completed,cache_reusable:false,save_authority:ReaderSaveAuthority::Ordinary,admitted_at_ms:3,finished_at_ms:4};
         // Same committed thread projection has no dependency on a current
         // terminal: it is used before review and during the next stream.
         assert_eq!(committed_thread_messages(Some(&thread)),pair("First question","First answer",1).as_slice());

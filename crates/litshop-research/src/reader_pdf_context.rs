@@ -75,6 +75,16 @@ impl PreparedReaderPdfDocumentContext{
     pub fn context_sha256(&self)->&str{&self.context_sha256}
     /// Fail closed for any stale source or newly blocked disclosure; no
     /// cached extraction is returned upon a failed proof.
+    /// After provider completion, rehash exactly the reviewed physical
+    /// source file, not a fresh extraction or a different same-named file.
+    /// A fresh unit revision is returned for the caller's exact metadata
+    /// and stable directory-scope check; this cannot be used for egress.
+    pub fn verify_save_source(&self,reader:&LibraryReader,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<u64>{
+        let revision=self.proof.revalidate_save_source(reader,current)?;
+        ensure!(self.context.validate_disclosure(guard,self.max_text_bytes)?==self.context_sha256&&current(),
+            "Prepared PDF text context changed before save");
+        Ok(revision)
+    }
     pub fn preview(&self,reader:&LibraryReader,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<&ReaderPdfDocumentContext>{
         self.proof.revalidate(reader,current)?;
         ensure!(self.context.validate_disclosure(guard,self.max_text_bytes)?==self.context_sha256,
