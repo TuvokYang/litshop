@@ -31,7 +31,7 @@ fn assistant_message(message:&ReaderAssistantMessage)->Div{
 // min-content and can cache a one-glyph wrap. Give each model text block a
 // definite logical width so both measurement and painting agree.
 fn history_text(width:f32,text:impl Into<SharedString>)->Div{
-    assistant_text(text).w(px(width)).min_w(px(width)).max_w(px(width)).flex().flex_col().items_stretch()
+    assistant_text(text).w(px(width)).min_w(px(width)).max_w(px(width)).flex().flex_col()
 }
 fn history_muted(width:f32,text:impl Into<SharedString>)->Div{
     history_text(width,text).text_color(rgb(ds::MUTED))
