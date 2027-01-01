@@ -399,12 +399,63 @@ impl Publication {
         let p=Self::fresh(path,a.file_name.clone(),false,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,markdown).install_decoded(decoded)?;
         anyhow::ensure!(current(),"Text open cancelled");Ok(p)
     }
+    fn default_html_utf8(status:&SourceTextStatus)->bool{
+        matches!(status.encoding(),SourceEncoding::Utf8|SourceEncoding::Utf8Bom)
+    }
+    fn install_undecoded_html(mut self,status:SourceTextStatus,page:SourceViewPage)->Result<Self>{
+        anyhow::ensure!(status.bytes()==self.bytes&&!Self::default_html_utf8(&status)
+            &&page.offset==0&&page.length==self.bytes.min(SOURCE_VIEW_BYTES),"Default HTML raw source mismatch");
+        self.text_status=Some(status);self.undecoded_original=true;
+        let pending=self.source_view.request(0);
+        anyhow::ensure!(self.source_view.finish(pending.request,0,Ok(page)),"Could not open original HTML byte view");
+        Ok(self)
+    }
     fn open_undecoded_html(lib:&Library,location:&reader_tabs::Location,sha:&str,current:&dyn Fn()->bool)->Result<Self>{
+        // Recovery after parser failure, including unsupported large-source
+        // encoding. Scan and hash the complete original, retaining only the
+        // first literal source page and the bounded scanner checkpoints.
+        use std::io::Read;
         let item=lib.load(&location.unit)?;
         let a=item.attachments.iter().find(|a|a.id==location.attachment&&a.version==location.version&&a.sha256==sha).context("Exact HTML attachment changed")?;
-        let (path,raw)=Self::verified_text_bytes(lib,location,sha,16*1024*1024,current)?;
-        anyhow::ensure!(TextEncoding::default_for_bytes(&raw).decode_strict(&raw).is_err(),"Default decoder accepts the original; preserve actual parser error");
-        Self::fresh(path,a.file_name.clone(),false,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,false).install_undecoded(&raw)
+        anyhow::ensure!(current()&&a.size<=litshop_publication::MAX_HTML_SOURCE_BYTES,"HTML raw source cancelled or exceeds limit");
+        let path=lib.check_html_reader_binding(&location.unit,&location.attachment,a.version,sha,a.size)?;
+        let mut file=std::fs::File::open(&path)?;
+        let mut digest=Sha256::new();let mut scan=litshop_publication::SourceTextScan::default();
+        let mut first=Vec::new();let mut count=0u64;let mut buffer=[0u8;64*1024];
+        loop{
+            anyhow::ensure!(current(),"HTML raw open cancelled");
+            let n=file.read(&mut buffer)?;if n==0{break;}
+            count+=n as u64;anyhow::ensure!(count<=a.size,"HTML original grew while reading");
+            let bytes=&buffer[..n];digest.update(bytes);scan.update(bytes);
+            let keep=(SOURCE_VIEW_BYTES as usize-first.len()).min(n);first.extend_from_slice(&bytes[..keep]);
+        }
+        anyhow::ensure!(current()&&count==a.size&&format!("{:x}",digest.finalize())==sha
+            &&lib.load(&location.unit)?==item&&lib.check_html_reader_binding(&location.unit,&location.attachment,a.version,sha,a.size)?==path,
+            "HTML original changed or raw open cancelled");
+        let status=scan.finish();
+        Self::fresh(path,a.file_name.clone(),false,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,false)
+            .install_undecoded_html(status,source_view_page(0,first))
+    }
+    /// Only the native default reader changes encoding policy. The existing
+    /// library/index parser may correctly interpret an explicit HTML charset,
+    /// but that is not the owner's selected opening encoding. Never publish
+    /// its semantic result when the verified original is not strict UTF-8.
+    fn open_default_html(lib:&Library,location:&reader_tabs::Location,sha:&str,bytes:u64,
+        chapter:u32,allow_raw:bool,current:&dyn Fn()->bool)->Result<Self>{
+        match lib.read_html_publication_with_text_status(&location.unit,&location.attachment,location.version,sha,bytes,current){
+            Ok((path,layout,status))=>{
+                let p=Self::fresh(path,location.title.clone(),false,location.unit.clone(),location.attachment.clone(),location.version,sha.into(),bytes,false);
+                if Self::default_html_utf8(&status){return p.install_html(layout,status,chapter,current);}
+                anyhow::ensure!(allow_raw,"HTML default UTF-8 failed; open the original directly and choose its encoding");
+                drop(layout);
+                let page=read_source_view(lib.root(),&location.unit,&location.attachment,location.version,sha,bytes,0,current)?;
+                p.install_undecoded_html(status,page)
+            }
+            Err(error)=>{
+                if allow_raw&&current(){if let Ok(raw)=Self::open_undecoded_html(lib,location,sha,current){return Ok(raw);}}
+                Err(error)
+            }
+        }
     }
     /// Verified independent comparison loader; never installs into the
     /// primary Workbench or reuses its live selection/render/source state.
@@ -421,12 +472,11 @@ impl Publication {
             p.offset=(*offset).min(p.blocks.len().saturating_sub(1));return Ok(p);
         }
         anyhow::ensure!(*epub||markdown||html,"Unsupported comparison publication source");
-        let (path,layout)=if html{match lib.read_html_publication_with_text_status(&location.unit,&location.attachment,a.version,&a.sha256,a.size,current){
-            Ok((path,layout,status))=>(path,Some((layout,status))),
-            Err(error)=>{if !*streamed{if let Ok(fallback)=Self::open_undecoded_html(lib,location,&a.sha256,current){return Ok(fallback);}}return Err(error);}
-        }}else{(lib.verified_attachment_path(&location.unit,&location.attachment)?,None)};
-        let p=Self::fresh(path,a.file_name.clone(),*epub,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,markdown);
-        let mut p=if let Some((layout,status))=layout{p.install_html(layout,status,*chapter,current)?}else{p.load(*chapter)?};
+        let mut p=if html{
+            Self::open_default_html(lib,location,&a.sha256,a.size,*chapter,!*streamed&&fragment.is_none(),current)?
+        }else{
+            Self::fresh(lib.verified_attachment_path(&location.unit,&location.attachment)?,a.file_name.clone(),*epub,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,markdown).load(*chapter)?
+        };
         anyhow::ensure!(current()&&(!*streamed||p.is_streamed()),"Comparison viewport changed or cancelled");
         if p.is_streamed(){anyhow::ensure!(fragment.is_none(),"Streamed document has no native fragment coordinate");}
         p.offset=if let Some(fragment)=fragment.as_ref(){p.fragments.get(fragment.strip_prefix('#').unwrap_or(fragment)).copied().filter(|i|*i<p.blocks.len()).context("Comparison fragment unavailable")?}
@@ -563,9 +613,7 @@ impl Publication {
             }
             reader.read_chapter_layout(page)?
         } else {
-            self.count = 1;
-            self.page = 1;
-            crate::html_attachment::load(&self.path)?
+            anyhow::bail!("HTML reader requires the exact default or explicitly selected encoding route")
         };
         self.fragments = Arc::new(layout.fragment_targets);
         self.blocks = Arc::new(layout.blocks);
@@ -886,20 +934,12 @@ impl Workbench {
                     p.offset=offset.min(p.blocks.len().saturating_sub(1));control.check()?;
                     return Ok(jobs::Outcome{publication:Some(p),skip_refresh:true,..Default::default()});
                 }
-                let (path,html_layout)=if html{
-                    let result=lib.read_html_publication_with_text_status(&unit_id,&id,version,&attachment.sha256,attachment.size,&||!control.cancelled());
-                    control.check()?;match result{
-                        Ok((path,layout,status))=>(path,Some((layout,status))),
-                        Err(error)=>{
-                            if expected.is_none()&&!prior_stream{
-                                let loc=reader_tabs::Location{unit:unit_id.clone(),attachment:id.clone(),version,title:name.clone(),cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
-                                if let Ok(p)=Publication::open_undecoded_html(lib,&loc,&attachment.sha256,&||!control.cancelled()){
-                                    control.check()?;return Ok(jobs::Outcome{publication:Some(p),skip_refresh:true,..Default::default()});
-                                }
-                            }return Err(error);
-                        }
-                    }
-                }else{(lib.verified_attachment_path(&unit_id,&id)?,None)};
+                let html_publication=if html{
+                    let location=reader_tabs::Location{unit:unit_id.clone(),attachment:id.clone(),version,title:name.clone(),cursor:reader_tabs::Cursor::Publication{epub:false,streamed:prior_stream,chapter,offset,fragment:fragment.clone()}};
+                    let p=Publication::open_default_html(lib,&location,&attachment.sha256,attachment.size,chapter,expected.is_none()&&!prior_stream&&fragment.is_none(),&||!control.cancelled())?;
+                    control.check()?;Some(p)
+                }else{None};
+                let path=if let Some(p)=html_publication.as_ref(){p.path.clone()}else{lib.verified_attachment_path(&unit_id,&id)?};
                 match expected.as_ref() {
                     Some(SearchLocator::Epub {
                         version: target_version,
@@ -928,10 +968,9 @@ impl Workbench {
                     }
                     None => {}
                 }
-                let publication=Publication::fresh(path,name,epub,unit_id,id,version,attachment.sha256.clone(),attachment.size,markdown);
-                let mut publication=match html_layout{
-                    Some((layout,status))=>{let result=publication.install_html(layout,status,chapter,&||!control.cancelled());control.check()?;result?},
-                    None=>publication.load(chapter)?,
+                let mut publication=match html_publication{
+                    Some(p)=>p,
+                    None=>Publication::fresh(path,name,epub,unit_id,id,version,attachment.sha256.clone(),attachment.size,markdown).load(chapter)?,
                 };
                 control.check()?;anyhow::ensure!(!prior_stream||publication.is_streamed(),"HTML streaming reading location no longer available");
                 if publication.is_streamed(){
@@ -1811,19 +1850,61 @@ impl Workbench {
         assert_eq!(p.source_cursor_position(),Some((3,3)));assert_eq!(p.text_display_encoding(),"GBK");
         p.set_rendered();assert!(p.source_cursor_position().is_none());
         assert_eq!(std::fs::read(&original)?,bytes);assert_eq!(lib.load(&unit)?.revision,m.revision);
-        let html=td.path().join("fixture.html");let markup="<p>中文內容</p><script>inert</script>";
+        let html=td.path().join("fixture.html");let markup="<meta charset=big5><p>中文內容</p><script>inert</script>";
         let raw=TextEncoding::Big5.encode_strict(markup,false)?;std::fs::write(&html,&raw)?;lib.add_attachment(&unit,&html)?;
         let m=lib.load(&unit)?;let h=m.attachments.iter().find(|a|a.file_name=="fixture.html").unwrap();
         let loc=reader_tabs::Location{unit:unit.clone(),attachment:h.id.clone(),version:h.version,title:h.file_name.clone(),
             cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
-        let fallback=Publication::open_undecoded_html(&lib,&loc,&h.sha256,&||true)?;
-        assert!(fallback.undecoded_original&&fallback.source_mode());
+        // The library/index parser still accepts the declared Big5; the
+        // actual native default open must never adopt it without selection.
+        let (_,layout,status)=lib.read_html_publication_with_text_status(&unit,&h.id,h.version,&h.sha256,h.size,&||true)?;
+        assert!(matches!(layout,HtmlReaderLayout::Native(_)));
+        assert_eq!(status.encoding(),SourceEncoding::InvalidUtf8);
+        let fallback=Publication::open_comparison(&lib,&loc,&h.sha256,&||true)?;
+        assert!(fallback.undecoded_original&&fallback.source_mode()&&fallback.blocks.is_empty());
+        assert_eq!(fallback.text_display_encoding(),text_status_encoding(SourceEncoding::InvalidUtf8));
+        assert!(fallback.source_view_text().unwrap().1&&fallback.assistant_source().is_none());
+        assert!(Publication::open_default_html(&lib,&loc,&h.sha256,h.size,1,false,&||true).is_err());
+        // Same exact fallback works when the semantic parser has refused.
+        let raw_fallback=Publication::open_undecoded_html(&lib,&loc,&h.sha256,&||true)?;
+        assert_eq!(raw_fallback.source_view_text(),fallback.source_view_text());
         let p=Publication::open_with_encoding(&lib,&loc,&h.sha256,TextEncoding::Big5,&||true)?;
         assert_eq!(p.text_display_encoding(),"Big5");assert_eq!(p.text_coordinate_status().unwrap().lines(),Some(1));assert_eq!(p.bytes,raw.len() as u64);
         let visible=p.blocks.iter().flat_map(|block|block.runs.iter().map(|run|run.text.as_str())).collect::<String>();
         assert!(visible.contains("中文內容")&&!visible.contains("inert"));
         assert_eq!(std::fs::read(lib.verified_attachment_path(&unit,&h.id)?)?,raw);assert_eq!(lib.load(&unit)?.revision,m.revision);
         Ok(())
+    }
+
+    #[test]fn default_html_utf8_ignores_charset_and_recognizes_physical_bom()->Result<()>{
+        let td=tempfile::tempdir()?;let mut lib=Library::open(td.path().join("library"))?;
+        let unit=lib.create("Default HTML encoding fixture")?;
+        let cases=[
+            ("utf8.html",TextEncoding::Utf8,false,"<meta charset=big5><p>中文 UTF-8</p>",SourceEncoding::Utf8,true),
+            ("utf8-bom.html",TextEncoding::Utf8Bom,true,"<meta charset=big5><p>中文 UTF-8</p>",SourceEncoding::Utf8Bom,true),
+            ("utf16-bom.html",TextEncoding::Utf16Le,true,"<p>中文 UTF-8</p>",SourceEncoding::Utf16LeBom,false),
+            ("no-meta-big5.html",TextEncoding::Big5,false,"<p>中文內容</p>",SourceEncoding::InvalidUtf8,false),
+        ];
+        for (name,encoding,bom,markup,expected,semantic) in cases{
+            let path=td.path().join(name);let original=encoding.encode_strict(markup,bom)?;
+            std::fs::write(&path,&original)?;lib.add_attachment(&unit,&path)?;
+            let m=lib.load(&unit)?;let a=m.attachments.iter().find(|a|a.file_name==name).unwrap();
+            let location=reader_tabs::Location{unit:unit.clone(),attachment:a.id.clone(),version:a.version,title:name.into(),
+                cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
+            let p=Publication::open_default_html(&lib,&location,&a.sha256,a.size,1,true,&||true)?;
+            assert_eq!(p.text_coordinate_status().unwrap().encoding(),expected);
+            assert_eq!(p.undecoded_original,!semantic);assert_eq!(p.source_mode(),!semantic);
+            if semantic{
+                let visible=p.blocks.iter().flat_map(|b|b.runs.iter().map(|r|r.text.as_str())).collect::<String>();
+                assert!(visible.contains("中文 UTF-8"));
+            }else{
+                assert!(p.blocks.is_empty()&&p.assistant_source().is_none());
+                let picked=Publication::open_with_encoding(&lib,&location,&a.sha256,encoding,&||true)?;
+                assert_eq!(picked.decoded_text().unwrap().text,markup);assert!(!picked.undecoded_original);
+            }
+            assert_eq!(std::fs::read(lib.verified_attachment_path(&unit,&a.id)?)?,original);
+            assert_eq!(lib.load(&unit)?.revision,m.revision);
+        }Ok(())
     }
 
     #[test]fn verified_source_mode_restores_rendered_anchor_and_independent_comparison()->Result<()>{
