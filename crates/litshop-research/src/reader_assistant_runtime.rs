@@ -214,12 +214,22 @@ impl ReaderDocumentLease{
 /// independent of unrelated record revisions. Every new outbound review
 /// recaptures the actual selected PDF; the resulting fresh exact source
 /// witness, not the old dialog snapshot, is retained through writer admission.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ReaderFullPdfScope{root:(u64,u64),units:(u64,u64),unit:(u64,u64)}
+impl ReaderFullPdfScope{
+    fn capture(reader:&litshop_core::LibraryReader,source:&ReaderAssistantSource)->Result<Self>{
+        source.validate()?;
+        let root=reader.root();let units=root.join("units");
+        Ok(Self{root:crate::identity(root)?,units:crate::identity(&units)?,unit:crate::identity(&units.join(&source.unit_id))?})
+    }
+}
 struct ReaderFullPdfLease{
-    root:PathBuf,page:u32,prepared:crate::reader_pdf_context::PreparedReaderPdfDocumentContext,
+    root:PathBuf,scope:ReaderFullPdfScope,page:u32,prepared:crate::reader_pdf_context::PreparedReaderPdfDocumentContext,
     metadata:ReaderDocumentMetadata,body:serde_json::Value,digest:String,pages:u32,blank_pages:u32,
 }
 impl ReaderFullPdfLease{
     fn capture(reader:&litshop_core::LibraryReader,source:&ReaderAssistantSource,page:u32,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<Self>{
+        let scope=ReaderFullPdfScope::capture(reader,source)?;
         let engine=litshop_pdf::PdfEngine::bind(None).map_err(|_|anyhow::anyhow!("Trusted native PDF runtime is unavailable"))?;
         let prepared=crate::reader_pdf_context::prepare_reader_pdf_document_context(reader,source,&engine,MAX_HISTORY_WIRE,litshop_pdf::MAX_READER_PDF_CONTEXT_PAGES,guard,current)?;
         let m=reader.load(&source.unit_id)?;
@@ -231,22 +241,22 @@ impl ReaderFullPdfLease{
         let body=json!({"document":metadata,"pdf_text":context});
         let bytes=checked_reader_context_bytes(&body,guard,MAX_HISTORY_WIRE)?;
         let digest=format!("{:x}",Sha256::digest(&bytes));
-        let lease=Self{root:reader.root().to_owned(),page,prepared,metadata,body,digest,pages,blank_pages};
+        let lease=Self{root:reader.root().to_owned(),scope,page,prepared,metadata,body,digest,pages,blank_pages};
         lease.check_current(guard,current)?;Ok(lease)
     }
     fn refresh(self:&Arc<Self>,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<Arc<Self>>{
         if self.check_current(guard,current).is_ok(){return Ok(self.clone());}
         ensure!(current(),"Full PDF review cancelled");
         let reader=litshop_core::LibraryReader::open(&self.root)?;
-        ensure!(reader.root()==self.root,"Full PDF library root changed");
+        ensure!(reader.root()==self.root&&ReaderFullPdfScope::capture(&reader,self.prepared.source())?==self.scope,"Full PDF physical library/unit changed; reopen explicitly");
         let new=Self::capture(&reader,self.prepared.source(),self.page,guard,current)?;
-        ensure!(new.digest==self.digest&&new.body==self.body&&new.prepared.context_sha256()==self.prepared.context_sha256(),
+        ensure!(new.scope==self.scope&&new.digest==self.digest&&new.body==self.body&&new.prepared.context_sha256()==self.prepared.context_sha256(),
             "Full PDF text or bibliographic metadata changed; explicitly reopen conversation");
         Ok(Arc::new(new))
     }
     fn check_current(&self,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<()>{
         let reader=litshop_core::LibraryReader::open(&self.root)?;
-        ensure!(reader.root()==self.root,"Full PDF library root changed");
+        ensure!(reader.root()==self.root&&ReaderFullPdfScope::capture(&reader,self.prepared.source())?==self.scope,"Full PDF physical library/unit changed");
         let context=self.prepared.preview(&reader,guard,current)?;
         let m=reader.load(&self.prepared.source().unit_id)?;
         ensure!(m.revision==self.prepared.unit_revision()&&!m.deleted,"PDF metadata revision changed");
@@ -254,7 +264,8 @@ impl ReaderFullPdfLease{
         ensure!(metadata==self.metadata,"Reviewed PDF bibliographic metadata changed");
         let body=json!({"document":metadata,"pdf_text":context});
         let bytes=checked_reader_context_bytes(&body,guard,MAX_HISTORY_WIRE)?;
-        ensure!(body==self.body&&format!("{:x}",Sha256::digest(&bytes))==self.digest&&current(),"Reviewed full PDF context changed");Ok(())
+        ensure!(body==self.body&&format!("{:x}",Sha256::digest(&bytes))==self.digest&&current()
+            &&ReaderFullPdfScope::capture(&reader,self.prepared.source())?==self.scope,"Reviewed full PDF context changed");Ok(())
     }
 }
 struct RetainedReaderHistory{root:PathBuf,record:ReaderAssistantRecord}
@@ -615,5 +626,31 @@ impl Drop for ReaderAssistantRuntime {
                 if !entries.is_empty() { std::thread::sleep(std::time::Duration::from_millis(25)); }
             }
         });
+    }
+}
+
+
+#[cfg(all(test,target_os="linux"))]
+mod full_pdf_scope_tests{
+    use super::*;
+    #[test]
+    fn full_pdf_scope_retains_physical_library_and_unit_across_note_revision()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().join("library");
+        let mut library=litshop_core::Library::open(&root)?;let unit=library.create("Fixture")?;
+        let source_file=temp.path().join("fixture.pdf");std::fs::write(&source_file,b"%PDF-1.4 fixture source")?;library.add_attachment(&unit,&source_file)?;
+        let a=library.load(&unit)?.attachments[0].clone();
+        let source=ReaderAssistantSource{unit_id:unit.clone(),attachment_id:a.id,attachment_version:a.version,delta_id:None,sha256:a.sha256};
+        let reader=litshop_core::LibraryReader::open(&root)?;let first=ReaderFullPdfScope::capture(&reader,&source)?;
+        let metadata=litshop_core::Metadata{creators:vec!["Fixture author".into()],..Default::default()};
+        library.set_metadata(&unit,metadata)?;
+        assert_eq!(first,ReaderFullPdfScope::capture(&reader,&source)?);
+        // Physical fixture unit replacement with the same path is not a
+        // continuation authority. Hold the original directory to avoid inode
+        // reuse; no fake marker, no outside-library/user data.
+        let old=root.join("units").join(&unit);let held=temp.path().join("held-unit");
+        std::fs::rename(&old,&held)?;std::fs::create_dir(&old)?;
+        assert_ne!(first,ReaderFullPdfScope::capture(&reader,&source)?);
+        std::fs::remove_dir(&old)?;std::fs::rename(&held,&old)?;
+        assert_eq!(first,ReaderFullPdfScope::capture(&reader,&source)?);Ok(())
     }
 }
