@@ -211,6 +211,7 @@ pub(crate) struct ControlledOwnerReview{
     #[cfg(test)] expected_head:Head,
     #[cfg(test)] actions:Vec<Action>,
     #[cfg(test)] proof:ControlledOwnerProof,
+    #[cfg(test)] owner_lifetime:Option<ControlledOwnerLifetime>,
 }
 #[cfg(test)]
 enum ControlledOwnerProof{
@@ -218,12 +219,77 @@ enum ControlledOwnerProof{
     Settlement(ControlledPendingSettlement,Option<litshop_plugins::acp_sessions::ControlledWriterReceipt>),
     Final(litshop_plugins::acp_sessions::ControlledCompletedTurn),
 }
+/// Native-only test presentation. Scope/nonce/digest remain host binding
+/// metadata, not a provider message or an arbitrary serialized capability.
+#[cfg(test)]
+pub(crate) struct ControlledOwnerReviewView{
+    task_id:String,run_id:String,schedule_revision:u64,
+    request_id:String,review_sha256:String,safe_input:String,
+    // Host-local handle, never part of a renderer or model payload.
+    owner_lifetime:ControlledOwnerLifetime,
+}
+#[cfg(test)]
+impl ControlledOwnerReviewView{
+    pub(crate) fn task_id(&self)->&str{&self.task_id}
+    pub(crate) fn run_id(&self)->&str{&self.run_id}
+    pub(crate) fn schedule_revision(&self)->u64{self.schedule_revision}
+    pub(crate) fn request_id(&self)->&str{&self.request_id}
+    pub(crate) fn review_sha256(&self)->&str{&self.review_sha256}
+    pub(crate) fn safe_input(&self)->&str{&self.safe_input}
+    pub(crate) fn owner_lifetime(&self)->ControlledOwnerLifetime{self.owner_lifetime.clone()}
+}
+/// One-way owner lifetime, retained by the native view and its consumed
+/// decision. No reactivation setter on a revoked token; a new review cannot
+/// reuse the old token as authority.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ControlledOwnerLifetime(std::sync::Arc<std::sync::atomic::AtomicBool>);
+#[cfg(test)]
+impl ControlledOwnerLifetime{
+    pub(crate) fn new()->Self{Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)))}
+    pub(crate) fn revoke(&self){self.0.store(false,std::sync::atomic::Ordering::Release);}
+    pub(crate) fn live(&self)->bool{self.0.load(std::sync::atomic::Ordering::Acquire)}
+    fn same(&self,other:&Self)->bool{std::sync::Arc::ptr_eq(&self.0,&other.0)}
+}
+/// The actual native response must carry the exact review identity and the
+/// same revocable owner lifetime through CAS and the real worker release.
+/// No Clone/serde, no approval reconstructed from a journal or raw boolean.
+#[cfg(test)]
+pub(crate) struct ControlledOwnerDecision{
+    request_id:String,review_sha256:String,approved:bool,
+    owner_live:ControlledOwnerLifetime,
+}
+#[cfg(test)]
+impl ControlledOwnerDecision{
+    pub(crate) fn from_native_response(request_id:String,review_sha256:String,approved:bool,
+        owner_live:ControlledOwnerLifetime)->Self{
+        Self{request_id,review_sha256,approved,owner_live}
+    }
+    fn live(&self)->bool{self.owner_live.live()}
+}
 #[cfg(test)]
 impl ControlledOwnerReview{
     fn prepared(&self)->Result<&litshop_plugins::acp_sessions::ControlledPreparedOwnerInput>{
         match &self.proof{ControlledOwnerProof::Prepared(input)=>Ok(input),_=>anyhow::bail!("Not a prepared input review")}
     }
     pub(crate) fn request_id(&self)->&str{self.prepared().expect("prepared owner input review").request_id()}
+    fn review_digest(&self)->Result<String>{
+        let input=self.prepared()?;
+        let safe=input.reviewed_safe_owner_input();
+        ensure!(format!("{:x}",Sha256::digest(safe.as_bytes()))==input.owner_input_sha256(),"Prepared safe owner input differs");
+        Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(&("litshop.controlled-owner-review.v1",
+            self.expected_head.seq,&self.expected_head.digest,self.expected_head.bytes,&self.actions,safe))?)))
+    }
+    pub(crate) fn native_review_view(&self,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<ControlledOwnerReviewView>{
+        let input=self.prepared()?;
+        let [Action::InteractiveOwnerTurn{task,run,..},_,_]=self.actions.as_slice() else{anyhow::bail!("Exact owner review batch unavailable")};
+        let safe=input.reviewed_safe_owner_input();
+        guard.check_bytes(safe.as_bytes())?;
+        let lifetime=self.owner_lifetime.as_ref().context("Prepared native owner lifetime missing")?;
+        ensure!(lifetime.live(),"Native owner review retired");
+        Ok(ControlledOwnerReviewView{task_id:task.clone(),run_id:run.clone(),schedule_revision:self.expected_head.seq,
+            request_id:input.request_id().into(),review_sha256:self.review_digest()?,safe_input:safe.into(),owner_lifetime:lifetime.clone()})
+    }
     fn authorizes(&self,seq:u64,task:&str,run:&str,event:&OwnerTurnEvent)->bool{
         seq.checked_sub(self.expected_head.seq).and_then(|n|n.checked_sub(1)).and_then(|n|self.actions.get(n as usize))
             ==Some(&Action::InteractiveOwnerTurn{task:task.into(),run:run.into(),operation:event.clone()})
@@ -263,6 +329,7 @@ impl ControlledOwnerReview{
 #[cfg(test)]
 pub(crate) struct ControlledCommittedOwnerIntent{
     input:litshop_plugins::acp_sessions::ControlledPreparedOwnerInput,intent_sequence:u64,
+    owner_live:ControlledOwnerLifetime,
 }
 #[cfg(test)]
 impl ControlledCommittedOwnerIntent{
@@ -431,7 +498,7 @@ impl StudyStore{
             action(OwnerTurnEvent::Claim{expected:self.head.seq.checked_add(1).context("Owner checkpoint sequence overflow")?,claim:claim.clone()}),
             action(OwnerTurnEvent::Intent{expected:self.head.seq.checked_add(2).context("Owner claim sequence overflow")?,
                 request_id:claim.request_id,bound_wire_sha256:claim.bound_wire_sha256})];
-        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions,proof:ControlledOwnerProof::Prepared(input)};
+        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions,proof:ControlledOwnerProof::Prepared(input),owner_lifetime:Some(ControlledOwnerLifetime::new())};
         review.validate_batch(&self.head,&review.actions)?;
         Ok(review)
     }
@@ -440,21 +507,23 @@ impl StudyStore{
     /// checks exact live worker, immutable archive, disclosure and role/lease
     /// *without* holding the SessionManager State lock. Generic append cannot
     /// publish these events. Returned evidence is not permission to replay.
-    pub(crate) fn commit_controlled_owner_input_fixture(&mut self,review:ControlledOwnerReview,approved:bool,
+    pub(crate) fn commit_controlled_owner_input_fixture(&mut self,review:ControlledOwnerReview,decision:ControlledOwnerDecision,
         current:&dyn Fn(&litshop_plugins::acp_sessions::ControlledPreparedOwnerInput)->bool)->Result<ControlledCommittedOwnerIntent>{
-        ensure!(approved,"Owner continuation review declined");
+        ensure!(decision.approved&&decision.live()&&decision.request_id==review.request_id()
+            &&decision.review_sha256==review.review_digest()?&&review.owner_lifetime.as_ref().is_some_and(|l|l.same(&decision.owner_live)),
+            "Owner continuation review declined, revoked or changed");
         review.validate_batch(&self.head,&review.actions)?;
         let actions=review.actions.clone();
         let input=review.prepared()?;
-        self.append_guarded_with_interactive_admissions(actions,&||current(input),None,Some(&review))?;
+        self.append_guarded_with_interactive_admissions(actions,&||decision.live()&&current(input)&&decision.live(),None,Some(&review))?;
         let ControlledOwnerProof::Prepared(input)=review.proof else{unreachable!()};
-        Ok(ControlledCommittedOwnerIntent{input,intent_sequence:self.head.seq})
+        Ok(ControlledCommittedOwnerIntent{input,intent_sequence:self.head.seq,owner_live:decision.owner_live})
     }
 
     /// Before queue admission verify exact committed intent under the sole
     /// writer. No other author is polled until settlement.
     pub(crate) fn consume_controlled_owner_intent(&self,id:&str,run:&str,intent:ControlledCommittedOwnerIntent)
-        ->Result<(litshop_plugins::acp_sessions::ControlledPreparedOwnerInput,ControlledPendingSettlement)>{
+        ->Result<(litshop_plugins::acp_sessions::ControlledPreparedOwnerInput,ControlledPendingSettlement,ControlledOwnerLifetime)>{
         self.healthy()?;
         let row=self.state.interactive.owner_turns.rows.get(run).context("Missing committed owner intent")?;
         let owner_turn::OwnerTurnState::Intent{claim}=&row.state else{anyhow::bail!("Owner intent already settled")};
@@ -464,15 +533,31 @@ impl StudyStore{
             &&claim.owner_input_sha256==intent.input.owner_input_sha256()&&claim.bound_wire_sha256==intent.input.bound_wire_sha256(),
             "Exact current committed owner intent changed");
         let pending=ControlledPendingSettlement{checkpoint:row.checkpoint.clone(),claim:claim.clone(),sequence:row.sequence};
-        Ok((intent.input,pending))
+        Ok((intent.input,pending,intent.owner_live))
     }
     pub(crate) fn settle_controlled_owner_intent(&mut self,pending:ControlledPendingSettlement,
-        receipt:Option<litshop_plugins::acp_sessions::ControlledWriterReceipt>)->Result<()>{
+        receipt:Option<litshop_plugins::acp_sessions::ControlledWriterReceipt>,owner:&ControlledOwnerLifetime)->Result<bool>{
         ensure!(self.head.seq==pending.sequence,"Owner intent settlement must precede any other journal author");
+        let receipt=if owner.live(){receipt}else{None};
+        let positive=receipt.is_some();
         let action=pending.action(receipt.as_ref())?;
-        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions:vec![action.clone()],
-            proof:ControlledOwnerProof::Settlement(pending,receipt)};
-        self.append_guarded_with_interactive_admissions(vec![action],&||true,None,Some(&review))
+        let before=self.head.clone();
+        let review=ControlledOwnerReview{expected_head:before.clone(),actions:vec![action.clone()],
+            proof:ControlledOwnerProof::Settlement(pending,receipt),owner_lifetime:None};
+        let result=self.append_guarded_with_interactive_admissions(vec![action],&||!positive||owner.live(),None,Some(&review));
+        if result.is_err()&&positive&&!owner.live()&&self.head==before&&self.healthy().is_ok(){
+            // Revocation with a known rollback/exact unchanged head can
+            // record no-authority uncertainty, never repeat writer delivery.
+            // An uncertain I/O commit faults the Store and is NOT retried.
+            let ControlledOwnerProof::Settlement(pending,_)=review.proof else{unreachable!()};
+            let action=pending.action(None)?;
+            let retired=ControlledOwnerReview{expected_head:before,actions:vec![action.clone()],
+                proof:ControlledOwnerProof::Settlement(pending,None),owner_lifetime:None};
+            self.append_guarded_with_interactive_admissions(vec![action],&||true,None,Some(&retired))?;
+            return Ok(false);
+        }
+        result?;
+        Ok(positive)
     }
 
 
@@ -509,7 +594,7 @@ impl StudyStore{
             output_sha256};
         let actions=vec![Action::InteractiveOwnerTurn{task:id.into(),run:run.into(),operation:OwnerTurnEvent::FinalCompleted{expected:row.sequence,receipt}},
             Action::Finish{id:id.into(),run:run.into(),status:TaskStatus::Succeeded,output:output.into()}];
-        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions:actions.clone(),proof:ControlledOwnerProof::Final(proof)};
+        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions:actions.clone(),proof:ControlledOwnerProof::Final(proof),owner_lifetime:None};
         let denied=std::cell::Cell::new(false);
         let current=||{let valid=guard();if !valid{denied.set(true);}valid};
         match self.append_guarded_with_interactive_admissions(actions,&current,None,Some(&review)){

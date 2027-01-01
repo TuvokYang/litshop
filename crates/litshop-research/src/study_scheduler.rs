@@ -41,7 +41,7 @@ pub(crate) use result_completion::{read_result_completion,ResultCompletion};
 #[path="study_task_replacement.rs"] pub(crate) mod task_replacement;
 #[path="study_interactive_mode.rs"] mod interactive_mode;
 #[cfg(test)]
-pub(crate) use interactive_mode::{ControlledInteractiveCheckpoint,ControlledOwnerReview,ControlledCommittedOwnerIntent};
+pub(crate) use interactive_mode::{ControlledInteractiveCheckpoint,ControlledOwnerReview,ControlledCommittedOwnerIntent,ControlledOwnerReviewView,ControlledOwnerDecision,ControlledOwnerLifetime};
 pub use task_replacement::{TaskReplacementDraft,TaskReplacementReceipt,ReplacementHandoffOrigin,TaskReplacementPreview,ReplacementTaskView,ReplacementTodoView};
 pub use handoff::*;
 #[path="study_prompt_graph_controls.rs"] mod graph_controls;

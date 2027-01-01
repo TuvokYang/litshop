@@ -159,3 +159,59 @@ final lifecycle report and successful result only after the worker reaps;
 denial records uncertainty and never accepted scientific success. Reopen
 the original scheduler history and compare exact rows. A real provider
 or production interactive mode is not being claimed.
+
+## Exact native-owner review response (controlled test gate)
+
+The owner-input route remains **test-only**. Its previous move-only review
+bound safe owner input and the frozen wire but exposed only digests and
+accepted a direct fixture Boolean decision. That was not yet a truthful
+native review entry. The existing controlled route now presents an immutable
+host-local review view of the **actual projected safe owner text** (not raw
+credentials and not a fabricated re-projection), exact task/run and schedule
+cursor, request identity and an independent review digest over the original
+head, three ordered CAS actions and exact safe input. The frozen provider/
+environment wire stays private. A future native renderer shows the exact
+safe text and current role/task context, not raw internal UUID or JSON.
+
+The same controlled owner view holds a private one-way lifetime token.
+A native decision consumes the exact request and review digest, proves
+pointer identity of the original lifetime, and explicitly approves/declines.
+An unrelated live token cannot borrow approval. It is not serializable or
+reconstructible from the historical journal. Revocation is irreversible.
+The same lifetime is checked at the actual transaction precommit guard and
+travels with the move-only durable intent. After intent, a revoked lifetime
+or stale held actor records exact no-authority Uncertain, closes/reaps, and
+never creates a new Ready window or retries the prompt. The before-journal
+source/role/lifecycle proof and existing actual before-writer callback both
+check that same token; a writer callback can genuinely retire it. Positive
+writer settlement also checks lifetime in the real head-CAS commit.
+Only a known rolled-back settlement and unchanged healthy journal can
+downgrade to explicit uncertainty. Unknown disk/commit outcome faults the
+store; it is not retried. A historical writer queue bit is not a provider
+success or permission to run again.
+
+The existing actual controlled Native/XML tests now require the exact
+native presentation (including a controlled known literal projected to a
+different exact owner-safe sentence), test wrong review digest and unrelated owner lifetime
+in addition to owner decline, stale checklist/head and late commit denial.
+The real second-input fixture tests success, revoke the same lifetime
+inside the actual before-writer callback, and revocation of an already
+durable intent before local prompt admission. Assert actual provider
+process/frame counts, matching transcript prefix, no invented terminal,
+Uncertain when revoked and replay-safe original SQLite history after
+physical reaping. No separate DB/schema/production feature or native UI/RPC
+is enabled. Rust source syntax only in this checkpoint; actual locked
+type-check and real tests still required.
+
+Remaining production work is deliberately not hidden: a real trusted
+native host modal/owner action must own this immutable review and live
+lifetime, route close/cancel to the existing scheduler, and run the same
+CAS/release logic through the **sole background StudyRunner**. Production
+cannot hold the entire scheduler idle during multiple actors indefinitely;
+an explicit bounded exact task/actor reservation must fence relevant
+concurrent lifecycle/checklist/dependency/graph/role authors until writer
+admission or uncertainty settles, without ever holding SQLite or State
+across remote waits. The original test-only held-runner lane proves one
+two-input sequence but does not yet provide that asynchronous production
+reservation or Windows/native GUI acceptance. No role switch, automatic
+Coordinator trigger, generic send or public endpoint is authorized.

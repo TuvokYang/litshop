@@ -2105,7 +2105,7 @@ impl StudyRunner {
     /// Preparation reserves its once-only logical window but writes nothing.
     #[cfg(test)]
     fn review_controlled_owner_input(&self,id:&str,run:&str,expected_schedule:u64,request_id:String,input:&str)
-        ->Result<crate::study_scheduler::ControlledOwnerReview>{
+        ->Result<(crate::study_scheduler::ControlledOwnerReview,crate::study_scheduler::ControlledOwnerReviewView)>{
         let s=self.state();
         let active=s.active.get(run).context("Current controlled actor missing")?;
         ensure!(!s.faulted&&active.controlled_interactive&&active.task_id==id&&s.store.snapshot()?.revision==expected_schedule
@@ -2119,13 +2119,15 @@ impl StudyRunner {
         checkpoint.validate_live_lifecycle(&life.snapshot()?)?;
         ensure!(active.current(&s.store,run)&&s.sessions.controlled_owner_input_current(run,ready,&prepared),
             "Controlled owner review scope changed");
-        s.store.review_controlled_owner_input_fixture(id,run,ready,checkpoint,prepared)
+        let review=s.store.review_controlled_owner_input_fixture(id,run,ready,checkpoint,prepared)?;
+        let view=review.native_review_view(&s.sessions.result_guard())?;
+        Ok((review,view))
     }
     /// Sole existing scheduler owner. Persist exact reviewed safe owner
     /// input digests first, never send from the review or on DB failure.
     /// Actual mailbox/writer settlement is deliberately not enabled here.
     #[cfg(test)]
-    fn commit_controlled_owner_input(&mut self,id:&str,run:&str,review:crate::study_scheduler::ControlledOwnerReview,approved:bool,
+    fn commit_controlled_owner_input(&mut self,id:&str,run:&str,review:crate::study_scheduler::ControlledOwnerReview,decision:crate::study_scheduler::ControlledOwnerDecision,
         owner_guard:&dyn Fn()->bool)->Result<crate::study_scheduler::ControlledCommittedOwnerIntent>{
         let s=self.state_mut();
         let active=s.active.get(run).context("Current controlled actor missing")?;
@@ -2137,7 +2139,7 @@ impl StudyRunner {
         let life=grant.lease.lifecycle().context("Reviewed lifecycle lease missing")?;
         checkpoint.validate_live_lifecycle(&life.snapshot()?)?;
         let sessions=&s.sessions;
-        s.store.commit_controlled_owner_input_fixture(review,approved,&|input|{
+        s.store.commit_controlled_owner_input_fixture(review,decision,&|input|{
             // All these checks execute outside SessionManager State locks.
             // Exact scheduler task/checklist/dependency and graph receipt
             // are separately fenced in the sole writer reducer + head CAS.
@@ -2154,18 +2156,28 @@ impl StudyRunner {
     fn release_controlled_owner_intent(&mut self,id:&str,run:&str,intent:crate::study_scheduler::ControlledCommittedOwnerIntent,
         writer_guard:litshop_plugins::acp::OwnedTurnGuard)->Result<bool>{
         let s=self.state_mut();
-        let active=s.active.get(run).context("Controlled actor unavailable")?;
-        ensure!(!s.faulted&&active.controlled_interactive&&active.task_id==id&&active.current(&s.store,run),"Controlled actor changed");
-        let Phase::InteractiveAwaiting{ready,checkpoint}=&active.phase else{anyhow::bail!("Controlled Ready unavailable")};
-        s.store.validate_controlled_interactive_ready(id,run,ready,checkpoint)?;
-        let grant=active.grant.as_ref().context("Exact controlled lease unavailable")?;
-        let role=active.role.clone().context("Exact controlled role unavailable")?;
-        let gate=grant.gate.clone();let lease=grant.lease.clone();
-        let lifecycle=checkpoint.live_lifecycle_guard(lease.clone());
-        let current=Arc::new(move||gate.load(Ordering::Acquire)&&role.current()&&lease.authorized()&&lifecycle())
-            as litshop_plugins::acp::OwnedTurnGuard;
-        let (input,pending)=s.store.consume_controlled_owner_intent(id,run,intent)?;
-        let release=s.sessions.release_controlled_owner_input(run,ready,input,current,writer_guard);
+        // Take the exact durable intent before evaluating further live
+        // authority. A revoked owner or stale actor after Intent settles
+        // uncertainty (no new admission/replay), not a pre-intent refusal.
+        let (input,pending,owner_live)=s.store.consume_controlled_owner_intent(id,run,intent)?;
+        let release=(||{
+            ensure!(owner_live.live(),"Controlled owner retired after durable intent");
+            let active=s.active.get(run).context("Controlled actor unavailable")?;
+            ensure!(!s.faulted&&active.controlled_interactive&&active.task_id==id&&active.current(&s.store,run),"Controlled actor changed");
+            let Phase::InteractiveAwaiting{ready,checkpoint}=&active.phase else{anyhow::bail!("Controlled Ready unavailable")};
+            s.store.validate_controlled_interactive_ready(id,run,ready,checkpoint)?;
+            let grant=active.grant.as_ref().context("Exact controlled lease unavailable")?;
+            let role=active.role.clone().context("Exact controlled role unavailable")?;
+            let gate=grant.gate.clone();let lease=grant.lease.clone();
+            let lifecycle=checkpoint.live_lifecycle_guard(lease.clone());
+            let owner=owner_live.clone();
+            let current=Arc::new(move||owner.live()&&gate.load(Ordering::Acquire)&&role.current()&&lease.authorized()&&lifecycle()&&owner.live())
+                as litshop_plugins::acp::OwnedTurnGuard;
+            let owner=owner_live.clone();
+            let exact_writer=Arc::new(move||owner.live()&&writer_guard()&&owner.live())
+                as litshop_plugins::acp::OwnedTurnGuard;
+            s.sessions.release_controlled_owner_input(run,ready,input,current,exact_writer)
+        })();
         let mut admitted=None;
         let mut observed_turn=None;
         if let Ok((turn,mut observer))=release{
@@ -2183,8 +2195,13 @@ impl StudyRunner {
         }
         // A negative/unknown observation is never proof of no send or
         // permission to retry; settle consumed intent, then close/reap.
-        if let Err(e)=s.store.settle_controlled_owner_intent(pending,admitted){
-            s.faulted=true;let _=s.close(run,Terminal::interrupted());return Err(e)
+        // A retired owner before durable settlement cannot create an
+        // authorized HostAdmitted receipt merely from a historical bit.
+        if !owner_live.live(){admitted=None;observed_turn=None;}
+        match s.store.settle_controlled_owner_intent(pending,admitted,&owner_live){
+            Ok(true) if owner_live.live()=>{},
+            Ok(_)=>observed_turn=None,
+            Err(e)=>{s.faulted=true;let _=s.close(run,Terminal::interrupted());return Err(e)}
         }
         if let Some(turn)=observed_turn{
             let active=s.active.get_mut(run).context("Controlled actor disappeared")?;
@@ -3390,7 +3407,7 @@ for line in sys.stdin:
         use litshop_core::Library;
         use litshop_plugins::agent_profiles::{AgentRegistry,AgentRoles,ResearchAccess,ResearchTransport};
         for transport in ["native","xml"]{
-            for scenario in ["committed","declined","stale-checklist","late-revocation"]{
+            for scenario in ["committed","declined","wrong-review-digest","wrong-owner-lifetime","stale-checklist","late-revocation"]{
                 let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");
                 let _library=Library::open(&library)?;
                 let project=StudyProject::create(&tmp.path().join("projects"),&library,"Controlled owner input","")?;
@@ -3420,8 +3437,11 @@ for line in sys.stdin:
                 let owner_text="Review the additional observation";
                 assert!(runner.review_controlled_owner_input(&id,&run,cursor-1,request.clone(),owner_text).is_err(),"stale displayed cursor");
                 let before=runner.history(0,100)?;
-                let review=runner.review_controlled_owner_input(&id,&run,cursor,request.clone(),owner_text)?;
+                let (review,view)=runner.review_controlled_owner_input(&id,&run,cursor,request.clone(),owner_text)?;
                 assert_eq!(review.request_id(),request);
+                assert_eq!((view.task_id(),view.run_id(),view.schedule_revision()),(id.as_str(),run.as_str(),cursor));
+                assert_eq!(view.request_id(),request);
+                assert_eq!(view.safe_input(),owner_text,"native review must show the exact safe owner input");
                 assert_eq!(runner.history(0,100)?,before,"owner preparation alone writes no journal");
                 assert!(runner.review_controlled_owner_input(&id,&run,cursor,request.clone(),owner_text).is_err(),"duplicate owner request");
                 assert!(runner.review_controlled_owner_input(&id,&run,cursor,uuid::Uuid::new_v4().to_string(),owner_text).is_err(),"same actual Ready window cannot reserve another message");
@@ -3431,7 +3451,11 @@ for line in sys.stdin:
                 }
                 let before_commit=runner.history(0,100)?;
                 let calls=std::cell::Cell::new(0usize);
-                let result=runner.commit_controlled_owner_input(&id,&run,review,scenario!="declined",&||{
+                let digest=if scenario=="wrong-review-digest"{"0".repeat(64)}else{view.review_sha256().into()};
+                let lifetime=if scenario=="wrong-owner-lifetime"{crate::study_scheduler::ControlledOwnerLifetime::new()}else{view.owner_lifetime()};
+                let decision=crate::study_scheduler::ControlledOwnerDecision::from_native_response(view.request_id().into(),digest,
+                    scenario!="declined",lifetime);
+                let result=runner.commit_controlled_owner_input(&id,&run,review,decision,&||{
                     let n=calls.get()+1;calls.set(n);
                     // Two outer live checks per CAS guard; rollback only
                     // on the real transaction's second guard invocation.
@@ -3488,7 +3512,8 @@ for line in sys.stdin:
         use litshop_plugins::{agent_profiles::{AgentRegistry,AgentRoles,ResearchAccess,ResearchTransport},
             turn_transcript::TurnTranscriptStore,turn_telemetry::TurnOutcome};
         for transport in ["native","xml"]{
-            for allow in [true,false]{
+            for scenario in ["admitted","late-writer-revoke","revoked-after-intent"]{
+                let allow=scenario=="admitted";
                 let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");let _library=Library::open(&library)?;
                 let project=StudyProject::create(&tmp.path().join("projects"),&library,"Controlled second owner input","")?;
                 let trace=tmp.path().join("actual-worker-trace");
@@ -3515,13 +3540,35 @@ for line in sys.stdin:
                 let epoch=status.session_epoch;let first=status.completed_turn.context("Actual first turn missing")?;
                 let first_expected=if transport=="native"{1}else{3};assert_eq!(first,first_expected);
                 let request=uuid::Uuid::new_v4().to_string();let cursor=runner.snapshot()?.revision;
+                let raw_owner_text="fixture owner private marker";
                 let owner_text="Review the additional observation";
-                let review=runner.review_controlled_owner_input(&id,&run,cursor,request.clone(),owner_text)?;
-                let intent=runner.commit_controlled_owner_input(&id,&run,review,true,&||true)?;
+                let guard=runner.state().sessions.result_guard();
+                // Known synthetic literal exercises the actual owner
+                // credential projector. Review and provider must see
+                // the safe text, never the unprojected owner draft.
+                guard.replace_matcher_and_projector_with_bound(
+                    Arc::new(move|bytes|bytes==raw_owner_text.as_bytes()),
+                    Arc::new(move|text,_|Some(if text==raw_owner_text{owner_text.into()}else{text.to_owned()})),
+                    raw_owner_text.len());
+                assert_eq!(guard.project_prompt(raw_owner_text)?,owner_text);
+                let (review,view)=runner.review_controlled_owner_input(&id,&run,cursor,request.clone(),raw_owner_text)?;
+                assert_eq!(view.safe_input(),owner_text);
+                assert!(!view.safe_input().contains(raw_owner_text));
+                let owner_live=view.owner_lifetime();
+                let decision=crate::study_scheduler::ControlledOwnerDecision::from_native_response(view.request_id().into(),view.review_sha256().into(),true,owner_live.clone());
+                let intent=runner.commit_controlled_owner_input(&id,&run,review,decision,&||true)?;
                 let intent_sequence=intent.intent_sequence();
+                if scenario=="revoked-after-intent"{owner_live.revoke();}
                 let writer_seen=Arc::new(AtomicBool::new(false));let seen=writer_seen.clone();
-                assert_eq!(runner.release_controlled_owner_intent(&id,&run,intent,Arc::new(move||{seen.store(true,Ordering::Release);allow}))?,allow);
-                assert!(writer_seen.load(Ordering::Acquire),"Real before-writer callback was reached");
+                let owner_at_writer=owner_live.clone();let revoke_at_writer=scenario=="late-writer-revoke";
+                assert_eq!(runner.release_controlled_owner_intent(&id,&run,intent,Arc::new(move||{
+                    seen.store(true,Ordering::Release);
+                    // Revoke the SAME native approval lifetime inside the
+                    // actual pre-writer callback, not a synthetic result.
+                    if revoke_at_writer{owner_at_writer.revoke();}
+                    true
+                }))?,allow);
+                assert_eq!(writer_seen.load(Ordering::Acquire),scenario!="revoked-after-intent","Real before-writer boundary classification");
                 let receipt=runner.history(0,100)?.into_iter().find(|e|e.seq==intent_sequence+1).context("Exact settlement absent")?;
                 assert_eq!(receipt.payload["operation"]["step"].as_str(),Some(if allow{"host_admitted"}else{"uncertain"}));
                 assert!(runner.review_controlled_owner_input(&id,&run,runner.snapshot()?.revision,request.clone(),owner_text).is_err(),"Consumed window cannot be replayed");
@@ -3536,10 +3583,15 @@ for line in sys.stdin:
                 let store=TurnTranscriptStore::device_existing()?.context("Actual controlled transcript unavailable")?;
                 let rows=store.list_session(&run,10)?;
                 assert!(rows.iter().all(|row|row.session_epoch==epoch&&row.scope.task_id.as_deref()==Some(id.as_str())));
-                let sent=store.read(&epoch,first+1)?;
-                assert_eq!(sent.start.user_text,owner_text);
+                if scenario=="revoked-after-intent"{
+                    assert!(store.read(&epoch,first+1).is_err(),"Revoked durable intent entered local prompt journal");
+                    assert_eq!(rows.len(),first as usize);
+                }else{
+                    let sent=store.read(&epoch,first+1)?;
+                    assert_eq!(sent.start.user_text,owner_text);
+                    if allow{assert_eq!(sent.terminal.as_ref().context("Actual second prompt terminal missing")?.outcome,TurnOutcome::Completed);}
+                }
                 if allow{
-                    assert_eq!(sent.terminal.as_ref().context("Actual second prompt terminal missing")?.outcome,TurnOutcome::Completed);
                     assert_eq!(rows.len(),if transport=="native"{2}else{5});
                     for row in &rows{assert_eq!(row.outcome,Some(TurnOutcome::Completed));}
                 }

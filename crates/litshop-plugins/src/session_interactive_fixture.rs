@@ -364,6 +364,9 @@ impl ControlledPreparedOwnerInput{
     pub fn request_id(&self)->&str{&self.prepared.request}
     pub fn logical_id(&self)->&str{&self.prepared.logical_id}
     pub fn owner_input_sha256(&self)->&str{&self.owner_input_sha256}
+    /// Display only the exact already-projected owner text in this test
+    /// lane. The frozen provider/environment wire remains private.
+    pub fn reviewed_safe_owner_input(&self)->&str{&self.prepared.text}
     pub fn bound_wire_sha256(&self)->&str{&self.bound_wire_sha256}
     pub fn bound_bytes(&self)->usize{self.prepared.bound.len()}
 }
