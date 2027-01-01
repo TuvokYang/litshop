@@ -164,7 +164,15 @@ pub struct AgentOptionView {
     pub values:Vec<(ConfigValue,String)>,
     research_control_allowed:bool,
 }
+pub use crate::research_controls::ModelCapacityControl;
 impl AgentOptionView {
+    /// A genuine currently parsed provider selection, neither measured
+    /// usage nor a guessed catalog model limit. Other options keep their
+    /// existing generic presentation; legacy/read-only values do not qualify.
+    pub fn model_capacity_control(&self)->Option<ModelCapacityControl>{
+        if !self.research_control_allowed||self.legacy.is_some()||!matches!(&self.current,ConfigValue::Select(_)){return None;}
+        crate::research_controls::capacity_control(self.category.as_deref(),&self.id)
+    }
     /// Explicit composer policy, including original grouped metadata.
     /// Provider option display is not a host authorization.
     pub fn research_control_allowed(&self)->bool{self.research_control_allowed}
