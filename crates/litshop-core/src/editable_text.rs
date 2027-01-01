@@ -148,6 +148,29 @@ impl EditableTextSource{
     pub fn bytes(&self)->&[u8]{&self.bytes}
     pub fn path(&self)->&Path{&self.path}
     pub fn sha256(&self)->&str{&self.snapshot.sha256}
+    /// Device-local opaque preference identity. No source locator or native
+    /// identifiers are serialized outside this digest. A changed file, parent,
+    /// path or captured content starts a fresh identity; an exact save receipt
+    /// can explicitly carry a prior owner choice forward.
+    pub fn encoding_preference_key(&self)->String{
+        let mut hash=Sha256::new();hash.update(b"litshop-ordinary-text-encoding-v1\0");
+        let path=self.path.as_os_str().as_encoded_bytes();
+        hash.update((path.len() as u64).to_be_bytes());hash.update(path);
+        for value in [self.parent_identity.0,self.parent_identity.1,self.snapshot.identity.0,self.snapshot.identity.1,self.snapshot.len]{hash.update(value.to_be_bytes());}
+        for value in [self.snapshot.change.0,self.snapshot.change.1]{hash.update(value.to_be_bytes());}
+        let (before,delta)=match self.snapshot.modified.duration_since(std::time::UNIX_EPOCH){Ok(d)=>(false,d),Err(e)=>(true,e.duration())};
+        hash.update([u8::from(before)]);hash.update(delta.as_secs().to_be_bytes());hash.update(delta.subsec_nanos().to_be_bytes());
+        hash.update(self.snapshot.sha256.as_bytes());hex::encode(hash.finalize())
+    }
+    /// Reopen/encoding review against this exact captured ordinary source.
+    /// The editor must not remember a choice for a superseded physical file.
+    pub fn check_current(&self)->Result<()>{
+        let parent=self.exact_parent()?;
+        let path=self.path.parent().context("Text parent missing")?;
+        let name=self.path.file_name().context("Text name missing")?;
+        ensure!(capture(&parent,path,name)?.0==self.snapshot,"Text file changed elsewhere; reopen before changing encoding");
+        Ok(())
+    }
     pub fn can_save()->bool{cfg!(any(target_os="linux",windows))}
     fn exact_parent(&self)->Result<File>{
         ensure!(ensure_ordinary_location(&self.path,&self.protected_root)?==self.path,"Selected text path changed");
@@ -288,4 +311,24 @@ mod tests{
         assert!(source.save(b"editor save",&current).is_err());
         assert_eq!(fs::read(&path)?,b"new external");assert_eq!(fs::read_dir(&folder)?.count(),1);Ok(())
     }
+    #[test]fn encoding_preference_identity_follows_exact_native_save_receipt()->Result<()>{
+        let t=tempfile::tempdir()?;let library=t.path().join("library");fs::create_dir(&library)?;
+        let a=t.path().join("a.txt");let b=t.path().join("b.txt");
+        fs::write(&a,b"old")?;fs::write(&b,b"old")?;
+        let source=EditableTextSource::open(&a,&library)?;
+        let key=source.encoding_preference_key();
+        assert_eq!(key.len(),64);
+        assert_eq!(key,EditableTextSource::open(&a,&library)?.encoding_preference_key());
+        assert_ne!(key,EditableTextSource::open(&b,&library)?.encoding_preference_key());
+        source.check_current()?;
+        let saved=source.save(b"new",&||true)?;
+        assert_ne!(saved.encoding_preference_key(),key);
+        assert_eq!(saved.encoding_preference_key(),EditableTextSource::open(&a,&library)?.encoding_preference_key());
+        assert!(source.check_current().is_err());
+        fs::write(&a,b"external")?;
+        assert!(saved.check_current().is_err());
+        assert_ne!(saved.encoding_preference_key(),EditableTextSource::open(&a,&library)?.encoding_preference_key());
+        Ok(())
+    }
+
 }
