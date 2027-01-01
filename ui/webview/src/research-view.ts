@@ -190,7 +190,7 @@ export class ResearchView {
   private releaseStatsAnchor?:()=>void;
   private statsDialog?:ReturnType<typeof createApiStatisticsPanel>;
   private activeTab:'work'|'activity'='work';
-  private panel?:'policy'|'usage'|'agent'|'model'|'thinking'|'queue'|'context'|'quota'|'balance';
+  private panel?:'policy'|'usage'|'agent'|'model'|'thinking'|'queue'|'context'|'quota'|'balance'|'capabilities';
   private drafts=new Map<string,string>();
   private request=0;
   private pendingSubmissions=new Map<string,{requestId:string;text:string}>();
@@ -406,8 +406,45 @@ export class ResearchView {
     trigger.append(el('span','wide-value',value??unreported));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));trigger.append(narrow);wrap.append(trigger);
     if(value!==undefined&&this.panel===kind){const pop=el('div','popup align-right mini-usage',label+' '+value);wrap.append(pop)}return wrap;
   }
+  private composerCapabilityCard(locale?:'zh-CN'|'en-US'){
+    // This WebView receives durable progress or tool-free synthetic session
+    // data, NOT the current actor's reviewed frozen capability directory.
+    // A missing authority-bound projection is unavailable, not an enabled
+    // empty list. Never reuse global Agent settings, names or saved skills.
+    const zh=locale!=='en-US';
+    const card=el('div','popup composer-capability-card');
+    card.setAttribute('role','group');card.setAttribute('aria-label',zh?'能力':'Capabilities');
+    const tabs=el('div','composer-capability-tabs');tabs.setAttribute('role','tablist');
+    tabs.setAttribute('aria-label',zh?'能力分类':'Capability categories');
+    const body=el('div','composer-capability-body');body.id='composer-capability-panel';body.setAttribute('role','tabpanel');
+    const names=['MCP','Subagent','Skills','Workflow'] as const;
+    const controls:HTMLButtonElement[]=[];
+    const select=(index:number)=>{
+      controls.forEach((tab,i)=>{tab.setAttribute('aria-selected',String(i===index));tab.tabIndex=i===index?0:-1});
+      body.setAttribute('aria-labelledby','composer-capability-tab-'+index);
+      body.replaceChildren(el('p','composer-capability-unavailable',zh?'当前会话能力列表暂不可用':'Capability list unavailable for this session.'));
+    };
+    names.forEach((name,index)=>{
+      const tab=button(name,'composer-capability-tab',()=>select(index));
+      tab.id='composer-capability-tab-'+index;tab.setAttribute('role','tab');tab.setAttribute('aria-controls',body.id);
+      tab.onmouseenter=()=>select(index);tab.onfocus=()=>select(index);
+      tab.onkeydown=e=>{
+        if(e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='Home'||e.key==='End'){
+          e.preventDefault();
+          const target=e.key==='Home'?0:e.key==='End'?names.length-1:(index+(e.key==='ArrowRight'?1:names.length-1))%names.length;
+          select(target);controls[target].focus();
+        }else if(e.key==='Escape'){
+          e.stopPropagation();this.panel=undefined;this.render();this.root.querySelector<HTMLButtonElement>('.composer-capability-button')?.focus();
+        }
+      };
+      controls.push(tab);tabs.append(tab);
+    });
+    select(0);card.append(tabs,body);return card;
+  }
   private composer(s:Omit<ResearchSnapshot,'status'>){
     const live=()=>this.snapshot===s&&(!s.progress||s.progress.transcriptAvailable);
+    const ownerCoordinator=this.coordinator;
+    const currentView=()=>this.snapshot===s||(!this.snapshot&&ownerCoordinator!==undefined&&this.coordinator===ownerCoordinator);
     const enabled=live(),policy=enabled?s.policy:undefined;
     const shell=el('div','composer-shell');const authority=el('div','composer-authority');
     const drop=el('div','dropdown up');const b=button('','meta-control menu-trigger',()=>{if(policy&&live())this.toggle('policy')});b.disabled=!policy;b.title='项目权限';b.setAttribute('aria-label',policy?modeLabels[policy.mode]:'项目权限：不可用');b.setAttribute('aria-expanded',String(!!policy&&this.panel==='policy'));
@@ -422,6 +459,12 @@ export class ResearchView {
     const contextEnabled=enabled&&!!s.contextChoices?.length,contextDrop=el('div','dropdown up');const at=this.iconButton('at-sign','添加上下文',()=>{if(contextEnabled&&live())this.toggle('context')},!contextEnabled);at.setAttribute('aria-expanded',String(contextEnabled&&this.panel==='context'));contextDrop.append(at);
     if(contextEnabled&&this.panel==='context'){const menu=el('div','popup');menu.setAttribute('role','menu');for(const choice of s.contextChoices!){const option=button(choice.label,'ghost',()=>{if(!live())return;this.panel=undefined;this.intent({kind:'add_context',id:choice.id});this.render()});option.setAttribute('role','menuitem');menu.append(option)}contextDrop.append(menu)}actions.append(contextDrop);
     actions.append(this.iconButton('add','添加附件',()=>{if(live()&&s.canAttach)this.intent({kind:'pick_attachment'})},!enabled||!s.canAttach));
+    // Exactly one local-only capability display immediately after @/+. No
+    // host intent, permission edit, enable switch, or synthetic resource.
+    const capabilityWrap=el('div','dropdown up composer-capabilities-trigger');
+    const capability=this.iconButton('grid',s.locale==='en-US'?'Capabilities':'能力',()=>{if(currentView())this.toggle('capabilities')});
+    capability.className+=' composer-capability-button';capability.setAttribute('aria-expanded',String(this.panel==='capabilities'));
+    capabilityWrap.append(capability);if(this.panel==='capabilities')capabilityWrap.append(this.composerCapabilityCard(s.locale));actions.append(capabilityWrap);
     actions.append(el('span','composer-hint',!enabled?'只读':s.canSend?'Ctrl+Enter 发送':''),el('span','spacer'));
     const submit=(when?:'next_turn'|'after_completion')=>{const text=input.value;if(!live()||!text.trim()||this.pendingSubmissions.has(key)||(!when&&!s.canSend)||(when&&!s.queueModes.includes(when)))return;
       this.drafts.set(key,text);this.panel=undefined;
@@ -453,8 +496,6 @@ export class ResearchView {
     right.append(this.miniUsage('balance',stat?.balance?formatBalance(stat.balance.amount,stat.balance.currency):undefined,'document','余额','—'));
     // Unknown usage is still a useful local presentation. No provider
     // controls or cache-warning receipt exist in this WebView contract.
-    const ownerCoordinator=this.coordinator;
-    const currentView=()=>this.snapshot===s||(!this.snapshot&&ownerCoordinator!==undefined&&this.coordinator===ownerCoordinator);
     const usage=button('','meta-control ring-button',()=>{if(currentView())this.toggle('usage')});
     const zh=s.locale!=='en-US';usage.title=stat?.context?(zh?'上下文和统计':'Context and statistics'):(zh?'上下文：未报告':'Context: not reported');
     usage.setAttribute('aria-label',usage.title);usage.setAttribute('aria-expanded',String(this.panel==='usage'));
