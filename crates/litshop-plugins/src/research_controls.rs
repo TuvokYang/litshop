@@ -109,6 +109,8 @@ mod tests{
         let toggle=json!({"category":"max_output_tokens","id":"maxOutputTokens","name":"Max output tokens","type":"boolean","currentValue":true});
         assert!(!raw_option_allowed(&toggle));
         let mut ambiguous=exact.clone();ambiguous["category"]=json!("unknown");assert!(!raw_option_allowed(&ambiguous));
+        ambiguous["category"]=json!("model");assert!(!raw_option_allowed(&ambiguous));
+        let mut alias=exact.clone();alias["category"]=json!("output_limit");assert!(raw_option_allowed(&alias));
         assert_eq!(capacity_control(Some("model_config"),"max_tokens"),None);
     }
     #[test]fn exact_research_controls_only(){
