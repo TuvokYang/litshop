@@ -95,11 +95,13 @@ execution is required by this proof. Four source scenarios:
    entire journal. Reapplying the exact serialized launch receipt
    is denied (committed setup not an admission).
 
-The reconstructed changes pass git diff --check; the toolchain needs
-restoration following workspace reset. The new CAS fixture is not
-claimed as compiled or executed. Published prior actual setup-seal
-tests do not attest the new CAS path. The SQLite fixture intentionally
-does not simulate provider delivery or interactive scheduling.
+Historical source-checkpoint status (before the reconstructed acceptance below):
+the reconstructed changes passed git diff --check; Rust had not been
+restored and the new CAS fixture had not yet been compiled or executed.
+Published prior setup-seal tests did not establish the new CAS path.
+The fresh actual result below supersedes that initial test status. The
+SQLite fixture intentionally does not simulate provider delivery or
+interactive scheduling.
 
 ## Next production blockers
 
@@ -121,3 +123,37 @@ production switch. No Coordinator automatic events yet.
 ## Reconstructed source acceptance (2027-01-01)
 
 After the cloud workspace reset, this independent feature was reconstructed from the published alpha.74 dev and reviewed setup-seal branch. The newly durable source `926d952a48306ebe4aff7ea37215feef3662eaaf` (tree `912646b1abd3b8016b863c85b8c37580e2b44f73`) was checked out from GitHub, built with the restored official Rust 1.101.0 toolchain and locked offline Linux dependencies, and passed all **16/16 selected actual tests**. The cold test build took 9m10s. Seven Plugin test entries include the seven real controlled Native/XML subprocess cases and exact setup/writer/expiry controls. Nine Research entries include six journal tests, the genuine four-case reviewed Running+mode transaction (deny, stale Rules, late rollback, committed adjacent Running+mode and Interrupted, no provider spawn, reopen/replay refusal), and real ordinary Native/XML OneShot regressions. Each filter ran in an isolated fresh environment; all passed, no actual external provider or user credential was used. This is fresh evidence for the reconstructed tree, not reuse of the unavailable previous local test binary/log. Receipt SHA-256 `943046e18ac44e17413079208de53205d77f309280a379036c74831d3206dced`, combined log SHA-256 `fd21cca03fb684f24167213d9091c4d8afea9960c300319efac8b1f98a411013`. Production interactive mode and complete durable owner-input-to-worker integration are still disabled; this proof must not be presented as that integration.
+
+
+### Reproduction and reviewed test summary
+
+Source checkpoint: exact Git SHA `926d952a48306ebe4aff7ea37215feef3662eaaf`, tree `912646b1abd3b8016b863c85b8c37580e2b44f73`. The reconstructed feature starts from published alpha.74 plus the previously reviewed setup seal. Platform Linux x86_64 GNU; Rust and Cargo 1.101.0; Cargo.lock unchanged. Official Rust components were SHA-256 checked; dependencies were fetched against the lock. The pinned local Linux PDFium 8179 archive was verified against the repository pin. The build used isolated workspace Cargo/cache/target/tmp directories, no user credentials or commercial provider and no CI.
+
+Exact build selection and profile settings:
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+export CARGO_PROFILE_TEST_CODEGEN_UNITS=4 CARGO_INCREMENTAL=0
+export LIT_NATIVE_RUNTIME_OFFLINE=1
+# LIT_NATIVE_RUNTIME_CACHE points at the verified local pinned archive directory.
+cargo test --locked --offline -p litshop-plugins -p litshop-research \
+  --features litshop-plugins/test-agent --lib --no-run -j1 --message-format=json
+```
+
+Select the actual executable paths for the two library test artifacts from Cargo's JSON compiler-artifact entries (profile.test=true and non-null executable). Run each filter below against its corresponding binary with `--nocapture --test-threads=1 --exact`; the module-prefix case uses the prefix without `--exact` and the controlled worker wrapper additionally uses `--ignored`. Each case used a new temporary HOME, XDG config/data/cache/state/runtime and TMPDIR, PATH=/usr/bin:/bin, and LANG/LC_ALL=C.UTF-8. The wrapper actually launches seven isolated controlled child cases and checks their success; the outer Rust test entry counts once.
+
+| Actual test target and identifier | Result |
+|---|---|
+| `acp::tests::reviewed_task_setup_seals_actual_initial_snapshot_and_exact_instruction_wire` | 1/1 passed |
+| `acp::tests::writer_admission_observation_never_promotes_busy_or_poison` | 1/1 passed |
+| `agent_loop::tests::reviewed_interactive_logical_end_distinct_from_oneshot_task_success` | 1/1 passed |
+| `agent_loop::tests::interactive_completion_and_failure_still_require_actual_terminal` | 1/1 passed |
+| `acp_sessions::session_logical::independent_compaction_scope_tests::independent_idle_requires_exact_launch_marker_and_no_local_effect` | 1/1 passed |
+| `agent_loop::tests::physical_xml_end_turn_is_not_logical_queue_completion` | 1/1 passed |
+| `acp_sessions::interactive_fixture::tests::actual_same_worker_interactive_fixture` | 1/1 passed |
+| `study_scheduler::interactive_mode::tests::` | 6/6 passed |
+| `study_runner::tests::actual_reviewed_interactive_running_mode_cas_is_atomic_and_never_spawns` | 1/1 passed |
+| `study_runner::tests::actual_scheduled_lifecycle_checks_exact_todo_and_retains_owner_question` | 1/1 passed |
+| `study_runner::tests::actual_scheduled_xml_lifecycle_resumes_and_never_accepts_invalid_checklist` | 1/1 passed |
+
+**Total 16/16; zero failed, zero unexpected skips.** Tests outside the selected filters were not run. No production interactive launch, durable owner-input-to-live-worker end-to-end path, Windows physical UI, or commercial provider verification is claimed. This table is a reviewed summary derived from the actual reconstructed run, not raw logs or benchmark artifacts.
