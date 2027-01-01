@@ -3982,6 +3982,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "litshop-lsp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "litshop-mcp"
 version = "0.1.0"
 dependencies = [
