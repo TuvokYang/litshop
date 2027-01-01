@@ -114,14 +114,16 @@ impl ReaderAssistantLaunch {
     /// The historical key records configured choices, not unrecorded defaults.
     pub fn with_retained_conversation(mut self,library:&litshop_core::LibraryReader,record:&ReaderAssistantRecord,guard:&ResultGuard)->Result<Self>{
         ensure!(self.purpose==ReaderAssistantKind::Conversation&&self.history.is_none(),"Only a reading conversation can continue");
-        let model=self.expected_model.as_deref().context("Saved conversation needs an explicitly identified same model")?;
-        let key=ReaderAssistantKey::new(self.source.clone(),self.anchor.clone(),&self.selected,None,self.model_key(model,None)?,ReaderAssistantKind::Conversation)?;
-        if record.key!=key{
-            let legacy=ReaderAssistantKey::new(self.source.clone(),self.anchor.clone(),&self.selected,None,provider_key(&self.launch,model,None,LEGACY_PROMPT_POLICY,None)?,ReaderAssistantKind::Conversation)?;
-            ensure!(record.key==legacy,"Saved conversation model, policy or document context differs; start a separate conversation");
-            // Explicitly requested continuation of v1 remains selection-only.
-            // No silent enrichment and no rewriting the durable history key.
+        let model=self.expected_model.clone().context("Saved conversation needs an explicitly identified same model")?;
+        let legacy=ReaderAssistantKey::new(self.source.clone(),self.anchor.clone(),&self.selected,None,provider_key(&self.launch,&model,None,LEGACY_PROMPT_POLICY,None)?,ReaderAssistantKind::Conversation)?;
+        if record.key==legacy{
+            // Decide legacy identity before reading new document context:
+            // explicit v1 continuation remains selection-only and unchanged.
             self.policy=LEGACY_PROMPT_POLICY;self.document=None;
+        }else{
+            if self.document.is_none(){self=self.with_verified_document_context(library,guard)?;}
+            let key=ReaderAssistantKey::new(self.source.clone(),self.anchor.clone(),&self.selected,None,self.model_key(&model,None)?,ReaderAssistantKind::Conversation)?;
+            ensure!(record.key==key,"Saved conversation model, policy or document context differs; start a separate conversation");
         }
         ensure!(record.selected_text==self.selected,"Saved conversation selection differs");self.check_document(guard)?;
         let current=library.load_current_reader_conversation(&self.source,&record.id,record.revision)?;

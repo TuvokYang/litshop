@@ -247,7 +247,8 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         anyhow::ensure!(p.allows(action.purpose()),"Profile is not eligible for this reader role");
                                         let l=ReaderAssistantLaunch::prepare(&registry,&p.id,selection.source.clone(),selection.anchor.clone(),selection.text.clone(),action.purpose(),p.model.as_deref())?;
                                         anyhow::ensure!(l.launch().profile().revision==p.revision,"Agent profile changed");
-                                        let l=if let Some(record)=retained.as_ref(){l.with_retained_conversation(&litshop_core::LibraryReader::open(&root)?,record,&guard)?}else{l};
+                                        let reader=litshop_core::LibraryReader::open(&root)?;
+                                        let l=if let Some(record)=retained.as_ref(){l.with_retained_conversation(&reader,record,&guard)?}else{l.with_verified_document_context(&reader,&guard)?};
                                         if let ReaderAction::Translate{target_language}=&action{
                                             if let Some(record)=runtime.cached_translation(&l,target_language,&litshop_core::LibraryReader::open(&root)?,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?{
                                                 tx.send(Event::Cache(record))?;return Ok(());
@@ -271,7 +272,7 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
                                         anyhow::ensure!(session_kind==Some(action.purpose()),"Reader action has a different reviewed role");
                                         let r=runtime.prepare_request(session.context("Model not connected")?,action)?;
-                                        tx.send(Event::Prompt(r.user_text().to_owned(),r.includes_retained_history().then(||r.outgoing_prompt().to_owned()),r.reviewed_history_configuration().map(str::to_owned)))?;request=Some(r);
+                                        tx.send(Event::Prompt(r.user_text().to_owned(),Some(r.outgoing_prompt().to_owned()),r.reviewed_history_configuration().map(str::to_owned)))?;request=Some(r);
                                     }
                                     Command::Submit(approved)=>{
                                         let r=request.take().context("Prompt review expired")?;
@@ -308,7 +309,7 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                         if poll.phase==ReaderPhase::Ready{
                             if let Some(action)=pending_action.take(){
                                 if source_current(&root,&selection.source){
-                                    match runtime.prepare_request(id,action){Ok(r)=>{tx.send(Event::Prompt(r.user_text().to_owned(),r.includes_retained_history().then(||r.outgoing_prompt().to_owned()),r.reviewed_history_configuration().map(str::to_owned)))?;request=Some(r);},Err(_)=>{let _=tx.send(Event::Error);}}
+                                    match runtime.prepare_request(id,action){Ok(r)=>{tx.send(Event::Prompt(r.user_text().to_owned(),Some(r.outgoing_prompt().to_owned()),r.reviewed_history_configuration().map(str::to_owned)))?;request=Some(r);},Err(_)=>{let _=tx.send(Event::Error);}}
                                 }else{let _=tx.send(Event::Error);}
                             }
                         }
@@ -519,8 +520,11 @@ impl Render for Dialog{
         }else if let Some((prompt,history_wire,config))=self.prompt.as_ref(){
             body=body.child(muted(i18n::text("reader.assistant.prompt-review"))).child(div().text_sm().child(approval_visible(prompt)));
             if let Some(config)=config{body=body.child(muted(i18n::text("reader.assistant.history-current-config"))).child(div().text_sm().child(approval_visible(config)));}
-            if let Some(wire)=history_wire{body=body.child(muted(i18n::text("reader.assistant.history-egress-review")))
-                .child(div().text_sm().child(approval_visible(wire)));}
+            // Always display the complete actual text envelope before
+            // Send, including role instruction, selected context and any
+            // retained history. Do not label a selection-only request as
+            // a historical upload. approval_visible is reversible.
+            if let Some(wire)=history_wire{body=body.child(div().text_sm().child(approval_visible(wire)));}
             body=body.child(div().flex().justify_end().gap_2()
                     .child(Button::new("reader-assistant-deny-prompt").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(false,cx))))
                     .child(Button::new("reader-assistant-allow-prompt").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(true,cx)))));

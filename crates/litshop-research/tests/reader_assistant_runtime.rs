@@ -90,6 +90,101 @@ fn reap(runtime:&mut ReaderAssistantRuntime,id:Uuid)->Result<()>{
     }
     assert!(runtime.reap_closed(id)?);Ok(())
 }
+/// Actual tool-free ACP egress, exact metadata/paragraph proof, cache identity
+/// and owner preview. No provider account, network, or arbitrary documents.
+#[test]
+#[ignore = "requires isolated XDG_CONFIG_HOME and TMPDIR on canonical local filesystem"]
+fn actual_reader_document_context_role_egress_and_cache_invalidation()->Result<()>{
+    use sha2::{Digest,Sha256};
+    let root=tempfile::tempdir()?;let mut lib=Library::open(root.path().join("library"))?;
+    let metadata=litshop_core::Metadata{creators:vec!["Fixture author".into()],date:Some("2026".into()),doi:Some("10.1234/fixture".into()),abstract_text:Some("Fixture abstract".into()),..Default::default()};
+    let unit=lib.create_with_metadata("Fixture paper",metadata.clone())?;
+    let raw="# Methods\n\nPrior paragraph.\n\nA **selected reading passage.**\n\nFollowing paragraph.\n\n# Other section\n\nNot part of the selected passage.\n";
+    let file=root.path().join("source.md");fs::write(&file,raw)?;lib.add_attachment(&unit,&file)?;
+    let manifest=lib.load(&unit)?;let original=&manifest.attachments[0];
+    let source=ReaderAssistantSource{unit_id:unit.clone(),attachment_id:original.id.clone(),attachment_version:original.version,delta_id:None,sha256:original.sha256.clone()};
+    let parsed=litshop_publication::parse_markdown_layout(raw.as_bytes(),"source.md")?;
+    let (index,visible)=parsed.layout.blocks.iter().enumerate().map(|(i,b)|(i,b.runs.iter().map(|r|r.text.as_str()).collect::<String>()))
+        .find(|(_,v)|v==SELECTION).context("Rendered selection unavailable")?;
+    let range=parsed.source_range(index).unwrap();
+    let anchor=ReaderAssistantAnchor::MarkdownRendered{block_ordinal:index as u64,source_start:range.start as u64,source_end:range.end as u64,
+        rendered_start:0,rendered_end:SELECTION.len() as u64,rendered_block_sha256:format!("{:x}",Sha256::digest(visible.as_bytes()))};
+    let executable=root.path().join("context-peer");let script=r#"#!/usr/bin/python3
+import json,sys,pathlib
+base=pathlib.Path(__file__).parent
+sid='context-fixture'
+def send(o): print(json.dumps(o),flush=True)
+for line in sys.stdin:
+    r=json.loads(line); method=r.get('method'); p=r.get('params',{}); i=r.get('id')
+    if method=='initialize': result={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
+    elif method=='session/new':
+        assert not p.get('mcpServers') and '_meta' not in p
+        result={'sessionId':sid,'models':{'currentModelId':'fixture-model','availableModels':[{'modelId':'fixture-model','name':'Fixture'}]}}
+    elif method=='session/prompt':
+        with (base/'prompt-count').open('a') as f: f.write('prompt\n')
+        assert '_meta' not in p and len(p['prompt'])==1
+        wire=p['prompt'][0]['text']; instruction,body=wire.split('\n',1); data=json.loads(body)
+        assert set(data)=={'document','context','selection','reading_request'}
+        assert data['document']=={'title':'Fixture paper','authors':['Fixture author'],'date':'2026','doi':'10.1234/fixture','abstract_text':'Fixture abstract','section':'Methods'}
+        assert data['context']=={'before':'Prior paragraph.','selected_paragraph':'A selected reading passage.','after':'Following paragraph.'}
+        assert data['selection']=='A selected reading passage.'
+        request=data['reading_request']; role=request['action']
+        if role=='translate':
+            assert request=={'action':'translate','target_language':'zh-CN'}
+            assert 'scientific document translator' in instruction and 'Translate only the exact SELECTION' in instruction and 'LaTeX' in instruction
+        else:
+            assert request=={'action':'discuss','question':'Explain the passage'}
+            assert 'scientific reading assistant' in instruction and 'insufficient or ambiguous' in instruction
+        (base/(role+'-wire')).write_text(wire)
+        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Exact contextual response.'}}}})
+        result={'stopReason':'end_turn'}
+    elif method=='session/close':result={}
+    else:raise ValueError(method)
+    if i is not None:send({'jsonrpc':'2.0','id':i,'result':result})
+"#;
+    fs::write(&executable,script)?;fs::set_permissions(&executable,fs::Permissions::from_mode(0o700))?;
+    let mut profile=AgentProfile::new("Context fixture".into(),executable)?;profile.timeout_seconds=10;
+    let mut registry=AgentRegistry::default();registry.insert(profile.clone())?;let registry_path=root.path().join("profiles.json");registry.save(&registry_path)?;
+    let reader=LibraryReader::open(lib.root())?;let guard=ResultGuard::default();let mut runtime=ReaderAssistantRuntime::new(guard.clone())?;
+    let launch=|kind|ReaderAssistantLaunch::prepare(&registry_path,&profile.id,source.clone(),anchor.clone(),SELECTION.into(),kind,Some("fixture-model"));
+    let translate=ReaderAssistantKind::Translation;let chat=ReaderAssistantKind::Conversation;
+    let contextual=||launch(translate)?.with_verified_document_context(&reader,&guard);
+    let plain=launch(translate)?.cache_key("zh-CN")?.unwrap();
+    let review=contextual()?;let key=review.cache_key("zh-CN")?.unwrap();assert_ne!(plain,key);
+    assert!(runtime.cached_translation(&review,"zh-CN",&reader,&||true)?.is_none());
+    let id=runtime.open(review,true,Arc::new(||true))?;wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
+    let request=runtime.prepare_request(id,ReaderAction::Translate{target_language:"zh-CN".into()})?;
+    let exact=request.outgoing_prompt().to_owned();assert!(exact.contains("Fixture abstract")&&exact.contains("Prior paragraph.")&&!exact.contains("Other section"));
+    assert!(!exact.contains(&source.unit_id)&&!exact.contains(&source.sha256));assert!(!root.path().join("translate-wire").exists());
+    let request=runtime.submit(request,true)?;let terminal=finish(&mut runtime,request)?;
+    assert_eq!(terminal.disposition,ReaderDisposition::Completed);assert!(terminal.cache_reusable);
+    assert_eq!(terminal.key,key);assert_eq!(fs::read_to_string(root.path().join("translate-wire"))?,exact);
+    reap(&mut runtime,id)?;
+    let record=ReaderAssistantRecord::new(terminal.key,terminal.selected_text,vec![ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:terminal.answer.unwrap(),created_at_ms:terminal.finished_at_ms}])?;
+    lib.save_reader_assistant(&record,None,&||true)?;
+    assert!(runtime.cached_translation(&contextual()?,"zh-CN",&reader,&||true)?.is_some());
+    assert!(runtime.cached_translation(&launch(translate)?,"zh-CN",&reader,&||true)?.is_none());
+    let id=runtime.open(launch(chat)?.with_verified_document_context(&reader,&guard)?,true,Arc::new(||true))?;
+    wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
+    let review=runtime.prepare_request(id,ReaderAction::Chat{question:"Explain the passage".into()})?;
+    let exact_chat=review.outgoing_prompt().to_owned();let turn=runtime.submit(review,true)?;let terminal=finish(&mut runtime,turn)?;
+    assert_eq!(terminal.disposition,ReaderDisposition::Completed);
+    assert_eq!(fs::read_to_string(root.path().join("discuss-wire"))?,exact_chat);
+    let pending=runtime.prepare_request(id,ReaderAction::Chat{question:"Explain the passage".into()})?;
+    // Stale context metadata cannot be re-sent under the old review/key.
+    lib.set_metadata(&unit,litshop_core::Metadata{abstract_text:Some("Updated source metadata".into()),..metadata})?;
+    assert!(runtime.submit(pending,true).is_err());
+    assert_eq!(fs::read_to_string(root.path().join("discuss-wire"))?,exact_chat);
+    runtime.close(id)?;reap(&mut runtime,id)?;
+    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),2);
+    let changed=contextual()?;assert_ne!(changed.cache_key("zh-CN")?.unwrap(),key);
+    assert!(runtime.cached_translation(&changed,"zh-CN",&reader,&||true)?.is_none());
+    // The additional context is checked as unescaped complete strings, not
+    // only a JSON prefix. A live guard can withhold it before any launch.
+    guard.replace_matcher(Arc::new(|b|b.windows(b"Updated source metadata".len()).any(|w|w==b"Updated source metadata")));
+    assert!(contextual().is_err());
+    Ok(())
+}
 #[test]
 #[ignore = "requires isolated XDG_CONFIG_HOME and TMPDIR on canonical local filesystem"]
 fn actual_reading_assistant_translation_cache_conversation_and_cancel()->Result<()> {
