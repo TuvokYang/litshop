@@ -137,25 +137,36 @@ fn positions(tasks:&[StudyTask],heights:&BTreeMap<String,f32>)->BTreeMap<String,
         *row+=1;(task.id.clone(),pos)
     }).collect()
 }
-fn ring(done:usize,total:usize)->impl IntoElement{
+#[derive(Clone,Copy)]
+struct ProgressRingStyle{extent:f32,radius:f32,stroke:f32,track:u32,complete:u32}
+// Only the progress-table title row uses the compact typography-aligned
+// ring. Board graph nodes and aggregate toolbar retain their prior geometry.
+const BOARD_RING:ProgressRingStyle=ProgressRingStyle{extent:26.,radius:10.,stroke:2.8,track:0xE0E1E5,complete:0x278757};
+const TODO_HEADER_RING:ProgressRingStyle=ProgressRingStyle{extent:14.,radius:5.8,stroke:1.8,track:ds::LINE,complete:0x278757};
+fn ring_fraction(done:usize,total:usize)->f32{
+    if total==0{0.}else{(done as f32/total as f32).clamp(0.,1.)}
+}
+fn styled_ring(done:usize,total:usize,style:ProgressRingStyle)->impl IntoElement{
     gpui::canvas(|_,_,_|(),move|bounds,_,window,_|{
-        let cx=f32::from(bounds.origin.x)+13.;
-        let cy=f32::from(bounds.origin.y)+13.;
+        let cx=f32::from(bounds.origin.x)+style.extent/2.;
+        let cy=f32::from(bounds.origin.y)+style.extent/2.;
         let draw=|window:&mut Window,fraction:f32,color:u32|{
             if fraction<=0.{return;}
-            let mut path=gpui::PathBuilder::stroke(px(2.8));
+            let mut path=gpui::PathBuilder::stroke(px(style.stroke));
             let n=(fraction*48.).ceil().max(1.) as usize;
             for i in 0..=n{
                 let a=-std::f32::consts::FRAC_PI_2+std::f32::consts::TAU*fraction*i as f32/n as f32;
-                let pt=gpui::point(px(cx+10.*a.cos()),px(cy+10.*a.sin()));
+                let pt=gpui::point(px(cx+style.radius*a.cos()),px(cy+style.radius*a.sin()));
                 if i==0{path.move_to(pt)}else{path.line_to(pt)}
             }
             if let Ok(path)=path.build(){window.paint_path(path,rgb(color));}
         };
-        draw(window,1.,0xE0E1E5);
-        if total>0{draw(window,done as f32/total as f32,0x278757)}
-    }).size(px(26.)).flex_shrink_0()
+        draw(window,1.,style.track);
+        draw(window,ring_fraction(done,total),style.complete);
+    }).size(px(style.extent)).flex_shrink_0()
 }
+fn ring(done:usize,total:usize)->impl IntoElement{styled_ring(done,total,BOARD_RING)}
+fn todo_header_ring(done:usize,total:usize)->impl IntoElement{styled_ring(done,total,TODO_HEADER_RING)}
 pub(in crate::agent_ui) fn render_task_todo(measured:research_column::ColumnMeasure,data:&StudyDashboard,task:Option<&str>,_collapsed:bool,editable:bool,history:Option<project_review::ProjectBinding>,cx:&mut Context<AgentWindow>,_toggle:impl Fn(&mut AgentWindow,&mut Context<AgentWindow>)+'static)->Div{
     let lookups=data.schedule.tasks.iter().filter_map(|t|WorkLookup::task(data,t).map(|lookup|(t.id.as_str(),lookup))).collect::<BTreeMap<_,_>>();
     let items=data.todos.iter().filter(|item|task.is_none_or(|id|item.task_id==id)).map(|item|
@@ -169,7 +180,7 @@ pub(in crate::agent_ui) fn render_task_todo(measured:research_column::ColumnMeas
         .child(div().flex().items_center().gap_2()
             .child(ds::icon("chevron-down",ds::MUTED,15.))
             .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("study.progress.table")))
-            .child(ring(done,total)).child(muted(format!("{done}/{total}"))));
+            .child(todo_header_ring(done,total)).child(muted(format!("{done}/{total}"))));
     // A real GPUI overlay, not a child in the column. Closing (Escape, click
     // outside or trigger) never changes the transcript/composer geometry.
     div().w_full().flex().items_center().gap_1().border_b_1().border_color(rgb(ds::LINE))
@@ -508,6 +519,17 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn todo_progress_title_ring_is_compact_and_empty_has_no_completion_arc(){
+        let r=TODO_HEADER_RING;
+        assert!((13. ..=14.).contains(&(2.*r.radius+r.stroke)));
+        assert!((1.5..=2.).contains(&r.stroke));
+        assert_eq!(r.extent,14.);
+        assert_eq!(r.track,ds::LINE);assert_eq!(r.complete,0x278757);
+        assert_eq!(ring_fraction(0,0),0.);assert_eq!(ring_fraction(0,3),0.);
+        assert_eq!(ring_fraction(1,2),0.5);assert_eq!(ring_fraction(3,3),1.);
+        assert_eq!(BOARD_RING.extent,26.);assert_eq!(BOARD_RING.stroke,2.8);
+    }
     use super::*;
     fn task(id:&str,deps:&[&str])->StudyTask{
         StudyTask{prompt_config:None, id:id.into(),title:id.into(),prompt:String::new(),dependencies:deps.iter().map(|d|d.to_string()).collect(),parent_id:None,
