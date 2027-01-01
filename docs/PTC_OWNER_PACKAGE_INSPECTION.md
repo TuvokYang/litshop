@@ -137,3 +137,50 @@ test passed. The child proved actual FD-based CWD identity; no plugin or
 compiler was installed or executed. These are Linux tests, not Windows
 physical acceptance. Production compilation remains unavailable and the
 owner inspection UI is unchanged.
+
+### Application-managed compiler identity and actual-driver fixture (source)
+
+The next Linux-only `managed_compiler` module reviews the fixed
+`ptc-runtime` directory beside the device-local Agent registry. It does
+not reuse an ACP profile/identity, search PATH, download any package, or
+accept a root from an Agent or source manifest. It checks the existing
+private managed root, exact fixed `node/bin/node` or `python/bin/python3`
+slot with ordinary native ELF file identity and bounded SHA-256, and the
+actual five TypeScript 5.7.3 library pins. The review binds the actual
+Study project generation and held workspace (disjoint from the compiler
+root), exact existing scratch proof, source bytes, fixed driver, current
+disclosure policy, a short TTL, and a one-use exact review digest. The
+owner must explicitly trust the managed installation and approve that
+digest. This is not a distribution signature or a service for verifying
+arbitrary external binaries. Python's standard library and dynamic
+runtime are part of the locally trusted installation.
+
+The test-only checked admission invokes the same fixed driver using the
+still-held executable FD, reviewed argv[0], empty environment, and the
+held scratch FD, never the checked source as executable code. The
+TypeScript driver independently checks the library bytes before loading
+them. The shared existing bounded child-report reader is unchanged in
+behavior. No production spawn method, package registration, outer log
+write, UI enable button, or new Agent permission is introduced.
+
+Source acceptance:
+
+* `cargo test --locked --offline -p litshop-research --lib study_ptc_compiler::managed_compiler::tests:: -- --test-threads=1 --nocapture`
+  (identity, one-use review, missing/foreign/stale/unsafe slots or pin,
+  project overlap; two tests and two separately ignored actual-driver tests).
+* With explicitly provisioned **trusted test-only** absolute compiler
+  fixture paths, `LITSHOP_TEST_PTC_PYTHON=... cargo test --locked --offline -p litshop-research --lib study_ptc_compiler::managed_compiler::tests::real_managed_python_fixed_driver_uses_held_compiler_and_scratch -- --ignored --exact --nocapture`.
+* With trusted absolute Node and the exact pinned TypeScript 5.7.3
+  library directory, `LITSHOP_TEST_PTC_NODE=... LITSHOP_TEST_PTC_TS_LIB=... cargo test --locked --offline -p litshop-research --lib study_ptc_compiler::managed_compiler::tests::real_managed_typescript_fixed_driver_checks_pinned_library_without_running_source -- --ignored --exact --nocapture`.
+  The fixtures copy only these explicitly supplied programs and fixed
+  library members into their private managed test slots. Valid/invalid
+  source must produce actual fixed-driver diagnostics; Python's file
+  side-effect sentinel and TypeScript's top-level throw must never run.
+  Late scratch replacement or pin tampering must deny before launch.
+
+These new source tests await actual acceptance. Do not install or
+substitute missing test tools; report the relevant fixture unavailable.
+The native owner action still requires the separate exact outer package
+review and immutable per-attempt diagnostic publication
+`research/.agents/tools/<id>/log/compile-<host nonce>.log`; do not
+overwrite historical diagnostics or expose unchecked compiler output.

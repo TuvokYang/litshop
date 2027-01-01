@@ -14,6 +14,8 @@ use std::{
 
 #[cfg(target_os="linux")]
 mod compiler_scratch;
+#[cfg(target_os="linux")]
+mod managed_compiler;
 mod public_contract;
 pub use public_contract::DeclaredPtcContract;
 mod owner_compile_preview;
@@ -254,9 +256,15 @@ impl PtcCompiler {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let mut child=cmd.spawn().map_err(|_|anyhow!("trusted compiler unavailable"))?;
+        let child=cmd.spawn().map_err(|_|anyhow!("trusted compiler unavailable"))?;
+        read_fixed_compiler_report(child,snap.src.clone())
+    }
+}
+/// Shared bounded stdin/receipt reader for the existing fixed compiler
+/// drivers. The caller must have independently obtained actual admission
+/// before spawning. The legacy path retains its behavior.
+fn read_fixed_compiler_report(mut child:std::process::Child,src:Vec<u8>)->Result<Report>{
         let mut stdin=child.stdin.take().unwrap();let stdout=child.stdout.take().unwrap();
-        let src=snap.src.clone();
         let writer=std::thread::spawn(move||stdin.write_all(&src));
         let reader=std::thread::spawn(move||{let mut bytes=vec![];stdout.take(OUTPUT_MAX as u64+1).read_to_end(&mut bytes).map(|_|bytes)});
         let start=Instant::now();
@@ -273,7 +281,6 @@ impl PtcCompiler {
         ensure!(out.len()<=OUTPUT_MAX,"compiler output too large");
         let r:Report=serde_json::from_slice(&out)?;
         ensure!(r.issues.len()<=20&&r.compiler.len()<=32,"invalid compiler result");Ok(r)
-    }
 }
 fn command(path:Option<&Path>)->Result<Command> { Ok(Command::new(path.context("managed compiler runtime unavailable")?)) }
 

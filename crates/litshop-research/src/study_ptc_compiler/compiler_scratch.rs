@@ -20,7 +20,7 @@ impl<'a> CompilerScratch<'a>{
         let directory=workspace.ptc_compiler_temporary_handle(&proof)?;
         let value=Self{workspace,proof,directory};value.revalidate()?;Ok(value)
     }
-    fn revalidate(&self)->Result<()>{
+    pub(super) fn revalidate(&self)->Result<()>{
         // The fresh handle independently checks the held lease, private
         // directory and exact identity; do not use a pathname after that.
         let current=self.workspace.ptc_compiler_temporary_handle(&self.proof)?;
@@ -62,6 +62,15 @@ impl ScratchBoundCommand<'_>{
         self.scratch.revalidate()?;
         ensure!(current(),"compiler fixture review revoked");
         Ok(self.command.output()?)
+    }
+    // Private controlled compiler fixture. A production owner endpoint is
+    // deliberately absent until an exact package/log review is consumed.
+    #[cfg(test)]
+    pub(super) fn fixture_spawn(mut self,current:&dyn Fn()->bool)->Result<std::process::Child>{
+        ensure!(current(),"compiler fixture review unavailable");
+        self.scratch.revalidate()?;
+        ensure!(current(),"compiler fixture review revoked");
+        Ok(self.command.spawn()?)
     }
 }
 
