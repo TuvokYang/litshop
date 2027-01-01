@@ -226,6 +226,20 @@ enum FixturePurpose{
 enum FixtureRun{Report(super::Report),Probe(ChildOutcome)}
 #[cfg(all(test,any(target_arch="x86_64",target_arch="aarch64")))]
 impl ManagedCompilerAdmission<'_>{
+    fn fixture_check_receipt(self,current:&dyn Fn()->bool)->Result<super::compile_receipt::CompileOnlyReceipt>{
+        // Copy only inert exact review metadata; this actual admission is
+        // consumed by one fixed driver call before strict receipt parsing.
+        let reviewed=self.review.summary();
+        let scope=ManagedCompilerSummary{language:reviewed.language,executable_sha256:reviewed.executable_sha256.clone(),
+            pinned_library_sha256:reviewed.pinned_library_sha256.clone(),source_sha256:reviewed.source_sha256.clone(),
+            driver_sha256:reviewed.driver_sha256.clone(),review_sha256:reviewed.review_sha256.clone()};
+        let source=self.review.source.clone();let guard=self.review.guard.clone();let expires=self.review.expires;
+        let report=self.fixture_check(current)?;
+        ensure!(current()&&Instant::now()<expires,"managed compiler fixture result review changed");
+        let receipt=super::compile_receipt::CompileOnlyReceipt::from_report(report,&scope,&source,&guard)?;
+        ensure!(current()&&Instant::now()<expires,"managed compiler fixture result review changed");
+        receipt.validate_disclosure(&guard)?;Ok(receipt)
+    }
     fn fixture_check(self,current:&dyn Fn()->bool)->Result<super::Report>{
         match self.fixture_run(FixturePurpose::Check,current)?{
             FixtureRun::Report(report)=>Ok(report),
@@ -377,10 +391,10 @@ mod tests{
         assert!(ManagedCompilerReview::prepare_at(f.project.workspace(),&f.project,&ws,PtcLanguage::Python,PY_SOURCE,&guard,&||true).is_err());
         Ok(())
     }
-    fn approved_check(f:&Fixture,ws:&WorkspaceLease,language:PtcLanguage,source:&[u8])->Result<super::super::Report>{
+    fn approved_check(f:&Fixture,ws:&WorkspaceLease,language:PtcLanguage,source:&[u8])->Result<super::super::compile_receipt::CompileOnlyReceipt>{
         let guard=ResultGuard::default();let review=f.review(ws,language,source,&guard)?;
         let digest=review.summary().review_sha256.clone();
-        review.approve(true,&digest,&||true)?.fixture_check(&||true)
+        review.approve(true,&digest,&||true)?.fixture_check_receipt(&||true)
     }
     #[test]
     #[ignore="Requires explicit trusted LITSHOP_TEST_PTC_PYTHON"]
@@ -389,9 +403,11 @@ mod tests{
         let path=PathBuf::from(std::env::var_os("LITSHOP_TEST_PTC_PYTHON").context("trusted Python test fixture required")?);
         f.copy_slot(slot(PtcLanguage::Python),&path)?;
         let good=approved_check(&f,&ws,PtcLanguage::Python,PY_SOURCE)?;
-        assert!(good.compiler.starts_with("py-")&&good.issues.is_empty()&&good.output.is_none());
+        use super::super::compile_receipt::{CompileCheckStatus,FixedDiagnosticCode};
+        assert!(good.reported_compiler().starts_with("py-")&&good.status()==CompileCheckStatus::Checked&&good.diagnostics().is_empty()&&good.emitted().is_none());
         let bad=approved_check(&f,&ws,PtcLanguage::Python,b"def run(input,ctx:\n")?;
-        assert!(bad.issues.iter().any(|issue|issue.code=="PY_SYNTAX"));
+        assert_eq!(bad.status(),CompileCheckStatus::Rejected);
+        assert!(bad.diagnostics().iter().any(|issue|issue.code==FixedDiagnosticCode::PythonSyntax));
         assert!(!f.project.workspace().join("tmp/must-not-run").exists());
         assert_eq!(fs::read_dir(f.project.workspace().join("tmp"))?.count(),0);
         let guard=ResultGuard::default();let review=f.review(&ws,PtcLanguage::Python,PY_SOURCE,&guard)?;
@@ -399,7 +415,7 @@ mod tests{
         let admission=review.approve(true,&digest,&||true)?;
         fs::rename(f.project.workspace().join("tmp"),f.project.workspace().join("retained-tmp"))?;
         fs::DirBuilder::new().mode(0o700).create(f.project.workspace().join("tmp"))?;
-        assert!(admission.fixture_check(&||true).is_err());
+        assert!(admission.fixture_check_receipt(&||true).is_err());
         Ok(())
     }
     #[test]
@@ -445,15 +461,18 @@ mod tests{
         for (name,_) in TS_PINS{f.copy_slot(&format!("{TS_DIR}/{name}"),&lib.join(name))?;}
         let source=b"throw new Error('must not run'); export function run(input: string, ctx: ToolContext) { return input; }";
         let good=approved_check(&f,&ws,PtcLanguage::TypeScript,source)?;
-        assert_eq!(good.compiler,"ts-5.7.3");assert!(good.issues.is_empty()&&good.output.is_some());
+        use super::super::compile_receipt::{CompileCheckStatus,FixedDiagnosticCode};
+        assert_eq!(good.reported_compiler(),"ts-5.7.3");assert!(good.status()==CompileCheckStatus::Checked&&good.diagnostics().is_empty());
+        assert!(good.emitted().is_some_and(|digest|digest.byte_count>0&&digest.sha256.len()==64));
         let bad=approved_check(&f,&ws,PtcLanguage::TypeScript,b"export function run(input: string, ctx: ToolContext) { const n: number = input; return n; }")?;
-        assert!(bad.issues.iter().any(|issue|issue.code=="TS2322"));
+        assert_eq!(bad.status(),CompileCheckStatus::Rejected);
+        assert!(bad.diagnostics().iter().any(|issue|issue.code==FixedDiagnosticCode::TypeScript(2322)));
         assert_eq!(fs::read_dir(f.project.workspace().join("tmp"))?.count(),0);
         let guard=ResultGuard::default();let r=f.review(&ws,PtcLanguage::TypeScript,source,&guard)?;
         let digest=r.summary().review_sha256.clone();
         let admission=r.approve(true,&digest,&||true)?;
         fs::write(f.managed.join(TS_DIR).join("lib.es5.d.ts"),b"tampered")?;
-        assert!(admission.fixture_check(&||true).is_err());
+        assert!(admission.fixture_check_receipt(&||true).is_err());
         Ok(())
     }
 }

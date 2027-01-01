@@ -293,3 +293,46 @@ Missing OS setup or absent trusted compiler must deny, not trigger an
 unsafe fallback. Full filesystem containment, exact owner package and
 compiler receipt into the real diagnostic port, and native explicit
 owner approval are still production prerequisites.
+
+### Strict compile-only receipt adapter (source)
+
+The private `compile_receipt` adapter accepts only a terminal fixed
+driver report in the controlled managed compiler fixture. The shared
+fixed-report decoder now rejects unknown and duplicate fields, missing
+explicit output (including null), malformed types and trailing content,
+and reports a fixed error without echoing untrusted compiler JSON.
+The receipt independently verifies the exact reviewed source and fixed
+driver hashes, executable/review commitment, language-specific library
+commitment and compiler identity (TS exactly 5.7.3; Python canonical
+reported py-3.minor.patch with three canonical numeric components).
+It validates at most 20 typed fixed codes (Python PY_SYNTAX/ENTRY;
+TypeScript TS followed by a bounded canonical positive diagnostic
+number, ENTRY/TS_DIRECTIVE) and positive bounded line/column positions.
+A failed check, or Python checking, must yield no emitted output. Only a
+successful TypeScript report may contain nonempty canonical bounded
+base64 of actual UTF-8 emitted code. The current ResultGuard checks
+reviewed source, decoded emitted bytes and the metadata projection.
+The temporary emitted bytes are dropped; the receipt carries only
+status, fixed diagnostic codes/positions, reviewed commitments, reported
+compiler version, and optional emitted SHA-256/byte count. No raw report,
+compiled code, source body, stderr, path or executable artifact is exposed.
+
+The receipt and actual fixture integration remain test-only; no production
+compiler, plugin execution, tool registration, model grant, or diagnostic
+publication from an actual compiler receipt is enabled by this checkpoint.
+
+Source acceptance:
+
+`cargo test --locked --offline -p litshop-research --lib study_ptc_compiler::compile_receipt::tests:: -- --test-threads=1 --nocapture`
+
+Four focused tests reject malformed/unknown/duplicate/missing report
+members, compiler/language/code/position mismatch, output mismatches and
+noncanonical/oversized/invalid text, exact source/driver mismatch and a
+known synthetic secret present only in decoded compiler output. The
+previous real Python and genuine pinned TypeScript fixed-driver tests
+now consume this metadata-only receipt (valid and invalid source checks)
+rather than returning raw emitted output to their test caller. Re-run
+the existing exact ignored fixture selectors with trusted local test
+paths. These new adapter tests await actual linking/run at this
+checkpoint; previously observed compiler/fence evidence retains its
+original scope.

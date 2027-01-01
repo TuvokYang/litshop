@@ -20,6 +20,8 @@ mod managed_compiler;
 mod outer_diagnostic_log;
 #[cfg(all(test,target_os="linux",any(target_arch="x86_64",target_arch="aarch64")))]
 mod compiler_containment;
+#[cfg(all(test,target_os="linux"))]
+mod compile_receipt;
 mod public_contract;
 pub use public_contract::DeclaredPtcContract;
 mod owner_compile_preview;
@@ -173,8 +175,21 @@ pub fn write_ptc_log(ws:&WorkspaceLease,id:&str,kind:PtcLogKind,diagnostic:&str,
     let review=ws.review_write(&rel,expected,diagnostic.as_bytes().to_vec())?;
     ws.apply_write(review,approved)?;Ok(())
 }
-#[derive(Deserialize)] struct Report { compiler:String, issues:Vec<Issue>, output:Option<String> }
-#[derive(Deserialize)] struct Issue {code:String,line:u32,column:u32}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    compiler:String,issues:Vec<Issue>,
+    // A fixed driver always reports this key, including explicit null.
+    // Reject an omitted field rather than silently converting it to null.
+    #[serde(deserialize_with="required_report_output")]
+    output:Option<String>,
+}
+fn required_report_output<'de,D:serde::Deserializer<'de>>(deserializer:D)->std::result::Result<Option<String>,D::Error>{
+    Option::<String>::deserialize(deserializer)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Issue {code:String,line:u32,column:u32}
 impl PtcCompiler {
     /// Resolve only application-managed slots beneath an installer-owned absolute root.
     /// No PATH, workspace executable, dependency download or release fallback.
@@ -286,7 +301,7 @@ fn read_fixed_compiler_report(mut child:std::process::Child,src:Vec<u8>)->Result
 }
 fn decode_fixed_compiler_report(out:&[u8])->Result<Report>{
     ensure!(out.len()<=OUTPUT_MAX,"compiler output too large");
-    let r:Report=serde_json::from_slice(out)?;
+    let r:Report=serde_json::from_slice(out).map_err(|_|anyhow!("invalid fixed compiler report"))?;
     ensure!(r.issues.len()<=20&&r.compiler.len()<=32,"invalid compiler result");Ok(r)
 }
 fn command(path:Option<&Path>)->Result<Command> { Ok(Command::new(path.context("managed compiler runtime unavailable")?)) }
