@@ -8669,6 +8669,22 @@
     "compact": "Failed",
     "full": "Agent verification failed"
   },
+  "agent.catalog.managed-integrity": {
+    "compact": "Managed issue",
+    "full": "Managed installation integrity check failed."
+  },
+  "agent.catalog.managed-integrity-local": {
+    "compact": "Managed issue",
+    "full": "Managed installation integrity check failed. An independent local program was found."
+  },
+  "agent.catalog.managed-unsupported": {
+    "compact": "Managed issue",
+    "full": "Managed installation launch configuration is unsupported."
+  },
+  "agent.catalog.managed-unsupported-local": {
+    "compact": "Managed issue",
+    "full": "Managed launch configuration is unsupported. An independent local program was found."
+  },
   "agent.catalog.review": {
     "compact": "Review",
     "full": "Review exact executable and verify ACP"
