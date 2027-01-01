@@ -440,6 +440,7 @@ struct State{
     lazy_view:Option<Arc<dyn crate::acp::LazyNativeView>>,
     environment: Option<Arc<dyn TurnEnvironment>>,
     reader_history_actor:Option<String>,
+    quick_assistant_actor:Option<String>,
     logical:SessionLoop,
     status:SessionStatus,cancel:Option<CancelHandle>,cancel_requested:bool,next_turn:u64,
     queue:Option<QueueStore>,turn_observer:Option<TurnAccumulator>,
@@ -748,17 +749,51 @@ impl ReviewedReaderHistoryGuard{
         s.reader_history_actor.as_deref()==Some(s.status.local_id.as_str())&&turn==self.expected_turn&&s.next_turn==turn+1&&s.status.active_turn==Some(turn)&&s.status.phase==SessionPhase::Running&&!s.cancel_requested&&self.config_current(s)
     }
 }
+/// Exact host-reviewed material release held for one actual Quick actor.
+/// The source callback is never evaluated while holding actor State.
+pub struct ReviewedQuickMaterialGuard{
+    id:String,epoch:String,binding:SessionBinding,remote:String,config:u64,model:Option<String>,
+    completed:Option<u64>,started:u64,turn:u64,current:crate::acp::OwnedTurnGuard,
+}
+impl ReviewedQuickMaterialGuard{
+    pub fn new(status:&SessionStatus,current:crate::acp::OwnedTurnGuard)->Result<Self>{
+        let started=status.started_turn_count.context("Quick Assistant exact turn count unavailable")?;
+        let turn=started.checked_add(1).filter(|n|*n<u64::MAX).context("Quick Assistant turn limit")?;
+        ensure!(status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending
+            &&!status.transcript_persist_failed&&status.completed_turn==Some(started).filter(|n|*n>0),"Quick Assistant exact idle turn unavailable");
+        Ok(Self{id:status.local_id.clone(),epoch:status.session_epoch.clone(),binding:status.binding.clone(),
+            remote:status.remote_id.clone().context("Quick Assistant remote actor unavailable")?,config:status.config_revision,
+            model:status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model()).map(str::to_owned),
+            completed:status.completed_turn,started,turn,current})
+    }
+    fn current_actor(&self,s:&State)->bool{
+        s.quick_assistant_actor.as_deref()==Some(self.id.as_str())&&s.status.local_id==self.id&&s.status.session_epoch==self.epoch
+            &&s.status.binding==self.binding&&s.status.remote_id.as_deref()==Some(self.remote.as_str())&&s.status.config_revision==self.config
+            &&!s.status.config_pending&&!s.status.transcript_persist_failed
+            &&s.status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model())==self.model.as_deref()
+            &&s.status.completed_turn==self.completed&&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
+            &&s.reader_history_actor.is_none()&&!s.logical.enabled()&&s.fallback_prompt.is_none()&&!s.compacted_pending&&s.compacted_context.is_none()
+    }
+    fn idle_current(&self,s:&State)->bool{
+        self.current_actor(s)&&s.runtime_idle()&&s.next_turn==self.turn&&s.status.started_turn_count==Some(self.started)
+    }
+    fn admitted_current(&self,s:&State,turn:u64)->bool{
+        self.current_actor(s)&&turn==self.turn&&s.next_turn==turn+1&&s.status.started_turn_count==Some(self.started+1)
+            &&s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested
+    }
+}
 enum TurnRelease{
     XmlRead(crate::acp::OwnedTurnGuard),
     ExactTaskEvidence(ReviewedTaskEvidenceGuard),
     ReaderHistory(ReviewedReaderHistoryGuard),
+    QuickMaterial(ReviewedQuickMaterialGuard),
 }
 impl TurnRelease{
     fn before_journal(&self)->&crate::acp::OwnedTurnGuard{match self{
-        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_journal,Self::ReaderHistory(g)=>&g.current,
+        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_journal,Self::ReaderHistory(g)=>&g.current,Self::QuickMaterial(g)=>&g.current,
     }}
     fn before_writer(&self)->&crate::acp::OwnedTurnGuard{match self{
-        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_writer,Self::ReaderHistory(g)=>&g.current,
+        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_writer,Self::ReaderHistory(g)=>&g.current,Self::QuickMaterial(g)=>&g.current,
     }}
 }
 enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,release:Option<TurnRelease>},Close,
@@ -932,6 +967,7 @@ impl SessionManager{
         // Reject the entire forged research ceiling before the ACP child
         // opens or a lazy discovery response reaches the model.
         setup.validate_workload_catalog()?;
+        if setup.quick_assistant_actor.is_some(){ensure!(saved.is_none()&&matches!(&attach,AcpAttach::New{..})&&review.cwd().is_none()&&review.profile().allows_role(crate::agent_profiles::AgentRoleKind::Assistant),"Quick Assistant requires a fresh text-only owner session without workspace");}
         if setup.reader_history_actor.is_some(){ensure!(saved.is_none()&&matches!(&attach,AcpAttach::New{..})&&setup.xml_guard().is_some(),"Reader history requires a fresh owner-bound session");}
         if setup.has_tool_catalog(){setup=setup.with_effective_tool_transport(review.effective_tool_transport()?)?;}
         ensure!(setup.manager_workspace_binding_current(&local_id),
@@ -971,7 +1007,7 @@ impl SessionManager{
         let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,reader_history_actor:setup.reader_history_actor.clone(),logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,cache_reuse_warning_revision:None,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,reader_history_actor:setup.reader_history_actor.clone(),quick_assistant_actor:setup.quick_assistant_actor.clone(),logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,cache_reuse_warning_revision:None,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,compacted_context:None,compacted_pending:false,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
@@ -1205,7 +1241,7 @@ impl SessionManager{
                             }
                             let cb=worker_state.clone();
                             let environment_data=environment.as_ref().filter(|d|!d.data.is_empty()).map(|d|d.data.as_str());
-                            let compatibility=environment_data.is_some()||wire.is_some()||!attachments.is_empty();
+                            let compatibility=environment_data.is_some()||wire.is_some()||!attachments.is_empty()||matches!(&release,Some(TurnRelease::QuickMaterial(_)));
                             let wire_text=wire.as_deref().unwrap_or(&text);
                             // The exact generation survives handle retirement.
                             // Writer admission is not a provider acknowledgement.
@@ -1221,6 +1257,11 @@ impl SessionManager{
                                     if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
                                     ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before journaling");
                                 }
+                                if let Some(TurnRelease::QuickMaterial(g))=&release{
+                                    let s=worker_state.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+                                    if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
+                                    ensure!(g.admitted_current(&s,turn),"Reviewed Quick material actor changed before journaling");
+                                }
                                 // Recheck after queue claim and policy rotation, before
                                 // the local transcript write or provider dispatch.
                                 result_guard.check_bytes(visible.as_bytes())?;
@@ -1234,6 +1275,7 @@ impl SessionManager{
                                 let (local,epoch,scope)={let s=worker_state.lock().unwrap();
                                     ensure!(matches!(s.status.phase,SessionPhase::Running|SessionPhase::Closing)&&s.status.active_turn==Some(turn),"Admitted turn identity changed before journaling");
                                     if let Some(TurnRelease::ReaderHistory(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before journaling");}
+                                    if let Some(TurnRelease::QuickMaterial(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed Quick material actor changed before journaling");}
                                     (s.status.local_id.clone(),s.status.session_epoch.clone(),s.transcript_scope.clone().unwrap_or_default())};
                                 let started=TurnTranscriptStore::default_device().and_then(|store|{
                                     let start=store.begin(local,epoch,turn,scope,visible.clone())?;Ok((store,start))
@@ -1269,6 +1311,7 @@ impl SessionManager{
                                     if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
                                     ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn),"Admitted turn identity changed before provider claim");
                                     if let Some(TurnRelease::ReaderHistory(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before provider claim");}
+                                    if let Some(TurnRelease::QuickMaterial(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed Quick material actor changed before provider claim");}
                                     s.logical.claim_provider(turn,&bound)?;
                                     // Pin before the actual writer call; a newer provider config
                                     // arriving during this prompt belongs to the NEXT turn.
@@ -1279,7 +1322,14 @@ impl SessionManager{
                                 let reader_writer=||{if let Some(TurnRelease::ReaderHistory(g))=&release{
                                     (g.current)()&&worker_state.lock().is_ok_and(|s|g.admitted_current(&s,turn))
                                 }else{false}};
-                                let writer_release=if matches!(&release,Some(TurnRelease::ReaderHistory(_))){Some(&reader_writer as &(dyn Fn()->bool+Send+Sync))}else{release.as_ref().map(|r|r.before_writer().as_ref())};
+                                let quick_writer=||{if let Some(TurnRelease::QuickMaterial(g))=&release{
+                                    (g.current)()&&guard.verify(&review).is_ok()&&worker_state.lock().is_ok_and(|s|g.admitted_current(&s,turn))
+                                }else{false}};
+                                let writer_release=match &release{
+                                    Some(TurnRelease::ReaderHistory(_))=>Some(&reader_writer as &(dyn Fn()->bool+Send+Sync)),
+                                    Some(TurnRelease::QuickMaterial(_))=>Some(&quick_writer as &(dyn Fn()->bool+Send+Sync)),
+                                    _=>release.as_ref().map(|r|r.before_writer().as_ref()),
+                                };
                                 client.prompt_with_environment(&id,wire_text,&attachments,environment_data,writer_release,|event|{
                                 if let AcpEvent::AgentText{text:chunk}=&event{
                                     if chunk.len()<=8*1024*1024-partial.len()&&!partial_truncated{partial.push_str(chunk);}else{partial_truncated=true;}
@@ -1362,7 +1412,7 @@ impl SessionManager{
                             match result{
                                 Ok(result)=>{
                                     let terminal=result.stop_reason=="reference_committed";
-                                    s.finish(turn,if attachments.is_empty(){text}else{visible},result);
+                                    s.finish(turn,if attachments.is_empty()&&!matches!(&release,Some(TurnRelease::QuickMaterial(_))){text}else{visible},result);
                                     if terminal{s.status.phase=SessionPhase::Closed;break;}
                                     if archive_failed&&!closing{s.status.error=Some("Conversation archive receipt failed; reconnect explicitly".into());s.status.phase=SessionPhase::Failed;break;}
                                 },
@@ -1756,17 +1806,40 @@ impl SessionManager{
         ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT,"Explicit bounded Quick Assistant send approval required");
         let entry=self.entries.get(id).context("Unknown Quick Assistant actor")?;
         let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
-        ensure!(!entry.worker.is_finished()&&s.status.local_id==id&&s.status.session_epoch==epoch&&s.runtime_idle()
+        ensure!(!entry.worker.is_finished()&&s.quick_assistant_actor.as_deref()==Some(id)&&s.status.local_id==id&&s.status.session_epoch==epoch&&s.runtime_idle()
             &&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
             &&s.reader_history_actor.is_none()&&!s.logical.enabled()&&!s.compacted_pending&&s.compacted_context.is_none(),
             "Quick Assistant exact actor changed");
         Self::send_locked_reviewed(entry,&mut s,text.clone(),text,vec![],None,None,true,true,None)
+    }
+    /// No source I/O or authority here: the actual owner can prepare a
+    /// material review only while the exact marked actor has no fallback
+    /// envelope. An ordinary first text turn can consume the fixed setup.
+    pub fn quick_material_review_ready(&self,id:&str,status:&SessionStatus)->bool{
+        let Ok(proof)=ReviewedQuickMaterialGuard::new(status,Arc::new(||false))else{return false;};
+        self.entries.get(id).is_some_and(|entry|!entry.worker.is_finished()&&entry.shared.lock().is_ok_and(|s|proof.idle_current(&s)))
+    }
+    /// The owned material review must already have been consumed. Only the
+    /// marked Quick actor admits this distinct bounded wire/visible pair.
+    pub fn send_exact_quick_material_guarded(&self,id:&str,text:String,visible:String,approved:bool,release:ReviewedQuickMaterialGuard)->Result<u64>{
+        ensure!(approved&&release.id==id&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,
+            "Explicit Quick material review required");
+        let entry=self.entries.get(id).context("Unknown Quick Assistant actor")?;
+        {let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+            ensure!(!entry.worker.is_finished()&&release.idle_current(&s),"Reviewed Quick material actor changed");}
+        ensure!((release.current)(),"Reviewed Quick material unavailable");
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&release.idle_current(&s),"Reviewed Quick material actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,Some(TurnRelease::QuickMaterial(release)))
     }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
         Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false,None)
     }
     fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool,release:Option<TurnRelease>)->Result<u64>{
         if s.reader_history_actor.is_some(){ensure!(matches!(&release,Some(TurnRelease::ReaderHistory(_))),"Retained-history reader prompt requires exact owner review");}
+        if s.quick_assistant_actor.is_some(){ensure!(fresh&&exact&&continuation.is_none()&&attachments.is_empty()&&queue_claim.is_none()
+            &&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()&&!s.logical.enabled()&&!s.compacted_pending&&s.compacted_context.is_none()
+            &&matches!(&release,None|Some(TurnRelease::QuickMaterial(_))),"Quick Assistant requires an explicit exact owner turn");}
         match &release{
             Some(TurnRelease::ReaderHistory(g))=>ensure!(g.config_current(s)&&s.reader_history_actor.is_some()&&s.next_turn==g.expected_turn
                 &&s.status.completed_turn==g.expected_turn.checked_sub(1).filter(|n|*n>0)&&continuation.is_none()&&fresh&&exact
@@ -1775,6 +1848,7 @@ impl SessionManager{
             Some(TurnRelease::XmlRead(_))=>ensure!(continuation.is_some()&&!fresh&&!exact&&attachments.is_empty()&&queue_claim.is_none(),"Read result release guard requires an exact continuation"),
             Some(TurnRelease::ExactTaskEvidence(_))=>ensure!(continuation.is_none()&&fresh&&exact&&attachments.is_empty()&&queue_claim.is_none()&&s.queue.is_none()
                 &&s.transcript_scope.as_ref().is_some_and(|scope|s.logical.reviewed_tool_free_task(scope))&&!s.compacted_pending,"Evidence release guard requires exact reviewed tool-free research task"),
+            Some(TurnRelease::QuickMaterial(g))=>ensure!(g.idle_current(s)&&continuation.is_none()&&fresh&&exact&&attachments.is_empty()&&queue_claim.is_none(),"Quick material release requires exact fresh owner actor"),
             None=>{},
         }
         ensure!(s.runtime_idle(),"conversation is not idle and ready");

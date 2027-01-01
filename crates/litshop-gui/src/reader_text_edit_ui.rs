@@ -198,7 +198,49 @@ impl TextDocument{
     }
     fn update_dirty(&mut self,cx:&Context<Workbench>){self.dirty=self.exact_dirty(cx);}
 }
+#[cfg(test)]
+#[test]
+fn quick_excerpt_utf16_mapping_never_splits_a_surrogate_or_guesses_an_occurrence(){
+    let text="a😀中😀z";
+    assert_eq!(quick_utf16_offset(text,1),Some(1));assert_eq!(quick_utf16_offset(text,2),None);
+    assert_eq!(quick_utf16_offset(text,3),Some(5));assert_eq!(quick_utf16_offset(text,4),Some(8));
+    assert_eq!(quick_utf16_offset(text,5),None);assert_eq!(quick_utf16_offset(text,6),Some(12));
+    assert_eq!(quick_utf16_offset(text,8),None);
+}
+fn quick_utf16_offset(text:&str,target:usize)->Option<usize>{
+    let mut units=0usize;
+    for (offset,c) in text.char_indices(){
+        if units==target{return Some(offset);}
+        units=units.checked_add(c.len_utf16())?;
+        if units>target{return None;}
+    }
+    (units==target).then_some(text.len())
+}
 impl Workbench{
+    /// Read-only candidacy for a saved ordinary UTF-8 editor; actual
+    /// selection and clean state are rechecked in the native click handler.
+    pub(super) fn quick_local_excerpt_possible(&self)->bool{
+        self.editable_text.active()&&self.editable_text.document.as_ref().is_some_and(|d|
+            !d.saving&&!d.dirty&&d.encoding==TextEncoding::Utf8&&d.decoded.is_some())
+    }
+    pub(super) fn quick_capture_local_excerpt(&mut self,window:&mut Window,cx:&mut Context<Self>)->Option<crate::quick_assistant_ui::QuickExcerptSelection>{
+        use gpui::EntityInputHandler;
+        use litshop_research::quick_assistant_materials::MAX_EXCERPT_BYTES;
+        if !self.quick_local_excerpt_possible(){return None;}
+        let doc=self.editable_text.document.as_ref()?;
+        if doc.exact_dirty(cx){return None;}
+        let decoded=doc.decoded.as_ref()?;
+        let selection=doc.input.update(cx,|input,icx|{
+            if input.marked_text_range(window,icx).is_some(){return None;}
+            input.selected_text_range(true,window,icx)
+        })?;
+        let start=quick_utf16_offset(&decoded.text,selection.range.start)?;
+        let end=quick_utf16_offset(&decoded.text,selection.range.end)?;
+        if start>=end||end-start>MAX_EXCERPT_BYTES||start==0&&end==decoded.text.len(){return None;}
+        let quote=decoded.text.get(start..end)?.to_owned();
+        if quote.trim().is_empty(){return None;}
+        Some(crate::quick_assistant_ui::QuickExcerptSelection::Local{source:doc.source.clone(),encoding:doc.encoding,range:start..end,quote})
+    }
     pub(super) fn require_clean_editable_text_for_relocation(&self,cx:&Context<Self>)->Result<()>{
         anyhow::ensure!(relocation_ready(self.editable_text.dirty(cx),self.editable_text.saving()),"{}",i18n::text("reader.text.relocation-finish-first"));
         Ok(())
