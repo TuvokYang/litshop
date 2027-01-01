@@ -30,7 +30,12 @@ an ACP File API. The Reader Assistant integration is separate.
   history and context. An unknown context/token budget is not a grant.
 - The move-only local prepared context discards raw PDF bytes and
   retains the private source proof. Preview rechecks the exact current
-  physical source and current disclosure guard. Model-facing DTO
+  physical source and current disclosure guard. The exact bounded text DTO
+  SHA-256 allows a fresh review of the same selected source after a note
+  save to compare text without duplicating the entire preview; the strict
+  prior unit revision does not revive. This digest is local, never a grant,
+  and is compared only with source identity and separately reviewed metadata.
+  Model-facing DTO
   contains only full ordered text pages, optional labels and number
   without native text; no library paths, IDs, raw bytes, hashes, provider
   or model IDs. Known credential matches and recognizable absolute

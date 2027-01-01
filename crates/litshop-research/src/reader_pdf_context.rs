@@ -5,6 +5,7 @@ use litshop_core::{LibraryReader,reader_assistant::ReaderAssistantSource,reader_
 use litshop_pdf::{PdfEngine,ReaderPdfTextPage,MAX_READER_PDF_CONTEXT_TEXT_BYTES,MAX_READER_PDF_CONTEXT_PAGES};
 use litshop_plugins::execution_result_guard::ResultGuard;
 use serde::Serialize;
+use sha2::{Digest,Sha256};
 use std::io::{self,Write};
 
 pub const WHOLE_PDF_FILE_API_THRESHOLD_BYTES:u64=10*1024*1024;
@@ -34,7 +35,7 @@ impl Write for BoundedJson{
     fn flush(&mut self)->io::Result<()>{Ok(())}
 }
 impl ReaderPdfDocumentContext{
-    fn validate_disclosure(&self,guard:&ResultGuard,budget:usize)->Result<()>{
+    fn validate_disclosure(&self,guard:&ResultGuard,budget:usize)->Result<String>{
         let mut joined=String::new();
         for page in &self.pages{
             ensure!(!crate::prompt_framework::portable_text_has_local_path(&page.text)
@@ -53,7 +54,7 @@ impl ReaderPdfDocumentContext{
         let value:serde_json::Value=serde_json::from_slice(&encoded.bytes)?;
         guard.check_json(&value)?;
         guard.check_bytes(&encoded.bytes)?;
-        Ok(())
+        Ok(format!("{:x}",Sha256::digest(&encoded.bytes)))
     }
 }
 /// Local move-only prepared context. The private source witness is retained
@@ -61,18 +62,23 @@ impl ReaderPdfDocumentContext{
 /// the exact data, verify the actual model capacity, and recheck immediately
 /// before any approved provider send. No such send is performed here.
 pub struct PreparedReaderPdfDocumentContext{
-    proof:ReaderPdfSourceProof,context:ReaderPdfDocumentContext,max_text_bytes:usize,
+    proof:ReaderPdfSourceProof,context:ReaderPdfDocumentContext,max_text_bytes:usize,context_sha256:String,
 }
 impl PreparedReaderPdfDocumentContext{
     pub fn source_bytes(&self)->u64{self.proof.size()}
     pub fn unit_revision(&self)->u64{self.proof.unit_revision()}
     pub fn source(&self)->&ReaderAssistantSource{self.proof.source()}
     pub fn whole_file_policy(&self)->ReaderPdfWholeFilePolicy{whole_file_policy(self.source_bytes())}
+    /// Exact bounded text DTO commitment, independent of unrelated unit
+    /// revisions. A new source review is still mandatory after a note save.
+    /// Compare only alongside exact source and separately reviewed metadata.
+    pub fn context_sha256(&self)->&str{&self.context_sha256}
     /// Fail closed for any stale source or newly blocked disclosure; no
     /// cached extraction is returned upon a failed proof.
     pub fn preview(&self,reader:&LibraryReader,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<&ReaderPdfDocumentContext>{
         self.proof.revalidate(reader,current)?;
-        self.context.validate_disclosure(guard,self.max_text_bytes)?;
+        ensure!(self.context.validate_disclosure(guard,self.max_text_bytes)?==self.context_sha256,
+            "Prepared PDF text context changed");
         ensure!(current(),"Reader PDF context cancelled");
         Ok(&self.context)
     }
@@ -95,7 +101,9 @@ pub fn prepare_reader_pdf_document_context(reader:&LibraryReader,source:&ReaderA
     let proof=selected.into_proof(); // raw PDF is dropped before model-facing text can be observed
     let pages_without_native_text=pages.iter().filter(|page|page.text.trim().is_empty()).count() as u32;
     ensure!(pages_without_native_text<pages.len() as u32,"No native PDF text available; OCR or another owner-reviewed source is required");
-    let prepared=PreparedReaderPdfDocumentContext{proof,context:ReaderPdfDocumentContext{pages,pages_without_native_text},max_text_bytes};
+    let context=ReaderPdfDocumentContext{pages,pages_without_native_text};
+    let context_sha256=context.validate_disclosure(guard,max_text_bytes)?;
+    let prepared=PreparedReaderPdfDocumentContext{proof,context,max_text_bytes,context_sha256};
     prepared.preview(reader,guard,current)?;
     Ok(prepared)
 }
@@ -105,7 +113,6 @@ mod tests{
     use super::*;
     use litshop_core::Library;
     use std::fs;
-    use sha2::{Digest,Sha256};
     /// Self-authored PDF: two text pages and an empty page, real page labels.
     fn pdf(first:&str,second:&str)->Vec<u8>{pdf_with_padding(first,second,0)}
     fn pdf_with_padding(first:&str,second:&str,padding:usize)->Vec<u8>{
@@ -173,7 +180,11 @@ mod tests{
         assert!(old.preview(&reader,&guard,&||true).is_err());
         let d=lib.load(&unit)?.deltas[0].clone();let delta=ReaderAssistantSource{delta_id:Some(d.id.clone()),sha256:d.sha256,..source.clone()};
         let prepared=prepare(&delta)?;assert_eq!(prepared.preview(&reader,&guard,&||true)?.pages[0].text.trim(),"Changed first");
-        assert_eq!(prepare(&source)?.preview(&reader,&guard,&||true)?.pages[0].text.trim(),"Original first");
+        assert_ne!(prepared.context_sha256(),old.context_sha256());
+        let fresh_original=prepare(&source)?;
+        assert_eq!(fresh_original.preview(&reader,&guard,&||true)?.pages[0].text.trim(),"Original first");
+        assert_eq!(fresh_original.context_sha256(),old.context_sha256(),"fresh exact review of unchanged source text agrees after unrelated revision");
+        assert!(fresh_original.unit_revision()>old.unit_revision());
         assert_eq!(format!("{:x}",Sha256::digest(fs::read(lib.attachment_path(&unit,&source.attachment_id)?)?)),source.sha256);
         assert_eq!(fs::read(lib.delta_path(&unit,&d.id)?)?,delta_bytes);
         guard.block();assert!(prepared.preview(&reader,&guard,&||true).is_err());
