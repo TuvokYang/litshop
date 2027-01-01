@@ -182,6 +182,11 @@ impl LazyTransport{
         let catalog=if independent{SessionCatalog::independent(project,entries)?}else{SessionCatalog::new(project,task,entries,|_|true)?};
         Ok(Arc::new(Self{catalog:Mutex::new(catalog),schemas,ext,mcp,recipes}))
     }
+    /// Read-only, non-blocking snapshot of this exact frozen research task.
+    /// Never performs a live policy/source review or activates any item.
+    pub fn composer_capabilities(&self,project:Uuid,task:Uuid)->Option<Vec<crate::lazy_capabilities::ComposerCapability>>{
+        self.catalog.try_lock().ok()?.composer_research_rows(project,task)
+    }
     pub fn native(self:&Arc<Self>,native:AcpNativeTools)->Result<AcpNativeTools>{native.with_lazy_view(self.clone())}
     pub fn xml_names(&self)->Vec<String>{std::iter::once(LOAD.to_owned()).chain(self.schemas.keys().filter(|n|litshop_plugins::research_xml::is_xml_research_tool(n)).cloned()).collect()}
     pub fn xml_call(&self,name:&str,args:&Value,live:impl Fn()->bool,dispatch:impl FnOnce()->Result<Value>)->Result<Value>{

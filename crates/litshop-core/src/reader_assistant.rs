@@ -423,6 +423,27 @@ impl LibraryReader {
         let m=self.load(&key.source.unit_id)?;
         find_cached(&m,&self.root().join("units").join(&key.source.unit_id),key)
     }
+    /// Exact read for an explicit owner continuation, never an automatic
+    /// history replay. Older retained versions remain viewable, but only the
+    /// current record/source and bounded actual bytes may leave the device.
+    pub fn load_current_reader_conversation(&self,source:&ReaderAssistantSource,id:&str,revision:u64)->Result<ReaderAssistantRecord>{
+        const MAX_SOURCE:u64=64*1024*1024;
+        let manifest=self.load(&source.unit_id)?;let unit=self.root().join("units").join(&source.unit_id);
+        let record=find_record(&manifest,&unit,id)?;
+        ensure!(record.revision==revision&&record.key.kind==ReaderAssistantKind::Conversation&&record.key.source==*source,"Reading conversation changed or is not continuable");
+        check_current_source(&manifest,&record.key)?;
+        let attachment=source_attachment(&manifest,source).context("Reading source changed")?;
+        let (relative,size)=if let Some(delta_id)=&source.delta_id{
+            let delta=manifest.deltas.iter().find(|d|d.id==*delta_id).context("Reading source delta missing")?;(delta.relative_path.as_str(),delta.size)
+        }else{(attachment.relative_path.as_str(),attachment.size)};
+        ensure!(size<=MAX_SOURCE,"Reading history source exceeds 64 MiB continuation proof budget");
+        let bytes=read_unit_bytes(&unit,relative,MAX_SOURCE)?;
+        ensure!(bytes.len() as u64==size&&hex::encode(Sha256::digest(&bytes))==source.sha256,"Reading source bytes changed");
+        drop(bytes);verify_rendered_source(&unit,&manifest,&record.key,Some(&record.selected_text))?;
+        let current=self.load(&source.unit_id)?;
+        ensure!(source_attachment(&current,source).is_some()&&current.notes.iter().find(|n|n.id==id)==manifest.notes.iter().find(|n|n.id==id),"Reading conversation changed during proof");
+        Ok(record)
+    }
 }
 impl Library {
     pub fn list_reader_assistant(&self,source:&ReaderAssistantSource)->Result<Vec<ReaderAssistantDescriptor>>{

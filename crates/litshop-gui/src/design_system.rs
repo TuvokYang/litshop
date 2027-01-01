@@ -23,6 +23,7 @@ pub const LEFT_WIDTH: f32 = 200.;
 pub const INSPECTOR_WIDTH: f32 = 320.;
 
 const ASSETS: &[(&str, &[u8])] = &[
+    ("lit/icons/quick-assistant.svg", include_bytes!("design/icons/quick-assistant.svg")),
     ("lit/icons/agent-coordinator.svg", include_bytes!("design/icons/agent-coordinator.svg")),
     ("lit/icons/agent-translator.svg", include_bytes!("design/icons/agent-translator.svg")),
     ("lit/icons/agent-assistant.svg", include_bytes!("design/icons/agent-assistant.svg")),
@@ -69,6 +70,8 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/collapse.svg", include_bytes!("design/icons/collapse.svg")),
     ("lit/icons/document.svg", include_bytes!("design/icons/document.svg")),
     ("lit/icons/code-file.svg", include_bytes!("design/icons/code-file.svg")),
+    ("lit/icons/publication-code.svg", include_bytes!("design/icons/publication-code.svg")),
+    ("lit/icons/publication-preview.svg", include_bytes!("design/icons/publication-preview.svg")),
     ("lit/icons/vector-file.svg", include_bytes!("design/icons/vector-file.svg")),
     ("lit/icons/diff.svg", include_bytes!("design/icons/diff.svg")),
     ("lit/icons/lit-unit.svg", include_bytes!("design/icons/lit-unit.svg")),

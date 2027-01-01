@@ -174,6 +174,7 @@ pub struct MainSessionReview{
     project:StudyProject,snapshot:ProjectSnapshot,binding:StudyAgentBinding,
     registry:PathBuf,profile:AgentProfile,review:MainCoordinatorReview,selection:MainWorkflowSelection,prompt:String,
     expires:Instant,extensions:crate::study_extensions::FrozenExtensions,xml:bool,
+    composer_subagents:Vec<crate::lazy_capabilities::ComposerCapability>,
     owner_rules:crate::owner_rule_policy::FrozenOwnerRules,
 }
 impl MainSessionReview{
@@ -234,9 +235,11 @@ impl MainSessionReview{
             prompt.push('\n');prompt.push_str(&crate::lazy_transport::tool_directory(&selection.definitions_for(xml))?);
             prompt.push_str(extensions.text());
         }
+        let mut composer_subagents=vec![];
         if selection.delegate {
             let pool=RoleCandidatePool::new(routes.revision,routes.candidates(snapshot,&registry));
             let mut rows=crate::study_runner::subagent_directory(&pool,&registry)?;
+            composer_subagents=crate::lazy_capabilities::composer_subagents(&rows);
             // Selection tokens rotate on each live read. Do not advertise unusable tokens.
             for r in &mut rows { r.as_object_mut().unwrap().retain(|k,_|k=="role"||k=="tools"); }
             prompt.push_str("\nCapabilities / subagents: ");prompt.push_str(&serde_json::to_string(&rows)?);
@@ -245,7 +248,7 @@ impl MainSessionReview{
         let hash=format!("{:x}",Sha256::digest(prompt.as_bytes()));
         let review=store.prepare_main_coordinator_with_id(project,snapshot,&binding,launch,hash,main_id.to_string())?;
         let result=Self{project:project.clone(),snapshot:snapshot.clone(),binding,registry:registry_path.to_owned(),profile,review,selection,prompt,
-            extensions,xml,owner_rules,expires:Instant::now()+Duration::from_secs(120)};
+            extensions,xml,owner_rules,composer_subagents,expires:Instant::now()+Duration::from_secs(120)};
         result.tool_registrations()?;Ok(result)
     }
 }
@@ -260,6 +263,8 @@ pub struct MainCoordinatorSession{
     candidate_pool:Option<RoleCandidatePool>,
     reclaim_enabled:bool,
     xml_surface:Option<Arc<crate::lazy_transport::LazyTransport>>,
+    composer_surface:Option<Arc<crate::lazy_transport::LazyTransport>>,
+    composer_subagents:Vec<crate::lazy_capabilities::ComposerCapability>,
     selection:MainWorkflowSelection,
     environment:Option<Arc<crate::environment_sources::CoordinatorEnvironment>>,
 }
@@ -271,7 +276,7 @@ impl MainCoordinatorSession{
         review.owner_rules.validate_for_launch(&sessions.result_guard())?;
         // Do not reserve over an ordinary or old actor still in this manager.
         ensure!(sessions.status(review.conversation_id()).is_none(),"Previous main actor must be fully reaped and forgotten");
-        let MainSessionReview{project,snapshot,binding,registry,profile,review,selection,prompt,extensions,xml,..}=review;
+        let MainSessionReview{project,snapshot,binding,registry,profile,review,selection,prompt,extensions,xml,composer_subagents,..}=review;
         let live=Arc::new(AtomicBool::new(true));
         let (send,receiver)=mpsc::sync_channel::<Request>(MAX_QUEUE);
         let defs=selection.definitions_for(xml);
@@ -292,7 +297,7 @@ impl MainCoordinatorSession{
                 }
             })?)?)
         }else{None};
-        let xml_surface=if xml{surface}else{None};
+        let xml_surface=if xml{surface.clone()}else{None};
         let p=project.clone();let snap=snapshot.clone();let role=binding.clone();let saved=profile.clone();let reg=registry.clone();let alive=live.clone();
         let authority:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||alive.load(Ordering::Acquire)&&p.is_agent_binding_current(&snap.id,snap.generation,&role)
                 &&AgentRegistry::load(&reg).is_ok_and(|r|r.profiles.iter().any(|v|v==&saved)));
@@ -307,7 +312,7 @@ impl MainCoordinatorSession{
         let (id,launch)=AgentRegistry::with_reviewed_profiles(&registry,std::slice::from_ref(&profile),||{
             store.reserve_main_coordinator(&project,review,true,&||live.load(Ordering::Acquire))
         })?;
-        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None,reclaim_enabled:selection.delegate,xml_surface,selection,environment:None};
+        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None,reclaim_enabled:selection.delegate,xml_surface,composer_surface:surface,composer_subagents,selection,environment:None};
         let choices=this.profile.config_choices.iter().map(|c|c.acp()).collect();
         if let Err(e)=sessions.open_new_with_setup(id,launch,choices,setup,true,|_|None){
             this.live.store(false,Ordering::Release);this.closing=true;
@@ -325,6 +330,17 @@ impl MainCoordinatorSession{
             }
         }
         Ok(this)
+    }
+    /// Frozen launch directory for one exact actor, not a new policy read or
+    /// a new Coordinator status/control nonce. The existing dispatch still
+    /// independently enforces current role/profile/project authority.
+    pub(crate) fn composer_capabilities(&self,sessions:&SessionManager,project:&str,generation:u64,id:&str,epoch:&str)->Option<Vec<crate::lazy_capabilities::ComposerCapability>>{
+        if self.closing||self.finished||!self.live.load(Ordering::Acquire)||self.snapshot.id!=project||self.snapshot.generation!=generation||self.id!=id{return None}
+        let actor=self.actor.as_ref()?;
+        let state=sessions.status(id)?;
+        if actor.session_epoch!=epoch||state.session_epoch!=epoch||!matches!(state.phase,SessionPhase::Ready|SessionPhase::Running){return None}
+        let mut rows=match &self.composer_surface{Some(surface)=>surface.composer_capabilities(uuid::Uuid::parse_str(project).ok()?,uuid::Uuid::parse_str(id).ok()?)?,None=>vec![]};
+        rows.extend(self.composer_subagents.iter().cloned());Some(rows)
     }
     pub fn id(&self)->&str{&self.id}
     pub fn status(&self,sessions:&SessionManager)->Option<SessionStatus>{sessions.status(&self.id)}

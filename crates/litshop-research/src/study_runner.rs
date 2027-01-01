@@ -1568,6 +1568,25 @@ impl StudyRunner {
     }
     /// Bounded live tail for the selected exact attempt; a previous epoch
     /// or turn's completed transcript cannot suppress a newly admitted turn.
+    /// Presentation only: an exact active task's immutable reviewed directory.
+    /// No scheduler replay or source IO occurs from a composer frame.
+    pub fn composer_task_capabilities(&self,project:&str,generation:u64,id:&str,run:&str)->Option<Vec<crate::lazy_capabilities::ComposerCapability>>{
+        let s=self.state();let a=s.active.get(run).filter(|a|a.task_id==id)?;
+        if s.faulted||matches!(a.phase,Phase::Closing{..})||a.transcript_scope.project_id.as_deref()!=Some(project)||a.transcript_scope.project_revision!=Some(generation){return None}
+        let status=s.sessions.status(run)?;
+        if !matches!(status.phase,SessionPhase::Ready|SessionPhase::Running){return None}
+        let mut rows=match &a.grant{
+            Some(g) if g.gate.load(Ordering::Acquire)&&g.lease.is_live()=>g.surface.composer_capabilities(uuid::Uuid::parse_str(project).ok()?,uuid::Uuid::parse_str(id).ok()?)?,
+            Some(_)=>return None,None=>vec![],
+        };
+        if a.grant.as_ref().is_some_and(|g|g.lease.tool_names().iter().any(|n|n==litshop_plugins::todo_wire::DELEGATE)){
+            if let Some(role)=&a.role{rows.extend(crate::lazy_capabilities::composer_subagents(&role.public_candidates));}
+        }
+        Some(rows)
+    }
+    pub fn composer_main_capabilities(&self,project:&str,generation:u64,id:&str,epoch:&str)->Option<Vec<crate::lazy_capabilities::ComposerCapability>>{
+        let s=self.state();if s.faulted{return None} s.native_owner.as_ref()?.composer_capabilities(project,generation,id,epoch)
+    }
     pub fn live_task_tail(&self,id:&str,run:&str)->Option<LiveTaskTail>{
         let s=self.state();
         let a=s.active.get(run).filter(|a|a.task_id==id)?;

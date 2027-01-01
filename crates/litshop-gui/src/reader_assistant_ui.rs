@@ -8,6 +8,42 @@ use litshop_core::reader_assistant::{ReaderAssistantAnchor,ReaderAssistantDescri
 use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal,reader_profile_eligible};
 use litshop_plugins::{agent_profiles::{AgentRegistry,ConfigValue},execution_result_guard::ResultGuard};
 
+// GPUI's scroll content must have an explicit cross-axis width. A
+// min-content text measure otherwise collapses to single glyph columns in
+// the narrow inspector. These blocks consume available width and never
+// shrink vertically: only the bounded viewport scrolls.
+fn assistant_text(text:impl Into<SharedString>)->Div{
+    div().w_full().min_w_0().flex_shrink_0().whitespace_normal().text_sm().line_height(px(20.)).child(text.into())
+}
+fn assistant_muted(text:impl Into<SharedString>)->Div{
+    assistant_text(text).text_color(rgb(ds::MUTED))
+}
+fn assistant_selection(text:impl Into<SharedString>)->Div{
+    assistant_muted(text).text_xs().line_height(px(18.))
+}
+fn assistant_message(message:&ReaderAssistantMessage)->Div{
+    div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+        .child(assistant_muted(i18n::text(match message.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
+        .child(assistant_text(message.text.clone()))
+}
+// The inspector receives its actual pixel width from library_split. In a
+// nested scrolling flex column a percentage-only text parent is measured at
+// min-content and can cache a one-glyph wrap. Give each model text block a
+// definite logical width so both measurement and painting agree.
+fn history_text(width:f32,text:impl Into<SharedString>)->Div{
+    assistant_text(text).w(px(width)).min_w(px(width)).max_w(px(width)).flex().flex_col()
+}
+fn history_muted(width:f32,text:impl Into<SharedString>)->Div{
+    history_text(width,text).text_color(rgb(ds::MUTED))
+}
+fn history_message(width:f32,message:&ReaderAssistantMessage)->Div{
+    div().w(px(width)).flex_shrink_0().flex().flex_col().gap_1()
+        .child(history_muted(width,i18n::text(match message.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
+        .child(history_text(width,message.text.clone()))
+}
+fn assistant_history_button(id:impl Into<ElementId>,text:i18n::ActionText)->Stateful<Div>{
+    button(id,text).flex_shrink_0().whitespace_nowrap().line_height(px(18.))
+}
 #[derive(Default)]
 pub(crate) struct ReaderAssistantUi {
     pub history_visible:bool,
@@ -81,9 +117,19 @@ impl Workbench {
         // review are completed in the small independent child, not implied by
         // picking an annotation or opening this window.
         let root=self.root.clone();let guard=crate::agent_ui::shared_reader_result_guard(cx);
-        let spec=owned_dialog::DialogSpec::new(i18n::text("reader.assistant.open"),490.,500.).icon("chat").min_size(420.,380.);
-        owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,w,cx))?;
+        let spec=owned_dialog::DialogSpec::new(i18n::text("reader.assistant.open"),490.,360.).icon("chat").min_size(420.,320.);
+        owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,None,w,cx))?;
         Ok(())
+    }
+    fn continue_reader_assistant(&mut self,id:&str,revision:u64,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let source=self.reader_assistant_current_source().context("Reader closed")?;
+        let record=self.reader_assistant.record.as_ref().filter(|r|self.reader_assistant.history_visible&&r.id==id&&r.revision==revision
+            &&r.key.source==source&&r.key.kind==ReaderAssistantKind::Conversation).context("Reading conversation changed")?.clone();
+        let selection=Selection::new(source,record.key.anchor.clone(),record.selected_text.clone())?;
+        let root=self.root.clone();let guard=crate::agent_ui::shared_reader_result_guard(cx);
+        let spec=owned_dialog::DialogSpec::new(i18n::text("reader.assistant.continue"),490.,360.).icon("chat").min_size(420.,320.);
+        // No provider starts until the existing owner launch review.
+        owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,Some(record),w,cx))?;Ok(())
     }
     pub(super) fn toggle_reader_assistant_history(&mut self,cx:&mut Context<Self>){
         if self.reader_assistant.history_visible {
@@ -155,40 +201,48 @@ impl Workbench {
         }).detach();
         Ok(())
     }
-    pub(super) fn render_reader_assistant_history(&self,cx:&mut Context<Self>)->Div{
+    pub(super) fn render_reader_assistant_history(&self,pane_width:f32,cx:&mut Context<Self>)->Div{
+        let pane_width=pane_width.max(32.);
+        let content_width=(pane_width-17.).max(16.);
+        let row_width=(content_width-8.).max(8.);
         let v=&self.reader_assistant;let current=self.reader_assistant_current_source();
         let valid=v.source.as_ref()==current.as_ref();
-        let mut out=div().size_full().min_w_0().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE))
-            .child(div().h(px(34.)).px_2().flex().items_center().gap_1().child(div().flex_1().text_sm().child(i18n::text("reader.assistant.history")))
+        let mut out=div().w(px(pane_width)).flex_shrink_0().h_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE))
+            .child(div().w_full().min_w_0().h(px(34.)).flex_shrink_0().px_2().flex().items_center().gap_1().child(div().flex_1().min_w_0().truncate().text_sm().child(i18n::text("reader.assistant.history")))
                 .child(ds::action("reader-assistant-refresh","refresh",i18n::action("reader.assistant.refresh"),false).on_click(cx.listener(|this,_,_,cx|this.refresh_reader_assistant_history(cx))))
                 .child(ds::action("reader-assistant-close-history","close",i18n::action("reader.assistant.close"),false).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.hide_history();cx.notify();}))));
-        let mut body=div().id("reader-assistant-history-list").flex_1().min_h_0().overflow_y_scroll().p_2().flex().flex_col().gap_2();
-        if v.loading&&valid{body=body.child(muted(i18n::text("reader.assistant.loading")));}
-        else if !valid||v.error{body=body.child(muted(i18n::text("reader.assistant.unavailable")));}
-        else if v.rows.is_empty(){body=body.child(muted(i18n::text("reader.assistant.empty")));}
+        let mut body=div().w(px(pane_width-1.)).min_w_0().flex_shrink_0().p_2().flex().flex_col().gap_2();
+        if v.loading&&valid{body=body.child(history_muted(content_width,i18n::text("reader.assistant.loading")));}
+        else if !valid||v.error{body=body.child(history_muted(content_width,i18n::text("reader.assistant.unavailable")));}
+        else if v.rows.is_empty(){body=body.child(history_muted(content_width,i18n::text("reader.assistant.empty")));}
         else if let Some(record)=v.record.as_ref().filter(|r|Some(&r.key.source)==current.as_ref()){
-            body=body.child(button("reader-assistant-back",i18n::action("reader.assistant.back")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.back();cx.notify();})))
-                .child(div().text_xs().text_color(rgb(ds::MUTED)).child(record.selected_text.clone()))
-                .children(record.messages.iter().map(|m|div().flex().flex_col().gap_1().p_1()
-                    .child(muted(i18n::text(match m.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
-                    .child(div().text_sm().child(m.text.clone()))));
+            body=body.child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().gap_2()
+                .child(assistant_history_button("reader-assistant-back",i18n::action("reader.assistant.back")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.back();cx.notify();})))
+                .children((record.key.kind==ReaderAssistantKind::Conversation).then(||{
+                    let id=record.id.clone();let revision=record.revision;
+                    assistant_history_button("reader-assistant-continue",i18n::action("reader.assistant.continue")).on_click(cx.listener(move|this,_,window,cx|{
+                        let result=this.continue_reader_assistant(&id,revision,window,cx);this.report(result,"");
+                    }))
+                })))
+                .child(history_muted(content_width,record.selected_text.clone()).text_xs().line_height(px(18.)))
+                .children(record.messages.iter().map(|m|history_message(content_width,m)));
         }else{
             body=body.children(v.rows.iter().filter(|r|Some(&r.key.source)==current.as_ref()).enumerate().map(|(i,r)|{
                 let id=r.id.clone();let revision=r.revision;let key=r.key.clone();
                 let delete_id=id.clone();let confirm_id=id.clone();
                 let confirm=v.pending_delete.as_ref()==Some(&(id.clone(),revision));
-                div().min_w_0().flex().flex_col().gap_1().p_1().border_b_1().border_color(rgb(ds::LINE))
-                    .child(div().flex().items_center().gap_1()
-                        .child(div().text_xs().flex_1().child(i18n::text(if r.key.kind==ReaderAssistantKind::Translation{"reader.assistant.translate"}else{"reader.assistant.chat"})))
+                div().w(px(content_width)).min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_1().border_b_1().border_color(rgb(ds::LINE))
+                    .child(div().w_full().min_w_0().flex_shrink_0().flex().items_center().gap_1()
+                        .child(div().text_xs().flex_1().min_w_0().truncate().child(i18n::text(if r.key.kind==ReaderAssistantKind::Translation{"reader.assistant.translate"}else{"reader.assistant.chat"})))
                         .child(ds::action(("read-assistant-jump",i),"search",i18n::action("reader.assistant.locate"),false).on_click(cx.listener(move|this,_,_,cx|{let result=this.jump_reader_assistant_record(&key,cx);this.report(result,"");})))
                         .child(ds::action(("read-assistant-delete",i),"trash",i18n::action("reader.assistant.delete"),false).on_click(cx.listener(move|this,_,_,cx|{this.reader_assistant.pending_delete=Some((delete_id.clone(),revision));cx.notify();}))))
-                    .child(div().id(("reader-assistant-open-record",i)).cursor_pointer().text_sm().hover(|s|s.bg(rgb(ds::HOVER))).child(r.selection_preview.clone()).on_click(cx.listener(move|this,_,_,cx|this.open_reader_assistant_record(id.clone(),revision,cx))))
-                    .children(confirm.then(||div().flex().justify_end().gap_2()
-                        .child(button(("reader-assistant-delete-cancel",i),i18n::action("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.pending_delete=None;cx.notify();})))
-                        .child(button(("reader-assistant-delete-confirm",i),i18n::action("reader.assistant.delete")).on_click(cx.listener(move|this,_,_,cx|{let res=this.remove_reader_assistant_record(confirm_id.clone(),revision,cx);this.report(res,"");cx.notify();})))))
+                    .child(history_text(row_width,r.selection_preview.clone()).id(("reader-assistant-open-record",i)).cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER))).on_click(cx.listener(move|this,_,_,cx|this.open_reader_assistant_record(id.clone(),revision,cx))))
+                    .children(confirm.then(||div().w_full().min_w_0().flex_shrink_0().flex().justify_end().gap_2()
+                        .child(assistant_history_button(("reader-assistant-delete-cancel",i),i18n::action("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.pending_delete=None;cx.notify();})))
+                        .child(assistant_history_button(("reader-assistant-delete-confirm",i),i18n::action("reader.assistant.delete")).on_click(cx.listener(move|this,_,_,cx|{let res=this.remove_reader_assistant_record(confirm_id.clone(),revision,cx);this.report(res,"");cx.notify();})))))
             }));
         }
-        out=out.child(body);out
+        out=out.child(div().id("reader-assistant-history-list").w(px(pane_width-1.)).min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().child(body));out
     }
 }
 
@@ -201,8 +255,8 @@ impl ProfileChoice{
 }
 struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
 enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction),Submit(bool),Stop,Shutdown}
-enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Error}
-fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<AtomicBool>)->(mpsc::Sender<Command>,mpsc::Receiver<Event>){
+enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Error}
+fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<AtomicBool>,retained:Option<ReaderAssistantRecord>)->(mpsc::Sender<Command>,mpsc::Receiver<Event>){
     let (sender,rx)=mpsc::channel();let (tx,receiver)=mpsc::channel();
     std::thread::spawn(move||{
         let result=(||->Result<()>{
@@ -210,12 +264,12 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
             let profiles=AgentRegistry::load(&registry)?.profiles.into_iter().filter_map(|p|{
                 let translate=reader_profile_eligible(&p,ReaderAssistantKind::Translation);
                 let assist=reader_profile_eligible(&p,ReaderAssistantKind::Conversation);
-                if !translate&&!assist{return None;}
-                let models=p.config_choices.iter().filter(|c|matches!(c.id.as_str(),"model"|"model_id"|"modelId")).filter_map(|c|if let ConfigValue::Select(s)=&c.value{Some(s.clone())}else{None}).collect::<Vec<_>>();
+                if !translate&&!assist||retained.is_some()&&!assist{return None;}
+                let models=p.config_choices.iter().filter(|c|matches!(c.id.as_str(),"model"|"model_id"|"modelId"|"__litshop_legacy_model")).filter_map(|c|if let ConfigValue::Select(s)=&c.value{Some(s.clone())}else{None}).collect::<Vec<_>>();
                 Some(ProfileChoice{id:p.id,revision:p.revision,name:p.name,model:if models.len()==1{models.into_iter().next()}else{None},translate,assist})
             }).collect::<Vec<_>>();
             tx.send(Event::Profiles(profiles))?;
-            let mut runtime=ReaderAssistantRuntime::new(guard)?;
+            let mut runtime=ReaderAssistantRuntime::new(guard.clone())?;
             let mut launch=None::<ReaderAssistantLaunch>;let mut request=None::<ReaderPromptReview>;
             let mut session=None::<uuid::Uuid>;let mut current=None::<ReaderRequestId>;let mut phase=None::<ReaderPhase>;let mut pending_action=None::<ReaderAction>;let mut session_kind=None::<ReaderAssistantKind>;
             let run=(||->Result<()>{
@@ -231,6 +285,7 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         anyhow::ensure!(p.allows(action.purpose()),"Profile is not eligible for this reader role");
                                         let l=ReaderAssistantLaunch::prepare(&registry,&p.id,selection.source.clone(),selection.anchor.clone(),selection.text.clone(),action.purpose(),p.model.as_deref())?;
                                         anyhow::ensure!(l.launch().profile().revision==p.revision,"Agent profile changed");
+                                        let l=if let Some(record)=retained.as_ref(){l.with_retained_conversation(&litshop_core::LibraryReader::open(&root)?,record,&guard)?}else{l};
                                         if let ReaderAction::Translate{target_language}=&action{
                                             if let Some(record)=runtime.cached_translation(&l,target_language,&litshop_core::LibraryReader::open(&root)?,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?{
                                                 tx.send(Event::Cache(record))?;return Ok(());
@@ -254,15 +309,15 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
                                         anyhow::ensure!(session_kind==Some(action.purpose()),"Reader action has a different reviewed role");
                                         let r=runtime.prepare_request(session.context("Model not connected")?,action)?;
-                                        tx.send(Event::Prompt(r.user_text().to_owned()))?;request=Some(r);
+                                        tx.send(Event::Prompt(r.user_text().to_owned(),r.includes_retained_history().then(||r.outgoing_prompt().to_owned()),r.reviewed_history_configuration().map(str::to_owned)))?;request=Some(r);
                                     }
                                     Command::Submit(approved)=>{
                                         let r=request.take().context("Prompt review expired")?;
                                         if approved{
                                             anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
                                             current=Some(runtime.submit(r,true)?);
-                                        }else if session_kind==Some(ReaderAssistantKind::Translation){
-                                            // Declining the one-shot prompt leaves no resident translator.
+                                        }else if session_kind==Some(ReaderAssistantKind::Translation)||r.includes_retained_history(){
+                                            // Declining the first retained-history prompt or one-shot translation closes this newly opened actor.
                                             runtime.close(session.context("Translation actor unavailable")?)?;
                                             tx.send(Event::Phase(ReaderPhase::Closing))?;
                                         }else{tx.send(Event::Phase(ReaderPhase::Ready))?;}
@@ -291,7 +346,7 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                         if poll.phase==ReaderPhase::Ready{
                             if let Some(action)=pending_action.take(){
                                 if source_current(&root,&selection.source){
-                                    match runtime.prepare_request(id,action){Ok(r)=>{tx.send(Event::Prompt(r.user_text().to_owned()))?;request=Some(r);},Err(_)=>{let _=tx.send(Event::Error);}}
+                                    match runtime.prepare_request(id,action){Ok(r)=>{tx.send(Event::Prompt(r.user_text().to_owned(),r.includes_retained_history().then(||r.outgoing_prompt().to_owned()),r.reviewed_history_configuration().map(str::to_owned)))?;request=Some(r);},Err(_)=>{let _=tx.send(Event::Error);}}
                                 }else{let _=tx.send(Event::Error);}
                             }
                         }
@@ -319,20 +374,22 @@ struct Dialog {
     root:PathBuf,selection:Selection,
     live:Arc<AtomicBool>,sender:mpsc::Sender<Command>,receiver:mpsc::Receiver<Event>,
     profiles:Vec<ProfileChoice>,selected:Option<usize>,lang:Entity<InputState>,question:Entity<InputState>,
-    preparing:bool,launch:Option<LaunchSummary>,prompt:Option<String>,phase:Option<ReaderPhase>,active_kind:Option<ReaderAssistantKind>,error:bool,
+    preparing:bool,launch:Option<LaunchSummary>,prompt:Option<(String,Option<String>,Option<String>)>,phase:Option<ReaderPhase>,active_kind:Option<ReaderAssistantKind>,error:bool,
+    continuing:bool,continuation_started:bool,
     result_guard:ResultGuard,stream:String,terminal:Option<ReaderTerminal>,cached:Option<ReaderAssistantRecord>,thread_record:Option<ReaderAssistantRecord>,pending_record:Option<(ReaderAssistantRecord,Option<u64>)>,saved:bool,saving:bool,
 }
 impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);}}
 impl Dialog {
-    fn new(owner:owned_dialog::DialogOwner<Workbench>,root:PathBuf,selection:Selection,guard:ResultGuard,w:&mut Window,cx:&mut Context<Self>)->Self{
-        let live=Arc::new(AtomicBool::new(true));let (sender,receiver)=spawn_worker(root.clone(),selection.clone(),guard.clone(),live.clone());
+    fn new(owner:owned_dialog::DialogOwner<Workbench>,root:PathBuf,selection:Selection,guard:ResultGuard,retained:Option<ReaderAssistantRecord>,w:&mut Window,cx:&mut Context<Self>)->Self{
+        let live=Arc::new(AtomicBool::new(true));let (sender,receiver)=spawn_worker(root.clone(),selection.clone(),guard.clone(),live.clone(),retained.clone());
+        let continuing=retained.is_some();
         let lang=cx.new(|cx|InputState::new(w,cx).default_value(if i18n::locale()==i18n::Locale::ZhCn{"zh-CN"}else{"en"}));
         let question=cx.new(|cx|InputState::new(w,cx).placeholder(i18n::text("reader.assistant.question")));
         let executor=cx.background_executor().clone();
         cx.spawn(async move|weak,cx|{
             loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
         }).detach();
-        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:None,pending_record:None,saved:false,saving:false}
+        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
     }
     fn poll(&mut self,cx:&mut Context<Self>)->bool{
         let mut changed=false;
@@ -340,7 +397,7 @@ impl Dialog {
             Ok(event)=>{changed=true;match event{
                 Event::Profiles(rows)=>{self.profiles=rows;self.preparing=false;},
                 Event::Launch(review)=>{self.launch=Some(review);self.preparing=false;},
-                Event::Prompt(p)=>{self.prompt=Some(p);self.preparing=false;},
+                Event::Prompt(p,history,config)=>{self.prompt=Some((p,history,config));self.preparing=false;},
                 Event::Phase(p)=>{self.phase=Some(p);self.preparing=matches!(p,ReaderPhase::Opening|ReaderPhase::Running|ReaderPhase::Closing);if p==ReaderPhase::Closed{self.active_kind=None;}if p==ReaderPhase::Failed{self.error=true;}},
                 Event::Chunk(chunk)=>{if self.stream.len().saturating_add(chunk.len())<=256*1024{self.stream.push_str(&chunk);}},
                 Event::Terminal(t)=>{
@@ -361,6 +418,7 @@ impl Dialog {
         if changed{cx.notify();}true
     }
     fn can_action(&self,purpose:ReaderAssistantKind)->bool{
+        if self.continuing&&(purpose!=ReaderAssistantKind::Conversation||self.continuation_started&&matches!(self.phase,None|Some(ReaderPhase::Closed|ReaderPhase::Failed))){return false;}
         if self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some()||
             self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!self.saved{return false;}
         match self.phase{
@@ -380,7 +438,7 @@ impl Dialog {
                 let Some(profile)=self.selected.and_then(|i|self.profiles.get(i)).cloned().filter(|p|p.allows(purpose))else{return;};
                 // A new provider session does not inherit another session's
                 // live context. Old records remain in the literature history.
-                self.thread_record=None;
+                if !self.continuing{self.thread_record=None;}
                 Command::PrepareLaunch(profile,action)
             },
             _=>return,
@@ -389,7 +447,7 @@ impl Dialog {
         if self.sender.send(cmd).is_err(){self.preparing=false;self.error=true;}cx.notify();
     }
     fn confirm_launch(&mut self,approved:bool,cx:&mut Context<Self>){
-        if self.launch.take().is_none(){return;}self.preparing=approved;let _=self.sender.send(Command::Launch(approved));cx.notify();
+        if self.launch.take().is_none(){return;}if approved&&self.continuing{self.continuation_started=true;}self.preparing=approved;let _=self.sender.send(Command::Launch(approved));cx.notify();
     }
     fn confirm_prompt(&mut self,approved:bool,cx:&mut Context<Self>){
         if self.prompt.take().is_none(){return;}self.preparing=approved;let _=self.sender.send(Command::Submit(approved));cx.notify();
@@ -464,72 +522,90 @@ fn terminal_already_displayed(record:Option<&ReaderAssistantRecord>,terminal:&Re
         &&pair[1].role==ReaderAssistantRole::Assistant&& &pair[1].text==answer&&pair[1].created_at_ms==terminal.finished_at_ms
 }
 impl Render for Dialog{
-    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+    fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let dialog_width=f32::from(window.viewport_size().width).max(1.);
+        let footer_width=(dialog_width-16.).max(1.);
+        let field_width=(footer_width-68.).max(1.);
         let busy=self.preparing||self.saving;
-        let mut body=div().id("reader-assistant-dialog-body").flex_1().min_h_0().overflow_y_scroll().px_3().py_2().flex().flex_col().gap_2()
-            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(self.selection.text.clone()));
+        let mut body=div().w_full().min_w_0().flex_shrink_0().px_3().py_2().flex().flex_col().gap_2()
+            .child(assistant_selection(self.selection.text.clone()));
         if self.phase.is_none()||self.phase==Some(ReaderPhase::Closed){
+            if self.continuing{body=body.child(assistant_muted(i18n::text("reader.assistant.continue-policy")));}
             body=body.children(self.profiles.iter().enumerate().map(|(i,p)|{
-                div().id(("reader-assistant-profile",i)).h(px(28.)).px_2().flex().items_center().gap_2().rounded_sm()
+                div().id(("reader-assistant-profile",i)).w_full().min_w_0().h(px(28.)).flex_shrink_0().px_2().flex().items_center().gap_2().rounded_sm()
                     .when(self.selected==Some(i),|d|d.bg(rgb(ds::SELECTED))).hover(|d|d.bg(rgb(ds::HOVER)))
-                    .child(div().flex_1().text_sm().child(p.name.clone()))
-                    .children(p.translate.then(||muted(i18n::text("reader.assistant.translate"))))
-                    .children(p.assist.then(||muted(i18n::text("reader.assistant.chat"))))
-                    .children(p.model.as_ref().map(|m|muted(m.clone())))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(p.name.clone()))
+                    .children(p.translate.then(||muted(i18n::text("reader.assistant.translate")).flex_shrink_0().whitespace_nowrap()))
+                    .children(p.assist.then(||muted(i18n::text("reader.assistant.chat")).flex_shrink_0().whitespace_nowrap()))
+                    .children(p.model.as_ref().map(|m|muted(m.clone()).min_w_0().max_w(px(120.)).truncate()))
                     .when(!busy&&self.launch.is_none(),|d|d.cursor_pointer().on_click(cx.listener(move|this,_,_,cx|{this.selected=Some(i);cx.notify();})))
             }));
         }
         // The persistent conversation is the committed local record, not
         // the transient current terminal. Keep it visible across the next
         // reviewed question, streaming answer, cancel or failed save.
-        body=body.children(committed_thread_messages(self.thread_record.as_ref()).iter().map(|m|div().flex().flex_col().gap_1()
-            .child(muted(i18n::text(match m.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
-            .child(div().text_sm().child(m.text.clone()))));
+        body=body.children(committed_thread_messages(self.thread_record.as_ref()).iter().map(assistant_message));
         if let Some(review)=self.launch.as_ref(){
-            body=body.child(muted(i18n::text("reader.assistant.launch-review")))
-                .child(div().text_sm().child(review.name.clone())).child(muted(review.program.clone()))
-                .child(muted(review.args.join(" "))).child(muted(review.digest.clone())).child(muted(review.route.clone()))
-                .children(review.auxiliaries.iter().map(|s|muted(s.clone())))
-                .children(review.model.as_ref().map(|s|muted(s.clone())))
-                .children(review.persistent_auth.then(||muted(i18n::text("reader.assistant.auth-review"))))
-                .child(div().flex().justify_end().gap_2()
-                    .child(Button::new("reader-assistant-deny-launch").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(false,cx))))
-                    .child(Button::new("reader-assistant-allow-launch").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(true,cx)))));
-        }else if let Some(prompt)=self.prompt.as_ref(){
-            body=body.child(muted(i18n::text("reader.assistant.prompt-review"))).child(div().text_sm().child(prompt.clone()))
-                .child(div().flex().justify_end().gap_2()
-                    .child(Button::new("reader-assistant-deny-prompt").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(false,cx))))
-                    .child(Button::new("reader-assistant-allow-prompt").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(true,cx)))));
+            // Each item remains complete and wrapping in the scrolling body;
+            // the exact approval action stays in the non-scrolling footer.
+            body=body.child(assistant_muted(i18n::text("reader.assistant.launch-review")))
+                .child(assistant_text(approval_visible(&review.name)))
+                .child(assistant_muted(review.program.clone()))
+                .child(assistant_muted(approval_visible(&serde_json::to_string(&review.args).unwrap_or_else(|_|format!("{:?}",review.args)))))
+                .child(assistant_selection(review.digest.clone()).font_family("monospace"))
+                .child(assistant_muted(approval_visible(&review.route)))
+                .children(review.auxiliaries.iter().map(|s|assistant_selection(s.clone())))
+                .children(review.model.as_ref().map(|s|assistant_muted(approval_visible(s))))
+                .children(review.persistent_auth.then(||assistant_muted(i18n::text("reader.assistant.auth-review"))));
+        }else if let Some((prompt,history_wire,config))=self.prompt.as_ref(){
+            body=body.child(assistant_muted(i18n::text("reader.assistant.prompt-review"))).child(assistant_text(approval_visible(prompt)));
+            if let Some(config)=config{body=body.child(assistant_muted(i18n::text("reader.assistant.history-current-config"))).child(assistant_text(approval_visible(config)));}
+            if let Some(wire)=history_wire{body=body.child(assistant_muted(i18n::text("reader.assistant.history-egress-review")))
+                .child(assistant_text(approval_visible(wire)));}
         }else{
             if let Some(record)=self.cached.as_ref(){
-                body=body.child(muted(i18n::text("reader.assistant.cached"))).children(record.messages.iter().map(|m|div().text_sm().child(m.text.clone())));
+                body=body.child(assistant_muted(i18n::text("reader.assistant.cached"))).children(record.messages.iter().map(|m|assistant_text(m.text.clone())));
             }else if let Some(t)=self.terminal.as_ref(){
                 if !terminal_already_displayed(self.thread_record.as_ref(),t,self.saved){
-                    if t.key.kind==ReaderAssistantKind::Conversation{body=body.child(div().text_sm().child(t.user_text.clone()));}
-                    body=body.children(t.answer.as_ref().map(|answer|div().text_sm().child(answer.clone())));
+                    if t.key.kind==ReaderAssistantKind::Conversation{body=body.child(assistant_text(t.user_text.clone()));}
+                    body=body.children(t.answer.as_ref().map(|answer|assistant_text(answer.clone())));
                 }
                 if t.disposition==ReaderDisposition::Completed&&t.answer.is_some(){
                     if self.saved||self.saving{
-                        body=body.child(muted(i18n::text(if self.saved{"reader.assistant.saved"}else{"reader.assistant.saving"})));
+                        body=body.child(assistant_muted(i18n::text(if self.saved{"reader.assistant.saved"}else{"reader.assistant.saving"})));
                     }else{
-                        body=body.child(div().flex().justify_end().child(Button::new("reader-assistant-retry").small().label(i18n::compact("reader.assistant.retry")).on_click(cx.listener(|this,_,_,cx|this.save(cx)))));
+                        body=body.child(div().w_full().flex_shrink_0().flex().justify_end().child(Button::new("reader-assistant-retry").small().label(i18n::compact("reader.assistant.retry")).on_click(cx.listener(|this,_,_,cx|this.save(cx)))));
                     }
-                }else{body=body.child(muted(i18n::text("reader.assistant.incomplete")));}
-            }else if !self.stream.is_empty(){body=body.child(div().text_sm().child(self.stream.clone()));}
-            if busy{body=body.child(muted(i18n::text("reader.assistant.loading")));}
-            if self.error{body=body.child(muted(i18n::text("reader.assistant.unavailable")));}
+                }else{body=body.child(assistant_muted(i18n::text("reader.assistant.incomplete")));}
+            }else if !self.stream.is_empty(){body=body.child(assistant_text(self.stream.clone()));}
+            if busy{body=body.child(assistant_muted(i18n::text("reader.assistant.loading")));}
+            if self.error{body=body.child(assistant_muted(i18n::text("reader.assistant.unavailable")));}
         }
         let enable_translate=self.can_action(ReaderAssistantKind::Translation);
         let enable_assistant=self.can_action(ReaderAssistantKind::Conversation);
-        div().size_full().min_w_0().min_h_0().flex().flex_col().bg(rgb(ds::SURFACE)).child(body)
-            .child(div().flex().flex_col().gap_1().p_2().border_t_1().border_color(rgb(ds::LINE))
-                .child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.lang).disabled(!enable_translate)))
-                    .child(Button::new("reader-assistant-translate").small().disabled(!enable_translate).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(true,cx)))))
-                .child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.question).disabled(!enable_assistant)))
+        // A review has one exact pair of actions, not disabled composer
+        // controls below a second scrolling confirmation row.
+        let footer=div().w(px(dialog_width)).min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_2().border_t_1().border_color(rgb(ds::LINE));
+        let footer=if self.launch.is_some(){
+            footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
+                .child(Button::new("reader-assistant-deny-launch").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(false,cx))))
+                .child(Button::new("reader-assistant-allow-launch").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(true,cx)))))
+        }else if self.prompt.is_some(){
+            footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
+                .child(Button::new("reader-assistant-deny-prompt").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(false,cx))))
+                .child(Button::new("reader-assistant-allow-prompt").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(true,cx)))))
+        }else{
+            footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().gap_2().child(div().w(px(field_width)).flex_shrink_0().min_w_0().child(Input::new(&self.lang).disabled(!enable_translate)))
+                .child(Button::new("reader-assistant-translate").small().disabled(!enable_translate).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(true,cx)))))
+                .child(div().w(px(footer_width)).min_w_0().flex().items_center().gap_2().child(div().w(px(field_width)).flex_shrink_0().min_w_0().child(Input::new(&self.question).disabled(!enable_assistant)))
                     .child(Button::new("reader-assistant-chat").small().disabled(!enable_assistant).label(i18n::compact("reader.assistant.chat")).on_click(cx.listener(|this,_,_,cx|this.action(false,cx)))))
-                .child(div().flex().justify_end().gap_2()
+                .child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
                     .children((self.phase==Some(ReaderPhase::Running)).then(||Button::new("reader-assistant-stop").small().label(i18n::compact("reader.assistant.stop")).on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);}))))
-                    .child(Button::new("reader-assistant-close").small().label(i18n::compact("reader.assistant.close")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx))))))
+                    .child(Button::new("reader-assistant-close").small().label(i18n::compact("reader.assistant.close")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx)))))
+        };
+        div().size_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden().bg(rgb(ds::SURFACE))
+            .child(div().id("reader-assistant-dialog-body").w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().child(body))
+            .child(footer)
     }
 }
 

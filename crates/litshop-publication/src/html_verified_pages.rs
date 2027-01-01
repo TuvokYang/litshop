@@ -21,7 +21,7 @@ impl Witness{
 /// automatically on error/close; the original attachment is never copied,
 /// modified, or published as a legacy full-DOM search index.
 pub struct VerifiedHtmlPages{
-    files:Mutex<Files>,pages:Vec<PageIndex>,stamp:SourceStamp,completion:HtmlStreamCompletion,base:String,path:std::path::PathBuf,
+    files:Mutex<Files>,pages:Vec<PageIndex>,stamp:SourceStamp,completion:HtmlStreamCompletion,base:String,path:std::path::PathBuf,text_status:SourceTextStatus,
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct VerifiedHtmlPage{pub number:u32,pub first_ordinal:u64,pub blocks:Vec<LayoutBlock>}
@@ -51,16 +51,17 @@ impl VerifiedHtmlPages{
             pages.push(PageIndex{offset,bytes:len,blocks:(ordinal-first).try_into()?,first,digest:Sha256::digest(&raw).into()});offset=end;
         }
         ensure!(current(),"HTML reader cancelled");
-        let (source,stamp,completion,base)=reader.into_complete_source()?;stamp.check(&std::fs::symlink_metadata(path)?)?;
+        let (source,stamp,completion,base,text_status)=reader.into_complete_source()?;stamp.check(&std::fs::symlink_metadata(path)?)?;
         ensure!(completion.total_blocks==ordinal&&!pages.is_empty(),"HTML has no complete visible static content");
         // The only publication point: full source digest, grammar, all page
         // witnesses and source descriptor checks have succeeded. No persistent
         // index/catalog registration or partial render can precede this.
         index.flush()?;
-        Ok(Self{files:Mutex::new(Files{source,index}),pages,stamp,completion,base,path:path.to_owned()})
+        Ok(Self{files:Mutex::new(Files{source,index}),pages,stamp,completion,base,path:path.to_owned(),text_status})
     }
     pub fn page_count(&self)->u32{self.pages.len() as u32}
     pub fn completion(&self)->&HtmlStreamCompletion{&self.completion}
+    pub fn source_text_status(&self)->&SourceTextStatus{&self.text_status}
     pub fn read_page(&self,page:u32,current:&dyn Fn()->bool)->Result<VerifiedHtmlPage>{
         ensure!(current(),"HTML reader cancelled");
         let desc=self.pages.get(page.checked_sub(1).context("HTML page starts at 1")? as usize).context("HTML viewport page unavailable")?;
@@ -103,6 +104,8 @@ mod tests{
     assert!(read_html_layout(&path).is_err(),"old native DOM must not admit >16MiB visible markup");
     let HtmlReaderLayout::Stream(reader)=read_html_for_reader(&path,size,&digest,&||true)? else{panic!("strict fallback not used")};
     assert_eq!(reader.completion().source_sha256,digest);assert_eq!(reader.completion().total_blocks,count);
+    assert_eq!(reader.source_text_status().bytes(),size);assert_eq!(reader.source_text_status().lines(),Some(1));
+    assert_eq!(reader.source_text_status().encoding(),SourceEncoding::Utf8);
     let mut next=count;
     for p in (1..=reader.page_count()).rev(){
         let view=reader.read_page(p,&||true)?;assert!(view.blocks.len()<=MAX_HTML_STREAM_PAGE_BLOCKS);
@@ -115,6 +118,22 @@ mod tests{
     assert_eq!(std::fs::metadata(&path)?.len(),size); // no source writes
     eprintln!("verified {size} source bytes, {count} semantic groups, {} bounded pages; private index {} bytes",reader.page_count(),reader.files.lock().unwrap().index.metadata()?.len());
     Ok(())
+ }
+ #[test]
+ fn actual_native_html_text_status_is_exact_raw_not_rendered_text()->Result<()>{
+    let td=tempfile::tempdir()?;let path=td.path().join("raw.html");
+    let raw="<!doctype html>\r\n<html><body><p>甲😀</p><script>inert</script>\n</body></html>";
+    std::fs::write(&path,raw)?;let digest=format!("{:x}",Sha256::digest(raw.as_bytes()));
+    let (layout,status)=read_html_for_reader_with_text_status(&path,raw.len() as u64,&digest,&||true)?;
+    assert!(matches!(layout,HtmlReaderLayout::Native(_)));
+    assert_eq!(status.encoding(),SourceEncoding::Utf8);assert_eq!(status.bytes(),raw.len() as u64);
+    assert_eq!(status.lines(),Some(3));assert_eq!(status.line_ending(),Some(SourceLineEnding::Mixed));
+    let index=raw.find("😀").unwrap()+"😀".len();
+    let column=raw[raw.find("<html>").unwrap()..index].chars().count() as u64+1;
+    assert_eq!(status.cursor(0,raw,index),Some((2,column)));
+    assert!(read_html_for_reader_with_text_status(&path,raw.len() as u64,&"0".repeat(64),&||true).is_err());
+    assert!(read_html_for_reader_with_text_status(&path,raw.len() as u64,&digest,&||false).is_err());
+    assert_eq!(std::fs::read(&path)?,raw.as_bytes());Ok(())
  }
  #[test]
  fn exact_eof_and_group_digest_fence_cancellation_and_late_failure()->Result<()>{

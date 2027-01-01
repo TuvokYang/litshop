@@ -4,6 +4,8 @@
 //! the UI is not a second data store.
 mod annotation_merge_ui;
 mod agent_ui;
+mod quick_assistant_ui;
+mod quick_assistant_bridge_ui;
 mod prompt_attachment_preview;
 mod backup_ui;
 mod conflict_ui;
@@ -38,6 +40,12 @@ mod reader_assistant_selection;
 mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
+mod reader_cascade_menu;
+mod submenu_aim;
+mod reader_encoding;
+mod reader_text_edit_ui;
+mod reader_comparison;
+mod reader_comparison_ui;
 mod reader_research_link;
 mod reader_ui;
 mod pdf_view_history;
@@ -303,6 +311,7 @@ struct Workbench {
     // rendering, not the entity, active session, transcript, or drafts.
     embedded_agent: Option<Entity<agent_ui::AgentWindow>>,
     embedded_agent_notice: Option<String>,
+    quick_assistant:quick_assistant_ui::QuickAssistantUi,
     research_host: Option<litshop_research::ResearchHost>,
     research_rx: Option<mpsc::Receiver<native_research_review::PendingWrite>>,
     research_writes: VecDeque<native_research_review::PendingWrite>,
@@ -339,7 +348,11 @@ struct Workbench {
     reader_assistant: reader_assistant_ui::ReaderAssistantUi,
     library_results:Option<research_results_ui::EmbeddedResults>,
     tabs: reader_tabs::Tabs,
+    reader_cascade_menu:Option<gpui::Entity<reader_cascade_menu::CascadeMenu>>,
+    editable_text:reader_text_edit_ui::EditableTextTab,
+    comparison: reader_comparison::ComparisonViews,
     publication: Option<publication_ui::Publication>,
+    publication_viewport: publication_ui::PublicationViewport,
     search_source: Option<workbench_ui::SearchSourceView>,
     media: Option<media_ui::Media>,
     media_serial: u64,
@@ -528,6 +541,7 @@ impl Workbench {
             mode: WorkbenchMode::Library,
             embedded_agent: None,
             embedded_agent_notice: None,
+            quick_assistant:quick_assistant_ui::QuickAssistantUi::default(),
             research_host: None,
             research_rx: None,
             research_writes: VecDeque::new(),
@@ -564,7 +578,11 @@ impl Workbench {
             reader_assistant: Default::default(),
             library_results:None,
             tabs: reader_tabs::Tabs::default(),
+            reader_cascade_menu:None,
+            editable_text:reader_text_edit_ui::EditableTextTab::default(),
+            comparison: reader_comparison::ComparisonViews::default(),
             publication: None,
+            publication_viewport: publication_ui::PublicationViewport::default(),
             search_source: None,
             media: None,
             media_serial: 0,
@@ -861,6 +879,9 @@ impl Workbench {
                                 self.report(Err(e), "");
                             }
                         }
+                        if let Some(batch)=outcome.reader_comparison.take(){self.finish_comparison_batch(batch,package_control.cancelled(),cx);}
+                        if let Some(update)=outcome.comparison_publication_update.take(){self.finish_comparison_publication_update(update,cx);}
+                        if let Some(result)=outcome.encoding_reopen.take(){self.finish_encoding_reopen(result,package_control.cancelled(),cx);}
                         if let Some(p) = outcome.publication.take() {
                             self.search_source = None;
                             self.media = None;
@@ -1145,6 +1166,7 @@ impl Workbench {
                     Err(error) => {
                         self.trash.invalidate_review();
                         self.tabs.abort();
+                        if self.comparison.any_loading(){self.comparison.clear();}
                         self.plaintext_index.invalidate();
                         if index_job {
                             self.index_autocomplete = false;
@@ -2527,15 +2549,25 @@ impl Workbench {
             .children(self.render_research_review_banner(cx))
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
-                .child(div().relative().flex_1().min_w_0().min_h_0().h_full().child(body)
-                    .children(self.notification_history(cx))))
-            .child(self.notification_footer(cx));
+                .child(div().relative().flex_1().min_w_0().min_h_0().h_full()
+                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
+                        .then(||self.quick_assistant.capture(&self.root,&self.library_open_epoch,cx)))
+                    .child(body)
+                    .children(self.notification_history(cx))
+                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
+                        .then(||self.quick_assistant.overlay(&self.root,&self.library_open_epoch,window,cx)))))
+            .child(self.notification_footer(cx))
+            .children(self.reader_cascade_menu_view(cx));
         crate::owned_dialog::guard_content(shell,window,cx)
     }
 }
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retire_reader_cascade_menu(window,cx);
+        if self.profiles.superseded_target().is_some(){self.quick_assistant.release_owner(cx);}
+        else{self.quick_assistant.reconcile(&self.root,&self.library_open_epoch,cx);}
+        if self.notifications.open||!window.is_window_active()||crate::owned_dialog::active(window,cx){self.quick_assistant.cancel_drag();}
         agent_ui::register_settings_workbench(window,&self.root,cx);
         if let Some(path) = self.profiles.superseded_target() {
             let message = crate::i18n::format_text(
@@ -2563,18 +2595,21 @@ impl Render for Workbench {
             }
             self.mode = WorkbenchMode::Library;
         }
-        if !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
+        if !self.comparison_open() && !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
         self.schedule_desktop_cells(cx);
         self.schedule_tag_facets(cx);
         let busy = self.job.is_some();
         let (panes, split_total, rail_width) = self.library_split_metrics(window);
-        let left = self.render_desktop_navigation(cx).w(px(panes.left)).overflow_hidden();
-        let reading = self.reader.is_some() || self.publication.is_some() || self.media.is_some();
-        let show_left = self.note_citation_picker || (self.reader.is_none() && (!reading || self.desktop.reader_sidebar));
-        let inspector_open=self.library_results.is_none()&&self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open);
+        let pane_visibility=self.library_pane_visibility();
+        let reading=self.reader_in_center();
+        let show_left=pane_visibility.left!=library_split::LeftPane::Hidden;
+        let left=show_left.then(||self.render_library_pane(reading,panes.left,cx));
+        let inspector_open=pane_visibility.right;
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
-        let middle = if let Some(results)=self.library_results.as_ref(){
+        let middle = if self.editable_text.active(){
+            self.render_editable_text(cx)
+        }else if let Some(results)=self.library_results.as_ref(){
             results.view.clone().into_any_element()
         }else if self.trash.open {
             self.render_trash(cx)
@@ -2596,6 +2631,10 @@ impl Render for Workbench {
             self.render_rich_note(cx)
         } else if self.search_source.is_some() {
             self.render_search_source(cx)
+        } else if self.comparison_open(){
+            let center=(split_total-panes.left-panes.right).max(0.);
+            if self.desktop.split_drag.is_none(){self.fit_reader_comparison(center,cx);}
+            self.render_reader_comparison(center,cx)
         } else if self.media.is_some() {
             self.render_media(cx)
         } else if self.publication.is_some() {
@@ -2796,8 +2835,8 @@ impl Render for Workbench {
                 .child(muted(
                     crate::i18n::text("ui.main.restore-to-edit"),
                 ))
-        } else if self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
-            self.render_reader_assistant_history(cx)
+        } else if !self.comparison_open() && self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
+            self.render_reader_assistant_history(panes.right,cx)
         } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
             self.render_desktop_inspector(cx)
         } else {
@@ -3091,7 +3130,7 @@ impl Render for Workbench {
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(INK))
-            .child(self.render_desktop_toolbar(reading,panes,cx))
+            .children((!reading).then(||self.render_desktop_toolbar(false,panes,cx)))
             .children((self.rich_note.is_some() && !self.rich_visible && !self.trash.open && !tombstone_selected).then(|| {
                 button("restore-rich-draft", crate::i18n::action("restore-rich-draft")).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -3112,11 +3151,13 @@ impl Render for Workbench {
                     .min_h_0()
                     .relative()
                     .min_w_0()
-                    .on_drag_move(cx.listener(Self::library_drag_move))
-                    .children(show_left.then_some(left))
-                    .child(div().flex_1().min_w_0().h_full().flex().overflow_hidden().child(middle))
-                    .children(inspector_open.then_some(right.w(px(panes.right)).overflow_hidden()))
-                    .children((self.library_results.is_none()&&!self.trash.open && (self.reader.is_none()||inspector_open)).then(||self.desktop_inspector_rail(cx)))
+                    .child(self.library_split_capture(panes,split_total,rail_width,cx))
+                    .children(left)
+                    .child(div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col().overflow_hidden()
+                        .children(self.render_document_tabs(reading,cx))
+                        .child(div().flex_1().min_h_0().min_w_0().flex().overflow_hidden().child(middle)))
+                    .children(inspector_open.then_some(right.w(px(panes.right)).h_full().min_h_0().flex_shrink_0().overflow_hidden()))
+                    .children(pane_visibility.rail.then(||self.desktop_inspector_rail(cx)))
                     .children(show_left.then(||self.library_split_handle(library_split::Edge::Left,panes,split_total,rail_width,cx)))
                     .children(inspector_open.then(||self.library_split_handle(library_split::Edge::Right,panes,split_total,rail_width,cx))),
             );
