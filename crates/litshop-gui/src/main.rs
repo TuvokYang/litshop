@@ -69,6 +69,7 @@ mod workbench_ui;
 mod desktop_ui;
 mod library_split;
 mod library_split_ui;
+mod reader_inspector_ui;
 mod duplicate_merge_ui;
 mod tag_facets_ui;
 mod operation_dialog;
@@ -343,6 +344,7 @@ struct Workbench {
     plaintext_index: plaintext_index_ui::PlaintextIndexUi,
     reader: Option<reader::Reader>,
     reader_assistant: reader_assistant_ui::ReaderAssistantUi,
+    reader_inspector: reader_inspector_ui::ReaderInspectorState,
     library_results:Option<research_results_ui::EmbeddedResults>,
     tabs: reader_tabs::Tabs,
     reader_cascade_menu:Option<gpui::Entity<reader_cascade_menu::CascadeMenu>>,
@@ -572,6 +574,7 @@ impl Workbench {
             index_autocomplete: true,
             reader: None,
             reader_assistant: Default::default(),
+            reader_inspector: Default::default(),
             library_results:None,
             tabs: reader_tabs::Tabs::default(),
             reader_cascade_menu:None,
@@ -2593,6 +2596,7 @@ impl Render for Workbench {
         let show_left=pane_visibility.left!=library_split::LeftPane::Hidden;
         let left=show_left.then(||self.render_library_pane(reading,panes.left,cx));
         let inspector_open=pane_visibility.right;
+        self.reconcile_reader_inspector();
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
         let middle = if self.editable_text.active(){
@@ -2810,24 +2814,8 @@ impl Render for Workbench {
                 .into_any_element()
         };
 
-        let right = if self.trash.open || tombstone_selected {
-            div()
-                .w(px(320.))
-                .flex_shrink_0()
-                .h_full()
-                .p_3()
-                .bg(rgb(0xffffff))
-                .border_l_1()
-                .border_color(rgb(BORDER))
-                .child(heading(crate::i18n::text("ui.main.read-only-revision-history")))
-                .child(muted(
-                    crate::i18n::text("ui.main.restore-to-edit"),
-                ))
-        } else if !self.comparison_open() && self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
-            self.render_reader_assistant_history(panes.right,cx)
-        } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
-            self.render_desktop_inspector(cx)
-        } else {
+        // One real note list renderer, reused in the reading split and the ordinary library.
+        let render_notes = |cx:&mut Context<Self>| {
             let active = self.item.as_ref().filter(|item| !item.deleted && self.selected.as_deref() == Some(item.id.as_str()));
             let query = self.note_search_input.read(cx).value().to_string();
             let (matched, note_rows) = active.map(|item| {
@@ -2979,6 +2967,28 @@ impl Render for Workbench {
                                 cx.notify();
                             })))),
                 )
+        };
+        let right = if self.trash.open || tombstone_selected {
+            div()
+                .w(px(320.))
+                .flex_shrink_0()
+                .h_full()
+                .p_3()
+                .bg(rgb(0xffffff))
+                .border_l_1()
+                .border_color(rgb(BORDER))
+                .child(heading(crate::i18n::text("ui.main.read-only-revision-history")))
+                .child(muted(
+                    crate::i18n::text("ui.main.restore-to-edit"),
+                ))
+        } else if self.reader_inspector_scope().is_some() {
+            self.render_split_reader_inspector(panes.right,render_notes,cx)
+        } else if !self.comparison_open() && self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
+            self.render_reader_assistant_history(panes.right,cx)
+        } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
+            self.render_desktop_inspector(cx)
+        } else {
+            render_notes(cx)
         };
 
         let scope_preparation=(!self.mcp_preparations.is_empty()).then(||{

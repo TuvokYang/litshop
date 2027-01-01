@@ -1678,6 +1678,7 @@ impl Workbench {
         div().h(px(1.)).bg(rgb(ds::LINE))
     }
     pub fn desktop_inspector_rail(&self,cx:&mut Context<Self>)->Div {
+        if self.reader_inspector_scope().is_some(){return self.reader_inspector_rail(cx);}
         div().w(px(crate::library_split::INSPECTOR_RAIL)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
             .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();cx.notify();})))
             .children([
@@ -1752,6 +1753,9 @@ impl Workbench {
     }
 
     pub fn render_desktop_inspector(&self, cx: &mut Context<Self>) -> Div {
+        self.render_desktop_inspector_tab(self.desktop.inspector,cx)
+    }
+    pub(super) fn render_desktop_inspector_tab(&self, inspector:Inspector, cx:&mut Context<Self>)->Div {
         let mut out=div().w(px(ds::INSPECTOR_WIDTH)).flex_shrink_0().h_full().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE));
         let Some(m)=&self.item else {
             return out.child(div().flex_1().flex().items_center().justify_center().text_sm().child(self.visible_unit_count_label()));
@@ -1765,7 +1769,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap_1().px_2().py_1();
-        if self.desktop.inspector == Inspector::Annotations {
+        if inspector == Inspector::Annotations {
             body = body
                 .child(
                     div()
@@ -1830,7 +1834,7 @@ impl Workbench {
                                 ),
                         )
                 }));
-        } else if self.desktop.inspector==Inspector::Attachments {
+        } else if inspector==Inspector::Attachments {
             body=body
                 .child(
                     div()
@@ -1898,15 +1902,15 @@ impl Workbench {
                         .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.review_external_attachment(&id,window,cx){this.report(Err(e),"");}cx.notify();}))))
                 }))
 ;
-        } else if self.desktop.inspector==Inspector::Abstract {
+        } else if inspector==Inspector::Abstract {
             body=body.child(ds::section_label(crate::i18n::text("text.abstract")))
                 .child(div().px_1().text_sm().child(display_untrusted(m.metadata.abstract_text.as_deref().unwrap_or(""),12000)))
                 .child(ds::action("edit-abstract","info",crate::i18n::action("edit-abstract"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})));
-        } else if self.desktop.inspector==Inspector::Tags {
+        } else if inspector==Inspector::Tags {
             body=body.child(ds::section_label(crate::i18n::text("text.tags")))
                 .children(m.metadata.tags.iter().map(|t|div().px_1().py_1().text_sm().child(display_untrusted(t,80))))
                 .child(ds::action("edit-tags","add",crate::i18n::action("edit-tags"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})));
-        } else if self.desktop.inspector==Inspector::Related {
+        } else if inspector==Inspector::Related {
             body=body.child(self.related_card(m,cx));
         } else if self.metadata_editor_is_open_for(&m.id) {
             // Inline field editor stays in the information pane; empty fields

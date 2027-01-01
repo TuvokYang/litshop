@@ -1,4 +1,10 @@
 {
+  "reader.inspector.info": {"compact":"信息","full":"信息"},
+  "reader.inspector.abstract": {"compact":"原摘要","full":"原摘要"},
+  "reader.inspector.activity": {"compact":"阅读活动","full":"阅读活动"},
+  "reader.inspector.ai-summary": {"compact":"AI摘要","full":"AI摘要"},
+  "reader.inspector.assistant": {"compact":"文献助手","full":"文献助手"},
+  "reader.inspector.no-ai-summary": {"compact":"暂无已保存的 AI 摘要","full":"暂无已保存的 AI 摘要"},
   "agent.cancelled-before-dispatch": {"compact": "发送前取消", "full": "发送前取消"},
   "agent.subagent.profile": {"compact": "本地 Agent 配置", "full": "本地 Agent 配置"},
   "agent.subagent.program": {"compact": "执行程序", "full": "执行程序"},

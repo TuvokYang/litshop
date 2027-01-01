@@ -1,4 +1,10 @@
 {
+  "reader.inspector.info": {"compact":"Info","full":"Info"},
+  "reader.inspector.abstract": {"compact":"Abstract","full":"Abstract"},
+  "reader.inspector.activity": {"compact":"Reading activity","full":"Reading activity"},
+  "reader.inspector.ai-summary": {"compact":"AI summary","full":"AI summary"},
+  "reader.inspector.assistant": {"compact":"Assistant","full":"Assistant"},
+  "reader.inspector.no-ai-summary": {"compact":"No saved AI summary","full":"No saved AI summary"},
   "agent.cancelled-before-dispatch": {"compact": "Cancelled before dispatch", "full": "Cancelled before dispatch"},
   "agent.subagent.profile": {"compact": "Local Agent configuration", "full": "Local Agent configuration"},
   "agent.subagent.program": {"compact": "Executable", "full": "Executable"},
