@@ -80,3 +80,26 @@ Same-UID races after the last kernel pathname check are not an independent
 OS sandbox; no hostile descendant isolation is claimed by this patch.
 Read-only bounded pending-journal inspection is available after restart;
 there is no automatic recovery deletion or presumed former process death.
+
+### Integrated source and controlled fixture results (alpha.78 development base)
+
+The exact combined source 54abd0ef3cebe3e53086fa9f6932743a580cffd6
+(remote source checkpoint fd3940ea3d0d4e0f7973a8af126fe77243d35fc3) compiled the
+locked Linux Research test target in 2m27s. Nine selected tests passed:
+one lifecycle phase test, two real private-root identity/cleanup tests,
+three SQLite archive tests, two actual artifact repository tests, and
+the separately enabled local controlled ACP two-turn/join/archive test.
+The first private-root test invocation used a lexical `../` in TMPDIR
+and correctly refused traversal; the unchanged binary passed in a
+canonical isolated directory. The controlled Python fixture does not
+attest operating-system containment or descendant reaping.
+
+An independent source audit identified a race between sampling final
+updates and removing the returned SessionManager actor. A final-returned
+witness and exact immutable archive preflight are being implemented
+before any production release. The external ACP spawn is also not
+proven confined; the ordinary owner-reviewed text-only path and
+temporary-root processing must remain distinct. No execution/network
+grant, automatic provider launch, or production sandbox claim follows
+from the nine tests. Windows/macOS physical cleanup and real externally
+confined process-tree disposal remain pending.
