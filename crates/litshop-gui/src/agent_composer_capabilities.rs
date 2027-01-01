@@ -28,11 +28,17 @@ impl AgentWindow{
                 let (rows,guard)=weak.update(pcx,|this,_|(read(this),this.manager.result_guard())).ok().map(|(rows,guard)|(rows,Some(guard))).unwrap_or((None,None));
                 let tab=selected.get();
                 let available=rows.is_some();
-                let rows=rows.unwrap_or_default().into_iter().filter(|row|row.kind==tab)
+                let rows=rows.unwrap_or_default().into_iter()
                     .filter(|row|guard.as_ref().is_some_and(|g|g.check_bytes(row.title.as_bytes()).is_ok()&&g.check_bytes(row.description.as_bytes()).is_ok()))
                     .collect::<Vec<_>>();
                 let width=(f32::from(window.viewport_size().width)-32.).clamp(240.,324.);
-                let height=(f32::from(window.viewport_size().height)-170.).clamp(72.,220.);
+                // Compute the same compact list height for every tab, based
+                // on the largest actual group. Hover must not move the tab
+                // strip out from under the pointer when a group has rows.
+                let max_rows=TABS.iter().map(|(kind,_)|rows.iter().filter(|row|row.kind==*kind).count()).max().unwrap_or(0);
+                let max_height=(f32::from(window.viewport_size().height)-170.).clamp(72.,180.);
+                let height=((max_rows as f32*60.).max(60.)).min(max_height);
+                let rows=rows.into_iter().filter(|row|row.kind==tab).collect::<Vec<_>>();
                 div().w(px(width)).rounded_lg().border_1().border_color(rgb(palette.border)).bg(rgb(palette.input)).shadow_md().p_2().flex().flex_col().gap_1()
                     .child(div().flex().items_center().gap_1()
                         .children(TABS.into_iter().enumerate().map(|(index,(kind,label))|{
@@ -46,7 +52,7 @@ impl AgentWindow{
                                 .child(label)
                         })))
                     .children((!available).then(||div().text_xs().text_color(rgb(palette.muted)).px_1().py_1().child(i18n::text("agent.composer.capabilities-unavailable"))))
-                    .child(div().id("composer-capabilities-rows").max_h(px(height)).overflow_y_scroll().flex().flex_col().gap_1()
+                    .child(div().id("composer-capabilities-rows").h(px(height)).overflow_y_scroll().flex().flex_col().gap_1()
                         .children((available&&rows.is_empty()).then(||div().px_1().py_2().text_xs().text_color(rgb(palette.muted)).child(i18n::text("agent.composer.capabilities-empty"))))
                         .children(rows.into_iter().map(|row|{
                             div().w_full().rounded_md().px_1().py_1().flex().flex_col().gap_1()

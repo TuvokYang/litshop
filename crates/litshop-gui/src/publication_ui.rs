@@ -1233,6 +1233,7 @@ impl Workbench {
         }
         let styled=gpui::StyledText::new(text.clone()).with_highlights(highlights);
         let layout=styled.layout().clone();let move_layout=layout.clone();let end_layout=layout.clone();let out_layout=layout.clone();
+        let source_missing=source.is_none();
         let move_source=source.clone();let end_source=source.clone();let out_source=source.clone();
         let text=Arc::new(text);let move_text=text.clone();let end_text=text.clone();let out_text=text.clone();
         let mut row=div().w_full().min_w_0().flex().flex_col().gap_1()
@@ -1262,7 +1263,7 @@ impl Workbench {
                     let Some(s)=this.publication_at_mut(target).filter(|p|!p.source_mode()&&(target.owner.comparison()||p.assistant_source()==out_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     s.end=valid_layout_index(&out_layout,event.position,&out_text);s.dragging=false;cx.notify();
                 })));
-        if target.owner.comparison()||p.decoded_text().is_some()&&source.is_none(){
+        if target.owner.comparison()||p.decoded_text().is_some()&&source_missing{
             if let Some(selection)=p.assistant_selection.as_ref().filter(|s|s.block==index&&!s.dragging&&!s.range().is_empty()){
                 if let Some(selected)=block_text(b).and_then(|text|text.get(selection.range()).map(str::to_owned)){
                     row=row.child(div().flex().justify_end().child(ds::action((SharedString::from(format!("compare-publication-copy-{}",target.owner.view())),index),"copy",i18n::action("reader.compare.copy-selection"),false)
