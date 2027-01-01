@@ -12,7 +12,10 @@ const intent=(action,revision=1,requestId=1)=>({version:1,type:'workbench.menu.i
 
 test('canonical menu mirrors native order, logical groups and both full locale labels',()=>{
  const native=readFileSync(new URL('../../../crates/litshop-gui/src/desktop_ui.rs',import.meta.url),'utf8');
- const source=native.slice(native.indexOf('fn native_menu_sections'),native.indexOf('#[derive(Clone, Copy, PartialEq, Eq)]\nenum SortColumn'));
+ const source=native.slice(native.indexOf('fn native_menu_catalog'),native.indexOf('fn native_menu_sections'));
+ const owner=readFileSync(new URL('../../../crates/litshop-gui/src/workbench_menu_owner.rs',import.meta.url),'utf8');
+ const actionEnum=owner.slice(owner.indexOf('enum DesktopMenuAction'),owner.indexOf('const MAX_JS_INTEGER'));
+ const nativeIds=new Map(Array.from(actionEnum.matchAll(/([A-Za-z]+)=(\d+),/g),m=>[m[1],Number(m[2])]));
  assert.ok(source.includes('if can_reopen'));
  const fullKeys=[
  ['text.file',[['text.new-literature-item','text.import-literature-package','text.import-from-zotero','text.export-literature-package'],['open-library'],['reader.text.open','reopen-library']]],
@@ -23,8 +26,8 @@ test('canonical menu mirrors native order, logical groups and both full locale l
  ];
  const groups=[[ [0,1,3,2],[20],[28,27] ],[[5,6,7,25]],[[9],[10,11,12]],[[4,13,15,17,18],[22,19],[8]],[[21]]];
  // Verify the current Rust source operation mapping, not only hard-coded labels.
- const nativeRows=Array.from(source.matchAll(/\(text\("([^"]+)"\),(\d+)(?:u8)?\)/g),m=>[m[1],Number(m[2])]);
- assert.deepEqual(nativeRows,fullKeys.flatMap(([,g],i)=>g.flatMap((row,j)=>row.map((k,n)=>[k,groups[i][j][n]]))));
+ const nativeRows=Array.from(source.matchAll(/\("([^"]+)",Some\(A::([A-Za-z]+)\)\)/g),m=>[m[1],nativeIds.get(m[2]),m[2].replace(/[A-Z]/g,(x,i)=>(i?'-':'')+x.toLowerCase())]);
+ assert.deepEqual(nativeRows.map(([key,id])=>[key,id]),fullKeys.flatMap(([,g],i)=>g.flatMap((row,j)=>row.map((k,n)=>[k,groups[i][j][n]]))));
  const d=new WorkbenchMenuDispatcher(locals([]),{capability:()=>cap(['reopen-library']),dispatch:()=>assert.fail('render must not dispatch')});
  for(const locale of ['zh-CN','en-US']){
   const labels=JSON.parse(readFileSync(new URL('../../../crates/litshop-gui/i18n/'+locale+'.json',import.meta.url),'utf8'));
@@ -32,6 +35,7 @@ test('canonical menu mirrors native order, logical groups and both full locale l
   assert.deepEqual(view.sections.map(s=>s.label),fullKeys.map(([key])=>labels[key].full));
   assert.deepEqual(view.sections.map(s=>s.groups.map(g=>g.map(r=>r.label))),fullKeys.map(([,g])=>g.map(row=>row.map(key=>labels[key].full))));
   assert.deepEqual(view.sections.map(s=>s.groups.map(g=>g.map(r=>nativeDesktopMenuOperation(r.action)))),groups);
+  assert.deepEqual(rows(view).map(r=>r.action),nativeRows.map(row=>row[2]));
  }
 });
 
