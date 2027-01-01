@@ -34,9 +34,16 @@ not inferred from source syntax:
   passed (735ms) against the finalized controlled Native Coordinator DAG
   fixture. Two framed facade tests passed; the structural event test exposed
   inconsistent synthetic Coordinator/TODO UUID bytes between RPC75 and
-  RPC76 and is corrected in the fixture-only follow-up. Its retest is not
-  asserted here. No production decoder, provenance check, or authority
-  changed to accommodate the fixture.
+  RPC76 and is corrected in the fixture-only follow-up. No production
+  decoder, provenance check, or authority changed to accommodate the fixture.
+- Fixture correction `f347d5be1a1d7e9bdca58c67255c10d3faa21abe`, combined
+  candidate `ec968e7d0c5571b24de13f13c3a82c65cccd7b04`: strict frontend
+  build passed. All three framed facade tests passed the original exact
+  Coordinator delegation and checklist provenance constraints. The full
+  VS Code native suite reported 117 passed, 12 skipped, 0 failed (129 total).
+  The separate opt-in case against the real Rust daemon and finalized DAG
+  passed again (359ms). The broader shared WebView suite reported 142 of
+  143 passing; this is not a claim of complete frontend acceptance.
 
 Reproduce the targeted Rust tests with
 `cargo test --locked --offline -p litshop-research --lib <exact-test-name> -- --exact --nocapture`
