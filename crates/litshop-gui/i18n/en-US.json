@@ -5,6 +5,12 @@
   "reader.lsp.awaiting": {"compact":"Waiting for diagnostics","full":"Waiting for diagnostics"},
   "reader.lsp.diagnostics": {"compact":"{count} diagnostics","full":"{count} diagnostics"},
   "reader.lsp.unavailable": {"compact":"Diagnostics unavailable for current text","full":"Diagnostics unavailable for current text"},
+  "reader.inspector.info": {"compact":"Info","full":"Info"},
+  "reader.inspector.abstract": {"compact":"Abstract","full":"Abstract"},
+  "reader.inspector.activity": {"compact":"Reading activity","full":"Reading activity"},
+  "reader.inspector.ai-summary": {"compact":"AI summary","full":"AI summary"},
+  "reader.inspector.assistant": {"compact":"Assistant","full":"Assistant"},
+  "reader.inspector.no-ai-summary": {"compact":"No saved AI summary","full":"No saved AI summary"},
   "quick-assistant.review-configuration": {"compact":"Configuration","full":"Configuration"},
   "quick-assistant.review-program": {"compact":"Program","full":"Program"},
   "quick-assistant.review-full-program": {"compact":"Local program path","full":"Local program path"},
@@ -1923,6 +1929,10 @@
   "desktop-library": {
     "compact": "Library",
     "full": "Open my literature library"
+  },
+  "library-reference-load": {
+    "compact": "Load",
+    "full": "Load references"
   },
   "desktop-load-more": {
     "compact": "More",

@@ -6,6 +6,8 @@ use litshop_core::{
     collection_membership_key,
 };
 use std::collections::BTreeMap;
+#[path="library_reference_tree.rs"]
+mod reference_tree;
 #[derive(Clone, Debug)]
 struct TreeRow {
     id: String,
@@ -178,7 +180,7 @@ pub struct StableOrg {
     pub(super) active_saved: Option<SavedSearchDefinition>,
     saved_sidebar_open: bool,
     saved_plan: Option<SavedPlan>,
-    collapsed: BTreeSet<String>,
+    reference_tree: reference_tree::ReferenceTree,
     name: Entity<InputState>,
     move_target: Option<MoveTarget>,
     parent_picker: bool,
@@ -206,7 +208,7 @@ impl StableOrg {
             active_saved: None,
             saved_sidebar_open: true,
             saved_plan: None,
-            collapsed: BTreeSet::new(),
+            reference_tree: reference_tree::ReferenceTree::default(),
             name: cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.stable-organization.collection-name"))),
             move_target: None,
             parent_picker: false,
@@ -306,7 +308,11 @@ impl Workbench {
             self.stable_org.selected_saved = None;
             self.stable_org.saved_plan = None;
         }
+        let refresh=self.stable_org.reference_tree.rebind(&self.library_open_epoch,&data);
         self.stable_org.state = Some(data);
+        // A real page failure never turns an unloaded collection into an
+        // empty one. The expanded node keeps its meaningful load row.
+        for id in refresh{let _=self.load_reference_page(&id,false);}
         Ok(())
     }
     fn select_managed_collection(
@@ -850,29 +856,7 @@ impl Workbench {
         )
     }
     pub fn stable_collection_tree(&self,cx:&mut Context<Self>)->Div {
-        use crate::design_system as ds;
-        let mut out=div().flex().flex_col().gap_1().child(ds::section_label(crate::i18n::text("text.collections")));
-        let Some(org)=self.stable_org.state.as_ref() else {return out;};
-        let counts=self.facets_collections.iter().filter_map(|v|litshop_core::collection_id_from_membership(&v.value).map(|id|(id.to_owned(),v.count))).collect::<BTreeMap<_,_>>();
-        let items=rows(org,&counts,&self.stable_org.collapsed);
-        let n=items.len();
-        if n==0{return out.child(div().text_xs().text_color(rgb(ds::MUTED)).px_2().child(crate::i18n::text("ui.stable-organization.no-collections-yet")))}
-        out=out.child(uniform_list("stable-collection-tree",n,cx.processor(move|this:&mut Workbench,range:std::ops::Range<usize>,_,cx|{
-            range.filter_map(|i|{
-                let row=items.get(i)?.clone();
-                let id=row.id.clone();let collapse=id.clone();let active=this.stable_org.active_collection.as_ref()==Some(&id);let closed=this.stable_org.collapsed.contains(&id);
-                Some(div().h(px(30.)).flex().items_center().pl(px((row.depth.min(8)*10)as f32)).gap_1()
-                    .child(if row.has_children{
-                        ds::action(("stable-collapse",i),if closed{"chevron-right"}else{"chevron-down"},crate::i18n::action("stable-collapse"),false).w(px(20.)).min_w(px(20.)).px_1().on_click(cx.listener(move|this,_,_,cx|{if !this.stable_org.collapsed.remove(&collapse){this.stable_org.collapsed.insert(collapse.clone());}cx.notify();})).into_any_element()
-                    }else{div().w(px(20.)).into_any_element()})
-                    .child(div().id(("stable-select",i)).tab_index(0).flex_1().min_w_0().h(px(28.)).px_1().rounded_md().flex().items_center().gap_2().cursor_pointer().bg(rgb(if active{ds::SELECTED}else{ds::SIDEBAR})).hover(|s|s.bg(rgb(ds::ACCENT_HOVER)))
-                        .child(ds::icon("folder",if active{ds::ACCENT}else{ds::MUTED},15.))
-                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_sm().child(row.name))
-                        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(row.count.to_string()))
-                        .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.select_stable_collection(id.clone(),window,cx){this.report(Err(e),"");}else{this.desktop.details=false;this.services.open=false;}cx.notify();}))))
-            }).collect::<Vec<_>>()
-        })).h(px((n.clamp(1,14)*30)as f32)));
-        out
+        reference_tree::render(self,cx)
     }
     pub fn stable_org_management(&self, cx: &mut Context<Self>) -> Div {
         let Some(org) = self.stable_org.state.as_ref() else {
