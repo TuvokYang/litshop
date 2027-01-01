@@ -395,3 +395,37 @@ fn actual_research_config_restricted_launch_and_live_wire(){
     wait(&manager,"restricted",|s|ready(s)&&s.completed_turn==Some(turn));
     manager.close("restricted").unwrap();wait(&manager,"restricted",|s|s.phase==SessionPhase::Closed);
 }
+
+#[test]
+fn actual_research_capacity_controls_are_exact_advertised_choices_not_token_estimates(){
+    use litshop_plugins::{acp::AcpConfigChoice,acp_sessions::ModelCapacityControl};
+    use serde_json::json;
+    let mut profile=AgentProfile::new("Capacity fixture".into(),PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture"))).unwrap();
+    profile.args=vec!["--capacity-controls".into()];profile.timeout_seconds=10;
+    let choice=|id:&str,value:serde_json::Value|AcpConfigChoice{config_id:id.into(),kind:value.is_boolean().then(||"boolean".into()),value};
+    let choices=vec![choice("contextWindow",json!("1m")),choice("maxOutputTokens",json!("8192")),
+        choice("approvalMode",json!("a")),choice("outputLimit",json!(true)),choice("arbitrary",json!("a"))];
+    let mut manager=SessionManager::new();
+    manager.open_new("capacity".into(),profile.review().unwrap(),choices,true,|_|None).unwrap();
+    let ready=|s:&SessionStatus|s.phase==SessionPhase::Ready&&!s.config_pending;
+    let opened=wait(&manager,"capacity",ready);
+    assert_eq!(current(&opened,"contextWindow"),select("1m"));
+    assert_eq!(current(&opened,"maxOutputTokens"),select("8192"));
+    let projected=opened.negotiated.as_ref().unwrap().options.iter()
+        .filter_map(|o|o.model_capacity_control().map(|kind|(o.id.as_str(),kind))).collect::<Vec<_>>();
+    assert_eq!(projected,vec![("contextWindow",ModelCapacityControl::ContextWindow),("maxOutputTokens",ModelCapacityControl::MaxOutput)]);
+    // A setting choice does not establish observed model capacity or usage.
+    assert!(opened.usage.context.is_none());
+    assert!(manager.set_config_option("capacity",opened.config_revision,"maxOutputTokens",select("999999")).is_err());
+    assert!(manager.set_config_option("capacity",opened.config_revision,"approvalMode",select("a")).is_err());
+    assert!(manager.set_config_option("capacity",opened.config_revision,"outputLimit",ConfigValue::Boolean(true)).is_err());
+    assert!(manager.set_config_option("capacity",opened.config_revision,"arbitrary",select("a")).is_err());
+    manager.set_config_option("capacity",opened.config_revision,"maxOutputTokens",select("4096")).unwrap();
+    let changed=wait(&manager,"capacity",|s|ready(s)&&current(s,"maxOutputTokens")==select("4096"));
+    assert!(changed.config_revision>opened.config_revision);
+    assert!(manager.set_config_option("capacity",opened.config_revision,"contextWindow",select("200k")).is_err());
+    manager.set_config_option("capacity",changed.config_revision,"contextWindow",select("200k")).unwrap();
+    let changed=wait(&manager,"capacity",|s|ready(s)&&current(s,"contextWindow")==select("200k"));
+    assert!(changed.usage.context.is_none());
+    manager.close("capacity").unwrap();wait(&manager,"capacity",|s|s.phase==SessionPhase::Closed);
+}
