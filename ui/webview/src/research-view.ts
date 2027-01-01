@@ -349,30 +349,30 @@ export class ResearchView {
       if(p.hasMoreAttempts)section.append(el('small','projection-more','仅显示已加载尝试'));
     }const artifacts=this.artifacts(s);if(artifacts)section.append(artifacts);return section;
   }
-  private choiceControl(field:'agent'|'model'|'thinking',group:ChoiceGroup|undefined,iconName:string,label:string,isCurrent:()=>boolean){
+  private choiceControl(field:'agent'|'model'|'thinking',group:ChoiceGroup|undefined,iconName:string,label:string,isCurrent:()=>boolean,detail=''){
     const enabled=isCurrent()&&group?.selectable!==false&&!!group?.choices.length,current=group?.choices.find(c=>c.id===group.currentId);
-    const b=button('','meta-control menu-trigger',()=>{if(enabled&&isCurrent())this.toggle(field)});b.disabled=!enabled;b.dataset.field=field;b.title=label+'：'+(current?.label??(enabled?'未选':'不可用'));b.setAttribute('aria-label',label);b.setAttribute('aria-expanded',String(enabled&&this.panel===field));
+    const b=button('','meta-control menu-trigger',()=>{if(enabled&&isCurrent())this.toggle(field)});b.disabled=!enabled;b.dataset.field=field;b.title=label+'：'+(current?.label??(enabled?'未选':'不可用'))+detail;b.setAttribute('aria-label',label);b.setAttribute('aria-expanded',String(enabled&&this.panel===field));
     b.append(el('span','wide-value',current?.label??label+' —'));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));b.append(narrow);
     const wrap=el('div','dropdown up');wrap.append(b);if(enabled&&this.panel===field){const menu=el('div','popup');menu.setAttribute('role','menu');for(const c of group!.choices)menu.append(button(c.label,'ghost',()=>{if(!isCurrent())return;this.panel=undefined;this.intent({kind:'choose',field,id:c.id});this.render()}));wrap.append(menu)}return wrap;
   }
+  private modelHover(stats:Statistics|undefined,locale?:'zh-CN'|'en-US'){
+    // The WebView contract has actual current context size only. No model
+    // catalogue guess, maximum output or capabilities from a different actor.
+    const zh=locale!=='en-US',size=stats?.context?.size;
+    const window=size!==undefined?formatTokens(size):'—';
+    return '\n'+(zh?'上下文窗口：':'Context window: ')+window+'\n'+(zh?'最大输出：—\n能力：—':'Max output: —\nCapabilities: —');
+  }
   private usagePanel(stats:Statistics|undefined,locale?:'zh-CN'|'en-US'){
-    // Pure owner-local view of actual reported telemetry only; it cannot
-    // select a model, spend quota, submit a host intent or infer capacity.
+    // Only actual context usage and the four requested categories. Other
+    // recorded statistics retain their separate existing presentation.
     const zh=locale!=='en-US',context=stats?.context;
-    const wrap=el('div','popup usage-panel align-right'),breakdown=el('dl','context-breakdown'),usage=el('dl');
-    const row=(list:HTMLElement,k:string,v:number|undefined,formatter=formatTokens,includeUnknown=false)=>{if(v!==undefined||includeUnknown)list.append(el('dt','',k),el('dd','',v===undefined?'—':formatter(v)))};
+    const wrap=el('div','popup usage-panel align-right'),breakdown=el('dl','context-breakdown');
+    const row=(k:string,v:number|undefined)=>breakdown.append(el('dt','',k),el('dd','',v===undefined?'—':formatTokens(v)));
     wrap.append(el('div','context-usage-heading',zh?'上下文占用':'Context usage'),el('b','',context?formatTokens(context.used)+' / '+formatTokens(context.size):'— / —'));
     if(context){const bar=el('div','usagebar'),fill=el('span');fill.style.width=Math.max(0,Math.min(100,context.used/context.size*100))+'%';bar.append(fill);wrap.append(bar)}
-    row(breakdown,zh?'工具':'Tools',context?.tools,formatTokens,true);
-    row(breakdown,zh?'对话':'Conversation',context?.conversation,formatTokens,true);
-    row(breakdown,zh?'系统提示词':'System prompt',context?.systemPrompt,formatTokens,true);
-    row(breakdown,'MCP',context?.mcp,formatTokens,true);wrap.append(breakdown);
-    if(!stats)return wrap;
-    row(usage,zh?'输入':'Input',stats.read);row(usage,zh?'输出':'Output',stats.write);row(usage,zh?'缓存读取':'Cache read',stats.readCache);row(usage,zh?'缓存写入':'Cache write',stats.writeCache);
-    if(stats.averageTps!==undefined&&stats.peakTps!==undefined)usage.append(el('dt','',zh?'平均 / 最高 TPS':'Average / Peak TPS'),el('dd','',formatDecimal(stats.averageTps)+' / '+formatDecimal(stats.peakTps)));
-    else {row(usage,zh?'平均 TPS':'Average TPS',stats.averageTps,formatDecimal);row(usage,zh?'最高 TPS':'Peak TPS',stats.peakTps,formatDecimal)}
-    row(usage,zh?'工具轮次':'Tool rounds',stats.rounds,v=>String(v));row(usage,zh?'工具调用':'Tool calls',stats.toolCalls,v=>String(v));row(usage,'RPM',stats.rpm,formatDecimal);row(usage,zh?'缓存命中率':'Cache hit rate',stats.cacheHitPercent,v=>v.toFixed(2)+'%');
-    if(usage.childElementCount){wrap.append(el('hr'));wrap.append(usage)}return wrap;
+    row(zh?'工具':'Tools',context?.tools);row(zh?'对话':'Conversation',context?.conversation);
+    row(zh?'系统提示词':'System prompt',context?.systemPrompt);row('MCP',context?.mcp);
+    wrap.append(breakdown);return wrap;
   }
   private policyPanel(s:Pick<ResearchSnapshot,'policy'>){
     const p=s.policy;if(!p)return undefined;const pop=el('div','popup policy-panel');pop.setAttribute('role','group');pop.setAttribute('aria-label','项目授权');
@@ -443,8 +443,9 @@ export class ResearchView {
     input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&live()&&s.canSend){e.preventDefault();submit()}if(e.key==='Escape'&&this.panel){this.panel=undefined;this.render()}};
     comp.append(input,actions);shell.append(comp);
     const bar=el('div','composer-toolbar'),left=el('div','toolbar-left');
-    left.append(this.choiceControl('agent',enabled?s.agents:undefined,'agent','Agent',live),this.choiceControl('model',enabled?s.models:undefined,'document','模型',live),this.choiceControl('thinking',enabled?s.thinking:undefined,'research','思考',live));bar.append(left);
-    const stat=enabled?s.stats:undefined,summary=composerStatistics(stat,s.progress?.execution,this.coordinatorHistory,s.locale);
+    const stat=enabled?s.stats:undefined;
+    left.append(this.choiceControl('agent',enabled?s.agents:undefined,'agent','Agent',live),this.choiceControl('model',enabled?s.models:undefined,'document','模型',live,this.modelHover(stat,s.locale)),this.choiceControl('thinking',enabled?s.thinking:undefined,'research','思考',live));bar.append(left);
+    const summary=composerStatistics(stat,s.progress?.execution,this.coordinatorHistory,s.locale);
     const info=el('span','toolbar-stats',summary.text);info.title=summary.text+'；'+summary.detail;info.setAttribute('aria-description',summary.detail);bar.append(info);
     const right=el('div','toolbar-right');
     const quota=stat?.quotaRemainingPercent;

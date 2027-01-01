@@ -7175,6 +7175,9 @@
     "compact": "Settings",
     "full": "Agent settings"
   },
+  "agent.live.context-tier": {"compact":"Context","full":"Context tier"},
+  "agent.live.output-tier": {"compact":"Output","full":"Max output tier"},
+  "agent.live.input-capabilities": {"compact":"Inputs","full":"Available inputs"},
   "agent.live.context-window-choice": {"compact":"Context","full":"Context window"},
   "agent.live.max-output-choice": {"compact":"Output","full":"Max output"},
   "agent.live.context": {
@@ -7425,7 +7428,7 @@
   },
   "agent.disconnect": {
     "compact": "Disconnect",
-    "full": "Disconnect this Agent"
+    "full": "Disconnect"
   },
   "agent.limit": {
     "compact": "Limit",

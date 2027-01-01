@@ -65,6 +65,8 @@ test('actual ResearchView mounts the entire disabled composer and only authorize
    shell=cls(root,'composer-shell')[0];
    assert.deepEqual(cls(shell,'context-breakdown')[0].children.filter(n=>n.tagName==='dd').map(n=>n.textContent),['—','—','—','—']);
    assert.ok(cls(shell,'usage-panel')[0].textContent.includes('— / —'));
+   assert.match(label(shell,'模型').title,/上下文窗口：—\n最大输出：—\n能力：—/);
+   assert.equal(cls(shell,'usage-panel')[0].children.filter(n=>n.tagName==='dl').length,1);
    cls(shell,'ring-button')[0].click();
    const {progress,...base}=snapshot;
    const active={...base,revision:2,status:'running',canSend:true,canVoice:true,canAttach:true,contextChoices:[{id:'context',label:'Actual selected reference'}],agents:{currentId:'a',choices:[{id:'a',label:'ACP Agent'}]},models:{currentId:'old',choices:[{id:'old',label:'Model A'},{id:'new',label:'Model B'}]},thinking:{currentId:'high',choices:[{id:'high',label:'高'}]},policy:{mode:'scoped_auto',allowedModes:['manual','scoped_auto'],rows:[{operation:'read',inside:true,outside:false,editable:true},{operation:'edit',inside:true,outside:false,editable:true},{operation:'execute',inside:true,outside:false,editable:true}]},stats:{rounds:8,toolCalls:12,currentTps:42.12,quotaRemainingPercent:92,balance:{amount:12.34,currency:'CNY'},context:{used:53000,size:200000,conversation:24000,tools:0}}};
@@ -73,6 +75,9 @@ test('actual ResearchView mounts the entire disabled composer and only authorize
    assert.deepEqual(cls(shell,'quota-control').map(n=>n.children[0].textContent),['92%','￥12.34']);assert.equal(cls(shell,'ring')[0].style['--used'],'26.5%');
    cls(shell,'ring-button')[0].click();shell=cls(root,'composer-shell')[0];
    assert.deepEqual(cls(shell,'context-breakdown')[0].children.filter(n=>n.tagName==='dd').map(n=>n.textContent),['0.00','24.00k','—','—']);
+   assert.match(label(shell,'模型').title,/上下文窗口：200\.00k\n最大输出：—\n能力：—/);
+   assert.equal(cls(shell,'usage-panel')[0].children.filter(n=>n.tagName==='dl').length,1);
+   assert.doesNotMatch(cls(shell,'usage-panel')[0].textContent,/最大输出|TPS|RPM|工具轮次|模型档位/);
    assert.equal(intents.length,0);cls(shell,'ring-button')[0].click();shell=cls(root,'composer-shell')[0];
    label(shell,'自动授权').click();shell=cls(root,'composer-shell')[0];
    assert.deepEqual(descendants(cls(shell,'policy-scope-grid')[0]).filter(n=>n.tagName==='input').map(n=>n.checked),[true,false,true,false,true,false]);
