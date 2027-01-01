@@ -15,7 +15,82 @@ pub(super) struct EditableTextTab{
 }
 struct TextDocument{
     id:Uuid,source:Arc<EditableTextSource>,decoded:Option<DecodedText>,input:Entity<InputState>,
-    encoding:TextEncoding,editing:bool,dirty:bool,saving:bool,error:Option<String>,
+    encoding:TextEncoding,encoding_revision:Uuid,remember_encoding:bool,editing:bool,dirty:bool,saving:bool,error:Option<String>,
+}
+/// Opaque native menu binding. Path/source identity cannot be reconstructed
+/// from menu labels or transferred to a different root or editor receipt.
+#[derive(Clone)]
+pub(super) struct EditableTextEncodingStamp{
+    id:Uuid,root:PathBuf,source:Arc<EditableTextSource>,revision:Uuid,
+}
+/// Host-only file preference, separate from all immutable attachment keys.
+/// Contents are just one exact codec ID and the filename is only a digest.
+struct EditableEncodingStore{directory:PathBuf,library:PathBuf}
+impl EditableEncodingStore{
+    fn new(directory:PathBuf,root:&Path)->Result<Self>{
+        let library=std::fs::canonicalize(root)?;
+        anyhow::ensure!(directory.is_absolute()&&!directory.starts_with(&library),"Ordinary text encoding preferences must stay outside the library");
+        Ok(Self{directory,library})
+    }
+    fn open(root:&Path)->Result<Self>{
+        Self::new(litshop_plugins::agent_profiles::default_registry_path()?.with_file_name("editable-text-encodings"),root)
+    }
+    fn checked_directory(&self,create:bool)->Result<Option<PathBuf>>{
+        let mut ancestor=self.directory.as_path();
+        loop{
+            match std::fs::symlink_metadata(ancestor){
+                Ok(md)=>{
+                    anyhow::ensure!(md.is_dir()&&!preference_link(&md),"Invalid ordinary text preference directory");
+                    let canonical=std::fs::canonicalize(ancestor)?;
+                    anyhow::ensure!(!canonical.starts_with(&self.library)&&!canonical.ancestors().any(|p|p.join("units").is_dir()),"Preferences cannot be written in managed literature storage");
+                    break;
+                }
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if !create{return Ok(None);}ancestor=ancestor.parent().context("No preference directory ancestor")?;}
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        if create{std::fs::create_dir_all(&self.directory)?;}
+        let md=std::fs::symlink_metadata(&self.directory)?;
+        let directory=std::fs::canonicalize(&self.directory)?;
+        anyhow::ensure!(md.is_dir()&&!preference_link(&md)&&!directory.starts_with(&self.library)
+            &&!directory.ancestors().any(|p|p.join("units").is_dir()),"Invalid ordinary text preference directory");
+        Ok(Some(directory))
+    }
+    fn read(&self,source:&EditableTextSource)->Result<Option<TextEncoding>>{
+        use std::io::Read;
+        let Some(directory)=self.checked_directory(false)?else{return Ok(None)};
+        let path=directory.join(source.encoding_preference_key());
+        let md=match std::fs::symlink_metadata(&path){Ok(md)=>md,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())};
+        anyhow::ensure!(md.is_file()&&!preference_link(&md)&&md.len()<=64,"Invalid ordinary encoding preference");
+        let mut text=String::new();std::fs::File::open(path)?.take(65).read_to_string(&mut text)?;
+        anyhow::ensure!(text.len()<=64,"Invalid ordinary encoding preference");
+        Ok(Some(TextEncoding::parse(text.trim()).context("Unknown ordinary text encoding preference")?))
+    }
+    fn write(&self,source:&EditableTextSource,encoding:TextEncoding)->Result<()>{
+        use std::io::Write;
+        // Keep this durable port independently strict even if a future host
+        // caller forgets to validate the selected codec or current source.
+        source.check_current()?;
+        anyhow::ensure!(!encoding.decode_strict(source.bytes())?.text.contains('\0'),"Unsupported text preference");
+        let directory=self.checked_directory(true)?.context("Ordinary encoding preference directory unavailable")?;
+        let target=directory.join(source.encoding_preference_key());
+        match std::fs::symlink_metadata(&target){
+            Ok(md)=>anyhow::ensure!(md.is_file()&&!preference_link(&md),"Invalid ordinary encoding preference"),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())
+        }
+        let mut staging=tempfile::NamedTempFile::new_in(&directory)?;
+        writeln!(staging,"{}",encoding.id())?;staging.as_file().sync_all()?;
+        anyhow::ensure!(self.checked_directory(false)?.as_ref()==Some(&directory),"Ordinary encoding preference destination changed");
+        staging.persist(&target).map_err(|e|e.error)?;
+        Ok(())
+    }
+}
+fn preference_link(md:&std::fs::Metadata)->bool{
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        md.file_type().is_symlink()||md.file_attributes()&0x400!=0
+    }
+    #[cfg(not(windows))]{md.file_type().is_symlink()}
 }
 impl EditableTextTab{
     pub(super) fn has_tab(&self)->bool{self.document.is_some()}
@@ -107,7 +182,11 @@ impl Workbench{
         anyhow::ensure!(!self.editable_text.dirty(cx)&&!self.editable_text.saving()&&self.guard_switch(cx),"{}",i18n::text("reader.text.finish-first"));
         let root=self.root.clone();let protected=root.clone();let ticket=Uuid::new_v4();
         self.editable_text.opening=Some(ticket);
-        let task=cx.background_executor().spawn(async move{EditableTextSource::open(&path,&protected)});
+        let task=cx.background_executor().spawn(async move{
+            let source=EditableTextSource::open(&path,&protected)?;
+            let preferred=EditableEncodingStore::open(&protected).and_then(|store|store.read(&source));
+            Ok::<_,anyhow::Error>((source,preferred))
+        });
         cx.spawn_in(window,async move|weak,cx|{
             let result=task.await;
             let _=cx.update(|window,app|weak.update(app,|this,cx|{
@@ -115,17 +194,20 @@ impl Workbench{
                 this.editable_text.opening=None;
                 if this.editable_text.dirty(cx)||this.editable_text.saving()||!this.guard_switch(cx){return;}
                 match result{
-                    Ok(source)=>this.install_editable_text(source,window,cx),
+                    Ok((source,preferred))=>this.install_editable_text(source,preferred,window,cx),
                     Err(error)=>{this.report(Err(error),"");cx.notify();}
                 }
             }));
         }).detach();cx.notify();Ok(())
     }
-    fn install_editable_text(&mut self,source:EditableTextSource,window:&mut Window,cx:&mut Context<Self>){
-        let encoding=TextEncoding::default_for_bytes(source.bytes());
+    fn install_editable_text(&mut self,source:EditableTextSource,preferred:Result<Option<TextEncoding>>,window:&mut Window,cx:&mut Context<Self>){
+        let selected=preferred.as_ref().ok().copied().flatten();
+        let encoding=selected.unwrap_or_else(||TextEncoding::default_for_bytes(source.bytes()));
         let decoded=encoding.decode_strict(source.bytes()).ok().filter(|d|!d.text.contains('\0'));
+        let remember_encoding=selected.is_some()&&decoded.is_some();
         let initial=decoded.as_ref().map_or("",|d|d.text.as_str()).to_owned();
-        let error=decoded.is_none().then(||i18n::text("reader.text.decode-failed").to_owned());
+        let error=if decoded.is_none(){Some(i18n::text("reader.text.decode-failed").to_owned())}
+            else if preferred.is_err(){Some(i18n::text("reader.text.preference-failed").to_owned())}else{None};
         let input=cx.new(|cx|InputState::new(window,cx).multi_line(true).rows(20).soft_wrap(true).default_value(initial));
         let id=Uuid::new_v4();
         cx.subscribe(&input,move|this,_,event,cx|{
@@ -139,7 +221,7 @@ impl Workbench{
         cx.observe(&input,move|this,_,cx|{if this.editable_text.active()&&this.editable_text.stamp()==Some(id){cx.notify();}}).detach();
         self.close_active_view();self.mode=WorkbenchMode::Library;
         self.editable_text=EditableTextTab{document:Some(TextDocument{id,source:Arc::new(source),decoded,input,encoding,
-            editing:false,dirty:false,saving:false,error}),active:true,opening:None,close_review:false};
+            encoding_revision:Uuid::new_v4(),remember_encoding,editing:false,dirty:false,saving:false,error}),active:true,opening:None,close_review:false};
         self.tabs.reveal_editable_text();cx.notify();
     }
     pub(super) fn activate_editable_text(&mut self,cx:&mut Context<Self>)->Result<()>{
@@ -172,34 +254,59 @@ impl Workbench{
             self.editable_text.clear();cx.notify();
         }
     }
-    fn change_text_encoding(&mut self,id:Uuid,encoding:TextEncoding,window:&mut Window,cx:&mut Context<Self>){
-        if self.editable_text.dirty(cx){return;}
-        let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&!d.saving)else{return};
-        // Re-decode the exact owner-opened bytes; no conversion, no file
-        // write, no data loss if the newly selected codec cannot decode.
-        match encoding.decode_strict(doc.source.bytes()).and_then(|d|{
+    /// Right-click/encoding status menu uses only this actual current tab
+    /// binding. A dirty or saving draft exposes no codec change choices.
+    pub(super) fn editable_text_encoding_choices(&self,tab:Uuid,cx:&Context<Self>)->Option<(EditableTextEncodingStamp,&'static [TextEncoding])>{
+        let doc=self.editable_text.document.as_ref().filter(|d|d.id==tab)?;
+        if self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()||self.pending_native_review()||doc.saving||doc.exact_dirty(cx){return None;}
+        Some((EditableTextEncodingStamp{id:tab,root:self.root.clone(),source:doc.source.clone(),revision:doc.encoding_revision},&TextEncoding::ALL))
+    }
+    pub(super) fn change_text_encoding(&mut self,stamp:&EditableTextEncodingStamp,encoding:TextEncoding,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let exact=self.editable_text_encoding_choices(stamp.id,cx).is_some_and(|(now,_)|
+            now.root==stamp.root&&now.revision==stamp.revision&&Arc::ptr_eq(&now.source,&stamp.source));
+        anyhow::ensure!(exact,"{}",i18n::text("reader.text.finish-first"));
+        self.profiles.require_current()?;
+        anyhow::ensure!(self.guard_switch(cx),"{}",i18n::text("reader.text.finish-first"));
+        stamp.source.check_current()?;
+        // Re-decode the exact owner-opened bytes; no conversion, file write
+        // or preference mutation until strict decoding actually succeeds.
+        let decoded=encoding.decode_strict(stamp.source.bytes()).and_then(|d|{
             anyhow::ensure!(!d.text.contains('\0'),"Text contains an unsupported null character");Ok(d)
-        }){
+        });
+        self.activate_editable_text(cx)?;
+        let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==stamp.id&&d.encoding_revision==stamp.revision&&Arc::ptr_eq(&d.source,&stamp.source)&&!d.saving&&!d.exact_dirty(cx))else{
+            anyhow::bail!("{}",i18n::text("reader.text.finish-first"));
+        };
+        match decoded{
             Ok(decoded)=>{
+                stamp.source.check_current()?;
                 doc.input.update(cx,|s,cx|s.set_value(decoded.text.clone(),window,cx));
-                doc.decoded=Some(decoded);doc.encoding=encoding;doc.dirty=false;doc.error=None;
+                doc.decoded=Some(decoded);doc.encoding=encoding;doc.encoding_revision=Uuid::new_v4();doc.remember_encoding=true;doc.dirty=false;doc.error=None;
+                if EditableEncodingStore::open(&stamp.root).and_then(|store|store.write(&doc.source,encoding)).is_err(){
+                    doc.error=Some(i18n::text("reader.text.preference-failed").into());
+                }
             }
             Err(_)=>{doc.error=Some(i18n::text("reader.text.decode-failed").into());}
         }
-        cx.notify();
+        cx.notify();Ok(())
     }
     fn save_editable_text(&mut self,id:Uuid,cx:&mut Context<Self>){
         if !self.editable_text.dirty(cx){return;}
         let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&d.editing&&!d.saving)else{return};
         let Some(decoded)=doc.decoded.as_ref()else{return;};let draft=doc.input.read(cx).value().to_string();
         let source=doc.source.clone();let codec=decoded.clone();
+        let remember=doc.remember_encoding;let root=self.root.clone();
         doc.saving=true;doc.error=None;
         let task=cx.background_executor().spawn(async move{
             let bytes=codec.encode_strict(&draft).map_err(|_|anyhow!(i18n::text("reader.text.encode-failed")))?;
             let decoded=codec.encoding.decode_strict(&bytes)?;
             anyhow::ensure!(decoded.text==draft&&decoded.bom==codec.bom,"Encoded text differs from reviewed text");
             let receipt=source.save(&bytes,&||true)?;
-            Ok::<_,anyhow::Error>((receipt,decoded))
+            // Only a real successful source receipt can address the new
+            // physical identity. Failure here must never undo that save or
+            // turn a confirmed source write into an uncertain write.
+            let preference_failed=remember&&EditableEncodingStore::open(&root).and_then(|store|store.write(&receipt,codec.encoding)).is_err();
+            Ok::<_,anyhow::Error>((receipt,decoded,preference_failed))
         });
         cx.spawn(async move|weak,cx|{
             let result=task.await;
@@ -207,7 +314,7 @@ impl Workbench{
                 let Some(doc)=this.editable_text.document.as_mut().filter(|d|d.id==id&&d.saving)else{return};
                 doc.saving=false;
                 match result{
-                    Ok((receipt,decoded))=>{doc.source=Arc::new(receipt);doc.decoded=Some(decoded);doc.update_dirty(cx);doc.error=None;},
+                    Ok((receipt,decoded,preference_failed))=>{doc.source=Arc::new(receipt);doc.decoded=Some(decoded);doc.encoding_revision=Uuid::new_v4();doc.update_dirty(cx);doc.error=preference_failed.then(||i18n::text("reader.text.preference-save-failed").to_owned());},
                     Err(error)=>{doc.error=Some(format!("{error:#}"));doc.update_dirty(cx);}
                 }
                 // A receipt applies only to the exact tab and its saved
@@ -252,7 +359,8 @@ impl Workbench{
     /// Workbench footer slot. No secondary status bar or reserved height.
     pub(super) fn editable_text_status(&self,cx:&mut Context<Self>)->Option<Stateful<Div>>{
         if !self.editable_text.active()||self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some(){return None;}
-        let doc=self.editable_text.document.as_ref()?;let id=doc.id;let weak=cx.weak_entity();
+        let doc=self.editable_text.document.as_ref()?;let weak=cx.weak_entity();
+        let choices=self.editable_text_encoding_choices(doc.id,cx);
         let input=doc.input.read(cx);
         let position=if doc.editing&&doc.decoded.is_some(){let p=input.cursor_position();Some((p.line,p.character))}else{None};
         let cursor=cursor_label(position);
@@ -266,12 +374,14 @@ impl Workbench{
         let size=if dirty||doc.saving{i18n::format_text("reader.text.status-saved-size",&[("size",saved_size)])}else{saved_size};
         // InputState's current tab-size getter is private in the locked
         // component. Do not guess Spaces or Tab Size from its contents.
-        let encoding=Button::new("editable-text-encoding").small().ghost().label(editable_encoding(doc.decoded.as_ref())).disabled(dirty||doc.saving)
+        let encoding=Button::new("editable-text-encoding").small().ghost().label(editable_encoding(doc.decoded.as_ref())).disabled(choices.is_none())
             .dropdown_menu(move|mut menu,_,_|{
-                for enc in TextEncoding::ALL{
-                    let weak=weak.clone();menu=menu.item(PopupMenuItem::new(enc.label()).on_click(move|_,window,app|{
-                        let _=weak.update(app,|this,cx|this.change_text_encoding(id,enc,window,cx));
-                    }));
+                if let Some((stamp,choices))=&choices{
+                    for &enc in *choices{
+                        let weak=weak.clone();let stamp=stamp.clone();menu=menu.item(PopupMenuItem::new(enc.label()).on_click(move|_,window,app|{
+                            let _=weak.update(app,|this,cx|{let result=this.change_text_encoding(&stamp,enc,window,cx);if let Err(e)=result{this.report(Err(e),"");}cx.notify();});
+                        }));
+                    }
                 }menu
             });
         let details=format!("{}    {}    {}    {}",endings_label(endings),editable_language(doc.source.path()),line_label,size);
@@ -313,6 +423,37 @@ impl Workbench{
         assert_eq!(editable_size(1024),"1.02 kB");
         assert_eq!(editable_size(42),"42.00 B");
         assert_eq!(editable_language(Path::new("example.MD")),"Markdown");
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]fn editable_text_remembers_exact_successful_codec_and_migrates_save()->Result<()>{
+        let t=tempfile::tempdir()?;let library=t.path().join("library");std::fs::create_dir(&library)?;
+        let folder=t.path().join("ordinary");std::fs::create_dir(&folder)?;
+        let a=folder.join("a.txt");let b=folder.join("b.txt");
+        let raw=TextEncoding::Gbk.encode_strict("中文\r\n",false)?;
+        std::fs::write(&a,&raw)?;std::fs::write(&b,&raw)?;
+        let source=EditableTextSource::open(&a,&library)?;
+        let other=EditableTextSource::open(&b,&library)?;
+        let directory=t.path().join("config");let store=EditableEncodingStore::new(directory.clone(),&library)?;
+        assert_eq!(store.read(&source)?,None);assert!(!directory.exists());
+        assert!(store.write(&source,TextEncoding::Utf8).is_err());assert!(!directory.exists());
+        store.write(&source,TextEncoding::Gbk)?;
+        assert_eq!(store.read(&EditableTextSource::open(&a,&library)?)?,Some(TextEncoding::Gbk));
+        assert_eq!(store.read(&other)?,None);
+        let records=std::fs::read_dir(&directory)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(records.len(),1);assert_eq!(records[0].file_name().len(),64);
+        assert_eq!(std::fs::read_to_string(records[0].path())?,"gbk\n");
+        let next=source.save(&TextEncoding::Gbk.encode_strict("新\r\n",false)?,&||true)?;
+        assert_eq!(store.read(&next)?,None);assert!(store.write(&source,TextEncoding::Gbk).is_err());
+        store.write(&next,TextEncoding::Gbk)?;
+        assert_eq!(store.read(&EditableTextSource::open(&a,&library)?)?,Some(TextEncoding::Gbk));
+        assert_eq!(store.read(&other)?,None);
+        assert_eq!(std::fs::read_dir(&folder)?.count(),2);
+        std::fs::write(&a,b"different")?;
+        assert!(store.write(&next,TextEncoding::Gbk).is_err());
+        assert_eq!(store.read(&EditableTextSource::open(&a,&library)?)?,None);
+        assert!(EditableEncodingStore::new(library.join("preferences"),&library).is_err());
+        Ok(())
     }
 
 }

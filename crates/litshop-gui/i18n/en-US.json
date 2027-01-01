@@ -11638,5 +11638,7 @@
   "reader.library.show": {"compact":"Library","full":"Show literature pane"},
   "reader.library.hide": {"compact":"Collapse","full":"Collapse literature pane"},
   "reader.library.expand": {"compact":"Expand","full":"Expand full literature management"},
-  "reader.library.pdf-navigation": {"compact":"PDF navigation","full":"PDF navigation"}
+  "reader.library.pdf-navigation": {"compact":"PDF navigation","full":"PDF navigation"},
+  "reader.text.preference-failed": {"compact":"Encoding preference","full":"The text encoding preference could not be read or saved. The document bytes are unchanged."},
+  "reader.text.preference-save-failed": {"compact":"Saved","full":"The file was saved successfully; its encoding preference could not be saved."}
 }

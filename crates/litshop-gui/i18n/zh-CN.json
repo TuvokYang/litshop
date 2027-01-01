@@ -11638,5 +11638,7 @@
   "reader.library.show": {"compact":"文献","full":"显示文献栏"},
   "reader.library.hide": {"compact":"折叠","full":"折叠文献栏"},
   "reader.library.expand": {"compact":"展开","full":"展开完整文献管理"},
-  "reader.library.pdf-navigation": {"compact":"PDF 导航","full":"PDF 导航"}
+  "reader.library.pdf-navigation": {"compact":"PDF 导航","full":"PDF 导航"},
+  "reader.text.preference-failed": {"compact":"编码偏好","full":"无法读取或保存文本编码偏好，文档字节未改变。"},
+  "reader.text.preference-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其编码偏好。"}
 }
