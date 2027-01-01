@@ -22,7 +22,7 @@ const MAX_SCAN_BYTES:u64=512*1024*1024;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum TurnOutcome {Completed,Cancelled,Failed,Interrupted}
+pub enum TurnOutcome {Completed,Cancelled,Failed,Interrupted,CancelledBeforeDispatch}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum TokenBasis {

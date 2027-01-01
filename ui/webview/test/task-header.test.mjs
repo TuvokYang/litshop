@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {ResearchView,taskReference,taskReferenceText,copyTaskReference,taskHeaderMetrics,compactHeaderUsage,TASK_REFERENCE_MIME} from '../dist/research-view.js';
 const id=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');
 const projectId=id(1),taskId=id(2),mainId=id(3),attemptId=id(4);
-const child={projectId,taskId,taskTitle:'Original task',status:'completed',role:'executor',todos:[],progress:{selection:'task',projectGeneration:'6',taskRevision:'12',committedSummary:{title:'提取证据',overview:'真实摘要',legacyText:false},actualAgent:{name:'Executor',role:'executor'}}};
+const child={projectId,taskId,taskTitle:'Original task',status:'completed',role:'executor',todos:[],progress:{selection:'task',projectGeneration:'6',taskRevision:'12',permanentTitle:'提取证据',committedSummary:{title:'提取证据',overview:'真实摘要',legacyText:false},actualAgent:{name:'Executor',role:'executor'}}};
 const main={projectId,generation:'6',viewRevision:19,main:{conversationId:mainId,revision:'18',name:'Actual agent',title:'实证协调',summary:'实际规划与委派',todoCounts:{done:1,total:1},todos:[{title:'确认方案',status:'done'}]}};
 const coordinator={projectId,taskId:mainId,taskTitle:main.main.title,role:'coordinator',todos:main.main.todos};
 test('read-only exact structured TaskRef never contains prompt/path or makes fake Main a task',async()=>{
@@ -60,4 +60,10 @@ test('header TPM only with full actual comparable token and measured duration; p
  assert.equal(compactHeaderUsage({},history).at(-2),'TPM:7.20k');assert.equal(compactHeaderUsage({},{...history,hasMore:true}).at(-2),'TPM:—');
  assert.equal(compactHeaderUsage({},{...history,turns:[{...history.turns[0],metrics:{...history.turns[0].metrics,elapsedMs:undefined}}]}).at(-2),'TPM:—');
  assert.equal(compactHeaderUsage({},{...history,turns:[{...history.turns[0],metrics:{...history.turns[0].metrics,tokenBasis:'legacy_response_unknown_scope'}}]}).at(-2),'TPM:—');
+});
+
+ test('permanent task reference remains independent of a missing overview on retry',()=>{
+ const retried={...child,status:'pending',progress:{...child.progress,taskRevision:'13',committedSummary:undefined,actualAgent:undefined}};
+ const ref=taskReference(retried);assert.equal(ref.title,'提取证据');assert.equal(ref.summary,undefined);assert.equal(ref.taskRevision,'13');
+ const old=taskReference({...child,progress:{...child.progress,permanentTitle:undefined}});assert.equal(old.title,'Original task');
 });

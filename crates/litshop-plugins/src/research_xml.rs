@@ -45,9 +45,13 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "list_item_children","update_note_text","update_annotation_comment","delete_item",
     "list_study_tasks","get_study_task","list_study_task_history",
     "add_study_task","update_study_task","invalidate_study_task",
-    "list_study_reference_candidates","link_study_reference","replace_study_reference",
+    "list_study_reference_candidates","link_study_reference","replace_study_reference","search_research_results","read_research_result","link_research_result",
     "list_study_task_checkpoints","append_study_task_checkpoint","inspect_study_task_dependencies",
-    "complete","ask_question","phase_report","load","request_execution_secret","run_subagent",
+    "complete","ask_question","phase_report",crate::lifecycle_wire::TASK_DESCRIPTOR,"load","request_execution_secret","run_subagent",crate::signal_wire::TOOL,
+    // Host-owned main Coordinator XML workflow. Names alone grant nothing.
+    "read_coordinator_progress","set_coordinator_title","report_coordinator_progress","add_coordinator_todo","set_coordinator_todo",
+    crate::todo_wire::DELEGATE,"inspect_prompt_graph","propose_prompt_graph",
+    "list_task_reclaims","decide_task_reclaim","prepare_research_result",
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) || crate::ptc_wire::is_name(name) }
 /// Launch-reviewed local disclosure policy shared by interactive cards and
@@ -61,7 +65,7 @@ pub fn session_read(name:&str)->bool{
     // included even when its operation is named "read".
     is_xml_research_tool(name)&&crate::agent_profiles::permission_class(name)==Some(crate::agent_profiles::PermissionClass::ScopedRead)
 }
-pub fn session_control(name:&str)->bool{matches!(name,"phase_report"|"complete"|"ask_question"|"request_execution_secret")}
+pub fn session_control(name:&str)->bool{matches!(name,"phase_report"|"complete"|"ask_question"|crate::lifecycle_wire::TASK_DESCRIPTOR|"request_execution_secret"|crate::signal_wire::TOOL)}
 
 
 
@@ -218,12 +222,22 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "update_item"=>&["id","expected_revision","title","doi","date","publication","item_type","abstract_text","tags"],
         "update_tags"=>&["id","expected_revision","tags"],
         "add_item"=>&["title","doi","date","publication","item_type","abstract_text","tags"],
+        "read_coordinator_progress"=>&[],
+        "set_coordinator_title"|"add_coordinator_todo"=>&["expected_main_revision","title"],
+        "report_coordinator_progress"=>&["expected_main_revision","summary"],
+        "set_coordinator_todo"=>&["expected_main_revision","id","expected_item_revision","status","reason"],
+        "inspect_prompt_graph"=>&["revision"],
+        "propose_prompt_graph"=>&["expected_main_revision","request"],
+        "list_task_reclaims"=>&["after","limit"],
+        "decide_task_reclaim"=>&["request_id","expected_request_revision","expected_main_revision","approved","reason"],
+        "prepare_research_result"=>&["expected_main_revision","title","selected"],
         "get_study_project"=>&[],
         "list_study_references"=>&["offset","limit"],
         "get_study_reference"=>&["id","offset","limit"],
         "search_public_literature"=>&["query","limit"],
         "request_execution_secret"=>&["name","purpose","variable"],
         crate::subagent_wire::TOOL=>&["candidate_id","instruction"],
+        crate::signal_wire::TOOL=>crate::signal_wire::KEYS,
         "call_reviewed_mcp_tool"=>&["selection_id","arguments"],
         "read_reviewed_mcp_resource"=>&["selection_id"],
         "list_selected_browser_page"|"list_selected_browser_links"|"find_selected_browser_identifiers"=>&[],
@@ -267,6 +281,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,&arguments)?;}
     if crate::lifecycle_wire::is_tool(name){crate::lifecycle_wire::parse(name,&arguments)?;}
     if name==crate::subagent_wire::TOOL{crate::subagent_wire::parse(&arguments)?;}
+    if name==crate::signal_wire::TOOL{crate::signal_wire::parse(&arguments)?;}
     Ok(Some(XmlToolCall{name:name.into(),id:id.into(),arguments}))
 }
 
@@ -304,6 +319,25 @@ mod tests {
         "get_attachment_info","get_attachment_excerpt"];
     fn frame(name:&str,id:&str,args:&str)->String{
         format!("<tool_call name=\"{name}\" id=\"{id}\"><arguments>{args}</arguments></tool_call>")
+    }
+    #[test]
+    fn xml_main_graph_names_require_allowlist_and_reject_forged_origin_fields(){
+        let exact=frame("inspect_prompt_graph","one",r#"{"revision":1}"#);
+        assert!(parse_tool_call(&exact,&["inspect_prompt_graph"]).unwrap().is_some());
+        assert!(parse_tool_call(&exact,&["get_item"]).is_err());
+        let invalid=frame("propose_prompt_graph","two",r#"{"expected_main_revision":1,"request":{},"xml_origin":{}}"#);
+        assert!(parse_tool_call(&invalid,&["propose_prompt_graph"]).is_err());
+        let invalid=frame("inspect_prompt_graph","three",r#"{"revision":1,"permit_sequence":2}"#);
+        assert!(parse_tool_call(&invalid,&["inspect_prompt_graph"]).is_err());
+        for (name,args) in [("list_task_reclaims",r#"{"after":0,"limit":16}"#),
+            ("decide_task_reclaim",r#"{"request_id":"id","expected_request_revision":1,"expected_main_revision":2,"approved":true,"reason":"reviewed"}"#),
+            ("prepare_research_result",r#"{"expected_main_revision":1,"title":"Report","selected":[]}"#)]{
+            assert!(is_xml_research_tool(name));
+            assert!(parse_tool_call(&frame(name,"exact",args),&[name]).unwrap().is_some());
+            assert!(parse_tool_call(&frame(name,"not-selected",args),&["get_item"]).is_err());
+            let mut forged:Value=serde_json::from_str(args).unwrap();forged["xml_origin"]=Value::Object(Default::default());
+            assert!(parse_tool_call(&frame(name,"forged",&forged.to_string()),&[name]).is_err());
+        }
     }
     #[test]
     fn workspace_xml_whole_frame_and_duplicate_keys_are_strict(){

@@ -11,18 +11,24 @@ use url::Url;
 pub enum ManualProvider {
     Cnki,
     Ieee,
+    GoogleScholar,
+    WebOfScience,
 }
 impl ManualProvider {
     pub const fn homepage(self) -> &'static str {
         match self {
             Self::Cnki => "https://www.cnki.net/",
             Self::Ieee => "https://ieeexplore.ieee.org/",
+            Self::GoogleScholar => "https://scholar.google.com/",
+            Self::WebOfScience => "https://www.webofscience.com/",
         }
     }
     pub const fn hostname(self) -> &'static str {
         match self {
             Self::Cnki => "www.cnki.net",
             Self::Ieee => "ieeexplore.ieee.org",
+            Self::GoogleScholar => "scholar.google.com",
+            Self::WebOfScience => "www.webofscience.com",
         }
     }
 }
@@ -81,6 +87,7 @@ impl ProviderHandoff {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IeeeResultHandoff {
     doi: String,
+    article_number: Option<String>,
     url: Url,
 }
 impl IeeeResultHandoff {
@@ -88,19 +95,21 @@ impl IeeeResultHandoff {
         use crate::literature_search::{LiteratureIdentity, SearchProvider};
         use litshop_core::identifier::normalize_doi;
         ensure!(
-            hit.provider() == SearchProvider::CrossrefIeee
-                && hit.provenance().provider == SearchProvider::CrossrefIeee
-                && hit.provenance().endpoint == SearchProvider::CrossrefIeee.endpoint(),
-            "selected result is not from the verified IEEE Crossref member search"
+            matches!(hit.provider(), SearchProvider::CrossrefIeee | SearchProvider::IeeeXplore)
+                && hit.provenance().provider == hit.provider()
+                && hit.provenance().endpoint == hit.provider().endpoint(),
+            "selected result is not from a verified IEEE discovery provider"
         );
         let LiteratureIdentity::Doi(doi) = hit.identity() else {
             anyhow::bail!("IEEE Crossref result has no exact DOI")
         };
         let metadata = &hit.record().metadata;
-        ensure!(
-            metadata.extra.get("crossref_member").map(String::as_str) == Some("263"),
-            "selected IEEE member provenance missing"
-        );
+        let article_number = if hit.provider() == SearchProvider::IeeeXplore {
+            Some(metadata.extra.get("ieee_article_number").and_then(|v|crate::literature_search::ieee_number(v)).ok_or_else(||anyhow::anyhow!("Selected IEEE article number unavailable"))?)
+        } else {
+            ensure!(metadata.extra.get("crossref_member").map(String::as_str) == Some("263"), "selected IEEE member provenance missing");
+            None
+        };
         ensure!(
             normalize_doi(doi).as_deref() == Some(doi.as_str())
                 && metadata.doi.as_deref().and_then(normalize_doi).as_ref() == Some(doi),
@@ -123,10 +132,8 @@ impl IeeeResultHandoff {
                 && normalize_doi(url.as_str()).as_ref() == Some(doi),
             "invalid selected IEEE result DOI resolver URL"
         );
-        Ok(Self {
-            doi: doi.clone(),
-            url,
-        })
+        let url=if let Some(id)=article_number.as_deref(){Url::parse(&format!("https://ieeexplore.ieee.org/document/{id}"))?}else{url};
+        Ok(Self { doi: doi.clone(), article_number, url })
     }
     pub fn doi(&self) -> &str {
         &self.doi
@@ -208,7 +215,7 @@ impl CaptureCollectionTarget {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("reviewed IEEE article URL required"))?;
         ensure!(
-            crate::provider_identity(raw).is_some_and(|id| id.starts_with("ieee:"))
+            crate::provider_identity(raw).is_some_and(|id| id.starts_with("ieee:") && expected.article_number.as_ref().is_none_or(|n| id == format!("ieee:{n}")))
                 && request
                     .metadata
                     .get("DOI")
@@ -241,6 +248,7 @@ impl CaptureCollectionTarget {
         if let Some(expected) = &self.expected_ieee {
             hash.update([0]);
             hash.update(expected.doi().as_bytes());
+            if let Some(id)=expected.article_number.as_deref(){hash.update([0]);hash.update(id.as_bytes());}
         }
         hex::encode(hash.finalize())
     }

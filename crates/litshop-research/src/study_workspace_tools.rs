@@ -6,12 +6,15 @@
 #[path="independent_workspace_tools.rs"]
 mod independent;
 pub use independent::{IndependentWorkspaceToolReview,IndependentWorkspaceToolLease};
+#[path = "workspace_operation_backend.rs"]
+mod operation_backend;
+use operation_backend::{dispatch_operation, workspace_operations, PreparedWorkspaceMutation};
 
 use crate::{
     study_project::{StudyProject, StudySnapshot},
     study_workspace::{
-        DeleteReview, DirectoryReview, MutationReceipt, RelativePath, RestoreReview,
-        WorkspaceLease, WorkspaceRights, WorkspaceRootReview, WriteExpectation, WriteReview,
+        MutationReceipt, RelativePath, WorkspaceLease, WorkspaceRights,
+        WorkspaceRootReview, WriteExpectation,
         MAX_FILE_BYTES,
     },
 };
@@ -610,36 +613,6 @@ pub struct StudyWorkspaceToolLease {
     // the external callback.
     gate: Mutex<()>,
 }
-enum Mutation {
-    CreateDirectory(DirectoryReview),
-    Write(WriteReview),
-    Delete(DeleteReview),
-    Restore(RestoreReview),
-}
-impl Mutation {
-    fn receipt(&self) -> &MutationReceipt {
-        match self {
-            Self::CreateDirectory(r) => r.receipt(),
-            Self::Write(r) => r.receipt(),
-            Self::Delete(r) => r.receipt(),
-            Self::Restore(r) => r.receipt(),
-        }
-    }
-    fn bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Write(r) => Some(r.data()),
-            _ => None,
-        }
-    }
-    fn apply(self, lease: &WorkspaceLease, current: &dyn Fn() -> bool) -> Result<MutationReceipt> {
-        match self {
-            Self::CreateDirectory(r) => lease.apply_create_dir_guarded(r, true, current),
-            Self::Write(r) => lease.apply_write_guarded(r, true, current),
-            Self::Delete(r) => lease.apply_delete_guarded(r, true, current),
-            Self::Restore(r) => lease.apply_restore_guarded(r, true, current),
-        }
-    }
-}
 impl StudyWorkspaceToolLease {
     pub(crate) fn bind_environment_writer(&self,task:Uuid)->Result<()>{
         ensure!(*self.environment_writer.get_or_init(||task)==task,"workspace actor changed");Ok(())
@@ -661,6 +634,25 @@ impl StudyWorkspaceToolLease {
     }
     pub fn workspace_root(&self) -> &Path {
         &self.root
+    }
+    /// Host-only verification of an already reviewed declarative recipe
+    /// inside this existing workspace lease; never a general read endpoint.
+    /// No extra WorkspaceRootReview approval or second control lock.
+    pub(crate) fn verify_reviewed_recipe_source(&self,project:&StudyProject,generation:u64,name:&str,digest:&str)->Result<()>{
+        ensure!(litshop_plugins::ptc_wire::is_name(name)&&digest.len()==64
+            &&self.snapshot.generation==generation&&self.project.root()==project.root()
+            &&self.project.bound_library()==project.bound_library()&&self.is_live(),"recipe source unavailable");
+        project.revalidate()?;
+        let original=project.snapshot()?;
+        ensure!(original.id==self.snapshot.id&&original.generation==generation,"recipe project changed");
+        self.lease.verify_ptc_root_review(&project.review_workspace()?)?;
+        let path=RelativePath::new(&format!(".agents/tools/{name}.json"))?;
+        let read=self.lease.read(&path,0,32768)?;
+        ensure!(read.bytes.len() as u64==read.total_bytes&&read.sha256==digest,"recipe source changed");
+        self.lease.verify_ptc_root_review(&project.review_workspace()?)?;
+        project.revalidate()?;
+        ensure!(project.snapshot()?==original&&self.is_live(),"recipe scope changed");
+        Ok(())
     }
     pub(crate) fn bound_project_root(&self) -> &Path {
         self.project.root()
@@ -841,147 +833,53 @@ impl StudyWorkspaceToolLease {
         session: &dyn Fn() -> bool,
     ) -> Result<Value> {
         let mut value = self.result();
-        match call {
-            Invocation::List {
-                directory,
-                after,
-                limit,
-            } => {
-                let page = self
-                    .lease
-                    .list_after(directory.as_ref(), after.as_ref(), limit)?;
-                let next = if page.truncated {
-                    page.entries.last().map(|e| e.path.clone())
-                } else {
-                    None
-                };
-                value["entries"] = json!(page.entries);
-                value["truncated"] = json!(page.truncated);
-                value["skipped_unsafe"] = json!(page.skipped_unsafe.saturating_add(page.skipped_sensitive));
-                value["next_after"] = json!(next);
+        let backend = workspace_operations(&self.lease);
+        if let Some(mutation) = dispatch_operation(
+            &backend, call, &mut value,
+            &||grant() && session() && self.is_locally_live(),
+            &||grant() && self.is_locally_live(),
+        )? {
+            self.current()?;
+            ensure!(
+                grant() && session(),
+                "workspace authority changed before owner review"
+            );
+            let deadline = Instant::now() + MUTATION_REVIEW_LIFETIME;
+            let request = WorkspaceMutationReview {
+                receipt: mutation.receipt().clone(),
+                data: mutation.bytes().map(<[u8]>::to_vec),
+                root: self.root.clone(),
+                project_id: self.project_id().into(),
+                generation: self.generation(),
+                session_label: self.label.clone(),
+                tool_name: id.descriptor().name,
+            };
+            // No project lock or mutation lock used by revocation is held
+            // across this synchronous owner callback.
+            if !(self.callback)(request).unwrap_or(false){
+                return Err(litshop_plugins::acp::native_research_denied());
             }
-            Invocation::Read {
-                path,
-                offset,
-                max,
-                encoding,
-            } => {
-                let read = self.lease.read(&path, offset, max)?;
-                let next = read
-                    .offset
-                    .checked_add(read.bytes.len() as u64)
-                    .filter(|n| *n < read.total_bytes && !read.bytes.is_empty());
-                value["path"] = json!(read.path);
-                value["offset"] = json!(read.offset);
-                value["total_bytes"] = json!(read.total_bytes);
-                value["sha256"] = json!(read.sha256);
-                value["encoding"] = json!(encoding.name());
-                value["data"] = json!(encoding.encode(read.bytes)?);
-                value["next_offset"] = json!(next);
+            if Instant::now()>=deadline||!grant()||!session(){
+                return Err(litshop_plugins::acp::native_research_denied());
             }
-            Invocation::InspectCleanup{path}=>{
-                let candidate=crate::workspace_cleanup::inspect(&self.lease,&path,&||grant()&&session()&&self.is_locally_live())?;
-                value["path"]=json!(candidate.path);
-                value["size"]=json!(candidate.size);
-                value["sha256"]=json!(candidate.sha256);
-                value["disposable_proven"]=json!(false);
-                // Existing reviewed delete retains original bytes in
-                // transaction history. A move cannot claim freed storage.
-                value["frees_disk_space"]=json!(false);
-            }
-            Invocation::VerifyArtifact{receipt_id,path,sha,expected_previous}=>{
-                let proof=self.lease.verify_committed_artifact(receipt_id,&path,&sha,expected_previous.as_deref(),&||grant()&&self.is_locally_live())?;
-                // The internally scoped low-level proof already checks the
-                // exact intent/commit markers, current bytes and retained
-                // replacement bytes. Return only explicit digest metadata.
-                value["receipt_id"]=json!(proof.receipt.id);
-                value["kind"]=json!(proof.receipt.kind);
-                value["path"]=json!(proof.receipt.target);
-                value["committed_receipt_verified"]=json!(true);
-                value["current_sha256"]=json!(proof.receipt.after_sha256);
-                value["current_bytes"]=json!(proof.current_bytes);
-                value["current_digest_verified"]=json!(true);
-                value["previous_sha256"]=json!(proof.receipt.before_sha256);
-                value["previous_bytes"]=json!(proof.previous_bytes);
-                value["previous_digest_verified"]=json!(proof.previous_bytes.is_some());
-                value["restore_lineage_verified"]=json!(false);
-                value["execution_verified"]=json!(false);
-                value["scientific_validity_verified"]=json!(false);
-            }
-            Invocation::Transactions { after, limit } => {
-                let page = self.lease.transactions_after(after, limit)?;
-                let next = if page.truncated {
-                    page.entries.last().map(|e| e.receipt.id)
-                } else {
-                    None
-                };
-                value["entries"] = json!(page.entries);
-                value["truncated"] = json!(page.truncated);
-                value["skipped_invalid"] = json!(page.skipped_invalid);
-                value["next_after"] = json!(next);
-            }
-            call => {
-                let mutation = match call {
-                    Invocation::CreateDirectory { path } => {
-                        Mutation::CreateDirectory(self.lease.review_create_dir(&path)?)
-                    }
-                    Invocation::Write {
-                        path,
-                        expected,
-                        data,
-                    } => Mutation::Write(self.lease.review_write(&path, expected, data)?),
-                    Invocation::Delete { path, sha } => {
-                        Mutation::Delete(self.lease.review_delete(&path, &sha)?)
-                    }
-                    Invocation::Restore {
-                        receipt_id,
-                        path,
-                        sha,
-                    } => Mutation::Restore(self.lease.review_restore(receipt_id, &path, &sha)?),
-                    _ => return Err(anyhow!("invalid workspace mutation")),
-                };
-                self.current()?;
+            self.current()?;
+            let receipt = crate::effective_work::measure(crate::effective_work::WorkKind::WorkspaceCommit,||self.project.with_reviewed_snapshot(&self.snapshot, || {
                 ensure!(
-                    grant() && session(),
-                    "workspace authority changed before owner review"
+                    Instant::now() < deadline && grant() && self.is_locally_live(),
+                    "workspace mutation review expired or revoked"
                 );
-                let deadline = Instant::now() + MUTATION_REVIEW_LIFETIME;
-                let request = WorkspaceMutationReview {
-                    receipt: mutation.receipt().clone(),
-                    data: mutation.bytes().map(<[u8]>::to_vec),
-                    root: self.root.clone(),
-                    project_id: self.project_id().into(),
-                    generation: self.generation(),
-                    session_label: self.label.clone(),
-                    tool_name: id.descriptor().name,
-                };
-                // No project lock or mutation lock used by revocation is held
-                // across this synchronous owner callback.
-                if !(self.callback)(request).unwrap_or(false){
-                    return Err(litshop_plugins::acp::native_research_denied());
-                }
-                if Instant::now()>=deadline||!grant()||!session(){
-                    return Err(litshop_plugins::acp::native_research_denied());
-                }
-                self.current()?;
-                let receipt = crate::effective_work::measure(crate::effective_work::WorkKind::WorkspaceCommit,||self.project.with_reviewed_snapshot(&self.snapshot, || {
-                    ensure!(
-                        Instant::now() < deadline && grant() && self.is_locally_live(),
-                        "workspace mutation review expired or revoked"
-                    );
-                    // Low-level exact review verifies file identity, digest,
-                    // destination no-clobber and lease revocation again just
-                    // before the handle-relative transaction commit.
-                    mutation.apply(&self.lease, &|| {
-                        Instant::now() < deadline && grant() && self.is_locally_live()
-                    })
-                }))?;
-                if let Some(task)=self.environment_writer.get(){
-                    crate::environment_sources::committed_file(self.project.root(),self.generation(),*task,&receipt);
-                }
-                value["receipt"] = json!(receipt);
-                value["committed"] = json!(true);
+                // Low-level exact review verifies file identity, digest,
+                // destination no-clobber and lease revocation again just
+                // before the handle-relative transaction commit.
+                mutation.apply(&|| {
+                    Instant::now() < deadline && grant() && self.is_locally_live()
+                })
+            }))?;
+            if let Some(task)=self.environment_writer.get(){
+                crate::environment_sources::committed_file(self.project.root(),self.generation(),*task,&receipt);
             }
+            value["receipt"] = json!(receipt);
+            value["committed"] = json!(true);
         }
         Ok(value)
     }

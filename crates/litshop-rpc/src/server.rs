@@ -90,11 +90,15 @@ pub struct ReadScope {
     library: RootBinding,
     reader: LibraryReader,
     studies: Option<RootBinding>,
+    result_cursor:Option<(SealedResultCursor,litshop_core::ResearchResultCandidateCursor)>,
     writer: Option<crate::mutation::Engine>,
     progress: Option<crate::progress::ProgressViews>,
     agent_settings:Option<crate::agent_settings_owner::AgentSettingsOwner>,
     research_archive:Option<crate::research_archive_owner::Owner>,
     independent_chat:Option<crate::independent_chat_owner::Owner>,
+    pub(crate) independent_agent:Option<crate::independent_agent_runtime::Runtime>,
+    native_independent_agent:Option<crate::native_independent_agent::NativeIndependentAgent>,
+    native_research_owner:Option<crate::native_research_owner::NativeResearchOwner>,
     inbound_mcp:Option<crate::inbound_mcp_owner::InboundMcpOwner>,
     pub(crate) synthetic_agent:Option<crate::synthetic_agent_runtime::SyntheticAgentRuntime>,
 }
@@ -123,12 +127,16 @@ impl ReadScope {
             library,
             reader,
             studies,
+            result_cursor:None,
             writer,
             progress,
             agent_settings:None,
             inbound_mcp:None,
             research_archive:None,
             independent_chat:None,
+            independent_agent:None,
+            native_independent_agent:None,
+            native_research_owner:None,
             synthetic_agent:None,
         })
     }
@@ -177,10 +185,26 @@ impl ReadScope {
         self.independent_chat=Some(crate::independent_chat_owner::Owner::new(root,workspace_base,&self.library,self.studies.as_ref())?);
         Ok(self)
     }
+    /// A separate private native owner session, bound only by local startup.
+    /// This is not the browser fixture and never enables an HTTP listener.
+    pub fn with_reviewed_native_independent_agent_root(mut self,root:&Path,workspace_base:Option<&Path>)->Result<Self>{
+        ensure!(self.studies.is_none()&&self.writer.is_none()&&self.agent_settings.is_none()
+            &&self.inbound_mcp.is_none()&&self.research_archive.is_none()&&self.synthetic_agent.is_none()
+            &&self.independent_agent.is_none()&&self.native_independent_agent.is_none()&&self.independent_chat.is_none(),
+            "Native independent Agent owner requires a separate private daemon");
+        self=self.with_reviewed_independent_chat_root(root,workspace_base)?;
+        self.native_independent_agent=Some(crate::native_independent_agent::NativeIndependentAgent::open(root,self.library.path())?);
+        Ok(self)
+    }
+    pub fn with_reviewed_native_research_root(mut self,project:&Path,config:&Path,project_id:&str,generation:u64)->Result<Self>{
+        ensure!(self.studies.is_none()&&self.writer.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none()&&self.research_archive.is_none()&&self.synthetic_agent.is_none()&&self.independent_agent.is_none()&&self.native_independent_agent.is_none()&&self.independent_chat.is_none()&&self.native_research_owner.is_none(),"Native Research owner requires separate private daemon");
+        self.native_research_owner=Some(crate::native_research_owner::NativeResearchOwner::open(project,config,self.library.path(),project_id,generation)?);Ok(self)
+    }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,
             library_read: true,
+            sealed_research_result_list:true,
             research_read: self.studies.is_some(),
             mutation: self.writer.is_some(),
             event_subscription: false,
@@ -198,6 +222,19 @@ impl ReadScope {
             independent_chat_read:self.independent_chat.as_ref().is_some_and(|c|c.active()),
             independent_chat_create:self.independent_chat.as_ref().is_some_and(|c|c.writable()),
             independent_chat_session:self.independent_chat.as_ref().map(|c|c.session().to_owned()).unwrap_or_default(),
+            independent_agent_runtime:self.independent_agent.as_ref().is_some_and(|r|r.active()),
+            independent_agent_session:self.independent_agent.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
+            native_independent_agent_owner:self.native_independent_agent.as_ref().is_some_and(|r|r.active()),
+            native_independent_agent_session:self.native_independent_agent.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
+            native_independent_agent_auth:self.native_independent_agent.as_ref().is_some_and(|r|r.auth_enabled()),
+            native_research_owner:self.native_research_owner.as_ref().is_some_and(|r|r.active()),
+            native_research_session:self.native_research_owner.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
+            native_graph_control:self.native_research_owner.as_ref().is_some_and(|r|r.graph_enabled()),
+            native_resident_verification:self.native_research_owner.as_ref().is_some_and(|r|r.resident_enabled()),
+            native_resident_original_selection:self.native_research_owner.as_ref().is_some_and(|r|r.resident_original_enabled()),
+            native_task_replacement:self.native_research_owner.as_ref().is_some_and(|r|r.replacement_enabled()),
+            native_owner_rules_read:self.agent_settings.as_ref().is_some_and(|r|r.rules_read_enabled())||self.native_research_owner.as_ref().is_some_and(|r|r.rules_read_enabled()),
+            desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
             host_pdf_preview: preview as i32,
@@ -214,6 +251,9 @@ impl ReadScope {
             research_progress_coordinator_events:self.progress.is_some(),
             research_coordinator_history:self.progress.as_ref().is_some_and(|p|p.has_reviewed_archive()),
             research_task_history:self.progress.as_ref().is_some_and(|p|p.has_reviewed_archive()),
+            research_handoff_history:self.progress.is_some(),
+            research_board_signals:self.progress.is_some(),
+            research_evidence:self.progress.is_some(),
             research_progress_session: self.progress.as_ref().map(|p|p.session().to_owned()).unwrap_or_default(),
             research_progress_max_views: self.progress.as_ref().map(|_|crate::progress::MAX_VIEWS).unwrap_or(0),
             research_progress_max_page: self.progress.as_ref().map(|_|crate::progress::MAX_PROGRESS_PAGE).unwrap_or(0),
@@ -244,6 +284,31 @@ impl ReadScope {
             Method::ListIndependentChats(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.list(req).map(Reply::IndependentChatPage),
             Method::ReadIndependentChat(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.read(req).map(Reply::IndependentChatHistory),
             Method::CreateIndependentChat(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.create(&self.library,req).map(Reply::IndependentChatCreated),
+            Method::IndependentAgentStatus(req)=>self.independent_agent.as_mut().ok_or_else(||RpcError::new(-32130,"Standalone ACP runtime unavailable"))?.status(req).map(Reply::IndependentAgentStatus),
+            Method::IndependentAgentControl(req)=>self.independent_agent.as_mut().ok_or_else(||RpcError::new(-32130,"Standalone ACP runtime unavailable"))?.control(req).map(Reply::IndependentAgentControlResult),
+            Method::NativeIndependentProfiles(req)=>self.native_independent_agent.as_mut().ok_or_else(||RpcError::new(-32140,"Native independent Agent owner lane unavailable"))?.profiles(req).map(Reply::NativeIndependentProfiles),
+            Method::NativeIndependentStatus(_)|Method::NativeIndependentControl(_)=>Err(RpcError::new(-32140,"Exact native owner review unavailable")),
+            Method::NativeResearchProfiles(req)=>self.native_research_owner.as_mut().filter(|o|o.active()).ok_or_else(||RpcError::new(-32150,"Native Research owner unavailable"))?.profiles(req).map(Reply::NativeResearchProfiles),
+            Method::NativeResearchStatus(req)=>self.native_research_owner.as_mut().filter(|o|o.active()).ok_or_else(||RpcError::new(-32150,"Native Research owner unavailable"))?.status(req).map(Reply::NativeResearchStatus),
+            Method::NativeResearchHistory(req)=>self.native_research_owner.as_ref().filter(|o|o.active()).ok_or_else(||RpcError::new(-32150,"Native Research owner unavailable"))?.history(req).map(Reply::NativeResearchHistory),
+            Method::NativeResearchControl(_)=>Err(RpcError::new(-32150,"Exact native Research owner review unavailable")),
+            Method::NativeGraphView(req)=>self.native_research_owner.as_mut().filter(|o|o.graph_enabled()).ok_or_else(||RpcError::new(-32160,"Native GraphControl unavailable"))?.graph_view(req).map(Reply::NativeGraphView),
+            Method::NativeGraphControl(_)=>Err(RpcError::new(-32160,"Exact native GraphControl owner review unavailable")),
+            Method::NativeResidentOriginalList(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_original_enabled()).ok_or_else(||RpcError::new(-32164,"Native original source unavailable"))?.resident_original_list(req).map(Reply::NativeResidentOriginalList),
+            Method::NativeResidentOriginalOpen(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_original_enabled()).ok_or_else(||RpcError::new(-32164,"Native original source unavailable"))?.resident_original_open(req).map(Reply::NativeResidentOriginalDisplay),
+            Method::NativeResidentView(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_enabled()).ok_or_else(||RpcError::new(-32164,"Native resident verification unavailable"))?.resident_view(req).map(Reply::NativeResidentView),
+            Method::NativeTaskReplacement(_)=>Err(crate::native_task_replacement::unavailable()),
+            Method::NativeOwnerRulesRead(req)=>{
+                // Only the explicitly active, private owner lane corresponding
+                // to the typed scope may inspect saved Rules.
+                let scope=req.scope.as_ref().ok_or_else(crate::owner_rules_read::invalid)?;
+                match crate::owner_rules_read::scope_level(scope)?{
+                    NativeOwnerRuleLevel::Global=>self.agent_settings.as_ref().filter(|o|o.rules_read_enabled()).ok_or_else(crate::owner_rules_read::unavailable)?.owner_rules_read(req).map(Reply::NativeOwnerRulesView),
+                    NativeOwnerRuleLevel::Research|NativeOwnerRuleLevel::Task=>self.native_research_owner.as_ref().filter(|o|o.rules_read_enabled()).ok_or_else(crate::owner_rules_read::unavailable)?.owner_rules_read(req).map(Reply::NativeOwnerRulesView),
+                    _=>Err(crate::owner_rules_read::invalid()),
+                }
+            },
+            Method::NativeResidentControl(_)=>Err(RpcError::new(-32164,"Exact native resident owner review unavailable")),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -253,6 +318,35 @@ impl ReadScope {
                             .map_err(|_| storage())?,
                     )?))
                 })
+            }
+            Method::ListSealedResearchResults(p)=>{
+                if !(1..=litshop_core::MAX_RESEARCH_RESULT_CANDIDATES as u32).contains(&p.candidate_limit)
+                    ||p.after.as_ref().is_some_and(|c|!uuid(&c.generation)||!uuid(&c.token)){return Err(invalid())}
+                let held=self.result_cursor.take();
+                let after=match &p.after{
+                    None=>None,
+                    Some(expected)=>{let (token,position)=held.filter(|(token,_)|token==expected).ok_or_else(||RpcError::new(-32010,"Reviewed result cursor stale; reload library"))?;let _=token;Some(position)}
+                };
+                let mut next_held=None;
+                let response=self.guarded(||{
+                    let found=self.reader.read_research_result_candidates(after.as_ref(),p.candidate_limit as usize).map_err(|_|storage())?;
+                    let examined=found.manifests.len() as u32;let mut items=Vec::new();let mut unverified=0;
+                    for m in found.manifests{
+                        // Core's indexed type is a candidate filter ONLY.
+                        // The same full domain seal used by GetItem is required.
+                        match crate::result_wire::project(&m){
+                            Ok(Some(_))=>items.push(bounded_summary(litshop_core::ItemSummary{id:m.id,title:m.title,revision:m.revision})?),
+                            Ok(None)=>{},
+                            Err(_)=>{unverified+=1;},
+                        }
+                    }
+                    let next=found.next.map(|position|{let token=SealedResultCursor{generation:position.generation.clone(),token:uuid::Uuid::new_v4().to_string()};next_held=Some((token.clone(),position));token});
+                    let page=SealedResearchResultsPage{generation:found.generation,next,examined,unverified,items};
+                    if !crate::result_wire::valid_list(&p,&page){return Err(size_error())}
+                    if self.reader.research_result_candidate_generation().map_err(|_|storage())?!=page.generation{return Err(RpcError::new(-32010,"Reviewed result cursor changed; reload library"))}
+                    Ok(Reply::SealedResearchResultsPage(page))
+                });
+                if response.is_ok(){self.result_cursor=next_held;}response
             }
             Method::SearchLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
@@ -272,6 +366,20 @@ impl ReadScope {
                     )?))
                 })
             }
+            Method::ReadDesktopCells(p)=>{
+                if p.items.len()>MAX_DESKTOP_CELL_BATCH as usize{return Err(invalid());}
+                let mut seen=std::collections::BTreeSet::new();
+                if p.items.iter().any(|i|!uuid(&i.id)||i.revision==0||!seen.insert(i.id.clone())){return Err(invalid());}
+                let expected=p.items.into_iter().map(|i|(i.id,i.revision)).collect::<Vec<_>>();
+                self.guarded(||{
+                    let manifests=self.reader.load_many_exact(&expected,None,None).map_err(|_|storage())?;
+                    let rows=manifests.iter().map(crate::native_read::project_cell).collect::<Result<Vec<_>>>().map_err(|_|size_error())?;
+                    let page=DesktopCells{rows};
+                    if !crate::native_read::valid_cell_batch(&expected,&page.rows)
+                        ||page.encoded_len()>MAX_FRAME_BYTES.saturating_sub(128){return Err(size_error());}
+                    Ok(Reply::DesktopCells(page))
+                })
+            }
             Method::GetItem(p) => {
                 if !uuid(&p.id) {
                     return Err(invalid());
@@ -286,7 +394,10 @@ impl ReadScope {
                             "Item not available in reviewed library",
                         ));
                     }
-                    let (editable, manifest_sha256) = if self.writer.is_some() {
+                    // A verified immutable research result remains readable in
+                    // an owner-writer session, but is not an editable record.
+                    // The actual seal, not an item-type label, is authoritative.
+                    let (editable, manifest_sha256) = if self.writer.is_some() && !litshop_core::is_sealed_research_result(&m) {
                         (
                             Some(crate::mutation::editable(&m)),
                             crate::mutation::manifest_digest(&m)?,
@@ -294,6 +405,8 @@ impl ReadScope {
                     } else {
                         (None, String::new())
                     };
+                    let research_result=crate::result_wire::project(&m).map_err(|_|RpcError::new(-32004,"Sealed research result could not be verified"))?;
+                    let verification=if research_result.is_some(){None}else{litshop_research::research_evidence_view::library_verification(&self.reader,&m).ok().flatten().map(|v|crate::evidence_wire::verification(v,m.revision))};
                     let summary = bounded_summary(litshop_core::ItemSummary {
                         id: m.id,
                         title: m.title,
@@ -313,7 +426,7 @@ impl ReadScope {
                     {
                         return Err(size_error());
                     }
-                    Ok(Reply::ItemDetail(ItemDetail {
+                    let detail=ItemDetail {
                         summary: Some(summary),
                         creators: metadata.creators,
                         doi: opt(metadata.doi),
@@ -325,7 +438,11 @@ impl ReadScope {
                         annotations: count(m.annotations.len())?,
                         editable,
                         manifest_sha256,
-                    }))
+                        verification,
+                        research_result,
+                    };
+                    if !crate::result_wire::valid_detail(&detail){return Err(size_error())}
+                    Ok(Reply::ItemDetail(detail))
                 })
             }
             Method::ListResearch(p) => {
@@ -374,6 +491,12 @@ impl ReadScope {
                 .read_coordinator(&self.library,self.studies.as_ref(),req).map(Reply::CoordinatorProgressPage),
             Method::ReadTaskHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .read_task_history(&self.library,self.studies.as_ref(),req).map(Reply::TaskHistoryPage),
+            Method::ReadResearchEvidence(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_research_evidence(&self.library,self.studies.as_ref(),req).map(Reply::ResearchEvidencePage),
+            Method::ReadBoardSignals(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_board_signals(&self.library,self.studies.as_ref(),req).map(Reply::BoardSignalsPage),
+            Method::ReadHandoffHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_handoff_history(&self.library,self.studies.as_ref(),req).map(Reply::HandoffHistoryPage),
             Method::ReadCoordinatorHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .read_coordinator_history(&self.library,self.studies.as_ref(),req).map(Reply::CoordinatorHistoryPage),
             Method::ReadResearchProgressEvents(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
@@ -472,18 +595,55 @@ fn reply(id: u64, result: WireResult<Reply>) -> Frame {
     }
     frame
 }
-/// Private inherited full-duplex stream. Reverse Host methods are the
-/// read-only preview capability probe and separately enabled exact native
-/// owner role preference review. No shell, provider or editor action.
-pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write) -> Result<()> {
+/// Serial owner dispatcher input/output boundary. The direct implementation
+/// below is the only production transport. A future separately admitted
+/// single-reader transport must register the exact expected reverse response
+/// *before* writing its HostRequest and admit the next application request
+/// only after the current operation has settled. This boundary does not
+/// grant authority or promise cancellation, delivery, or a commit outcome.
+trait ServerTransport {
+    fn next_application(&mut self) -> Result<Option<ApplicationRequest>>;
+    fn reverse(&mut self, id: u64, method: HostMethod, disconnected: &'static str,
+        mismatched: &'static str) -> Result<HostResponse>;
+    fn application_reply(&mut self, id: u64, result: WireResult<Reply>) -> Result<()>;
+}
+// Match the original direct serve lifetime: drop output before input.
+struct DirectTransport<R,W>{output:W,input:R}
+impl<R:Read,W:Write> ServerTransport for DirectTransport<R,W>{
+    fn next_application(&mut self)->Result<Option<ApplicationRequest>>{
+        let Some(frame)=read_frame(&mut self.input)? else{return Ok(None)};
+        let Some(Direction::ApplicationRequest(req))=frame.direction else{
+            anyhow::bail!("Unexpected RPC direction")
+        };
+        Ok(Some(req))
+    }
+    fn reverse(&mut self,id:u64,method:HostMethod,disconnected:&'static str,mismatched:&'static str)->Result<HostResponse>{
+        write_frame(&mut self.output,&Frame{direction:Some(Direction::HostRequest(HostRequest{
+            request_id:id,method:Some(method)}))})?;
+        let frame=read_frame(&mut self.input)?.context(disconnected)?;
+        let Some(Direction::HostResponse(answer))=frame.direction else{
+            anyhow::bail!("Unexpected Host RPC direction")
+        };
+        ensure!(answer.request_id==id,"{mismatched}");
+        Ok(answer)
+    }
+    fn application_reply(&mut self,id:u64,result:WireResult<Reply>)->Result<()>{
+        write_frame(&mut self.output,&reply(id,result))
+    }
+}
+
+/// Private inherited full-duplex stream. The caller retains the existing
+/// synchronous borrowed-stream semantics; no Send/'static bound, background
+/// reader, extra capability, or different shutdown semantics are introduced.
+pub fn serve(scope:ReadScope,input:impl Read,output:impl Write)->Result<()>{
+    dispatch_transport(scope,DirectTransport{input,output})
+}
+fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->Result<()>{
     let mut initialized = false;
     let mut last = 0;
     let mut preview = PreviewAvailability::Unspecified;
     let mut host_id=0u64;
-    while let Some(frame) = read_frame(&mut input)? {
-        let Some(Direction::ApplicationRequest(req)) = frame.direction else {
-            anyhow::bail!("Unexpected RPC direction")
-        };
+    while let Some(req) = transport.next_application()? {
         let method = match req.method {
             Some(method) => method,
             None => {
@@ -493,7 +653,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                     last = req.request_id;
                     RpcError::new(-32601, "Application method unsupported in protocol v1")
                 };
-                write_frame(&mut output, &reply(req.request_id, Err(error)))?;
+                transport.application_reply(req.request_id,Err(error))?;
                 continue;
             }
         };
@@ -516,30 +676,16 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         if let Some(mcp)=scope.inbound_mcp.as_mut(){mcp.activate(p.host.as_ref());}
                         if let Some(agent)=scope.synthetic_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if let Some(chat)=scope.independent_chat.as_mut(){chat.activate(p.host.as_ref());}
+                        if let Some(agent)=scope.independent_agent.as_mut(){agent.activate(p.host.as_ref());}
+                        if let Some(agent)=scope.native_independent_agent.as_mut(){agent.activate(p.host.as_ref());}
+                        if let Some(owner)=scope.native_research_owner.as_mut(){owner.activate(p.host.as_ref())?;}
                         if p.host.as_ref().is_some_and(|h| h.preview_capability) {
                             host_id+=1;
                             // This is a daemon-originated Host request, not a
                             // request echo. IDs are separate by direction.
-                            write_frame(
-                                &mut output,
-                                &Frame {
-                                    direction: Some(Direction::HostRequest(HostRequest {
-                                        request_id: host_id,
-                                        method: Some(HostMethod::PreviewCapability(
-                                            PreviewCapability {
-                                                kind: DocumentKind::Pdf as i32,
-                                            },
-                                        )),
-                                    })),
-                                },
-                            )?;
-                            let answer = read_frame(&mut input)?.ok_or_else(|| {
-                                anyhow::anyhow!("Host disconnected during reverse request")
-                            })?;
-                            let Some(Direction::HostResponse(answer)) = answer.direction else {
-                                anyhow::bail!("Unexpected Host RPC direction")
-                            };
-                            ensure!(answer.request_id == host_id, "Mismatched reverse Host RPC ID");
+                            let answer=transport.reverse(host_id,HostMethod::PreviewCapability(PreviewCapability{
+                                kind:DocumentKind::Pdf as i32,
+                            }),"Host disconnected during reverse request","Mismatched reverse Host RPC ID")?;
                             preview = match answer.result {
                                 Some(HostReply::Preview(r)) => {
                                     match PreviewAvailability::try_from(r.availability) {
@@ -564,6 +710,90 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         "Initialize application protocol first",
                     )),
                 }
+            } else if let Method::NativeTaskReplacement(request)=method {
+                match scope.native_research_owner.as_mut().filter(|o|o.replacement_enabled()){
+                    None=>Err(crate::native_task_replacement::unavailable()),
+                    Some(owner)=>match owner.replacement_prepare(request){
+                        Err(e)=>Err(e),Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeTaskReplacement(prepared.challenge.clone()),
+                                "Host disconnected during native task replacement review","Mismatched reverse Host task replacement review ID")?;
+                            match answer.result{Some(HostReply::NativeTaskReplacementDecision(decision))=>owner.replacement_finish(prepared,decision).map(Reply::NativeTaskReplacementResult),_=>Err(crate::native_task_replacement::denied())}
+                        }
+                    }
+                }
+            } else if let Method::NativeResidentControl(request)=method {
+                match scope.native_research_owner.as_mut().filter(|o|o.resident_enabled()){
+                    None=>Err(RpcError::new(-32164,"Native resident verification unavailable")),
+                    Some(owner)=>match owner.resident_prepare(request){
+                        Err(e)=>Err(e),Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeResidentAction(prepared.challenge.clone()),
+                                "Host disconnected during native resident review","Mismatched reverse Host resident review ID")?;
+                            match answer.result{Some(HostReply::NativeResidentActionDecision(decision))=>owner.resident_finish(prepared,decision).map(Reply::NativeResidentControlResult),_=>Err(RpcError::new(-32166,"Exact native resident owner review denied or unavailable"))}
+                        }
+                    }
+                }
+            } else if let Method::NativeGraphControl(request)=method {
+                match scope.native_research_owner.as_mut().filter(|o|o.graph_enabled()){
+                    None=>Err(RpcError::new(-32160,"Native GraphControl unavailable")),
+                    Some(owner)=>match owner.graph_prepare(request){
+                        Err(e)=>Err(e),Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeGraphAction(prepared.challenge.clone()),
+                                "Host disconnected during native graph review","Mismatched reverse Host graph review ID")?;
+                            match answer.result{Some(HostReply::NativeGraphActionDecision(decision))=>owner.graph_finish(prepared,decision).map(Reply::NativeGraphControlResult),_=>Err(RpcError::new(-32162,"Exact native graph owner review denied or unavailable"))}
+                        }
+                    }
+                }
+            } else if let Method::NativeResearchControl(request)=method {
+                match scope.native_research_owner.as_mut().filter(|o|o.active()){
+                    None=>Err(RpcError::new(-32150,"Native Research owner unavailable")),
+                    Some(owner)=>match owner.prepare(request){
+                        Err(e)=>Err(e),Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeResearchAction(prepared.challenge.clone()),
+                                "Host disconnected during native research review","Mismatched reverse Host review ID")?;
+                            match answer.result{Some(HostReply::NativeResearchActionDecision(decision))=>owner.finish(prepared,decision).map(Reply::NativeResearchControlResult),_=>Err(RpcError::new(-32152,"Exact native research owner review denied or unavailable"))}
+                        }
+                    }
+                }
+            } else if let Method::NativeIndependentControl(request)=method {
+                match scope.native_independent_agent.as_mut(){
+                    None=>Err(RpcError::new(-32140,"Native independent Agent owner lane unavailable")),
+                    Some(agent)=>match agent.prepare(request){
+                        Err(error)=>Err(error),
+                        Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
+                            ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeIndependentAction(prepared.challenge.clone()),
+                                "Host disconnected during native Agent review","Mismatched reverse Host review ID")?;
+                            match answer.result{
+                                Some(HostReply::NativeIndependentActionDecision(decision))=>agent.finish(prepared,decision).map(Reply::NativeIndependentControlResult),
+                                _=>Err(RpcError::new(-32142,"Exact native owner review denied or unavailable")),
+                            }
+                        }
+                    }
+                }
+            } else if let Method::NativeIndependentStatus(request)=method {
+                match scope.native_independent_agent.as_mut(){
+                    None=>Err(RpcError::new(-32140,"Native independent Agent owner lane unavailable")),
+                    Some(agent)=>match agent.status(&request){
+                        Err(error)=>Err(error),
+                        Ok(status)=>match agent.prepare_auth(&request){
+                            Err(error)=>Err(error),
+                            Ok(None)=>Ok(Reply::NativeIndependentStatus(status)),
+                            Ok(Some(prepared))=>{
+                                host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
+                                ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                                let answer=transport.reverse(host_id,HostMethod::ReviewNativeIndependentAuth(prepared.challenge.clone()),
+                                    "Host disconnected during native Agent auth review","Mismatched reverse Host review ID")?;
+                                let decision=match answer.result{Some(HostReply::NativeIndependentAuthDecision(v))=>Some(v),_=>None};
+                                agent.finish_auth(prepared,decision).and_then(|()|agent.status(&request)).map(Reply::NativeIndependentStatus)
+                            }
+                        }
+                    }
+                }
             } else if let Method::InboundMcpControl(request)=method {
                 match scope.inbound_mcp.as_mut(){
                     None=>Err(RpcError::new(-32090,"Owner inbound MCP not enabled")),
@@ -572,10 +802,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         Ok(prepared)=>{
                             host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
                             ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewInboundMcpControl(prepared.challenge.clone()))}))})?;
-                            let frame=read_frame(&mut input)?.context("Host disconnected during native MCP review")?;
-                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
-                            ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewInboundMcpControl(prepared.challenge.clone()),
+                                "Host disconnected during native MCP review","Mismatched reverse Host review ID")?;
                             match answer.result{
                                 Some(HostReply::InboundMcpControlDecision(decision))=>mcp.finish(prepared,decision).map(Reply::InboundMcpControlResult),
                                 _=>Err(RpcError::new(-32092,"Native owner review unavailable or cancelled")),
@@ -591,10 +819,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         Ok(prepared)=>{
                             host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
                             ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewAgentSettingsRole(prepared.challenge.clone()))}))})?;
-                            let frame=read_frame(&mut input)?.context("Host disconnected during role review")?;
-                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
-                            ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewAgentSettingsRole(prepared.challenge.clone()),
+                                "Host disconnected during role review","Mismatched reverse Host review ID")?;
                             match answer.result{
                                 Some(HostReply::AgentSettingsRoleDecision(decision))=>settings.finish(prepared,decision).map(Reply::AgentSettingsRoleResult),
                                 Some(HostReply::Error(_))=>Err(RpcError::new(-32072,"Native owner review unavailable or cancelled")),
@@ -607,11 +833,164 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                 scope.dispatch(method, preview)
             }
         };
-        write_frame(&mut output, &reply(req.request_id, result))?;
+        transport.application_reply(req.request_id,result)?;
     }
     // On normal inherited-stdio EOF, report the actual cleanup result.
     // Drop still attempts cancellation/reap on an unexpected transport
     // error, but a failed synthetic close must not report clean exit.
     if let Some(agent)=scope.synthetic_agent.as_mut(){agent.shutdown()?;}
+    if let Some(agent)=scope.independent_agent.as_mut(){agent.shutdown()?;}
+    if let Some(agent)=scope.native_independent_agent.as_mut(){agent.shutdown()?;}
+    if let Some(owner)=scope.native_research_owner.as_mut(){owner.shutdown()?;}
     Ok(())
+}
+
+#[cfg(test)]
+mod direct_transport_tests{
+    use super::*;
+    use std::{cell::Cell,io::{self,Cursor},rc::Rc};
+
+    fn app(id:u64,method:Method)->Frame{
+        Frame{direction:Some(Direction::ApplicationRequest(ApplicationRequest{request_id:id,method:Some(method)}))}
+    }
+    fn host(id:u64,result:HostReply)->Frame{
+        Frame{direction:Some(Direction::HostResponse(HostResponse{request_id:id,result:Some(result)}))}
+    }
+    fn preview_method()->HostMethod{
+        HostMethod::PreviewCapability(PreviewCapability{kind:DocumentKind::Pdf as i32})
+    }
+    fn preview_reply()->HostReply{
+        HostReply::Preview(PreviewResult{availability:PreviewAvailability::Supported as i32})
+    }
+    // Borrowed, deliberately !Send streams. Every frame read proves that
+    // the preceding reply/challenge has already flushed, not merely that
+    // the final byte sequence happens to come out in the right order.
+    struct PhasedInput{
+        wire:Cursor<Vec<u8>>,ends:Vec<u64>,flushed:Rc<Cell<usize>>,
+    }
+    impl Read for PhasedInput{
+        fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+            let at=self.wire.position();
+            let phase=self.ends.iter().position(|end|at<*end).unwrap_or(self.ends.len());
+            assert_eq!(self.flushed.get(),phase,"direct reader crossed an unflushed reply");
+            let max=self.ends.get(phase).map(|end|(*end-at) as usize).unwrap_or(0).min(buf.len());
+            if max==0{return Ok(0)}
+            self.wire.read(&mut buf[..max])
+        }
+    }
+    struct CapturedOutput{wire:Vec<u8>,flushed:Rc<Cell<usize>>}
+    impl Write for CapturedOutput{
+        fn write(&mut self,buf:&[u8])->io::Result<usize>{self.wire.extend_from_slice(buf);Ok(buf.len())}
+        fn flush(&mut self)->io::Result<()>{self.flushed.set(self.flushed.get()+1);Ok(())}
+    }
+    #[test]
+    fn direct_serve_borrowed_streams_preserve_reverse_flush_and_serial_reply_order()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?.join("library");
+        drop(litshop_core::Library::open(&root)?);
+        let scope=ReadScope::open(&root,None)?;
+        let init=app(7,Method::Initialize(Initialize{protocol_version:1,client_name:"direct fixture".into(),
+            host:Some(HostCapabilities{preview_capability:true,native_owner_rules_read:true,native_research_review:true,..Default::default()})}));
+        let mut wire=vec![];let mut ends=vec![];
+        for frame in [init,host(1,preview_reply()),app(7,Method::Capabilities(Empty{})),app(8,Method::Capabilities(Empty{}))]{
+            write_frame(&mut wire,&frame)?;ends.push(wire.len() as u64);
+        }
+        let flushed=Rc::new(Cell::new(0));
+        let mut input=PhasedInput{wire:Cursor::new(wire),ends,flushed:flushed.clone()};
+        let mut output=CapturedOutput{wire:vec![],flushed:flushed.clone()};
+        serve(scope,&mut input,&mut output)?;
+        assert_eq!(flushed.get(),4);
+        let mut replies=output.wire.as_slice();
+        assert_eq!(read_frame(&mut replies)?,Some(Frame{direction:Some(Direction::HostRequest(HostRequest{
+            request_id:1,method:Some(preview_method())}))}));
+        let first=read_frame(&mut replies)?.context("Missing initialize reply")?;
+        let Some(Direction::ApplicationResponse(first))=first.direction else{panic!("Unexpected reply direction")};
+        assert_eq!(first.request_id,7);
+        let Some(Reply::Capabilities(caps))=first.result else{panic!("Missing capabilities")};
+        assert_eq!(caps.host_pdf_preview,PreviewAvailability::Supported as i32);
+        assert!(caps.library_read&&!caps.native_owner_rules_read&&!caps.native_research_owner&&!caps.mutation);
+        let duplicate=read_frame(&mut replies)?.context("Missing duplicate response")?;
+        assert_eq!(duplicate,reply(7,Err(RpcError::new(-32600,"Request ID must increase"))));
+        let last=read_frame(&mut replies)?.context("Missing subsequent capabilities")?;
+        assert_eq!(last,reply(8,Ok(Reply::Capabilities(caps))));
+        assert!(read_frame(&mut replies)?.is_none());
+        Ok(())
+    }
+
+    // An Initialize requesting a reverse preview is the only legal input.
+    // If the server attempts a second read after a failed challenge write or
+    // flush, the test must fail rather than quietly observing an EOF.
+    struct InitialOnlyInput{wire:Cursor<Vec<u8>>}
+    impl Read for InitialOnlyInput{
+        fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+            assert!(self.wire.position()<(self.wire.get_ref().len() as u64),"read attempted after failed reverse output");
+            self.wire.read(buf)
+        }
+    }
+    struct FailedChallengeOutput{fail_flush:bool,wire:Vec<u8>,flush_attempted:bool}
+    impl Write for FailedChallengeOutput{
+        fn write(&mut self,buf:&[u8])->io::Result<usize>{
+            if !self.fail_flush{return Err(io::Error::new(io::ErrorKind::BrokenPipe,"controlled reverse write failure"))}
+            self.wire.extend_from_slice(buf);Ok(buf.len())
+        }
+        fn flush(&mut self)->io::Result<()>{
+            self.flush_attempted=true;
+            Err(io::Error::new(io::ErrorKind::BrokenPipe,"controlled reverse flush failure"))
+        }
+    }
+    #[test]
+    fn direct_serve_reverse_output_failure_propagates_before_any_reverse_read()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?.join("library");
+        drop(litshop_core::Library::open(&root)?);
+        let frame=app(9,Method::Initialize(Initialize{protocol_version:1,client_name:"output fault fixture".into(),
+            host:Some(HostCapabilities{preview_capability:true,..Default::default()})}));
+        let mut wire=vec![];write_frame(&mut wire,&frame)?;
+        for fail_flush in [false,true]{
+            let scope=ReadScope::open(&root,None)?;
+            let mut input=InitialOnlyInput{wire:Cursor::new(wire.clone())};
+            let mut output=FailedChallengeOutput{fail_flush,wire:vec![],flush_attempted:false};
+            let failure=serve(scope,&mut input,&mut output).unwrap_err();
+            assert_eq!(input.wire.position(),wire.len() as u64);
+            assert_eq!(failure.downcast_ref::<io::Error>().map(io::Error::kind),Some(io::ErrorKind::BrokenPipe));
+            assert_eq!(failure.to_string(),if fail_flush{"controlled reverse flush failure"}else{"controlled reverse write failure"});
+            assert_eq!(output.flush_attempted,fail_flush);
+            if fail_flush{
+                // Bytes received by this sink are not a successful flush or
+                // a delivered review. There must be no application reply.
+                let mut written=output.wire.as_slice();
+                assert_eq!(read_frame(&mut written)?,Some(Frame{direction:Some(Direction::HostRequest(HostRequest{
+                    request_id:1,method:Some(preview_method())}))}));
+                assert!(read_frame(&mut written)?.is_none());
+            }else{assert!(output.wire.is_empty());}
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_transport_reverse_rejects_eof_wrong_direction_id_and_truncation_without_extra_reply()->Result<()>{
+        let challenge=Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:3,method:Some(preview_method())}))};
+        let mut wrong_id=vec![];write_frame(&mut wrong_id,&host(4,preview_reply()))?;
+        let mut wrong_direction=vec![];write_frame(&mut wrong_direction,&app(3,Method::Capabilities(Empty{})))?;
+        for (wire,expected) in [(vec![],Some("Exact reverse disconnected")),
+            (wrong_id,Some("Exact reverse identity mismatch")),(wrong_direction,Some("Unexpected Host RPC direction")),
+            (vec![0,0,0,2,0x0a],None)]{
+            let mut input=wire.as_slice();let mut output=vec![];
+            let err=DirectTransport{input:&mut input,output:&mut output}
+                .reverse(3,preview_method(),"Exact reverse disconnected","Exact reverse identity mismatch").unwrap_err();
+            if let Some(expected)=expected{assert_eq!(err.to_string(),expected)}
+            let mut frames=output.as_slice();assert_eq!(read_frame(&mut frames)?,Some(challenge.clone()));
+            assert!(read_frame(&mut frames)?.is_none());
+        }
+        let mut data=vec![];let unsolicited=host(1,preview_reply());write_frame(&mut data,&unsolicited)?;
+        let mut input=data.as_slice();let mut output=vec![];
+        let err=DirectTransport{input:&mut input,output:&mut output}.next_application().unwrap_err();
+        assert_eq!(err.to_string(),"Unexpected RPC direction");assert!(output.is_empty());
+        // The transport must not convert a valid Host error into approval
+        // or a framing error: the existing dispatcher decides the result.
+        let mut data=vec![];let error_reply=HostReply::Error(RpcError::new(-32602,"Fixture host declined"));
+        write_frame(&mut data,&host(3,error_reply.clone()))?;
+        let response=DirectTransport{input:data.as_slice(),output:Vec::new()}
+            .reverse(3,preview_method(),"Exact reverse disconnected","Exact reverse identity mismatch")?;
+        assert_eq!(response.result,Some(error_reply));
+        Ok(())
+    }
 }

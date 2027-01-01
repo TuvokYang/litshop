@@ -83,9 +83,9 @@ pub fn probe_reference_availability(project:&StudyProject,snapshot:&StudySnapsho
             Some(Ok(Some(current))) if !current.deleted&&current.revision>=m.revision=>{
                 // The current UUID must still be the exact retained lineage,
                 // or its verified descendant; a divergent UUID is not read authority.
-                let exact=if current.revision==m.revision{LiteratureSnapshot::from_manifest(&current).is_ok_and(|s|s==*m)}
+                let exact=if current.revision==m.revision{LiteratureSnapshot::from_manifest(&current).is_ok_and(|s|m.matches_retained(&s))}
                     else{reader.as_ref().ok().and_then(|reader|reader.historical_manifest(&m.unit_id,m.revision).ok())
-                        .and_then(|old|LiteratureSnapshot::from_manifest(&old).ok()).is_some_and(|old|old==*m)};
+                        .and_then(|old|LiteratureSnapshot::from_manifest(&old).ok()).is_some_and(|old|m.matches_retained(&old))};
                 if exact{result.live_attached_unit_ids.insert(m.unit_id.clone());}
                 else{result.unavailable_attached_unit_ids.insert(m.unit_id.clone());}
             }
@@ -100,7 +100,7 @@ pub fn probe_reference_availability(project:&StudyProject,snapshot:&StudySnapsho
     Ok(result)
 }
 pub fn provider_tool_names(provider:SearchProvider)->&'static [&'static str]{
-    if provider==SearchProvider::Arxiv{acquisition_wire::TOOLS}else{&[SEARCH]}
+    if provider.requires_api_key(){&[]}else if provider==SearchProvider::Arxiv{acquisition_wire::TOOLS}else{&[SEARCH]}
 }
 fn query_for(old:&LiteratureSnapshot,provider:SearchProvider)->Result<LiteratureQuery>{
     // arXiv's fixed search quotes terms; use preserved title rather than
@@ -113,7 +113,7 @@ fn candidate(old:&LiteratureSnapshot,record:&litshop_capture::Record)->Result<Li
     let m=&record.metadata;
     // A comparison-only DTO, never a new unit ID or a storage capability.
     let x=LiteratureSnapshot{unit_id:old.unit_id.clone(),revision:old.revision,title:record.title.clone(),
-        doi:m.doi.clone(),url:m.url.clone(),creators:m.creators.clone(),date:m.date.clone(),publication:m.publication.clone(),item_type:m.item_type.clone()};
+        doi:m.doi.clone(),url:m.url.clone(),creators:m.creators.clone(),date:m.date.clone(),publication:m.publication.clone(),item_type:m.item_type.clone(),result_seal_sha256:None};
     x.validate()?;Ok(x)
 }
 fn matches(old:&LiteratureSnapshot,hit:&LiteratureSnapshot)->bool{
@@ -134,6 +134,7 @@ impl AcquisitionReview{
         Self::prepare_route(project,snapshot,provider,session_label,literature_search::resolve_literature_route()?)
     }
     fn prepare_route(project:&StudyProject,snapshot:&StudySnapshot,provider:SearchProvider,label:&str,route:ResolvedRoute)->Result<Self>{
+        ensure!(!provider.requires_api_key(), "Authenticated provider requires an owner-bound literature credential review");
         ensure!(project.try_snapshot()?==*snapshot&& !label.trim().is_empty()&&label.len()<=128&&!label.chars().any(char::is_control),"Invalid acquisition review scope");
         project.revalidate()?;
         let availability=probe_reference_availability(project,snapshot)?;
@@ -318,7 +319,7 @@ mod tests{
         let lib=Library::open(base.join("library"))?;
         let study=StudyProject::create(&base.join("studies"),lib.root(),"Fixture","")?;
         let old=LiteratureSnapshot{unit_id:Uuid::new_v4().to_string(),revision:1,title:"Retained citation title".into(),
-            doi:Some("10.1234/fixture".into()),url:None,creators:vec!["A Author".into()],date:Some("2024".into()),publication:None,item_type:None};
+            doi:Some("10.1234/fixture".into()),url:None,creators:vec!["A Author".into()],date:Some("2024".into()),publication:None,item_type:None,result_seal_sha256:None};
         let initial=study.link(1,old.clone())?;let reference=initial.references[0].id.clone();
         assert!(AcquisitionReview::prepare(&study,&initial,SearchProvider::Crossref,"fixture").is_ok());
         let missing=study.mark_missing(initial.generation,&reference)?;
@@ -401,7 +402,7 @@ mod tests{
         let lib=Library::open(base.join("library"))?;
         let study=StudyProject::create(&base.join("studies"),lib.root(),"Fixture","")?;
         let old=LiteratureSnapshot{unit_id:Uuid::new_v4().to_string(),revision:1,title:"Fixture article".into(),
-            doi:Some("10.1234/fixture".into()),url:None,creators:vec![],date:None,publication:None,item_type:None};
+            doi:Some("10.1234/fixture".into()),url:None,creators:vec![],date:None,publication:None,item_type:None,result_seal_sha256:None};
         let initial=study.link(1,old)?;let reference=initial.references[0].id.clone();
         let missing=study.mark_missing(initial.generation,&reference)?;
         let calls=Arc::new(AtomicUsize::new(0));let seen=calls.clone();

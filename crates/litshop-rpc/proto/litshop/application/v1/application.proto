@@ -39,6 +39,7 @@ message Capabilities {
   string owner_session = 11;
   bool committed_event_poll = 12;
   bool metadata_recovery = 13;
+  bool sealed_research_result_list = 16; // bounded verified library root, read-only
   // Additive read-only progress capability, independent of metadata writer.
   // Session epoch is present only for an owner-authorized research root.
   bool research_progress = 70;
@@ -50,6 +51,9 @@ message Capabilities {
   bool research_coordinator_history = 77; // explicit reviewed archive; immutable actual visible text
   bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
   bool research_task_history = 79; // reviewed immutable actual child attempt text
+  bool research_handoff_history = 84; // owner-scoped same-journal handoff cards and lazy detail
+  bool research_evidence = 86; // held project evidence records; read-only
+  bool research_board_signals = 85; // project-scoped retained routed signal journal, read-only
   bool research_progress_coordinator_events = 78; // RPC75 opt-in expanded structural events
   bool agent_settings_owner = 80; // explicitly bound native stdio only
   string agent_settings_session = 81;
@@ -66,6 +70,23 @@ message Capabilities {
   bool independent_chat_read = 120;
   bool independent_chat_create = 121;
   string independent_chat_session = 122;
+  // Fixture-only real native ACP runtime. Ordinary reviewed catalog owners
+  // and browser preview never receive this permission.
+  bool independent_agent_runtime = 123;
+  string independent_agent_session = 124;
+  // Real private native owner lane; never a browser/HTTP capability.
+  bool native_independent_agent_owner = 140;
+  string native_independent_agent_session = 141;
+  bool native_independent_agent_auth = 142;
+  bool native_research_owner = 150; // explicit private native stdio only
+  string native_research_session = 151;
+  bool native_graph_control = 160; // exact native Research owner + separate review capability
+  bool native_resident_verification = 162; // exact private Research owner + separate host review
+  bool native_resident_original_selection = 164; // private native owner only, checked display copies
+  bool native_task_replacement = 166; // reviewed native owner only; no launch or provider grant
+  bool native_owner_rules_read = 167; // exact local owner only; no authoring authority
+  // Exact bounded metadata enrichment for native virtual literature rows.
+  uint32 desktop_cell_max_batch = 130; // 0 means unavailable
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -79,11 +100,31 @@ message HostCapabilities {
   bool inbound_mcp_review = 90;
   bool synthetic_agent_owner = 100;
   bool independent_chat_owner = 120;
+  bool independent_agent_owner = 123;
+  bool native_independent_agent_review = 140;
+  bool native_independent_agent_auth = 141;
+  bool native_research_review = 150;
+  bool native_graph_review = 160;
+  bool native_resident_review = 162;
+  bool native_resident_original_editor = 164; // actual native editor HostBridge
+  bool native_task_replacement_review = 166; // trusted native owner review dialog
+  bool native_owner_rules_read = 167; // trusted native owner read presentation
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
 message SearchItems { string query = 1; ItemCursor after = 2; uint32 limit = 3; }
 message GetItem { string id = 1; }
+// Type-index candidates are not results until independently verified.
+// Cursor advances over examined candidates, so an empty page can have more.
+message SealedResultCursor { string generation = 1; string token = 2; } // one-use host-held position; no hidden candidate ID
+message ListSealedResearchResults { SealedResultCursor after = 1; uint32 candidate_limit = 2; }
+message SealedResearchResultsPage {
+  string generation = 1;
+  repeated ItemSummary items = 2;
+  SealedResultCursor next = 3;
+  uint32 examined = 4;
+  uint32 unverified = 5; // claimed full seal failed; never returned as a result
+}
 message ItemSummary { string id = 1; string title = 2; uint64 revision = 3; }
 message ItemPage { repeated ItemSummary items = 1; ItemCursor next = 2; }
 message OptionalString { string value = 1; }
@@ -101,7 +142,57 @@ message ItemDetail {
   // logical manifest digest. Extra/reserved metadata and paths are excluded.
   EditableMetadata editable = 10;
   string manifest_sha256 = 11;
+  LiteratureVerificationSummary verification = 12; // exact current persisted library record only
+  ResearchResultSummary research_result = 13; // only a fully validated sealed research result
 }
+// Immutable archive facts at publication, not a live workspace inventory,
+// scientific assessment, or restoration capability. No UUID/path/hash/body.
+enum ResearchResultFileRole {
+  RESEARCH_RESULT_FILE_ROLE_UNSPECIFIED = 0;
+  RESEARCH_RESULT_FILE_ROLE_FINAL_REPORT = 1;
+  RESEARCH_RESULT_FILE_ROLE_SOURCE = 2;
+  RESEARCH_RESULT_FILE_ROLE_SCRIPT = 3;
+  RESEARCH_RESULT_FILE_ROLE_DEPENDENCY_MANIFEST = 4;
+  RESEARCH_RESULT_FILE_ROLE_INPUT = 5;
+  RESEARCH_RESULT_FILE_ROLE_OUTPUT = 6;
+  RESEARCH_RESULT_FILE_ROLE_EVIDENCE = 7;
+}
+message ResearchResultFileCount { ResearchResultFileRole role = 1; uint32 count = 2; }
+message ResearchResultResidentSummary {
+  ResearchTaskStatus status = 1; // Pending, Cancelled, Interrupted or Failed; not scientific success
+  uint64 attempt_count = 2;
+  bool reserved_before_first_launch = 3; // no reviewed assignment existed at publication
+}
+message ResearchResultSummary {
+  uint64 item_revision = 1;
+  uint32 completed_tasks = 2; // ordinary only
+  uint32 invalidated_tasks = 3;
+  uint32 done_todos = 4;
+  uint32 invalidated_todos = 5;
+  uint32 pending_todos = 6; // retained history on invalidated tasks
+  uint32 running_todos = 7;
+  repeated ResearchResultFileCount file_roles = 8; // exact selected attachments, sorted, nonzero
+  uint32 attached_refs = 9; // latest status at publication, not current local availability
+  uint32 missing_refs = 10;
+  uint32 detached_refs = 11;
+  uint32 reference_versions = 12;
+  bool remote_workspace_snapshot_recorded = 13; // pointer recorded, not currently available/verified
+  ResearchResultResidentSummary resident_service = 14;
+}
+// Exact revision-bound desktop cells. These are read-only display metadata,
+// not editable manifests, attachment paths, full text or writer grants.
+message DesktopCellIdentity { string id = 1; uint64 revision = 2; }
+message ReadDesktopCells { repeated DesktopCellIdentity items = 1; }
+message DesktopCellRow {
+  DesktopCellIdentity identity = 1;
+  string creator = 2;
+  string year = 3;
+  string publication = 4;
+  string item_type = 5;
+  uint32 attachments = 6;
+  uint32 notes = 7;
+}
+message DesktopCells { repeated DesktopCellRow rows = 1; }
 message ListResearch { OptionalString after = 1; uint32 limit = 2; }
 message ResearchSummary {
   string id = 1;
@@ -128,6 +219,7 @@ message ApplicationRequest {
     InspectMetadataRecovery inspect_metadata_recovery = 13;
     ReviewMetadataRecovery review_metadata_recovery = 14;
     CommitMetadataRecovery commit_metadata_recovery = 15;
+    ListSealedResearchResults list_sealed_research_results = 16;
     OpenResearchProgress open_research_progress = 70;
     ReadResearchProgressPage read_research_progress_page = 71;
     ReleaseResearchProgress release_research_progress = 72;
@@ -135,6 +227,9 @@ message ApplicationRequest {
     ReadCoordinatorProgress read_coordinator_progress = 76;
     ReadCoordinatorHistory read_coordinator_history = 77;
     ReadTaskHistory read_task_history = 79;
+    ReadHandoffHistory read_handoff_history = 84;
+    ReadBoardSignals read_board_signals = 85;
+    ReadResearchEvidence read_research_evidence = 86;
     ListAgentSettingsProfiles list_agent_settings_profiles = 80;
     ChangeAgentSettingsRole change_agent_settings_role = 81;
     InboundMcpStatusRequest inbound_mcp_status = 90;
@@ -147,6 +242,24 @@ message ApplicationRequest {
     ListIndependentChats list_independent_chats = 120;
     ReadIndependentChat read_independent_chat = 121;
     CreateIndependentChat create_independent_chat = 122;
+    IndependentAgentStatusRequest independent_agent_status = 123;
+    IndependentAgentControlRequest independent_agent_control = 124;
+    NativeIndependentProfilesRequest native_independent_profiles = 140;
+    NativeIndependentStatusRequest native_independent_status = 141;
+    NativeIndependentControlRequest native_independent_control = 142;
+    NativeResearchProfilesRequest native_research_profiles = 150;
+    NativeResearchStatusRequest native_research_status = 151;
+    NativeResearchControlRequest native_research_control = 152;
+    NativeResearchHistoryRequest native_research_history = 153;
+    NativeGraphViewRequest native_graph_view = 160;
+    NativeGraphControlRequest native_graph_control = 161;
+    NativeResidentViewRequest native_resident_view = 162;
+    NativeResidentControlRequest native_resident_control = 163;
+    NativeResidentOriginalListRequest native_resident_original_list = 164;
+    NativeResidentOriginalOpenRequest native_resident_original_open = 165;
+    NativeTaskReplacementRequest native_task_replacement = 166;
+    NativeOwnerRulesRead native_owner_rules_read = 167;
+    ReadDesktopCells read_desktop_cells = 130;
   }
 }
 message ApplicationResponse {
@@ -164,12 +277,16 @@ message ApplicationResponse {
     RecoveryStatus recovery_status = 11;
     RecoveryReview recovery_review = 12;
     RecoveryOutcome recovery_outcome = 13;
+    SealedResearchResultsPage sealed_research_results_page = 16;
     ResearchProgressHeader research_progress_opened = 70;
     ResearchProgressPage research_progress_page = 71;
     ResearchProgressEventsPage research_progress_events_page = 75;
     CoordinatorProgressPage coordinator_progress_page = 76;
     CoordinatorHistoryPage coordinator_history_page = 77;
     TaskHistoryPage task_history_page = 79;
+    HandoffHistoryPage handoff_history_page = 84;
+    BoardSignalsPage board_signals_page = 85;
+    ResearchEvidencePage research_evidence_page = 86;
     AgentSettingsProfiles agent_settings_profiles = 80;
     AgentSettingsRoleResult agent_settings_role_result = 81;
     InboundMcpStatus inbound_mcp_status = 90;
@@ -180,6 +297,24 @@ message ApplicationResponse {
     IndependentChatPage independent_chat_page = 120;
     IndependentChatHistory independent_chat_history = 121;
     IndependentChatSummary independent_chat_created = 122;
+    IndependentAgentStatus independent_agent_status = 123;
+    IndependentAgentControlResult independent_agent_control_result = 124;
+    NativeIndependentProfiles native_independent_profiles = 140;
+    NativeIndependentStatus native_independent_status = 141;
+    NativeIndependentControlResult native_independent_control_result = 142;
+    NativeResearchProfiles native_research_profiles = 150;
+    NativeResearchStatus native_research_status = 151;
+    NativeResearchControlResult native_research_control_result = 152;
+    NativeResearchHistory native_research_history = 153;
+    NativeGraphView native_graph_view = 160;
+    NativeGraphControlResult native_graph_control_result = 161;
+    NativeResidentView native_resident_view = 162;
+    NativeResidentControlResult native_resident_control_result = 163;
+    NativeResidentOriginalList native_resident_original_list = 164;
+    NativeResidentOriginalDisplay native_resident_original_display = 165;
+    NativeTaskReplacementResult native_task_replacement_result = 166;
+    NativeOwnerRulesView native_owner_rules_view = 167;
+    DesktopCells desktop_cells = 130;
   }
 }
 
@@ -354,6 +489,29 @@ message ResearchProgressHeader {
   ResearchArchiveAvailability effective_work_archive = 10;
   ResearchArchiveAvailability telemetry_archive = 11;
   bool transcript_text_available = 12; // false in this slice; never synthesize transcript
+  ResearchGraphControlSummary graph_control = 13; // saved policy only, not live owner grant
+}
+message ResearchGraphControlSummary {
+  optional uint64 saved_revision = 1;
+  optional uint64 saved_generation = 2;
+  bool saved_grant = 3;
+  bool topology = 4;
+  bool task_rules = 5;
+  bool role_template = 6;
+  optional uint32 max_pins = 7;
+  repeated ResearchRole child_roles = 8;
+  repeated ResearchGraphProposalSummary pending_proposals = 9;
+}
+message ResearchGraphProposalSummary {
+  uint64 sequence = 1;
+  uint64 source_turn = 2;
+  uint64 base_revision = 3;
+  uint32 edit_count = 4;
+  uint32 pin_count = 5;
+}
+message ResearchTaskGraphPinSummary {
+  uint64 project_generation = 1;
+  uint64 graph_revision = 2;
 }
 message ResearchTodosSelection { optional string task_id = 1; } // absent: shared TODO
 message ResearchAttemptsSelection { string task_id = 1; }
@@ -405,7 +563,8 @@ enum ResearchRole {
   RESEARCH_ROLE_VERIFIER = 3;
   RESEARCH_ROLE_WRITER = 4;
   RESEARCH_ROLE_REVIEWER = 5;
-  RESEARCH_ROLE_CUSTOM = 6;
+  RESEARCH_ROLE_CUSTOM = 6; // retained legacy wire identity
+  RESEARCH_ROLE_RESEARCHER = 7;
 }
 message ResearchRoleBinding { string id = 1; uint64 revision = 2; }
 message ResearchAgentChoice {
@@ -428,6 +587,7 @@ message ResearchAgentReceipt {
   string executable_sha256 = 4;
   string prompt_sha256 = 5;
   ResearchRoleReceipt role = 6; // only when observed in actual attempt receipt
+  optional uint64 graph_revision = 7; // actual launched graph, not latest registration
 }
 message ResearchDelegationReceipt {
   uint64 event_revision = 1;
@@ -463,6 +623,7 @@ enum ResearchTurnOutcome {
   RESEARCH_TURN_OUTCOME_CANCELLED = 2;
   RESEARCH_TURN_OUTCOME_FAILED = 3;
   RESEARCH_TURN_OUTCOME_INTERRUPTED = 4;
+  RESEARCH_TURN_OUTCOME_CANCELLED_BEFORE_DISPATCH = 5;
 }
 enum ResearchTokenBasis {
   RESEARCH_TOKEN_BASIS_UNSPECIFIED = 0;
@@ -590,6 +751,8 @@ message ResearchTaskProjection {
   ResearchAssignedRole assigned_role = 17; // exact current binding, not actual attempt
   ResearchCommittedTaskSummary committed_summary = 18; // absent if stale/unrecorded
   ResearchObservedExecution execution = 19; // observed history across all actual task attempts
+  ResearchTaskGraphPinSummary graph_pin = 20; // saved task pin, separate from actual attempt
+  optional string permanent_title = 21; // first replay-proven generated title, independent of fresh overview; authored title unchanged
 }
 message ResearchTodoProjection {
   string id = 1;
@@ -679,6 +842,12 @@ message HostRequest {
     WatchWorkspace workspace_watch = 7;
     ReviewAgentSettingsRole review_agent_settings_role = 80;
     ReviewInboundMcpControl review_inbound_mcp_control = 90;
+    ReviewNativeIndependentAgentAction review_native_independent_action = 140;
+    ReviewNativeIndependentAgentAuth review_native_independent_auth = 141;
+    ReviewNativeResearchAction review_native_research_action = 150;
+    ReviewNativeGraphAction review_native_graph_action = 160;
+    ReviewNativeResidentAction review_native_resident_action = 162;
+    ReviewNativeTaskReplacement review_native_task_replacement = 166;
   }
 }
 message HostResponse {
@@ -692,6 +861,12 @@ message HostResponse {
     WatchReceipt watch = 7;
     AgentSettingsRoleDecision agent_settings_role_decision = 80;
     InboundMcpControlDecision inbound_mcp_control_decision = 90;
+    NativeIndependentAgentDecision native_independent_action_decision = 140;
+    NativeIndependentAgentAuthDecision native_independent_auth_decision = 141;
+    NativeResearchActionDecision native_research_action_decision = 150;
+    NativeGraphActionDecision native_graph_action_decision = 160;
+    NativeResidentActionDecision native_resident_action_decision = 162;
+    NativeTaskReplacementDecision native_task_replacement_decision = 166;
   }
 }
 message ApplicationEvent {
@@ -915,6 +1090,172 @@ message TaskHistoryPage {
   optional string session_epoch = 9;
   TaskCompletionReceipt completion = 10; // initial page only; exact recorded lifecycle, not inferred output
 }
+// One original journal event has outgoing and incoming projections. The
+// optional event_id selects a single exact immutable original payload.
+// One read-only project board cursor over actual enqueue events. No per-task
+// scan, arbitrary graph query, payload, execution or model/profile access.
+message ReadBoardSignals {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  uint64 after_sequence = 3;
+  uint32 limit = 4;
+}
+message BoardSignalsPage {
+  ResearchProgressScope scope = 1;
+  uint64 after_sequence = 2;
+  uint64 high_water_sequence = 3;
+  repeated ResearchHandoffRow rows = 4; // route required; direction outgoing; detail absent
+  optional uint64 next_after_sequence = 5;
+}
+message ReadHandoffHistory {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  string participant_id = 3;
+  uint64 after_sequence = 4;
+  uint32 limit = 5;
+  optional string event_id = 6;
+}
+message HandoffHistoryPage {
+  ResearchProgressScope scope = 1;
+  string participant_id = 2;
+  repeated ResearchHandoffRow rows = 3;
+  optional uint64 next_after_sequence = 4;
+}
+enum ResearchHandoffDirection {
+  RESEARCH_HANDOFF_DIRECTION_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_DIRECTION_INCOMING = 1;
+  RESEARCH_HANDOFF_DIRECTION_OUTGOING = 2;
+}
+enum ResearchHandoffEndpointKind {
+  RESEARCH_HANDOFF_ENDPOINT_KIND_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_ENDPOINT_KIND_TASK = 1;
+  RESEARCH_HANDOFF_ENDPOINT_KIND_COORDINATOR = 2;
+}
+message ResearchHandoffEndpoint {
+  ResearchHandoffEndpointKind kind = 1;
+  string participant_id = 2;
+  uint64 revision = 3;
+  optional string attempt_id = 4;
+  optional string session_epoch = 5;
+}
+enum ResearchHandoffKind {
+  RESEARCH_HANDOFF_KIND_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_KIND_EVIDENCE = 1;
+  RESEARCH_HANDOFF_KIND_EXPERIMENT_PLAN = 2;
+  RESEARCH_HANDOFF_KIND_RESULT = 3;
+  RESEARCH_HANDOFF_KIND_VERIFICATION = 4;
+  RESEARCH_HANDOFF_KIND_REVIEW_REQUEST = 5;
+  RESEARCH_HANDOFF_KIND_REVIEW_FEEDBACK = 6;
+  RESEARCH_HANDOFF_KIND_PHASE_REPORT = 7;
+}
+enum ResearchHandoffState {
+  RESEARCH_HANDOFF_STATE_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_STATE_QUEUED = 1;
+  RESEARCH_HANDOFF_STATE_OFFERED = 2;
+  RESEARCH_HANDOFF_STATE_RETRY_PENDING = 3;
+  RESEARCH_HANDOFF_STATE_EXHAUSTED = 4;
+  RESEARCH_HANDOFF_STATE_HOST_ACKNOWLEDGED = 5;
+  RESEARCH_HANDOFF_STATE_UNCERTAIN = 6;
+  RESEARCH_HANDOFF_STATE_API_CLAIMED = 7;
+  RESEARCH_HANDOFF_STATE_API_ADMITTED = 8;
+  RESEARCH_HANDOFF_STATE_API_UNCERTAIN = 9;
+}
+message ResearchHandoffRow {
+  string event_id = 1;
+  uint64 project_generation = 2;
+  uint64 sequence = 3;
+  uint64 revision = 4;
+  ResearchHandoffEndpoint source = 5;
+  ResearchHandoffEndpoint target = 6;
+  ResearchHandoffDirection direction = 7;
+  ResearchHandoffKind kind = 8;
+  string summary = 9;
+  ResearchHandoffState state = 10;
+  uint64 created_ms = 11;
+  uint64 updated_ms = 12;
+  uint32 attempts = 13;
+  uint32 reference_count = 14;
+  uint32 artifact_count = 15;
+  uint32 todo_count = 16;
+  optional string receive_attempt_id = 17;
+  optional string receive_session_epoch = 18;
+  optional uint64 admitted_turn = 19; // actual admission, not provider delivery/completion
+  ResearchHandoffDetail detail = 20;
+  ResearchHandoffRoute route = 21; // only actual typed frozen-graph signals
+  ResearchHandoffOwnerReplacement owner_replacement = 22; // canonical replayed owner replacement only
+}
+message ResearchHandoffOwnerReplacement {
+  bool owner_reviewed = 1;
+  ResearchTaskStatus archived_source_status = 2; // pre-invalidation terminal status
+}
+enum ResearchSignalKind {
+  RESEARCH_SIGNAL_KIND_UNSPECIFIED = 0;
+  RESEARCH_SIGNAL_KIND_EXPERIMENT_PLAN = 1;
+  RESEARCH_SIGNAL_KIND_RESULT = 2;
+  RESEARCH_SIGNAL_KIND_VERIFICATION = 3;
+  RESEARCH_SIGNAL_KIND_NOTE = 4;
+  RESEARCH_SIGNAL_KIND_VERIFICATION_FAILED = 5;
+  RESEARCH_SIGNAL_KIND_VERIFICATION_SUPPORTED = 6;
+  RESEARCH_SIGNAL_KIND_VERIFICATION_INCONCLUSIVE = 7;
+}
+enum ResearchSignalProtocol {
+  RESEARCH_SIGNAL_PROTOCOL_UNSPECIFIED = 0;
+  RESEARCH_SIGNAL_PROTOCOL_NATIVE = 1;
+  RESEARCH_SIGNAL_PROTOCOL_XML = 2;
+}
+message ResearchHandoffRoute {
+  string output_port = 1;
+  string input_slot = 2;
+  uint64 graph_revision = 3;
+  ResearchSignalKind schema_kind = 4;
+  uint32 schema_version = 5;
+  uint64 source_turn = 6;
+  ResearchSignalProtocol origin_protocol = 7;
+  string source_session_epoch = 8;
+}
+
+enum ResearchHandoffReferenceStatus {
+  RESEARCH_HANDOFF_REFERENCE_STATUS_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_REFERENCE_STATUS_ATTACHED = 1;
+  RESEARCH_HANDOFF_REFERENCE_STATUS_MISSING = 2;
+  RESEARCH_HANDOFF_REFERENCE_STATUS_DETACHED = 3;
+}
+message ResearchHandoffReference {
+  string reference_id = 1;
+  uint64 reference_generation = 2;
+  string unit_id = 3;
+  uint64 unit_revision = 4;
+  ResearchHandoffReferenceStatus status = 5;
+  optional string doi = 6;
+  oneof locator { uint32 pdf_page = 7; string section_title = 8; }
+}
+message ResearchHandoffArtifact { string relative_path = 1; string sha256 = 2; }
+enum ResearchHandoffVerificationCategory {
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_LITERATURE_AUTHENTICITY = 1;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_CITATION_SUPPORT = 2;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_EXPERIMENT_REPRODUCTION = 3;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_CODE_REPRODUCTION = 4;
+}
+enum ResearchHandoffVerificationOutcome {
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_SUPPORTED = 1;
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_NOT_SUPPORTED = 2;
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_INCONCLUSIVE = 3;
+}
+message ResearchHandoffVerification {
+  ResearchHandoffVerificationCategory category = 1;
+  ResearchHandoffVerificationOutcome outcome = 2;
+  string summary = 3;
+  repeated string reference_ids = 4;
+  repeated string artifact_paths = 5;
+}
+message ResearchHandoffDetail {
+  repeated ResearchHandoffReference references = 1;
+  repeated ResearchHandoffArtifact artifacts = 2;
+  repeated string remaining_todo_ids = 3;
+  ResearchHandoffVerification verification = 4;
+}
 // Exact owner-selected child scheduler lifecycle receipt. Its reported
 // outcome is the Agent's claim, NOT a separate verification of task success.
 // Journal time is commit time, never tool start/end time.
@@ -964,6 +1305,9 @@ enum AgentSettingsRole {
   AGENT_SETTINGS_ROLE_VERIFIER = 3;
   AGENT_SETTINGS_ROLE_WRITER = 4;
   AGENT_SETTINGS_ROLE_REVIEWER = 5;
+  AGENT_SETTINGS_ROLE_TRANSLATOR = 6;
+  AGENT_SETTINGS_ROLE_ASSISTANT = 7;
+  AGENT_SETTINGS_ROLE_RESEARCHER = 8;
 }
 enum AgentSettingsApprovalMode {
   AGENT_SETTINGS_APPROVAL_MODE_UNSPECIFIED = 0;
@@ -977,6 +1321,117 @@ enum AgentSettingsTransport {
   AGENT_SETTINGS_TRANSPORT_XML = 2;
   AGENT_SETTINGS_TRANSPORT_BOTH = 3;
 }
+// Display-only, bounded settings categories. No program/cwd path, argument,
+// environment name/value, prompt body, proxy address or session credential.
+message AgentSettingsConnection {
+  string kind = 1; // managed | custom
+  uint32 timeout_seconds = 2;
+  string working_directory = 3; // temporary | configured
+  uint32 environment_ref_count = 4;
+  bool persistent_auth = 5;
+  bool require_os_isolation = 6;
+  bool os_isolation_available = 7;
+}
+message AgentSettingsPrompt {
+  string template = 1;
+  bool custom_configured = 2;
+}
+message AgentSettingsNetwork {
+  string mode = 1; // direct | system | explicit
+  string source = 2; // profile | agent_default | application_default | default
+}
+message AgentSettingsGlobalResource {
+  string id = 1; // stable public packaged resource identifier
+  string name = 2;
+  string module = 3; // skills | workflows
+  bool selected = 4; // global eligibility only, not active session grant
+}
+// Model information is owner-only display metadata, not a provider credential,
+// permission, model selection command or proof that a catalog limit was
+// negotiated. Absent values remain unknown.
+enum AgentModelInformationSource {
+  AGENT_MODEL_INFORMATION_SOURCE_UNSPECIFIED = 0;
+  AGENT_MODEL_INFORMATION_SOURCE_ACP = 1;
+  AGENT_MODEL_INFORMATION_SOURCE_CATALOG_REFERENCE = 2;
+  AGENT_MODEL_INFORMATION_SOURCE_ACP_WITH_CATALOG_REFERENCE = 3;
+}
+enum AgentModelPriceMeter {
+  AGENT_MODEL_PRICE_METER_UNSPECIFIED = 0;
+  AGENT_MODEL_PRICE_METER_INPUT = 1;
+  AGENT_MODEL_PRICE_METER_OUTPUT = 2;
+  AGENT_MODEL_PRICE_METER_CACHE_READ = 3;
+  AGENT_MODEL_PRICE_METER_CACHE_WRITE = 4;
+}
+enum AgentModelReadTokenBasis {
+  AGENT_MODEL_READ_TOKEN_BASIS_UNSPECIFIED = 0;
+  AGENT_MODEL_READ_TOKEN_BASIS_FRESH = 1;
+  AGENT_MODEL_READ_TOKEN_BASIS_INCLUSIVE = 2;
+}
+message AgentModelPromptCapabilities {
+  bool text = 1;
+  bool image = 2;
+  bool audio = 3;
+  bool embedded_context = 4;
+}
+message AgentModelOfferIdentity {
+  string provider_id = 1; // exact catalog offer, never inferred from profile name
+  string api_model_id = 2;
+}
+message AgentModelPriceInfo {
+  AgentModelPriceMeter meter = 1;
+  optional uint64 rate_micros_per_million_tokens = 2;
+  optional string currency = 3;
+  optional AgentModelReadTokenBasis read_basis = 4;
+  optional uint64 context_min_tokens = 5;
+  optional uint64 context_max_tokens_exclusive = 6;
+  optional uint32 time_start_minute = 7;
+  optional uint32 time_end_minute = 8;
+  optional uint32 weekday_mask = 9;
+  AgentModelInformationSource source = 10;
+  optional string timezone = 11;
+}
+message AgentModelOverview {
+  optional string model = 1;
+  optional uint64 context_window = 2; // tokens, unlike host context_budget
+  optional AgentModelInformationSource context_source = 3;
+  optional uint64 max_input_tokens = 4;
+  optional AgentModelInformationSource max_input_source = 5;
+  optional uint64 max_output_tokens = 6;
+  optional AgentModelInformationSource max_output_source = 7;
+  AgentModelInformationSource source = 8;
+  map<string,bool> capabilities = 9; // only fixed known intrinsic catalog keys
+  optional AgentModelInformationSource capability_source = 10;
+  AgentModelPromptCapabilities acp_prompt_capabilities = 11;
+  repeated AgentModelPriceInfo price_info = 12;
+  AgentModelOfferIdentity offer_id = 13;
+  AgentModelCatalogReference catalog_reference = 14; // read-only candidates, not selected deployment
+  AgentModelLongDecodeReference catalog_long_decode = 15; // catalog only, never negotiated ACP support
+}
+message AgentModelLongDecodeReference {
+  uint64 default_max_output_tokens = 1;
+  uint64 conditional_max_output_tokens = 2; // documented upper bound, not guaranteed output
+  optional uint64 shared_context_tokens = 3; // input/output shared budget, catalog only
+}
+message AgentModelCatalogOfferReference {
+  string provider_id = 1;
+  optional string provider_name = 2;
+  optional string public_base_url = 3;
+  string api_model_id = 4;
+  optional uint64 context_window = 5;
+  optional uint64 max_input_tokens = 6;
+  optional uint64 max_output_tokens = 7;
+  map<string,bool> capability_overrides = 8;
+  repeated AgentModelPriceInfo price_info = 9;
+  bool prices_truncated = 10;
+  AgentModelLongDecodeReference catalog_long_decode = 11;
+}
+message AgentModelCatalogReference {
+  optional string model_vendor = 1;
+  optional string model_name = 2;
+  bool ambiguous = 3;
+  bool truncated = 4;
+  repeated AgentModelCatalogOfferReference offers = 5;
+}
 message AgentSettingsProfile {
   string id = 1;
   uint64 revision = 2;
@@ -984,13 +1439,22 @@ message AgentSettingsProfile {
   bool enabled = 4;
   repeated AgentSettingsRole roles = 5;
   optional string declared_provider = 6;
-  optional uint32 context_budget = 7;
+  optional uint32 context_budget = 7; // host conservative admission estimate, not model tokens
   AgentSettingsTransport transport = 8;
   uint32 tool_count = 9;
   AgentSettingsApprovalMode edit = 10;
   AgentSettingsApprovalMode delete = 11;
   AgentSettingsApprovalMode execute = 12;
   AgentSettingsApprovalMode external = 13;
+  optional string model = 14; // safe public saved name, not negotiated observation
+  optional string thinking = 15;
+  optional bool model_configured = 16;
+  optional bool thinking_configured = 17;
+  AgentSettingsConnection connection = 18;
+  AgentSettingsPrompt prompt = 19;
+  AgentSettingsNetwork network = 20;
+  AgentModelOverview model_overview = 21;
+
 }
 message ListAgentSettingsProfiles { string settings_session = 1; }
 message AgentSettingsProfiles {
@@ -998,6 +1462,9 @@ message AgentSettingsProfiles {
   string view_id = 2; // exact last registry view, retained only in the daemon
   repeated AgentSettingsProfile profiles = 3;
   bool role_review_available = 4;
+  repeated AgentSettingsGlobalResource global_resources = 5;
+  bool global_resources_available = 6;
+
 }
 message ChangeAgentSettingsRole {
   string settings_session = 1;
@@ -1283,4 +1750,1073 @@ message IndependentChatHistory {
 message CreateIndependentChat {
   string owner_session = 1;
   string chat_id = 2;
+}
+
+// The current acceptance implementation is fixed to one compiled-in local
+// synthetic peer. No profile, executable, argv, CWD, MCP, task or role fields.
+enum IndependentAgentPhase {
+  INDEPENDENT_AGENT_PHASE_UNSPECIFIED = 0;
+  INDEPENDENT_AGENT_PHASE_DISCONNECTED = 1;
+  INDEPENDENT_AGENT_PHASE_OPENING = 2;
+  INDEPENDENT_AGENT_PHASE_READY = 3;
+  INDEPENDENT_AGENT_PHASE_RUNNING = 4;
+  INDEPENDENT_AGENT_PHASE_CLOSING = 5;
+  INDEPENDENT_AGENT_PHASE_CLOSED = 6;
+  INDEPENDENT_AGENT_PHASE_FAILED = 7;
+}
+enum IndependentAgentOperation {
+  INDEPENDENT_AGENT_OPERATION_UNSPECIFIED = 0;
+  INDEPENDENT_AGENT_OPERATION_START = 1;
+  INDEPENDENT_AGENT_OPERATION_SEND = 2;
+  INDEPENDENT_AGENT_OPERATION_STOP = 3;
+  INDEPENDENT_AGENT_OPERATION_CLOSE = 4;
+}
+enum IndependentAgentOutcome {
+  INDEPENDENT_AGENT_OUTCOME_UNSPECIFIED = 0;
+  INDEPENDENT_AGENT_OUTCOME_COMPLETED = 1;
+  INDEPENDENT_AGENT_OUTCOME_CANCELLED = 2;
+  INDEPENDENT_AGENT_OUTCOME_INTERRUPTED = 3;
+  INDEPENDENT_AGENT_OUTCOME_FAILED = 4;
+  INDEPENDENT_AGENT_OUTCOME_CANCELLED_BEFORE_DISPATCH = 5;
+}
+message IndependentAgentStatusRequest {
+  string owner_session = 1;
+  string chat_id = 2;
+}
+message IndependentAgentStatus {
+  string owner_session = 1;
+  string view_id = 2;
+  string chat_id = 3;
+  uint64 catalog_revision = 4;
+  uint32 message_count = 5;
+  IndependentAgentPhase phase = 6;
+  optional string session_epoch = 7;
+  optional uint64 active_turn = 8;
+  optional string active_agent_text = 9;
+  bool can_start = 10;
+  bool can_send = 11;
+  bool can_stop = 12;
+  bool can_close = 13;
+  bool archive_failed = 14;
+  IndependentAgentOutcome last_outcome = 15;
+  bool worker_reaped = 16;
+}
+message IndependentAgentControlRequest {
+  string owner_session = 1;
+  string view_id = 2;
+  string chat_id = 3;
+  uint64 expected_catalog_revision = 4;
+  optional string session_epoch = 5;
+  optional uint64 active_turn = 6;
+  IndependentAgentOperation operation = 7;
+  optional string text = 8;
+}
+message IndependentAgentControlResult {
+  bool accepted = 1;
+  optional uint64 admitted_turn = 2;
+  // False reports an actual uncertain/failed append after transport admission.
+  // Never retry an already admitted prompt on the basis of this flag.
+  bool history_persisted = 3;
+}
+
+// Real independent Agent native owner lane. The application request has no
+// owner approval field; every effect needs a separate reverse Host decision
+// on the exact immutable review. These messages are only for the explicitly
+// selected private inherited-stdio native HostBridge, never a browser proxy.
+message NativeIndependentProfilesRequest { string owner_session = 1; }
+message NativeIndependentProfileChoice {
+  string selection_id = 1; // ephemeral alias in list, never saved profile ID
+  uint64 profile_revision = 2;
+  string name = 3;
+}
+message NativeIndependentProfiles {
+  string owner_session = 1;
+  string list_id = 2;
+  repeated NativeIndependentProfileChoice profiles = 3;
+}
+message NativeIndependentStatusRequest {
+  string owner_session = 1;
+  string chat_id = 2;
+  // Auth review may be issued only when this matches a locally started epoch.
+  optional string expected_epoch = 3;
+}
+message NativeIndependentStatus {
+  IndependentAgentStatus state = 1;
+  bool preview_truncated = 2;
+}
+message NativeIndependentProfileRef {
+  string list_id = 1;
+  string selection_id = 2;
+  uint64 expected_profile_revision = 3;
+}
+message NativeIndependentControlRequest {
+  string owner_session = 1;
+  string view_id = 2;
+  string chat_id = 3;
+  uint64 expected_catalog_revision = 4;
+  optional string session_epoch = 5;
+  optional uint64 active_turn = 6;
+  IndependentAgentOperation operation = 7;
+  optional string text = 8; // raw owner input, never echoed in review or logs
+  NativeIndependentProfileRef profile = 9; // Start only
+}
+message NativeIndependentControlResult {
+  bool applied = 1;
+  optional uint64 admitted_turn = 2;
+  bool history_persisted = 3;
+  optional string session_epoch = 4; // new epoch for Start only
+}
+message NativeIndependentLaunchInput {
+  string path = 1; // native owner only
+  string sha256 = 2;
+}
+message NativeIndependentLaunchChoice {
+  string id = 1;
+  oneof value { string select = 2; bool boolean = 3; }
+}
+message NativeIndependentLaunchDetails {
+  string profile_name = 1;
+  uint64 profile_revision = 2;
+  string program = 3;
+  string executable_sha256 = 4;
+  repeated string argv = 5; // exact reviewed, nonsecret arguments
+  string workspace = 6;
+  optional string working_directory = 7; // absent = disposable peer directory
+  repeated string environment_refs = 8; // names only; never values
+  string network_summary = 9;
+  repeated NativeIndependentLaunchInput auxiliary_inputs = 10;
+  repeated NativeIndependentLaunchChoice config_choices = 11;
+  optional string custom_prompt = 12;
+  bool persistent_auth_home = 13;
+  bool os_contained = 14; // false for current trusted-process ACP
+  uint64 timeout_seconds = 15;
+}
+message ReviewNativeIndependentAgentAction {
+  string review_id = 1;
+  string owner_session = 2;
+  string request_sha256 = 3; // exact NativeIndependentControlRequest encoding
+  string review_sha256 = 4; // this message with review_sha256 cleared
+  string chat_id = 5;
+  uint64 expected_catalog_revision = 6;
+  optional string session_epoch = 7;
+  optional uint64 active_turn = 8;
+  IndependentAgentOperation operation = 9;
+  NativeIndependentLaunchDetails launch = 10; // native Start only
+  optional string projected_text = 11; // guarded exact Send text (not raw input)
+}
+message NativeIndependentAgentDecision {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  bool approved = 4;
+}
+message NativeIndependentAuthChoice {
+  string selection_id = 1; // ephemeral alias; provider method ID stays local
+  string name = 2; // untrusted advertised display text, never an instruction
+}
+message ReviewNativeIndependentAgentAuth {
+  string review_id = 1;
+  string owner_session = 2;
+  string chat_id = 3;
+  string session_epoch = 4;
+  repeated NativeIndependentAuthChoice choices = 5;
+  string review_sha256 = 6; // this message with review_sha256 cleared
+}
+message NativeIndependentAgentAuthDecision {
+  string review_id = 1;
+  string review_sha256 = 2;
+  optional string selected_id = 3; // absent = deny; no credentials/token input
+}
+
+
+// Real native Research owner lane: private inherited stdio, explicitly bound
+// one project/sole scheduler. Ordinary browser/progress RPC cannot activate it.
+enum NativeResearchTarget {
+  NATIVE_RESEARCH_TARGET_UNSPECIFIED = 0;
+  NATIVE_RESEARCH_TARGET_MAIN = 1;
+  NATIVE_RESEARCH_TARGET_MANUAL = 2;
+}
+enum NativeResearchOperation {
+  NATIVE_RESEARCH_OPERATION_UNSPECIFIED = 0;
+  NATIVE_RESEARCH_OPERATION_START = 1;
+  NATIVE_RESEARCH_OPERATION_SEND = 2;
+  NATIVE_RESEARCH_OPERATION_STOP = 3;
+  NATIVE_RESEARCH_OPERATION_CLOSE = 4;
+  NATIVE_RESEARCH_OPERATION_RECLAIM = 5;
+}
+message NativeResearchScope {
+  string owner_session = 1;
+  string project_id = 2;
+  uint64 project_generation = 3;
+  NativeResearchTarget target = 4;
+  optional string task_id = 5;
+  optional uint64 task_revision = 6;
+}
+message NativeResearchProfilesRequest { NativeResearchScope scope = 1; }
+message NativeResearchProfileChoice {
+  string selection_id = 1;
+  uint64 profile_revision = 2;
+  string name = 3;
+  ResearchRole role = 4;
+}
+message NativeResearchProfiles {
+  NativeResearchScope scope = 1;
+  string list_id = 2;
+  repeated NativeResearchProfileChoice profiles = 3;
+}
+message NativeResearchStatusRequest { NativeResearchScope scope = 1; }
+enum NativeResearchReclaimState {
+  NATIVE_RESEARCH_RECLAIM_STATE_UNSPECIFIED = 0;
+  NATIVE_RESEARCH_RECLAIM_STATE_REQUESTED = 1;
+  NATIVE_RESEARCH_RECLAIM_STATE_APPROVED = 2;
+  NATIVE_RESEARCH_RECLAIM_STATE_REJECTED = 3;
+  NATIVE_RESEARCH_RECLAIM_STATE_CONSUMED = 4;
+}
+// Fixed host-classified ACP connection failure, never provider text or secrets.
+enum NativeResearchConnectionFailure {
+  NATIVE_RESEARCH_CONNECTION_FAILURE_UNSPECIFIED = 0;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_LAUNCH = 1;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_HANDSHAKE = 2;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_NATIVE_TOOLS_UNAVAILABLE = 3;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_AUTHENTICATION_REQUIRED = 4;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_AUTHENTICATION_UNAVAILABLE = 5;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_AUTHENTICATION_DECLINED = 6;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_AUTHENTICATION_FAILED = 7;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_LOAD_UNSUPPORTED = 8;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_RESUME_UNSUPPORTED = 9;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_CONFIG_REJECTED = 10;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_ATTACH = 11;
+}
+message NativeResearchStatus {
+  NativeResearchScope scope = 1;
+  string view_id = 2;
+  uint64 revision = 3;
+  optional string conversation_id = 4;
+  IndependentAgentPhase phase = 5;
+  optional string session_epoch = 6;
+  optional uint64 active_turn = 7;
+  optional uint64 completed_turn = 8;
+  optional string preview_text = 9;
+  bool preview_truncated = 10;
+  bool can_start = 11;
+  bool can_send = 12;
+  bool can_stop = 13;
+  bool can_close = 14;
+  bool can_reclaim = 15;
+  bool archive_failed = 16;
+  bool worker_reaped = 17;
+  optional uint64 history_revision = 18;
+  uint32 history_message_count = 19;
+  optional string reclaim_id = 20;
+  NativeResearchReclaimState reclaim_state = 21;
+  NativeResearchConnectionFailure connection_failure = 22;
+  optional bool can_replace = 23; // true only exact eligible reaped terminal task, native lane
+}
+message NativeResearchWorkflow {
+  bool metadata = 1;
+  bool checklist = 2;
+  bool delegate = 3;
+  bool result_proposal = 4;
+}
+message NativeResearchControlRequest {
+  NativeResearchScope scope = 1;
+  string view_id = 2;
+  uint64 expected_revision = 3;
+  optional string session_epoch = 4;
+  optional uint64 active_turn = 5;
+  NativeResearchOperation operation = 6;
+  optional string text = 7;
+  NativeIndependentProfileRef profile = 8;
+  NativeResearchWorkflow workflow = 9;
+}
+message NativeResearchControlResult {
+  bool applied = 1;
+  optional uint64 admitted_turn = 2;
+  bool history_persisted = 3;
+  optional string session_epoch = 4;
+  optional string reclaim_id = 5;
+  bool history_pending = 6; // Main Send admitted; durable transcript not yet verified
+}
+message ReviewNativeResearchAction {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  NativeResearchScope scope = 4;
+  string view_id = 5;
+  uint64 expected_revision = 6;
+  optional string session_epoch = 7;
+  optional uint64 active_turn = 8;
+  NativeResearchOperation operation = 9;
+  NativeIndependentLaunchDetails launch = 10;
+  optional string projected_text = 11;
+  NativeResearchWorkflow workflow = 12;
+  optional string system_prompt = 13;
+  optional string source_attempt_id = 14;
+  optional string prior_manual_id = 15;
+  optional uint64 prior_manual_revision = 16;
+}
+message NativeResearchActionDecision {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  bool approved = 4;
+}
+
+// Manual history is separate from immutable task-attempt and main Coordinator
+// history; the same scoped owner may page exact retained messages without launch.
+message NativeResearchHistoryRequest {
+  NativeResearchScope scope = 1;
+  string conversation_id = 2;
+  uint64 expected_revision = 3;
+  IndependentChatCursor cursor = 4;
+  uint32 limit = 5;
+}
+message NativeResearchHistory {
+  NativeResearchScope scope = 1;
+  IndependentChatHistory history = 2;
+}
+
+// Native-only owner GraphControl. Same project incarnation and sole StudyRunner
+// as the native research owner; ordinary/browser progress never gains writes.
+message NativeGraphViewRequest {
+  NativeResearchScope scope = 1; // MAIN only
+  uint64 proposal_after = 2;
+  uint32 proposal_limit = 3; // 1..16; 0 only for explicit graph-only view
+  optional uint64 graph_revision = 4; // explicit historical revision; no auto-latest pin
+}
+message NativeGraphRoleChoice {
+  optional string selection_id = 1; // ephemeral to this owner view; absent on unresolved historical role
+  uint64 binding_revision = 2;
+  ResearchRole role = 3;
+  optional string name = 4;
+}
+message NativeGraphPolicy {
+  NativeGraphRoleChoice coordinator = 1;
+  repeated NativeGraphRoleChoice children = 2;
+  bool topology = 3;
+  bool task_rules = 4;
+  bool role_template = 5;
+  uint32 max_pins = 6;
+}
+message NativeGraphScopeState {
+  uint64 revision = 1;
+  uint64 project_generation = 2;
+  bool active = 3; // live sole-store grant, never inferred from saved policy
+  NativeGraphPolicy policy = 4; // absent for recorded revoke
+}
+enum NativeGraphSignalKind {
+  NATIVE_GRAPH_SIGNAL_KIND_UNSPECIFIED = 0;
+  NATIVE_GRAPH_SIGNAL_KIND_EXPERIMENT_PLAN = 1;
+  NATIVE_GRAPH_SIGNAL_KIND_RESULT = 2;
+  NATIVE_GRAPH_SIGNAL_KIND_VERIFICATION = 3;
+  NATIVE_GRAPH_SIGNAL_KIND_NOTE = 4;
+  NATIVE_GRAPH_SIGNAL_KIND_VERIFICATION_FAILED = 5;
+  NATIVE_GRAPH_SIGNAL_KIND_VERIFICATION_SUPPORTED = 6;
+  NATIVE_GRAPH_SIGNAL_KIND_VERIFICATION_INCONCLUSIVE = 7;
+}
+message NativeGraphPort {
+  string id = 1;
+  NativeGraphSignalKind kind = 2;
+  uint32 schema_version = 3;
+  string schema_sha256 = 4;
+}
+message NativeGraphTaskLabel {
+  string task_id = 1;
+  optional string title = 2; // only actual current task title, unavailable on unresolved historical rows
+  optional uint64 task_revision = 3;
+  ResearchRole role = 4; // Unspecified when no currently registered role is available
+}
+message NativeGraphTask {
+  string task_id = 1;
+  string title = 2;
+  uint64 task_revision = 3; // live revision, 0 if historical only
+  ResearchRole role = 4;
+  bool pending = 5;
+  repeated NativeGraphPort inputs = 6;
+  repeated NativeGraphPort outputs = 7;
+  uint32 owner_task_rule_count = 8;
+  uint32 coordinator_rule_count = 9;
+  bool role_overridden = 10;
+  optional uint64 saved_graph_revision = 11;
+}
+message NativeGraphLink {
+  string source_task_id = 1;
+  string output_port = 2;
+  string target_task_id = 3;
+  string input_slot = 4;
+}
+message NativeGraphRevision {
+  uint64 revision = 1;
+  string digest = 2;
+  uint64 project_generation = 3;
+  repeated NativeGraphTask tasks = 4;
+  repeated NativeGraphLink links = 5;
+  bool requires_role_rebind = 6; // imported or historical incarnation; not runtime admission
+}
+enum NativeGraphEditKind {
+  NATIVE_GRAPH_EDIT_KIND_UNSPECIFIED = 0;
+  NATIVE_GRAPH_EDIT_KIND_INCLUDE_TASK = 1;
+  NATIVE_GRAPH_EDIT_KIND_REMOVE_TASK = 2;
+  NATIVE_GRAPH_EDIT_KIND_DECLARE_INPUT = 3;
+  NATIVE_GRAPH_EDIT_KIND_DECLARE_OUTPUT = 4;
+  NATIVE_GRAPH_EDIT_KIND_REMOVE_INPUT = 5;
+  NATIVE_GRAPH_EDIT_KIND_REMOVE_OUTPUT = 6;
+  NATIVE_GRAPH_EDIT_KIND_LINK = 7;
+  NATIVE_GRAPH_EDIT_KIND_UNLINK = 8;
+  NATIVE_GRAPH_EDIT_KIND_SET_TASK_RULES = 9;
+  NATIVE_GRAPH_EDIT_KIND_SET_ROLE_PROMPT_OVERRIDE = 10;
+}
+message NativeGraphEdit {
+  NativeGraphEditKind kind = 1;
+  string task_id = 2; // source task for links
+  optional string port_id = 3; // input slot or output port, by kind
+  NativeGraphSignalKind signal_kind = 4; // declare only
+  optional string target_task_id = 5; // link/unlink only
+  optional string input_slot = 6; // link/unlink only
+  repeated string task_rules = 7; // empty clears only coordinator rules
+  optional string role_prompt_override = 8; // absence clears override for that operation only
+}
+message NativeGraphPinTask {
+  string task_id = 1;
+  uint64 expected_task_revision = 2;
+}
+enum NativeGraphProposalState {
+  NATIVE_GRAPH_PROPOSAL_STATE_UNSPECIFIED = 0;
+  NATIVE_GRAPH_PROPOSAL_STATE_PENDING = 1;
+  NATIVE_GRAPH_PROPOSAL_STATE_REJECTED = 2;
+  NATIVE_GRAPH_PROPOSAL_STATE_APPLIED = 3;
+  NATIVE_GRAPH_PROPOSAL_STATE_COMMITTED_AWAITING_PINS = 4;
+}
+message NativeGraphProposal {
+  string proposal_id = 1;
+  uint64 revision = 2;
+  uint64 sequence = 3;
+  uint64 project_generation = 4;
+  uint64 base_revision = 5;
+  string draft_digest = 6;
+  string coordinator_conversation_id = 7;
+  string coordinator_epoch = 8;
+  uint64 source_turn = 9;
+  repeated NativeGraphEdit edits = 10;
+  repeated NativeGraphPinTask pins = 11;
+  NativeGraphProposalState state = 12;
+  optional uint64 applied_graph_revision = 13;
+  optional string applied_graph_digest = 14;
+  optional uint64 auto_scope_revision = 15;
+  uint64 created_ms = 16;
+  uint64 updated_ms = 17;
+}
+message NativeGraphView {
+  NativeResearchScope scope = 1;
+  string view_id = 2;
+  uint64 latest_revision = 3; // 0 if no registered graph
+  repeated NativeGraphRoleChoice role_choices = 4;
+  NativeGraphScopeState scope_state = 5; // absent if never reviewed
+  NativeGraphRevision graph = 6;
+  repeated NativeGraphProposal proposals = 7;
+  optional uint64 next_proposal_after = 8;
+  bool scheduler_available = 9;
+  repeated NativeGraphTaskLabel task_labels = 10;
+}
+message NativeGraphSetScope {
+  optional uint64 expected_scope_revision = 1;
+  string coordinator_selection_id = 2;
+  repeated string child_selection_ids = 3;
+  bool topology = 4;
+  bool task_rules = 5;
+  bool role_template = 6;
+  uint32 max_pins = 7;
+}
+message NativeGraphRevokeScope { uint64 expected_scope_revision = 1; }
+message NativeGraphProposalDecision {
+  string proposal_id = 1;
+  uint64 expected_proposal_revision = 2;
+  bool apply = 3; // false means reject/dismiss, with its own exact reverse review
+}
+message NativeGraphPinTasks {
+  uint64 graph_revision = 1;
+  repeated NativeGraphPinTask items = 2;
+}
+message NativeGraphControlRequest {
+  NativeResearchScope scope = 1;
+  string view_id = 2;
+  oneof action {
+    NativeGraphSetScope set_scope = 3;
+    NativeGraphRevokeScope revoke_scope = 4;
+    NativeGraphProposalDecision proposal_decision = 5;
+    NativeGraphPinTasks pin_tasks = 6;
+  }
+}
+message NativeGraphPinReviewItem {
+  string task_id = 1;
+  uint64 expected_task_revision = 2;
+  uint64 graph_revision = 3;
+  string graph_digest = 4;
+  string task_config_digest = 5;
+  string title = 6;
+  ResearchRole role = 7;
+}
+message NativeGraphPinReview { repeated NativeGraphPinReviewItem items = 1; }
+message NativeGraphProposalReview {
+  NativeGraphProposal proposal = 1;
+  string reviewed_digest = 2;
+  repeated NativeGraphTaskLabel task_labels = 3;
+}
+message ReviewNativeGraphAction {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  NativeGraphControlRequest request = 4;
+  oneof preview {
+    NativeGraphPolicy scope_policy = 5; // exact proposed policy or current policy being revoked
+    NativeGraphProposalReview proposal = 6;
+    NativeGraphPinReview pins = 7;
+  }
+}
+message NativeGraphActionDecision {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  bool approved = 4;
+}
+message NativeGraphPinReceipt {
+  string task_id = 1;
+  uint64 task_revision = 2;
+  uint64 graph_revision = 3;
+  string graph_digest = 4;
+  string task_config_digest = 5;
+  bool changed = 6;
+}
+message NativeGraphPinReceipts { repeated NativeGraphPinReceipt items = 1; }
+message NativeGraphProposalOutcome {
+  string proposal_id = 1;
+  NativeGraphProposalState state = 2;
+  optional uint64 graph_revision = 3;
+  optional string graph_digest = 4;
+  repeated string pinned_task_ids = 5;
+  bool journal_outcome_recorded = 6; // false on committed graph but uncertain journal; no replay
+}
+message NativeGraphControlResult {
+  oneof outcome {
+    NativeGraphScopeState scope_state = 1;
+    NativeGraphProposalOutcome proposal = 2;
+    NativeGraphPinReceipts pins = 3;
+  }
+}
+
+// Resident literature verification: same sole native Research writer. A
+// separate reviewed launch, attached reference set, registry route and
+// selected claim are distinct authorities. No HTTP/browser writer.
+enum NativeResidentPhase {
+  NATIVE_RESIDENT_PHASE_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_PHASE_OPENING = 1;
+  NATIVE_RESIDENT_PHASE_IDLE = 2;
+  NATIVE_RESIDENT_PHASE_NEEDS_SOURCE_REVIEW = 3;
+  NATIVE_RESIDENT_PHASE_WORKING = 4;
+  NATIVE_RESIDENT_PHASE_BLOCKED = 5;
+  NATIVE_RESIDENT_PHASE_STOPPED = 6;
+  NATIVE_RESIDENT_PHASE_STOPPING = 7; // worker not yet reaped
+  NATIVE_RESIDENT_PHASE_STARTUP_FAILED = 8; // no successful actor admission
+}
+enum NativeResidentDoiProvider {
+  NATIVE_RESIDENT_DOI_PROVIDER_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_DOI_PROVIDER_CROSSREF = 1;
+  NATIVE_RESIDENT_DOI_PROVIDER_DATACITE = 2;
+}
+message NativeResidentActor {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  string task_id = 3;
+  string attempt_id = 4;
+  string session_epoch = 5;
+  string coordinator_epoch = 6;
+}
+message NativeResidentTaskChoice {
+  string task_id = 1;
+  uint64 task_revision = 2;
+  string title = 3;
+  string profile_name = 4;
+  bool can_launch = 5;
+  bool can_renew = 6;
+  bool reservation_rebind = 7; // pre-first launch: actor-only, no source scope
+}
+message NativeResidentReference {
+  string reference_id = 1;
+  string title = 2;
+  string unit_id = 3;
+  uint64 unit_revision = 4;
+  optional string manifest_sha256 = 5; // only exact reviewed source set
+}
+message NativeResidentSelection {
+  string task_id = 1;
+  uint64 expected_task_revision = 2;
+  repeated string reference_ids = 3;
+  string coordinator_epoch = 4; // exact live Coordinator witness, never archived
+}
+message NativeResidentLive {
+  string task_id = 1;
+  uint64 task_revision = 2;
+  string title = 3;
+  optional string attempt_id = 4;
+  NativeResidentActor actor = 5; // actual live actor only; absent while opening/reaped
+  NativeResidentPhase phase = 6;
+  repeated NativeResidentReference references = 7;
+  optional string association_revision = 8;
+  NativeResidentDoiProvider doi_provider = 9;
+  bool local_only = 10;
+}
+enum NativeResidentClaimState {
+  NATIVE_RESIDENT_CLAIM_STATE_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_CLAIM_STATE_PENDING = 1;
+  NATIVE_RESIDENT_CLAIM_STATE_RUNNING = 2;
+  NATIVE_RESIDENT_CLAIM_STATE_ASSESSED = 3;
+  NATIVE_RESIDENT_CLAIM_STATE_UNASSESSED = 4;
+}
+enum NativeResidentClaimGrade {
+  NATIVE_RESIDENT_CLAIM_GRADE_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_CLAIM_GRADE_SUPPORTED = 1;
+  NATIVE_RESIDENT_CLAIM_GRADE_PARTIAL = 2;
+  NATIVE_RESIDENT_CLAIM_GRADE_CONTRADICTED = 3;
+  NATIVE_RESIDENT_CLAIM_GRADE_INSUFFICIENT = 4;
+  NATIVE_RESIDENT_CLAIM_GRADE_UNASSESSED = 5;
+}
+message NativeResidentClaimSummary {
+  string claim_id = 1;
+  uint64 created_sequence = 2;
+  uint64 updated_sequence = 3;
+  NativeResidentActor approval_actor = 4; // historical proof, not live authority
+  string reference_id = 5;
+  string claim_sha256 = 6;
+  string quote_sha256 = 7;
+  NativeResidentClaimState state = 8;
+  NativeResidentClaimGrade grade = 9;
+}
+message NativeResidentViewRequest {
+  NativeResearchScope scope = 1; // MAIN owner scope only
+  uint64 claim_after_sequence = 2;
+  uint32 claim_limit = 3; // 0 status only; <=32
+  uint32 reference_offset = 4;
+  uint32 reference_limit = 5; // 0 => default64, else 1..256
+}
+message NativeResidentReservationSummary {
+  string task_id = 1;
+  uint64 task_revision = 2;
+  string title = 3;
+}
+message NativeResidentView {
+  NativeResearchScope scope = 1;
+  string view_id = 2; // single-use exact owner witness
+  repeated NativeResidentTaskChoice task_choices = 3;
+  repeated NativeResidentReference eligible_references = 4;
+  NativeResidentLive live = 5;
+  repeated NativeResidentClaimSummary claims = 6;
+  optional uint64 next_claim_after = 7;
+  bool scheduler_available = 8;
+  optional string coordinator_epoch = 9;
+  uint32 eligible_reference_total = 10;
+  optional uint32 next_reference_offset = 11;
+  NativeResidentReservationSummary reservation = 12; // durable pre-first reservation, not a live actor
+}
+message NativeResidentLaunch {
+  NativeResidentSelection selection = 1;
+  bool allow_profile_auth = 2; // separate explicit permission; no credentials passed
+}
+message NativeResidentRenew {
+  NativeResidentSelection selection = 1;
+  bool reservation_rebind = 2; // explicit actor-only intent; reference_ids must be empty
+}
+message NativeResidentActorScope {
+  NativeResidentActor actor = 1;
+  string association_revision = 2;
+}
+message NativeResidentDoiSource {
+  NativeResidentActorScope scope = 1;
+  NativeResidentDoiProvider provider = 2;
+}
+message NativeResidentClaimPlaintext {
+  uint64 byte_offset = 1;
+  uint32 byte_length = 2;
+}
+message NativeResidentClaimPdf {
+  uint32 page = 1;
+  repeated uint32 rect_ppm = 2; // exactly [left,top,right,bottom], 0..1e6
+}
+message NativeResidentClaimSource {
+  string unit_id = 1;
+  uint64 unit_revision = 2;
+  string attachment_id = 3;
+  uint64 attachment_version = 4;
+  string attachment_sha256 = 5;
+  oneof locator {
+    NativeResidentClaimPlaintext plaintext = 6;
+    NativeResidentClaimPdf pdf_region = 7;
+  }
+}
+message NativeResidentQueueClaim {
+  NativeResidentActorScope scope = 1;
+  string reference_id = 2;
+  NativeResidentClaimSource source = 3;
+  string selected_quote = 4; // bounded exact native selection, not persisted in RPC history
+  string claim = 5;
+  optional string supersedes = 6;
+}
+message NativeResidentCancelClaim {
+  NativeResidentActorScope scope = 1;
+  string claim_id = 2;
+  uint64 expected_updated_sequence = 3;
+}
+message NativeResidentStop {
+  string task_id = 1;
+  uint64 expected_task_revision = 2;
+  optional string attempt_id = 3; // actual opening/active attempt
+  NativeResidentActor actor = 4; // absent only before observed actor
+}
+message NativeResidentControlRequest {
+  NativeResearchScope scope = 1;
+  string view_id = 2;
+  oneof action {
+    NativeResidentLaunch launch = 3;
+    NativeResidentRenew renew = 4;
+    NativeResidentDoiSource doi_source = 5;
+    NativeResidentActorScope local_only = 6;
+    NativeResidentQueueClaim queue_claim = 7;
+    NativeResidentCancelClaim cancel_claim = 8;
+    NativeResidentStop stop = 9;
+  }
+}
+message NativeResidentAssociationReview {
+  NativeResidentTaskChoice task = 1;
+  string association_revision = 2;
+  repeated NativeResidentReference references = 3;
+  string coordinator_epoch = 4;
+  NativeIndependentLaunchDetails launch = 5; // launch only; renewal is not execution
+  optional string reviewed_prompt = 6; // exact bounded launch prompt only
+  bool reservation_rebind = 7; // must agree with request and held task, no references or launch
+}
+message NativeResidentDoiReview {
+  NativeResidentActorScope scope = 1;
+  NativeResidentDoiProvider provider = 2;
+  string route_summary = 3; // owner-only safe configured route summary
+  repeated string canonical_dois = 4;
+  string disclosure = 5;
+}
+message NativeResidentClaimReview {
+  NativeResidentActorScope scope = 1;
+  string claim_id = 2;
+  NativeResidentReference reference = 3;
+  string claim_sha256 = 4;
+  string quote_sha256 = 5;
+}
+message ReviewNativeResidentAction {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3; // this message with review_sha256 cleared
+  NativeResidentControlRequest request = 4;
+  oneof preview {
+    NativeResidentAssociationReview association = 5;
+    NativeResidentDoiReview doi = 6;
+    NativeResidentActorScope local_only = 7;
+    NativeResidentClaimReview claim = 8;
+    NativeResidentClaimSummary cancel_claim = 9;
+    NativeResidentLive stop = 10;
+  }
+}
+message NativeResidentActionDecision {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  bool approved = 4;
+}
+message NativeResidentLaunchReceipt { string task_id = 1; string attempt_id = 2; }
+message NativeResidentRenewReceipt { string task_id = 1; uint64 task_revision = 2; }
+message NativeResidentDoiReceipt { NativeResidentActorScope scope = 1; NativeResidentDoiProvider provider = 2; }
+message NativeResidentClaimReceipt { string claim_id = 1; string claim_sha256 = 2; string quote_sha256 = 3; }
+message NativeResidentControlResult {
+  // Receipts acknowledge the exact reviewed action. Launch and stop are not
+  // readiness/reaping attestations; see the next fresh live view.
+  oneof outcome {
+    NativeResidentLaunchReceipt launched = 1;
+    NativeResidentRenewReceipt renewed = 2;
+    NativeResidentDoiReceipt doi_attached = 3;
+    NativeResidentActorScope local_only = 4;
+    NativeResidentClaimReceipt claim_queued = 5;
+    NativeResidentClaimReceipt claim_cancelled = 6;
+    NativeResidentStop stop_accepted = 7;
+  }
+}
+
+// Evidence metadata is distinct from scientific validity and host authority.
+// No raw attachment bytes, quotes, transcript/provider bodies, profile IDs,
+// source credentials or paths in this projection.
+enum BibliographicEvidenceState {
+  BIBLIOGRAPHIC_EVIDENCE_STATE_UNSPECIFIED = 0;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_PENDING_RECORD = 1;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_CLAIMED_UNCONFIRMED = 2;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_METADATA_MATCH = 3;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_CONFLICT = 4;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_INSUFFICIENT_EVIDENCE = 5;
+}
+enum OriginalEvidenceState {
+  ORIGINAL_EVIDENCE_STATE_UNSPECIFIED = 0;
+  ORIGINAL_EVIDENCE_STATE_NOT_ESTABLISHED = 1;
+  ORIGINAL_EVIDENCE_STATE_LIMITED_HTML_INTEGRITY = 2;
+  ORIGINAL_EVIDENCE_STATE_INTEGRITY_CONFLICT = 3;
+}
+message LiteratureVerificationSummary {
+  uint64 unit_revision = 1;
+  BibliographicEvidenceState bibliography = 2;
+  OriginalEvidenceState original = 3;
+  uint32 official_receipts = 4;
+  uint32 html_originals = 5;
+  optional uint64 updated_ms = 6; // only when the local record exposes it
+}
+enum ResearchEvidenceSelection {
+  RESEARCH_EVIDENCE_SELECTION_UNSPECIFIED = 0;
+  RESEARCH_EVIDENCE_SELECTION_REFERENCES = 1;
+  RESEARCH_EVIDENCE_SELECTION_CLAIMS = 2;
+}
+message ReadResearchEvidence {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  ResearchEvidenceSelection selection = 3;
+  uint32 offset = 4;
+  uint32 limit = 5; // 1..16
+}
+enum ReferenceEvidenceAssociation {
+  REFERENCE_EVIDENCE_ASSOCIATION_UNSPECIFIED = 0;
+  REFERENCE_EVIDENCE_ASSOCIATION_ATTACHED_EXACT = 1;
+  REFERENCE_EVIDENCE_ASSOCIATION_MISSING = 2;
+  REFERENCE_EVIDENCE_ASSOCIATION_DETACHED = 3;
+  REFERENCE_EVIDENCE_ASSOCIATION_EXACT_UNAVAILABLE = 4;
+}
+message ReferenceEvidenceRow {
+  string reference_id = 1; // do not render UUID
+  uint64 reference_generation = 2;
+  string unit_id = 3; // retained exact association, never an authority
+  uint64 unit_revision = 4;
+  string title = 5;
+  optional string doi = 6;
+  ReferenceEvidenceAssociation association = 7;
+  LiteratureVerificationSummary verification = 8; // project-specific persisted evidence for current exact association only
+  uint32 claim_count = 9;
+}
+enum ClaimEvidenceState {
+  CLAIM_EVIDENCE_STATE_UNSPECIFIED = 0;
+  CLAIM_EVIDENCE_STATE_ASSESSED = 1;
+  CLAIM_EVIDENCE_STATE_UNASSESSED = 2; // read-only cannot know active actor
+}
+enum ClaimEvidenceGrade {
+  CLAIM_EVIDENCE_GRADE_UNSPECIFIED = 0;
+  CLAIM_EVIDENCE_GRADE_SUPPORTED = 1;
+  CLAIM_EVIDENCE_GRADE_PARTIAL = 2;
+  CLAIM_EVIDENCE_GRADE_CONTRADICTED = 3;
+  CLAIM_EVIDENCE_GRADE_INSUFFICIENT = 4;
+  CLAIM_EVIDENCE_GRADE_UNASSESSED = 5;
+}
+enum ClaimEvidenceAvailability {
+  CLAIM_EVIDENCE_AVAILABILITY_UNSPECIFIED = 0;
+  CLAIM_EVIDENCE_AVAILABILITY_CURRENT_EXACT_MANIFEST = 1;
+  CLAIM_EVIDENCE_AVAILABILITY_HISTORICAL_LOCATOR_METADATA_ONLY = 2;
+  CLAIM_EVIDENCE_AVAILABILITY_UNRESOLVED = 3;
+}
+enum ClaimEvidenceUnavailable {
+  CLAIM_EVIDENCE_UNAVAILABLE_UNSPECIFIED = 0;
+  CLAIM_EVIDENCE_UNAVAILABLE_SOURCE_UNAVAILABLE = 1;
+  CLAIM_EVIDENCE_UNAVAILABLE_OWNER_CANCELLED = 2;
+  CLAIM_EVIDENCE_UNAVAILABLE_DISPATCH_UNCERTAIN = 3;
+  CLAIM_EVIDENCE_UNAVAILABLE_INVALID_REPLY = 4;
+}
+message ClaimEvidencePlaintextLocator { uint64 attachment_version = 1; uint64 offset = 2; uint32 length = 3; }
+message ClaimEvidencePdfLocator { uint64 attachment_version = 1; uint32 page = 2; }
+message ClaimEvidenceRow {
+  uint64 sequence = 1;
+  uint64 revision = 2;
+  uint64 project_generation = 3;
+  string reference_id = 4;
+  string unit_id = 5;
+  uint64 unit_revision = 6;
+  optional string source_title = 7;
+  optional string source_doi = 8;
+  oneof locator { ClaimEvidencePlaintextLocator plaintext = 9; ClaimEvidencePdfLocator pdf = 10; }
+  ClaimEvidenceAvailability source_availability = 11;
+  optional string claim_preview = 12; // sanitized <=128 characters
+  ClaimEvidenceState state = 13;
+  optional ClaimEvidenceGrade grade = 14; // actual assessed receipt only
+  optional string reason_preview = 15;
+  optional ClaimEvidenceUnavailable unavailable = 16;
+  optional uint64 observed_turn = 17; // actual receipt, no session/profile identifiers
+}
+message ResearchEvidenceReferenceRows { repeated ReferenceEvidenceRow rows = 1; }
+message ResearchEvidenceClaimRows { repeated ClaimEvidenceRow rows = 1; }
+message ResearchEvidencePage {
+  ResearchProgressScope scope = 1;
+  uint32 offset = 2;
+  uint32 total = 3;
+  oneof rows { ResearchEvidenceReferenceRows references = 4; ResearchEvidenceClaimRows claims = 5; }
+  optional uint32 next_offset = 6;
+}
+
+// Private native original-source picker, not a model/tool, generic read path
+// or browser capability. Scope is an actual current resident and its reviewed
+// reference. No input path or arbitrary library lookup.
+enum NativeResidentOriginalKind {
+  NATIVE_RESIDENT_ORIGINAL_KIND_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_ORIGINAL_KIND_PLAINTEXT = 1;
+  NATIVE_RESIDENT_ORIGINAL_KIND_MARKDOWN = 2;
+}
+message NativeResidentOriginalScope {
+  NativeResearchScope scope = 1; // exact MAIN owner
+  NativeResidentActorScope actor = 2;
+  string reference_id = 3;
+  string manifest_sha256 = 4; // exact reviewed reference digest
+}
+message NativeResidentOriginalListRequest {
+  NativeResidentOriginalScope source = 1;
+  uint32 offset = 2;
+  uint32 limit = 3; // 1..16
+}
+message NativeResidentOriginalChoice {
+  string selection_id = 1; // one-use per-page alias; extension-private
+  string attachment_id = 2;
+  uint64 attachment_version = 3;
+  string attachment_sha256 = 4;
+  uint64 byte_length = 5;
+  string display_name = 6; // safe basename, never a path or internal identifier
+  NativeResidentOriginalKind kind = 7;
+}
+message NativeResidentOriginalList {
+  NativeResidentOriginalScope source = 1;
+  string list_id = 2; // replaced by any subsequent list
+  string unit_id = 3;
+  uint64 unit_revision = 4;
+  uint32 offset = 5;
+  uint32 total = 6;
+  repeated NativeResidentOriginalChoice choices = 7;
+  optional uint32 next_offset = 8;
+}
+message NativeResidentOriginalOpenRequest {
+  NativeResidentOriginalScope source = 1;
+  string list_id = 2;
+  string selection_id = 3;
+}
+message NativeResidentOriginalDisplay {
+  NativeResidentOriginalScope source = 1;
+  string list_id = 2;
+  string selection_id = 3;
+  string unit_id = 4;
+  uint64 unit_revision = 5;
+  NativeResidentOriginalChoice choice = 6;
+  string display_receipt_id = 7;
+  string display_file = 8; // owner-only exact canonical local disposable COPY, never original
+  uint32 utf8_bom_bytes = 9; // 0 or 3, verified against bytes
+}
+
+
+// Native /newtask. An explicit recipient review archives one terminal task,
+// creates exactly one Pending successor and queues owner-reviewed archived
+// context. Never dispatches, retries, reassigns or extends a tool grant.
+message NativeTaskReplacementDraft {
+  string title = 1; // valid permanent descriptor, 1..16 Unicode scalar values
+  string prompt = 2; // new authored instruction, <=16 KiB
+  string reason = 3; // plain text, <=1024 bytes
+  string summary = 4; // owner-reviewed archived context, 1..128 Unicode scalar values
+  repeated ResearchHandoffReference references = 5; // explicit approved exact selections only
+  repeated ResearchHandoffArtifact artifacts = 6;
+}
+message NativeTaskReplacementRequest {
+  NativeResearchScope scope = 1; // MANUAL exact old task revision; never browser
+  string view_id = 2; // currently issued native research status
+  uint64 expected_revision = 3;
+  optional string session_epoch = 4;
+  optional uint64 active_turn = 5; // must be absent for reaped old actor
+  NativeTaskReplacementDraft draft = 6;
+}
+message NativeReplacementTaskView {
+  string task_id = 1;
+  uint64 revision = 2;
+  string authored_title = 3;
+  optional string permanent_title = 4;
+  ResearchTaskStatus status = 5;
+  bool result_usable = 6;
+}
+message NativeReplacementTodoView {
+  string todo_id = 1;
+  uint64 revision = 2;
+  string title = 3;
+  ResearchTodoStatus status = 4;
+}
+message NativeTaskReplacementPreview {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  uint64 schedule_revision = 3;
+  uint64 graph_revision = 4; // zero means no prior graph
+  NativeReplacementTaskView old_task = 5;
+  string old_attempt_id = 6;
+  string new_task_id = 7;
+  string new_title = 8;
+  string new_prompt = 9;
+  string reason = 10;
+  ResearchRoleReceipt role = 11;
+  string profile_name = 12; // reviewed owner display name; no profile ID
+  repeated NativeReplacementTaskView dependencies = 13;
+  NativeReplacementTaskView parent = 14;
+  string summary = 15;
+  repeated ResearchHandoffReference references = 16;
+  repeated ResearchHandoffArtifact artifacts = 17;
+  repeated NativeReplacementTodoView remaining_todos = 18;
+  string handoff_id = 19; // exact pending handoff identity, not displayed raw
+}
+// Same digest convention as graph/resident: request_sha256 hashes the exact
+// protobuf request; review_sha256 hashes this reverse frame with itself empty.
+message ReviewNativeTaskReplacement {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  NativeTaskReplacementRequest request = 4;
+  NativeTaskReplacementPreview preview = 5;
+}
+message NativeTaskReplacementDecision {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  bool approved = 4;
+}
+message NativeTaskReplacementResult {
+  bool applied = 1; // actual durable receipt only; deny/stale is an RPC error
+  string review_sha256 = 2;
+  string project_id = 3;
+  uint64 project_generation = 4;
+  string old_task_id = 5;
+  uint64 old_revision = 6; // reviewed pre-archive task revision
+  ResearchTaskStatus old_status = 7; // terminal status retained, not Invalidated
+  string old_attempt_id = 8;
+  string new_task_id = 9;
+  uint64 new_revision = 10; // Pending successor, equals sequence
+  string handoff_id = 11;
+  uint64 sequence = 12; // old archived revision as well
+  uint64 created_ms = 13;
+}
+
+
+// Exact native owner Rules read only. A separate authoring capability/reverse
+// review is required in a later lane; a read view is not an edit approval.
+enum NativeOwnerRuleLevel {
+  NATIVE_OWNER_RULE_LEVEL_UNSPECIFIED = 0;
+  NATIVE_OWNER_RULE_LEVEL_GLOBAL = 1;
+  NATIVE_OWNER_RULE_LEVEL_RESEARCH = 2;
+  NATIVE_OWNER_RULE_LEVEL_TASK = 3;
+}
+message NativeOwnerRuleScope {
+  string owner_session = 1;
+  NativeOwnerRuleLevel level = 2;
+  optional string project_id = 3;
+  optional uint64 project_generation = 4;
+  optional string task_id = 5;
+  optional uint64 task_revision = 6;
+}
+message NativeOwnerRulesRead { NativeOwnerRuleScope scope = 1; }
+message NativeOwnerRulesView {
+  NativeOwnerRuleScope scope = 1;
+  uint64 saved_revision = 2; // zero only for a verified absent scope
+  repeated string rules = 3; // at most 8 * 1024 UTF-8 bytes
 }

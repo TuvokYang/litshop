@@ -79,6 +79,19 @@ pub struct FrozenTranscriptTurn {
     pub epoch:String,pub turn:u64,
     start_sha256:String,terminal_sha256:Option<String>,
 }
+/// Immutable identities of one complete, independently launched chat epoch.
+/// No prompt, result, model ID or executable configuration is exposed by
+/// this type. This is a capture receipt only, not authority to summarize,
+/// stage, send or switch a session.
+#[derive(Clone,PartialEq,Eq)]
+pub struct FrozenIndependentEpoch{
+    local:String,epoch:String,through:u64,turns:Vec<FrozenTranscriptTurn>,sha256:String,
+}
+impl FrozenIndependentEpoch{
+    pub fn through_turn(&self)->u64{self.through}
+    pub fn turn_count(&self)->usize{self.turns.len()}
+    pub fn sha256(&self)->&str{&self.sha256}
+}
 impl FrozenTranscriptTurn{
     fn from_record(record:&TranscriptRecord)->Result<Self>{
         Ok(Self{epoch:record.start.session_epoch.clone(),turn:record.start.turn,
@@ -225,20 +238,57 @@ impl TurnTranscriptStore{
     /// journal order. No global enumeration or unrelated user conversations.
     /// New records/terminal publication after capture require a fresh view.
     pub fn freeze_coordinator_turns(&self,local:&str,project:&str,epochs:&[(String,u64)])->Result<Vec<FrozenTranscriptTurn>>{
-        self.freeze_bound_turns(local,project,epochs,None)
+        ensure!(valid_id(project)&&epochs.len()<=1024,"Invalid exact transcript selection");
+        let scoped=epochs.iter().map(|(epoch,generation)|(epoch.clone(),TranscriptScope{project_id:Some(project.into()),
+            project_revision:Some(*generation),task_id:None,task_attempt_id:None})).collect::<Vec<_>>();
+        self.freeze_scoped_turns(local,&scoped,false,|_|Ok(()))
     }
     /// Exact already-receipted task epoch, not discovery by user text or an
     /// arbitrary archive path. This reads only that one epoch directory.
     pub fn freeze_task_attempt_turns(&self,project:&str,generation:u64,task:&str,attempt:&str,epoch:&str)->Result<Vec<FrozenTranscriptTurn>>{
         ensure!(uuid(task)&&uuid(attempt),"Invalid child task transcript scope");
-        self.freeze_bound_turns(attempt,project,&[(epoch.to_owned(),generation)],Some((task,attempt)))
+        let scope=TranscriptScope{project_id:Some(project.into()),project_revision:Some(generation),
+            task_id:Some(task.into()),task_attempt_id:Some(attempt.into())};
+        self.freeze_scoped_turns(attempt,&[(epoch.to_owned(),scope)],false,|_|Ok(()))
     }
-    fn freeze_bound_turns(&self,local:&str,project:&str,epochs:&[(String,u64)],task:Option<(&str,&str)>)->Result<Vec<FrozenTranscriptTurn>>{
-        ensure!(valid_id(local)&&valid_id(project)&&epochs.len()<=1024&&epochs.iter().all(|(epoch,g)|uuid(epoch)&&*g>0),"Invalid exact transcript selection");
+    /// A live SessionManager supplies the host-only independent launch
+    /// observation. The owning research adapter must revalidate that actor
+    /// and its held chat catalog before and after this read. No arbitrary
+    /// user/model epoch argument or cross-device discovery.
+    pub fn capture_independent_epoch(&self,source:&crate::acp_sessions::IndependentCompactionSource,
+        result_guard:&crate::execution_result_guard::ResultGuard,current:&dyn Fn()->bool)->Result<FrozenIndependentEpoch>{
+        self.freeze_independent_bound(source.chat_id(),source.epoch(),source.through_turn(),result_guard,current)
+    }
+    fn freeze_independent_bound(&self,local:&str,epoch:&str,through:u64,
+        result_guard:&crate::execution_result_guard::ResultGuard,current:&dyn Fn()->bool)->Result<FrozenIndependentEpoch>{
+        ensure!(uuid(local)&&uuid(epoch)&&(2..=1024).contains(&through)&&current(),"Independent archive identity unavailable");
+        let turns=self.freeze_scoped_turns(local,&[(epoch.into(),TranscriptScope::default())],true,|record|{
+            ensure!(current(),"Independent archive capture cancelled");
+            let terminal=record.terminal.as_ref().context("Independent turn not terminal")?;
+            ensure!(!terminal.truncated,"Incomplete independent turn cannot be captured");
+            // Transcript starts/ends carry visible text only. Verify it at
+            // the existing disclosure boundary and retain only its immutable
+            // identity here. Never read tool payloads or hidden provider data.
+            result_guard.check_bytes(record.start.user_text.as_bytes())?;
+            result_guard.check_bytes(terminal.assistant_text.as_bytes())
+        })?;
+        ensure!(turns.len() as u64==through&&turns.iter().enumerate().all(|(i,t)|t.epoch==epoch&&t.turn==i as u64+1)
+            &&current(),"Incomplete, stale or restored-prefix independent epoch");
+        let mut h=Sha256::new();h.update(b"litshop.independent.compaction.epoch.v1\0");
+        h.update(local.as_bytes());h.update(epoch.as_bytes());h.update(through.to_le_bytes());
+        for turn in &turns{
+            h.update(turn.turn.to_le_bytes());h.update(turn.start_sha256.as_bytes());
+            h.update(turn.terminal_sha256.as_ref().context("Incomplete independent terminal identity")?.as_bytes());
+        }
+        Ok(FrozenIndependentEpoch{local:local.into(),epoch:epoch.into(),through,turns,sha256:format!("{:x}",h.finalize())})
+    }
+    fn freeze_scoped_turns(&self,local:&str,epochs:&[(String,TranscriptScope)],strict_complete:bool,
+        mut inspect:impl FnMut(&TranscriptRecord)->Result<()>)->Result<Vec<FrozenTranscriptTurn>>{
+        ensure!(valid_id(local)&&epochs.len()<=1024&&epochs.iter().all(|(epoch,scope)|uuid(epoch)&&scope.validate().is_ok()),"Invalid exact transcript selection");
         private_dir(&self.root,false,true)?;
         let mut rows=Vec::new();let mut bytes=0u64;let mut visited=0usize;
         let mut seen=std::collections::BTreeSet::new();
-        for(epoch,generation)in epochs{
+        for(epoch,scope)in epochs{
             ensure!(seen.insert(epoch),"Duplicate Coordinator epoch");
             let path=self.root.join(epoch);
             match fs::symlink_metadata(&path){
@@ -247,26 +297,34 @@ impl TurnTranscriptStore{
             }
             let dir=self.epoch_dir(epoch,false)?;
             let mut turns=std::collections::BTreeSet::new();
+            let mut ends=std::collections::BTreeSet::new();
             for file in fs::read_dir(&dir)?{
                 visited+=1;ensure!(visited<=MAX_ENTRIES,"Coordinator archive entry budget");
                 let file=file?;let name=file.file_name().to_string_lossy().into_owned();
-                let Some(n)=name.strip_suffix(".start.json").and_then(|n|n.parse::<u64>().ok())else{continue};
+                if strict_complete&&name.ends_with(".end.json"){
+                    let n=name.strip_suffix(".end.json").and_then(|n|n.parse::<u64>().ok()).context("Invalid independent terminal identity")?;
+                    ensure!(n>0&&name==format!("{n}.end.json")&&ends.insert(n)&&ends.len()<=1024,"Invalid independent terminal identity");
+                    continue;
+                }
+                let Some(n)=name.strip_suffix(".start.json").and_then(|n|n.parse::<u64>().ok())else{
+                    ensure!(!strict_complete||!name.ends_with(".start.json"),"Invalid independent turn identity");continue
+                };
                 ensure!(n>0&&name==format!("{n}.start.json")&&turns.insert(n),"Invalid Coordinator turn identity");
                 ensure!(rows.len()+turns.len()<=1024,"Coordinator archive turn budget");
             }
+            if strict_complete{ensure!(turns==ends,"Independent archive start/terminal prefix differs");}
             for turn in turns{
                 for name in [format!("{turn}.start.json"),format!("{turn}.end.json")]{
                     match fs::symlink_metadata(dir.join(name)){
                         Ok(m)=>{check_file(&m)?;bytes=bytes.checked_add(m.len()).context("Coordinator archive scan overflow")?;},
                         Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},
-                        Err(e)=>return Err(e.into())
+                        Err(e)=>return Err(e.into()),
                     }
                     ensure!(bytes<=MAX_SCAN,"Coordinator archive byte budget");
                 }
                 let r=self.read(epoch,turn)?;
-                ensure!(r.start.local_id==local&&r.start.scope.project_id.as_deref()==Some(project)
-                    &&r.start.scope.project_revision==Some(*generation)&&r.start.scope.task_id.as_deref()==task.map(|t|t.0)
-                    &&r.start.scope.task_attempt_id.as_deref()==task.map(|t|t.1),"Exact transcript scope mismatch");
+                ensure!(r.start.local_id==local && &r.start.scope==scope,"Exact transcript scope mismatch");
+                inspect(&r)?;
                 rows.push(FrozenTranscriptTurn::from_record(&r)?);
             }
         }
@@ -485,6 +543,53 @@ impl TurnTranscriptStore{
 }
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn independent_capture_rejects_foreign_incomplete_and_stale_epoch()->Result<()>{
+        let temp=tempfile::tempdir()?;let store=TurnTranscriptStore::open(temp.path())?;
+        let chat=uuid::Uuid::new_v4().to_string();let epoch=uuid::Uuid::new_v4().to_string();
+        let guard=crate::execution_result_guard::ResultGuard::default();
+        let first=store.begin(chat.clone(),epoch.clone(),1,TranscriptScope::default(),"Visible user message".into())?;
+        store.finish(&first,TurnOutcome::Completed,"Visible reply".into(),false,None)?;
+        let second=store.begin(chat.clone(),epoch.clone(),2,TranscriptScope::default(),"Second user message".into())?;
+        let capture=||store.freeze_independent_bound(&chat,&epoch,2,&guard,&||true);
+        assert!(capture().is_err(),"Missing terminal must not be accepted");
+        store.finish(&second,TurnOutcome::Cancelled,"Partial visible cancellation".into(),false,None)?;
+        let frozen=capture()?;assert_eq!(frozen.turn_count(),2);assert_eq!(frozen.through_turn(),2);
+        assert!(frozen==capture()?);
+        assert!(store.freeze_independent_bound(&uuid::Uuid::new_v4().to_string(),&epoch,2,&guard,&||true).is_err());
+        assert!(store.freeze_independent_bound(&chat,&epoch,3,&guard,&||true).is_err());
+        assert!(store.freeze_independent_bound(&chat,&epoch,2,&guard,&||false).is_err());
+        assert_eq!(store.read(&epoch,2)?.terminal.unwrap().outcome,TurnOutcome::Cancelled);
+        guard.block();assert!(capture().is_err()); // no raw text leaves a blocked boundary
+        let safe=crate::execution_result_guard::ResultGuard::default();
+        let another=uuid::Uuid::new_v4().to_string();
+        let scope=TranscriptScope{project_id:Some(uuid::Uuid::new_v4().to_string()),project_revision:Some(1),..Default::default()};
+        for n in 1..=2{
+            let start=store.begin(chat.clone(),another.clone(),n,scope.clone(),"Other project text".into())?;
+            store.finish(&start,TurnOutcome::Completed,"Other project reply".into(),false,None)?;
+        }
+        assert!(store.freeze_independent_bound(&chat,&another,2,&safe,&||true).is_err());
+        let missing=uuid::Uuid::new_v4().to_string();
+        let start=store.begin(chat.clone(),missing.clone(),2,TranscriptScope::default(),"Restored suffix".into())?;
+        store.finish(&start,TurnOutcome::Completed,"No prefix".into(),false,None)?;
+        assert!(store.freeze_independent_bound(&chat,&missing,2,&safe,&||true).is_err());
+        let truncated=uuid::Uuid::new_v4().to_string();
+        for n in 1..=2{
+            let start=store.begin(chat.clone(),truncated.clone(),n,TranscriptScope::default(),"Original text".into())?;
+            store.finish(&start,TurnOutcome::Completed,"Visible answer".into(),n==2,None)?;
+        }
+        assert!(store.freeze_independent_bound(&chat,&truncated,2,&safe,&||true).is_err());
+        let third=store.begin(chat.clone(),epoch.clone(),3,TranscriptScope::default(),"New epoch turn".into())?;
+        store.finish(&third,TurnOutcome::Completed,"New visible reply".into(),false,None)?;
+        assert!(store.freeze_independent_bound(&chat,&epoch,2,&safe,&||true).is_err());
+        assert_ne!(frozen.sha256(),store.freeze_independent_bound(&chat,&epoch,3,&safe,&||true)?.sha256());
+        let synthetic=store.epoch_dir(&epoch,false)?;
+        fs::copy(synthetic.join("3.end.json"),synthetic.join("4.end.json"))?;
+        assert!(store.freeze_independent_bound(&chat,&epoch,3,&safe,&||true).is_err(),"Orphan terminal cannot be silently ignored");
+        // Original immutable visible history remains readable; no rewrite.
+        assert_eq!(store.read(&epoch,1)?.terminal.unwrap().assistant_text,"Visible reply");
+        Ok(())
+    }
     #[test]
     fn exact_coordinator_epoch_freeze_binds_terminal_and_project()->Result<()>{
         let temp=tempfile::tempdir()?;

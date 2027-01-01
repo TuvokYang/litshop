@@ -39,9 +39,56 @@ pub fn builtins() -> Vec<Resource> {
      ("workflows","publish-extension",include_str!("../resources/workflows/publish-extension.md"))]
     .into_iter().map(|(m,id,body)| Resource::parse(format!("builtin/{m}/{id}"),m,None,body).expect("invalid packaged extension")).collect()
 }
+/// Owner-side read-only summary of actual packaged global resources. A
+/// missing policy file has the runtime's enabled default. An unreadable,
+/// corrupt or replaced policy is an error, not "all enabled". No body,
+/// local plugin path, workspace content or task authority is returned.
+pub struct GlobalResourceSummary {
+    pub id:String,pub name:String,pub module:&'static str,pub selected:bool,
+}
+pub fn global_builtin_selections(registry:&Path)->Result<Vec<GlobalResourceSummary>>{
+    let dir=registry.parent().context("missing device settings")?;
+    let path=dir.join("study-extensions.sqlite3");
+    crate::agent_chat_catalog::regular(&path)?;
+    let exists=path.try_exists()?;
+    let policy=if exists{Some(Policy::open_for_load(registry)?)}else{None};
+    let project=||->Result<Vec<GlobalResourceSummary>>{
+        builtins().into_iter().map(|r|{
+            let selected=policy.as_ref().map(|p|p.selected(&r,Scope::Global)).transpose()?.unwrap_or(true);
+            Ok(GlobalResourceSummary{id:r.id,name:r.title,module:r.module,selected})
+        }).collect()
+    };
+    let result=if let Some(p)=&policy{let tx=p.db.unchecked_transaction()?;let rows=project()?;tx.commit()?;rows}else{project()?};
+    crate::agent_chat_catalog::regular(&path)?;
+    ensure!(path.try_exists()?==exists,"global extension settings changed");Ok(result)
+}
+#[cfg(test)]
+#[test]
+fn owned_global_builtin_summary_reads_saved_switch_without_creating_policy()->Result<()>{
+    let d=tempfile::tempdir()?;let registry=d.path().join("agent-profiles.json");let path=d.path().join("study-extensions.sqlite3");
+    let before=global_builtin_selections(&registry)?;
+    assert_eq!(before.len(),builtins().len());assert!(before.iter().all(|r|r.selected));assert!(!path.exists());
+    let policy=Policy::open(&registry)?;
+    let catalog=Catalog{entries:builtins(),..Default::default()};
+    let first=&catalog.entries[0];
+    policy.set(&catalog,&first.id,Scope::Global,false,&first.digest)?;
+    drop(policy);let saved=fs::read(&path)?;
+    let projected=global_builtin_selections(&registry)?;
+    assert!(!projected.iter().find(|r|r.id==first.id).unwrap().selected);
+    assert_eq!(projected.iter().filter(|r|r.selected).count(),projected.len()-1);
+    assert_eq!(fs::read(&path)?,saved);
+    fs::write(&path,"corrupt policy")?;
+    assert!(global_builtin_selections(&registry).is_err());
+    assert_eq!(fs::read(&path)?,b"corrupt policy");
+    Ok(())
+}
 fn slug(s:&str)->bool{(1..=64).contains(&s.len())&&s.starts_with(|c:char|c.is_ascii_lowercase())&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')}
 #[derive(Default,Serialize)]
 pub struct Catalog { workspace:Option<Uuid>, pub entries: Vec<Resource>, pub skipped: usize }
+/// Device-global settings show the actual packaged capabilities without
+/// requiring a selected research project or granting access to local files.
+/// Only owner-side Policy::apply can change the global switches.
+pub fn global_catalog()->Catalog{Catalog{workspace:None,entries:builtins(),skipped:0}}
 pub fn discover(ws:&WorkspaceLease)->Result<Catalog> {
     let mut out=Catalog{workspace:Some(ws.project_id()),entries:builtins(),skipped:0};
     // Look up the exact two directories, without walking unrelated project files.
@@ -197,6 +244,8 @@ impl Policy {
     /// A running session keeps its existing immutable snapshot until an
     /// authorized handoff. No file is read when no workspace material is enabled.
     pub fn for_launch(registry:&Path,project:&crate::study_project::StudyProject,workspace:Uuid,task:Option<Uuid>)->Result<FrozenExtensions>{
+        let snapshot_scope=project.snapshot()?;
+        ensure!(Uuid::parse_str(&snapshot_scope.id)?==workspace,"workspace binding changed");
         let mut policy=Self::open(registry)?;
         let has_local:bool=policy.db.query_row("SELECT EXISTS(SELECT 1 FROM selection WHERE scope=? AND reviewed IS NOT NULL AND onoff=1)",[Scope::Workspace(workspace).key()],|r|r.get(0))?;
         let current=if has_local{
@@ -205,7 +254,9 @@ impl Policy {
             discover(&lease)?.entries.into_iter().filter(|r|r.source.is_some()).map(|r|(r.id,r.digest)).collect::<BTreeMap<_,_>>()
         }else{BTreeMap::new()};
         let mut snapshot=policy.freeze_matching(workspace,task,Some(&current))?;
-        snapshot.binding=Some(LaunchBinding{registry:registry.to_owned(),project:project.clone(),workspace,task});
+        let now=project.snapshot()?;
+        ensure!(now.id==snapshot_scope.id&&now.generation==snapshot_scope.generation,"workspace binding changed");
+        snapshot.binding=Some(LaunchBinding{registry:registry.to_owned(),project:project.clone(),workspace,task,generation:snapshot_scope.generation});
         Ok(snapshot)
     }
     /// Returns one immutable snapshot assembled from packaged authoring text
@@ -260,10 +311,10 @@ impl Policy {
     }
 }
 #[derive(Clone)]
-struct LaunchBinding{ registry:std::path::PathBuf, project:crate::study_project::StudyProject, workspace:Uuid, task:Option<Uuid> }
+struct LaunchBinding{ registry:std::path::PathBuf, project:crate::study_project::StudyProject, workspace:Uuid, task:Option<Uuid>, generation:u64 }
 #[derive(Clone,Serialize)]
 pub struct FrozenExtensions{
-    pub sha256:String,pub revisions:BTreeMap<String,String>,pub text:String,
+    sha256:String,revisions:BTreeMap<String,String>,text:String,
     #[serde(skip)]resources:BTreeMap<String,(Entry,String)>,
     #[serde(skip)]binding:Option<LaunchBinding>
 }
@@ -274,6 +325,22 @@ impl std::fmt::Debug for FrozenExtensions {
     }
 }
 impl FrozenExtensions {
+    pub fn sha256(&self)->&str{&self.sha256}
+    pub fn revisions(&self)->&BTreeMap<String,String>{&self.revisions}
+    pub fn text(&self)->&str{&self.text}
+    /// Runtime surfaces must use the exact scope that supplied the frozen
+    /// descriptions and policy. An owner-only preview (freeze without a live
+    /// launch binding) cannot be attached to a provider, even if its names
+    /// or all its revisions happen to match another task.
+    pub(crate) fn validate_scope(&self,workspace:Uuid,task:Option<Uuid>)->Result<()>{
+        let binding=self.binding.as_ref().context("missing extension launch binding")?;
+        ensure!(binding.workspace==workspace&&binding.task==task,"extension launch scope mismatch");
+        ensure!(self.revisions.len()==self.resources.len()&&self.resources.iter().all(|(name,(entry,body))|
+            self.revisions.get(name).is_some_and(|r|r==entry.revision()&&r==&digest(body))),
+            "extension snapshot contents changed");
+        ensure!(self.sha256==digest(&serde_json::to_string(&(&self.text,&self.revisions))?),"extension snapshot metadata changed");
+        Ok(())
+    }
     pub fn entries(&self)->Vec<Entry>{self.resources.values().map(|(e,_)|e.clone()).collect()}
     fn pinned_body(&self,name:&str,revision:&str)->Result<&str>{
         self.resources.get(name).filter(|(e,_)|e.revision()==revision).map(|(_,s)|s.as_str()).context("extension unavailable")
@@ -286,6 +353,8 @@ impl FrozenExtensions {
         let check=||->Result<()>{
             let binding=self.binding.as_ref().context("no live project binding")?;
             binding.project.revalidate()?;
+            let snapshot=binding.project.snapshot()?;
+            ensure!(Uuid::parse_str(&snapshot.id)?==binding.workspace&&snapshot.generation==binding.generation,"extension launch scope changed");
             let local=name.starts_with("workspace/");
             if local{
                 let (_,module,slug)=name.split_once('/').and_then(|(a,b)|b.split_once('/').map(|(m,s)|(a,m,s))).context("invalid document name")?;
@@ -312,6 +381,54 @@ mod tests {
  use crate::study_workspace::{WorkspaceRootReview,WorkspaceRights};
  use std::os::unix::fs::{symlink,DirBuilderExt};
  fn private(path:&Path){fs::DirBuilder::new().mode(0o700).create(path).unwrap();}
+ #[test]
+ fn owner_global_catalog_toggles_same_runtime_policy_without_workspace()->Result<()>{
+    let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+    let registry=temp.path().join("agent-profiles.json");
+    let catalog=global_catalog();
+    assert!(catalog.entries.iter().all(|r|r.source.is_none()));
+    let item=catalog.entries.iter().find(|r|r.module=="skills").unwrap();
+    let mut policy=Policy::open(&registry)?;
+    assert!(policy.selected(item,Scope::Global)?);
+    let edit=(Scope::Global,item.id.clone(),item.digest.clone(),true,false);
+    policy.apply(&catalog,&[edit.clone()])?;
+    assert!(!policy.selected(item,Scope::Global)?);
+    assert!(policy.apply(&catalog,&[edit]).is_err());
+    assert!(!policy.freeze(Uuid::new_v4(),None)?.revisions.contains_key(&item.id));
+    drop(policy);
+    assert!(!Policy::open(&registry)?.selected(item,Scope::Global)?);
+    Ok(())
+ }
+ #[test]
+ fn packaged_authoring_starters_load_exact_body_and_keep_prior_disabled_choice()->Result<()>{
+    let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+    let library=temp.path().join("library");private(&library);
+    let project=crate::study_project::StudyProject::create(&temp.path().join("studies"),&library,"Authoring fixtures","")?;
+    let w=Uuid::parse_str(&project.snapshot()?.id)?;
+    let registry=temp.path().join("agent-profiles.json");
+    let catalog=global_catalog();
+    let ids=catalog.entries.iter().map(|r|r.id.as_str()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids,std::collections::BTreeSet::from(["builtin/skills/author-skill","builtin/skills/author-workflow","builtin/skills/author-ptc","builtin/workflows/verify-extension","builtin/workflows/publish-extension"]));
+    assert!(global_builtin_selections(&registry)?.iter().all(|r|r.selected));
+    let id="builtin/skills/author-ptc";
+    let current=catalog.entries.iter().find(|r|r.id==id).unwrap();
+    let frozen=Policy::for_launch(&registry,&project,w,None)?;
+    assert!(frozen.text().contains(id));assert!(!frozen.text().contains("export function run")&&!frozen.text().contains("manifest.json"));
+    let body=frozen.load_body(id,&current.digest)?;assert_eq!(body,current.content());
+    assert!(body.contains("TypeScript 5.7.3")&&body.contains("语法及字节码形成检查")&&body.contains("当前不可用"));
+    let old_text=frozen.text().to_owned();let old_hash=frozen.sha256().to_owned();
+    // A packaged update changes its body hash, not the previously saved
+    // global OFF preference of the same stable built-in name.
+    let old=Resource::parse(id.to_owned(),"skills",None,"# Prior packaged authoring\nDescription: Older body")?;
+    assert_ne!(old.digest,current.digest);
+    let policy=Policy::open(&registry)?;
+    policy.set(&Catalog{entries:vec![old.clone()],..Default::default()},id,Scope::Global,false,&old.digest)?;
+    assert!(!policy.selected(current,Scope::Global)?);
+    assert!(frozen.load_body(id,&current.digest).is_err());
+    assert_eq!(frozen.text(),old_text);assert_eq!(frozen.sha256(),old_hash);
+    assert!(!Policy::for_launch(&registry,&project,w,None)?.revisions().contains_key(id));
+    Ok(())
+ }
  #[test]
  fn catalog_and_new_session_snapshot_apply_only_reviewed_content()->Result<()>{
     let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
@@ -361,6 +478,77 @@ mod tests {
     assert!(!policy.freeze(w,Some(t))?.revisions.contains_key(&b.id));
     drop(policy);
     assert!(!Policy::open(&registry)?.freeze(w,Some(t))?.revisions.contains_key(&b.id));
+    Ok(())
+ }
+ #[test]
+ fn exact_task_extension_snapshot_and_lazy_load_do_not_cross_or_refresh()->Result<()>{
+    use crate::lazy_transport::LazyTransport;
+    use litshop_plugins::acp::LazyNativeView;
+    use serde_json::json;
+    let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+    let library=temp.path().join("library");private(&library);
+    let project=crate::study_project::StudyProject::create(&temp.path().join("studies"),&library,"Example","")?;
+    let w=Uuid::parse_str(&project.snapshot()?.id)?;let a=Uuid::new_v4();let b=Uuid::new_v4();
+    let registry=temp.path().join("agent-profiles.json");
+    // Even a global-only catalogue must be bound to the exact project.
+    assert!(Policy::for_launch(&registry,&project,Uuid::new_v4(),Some(a)).is_err());
+    let skill_dir=project.workspace().join(".agents/skills/example");
+    let workflow_dir=project.workspace().join(".agents/workflows");
+    fs::create_dir_all(&skill_dir)?;fs::create_dir_all(&workflow_dir)?;
+    let skill_body=format!("# Example skill\nDescription: {}\n\nSkill body fixture.", "研".repeat(400));
+    let workflow_body="# Example workflow\nDescription: Review sources\n\nWorkflow body fixture.";
+    fs::write(skill_dir.join("SKILL.md"),&skill_body)?;
+    fs::write(workflow_dir.join("example.md"),workflow_body)?;
+    let lease=project.review_workspace()?.approve(true,WorkspaceRights::READ_ONLY)?;
+    let catalog=discover(&lease)?;drop(lease);
+    let skill=catalog.entries.iter().find(|r|r.id=="workspace/skills/example").unwrap();
+    let workflow=catalog.entries.iter().find(|r|r.id=="workspace/workflows/example").unwrap();
+    let mut policy=Policy::open(&registry)?;
+    for r in [skill,workflow]{policy.set(&catalog,&r.id,Scope::Workspace(w),true,&r.digest)?;}
+    let snap_a=Policy::for_launch(&registry,&project,w,Some(a))?;
+    let snap_b=Policy::for_launch(&registry,&project,w,Some(b))?;
+    let public=snap_a.entries();let desc=public.iter().find(|e|e.name()==skill.id).unwrap().public().description;
+    assert_eq!(desc.len(),1023);assert_eq!(desc.chars().count(),341);
+    assert!(!snap_a.text.contains("body fixture"));
+    // The two task descriptions can be byte-identical. That equality is
+    // not a scope proof, nor is a host-only policy preview a live snapshot.
+    assert_eq!(snap_a.sha256,snap_b.sha256);
+    assert!(LazyTransport::new(w,Some(b),&[],Some(snap_a.clone())).is_err());
+    assert!(LazyTransport::new(w,None,&[],Some(snap_a.clone())).is_err());
+    assert!(LazyTransport::new(Uuid::new_v4(),Some(a),&[],Some(snap_a.clone())).is_err());
+    assert!(LazyTransport::new(w,Some(a),&[],Some(policy.freeze(w,Some(a))?)).is_err());
+    let mut altered=snap_a.clone();altered.text.push_str("Unreviewed description");
+    assert!(LazyTransport::new(w,Some(a),&[],Some(altered)).is_err());
+    let def=json!({"name":"get_item","inputSchema":{"type":"object"}});
+    let surface=LazyTransport::new(w,Some(a),&[def.clone()],Some(snap_a.clone()))?;
+    let other=LazyTransport::new(w,Some(b),&[def.clone()],Some(snap_b))?;
+    assert_eq!(surface.visible_definitions()?.len(),2);
+    assert!(!surface.is_active(&skill.id)&&!surface.is_active(&workflow.id));
+    let skill_args=json!({"name":skill.id});let workflow_args=json!({"name":workflow.id});
+    // The same native and XML lazy adapter paths return the exact pinned
+    // body, not a schema, and the loader never invokes a tool dispatcher.
+    assert_eq!(surface.load(&skill_args)?["content"].as_str(),Some(skill_body.as_str()));
+    assert_eq!(surface.xml_call("load",&workflow_args,||true,||panic!("Loader dispatched a tool"))?["content"].as_str(),Some(workflow_body));
+    assert_eq!(surface.visible_definitions()?.len(),2);
+    assert!(surface.load(&json!({"name":"get_item"})).is_ok());
+    for _ in 0..2{surface.xml_call("get_item",&json!({}),||true,||Ok(json!({"fixture":true})))?;}
+    assert!(other.restore_preload(surface.make_preload()?).is_err());
+    let same=LazyTransport::new(w,Some(a),&[def],Some(snap_a.clone()))?;
+    assert_eq!(same.restore_preload(surface.make_preload()?)?,["get_item"]);
+    // Changing owner policy cannot rewrite the held prompt or load
+    // another revision. Other tasks still have their independent view.
+    let old_text=snap_a.text.clone();let old_sha=snap_a.sha256.clone();
+    policy.set(&catalog,&skill.id,Scope::Task(w,a),false,&skill.digest)?;
+    assert!(surface.load(&skill_args).is_err());
+    assert_eq!(other.load(&skill_args)?["content"].as_str(),Some(skill_body.as_str()));
+    assert_eq!(snap_a.text,old_text);assert_eq!(snap_a.sha256,old_sha);
+    assert!(!Policy::for_launch(&registry,&project,w,Some(a))?.revisions.contains_key(&skill.id));
+    policy.set(&catalog,&workflow.id,Scope::Workspace(w),false,&workflow.digest)?;
+    assert!(surface.xml_call("load",&workflow_args,||true,||panic!("Loader dispatched a tool")).is_err());
+    assert!(other.load(&workflow_args).is_err());
+    assert!(other.load(&skill_args).is_ok());
+    project.update_metadata(project.snapshot()?.generation,"Changed example","")?;
+    assert!(other.load(&skill_args).is_err());
     Ok(())
  }
  #[test]

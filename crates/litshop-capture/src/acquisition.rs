@@ -266,6 +266,8 @@ enum Key {
     Pmid(String),
     Pmcid(String),
     EuropePmc(String, String),
+    WebOfScience(String),
+    IeeeXplore(String),
 }
 fn arxiv_base(raw: &str) -> Option<String> {
     let id = normalize_arxiv(raw)?;
@@ -312,6 +314,8 @@ fn identity_key(identity: &LiteratureIdentity) -> Result<Key> {
         LiteratureIdentity::Pmid(v) => normalize_pmid(v).map(Key::Pmid),
         LiteratureIdentity::Pmcid(v) => pmcid(v).map(Key::Pmcid),
         LiteratureIdentity::EuropePmc { source, id } => europe(source, id),
+        LiteratureIdentity::WebOfScience(v) => crate::literature_search::wos_uid(v).map(Key::WebOfScience),
+        LiteratureIdentity::IeeeXplore(v) => crate::literature_search::ieee_number(v).map(Key::IeeeXplore),
     };
     key.ok_or_else(|| anyhow!("invalid verified acquisition identity"))
 }
@@ -350,6 +354,8 @@ fn metadata_keys(m: &Metadata) -> BTreeSet<Key> {
             keys.insert(key);
         }
     }
+    if let Some(v)=m.extra.get("wos_uid").and_then(|v|crate::literature_search::wos_uid(v)){keys.insert(Key::WebOfScience(v));}
+    if let Some(v)=m.extra.get("ieee_article_number").and_then(|v|crate::literature_search::ieee_number(v)){keys.insert(Key::IeeeXplore(v));}
     if let Some(url) = m.url.as_deref() {
         if url.starts_with("https://arxiv.org/") || url.starts_with("http://arxiv.org/") {
             if let Some(v) = arxiv_base(url) {
@@ -366,6 +372,7 @@ fn metadata_keys(m: &Metadata) -> BTreeSet<Key> {
         if let Some(v) = normalize_doi(url) {
             keys.insert(Key::Doi(v));
         }
+        if let Some(v)=crate::provider_identity(url).and_then(|v|v.strip_prefix("ieee:").and_then(crate::literature_search::ieee_number)) { keys.insert(Key::IeeeXplore(v)); }
     }
     keys
 }
@@ -948,6 +955,22 @@ mod tests {
     fn collection(lib: &mut Library) -> Result<(String, u64)> {
         let id = lib.create_collection(lib.organization()?.revision, "Papers", None)?;
         Ok((id, lib.organization()?.revision))
+    }
+    #[test]
+    fn acquisition_authenticated_metadata_provider_ids_and_no_pdf_authority()->Result<()> {
+        let temp=tempfile::tempdir()?;let mut lib=Library::open(temp.path())?;
+        let (id,revision)=collection(&mut lib)?;let reader=LibraryReader::open(lib.root())?;let cancel=AtomicBool::new(false);
+        for (provider,data,field,expected) in [
+            (SearchProvider::WebOfScience,br#"{"metadata":{"page":1,"total":1},"hits":[{"uid":"WOS:TEST123","title":"WOS metadata no DOI"}]}"#.as_slice(),"wos_uid","WOS:TEST123"),
+            (SearchProvider::IeeeXplore,br#"{"total_records":1,"articles":[{"article_number":7777,"title":"IEEE metadata no DOI","access_type":"Open Access"}]}"#.as_slice(),"ieee_article_number","7777"),
+        ]{
+            let query=LiteratureQuery::new(provider,"fixture",1)?;
+            let hit=parse_search_fixture(&query,data)?.hits.into_iter().next().unwrap();
+            assert!(hit.public_pdf().is_none());assert!(AcquisitionReview::prepare(&reader,hit.clone(),&id,revision,AcquisitionMode::PublicPdf).is_err());
+            let receipt=AcquisitionReview::prepare(&reader,hit.clone(),&id,revision,AcquisitionMode::MetadataOnly)?.stage(true,&cancel)?.publish(&mut lib,true,&cancel)?;
+            let stored=lib.load(&receipt.unit_id)?;assert!(stored.attachments.is_empty());assert_eq!(stored.metadata.extra[field],expected);assert_eq!(stored.metadata.collections,vec![collection_membership_key(&id)?]);
+            assert!(AcquisitionReview::prepare(&reader,hit,&id,revision,AcquisitionMode::MetadataOnly).is_err());
+        }Ok(())
     }
     #[test]
     fn acquisition_metadata_classification_and_duplicate_tombstone() -> Result<()> {

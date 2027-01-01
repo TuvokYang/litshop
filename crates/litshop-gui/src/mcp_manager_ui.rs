@@ -2209,9 +2209,8 @@ impl Render for McpManagerDialog {
                     .child(self.render_connections(cx))
                     .child(body),
             )
-            .child(
-                div()
-                    .h(px(26.))
+            .children((self.error.is_some()||self.notice.is_some()).then(||
+                div().flex().flex_col().gap_1().py_1()
                     .flex_shrink_0()
                     .px_3()
                     .min_w_0()
@@ -2230,7 +2229,7 @@ impl Render for McpManagerDialog {
                                 }
                             })
                     }))
-                    .children(self.notice.as_ref().map(|text| {
+                    .children(self.notice.as_ref().filter(|_|self.error.is_none()).map(|text| {
                         div()
                             .id("outmcp-notice")
                             .text_sm()
@@ -2245,7 +2244,7 @@ impl Render for McpManagerDialog {
                                 }
                             })
                     })),
-            )
+            ))
             .child(self.render_footer(cx))
     }
 }

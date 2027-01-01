@@ -421,6 +421,67 @@ impl LibraryReader {
     }
 }
 
+/// Host-only candidate cursor for the virtual research-result library root.
+    /// The position is the last *examined candidate*, not the last accepted
+    /// result; sparse pages must still advance. No write/attachment authority.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ResearchResultCandidateCursor {pub generation:String,pub after_id:String}
+pub const MAX_RESEARCH_RESULT_CANDIDATES:usize=12;
+const RESULT_CANDIDATE_SQL:&str="SELECT d.unit_id,i.title,d.revision,d.manifest_sha256,i.revision,p.revision,p.manifest_sha256,u.revision,u.manifest_sha256 FROM desktop_items d INDEXED BY desktop_type_order LEFT JOIN items i ON i.id=d.unit_id LEFT JOIN public_metadata_items p ON p.unit_id=d.unit_id LEFT JOIN unit_projection u ON u.id=d.unit_id WHERE d.type_missing=0 AND d.type_key=?1 AND d.unit_id>?2 ORDER BY d.unit_id LIMIT ?3";
+pub struct ResearchResultCandidates {
+    pub generation:String,pub manifests:Vec<UnitManifest>,pub next:Option<ResearchResultCandidateCursor>,
+}
+impl LibraryReader {
+    /// Recheck the same committed metadata epoch before releasing a
+    /// domain-validated candidate page. No whole-library reconstruction.
+    pub fn research_result_candidate_generation(&self)->Result<String>{
+        exact_snapshot(&self.root,|db|Ok(generation(db)?.generation))
+    }
+    /// The existing exact desktop type index is only a cheap candidate
+    /// filter. Every returned manifest is independently checked against the
+    /// current committed revision/digest; callers must additionally verify
+    /// the complete research-result domain seal before displaying a result.
+    pub fn read_research_result_candidates(&self,after:Option<&ResearchResultCandidateCursor>,limit:usize)->Result<ResearchResultCandidates>{
+        ensure!((1..=MAX_RESEARCH_RESULT_CANDIDATES).contains(&limit),"Invalid result candidate limit");
+        if let Some(c)=after{validate_id(&c.after_id)?;}
+        exact_snapshot(&self.root,|db|{
+            let g=generation(db)?.generation;
+            let kind=RESEARCH_RESULT_ITEM_TYPE.to_lowercase();
+            if let Some(c)=after{
+                ensure!(c.generation==g,"Result candidate cursor stale");
+                let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM desktop_items WHERE unit_id=?1 AND type_missing=0 AND type_key=?2)",params![c.after_id,kind],|row|row.get(0))?;
+                ensure!(exists,"Result candidate position differs");
+            }
+            // LIMIT the indexed candidate stream before interpreting any
+            // native manifests. Left joins detect instead of silently losing
+            // a candidate whose committed projection witness is incomplete.
+            let mut query=db.prepare_cached(RESULT_CANDIDATE_SQL)?;
+            let mut rows=query.query(params![kind,after.map(|c|c.after_id.as_str()).unwrap_or(""),limit+1])?;
+            let mut candidates=Vec::new();
+            while let Some(row)=rows.next()? {
+                let c=candidate(row)?;
+                ensure!(row.get::<_,Option<u64>>(4)?==Some(c.revision)
+                    &&row.get::<_,Option<u64>>(5)?==Some(c.revision)&&row.get::<_,Option<String>>(6)?.as_deref()==Some(c.sha.as_str())
+                    &&row.get::<_,Option<u64>>(7)?==Some(c.revision)&&row.get::<_,Option<String>>(8)?.as_deref()==Some(c.sha.as_str()),
+                    "Result candidate projection differs");
+                candidates.push(c);
+            }
+            let more=candidates.len()>limit;
+            candidates.truncate(limit);
+            let next=if more{candidates.last().map(|c|ResearchResultCandidateCursor{generation:g.clone(),after_id:c.id.clone()})}else{None};
+            let mut manifests=Vec::with_capacity(candidates.len());let mut total=0usize;
+            for c in candidates{
+                let (m,bytes)=read_exact(&self.root,&c,None)?;
+                ensure!(m.metadata.item_type.as_deref().is_some_and(|x|x.trim().to_lowercase()==kind),"Result candidate type differs");
+                total=total.checked_add(bytes).context("Result candidate byte count overflow")?;
+                ensure!(total<=MAX_BATCH_BYTES,"Result candidate byte bound exceeded; request smaller page");
+                manifests.push(m);
+            }
+            Ok(ResearchResultCandidates{generation:g,manifests,next})
+        })
+    }
+}
+
 impl LibraryReader {
     /// Already-authorized IDs only, in caller-supplied order. Every ID and
     /// exact expected revision is prevalidated before any native read. For
@@ -569,6 +630,29 @@ impl LibraryReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn result_candidate_page_uses_type_index_exact_cursor_and_no_ordinary_scan()->Result<()>{
+        let td=tempfile::tempdir()?;let root=td.path().join("library");let mut lib=Library::open(&root)?;
+        for _ in 0..5{lib.create_with_metadata("Ordinary noncandidate",Metadata::default())?;}
+        let mut expected=Vec::new();
+        for _ in 0..3{expected.push(lib.create_with_metadata("Same title",Metadata{item_type:Some(RESEARCH_RESULT_ITEM_TYPE.into()),..Default::default()})?);}
+        expected.sort();let reader=LibraryReader::open(&root)?;
+        let first=reader.read_research_result_candidates(None,1)?;assert_eq!(first.manifests[0].id,expected[0]);assert!(!is_sealed_research_result(&first.manifests[0]));
+        let after=first.next.context("candidate cursor")?;
+        let second=reader.read_research_result_candidates(Some(&after),1)?;assert_eq!(second.manifests[0].id,expected[1]);
+        let last=reader.read_research_result_candidates(second.next.as_ref(),1)?;assert_eq!(last.manifests[0].id,expected[2]);assert!(last.next.is_none());
+        let db=read_only_db(&root)?;
+        let mut stmt=db.prepare(&format!("EXPLAIN QUERY PLAN {RESULT_CANDIDATE_SQL}"))?;
+        let plan=stmt.query_map(params!["researchresult","",2],|r|r.get::<_,String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(plan.iter().any(|x|x.contains("SEARCH d USING INDEX desktop_type_order")), "{plan:?}");
+        assert!(!plan.iter().any(|x|x.contains("SCAN d")), "{plan:?}");drop(stmt);drop(db);
+        let mut wrong=after.clone();wrong.after_id=Uuid::new_v4().to_string();assert!(reader.read_research_result_candidates(Some(&wrong),1).is_err());
+        lib.create_with_metadata("Generation changed",Metadata::default())?;
+        assert_ne!(reader.research_result_candidate_generation()?,after.generation);assert!(reader.read_research_result_candidates(Some(&after),1).is_err());
+        assert!(reader.read_research_result_candidates(None,MAX_RESEARCH_RESULT_CANDIDATES+1).is_err());
+        Ok(())
+    }
+
 
     #[test]
     fn current_manifest_witness_exact_release_and_replacement_faults()->Result<()>{

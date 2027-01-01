@@ -221,24 +221,23 @@ impl Render for DuplicateDialog{
                     }).collect::<Vec<_>>()
                 })).size_full().min_h_0()));
         }
-        let mut footer=div().flex_shrink_0().flex().items_center().gap_2();
+        let mut footer=div().w_full().flex_shrink_0().flex().items_center().gap_2().pt_2().border_t_1().border_color(rgb(BORDER));
         if !busy{
             if review{
-                footer=footer.child(button("duplicate-back-review",i18n::action("agent.back")).on_click(cx.listener(|this,_,_,cx|{this.review=None;this.rows.clear();this.seen.clear();cx.notify();})));
-                let merge=button("duplicate-confirm",i18n::action("duplicate.merge"));
+                footer=footer.child(design_system::dialog_button("duplicate-back-review",i18n::action("agent.back")).on_click(cx.listener(|this,_,_,cx|{this.review=None;this.rows.clear();this.seen.clear();cx.notify();})));
+                let merge=design_system::dialog_button("duplicate-confirm",i18n::action("duplicate.merge"));
                 footer=footer.child(if all_seen{merge.on_click(cx.listener(|this,_,_,cx|{let result=this.apply(cx);this.attempt(result,cx);}))}else{merge.opacity(0.45)})
                     .children((!all_seen).then(||muted(crate::i18n::text("workspace.review.remaining"))));
             }else if self.group.is_some(){
-                footer=footer.child(button("duplicate-back",i18n::action("agent.back")).on_click(cx.listener(|this,_,_,cx|{this.group=None;this.target=None;this.sources.clear();cx.notify();})));
-                let preview=button("duplicate-preview",i18n::action("duplicate.preview"));
+                footer=footer.child(design_system::dialog_button("duplicate-back",i18n::action("agent.back")).on_click(cx.listener(|this,_,_,cx|{this.group=None;this.target=None;this.sources.clear();cx.notify();})));
+                let preview=design_system::dialog_button("duplicate-preview",i18n::action("duplicate.preview"));
                 footer=footer.child(if self.target.is_some()&&!self.sources.is_empty(){preview.on_click(cx.listener(|this,_,_,cx|{let result=this.preview(cx);this.attempt(result,cx);}))}else{preview.opacity(0.45)});
             }else{
-                footer=footer.child(button("duplicate-refresh",i18n::action("agent.refresh")).on_click(cx.listener(|this,_,_,cx|{let result=this.refresh(cx);this.attempt(result,cx);})));
+                footer=footer.child(design_system::dialog_button("duplicate-refresh",i18n::action("agent.refresh")).on_click(cx.listener(|this,_,_,cx|{let result=this.refresh(cx);this.attempt(result,cx);})));
             }
         }
-        footer=footer.child(div().flex_1()).children((!self.applying).then(||button("duplicate-close",i18n::action("feedback.dismiss")).on_click(cx.listener(|_,_,window,_|window.remove_window()))));
+        footer=footer.child(div().flex_1()).children((!self.applying).then(||design_system::dialog_button("duplicate-close",i18n::action("feedback.dismiss")).on_click(cx.listener(|this,_,window,cx|{if !this.applying{window.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});}}))));
         div().size_full().flex().flex_col().p_3().gap_2().bg(rgb(design_system::SURFACE))
-            .child(heading(crate::i18n::text("duplicate.finder")))
             .children(busy.then(||muted(crate::i18n::text(if self.applying{"duplicate.merging"}else{"duplicate.scanning"}))))
             .children(self.error.as_ref().map(|e|div().text_sm().text_color(rgb(0xB42318)).child(literal(e))))
             .child(body).child(footer)

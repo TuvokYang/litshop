@@ -1,4 +1,5 @@
 {
+  "agent.cancelled-before-dispatch": {"compact": "发送前取消", "full": "发送前取消"},
   "agent.subagent.profile": {"compact": "本地 Agent 配置", "full": "本地 Agent 配置"},
   "agent.subagent.program": {"compact": "执行程序", "full": "执行程序"},
   "agent.subagent.hash": {"compact": "程序摘要", "full": "程序摘要"},
@@ -21,6 +22,7 @@
   "secret.empty": {"compact": "空值", "full": "空值"},
   "secret.existing": {"compact": "已存在", "full": "已存在"},
   "secret.input": {"compact": "密钥", "full": "密钥"},
+  "secret.session-private": {"compact": "仅此会话", "full": "只在当前会话内存中保留，结束后清除"},
   "secret.session": {"compact": "会话", "full": "会话"},
   "secret.vault": {"compact": "系统库", "full": "系统库"},
   "secret.invalid": {"compact": "密钥无效", "full": "密钥无效"},
@@ -76,15 +78,39 @@
   },
   "agent.compact.candidate": {
     "compact": "摘要",
-    "full": "摘要调用 {passes} 次。请审核以下文本，应用仅保存摘要回执。"
+    "full": "摘要调用 {passes} 次。审核后应用，随后确认重新组装的提示词。"
   },
   "agent.compact.saved": {
-    "compact": "已存",
-    "full": "已生成压缩摘要，尚未切换。"
+    "compact": "完成",
+    "full": "压缩完成，新会话已就绪。"
   },
   "agent.compact.handoff": {
-    "compact": "切换",
-    "full": "原对话和上下文保持不变。当前界面尚不能切换到新的会话；未实际减少上下文占用。"
+    "compact": "续接",
+    "full": "原对话与历史记录完整保留。下次发送时仅一次带入审核后的摘要，不自动发送；上下文使用量以模型后续实际报告为准。"
+  },
+  "agent.compact.prepare-continuation": {
+    "compact": "准备",
+    "full": "正在准备重新组装的提示词…"
+  },
+  "agent.compact.review-continuation": {
+    "compact": "审核",
+    "full": "摘要已保存。审核新会话的模型配置和提示词，点击应用后切换。"
+  },
+  "agent.compact.scope-unchanged": {
+    "compact": "权限",
+    "full": "继续使用当前有效授权，不扩大文献、工作区、工具或外部连接范围。"
+  },
+  "agent.compact.connecting": {
+    "compact": "连接",
+    "full": "正在初始化新会话。取消或连接失败时保留原会话。"
+  },
+  "agent.compact.connect-failed": {
+    "compact": "失败",
+    "full": "新会话初始化失败，原会话未切换。"
+  },
+  "agent.compact.continue-apply": {
+    "compact": "应用",
+    "full": "应用审核后的提示词并切换会话"
   },
   "agent.compact.failed": {
     "compact": "失败",
@@ -203,6 +229,18 @@
   "pdf.external.preparing": {
     "compact": "准备",
     "full": "正在准备经核验的只读副本"
+  },
+  "reader.annotation.saving": {
+    "compact": "保存中",
+    "full": "正在后台保存批注…"
+  },
+  "reader.annotation.reopen-required": {
+    "compact": "重新打开",
+    "full": "批注保存状态需要核对。请重新打开 PDF 或文献库后检查原有批注，不要重复提交。"
+  },
+  "reader.annotation.saved-index-warning": {
+    "compact": "已保存",
+    "full": "独立 PDF 批注已保存；索引更新未完成，请重新打开文献库修复索引。"
   },
   "reader.annotation.stale": {
     "compact": "失效",
@@ -533,8 +571,56 @@
     "full": "确认当前操作"
   },
   "acquisition.open": {
-    "compact": "获取",
-    "full": "在线检索与获取文献"
+    "compact": "检索",
+    "full": "文献检索"
+  },
+  "acquisition.section.search": {
+    "compact": "检索",
+    "full": "检索与获取文献"
+  },
+  "acquisition.section.capture": {
+    "compact": "采集",
+    "full": "标识符、订阅与浏览器采集"
+  },
+  "acquisition.provider.wos.api": {
+    "compact": "Web of Science · API",
+    "full": "Web of Science · API"
+  },
+  "acquisition.provider.xplore.api": {
+    "compact": "IEEE Xplore · API",
+    "full": "IEEE Xplore · API"
+  },
+  "acquisition.provider.scholar": {
+    "compact": "Google 学术 · 浏览器",
+    "full": "Google 学术 · 浏览器"
+  },
+  "acquisition.provider.wos.browser": {
+    "compact": "Web of Science · 浏览器",
+    "full": "Web of Science · 浏览器"
+  },
+  "acquisition.api.credential": {
+    "compact": "API 凭据",
+    "full": "API 凭据"
+  },
+  "acquisition.api.credential.help": {
+    "compact": "仅用于该文献服务。已存在或失效的凭据可先在密钥管理器删除，再保存新凭据。",
+    "full": "仅用于该文献服务。已存在或失效的凭据可先在密钥管理器删除，再保存新凭据。"
+  },
+  "acquisition.api.unavailable": {
+    "compact": "该服务凭据不可用，请检查或配置 API 凭据。",
+    "full": "该服务凭据不可用，请检查或配置 API 凭据。"
+  },
+  "acquisition.api.review": {
+    "compact": "确认检索请求（元数据）",
+    "full": "确认检索请求（元数据）"
+  },
+  "acquisition.api.confirm": {
+    "compact": "确认检索",
+    "full": "确认检索"
+  },
+  "acquisition.api.manual.fulltext": {
+    "compact": "全文需在浏览器使用你已有的访问权限，再由采集器审查导入；不会自动下载受限内容。",
+    "full": "全文需在浏览器使用你已有的访问权限，再由采集器审查导入；不会自动下载受限内容。"
   },
   "acquisition.provider.crossref": {
     "compact": "索引",
@@ -2811,6 +2897,8 @@
     "compact": "详情",
     "full": "已核验安装 SHA256 {digest}"
   },
+  "reader.html-stream.layout": {"compact": "大型 HTML：已核验静态内容，分页阅读；不执行脚本，不支持旧索引锚点。", "full": "大型 HTML：已核验静态内容，分页阅读；不执行脚本，不支持旧索引锚点。"},
+  "reader.html-stream.page": {"compact": "第 {page} / {pages} 页", "full": "第 {page} / {pages} 页"},
   "dynamic.publication.chapter-block": {
     "compact": "详情",
     "full": "章节 {chapter}/{chapters} · 块 {start}–{end} / {total}"
@@ -3306,6 +3394,10 @@
   "footer.items": {
     "compact": "文献",
     "full": "篇"
+  },
+  "footer.open-literature": {
+    "compact": "打开",
+    "full": "已打开文献：{count}"
   },
   "footer.library": {
     "compact": "文献",
@@ -3999,7 +4091,7 @@
   },
   "open-library": {
     "compact": "打开",
-    "full": "打开文献库目录"
+    "full": "打开文献库文件夹"
   },
   "open-note-citation-picker": {
     "compact": "引用",
@@ -5806,6 +5898,10 @@
     "compact": "授权",
     "full": "授权"
   },
+  "text.backup": {
+    "compact": "备份",
+    "full": "备份"
+  },
   "text.backup-and-recovery": {
     "compact": "恢复",
     "full": "备份与恢复"
@@ -5950,6 +6046,10 @@
     "compact": "配置",
     "full": "文献库配置"
   },
+  "text.capture-tools": {
+    "compact": "采集",
+    "full": "文献采集"
+  },
   "text.literature-capture": {
     "compact": "采集",
     "full": "文献获取"
@@ -6057,6 +6157,10 @@
   "text.settings": {
     "compact": "设置",
     "full": "设置"
+  },
+  "text.sync-and-backup": {
+    "compact": "同步",
+    "full": "同步与备份"
   },
   "text.synchronization": {
     "compact": "同步",
@@ -6930,17 +7034,82 @@
     "compact": "自定",
     "full": "自定义"
   },
+  "agent.picker.program-folder": {
+    "compact": "目录",
+    "full": "选择 Agent 安装目录"
+  },
   "agent.picker.provider": {
     "compact": "来源",
     "full": "提供方"
   },
+  "agent.model.reference-overnight": {"compact":"跨午夜","full":"跨午夜"},
+  "agent.model.reference-offers": {"compact": "服务报价", "full": "服务报价"},
+  "agent.model.reference-only": {"compact": "目录参考，不代表当前 ACP", "full": "目录参考，不代表当前 ACP"},
+  "agent.model.reference-ambiguous": {"compact": "同名模型有多个目录身份，未选择报价", "full": "同名模型有多个目录身份，未选择报价"},
+  "agent.model.reference-vendor": {"compact": "模型厂商", "full": "模型厂商"},
+  "agent.model.reference-model": {"compact": "目录模型", "full": "目录模型"},
+  "agent.model.reference-missing": {"compact": "无精确服务报价", "full": "无精确服务报价"},
+  "agent.model.reference-provider": {"compact": "服务提供者", "full": "服务提供者"},
+  "agent.model.reference-endpoint": {"compact": "公开服务地址", "full": "公开服务地址"},
+  "agent.model.reference-price": {"compact": "价格参考", "full": "价格参考"},
+  "agent.model.reference-input": {"compact": "输入价格", "full": "输入价格"},
+  "agent.model.reference-output": {"compact": "输出价格", "full": "输出价格"},
+  "agent.model.reference-cache-read": {"compact": "缓存读取价格", "full": "缓存读取价格"},
+  "agent.model.reference-cache-write": {"compact": "缓存写入价格", "full": "缓存写入价格"},
+  "agent.model.reference-price-unknown": {"compact": "价格未知", "full": "价格未知"},
+  "agent.model.reference-price-partial": {"compact": "部分阶梯，不用于计费", "full": "部分阶梯，不用于计费"},
+  "agent.model.reference-truncated": {"compact": "目录参考列表已达到展示上限", "full": "目录参考列表已达到展示上限"},
+  "agent.model.reference-fresh": {"compact": "非缓存输入", "full": "非缓存输入"},
+  "agent.model.reference-inclusive": {"compact": "含缓存输入", "full": "含缓存输入"},
+  "agent.model.reference-timezone-unknown": {"compact": "时区未知", "full": "时区未知"},
+  "agent.model.reference-default-output": {"compact": "默认输出", "full": "默认最大输出（目录参考）"},
+  "agent.model.reference-long-decode": {"compact": "长解码上限（参考）", "full": "长解码条件上限（目录参考）"},
+  "agent.model.reference-shared-budget": {"compact": "共享预算（参考）", "full": "共享上下文预算（目录参考）"},
+  "agent.model.reference-long-decode-shared-note": {"compact": "共享预算，ACP 支持未核验", "full": "输入与生成（含推理消耗）共享该预算；不是独立输出配额，ACP 长解码支持未核验。"},
+  "agent.model.reference-long-decode-note": {"compact": "条件上限，ACP 支持未核验", "full": "仅为条件上限，ACP 长解码支持未核验。"},
+  "agent.model.overview": {"compact": "模型概览", "full": "模型概览"},
+  "agent.model.source-acp": {"compact": "ACP 上报", "full": "ACP 上报"},
+  "agent.model.source-reference": {"compact": "参考", "full": "模型目录参考"},
+  "agent.model.source-mixed": {"compact": "ACP + 参考", "full": "ACP 上报及目录参考"},
+  "agent.model.context-window": {"compact": "上下文", "full": "上下文窗口（token）"},
+  "agent.model.max-input": {"compact": "输入上限", "full": "输入上限（token）"},
+  "agent.model.max-output": {"compact": "输出上限", "full": "输出上限（token）"},
+  "agent.model.acp-transport": {"compact": "ACP 输入", "full": "ACP 输入支持"},
+  "agent.model.reference-capabilities": {"compact": "参考能力", "full": "模型能力（参考）"},
+  "agent.model.text-input": {"compact": "文本输入", "full": "文本输入"},
+  "agent.model.text-output": {"compact": "文本输出", "full": "文本输出"},
+  "agent.model.image-input": {"compact": "图像输入", "full": "图像输入"},
+  "agent.model.image-output": {"compact": "图像输出", "full": "图像输出"},
+  "agent.model.audio-input": {"compact": "音频输入", "full": "音频输入"},
+  "agent.model.audio-output": {"compact": "音频输出", "full": "音频输出"},
+  "agent.model.video-input": {"compact": "视频输入", "full": "视频输入"},
+  "agent.model.pdf-input": {"compact": "PDF 输入", "full": "PDF 输入"},
+  "agent.model.tool-calling": {"compact": "工具调用", "full": "工具调用"},
+  "agent.model.structured-output": {"compact": "结构化输出", "full": "结构化输出"},
+  "agent.model.reasoning": {"compact": "推理", "full": "推理"},
+  "agent.model.prompt-cache": {"compact": "提示词缓存", "full": "提示词缓存"},
+  "agent.model.streaming": {"compact": "流式输出", "full": "流式输出"},
+  "agent.model.web-search": {"compact": "网页搜索", "full": "网页搜索"},
+  "agent.model.web-fetch": {"compact": "网页读取", "full": "网页读取"},
+  "agent.model.code-execution": {"compact": "代码执行", "full": "代码执行"},
+  "agent.model.asr": {"compact": "语音识别", "full": "语音识别"},
+  "agent.model.tts": {"compact": "语音合成", "full": "语音合成"},
+  "agent.model.realtime": {"compact": "实时交互", "full": "实时交互"},
+  "agent.model.parallel-tool-calling": {"compact": "并行工具", "full": "并行工具"},
+  "agent.model.cache-read": {"compact": "缓存读取", "full": "缓存读取"},
+  "agent.model.cache-write": {"compact": "缓存写入", "full": "缓存写入"},
+  "agent.model.embedding": {"compact": "向量嵌入", "full": "向量嵌入"},
+  "agent.model.rerank": {"compact": "重排序", "full": "重排序"},
+  "agent.model.video-output": {"compact": "视频输出", "full": "视频输出"},
+  "agent.model.pdf-output": {"compact": "PDF 输出", "full": "PDF 输出"},
+  "agent.model.embedded-context": {"compact": "内嵌文档", "full": "内嵌文档"},
   "agent.budget.heading": {
-    "compact": "上下",
-    "full": "上下文"
+    "compact": "宿主预算",
+    "full": "宿主预算（估算）"
   },
   "agent.budget.label": {
     "compact": "预算",
-    "full": "宿主预算"
+    "full": "发送预算"
   },
   "agent.budget.hint": {
     "compact": "示例",
@@ -6952,7 +7121,7 @@
   },
   "agent.budget.note": {
     "compact": "说明",
-    "full": "留空不限制。发送前按 UTF-8 字节估算新增文本，加上已上报的占用量；不更改模型窗口。"
+    "full": "留空不限制。待发文本按 UTF-8 字节保守估计，并结合已上报的 token 占用；不改变模型上下文或输出上限。"
   },
   "agent.agy.heading": {
     "compact": "代理",
@@ -7006,6 +7175,11 @@
     "compact": "配置",
     "full": "Agent 配置"
   },
+  "agent.live.context-tier": {"compact":"窗口","full":"上下文档位"},
+  "agent.live.output-tier": {"compact":"输出","full":"最大输出档位"},
+  "agent.live.input-capabilities": {"compact":"能力","full":"可用输入"},
+  "agent.live.context-window-choice": {"compact":"窗口","full":"上下文窗口"},
+  "agent.live.max-output-choice": {"compact":"输出","full":"最大输出"},
   "agent.live.context": {
     "compact": "窗口",
     "full": "上下文用量与容量"
@@ -7046,6 +7220,8 @@
     "compact": "额度",
     "full": "额度（Agent 报告）"
   },
+  "agent.live.cache-reuse-warning-label": {"compact":"缓存","full":"缓存可能不复用"},
+  "agent.live.cache-reuse-warning": {"compact":"缓存","full":"模型或配置已变化，服务商先前的提示词缓存可能无法复用。仍可发送，实际开始新一轮后此提示消失。"},
   "agent.live.unreported": {
     "compact": "未知",
     "full": "未提供"
@@ -7252,7 +7428,7 @@
   },
   "agent.disconnect": {
     "compact": "断开",
-    "full": "断开当前 Agent"
+    "full": "断开连接"
   },
   "agent.limit": {
     "compact": "上限",
@@ -7898,6 +8074,10 @@
     "compact": "已测",
     "full": "连接测试通过"
   },
+  "agent.settings.saved-choice": {
+    "compact": "已配置",
+    "full": "已保存配置，尚未重新探测"
+  },
   "agent.settings.not-tested": {
     "compact": "未测",
     "full": "待测试"
@@ -8010,6 +8190,22 @@
     "compact": "待验",
     "full": "需要重新验证"
   },
+  "agent.settings.acp-context-choice": {
+    "compact": "窗口",
+    "full": "ACP 提供方实际上下文选择"
+  },
+  "agent.settings.acp-output-choice": {
+    "compact": "输出",
+    "full": "ACP 提供方实际最大输出选择"
+  },
+  "agent.settings.acp-choice-unavailable": {
+    "compact": "只读",
+    "full": "当前 ACP 提供方未报告受支持的可编辑档位。"
+  },
+  "agent.settings.acp-capacity-note": {
+    "compact": "档位",
+    "full": "仅可选择 ACP 当前实际报告的档位。档位不等于模型报告容量、目录参考或 Litshop 主机预算。"
+  },
   "agent.settings.options-none": {
     "compact": "无项",
     "full": "Agent 未返回可编辑会话选项"
@@ -8051,6 +8247,9 @@
     "compact": "访问",
     "full": "文献访问上限"
   },
+  "agent.transport.observed-native": {"compact": "原生工具", "full": "已检测到原生工具扩展"},
+  "agent.transport.observed-xml": {"compact": "XML 兼容", "full": "未声明原生工具扩展，XML 兼容待实际验证"},
+  "agent.transport.review-mismatch": {"compact": "调用方式变化", "full": "请选择当前配置所核验的工具调用方式，或重新测试连接"},
   "agent.settings.transport": {
     "compact": "方式",
     "full": "工具调用方式"
@@ -8198,6 +8397,22 @@
   "agent.tool.edit-annotation": {
     "compact": "批注",
     "full": "仅修改批注评论"
+  },
+  "agent.tool.result-prepare": {
+    "compact": "成果提案",
+    "full": "准备待审查的研究成果"
+  },
+  "agent.tool.result-search": {
+    "compact": "搜索成果",
+    "full": "搜索选定的研究成果"
+  },
+  "agent.tool.result-read": {
+    "compact": "读取成果",
+    "full": "读取选定的研究成果"
+  },
+  "agent.tool.result-link": {
+    "compact": "关联成果",
+    "full": "关联已封存的研究成果"
   },
   "agent.tool.reference-candidates": {
     "compact": "候选",
@@ -8446,6 +8661,10 @@
   "agent.catalog.review-hint": {
     "compact": "审阅",
     "full": "仅批准以下确切程序与参数进行 ACP 初始化检测；程序将独立运行，不授予文献访问权限。"
+  },
+  "agent.catalog.selected-path-invalid": {
+    "compact": "不符",
+    "full": "无法识别或校验所选路径的 Agent，请检查程序或安装目录。"
   },
   "agent.catalog.review-failed": {
     "compact": "失败",
@@ -8796,6 +9015,12 @@
   "study.archive.review-first": {"compact": "检查", "full": "先检查所选归档"},
   "study.archive.exported": {"compact": "完成", "full": "研究归档已导出"},
   "study.archive.imported": {"compact": "完成", "full": "研究归档已导入"},
+  "study.archive.restore-warnings": {"compact":"待核查","full":"恢复完成，{count} 项需要核查"},
+  "study.archive.warnings-unavailable": {"compact":"待核查","full":"研究已恢复，恢复附加结果未能核验。不要重复导入。"},
+  "study.archive.role-review": {"compact":"核验角色","full":"请在研究角色配置中重新核验本机 Agent。历史任务及图配置不会自动恢复授权。"},
+  "study.archive.roles-unavailable": {"compact":"重新绑定","full":"{count} 个角色缺少可用的本机配置，请重新绑定。"},
+  "study.archive.role-status-unavailable": {"compact":"核验角色","full":"本机角色状态未核验。请检查研究角色配置；历史授权不会自动恢复。"},
+  "study.archive.more-warnings": {"compact":"更多","full":"另有 {count} 项待核查。"},
   "study.archive.collection-conflicts": {"compact": "分类冲突", "full": "研究已导入，{count} 个分类冲突待核对"},
   "study.archive.references": {"compact": "文献", "full": "关联文献"},
   "study.archive.no-overwrite": {"compact": "冲突", "full": "确认导入，已有研究及文献不会被覆盖。"},
@@ -9101,6 +9326,8 @@
     "compact": "待补全",
     "full": "导入完成，索引待补全：{warnings} 条警告。新增 {imported}，跳过 {skipped}。报告：{path}"
   },
+  "package.dialog.zotero-report-unverified": {"compact":"报告待核查","full":"导入完成：新增 {imported}，跳过 {skipped}。转换报告未能确认保存，已导入的文献保留，请勿重复导入。"},
+  "package.dialog.zotero-index-report-unverified": {"compact":"待核查","full":"导入完成，索引待补全：{warnings} 条警告。新增 {imported}，跳过 {skipped}。转换报告未能确认保存，请勿重复导入。"},
   "package.dialog.zotero-finished": {
     "compact": "完成",
     "full": "新增 {imported}，跳过 {skipped}。报告：{path}"
@@ -9428,6 +9655,7 @@
     "full": "重开"
   },
   "study.graph.observed-interval": {"compact": "观测", "full": "统计观测时间区间"},
+  "study.graph.task-history": {"compact": "任务", "full": "任务历史"},
   "study.graph.tools-order": {"compact": "原供", "full": "原生 / 提供方实际观测工具调用"},
   "study.graph.tools-truncated": {"compact": "部分", "full": "工具观测已截断，计数为下限"},
   "study.task.tool-calls": {
@@ -9971,6 +10199,8 @@
     "full": "研究代理",
     "compact": "代理"
   },
+  "agent.role.translator": {"compact":"翻译","full":"翻译（一次性）"},
+  "agent.role.assistant": {"compact":"助手","full":"助手（持续）"},
   "study.agent.writer": {"compact": "写作", "full": "写作者"},
   "agent.settings.roles": {"compact": "角色", "full": "角色"},
   "study.agent.coordinator": {
@@ -9982,6 +10212,7 @@
     "compact": "执行"
   },
   "study.agent.verifier": {"compact": "验证", "full": "验证器"},
+  "study.agent.researcher": {"compact": "研究", "full": "研究器"},
   "study.agent.reviewer": {
     "full": "审查代理",
     "compact": "审查"
@@ -10765,6 +10996,7 @@
   "sync.reason.unknown": {"compact": "未知", "full": "诊断类型未知；通过详情查看原文。"},
   "agent.attachment.add": {"compact": "附件", "full": "添加图片、PDF、TXT 或 WAV"},
   "agent.attachment.unsupported": {"compact": "不符", "full": "当前 Agent 未声明支持该附件类型。文件仍保留。"},
+  "agent.attachment.credential-denied": {"compact": "敏感内容", "full": "附件可能包含密钥或凭据，未保存。原文件及剪贴板未修改；如需密钥，请通过会话的专用密钥输入提供。"},
   "agent.attachment.limit": {"compact": "超限", "full": "发送附件超过 ACP 传输限制（单项 2 MiB，总量约 3 MiB）。本地文件仍保留，请选用更小文件。"},
   "agent.attachment.retained": {"compact": "留存", "full": "留存附件（未绑定到已发送消息）"},
   "agent.composer.hint": {"compact": "输入", "full": "输入 @ 添加上下文，拖入文件或图片"},
@@ -10816,6 +11048,7 @@
   "result.workspace": {"compact": "工区", "full": "工作区"},
   "result.workspace-id": {"compact": "标识", "full": "工作区标识"},
   "result.project": {"compact": "研究", "full": "研究标识"},
+  "result.resident-service": {"compact": "常驻验证器：保留实际服务状态，不计入成果交付完成，也不代表科学验证通过。", "full": "常驻验证器：保留实际服务状态，不计入成果交付完成，也不代表科学验证通过。"},
   "result.tasks": {"compact": "任务", "full": "任务"},
   "result.parent": {"compact": "上级", "full": "上级目录"},
   "result.first": {"compact": "首页", "full": "第一页"},
@@ -10935,6 +11168,136 @@
   "workspace.sync.state.retaining": {"compact": "保留", "full": "正在最终验证候选目录"},
   "workspace.sync.state.retained": {"compact": "已存", "full": "已保留候选目录，尚未绑定"},
   "study.task.owner-input": {"compact": "输入", "full": "暂存输入（未送达）"},
+  "study.handoff.incoming": {"compact": "收到交接", "full": "收到交接"},
+  "study.handoff.outgoing": {"compact": "发出交接", "full": "发出交接"},
+  "study.handoff.pending": {"compact": "待交接", "full": "待交接"},
+  "study.handoff.sending": {"compact": "提交中", "full": "提交中"},
+  "study.handoff.admitted": {"compact": "API 已受理", "full": "API 已受理"},
+  "study.handoff.received": {"compact": "已接收", "full": "已接收"},
+  "study.handoff.uncertain": {"compact": "交接未确认", "full": "交接未确认"},
+  "study.handoff.failed": {"compact": "交接失败", "full": "交接失败"},
+  "study.handoff.historical": {"compact": "原历史会话暂不可直接定位", "full": "原历史会话暂不可直接定位"},
+  "study.handoff.first": {"compact": "回到首批", "full": "回到首批"},
+  "study.native.connect": {"compact": "连接代理", "full": "连接代理"},
+  "study.native.launch-limits": {"compact": "独立工作目录。未授予工作区、文献写入或外部工具权限。", "full": "独立工作目录。未授予工作区、文献写入或外部工具权限。"},
+  "study.native.main-scope": {"compact": "协调、进度表、任务分配及成果提议。", "full": "协调、进度表、任务分配及成果提议。"},
+  "study.native.manual-scope": {"compact": "手动对话保存在当前历史任务中，不自动恢复原任务。", "full": "手动对话保存在当前历史任务中，不自动恢复原任务。"},
+  "study.native.choose-coordinator": {"compact": "请先在研究角色设置中选择协调器。", "full": "请先在研究角色设置中选择协调器。"},
+  "study.native.reclaim": {"compact": "申请重新领取任务", "full": "申请重新领取任务"},
+  "study.native.reclaim-reason": {"compact": "用户在历史任务会话中申请重新领取任务。", "full": "用户在历史任务会话中申请重新领取任务。"},
+  "study.native.recorded-input": {"compact": "记录的输入", "full": "记录的输入"},
+  "study.native.history-continuation": {"compact": "消息续页", "full": "消息续页"},
+  "study.native.history-first": {"compact": "最早", "full": "最早"},
+  "study.native.history-previous": {"compact": "上一页", "full": "上一页"},
+  "study.native.history-next": {"compact": "下一页", "full": "下一页"},
+  "study.native.history-recent": {"compact": "最新", "full": "最新"},
+  "study.native.history-unavailable": {"compact": "研究对话记录暂不可用。", "full": "研究对话记录暂不可用。"},
+  "study.native.history-missing": {"compact": "未找到已归档的对话记录。", "full": "未找到已归档的对话记录。"},
+  "study.native.history-failed": {"compact": "对话归档失败，请检查记录；不要盲目重发。", "full": "对话归档失败，请检查记录；不要盲目重发。"},
+  "study.native.sent-not-archived": {"compact": "消息已提交，但归档失败。请勿重复发送。", "full": "消息已提交，但归档失败。请勿重复发送。"},
+  "study.native.login-required": {"compact": "该代理需要登录。请先完成代理登录，再连接。", "full": "该代理需要登录。请先完成代理登录，再连接。"},
+  "study.native.connecting": {"compact": "正在连接", "full": "正在连接"},
+  "study.native.closing": {"compact": "正在关闭", "full": "正在关闭"},
+  "study.native.other-manual-active": {"compact": "另一历史任务的会话尚未关闭", "full": "另一历史任务的会话尚未关闭"},
+  "study.graph.active": {"compact": "范围已启用", "full": "范围已启用"},
+  "study.graph.applied": {"compact": "图及明确指定的任务版本已保存", "full": "图及明确指定的任务版本已保存"},
+  "study.graph.apply": {"compact": "应用", "full": "应用"},
+  "study.graph.authorize": {"compact": "授权", "full": "授权"},
+  "study.graph.authorized": {"compact": "图配置范围已启用", "full": "图配置范围已启用"},
+  "study.graph.awaiting-pins": {"compact": "图版本已保存，但任务版本尚未固定。请单独审查固定版本，勿重复应用提案。", "full": "图版本已保存，但任务版本尚未固定。请单独审查固定版本，勿重复应用提案。"},
+  "study.graph.base-version": {"compact": "基础版本", "full": "基础版本"},
+  "study.graph.changes": {"compact": "变更", "full": "变更"},
+  "study.graph.contracts": {"compact": "任务接口", "full": "任务接口"},
+  "study.graph.declare-input": {"compact": "声明输入", "full": "声明输入"},
+  "study.graph.declare-output": {"compact": "声明输出", "full": "声明输出"},
+  "study.graph.digest": {"compact": "配置摘要", "full": "配置摘要"},
+  "study.graph.dismiss": {"compact": "拒绝提案", "full": "拒绝提案"},
+  "study.graph.dismissed": {"compact": "提案已拒绝", "full": "提案已拒绝"},
+  "study.graph.explicit-pins": {"compact": "明确固定任务", "full": "明确固定任务"},
+  "study.graph.inactive-history": {"compact": "历史范围未启用，需重新审查授权。", "full": "历史范围未启用，需重新审查授权。"},
+  "study.graph.include": {"compact": "加入图", "full": "加入图"},
+  "study.graph.inspect": {"compact": "读取", "full": "读取"},
+  "study.graph.requires-role-rebind": {"compact":"需重新绑定","full":"该历史版本仅供查看。请重新绑定角色并审查新图版本后固定。"},
+  "study.graph.invalid-version": {"compact": "此版本不存在、不属于当前研究代或不可验证。", "full": "此版本不存在、不属于当前研究代或不可验证。"},
+  "study.graph.latest-version": {"compact": "已保存的最新版本", "full": "已保存的最新版本"},
+  "study.graph.link": {"compact": "连接", "full": "连接"},
+  "study.graph.links": {"compact": "连接", "full": "连接"},
+  "study.graph.max-pins": {"compact": "每次固定上限", "full": "每次固定上限"},
+  "study.graph.missing-task": {"compact": "原任务不可用", "full": "原任务不可用"},
+  "study.graph.no-proposals": {"compact": "暂无待审提案", "full": "暂无待审提案"},
+  "study.graph.not-authorized": {"compact": "图配置未授权", "full": "图配置未授权"},
+  "study.graph.old-proposal": {"compact": "旧协调器会话或研究代；仅可检查或拒绝。", "full": "旧协调器会话或研究代；仅可检查或拒绝。"},
+  "study.graph.pin-note": {"compact": "输入已保存的精确版本，选择待执行任务后审查固定。不会自动使用最新版本。", "full": "输入已保存的精确版本，选择待执行任务后审查固定。不会自动使用最新版本。"},
+  "study.graph.pinned": {"compact": "已固定任务版本", "full": "已固定任务版本"},
+  "study.graph.pins": {"compact": "固定版本", "full": "固定版本"},
+  "study.graph.proposals": {"compact": "提案", "full": "提案"},
+  "study.graph.refresh-failed": {"compact": "已提交的操作不重试；当前状态读取失败。", "full": "已提交的操作不重试；当前状态读取失败。"},
+  "study.graph.remove": {"compact": "移出图", "full": "移出图"},
+  "study.graph.remove-input": {"compact": "移除输入", "full": "移除输入"},
+  "study.graph.remove-output": {"compact": "移除输出", "full": "移除输出"},
+  "study.graph.remove-override": {"compact": "恢复默认角色文本", "full": "恢复默认角色文本"},
+  "study.graph.review": {"compact": "审查", "full": "审查"},
+  "study.graph.revoke": {"compact": "撤销范围", "full": "撤销范围"},
+  "study.graph.revoke-note": {"compact": "撤销后，协调器后续图配置须由用户审查。已保存图和任务版本不被删除。", "full": "撤销后，协调器后续图配置须由用户审查。已保存图和任务版本不被删除。"},
+  "study.graph.revoked": {"compact": "图配置范围已撤销", "full": "图配置范围已撤销"},
+  "study.graph.role-template": {"compact": "任务角色模板", "full": "任务角色模板"},
+  "study.graph.scope": {"compact": "配置范围", "full": "配置范围"},
+  "study.graph.source-turn": {"compact": "来源轮次", "full": "来源轮次"},
+  "study.graph.scope-saved-status-unknown": {"compact": "范围记录已保存；当前启用状态未核验。请检查状态，不要重复授权。", "full": "范围记录已保存；当前启用状态未核验。请检查状态，不要重复授权。"},
+  "study.graph.scope-note": {"compact": "仅允许已选协调器修改指定角色的待执行任务图元数据。不改变实际依赖，不授权执行、工作区或覆盖用户规则。已运行任务和已固定历史不变。", "full": "仅允许已选协调器修改指定角色的待执行任务图元数据。不改变实际依赖，不授权执行、工作区或覆盖用户规则。已运行任务和已固定历史不变。"},
+  "study.graph.scope-revision": {"compact": "范围版本", "full": "范围版本"},
+  "study.graph.signal-failed": {"compact": "验证失败", "full": "验证失败"},
+  "study.graph.signal-inconclusive": {"compact": "验证未定", "full": "验证未定"},
+  "study.graph.signal-note": {"compact": "证据笔记", "full": "证据笔记"},
+  "study.graph.signal-plan": {"compact": "实验方案", "full": "实验方案"},
+  "study.graph.signal-result": {"compact": "研究结果", "full": "研究结果"},
+  "study.graph.signal-supported": {"compact": "验证支持", "full": "验证支持"},
+  "study.graph.signal-verification": {"compact": "验证", "full": "验证"},
+  "study.graph.stale": {"compact": "研究范围、图版本或任务状态已变化，操作未确认。请重新审查。", "full": "研究范围、图版本或任务状态已变化，操作未确认。请重新审查。"},
+  "study.graph.task-revision": {"compact": "任务版本", "full": "任务版本"},
+  "study.graph.task-rules": {"compact": "协调器任务规则", "full": "协调器任务规则"},
+  "study.graph.title": {"compact": "研究图配置", "full": "研究图配置"},
+  "study.graph.topology": {"compact": "接口与连接", "full": "接口与连接"},
+  "study.graph.unavailable": {"compact": "图配置或提案暂不可用。", "full": "图配置或提案暂不可用。"},
+  "study.graph.uncertain": {"compact": "图版本已保存，任务固定及日志终态未确认；请检查记录，不要重复应用。", "full": "图版本已保存，任务固定及日志终态未确认；请检查记录，不要重复应用。"},
+  "study.graph.unlink": {"compact": "断开连接", "full": "断开连接"},
+  "study.graph.version": {"compact": "版本号", "full": "版本号"},
+  "study.native.group-title": {"compact": "子任务并行执行授权", "full": "子任务并行执行授权"},
+  "study.native.group-read": {"compact":"只读范围","full":"只读范围"},
+  "study.native.group-lifecycle-only": {"compact":"仅生命周期","full":"仅生命周期"},
+  "study.native.group-read-tools": {"compact":"工具","full":"工具"},
+  "study.native.group-read-literature": {"compact":"关联文献","full":"关联文献"},
+  "study.native.group-read-project": {"compact":"研究元数据","full":"研究元数据"},
+  "study.native.group-read-reference": {"compact":"关联记录","full":"关联记录"},
+  "study.native.group-read-role-count": {"compact":"只读角色","full":"只读角色"},
+  "study.native.group-read-search": {"compact":"搜索","full":"搜索已关联文献"},
+  "study.native.group-read-more": {"compact":"更多","full":"更多文献"},
+  "study.native.group-no-attached": {"compact":"无关联文献","full":"没有可用的已关联文献。"},
+  "study.native.group-read-pick": {"compact":"选择文献","full":"请选择至少一篇已关联文献。"},
+  "study.native.group-read-ref-generation": {"compact":"关联版本","full":"关联版本"},
+  "study.native.group-enabled": {"compact": "已授权并行执行", "full": "已授权并行执行"},
+  "study.native.group-role-count": {"compact": "角色", "full": "角色"},
+  "study.native.group-parallel": {"compact": "并发上限", "full": "并发上限"},
+  "study.native.group-scope": {"compact":"仅当前协调器可启动已审查角色、依赖已满足的子任务。默认仅生命周期，可逐角色选择研究元数据和已关联文献只读范围。不授权工作区、命令、写入或外部连接。停止后续启动后，已启动任务保留各自权限，可单独停止；相关来源或授权范围变化时拒绝读取和返回结果。","full":"仅当前协调器可启动已审查角色、依赖已满足的子任务。默认仅生命周期，可逐角色选择研究元数据和已关联文献只读范围。不授权工作区、命令、写入或外部连接。停止后续启动后，已启动任务保留各自权限，可单独停止；相关来源或授权范围变化时拒绝读取和返回结果。"},
+  "study.native.group-trusted-process": {"compact": "代理程序按可信进程启动；这不是操作系统沙箱。", "full": "代理程序按可信进程启动；这不是操作系统沙箱。"},
+  "study.native.group-auth-opt-in": {"compact": "允许此模型配置的认证引用及独立登录目录", "full": "允许此模型配置的认证引用及独立登录目录"},
+  "study.native.group-auth-allowed": {"compact": "已允许认证配置", "full": "已允许认证配置"},
+  "study.native.group-auth-denied": {"compact": "未授权认证配置", "full": "未授权认证配置"},
+  "study.native.group-auth-home": {"compact": "独立登录目录", "full": "独立登录目录"},
+  "study.native.group-argv": {"compact": "启动参数（敏感值已隐藏）", "full": "启动参数（敏感值已隐藏）"},
+  "study.native.group-args-unavailable": {"compact": "不显示不可安全投影的参数", "full": "不显示不可安全投影的参数"},
+  "study.native.group-no-roles": {"compact": "未配置可调度的角色。请先设置研究角色。", "full": "未配置可调度的角色。请先设置研究角色。"},
+  "study.native.group-review": {"compact": "审查", "full": "审查"},
+  "study.native.group-approve": {"compact": "授权", "full": "授权"},
+  "study.native.group-revoke": {"compact":"停止后续启动","full":"停止后续自动启动"},
+  "study.native.group-review-failed": {"compact": "无法审查当前角色或程序。请检查模型配置、认证选项及协调器状态。", "full": "无法审查当前角色或程序。请检查模型配置、认证选项及协调器状态。"},
+  "study.native.group-review-expired": {"compact": "授权范围已变化或审查已过期，请重新打开。", "full": "授权范围已变化或审查已过期，请重新打开。"},
+  "study.native.group-dispatch-unavailable": {"compact": "子任务启动未获准或范围已变化；未确认自动重试。", "full": "子任务启动未获准或范围已变化；未确认自动重试。"},
+  "study.native.recovery-required": {"compact": "代理已回收，研究日志需要重新打开恢复。", "full": "代理已回收，研究日志需要重新打开恢复。"},
+  "study.native.child-question": {"compact": "子任务询问", "full": "子任务询问"},
+  "study.native.todos-complete": {"compact": "进度全部完成", "full": "进度全部完成"},
+  "study.native.todos-ended": {"compact": "进度已结束", "full": "进度已结束"},
+  "study.native.unavailable": {"compact": "研究代理会话不可用，请检查当前状态。", "full": "研究代理会话不可用，请检查当前状态。"},
   "study.task.owner-undelivered": {"compact": "未发", "full": "已暂存在此任务收件箱，尚未发送给代理"},
   "study.task.retain-input": {"compact": "暂存", "full": "暂存本条输入；不向正在运行的代理注入消息"},
   "study.task.review-details": {"compact": "详情", "full": "精确任务与授权详情"},
@@ -10948,5 +11311,340 @@
   "ptc.unavailable": {"compact": "缺失", "full": "工具源码不可用，可取消启用。"},
   "ptc.enable": {"compact": "启用", "full": "启用此已审阅版本"},
   "ptc.disable": {"compact": "停用", "full": "停用此工具"},
-  "ptc.apply": {"compact": "应用", "full": "应用选择"}
+  "ptc.apply": {"compact": "应用", "full": "应用选择"},
+  "agent.settings.models": {"compact": "模型配置", "full": "模型配置"},
+  "agent.settings.mcp": {"compact": "MCP", "full": "MCP"},
+  "agent.settings.skills": {"compact": "Skills", "full": "Skills"},
+  "agent.settings.workflows": {"compact": "Workflows", "full": "Workflows"},
+  "agent.settings.rules": {"compact": "Rules", "full": "Rules"},
+  "agent.settings.thinking": {"compact": "思考等级", "full": "思考等级"},
+  "agent.settings.no-matches": {"compact": "没有匹配的配置", "full": "没有匹配的配置"},
+  "agent.settings.profile-rules": {"compact": "按 Agent 配置编辑规则和自定义提示词。", "full": "按 Agent 配置编辑规则和自定义提示词。"},
+  "agent.settings.mcp-owner-unavailable": {"compact": "文献库 MCP 的原生管理窗口不可用。请从当前文献库打开 Agent 配置。", "full": "文献库 MCP 的原生管理窗口不可用。请从当前文献库打开 Agent 配置。"},
+  "agent.settings.close-owner-unavailable": {"compact": "无法恢复所属设置窗口，请重试关闭。配置不会重复保存。", "full": "无法恢复所属设置窗口，请重试关闭。配置不会重复保存。"},
+  "reader.assistant.open": {
+    "full": "阅读助手",
+    "compact": "助手"
+  },
+  "reader.assistant.block": {
+    "full": "对本段使用阅读助手",
+    "compact": "助手"
+  },
+  "reader.assistant.markdown-source": {
+    "full": "Markdown 原文（逐行选取）",
+    "compact": "Markdown"
+  },
+  "reader.assistant.history": {
+    "full": "阅读助手记录",
+    "compact": "记录"
+  },
+  "reader.assistant.refresh": {
+    "full": "刷新阅读记录",
+    "compact": "刷新"
+  },
+  "reader.assistant.close": {
+    "full": "关闭",
+    "compact": "关闭"
+  },
+  "reader.assistant.back": {
+    "full": "返回记录列表",
+    "compact": "返回"
+  },
+  "reader.assistant.delete": {
+    "full": "删除阅读记录",
+    "compact": "删除"
+  },
+  "reader.assistant.cancel": {
+    "full": "取消",
+    "compact": "取消"
+  },
+  "reader.assistant.locate": {
+    "full": "定位阅读记录",
+    "compact": "定位"
+  },
+  "reader.assistant.loading": {
+    "full": "处理中…",
+    "compact": "处理"
+  },
+  "reader.assistant.unavailable": {
+    "full": "阅读助手当前不可用",
+    "compact": "不可用"
+  },
+  "reader.assistant.empty": {
+    "full": "暂无记录",
+    "compact": "无记录"
+  },
+  "reader.assistant.question": {
+    "full": "阅读问题",
+    "compact": "问题"
+  },
+  "reader.assistant.answer": {
+    "full": "回答",
+    "compact": "回答"
+  },
+  "reader.assistant.translate": {
+    "full": "翻译",
+    "compact": "翻译"
+  },
+  "reader.assistant.chat": {
+    "full": "对话",
+    "compact": "对话"
+  },
+  "reader.assistant.launch-review": {
+    "full": "确认本地程序及服务连接；此进程受信任，并非系统沙箱。不会授予文献、工作区或工具权限。",
+    "compact": "连接"
+  },
+  "reader.assistant.auth-review": {
+    "full": "使用已配置的独立认证目录",
+    "compact": "认证"
+  },
+  "reader.assistant.continue": {
+    "full": "继续已保存的阅读对话",
+    "compact": "继续对话"
+  },
+  "reader.assistant.continue-policy": {
+    "full": "仅可使用原已识别模型和未变更配置继续。模型未知、配置不同、历史过大或已变更时，请新建对话。",
+    "compact": "需相同模型"
+  },
+  "reader.assistant.history-current-config": {
+    "full": "当前提供方报告的模型与选项。历史未记录的默认配置无法证明一致；仅在确认当前配置适用时审核发送。",
+    "compact": "审核当前配置"
+  },
+  "reader.assistant.history-egress-review": {
+    "full": "审核将向所选提供方发送的完整历史及新问题。不可见字符以可逆转义显示。",
+    "compact": "审核历史发送"
+  },
+  "reader.assistant.prompt-review": {
+    "full": "确认将以下准确选文及提示发送给所选服务",
+    "compact": "确认"
+  },
+  "reader.assistant.allow": {
+    "full": "确认",
+    "compact": "确认"
+  },
+  "reader.assistant.cached": {
+    "full": "本地缓存",
+    "compact": "缓存"
+  },
+  "reader.assistant.incomplete": {
+    "full": "回复未完成，不会保存为翻译缓存",
+    "compact": "未完成"
+  },
+  "reader.assistant.save": {
+    "full": "保存阅读记录",
+    "compact": "保存"
+  },
+  "reader.assistant.saved": {
+    "full": "已保存",
+    "compact": "已保存"
+  },
+  "reader.assistant.stop": {
+    "full": "停止",
+    "compact": "停止"
+  },
+  "reader.assistant.markdown-layout": {
+    "full": "Markdown 阅读",
+    "compact": "Markdown"
+  },
+  "reader.assistant.selection-unavailable": {
+    "full": "选区为空、过长或不可定位。",
+    "compact": "选区不可用"
+  },
+  "reader.assistant.saving": {
+    "full": "保存中…",
+    "compact": "保存中"
+  },
+  "reader.assistant.retry": {
+    "full": "重试保存阅读记录",
+    "compact": "重试"
+  },
+  "result.back-list": {
+    "full": "返回成果列表",
+    "compact": "返回"
+  },
+  "result.publish-action": {
+    "full": "发布研究成果",
+    "compact": "发布"
+  },
+  "result.proposals": {"compact": "成果提案", "full": "成果提案"},
+  "result.manual-files": {"compact": "手动选择文件", "full": "手动选择成果文件"},
+  "result.proposal-check-existing": {"compact": "请核对已发布成果", "full": "已尝试提交，请核对已发布成果后再操作"},
+  "study.resident.title": {"compact": "持续校验器", "full": "持续校验器"},
+  "study.resident.opening": {"compact": "正在启动", "full": "正在启动"},
+  "study.resident.idle": {"compact": "等待校验工作", "full": "等待校验工作"},
+  "study.resident.source-needed": {"compact": "等待来源审核", "full": "等待来源审核"},
+  "study.resident.working": {"compact": "校验中", "full": "校验中"},
+  "study.resident.stopping": {"compact": "正在停止，等待回收", "full": "正在停止，等待回收"},
+  "study.resident.start-failed": {"compact": "启动失败，需重新审核", "full": "启动失败，需重新审核"},
+  "study.resident.blocked": {"compact": "授权或范围已失效", "full": "授权或范围已失效"},
+  "study.resident.stopped": {"compact": "已停止", "full": "已停止"},
+  "study.resident.refresh": {"compact": "刷新", "full": "刷新"},
+  "study.resident.scope": {"compact": "在当前研究内使用协调器已委派的独立校验任务。不会为每篇文献新建任务，也不会默认查询外部来源。", "full": "在当前研究内使用协调器已委派的独立校验任务。不会为每篇文献新建任务，也不会默认查询外部来源。"},
+  "study.resident.no-candidate": {"compact": "暂无可启动的专用校验任务。请协调器预留任务，或检查已预留任务的角色配置及协调器状态。", "full": "暂无可启动的专用校验任务。请协调器预留任务，或检查已预留任务的角色配置及协调器状态。"},
+  "study.resident.profile-auth": {"compact": "允许使用配置的认证引用", "full": "允许使用配置的认证引用"},
+  "study.resident.references": {"compact": "关联文献（最多256篇）", "full": "关联文献（最多256篇）"},
+  "study.resident.launch-review": {"compact": "审核启动", "full": "审核启动"},
+  "study.resident.renew": {"compact": "续用范围", "full": "续用范围"},
+  "study.resident.apply": {"compact": "应用", "full": "应用"},
+  "study.resident.stop": {"compact": "停止", "full": "停止"},
+  "study.resident.renew-scope": {"compact": "保留同一任务和历史，审核更新关联范围；随后需要重新审核启动。", "full": "保留同一任务和历史，审核更新关联范围；随后需要重新审核启动。"},
+  "study.resident.launch-scope": {"compact": "启动持久校验会话。只在已确认的关联范围处理校验，不开放编辑、运行和外部连接工具。", "full": "启动持久校验会话。只在已确认的关联范围处理校验，不开放编辑、运行和外部连接工具。"},
+  "study.resident.local-only": {"compact": "仅本地", "full": "仅本地"},
+  "study.resident.local-only-scope": {"compact": "不向外部题录注册机构发出请求。未获得独立官方证据时不得宣称题录一致。", "full": "不向外部题录注册机构发出请求。未获得独立官方证据时不得宣称题录一致。"},
+  "study.resident.crossref": {"compact": "Crossref", "full": "Crossref"},
+  "study.resident.datacite": {"compact": "DataCite", "full": "DataCite"},
+  "study.resident.official-reviewed": {"compact": "官方来源已单独审核", "full": "官方来源已单独审核"},
+  "study.resident.no-source": {"compact": "未授权官方题录来源", "full": "未授权官方题录来源"},
+  "study.resident.doi-disclosure": {"compact": "只向所选机构披露下列 DOI。不会发送原文、题名、作者、任务编号或密钥。机构可能记录查询。", "full": "只向所选机构披露下列 DOI。不会发送原文、题名、作者、任务编号或密钥。机构可能记录查询。"},
+  "study.resident.stop-scope": {"compact": "停止当前持续校验任务并等待实际会话回收，保留所有历史记录。", "full": "停止当前持续校验任务并等待实际会话回收，保留所有历史记录。"},
+  "study.resident.review-failed": {"compact": "审核已失效、范围或会话已变化，请重新检查。", "full": "审核已失效、范围或会话已变化，请重新检查。"},
+  "study.resident.withheld": {"compact": "敏感内容已隐藏", "full": "敏感内容已隐藏"},
+  "study.resident.claim-title": {"compact": "校验引文论断", "full": "校验引文论断"},
+  "study.resident.claim-scope": {"compact": "原文选区与论断将提交给当前已审核的持续校验器，不创建新的任务。判断仅代表选定原文是否支持该论断。", "full": "原文选区与论断将提交给当前已审核的持续校验器，不创建新的任务。判断仅代表选定原文是否支持该论断。"},
+  "study.resident.claim-placeholder": {"compact": "输入需要校验的论断", "full": "输入需要校验的论断"},
+  "study.resident.claim-text": {"compact": "待校验论断", "full": "待校验论断"},
+  "study.resident.selected-original": {"compact": "选定原文", "full": "选定原文"},
+  "study.resident.claim-review": {"compact": "审核提交", "full": "审核提交"},
+  "study.resident.claim-region": {"compact": "论断选区", "full": "论断选区"},
+  "study.resident.claim-send": {"compact": "校验论断", "full": "校验论断"},
+  "study.resident.revision": {"compact": "版本", "full": "版本"},
+  "study.resident.previous": {"compact": "上一页", "full": "上一页"},
+  "study.resident.next": {"compact": "下一页", "full": "下一页"},
+  "study.resident.search": {"compact": "搜索关联文献", "full": "搜索关联文献"},
+  "study.resident.page": {"compact": "页", "full": "页"},
+  "study.resident.claim-enqueued": {"compact": "已加入持续校验器队列", "full": "已加入持续校验器队列"},
+  "study.resident.claim-region-failed": {"compact": "选定区域与已审核原文范围不匹配，请关联当前文献版本并重新提取。", "full": "选定区域与已审核原文范围不匹配，请关联当前文献版本并重新提取。"},
+  "study.resident.claim-no-verifier": {"compact": "请先选择已有持续校验器的研究。", "full": "请先选择已有持续校验器的研究。"},
+  "study.resident.rebind": {"compact": "重新绑定协调器", "full": "重新绑定协调器"},
+  "study.resident.rebind-scope": {"compact": "保留原专用校验任务及历史，仅审核新的协调器绑定；关联文献、执行和来源均在后续单独审核。", "full": "保留原专用校验任务及历史，仅审核新的协调器绑定；关联文献、执行和来源均在后续单独审核。"},
+  "study.resident.projection-unavailable": {"compact": "已提交操作，暂时无法读取当前校验器状态", "full": "已提交操作，暂时无法读取当前校验器状态"},
+  "study.resident.settlement-review": {"compact": "审核历史未评估记录", "full": "审核历史未评估记录"},
+  "study.resident.settlement-count": {"compact": "本次审核 {count} 条历史记录", "full": "本次审核 {count} 条历史记录"},
+  "study.resident.settlement-scope": {"compact": "仅将已停止会话的这些记录标记为未评估，保留原记录，不重新执行，不代表科学验证通过。", "full": "仅将已停止会话的这些记录标记为未评估，保留原记录，不重新执行，不代表科学验证通过。"},
+  "study.resident.settlement-record": {"compact": "记录序号 {sequence}", "full": "记录序号 {sequence}"},
+  "study.resident.settlement-unsubmitted": {"compact": "原执行已不可用（未提交）", "full": "原执行已不可用（未提交）"},
+  "study.resident.settlement-uncertain": {"compact": "提交结果未确认", "full": "提交结果未确认"},
+  "study.resident.settlement-confirm": {"compact": "确认标记未评估", "full": "确认标记未评估"},
+  "study.resident.settlement-done": {"compact": "已标记 {count} 条历史记录为未评估；没有重新执行，也不代表科学验证通过。", "full": "已标记 {count} 条历史记录为未评估；没有重新执行，也不代表科学验证通过。"},
+  "study.resident.settlement-failed": {"compact": "历史记录审核已失效或仍有未回收会话。请重新检查，不会自动重试。", "full": "历史记录审核已失效或仍有未回收会话。请重新检查，不会自动重试。"},
+  "study.replacement.title": {"compact": "任务替换", "full": "任务替换"},
+  "study.replacement.old": {"compact": "原任务", "full": "原任务"},
+  "study.replacement.new": {"compact": "新任务标题（16 字以内）", "full": "新任务标题（16 字以内）"},
+  "study.replacement.research-rev": {"compact": "研究版本", "full": "研究版本"},
+  "study.replacement.schedule-rev": {"compact": "任务记录版本", "full": "任务记录版本"},
+  "study.replacement.graph-rev": {"compact": "当前图版本", "full": "当前图版本"},
+  "study.replacement.prompt": {"compact": "新任务指令", "full": "新任务指令"},
+  "study.replacement.handoff": {"compact": "交接摘要（128 字以内）", "full": "交接摘要（128 字以内）"},
+  "study.replacement.parent": {"compact": "继承的上级任务", "full": "继承的上级任务"},
+  "study.replacement.retained-todos": {"compact": "旧任务未完成事项（保留历史）", "full": "旧任务未完成事项（保留历史）"},
+  "study.replacement.references": {"compact": "选择关联文献", "full": "选择关联文献"},
+  "study.replacement.no-artifacts": {"compact": "不自动复制附件、文件或旧任务执行权限。", "full": "不自动复制附件、文件或旧任务执行权限。"},
+  "study.replacement.limits": {"compact": "归档旧任务，创建待执行的新任务并保留同一角色。仅提交一次结构化交接，不启动 Agent，不重写依赖。", "full": "归档旧任务，创建待执行的新任务并保留同一角色。仅提交一次结构化交接，不启动 Agent，不重写依赖。"},
+  "study.replacement.review-failed": {"compact": "无法审查替换：请确认原任务已结束、无活动人工会话、图关系或未结交接，且角色仍有效。", "full": "无法审查替换：请确认原任务已结束、无活动人工会话、图关系或未结交接，且角色仍有效。"},
+  "study.replacement.review": {"compact": "审查", "full": "审查"},
+  "study.replacement.apply": {"compact": "应用", "full": "应用"},
+  "study.replacement.committed-refresh": {"compact": "任务替换已提交，界面刷新未完成。请重新查看任务；不要重复应用。", "full": "任务替换已提交，界面刷新未完成。请重新查看任务；不要重复应用。"},
+  "study.replacement.apply-uncertain": {"compact": "替换未确认或审查已过期。请先检查任务记录，不要重复提交。", "full": "替换未确认或审查已过期。请先检查任务记录，不要重复提交。"},
+  "study.replacement.unavailable": {"compact": "仅可替换已结束且符合审查条件的普通任务；先关闭活动人工会话。", "full": "仅可替换已结束且符合审查条件的普通任务；先关闭活动人工会话。"},
+  "study.replacement.search": {"compact": "搜索关联文献", "full": "搜索关联文献"},
+  "study.replacement.previous": {"compact": "已归档的原任务", "full": "已归档的原任务"},
+  "study.replacement.successor": {"compact": "替换后的新任务", "full": "替换后的新任务"},
+  "study.replacement.saved-terminal": {"compact": "归档前真实状态", "full": "归档前真实状态"},
+  "study.replacement.command-hint": {"compact": "输入 /newtask 后点击发送，审查替换；普通对话需先连接。", "full": "输入 /newtask 后点击发送，审查替换；普通对话需先连接。"},
+  "study.replacement.archived-manual": {"compact": "已归档手动对话", "full": "原任务手动对话 · 只读归档"},
+  "study.replacement.owner-handoff": {"compact": "用户审核续接", "full": "用户审核的历史续接"},
+  "result.library-changed": {"compact": "当前文献库已变化，请重新打开成果列表", "full": "当前文献库已变化，请重新打开成果列表"},
+  "result.page-sealed": {"compact": "本页有效封存", "full": "本页有效封存"},
+  "result.legacy-unsealed": {"compact": "旧版/仅类型标记，未封存，不列为成果", "full": "旧版/仅类型标记，未封存，不列为成果"},
+  "result.page-unverified": {"compact": "未通过成果封存验证（不列为成果）", "full": "未通过成果封存验证（不列为成果）"},
+  "result.page-empty": {"compact": "此页暂无有效封存成果，可继续下一页", "full": "此页暂无有效封存成果，可继续下一页"},
+  "result.seal-confirmed": {"compact": "封存清单已核验 · 文件待单独核验", "full": "封存清单已核验 · 文件待单独核验"},
+  "result.schedule-version": {"compact": "任务日志版本", "full": "任务日志版本"},
+  "agent.rules.title": {"compact": "Rules", "full": "Rules"},
+  "agent.rules.global": {"compact": "全局规则", "full": "全局规则"},
+  "agent.rules.research": {"compact": "研究规则", "full": "研究规则"},
+  "agent.rules.task": {"compact": "任务规则", "full": "任务规则"},
+  "agent.rules.scoped-hint": {"compact": "研究和任务规则在对应研究的菜单中设定；下方是模型配置规则。", "full": "研究和任务规则在对应研究的菜单中设定；下方是模型配置规则。"},
+  "agent.rules.future-only": {"compact": "仅影响以后重新审核的任务与协调器；不刷新正在运行的提示词。", "full": "仅影响以后重新审核的任务与协调器；不刷新正在运行的提示词。"},
+  "agent.rules.revision": {"compact": "规则版本", "full": "规则版本"},
+  "agent.rules.bounds": {"compact": "每层最多 8 条规则，每条最多 1024 字节。保留原文与顺序。", "full": "每层最多 8 条规则，每条最多 1024 字节。保留原文与顺序。"},
+  "agent.rules.rule": {"compact": "输入规则（支持多行）", "full": "输入规则（支持多行）"},
+  "agent.rules.remove": {"compact": "移除", "full": "移除"},
+  "agent.rules.add": {"compact": "新增规则", "full": "新增规则"},
+  "agent.rules.invalid": {"compact": "规则不能为空，且不可超过 1024 字节或包含不允许的控制字符。", "full": "规则不能为空，且不可超过 1024 字节或包含不允许的控制字符。"},
+  "agent.rules.before": {"compact": "当前规则", "full": "当前规则"},
+  "agent.rules.after": {"compact": "拟保存规则", "full": "拟保存规则"},
+  "agent.rules.empty": {"compact": "无规则", "full": "无规则"},
+  "agent.rules.clear": {"compact": "清除此层全部规则。", "full": "清除此层全部规则。"},
+  "agent.rules.review": {"compact": "审核", "full": "审核"},
+  "agent.rules.apply": {"compact": "应用", "full": "应用"},
+  "agent.rules.unavailable": {"compact": "当前未选中可用的研究或任务。", "full": "当前未选中可用的研究或任务。"},
+  "agent.rules.review-failed": {"compact": "规则审核不可用。当前配置可能忙、已改变，或规则包含不允许的内容。请检查后重试。", "full": "规则审核不可用。当前配置可能忙、已改变，或规则包含不允许的内容。请检查后重试。"},
+  "agent.rules.apply-uncertain": {"compact": "规则保存未确认或审核已失效。请关闭并重新打开，检查当前版本后再发起新的审核。", "full": "规则保存未确认或审核已失效。请关闭并重新打开，检查当前版本后再发起新的审核。"},
+  "agent.rules.saved": {"compact": "规则 v{revision} 已保存；活动提示词保持不变。", "full": "规则 v{revision} 已保存；活动提示词保持不变。"},
+  "agent.rules.unchanged": {"compact": "规则 v{revision} 无变更。", "full": "规则 v{revision} 无变更。"},
+  "agent.catalog.path-recognized": {"compact": "已识别本地 ACP 组件；点击测试进行精确审核。", "full": "已识别本地 ACP 组件；点击测试进行精确审核。"},
+  "agent.catalog.path-not-recognized": {"compact": "该路径没有识别到所选 ACP 组件，请检查路径，不会自动安装。", "full": "该路径没有识别到所选 ACP 组件，请检查路径，不会自动安装。"},
+  "agent.catalog.path-custom-file": {"compact": "未识别内置组件；保留自定义程序设置。", "full": "未识别内置组件；保留自定义程序设置。"},
+  "reader.text-status.lines": {"compact": "{count} 行", "full": "{count} 行"},
+  "reader.text-status.invalid-utf8": {"compact": "非 UTF-8", "full": "非 UTF-8"},
+  "reader.text-status.invalid-utf8-bom": {"compact": "UTF-8 BOM（无效）", "full": "UTF-8 BOM（无效）"},
+  "reader.text-status.mixed-endings": {"compact": "混合换行", "full": "混合换行"},
+  "reader.text-status.no-endings": {"compact": "无换行", "full": "无换行"},
+  "reader.text-status.tooltip": {"compact": "编码 {encoding} · 换行 {ending} · {lines} 行 · {cursor} · {bytes} B", "full": "编码 {encoding} · 换行 {ending} · {lines} 行 · {cursor} · {bytes} B"},
+  "reader.encoding.original-only": {"compact":"编码","full":"无法以当前编码打开此文件。右键标签选择其他编码。"},
+  "reader.encoding.decoded-text": {"compact":"解码","full":"解码后的文本（非原始字节坐标）"},
+  "reader.encoding.reopen": {"compact":"编码","full":"以其他编码打开"},
+  "reader.encoding.preference-failed": {"compact":"提醒","full":"已打开，未能保存编码偏好"},
+  "reader.text-status.decoded-tooltip": {"compact": "解码文本 · {encoding} · {ending} · {lines} 行 · {cursor} · 原件 {bytes} B", "full": "解码文本 · {encoding} · {ending} · {lines} 行 · {cursor} · 原件 {bytes} B"},
+  "reader.publication.view-source": {"compact": "查看只读源代码", "full": "查看只读源代码"},
+  "reader.publication.view-rendered": {"compact": "查看渲染文档", "full": "查看渲染文档"},
+  "reader.publication.part": {"compact":"{part} / {parts}","full":"{part} / {parts}"},
+  "reader.publication.previous-part": {"compact":"上段","full":"上一部分"},
+  "reader.publication.next-part": {"compact":"下段","full":"下一部分"},
+  "reader.publication.copy-source": {"compact": "复制当前原文文本", "full": "复制当前原文文本"},
+  "reader.publication.source-loading": {"compact": "正在校验原始文件并读取源代码片段…", "full": "正在校验原始文件并读取源代码片段…"},
+  "reader.publication.source-unavailable": {"compact": "未能校验此原文片段；如需重试请再次点击源代码图标。", "full": "未能校验此原文片段；如需重试请再次点击源代码图标。"},
+  "reader.publication.source-escaped": {"compact": "非完整 UTF-8 文本；以下为可逆原始字节转义（非渲染内容）。", "full": "非完整 UTF-8 文本；以下为可逆原始字节转义（非渲染内容）。"},
+  "reader.publication.source-empty": {"compact": "空原文", "full": "空原文"},
+  "reader.compare.open": {"compact": "并行阅读", "full": "并行阅读"},
+  "reader.compare.close": {"compact": "结束并行阅读", "full": "结束并行阅读"},
+  "reader.compare.loading": {"compact": "正在核验并打开对照文档…", "full": "正在核验并打开对照文档…"},
+  "reader.compare.copy-selection": {"compact": "复制选区", "full": "复制选区"},
+  "agent.composer.capabilities": {"full":"会话能力（启动时启用；调用时按当前权限检查）","compact":"能力"},
+  "agent.composer.capabilities-frozen": {"full":"启动时启用；调用时按当前权限检查","compact":"启动快照"},
+  "agent.composer.capabilities-unavailable": {"full":"当前会话能力暂不可用","compact":"不可用"},
+  "agent.composer.capabilities-empty": {"full":"未启用此类能力","compact":"未选中"},
+  "agent.composer.capabilities-loaded": {"full":"已加载","compact":"已加载"},
+  "agent.composer.capabilities-selected": {"full":"已启用","compact":"已启用"},
+  "reader.text.open": {"compact":"文本","full":"打开普通可编辑文本…"},
+  "reader.text.files": {"compact":"文本","full":"支持的文本、源码和配置文件"},
+  "reader.text.finish-first": {"compact":"未存","full":"请先保存或明确放弃当前普通文本草稿，再打开其他文件。"},
+  "reader.text.ordinary": {"compact":"普通","full":"普通可编辑文本 · 非文献附件"},
+  "reader.text.edit": {"compact":"编辑","full":"编辑文本"},
+  "reader.text.save": {"compact":"保存","full":"保存到所选文件"},
+  "reader.text.saving": {"compact":"保存","full":"正在保存所选本地文件…"},
+  "reader.text.unsaved": {"compact":"未存","full":"有未保存的修改"},
+  "reader.text.local-only": {"compact":"本地","full":"本地文本文件 · 不改变文献库索引或历史"},
+  "reader.text.unsupported": {"compact":"只读","full":"当前平台无法安全原子替换文件，仅供阅读。"},
+  "reader.text.decode-failed": {"compact":"编码","full":"无法按所选编码将文件安全打开为允许的文本。普通文本可尝试正确编码；文件没有变化。"},
+  "reader.text.encode-failed": {"compact":"编码","full":"编辑内容无法用所选编码精确表示。未保存任何变化。"},
+  "reader.text.discard-question": {"compact":"未存","full":"不保存草稿，直接关闭此文本标签？"},
+  "reader.text.keep": {"compact":"继续","full":"继续编辑"},
+  "reader.text.discard": {"compact":"放弃","full":"放弃未保存的修改"},
+  "reader.text.close": {"compact":"关闭","full":"关闭文本标签"},
+  "reader.text.status-plain-text": {"compact":"纯文本","full":"纯文本"},
+  "reader.text.status-saved-size": {"compact":"已保存 {size}","full":"已保存文件大小 {size}"},
+  "reader.library.show": {"compact":"文献","full":"显示文献栏"},
+  "reader.library.hide": {"compact":"折叠","full":"折叠文献栏"},
+  "reader.library.expand": {"compact":"展开","full":"展开完整文献管理"},
+  "reader.library.pdf-navigation": {"compact":"PDF 导航","full":"PDF 导航"},
+  "reader.text.preference-failed": {"compact":"编码偏好","full":"无法读取或保存文本编码偏好，文档字节未改变。"},
+  "reader.text.preference-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其编码偏好。"},
+  "reader.text.relocation-finish-first": {"full":"请先保存或放弃普通文件的未保存草稿，并等待正在保存的文件完成，再更改文献库位置。","compact":"先处理草稿"},
+  "reader.text.relocation-active": {"full":"文献库位置切换正在执行，普通文件暂不可编辑。","compact":"切换中"},
+  "reader.text.relocation-copy-not-activated": {"full":"目标位置已完成复制或合并，但普通文件出现未保存内容；未切换默认文献库，也未关闭原窗口。请先保存或放弃草稿后重新选择目标。","compact":"未切换"},
+  "reader.text.close-range-first": {"full":"未关闭其它标签。请先保存或放弃普通文件草稿，再重新执行批量关闭。","compact":"先处理普通文件"},
+  "reader.text.indent-preference-failed": {"compact":"缩进偏好","full":"无法读取或保存缩进偏好，文档内容未改变。"},
+  "reader.text.indent-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其缩进偏好。"}
 }

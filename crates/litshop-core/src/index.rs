@@ -27,7 +27,7 @@ mod negative;
 mod pdf_index;
 mod public_metadata;
 mod scoped_reader;
-pub use scoped_reader::CurrentManifestWitness;
+pub use scoped_reader::{CurrentManifestWitness,ResearchResultCandidateCursor,ResearchResultCandidates,MAX_RESEARCH_RESULT_CANDIDATES};
 pub use public_metadata::public_item_url;
 mod resumable;
 pub use pdf_index::{
@@ -635,7 +635,7 @@ pub(crate) fn load_current(
 ) -> Result<UnitManifest> {
     Ok(load_current_digest(root, id, previous)?.0)
 }
-fn load_current_digest(
+pub(crate) fn load_current_digest(
     root: &Path,
     id: &str,
     previous: Option<ProjectionState>,

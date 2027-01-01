@@ -115,6 +115,14 @@ impl LoopPermit {
     pub fn claim_tool(&self,call:&XmlToolCall)->Result<()>{
         self.claim_payload(&tool_payload(call)?)
     }
+    /// Recheck the exact already-claimed effect payload without consuming or
+    /// extending the permit. No caller can use this to grant a new effect.
+    pub fn verify_claimed_tool(&self,call:&XmlToolCall)->Result<()>{
+        let bytes=tool_payload(call)?;
+        ensure!(self.guard_current()&&self.0.payload.as_ref().is_some_and(|(expected,len)|*len==bytes.len() && &payload_sha256(&bytes)==expected),
+            "Claimed tool permit is stale or does not match the effect payload");
+        Ok(())
+    }
     pub fn claim_native_reply(&self,reply:&NativeReply)->Result<()>{
         match reply{NativeReply::Value(value)=>self.claim_payload(&serde_json::to_vec(value)?),NativeReply::Denied=>self.claim()}
     }
@@ -541,8 +549,13 @@ mod tests {
         let mut effects=event(m,n,LoopEvent::DecideXmlTool{ticket:review,approved:true});
         let LoopEffect::ExecuteXmlTool{permit,mut call}=effects.remove(0)else{panic!()};
         let exact=call.clone();call.arguments=json!({"id":"different"});
+        assert!(permit.verify_claimed_tool(&exact).is_err());
         assert!(permit.claim_tool(&call).is_err());
         permit.claim_tool(&exact).unwrap();
+        permit.verify_claimed_tool(&exact).unwrap();
+        assert!(permit.verify_claimed_tool(&call).is_err());
+        let mut wrong_id=exact.clone();wrong_id.id.push_str("-forged");
+        assert!(permit.verify_claimed_tool(&wrong_id).is_err());
         assert!(permit.claim_tool(&exact).is_err());permit
     }
     fn xml_result(m:&mut LoopMachine,n:Instant,permit:&LoopPermit)->(ReviewToken,String){
@@ -588,6 +601,7 @@ mod tests {
         let permit=execute(&mut m,n,review.clone());assert_eq!(m.phase(),LoopPhase::XmlToolRunning);
         assert!(m.apply(&m.key().clone(),n,LoopEvent::DecideXmlTool{ticket:review,approved:true}).is_err());
         let (ticket,wire)=xml_result(&mut m,n,&permit);assert!(m.terminal().is_none());
+        assert!(permit.verify_claimed_tool(&call("get_item","call1",json!({"id":"fixture"}))).is_err());
         let mut effects=event(&mut m,n,LoopEvent::DecideXmlDisclosure{ticket,approved:true,next_turn:2});
         let LoopEffect::DispatchProvider{permit,turn,continuation,..}=effects.remove(0)else{panic!()};
         assert_eq!(turn,2);assert_eq!(continuation.as_deref(),Some(wire.as_str()));assert!(m.terminal().is_none());

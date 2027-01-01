@@ -1,6 +1,8 @@
 //! Existing study reference cards consume owner-only reconciliation receipts.
 //! No disk IO in render or agent poll. Explicit project navigation, refresh and
 //! host library publications coalesce into at most one worker per window.
+//! A quiet periodic background witness detects physical folder moves that
+//! did not publish a library index event; unchanged results do not flicker.
 use litshop_core::{LibraryReader,UnitManifest,collection_id_from_membership};
 use litshop_research::{
     literature_identity::{IdentityStatus,LibraryIdentityGeneration,probe_reference_generation},
@@ -9,8 +11,9 @@ use litshop_research::{
 };
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},sync::{
     Arc,Weak,OnceLock,Mutex,mpsc,atomic::{AtomicBool,AtomicU64,Ordering},
-}};
+},time::{Duration,Instant}};
 
+const PHYSICAL_RECHECK_INTERVAL:Duration=Duration::from_secs(30);
 type Pulse=Arc<AtomicU64>;
 static LIBRARY_PULSES:OnceLock<Mutex<BTreeMap<PathBuf,Weak<AtomicU64>>>>=OnceLock::new();
 
@@ -45,7 +48,7 @@ impl Owner{
     }
 }
 
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 struct Projection{rows:BTreeMap<String,ReferenceSyncRow>,paths:BTreeMap<String,String>}
 
 fn organization_path(by_id:&BTreeMap<&str,&litshop_core::CollectionDefinition>,id:&str)->Option<String>{
@@ -138,6 +141,7 @@ pub(super) struct ReferenceUi{
     pending:Option<Pending>,
     published:Option<Published>,
     dirty:bool,
+    recheck_at:Option<Instant>,
 }
 impl Drop for ReferenceUi{
     fn drop(&mut self){if let Some(pending)=&self.pending{pending.epoch.store(false,Ordering::Release);}}
@@ -146,6 +150,7 @@ impl ReferenceUi{
     pub(super) fn invalidate(&mut self){
         if let Some(pending)=&self.pending{pending.epoch.store(false,Ordering::Release);}
         self.published=None;
+        self.recheck_at=None;
         self.dirty=true;
     }
     pub(super) fn poll(&mut self,wanted:Option<Owner>)->bool{
@@ -183,10 +188,27 @@ impl ReferenceUi{
             if let Some(result)=result{
                 let pending=self.pending.take().expect("known reference worker");
                 if pending.epoch.load(Ordering::Acquire)&&self.wanted.as_ref()==Some(&pending.owner){
-                    self.published=result.map(|projection|Published{owner:pending.owner,projection});
-                    changed=true;
+                    self.recheck_at=Some(Instant::now()+PHYSICAL_RECHECK_INTERVAL);
+                    // Same owner and unchanged current receipt: leave the
+                    // visible cards intact, without a per-interval redraw.
+                    let same=match (&self.published,&result){
+                        (Some(old),Some(new))=>old.owner==pending.owner&&old.projection==*new,
+                        (None,None)=>true,
+                        _=>false,
+                    };
+                    if !same{
+                        self.published=result.map(|projection|Published{owner:pending.owner,projection});
+                        changed=true;
+                    }
                 }
             }
+        }
+        if self.pending.is_none()&&!self.dirty&&self.wanted.is_some()&&self.recheck_at.is_some_and(|at|Instant::now()>=at){
+            // Only an already bound visible reference view is polled. Keep
+            // the previous cards until this worker returns; exact scope or
+            // publication changes still invalidate them immediately.
+            self.recheck_at=None;
+            self.dirty=true;
         }
         if self.pending.is_none()&&self.dirty{
             if let (Some(owner),Some((_,pulse)))=(&self.wanted,&self.library){
@@ -202,7 +224,10 @@ impl ReferenceUi{
                     let result=loader(&target,&guard);
                     let _=tx.send(if guard(){result}else{None});
                 }).is_ok(){self.pending=Some(Pending{owner,epoch,rx});}
-                changed=true;
+                else{self.recheck_at=Some(Instant::now()+PHYSICAL_RECHECK_INTERVAL);}
+                // A quiet recheck has no loading indication. The initial or
+                // newly invalidated view already notified its state change.
+                changed|=self.published.is_none();
             }
         }
         changed
@@ -274,7 +299,6 @@ mod tests{
     use anyhow::Result;
     use litshop_research::literature_identity::{IdentityBasis,IdentityResolution,resolve_reference_identity};
     use litshop_research::study_project::LiteratureSnapshot;
-    use std::time::{Duration,Instant};
 
     fn projection()->Projection{Projection{rows:BTreeMap::new(),paths:BTreeMap::new()}}
     fn wait_until(mut f:impl FnMut()->bool){
@@ -320,6 +344,34 @@ mod tests{
         assert!(!ui.poll_with(Some(a),|_,_|panic!("no periodic scanning when idle")));
     }
 
+    #[test]
+    fn periodic_reference_witness_keeps_unchanged_projection_without_flicker(){
+        let dir=tempfile::tempdir().unwrap();let library=dir.path().join("library");
+        let id=uuid::Uuid::new_v4().to_string();
+        let owner=Owner::new(&dir.path().join("study"),&library,&id,1,BTreeSet::from(["ref".into()]));
+        let mut ui=ReferenceUi::default();
+        let mut current=projection();current.paths.insert("ref".into(),"Science".into());
+        let initial=current.clone();
+        ui.poll_with(Some(owner.clone()),move|_,_|Some(initial));
+        wait_until(||{
+            ui.poll_with(Some(owner.clone()),|_,_|panic!("unexpected worker"));
+            ui.path(&owner.root,&library,&id,1,"ref")==Some("Science")
+        });
+        ui.recheck_at=Some(Instant::now());
+        assert!(!ui.poll_with(Some(owner.clone()),move|_,_|Some(current)));
+        assert_eq!(ui.path(&owner.root,&library,&id,1,"ref"),Some("Science"));
+        assert!(ui.pending.is_some());
+        wait_until(||{
+            assert!(!ui.poll_with(Some(owner.clone()),|_,_|panic!("unexpected worker")));
+            ui.pending.is_none()
+        });
+        assert_eq!(ui.path(&owner.root,&library,&id,1,"ref"),Some("Science"));
+        // The scoped physical observation can withhold a changed source.
+        ui.recheck_at=Some(Instant::now());
+        ui.poll_with(Some(owner.clone()),|_,_|Some(projection()));
+        wait_until(||{ui.poll_with(Some(owner.clone()),|_,_|panic!("unexpected worker"));ui.pending.is_none()});
+        assert_eq!(ui.path(&owner.root,&library,&id,1,"ref"),None);
+    }
     #[test]
     fn reference_ui_classification_uses_current_manifest_and_organization_not_candidate()->Result<()>{
         let dir=tempfile::tempdir()?;

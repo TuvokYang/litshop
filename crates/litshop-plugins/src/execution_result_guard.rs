@@ -9,6 +9,11 @@ use std::sync::{Arc,RwLock};
 
 type Matcher = Arc<dyn Fn(&[u8])->bool + Send + Sync>;
 type Projector = Arc<dyn Fn(&str,Option<uuid::Uuid>)->Option<String> + Send + Sync>;
+type DynamicPatternBound = Arc<dyn Fn()->usize + Send + Sync>;
+enum PatternBound{Unknown,Fixed(usize),Dynamic(DynamicPatternBound)}
+impl PatternBound{
+    fn max(&self)->Option<usize>{match self{Self::Unknown=>None,Self::Fixed(n)=>Some(*n),Self::Dynamic(read)=>Some(read())}}
+}
 #[derive(Clone,Default)]
 pub struct ResultGuard {
     state: Arc<RwLock<GuardState>>,
@@ -22,7 +27,7 @@ enum Policy {
     /// No owner manager attached by this caller; baseline field/path guard.
     #[default]
     Baseline,
-    Managed(Matcher,Option<Projector>,Option<usize>),
+    Managed(Matcher,Option<Projector>,PatternBound),
     Blocked,
 }
 #[derive(Debug)]
@@ -58,16 +63,25 @@ impl ResultGuard {
         self.report_attempt(category);Err(Withheld.into())
     }
     pub fn replace_matcher(&self,matcher:Matcher) {
-        self.replace(Policy::Managed(matcher,None,None));
+        self.replace(Policy::Managed(matcher,None,PatternBound::Unknown));
     }
     pub fn replace_matcher_and_projector(&self,matcher:Matcher,projector:Projector) {
-        self.replace(Policy::Managed(matcher,Some(projector),None));
+        self.replace(Policy::Managed(matcher,Some(projector),PatternBound::Unknown));
     }
     /// Only a trusted manager can supply the exact maximum known literal or
     /// encoded-pattern byte length. Legacy/unknown bounds retain whole-turn
     /// buffering; the model never specifies this value.
     pub fn replace_matcher_and_projector_with_bound(&self,matcher:Matcher,projector:Projector,max_pattern_bytes:usize){
-        self.replace(Policy::Managed(matcher,Some(projector),Some(max_pattern_bytes)));
+        self.replace(Policy::Managed(matcher,Some(projector),PatternBound::Fixed(max_pattern_bytes)));
+    }
+    /// A host-owned redaction registry may acquire a new, previously unknown
+    /// value during an owner modal. Keep the same policy revision while
+    /// observing its current maximum pattern length at each release fence.
+    /// If the bound increases, recheck the entire joined prefix before any
+    /// further release. Already-released pre-enrollment bytes cannot be
+    /// retroactively withheld. Never a model-provided bound.
+    pub fn replace_matcher_and_projector_with_dynamic_bound(&self,matcher:Matcher,projector:Projector,max_pattern_bytes:DynamicPatternBound){
+        self.replace(Policy::Managed(matcher,Some(projector),PatternBound::Dynamic(max_pattern_bytes)));
     }
     fn replace(&self,policy:Policy){
         if let Ok(mut state)=self.state.write(){
@@ -88,7 +102,7 @@ impl ResultGuard {
                 Policy::Blocked=>return Err(Withheld.into()),
                 Policy::Managed(matcher,projector,_) if matcher(text.as_bytes())=>match projector{
                     Some(projector)=>projector(text,scope).ok_or(Withheld)?,
-                    None=>"[credential withheld; use credential manager]".into(),
+                    None=>"[credential withheld; use private secret request]".into(),
                 },
                 _=>text.to_owned(),
             }
@@ -103,7 +117,7 @@ impl ResultGuard {
         // Unknown raw credential expressions or protected locators have no
         // trustworthy alias; withhold rather than guess or send plaintext.
         if self.check_bytes(projected.as_bytes()).is_err(){
-            let marker="[credential or sensitive locator withheld; use credential manager]";
+            let marker="[credential or sensitive locator withheld; use private secret request]";
             self.check_bytes(marker.as_bytes())?;return Ok(marker.into());
         }
         Ok(projected)
@@ -112,7 +126,7 @@ impl ResultGuard {
     pub fn block(&self) {self.replace(Policy::Blocked);}
     /// No known pattern bound means no prefix may be released.
     pub fn requires_buffering(&self)->bool {
-        !self.state.read().is_ok_and(|s|matches!(&s.policy,Policy::Baseline|Policy::Managed(_,_,Some(_))))
+        !self.state.read().is_ok_and(|s|matches!(&s.policy,Policy::Baseline|Policy::Managed(_,_,PatternBound::Fixed(_)|PatternBound::Dynamic(_))))
     }
     pub fn check_bytes(&self,bytes:&[u8])->Result<()> {
         // The callback is never invoked while holding shared credential
@@ -127,7 +141,7 @@ impl ResultGuard {
         let state=match self.state.read(){Ok(s)=>s,Err(_)=>return self.deny(AlertCategory::DisclosureBoundaryUnavailable)};
         let max=match &state.policy{
             Policy::Baseline=>Some(0),
-            Policy::Managed(_,_,bound)=>*bound,
+            Policy::Managed(_,_,bound)=>bound.max(),
             Policy::Blocked=>{drop(state);return self.deny(AlertCategory::DisclosureBoundaryUnavailable)},
         };
         Ok(TextStream{revision:state.revision,overlap:max.unwrap_or(0).saturating_sub(1),released:0,deferred:force_defer||max.is_none()})
@@ -141,6 +155,13 @@ impl ResultGuard {
             if count>65_536||pending.len()>65_536{return self.deny(AlertCategory::DisclosureBoundaryUnavailable);}
             match v {
                 Value::String(s)=>self.check_bytes(s.as_bytes())?,
+                // The wire serializes these scalars as text too. A known
+                // registered numeric credential is not safe simply because
+                // a tool converted it to a JSON number. Apply the existing
+                // matcher, not a heuristic ban on numbers/booleans/null.
+                Value::Number(n)=>self.check_bytes(n.to_string().as_bytes())?,
+                Value::Bool(b)=>self.check_bytes(if *b {b"true"} else {b"false"})?,
+                Value::Null=>self.check_bytes(b"null")?,
                 Value::Array(a)=>{
                     if a.len().saturating_add(pending.len())>65_536{return self.deny(AlertCategory::DisclosureBoundaryUnavailable);}
                     pending.extend(a);
@@ -150,9 +171,10 @@ impl ResultGuard {
                     for(k,v)in o {
                         self.check_bytes(k.as_bytes())?;
                         // An actual credential payload is not an ordinary tool
-                        // argument/result. Null/empty means absent, numbers are
-                        // not credentials, and an exact opaque alias is safe
-                        // metadata, not permission or an execution grant.
+                        // argument/result. Null/empty means absent and an exact
+                        // opaque alias is safe metadata, not permission or an
+                        // execution grant. All scalar values still undergo the
+                        // known-secret matcher independently of the key.
                         if credential_key(k){
                             if !(v.is_null()||v.as_str().is_some_and(|s|s.is_empty()||exact_alias(s))||v.as_array().is_some_and(Vec::is_empty)||v.as_object().is_some_and(serde_json::Map::is_empty)){return self.deny(AlertCategory::CredentialResult);}
                         }
@@ -171,7 +193,6 @@ impl ResultGuard {
                         }
                     }
                 }
-                _=>{},
             }
         }
         Ok(())
@@ -199,14 +220,31 @@ impl TextStream{
         }
         let pending=match joined.get(self.released..){Some(p)=>p,None=>{drop(state);return guard.deny(AlertCategory::DisclosureBoundaryUnavailable)}};
         if self.deferred{return Ok("")}
+        // New known values can appear after a private owner response. A
+        // larger bound requires checking the already-joined prefix before
+        // releasing any additional suffix; never shrink the lookbehind.
+        if let Policy::Managed(_,_,PatternBound::Dynamic(bound))=&state.policy{
+            let needed=bound().saturating_sub(1);
+            if needed>self.overlap{
+                if let Some(category)=classify_policy(&state.policy,joined.as_bytes()){drop(state);return guard.deny(category);}
+                self.overlap=needed;
+            }
+        }
         let lower=pending.to_ascii_lowercase();
         // Never release quoted assignments, multiline PEM, or bearer header
         // prefixes until their complete joined response is available. A
         // partial marker remains inside the trailing unfinished token.
-        if pending.contains('"')||lower.contains("authorization")||lower.contains("-----begin"){
+        if pending.contains('"')||lower.contains("authorization")||lower.contains("-----begin")||has_plain_credential_key(pending){
             self.deferred=true;return Ok("")
         }
         if let Some(category)=classify_policy(&state.policy,pending.as_bytes()){drop(state);return guard.deny(category);}
+        if let Policy::Managed(_,_,PatternBound::Dynamic(bound))=&state.policy{
+            let needed=bound().saturating_sub(1);
+            if needed>self.overlap{
+                if let Some(category)=classify_policy(&state.policy,joined.as_bytes()){drop(state);return guard.deny(category);}
+                self.overlap=needed;
+            }
+        }
         let limit=pending.len().saturating_sub(self.overlap);
         let mut end=0;
         let mut path_token=false;
@@ -288,13 +326,46 @@ fn contains_credential_assignment(text:&str)->bool{
     }
     false
 }
+/// Recognize conventional credential variable names, not arbitrary opaque
+/// strings or scientific identifiers named "key". No claim of exhaustive
+/// unknown-secret detection is made.
+fn plain_credential_key(key:&str)->bool{
+    let upper=key.to_ascii_uppercase();
+    credential_key(key)||["_API_KEY","_ACCESS_TOKEN","_REFRESH_TOKEN","_AUTH_TOKEN","_SECRET_KEY","_ACCESS_KEY","_CLIENT_SECRET","_PASSWORD","_PRIVATE_KEY","_CREDENTIAL"].iter().any(|suffix|upper.ends_with(suffix))
+}
+fn has_plain_credential_key(text:&str)->bool{
+    text.split(|c:char|!c.is_ascii_alphanumeric()&&!matches!(c,'_'|'-')).any(plain_credential_key)
+}
+/// Conservative env/config assignment guard. Empty values, comparisons and
+/// existing opaque aliases are metadata, not raw credential payloads.
+fn contains_plain_credential_assignment(text:&str)->bool{
+    let bytes=text.as_bytes();let mut i=0;
+    let token=|b:u8|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-');
+    while i<bytes.len(){
+        if !token(bytes[i]){i+=1;continue}
+        let start=i;while i<bytes.len()&&token(bytes[i]){i+=1;}
+        if !plain_credential_key(&text[start..i]){continue}
+        let tail=text[i..].trim_start_matches([' ','\t']);
+        let Some(after)=tail.strip_prefix('=')else{continue};
+        if after.starts_with('='){continue}
+        let value=after.trim_start_matches([' ','\t']);
+        if value.is_empty()||value.starts_with(['\n','\r','#',';']){continue}
+        let value=if value.starts_with(['"','\'']){
+            let q=value.as_bytes()[0] as char;
+            let Some(end)=value[1..].find(q)else{return true};
+            &value[1..1+end]
+        }else{value.split(|c:char|c.is_whitespace()||matches!(c,';'|','|'#')).next().unwrap_or("")};
+        if !value.is_empty()&&!exact_alias(value)&&!matches!(value,"[credential withheld]"|"null"|"None"){return true}
+    }
+    false
+}
 fn sensitive_text(text:&str)->Option<AlertCategory> {
     let lower=text.to_ascii_lowercase();
     if lower.contains("-----begin private key-----")||lower.contains("-----begin openssh private key-----")||
         lower.contains("-----begin rsa private key-----")||lower.contains("-----begin ec private key-----")||
         lower.contains("-----begin encrypted private key-----")||
         lower.contains("authorization: bearer ")||lower.contains("authorization: basic ")||
-        !potential_credential_spans(text).is_empty()||contains_credential_assignment(text) {
+        !potential_credential_spans(text).is_empty()||contains_credential_assignment(text)||contains_plain_credential_assignment(text) {
         return Some(AlertCategory::CredentialResult)
     }
     for token in text.split(|c:char|c.is_whitespace()||matches!(c,'"'|'\''|'<'|'>'|'('|')'|'['|']'|'{'|'}'|','|';'|'='|'\x60')) {
@@ -344,6 +415,42 @@ mod tests {
         let mut stream=g.stream(false)?;
         g.block();assert!(stream.ready(&g,"safe ").is_err());Ok(())
     }
+    #[test]fn dynamic_redaction_guard_protects_owner_enrollment_without_invalidating_turn()->Result<()>{
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let guard=ResultGuard::default();
+        let active=Arc::new(AtomicBool::new(false));let matcher=active.clone();let bound=active.clone();
+        let secret=b"fixture-inserted-secret-value";
+        guard.replace_matcher_and_projector_with_dynamic_bound(
+            Arc::new(move|b|matcher.load(Ordering::Acquire)&&b.windows(secret.len()).any(|x|x==secret)),
+            Arc::new(|_,_|Some("[credential withheld]".into())),
+            Arc::new(move||if bound.load(Ordering::Acquire){secret.len()}else{0})
+        );
+        let mut stream=guard.stream(false)?;
+        let mut text="Initial ordinary text ".to_owned();
+        assert_eq!(stream.ready(&guard,&text)?,"Initial ordinary text ");
+        active.store(true,Ordering::Release);
+        text.push_str("fixture-inserted-");
+        assert_eq!(stream.ready(&guard,&text)?,"");
+        text.push_str("secret-value ");
+        assert!(stream.ready(&guard,&text).is_err());
+        assert!(stream.finish(&guard,&text).is_err());
+        Ok(())
+    }
+    #[test]fn plain_assignment_and_split_stream_protect_unknown_credential_values()->Result<()>{
+        let g=ResultGuard::default();
+        assert!(g.check_bytes(b"OPENAI_API_KEY=opaque-fixture-value").is_err());
+        assert!(g.check_bytes(b"export SERVICE_PASSWORD = 'opaque-fixture-value'").is_err());
+        let safe=format!("API_KEY=secret:{}",uuid::Uuid::new_v4());
+        g.check_bytes(safe.as_bytes())?;
+        g.check_bytes(b"API_KEY=\"\"; count=2")?;
+        assert!(!g.project_prompt("API_KEY=opaque-fixture-value")?.contains("opaque-fixture-value"));
+        let mut stream=g.stream(false)?;
+        let mut joined="API_KEY ".to_owned();assert_eq!(stream.ready(&g,&joined)?,"");
+        joined.push_str("= ");assert_eq!(stream.ready(&g,&joined)?,"");
+        joined.push_str("opaque-fixture-value ");assert_eq!(stream.ready(&g,&joined)?,"");
+        assert!(stream.finish(&g,&joined).is_err());
+        Ok(())
+    }
     #[test]fn structured_and_unknown_matcher_bounds_are_deferred()->Result<()>{
         let g=ResultGuard::default();let mut stream=g.stream(false)?;
         let mut joined="safe ".to_owned();assert_eq!(stream.ready(&g,&joined)?,"safe ");
@@ -353,6 +460,26 @@ mod tests {
         g.replace_matcher(Arc::new(|_|false));
         let mut stream=g.stream(false)?;assert_eq!(stream.ready(&g,"normal text ")?,"");
         assert_eq!(stream.finish(&g,"normal text ")?, "normal text ");Ok(())
+    }
+    #[test]fn known_canonical_json_scalars_are_guarded_without_banning_ordinary_metrics()->Result<()> {
+        const NUMERIC:&str="73926410582739";
+        let guard=ResultGuard::default();
+        // No heuristic inference from a long ordinary decimal or a normal
+        // usage/timing/statistics field before an owner matcher knows it.
+        let value=json!({"measurements":[73926410582739u64,{"seconds":3.25,"ok":true,"absent":null}]});
+        guard.check_json(&value)?;
+        guard.replace_matcher(Arc::new(|bytes|bytes.windows(NUMERIC.len()).any(|part|part==NUMERIC.as_bytes())));
+        assert!(guard.check_json(&value).is_err());
+        assert!(guard.check_json(&json!(-73926410582739i64)).is_err());
+        assert!(guard.check_json(&json!({"read_tokens":NUMERIC})).is_err());
+        guard.check_json(&json!({"read_tokens":42,"seconds":3.25,"flags":[true,false,null]}))?;
+        // A matcher may also explicitly know a canonical boolean/null
+        // literal; ordinary unrelated typed scalars remain permitted.
+        guard.replace_matcher(Arc::new(|bytes|bytes==b"true"||bytes==b"null"));
+        assert!(guard.check_json(&json!({"flag":true})).is_err());
+        assert!(guard.check_json(&json!([null])).is_err());
+        guard.check_json(&json!({"flag":false,"count":42}))?;
+        Ok(())
     }
     #[test]fn exact_match_keys_nested_and_binary_and_safe_alias()->Result<()> {
         let guard=ResultGuard::default();

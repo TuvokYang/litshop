@@ -123,7 +123,7 @@ impl Library {
         let note_id=Uuid::new_v4().to_string();
         let rel=format!("notes/{note_id}.md");
         let mut note=Note{id:note_id.clone(),text:text.to_owned(),relative_path:rel.clone(),
-            sha256:hash(text.as_bytes()),size:text.len() as u64,document:None,resources:vec![],
+            sha256:hash(text.as_bytes()),size:text.len() as u64,document:None,resources:vec![],reader_assistant:None,
             evidence:Some(EvidenceNoteReceipt{format_version:if sources.iter().any(|src|src.selection.unit_id!=id){2}else{1},reviewed_note_sha256:hash(text.as_bytes()),
                 uncertainty:uncertainty.to_owned(),sources})};
         validate_receipt(&note)?;
