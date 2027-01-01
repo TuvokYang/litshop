@@ -4,6 +4,7 @@
 //! execution or unrestricted Host actions.
 pub mod client;
 pub mod native_read;
+pub mod native_webview_library;
 mod framing;
 mod agent_settings_owner;
 mod inbound_mcp_owner;

@@ -84,9 +84,31 @@ fn count(v: usize) -> WireResult<u32> {
     u32::try_from(v).map_err(|_| size_error())
 }
 
+/// Internal-only, explicit read operation allowlist for the application-owned
+/// WebView host. No transport, reverse request, generic Method, writer, path,
+/// provider, or authority activation is admitted here.
+pub(crate) enum NativeWebviewRead {
+    Capabilities,
+    ListLibrary(ListItems),
+    ListSealedResearchResults(ListSealedResearchResults),
+    GetItem(GetItem),
+    ListResearch(ListResearch),
+    OpenResearchProgress(OpenResearchProgress),
+    ReadResearchProgressPage(ReadResearchProgressPage),
+    ReleaseResearchProgress(ReleaseResearchProgress),
+    ReadCoordinatorProgress(ReadCoordinatorProgress),
+    ReadTaskHistory(ReadTaskHistory),
+    ReadCoordinatorHistory(ReadCoordinatorHistory),
+    ReadResearchProgressEvents(ReadResearchProgressEvents),
+    ReadBoardSignals(ReadBoardSignals),
+    ReadHandoffHistory(ReadHandoffHistory),
+    ReadResearchEvidence(ReadResearchEvidence),
+}
+
 /// Exactly one startup-reviewed library and optional explicitly selected
 /// study base; no default Documents/home probing or path parameter on RPC.
 pub struct ReadScope {
+    native_webview_epoch:uuid::Uuid,
     library: RootBinding,
     reader: LibraryReader,
     studies: Option<RootBinding>,
@@ -125,6 +147,7 @@ impl ReadScope {
             .transpose()?;
         let progress=studies.as_ref().map(|_|crate::progress::ProgressViews::new());
         Ok(Self {
+            native_webview_epoch:uuid::Uuid::new_v4(),
             library,
             reader,
             studies,
@@ -209,6 +232,44 @@ impl ReadScope {
             &&self.research_archive.is_none()&&self.independent_chat.is_none()&&self.independent_agent.is_none()&&self.native_independent_agent.is_none()
             &&self.native_research_owner.is_none()&&self.synthetic_agent.is_none()&&self.quick_assistant_history.is_none(),"Quick Assistant history requires a separate private readonly daemon");
         self.quick_assistant_history=Some(crate::quick_assistant_history::Owner::new(root,&self.library)?);Ok(self)
+    }
+    /// Process-local identity: even reopening the same reviewed directory
+    /// produces a new epoch. Never serialize this into a WebView request.
+    pub(crate) fn native_webview_epoch(&self)->uuid::Uuid{self.native_webview_epoch}
+
+    /// Reuse the original domain dispatch and all root/revision/cursor checks
+    /// without a daemon, socket, CLI child, protocol initialization or host
+    /// callback. The owner constructs an ordinary read-only ReadScope once.
+    /// Even if a caller passes a separately created writer/live owner scope,
+    /// no data or advertised authority may escape through this adapter.
+    pub(crate) fn dispatch_native_webview_read(&mut self,operation:NativeWebviewRead)->WireResult<Reply>{
+        if self.writer.is_some()||self.agent_settings.is_some()||self.research_archive.is_some()
+            ||self.independent_chat.is_some()||self.quick_assistant_history.is_some()
+            ||self.independent_agent.is_some()||self.native_independent_agent.is_some()
+            ||self.native_research_owner.is_some()||self.inbound_mcp.is_some()||self.synthetic_agent.is_some(){
+            return Err(RpcError::new(-32003,"Ordinary read-only WebView scope required"))
+        }
+        self.library.verify_projection().map_err(|_|storage())?;
+        let method=match operation{
+            NativeWebviewRead::Capabilities=>Method::Capabilities(Empty{}),
+            NativeWebviewRead::ListLibrary(v)=>Method::ListLibrary(v),
+            NativeWebviewRead::ListSealedResearchResults(v)=>Method::ListSealedResearchResults(v),
+            NativeWebviewRead::GetItem(v)=>Method::GetItem(v),
+            NativeWebviewRead::ListResearch(v)=>Method::ListResearch(v),
+            NativeWebviewRead::OpenResearchProgress(v)=>Method::OpenResearchProgress(v),
+            NativeWebviewRead::ReadResearchProgressPage(v)=>Method::ReadResearchProgressPage(v),
+            NativeWebviewRead::ReleaseResearchProgress(v)=>Method::ReleaseResearchProgress(v),
+            NativeWebviewRead::ReadCoordinatorProgress(v)=>Method::ReadCoordinatorProgress(v),
+            NativeWebviewRead::ReadTaskHistory(v)=>Method::ReadTaskHistory(v),
+            NativeWebviewRead::ReadCoordinatorHistory(v)=>Method::ReadCoordinatorHistory(v),
+            NativeWebviewRead::ReadResearchProgressEvents(v)=>Method::ReadResearchProgressEvents(v),
+            NativeWebviewRead::ReadBoardSignals(v)=>Method::ReadBoardSignals(v),
+            NativeWebviewRead::ReadHandoffHistory(v)=>Method::ReadHandoffHistory(v),
+            NativeWebviewRead::ReadResearchEvidence(v)=>Method::ReadResearchEvidence(v),
+        };
+        let reply=self.dispatch(method,PreviewAvailability::Unsupported)?;
+        self.library.verify_projection().map_err(|_|storage())?;
+        Ok(reply)
     }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
