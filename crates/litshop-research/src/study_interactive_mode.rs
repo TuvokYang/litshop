@@ -190,6 +190,14 @@ impl Projection{
 /// held Ready witness. Do not recapture these when the parked state is polled.
 #[cfg(test)]
 pub(crate) struct ControlledInteractiveCheckpoint{checkpoint:owner_turn::AwaitCheckpoint}
+#[cfg(test)]
+impl ControlledInteractiveCheckpoint{
+    pub(crate) fn validate_live_lifecycle(&self,live:&crate::lifecycle_tools::LifecycleSnapshot)->Result<()>{
+        ensure!(self.checkpoint.matches_live_lifecycle(live),"Actual lifecycle lease differs from captured owner checkpoint");
+        Ok(())
+    }
+}
+
 
 /// Private exact owner review and single journal transaction. No production
 /// constructor or transport path. The prepared move-only token is retained
@@ -350,11 +358,6 @@ impl StudyStore{
         // synthesized one from changed lifecycle/checklist/dependency state.
         checkpoint.validate_ready_identity(mode,record,ready.binding(),ready.terminal(),prefix,&checklist_sha256,&dependency_fence_sha256)
     }
-    pub(crate) fn validate_controlled_interactive_live_lifecycle(&self,frozen:&ControlledInteractiveCheckpoint,
-        live:&crate::lifecycle_tools::LifecycleSnapshot)->Result<()>{
-        ensure!(frozen.checkpoint.matches_live_lifecycle(live),"Actual lifecycle lease differs from captured owner checkpoint");
-        Ok(())
-    }
     /// Freeze current sole writer head, original captured checkpoint and
     /// actual reserved input. No journal event on review alone.
     pub(crate) fn review_controlled_owner_input_fixture(&self,id:&str,run:&str,ready:&litshop_plugins::acp_sessions::ControlledInteractiveReady,
@@ -389,6 +392,20 @@ impl StudyStore{
         let actions=review.actions.clone();
         self.append_guarded_with_interactive_admissions(actions,&||current(&review.input),None,Some(&review))?;
         Ok(ControlledCommittedOwnerIntent{input:review.input,intent_sequence:self.head.seq})
+    }
+    /// Controlled actual fixture inspection only. Verify reopened history
+    /// still identifies the exact unsent/possibly admitted request as
+    /// uncertainty after the existing real worker reaper retired the mode.
+    pub(crate) fn assert_controlled_owner_intent_retired_fixture(&mut self,run:&str,request:&str,sequence:u64)->Result<()>{
+        let row=self.state.interactive.owner_turns.rows.get(run).context("Missing recorded owner intent")?;
+        let owner_turn::OwnerTurnState::Intent{claim}=&row.state else{anyhow::bail!("Unexpected owner intent state")};
+        ensure!(row.sequence==sequence&&claim.request_id==request&&matches!(&row.retired,Some((_,owner_turn::Retired::UncertainAdmission))),
+            "Retired owner intent no longer exact uncertainty");
+        let historical=Action::InteractiveOwnerTurn{task:row.checkpoint.actor.task_id.clone(),run:run.into(),operation:OwnerTurnEvent::Intent{
+            expected:sequence-1,request_id:request.into(),bound_wire_sha256:claim.bound_wire_sha256.clone()}};
+        let before=self.head.clone();
+        ensure!(self.append(vec![historical]).is_err()&&self.head==before,"Durable owner intent cannot replay");
+        Ok(())
     }
     pub(crate) fn assert_interactive_launch_fixture_replay_denied(&mut self,run:&str)->Result<()>{
         let receipt=self.state.interactive.receipts.get(run).context("Missing reviewed interactive receipt")?.clone();
