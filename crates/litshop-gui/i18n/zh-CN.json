@@ -11397,6 +11397,22 @@
     "full": "处理中…",
     "compact": "处理"
   },
+  "reader.assistant.context-usage": {
+    "full": "上下文使用量",
+    "compact": "上下文使用量"
+  },
+  "reader.assistant.host-limit": {
+    "full": "本地上限",
+    "compact": "本地上限"
+  },
+  "reader.assistant.context-budget-denied": {
+    "full": "上下文预算不足，本次未发送。请缩短问题或调整模型配置。",
+    "compact": "上下文不足"
+  },
+  "reader.assistant.archive-budget-denied": {
+    "full": "当前对话记录无法容纳完整回答，本次未发送。请缩短问题；仍不足时保留历史并开启新对话。",
+    "compact": "记录容量不足"
+  },
   "reader.assistant.unavailable": {
     "full": "阅读助手当前不可用",
     "compact": "不可用"

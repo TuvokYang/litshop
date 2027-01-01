@@ -5,7 +5,7 @@ use crate::reader_assistant_selection::Selection;
 use gpui_component::{Disableable,Sizable,button::Button};
 use crate::{design_system as ds,i18n,owned_dialog};
 use litshop_core::reader_assistant::{ReaderAssistantAnchor,ReaderAssistantDescriptor,ReaderAssistantKind,ReaderAssistantKey,ReaderAssistantMessage,ReaderAssistantRecord,ReaderAssistantRole,ReaderAssistantSource};
-use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal,reader_profile_eligible};
+use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderArchiveCapacityExceeded,ReaderBudgetStatus,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal,reader_profile_eligible};
 use litshop_plugins::{agent_profiles::{AgentRegistry,ConfigValue},execution_result_guard::ResultGuard};
 
 // GPUI's scroll content must have an explicit cross-axis width. A
@@ -255,8 +255,18 @@ impl ProfileChoice{
     }
 }
 struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
-enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction),Submit(bool),Stop,Shutdown}
-enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Error}
+enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction,Option<ReaderAssistantRecord>),Submit(bool),Stop,Shutdown}
+enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Budget(ReaderBudgetStatus),AdmissionDenied(AdmissionDenial),Error}
+#[derive(Clone,Copy)]
+enum AdmissionDenial{Context,Archive}
+fn report_reader_admission(tx:&mpsc::Sender<Event>,error:&anyhow::Error){
+    let event=if error.downcast_ref::<litshop_plugins::agent_runtime_options::ContextBudgetExceeded>().is_some(){
+        Event::AdmissionDenied(AdmissionDenial::Context)
+    }else if error.downcast_ref::<ReaderArchiveCapacityExceeded>().is_some(){
+        Event::AdmissionDenied(AdmissionDenial::Archive)
+    }else{Event::Error};
+    let _=tx.send(event);
+}
 fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<AtomicBool>,retained:Option<ReaderAssistantRecord>)->(mpsc::Sender<Command>,mpsc::Receiver<Event>){
     let (sender,rx)=mpsc::channel();let (tx,receiver)=mpsc::channel();
     std::thread::spawn(move||{
@@ -272,7 +282,7 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
             tx.send(Event::Profiles(profiles))?;
             let mut runtime=ReaderAssistantRuntime::new(guard.clone())?;
             let mut launch=None::<ReaderAssistantLaunch>;let mut request=None::<ReaderPromptReview>;
-            let mut session=None::<uuid::Uuid>;let mut current=None::<ReaderRequestId>;let mut phase=None::<ReaderPhase>;let mut pending_action=None::<ReaderAction>;let mut session_kind=None::<ReaderAssistantKind>;
+            let mut session=None::<uuid::Uuid>;let mut current=None::<ReaderRequestId>;let mut phase=None::<ReaderPhase>;let mut pending_action=None::<ReaderAction>;let mut session_kind=None::<ReaderAssistantKind>;let mut budget=ReaderBudgetStatus::default();
             let run=(||->Result<()>{
                 while live.load(Ordering::Acquire){
                     match rx.recv_timeout(Duration::from_millis(60)){
@@ -306,10 +316,10 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                             session_kind=Some(purpose);
                                         }else{pending_action=None;tx.send(Event::Phase(ReaderPhase::Closed))?;}
                                     }
-                                    Command::Prepare(action)=>{
+                                    Command::Prepare(action,previous)=>{
                                         anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
                                         anyhow::ensure!(session_kind==Some(action.purpose()),"Reader action has a different reviewed role");
-                                        let r=runtime.prepare_request(session.context("Model not connected")?,action)?;
+                                        let r=runtime.prepare_archived_request(session.context("Model not connected")?,action,&litshop_core::LibraryReader::open(&root)?,previous.as_ref())?;
                                         tx.send(Event::Prompt(r.user_text().to_owned(),r.includes_retained_history().then(||r.outgoing_prompt().to_owned()),r.reviewed_history_configuration().map(str::to_owned)))?;request=Some(r);
                                     }
                                     Command::Submit(approved)=>{
@@ -326,18 +336,19 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                     Command::Stop=>{if let (Some(id),Some(r))=(session,current){runtime.stop(id,r)?;}}
                                     Command::Shutdown=>{}
                                 }Ok(())
-                            })();if effect.is_err(){let _=tx.send(Event::Error);}
+                            })();if let Err(error)=effect{report_reader_admission(&tx,&error);}
                         }
                     }
                     if let Some(id)=session{
                         let poll=runtime.poll(id)?;
+                        if budget!=poll.budget{budget=poll.budget;tx.send(Event::Budget(budget))?;}
                         for chunk in poll.text_chunks{tx.send(Event::Chunk(chunk))?;}
                         if let Some(terminal)=poll.terminal{current=None;tx.send(Event::Terminal(terminal))?;}
                         // Closed status alone is not removal: wait until the
                         // worker has actually returned and released its profile
                         // lease before accepting another one-shot connection.
                         if poll.worker_reaped&&runtime.reap_closed(id)?{
-                            session=None;session_kind=None;current=None;pending_action=None;request=None;
+                            session=None;session_kind=None;current=None;pending_action=None;request=None;budget=ReaderBudgetStatus::default();tx.send(Event::Budget(budget))?;
                             phase=Some(ReaderPhase::Closed);tx.send(Event::Phase(ReaderPhase::Closed))?;
                             if poll.phase==ReaderPhase::Failed{tx.send(Event::Error)?;}
                             continue;
@@ -347,7 +358,10 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                         if poll.phase==ReaderPhase::Ready{
                             if let Some(action)=pending_action.take(){
                                 if source_current(&root,&selection.source){
-                                    match runtime.prepare_request(id,action){Ok(r)=>{tx.send(Event::Prompt(r.user_text().to_owned(),r.includes_retained_history().then(||r.outgoing_prompt().to_owned()),r.reviewed_history_configuration().map(str::to_owned)))?;request=Some(r);},Err(_)=>{let _=tx.send(Event::Error);}}
+                                    match litshop_core::LibraryReader::open(&root).and_then(|library|runtime.prepare_archived_request(id,action,&library,retained.as_ref())){
+                                        Ok(r)=>{tx.send(Event::Prompt(r.user_text().to_owned(),r.includes_retained_history().then(||r.outgoing_prompt().to_owned()),r.reviewed_history_configuration().map(str::to_owned)))?;request=Some(r);},
+                                        Err(error)=>report_reader_admission(&tx,&error),
+                                    }
                                 }else{let _=tx.send(Event::Error);}
                             }
                         }
@@ -376,7 +390,7 @@ struct Dialog {
     live:Arc<AtomicBool>,sender:mpsc::Sender<Command>,receiver:mpsc::Receiver<Event>,
     profiles:Vec<ProfileChoice>,selected:Option<usize>,lang:Entity<InputState>,question:Entity<InputState>,
     preparing:bool,launch:Option<LaunchSummary>,prompt:Option<(String,Option<String>,Option<String>)>,phase:Option<ReaderPhase>,active_kind:Option<ReaderAssistantKind>,error:bool,
-    continuing:bool,continuation_started:bool,
+    continuing:bool,continuation_started:bool,budget:ReaderBudgetStatus,admission_denial:Option<AdmissionDenial>,
     result_guard:ResultGuard,stream:String,terminal:Option<ReaderTerminal>,cached:Option<ReaderAssistantRecord>,thread_record:Option<ReaderAssistantRecord>,pending_record:Option<(ReaderAssistantRecord,Option<u64>)>,saved:bool,saving:bool,
 }
 impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);}}
@@ -390,7 +404,7 @@ impl Dialog {
         cx.spawn(async move|weak,cx|{
             loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
         }).detach();
-        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
+        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,budget:ReaderBudgetStatus::default(),admission_denial:None,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
     }
     fn poll(&mut self,cx:&mut Context<Self>)->bool{
         let mut changed=false;
@@ -411,6 +425,8 @@ impl Dialog {
                     if completed{self.save(cx);}
                 },
                 Event::Cache(record)=>{self.cached=Some(record);self.active_kind=None;self.preparing=false;self.saved=true;},
+                Event::Budget(budget)=>self.budget=budget,
+                Event::AdmissionDenied(denial)=>{self.admission_denial=Some(denial);self.preparing=false;self.launch=None;self.prompt=None;},
                 Event::Error=>{self.error=true;self.preparing=false;self.launch=None;self.prompt=None;}
             }},
             Err(mpsc::TryRecvError::Empty)=>break,
@@ -434,7 +450,7 @@ impl Dialog {
         let action=if translate{ReaderAction::Translate{target_language:self.lang.read(cx).value().trim().to_owned()}}else{ReaderAction::Chat{question:self.question.read(cx).value().trim().to_owned()}};
         let purpose=action.purpose();if !self.can_action(purpose){return;}
         let cmd=match self.phase{
-            Some(ReaderPhase::Ready)=>Command::Prepare(action),
+            Some(ReaderPhase::Ready)=>Command::Prepare(action,self.thread_record.clone()),
             None|Some(ReaderPhase::Closed)=>{
                 let Some(profile)=self.selected.and_then(|i|self.profiles.get(i)).cloned().filter(|p|p.allows(purpose))else{return;};
                 // A new provider session does not inherit another session's
@@ -444,7 +460,7 @@ impl Dialog {
             },
             _=>return,
         };
-        self.active_kind=Some(purpose);self.preparing=true;self.error=false;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
+        self.active_kind=Some(purpose);self.preparing=true;self.error=false;self.admission_denial=None;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
         if self.sender.send(cmd).is_err(){self.preparing=false;self.error=true;}cx.notify();
     }
     fn confirm_launch(&mut self,approved:bool,cx:&mut Context<Self>){
@@ -581,13 +597,26 @@ impl Render for Dialog{
                 }else{body=body.child(assistant_muted(i18n::text("reader.assistant.incomplete")));}
             }else if !self.stream.is_empty(){body=body.child(assistant_text(self.stream.clone()));}
             if busy{body=body.child(assistant_muted(i18n::text("reader.assistant.loading")));}
+            if let Some(denial)=self.admission_denial{
+                body=body.child(assistant_muted(i18n::text(match denial{
+                    AdmissionDenial::Context=>"reader.assistant.context-budget-denied",
+                    AdmissionDenial::Archive=>"reader.assistant.archive-budget-denied",
+                })));
+            }
             if self.error{body=body.child(assistant_muted(i18n::text("reader.assistant.unavailable")));}
         }
         let enable_translate=self.can_action(ReaderAssistantKind::Translation);
         let enable_assistant=self.can_action(ReaderAssistantKind::Conversation);
         // A review has one exact pair of actions, not disabled composer
         // controls below a second scrolling confirmation row.
-        let footer=div().w(px(dialog_width)).min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_2().border_t_1().border_color(rgb(ds::LINE));
+
+        let footer=div().w(px(dialog_width)).min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_2().border_t_1().border_color(rgb(ds::LINE))
+            .children(matches!(self.phase,Some(ReaderPhase::Ready|ReaderPhase::Running)).then(||{
+                let usage=self.budget.context.map_or_else(||"—".to_owned(),|(used,size)|format!("{used} / {size}"));
+                let host=self.budget.host_limit.map_or_else(||"—".to_owned(),|n|n.to_string());
+                assistant_muted(format!("{}  {} · {}  {}",i18n::text("reader.assistant.context-usage"),usage,i18n::text("reader.assistant.host-limit"),host))
+                    .w(px(footer_width)).min_w(px(footer_width)).max_w(px(footer_width)).flex_shrink_0()
+            }));
         let footer=if self.launch.is_some(){
             footer.child(div().w(px(footer_width)).min_w_0().flex().items_center().justify_end().gap_2()
                 .child(Button::new("reader-assistant-deny-launch").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(false,cx))))

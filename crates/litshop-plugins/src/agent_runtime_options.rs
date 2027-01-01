@@ -7,6 +7,20 @@ use std::num::NonZeroU32;
 #[serde(transparent)]
 pub struct ContextBudget(pub Option<NonZeroU32>);
 
+/// A definite, pre-dispatch admission denial. The reported occupancy is
+/// optional provider telemetry; the pending size is a host byte estimate,
+/// not a tokenizer result. Native presentation must keep those distinct.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ContextBudgetExceeded {
+    pub pending_bytes:u64,pub reported_used:Option<u64>,pub effective_limit:u64,
+}
+impl std::fmt::Display for ContextBudgetExceeded {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        write!(f,"Host context budget exceeded: pending text estimate {} (UTF-8 bytes), last reported usage {}, limit {}. Shorten the prompt or change the profile budget.",
+            self.pending_bytes,self.reported_used.map_or_else(||"unknown".into(),|u|u.to_string()),self.effective_limit)
+    }
+}
+impl std::error::Error for ContextBudgetExceeded {}
 impl ContextBudget {
     pub fn parse(text: &str) -> Result<Self> {
         let s = text.trim();
@@ -56,9 +70,9 @@ impl ContextBudget {
             (used, if size == 0 { cap } else { cap.min(size) })
         });
         let estimate = u64::try_from(pending_bytes).unwrap_or(u64::MAX);
-        ensure!(estimate<=limit.saturating_sub(used),
-            "Host context budget exceeded: pending text estimate {} (UTF-8 bytes), last reported usage {}, limit {}. Shorten the prompt or change the profile budget.",
-            estimate, reported.map_or_else(||"unknown".into(), |(u,_)|u.to_string()),limit);
+        if estimate>limit.saturating_sub(used){
+            return Err(ContextBudgetExceeded{pending_bytes:estimate,reported_used:reported.map(|(used,_)|used),effective_limit:limit}.into());
+        }
         Ok(())
     }
 }

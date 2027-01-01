@@ -1631,6 +1631,22 @@ impl SessionManager{
     pub fn send(&self,id:&str,text:String,explicit_send_approved:bool)->Result<u64>{
         self.send_visible(id,text.clone(),text,explicit_send_approved)
     }
+    /// Non-mutating preflight for a plain tool-free owner's exact text. The
+    /// same projection, ACP content binding and host budget policy are run
+    /// again at actual send admission. No turn, journal or provider call.
+    pub fn preflight_plain_text_budget(&self,id:&str,text:&str)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("conversation state unavailable"))?;
+        ensure!(s.runtime_idle()&&s.transcript_scope.is_none()&&s.environment.is_none()&&s.queue.is_none()
+            &&s.fallback_prompt.is_none()&&!s.compacted_pending,"Plain text budget preflight requires an idle unbound owner actor");
+        let projected=s.result_guard.project_prompt_for_scope(text,None)?;
+        ensure!(projected==text,"Reviewed plain text changed under disclosure policy");
+        let caps=s.status.negotiated.as_ref().context("Session capabilities unavailable")?.prompt_capabilities;
+        let bound=prompt_content::scoped_binding(&projected,&[],caps,None)?;
+        s.result_guard.check_bytes(bound.as_bytes())?;
+        let reported=s.status.usage.context.as_ref().map(|v|(v.used,v.size));
+        s.status.host_context_budget.admit(reported,bound.len())
+    }
     /// Capture owner-facing text without persisting compatibility envelopes or
     /// internal XML result payloads. Wire content still requires approval.
     pub fn send_visible(&self,id:&str,text:String,visible:String,explicit_send_approved:bool)->Result<u64>{

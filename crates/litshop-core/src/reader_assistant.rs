@@ -255,6 +255,28 @@ impl ReaderAssistantRecord {
         next.validate()?;
         *self=next;Ok(())
     }
+    /// Whether one complete bounded question/response pair can still fit in
+    /// this exact archived conversation. The answer is not generated here:
+    /// each UTF-8 byte can require at most six JSON bytes, so a private dummy
+    /// containing U+0001 proves the actual document serializer's upper bound.
+    /// Max-width timestamps cover the pending turn's real timestamps. The
+    /// original record stays immutable and no document is written.
+    pub fn bounded_conversation_reply_fits(&self,question:&str,answer_bytes:usize)->Result<bool>{
+        self.validate()?;
+        ensure!(self.key.kind==ReaderAssistantKind::Conversation,"Only a conversation accepts a bounded reply");
+        check_text(question,MAX_MESSAGE)?;
+        ensure!((1..=MAX_MESSAGE).contains(&answer_bytes),"Invalid bounded reply size");
+        let Some(revision)=self.revision.checked_add(1)else{return Ok(false)};
+        let total=self.messages.iter().try_fold(0usize,|n,m|n.checked_add(m.text.len()).context("Reading-assistant size overflow"))?;
+        if self.messages.len()+2>MAX_MESSAGES||total.saturating_add(question.len()).saturating_add(answer_bytes)>MAX_TRANSCRIPT{return Ok(false);}
+        let mut candidate=self.clone();candidate.revision=revision;
+        candidate.messages.extend([
+            ReaderAssistantMessage{role:ReaderAssistantRole::User,text:question.to_owned(),created_at_ms:u64::MAX},
+            ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"\u{1}".repeat(answer_bytes),created_at_ms:u64::MAX},
+        ]);
+        candidate.validate()?;
+        Ok(record_document_bytes(&candidate)?.len()<=MAX_RECORD_BYTES)
+    }
     pub fn descriptor(&self)->Result<ReaderAssistantDescriptor>{
         self.validate()?;
         Ok(ReaderAssistantDescriptor{id:self.id.clone(),revision:self.revision,key:self.key.clone(),
@@ -360,12 +382,15 @@ fn read_record(unit:&Path,note:&Note)->Result<ReaderAssistantRecord>{
     ensure!(record.revision==desc.revision,"Reading-assistant revision differs");
     Ok(record)
 }
+fn record_document_bytes(record:&ReaderAssistantRecord)->Result<Vec<u8>>{
+    let document=serde_json::json!({"format_version":1,"note_id":record.id,"revision":record.revision,
+        "title":PROJECTION,"blocks":[],"reader_assistant":record});
+    Ok(serde_json::to_vec(&document)?)
+}
 fn write_record(unit:&Path,record:&ReaderAssistantRecord,old:Option<&Note>,guard:&dyn Fn()->bool)->Result<Note>{
     ensure!(guard(),"Reading-assistant write revoked");
     let desc=record.descriptor()?;
-    let document=serde_json::json!({"format_version":1,"note_id":record.id,"revision":record.revision,
-        "title":PROJECTION,"blocks":[],"reader_assistant":record});
-    let bytes=serde_json::to_vec(&document)?;
+    let bytes=record_document_bytes(record)?;
     ensure!(bytes.len()<=MAX_RECORD_BYTES,"Reading-assistant document exceeds limit");
     let doc=store_bytes(unit,&format!("notes/{}-reader-{}.json",record.id,Uuid::new_v4()),&bytes)?;
     let projection=if let Some(old)=old{
@@ -560,6 +585,23 @@ mod tests{
     fn key(source:&ReaderAssistantSource,text:&str,kind:ReaderAssistantKind,model:&str)->Result<ReaderAssistantKey>{
         ReaderAssistantKey::new(source.clone(),ReaderAssistantAnchor::Markdown{start:0,end:text.len() as u64},text,
             Some("en-US".into()),digest(model),kind)
+    }
+    #[test]
+    fn bounded_reader_reply_reserves_actual_json_escape_and_raw_record_capacity()->Result<()>{
+        let td=tempfile::tempdir()?;let (mut lib,source,text)=fixture(td.path())?;
+        let key=ReaderAssistantKey::new(source.clone(),ReaderAssistantAnchor::Markdown{start:0,end:text.len() as u64},&text,None,digest("fixture model"),ReaderAssistantKind::Conversation)?;
+        // Legal non-NUL control characters take six JSON bytes each. A
+        // raw-message-only check would allow this impossible bounded reply.
+        let escaped="\u{1}".repeat(240*1024);
+        let record=ReaderAssistantRecord::new(key,text,vec![
+            msg(ReaderAssistantRole::User,"q",1),msg(ReaderAssistantRole::Assistant,&escaped,2),
+            msg(ReaderAssistantRole::User,"q",3),msg(ReaderAssistantRole::Assistant,&escaped,4)])?;
+        lib.save_reader_assistant(&record,None,&||true)?;
+        let bytes=record_document_bytes(&record)?;assert!(bytes.len()<MAX_RECORD_BYTES);
+        assert!(!record.bounded_conversation_reply_fits("q",MAX_MESSAGE)?);
+        assert!(record.bounded_conversation_reply_fits("q",16)?);
+        assert_eq!(lib.load_reader_assistant(&source.unit_id,&record.id)?,record);
+        Ok(())
     }
     #[test]
     fn translation_exact_cache_export_import_and_delete_history()->Result<()>{

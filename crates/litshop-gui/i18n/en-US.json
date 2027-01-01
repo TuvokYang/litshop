@@ -11397,6 +11397,22 @@
     "full": "Working…",
     "compact": "Working"
   },
+  "reader.assistant.context-usage": {
+    "full": "Context usage",
+    "compact": "Context usage"
+  },
+  "reader.assistant.host-limit": {
+    "full": "Local limit",
+    "compact": "Local limit"
+  },
+  "reader.assistant.context-budget-denied": {
+    "full": "Context budget insufficient. Nothing was sent. Shorten your question or adjust the model configuration.",
+    "compact": "Context full"
+  },
+  "reader.assistant.archive-budget-denied": {
+    "full": "This record cannot fit a complete answer. Nothing was sent. Shorten your question; if it still does not fit, keep this history and start a new conversation.",
+    "compact": "Record full"
+  },
   "reader.assistant.unavailable": {
     "full": "Reading assistant unavailable",
     "compact": "Unavailable"

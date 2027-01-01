@@ -304,3 +304,99 @@ for line in sys.stdin:
     while !manager.worker_reaped(&id,&ready.session_epoch){ensure!(Instant::now()<deadline,"Reader worker not reaped");thread::sleep(Duration::from_millis(5));}
     Ok(())
 }
+
+#[test]
+#[ignore = "requires isolated XDG_CONFIG_HOME/TMPDIR and controlled local ACP peer"]
+fn actual_reader_budget_and_archive_capacity_deny_before_prompt_and_allow_shorter_question()->Result<()>{
+    use litshop_plugins::agent_runtime_options::{ContextBudget,ContextBudgetExceeded};
+    use litshop_research::reader_assistant_runtime::ReaderArchiveCapacityExceeded;
+    let root=tempfile::tempdir()?;
+    let mut library=Library::open(root.path().join("library"))?;
+    let unit=library.create("Reader budget fixture")?;
+    let file=root.path().join("fixture.md");fs::write(&file,SELECTION)?;library.add_attachment(&unit,&file)?;
+    let original=library.load(&unit)?.attachments[0].clone();
+    let source=ReaderAssistantSource{unit_id:unit.clone(),attachment_id:original.id.clone(),attachment_version:original.version,delta_id:None,sha256:original.sha256.clone()};
+    let reader=LibraryReader::open(library.root())?;
+    let exe=root.path().join("budget-reader-peer");
+    let script=r#"#!/usr/bin/python3
+import json,sys,pathlib
+base=pathlib.Path(__file__).parent; sid='reader-budget'; count=0
+def send(v):print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def update(v):send(dict(method='session/update',params=dict(sessionId=sid,update=v)))
+for line in sys.stdin:
+ v=json.loads(line);m=v['method'];i=v.get('id');p=v.get('params',{})
+ if m=='initialize':r={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
+ elif m=='session/new':r={'sessionId':sid,'models':{'currentModelId':'fixture-model','availableModels':[{'modelId':'fixture-model','name':'Fixture'}]}}
+ elif m=='session/prompt':
+  req=json.loads(p['prompt'][0]['text'].split('\n',1)[1])['reading_request'];count+=1
+  with (base/'actual-prompts').open('a') as f:f.write(req['question']+'\n')
+  assert req['question'] in ('Initial question','Short')
+  update(dict(sessionUpdate='agent_message_chunk',content=dict(type='text',text='Actual bounded answer.')))
+  update(dict(sessionUpdate='usage_update',used=2000,size=4096))
+  r={'stopReason':'end_turn'}
+ elif m=='session/close':r={}
+ else:raise ValueError(m)
+ if i is not None:send(dict(id=i,result=r))
+"#;
+    fs::write(&exe,script)?;fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
+    let mut profile=AgentProfile::new("Private fixture budget reader".into(),exe)?;
+    profile.timeout_seconds=10;profile.context_budget=ContextBudget::parse("4096")?;
+    let mut registry=AgentRegistry::default();registry.insert(profile.clone())?;
+    let registry_path=root.path().join("profiles.json");registry.save(&registry_path)?;
+    let mut runtime=ReaderAssistantRuntime::new(ResultGuard::default())?;
+    let id=runtime.open(launch(&registry_path,&profile.id,&source,ReaderAssistantKind::Conversation,Some("fixture-model"))?,true,Arc::new(||true))?;
+    let ready=wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
+    assert_eq!(ready.budget.context,None);assert_eq!(ready.budget.host_limit,Some(4096));
+    let request=runtime.prepare_archived_request(id,ReaderAction::Chat{question:"Initial question".into()},&reader,None)?;
+    let request=runtime.submit(request,true)?;let first=finish(&mut runtime,request)?;
+    assert_eq!(first.disposition,ReaderDisposition::Completed);
+    let budget=wait(&mut runtime,id,|p|p.budget.context==Some((2000,4096)))?.budget;
+    assert_eq!(budget.host_limit,Some(4096));
+    let record=ReaderAssistantRecord::new(first.key,first.selected_text,vec![
+        ReaderAssistantMessage{role:ReaderAssistantRole::User,text:first.user_text,created_at_ms:first.admitted_at_ms},
+        ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:first.answer.context("Actual answer missing")?,created_at_ms:first.finished_at_ms}])?;
+    library.save_reader_assistant(&record,None,&||true)?;
+    let before=fs::read_to_string(root.path().join("actual-prompts"))?;assert_eq!(before,"Initial question\n");
+    let err=runtime.prepare_archived_request(id,ReaderAction::Chat{question:"q".repeat(5000)},&reader,Some(&record)).err().context("Expected definite context denial")?;
+    let denied=err.downcast_ref::<ContextBudgetExceeded>().context("Expected typed context denial")?;
+    assert_eq!(denied.reported_used,Some(2000));assert_eq!(denied.effective_limit,4096);
+    assert_eq!(reader.load_reader_assistant(&unit,&record.id)?,record);
+    assert_eq!(fs::read_to_string(root.path().join("actual-prompts"))?,before);
+    // Synthetic older history fixture deliberately occupies almost the
+    // entire local archival transcript allowance. It is saved through the
+    // actual sole writer, not a mocked provider or fake catalog.
+    let mut near=record.clone();let target=7*256*1024-64;
+    let mut remaining=target-near.messages.iter().map(|m|m.text.len()).sum::<usize>();
+    let mut padding=Vec::new();
+    while remaining>1{
+        let size=(remaining-1).min(256*1024);
+        padding.push(ReaderAssistantMessage{role:ReaderAssistantRole::User,text:"q".into(),created_at_ms:first.finished_at_ms});
+        padding.push(ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"a".repeat(size),created_at_ms:first.finished_at_ms});
+        remaining-=size+1;
+    }
+    near.append_messages(padding)?;library.save_reader_assistant(&near,Some(record.revision),&||true)?;
+    let err=runtime.prepare_archived_request(id,ReaderAction::Chat{question:"q".repeat(128)},&reader,Some(&near)).err().context("Expected archive capacity denial")?;
+    assert!(err.downcast_ref::<ReaderArchiveCapacityExceeded>().is_some());
+    assert_eq!(reader.load_reader_assistant(&unit,&near.id)?,near);
+    assert_eq!(fs::read_to_string(root.path().join("actual-prompts"))?,before);
+    // Recheck exact current persisted revision even after a successful
+    // review. A changed archive invalidates that review before provider IO.
+    let stale=runtime.prepare_archived_request(id,ReaderAction::Chat{question:"Short".into()},&reader,Some(&near))?;
+    let mut current=near.clone();current.append_messages(vec![
+        ReaderAssistantMessage{role:ReaderAssistantRole::User,text:"q".into(),created_at_ms:first.finished_at_ms},
+        ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"a".into(),created_at_ms:first.finished_at_ms}])?;
+    library.save_reader_assistant(&current,Some(near.revision),&||true)?;
+    assert!(runtime.submit(stale,true).is_err());
+    assert_eq!(fs::read_to_string(root.path().join("actual-prompts"))?,before);
+    let shorter=runtime.prepare_archived_request(id,ReaderAction::Chat{question:"Short".into()},&reader,Some(&current))?;
+    let request=runtime.submit(shorter,true)?;let terminal=finish(&mut runtime,request)?;
+    assert_eq!(terminal.disposition,ReaderDisposition::Completed);
+    let old=current.clone();current.append_messages(vec![
+        ReaderAssistantMessage{role:ReaderAssistantRole::User,text:terminal.user_text,created_at_ms:terminal.admitted_at_ms},
+        ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:terminal.answer.context("Actual bounded reply missing")?,created_at_ms:terminal.finished_at_ms}])?;
+    library.save_reader_assistant(&current,Some(old.revision),&||true)?;
+    assert!(current.messages.starts_with(&old.messages));assert_eq!(reader.load_reader_assistant(&unit,&current.id)?,current);
+    assert_eq!(fs::read_to_string(root.path().join("actual-prompts"))?,"Initial question\nShort\n");
+    assert_eq!(library.load(&unit)?.attachments[0],original);assert_eq!(fs::read_to_string(&file)?,SELECTION);
+    runtime.close(id)?;reap(&mut runtime,id)?;Ok(())
+}

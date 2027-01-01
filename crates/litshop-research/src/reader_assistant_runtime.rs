@@ -150,6 +150,34 @@ pub struct ReaderPromptReview {
     cache_reusable: bool,
     history:Option<Arc<RetainedReaderHistory>>,
     history_config:Option<String>,
+    archive:Option<ReaderArchiveAdmission>,
+}
+/// A definite pre-send archival capacity denial. No provider response was
+/// admitted and the existing record remains available for reading.
+#[derive(Debug)]
+pub struct ReaderArchiveCapacityExceeded;
+impl std::fmt::Display for ReaderArchiveCapacityExceeded{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Reading conversation archive cannot fit one bounded reply")}
+}
+impl std::error::Error for ReaderArchiveCapacityExceeded{}
+struct ReaderArchiveAdmission{root:PathBuf,previous:ReaderAssistantRecord}
+impl ReaderArchiveAdmission{
+    fn check(&self,key:&ReaderAssistantKey,selected:&str,question:&str)->Result<()>{
+        ensure!(self.previous.key==*key&&self.previous.selected_text==selected,"Reading conversation archive changed");
+        let reader=litshop_core::LibraryReader::open(&self.root)?;
+        ensure!(reader.root()==self.root&&reader.load_reader_assistant(&key.source.unit_id,&self.previous.id)?==self.previous,
+            "Reading conversation archive changed");
+        if !self.previous.bounded_conversation_reply_fits(question,MAX_ANSWER)?{
+            return Err(ReaderArchiveCapacityExceeded.into());
+        }
+        Ok(())
+    }
+}
+/// Only actual provider telemetry and explicit locally configured host cap.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct ReaderBudgetStatus{
+    pub context:Option<(u64,u64)>,
+    pub host_limit:Option<u32>,
 }
 impl ReaderPromptReview {
     pub fn key(&self) -> &ReaderAssistantKey { &self.key }
@@ -180,6 +208,7 @@ pub struct ReaderPoll {
     pub stream_incomplete: bool,
     pub terminal: Option<ReaderTerminal>,
     pub worker_reaped: bool,
+    pub budget:ReaderBudgetStatus,
 }
 struct Active { request: ReaderRequestId, review: ReaderPromptReview, admitted_at_ms: u64, streamed_bytes: usize, stream_incomplete: bool }
 struct Entry {
@@ -305,8 +334,27 @@ impl ReaderAssistantRuntime {
         }else{format!("{INSTRUCTION}\n{}", serde_json::to_string(&json!({"selection":e.launch.selected,"reading_request":request}))?)};
         self.guard.check_bytes(wire.as_bytes())?;
         self.guard.check_bytes(visible.as_bytes())?;
+        self.manager.preflight_plain_text_budget(&session.to_string(),&wire)?;
         Ok(ReaderPromptReview { session, epoch: e.epoch.clone(), sequence: e.sequence, config_revision: s.config_revision,
-            key, selected: e.launch.selected.clone(), user_text: visible, wire, cache_reusable, history, history_config })
+            key, selected: e.launch.selected.clone(), user_text: visible, wire, cache_reusable, history, history_config,archive:None })
+    }
+    /// Native archival conversation admission. A matching previously stored
+    /// record must be the exact current durable body and must have room for
+    /// the entire bounded answer (not merely the question). An initial
+    /// record/one-shot translation is bounded independently by the existing
+    /// selection/question/answer limits and has no prior archive to append.
+    pub fn prepare_archived_request(&self,session:Uuid,action:ReaderAction,library:&litshop_core::LibraryReader,
+        previous:Option<&ReaderAssistantRecord>)->Result<ReaderPromptReview>{
+        let mut review=self.prepare_request(session,action)?;
+        if let Some(history)=review.history.as_ref(){
+            ensure!(previous==Some(&history.record),"Current retained reader archive required");
+        }
+        if let Some(previous)=previous.filter(|prior|review.key.kind==ReaderAssistantKind::Conversation&&prior.key==review.key){
+            let archive=ReaderArchiveAdmission{root:library.root().to_owned(),previous:previous.clone()};
+            archive.check(&review.key,&review.selected,&review.user_text)?;
+            review.archive=Some(archive);
+        }
+        Ok(review)
     }
     pub fn submit(&mut self, review: ReaderPromptReview, approved: bool) -> Result<ReaderRequestId> {
         let id = review.session.to_string();
@@ -328,6 +376,7 @@ impl ReaderAssistantRuntime {
         review.key.validate_selection(&review.selected)?;
         self.guard.check_bytes(review.wire.as_bytes())?;
         self.guard.check_bytes(review.user_text.as_bytes())?;
+        if let Some(archive)=review.archive.as_ref(){archive.check(&review.key,&review.selected,&review.user_text)?;}
         let turn=if resumed{
             if let Some(history)=review.history.as_ref(){
                 ensure!(e.sequence==0&&e.launch.history.as_ref().is_some_and(|held|Arc::ptr_eq(held,history)),"Saved conversation review changed");
@@ -422,7 +471,9 @@ impl ReaderAssistantRuntime {
             self.manager.close(&id)?;
             phase=ReaderPhase::Closing;
         }
-        Ok(ReaderPoll { phase, request, text_chunks, stream_incomplete, terminal, worker_reaped: self.manager.worker_reaped(&id, &e.epoch) })
+        let budget=ReaderBudgetStatus{context:s.usage.context.as_ref().map(|v|(v.used,v.size)),
+            host_limit:s.host_context_budget.0.map(|v|v.get())};
+        Ok(ReaderPoll { phase, request, text_chunks, stream_incomplete, terminal, worker_reaped: self.manager.worker_reaped(&id, &e.epoch),budget })
     }
     /// Closed is not process teardown. Hold the profile lease until actual
     /// worker return; poll any pending terminal before removing the session.
