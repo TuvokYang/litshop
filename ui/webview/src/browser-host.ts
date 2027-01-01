@@ -8,11 +8,22 @@ import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from './coordinator-
 import {boardSequence,decodeBoardEventBatch,type BoardEventBatch} from './research-board-events.js';
 import {decodeHandoffHistory,decodeHandoffDetail,sameHandoffQuery,matchHandoffDetail,type HandoffHistory,type HandoffQuery,type HandoffDetailQuery} from './handoff-presentation.js';
 import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery} from './task-card-details.js';
-export interface BrowserCapabilities {version:1;readOnly:true;library:true;researchProgress:boolean;sealedResearchResultList?:true;independentChatRead?:true;independentChatCreate?:true;researchProgressEvents?:true;researchTaskDetails?:true;researchCoordinatorProgress?:true;researchCoordinatorHistory?:true;researchTaskHistory?:true;researchHandoffHistory?:true;researchBoardSignals?:true;researchEvidence?:true;researchProgressCoordinatorEvents?:true}
-export interface LibraryPage {items:LibraryItemSummary[];hasMore:boolean}
+export interface BrowserCapabilities {version:1;readOnly:true;library:true;researchProgress:boolean;libraryPagination?:true;researchPagination?:true;sealedResearchResultList?:true;independentChatRead?:true;independentChatCreate?:true;researchProgressEvents?:true;researchTaskDetails?:true;researchCoordinatorProgress?:true;researchCoordinatorHistory?:true;researchTaskHistory?:true;researchHandoffHistory?:true;researchBoardSignals?:true;researchEvidence?:true;researchProgressCoordinatorEvents?:true}
+export interface LibraryPage {items:LibraryItemSummary[];hasMore:boolean;nextToken?:string}
 export interface SealedResultLibraryPage extends LibraryPage {examined:number;unverified:number;nextToken?:string}
 export interface ResearchProject {id:string;name:string;generation:string}
-export interface ProjectPage {projects:ResearchProject[];hasMore:boolean}
+export interface ProjectPage {projects:ResearchProject[];hasMore:boolean;nextToken?:string}
+/** Reissue an exact previously viewed ordinal after real native scope
+ * retirement. Old opaque cursors never survive this operation. If the
+ * catalog has shortened, the last current page is returned (not an
+ * inferred replacement selection). Explicit paging remains unbounded;
+ * automatic restoration is bounded to protect the foreground read lane. */
+export async function reissueIndexPage<T extends {nextToken?:string}>(depth:number,first:()=>Promise<T>,next:(token:string)=>Promise<T>,current:()=>boolean):Promise<{page:T;depth:number}>{
+ demand(Number.isSafeInteger(depth)&&depth>=0&&depth<=128&&current());
+ let page=await first(),at=0;demand(current());
+ while(at<depth&&page.nextToken){page=await next(page.nextToken);at++;demand(current())}
+ return {page,depth:at};
+}
 export interface IndependentChatSummary {id:string;title:string;revision:string;messageCount:number;workspaceReady:boolean}
 export interface IndependentChatPage {chats:IndependentChatSummary[];hasMore:boolean;nextBefore?:string}
 export interface IndependentChatCursor {messageIndex:number;byteOffset:number}
@@ -20,7 +31,7 @@ export interface IndependentChatChunk extends IndependentChatCursor {human:boole
 export interface IndependentChatHistory {summary:IndependentChatSummary;chunks:IndependentChatChunk[];next?:IndependentChatCursor}
 export interface AssetsVersion {version:1;cssRevision:string;jsRevision:string}
 export type PreviewSelection={mode:'library';itemId?:string;sealedResults?:true}|{mode:'research';projectId?:string;taskId?:string;coordinatorId?:string;chatId?:string};
-type Route='capabilities'|'library'|'library/results'|'library/results/page'|'library/select'|'research'|'research/select'|'research/task'|'research/task-details'|'research/evidence'|'research/events'|'research/coordinator'|'research/coordinator-history'|'research/task-history'|'research/handoffs'|'research/handoff-detail'|'chats'|'chats/page'|'chats/read'|'chats/create'|'clear'|'assets-version';
+type Route='capabilities'|'library'|'library/page'|'library/results'|'library/results/page'|'library/select'|'research'|'research/page'|'research/select'|'research/task'|'research/task-details'|'research/evidence'|'research/events'|'research/coordinator'|'research/coordinator-history'|'research/task-history'|'research/handoffs'|'research/handoff-detail'|'chats'|'chats/page'|'chats/read'|'chats/create'|'clear'|'assets-version';
 const record=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const text=(x:unknown):x is string=>typeof x==='string'&&x.length<=8192&&!x.includes('\0');
 const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(x)&&x!=='00000000-0000-0000-0000-000000000000';
@@ -93,6 +104,7 @@ export function workbenchHostMode(documentUrl:string):BrowserReadHostMode|undefi
 }
 export class BrowserReadHost {
  private capabilitiesValue?:BrowserCapabilities;
+ private readonly indexPage={library:{epoch:0,token:undefined as string|undefined},research:{epoch:0,token:undefined as string|undefined}};
  private nativeTaskReadFence?:()=>((offerId:string|undefined)=>void)|undefined;
  // Window.fetch requires the Window receiver in Chromium. Never capture it
  // as an unbound instance method (Illegal invocation before any HTTP request).
@@ -109,6 +121,7 @@ export class BrowserReadHost {
  }
  private async request(route:Route,body?:Record<string,string|number>,signal?:AbortSignal):Promise<unknown>{
   if(this.hostMode==='native-read'&&(route==='chats/create'||route==='assets-version'))throw new PreviewError('projection');
+  if((route==='library/page'||route==='research/page')&&this.hostMode!=='native-read')throw new PreviewError('projection');
   const taskFence=this.hostMode==='native-read'&&route!=='capabilities'?this.nativeTaskReadFence:undefined;
   const taskRead=taskFence?.();if(taskFence&&!taskRead)throw new PreviewError('http-stale');
   const timeout=AbortSignal.timeout(20_000);const combined=signal?AbortSignal.any([signal,timeout]):timeout;
@@ -124,15 +137,38 @@ export class BrowserReadHost {
   if(taskRead)taskRead(response.headers.get('X-Litshop-Task-Offer')??undefined);return raw
  }
  async capabilities(signal?:AbortSignal):Promise<BrowserCapabilities>{
-  const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean'&&(this.hostMode!=='native-read'||!Object.hasOwn(value,'independentChatCreate')));demand(value.sealedResearchResultList===undefined||value.sealedResearchResultList===true);demand(value.researchProgressEvents===undefined||value.researchProgressEvents===true&&value.researchProgress===true);demand(value.researchCoordinatorProgress===undefined||value.researchCoordinatorProgress===true&&value.researchProgress===true);demand(value.researchTaskDetails===undefined||value.researchTaskDetails===true&&value.researchProgress===true);demand(value.researchCoordinatorHistory===undefined||value.researchCoordinatorHistory===true&&value.researchCoordinatorProgress===true);demand(value.researchProgressCoordinatorEvents===undefined||value.researchProgressCoordinatorEvents===true&&value.researchCoordinatorProgress===true&&value.researchProgressEvents===true);demand(value.researchHandoffHistory===undefined||value.researchHandoffHistory===true&&value.researchProgress===true);demand(value.researchEvidence===undefined||value.researchEvidence===true&&value.researchProgress===true);demand(value.researchBoardSignals===undefined||value.researchBoardSignals===true&&value.researchHandoffHistory===true&&value.researchProgressEvents===true);demand(value.researchTaskHistory===undefined||value.researchTaskHistory===true&&value.researchProgress===true);demand(value.independentChatRead===undefined||value.independentChatRead===true);demand(value.independentChatCreate===undefined||value.independentChatCreate===true&&value.independentChatRead===true);return this.capabilitiesValue={version:1,readOnly:true,library:true,researchProgress:value.researchProgress,...(value.sealedResearchResultList===true?{sealedResearchResultList:true as const}:{}),...(value.independentChatRead===true?{independentChatRead:true as const}:{}),...(value.independentChatCreate===true?{independentChatCreate:true as const}:{}),...(value.researchProgressEvents===true?{researchProgressEvents:true as const}:{}),...(value.researchTaskDetails===true?{researchTaskDetails:true as const}:{}),...(value.researchCoordinatorProgress===true?{researchCoordinatorProgress:true as const}:{}),...(value.researchCoordinatorHistory===true?{researchCoordinatorHistory:true as const}:{}),...(value.researchTaskHistory===true?{researchTaskHistory:true as const}:{}),...(value.researchHandoffHistory===true?{researchHandoffHistory:true as const}:{}),...(value.researchBoardSignals===true?{researchBoardSignals:true as const}:{}),...(value.researchEvidence===true?{researchEvidence:true as const}:{}),...(value.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true as const}:{})};
+  const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean'&&(this.hostMode!=='native-read'||!Object.hasOwn(value,'independentChatCreate')));demand(value.libraryPagination===undefined||this.hostMode==='native-read'&&value.libraryPagination===true);demand(value.researchPagination===undefined||this.hostMode==='native-read'&&value.researchPagination===true);demand(value.sealedResearchResultList===undefined||value.sealedResearchResultList===true);demand(value.researchProgressEvents===undefined||value.researchProgressEvents===true&&value.researchProgress===true);demand(value.researchCoordinatorProgress===undefined||value.researchCoordinatorProgress===true&&value.researchProgress===true);demand(value.researchTaskDetails===undefined||value.researchTaskDetails===true&&value.researchProgress===true);demand(value.researchCoordinatorHistory===undefined||value.researchCoordinatorHistory===true&&value.researchCoordinatorProgress===true);demand(value.researchProgressCoordinatorEvents===undefined||value.researchProgressCoordinatorEvents===true&&value.researchCoordinatorProgress===true&&value.researchProgressEvents===true);demand(value.researchHandoffHistory===undefined||value.researchHandoffHistory===true&&value.researchProgress===true);demand(value.researchEvidence===undefined||value.researchEvidence===true&&value.researchProgress===true);demand(value.researchBoardSignals===undefined||value.researchBoardSignals===true&&value.researchHandoffHistory===true&&value.researchProgressEvents===true);demand(value.researchTaskHistory===undefined||value.researchTaskHistory===true&&value.researchProgress===true);demand(value.independentChatRead===undefined||value.independentChatRead===true);demand(value.independentChatCreate===undefined||value.independentChatCreate===true&&value.independentChatRead===true);return this.capabilitiesValue={version:1,readOnly:true,library:true,researchProgress:value.researchProgress,...(value.libraryPagination===true?{libraryPagination:true as const}:{}),...(value.researchPagination===true?{researchPagination:true as const}:{}),...(value.sealedResearchResultList===true?{sealedResearchResultList:true as const}:{}),...(value.independentChatRead===true?{independentChatRead:true as const}:{}),...(value.independentChatCreate===true?{independentChatCreate:true as const}:{}),...(value.researchProgressEvents===true?{researchProgressEvents:true as const}:{}),...(value.researchTaskDetails===true?{researchTaskDetails:true as const}:{}),...(value.researchCoordinatorProgress===true?{researchCoordinatorProgress:true as const}:{}),...(value.researchCoordinatorHistory===true?{researchCoordinatorHistory:true as const}:{}),...(value.researchTaskHistory===true?{researchTaskHistory:true as const}:{}),...(value.researchHandoffHistory===true?{researchHandoffHistory:true as const}:{}),...(value.researchBoardSignals===true?{researchBoardSignals:true as const}:{}),...(value.researchEvidence===true?{researchEvidence:true as const}:{}),...(value.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true as const}:{})};
  }
- async library(signal?:AbortSignal):Promise<LibraryPage>{
-  const raw=await this.request('library',undefined,signal);demand(record(raw)&&Array.isArray(raw.items)&&raw.items.length<=256&&typeof raw.hasMore==='boolean');
-  const items:LibraryItemSummary[]=raw.items.map(value=>{demand(record(value)&&uuid(value.id)&&text(value.title)&&isItemRevision(value.revision));return {id:value.id,title:value.title,revision:value.revision}});
-  demand(new Set(items.map(x=>x.id)).size===items.length);return {items,hasMore:raw.hasMore};
+ /** A native index token belongs to the exact current issued page and is
+  * consumed before requesting its replacement. No generic cursor, offset,
+  * old-page replay, or ordinary HTTP preview mutation. */
+ private beginIndexPage(kind:'library'|'research',token?:string):number{
+  const state=this.indexPage[kind],enabled=kind==='library'?this.capabilitiesValue?.libraryPagination:this.capabilitiesValue?.researchPagination;
+  demand(token===undefined||this.hostMode==='native-read'&&enabled===true&&uuid(token)&&token===state.token);
+  demand(state.epoch<Number.MAX_SAFE_INTEGER);state.token=undefined;return ++state.epoch;
+ }
+ private finishIndexPage(kind:'library'|'research',epoch:number,raw:Record<string,unknown>,token?:string):string|undefined{
+  const state=this.indexPage[kind],enabled=kind==='library'?this.capabilitiesValue?.libraryPagination:this.capabilitiesValue?.researchPagination;
+  demand(state.epoch===epoch);
+  if(this.hostMode==='native-read'&&enabled===true){
+   demand(exactKeys(raw,[kind==='library'?'items':'projects','hasMore'],['nextToken'])&&raw.hasMore===(raw.nextToken!==undefined)&&(raw.nextToken===undefined||uuid(raw.nextToken)&&raw.nextToken!==token));
+   return state.token=raw.nextToken as string|undefined;
+  }
+  demand(raw.nextToken===undefined&&token===undefined);return undefined;
+ }
+ async library(signal?:AbortSignal):Promise<LibraryPage>{return this.readLibraryPage(undefined,signal)}
+ async libraryPage(token:string,signal?:AbortSignal):Promise<LibraryPage>{return this.readLibraryPage(token,signal)}
+ private async readLibraryPage(token:string|undefined,signal?:AbortSignal):Promise<LibraryPage>{
+  const epoch=this.beginIndexPage('library',token),native=this.hostMode==='native-read'&&this.capabilitiesValue?.libraryPagination===true;
+  const raw=await this.request(token===undefined?'library':'library/page',token===undefined?undefined:{token},signal);
+  demand(record(raw)&&Array.isArray(raw.items)&&raw.items.length<=(native?64:256)&&typeof raw.hasMore==='boolean');
+  const items:LibraryItemSummary[]=raw.items.map(value=>{demand(record(value)&&uuid(value.id)&&text(value.title)&&isItemRevision(value.revision)&&(!native||exactKeys(value,['id','title','revision'])));return {id:value.id,title:value.title,revision:value.revision}});
+  demand(new Set(items.map(x=>x.id)).size===items.length);
+  const nextToken=this.finishIndexPage('library',epoch,raw,token);return {items,hasMore:raw.hasMore,...(nextToken?{nextToken}:{})};
  }
  async sealedResults(token?:string,signal?:AbortSignal):Promise<SealedResultLibraryPage>{
   demand(this.capabilitiesValue?.sealedResearchResultList===true&&(token===undefined||uuid(token)));
+  this.beginIndexPage('library');
   const raw=await this.request(token===undefined?'library/results':'library/results/page',token===undefined?undefined:{token},signal);
   demand(record(raw)&&exactKeys(raw,['items','examined','unverified','hasMore'],['nextToken'])&&Array.isArray(raw.items)&&u32(raw.examined,12)&&u32(raw.unverified,raw.examined)&&raw.items.length+raw.unverified<=raw.examined&&typeof raw.hasMore==='boolean'&&raw.hasMore===(raw.nextToken!==undefined)&&(!raw.hasMore||raw.examined===12)&&(raw.nextToken===undefined||uuid(raw.nextToken)&&raw.nextToken!==token));
   const items:LibraryItemSummary[]=raw.items.map(v=>{demand(record(v)&&exactKeys(v,['id','title','revision'])&&uuid(v.id)&&text(v.title)&&isItemRevision(v.revision)&&BigInt(v.revision)>1n);return {id:v.id,title:v.title,revision:v.revision}});
@@ -157,10 +193,15 @@ export class BrowserReadHost {
   demand(this.capabilitiesValue?.independentChatCreate===true&&uuid(id)&&id[14]==='4'&&/[89ab]/.test(id[19]!));
   const row=standaloneSummary(await this.request('chats/create',{chatId:id},signal));demand(row.id===id&&row.workspaceReady&&row.messageCount===0);return row;
  }
- async projects(signal?:AbortSignal):Promise<ProjectPage>{
-  const raw=await this.request('research',undefined,signal);demand(record(raw)&&Array.isArray(raw.projects)&&raw.projects.length<=256&&typeof raw.hasMore==='boolean');
-  const projects:ResearchProject[]=raw.projects.map(value=>{demand(record(value)&&uuid(value.id)&&text(value.name)&&isItemRevision(value.generation));return {id:value.id,name:value.name,generation:value.generation}});
-  demand(new Set(projects.map(x=>x.id)).size===projects.length);return {projects,hasMore:raw.hasMore};
+ async projects(signal?:AbortSignal):Promise<ProjectPage>{return this.readProjectPage(undefined,signal)}
+ async projectsPage(token:string,signal?:AbortSignal):Promise<ProjectPage>{return this.readProjectPage(token,signal)}
+ private async readProjectPage(token:string|undefined,signal?:AbortSignal):Promise<ProjectPage>{
+  const epoch=this.beginIndexPage('research',token),native=this.hostMode==='native-read'&&this.capabilitiesValue?.researchPagination===true;
+  const raw=await this.request(token===undefined?'research':'research/page',token===undefined?undefined:{token},signal);
+  demand(record(raw)&&Array.isArray(raw.projects)&&raw.projects.length<=(native?64:256)&&typeof raw.hasMore==='boolean');
+  const projects:ResearchProject[]=raw.projects.map(value=>{demand(record(value)&&uuid(value.id)&&text(value.name)&&isItemRevision(value.generation)&&(!native||exactKeys(value,['id','name','generation'])));return {id:value.id,name:value.name,generation:value.generation}});
+  demand(new Set(projects.map(x=>x.id)).size===projects.length);
+  const nextToken=this.finishIndexPage('research',epoch,raw,token);return {projects,hasMore:raw.hasMore,...(nextToken?{nextToken}:{})};
  }
  private researchMessage(raw:unknown,projectId:string,taskId:string,selection:'project'|'task'):ResearchSnapshot{
   const decoded=decodeHostMessage(raw);demand(decoded?.type==='research.snapshot');
@@ -218,6 +259,7 @@ export class BrowserReadHost {
   const raw=await this.request('assets-version',undefined,signal);demand(record(raw)&&raw.version===1&&hash(raw.cssRevision)&&hash(raw.jsRevision));return {version:1,cssRevision:raw.cssRevision,jsRevision:raw.jsRevision};
  }
  async clear(view:'library'|'research',signal?:AbortSignal):Promise<void>{
+  this.beginIndexPage(view);
   const raw=await this.request('clear',{view},signal);demand(record(raw)&&raw.ok===true);
  }
 }

@@ -14,7 +14,7 @@ import {layoutTopologyForViewport,topologyFitScale,routeTopologyEdge,type Topolo
 import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from './research-board-events.js';
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
 import {BrowserNotificationInbox,NativeNotificationInbox,connectNativeWorkbenchNotifications,notificationText,notificationSource,notificationFocusAfterUpdate,type NativeNotificationPort,type NativeWorkbenchNotificationTransport,type NotificationFocus} from './browser-notifications.js';
-import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
+import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,reissueIndexPage,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
 import {WorkbenchMenuDispatcher,connectNativeWorkbenchMenu,type NativeWorkbenchMenuTransport} from './workbench-menu.js';
 import {connectNativeReader,type NativeReaderTransport} from './native-reader-transport.js';
 import {connectNativeTask,type NativeTaskTransport,type NativeTaskTransportEdge} from './native-task-transport.js';
@@ -65,9 +65,12 @@ export class BrowserWorkbench{
  private boardTimer?:number;
  private boardPoll?:AbortController;
  private libraryPage?:LibraryPage;
+ private libraryPageDepth=0;
  private libraryResults?:SealedResultLibraryPage;private resultRoot=false;
  private librarySnapshot?:LibrarySnapshot;
  private projectPage?:ProjectPage;
+ private projectPageDepth=0;
+ private projectPageRefreshNeeded=false;
  private chatPage?:IndependentChatPage;
  private chatHistory?:StandaloneHistory;
  private chatView?:IndependentChatView;
@@ -348,7 +351,7 @@ export class BrowserWorkbench{
   const previous=this.mode;
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
-  this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;this.libraryPage=undefined;this.libraryResults=undefined;this.resultRoot=false;this.projectPage=undefined;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
+  this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;this.libraryPage=undefined;this.libraryPageDepth=0;this.libraryResults=undefined;this.resultRoot=false;this.projectPage=undefined;this.projectPageDepth=0;this.projectPageRefreshNeeded=false;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
   this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)},undefined,undefined,undefined,q=>this.navigateHandoff(q),q=>this.detailHandoff(q)):undefined;
   if(this.nativeTask)this.researchView?.attachNativeTaskPort(this.nativeTask);
@@ -382,7 +385,7 @@ export class BrowserWorkbench{
   if(!this.libraryPage||!this.libraryView)return;
   if(this.locale!==locale){this.locale=locale;document.documentElement.lang=locale;this.renderNav();this.renderMenu()}
   if(this.resultRoot&&detail&&!detail.researchResult)throw Error('Selected result no longer sealed');
-  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:this.resultRoot&&!!this.libraryResults?.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{}),...(nativeReader?{nativeReader}:{})};
+  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:this.resultRoot?!!this.libraryResults?.nextToken:!!this.caps?.libraryPagination&&!!this.libraryPage.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{}),...(nativeReader?{nativeReader}:{})};
   if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;this.rememberSelection();this.renderLibraryNavigation();
  }
  private clearNativeReaderProjection(){
@@ -424,6 +427,7 @@ export class BrowserWorkbench{
   if(edge==='ready'||edge==='clear'){
    this.clearNativeTaskProjection();this.stopNativeTaskPoll();
    this.taskRefreshPending=edge==='ready';
+   this.projectPageRefreshNeeded=edge==='ready'&&!!this.caps?.researchPagination;
   }else if(edge==='refresh')this.taskRefreshPending=true;
   this.refreshNativeTask()
  }
@@ -434,6 +438,21 @@ export class BrowserWorkbench{
   this.taskRefreshPending=false;const selected=this.selectedNativeTask();if(!selected)return;
   if(selected.kind==='independent'){void this.refreshChat();return}
   const project=this.project;if(!project||project.id!==selected.projectId||project.generation!==selected.generation)return;
+  if(this.caps?.researchPagination&&this.projectPageRefreshNeeded){
+   this.projectPageRefreshNeeded=false;const depth=this.projectPageDepth,epoch=this.nativeTask?.epoch();
+   // A new physical scope cannot reuse the previous index token/row. Reissue
+   // fresh pages to the prior ordinal and require the exact previous project.
+   void this.work(async(signal,c)=>{
+    const fresh=await reissueIndexPage(depth,()=>this.backend.projects(signal),t=>this.backend.projectsPage(t,signal),()=>this.current(c)&&epoch===this.nativeTask?.epoch());
+    if(!this.current(c)||epoch!==this.nativeTask?.epoch())return;this.projectPage=fresh.page;this.projectPageDepth=fresh.depth;
+    const row=fresh.depth===depth&&fresh.page.projects.find(p=>p.id===project.id&&p.generation===project.generation&&p.name===project.name);
+    if(!row){this.clearProjectSelection();this.renderResearchTree();this.rememberSelection();return}
+    this.project=row;this.renderResearchTree();
+    // A separate read-only pass reopens the exact same logical actor; it
+    // has no captureSelection permit and cannot issue native navigation.
+    this.taskRefreshPending=true;
+   });return;
+  }
   if(selected.kind==='coordinator')void this.selectCoordinator(project,false);
   else void this.selectTask(project,selected.taskId,false)
  }
@@ -467,11 +486,14 @@ export class BrowserWorkbench{
   const selected=state.items.find(row=>row.id===state.selectedItemId&&row.revision===state.detail?.summary.revision&&row.title===state.detail?.summary.title);
   if(!selected)return;
   void this.work(async(signal,c)=>{
-   const page=this.resultRoot?await this.backend.sealedResults(undefined,signal):await this.backend.library(signal);
+   const depth=this.libraryPageDepth;
+   const root=this.resultRoot;
+   const fresh=!root&&this.caps?.libraryPagination?await reissueIndexPage(depth,()=>this.backend.library(signal),t=>this.backend.libraryPage(t,signal),()=>this.current(c)&&epoch===this.nativeReader?.epoch()):undefined;
+   const page=fresh?.page??(root?await this.backend.sealedResults(undefined,signal):await this.backend.library(signal));
    if(!this.current(c)||epoch!==this.nativeReader?.epoch())return;
-   if(this.resultRoot)this.libraryResults=page as SealedResultLibraryPage;
-   this.libraryPage=page;this.publishLibrary();
-   const row=page.items.find(item=>item.id===selected.id&&item.revision===selected.revision&&item.title===selected.title);
+   if(root)this.libraryResults=page as SealedResultLibraryPage;
+   this.libraryPageDepth=fresh?.depth??0;this.libraryPage=page;this.publishLibrary();
+   const row=(!fresh||fresh.depth===depth)&&page.items.find(item=>item.id===selected.id&&item.revision===selected.revision&&item.title===selected.title);
    if(row)await this.fetchLibraryItem(row,signal,c);
   });
  }
@@ -481,19 +503,29 @@ export class BrowserWorkbench{
    const caption=this.locale==='en-US'?'Research results':'研究成果',root=button('',()=>void this.openResultRoot(),'browser-all-library browser-results-root');root.append(this.glyph('research'),el('span','',caption));root.classList.toggle('selected',this.resultRoot);root.setAttribute('aria-current',this.resultRoot?'page':'false');this.tree.append(root);
    if(this.resultRoot&&this.libraryResults?.unverified){const count=el('small','browser-truncated',(this.locale==='en-US'?'Unverified candidates: ':'本页未核验成果：')+this.libraryResults.unverified);this.tree.append(count)}
   }
-  if(!this.resultRoot&&this.libraryPage?.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';this.tree.append(note)}
+  if(!this.resultRoot&&this.libraryPage?.hasMore&&!this.libraryPage.nextToken){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';this.tree.append(note)}
  }
  private async openResultRoot(){
   if(this.mode!=='library'||!this.caps?.sealedResearchResultList)return;
   await this.work((signal,c)=>this.loadResultPage(undefined,signal,c));
  }
  private async loadResultPage(token:string|undefined,signal:AbortSignal,c:AbortController,restoreId?:string){
-  this.resultRoot=true;this.libraryResults=undefined;this.libraryPage=undefined;this.librarySnapshot=undefined;this.libraryView?.applyHostMessage({version:1,type:'library.clear'});this.renderLibraryNavigation();
+  this.resultRoot=true;this.libraryResults=undefined;this.libraryPage=undefined;this.libraryPageDepth=0;this.librarySnapshot=undefined;this.libraryView?.applyHostMessage({version:1,type:'library.clear'});this.renderLibraryNavigation();
   // Each bounded page replaces the current result scope. This avoids
   // accumulating an unbounded list or permitting selection from older pages.
   const page=await this.backend.sealedResults(token,signal);if(!this.current(c))return;
   this.libraryResults=page;this.libraryPage=page;this.publishLibrary();
   const item=(restoreId&&page.items.find(i=>i.id===restoreId))||page.items[0];if(item)await this.fetchLibraryItem(item,signal,c);
+ }
+ private async loadOrdinaryLibraryPage(token:string,signal:AbortSignal,c:AbortController){
+  if(this.resultRoot||!this.caps?.libraryPagination||this.libraryPage?.nextToken!==token)return;
+  const depth=this.libraryPageDepth+1;
+  // Replacement, not append. The prior issued rows cease to be selectable
+  // before the fresh read and never reappear after an ambiguous failure.
+  this.libraryPage=undefined;this.librarySnapshot=undefined;this.libraryView?.applyHostMessage({version:1,type:'library.clear'});this.renderLibraryNavigation();
+  const page=await this.backend.libraryPage(token,signal);if(!this.current(c))return;
+  this.libraryPage=page;this.libraryPageDepth=depth;this.publishLibrary();
+  const item=page.items[0];if(item)await this.fetchLibraryItem(item,signal,c);
  }
  private async fetchLibraryItem(item:LibraryItemSummary,signal:AbortSignal,c:AbortController){
   const epoch=this.nativeReader?.epoch();
@@ -515,7 +547,10 @@ export class BrowserWorkbench{
    if(!this.busy)this.nativeReader?.dispatch(command,()=>this.clearNativeReaderProjection());
    return;
   }
-  if(command?.kind==='load_more'){const token=this.resultRoot&&this.libraryResults?.nextToken;if(token)void this.work((signal,c)=>this.loadResultPage(token,signal,c));return;}
+  if(command?.kind==='load_more'){
+   const token=this.resultRoot?this.libraryResults?.nextToken:this.caps?.libraryPagination?this.libraryPage?.nextToken:undefined;
+   if(token)void this.work((signal,c)=>this.resultRoot?this.loadResultPage(token,signal,c):this.loadOrdinaryLibraryPage(token,signal,c));return;
+  }
   if(command?.kind!=='select_item')return;
   const item=state.items.find(x=>x.id===command.itemId&&x.revision===command.expectedRevision);if(item)void this.work((signal,c)=>this.fetchLibraryItem(item,signal,c));
  }
@@ -555,7 +590,11 @@ export class BrowserWorkbench{
     if(this.projectSnapshot.progress.hasMoreTasks){const note=el('small','browser-truncated','…');note.title='仅显示已加载任务';this.tree.append(note)}
    }
   }
-  if(this.projectPage.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载研究';this.tree.append(note)}
+  if(this.projectPage.hasMore){
+   const token=this.caps?.researchPagination?this.projectPage.nextToken:undefined;
+   if(token){const next=button(this.locale==='en-US'?'Next page':'下一页',()=>void this.loadMoreProjects(token),'browser-more-chats ghost');this.tree.append(next);}
+   else{const note=el('small','browser-truncated','…');note.title='仅显示已加载研究';this.tree.append(note)}
+  }
   if(this.caps?.independentChatRead&&this.chatPage){
    const title=el('div','browser-research-heading browser-chat-heading',this.locale==='en-US'?'Chats':'对话');
    if(this.caps.independentChatCreate){const add=button('',()=>void this.createChat(),'browser-tree-toggle');add.append(this.glyph('add'));add.title=this.locale==='en-US'?'New conversation':'新建对话';add.setAttribute('aria-label',add.title);title.append(add);}
@@ -582,6 +621,26 @@ export class BrowserWorkbench{
   if(this.mode!=='research'||!this.caps?.independentChatRead||!this.chatPage?.chats.some(r=>r.id===row.id&&r.revision===row.revision))return;
   const epoch=this.nativeTask?.epoch(),permit=this.nativeTask?.captureSelection({kind:'independent',chatId:row.id});
   this.stopBoardPoll();await this.work(async(signal,c)=>{await this.loadIndependentChat(row,signal,c);await this.presentNativeTask(c,epoch,permit)});
+ }
+ private clearProjectSelection(){
+  this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
+  this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;
+  this.researchView?.applyHostMessage({version:1,type:'research.clear'});
+ }
+ private async loadMoreProjects(token:string){
+  if(this.mode!=='research'||!this.caps?.researchPagination||this.projectPage?.nextToken!==token)return;
+  const depth=this.projectPageDepth+1,chat=this.chatHistory?.summary,epoch=this.nativeTask?.epoch();
+  this.stopBoardPoll();
+  await this.work(async(signal,c)=>{
+   // Never keep rows, a board, task selection or action rights from a page
+   // which no longer has the actual backend's issued-row witness.
+   this.clearProjectSelection();this.projectPage=undefined;this.renderResearchTree();
+   const page=await this.backend.projectsPage(token,signal);if(!this.current(c))return;
+   this.projectPage=page;this.projectPageDepth=depth;this.projectPageRefreshNeeded=false;this.renderResearchTree();this.rememberSelection();
+   // Independent conversation is not a project row. Reissue only its exact
+   // current archived history if it was already displayed; never start it.
+   if(chat&&this.chatHistory?.summary===chat){await this.loadIndependentChat(chat,signal,c);await this.presentNativeTask(c,epoch)}
+  });
  }
  private async loadMoreChats(){
   const cursor=this.chatPage?.nextBefore;if(this.mode!=='research'||!cursor)return;
@@ -642,7 +701,16 @@ export class BrowserWorkbench{
  private async pollBoard(){
   if(!this.researchBoard||!this.boardScope||!this.project||!this.caps?.researchProgressEvents||this.mode!=='research')return;
   if(this.busy||document.hidden||this.nativeTask?.pending()){this.scheduleBoardPoll();return}const id=this.project.id,c=new AbortController();this.boardPoll=c;const signal=c.signal,valid=()=>this.boardPoll===c&&!signal.aborted&&this.mode==='research'&&this.project?.id===id&&!!this.researchBoard;
-  try{const page=await this.backend.projects(signal);if(!valid())return;const p=page.projects.find(row=>row.id===id);if(!p)return;
+  try{
+   const prior=this.project,depth=this.projectPageDepth;
+   const native=this.caps?.researchPagination===true;
+   const reissued=native&&this.projectPageRefreshNeeded?await reissueIndexPage(depth,()=>this.backend.projects(signal),t=>this.backend.projectsPage(t,signal),valid):undefined;
+   const page=native?(reissued?.page??this.projectPage):await this.backend.projects(signal);if(!valid()||!page)return;
+   // Native selectProject refreshes a current issued project without
+   // consuming the page token. Root GET on every poll would reset page 2+.
+   const p=(!reissued||reissued.depth===depth)&&page.projects.find(row=>row.id===id&&(!native||row.generation===prior?.generation&&row.name===prior?.name));
+   if(reissued){this.projectPage=page;this.projectPageDepth=reissued.depth;this.projectPageRefreshNeeded=false}
+   if(!p){if(native){this.clearProjectSelection();this.renderResearchTree();this.rememberSelection()}return}
    const scoped=await this.backend.selectProject(p,signal);if(!valid())return;this.project=p;this.projectPage=page;this.projectSnapshot=scoped;await this.loadCoordinator(p,scoped,signal);if(!valid())return;this.publishResearch(scoped);if(!valid()||!this.boardScope)return;
    const scope=this.boardScope,graph=projectBoardProjection(p,scoped,this.coordinatorSnapshot);if(!graph)return;const batch=await this.backend.boardEvents(p,scoped,scope.cursor,signal);if(!valid()||scope!==this.boardScope)return;const records=projectBoardEvents(batch,graph,this.locale);if(!records)return;
    const shell=this.researchBoard!;

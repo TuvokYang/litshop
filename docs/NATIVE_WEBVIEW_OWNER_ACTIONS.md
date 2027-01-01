@@ -112,3 +112,36 @@ existing populated fixture without changing the assertion. Logs:
 `native-host-actual-task-transport-preview-real-board.log`.
 These are integrated Linux/shared transport and real backend read checks,
 not Windows physical WebView, ACP writer, or commercial-provider proof.
+
+### Native issued-page navigation
+
+Native library/research index pages use the actual true-only pagination
+capabilities and opaque per-kind tokens from retained RPC/physical read
+routes. The ordinary HTTP preview has no such capability and its original
+truncated-list behavior is unchanged. The existing library list load-more
+and research list-end next-page control replace their bounded issued rows
+instead of appending stale selectable rows. A page token is consumed once
+before fetch, is not persisted, cannot cross library/research scopes, and
+a stale/failed request is not retried. The existing navigation opens the
+first page again. Leaving an index page withdraws old data and action
+projection; it does not stop the actual agent.
+
+Native board polling rereads the current issued project's actual head via
+the existing select-project read, not a new root-index GET on each poll.
+On real physical retirement/ready, the previous in-memory page ordinal
+may be reissued from a fresh root using only fresh opaque sequential
+tokens (at most 128 automatic steps). Reselect only the same exact
+previous row identity, revision/generation and title/name where present;
+if the catalog has changed, no substitute is inferred. The user's
+explicit page navigation is not subject to that automatic recovery bound.
+Read-only actor refresh still has no trusted native navigation permit.
+Independent history and sealed-result routes keep their separate scopes.
+
+Actual controlled Node tests against exact edited BrowserReadHost source,
+pinned esbuild in memory, **4/4 passed**: capability gating and original
+browser behavior, cross-kind/one-use exact token, stale/malformed/superseded
+responses and fresh bounded ordinal restoration. Exact edited browser and
+host sources checked read-only by pinned TypeScript no-emit against the
+actual integrated checkout `052923b6`: **0 diagnostics**. Physical
+pagination, combined settings/task source and full canonical UI acceptance
+are still separate integration gates. No real user library altered.
