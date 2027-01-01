@@ -7,6 +7,30 @@ use crate::{ModelOverview,PriceMeter,ReadTokenBasis,reference_output_limits,
 pub const MIN_MAINTENANCE_INTERVAL_SECONDS:u32=60;
 pub const MAX_IDLE_HORIZON_SECONDS:u32=24*60*60;
 pub const MAX_REFRESH_CALLS:usize=16;
+pub const MAX_CATALOG_PRICE_AGE_MS:u64=7*24*60*60*1000;
+
+/// Host-held actual pricing freshness witness for the exact catalog/offer.
+/// A provider-announced effective date with unknown timezone/hour cannot
+/// be mapped to a guessed UTC cutover. Supply only a separately verified
+/// interval certainly using these rates; leave missing/uncertain as None.
+/// No automatic catalog replacement, timezone conversion or provider call.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct PricingWitness{
+    pub catalog_version:u64,pub current_catalog_version:u64,
+    pub catalog_generated_at_ms:u64,pub assessment_now_ms:u64,
+    pub verified_valid_from_ms:u64,pub verified_valid_until_exclusive_ms:u64,
+}
+impl PricingWitness{
+    pub fn covers(self,offset_seconds:u32)->bool{
+        let Some(at)=u64::from(offset_seconds).checked_mul(1000).and_then(|delta|self.assessment_now_ms.checked_add(delta))else{return false};
+        self.catalog_version>0&&self.catalog_version==self.current_catalog_version
+            &&self.catalog_generated_at_ms>0&&self.catalog_generated_at_ms<=self.assessment_now_ms
+            &&at.checked_sub(self.catalog_generated_at_ms).is_some_and(|age|age<=MAX_CATALOG_PRICE_AGE_MS)
+            &&self.verified_valid_from_ms>0&&self.verified_valid_from_ms<=at
+            &&at<self.verified_valid_until_exclusive_ms
+    }
+}
+
 
 /// Currency multiplied by 10^12 (rate micros per million tokens * count).
 /// No floating point or intermediate rounding.
@@ -122,6 +146,7 @@ pub struct Budget<'a>{
 pub struct Input<'a>{
     pub role:ReaderRole,pub strategy:Strategy,pub overview:&'a ModelOverview,
     pub accepted:AcceptedOffer<'a>,pub observed:ContextObservation,
+    pub pricing:Option<PricingWitness>,
     pub cache:Option<CacheObservation>,pub next:Option<NextTurn>,
     pub reviewed_cold_continuation:bool,pub keep_warm:Option<KeepWarm<'a>>,
     pub compact:Option<Compaction>,pub budget:Budget<'a>,
@@ -129,7 +154,7 @@ pub struct Input<'a>{
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Reason{
     TranslationOneShot,NoExpectedReturn,ExplicitStop,MinEstimatedCost,RequestedStrategy,
-    NoFeasiblePricedPlan,RouteOrCapacityUnknown,CurrencyOrBudgetInvalid,
+    NoFeasiblePricedPlan,RouteOrCapacityUnknown,CurrencyOrBudgetInvalid,PriceFreshnessUnavailable,
     MissingUsage,InvalidForecast,ContinuationUnavailable,CacheUnavailable,
     RefreshUnavailable,CompactionUnavailable,CadenceLimit,ContextLimit,
     TariffUnknown(PriceMeter),TariffAmbiguous(PriceMeter),TariffUnsourced(PriceMeter),
@@ -155,6 +180,14 @@ pub struct Decision{
 type Result<T,E=Reason>=std::result::Result<T,E>;
 fn stop(reason:Reason,candidates:Vec<Candidate>,quote:Option<Quote>)->Decision{
     Decision{selected:Plan::Stop,quote,reason,candidates}
+}
+/// Explicit projection for an actual host that lacks the exact inputs to
+/// construct `Input`. No dummy offer, guessed route or fabricated zero
+/// counters. The local fail-safe is advisory; it never closes an actor.
+pub fn unavailable(role:ReaderRole,strategy:Strategy,missing:Reason)->Decision{
+    let reason=if role==ReaderRole::Translator{Reason::TranslationOneShot}
+        else if strategy==Strategy::Stop{Reason::ExplicitStop}else{missing};
+    stop(reason,vec![],None)
 }
 fn capability(overview:&ModelOverview,key:&str)->Option<bool>{
     overview.offer.capabilities.get(key).or_else(||overview.model.capabilities.get(key))?.as_bool()
@@ -187,6 +220,7 @@ struct Charge{estimate:CostNumerator,upper:CostNumerator}
 fn sum(a:u128,b:u128)->Result<u128>{a.checked_add(b).ok_or(Reason::ArithmeticOverflow)}
 fn quote_call(input:&Input<'_>,limits:ActualLimits,prefix:u64,cacheable:u64,expected_read:u64,
     suffix:u64,output:u64,time:BillingTime)->Result<Charge>{
+    if !input.pricing.is_some_and(|w|w.covers(time.offset_seconds)){return Err(Reason::PriceFreshnessUnavailable)}
     let total=prefix.checked_add(suffix).ok_or(Reason::ArithmeticOverflow)?;
     if total==0||cacheable>prefix||expected_read>cacheable{return Err(Reason::InvalidForecast)}
     if total>limits.input||output>limits.output||total.checked_add(output).is_none_or(|n|n>limits.context){return Err(Reason::ContextLimit)}
@@ -298,6 +332,7 @@ pub fn decide(input:&Input<'_>)->Decision{
     if input.role==ReaderRole::Translator{return stop(Reason::TranslationOneShot,vec![],None)}
     if input.strategy==Strategy::Stop{return stop(Reason::ExplicitStop,vec![],None)}
     let Some(next)=input.next else{return stop(Reason::NoExpectedReturn,vec![],None)};
+    if !input.pricing.is_some_and(|w|w.covers(0)&&w.covers(next.time.offset_seconds)){return stop(Reason::PriceFreshnessUnavailable,vec![],None)}
     let limits=match actual_limits(input){Ok(v)=>v,Err(e)=>return stop(e,vec![],None)};
     if input.overview.provider.currency.as_deref()!=Some(input.budget.currency)||input.budget.currency.is_empty()
         ||input.budget.spent_and_reserved>input.budget.ceiling{return stop(Reason::CurrencyOrBudgetInvalid,vec![],None)}
@@ -415,6 +450,8 @@ mod tests{
                 limits:ActualLimits{context:10000,input:9000,output:1000},billing:CacheBilling::ImplicitRead,tier_basis:TierBasis::TotalInput},
             observed:ContextObservation{usage:ObservedUsage{reported_input:Some(1000),read:Some(800),write:Some(0)},
                 retained_prefix_tokens:1000,fixed_document_role_tokens:100,cacheable_prefix_tokens:800,reusable_read_tokens:Some(800)},
+            pricing:Some(PricingWitness{catalog_version:1,current_catalog_version:1,catalog_generated_at_ms:1_000_000,
+                assessment_now_ms:1_010_000,verified_valid_from_ms:1_000_000,verified_valid_until_exclusive_ms:100_000_000}),
             cache:Some(CacheObservation{remaining_seconds:300}),
             next:Some(NextTurn{suffix_tokens:100,output_tokens:100,time:time(120,2)}),
             reviewed_cold_continuation:true,keep_warm:None,compact:None,
@@ -500,6 +537,41 @@ mod tests{
         input.next.as_mut().unwrap().time.provider_local=None;
         assert_eq!(candidate(&decide(&input),Plan::AutoCompact),Err(Reason::TariffUnknown(PriceMeter::Input)));
         input.accepted.api_model_id="wrong";assert_eq!(decide(&input).reason,Reason::RouteOrCapacityUnknown);
+    }
+    #[test]fn fixed_effective_price_window_and_gemini_like_write_change(){
+        // Synthetic fixed UTC boundary for arithmetic only. The official
+        // announcement does NOT identify a real exact UTC cutover instant.
+        let boundary=20_000_000;
+        let mut o=fixture(ReadTokenBasis::Inclusive);
+        o.model.context_window=Some(100000);o.model.max_input=Some(90000);
+        for p in &mut o.prices{p.rate_micros_per_million_tokens=Some(match p.meter{
+            PriceMeter::Input=>1_000_000,PriceMeter::CacheRead=>50_000,
+            PriceMeter::CacheWrite=>1_250_000,PriceMeter::Output=>1_000_000,
+        });}
+        let limits=ActualLimits{context:100000,input:90000,output:1000};
+        let mut input=case(&o);input.accepted.limits=limits;
+        let pre=PricingWitness{catalog_version:1,current_catalog_version:1,catalog_generated_at_ms:1_000_000,
+            assessment_now_ms:boundary-1000,verified_valid_from_ms:1_000_000,verified_valid_until_exclusive_ms:boundary};
+        input.pricing=Some(pre);
+        let miss=quote_call(&input,limits,10000,10000,0,0,0,time(0,0)).unwrap();
+        assert_eq!(miss.estimate,10_000*1_000_000);
+        assert_eq!(quote_call(&input,limits,10000,10000,0,0,0,time(1,0)),Err(Reason::PriceFreshnessUnavailable));
+        let post=PricingWitness{catalog_version:2,current_catalog_version:2,catalog_generated_at_ms:boundary,
+            assessment_now_ms:boundary,verified_valid_from_ms:boundary,verified_valid_until_exclusive_ms:boundary+60_000};
+        input.pricing=Some(post);input.accepted.billing=CacheBilling::ExplicitWrite;
+        let miss=quote_call(&input,limits,10000,10000,0,0,0,time(0,0)).unwrap();
+        assert_eq!(miss.estimate,12_500*1_000_000);
+        let hit=quote_call(&input,limits,10000,10000,10000,0,0,time(0,0)).unwrap();
+        assert_eq!(hit.estimate,500*1_000_000);assert_eq!(hit.upper,12_500*1_000_000);
+        input.pricing=None;assert_eq!(decide(&input).reason,Reason::PriceFreshnessUnavailable);
+        input.pricing=Some(PricingWitness{current_catalog_version:3,..post});
+        assert!(!input.pricing.unwrap().covers(0));
+        input.pricing=Some(PricingWitness{assessment_now_ms:boundary+MAX_CATALOG_PRICE_AGE_MS+1,
+            verified_valid_until_exclusive_ms:u64::MAX,..post});
+        assert!(!input.pricing.unwrap().covers(0));
+        o.prices.iter_mut().find(|p|p.meter==PriceMeter::CacheWrite).unwrap().rate_micros_per_million_tokens=None;
+        let mut input=case(&o);input.accepted.limits=limits;input.accepted.billing=CacheBilling::ExplicitWrite;input.pricing=Some(post);
+        assert_eq!(quote_call(&input,limits,10000,10000,0,0,0,time(0,0)),Err(Reason::TariffUnknown(PriceMeter::CacheWrite)));
     }
     #[test]fn warning_is_exact_once_after_display_and_never_authority(){
         let a=ConfigStamp{actor:[1;16],revision:1,fingerprint:[1;32]};

@@ -16,6 +16,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
 use uuid::Uuid;
+#[path="reader_maintenance_observation.rs"] mod reader_maintenance_observation;
+pub use reader_maintenance_observation::{ReaderMaintenanceObservation,ReaderMaintenanceStamp,ReaderUsageScope};
 
 const MAX_SESSIONS: usize = 4;
 const MAX_SELECTION: usize = 64 * 1024;
