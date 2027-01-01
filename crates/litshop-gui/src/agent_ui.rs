@@ -2091,7 +2091,7 @@ impl AgentWindow{
                 }
                 menu
              })))
-             .children((c.connected||c.busy||!c.independent&&!c.messages.is_empty()||c.local_history.is_some()).then(||session_controls::composer_profile(&profile_title,compact_composer,cx)))
+             .children((c.connected||c.busy||!c.independent&&!c.messages.is_empty()||c.local_history.is_some()).then(||session_controls::composer_profile(&profile_title,&c.id,runtime_status.as_ref(),c.connected||c.busy,compact_composer,cx)))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_controls(s,compact_composer,cx)))
              .child(div().flex_1().min_w_0())
              .children((!empty).then_some(connect_failure).flatten().map(|failure|{
@@ -2100,9 +2100,6 @@ impl AgentWindow{
                      .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(key)).build(window,cx))
                      .child(i18n::compact(key))
              }))
-             .children((c.connected||c.busy).then(||session_controls::composer_action_themed("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true,true,cx).on_click(cx.listener(|this,_,_,cx|{
-                 let r=this.disconnect();this.report(r,cx);
-             }))))
              .children(self.can_open_context_compaction().then(||session_controls::composer_action_themed("agent-context-compact","document",i18n::action("agent.compact.title"),true,true,cx)
                  .on_click(cx.listener(|this,_,window,cx|{let result=this.open_context_compaction(window,cx);this.report(result,cx);}))))
              ;
