@@ -4,7 +4,7 @@ use super::*;
 use gpui::WeakEntity;
 use gpui_component::{menu::PopupMenu,Disableable,ActiveTheme};
 use super::agent_composer_palette::ComposerPalette;
-use litshop_plugins::acp_sessions::{AgentOptionView,SessionStatus};
+use litshop_plugins::acp_sessions::{AgentOptionView,SessionStatus,ModelCapacityControl};
 
 fn option_icon(category:Option<&str>)->&'static str{
     match category{
@@ -12,15 +12,21 @@ fn option_icon(category:Option<&str>)->&'static str{
         Some("thought_level")=>"research",
         Some("model_config")=>"filter",
         Some("mode")=>"layout",
-        Some("context_size"|"_context_size"|"context_window"|"_context_window")=>"document",
+        Some("context_size"|"_context_size"|"context_window"|"_context_window"|"max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit")=>"document",
         Some("speed"|"_speed")=>"clock",
         _=>"settings",
     }
 }
 fn option_priority(category:Option<&str>)->u8{
     match category{Some("model")=>0,Some("thought_level")=>1,Some("model_config")=>2,
-        Some("context_size"|"_context_size"|"context_window"|"_context_window")=>3,
+        Some("context_size"|"_context_size"|"context_window"|"_context_window"|"max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit")=>3,
         Some("speed"|"_speed")=>4,Some("mode")=>5,_=>6}
+}
+pub(super) fn capacity_choice_key(option:&AgentOptionView)->Option<&'static str>{
+    match option.model_capacity_control()?{
+        ModelCapacityControl::ContextWindow=>Some("agent.settings.acp-context-choice"),
+        ModelCapacityControl::MaxOutput=>Some("agent.settings.acp-output-choice"),
+    }
 }
 fn exact_current(option:&AgentOptionView)->String{
     match &option.current{
@@ -83,7 +89,8 @@ fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:
 }
 fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>,window:&mut Window,cx:&mut Context<PopupMenu>)->PopupMenu{
     for option in options.iter().cloned(){
-        let title=format!("{} · {}",preview(&option.label,28),preview_visible(&exact_current(&option),20));
+        let source=capacity_choice_key(&option).map(|key|format!("{} · ",i18n::compact(key))).unwrap_or_default();
+        let title=format!("{source}{} · {}",preview(&option.label,28),preview_visible(&exact_current(&option),20));
         let id=session.to_owned();let epoch=epoch.to_owned();let weak=weak.clone();
         menu=menu.submenu(title,window,cx,move|menu,_,_|choice_items(menu,&option,&id,&epoch,revision,&weak));
     }
