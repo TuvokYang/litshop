@@ -1155,6 +1155,7 @@ pub struct NativeOwnerRuleReview{
     owner:Arc<()>,registry:PathBuf,review:crate::owner_rule_policy::OwnerRuleEditReview,
 }
 impl NativeOwnerRuleReview{
+    pub fn cancellation(&self)->crate::owner_rule_policy::OwnerRuleEditCancellation{self.review.cancellation()}
     pub fn current_rules(&self)->&[String]{self.review.current_rules()}
     pub fn proposed_rules(&self)->&[String]{self.review.proposed_rules()}
     pub fn expected_revision(&self)->u64{self.review.expected_revision()}
@@ -1343,8 +1344,14 @@ impl StudyRunner {
         review.review.set_proposed_rules(next,&s.sessions.result_guard())
     }
     pub fn approve_owner_rules_project(&self,registry:&Path,review:NativeOwnerRuleReview,approved:bool)->Result<crate::owner_rule_policy::OwnerRuleEditReceipt>{
-        let s=self.state();ensure!(approved&&!s.faulted&&s.checkpoint_writer.is_some()&&Arc::ptr_eq(&s.owner,&review.owner)&&registry==review.registry.as_path(),"Owner rule approval binding changed");
-        review.review.approve_project(&s.store,true,&s.sessions.result_guard())
+        self.approve_owner_rules_project_guarded(registry,review,approved).map_err(Into::into)
+    }
+    pub fn approve_owner_rules_project_guarded(&self,registry:&Path,review:NativeOwnerRuleReview,approved:bool)->crate::owner_rule_policy::OwnerRuleEditResult{
+        let s=self.state();
+        if !approved||s.faulted||s.checkpoint_writer.is_none()||!Arc::ptr_eq(&s.owner,&review.owner)||registry!=review.registry.as_path(){
+            return Err(review.review.reject())
+        }
+        review.review.approve_project_guarded(&s.store,true,&s.sessions.result_guard())
     }
     /// Exact status-only eligibility, suitable for a bounded native owner
     /// poll, never render/model work. No fake draft, launch review or grant.

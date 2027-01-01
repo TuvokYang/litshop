@@ -248,13 +248,33 @@ fn codex_standalone_leaf(os:&str,arch:&str)->Option<&'static str>{
         _=>None,
     }
 }
+/// Exact executable leaf already used by the pinned Antigravity installer.
+/// No architecture or CLI-name guessing and no desktop GUI executable.
+pub(crate) fn antigravity_standalone_leaf(os:&str,arch:&str)->Option<&'static str>{
+    match (os,arch){
+        ("windows","x86_64")=>Some("cli_windows_x64.exe"),
+        ("windows","aarch64")=>Some("cli_windows_arm64.exe"),
+        ("linux"|"macos","x86_64"|"aarch64")=>Some("antigravity"),
+        _=>None,
+    }
+}
+/// Conservative launcher identity for existing AGY-specific settings and
+/// workspace restrictions, never evidence of a provider capability or trust.
+/// Both Windows raw aliases are covered even in a manually created profile.
+pub fn is_antigravity_launcher_path(path:&Path)->bool{
+    path.file_stem().and_then(|n|n.to_str()).is_some_and(|n|
+        n.eq_ignore_ascii_case("agy")||n.eq_ignore_ascii_case("antigravity"))
+        ||path.file_name().and_then(|n|n.to_str()).is_some_and(|n|
+            n.eq_ignore_ascii_case("cli_windows_x64.exe")||n.eq_ignore_ascii_case("cli_windows_arm64.exe"))
+}
 fn discovery_executable_names(kind:AgentKind)->Vec<String>{
     let mut names=vec![executable_name(kind.executable())];
-    if kind==AgentKind::Codex{
-        if let Some(leaf)=codex_standalone_leaf(env::consts::OS,env::consts::ARCH){
-            names.push(leaf.to_owned());
-        }
-    }
+    let leaf=match kind{
+        AgentKind::Codex=>codex_standalone_leaf(env::consts::OS,env::consts::ARCH),
+        AgentKind::Antigravity=>antigravity_standalone_leaf(env::consts::OS,env::consts::ARCH),
+        _=>None,
+    };
+    if let Some(leaf)=leaf{names.push(leaf.to_owned());}
     names
 }
 fn clean_path(p:&Path)->bool{
@@ -426,13 +446,16 @@ fn gemini_version_dirs(root:&Path)->Vec<PathBuf>{
     versions.into_iter().take(MAX_GEMINI_VERSIONS).map(|(_,path)|path).collect()
 }
 fn app_agy_candidate(root:&Path)->Option<AgentCandidate>{
+    let names=discovery_executable_names(AgentKind::Antigravity);
     for dir in app_candidate_dirs(root){
-        let file=dir.join(executable_name(AgentKind::Antigravity.executable()));
-        let Some(program)=native_executable(&file) else{continue};
-        // Do not follow an executable alias beyond this version directory or
-        // turn a GUI executable with a misleading link name into an Agent.
-        if program.parent()!=Some(dir.as_path())||!provider_leaf(AgentKind::Antigravity,&program){continue}
-        return Some(AgentCandidate::make(AgentKind::Antigravity,program,vec![],"local Google Gemini desktop ACP".into()))
+        for name in &names{
+            let file=dir.join(name);
+            let Some(program)=native_executable(&file) else{continue};
+            // Do not follow an executable alias beyond this version directory
+            // or turn a desktop GUI executable into an ACP candidate.
+            if program.parent()!=Some(dir.as_path())||!provider_leaf(AgentKind::Antigravity,&program){continue}
+            return Some(AgentCandidate::make(AgentKind::Antigravity,program,vec![],"local Google Gemini desktop ACP".into()))
+        }
     }
     None
 }
@@ -637,7 +660,16 @@ fn discover_at_with_desktop(_managed_root:&Path,dirs:&[PathBuf],desktop_root:Opt
             for name in &executable_names{
                 let direct=dir.join(name);
                 if let Some(program)=native_executable(&direct){
-                    if kind!=AgentKind::Gemini||!(is_gemini_desktop_path(&direct)||is_gemini_desktop_path(&program)){
+                    // The displayed launch path is canonical. Do not accept
+                    // an AGY-looking symlink whose resolved basename is a
+                    // different provider/desktop GUI or other platform asset:
+                    // that would also lose AGY-specific profile restrictions.
+                    let matches_provider=match kind{
+                        AgentKind::Antigravity=>provider_leaf(kind,&program),
+                        AgentKind::Gemini=>!(is_gemini_desktop_path(&direct)||is_gemini_desktop_path(&program)),
+                        _=>true,
+                    };
+                    if matches_provider{
                         return discovered(entry,AgentCandidate::make(kind,program,vec![],"native local executable".into()))
                     }
                 }
@@ -935,12 +967,104 @@ mod tests{
             ("macos","aarch64",Some("codex-acp-arm64-darwin")),
             ("windows","x86",None),("linux","riscv64",None),("freebsd","x86_64",None),
         ]{assert_eq!(codex_standalone_leaf(os,arch),expected);}
-        assert_eq!(discovery_executable_names(AgentKind::Antigravity),[executable_name("agy")]);
         assert_eq!(discovery_executable_names(AgentKind::Gemini),[executable_name("gemini")]);
         assert_eq!(discovery_executable_names(AgentKind::OpenCode),[executable_name("opencode")]);
         if let Some(expected)=codex_standalone_leaf(env::consts::OS,env::consts::ARCH){
             assert_eq!(discovery_executable_names(AgentKind::Codex),[executable_name("codex-acp"),expected.to_owned()]);
         }
+    }
+    #[test]
+    fn antigravity_archive_leaf_matches_supported_install_platforms(){
+        for (os,arch,expected) in [
+            ("windows","x86_64",Some("cli_windows_x64.exe")),
+            ("windows","aarch64",Some("cli_windows_arm64.exe")),
+            ("linux","x86_64",Some("antigravity")),("linux","aarch64",Some("antigravity")),
+            ("macos","x86_64",Some("antigravity")),("macos","aarch64",Some("antigravity")),
+            ("windows","x86",None),("linux","riscv64",None),("freebsd","x86_64",None),
+        ]{assert_eq!(antigravity_standalone_leaf(os,arch),expected);}
+        let mut expected=vec![executable_name("agy")];
+        if let Some(leaf)=antigravity_standalone_leaf(env::consts::OS,env::consts::ARCH){expected.push(leaf.to_owned());}
+        assert_eq!(discovery_executable_names(AgentKind::Antigravity),expected);
+        for name in ["agy","AGY.exe","antigravity","Antigravity.exe","cli_windows_x64.exe","CLI_WINDOWS_ARM64.EXE"]{
+            assert!(is_antigravity_launcher_path(Path::new(name)), "{name}");
+        }
+        for name in ["Gemini.exe","cli_windows_other.exe","cli_windows_x64.bat","antigravity-desktop.exe","my-agy.exe"]{
+            assert!(!is_antigravity_launcher_path(Path::new(name)), "{name}");
+        }
+    }
+    #[test]
+    fn native_antigravity_release_leaf_discovered_without_managed_pin()->Result<()>{
+        let Some(leaf)=antigravity_standalone_leaf(env::consts::OS,env::consts::ARCH) else{return Ok(())};
+        let td=tempfile::tempdir()?;
+        let managed=td.path().join("managed");
+        let bin=td.path().join(".gemini/bin");
+        fs::create_dir_all(&bin)?;
+        let direct=bin.join(leaf);structural_fixture(&direct)?;
+        let rows=discover_at(&managed,&[bin.clone()]);
+        let hit=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();
+        assert_eq!(hit.status,AgentStatus::Found);
+        let c=hit.candidate.as_ref().unwrap();
+        assert_eq!(c.program,direct.canonicalize()?);assert_eq!(c.args,["acp"]);
+        assert!(c.managed_pin.is_none()&&c.profile()?.is_agy());
+        for path in [&bin,&direct]{
+            assert_eq!(discover_selected_agent(AgentKind::Antigravity,path,&managed)?.program,c.program);
+        }
+        let app=td.path().join("Google/Gemini/app-1.29.3");
+        let nested=app.join("resources/bin");fs::create_dir_all(&nested)?;
+        let local=nested.join(leaf);structural_fixture(&local)?;
+        structural_fixture(&app.join(executable_name("Gemini")))?;
+        let app_root=app.parent().unwrap();
+        let rows=discover_at_with_desktop(&managed,&[],Some(app_root));
+        assert_eq!(rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap().candidate.as_ref().unwrap().program,local.canonicalize()?);
+        for p in [app_root,app.as_path(),local.as_path()]{
+            assert_eq!(discover_selected_agent(AgentKind::Antigravity,p,&managed)?.program,local.canonicalize()?);
+        }
+        assert!(discover_selected_agents(&app.join(executable_name("Gemini")),&managed).is_err());
+        Ok(())
+    }
+    #[cfg(any(unix,windows))]
+    #[test]
+    fn antigravity_direct_discovery_rejects_misleading_canonical_aliases()->Result<()>{
+        fn link(from:&Path,to:&Path)->Result<bool>{
+            #[cfg(unix)]{std::os::unix::fs::symlink(from,to)?;Ok(true)}
+            #[cfg(windows)]{
+                match std::os::windows::fs::symlink_file(from,to){
+                    Ok(())=>Ok(true),
+                    // Windows requires Developer Mode or symlink privilege.
+                    // The Unix fixture always exercises the actual rejection.
+                    Err(e) if e.kind()==std::io::ErrorKind::PermissionDenied||e.raw_os_error()==Some(1314)=>Ok(false),
+                    Err(e)=>Err(e.into()),
+                }
+            }
+        }
+        let Some(leaf)=antigravity_standalone_leaf(env::consts::OS,env::consts::ARCH) else{return Ok(())};
+        let td=tempfile::tempdir()?;let managed=td.path().join("managed");
+        let bin=td.path().join("bin");let actual=td.path().join("actual");
+        fs::create_dir_all(&bin)?;fs::create_dir_all(&actual)?;
+        let gui=actual.join(executable_name("Gemini"));structural_fixture(&gui)?;
+        let unknown=actual.join(executable_name("unrelated"));structural_fixture(&unknown)?;
+        let wrong_name=if cfg!(windows)&&leaf=="cli_windows_x64.exe"{"cli_windows_arm64.exe"}else{"cli_windows_x64.exe"};
+        let wrong=actual.join(wrong_name);structural_fixture(&wrong)?;
+        let alias=bin.join(executable_name("agy"));
+        if !link(&gui,&alias)?{return Ok(())}
+        let raw_alias=bin.join(leaf);assert!(link(&wrong,&raw_alias)?);
+        for source in [&gui,&unknown]{
+            fs::remove_file(&alias)?;assert!(link(source,&alias)?);
+            let rows=discover_at(&managed,std::slice::from_ref(&bin));
+            let row=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();
+            assert_eq!(row.status,AgentStatus::Unsupported);assert!(row.candidate.is_none());
+        }
+        // A canonical alias of the right platform and provider remains
+        // admissible for metadata discovery, followed by exact actual review.
+        fs::remove_file(&alias)?;
+        let valid=actual.join(leaf);structural_fixture(&valid)?;
+        assert!(link(&valid,&alias)?);
+        let rows=discover_at(&managed,std::slice::from_ref(&bin));
+        let row=rows.iter().find(|r|r.entry.kind==AgentKind::Antigravity).unwrap();
+        assert_eq!(row.status,AgentStatus::Found);
+        let candidate=row.candidate.as_ref().unwrap();
+        assert_eq!(candidate.program,valid.canonicalize()?);assert!(candidate.profile()?.is_agy());
+        Ok(())
     }
     #[test]
     fn configured_npm_prefix_is_single_absolute_path_without_shell_expansion()->Result<()>{

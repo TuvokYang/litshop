@@ -11539,5 +11539,8 @@
   "agent.rules.review-failed": {"compact": "规则审核不可用。当前配置可能忙、已改变，或规则包含不允许的内容。请检查后重试。", "full": "规则审核不可用。当前配置可能忙、已改变，或规则包含不允许的内容。请检查后重试。"},
   "agent.rules.apply-uncertain": {"compact": "规则保存未确认或审核已失效。请关闭并重新打开，检查当前版本后再发起新的审核。", "full": "规则保存未确认或审核已失效。请关闭并重新打开，检查当前版本后再发起新的审核。"},
   "agent.rules.saved": {"compact": "规则 v{revision} 已保存；活动提示词保持不变。", "full": "规则 v{revision} 已保存；活动提示词保持不变。"},
-  "agent.rules.unchanged": {"compact": "规则 v{revision} 无变更。", "full": "规则 v{revision} 无变更。"}
+  "agent.rules.unchanged": {"compact": "规则 v{revision} 无变更。", "full": "规则 v{revision} 无变更。"},
+  "agent.catalog.path-recognized": {"compact": "已识别本地 ACP 组件；点击测试进行精确审核。", "full": "已识别本地 ACP 组件；点击测试进行精确审核。"},
+  "agent.catalog.path-not-recognized": {"compact": "该路径没有识别到所选 ACP 组件，请检查路径，不会自动安装。", "full": "该路径没有识别到所选 ACP 组件，请检查路径，不会自动安装。"},
+  "agent.catalog.path-custom-file": {"compact": "未识别内置组件；保留自定义程序设置。", "full": "未识别内置组件；保留自定义程序设置。"}
 }
