@@ -11558,5 +11558,8 @@
   "agent.rules.unchanged": {"compact": "规则 v{revision} 无变更。", "full": "规则 v{revision} 无变更。"},
   "agent.catalog.path-recognized": {"compact": "已识别本地 ACP 组件；点击测试进行精确审核。", "full": "已识别本地 ACP 组件；点击测试进行精确审核。"},
   "agent.catalog.path-not-recognized": {"compact": "该路径没有识别到所选 ACP 组件，请检查路径，不会自动安装。", "full": "该路径没有识别到所选 ACP 组件，请检查路径，不会自动安装。"},
-  "agent.catalog.path-custom-file": {"compact": "未识别内置组件；保留自定义程序设置。", "full": "未识别内置组件；保留自定义程序设置。"}
+  "agent.catalog.path-custom-file": {"compact": "未识别内置组件；保留自定义程序设置。", "full": "未识别内置组件；保留自定义程序设置。"},
+  "reader.compare.open": {"compact": "并行阅读", "full": "并行阅读"},
+  "reader.compare.close": {"compact": "结束并行阅读", "full": "结束并行阅读"},
+  "reader.compare.loading": {"compact": "正在核验并打开对照文档…", "full": "正在核验并打开对照文档…"}
 }

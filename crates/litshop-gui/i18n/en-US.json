@@ -11558,5 +11558,8 @@
   "agent.rules.unchanged": {"compact": "Rules v{revision} unchanged.", "full": "Rules v{revision} unchanged."},
   "agent.catalog.path-recognized": {"compact": "Known local ACP component found. Select Test for explicit review.", "full": "Known local ACP component found. Select Test for explicit review."},
   "agent.catalog.path-not-recognized": {"compact": "No matching ACP component in this path. Check the location; nothing is installed automatically.", "full": "No matching ACP component in this path. Check the location; nothing is installed automatically."},
-  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."}
+  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."},
+  "reader.compare.open": {"compact": "Read side by side", "full": "Read side by side"},
+  "reader.compare.close": {"compact": "Close comparison", "full": "Close comparison"},
+  "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"}
 }

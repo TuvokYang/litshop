@@ -12,7 +12,7 @@ use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum PaneId{Left,Right}
-impl PaneId{fn index(self)->usize{match self{Self::Left=>0,Self::Right=>1}}}
+impl PaneId{pub(super) fn index(self)->usize{match self{Self::Left=>0,Self::Right=>1}}}
 
 /// A generation belongs to one controller instance and one explicit pane.
 /// Captured UI/worker callbacks must target this exact viewport.
@@ -283,6 +283,8 @@ impl ComparisonViews{
     pub(super) fn clear(&mut self){self.close(PaneId::Left);self.close(PaneId::Right);}
     pub(super) fn focus(&mut self,pane:PaneId){self.active=pane;}
     pub(super) fn active(&self)->PaneId{self.active}
+    pub(super) fn is_open(&self)->bool{self.slots.iter().any(|slot|slot.pending.is_some()||slot.ready.is_some())}
+    pub(super) fn any_loading(&self)->bool{self.slots.iter().any(|slot|slot.pending.is_some())}
     pub(super) fn view(&self,pane:PaneId)->Option<&PaneView>{self.slot(pane).ready.as_ref().filter(|view|view.source_current())}
     pub(super) fn loading(&self,pane:PaneId)->bool{self.slot(pane).pending.is_some()}
     pub(super) fn view_mut(&mut self,token:PaneToken)->Option<&mut PaneView>{
@@ -310,7 +312,8 @@ impl ComparisonViews{
         let Document::Pdf(r)=view.document_mut()else{return Ok(false)};
         if !r.loading||r.viewport_request_serial!=ticket.request||r.zoom_percent!=ticket.zoom{return Ok(false)}
         r.active_viewport_cancel=None;r.loading=false;
-        let reader::Reply::Viewport(reply)=result? else{anyhow::bail!("Invalid comparison viewport reply")};
+        let reply=match result{Ok(reply)=>reply,Err(error)=>{r.error=Some(format!("{error:#}"));return Err(error)}};
+        let reader::Reply::Viewport(reply)=reply else{anyhow::bail!("Invalid comparison viewport reply")};
         ensure!(!reply.thumbnails&&reply.focus==ticket.page,"Unexpected comparison page or thumbnail reply");
         let initial=r.viewport_source.is_none();
         r.accept_viewport(reply,false)?;
