@@ -80,6 +80,26 @@ mod tests {
         RelativePath::new(path).unwrap()
     }
     #[test]
+    fn owner_webdav_snapshot_confined_to_inner_workspace_not_outer_ptc()->Result<()>{
+        let t=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let study=t.path().join("study");let workspace=study.join("workspace");let library=t.path().join("library");
+        let private=|p:&std::path::Path|{fs::DirBuilder::new().mode(0o700).recursive(true).create(p)};
+        private(&workspace)?;private(&library)?;
+        fs::write(study.join("source.txt"),b"outer-only data")?;fs::write(workspace.join("source.txt"),b"inner selection")?;
+        for root in [&study,&workspace]{private(&root.join(".agents/tools/ptc_demo"))?;fs::write(root.join(".agents/tools/ptc_demo/main.py"),b"not selected")?;}
+        private(&study.join(".agents/tools/.litshop-ptc-copy-ptc_demo"))?;
+        fs::write(study.join(".agents/tools/.litshop-ptc-copy-ptc_demo/intent.json"),b"retained intent")?;
+        let lease=WorkspaceRootReview::new(Uuid::new_v4(),&workspace,&library)?.approve(true,WorkspaceRights::READ_ONLY)?;
+        let prepared=prepare_workspace_snapshot(&lease,vec![p("source.txt")],vec![],DEFAULT_WORKSPACE_CHUNK_SIZE)?;
+        assert_eq!(prepared.review().files.len(),1);
+        assert_eq!(prepared.review().files[0].sha256,format!("{:x}",Sha256::digest(b"inner selection")));
+        assert!(RelativePath::new("../.agents/tools/ptc_demo/main.py").is_err());
+        assert!(validate_workspace_snapshot_path(".agents/tools/ptc_demo/main.py").is_err());
+        assert!(validate_workspace_snapshot_path(".agents/tools/.litshop-ptc-copy-ptc_demo/intent.json").is_err());
+        assert_eq!(fs::read(study.join("source.txt"))?,b"outer-only data");
+        assert_eq!(fs::read(study.join(".agents/tools/.litshop-ptc-copy-ptc_demo/intent.json"))?,b"retained intent");Ok(())
+    }
+    #[test]
     fn owner_snapshot_scope_actual_confined_lease_and_revoke() {
         let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let root = temp.path().join("workspace");
