@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {WorkbenchMenuDispatcher,nativeDesktopMenuOperation,decodeNativeWorkbenchMenuCapability,matchNativeWorkbenchMenuIntent} from '../dist/workbench-menu.js';
+import {WorkbenchMenuDispatcher,NativeWorkbenchMenuTransport,connectNativeWorkbenchMenu,nativeDesktopMenuOperation,decodeNativeWorkbenchMenuCapability,matchNativeWorkbenchMenuIntent} from '../dist/workbench-menu.js';
 
 const binding='1'.repeat(64);
 const cap=(actions,revision=1,token=binding)=>({version:1,binding:token,revision,actions});
@@ -103,4 +103,57 @@ test('native menu messages are closed, scoped and only requests to existing hand
  const view=d.present('en-US','library');
  assert.equal(d.dispatch(view,'find'),false);
  assert.equal(d.dispatch(view,'find'),false);assert.equal(n,1);
+});
+
+test('canonical native read shell retains local navigation but does not invent native settings',()=>{
+ const log=[];
+ const missing=new WorkbenchMenuDispatcher(locals(log),undefined,true);
+ const before=missing.present('zh-CN','library');
+ assert.deepEqual(available(before),['show-library','toggle-inspector','show-research']);
+ assert.equal(missing.dispatch(before,'agent-settings'),false);
+ assert.equal(missing.dispatch(before,'show-research'),true);
+ assert.deepEqual(log,['show-research']);
+ const sent=[];
+ const real=new WorkbenchMenuDispatcher(locals(log),{capability:()=>cap(['agent-settings']),dispatch:v=>sent.push(v)},true);
+ const view=real.present('zh-CN','research');
+ assert.deepEqual(available(view),['show-library','show-research','agent-settings']);
+ assert.equal(real.dispatch(view,'agent-settings'),true);
+ assert.deepEqual(sent,[intent('agent-settings')]); // no preview settings fallback.
+ assert.deepEqual(log,['show-research']);
+});
+
+test('private native WebView2 menu transport consumes exact actual capability, never retries concealed action',()=>{
+ let receive,changed=0;const sent=[];
+ const port={postMessage:x=>sent.push(x),addEventListener:(kind,f)=>{assert.equal(kind,'message');receive=f;},removeEventListener:(kind,f)=>{assert.equal(kind,'message');assert.equal(f,receive);receive=undefined;}};
+ const transport=new NativeWorkbenchMenuTransport(port,()=>changed++);
+ const message=capability=>receive?.({data:{version:1,type:'workbench.menu.capability',capability}});
+ const d=new WorkbenchMenuDispatcher(locals([]),transport,true);
+ transport.request();
+ assert.deepEqual(sent,[{version:1,type:'workbench.menu.read'}]);
+ assert(!available(d.present('zh-CN','library')).includes('agent-settings'));
+ message(cap(['agent-settings'],1));
+ assert(available(d.present('zh-CN','library')).includes('agent-settings'));
+ const view=d.present('zh-CN','library');
+ assert.equal(d.dispatch(view,'agent-settings'),true);
+ assert.deepEqual(sent[1],intent('agent-settings'));
+ assert.equal(transport.capability(),undefined);
+ assert.equal(d.dispatch(view,'agent-settings'),false);
+ // A native modal may have concealed the surface and no outcome arrives.
+ // A fresh explicit menu-open can request a new actual projection, never
+ // retry that intent or accept a replay of the old capability revision.
+ transport.request();message(cap(['agent-settings'],1));
+ assert.equal(transport.capability(),undefined);
+ transport.request();message(cap(['agent-settings'],2));
+ assert.equal(transport.capability().revision,2);
+ receive({data:{version:1,type:'workbench.menu.result',binding,revision:1,requestId:1,outcome:'handler-returned'}});
+ assert.equal(transport.capability().revision,2);
+ transport.request();message(cap(['about'],1,'2'.repeat(64)));
+ assert.equal(transport.capability().binding,'2'.repeat(64));
+ transport.request();message(cap(['agent-settings'],3,binding));
+ assert.equal(transport.capability(),undefined);
+ assert.equal(sent.filter(x=>x.type==='workbench.menu.intent').length,1);
+ const win={chrome:{webview:port}};win.top=win;
+ assert.equal(connectNativeWorkbenchMenu(win,{URL:'http://127.0.0.1:4173/browser.html'},()=>{}),undefined);
+ assert.equal(connectNativeWorkbenchMenu({...win,top:{}},{URL:'https://litshop.localhost/browser.html'},()=>{}),undefined);
+ transport.dispose();assert.equal(receive,undefined);assert(changed>0);
 });

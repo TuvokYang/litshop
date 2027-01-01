@@ -15,7 +15,7 @@ import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from '.
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
 import {BrowserNotificationInbox,NativeNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NativeNotificationPort,type NotificationFocus} from './browser-notifications.js';
 import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
-import {WorkbenchMenuDispatcher} from './workbench-menu.js';
+import {WorkbenchMenuDispatcher,connectNativeWorkbenchMenu,type NativeWorkbenchMenuTransport} from './workbench-menu.js';
 type Mode='library'|'research';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
@@ -29,11 +29,8 @@ export class BrowserWorkbench{
  private openMenu?:number;
  private locale:'zh-CN'|'en-US'=document.documentElement.lang.startsWith('en')?'en-US':'zh-CN';
  private inspectorVisible=true;
- private readonly menuDispatcher=new WorkbenchMenuDispatcher({
-  'show-library':()=>{void this.switchMode('library')},'show-research':()=>{void this.switchMode('research')},
-  'toggle-inspector':()=>{this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)},
-  'agent-settings':()=>this.openSettings()
- });
+ private readonly menuDispatcher:WorkbenchMenuDispatcher;
+ private readonly nativeMenu?:NativeWorkbenchMenuTransport;
  private nav=el('nav','browser-nav');
  private sidebar=el('aside','browser-sidebar');
  private tree=el('div','browser-tree');
@@ -81,6 +78,14 @@ export class BrowserWorkbench{
  constructor(root:HTMLElement,private readonly backend:BrowserReadHost,private readonly host:BrowserWorkbenchHost=backend.hostMode,notifications?:NativeNotificationPort){
   if(host!==backend.hostMode||notifications&&host!=='native-read')throw Error('Workbench host mode mismatch');
   if(notifications)this.nativeNotifications=new NativeNotificationInbox(notifications,()=>{if(!this.disposed){this.renderTransient();this.updateNotification()}});
+  this.nativeMenu=host==='native-read'?connectNativeWorkbenchMenu(window,document,()=>{
+   if(!this.disposed&&this.openMenu!==undefined)this.renderMenu();
+  }):undefined;
+  this.menuDispatcher=new WorkbenchMenuDispatcher({
+   'show-library':()=>{void this.switchMode('library')},'show-research':()=>{void this.switchMode('research')},
+   'toggle-inspector':()=>{this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)},
+   'agent-settings':()=>this.openSettings()
+  },this.nativeMenu,host==='native-read');
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
   const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
@@ -93,16 +98,20 @@ export class BrowserWorkbench{
  private renderMenu(){
   this.menuBar.replaceChildren();const view=this.menuDispatcher.present(this.locale,this.mode);
   view.sections.forEach((menu,index)=>{
-   const drop=el('div','dropdown');const trigger=button(menu.label,()=>{this.openMenu=this.openMenu===index?undefined:index;this.renderMenu()},'ghost menu-trigger');
+   const drop=el('div','dropdown');const trigger=button(menu.label,()=>{this.openMenu=this.openMenu===index?undefined:index;if(this.openMenu!==undefined)this.nativeMenu?.request();this.renderMenu()},'ghost menu-trigger');
    trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-expanded',String(this.openMenu===index));trigger.setAttribute('role','menuitem');drop.append(trigger);
    if(this.openMenu===index){const popup=el('div','popup');popup.setAttribute('role','menu');
     // Preserve the existing menu DOM and styles. Native logical groups
     // define order only; no additional visual containers are introduced.
-    for(const entry of menu.groups.flat()){const item=button(entry.label,()=>{
-     this.openMenu=undefined;
-     this.menuDispatcher.dispatch(view,entry.action);
-     this.renderMenu();
-    },'ghost');item.setAttribute('role','menuitem');item.disabled=!entry.enabled;popup.append(item)}
+    for(const entry of menu.groups.flat()){const item=button(entry.label,()=>{},'ghost');
+     item.onclick=event=>{
+      // The trusted packaged renderer requires actual user click/keyboard
+      // activation for a native action. COM source checks independently
+      // prove the physical top document, not a cryptographic OS gesture.
+      if(this.nativeMenu&&entry.action!=='show-library'&&entry.action!=='show-research'&&entry.action!=='toggle-inspector'&&!event.isTrusted)return;
+      this.openMenu=undefined;this.menuDispatcher.dispatch(view,entry.action);this.renderMenu();
+     };
+     item.setAttribute('role','menuitem');item.disabled=!entry.enabled;popup.append(item)}
     popup.onkeydown=e=>{if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;e.preventDefault();const options=[...popup.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];const current=options.indexOf(document.activeElement as HTMLButtonElement);if(options.length)options[(current+(e.key==='ArrowDown'?1:options.length-1))%options.length]?.focus()};
     drop.append(popup);
    }this.menuBar.append(drop);
@@ -261,7 +270,7 @@ export class BrowserWorkbench{
   * The host independently revokes the corresponding read/IPC scope. */
  dispose(){
   if(this.disposed)return;
-  this.disposed=true;this.nativeNotifications?.dispose();this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
+  this.disposed=true;this.nativeMenu?.dispose();this.nativeNotifications?.dispose();this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
   this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.researchView?.applyHostMessage({version:1,type:'research.clear'});
   this.libraryView?.applyHostMessage({version:1,type:'library.clear'});

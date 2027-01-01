@@ -29,6 +29,26 @@ test('canonical browser modules form a complete explicitly served closure',async
     assert.equal(live.get('/package.json'),undefined);assert.equal(live.get('/../package.json'),undefined);
   }finally{await live.close();}
 });
+test('cold canonical asset closure fails if a required reachable module is missing',async()=>{
+  // Disposable exact copy of the approved build. Never alter live preview
+  // assets or use an arbitrary HTTP/request-supplied path.
+  const scratch=await realpath(await mkdtemp(path.join(os.tmpdir(),'litshop-preview-closure-')));
+  try{
+    const target=path.join(scratch,'dist');
+    await cp(assets,target,{recursive:true});
+    for(const name of ['workbench-menu.js','research-evidence-dialog.js']){
+      const file=path.join(target,name);
+      const bytes=await readFile(file);
+      assert(bytes.length>0);
+      await rm(file);
+      await assert.rejects(LiveAssets.open(target),`Cold startup accepted missing ${name}`);
+      await writeFile(file,bytes);
+    }
+    const repaired=await LiveAssets.open(target);
+    try{assert(repaired.get('/workbench-menu.js'));assert(repaired.get('/research-evidence-dialog.js'));}
+    finally{await repaired.close();}
+  }finally{await rm(scratch,{recursive:true,force:true});}
+});
 test('managed strict port arguments honor loopback only and fail conflicts',()=>{
   assert.deepEqual(launchOptions(['--host','127.0.0.1','--port','3000','--strictPort'],{}),{port:3000});
   assert.deepEqual(launchOptions([],{PORT:'4174'}),{port:4174});assert.deepEqual(launchOptions(['--port','3000'],{PORT:'3000'}),{port:3000});

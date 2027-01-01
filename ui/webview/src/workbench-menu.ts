@@ -94,7 +94,13 @@ export class WorkbenchMenuDispatcher{
  private observed?:NativeWorkbenchMenuCapability;
  private mode?:WorkbenchMode;
  private next=0;
- constructor(private readonly local:LocalWorkbenchMenuHandlers,private readonly native?:NativeWorkbenchMenuHost){}
+ constructor(private readonly local:LocalWorkbenchMenuHandlers,private readonly native?:NativeWorkbenchMenuHost,private readonly canonicalReadNavigation=false){}
+ private localAction(a:WorkbenchMenuAction,mode:WorkbenchMode|undefined):a is LocalAction{
+  // In the actual native read shell, these three are canonical local
+  // navigation/display operations. Do not turn Show Research into the
+  // older GPUI Agent layout or fabricate a native inspector mutation.
+  return this.canonicalReadNavigation?a!=='agent-settings'&&localEnabled(a,mode):!this.native&&localEnabled(a,mode);
+ }
  private readCapability(){
   if(!this.native)return;
   try{return decodeNativeWorkbenchMenuCapability(this.native.capability())}catch{return undefined;}
@@ -102,7 +108,7 @@ export class WorkbenchMenuDispatcher{
  present(locale:WorkbenchLocale,mode?:WorkbenchMode):WorkbenchMenuPresentation{
   this.mode=mode;this.observed=this.readCapability();
   const observed=this.observed;
-  const enabled=(a:WorkbenchMenuAction)=>this.native?observed?.actions.includes(a)===true:localEnabled(a,mode);
+  const enabled=(a:WorkbenchMenuAction)=>this.localAction(a,mode)||this.native!==undefined&&observed?.actions.includes(a)===true;
   // Native desktop omits Reopen unless host knows there is no open library/job.
   // A read-only/unavailable owner must never invent this condition.
   const view:WorkbenchMenuPresentation=Object.freeze({sections:Object.freeze(sections.map(([zh,en,groups])=>Object.freeze({
@@ -116,10 +122,8 @@ export class WorkbenchMenuDispatcher{
  dispatch(view:WorkbenchMenuPresentation,a:unknown):boolean{
   if(view!==this.current||!action(a)||!view.sections.some(section=>section.groups.some(group=>group.some(row=>row.action===a&&row.enabled))))return false;
   const observed=this.observed,mode=this.mode;this.current=undefined; // consume before any callback
-  if(!this.native){
-   if(!localEnabled(a,mode))return false;
-   this.local[a]();return true;
-  }
+  if(this.localAction(a,mode)){this.local[a]();return true;}
+  if(!this.native)return false;
   const current=this.readCapability();
   if(!observed||!current||current.binding!==observed.binding||current.revision!==observed.revision||
     current.actions.length!==observed.actions.length||current.actions.some((v,i)=>observed.actions[i]!==v)||this.next===Number.MAX_SAFE_INTEGER)return false;
@@ -130,4 +134,105 @@ export class WorkbenchMenuDispatcher{
   // If transport throws after admission, the consumed presentation is not retried.
   try{this.native.dispatch(intent);return true}catch{return false}
  }
+}
+
+/** Only the approved packaged main-frame WebView2 origin installs this
+ * bridge. The physical host independently checks actual COM source/frame,
+ * owner cookie, current surface and exact typed request before UI dispatch.
+ * Browser/HTTP and synthetic native-read fixtures cannot gain this lane. */
+interface PhysicalMenuPort{
+ postMessage(message:unknown):void;
+ addEventListener(type:'message',listener:(event:{data:unknown})=>void):void;
+ removeEventListener(type:'message',listener:(event:{data:unknown})=>void):void;
+}
+const PRIVATE_ENTRY='https://litshop.localhost/browser.html';
+function physicalMenuPort(win:Window,doc:Document):PhysicalMenuPort|undefined{
+ if(doc.URL!==PRIVATE_ENTRY||win.top!==win)return;
+ try{
+  const chrome=(win as unknown as {chrome?:unknown}).chrome;
+  if(!recordObject(chrome))return;
+  const webview=chrome.webview;
+  if(!recordObject(webview)||typeof webview.postMessage!=='function'||typeof webview.addEventListener!=='function'||typeof webview.removeEventListener!=='function')return;
+  return webview as unknown as PhysicalMenuPort;
+ }catch{return undefined;}
+}
+function recordObject(v:unknown):v is Record<string,unknown>{return v!==null&&(typeof v==='object'||typeof v==='function');}
+export class NativeWorkbenchMenuTransport implements NativeWorkbenchMenuHost{
+ private current?:NativeWorkbenchMenuCapability;
+ private pendingRead=false;
+ private pendingIntent?:NativeWorkbenchMenuIntent;
+ private timeout?:ReturnType<typeof setTimeout>;
+ private lastConsumed?:{binding:string;revision:number};
+ private observedBinding?:string;
+ private observedRevision=0;
+ private retiredBindings=new Set<string>();
+ private disposed=false;
+ private readonly receiveMessage=(event:{data:unknown})=>this.receive(event.data);
+ constructor(private readonly port:PhysicalMenuPort,private readonly changed:()=>void){
+  this.port.addEventListener('message',this.receiveMessage);
+ }
+ capability(){return this.current}
+ private endRead(){
+  if(this.timeout!==undefined)clearTimeout(this.timeout);
+  this.timeout=undefined;this.pendingRead=false;
+ }
+ /** Called only by explicit top-menu open. No polling or repeated write.
+  * Until the actual host replies, only canonical local navigation is usable. */
+ request(){
+  if(this.disposed)return;
+  this.current=undefined;
+  if(this.pendingRead)return;
+  this.pendingRead=true;
+  this.timeout=setTimeout(()=>{this.endRead();this.changed()},5000);
+  try{this.port.postMessage({version:1,type:'workbench.menu.read'})}
+  catch{this.endRead();this.changed();}
+ }
+ private receive(raw:unknown){
+  if(this.disposed||!isRecord(raw)||raw.version!==1)return;
+  if(raw.type==='workbench.menu.capability'&&exact(raw,['version','type','capability'])&&this.pendingRead){
+   this.endRead();
+   const next=decodeNativeWorkbenchMenuCapability(raw.capability);
+   // A consumed view cannot be re-enabled by a late native response. A
+   // fresh actual owner binding or higher exact view revision is required.
+   this.current=undefined;
+   if(next&&!this.retiredBindings.has(next.binding)&&this.retiredBindings.size<32){
+    if(this.observedBinding!==undefined&&this.observedBinding!==next.binding){
+     this.retiredBindings.add(this.observedBinding);this.observedRevision=0;
+    }
+    this.observedBinding=next.binding;
+    if(next.revision>this.observedRevision&&(!this.lastConsumed||next.binding!==this.lastConsumed.binding||next.revision>this.lastConsumed.revision)){
+     this.observedRevision=next.revision;this.current=next;this.pendingIntent=undefined;
+    }
+   }
+   this.changed();return;
+  }
+  if(raw.type==='workbench.menu.clear'&&exact(raw,['version','type'])){
+   this.endRead();this.current=undefined;this.pendingIntent=undefined;this.changed();return;
+  }
+  if(raw.type==='workbench.menu.result'&&exact(raw,['version','type','binding','revision','requestId','outcome'])&&
+    (raw.outcome==='rejected'||raw.outcome==='handler-returned'||raw.outcome==='handler-failed')&&this.pendingIntent&&
+    raw.binding===this.pendingIntent.binding&&raw.revision===this.pendingIntent.revision&&raw.requestId===this.pendingIntent.requestId){
+   // Actual handler return only, never a durable mutation receipt. A
+   // deliberately concealed native dialog may not deliver a response.
+   this.pendingIntent=undefined;this.current=undefined;this.changed();
+  }
+ }
+ dispatch(intent:NativeWorkbenchMenuIntent):void{
+  const held=this.current;
+  if(this.disposed||!held||!matchNativeWorkbenchMenuIntent(intent,held))throw Error('Native menu view unavailable');
+  this.current=undefined;
+  this.lastConsumed={binding:intent.binding,revision:intent.revision};
+  this.pendingIntent=intent;
+  // Transport failure is uncertain, not proof of no admission. No retry.
+  this.port.postMessage(intent);
+ }
+ dispose(){
+  if(this.disposed)return;
+  this.disposed=true;this.endRead();this.current=undefined;this.pendingIntent=undefined;
+  try{this.port.removeEventListener('message',this.receiveMessage)}catch{/* physical owner independently retires */}
+ }
+}
+export function connectNativeWorkbenchMenu(win:Window,doc:Document,changed:()=>void):NativeWorkbenchMenuTransport|undefined{
+ const port=physicalMenuPort(win,doc);if(!port)return;
+ try{return new NativeWorkbenchMenuTransport(port,changed)}catch{return undefined;}
 }

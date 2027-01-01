@@ -3,7 +3,7 @@
 //! typed dispatcher; each action enters its existing dialog/operation guard.
 use super::*;
 use serde::{Deserialize,Serialize};
-use std::{path::PathBuf,sync::Arc};
+use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 use uuid::Uuid;
 
 // Original private native operation IDs are retained only as parity evidence
@@ -117,6 +117,7 @@ pub(crate) struct NativeMenuOwner {
     last_request:u64,
     view:Option<Presented>,
     retired:bool,
+    live:Arc<AtomicBool>,
 }
 impl NativeMenuOwner {
     pub(crate) fn new(workbench:&Workbench,window:&Window,cx:&App)->Self{
@@ -125,7 +126,7 @@ impl NativeMenuOwner {
     fn from_scope(owner:MenuScope)->Self{
         Self{
             owner,binding:format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple()),
-            revision:0,last_request:0,view:None,retired:false,
+            revision:0,last_request:0,view:None,retired:false,live:Arc::new(AtomicBool::new(true)),
         }
     }
     fn checked_owner(&mut self,scope:&MenuScope)->bool{
@@ -133,12 +134,26 @@ impl NativeMenuOwner {
         true
     }
     pub(crate) fn retire(&mut self){
-        self.retired=true;self.view=None;
+        self.retired=true;self.view=None;self.live.store(false,Ordering::Release);
     }
     /// Render-time projection of request availability only. No dialog opens,
     /// filesystem operation, scheduler launch, or provider request happens.
     pub(crate) fn present(&mut self,workbench:&Workbench,window:&Window,cx:&App)->Option<NativeMenuCapability>{
         self.present_scope(MenuScope::capture(workbench,window,cx))
+    }
+    /// Actual canonical WebView top menu exposes only wired actions whose
+    /// true target does not depend on an unrelated native table selection.
+    /// Each explicit menu-open read receives a fresh one-use view.
+    pub(crate) fn present_wired(&mut self,workbench:&Workbench,window:&Window,cx:&App,wired:&[DesktopMenuAction])->Option<NativeMenuCapability>{
+        self.present_wired_scope(MenuScope::capture(workbench,window,cx),wired)
+    }
+    fn present_wired_scope(&mut self,scope:MenuScope,wired:&[DesktopMenuAction])->Option<NativeMenuCapability>{
+        if !self.checked_owner(&scope){return None;}
+        if self.revision>=MAX_JS_INTEGER{self.retire();return None;}
+        self.revision+=1;
+        let actions=scope.actions().into_iter().filter(|a|wired.contains(a)).collect::<Vec<_>>();
+        self.view=Some(Presented{scope,revision:self.revision,actions:actions.clone()});
+        Some(NativeMenuCapability{version:1,binding:self.binding.clone(),revision:self.revision,actions})
     }
     fn present_scope(&mut self,scope:MenuScope)->Option<NativeMenuCapability>{
         if !self.checked_owner(&scope){return None;}
@@ -168,6 +183,15 @@ impl NativeMenuOwner {
         self.view=None; // consume BEFORE the real handler, including errors.
         Some(request.action)
     }
+    /// Prepare while the actual physical surface permit is still current.
+    /// The native transport then independently admits its one-use job.
+    /// Intentional HWND conceal before a native modal fences that surface
+    /// permit; it does NOT fabricate a second owner action.
+    pub(crate) fn prepare_wired(&mut self,workbench:&Workbench,window:&Window,cx:&App,request:NativeMenuIntent)->Option<NativeMenuAdmission>{
+        let scope=MenuScope::capture(workbench,window,cx);
+        let action=self.consume(scope.clone(),request)?;
+        Some(NativeMenuAdmission{scope,action,live:self.live.clone()})
+    }
     /// Only the physical owner adapter may call this after validating its
     /// actual message origin and window binding. Returns the existing
     /// handler's result, NOT a durable commit/operation success receipt.
@@ -176,6 +200,24 @@ impl NativeMenuOwner {
         let scope=MenuScope::capture(owner,window,cx);
         let Some(action)=self.consume(scope,intent) else{return NativeMenuDispatchOutcome::Rejected;};
         let outcome=match owner.dispatch_desktop_menu_action(action,window,cx){
+            Ok(())=>NativeMenuDispatchOutcome::HandlerReturned,
+            Err(error)=>{owner.report(Err(error),"");NativeMenuDispatchOutcome::HandlerFailed},
+        };
+        cx.notify();outcome
+    }
+}
+impl Drop for NativeMenuOwner{fn drop(&mut self){self.retire();}}
+// One local handoff only, never serialized. Physical host must admit the
+// exact same current WebView job before using this token; native owner still
+// checks its actual Workbench/window/library/dialog state after conceal.
+pub(crate) struct NativeMenuAdmission{scope:MenuScope,action:DesktopMenuAction,live:Arc<AtomicBool>}
+impl NativeMenuAdmission{
+    pub(crate) fn action(&self)->DesktopMenuAction{self.action}
+    pub(crate) fn dispatch(self,owner:&mut Workbench,window:&mut Window,cx:&mut Context<Workbench>)->NativeMenuDispatchOutcome{
+        if !self.live.load(Ordering::Acquire)||!self.scope.same_view(&MenuScope::capture(owner,window,cx))||!self.scope.can_request{
+            return NativeMenuDispatchOutcome::Rejected;
+        }
+        let outcome=match owner.dispatch_desktop_menu_action(self.action,window,cx){
             Ok(())=>NativeMenuDispatchOutcome::HandlerReturned,
             Err(error)=>{owner.report(Err(error),"");NativeMenuDispatchOutcome::HandlerFailed},
         };
@@ -235,6 +277,17 @@ mod tests{
             assert_eq!(fresh.actions.contains(&DesktopMenuAction::ReopenLibrary),changed.can_request&&changed.can_reopen);
             if !changed.can_request{assert!(fresh.actions.is_empty());assert!(owner.consume(changed,request(&fresh,1,DesktopMenuAction::About)).is_none());}
         }
+    }
+    #[test]
+    fn wired_menu_only_offers_explicit_subset_and_fresh_view(){
+        let actual=scope(7);let mut owner=NativeMenuOwner::from_scope(actual.clone());
+        let first=owner.present_wired_scope(actual.clone(),&[DesktopMenuAction::About,DesktopMenuAction::AgentSettings]).unwrap();
+        assert_eq!(first.actions,[DesktopMenuAction::AgentSettings,DesktopMenuAction::About]);
+        assert!(owner.consume(actual.clone(),request(&first,1,DesktopMenuAction::ExportLiteraturePackage)).is_none());
+        let second=owner.present_wired_scope(actual.clone(),&[DesktopMenuAction::About]).unwrap();
+        assert!(second.revision>first.revision);
+        assert!(owner.consume(actual.clone(),request(&first,1,DesktopMenuAction::About)).is_none());
+        assert_eq!(owner.consume(actual,request(&second,1,DesktopMenuAction::About)),Some(DesktopMenuAction::About));
     }
     #[test]
     fn exact_closed_wire_is_string_enum_not_numeric_or_generic_command(){
