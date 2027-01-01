@@ -11591,7 +11591,7 @@
   "reader.text-status.invalid-utf8-bom": {"compact": "UTF-8 BOM (invalid)", "full": "UTF-8 BOM (invalid)"},
   "reader.text-status.mixed-endings": {"compact": "Mixed line endings", "full": "Mixed line endings"},
   "reader.text-status.no-endings": {"compact": "No line endings", "full": "No line endings"},
-  "reader.text-status.tooltip": {"compact": "Raw document · {encoding} · {ending} · {lines} lines · source cursor {cursor} (1-based Unicode scalar columns; rendered positions unknown) · {bytes} B. Non-UTF-8 bytes remain unchanged; a foreign BOM denotes its signature, not guessed decoded text.", "full": "Raw document · {encoding} · {ending} · {lines} lines · source cursor {cursor} (1-based Unicode scalar columns; rendered positions unknown) · {bytes} B. Non-UTF-8 bytes remain unchanged; a foreign BOM denotes its signature, not guessed decoded text."},
+  "reader.text-status.tooltip": {"compact": "Encoding {encoding} · {ending} · {lines} lines · {cursor} · {bytes} B", "full": "Encoding {encoding} · {ending} · {lines} lines · {cursor} · {bytes} B"},
   "reader.publication.view-source": {"compact": "View read-only source", "full": "View read-only source"},
   "reader.publication.view-rendered": {"compact": "View rendered document", "full": "View rendered document"},
   "reader.publication.part": {"compact":"{part} / {parts}","full":"{part} / {parts}"},

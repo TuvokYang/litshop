@@ -545,6 +545,9 @@ fn text_status_size(bytes:u64)->String{
     while unit+1<units.len()&&(value*100.).round()>=100_000.{value/=1000.;unit+=1;}
     format!("{value:.2} {}",units[unit])
 }
+fn text_status_cursor(position:Option<(u64,u64)>)->String{
+    position.map_or_else(||"L —    C —".into(),|(line,column)|format!("L {line}    C {column}"))
+}
 impl Publication{
     fn source_cursor_position(&self)->Option<(u64,u64)>{
         if !self.source_mode()||self.source_view.pending.is_some()||self.source_view.error{return None;}
@@ -572,9 +575,9 @@ impl Workbench {
         let encoding=text_status_encoding(status.map_or(SourceEncoding::Unknown,SourceTextStatus::encoding));
         let ending=text_status_line_ending(status.and_then(SourceTextStatus::line_ending));
         let lines=status.and_then(SourceTextStatus::lines).map_or_else(||"—".into(),|n|n.to_string());
-        let cursor=p.source_cursor_position().map_or_else(||"—:—".into(),|(line,column)|format!("{line}:{column}"));
+        let cursor=text_status_cursor(p.source_cursor_position());
         let line_label=i18n::format_text("reader.text-status.lines",&[("count",lines.clone())]);
-        let visible=format!("{encoding}  ·  {line_label}  ·  {cursor}  ·  {}",text_status_size(p.bytes));
+        let visible=format!("{encoding}    {line_label}    {cursor}    {}",text_status_size(p.bytes));
         let tip=i18n::format_text("reader.text-status.tooltip",&[("encoding",encoding.into()),("ending",ending.into()),
             ("lines",lines),("cursor",cursor),("bytes",p.bytes.to_string())]);
         Some(div().id("reader-text-status").min_w_0().max_w(gpui::relative(0.60)).flex_shrink_0().truncate().text_xs()
@@ -1624,6 +1627,10 @@ impl Workbench {
         // render positions even when it has the exact same attachment.
         assert_eq!(viewport.handle(&other).offset(),pos(0.));
         Ok(())
+    }
+    #[test]fn reader_text_status_cursor_is_unambiguous(){
+        assert_eq!(text_status_cursor(Some((3,15))),"L 3    C 15");
+        assert_eq!(text_status_cursor(None),"L —    C —");
     }
     #[test]fn reader_text_status_uses_decimal_bytes_two_decimals(){
         for (bytes,label) in [(0,"0.00 B"),(514,"514.00 B"),(1234,"1.23 kB"),(1_000_000,"1.00 MB"),
