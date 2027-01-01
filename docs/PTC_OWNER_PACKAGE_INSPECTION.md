@@ -82,9 +82,18 @@ The current outer inspector cannot invoke those checks yet:
   boundary currently supports only fixed source members, not a
   no-follow, current-package-bound write of `log/compile.log`.
 * The legacy compiler creates an OS temporary directory for its CWD.
-  `WorkspaceLease::temporary_directory_proof` verifies the existing
-  exact inner `workspace/tmp` but deliberately supplies no executable
-  CWD capability. Substituting a pathname is not a held-directory proof.
+  The separate Linux-only `compiler_scratch` module now prepares the
+  existing exact inner `workspace/tmp` from a live, lease-bound
+  `TemporaryDirectoryProof` through the existing no-follow, private
+  Linux directory reader. It holds and revalidates the directory and
+  binds a child working directory by `fchdir` on a retained CLOEXEC
+  descriptor, not a path. It has no production spawn method, no raw
+  process authority, and no Windows/macOS claim. The legacy compiler
+  entry is not switched until the actual managed toolchain and owner
+  admission are available. The held descriptor guards against redirecting
+  a selected working directory to a different directory; it is not a
+  sandbox or a guarantee against non-cooperating same-user rename after
+  the last live check.
 
 The next native compile-only action must bind the exact inspected outer
 manifest/source bytes and owner/project/generation, existing scratch identity,
@@ -107,3 +116,17 @@ and verify exact OUTER log contents, unchanged sources, no INNER shadow/log
 or OS temporary fallback, declined/stale/unavailable no-spawn, and unsafe
 log/scratch paths denied. The owner UI must distinguish a completed check
 from a failed check, a failure to publish diagnostics, and no attempt.
+
+### Linux exact scratch fixture (source checkpoint)
+
+`cargo test --locked --offline -p litshop-research --lib study_ptc_compiler::compiler_scratch::tests:: -- --test-threads=1 --nocapture`
+
+The real controlled test child is the project's own test executable. It
+checks the actual current directory's device/inode against the reviewed
+fixture directory; the parent verifies a success marker, unchanged parent
+CWD and unchanged scratch contents. Negative cases cover absent scratch,
+foreign lease, alternate CWD, relative executable, decline, revoked owner,
+replacement, symlink and revoked workspace lease before the fixture spawn.
+This is a source test awaiting the actual Linux gate; it neither installs
+a compiler nor runs source/plugin code. Production compilation remains
+unavailable and the owner inspection UI is unchanged.

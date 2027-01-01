@@ -535,6 +535,19 @@ impl WorkspaceLease {
         #[cfg(not(any(target_os="linux",windows)))]
         {bail!("Secure workspace temporary identity unavailable")}
     }
+    /// Private compiler-host bridge: obtain the held, no-follow Linux
+    /// directory for the already observed exact scratch proof. No path,
+    /// program selection, process launch or execution grant is provided.
+    #[cfg(target_os="linux")]
+    pub(crate) fn ptc_compiler_temporary_handle(&self,proof:&TemporaryDirectoryProof)->Result<std::fs::File>{
+        self.allow(self.rights.read)?;
+        ensure!(proof.lease_id==self.lease_id,"temporary directory proof belongs to another lease");
+        let (identity,handle)=self.inner.temporary_handle(self)?
+            .ok_or_else(||anyhow::anyhow!("workspace/tmp is absent"))?;
+        ensure!(identity==proof.identity&&!self.is_revoked(),"workspace/tmp identity changed");
+        Ok(handle)
+    }
+
     pub fn revalidate_temporary_directory(&self,proof:&TemporaryDirectoryProof)->Result<()>{
         self.allow(self.rights.read||self.rights.list||self.rights.write)?;
         ensure!(proof.lease_id==self.lease_id,"temporary directory proof belongs to another lease");
@@ -1661,6 +1674,9 @@ mod linux {
             Ok(())
         }
         pub(super) fn temporary_identity(&self,lease:&WorkspaceLease)->Result<Option<Identity>>{
+            Ok(self.temporary_handle(lease)?.map(|(identity,_)|identity))
+        }
+        pub(super) fn temporary_handle(&self,lease:&WorkspaceLease)->Result<Option<(Identity,File)>>{
             let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
             self.verify(lease)?;
             let entry=match entry_at(&self.binding.root,"tmp"){
@@ -1673,8 +1689,8 @@ mod linux {
             ensure!(id(&private_dir(&dir)?)==expected,"workspace/tmp identity changed");
             self.verify(lease)?;
             let reopened=dir_at(&self.binding.root,"tmp")?;
-            ensure!(id(&private_dir(&reopened)?)==expected,"workspace/tmp identity changed");
-            Ok(Some(expected))
+            ensure!(id(&private_dir(&reopened)?)==expected&&!lease.is_revoked(),"workspace/tmp identity changed");
+            Ok(Some((expected,dir)))
         }
         fn dependency_observation(&self,parent:&File,name:&str,path:&RelativePath,entry:Option<&File>)
             ->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{

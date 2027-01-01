@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os="linux")]
+mod compiler_scratch;
 mod public_contract;
 pub use public_contract::DeclaredPtcContract;
 mod owner_compile_preview;
