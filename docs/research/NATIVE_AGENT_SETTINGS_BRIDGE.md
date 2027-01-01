@@ -155,3 +155,56 @@ snapshot revision, and retirement/same-root witness rebind with stale
 physical config replacement refused. These are source-only pending the
 coordinated locked actual RPC check; default-device actual host setup is
 also tested separately by the production native physical owner.
+
+## Closed native GET adapter and saved MCP presentation
+
+Source `e263cb2178ba7f1077e2f579cef65c31fe7e300d` follows the normal
+merge of the settings bridge and canonical host-mode ancestor
+`3aea9b78b9ab0c2a971792918c677c05e7e02b37`. The original shared SettingsView
+remains the only layout. The native BrowserReadHost's closed GET
+`/api/preview/agent/settings` requires the actual native-only optional
+`agentSettingsRead: true` capability. A later capability probe, owner
+retirement or abort fences that read. The modal helper requires a trusted
+menu click, exact private top document, an already-open existing modal
+and current owner lifetime; closing/retirement aborts and clears the view.
+No automatic read on the HTTP preview, polling, save, role mutation,
+provider launch or synthetic approval is introduced.
+
+The optional saved MCP list depicts actual saved outbound device presets
+only. The strict bounded shape carries name/kind/saved state, with no
+endpoint, preset ID, enable control, connection status or permission.
+Absent data is unavailable; an actual empty list means unconfigured.
+Equal saved names are not fabricated into one preset.
+
+Actual normal-union integration
+`7ef7cf4ba9dd0c02ea6b3d1262cccfdcf15d3591`
+(tree `d3019c47eb87d2f51a12db01cd44e9e6ba2b8162`) included the saved-MCP
+Rust projection, settings GET adapter and actual Task transport. The
+working BrowserReadHost's settings prevalidation and Task read fence
+were preserved together; exact static asset whitelist entries were
+unioned. Actual shared WebView `npm test`: 176 total, 175 passed,
+0 failed, 1 skipped in 7.73s. All eight settings tests passed, including
+saved MCP absent/empty/forged-row validation, closed native GET,
+capability epoch, abort and owner retirement.
+
+This is actual shared TypeScript regression evidence, not physical
+Windows WebView2 activation or latest modal visual acceptance. The
+actual native host must still wire the reviewed device settings read
+route, capability and existing canonical modal opening.
+
+Actual saved MCP and dispatcher-settings read acceptance: exact final
+feature `789d3fb3c74caef352cff86f99609350eaf1c763` matches all four
+changed Rust source files in normal integrated root
+`7af62cd091b57f2ef001c9b172092c0e7ebc5d81` / tree
+`93d58747ff04edb0f86a9a343b2bc89e1e835196`. Locked native RPC compile
+36.40s, full unit suite **46 passed, 0 failed, 3 ignored** in 13.55s.
+Both new actual saved MCP cases and both exact native settings dispatcher
+cases passed, along with the four prior settings-read tests. The separate
+`actual_native_settings_saved_mcp_presets` selector reran **2/2** in
+0.17s, verifying genuine duplicate-name saved storage, output filtering,
+no implicit writes, corrupt/alias denial. The dispatcher fixture used
+actual persisted profile and preset data and the exact current native
+scope with no arbitrary path input; a different or retired root cannot
+rebind settings authority. These results establish the actual Rust
+read-side contract, not physical Windows native GUI acceptance or MCP
+connection/permission mutation.
