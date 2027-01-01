@@ -169,7 +169,7 @@ fn styled_ring(done:usize,total:usize,style:ProgressRingStyle)->impl IntoElement
 fn ring(done:usize,total:usize)->impl IntoElement{styled_ring(done,total,BOARD_RING)}
 fn todo_header_ring(done:usize,total:usize)->impl IntoElement{styled_ring(done,total,TODO_HEADER_RING)}
 #[derive(Debug,PartialEq,Eq)]
-enum TodoHeaderSummary { Current(String), Complete }
+pub(in crate::agent_ui) enum TodoHeaderSummary { Current(String), Complete }
 fn todo_header_summary(data:&StudyDashboard,task:Option<&str>)->Option<TodoHeaderSummary>{
     let (done,total)=data.todo_progress(task);
     if total==0{return None;}
@@ -184,8 +184,11 @@ fn todo_header_summary(data:&StudyDashboard,task:Option<&str>)->Option<TodoHeade
 }
 // Popover supplies its actual open state through Selectable. Keep the
 // one-line projection out of the open list, without resizing the header.
-struct TodoProgressTrigger{
-    done:usize,total:usize,summary:Option<TodoHeaderSummary>,preview_width:f32,selected:bool,
+pub(in crate::agent_ui) struct TodoProgressTrigger{
+    id:&'static str,done:usize,total:usize,summary:Option<TodoHeaderSummary>,width:f32,selected:bool,
+}
+pub(in crate::agent_ui) fn todo_disclosure_trigger(id:&'static str,done:usize,total:usize,summary:Option<TodoHeaderSummary>,width:f32)->TodoProgressTrigger{
+    TodoProgressTrigger{id,done,total,summary,width:width.clamp(128.,super::super::CHAT_COLUMN_WIDTH),selected:false}
 }
 impl gpui_component::Selectable for TodoProgressTrigger{
     fn selected(mut self,selected:bool)->Self{self.selected=selected;self}
@@ -194,24 +197,27 @@ impl gpui_component::Selectable for TodoProgressTrigger{
 impl IntoElement for TodoProgressTrigger{
     type Element=Div;
     fn into_element(self)->Div{
-        let Self{done,total,summary,preview_width,selected}=self;
-        let button=gpui_component::Selectable::selected(Button::new("study-todo-collapse").ghost().small().h(px(30.)),selected)
-            .child(div().flex().items_center().gap_2()
-                .child(ds::icon("chevron-down",ds::MUTED,15.))
-                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("study.progress.table")))
-                .child(todo_header_ring(done,total)).child(muted(format!("{done}/{total}"))));
-        let preview=summary.filter(|_|preview_width>0.).map(|summary|{
-            let mut cell=div().w(px(preview_width)).h(px(30.)).flex().items_center().min_w_0();
-            if !selected{
-                let (label,color)=match summary{
-                    TodoHeaderSummary::Current(title)=>(approval_visible(&title),ds::MUTED),
-                    TodoHeaderSummary::Complete=>(i18n::text("study.native.todos-complete").to_string(),0x278757),
-                };
-                cell=cell.child(div().w_full().min_w_0().text_sm().truncate().text_color(rgb(color)).child(label));
-            }
-            cell
+        let Self{id,done,total,summary,width,selected}=self;
+        let complete=total>0&&done==total;
+        let preview=(!selected).then_some(summary).flatten().map(|summary|{
+            let (label,color)=match summary{
+                TodoHeaderSummary::Current(title)=>(approval_visible(&title),ds::MUTED),
+                TodoHeaderSummary::Complete=>(i18n::text("study.native.todos-complete").to_string(),0x278757),
+            };
+            div().flex_1().min_w_0().text_sm().truncate().text_color(rgb(color)).child(label)
         });
-        div().flex().items_center().gap_1().h(px(30.)).child(button).children(preview)
+        // One actual whole-row disclosure target. The existing compact
+        // progress ring is preserved, but the current title and trailing
+        // triangle belong to that same row (never a separate hover target).
+        let no_preview=preview.is_none();
+        let button=gpui_component::Selectable::selected(Button::new(id).ghost().small().h(px(30.)).w(px(width)).tooltip(i18n::text("study.progress.table")),selected)
+            .child(div().w_full().min_w_0().flex().items_center().gap_2()
+                .child(todo_header_ring(done,total))
+                .child(div().text_xs().text_color(rgb(if complete{0x278757}else{ds::MUTED})).child(format!("{done}/{total}")))
+                .children(preview)
+                .when(no_preview,|el|el.child(div().flex_1().min_w_0()))
+                .child(ds::icon("chevron-down",ds::MUTED,15.)));
+        div().w(px(width)).h(px(30.)).min_w_0().child(button)
     }
 }
 pub(in crate::agent_ui) fn render_task_todo(measured:research_column::ColumnMeasure,data:&StudyDashboard,task:Option<&str>,_collapsed:bool,editable:bool,history:Option<project_review::ProjectBinding>,cx:&mut Context<AgentWindow>,_toggle:impl Fn(&mut AgentWindow,&mut Context<AgentWindow>)+'static)->Div{
@@ -223,8 +229,8 @@ pub(in crate::agent_ui) fn render_task_todo(measured:research_column::ColumnMeas
     let weak=cx.weak_entity();
     let popup_id=SharedString::from(format!("study-progress-{}-{}",history.as_ref().map(|b|b.id.as_str()).unwrap_or(""),task.unwrap_or("all")));
     let popup_history=history.clone();
-    let trigger=TodoProgressTrigger{done,total,summary:todo_header_summary(data,task),
-        preview_width:(measured.width()-250.-if editable&&task_id.is_some(){38.}else{0.}).clamp(0.,340.),selected:false};
+    let trigger=todo_disclosure_trigger("study-todo-collapse",done,total,todo_header_summary(data,task),
+        measured.width()-if editable&&task_id.is_some(){38.}else{0.});
     // A real GPUI overlay, not a child in the column. Closing (Escape, click
     // outside or trigger) never changes the transcript/composer geometry.
     div().w_full().flex().items_center().gap_1().border_b_1().border_color(rgb(ds::LINE))
@@ -370,7 +376,7 @@ fn metric_grid(rows:Vec<(String,String)>)->Div{
         }))
     }))
 }
-fn metric_details(metric:&super::TaskRunStatistics)->String{
+pub(in crate::agent_ui) fn metric_details(metric:&super::TaskRunStatistics)->String{
     let stats=&metric.statistics;
     use litshop_plugins::turn_telemetry::TokenBasis;
     let basis=match stats.token_basis{
