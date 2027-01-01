@@ -70,7 +70,10 @@ export interface OwnerRuleLayer {
 export function validOwnerRuleText(v:unknown):v is string{
   return typeof v==='string'&&!!v.trim()&&new TextEncoder().encode(v).length<=1024&&!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(v)&&!/\p{Cs}/u.test(v);
 }
+/** A saved outbound device preset is not connected, enabled, authorized or applied. */
+export interface SavedMcpPreset {name:string;kind:'outbound';state:'saved'}
 export interface SettingsSnapshot {
+  mcpPresets?:SavedMcpPreset[];
   ownerRules?:OwnerRuleLayer[];
   version:1;viewId:string;revision:number;locale:'zh-CN'|'en-US';scope?:ScopeIdentity;
   profiles?:AgentProfileRow[];roleBindings?:RoleBindingRow[];
@@ -172,9 +175,21 @@ function validOwnerRuleLayer(v:unknown):v is OwnerRuleLayer{
  opt(v.title,x=>text(x,256))&&(v.level!=='global'||v.title===undefined)&&list(v.rules,8,validOwnerRuleText)&&
  (v.savedRevision!=='0'||(v.rules as unknown[]).length===0);
 }
+function savedMcpPreset(value:unknown):value is SavedMcpPreset{
+ if(!only(value,['name','kind','state'])||value.kind!=='outbound'||value.state!=='saved'||typeof value.name!=='string')return false;
+ // Exact saved preset display name boundary. Backend verifies the real
+ // stored preset and live credential guard before any local presentation.
+ const name=value.name,lower=name.replace(/[A-Z]/g,c=>c.toLowerCase());
+ return name.length>0&&name===name.trim()&&new TextEncoder().encode(name).length<=128&&
+  !/[\\/\p{Cc}\p{Cs}\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/u.test(name)&&
+  !['bearer ','authorization:','-----begin','password=','password:','secret=','secret:','api_key=','apikey=','api key:','access_token=','refresh_token=','token=','token:','sk-','ghp_','github_pat_','eyj','x-amz-signature'].some(prefix=>lower.includes(prefix));
+}
 export function decodeAgentSettings(value:unknown,ownerChannel:boolean):SettingsSnapshot|undefined {
-  if(!only(value,['version','viewId','revision','locale','scope','profiles','roleBindings','resources','workspacePolicy','capabilities','pending','ownerRules'])||value.version!==1||!id(value.viewId)||!pos(value.revision)||!one(value.locale,['zh-CN','en-US'])||!opt(value.scope,identity)||!opt(value.profiles,x=>rows(x,64,profile,'id'))||!opt(value.roleBindings,x=>rows(x,256,roleBinding,'id'))||!opt(value.resources,x=>rows(x,1536,resource,'id'))||!opt(value.workspacePolicy,x=>rows(x,6,workspace,'operation'))||!only(value.capabilities,capabilityKeys)||!capabilityKeys.every(k=>bool((value.capabilities as Record<string,unknown>)[k]))||!opt(value.pending,pending)||value.ownerRules!==undefined&&(!ownerChannel||!rows(value.ownerRules,3,validOwnerRuleLayer,'level')))return;
+  if(!only(value,['version','viewId','revision','locale','scope','profiles','roleBindings','resources','workspacePolicy','capabilities','pending','ownerRules','mcpPresets'])||value.version!==1||!id(value.viewId)||!pos(value.revision)||!one(value.locale,['zh-CN','en-US'])||!opt(value.scope,identity)||!opt(value.profiles,x=>rows(x,64,profile,'id'))||!opt(value.roleBindings,x=>rows(x,256,roleBinding,'id'))||!opt(value.resources,x=>rows(x,1536,resource,'id'))||!opt(value.workspacePolicy,x=>rows(x,6,workspace,'operation'))||!only(value.capabilities,capabilityKeys)||!capabilityKeys.every(k=>bool((value.capabilities as Record<string,unknown>)[k]))||!opt(value.pending,pending)||value.ownerRules!==undefined&&(!ownerChannel||!rows(value.ownerRules,3,validOwnerRuleLayer,'level')))return;
   const s=value as unknown as SettingsSnapshot,c=s.capabilities;
+  // Saved device-global rows have no task/workspace scope or action flags.
+  // Equal names can represent distinct saved presets; never invent IDs.
+  if(value.mcpPresets!==undefined&&(!ownerChannel||s.scope!==undefined||!list(value.mcpPresets,64,savedMcpPreset)))return;
   // Even a forged payload with valid fields cannot turn the unprivileged lane
   // into an owner settings channel. It cannot carry pending private reviews.
   if(!ownerChannel&&(Object.values(c).some(Boolean)||s.pending||s.profiles||s.roleBindings||s.resources||s.workspacePolicy))return;
@@ -183,6 +198,20 @@ export function decodeAgentSettings(value:unknown,ownerChannel:boolean):Settings
   for(const r of s.resources??[]){if(r.level==='workspace'&&!s.scope?.workspaceId||r.level==='task'&&!s.scope?.taskId||r.editable&&!c.editResource)return}
   for(const r of s.workspacePolicy??[]){if((r.insideEditable||r.outsideEditable||r.allowedModes?.length)&&!c.editWorkspacePolicy)return}
   return s;
+}
+/** Device-global owner read only. Never infer project/task configuration,
+ * a pending permission review, workspace authority or an MCP grant here. */
+export function decodeNativeAgentSettingsOwnerSnapshot(raw:unknown):SettingsSnapshot|undefined{
+ const s=decodeAgentSettings(raw,true);
+ if(!s||!s.profiles||s.scope!==undefined||s.roleBindings!==undefined||s.workspacePolicy!==undefined||s.pending!==undefined||
+    s.capabilities.editResource||s.capabilities.editWorkspacePolicy||s.capabilities.reviewPending||
+    s.resources?.some(r=>r.level!=='global'||(r.module!=='skills'&&r.module!=='workflows')||r.editable||r.applied!==undefined)||
+    s.ownerRules?.some(r=>r.level!=='global'))return;
+ return s;
+}
+export function decodeNativeAgentSettingsReadOnlySnapshot(raw:unknown):SettingsSnapshot|undefined{
+ const next=decodeNativeAgentSettingsOwnerSnapshot(raw);
+ return next&&Object.values(next.capabilities).every(value=>value===false)?next:undefined;
 }
 const sameIdentity=(a:ScopeIdentity|undefined,b:ScopeIdentity|undefined)=>
   a===undefined?b===undefined:b!==undefined&&a.projectId===b.projectId&&a.generation===b.generation&&a.workspaceId===b.workspaceId&&a.taskId===b.taskId&&a.taskRevision===b.taskRevision;
