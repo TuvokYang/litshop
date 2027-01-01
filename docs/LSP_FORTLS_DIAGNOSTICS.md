@@ -75,3 +75,20 @@ installed server was available in the inspected local toolchain/cache locations.
 No server was installed or invoked. The explicit installed-server case remains
 unexecuted; the existing Python helper above remains a separate observation
 probe and is not substituted for this Rust worker acceptance.
+
+**Verified controlled acceptance:** on exact source tree
+`8642b8b192362be0d286f4ccce8d1182aa302899` (feature checkpoint
+`9a8293974d67c275ed3f0ce7781e9f556c574177`), the locked/offline single-job
+suite above exited 0: **32/32** (17 crate unit, 2 diagnostic revision, 5
+owned-driver including the new nonexecuting witness negative, 3 protocol,
+5 reviewed service). The one installed-fortls case was explicitly excluded
+and is not counted. Dedicated LSP-only warm target; build 2.11 s, available
+disk 2,981,347,328 → 2,981,208,064 bytes, no resource-guard stop. Canonical
+path, wrong digest, symlink alias and same-size launcher substitution are
+checked without executing the synthetic file. The separately named
+installed-fortls case, invoked with both selection variables explicitly
+unset, returned exit 101 and "No reviewed installed fortls executable
+specified" before any process start; that is expected denial, not a real
+language-server failure or successful acceptance. Core/GPUI were not
+compiled by these tests; the installed-server, physical Windows/macOS and
+production launch/confinement gates remain open.
