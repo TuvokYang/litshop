@@ -28,6 +28,17 @@ impl Owner{
         this.revalidate()?;Ok(this)
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>){self.active=host.is_some_and(|h|h.independent_chat_owner);}
+    /// Trusted native WebView startup only. No workspace base or writable
+    /// owner mode may be activated for this in-process archival reader.
+    pub(crate) fn activate_native_webview_read(&mut self)->anyhow::Result<()>{
+        anyhow::ensure!(!self.active&&self.workspace_base.is_none(),"Dedicated read-only conversation catalog required");
+        self.revalidate()?;self.active=true;Ok(())
+    }
+    /// Recheck the actual existing catalog root and optional SQLite objects,
+    /// not a cached label or merely an active flag. No schema initialization.
+    pub(crate) fn native_webview_read_current(&self)->bool{
+        self.active&&self.workspace_base.is_none()&&self.revalidate().is_ok()
+    }
     pub(crate) fn active(&self)->bool{self.active}
     pub(crate) fn writable(&self)->bool{self.active&&self.workspace_base.is_some()}
     pub(crate) fn session(&self)->&str{if self.active{&self.session}else{""}}

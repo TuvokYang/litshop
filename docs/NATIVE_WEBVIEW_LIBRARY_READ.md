@@ -98,3 +98,42 @@ with unchanged original writer/scheduler; pre-admission denial and
 mid-admission revocation with new exact scope required. The new unified
 module itself has not yet been compiled or executed, and does not establish
 physical native window rendering or any production mutation authority.
+
+## Dedicated standalone conversation read catalog (follow-up)
+
+After the initial unified checkpoint, the separately reviewed native chat
+read adapter is normally merged alongside the latest research read source.
+A trusted application startup may now explicitly call
+`ReadScope::with_reviewed_native_webview_chat_root(existing_config_root)`
+on its ordinary reviewed local scope. The existing catalog directory is
+physically bound and must be disjoint from literature/research storage.
+It binds the existing `independent_chat_owner::Owner` solely as a
+non-writable in-process reader, with **no creation workspace base** and
+no generic owner/runtime negotiation. Before and after every allowed
+native dispatch the actual reviewed catalog directory and optional
+SQLite objects are revalidated. A generic independent-chat owner scope
+(even read-only) remains ineligible; the dedicated scope cannot be passed
+to the generic stdio server. Explicitly configured empty catalog storage
+is an honest empty list and does not initialize a database. An absent
+startup binding omits `independentChatRead`.
+
+The same native serial dispatcher now additionally supports only
+`GET chats`, `POST chats/page` and `POST chats/read`. Its capability
+requires the actual dedicated readonly catalog and matching real adapter
+projection. It retains exact issued row/revision and continuation cursor
+in the same owner scope; clear of the research mode also clears the
+standalone conversation selection/cursors, matching the original preview.
+No `chats/create`, send, live runtime, draft/history mutation, raw
+workspace path or owner session is exposed. A revoked admitted job drops
+all three adapters and their owned scope as before. Actual previously
+stored messages remain readable only within the explicitly reviewed
+catalog; the application-owned source remains unchanged.
+
+Source tests add real configured empty catalog absence/no-create checks,
+actual SQLite archived message selection with per-view clear, generic
+owner exclusion, dedicated stdio denial and physical catalog-root
+replacement rejection. The merged chat module's real 33-record
+pagination/UTF-8 continuation and stale revision fixture remains
+separately exercised by its exact tests. The follow-up is source-only
+until coordinated actual build; no newly run physical GUI or commercial
+provider is claimed.

@@ -6,6 +6,7 @@
 use crate::{application_response::Result as Reply,
     native_webview_library::{NativeWebviewLibrary,NativeWebviewLibraryError,NativeWebviewLocale},
     native_webview_research::{NativeWebviewResearch,NativeWebviewResearchError},
+    native_webview_chat::{NativeWebviewChat,NativeWebviewChatError},
     server::NativeWebviewRead,ReadScope,RpcError,MAX_SAFE_ID};
 use serde_json::{json,Map,Value};
 use std::cell::Cell;
@@ -33,7 +34,7 @@ use NativeWebviewReadError as E;
 type Result<T>=std::result::Result<T,E>;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Route{Capabilities,Library(&'static str),Research(&'static str),Clear}
+enum Route{Capabilities,Library(&'static str),Research(&'static str),Chat(&'static str),Clear}
 impl Route{
     fn parse(method:NativeWebviewMethod,route:&str,body:Option<&[u8]>)->Result<(Self,Option<Value>)>{
         use NativeWebviewMethod::*;
@@ -54,9 +55,11 @@ impl Route{
             "research/task-history"=>(Post,Self::Research("research/task-history")),
             "research/handoffs"=>(Post,Self::Research("research/handoffs")),
             "research/handoff-detail"=>(Post,Self::Research("research/handoff-detail")),
+            "chats"=>(Get,Self::Chat("chats")),
+            "chats/page"=>(Post,Self::Chat("chats/page")),
+            "chats/read"=>(Post,Self::Chat("chats/read")),
             "clear"=>(Post,Self::Clear),
-            // No chat route until a genuinely reviewed readonly owner scope
-            // and exact native projection exist. Assets are the native host's
+            // No chat create/live runtime. Assets are the native host's
             // separate static delivery, not a data API.
             _=>return Err(E::Unsupported),
         };
@@ -130,8 +133,11 @@ fn safe_error(err:anyhow::Error)->E{
     if let Some(error)=err.downcast_ref::<NativeWebviewResearchError>(){
         return match error{NativeWebviewResearchError::Invalid=>E::Invalid,NativeWebviewResearchError::Stale=>E::Stale,NativeWebviewResearchError::Unavailable=>E::Unavailable}
     }
+    if let Some(error)=err.downcast_ref::<NativeWebviewChatError>(){
+        return match error{NativeWebviewChatError::Invalid=>E::Invalid,NativeWebviewChatError::Stale=>E::Stale,NativeWebviewChatError::Unavailable=>E::Unavailable}
+    }
     if let Some(error)=err.downcast_ref::<RpcError>(){
-        return match error.code{-32602=>E::Invalid,-32004|-32031|-32032=>E::Stale,_=>E::Unavailable}
+        return match error.code{-32602=>E::Invalid,-32004|-32031|-32032|-32121=>E::Stale,_=>E::Unavailable}
     }
     // Unknown/internal details never become native view data or an asserted
     // success. Do not infer classification from error-message text.
@@ -142,6 +148,7 @@ struct Owned{
     scope:ReadScope,
     library:NativeWebviewLibrary,
     research:NativeWebviewResearch,
+    chat:NativeWebviewChat,
 }
 
 /// One instance is owned by one native serial worker. It cannot move a
@@ -154,7 +161,8 @@ impl NativeWebviewReadDispatcher{
     pub fn new(scope:ReadScope,locale:NativeWebviewLocale)->Self{
         let library=NativeWebviewLibrary::new(&scope,locale);
         let research=NativeWebviewResearch::new(&scope);
-        Self{owned:Some(Owned{scope,library,research})}
+        let chat=NativeWebviewChat::new(&scope);
+        Self{owned:Some(Owned{scope,library,research,chat})}
     }
     pub fn retired(&self)->bool{self.owned.is_none()}
     pub fn retire(&mut self){drop(self.owned.take());}
@@ -176,6 +184,7 @@ impl NativeWebviewReadDispatcher{
                 Route::Capabilities=>owned.capabilities(&live),
                 Route::Library(route)=>owned.library.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
                 Route::Research(route)=>owned.research.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
+                Route::Chat(route)=>owned.chat.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
                 Route::Clear=>owned.clear(&live,body.as_ref()),
             }
         };
@@ -196,7 +205,13 @@ impl Owned{
         if map.len()!=1{return Err(E::Invalid)}
         match map.get("view").and_then(Value::as_str){
             Some("library")=>self.library.clear(&mut self.scope,current).map_err(safe_error),
-            Some("research")=>self.research.clear(&mut self.scope,current).map_err(safe_error),
+            Some("research")=>{
+                // Same original preview mode clear: drop conversation-issued
+                // rows/cursors and the independently selected project view,
+                // never a persisted conversation, draft or workspace.
+                self.chat.clear(&mut self.scope,current).map_err(safe_error)?;
+                self.research.clear(&mut self.scope,current).map_err(safe_error)
+            },
             _=>Err(E::Invalid),
         }
     }
@@ -233,6 +248,12 @@ impl Owned{
                 base[flag]=json!(true);
             }
         }
+        let chat=self.chat.capabilities(&mut self.scope,current).map_err(safe_error)?;
+        let chat=chat.as_object().ok_or(E::Unavailable)?;
+        if c.independent_chat_read{
+            if chat.len()!=1||chat.get("independentChatRead").and_then(Value::as_bool)!=Some(true){return Err(E::Unavailable)}
+            base["independentChatRead"]=json!(true);
+        }else if !chat.is_empty(){return Err(E::Unavailable)}
         // Never emit a capability for merely existing domain plumbing if
         // its corresponding native route/owner isn't actually implemented.
         Ok(base)
@@ -286,7 +307,7 @@ mod tests{
         assert_eq!(c["version"],1);assert_eq!(c["readOnly"],true);assert_eq!(c["library"],true);assert_eq!(c["researchProgress"],true);
         assert_eq!(c["researchProgressEvents"],true);assert_eq!(c["researchBoardSignals"],true);
         for absent in ["independentChatRead","independentChatCreate","researchCoordinatorHistory","researchTaskHistory","mutation","ownerSession","researchProgressSession"]{assert!(c.get(absent).is_none(),"{absent}");}
-        assert!(matches!(get(&mut d,"chats"),Err(E::Unsupported)));
+        assert!(matches!(get(&mut d,"chats"),Err(E::Unavailable)));
         assert!(matches!(post(&mut d,"chats/create",json!({"chatId":a})),Err(E::Unsupported)));
         assert_eq!(get(&mut d,"library")?["items"][0]["id"],a);
         let l=post(&mut d,"library/select",json!({"itemId":a,"revision":revision}))?;
@@ -338,4 +359,68 @@ mod tests{
         fresh.retire();assert_eq!(get(&mut fresh,"capabilities"),Err(E::Retired));
         Ok(())
     }
+
+    #[test]
+    fn native_webview_dispatch_actual_reviewed_chat_catalog_no_authoring_or_generic_owner()->anyhow::Result<()>{
+        use litshop_research::agent_chat_catalog::{ChatBody,ChatCatalog};
+        use uuid::Uuid;
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let config=base.join("catalog");let workspace=base.join("workspace");
+        let mut writer=Library::open(&library)?;let item=writer.create("Actual literature")?;
+        let item_revision=writer.load(&item)?.revision.to_string();
+        std::fs::create_dir(&config)?;std::fs::create_dir(&workspace)?;
+        // A reviewed existing catalog directory may have no DB; do not
+        // initialize one or expose a create/launch operation.
+        let mut empty=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&config)?,NativeWebviewLocale::EnUs);
+        let caps=get(&mut empty,"capabilities")?;
+        assert_eq!(caps["independentChatRead"],true);assert!(caps.get("independentChatCreate").is_none());assert_eq!(caps["researchProgress"],false);
+        assert_eq!(get(&mut empty,"chats")?,json!({"chats":[],"hasMore":false}));empty.retire();
+        let path=config.join("research-chats.sqlite3");assert!(!path.exists());
+        let id=Uuid::new_v4().to_string();let mut db=ChatCatalog::open(&path)?;
+        let saved=db.insert_independent_at(&id,&ChatBody{title:"Actual archived chat".into(),draft:"PRIVATE_DRAFT".into(),messages:vec![(true,"Archive question".into()),(false,"Actual archived answer".into())],..Default::default()},&workspace,&library,true)?;
+        drop(db);
+        let mut generic=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?.with_reviewed_independent_chat_root(&config,None)?,NativeWebviewLocale::EnUs);
+        assert_eq!(get(&mut generic,"capabilities"),Err(E::Unavailable));
+        assert_eq!(get(&mut generic,"chats"),Err(E::Unavailable));
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&config)?,NativeWebviewLocale::EnUs);
+        let list=get(&mut d,"chats")?;assert_eq!(list["chats"][0]["id"],id);
+        let query=json!({"chatId":id,"revision":saved.revision.to_string(),"messageIndex":0,"byteOffset":0});
+        let page=post(&mut d,"chats/read",query.clone())?;
+        assert_eq!(page["chunks"][1]["text"],"Actual archived answer");assert!(!page.to_string().contains("PRIVATE_DRAFT"));
+        assert!(!page.to_string().contains("ownerSession"));assert_eq!(get(&mut d,"library")?["items"][0]["id"],item);
+        assert_eq!(post(&mut d,"clear",json!({"view":"research"}))?,json!({"ok":true}));
+        assert_eq!(post(&mut d,"chats/read",query.clone()),Err(E::Stale));
+        assert!(post(&mut d,"library/select",json!({"itemId":item,"revision":item_revision})).is_ok());
+        get(&mut d,"chats")?;assert!(post(&mut d,"chats/read",query).is_ok());
+        assert_eq!(post(&mut d,"chats/create",json!({"chatId":Uuid::new_v4().to_string()})),Err(E::Unsupported));
+        assert_eq!(post(&mut d,"chats/send",json!({"chatId":id,"text":"No send"})),Err(E::Unsupported));
+        let after=ChatCatalog::open_readonly(&path)?.get(&id)?.unwrap();assert_eq!(after,saved);
+        // Dedicated pre-authorized in-process catalog can never be passed
+        // into the generic stdio transport, regardless of stream contents.
+        let private=ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&config)?;
+        assert!(crate::serve(private,std::io::empty(),Vec::<u8>::new()).is_err());
+        Ok(())
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn native_webview_dispatch_actual_chat_root_replacement_refuses_capability_and_reads()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let config=base.join("catalog");
+        drop(Library::open(&library)?);
+        assert!(ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&config).is_err());
+        assert!(ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&library).is_err());
+        std::fs::create_dir(&config)?;
+        let scope=ReadScope::open(&library,None)?.with_reviewed_native_webview_chat_root(&config)?;
+        let mut d=NativeWebviewReadDispatcher::new(scope,NativeWebviewLocale::EnUs);
+        assert_eq!(get(&mut d,"capabilities")?["independentChatRead"],true);
+        std::fs::rename(&config,base.join("retired-catalog"))?;
+        std::fs::create_dir(&config)?;
+        assert_eq!(get(&mut d,"capabilities"),Err(E::Unavailable));
+        assert_eq!(get(&mut d,"chats"),Err(E::Unavailable));
+        assert!(!config.join("research-chats.sqlite3").exists());
+        Ok(())
+    }
+
 }

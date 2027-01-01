@@ -6,6 +6,7 @@ pub mod client;
 pub mod native_read;
 pub mod native_webview_library;
 pub mod native_webview_research;
+pub mod native_webview_chat;
 pub mod native_webview_read;
 mod framing;
 mod agent_settings_owner;
