@@ -11437,6 +11437,14 @@
     "full": "Source: the selected passage in this document (not the whole document)",
     "compact": "Selected passage"
   },
+  "reader.assistant.translation-window": {
+    "full": "Translation",
+    "compact": "Translation"
+  },
+  "reader.assistant.summary-window": {
+    "full": "Selection summary",
+    "compact": "Selection summary"
+  },
   "reader.assistant.unavailable": {
     "full": "Reading assistant unavailable",
     "compact": "Unavailable"

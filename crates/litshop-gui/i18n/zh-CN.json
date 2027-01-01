@@ -11437,6 +11437,14 @@
     "full": "来源：当前文献的选中内容（不是全文摘要）",
     "compact": "选中内容"
   },
+  "reader.assistant.translation-window": {
+    "full": "翻译",
+    "compact": "翻译"
+  },
+  "reader.assistant.summary-window": {
+    "full": "选区摘要",
+    "compact": "选区摘要"
+  },
   "reader.assistant.unavailable": {
     "full": "阅读助手当前不可用",
     "compact": "不可用"
