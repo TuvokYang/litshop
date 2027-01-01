@@ -18,6 +18,8 @@ mod owner_compile_preview;
 pub use owner_compile_preview::{PtcCompilePreparation,PtcCompilePreview,PtcCompileNotAttempted};
 mod outer_package;
 pub use outer_package::{observe_outer_ptc_package,OuterPtcPackageObservation};
+#[cfg(target_os="linux")]
+pub(crate) mod outer_copy_intent;
 mod outer_migration_preview;
 pub use outer_migration_preview::{preview_legacy_ptc_migration,PtcMigrationPreview,PtcMigrationDestination};
 
