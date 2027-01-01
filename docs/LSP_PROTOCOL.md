@@ -1,0 +1,15 @@
+# Litshop independent LSP protocol core
+
+The source-only protocol crate targets the [Language Server Protocol 3.17](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/) base framing, JSON-RPC lifecycle, document synchronization and diagnostics / full semantic tokens. It does not start, download, auto-detect or authorize a language server. An explicitly reviewed native host must provide the actual trusted executable, stdio, canonical workspace/document binding, and any initialization options. Language servers and project plugins can run code; this protocol does not provide an OS sandbox or host permission.
+
+## Current exact subset
+
+- ASCII CRLF Content-Length, strict UTF-8 JSON and JSON-RPC 2.0, no duplicate keys/batch/ambiguous envelope, bounded frames (8 MiB body, 8 KiB headers).
+- Explicit initialize → initialized → shutdown → exit; actual server UTF-16 position/sync/full semantic/pull diagnostics capability checks. No auto restart or shell. A failed stream must be retired by its host.
+- Explicit opened source URI (local file only), LSP version never reused in the same connection, actual host buffer revision and session identity. No server URI is dereferenced. Bounded text snapshots (4 MiB/document, 32 MiB aggregate; lines/doc also bounded). Full text or exact full-range incremental change; strict UTF-16 conversion and UTF-8 byte offsets, including CRLF and supplementary Unicode.
+- Versioned pushed diagnostics only for exact current open document/version. Versionless pushes are unavailable, not underlines; negotiated pull diagnostics are exact request-stamped and current-revision checked. Actual severity is optional (never guessed).
+- Full relative semantic tokens only, checked negotiated legend and range; no multiline/overlap/delta support advertised. Result IDs retained only as actual metadata. Cancelled or superseded results are stale.
+- Single-reader/serialized host protocol ownership. Server-initiated requests receive a method-unavailable response; no workspace edits, config retrieval, arbitrary command, file access, links or permissions. Untrusted diagnostic text is inert and display-bounded. An owner UI should map stamps to opaque editor IDs, never expose raw paths/URIs to an untrusted WebView.
+- The actual agent's process, stderr, timeouts, stop/reap, credentials and native filesystem policy are separate owner-host responsibilities. A successful shutdown response or exit notification is not evidence that the process has been reaped.
+
+Source tests: unit framing/UTF-16/normalization; a real socket byte-stream mock covers lifecycle, document changes, cancel/stale responses, permit denials, and actual diagnostic/semantic projection. The explicit opt-in controlled Python child test (`actual_controlled_process_stdio_lsp_exchange`) verifies fragmented stdout and stdin framing using only a checked-in fixture, not a real installed language server. No production LSP service launch or language-specific parser availability is claimed in this crate; eventual native GPUI/WebView integration must bind actual configuration, host permission and current editor snapshot.

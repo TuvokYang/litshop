@@ -42,6 +42,8 @@ mod reader_cascade_menu;
 mod submenu_aim;
 mod reader_encoding;
 mod reader_text_edit_ui;
+mod lsp_editor_projection;
+mod lsp_editor_native;
 mod reader_comparison;
 mod reader_comparison_ui;
 mod reader_research_link;
