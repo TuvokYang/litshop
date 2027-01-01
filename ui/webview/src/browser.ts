@@ -14,7 +14,7 @@ import {layoutTopologyForViewport,topologyFitScale,routeTopologyEdge,type Topolo
 import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from './research-board-events.js';
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
 import {BrowserNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NotificationFocus} from './browser-notifications.js';
-import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
+import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
 type Mode='library'|'research';
 // Exact native desktop_app_menu order and full i18n labels; no invented
 // command labels. Only the currently wired read-only navigation can execute.
@@ -30,7 +30,8 @@ const menus:Menu[]=[
 
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
-class BrowserWorkbench{
+export type BrowserWorkbenchHost=BrowserReadHostMode;
+export class BrowserWorkbench{
  private caps?:BrowserCapabilities;
  private mode?:Mode;
  private active?:AbortController;
@@ -76,15 +77,20 @@ class BrowserWorkbench{
  private busy=false;
  private assetVersion?:AssetsVersion;
  private reloading=false;
+ private disposed=false;
+ private started=false;
+ private assetTimer?:number;
+ private readonly lifecycle=new AbortController();
  private static readonly selectionKey='litshop-preview-selection-v1';
- constructor(root:HTMLElement,private readonly backend:BrowserReadHost){
+ constructor(root:HTMLElement,private readonly backend:BrowserReadHost,private readonly host:BrowserWorkbenchHost=backend.hostMode){
+  if(host!==backend.hostMode)throw Error('Workbench host mode mismatch');
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
   const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
   this.installSplitter(splitter,body);body.append(this.nav,this.sidebar,splitter,surface);
   const bell=button('',()=>this.toggleNotifications(),'browser-notification');bell.setAttribute('aria-label',this.locale==='en-US'?'Notifications':'通知');bell.setAttribute('aria-expanded','false');this.notificationButton=bell;this.statusFooter.append(el('span','spacer'),this.status,bell);this.updateNotification();this.shell.append(header,body,this.statusFooter);root.replaceChildren(this.shell);this.renderNav();this.renderMenu();
-  document.addEventListener('pointerdown',event=>{if(this.notifications.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node))this.closeNotifications();if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}});
-  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.notifications.open){event.preventDefault();this.closeNotifications();this.notificationButton?.focus();return}if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}});
+  document.addEventListener('pointerdown',event=>{if(this.notifications.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node))this.closeNotifications();if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}},{signal:this.lifecycle.signal});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.notifications.open){event.preventDefault();this.closeNotifications();this.notificationButton?.focus();return}if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}},{signal:this.lifecycle.signal});
  }
  private glyph(name:string){const image=el('img','browser-glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
  private renderMenu(){
@@ -122,7 +128,7 @@ class BrowserWorkbench{
    const b=button('',()=>void this.switchMode(mode),'browser-nav-item');b.append(this.glyph(mode));b.title=label;b.setAttribute('aria-label',label);b.classList.toggle('active',mode===this.mode);b.setAttribute('aria-current',mode===this.mode?'page':'false');this.nav.append(b);
   }
  }
- private current(controller:AbortController){return this.active===controller&&!controller.signal.aborted}
+ private current(controller:AbortController){return !this.disposed&&this.active===controller&&!controller.signal.aborted}
  private showError(category:ReturnType<typeof previewErrorCategory>,source:Mode|'workbench'){
   this.notifications.record(category,source,Date.now());this.renderTransient();this.updateNotification();
  }
@@ -198,16 +204,33 @@ class BrowserWorkbench{
   const end=(e:PointerEvent)=>{if(drag?.id===e.pointerId)drag=undefined};splitter.onpointerup=end;splitter.onpointercancel=end;splitter.onlostpointercapture=end;
  }
  private savedSelection():PreviewSelection|undefined{
+  if(this.host!=='browser-preview'||this.disposed)return;
   try{const raw=sessionStorage.getItem(BrowserWorkbench.selectionKey);return raw?parsePreviewSelection(JSON.parse(raw)):undefined}catch{return undefined}
  }
  private rememberSelection(){
+  if(this.host!=='browser-preview'||this.disposed)return;
   try{
    const actual=this.mode==='research'?(this.chatHistory?{mode:'research' as const,chatId:this.chatHistory.summary.id}:{mode:'research' as const,projectId:this.project?.id,taskId:!this.coordinatorSelected&&this.researchSnapshot?.taskId!==this.project?.id?this.researchSnapshot?.taskId:undefined,coordinatorId:this.coordinatorSelected?this.coordinatorSnapshot?.main?.conversationId:undefined}):{mode:'library' as const,itemId:this.librarySnapshot?.detail?.summary.id,...(this.resultRoot?{sealedResults:true}:{})};
    const value=parsePreviewSelection(actual);if(value)sessionStorage.setItem(BrowserWorkbench.selectionKey,JSON.stringify(value));else sessionStorage.removeItem(BrowserWorkbench.selectionKey);
   }catch{/* storage unavailable: no persistent fallback */}
  }
  async start(){
-  const restore=this.savedSelection();await this.switchMode(restore?.mode??'library',restore);this.pollAssets();
+  if(this.started||this.disposed)return;
+  this.started=true;
+  const restore=this.savedSelection();await this.switchMode(restore?.mode??'library',restore);
+  if(this.host==='browser-preview'&&!this.disposed)this.pollAssets();
+ }
+ /** Native owner retirement releases all view activity, not just its DOM.
+  * The host independently revokes the corresponding read/IPC scope. */
+ dispose(){
+  if(this.disposed)return;
+  this.disposed=true;this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
+  this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
+  this.researchView?.applyHostMessage({version:1,type:'research.clear'});
+  this.libraryView?.applyHostMessage({version:1,type:'library.clear'});
+  window.clearTimeout(this.assetTimer);window.clearTimeout(this.notificationTimer);
+  this.settingsDialog?.close();this.settingsDialog?.remove();this.closeRowTooltip();
+  this.shell.remove();
  }
  private async reloadStyles(revision:string):Promise<boolean>{
   const links=[...document.querySelectorAll<HTMLLinkElement>('link[rel=stylesheet]')];
@@ -226,11 +249,12 @@ class BrowserWorkbench{
   return true;
  }
  private pollAssets(){
-  if(this.reloading)return;
-  setTimeout(async()=>{
+  if(this.reloading||this.disposed||this.host!=='browser-preview')return;
+  this.assetTimer=window.setTimeout(async()=>{
+   this.assetTimer=undefined;
    try{
     if(!document.hidden&&!this.busy&&this.caps){
-     const version=await this.backend.assetsVersion();if(document.hidden||this.busy)return;const prior=this.assetVersion;
+     const version=await this.backend.assetsVersion();if(this.disposed||document.hidden||this.busy)return;const prior=this.assetVersion;
      if(!prior)this.assetVersion=version;
      else if(prior.jsRevision!==version.jsRevision){this.rememberSelection();this.reloading=true;window.location.reload();return}
      else if(prior.cssRevision!==version.cssRevision){if(await this.reloadStyles(version.cssRevision))this.assetVersion=version}
@@ -240,10 +264,12 @@ class BrowserWorkbench{
   },1500);
  }
  private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>){
+  if(this.disposed)return;
   this.active?.abort();const c=new AbortController(),source=this.mode??'workbench';this.active=c;this.busy=true;this.resetError();
   try{await operation(c.signal,c)}catch(error){if(this.current(c)){const category=previewErrorCategory(error);console.warn('[litshop-preview]',category);this.showError(category,source)}}finally{if(this.current(c))this.busy=false}
  }
  async switchMode(mode:Mode,restore?:PreviewSelection){
+  if(this.disposed)return;
   const previous=this.mode;
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
@@ -513,5 +539,15 @@ class BrowserWorkbench{
   void this.selectTask(this.project,intent.command.taskId);
  }
 }
-const root=document.getElementById('browser-root');
-if(root){const workbench=new BrowserWorkbench(root,new BrowserReadHost());void workbench.start()}
+/** Identical renderer and layout for the development HTTP and future native
+ * owner hosts. Passing a native host changes only lifetime/storage/transport,
+ * not presentation or authority. The marker below merely prevents HTTP
+ * autostart; it cannot create an owner connection. */
+export function mountBrowserWorkbench(root:HTMLElement,backend:BrowserReadHost=new BrowserReadHost(),host:BrowserWorkbenchHost=backend.hostMode){
+ const workbench=new BrowserWorkbench(root,backend,host);return {workbench,ready:workbench.start()};
+}
+const root=typeof document==='undefined'?null:document.getElementById('browser-root');
+if(root&&!root.hasAttribute('data-litshop-native-host')){
+ const host=workbenchHostMode(document.URL);
+ if(host)void mountBrowserWorkbench(root,host==='native-read'?BrowserReadHost.nativeRead():new BrowserReadHost()).ready;
+}
