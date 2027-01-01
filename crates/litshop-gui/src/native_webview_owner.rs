@@ -131,11 +131,11 @@ impl Workbench{
         let pinned=self.native_webview_owner.0.binding.capture(window).map_err(|_|anyhow!("Native owner window unavailable"))?;
         let vp=window.viewport_size();
         let (canonical_task,task_attention)=self.native_webview_owner.0.task.try_borrow().ok()
-            .map(|lane|(lane.canonical_connected(self,window),lane.attention_required(self,window,cx)))
+            .map(|lane|(lane.canonical_present(self,window),lane.attention_required(self,window,cx)))
             .unwrap_or((false,true));
-        // Healthy actual embedded owner shares the canonical shell. Genuine
-        // native review/authority/secret attention and unbound Chat retain
-        // the original native rendering instead of disappearing behind it.
+        // The exact native owner selected by a genuine canonical user action
+        // retains canonical presentation even if its actor route fails.
+        // Real attention and a physically lost/unbound owner remain native.
         let native_content=self.editable_text.active()||self.reader.is_some()||self.comparison_open()||self.media.is_some()
             ||self.publication.is_some()||self.rich_visible||self.records.active()||self.trash.open
             ||self.note_source_view.is_some()||self.note_backlink_view.is_some()||self.search_source.is_some()

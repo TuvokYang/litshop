@@ -20,6 +20,19 @@ pub(super) fn same_actor_selection(a:&NativeWebviewOwnerSelection,b:&NativeWebvi
         _=>false,
     }
 }
+/// Presentation permission is not an actor/action route. An actual
+/// canonical selection can fail without replacing the approved shell.
+/// The caller independently verifies the same physical existing AgentWindow.
+#[derive(Default)]
+pub(super) struct TaskSelectionPresentation{canonical:bool,route:bool}
+impl TaskSelectionPresentation{
+    pub(super) fn begin(&mut self){self.canonical=true;self.route=true;}
+    pub(super) fn fail(&mut self){self.route=false;}
+    pub(super) fn retire(&mut self){*self=Self::default();}
+    pub(super) fn canonical(&self,exact_owner:bool)->bool{self.canonical&&exact_owner}
+    pub(super) fn may_refresh(&self,exact_owner:bool)->bool{self.route&&self.canonical(exact_owner)}
+}
+
 struct WorkbenchStamp{
     root:PathBuf,epoch:ArcWeak<()>,window_id:u64,
 }
@@ -116,6 +129,9 @@ impl NativeWebviewTaskOwner{
     }
     fn clear_route(&mut self){if let Some(old)=self.route.take(){old.retire();}}
     pub(super) fn retire(&mut self){self.clear_route();self.retired=true;self.gate.retire();}
+    /// End a failed explicit selection's route and asynchronous ticket
+    /// without retiring the actually existing native owner or a real review.
+    pub(super) fn withdraw_selection(&mut self){self.clear_route();self.gate.withdraw_navigation();}
     /// Warm only the already-existing native catalog actor, through its
     /// existing worker. This is explicit host work, not painting or a read
     /// worker dispatch. A not-yet-open catalog is not action authority.
@@ -197,6 +213,16 @@ mod tests{
         let chat=NativeWebviewOwnerSelection::Independent{catalog:"device".into(),chat_id:"chat".into(),catalog_revision:1};
         let new=NativeWebviewOwnerSelection::Independent{catalog:"other-device".into(),chat_id:"chat".into(),catalog_revision:1};
         assert!(!same_actor_selection(&chat,&new));assert!(!same_actor_selection(&chat,&a));
+    }
+    #[test]
+    fn canonical_presentation_survives_failed_selection_without_route(){
+        let mut p=TaskSelectionPresentation::default();
+        assert!(!p.canonical(true)&&!p.may_refresh(true));
+        p.begin();assert!(p.canonical(true)&&p.may_refresh(true));
+        p.fail();assert!(p.canonical(true));assert!(!p.may_refresh(true));
+        assert!(!p.canonical(false)&&!p.may_refresh(false),"lost exact owner is not canonical");
+        p.begin();assert!(p.canonical(true)&&p.may_refresh(true),"fresh explicit selection can try");
+        p.retire();assert!(!p.canonical(true)&&!p.may_refresh(true));
     }
     #[test]
     fn exact_workbench_stamp_rejects_same_path_reopen_and_other_window(){

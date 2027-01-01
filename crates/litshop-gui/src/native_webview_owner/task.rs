@@ -2,7 +2,7 @@
 //! read receipt and physical task job; it never opens a second owner/runner
 //! or launches a provider. UI STA only. Keep native owner review visible.
 use super::*;
-use crate::native_webview_task_owner::{NativeWebviewTaskOwner,NativeTaskOwnerState,PreparedNativeTaskAction,AdmittedNativeTaskAction,same_actor_selection};
+use crate::native_webview_task_owner::{NativeWebviewTaskOwner,NativeTaskOwnerState,PreparedNativeTaskAction,AdmittedNativeTaskAction,same_actor_selection,TaskSelectionPresentation};
 use crate::agent_ui::webview_actions::NativeWebviewOwnerSelection;
 use litshop_rpc::native_webview_read::{NativeWebviewTaskSelectionReceipt,NativeWebviewTaskSelection,AdmittedNativeWebviewTaskSelection};
 
@@ -21,7 +21,7 @@ pub(super) struct NativeTaskLane{
     offered:Option<OfferedTask>,
     explicit_target:Option<NativeWebviewOwnerSelection>,
     pending:Option<PendingNavigation>,
-    connected:bool,
+    presentation:TaskSelectionPresentation,
 }
 pub(super) enum TaskPresentation{Unavailable,Selecting,Attention,Ready(Vec<u8>),Failed}
 fn convert(target:&NativeWebviewTaskSelection)->NativeWebviewOwnerSelection{
@@ -63,15 +63,18 @@ impl OfferedTask{
     }
 }
 impl NativeTaskLane{
-    pub(super) fn canonical_connected(&self,w:&Workbench,window:&Window)->bool{
-        self.connected&&self.owner.as_ref().is_some_and(|o|o.owner_present(w,window))
+    pub(super) fn canonical_present(&self,w:&Workbench,window:&Window)->bool{
+        self.presentation.canonical(self.owner.as_ref().is_some_and(|o|o.owner_present(w,window)))
+    }
+    fn may_refresh(&self,w:&Workbench,window:&Window)->bool{
+        self.presentation.may_refresh(self.owner.as_ref().is_some_and(|o|o.owner_present(w,window)))
     }
     pub(super) fn attention_required(&self,w:&Workbench,window:&Window,cx:&App)->bool{
         self.owner.as_ref().is_some_and(|o|o.attention_required(w,window,cx))
     }
     pub(super) fn lose_read(&mut self){self.offered=None;self.pending=None;}
     pub(super) fn retire(&mut self){
-        self.lose_read();self.connected=false;self.explicit_target=None;
+        self.lose_read();self.presentation.retire();self.explicit_target=None;
         if let Some(mut o)=self.owner.take(){o.retire()}
     }
     // The physical POC accepted the actual corresponding successful read
@@ -84,7 +87,7 @@ impl NativeTaskLane{
         // Passive reads never navigate or start the AgentWindow. Only an
         // already explicitly selected actor may refresh this exact route.
         if self.explicit_target.as_ref().is_some_and(|old|same_actor_selection(old,&offered.target))
-            &&self.canonical_connected(w,window)&&offered.claim(w,control,&||true){
+            &&self.may_refresh(w,window)&&offered.claim(w,control,&||true){
             if let (Some(owner),Some(guard))=(&mut self.owner,route_guard(control,w.root.clone(),&offered)){
                 offered.bound=owner.select(w,window,cx,offered.target.clone(),guard,false);
             }
@@ -105,19 +108,40 @@ impl NativeTaskLane{
         if !self.matches_select(w,window,cx,control,job){return false}
         let Some(offered)=self.offered.as_mut()else{return false};
         if !offered.claim(w,control,&||job.current()){return false}
+        offered.bound=false;
+        // Actual explicit selection replaces the previous actor route. No
+        // late failure can revive the prior conversation's action sheet.
+        self.explicit_target=None;
+        if let Some(owner)=self.owner.as_mut(){owner.withdraw_selection();}
         if w.embedded_agent.is_none(){w.show_workspace(WorkbenchMode::Chat,window,cx);}
         else{w.show_existing_agent_presentation(window,cx);}
-        if !job.current(){return false}
         if self.owner.as_ref().is_none_or(|o|!o.owner_present(w,window)){
             if let Some(mut old)=self.owner.take(){old.retire()}
+            self.presentation.retire();
             self.owner=NativeWebviewTaskOwner::bind(w,window,uuid::Uuid::new_v4(),&w.root,&w.library_open_epoch,lifetime(control,&w.library_open_epoch));
         }
-        if self.owner.is_none(){self.connected=false;return false}
-        offered.bound=false;self.connected=true;self.pending=Some(PendingNavigation{started:false});true
+        if self.owner.as_ref().is_none_or(|o|!o.owner_present(w,window)){
+            self.presentation.retire();self.fail_selection();return false
+        }
+        // The selected physical owner is now genuinely initialized/bound.
+        // Even if the action job became stale during native initialization,
+        // retain the canonical read shell without any actor route.
+        self.presentation.begin();
+        self.pending=Some(PendingNavigation{started:false});
+        if !job.current(){control.fence_task_route();self.fail_selection();return false}
+        true
+    }
+    fn fail_selection(&mut self){
+        self.presentation.fail();self.pending=None;self.explicit_target=None;self.offered=None;
+        if let Some(owner)=self.owner.as_mut(){owner.withdraw_selection();}
     }
     pub(super) fn cancel_pending(&mut self,w:&Workbench,window:&Window,cx:&App){
-        if self.pending.take().is_some()&&!self.attention_required(w,window,cx){self.connected=false;}
-        self.offered=None;
+        if self.pending.is_some()&&!self.attention_required(w,window,cx){
+            self.fail_selection();return
+        }
+        // A true actual native review may require a later fresh same-actor
+        // read after it closes. Do not destroy that review settlement.
+        self.pending=None;self.offered=None;
     }
     pub(super) fn prepare_action(&self,w:&Workbench,window:&Window,cx:&App,control:&Control,job:&TaskJob)->Option<PreparedNativeTaskAction>{
         if !job.current()||!owner_scope(w,window,cx,control)||self.pending.is_some()||self.offered.as_ref().is_none_or(|o|!o.bound||o.proof.is_none()){return None}
@@ -143,7 +167,7 @@ impl NativeTaskLane{
             owner.prime(w,window,cx);
             if !owner.selection_ready(w,window,cx,&offered.target){return TaskPresentation::Selecting}
             if !pending_current(){return TaskPresentation::Failed}
-            if !owner.select(w,window,cx,offered.target.clone(),guard,true){self.connected=false;self.pending=None;return TaskPresentation::Failed}
+            if !owner.select(w,window,cx,offered.target.clone(),guard,true){return TaskPresentation::Failed}
             offered.bound=true;self.explicit_target=Some(offered.target.clone());if let Some(p)=self.pending.as_mut(){p.started=true;}
         }
         if !offered.bound{return TaskPresentation::Unavailable}

@@ -187,6 +187,10 @@ impl NativeWebviewOwnerActions{
     fn cancel_navigation(&mut self){retire_navigation(&mut self.navigation);}
     pub(crate) fn retire(&mut self){self.cancel_navigation();self.connect_review=None;self.views.retire();}
     pub(crate) fn hide_observation(&mut self){self.views.hide();}
+    /// A failed selection is not a new review or action rearm. Cancel its
+    /// actual navigation ticket and hide the issued view, retaining the
+    /// lifetime/consumed revision and any genuinely opened native review.
+    pub(crate) fn withdraw_navigation(&mut self){self.cancel_navigation();self.views.hide();}
     /// Native UI-owned selection only, never a renderer action payload.
     /// The monotonic route predicate must become permanently false when the
     /// physical owner/route is replaced. A second navigation or retirement also
