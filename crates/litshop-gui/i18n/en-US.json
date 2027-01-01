@@ -19,6 +19,58 @@
   "quick-assistant.material-approve": {"compact":"Send reviewed material","full":"Send reviewed material"},
   "quick-assistant.material-question-rejected": {"compact":"The question or selected material exceeds the allowed sending limits. Edit the question and try again.","full":"The question or selected material exceeds the allowed sending limits. Edit the question and try again."},
   "quick-assistant.material-changed": {"compact":"The material or current session changed. No send was confirmed. Review and select again.","full":"The material or current session changed. No send was confirmed. Review and select again."},
+  "reader.annotation.clear-saved": {
+    "compact": "Clear annotations",
+    "full": "Clear saved annotations for this PDF version"
+  },
+  "reader.annotation.clear-busy": {
+    "compact": "Annotation operation busy",
+    "full": "Finish the annotation draft or current annotation operation before clearing."
+  },
+  "reader.annotation.clear-changed": {
+    "compact": "PDF changed",
+    "full": "The PDF source or annotation review changed. Reopen and review again."
+  },
+  "reader.annotation.clear-empty": {
+    "compact": "No saved annotations",
+    "full": "This PDF version has no saved annotations."
+  },
+  "reader.annotation.clear-review": {
+    "compact": "Review clear",
+    "full": "Remove all {count} saved annotations for {source}, including those hidden by filters? This preserves the original PDF, embedded PDF annotations, other attachments and versions, and historical records."
+  },
+  "reader.annotation.clear-result": {
+    "compact": "Annotations cleared",
+    "full": "Removed {count} saved annotations from the current PDF version."
+  },
+  "reader.annotation.clear-index-warning": {
+    "compact": "Index pending",
+    "full": "Saved annotations were cleared. The derived search index needs rebuilding. Reopen the library before another annotation edit."
+  },
+  "library.collection.add": {
+    "compact": "Add collection",
+    "full": "Add collection"
+  },
+  "library.collection.add-stale": {
+    "compact": "Collection changed",
+    "full": "The library or parent collection changed. Open the add menu again."
+  },
+  "library.collection.parent": {
+    "compact": "Parent",
+    "full": "Parent collection: {parent}"
+  },
+  "library.collection.root": {
+    "compact": "Top level",
+    "full": "Top-level collection"
+  },
+  "library.collection.cancel": {
+    "compact": "Cancel",
+    "full": "Cancel"
+  },
+  "library.panel.items": {
+    "compact": "Items",
+    "full": "Current literature items"
+  },
   "reader.inspector.info": {"compact":"Info","full":"Info"},
   "reader.inspector.abstract": {"compact":"Abstract","full":"Abstract"},
   "reader.inspector.activity": {"compact":"Reading activity","full":"Reading activity"},
@@ -4397,8 +4449,8 @@
     "full": "Save selection snapshot as structured note"
   },
   "reader-clear": {
-    "compact": "Clear",
-    "full": "Clear selection or draft"
+    "compact": "Clear draft",
+    "full": "Clear temporary selection or draft without removing saved annotations"
   },
   "reader-close": {
     "compact": "Back",
@@ -4833,8 +4885,8 @@
     "full": "Next page with matching annotations"
   },
   "reader-ann-clear": {
-    "compact": "Clear",
-    "full": "Clear annotation search"
+    "compact": "Clear search",
+    "full": "Clear annotation search without removing saved annotations"
   },
   "reader-ann-page-only": {
     "compact": "Page",
@@ -10773,8 +10825,8 @@
     "full": "Selected annotation count"
   },
   "reader.annotation-note.clear": {
-    "compact": "Clear",
-    "full": "Clear selected annotations"
+    "compact": "Deselect",
+    "full": "Deselect annotation multiselection without removing saved annotations"
   },
   "reader.annotation-note.select": {
     "compact": "Select",
@@ -11432,6 +11484,46 @@
   "reader.assistant.loading": {
     "full": "Working…",
     "compact": "Working"
+  },
+  "reader.assistant.context-usage": {
+    "full": "Context usage",
+    "compact": "Context usage"
+  },
+  "reader.assistant.host-limit": {
+    "full": "Local limit",
+    "compact": "Local limit"
+  },
+  "reader.assistant.context-budget-denied": {
+    "full": "Context budget insufficient. Nothing was sent. Shorten your question or adjust the model configuration.",
+    "compact": "Context full"
+  },
+  "reader.assistant.archive-budget-denied": {
+    "full": "This record cannot fit a complete answer. Nothing was sent. Shorten your question; if it still does not fit, keep this history and start a new conversation.",
+    "compact": "Record full"
+  },
+  "reader.assistant.summarize": {
+    "full": "Summarize selection",
+    "compact": "Summarize"
+  },
+  "reader.assistant.summary-source": {
+    "full": "Source: the selected passage in this document (not the whole document)",
+    "compact": "Selected passage"
+  },
+  "reader.assistant.translation-window": {
+    "full": "Translation",
+    "compact": "Translation"
+  },
+  "reader.assistant.summary-window": {
+    "full": "Selection summary",
+    "compact": "Selection summary"
+  },
+  "reader.assistant.no-translator-model": {
+    "full": "No translation model configured. Add one under Tools → Agent configuration.",
+    "compact": "No translation model"
+  },
+  "reader.assistant.no-assistant-model": {
+    "full": "No assistant model configured. Add one under Tools → Agent configuration.",
+    "compact": "No assistant model"
   },
   "reader.assistant.unavailable": {
     "full": "Reading assistant unavailable",

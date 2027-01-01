@@ -21,18 +21,16 @@ pub fn handle_offset(edge:Edge,visible:Widths,rail:f32,measured_width:f32)->f32{
 pub enum Edge { Left, Right }
 
 #[derive(Debug,Copy,Clone,PartialEq,Eq)]
-pub enum LeftPane{Hidden,Collections,PdfNavigation}
+pub enum LeftPane{Hidden,Collections}
 
-/// One outer left slot, one center reader and one right inspector. PDF
-/// navigation temporarily replaces the literature contents of the same left
-/// slot; neither kind can reserve an additional inner document column.
+/// The outer panes belong to the library workbench. The PDF page-navigation
+/// column is a separate child of the actual reader, never the literature slot.
 #[derive(Debug,Copy,Clone,PartialEq,Eq)]
 pub struct PaneVisibility{pub left:LeftPane,pub right:bool,pub rail:bool}
 #[derive(Debug,Copy,Clone,PartialEq,Eq)]
 pub struct PaneInputs{
     pub reading:bool,
     pub pdf:Option<(bool,bool)>, // (navigation, inspector) exact viewer flags
-    pub pdf_in_center:bool,
     pub citation_picker:bool,
     pub desktop_reader_left:bool,
     pub desktop_right:bool,
@@ -43,10 +41,11 @@ impl PaneVisibility{
     pub fn from_state(s:PaneInputs)->Self{
         let left=if s.citation_picker||!s.reading{LeftPane::Collections}
             else if !s.desktop_reader_left{LeftPane::Hidden}
-            else if s.pdf_in_center&&s.pdf.is_some_and(|(open,_)|open){LeftPane::PdfNavigation}
             else{LeftPane::Collections};
         let right=!s.results&&s.pdf.map_or(s.desktop_right,|(_,open)|open);
-        let rail=!s.results&&!s.trash&&(s.pdf.is_none()||right);
+        // The tool rail remains available to reopen an explicitly closed
+        // inspector. Its fixed width is independent of the panel width.
+        let rail=!s.results&&!s.trash;
         Self{left,right,rail}
     }
     pub fn has_edge(self,edge:Edge)->bool{match edge{
@@ -60,6 +59,14 @@ impl PaneVisibility{
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct Widths { pub left: f32, pub right: f32 }
+
+/// Responsive page-navigation column within the PDF reader only. Preserve
+/// at least 120 logical pixels for the horizontally scrollable document, use
+/// the same exact width for native layout and auto-fit calculations.
+pub fn pdf_navigation_width(center:f32,open:bool)->f32{
+    if !open||!center.is_finite(){return 0.;}
+    (center*0.30).clamp(104.,220.).min((center-120.).max(0.))
+}
 
 impl Widths {
     pub fn visible(self, total: f32, left: bool, right: bool) -> Self {
@@ -81,6 +88,10 @@ impl Widths {
     /// projection. Keep the existing page surround and minimum zoom basis.
     pub fn reader_fit_width(self,total:f32)->f32{
         (total-self.left-self.right-40.).max(220.)
+    }
+    pub fn pdf_document_fit_width(self,total:f32,nav_open:bool)->f32{
+        let center=(total-self.left-self.right).max(0.);
+        (center-pdf_navigation_width(center,nav_open)-40.).max(220.)
     }
 
     pub fn dragged(self, edge: Edge, layout: Self, total: f32, delta: f32) -> Self {
@@ -156,12 +167,12 @@ mod tests {
         assert_eq!(D.dragged(Edge::Left,v,700.,0.),D);
     }
     fn input(pdf:Option<(bool,bool)>,reader_left:bool,right:bool)->PaneInputs{
-        PaneInputs{reading:true,pdf,pdf_in_center:pdf.is_some(),citation_picker:false,desktop_reader_left:reader_left,
+        PaneInputs{reading:true,pdf,citation_picker:false,desktop_reader_left:reader_left,
             desktop_right:right,results:false,trash:false}
     }
-    #[test]fn pdf_navigation_uses_single_shared_width_and_restores_independent_panes(){
+    #[test]fn pdf_navigation_keeps_outer_width_and_independent_panes(){
         let both=PaneVisibility::from_state(input(Some((true,true)),true,false));
-        assert_eq!(both.left,LeftPane::PdfNavigation);assert!(both.right&&both.rail);
+        assert_eq!(both.left,LeftPane::Collections);assert!(both.right&&both.rail);
         let total=1300.-NAV_RAIL-both.rail_width();
         let visible=both.widths(D,total);assert_eq!(visible,D);
         let dragged=D.dragged(Edge::Left,visible,total,77.);
@@ -172,8 +183,9 @@ mod tests {
         assert_eq!(collapsed.reader_fit_width(total)-both.widths(dragged,total).reader_fit_width(total),277.);
         assert_eq!(dragged.dragged(Edge::Left,collapsed,total,45.),dragged);
         let right_hidden=PaneVisibility::from_state(input(Some((true,false)),true,true));
-        assert!(!right_hidden.right&&!right_hidden.rail);
-        assert_eq!(right_hidden.widths(dragged,1300.-NAV_RAIL).left,277.);
+        assert!(!right_hidden.right&&right_hidden.rail);
+        assert_eq!(right_hidden.widths(dragged,1300.-NAV_RAIL-right_hidden.rail_width()).right,0.);
+        assert_eq!(right_hidden.widths(dragged,1300.-NAV_RAIL-right_hidden.rail_width()).left,277.);
         assert_eq!(both.widths(dragged,total),dragged);
     }
     #[test]fn outer_measured_bands_use_the_same_offsets_as_visible_handles(){
@@ -190,10 +202,10 @@ mod tests {
         assert!(!hit(Edge::Left,600.)&&!hit(Edge::Right,600.));
         assert!(!hit(Edge::Left,347.)&&!hit(Edge::Right,888.));
     }
-    #[test]fn left_literature_pdf_navigation_and_independent_collapse_share_one_slot(){
+    #[test]fn page_navigation_never_changes_outer_literature_visibility(){
         let ordinary_pdf=PaneVisibility::from_state(input(Some((false,true)),true,false));
         let nav=PaneVisibility::from_state(input(Some((true,true)),true,false));
-        assert_eq!(ordinary_pdf.left,LeftPane::Collections);assert_eq!(nav.left,LeftPane::PdfNavigation);
+        assert_eq!(ordinary_pdf.left,LeftPane::Collections);assert_eq!(nav.left,LeftPane::Collections);
         assert_eq!(ordinary_pdf.widths(D,1100.),nav.widths(D,1100.));
         let hidden=PaneVisibility::from_state(input(Some((false,true)),false,false));
         assert_eq!(hidden.left,LeftPane::Hidden);assert!(hidden.right);
@@ -220,9 +232,18 @@ mod tests {
         let total=1000.-NAV_RAIL-publication.rail_width();
         let first=publication.widths(D,total);let resized=D.dragged(Edge::Right,first,total,-55.);
         let pdf=PaneVisibility::from_state(input(Some((true,true)),true,false));
-        let projected=pdf.widths(resized,total);assert_eq!(pdf.left,LeftPane::PdfNavigation);
+        let projected=pdf.widths(resized,total);assert_eq!(pdf.left,LeftPane::Collections);
         assert_eq!(projected,publication.widths(resized,total));
         assert_eq!(projected.reader_fit_width(total),(total-projected.left-projected.right-40.).max(220.));
+        let center=total-projected.left-projected.right;
+        let nav=pdf_navigation_width(center,true);
+        assert_eq!(projected.pdf_document_fit_width(total,false),projected.reader_fit_width(total));
+        assert_eq!(projected.pdf_document_fit_width(total,true),(center-nav-40.).max(220.));
+        for center in [0.,120.,180.,280.,600.,1400.]{
+            assert_eq!(pdf_navigation_width(center,false),0.);
+            let width=pdf_navigation_width(center,true);
+            assert!(width>=0.&&width<=220.&&width<=(center-120.).max(0.));
+        }
         let mut picker=input(Some((true,true)),false,true);picker.citation_picker=true;
         assert_eq!(PaneVisibility::from_state(picker).left,LeftPane::Collections);
         let mut results=input(None,false,true);results.results=true;

@@ -145,13 +145,7 @@ pub fn current_annotation_source(source:&Source, manifest:&litshop_core::UnitMan
 }
 /// The same source predicate is used for sidebar, page overlays and jumps.
 pub fn annotation_matches_source(source:&Source, unit:&str, a:&litshop_core::Annotation)->bool {
-    let delta=match (source.delta_id.as_deref(),a.anchor.get("delta_id")) {
-        (None,None)|(None,Some(serde_json::Value::Null))=>true,
-        (Some(id),Some(v))=>v.as_str()==Some(id),
-        _=>false,
-    };
-    unit==source.unit_id && a.attachment_id==source.attachment_id
-        && a.attachment_version==source.attachment_version && delta
+    unit==source.unit_id&&litshop_core::reader_annotation_scope_matches(a,&source.attachment_id,source.attachment_version,source.delta_id.as_deref())
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum AnnotationStyle { Highlight, Underline, Strikeout, Region, Comment, Other }
@@ -733,6 +727,13 @@ impl Reader {
     pub fn committed_comment_awaiting_reset(&self,comment:&str)->bool{
         !comment.is_empty()&&self.markup_comment_reset.as_deref()==Some(comment)
     }
+    /// Keep exactly unrelated draft/palette state; removed saved records may
+    /// never be edited or shown as a selected stale annotation again.
+    pub fn retire_cleared_annotations(&mut self,removed_ids:&[String]){
+        let removed=removed_ids.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>();
+        self.sidebar_ann_selected.retain(|id,_|!removed.contains(id.as_str()));
+        if self.saved_markup.as_ref().is_some_and(|id|removed.contains(id.as_str())){self.clear_selection();}
+    }
     pub fn clear_selection(&mut self) {
         self.saved_markup = None;
         self.claim_region=None;
@@ -953,3 +954,25 @@ mod region_input_tests {
 }
 
 impl Drop for Reader { fn drop(&mut self){self.cancel_outline();if let Some(c)=self.active_viewport_cancel.take(){c.cancel();}if let Some(c)=self.thumb_cancel.take(){c.cancel();}} }
+
+#[cfg(test)]
+mod cleared_annotation_latch_tests{
+    use super::*;
+    #[test]
+    fn removed_saved_latch_retires_selection_but_unrelated_draft_stays(){
+        let source=Source{unit_id:"unit".into(),attachment_id:"attachment".into(),attachment_version:1,
+            delta_id:None,path:PathBuf::from("fixture.pdf"),display_name:"PDF".into(),sha256:"digest".into(),bytes:42};
+        let mut r=Reader::new(source,1,7);
+        r.selection=Some([0.1,0.2,0.4,0.5]);r.selected_text="quoted".into();r.saved_markup=Some("saved".into());
+        r.sidebar_ann_selected.insert("saved".into(),"sha".into());
+        r.sidebar_ann_selected.insert("other".into(),"sha2".into());
+        r.retire_cleared_annotations(&["foreign".into()]);
+        assert_eq!(r.saved_markup.as_deref(),Some("saved"));assert!(r.selection.is_some());
+        r.retire_cleared_annotations(&["saved".into()]);
+        assert!(r.saved_markup.is_none()&&r.selection.is_none()&&r.selected_text.is_empty());
+        assert!(!r.sidebar_ann_selected.contains_key("saved"));assert!(r.sidebar_ann_selected.contains_key("other"));
+        r.selection=Some([0.1,0.2,0.3,0.4]);r.selected_text="new unsaved".into();
+        r.retire_cleared_annotations(&["other".into()]);
+        assert!(r.selection.is_some());assert_eq!(r.selected_text,"new unsaved");
+    }
+}
