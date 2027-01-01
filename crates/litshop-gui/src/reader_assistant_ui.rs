@@ -253,9 +253,14 @@ impl ProfileChoice{
         match purpose{ReaderAssistantKind::Translation=>self.translate,ReaderAssistantKind::Conversation=>self.assist}
     }
 }
+#[path="reader_maintenance_controls.rs"] mod maintenance;
+use maintenance::{Controls as MaintenanceControls,Observation as MaintenanceObservation,BudgetChoice};
+use litshop_plugins::agent_settings_projection::reader_maintenance::Strategy as MaintenanceStrategy;
+use litshop_research::reader_assistant_runtime::ReaderMaintenanceStamp;
+
 struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
-enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction),Submit(bool),Stop,Shutdown}
-enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Error}
+enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction),Submit(bool),Stop,RetireIdleAssistant(ReaderMaintenanceStamp),Shutdown}
+enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Maintenance(Option<MaintenanceObservation>),Error}
 fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<AtomicBool>,retained:Option<ReaderAssistantRecord>)->(mpsc::Sender<Command>,mpsc::Receiver<Event>){
     let (sender,rx)=mpsc::channel();let (tx,receiver)=mpsc::channel();
     std::thread::spawn(move||{
@@ -272,6 +277,7 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
             let mut runtime=ReaderAssistantRuntime::new(guard.clone())?;
             let mut launch=None::<ReaderAssistantLaunch>;let mut request=None::<ReaderPromptReview>;
             let mut session=None::<uuid::Uuid>;let mut current=None::<ReaderRequestId>;let mut phase=None::<ReaderPhase>;let mut pending_action=None::<ReaderAction>;let mut session_kind=None::<ReaderAssistantKind>;
+            let mut last_maintenance=None::<MaintenanceObservation>;
             let run=(||->Result<()>{
                 while live.load(Ordering::Acquire){
                     match rx.recv_timeout(Duration::from_millis(60)){
@@ -323,6 +329,11 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         }else{tx.send(Event::Phase(ReaderPhase::Ready))?;}
                                     }
                                     Command::Stop=>{if let (Some(id),Some(r))=(session,current){runtime.stop(id,r)?;}}
+                                    Command::RetireIdleAssistant(stamp)=>{
+                                        anyhow::ensure!(session_kind==Some(ReaderAssistantKind::Conversation)&&session.is_some()
+                                            &&current.is_none()&&request.is_none()&&pending_action.is_none(),"Reader Assistant has an active or pending turn");
+                                        runtime.retire_idle_assistant(stamp)?;
+                                    }
                                     Command::Shutdown=>{}
                                 }Ok(())
                             })();if effect.is_err(){let _=tx.send(Event::Error);}
@@ -337,10 +348,23 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                         // lease before accepting another one-shot connection.
                         if poll.worker_reaped&&runtime.reap_closed(id)?{
                             session=None;session_kind=None;current=None;pending_action=None;request=None;
+                            if last_maintenance.take().is_some(){tx.send(Event::Maintenance(None))?;}
                             phase=Some(ReaderPhase::Closed);tx.send(Event::Phase(ReaderPhase::Closed))?;
                             if poll.phase==ReaderPhase::Failed{tx.send(Event::Error)?;}
                             continue;
                         }
+                        // Actual current observation only. Reference lookup
+                        // runs off-frame once per exact actor/config/model;
+                        // no catalog/network call on ordinary render/poll.
+                        let next_maintenance=if session_kind==Some(ReaderAssistantKind::Conversation){
+                            runtime.maintenance_observation(id).map(|actual|{
+                                let reference=if let Some(prior)=last_maintenance.as_ref().filter(|o|o.actual.stamp==actual.stamp&&o.actual.model==actual.model){
+                                    prior.reference.clone()
+                                }else{actual.model.as_deref().and_then(|model|maintenance::reference(&registry,model,&guard))};
+                                MaintenanceObservation{actual,reference}
+                            })
+                        }else{None};
+                        if next_maintenance!=last_maintenance{last_maintenance=next_maintenance.clone();tx.send(Event::Maintenance(next_maintenance))?;}
                         let visible_phase=if matches!(poll.phase,ReaderPhase::Closed|ReaderPhase::Failed){ReaderPhase::Closing}else{poll.phase};
                         if phase!=Some(visible_phase){phase=Some(visible_phase);tx.send(Event::Phase(visible_phase))?;}
                         if poll.phase==ReaderPhase::Ready{
@@ -376,6 +400,7 @@ struct Dialog {
     profiles:Vec<ProfileChoice>,selected:Option<usize>,lang:Entity<InputState>,question:Entity<InputState>,
     preparing:bool,launch:Option<LaunchSummary>,prompt:Option<(String,Option<String>,Option<String>)>,phase:Option<ReaderPhase>,active_kind:Option<ReaderAssistantKind>,error:bool,
     continuing:bool,continuation_started:bool,
+    maintenance:MaintenanceControls,
     result_guard:ResultGuard,stream:String,terminal:Option<ReaderTerminal>,cached:Option<ReaderAssistantRecord>,thread_record:Option<ReaderAssistantRecord>,pending_record:Option<(ReaderAssistantRecord,Option<u64>)>,saved:bool,saving:bool,
 }
 impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);}}
@@ -389,7 +414,7 @@ impl Dialog {
         cx.spawn(async move|weak,cx|{
             loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
         }).detach();
-        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
+        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,maintenance:MaintenanceControls::default(),result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
     }
     fn poll(&mut self,cx:&mut Context<Self>)->bool{
         let mut changed=false;
@@ -398,7 +423,12 @@ impl Dialog {
                 Event::Profiles(rows)=>{self.profiles=rows;self.preparing=false;},
                 Event::Launch(review)=>{self.launch=Some(review);self.preparing=false;},
                 Event::Prompt(p,history,config)=>{self.prompt=Some((p,history,config));self.preparing=false;},
-                Event::Phase(p)=>{self.phase=Some(p);self.preparing=matches!(p,ReaderPhase::Opening|ReaderPhase::Running|ReaderPhase::Closing);if p==ReaderPhase::Closed{self.active_kind=None;}if p==ReaderPhase::Failed{self.error=true;}},
+                Event::Phase(p)=>{self.phase=Some(p);self.preparing=matches!(p,ReaderPhase::Opening|ReaderPhase::Running|ReaderPhase::Closing);
+                    if p==ReaderPhase::Closed{
+                        if self.maintenance.stopping{self.maintenance.stopping=false;self.maintenance.stopped=true;}
+                        self.maintenance.replace_observation(None);self.active_kind=None;
+                    }
+                    if p==ReaderPhase::Failed{self.error=true;}},
                 Event::Chunk(chunk)=>{if self.stream.len().saturating_add(chunk.len())<=256*1024{self.stream.push_str(&chunk);}},
                 Event::Terminal(t)=>{
                     // An explicitly requested completed reply belongs in the
@@ -410,7 +440,8 @@ impl Dialog {
                     if completed{self.save(cx);}
                 },
                 Event::Cache(record)=>{self.cached=Some(record);self.active_kind=None;self.preparing=false;self.saved=true;},
-                Event::Error=>{self.error=true;self.preparing=false;self.launch=None;self.prompt=None;}
+                Event::Maintenance(view)=>{self.maintenance.replace_observation(view);}
+                Event::Error=>{self.maintenance.stopping=false;self.error=true;self.preparing=false;self.launch=None;self.prompt=None;}
             }},
             Err(mpsc::TryRecvError::Empty)=>break,
             Err(mpsc::TryRecvError::Disconnected)=>{self.preparing=false;cx.notify();return false;}
@@ -418,6 +449,7 @@ impl Dialog {
         if changed{cx.notify();}true
     }
     fn can_action(&self,purpose:ReaderAssistantKind)->bool{
+        if self.maintenance.stopping||self.maintenance.stopped&&purpose==ReaderAssistantKind::Conversation{return false;}
         if self.continuing&&(purpose!=ReaderAssistantKind::Conversation||self.continuation_started&&matches!(self.phase,None|Some(ReaderPhase::Closed|ReaderPhase::Failed))){return false;}
         if self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some()||
             self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!self.saved{return false;}
@@ -439,12 +471,38 @@ impl Dialog {
                 // A new provider session does not inherit another session's
                 // live context. Old records remain in the literature history.
                 if !self.continuing{self.thread_record=None;}
+                // A new logical reading session never inherits another's
+                // maintenance preferences or measured usage.
+                self.maintenance=MaintenanceControls::default();
                 Command::PrepareLaunch(profile,action)
             },
             _=>return,
         };
         self.active_kind=Some(purpose);self.preparing=true;self.error=false;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
         if self.sender.send(cmd).is_err(){self.preparing=false;self.error=true;}cx.notify();
+    }
+    fn maintenance_enabled(&self)->bool{
+        self.active_kind==Some(ReaderAssistantKind::Conversation)&&self.phase==Some(ReaderPhase::Ready)
+            &&!self.preparing&&!self.saving&&self.launch.is_none()&&self.prompt.is_none()
+            &&!self.maintenance.stopping&&!self.maintenance.stopped
+            &&!self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some()&&!self.saved)
+    }
+    fn select_maintenance_budget(&mut self,choice:BudgetChoice,cx:&mut Context<Self>){
+        if !self.maintenance_enabled(){return}
+        self.maintenance.budget=choice;cx.notify();
+    }
+    fn select_maintenance_strategy(&mut self,strategy:MaintenanceStrategy,cx:&mut Context<Self>){
+        if !self.maintenance_enabled(){return}
+        if strategy==MaintenanceStrategy::Stop{
+            let Some(stamp)=self.maintenance.idle_stamp()else{return};
+            if self.sender.send(Command::RetireIdleAssistant(stamp)).is_err(){self.error=true;cx.notify();return;}
+            // Explicit Stop is the one supported action. Do not mark stopped
+            // until actual worker return/lease release; no next prompt.
+            self.maintenance.stopping=true;
+        }
+        // Other modes are owner preferences only; their unavailable
+        // decision cannot schedule a prompt or trigger a hidden close.
+        self.maintenance.strategy=strategy;cx.notify();
     }
     fn confirm_launch(&mut self,approved:bool,cx:&mut Context<Self>){
         if self.launch.take().is_none(){return;}if approved&&self.continuing{self.continuation_started=true;}self.preparing=approved;let _=self.sender.send(Command::Launch(approved));cx.notify();
@@ -540,6 +598,10 @@ impl Render for Dialog{
                     .children(p.model.as_ref().map(|m|muted(m.clone()).min_w_0().max_w(px(120.)).truncate()))
                     .when(!busy&&self.launch.is_none(),|d|d.cursor_pointer().on_click(cx.listener(move|this,_,_,cx|{this.selected=Some(i);cx.notify();})))
             }));
+        }
+        if (self.active_kind==Some(ReaderAssistantKind::Conversation)||self.maintenance.stopped)
+            &&self.launch.is_none()&&self.prompt.is_none(){
+            body=body.child(self.maintenance.render(self.maintenance_enabled(),cx));
         }
         // The persistent conversation is the committed local record, not
         // the transient current terminal. Keep it visible across the next
