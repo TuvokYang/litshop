@@ -7,6 +7,8 @@ use litshop_pdf::publication::{
 };
 use std::collections::BTreeMap;
 use sha2::{Digest,Sha256};
+use std::sync::atomic::{AtomicBool,Ordering};
+use uuid::Uuid;
 #[derive(Clone)]
 pub struct Publication {
     pub path: PathBuf,
@@ -24,6 +26,10 @@ pub struct Publication {
     markdown_ranges: Arc<Vec<(usize,usize)>>,
     markdown_raw:Arc<String>,
     assistant_selection:Option<BlockSelection>,
+    source_view:PublicationSourceView,
+    view_id:Uuid,
+    render_scroll:gpui::ScrollHandle,
+    source_scroll:gpui::ScrollHandle,
     pub offset: usize,
     blocks: Arc<Vec<LayoutBlock>>,
     fragments: Arc<BTreeMap<String, usize>>,
@@ -35,6 +41,73 @@ pub struct Publication {
     images: BTreeMap<String, reader::PageImage>,
 }
 const BLOCK_PAGE: usize = 48;
+const SOURCE_VIEW_BYTES:u64=32*1024;
+#[derive(Clone)]
+struct SourceViewPage{offset:u64,length:u64,display:String,escaped:bool}
+#[derive(Clone)]
+struct SourceViewPending{request:Uuid,offset:u64,live:Arc<AtomicBool>}
+#[derive(Clone,Default)]
+struct PublicationSourceView{active:bool,error:bool,offset:u64,page:Option<SourceViewPage>,pending:Option<SourceViewPending>}
+impl PublicationSourceView{
+    fn cancel(&mut self){if let Some(p)=self.pending.take(){p.live.store(false,Ordering::Release);}}
+    fn rendered(&mut self){self.cancel();self.active=false;self.error=false;}
+    fn request(&mut self,offset:u64)->SourceViewPending{
+        self.cancel();self.active=true;self.error=false;self.offset=offset;self.page=None;
+        let p=SourceViewPending{request:Uuid::new_v4(),offset,live:Arc::new(AtomicBool::new(true))};
+        self.pending=Some(p.clone());p
+    }
+    fn finish(&mut self,request:Uuid,offset:u64,result:Result<SourceViewPage>)->bool{
+        if !self.active||!self.pending.as_ref().is_some_and(|p|p.request==request&&p.offset==offset&&p.live.load(Ordering::Acquire)){return false;}
+        self.pending=None;
+        match result{Ok(page)=>self.page=Some(page),Err(_)=>self.error=true}true
+    }
+}
+/// A bounded literal original slice. If bytes are not safe exact UTF-8
+/// text (including an isolated chunk-boundary partial code point), show
+/// reversible per-byte escapes instead of lossy decoding or active markup.
+fn source_view_page(offset:u64,bytes:Vec<u8>)->SourceViewPage{
+    let length=bytes.len() as u64;
+    if let Ok(text)=std::str::from_utf8(&bytes){
+        if text.chars().all(|c|!c.is_control()||matches!(c,'\n'|'\r'|'\t')){
+            return SourceViewPage{offset,length,display:text.to_owned(),escaped:false}
+        }
+    }
+    use std::fmt::Write;
+    fn escaped_valid(display:&mut String,text:&str){
+        for c in text.chars(){
+            if c=='\\'{display.push_str("\\\\");}
+            else if c.is_control()&&!matches!(c,'\n'|'\r'|'\t'){
+                let mut utf8=[0u8;4];for b in c.encode_utf8(&mut utf8).as_bytes(){let _=write!(display,"\\x{b:02X}");}
+            }else{display.push(c);}
+        }
+    }
+    let mut display=String::with_capacity(bytes.len());let mut rest=bytes.as_slice();
+    while !rest.is_empty(){
+        match std::str::from_utf8(rest){
+            Ok(text)=>{escaped_valid(&mut display,text);break;}
+            Err(error)=>{
+                let valid=error.valid_up_to();
+                if valid>0{if let Ok(text)=std::str::from_utf8(&rest[..valid]){escaped_valid(&mut display,text);}}
+                let invalid=error.error_len().unwrap_or(rest.len()-valid);
+                for b in &rest[valid..valid+invalid]{let _=write!(display,"\\x{b:02X}");}
+                rest=&rest[valid+invalid..];
+            }
+        }
+    }
+    SourceViewPage{offset,length,display,escaped:true}
+}
+fn read_source_view(root:&Path,unit:&str,attachment:&str,version:u64,sha:&str,size:u64,offset:u64,current:&dyn Fn()->bool)->Result<SourceViewPage>{
+    anyhow::ensure!(current()&&offset%SOURCE_VIEW_BYTES==0&&(offset<size||size==0&&offset==0),"Invalid or cancelled publication source page");
+    let reader=litshop_core::LibraryReader::open(root)?;
+    anyhow::ensure!(reader.root()==root,"Publication reader library changed");
+    let item=reader.load(unit)?;
+    anyhow::ensure!(!item.deleted&&item.attachments.iter().any(|a|a.id==attachment&&a.version==version&&a.sha256==sha&&a.size==size),"Publication source changed");
+    let length=(size-offset).min(SOURCE_VIEW_BYTES) as u32;
+    let range=reader.read_publication_source_range(unit,item.revision,attachment,version,sha,offset,length,current)?;
+    anyhow::ensure!(current()&&range.offset==offset&&range.resource.size==size&&range.resource.sha256==sha&&range.bytes.len()==length as usize,"Publication source page changed");
+    Ok(source_view_page(offset,range.bytes))
+}
+
 #[derive(Clone,Debug)]
 struct BlockSelection{block:usize,start:usize,end:usize,dragging:bool}
 impl BlockSelection{
@@ -106,6 +179,51 @@ enum SearchLocator {
 
 impl Publication {
     pub(super) fn is_streamed(&self)->bool{self.html_pages.is_some()}
+    pub(super) fn source_mode(&self)->bool{self.source_view.active}
+    pub(super) fn set_rendered(&mut self){self.source_view.rendered();}
+    pub(super) fn comparison_blocks(&self)->&[LayoutBlock]{&self.blocks}
+    /// Independent pane worker may read a real source page without touching
+    /// Workbench::publication. The caller must still fence the result by its
+    /// own current pane identity/generation.
+    pub(super) fn load_source_view(mut self,root:&Path,offset:u64,current:&dyn Fn()->bool)->Result<Self>{
+        anyhow::ensure!(!self.epub&&current(),"Publication source view not available");
+        let page=read_source_view(root,&self.unit_id,&self.attachment_id,self.version,&self.sha256,self.bytes,offset,current)?;
+        let request=self.source_view.request(offset);
+        anyhow::ensure!(current()&&self.source_view.finish(request.request,offset,Ok(page)),"Publication source view cancelled");
+        Ok(self)
+    }
+    pub(super) fn source_view_text(&self)->Option<(&str,bool,u64,u64)>{
+        if !self.source_mode(){return None;}let page=self.source_view.page.as_ref()?;
+        Some((&page.display,page.escaped,page.offset,page.length))
+    }
+    fn fresh(path:PathBuf,name:String,epub:bool,unit_id:String,attachment_id:String,version:u64,sha256:String,bytes:u64,markdown:bool)->Self{
+        Self{path,name,page:1,count:1,epub,unit_id,attachment_id,version,sha256,bytes,html_pages:None,markdown,
+            markdown_ranges:Arc::new(vec![]),markdown_raw:Arc::new(String::new()),assistant_selection:None,
+            source_view:PublicationSourceView::default(),view_id:Uuid::new_v4(),render_scroll:gpui::ScrollHandle::default(),source_scroll:gpui::ScrollHandle::default(),offset:0,blocks:Arc::new(vec![]),
+            fragments:Arc::new(BTreeMap::new()),navigation:None,navigation_issue:None,navigation_visible:false,anchor_hint:None,search_excerpt:None,images:BTreeMap::new()}
+    }
+    /// Verified independent comparison loader; never installs into the
+    /// primary Workbench or reuses its live selection/render/source state.
+    pub(super) fn open_comparison(lib:&Library,location:&reader_tabs::Location,expected_sha:&str,current:&dyn Fn()->bool)->Result<Self>{
+        let reader_tabs::Cursor::Publication{epub,streamed,chapter,offset,fragment}=&location.cursor else{anyhow::bail!("Publication comparison source required")};
+        anyhow::ensure!(current(),"Comparison load cancelled");
+        let item=lib.load(&location.unit)?;
+        anyhow::ensure!(!item.deleted,"Comparison source deleted");
+        let a=item.attachments.iter().find(|a|a.id==location.attachment&&a.version==location.version&&a.sha256==expected_sha).context("Comparison publication source changed")?;
+        let markdown=!*epub&&is_markdown(&a.media_type,&a.file_name);
+        let html=!*epub&&!markdown&&crate::html_attachment::is_html(&a.media_type,&a.file_name);
+        anyhow::ensure!(*epub||markdown||html,"Unsupported comparison publication source");
+        let (path,layout)=if html{let (path,layout)=lib.read_html_publication(&location.unit,&location.attachment,a.version,&a.sha256,a.size,current)?;(path,Some(layout))}
+            else{(lib.verified_attachment_path(&location.unit,&location.attachment)?,None)};
+        let p=Self::fresh(path,a.file_name.clone(),*epub,location.unit.clone(),location.attachment.clone(),a.version,a.sha256.clone(),a.size,markdown);
+        let mut p=if let Some(layout)=layout{p.install_html(layout,*chapter,current)?}else{p.load(*chapter)?};
+        anyhow::ensure!(current()&&(!*streamed||p.is_streamed()),"Comparison viewport changed or cancelled");
+        if p.is_streamed(){anyhow::ensure!(fragment.is_none(),"Streamed document has no native fragment coordinate");}
+        p.offset=if let Some(fragment)=fragment.as_ref(){p.fragments.get(fragment.strip_prefix('#').unwrap_or(fragment)).copied().filter(|i|*i<p.blocks.len()).context("Comparison fragment unavailable")?}
+            else{(*offset).min(p.blocks.len().saturating_sub(1))};
+        if let Some(fragment)=fragment.as_ref(){p.anchor_hint=Some((p.offset,fragment.strip_prefix('#').unwrap_or(fragment).to_owned()));}
+        Ok(p)
+    }
     pub fn current_fragment(&self) -> Option<String> {
         if self.is_streamed(){return None;}
         if let Some((index, id)) = self.anchor_hint.as_ref() {
@@ -130,6 +248,7 @@ impl Publication {
     }
     pub(super) fn assistant_selection(&self,index:usize)->Option<crate::reader_assistant_selection::Selection>{
         use litshop_core::reader_assistant::ReaderAssistantAnchor;
+        if self.source_mode(){return None;}
         let source=self.assistant_source()?;
         let selected=self.assistant_selection.as_ref().filter(|s|s.block==index&&!s.dragging)?;
         let rendered=block_text(self.blocks.get(index)?)?;
@@ -173,8 +292,9 @@ impl Publication {
         };
         let text=block_text(self.blocks.get(index).context("Unknown document block")?).context("No selectable text")?;
         key.validate_selection(text.get(range.clone()).context("Reader anchor is not a UTF-8 text range")?)?;
+        self.set_rendered();
         self.assistant_selection=Some(BlockSelection{block:index,start:range.start,end:range.end,dragging:false});
-        self.offset=index;self.anchor_hint=None;self.search_excerpt=None;Ok(())
+        self.offset=index;self.render_scroll.set_offset(gpui::point(px(0.),px(0.)));self.anchor_hint=None;self.search_excerpt=None;Ok(())
     }
     fn install_html(mut self,layout:HtmlReaderLayout,page:u32,current:&dyn Fn()->bool)->Result<Self>{
         match layout{
@@ -188,7 +308,7 @@ impl Publication {
         }
     }
     fn load_stream_page(mut self,page:u32,current:&dyn Fn()->bool)->Result<Self>{
-        let pages=self.html_pages.as_ref().context("No verified HTML viewport")?;
+        self.set_rendered();self.render_scroll.set_offset(gpui::point(px(0.),px(0.)));let pages=self.html_pages.as_ref().context("No verified HTML viewport")?;
         anyhow::ensure!(pages.completion().source_sha256==self.sha256&&pages.completion().source_bytes==self.bytes,"HTML reader identity changed");
         let view=pages.read_page(page,current)?;self.page=page;self.count=pages.page_count();
         self.blocks=Arc::new(view.blocks);self.offset=0;
@@ -198,7 +318,7 @@ impl Publication {
         self.fragments=Arc::new(BTreeMap::new());self.assistant_selection=None;self.anchor_hint=None;self.search_excerpt=None;self.images.clear();Ok(self)
     }
     fn load(mut self, page: u32) -> Result<Self> {
-        if self.markdown {
+        self.set_rendered();self.render_scroll.set_offset(gpui::point(px(0.),px(0.)));if self.markdown {
             use std::io::Read;
             let cap=crate::reader_assistant_selection::MAX_MARKDOWN_BYTES;
             let mut raw=String::new();
@@ -245,7 +365,7 @@ impl Publication {
         reader: &mut EpubReader,
         target: &EpubLinkTarget,
     ) -> Result<Self> {
-        let (layout, resolved) = reader.read_target_layout(target)?;
+        self.set_rendered();let (layout, resolved) = reader.read_target_layout(target)?;
         self.page = resolved.target.chapter;
         self.count = reader.chapter_count();
         self.offset = resolved.block_index.unwrap_or(0);
@@ -270,6 +390,15 @@ fn verify_publication(lib: &Library, p: &Publication) -> Result<()> {
         "原件路径与阅读版本不一致"
     );
     Ok(())
+}
+/// Neutral icon-only publication command. Current mode is indicated by
+/// glyph contrast, never a colored tile; disabled controls are not clickable.
+fn publication_toolbar_icon(id:impl Into<ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,current:bool)->Stateful<Div>{
+    let tip=label.full;
+    let row=div().id(id).size(px(28.)).flex_shrink_0().flex().items_center().justify_center().rounded_md()
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(ds::icon(icon,if current{ds::INK}else{ds::MUTED},17.));
+    if enabled{row.tab_index(0).cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER)))}else{row}
 }
 impl Workbench {
     pub fn open_publication(
@@ -416,30 +545,7 @@ impl Workbench {
                     }
                     None => {}
                 }
-                let publication = Publication {
-                    path,
-                    name,
-                    page: 1,
-                    count: 1,
-                    epub,
-                    unit_id,
-                    attachment_id: id,
-                    version,
-                    sha256: attachment.sha256.clone(),
-                    bytes:attachment.size,html_pages:None,markdown,
-                    markdown_ranges: Arc::new(vec![]),
-                    markdown_raw:Arc::new(String::new()),
-                    assistant_selection:None,
-                    offset: 0,
-                    blocks: Arc::new(vec![]),
-                    fragments: Arc::new(BTreeMap::new()),
-                    navigation: None,
-                    navigation_issue: None,
-                    navigation_visible: false,
-                    anchor_hint: None,
-                    search_excerpt: None,
-                    images: BTreeMap::new(),
-                };
+                let publication=Publication::fresh(path,name,epub,unit_id,id,version,attachment.sha256.clone(),attachment.size,markdown);
                 let mut publication=match html_layout{
                     Some(layout)=>{let result=publication.install_html(layout,chapter,&||!control.cancelled());control.check()?;result?},
                     None=>publication.load(chapter)?,
@@ -654,6 +760,31 @@ impl Workbench {
             cx,
         )
     }
+    fn publication_source_page(&mut self,view:Uuid,offset:u64,cx:&mut Context<Self>)->Result<()>{
+        self.profiles.require_current()?;
+        let p=self.publication.as_mut().context("Publication not open")?;
+        anyhow::ensure!(p.view_id==view&&!p.epub&&offset%SOURCE_VIEW_BYTES==0&&(offset<p.bytes||p.bytes==0&&offset==0),"Invalid publication source page");
+        if offset!=p.source_view.offset{p.source_scroll.set_offset(gpui::point(px(0.),px(0.)));}
+        let pending=p.source_view.request(offset);
+        let view_id=p.view_id;let request=pending.request;let live=Arc::downgrade(&pending.live);
+        let root=self.root.clone();let root_for_job=root.clone();let unit=p.unit_id.clone();let attachment=p.attachment_id.clone();
+        let version=p.version;let sha=p.sha256.clone();let bytes=p.bytes;
+        let executor=cx.background_executor().clone();
+        cx.spawn(async move|weak,cx|{
+            let result=executor.spawn(async move{
+                read_source_view(&root_for_job,&unit,&attachment,version,&sha,bytes,offset,&||live.upgrade().is_some_and(|l|l.load(Ordering::Acquire)))
+            }).await;
+            let _=weak.update(cx,|this,cx|{
+                // An old worker cannot reopen a closed tab, switch a later
+                // source/preview request or replace another attachment.
+                if this.root==root{
+                    if let Some(p)=this.publication.as_mut().filter(|p|p.view_id==view_id){
+                        if p.source_view.finish(request,offset,result){cx.notify();}
+                    }
+                }
+            });
+        }).detach();cx.notify();Ok(())
+    }
     fn selectable_publication_text(&self,p:&Publication,b:&LayoutBlock,index:usize,cx:&mut Context<Self>)->Option<Div>{
         let source=p.assistant_source()?;
         let text=block_text(b)?;
@@ -689,22 +820,22 @@ impl Workbench {
             .child(div().id(("publication-selectable",index)).w_full().min_w_0().cursor(gpui::CursorStyle::IBeam)
                 .child(styled)
                 .on_mouse_down(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|{
-                    let Some(p)=this.publication.as_mut().filter(|p|p.assistant_source().as_ref()==Some(&source))else{return;};
+                    let Some(p)=this.publication.as_mut().filter(|p|!p.source_mode()&&p.assistant_source().as_ref()==Some(&source))else{return;};
                     let at=valid_layout_index(&layout,event.position,&text);
                     p.assistant_selection=Some(BlockSelection{block:index,start:at,end:at,dragging:true});cx.notify();
                 }))
                 .on_mouse_move(cx.listener(move|this,event:&gpui::MouseMoveEvent,_,cx|{
                     if !event.dragging(){return;}
-                    let Some(s)=this.publication.as_mut().filter(|p|p.assistant_source().as_ref()==Some(&move_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
+                    let Some(s)=this.publication.as_mut().filter(|p|!p.source_mode()&&p.assistant_source().as_ref()==Some(&move_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     let at=valid_layout_index(&move_layout,event.position,&move_text);
                     if at!=s.end{s.end=at;cx.notify();}
                 }))
                 .on_mouse_up(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
-                    let Some(s)=this.publication.as_mut().filter(|p|p.assistant_source().as_ref()==Some(&end_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
+                    let Some(s)=this.publication.as_mut().filter(|p|!p.source_mode()&&p.assistant_source().as_ref()==Some(&end_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     s.end=valid_layout_index(&end_layout,event.position,&end_text);s.dragging=false;cx.notify();
                 }))
                 .on_mouse_up_out(gpui::MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|{
-                    let Some(s)=this.publication.as_mut().filter(|p|p.assistant_source().as_ref()==Some(&out_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
+                    let Some(s)=this.publication.as_mut().filter(|p|!p.source_mode()&&p.assistant_source().as_ref()==Some(&out_source)).and_then(|p|p.assistant_selection.as_mut()).filter(|s|s.block==index&&s.dragging)else{return;};
                     s.end=valid_layout_index(&out_layout,event.position,&out_text);s.dragging=false;cx.notify();
                 })));
         if let Some(selection)=p.assistant_selection(index){
@@ -720,7 +851,7 @@ impl Workbench {
         Some(row)
     }
     fn pub_block(&self, p: &Publication, b: &LayoutBlock, i: usize, cx: &mut Context<Self>) -> Div {
-        let mut row = div().flex().flex_col().gap_1().p_1();
+        let mut row = div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1().p_1();
         match &b.kind {
             LayoutKind::Heading { level } => {
                 row = row
@@ -800,6 +931,23 @@ impl Workbench {
             _ => {}
         }
         if let Some(text)=self.selectable_publication_text(p,b,i,cx){return row.child(text);}
+        if !p.epub{
+            // Streamed HTML and non-selectable long blocks still render
+            // continuous actual text runs, not min-content flex fragments.
+            let mut text=String::new();let mut highlights=Vec::new();
+            for run in &b.runs{
+                let part=if p.is_streamed(){run.text.clone()}else{run.text.chars().take(12000).collect::<String>()};
+                let from=text.len();text.push_str(&part);if from==text.len(){continue;}
+                highlights.push((from..text.len(),gpui::HighlightStyle{
+                    font_weight:run.bold.then_some(gpui::FontWeight::BOLD),
+                    font_style:run.italic.then_some(gpui::FontStyle::Italic),
+                    background_color:run.code.then_some(rgb(0xE9EDF1).into()),
+                    color:run.link.as_ref().map(|_|rgb(ACCENT).into()),
+                    underline:run.link.as_ref().map(|_|gpui::UnderlineStyle{thickness:px(1.),color:None,wavy:false}),..Default::default()
+                }));
+            }
+            return row.child(div().w_full().min_w_0().whitespace_normal().child(gpui::StyledText::new(text).with_highlights(highlights)));
+        }
         row.child(
             div()
                 .flex()
@@ -851,8 +999,89 @@ impl Workbench {
                 })),
         )
     }
+    fn render_document_publication(&self,p:&Publication,cx:&mut Context<Self>)->AnyElement{
+        let view=p.view_id;let source=p.source_mode();
+        let start=p.offset.min(p.blocks.len());let end=(start+BLOCK_PAGE).min(p.blocks.len());
+        let busy=p.source_view.pending.is_some();
+        let offset=p.source_view.offset;let source_end=(offset+SOURCE_VIEW_BYTES).min(p.bytes);
+        let (prev,next,indicator,previous_label,next_label)=if source{
+            (offset>0&&!busy,source_end<p.bytes&&!busy,
+             i18n::format_text("reader.publication.source-range",&[("start",offset.to_string()),("end",source_end.to_string()),("total",p.bytes.to_string())]),
+             "reader-prev","reader-next")
+        }else if p.is_streamed(){
+            (p.page>1,p.page<p.count,i18n::format_text("reader.html-stream.page",&[("page",p.page.to_string()),("pages",p.count.to_string())]),"reader-prev","reader-next")
+        }else{
+            (start>0,end<p.blocks.len(),i18n::format_text("reader.publication.blocks",&[("start",if end>start{(start+1).to_string()}else{"0".into()}),("end",end.to_string()),("total",p.blocks.len().to_string())]),"prev-chunk","next-chunk")
+        };
+        let previous_page=p.page.saturating_sub(1);let next_page=p.page.saturating_add(1);
+        let streamed=p.is_streamed();
+        let copied=if source{
+            p.source_view.page.as_ref().filter(|page|!page.escaped).map(|page|page.display.clone())
+        }else{Some(p.blocks[start..end].iter().map(|block|block.runs.iter().map(|run|run.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n"))};
+        let can_copy=copied.is_some();
+        let source_action=!source||p.source_view.error;
+        let toolbar=div().w_full().min_w_0().h(px(36.)).flex_shrink_0().px_3().flex().items_center().gap_1()
+            .border_b_1().border_color(rgb(ds::LINE))
+            .child(div().min_w_0().max_w(px(180.)).truncate().text_sm().child(p.name.clone()))
+            .child(publication_toolbar_icon("publication-previous","chevron-left",i18n::action(previous_label),prev,false)
+                .when(prev,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    if !this.publication.as_ref().is_some_and(|p|p.view_id==view&&p.source_mode()==source){return;}
+                    if source{let result=this.publication_source_page(view,offset.saturating_sub(SOURCE_VIEW_BYTES),cx);this.report(result,"");}
+                    else if streamed{let result=this.publication_chapter(previous_page,cx);this.report(result,"");}
+                    else if let Some(p)=this.publication.as_mut(){p.offset=start.saturating_sub(BLOCK_PAGE);p.render_scroll.set_offset(gpui::point(px(0.),px(0.)));p.assistant_selection=None;}
+                    cx.notify();
+                }))))
+             .child(div().min_w_0().max_w(px(250.)).truncate().text_xs().text_color(rgb(ds::MUTED)).child(indicator))
+            .child(publication_toolbar_icon("publication-next","chevron-right",i18n::action(next_label),next,false)
+                .when(next,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    if !this.publication.as_ref().is_some_and(|p|p.view_id==view&&p.source_mode()==source){return;}
+                    if source{let result=this.publication_source_page(view,offset+SOURCE_VIEW_BYTES,cx);this.report(result,"");}
+                    else if streamed{let result=this.publication_chapter(next_page,cx);this.report(result,"");}
+                    else if let Some(p)=this.publication.as_mut(){p.offset=end;p.render_scroll.set_offset(gpui::point(px(0.),px(0.)));p.assistant_selection=None;}
+                    cx.notify();
+                }))))
+            .child(div().flex_1().min_w_0())
+            .children(p.assistant_source().map(|_|publication_toolbar_icon("publication-reader-assistant-history","list",i18n::action("reader.assistant.history"),true,false)
+                .on_click(cx.listener(move|this,_,_,cx|{if this.publication.as_ref().is_some_and(|p|p.view_id==view){this.toggle_reader_assistant_history(cx);}}))))
+            .child(publication_toolbar_icon("copy-pub","copy",i18n::action(if source{"reader.publication.copy-source"}else{"copy-pub"}),can_copy,false)
+                .when(can_copy,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    if this.publication.as_ref().is_some_and(|p|p.view_id==view&&p.source_mode()==source&&(!source||p.source_view.page.as_ref().is_some_and(|page|page.offset==offset&&!page.escaped))){
+                        if let Some(text)=copied.as_ref(){cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));}
+                    }
+                }))))
+            .child(publication_toolbar_icon("publication-source-mode","publication-code",i18n::action("reader.publication.view-source"),source_action,source)
+                .when(source_action,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    let result=this.publication_source_page(view,offset,cx);this.report(result,"");
+                }))))
+            .child(publication_toolbar_icon("publication-rendered-mode","document",i18n::action("reader.publication.view-rendered"),source,!source)
+                .when(source,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    if let Some(p)=this.publication.as_mut().filter(|p|p.view_id==view){p.set_rendered();cx.notify();}
+                }))));
+        let mut content=div().w_full().min_w_0().flex_shrink_0().px_4().py_3().flex().flex_col().gap_3();
+        if source{
+            if busy{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-loading")));}
+            else if p.source_view.error{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-unavailable")));}
+            else if let Some(page)=p.source_view.page.as_ref(){
+                if page.escaped{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-escaped")));}
+                if page.length==0{content=content.child(muted(i18n::text("reader.publication.source-empty")));}
+                else{content=content.child(div().w_full().min_w_0().flex_shrink_0().font_family("monospace").text_sm().line_height(px(20.)).whitespace_normal()
+                    .child(gpui::StyledText::new(page.display.clone())));}
+            }
+        }else{
+            content=content.children(p.search_excerpt.as_ref().filter(|(block,_)|*block>=start&&*block<end)
+                .map(|(_,excerpt)|div().w_full().min_w_0().flex_shrink_0().text_color(rgb(ds::MUTED)).child(excerpt.clone())))
+                .children(p.blocks[start..end].iter().enumerate().map(|(i,b)|self.pub_block(p,b,i+start,cx)));
+        }
+        // Fixed toolbar; all remaining center area is the reading viewport.
+        // No inset card, border, max-width paper or artificial blank spacer.
+        div().id("publication-reader").min_w_0().min_h_0().flex_1().h_full().flex().flex_col().bg(rgb(ds::SURFACE)).overflow_hidden()
+            .child(toolbar)
+            .child(div().id(SharedString::from(format!("publication-document-scroll-{view}-{source}-{}",if source{offset}else{p.offset as u64}))).w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll().track_scroll(if source{&p.source_scroll}else{&p.render_scroll}).flex().flex_col().child(content))
+            .into_any_element()
+    }
     pub fn render_publication(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.publication.as_ref().unwrap();
+        if !p.epub{return self.render_document_publication(p,cx);}
         let start = p.offset.min(p.blocks.len());
         let end = (start + BLOCK_PAGE).min(p.blocks.len());
         let copied = p.blocks[start..end]
@@ -907,18 +1136,54 @@ impl Workbench {
     use litshop_core::reader_assistant::{ReaderAssistantAnchor,ReaderAssistantKey,ReaderAssistantKind};
     fn markdown_file(path:PathBuf,raw:&str,version:u64)->Result<Publication>{
         let sha256=format!("{:x}",Sha256::digest(raw.as_bytes()));
-        Publication{path,name:"paper.md".into(),page:1,count:1,epub:false,
-            unit_id:"00000000-0000-4000-8000-000000000001".into(),
-            attachment_id:"00000000-0000-4000-8000-000000000002".into(),
-            version,sha256,bytes:raw.len() as u64,html_pages:None,markdown:true,markdown_ranges:Arc::new(vec![]),markdown_raw:Arc::new(String::new()),
-            assistant_selection:None,offset:0,blocks:Arc::new(vec![]),fragments:Arc::new(BTreeMap::new()),
-            navigation:None,navigation_issue:None,navigation_visible:false,anchor_hint:None,search_excerpt:None,images:BTreeMap::new()}.load(1)
+        Publication::fresh(path,"paper.md".into(),false,"00000000-0000-4000-8000-000000000001".into(),"00000000-0000-4000-8000-000000000002".into(),version,sha256,raw.len() as u64,true).load(1)
     }
     fn key(p:&Publication,block:usize,range:std::ops::Range<usize>)->Result<ReaderAssistantKey>{
         let mut p=p.clone();
         p.assistant_selection=Some(BlockSelection{block,start:range.start,end:range.end,dragging:false});
         let s=p.assistant_selection(block).context("Exact selection unavailable")?;
         ReaderAssistantKey::new(s.source,s.anchor,&s.text,None,"a".repeat(64),ReaderAssistantKind::Conversation)
+    }
+    #[test]fn verified_source_mode_restores_rendered_anchor_and_independent_comparison()->Result<()>{
+        let td=tempfile::tempdir()?;let mut lib=Library::open(td.path().join("library"))?;let root=lib.root().to_owned();
+        let unit=lib.create("Source fixture")?;let file=td.path().join("fixture.md");
+        let raw="# Heading\n\n中**译**文 😀 重复 重复\n\n尾段\n";
+        std::fs::write(&file,raw)?;lib.add_attachment(&unit,&file)?;
+        let a=lib.load(&unit)?.attachments[0].clone();
+        let loc=reader_tabs::Location{unit:unit.clone(),attachment:a.id.clone(),version:a.version,title:"fixture.md".into(),
+            cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
+        let p=Publication::open_comparison(&lib,&loc,&a.sha256,&||true)?;
+        let second=Publication::open_comparison(&lib,&loc,&a.sha256,&||true)?;
+        assert_ne!(p.view_id,second.view_id);assert!(!p.source_mode()&&!second.source_mode());
+        let (index,rendered)=p.comparison_blocks().iter().enumerate().find_map(|(i,b)|block_text(b).filter(|x|x.contains("重复")).map(|x|(i,x))).unwrap();
+        let at=rendered.rfind("重复").unwrap();let selection=key(&p,index,at..at+"重复".len())?;
+        let mut p=p;p.assistant_jump(&selection)?;
+        let mut source=p.load_source_view(&root,0,&||true)?;
+        let (text,escaped,offset,length)=source.source_view_text().unwrap();
+        assert_eq!(text,raw);assert!(!escaped);assert_eq!(offset,0);assert_eq!(length,raw.len() as u64);
+        assert!(source.assistant_selection(index).is_none());assert!(!second.source_mode()&&second.assistant_selection(index).is_none());
+        source.set_rendered();assert_eq!(source.assistant_selection(index).unwrap().anchor,selection.anchor);
+        assert!(source.clone().load_source_view(&root,1,&||true).is_err());
+        assert!(source.clone().load_source_view(&root,0,&||false).is_err());
+        assert!(Publication::open_comparison(&lib,&loc,&"a".repeat(64),&||true).is_err());
+        let html=td.path().join("fixture.html");let bytes=b"<html><script>inert script</script><p>Visible paragraph</p></html>";
+        std::fs::write(&html,bytes)?;lib.add_attachment(&unit,&html)?;
+        let a=lib.load(&unit)?.attachments.into_iter().find(|a|a.file_name=="fixture.html").unwrap();
+        let loc=reader_tabs::Location{unit,attachment:a.id,version:a.version,title:a.file_name,
+            cursor:reader_tabs::Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None}};
+        let p=Publication::open_comparison(&lib,&loc,&a.sha256,&||true)?;
+        let visible=p.comparison_blocks().iter().flat_map(|b|b.runs.iter().map(|r|r.text.as_str())).collect::<String>();
+        assert!(visible.contains("Visible paragraph")&&!visible.contains("inert script"));
+        let source=p.load_source_view(&root,0,&||true)?;
+        assert_eq!(source.source_view_text().unwrap().0,std::str::from_utf8(bytes)?);
+        let escaped=source_view_page(16,vec![0x80,0x00,0x41]);assert!(escaped.escaped);assert_eq!(escaped.display,"\\x80\\x00A");
+        let mut state=PublicationSourceView::default();let first=state.request(0);let last=state.request(SOURCE_VIEW_BYTES);
+        assert!(!first.live.load(Ordering::Acquire));
+        assert!(!state.finish(first.request,0,Ok(source_view_page(0,b"old".to_vec()))));
+        assert!(state.finish(last.request,SOURCE_VIEW_BYTES,Ok(source_view_page(SOURCE_VIEW_BYTES,b"new".to_vec()))));
+        state.rendered();assert!(!state.active);
+        assert!(!state.finish(last.request,SOURCE_VIEW_BYTES,Ok(source_view_page(SOURCE_VIEW_BYTES,b"late".to_vec()))));
+        Ok(())
     }
     #[test]fn markdown_rendered_reopens_exact_second_occurrence_cross_style_and_unicode()->Result<()>{
         let raw="# 阅读\n\n中**译**文 😀 重复 重复\n\n尾段\n";

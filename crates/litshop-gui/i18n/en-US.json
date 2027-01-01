@@ -11558,5 +11558,14 @@
   "agent.rules.unchanged": {"compact": "Rules v{revision} unchanged.", "full": "Rules v{revision} unchanged."},
   "agent.catalog.path-recognized": {"compact": "Known local ACP component found. Select Test for explicit review.", "full": "Known local ACP component found. Select Test for explicit review."},
   "agent.catalog.path-not-recognized": {"compact": "No matching ACP component in this path. Check the location; nothing is installed automatically.", "full": "No matching ACP component in this path. Check the location; nothing is installed automatically."},
-  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."}
+  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."},
+  "reader.publication.view-source": {"compact": "View read-only source", "full": "View read-only source"},
+  "reader.publication.view-rendered": {"compact": "View rendered document", "full": "View rendered document"},
+  "reader.publication.source-range": {"compact": "Source bytes {start}–{end} / {total}", "full": "Source bytes {start}–{end} / {total}"},
+  "reader.publication.blocks": {"compact": "Blocks {start}–{end} / {total}", "full": "Blocks {start}–{end} / {total}"},
+  "reader.publication.copy-source": {"compact": "Copy current source text", "full": "Copy current source text"},
+  "reader.publication.source-loading": {"compact": "Verifying original and reading source range…", "full": "Verifying original and reading source range…"},
+  "reader.publication.source-unavailable": {"compact": "Source range could not be verified. Select the source icon to retry.", "full": "Source range could not be verified. Select the source icon to retry."},
+  "reader.publication.source-escaped": {"compact": "Not complete UTF-8 text; shown as reversible byte escapes, not rendered content.", "full": "Not complete UTF-8 text; shown as reversible byte escapes, not rendered content."},
+  "reader.publication.source-empty": {"compact": "Empty source", "full": "Empty source"}
 }
