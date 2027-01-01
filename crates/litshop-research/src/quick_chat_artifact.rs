@@ -239,6 +239,44 @@ impl QuickAssistantHost{
 #[cfg(test)]
 mod tests{
     use super::*;
+    /// Explicit acceptance lane: actual native archive writer and physical
+    /// sealed artifact, real application daemon and real TypeScript host.
+    /// Never falls back to a synthetic peer or silently skips a missing tool.
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore = "requires reviewed test daemon, Node and bundled actual host smoke script"]
+    fn cross_language_quick_assistant_history_reads_real_sealed_archive()->Result<()>{
+        use crate::quick_assistant_lifecycle::QuickAssistantReview;
+        use std::{fs,process::Command};
+        let daemon=PathBuf::from(std::env::var_os("LITSHOP_QUICK_HISTORY_SMOKE_DAEMON").context("Set exact built litshopd for actual smoke")?).canonicalize()?;
+        let node=PathBuf::from(std::env::var_os("LITSHOP_QUICK_HISTORY_SMOKE_NODE").context("Set exact Node executable for actual smoke")?).canonicalize()?;
+        let script=PathBuf::from(std::env::var_os("LITSHOP_QUICK_HISTORY_SMOKE_BUNDLE").context("Set exact bundled actual host script")?).canonicalize()?;
+        ensure!(daemon.is_file()&&daemon.file_name().and_then(|n|n.to_str())==Some("litshopd")&&node.is_file()&&script.is_file(),"Missing actual smoke tools");
+        let tmp=tempfile::tempdir()?;let root=tmp.path().canonicalize()?;
+        let library=root.join("library");drop(litshop_core::Library::open(&library)?);
+        let config=root.join("config/litshop");let research=root.join("research");fs::create_dir_all(&config)?;fs::create_dir(&research)?;
+        let mut db=ChatCatalog::open(&config.join("research-chats.sqlite3"))?;let guard=ResultGuard::default();
+        // Real durable text history from the existing reviewed archive writer.
+        let chat=ChatCatalog::new_id();let epoch=ChatCatalog::new_id();let mut writer=QuickChatWriter::create(&mut db,&chat,"History fixture",&guard)?;
+        writer.bind_actor(&mut db,&epoch)?;writer.append_admitted_user(&mut db,&epoch,1,"Actual stored question",&guard)?;
+        writer.complete_turn(&mut db,&epoch,1,QuickChatOutcome::Completed,"Actual stored answer",&guard)?;writer.finish(&mut db,QuickChatOutcome::Closed)?.verify(&db)?;
+        let legacy=ChatCatalog::new_id();db.import_legacy(&legacy,&ChatBody{title:"Legacy not quick".into(),..Default::default()})?;
+        // Actual reviewed temporary owner produces one known fixture file and
+        // seals it after real lifecycle reap; no executed program or provider.
+        let chat=Uuid::new_v4();let mut host=QuickAssistantReview::prepare_at(chat,&config.join("quick-assistant-transient"),&library,&research)?.approve(true)?;
+        let workspace=host.temporary_workspace().context("Missing private fixture workspace")?.to_owned();let payload=b"actual sealed fixture";
+        fs::write(workspace.join("tmp/result.txt"),payload)?;
+        let archive=QuickChatWriter::create(&mut db,&chat.to_string(),"Sealed artifact fixture",&guard)?.finish(&mut db,QuickChatOutcome::Closed)?;
+        host.bind_archive_catalog(&db)?;host.request_stop()?;ensure!(host.poll_reap()?,"Fixture owner not reaped");host.finalize_archive(&archive)?;
+        let path=RelativePath::new("tmp/result.txt")?;let review=host.prepare_artifact_seal(&archive,&path,&guard)?;
+        let seal=host.approve_artifact_seal(&mut db,&archive,review,true,&guard)?;seal.verify(&db,&archive)?;
+        assert_eq!(db.read_quick_artifact(seal.header())?,payload);
+        host.retire_sealed_artifact(&db,&archive,&seal,true)?;assert!(host.cleanup(&archive)?);assert!(!workspace.exists());drop(host);drop(db);
+        // The independently built JS imports the actual production client and
+        // bridge. All arguments identify only this ephemeral owner fixture.
+        let status=Command::new(&node).arg(&script).arg(&daemon).arg(&library).arg(&config).status()?;
+        ensure!(status.success(),"Actual cross-language Quick Assistant archive smoke failed");Ok(())
+    }
     #[cfg(target_os="linux")]
     #[test]
     fn actual_reaped_quick_root_seals_selected_bytes_and_preserves_unknown_or_changed_files()->Result<()>{
