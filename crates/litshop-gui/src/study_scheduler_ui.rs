@@ -3039,7 +3039,10 @@ mod tests {
             .id
             .clone();
         let snapshot = project.mark_missing(snapshot.generation, &missing_ref)?;
-        let mut profile = AgentProfile::new("Synthetic".into(), td.path().join("agent.exe"))?;
+        // The grant projection also reviews the real selected executable.
+        // Use the already-running test binary's canonical identity, never
+        // start it as an Agent or substitute a nonexistent command.
+        let mut profile = AgentProfile::new("Synthetic".into(), std::env::current_exe()?.canonicalize()?)?;
         // This fixture asserts the explicit Native grant projection below.
         // The default Both mode requires a real current transport probe,
         // which this synthetic unlaunched profile deliberately does not have.
