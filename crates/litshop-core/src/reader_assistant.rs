@@ -20,7 +20,7 @@ const PROJECTION:&str="阅读助手记录";
 const DOCUMENT_KEY:&str="reader_assistant";
 const MAX_CONTEXT_PARAGRAPH:usize=8*1024;
 
-/// The only bibliographic fields eligible for document prompt context. Never
+/// Bounded local candidate bibliographic fields for host review. Never
 /// serialize a manifest, attachment locator, metadata.extra, URLs from links,
 /// or a filesystem identity. These are retained metadata, not verified claims.
 #[derive(Clone,Serialize,PartialEq,Eq)]
@@ -43,17 +43,12 @@ pub struct ReaderDocumentContext{
     pub document:ReaderDocumentMetadata,
     pub context:ReaderAdjacentContext,
 }
-/// No truncation: a prefix of a withheld or oversized value is not evidence.
-/// Suppress recognized local absolute locator tokens in *additional* context.
-/// Scientific/HTTP/DOI prose remains quoted data. The caller must separately
-/// run its live credential/result guard on the complete outbound fields.
+/// Bound complete local candidate fields without transforming their text.
+/// Do not apply a second prose/path classifier here. This is an untrusted
+/// local projection; the Research reader host must check every complete
+/// field against its shared path and credential boundary before review/egress.
 fn bounded_context_text(text:&str,max:usize)->Option<String>{
     if text.trim().is_empty()||text.len()>max||text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')){return None}
-    for token in text.split(|c:char|c.is_whitespace()||matches!(c,'"'|'\''|'<'|'>'|'('|')'|'['|']'|'{'|'}'|','|';'|'='|'\x60')){
-        let lower=token.to_ascii_lowercase();let b=token.as_bytes();
-        if lower.starts_with("file:")||token.starts_with('/')||token.starts_with("\\\\")
-            ||b.windows(3).enumerate().any(|(i,w)|(i==0||!b[i-1].is_ascii_alphanumeric())&&w[0].is_ascii_alphabetic()&&w[1]==b':'&&matches!(w[2],b'/'|b'\\')){return None}
-    }
     Some(text.to_owned())
 }
 impl ReaderDocumentMetadata{
@@ -777,7 +772,9 @@ mod tests{
         let changed=Metadata{abstract_text:Some("Private file /home/example/internal.txt".into()),..meta};
         lib.set_metadata(&id,changed)?;
         let changed=reader.reader_markdown_document_context(&key,selected)?;
-        assert!(changed.document.abstract_text.is_none());assert!(ctx!=changed);
+        // Core returns the exact local candidate. The Research disclosure
+        // boundary must reject this complete field before digest or egress.
+        assert_eq!(changed.document.abstract_text.as_deref(),Some("Private file /home/example/internal.txt"));assert!(ctx!=changed);
         assert_eq!(bounded_context_text("Unicode and \\alpha, DOI 10.1234/fixture",128).as_deref(),Some("Unicode and \\alpha, DOI 10.1234/fixture"));
         assert!(bounded_context_text(&"x".repeat(MAX_CONTEXT_PARAGRAPH+1),MAX_CONTEXT_PARAGRAPH).is_none());
         Ok(())

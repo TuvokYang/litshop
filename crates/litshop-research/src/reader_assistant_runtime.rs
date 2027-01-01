@@ -153,20 +153,42 @@ impl ReaderAssistantLaunch {
     }
 }
 
+/// Shared disclosure fence for the complete, unescaped fields of any
+/// bounded typed reader context. Never redact/truncate and then pretend
+/// those changed bytes are the approved document. This is a validator only,
+/// not source authority or an upload capability.
+pub(crate) fn checked_reader_context_bytes<T:serde::Serialize>(context:&T,guard:&ResultGuard,max_bytes:usize)->Result<Vec<u8>>{
+    fn portable(value:&serde_json::Value)->bool{
+        match value{
+            serde_json::Value::String(text)=>!crate::prompt_framework::portable_text_has_local_path(text),
+            serde_json::Value::Array(values)=>values.iter().all(portable),
+            serde_json::Value::Object(values)=>values.values().all(portable),
+            _=>true,
+        }
+    }
+    let value=serde_json::to_value(context)?;
+    ensure!(portable(&value),"Reader document context contains a recognized device-local locator; context not sent");
+    guard.check_json(&value)?;
+    let bytes=serde_json::to_vec(&value)?;guard.check_bytes(&bytes)?;
+    ensure!(bytes.len()<=max_bytes,"Document context exceeds reviewed context budget");
+    Ok(bytes)
+}
 struct ReaderDocumentLease{root:PathBuf,proof:ReaderAssistantKey,selected:String,context:ReaderDocumentContext,digest:String}
 impl ReaderDocumentLease{
     fn new(root:&Path,proof:ReaderAssistantKey,selected:String,context:ReaderDocumentContext,guard:&ResultGuard)->Result<Self>{
-        let value=serde_json::to_value(&context)?;guard.check_json(&value)?;
-        let bytes=serde_json::to_vec(&value)?;guard.check_bytes(&bytes)?;
-        ensure!(bytes.len()<=64*1024,"Document context exceeds reviewed context budget");
+        let bytes=checked_reader_context_bytes(&context,guard,64*1024)?;
         Ok(Self{root:root.to_owned(),proof,selected,context,digest:format!("{:x}",Sha256::digest(&bytes))})
     }
     fn check_current(&self,guard:&ResultGuard)->Result<()>{
         let reader=litshop_core::LibraryReader::open(&self.root)?;
-        ensure!(reader.root()==self.root&&reader.reader_markdown_document_context(&self.proof,&self.selected)?==self.context,
+        ensure!(reader.root()==self.root,"Reader document root changed");
+        let current=reader.reader_markdown_document_context(&self.proof,&self.selected)?;
+        // Check the fresh complete fields before equality; a changed path
+        // or newly registered credential must not reuse a reviewed snapshot.
+        let bytes=checked_reader_context_bytes(&current,guard,64*1024)?;
+        ensure!(current==self.context&&format!("{:x}",Sha256::digest(&bytes))==self.digest,
             "Document context changed; explicitly reopen reading assistant");
-        let value=serde_json::to_value(&self.context)?;guard.check_json(&value)?;
-        guard.check_bytes(&serde_json::to_vec(&value)?)
+        Ok(())
     }
 }
 struct RetainedReaderHistory{root:PathBuf,record:ReaderAssistantRecord}
