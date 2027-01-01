@@ -247,7 +247,6 @@ fn convert_unit(
                 Ok(Some(path)) => {
                     // Preserve exact source bytes. A source attachment can change
                     // independently of sqlite, so reject an inconsistent copy.
-                    let before = hash_checked(&path, check)?;
                     let old = staging.load()?.attachments.len();
                     let is_html = attachment
                         .mime
@@ -263,40 +262,32 @@ fn convert_unit(
                             .path
                             .as_deref()
                             .is_some_and(|s| s.starts_with("storage:"));
-                    if can_snapshot {
-                        let source_root = path.parent().unwrap();
-                        let tree_before = snapshot_files(source_root, check)?;
-                        let entry = Path::new(path.file_name().unwrap());
-                        anyhow::ensure!(
-                            tree_before.get(entry) == Some(&before),
-                            "Zotero snapshot entry {} changed before staging",
-                            item.key
-                        );
-                        // The exact filtered resource set is copied once into
-                        // the isolated unit. Core separately checks each
-                        // stored digest against the reviewed source inventory.
+                    let before=if can_snapshot {
+                        let source_root = path.parent().context("missing Zotero snapshot directory")?;
+                        let entry = Path::new(path.file_name().context("missing Zotero snapshot filename")?);
+                        // The authoritative complete pre-copy inventory already
+                        // hashes the primary. Keep the same reviewed digest
+                        // through the staged copy and complete post-copy check.
+                        let (tree_before,before)=review_snapshot(source_root,entry,check)
+                            .with_context(||format!("review Zotero snapshot {}",item.key))?;
                         staging.add_verified_snapshot_checked(
-                            source_root,
-                            entry,
-                            &tree_before,
-                            check,
+                            source_root,entry,&tree_before,check,
                         )?;
-                        if tree_before != snapshot_files(source_root, check)? {
-                            bail!("Zotero snapshot {} changed while copying", item.key)
-                        }
+                        verify_snapshot_after(source_root,entry,&tree_before,check)
+                            .with_context(||format!("verify Zotero snapshot {}",item.key))?;
+                        before
                     } else {
+                        let before=hash_checked(&path,check)?;
                         staging.add_attachment_checked(&path, check)?;
-                    }
+                        if before != hash_checked(&path, check)? {
+                            bail!(
+                                "Zotero attachment changed while importing {}; close Zotero and retry",
+                                item.key
+                            )
+                        }
+                        before
+                    };
                     let m = staging.load()?;
-                    // For HTML, the complete post-copy tree hash already
-                    // includes the exact primary digest, so avoid a fourth
-                    // redundant primary-file scan.
-                    if !can_snapshot && before != hash_checked(&path, check)? {
-                        bail!(
-                            "Zotero attachment changed while importing {}; close Zotero and retry",
-                            item.key
-                        )
-                    }
                     let native = m
                         .attachments
                         .get(old)
@@ -460,10 +451,24 @@ fn convert_unit(
         }
     }
     let mut unit_position_bytes=0usize;
-    for item in &members {
+    for window in members.chunks(litshop_pdf::PDF_POINT_ANCHOR_BATCH_ITEMS){
+        check()?;
+        for item in window{
+            if let Some(a)=data.annotations.get(&item.id){
+                unit_position_bytes=annotation_position::checked_total(unit_position_bytes,a.position_receipt_bytes,annotation_position::MAX_UNIT_RECEIPTS)?;
+            }
+        }
+        let attached=window.iter().filter_map(|item|{
+            let a=data.annotations.get(&item.id)?;
+            Some((item.id,attachment_ids.get(&a.parent)?.as_str(),&a.data))
+        }).collect::<Vec<_>>();
+        let mut geometry=if attached.is_empty(){HashMap::new()}else{
+            let stage=staging.as_ref().context("missing annotation staging")?;
+            annotation_geometry_window(stage,attached,geometry_engine,check)?
+        };
+        for item in window {
         check()?;
         if let Some(a) = data.annotations.get(&item.id) {
-            unit_position_bytes=annotation_position::checked_total(unit_position_bytes,a.position_receipt_bytes,annotation_position::MAX_UNIT_RECEIPTS)?;
             let mut ann = a.data.clone();
             ann["source_key"] = json!(item.key);
             ann["tags"] = json!(tags(reader, item.id)?);
@@ -502,17 +507,18 @@ fn convert_unit(
                     _ => "unknown",
                 };
                 let mut annotation_status = AnnotationProgressStatus::Converted;
-                if let Err(error) =
-                    normalize_annotation_geometry(staging, id, &mut ann, geometry_engine)
-                {
-                    ann["geometry_status"] = json!("unresolved");
-                    ann["geometry_diagnostic"] = json!(error.to_string());
-                    unresolved_annotation_geometry += 1;
-                    annotation_status = AnnotationProgressStatus::UnresolvedGeometry;
-                    missing.push(format!(
-                        "{}: annotation geometry retained but not rendered ({error})",
-                        item.key
-                    ));
+                match geometry.remove(&item.id).context("missing annotation geometry result")?{
+                    Ok(anchor)=>apply_annotation_geometry(&mut ann,anchor),
+                    Err(error)=>{
+                        ann["geometry_status"] = json!("unresolved");
+                        ann["geometry_diagnostic"] = json!(error.to_string());
+                        unresolved_annotation_geometry += 1;
+                        annotation_status = AnnotationProgressStatus::UnresolvedGeometry;
+                        missing.push(format!(
+                            "{}: annotation geometry retained but not rendered ({error})",
+                            item.key
+                        ));
+                    }
                 }
                 let input = AnnotationInput {
                     attachment_id: id.clone(),
@@ -532,19 +538,13 @@ fn convert_unit(
                     color: ann.get("color").and_then(Value::as_str).map(str::to_owned),
                     anchor: ann,
                 };
-                staging.add_annotation(input)?;
-                let stored = staging.load()?;
-                let native = stored
-                    .annotations
-                    .last()
-                    .ok_or_else(|| anyhow!("annotation result missing"))?;
-                if native.anchor["relations"]
-                    .as_array()
-                    .is_some_and(|r| !r.is_empty())
-                {
+                let anchor_relations=input.anchor.get("relations")
+                    .filter(|v|v.as_array().is_some_and(|r|!r.is_empty())).cloned();
+                let annotation_id=staging.add_annotation_with_id(input)?;
+                if let Some(relations)=anchor_relations {
                     annotation_links.push(
-                        json!({"source_annotation_key":item.key,"native_annotation_id":native.id,
-                        "relations":native.anchor["relations"]}),
+                        json!({"source_annotation_key":item.key,"native_annotation_id":annotation_id,
+                        "relations":relations}),
                     );
                 }
                 unit_annotations += 1;
@@ -573,6 +573,8 @@ fn convert_unit(
                 )?;
             }
         }
+        }
+        anyhow::ensure!(geometry.is_empty(),"unused annotation geometry result");
     }
     check()?;
     let mut rel = relations(reader, root.id)?;

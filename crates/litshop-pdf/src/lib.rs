@@ -48,6 +48,16 @@ const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 pub type Rect = [f32; 4];
 
+/// Bounded import geometry work. One native document and one page transform
+/// per distinct page within each call, with an independent result per input.
+pub const PDF_POINT_ANCHOR_BATCH_ITEMS:usize=16;
+pub const PDF_POINT_ANCHOR_BATCH_RECTS:usize=20_000;
+pub struct PdfPointAnchorRequest {
+    pub page:u32,
+    pub rects:Vec<Rect>,
+    pub quote:Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PageInfo {
     pub page: u32,
@@ -513,51 +523,55 @@ impl PdfEngine {
         rects: &[[f32; 4]],
         quote: Option<String>,
     ) -> Result<PdfAnchor> {
-        ensure!(
-            !rects.is_empty() && rects.len() <= 10_000,
-            "invalid PDF point rectangle count"
-        );
-        ensure!(
-            quote.as_ref().is_none_or(|q| q.len() <= 64 * 1024),
-            "oversized migrated quote"
-        );
+        validate_pdf_point_request(rects,quote.as_deref())?;
         self.with_document(path, |doc| {
-            let native = get_page(doc, page)?;
-            let (w, h, cfg) = geometry_canvas(&native)?;
-            let mut normalized = Vec::with_capacity(rects.len());
-            for &[left, bottom, right, top] in rects {
-                ensure!(
-                    [left, bottom, right, top].into_iter().all(f32::is_finite)
-                        && left < right
-                        && bottom < top
-                        && [left, bottom, right, top]
-                            .into_iter()
-                            .all(|n| n.abs() <= 1_000_000.0),
-                    "invalid absolute PDF point rectangle"
-                );
-                let mut out = [1.0f32, 1.0, 0.0, 0.0];
-                for (x, y) in [(left, bottom), (left, top), (right, bottom), (right, top)] {
-                    let (x, y) =
-                        native.points_to_pixels(PdfPoints::new(x), PdfPoints::new(y), &cfg)?;
-                    // Integer native geometry conversion may round by one
-                    // virtual pixel at the visible crop boundary.
-                    ensure!(
-                        x >= -1 && y >= -1 && x <= w as i32 + 1 && y <= h as i32 + 1,
-                        "absolute PDF point rectangle is outside visible page crop"
-                    );
-                    let (nx, ny) = (
-                        (x as f32 / w as f32).clamp(0.0, 1.0),
-                        (y as f32 / h as f32).clamp(0.0, 1.0),
-                    );
-                    out[0] = out[0].min(nx);
-                    out[1] = out[1].min(ny);
-                    out[2] = out[2].max(nx);
-                    out[3] = out[3].max(ny);
-                }
-                validate_rect(out)?;
-                normalized.push(out);
+            let native=get_page(doc,page)?;
+            let (w,h,cfg)=geometry_canvas(&native)?;
+            normalize_pdf_points(&native,page,rects,quote,w,h,&cfg)
+        })
+    }
+
+    /// Exact native geometry for several records of the same already
+    /// verified attachment. The existing FileStamp check covers the entire
+    /// bounded open; a failed document open/source change rejects the batch.
+    /// Invalid individual page/rectangle requests do not poison other items.
+    pub fn anchors_from_pdf_points(&self,path:&Path,requests:&[PdfPointAnchorRequest])->Result<Vec<Result<PdfAnchor>>>{
+        ensure!(!requests.is_empty()&&requests.len()<=PDF_POINT_ANCHOR_BATCH_ITEMS,"invalid PDF point batch count");
+        let mut results:Vec<Option<Result<PdfAnchor>>>=std::iter::repeat_with(||None).take(requests.len()).collect();
+        let mut by_page=std::collections::BTreeMap::<u32,Vec<usize>>::new();
+        let mut rect_count=0usize;
+        for (i,request) in requests.iter().enumerate(){
+            if let Err(error)=validate_pdf_point_request(&request.rects,request.quote.as_deref()){
+                results[i]=Some(Err(error));continue;
             }
-            PdfAnchor::from_rects(page, normalized, quote)
+            rect_count=rect_count.checked_add(request.rects.len()).context("PDF point batch rectangle overflow")?;
+            ensure!(rect_count<=PDF_POINT_ANCHOR_BATCH_RECTS,"PDF point batch rectangle limit");
+            by_page.entry(request.page).or_default().push(i);
+        }
+        if by_page.is_empty(){
+            return results.into_iter().collect::<Option<Vec<_>>>().context("incomplete PDF point batch");
+        }
+        self.with_document(path,|doc|{
+            for (page,indices) in by_page{
+                let geometry=(||->Result<_>{
+                    let native=get_page(doc,page)?;
+                    let canvas=geometry_canvas(&native)?;
+                    Ok((native,canvas))
+                })();
+                match geometry{
+                    Ok((native,(w,h,cfg)))=>{
+                        for i in indices{
+                            let r=&requests[i];
+                            results[i]=Some(normalize_pdf_points(&native,page,&r.rects,r.quote.clone(),w,h,&cfg));
+                        }
+                    }
+                    Err(error)=>{
+                        let message=format!("{error:#}");
+                        for i in indices{results[i]=Some(Err(anyhow!(message.clone())));}
+                    }
+                }
+            }
+            results.into_iter().collect::<Option<Vec<_>>>().context("incomplete PDF point batch")
         })
     }
 
@@ -917,6 +931,51 @@ fn geometry_canvas(page: &PdfPage<'_>) -> Result<(u32, u32, PdfRenderConfig)> {
     let h = (info.height_points as f64 * scale).round().max(1.0) as u32;
     Ok((w, h, raster_config(w, h, false)))
 }
+fn validate_pdf_point_request(rects:&[Rect],quote:Option<&str>)->Result<()>{
+    ensure!(!rects.is_empty()&&rects.len()<=10_000,"invalid PDF point rectangle count");
+    ensure!(quote.is_none_or(|q|q.len()<=64*1024),"oversized migrated quote");
+    Ok(())
+}
+/// Both single and batch conversion use this same PDFium-native transform,
+/// including identical integer rounding and strict visible crop checks.
+fn normalize_pdf_points(native:&PdfPage<'_>,page:u32,rects:&[Rect],quote:Option<String>,
+    w:u32,h:u32,cfg:&PdfRenderConfig)->Result<PdfAnchor>{
+    let mut normalized = Vec::with_capacity(rects.len());
+    for &[left, bottom, right, top] in rects {
+        ensure!(
+            [left, bottom, right, top].into_iter().all(f32::is_finite)
+                && left < right
+                && bottom < top
+                && [left, bottom, right, top]
+                    .into_iter()
+                    .all(|n| n.abs() <= 1_000_000.0),
+            "invalid absolute PDF point rectangle"
+        );
+        let mut out = [1.0f32, 1.0, 0.0, 0.0];
+        for (x, y) in [(left, bottom), (left, top), (right, bottom), (right, top)] {
+            let (x, y) =
+                native.points_to_pixels(PdfPoints::new(x), PdfPoints::new(y), cfg)?;
+            // Integer native geometry conversion may round by one
+            // virtual pixel at the visible crop boundary.
+            ensure!(
+                x >= -1 && y >= -1 && x <= w as i32 + 1 && y <= h as i32 + 1,
+                "absolute PDF point rectangle is outside visible page crop"
+            );
+            let (nx, ny) = (
+                (x as f32 / w as f32).clamp(0.0, 1.0),
+                (y as f32 / h as f32).clamp(0.0, 1.0),
+            );
+            out[0] = out[0].min(nx);
+            out[1] = out[1].min(ny);
+            out[2] = out[2].max(nx);
+            out[3] = out[3].max(ny);
+        }
+        validate_rect(out)?;
+        normalized.push(out);
+    }
+    PdfAnchor::from_rects(page, normalized, quote)
+}
+
 fn normalized_to_pdf(page: &PdfPage<'_>, rect: Rect) -> Result<PdfRect> {
     validate_rect(rect)?;
     let (w, h, cfg) = geometry_canvas(page)?;

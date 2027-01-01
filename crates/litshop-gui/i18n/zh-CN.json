@@ -11509,5 +11509,12 @@
   "study.replacement.saved-terminal": {"compact": "归档前真实状态", "full": "归档前真实状态"},
   "study.replacement.command-hint": {"compact": "输入 /newtask 后点击发送，审查替换；普通对话需先连接。", "full": "输入 /newtask 后点击发送，审查替换；普通对话需先连接。"},
   "study.replacement.archived-manual": {"compact": "已归档手动对话", "full": "原任务手动对话 · 只读归档"},
-  "study.replacement.owner-handoff": {"compact": "用户审核续接", "full": "用户审核的历史续接"}
+  "study.replacement.owner-handoff": {"compact": "用户审核续接", "full": "用户审核的历史续接"},
+  "result.library-changed": {"compact": "当前文献库已变化，请重新打开成果列表", "full": "当前文献库已变化，请重新打开成果列表"},
+  "result.page-sealed": {"compact": "本页有效封存", "full": "本页有效封存"},
+  "result.legacy-unsealed": {"compact": "旧版/仅类型标记，未封存，不列为成果", "full": "旧版/仅类型标记，未封存，不列为成果"},
+  "result.page-unverified": {"compact": "未通过成果封存验证（不列为成果）", "full": "未通过成果封存验证（不列为成果）"},
+  "result.page-empty": {"compact": "此页暂无有效封存成果，可继续下一页", "full": "此页暂无有效封存成果，可继续下一页"},
+  "result.seal-confirmed": {"compact": "封存清单已核验 · 文件待单独核验", "full": "封存清单已核验 · 文件待单独核验"},
+  "result.schedule-version": {"compact": "任务日志版本", "full": "任务日志版本"}
 }

@@ -291,6 +291,9 @@ impl WorkbenchMode {
 }
 struct Workbench {
     library: Option<Library>,
+    // Changes on a new writer open, not when the same writer is moved into
+    // a background job. Owner dialogs pin this nonserializable identity.
+    library_open_epoch:Arc<()>,
     root: PathBuf,
     profiles: profiles_ui::Profiles,
     rows: Vec<(String, String)>,
@@ -517,6 +520,7 @@ impl Workbench {
         let stable_org = stable_organization::StableOrg::new(window, cx);
         let mut state = Self {
             library: None,
+            library_open_epoch:Arc::new(()),
             root,
             profiles: profiles_ui::Profiles::new(window,cx),
             rows: Vec::new(),
@@ -667,6 +671,7 @@ impl Workbench {
         if self.job.is_some() || self.library.is_some() {
             return;
         }
+        self.library_open_epoch=Arc::new(());
         self.clear_operation_feedback();
         let root = self.root.clone();
         self.job = Some(jobs::State::start(
