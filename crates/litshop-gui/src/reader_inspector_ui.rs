@@ -34,24 +34,31 @@ pub(super) struct ReaderInspectorState {
     lower: LowerTab,
     press: Option<Press>,
     last_request: Option<Inspector>,
+    last_section:bool,
 }
 impl Default for ReaderInspectorState {
     fn default()->Self {
-        Self {top_open:true,bottom_open:true,ratio:0.48,upper:Inspector::Info,lower:LowerTab::Summary,press:None,last_request:None}
+        Self {top_open:true,bottom_open:true,ratio:0.48,upper:Inspector::Info,lower:LowerTab::Summary,press:None,last_request:None,last_section:true}
     }
 }
 impl ReaderInspectorState {
     pub(super) fn cancel_press(&mut self){self.press=None;}
     pub(super) fn reveal_history(&mut self){
         self.lower=LowerTab::History;
-        self.bottom_open=true;
-        self.press=None;
+        self.open_section(false);
     }
     fn both(&self)->bool{self.top_open&&self.bottom_open}
+    fn any(&self)->bool{self.top_open||self.bottom_open}
+    pub(super) fn ensure_section_open(&mut self){
+        if !self.any(){self.open_section(self.last_section);}
+    }
+    fn open_section(&mut self,upper:bool){
+        self.press=None;self.last_section=upper;
+        if upper{self.top_open=true;}else{self.bottom_open=true;}
+    }
     fn toggle(&mut self,upper:bool){
-        self.press=None;
-        if upper {self.top_open=!self.top_open;if !self.top_open{self.bottom_open=true;}}
-        else {self.bottom_open=!self.bottom_open;if !self.bottom_open{self.top_open=true;}}
+        self.press=None;self.last_section=upper;
+        if upper{self.top_open=!self.top_open;}else{self.bottom_open=!self.bottom_open;}
     }
 }
 
@@ -100,13 +107,13 @@ impl Workbench {
         }
         if scope.is_none(){self.reader_inspector.last_request=None;return;}
         let requested=self.desktop.inspector;
-        if self.reader_inspector.last_request!=Some(requested){
+        if self.reader_inspector.last_request!=Some(requested)||(visible&&!self.reader_inspector.any()){
             self.reader_inspector.last_request=Some(requested);
             if requested==Inspector::Notes{
-                self.reader_inspector.bottom_open=true;
+                self.reader_inspector.open_section(false);
                 self.reader_inspector.lower=LowerTab::Notes;
             }else{
-                self.reader_inspector.top_open=true;
+                self.reader_inspector.open_section(true);
                 self.reader_inspector.upper=requested;
             }
         }
@@ -116,7 +123,7 @@ impl Workbench {
         let upper=self.reader_inspector_upper();
         self.reader_inspector.upper=upper;
         self.reader_inspector.lower=choice;
-        self.reader_inspector.bottom_open=true;
+        self.reader_inspector.open_section(false);
         self.desktop.inspector=if choice==LowerTab::Notes{Inspector::Notes}else{upper};
         self.reader_inspector.last_request=Some(self.desktop.inspector);
         if choice==LowerTab::History {
@@ -127,9 +134,9 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Same right rail and outer visibility toggle, with two independent
-    /// section controls while a real reader is open. Collapsing either
-    /// section leaves the other at full height; outer collapse is unchanged.
+    /// Both reader sections remain independent. Closing one keeps the other
+    /// if actually open; closing the last releases the whole inspector width
+    /// while retaining the rail, the selected tabs and the measured ratio.
     pub(super) fn reader_inspector_rail(&self,cx:&mut Context<Self>)->Div{
         let visible=self.library_pane_visibility().right;
         div().w(px(crate::library_split::INSPECTOR_RAIL)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR))
@@ -147,11 +154,12 @@ impl Workbench {
                         if this.reader_inspector_scope().is_none(){return;}
                         let bottom_was_open=this.reader_inspector.bottom_open&&this.library_pane_visibility().right;
                         if !this.library_pane_visibility().right{
-                            this.toggle_inspector_visibility();
-                            if upper{this.reader_inspector.top_open=true;}else{this.reader_inspector.bottom_open=true;}
-                        } else {
+                            this.reader_inspector.open_section(upper);
+                            this.set_inspector_visibility(true);
+                        }else{
                             this.reader_inspector.toggle(upper);
-                            if !this.reader_inspector.bottom_open{this.reader_assistant.hide_history();}
+                            if !this.reader_inspector.any(){this.set_inspector_visibility(false);}
+                            else if !this.reader_inspector.bottom_open{this.reader_assistant.hide_history();}
                         }
                         if !bottom_was_open&&this.reader_inspector.bottom_open&&this.reader_inspector.lower==LowerTab::History&&this.reader_assistant_current_source().is_some(){
                             this.choose_reader_inspector_lower(LowerTab::History,cx);
@@ -311,8 +319,12 @@ mod tests{
         let mut state=ReaderInspectorState::default();state.ratio=0.63;
         assert!(state.both());state.toggle(true);assert!(!state.top_open&&state.bottom_open);
         state.toggle(true);assert!(state.both());state.toggle(false);assert!(state.top_open&&!state.bottom_open);
-        state.toggle(true);assert!(!state.top_open&&state.bottom_open);
-        state.reveal_history();assert_eq!(state.lower,LowerTab::History);assert!(state.bottom_open);
+        state.toggle(true);assert!(!state.any(),"last open section may really close");
+        state.ensure_section_open();assert!(state.top_open&&!state.bottom_open);
+        state.toggle(true);assert!(!state.any());
+        state.reveal_history();assert_eq!(state.lower,LowerTab::History);assert!(state.bottom_open&&!state.top_open);
+        state.toggle(false);assert!(!state.any());
+        state.ensure_section_open();assert!(state.bottom_open&&!state.top_open);
         state.toggle(true);assert!(state.both());assert_eq!(state.ratio,0.63);
     }
 }

@@ -1239,8 +1239,8 @@ impl Workbench {
         let sidebar_visible=r.sidebar_open;
         let page_navigation_width=crate::library_split::pdf_navigation_width(center_width,sidebar_visible);
         use crate::{design_system as ds,pdf_view_history::Direction};
-        let toolbar=div().flex().flex_col().bg(rgb(0xF7F7F7)).border_b_1().border_color(rgb(BORDER))
-            .child(div().h(px(41.)).items_center().flex().gap_1().px_1()
+        let toolbar=div().min_w_0().flex_shrink_0().flex().flex_col().bg(rgb(0xF7F7F7)).border_b_1().border_color(rgb(BORDER))
+            .child(div().id("pdf-core-toolbar").w_full().min_w_0().overflow_x_scroll().h(px(41.)).items_center().flex().gap_1().px_1()
                 .child(ds::action("reader-sidebar","layout",crate::i18n::action("reader-sidebar"),false).bg(rgb(if sidebar_visible{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|this.toggle_reader_navigation(cx))))
                 .child(ds::action("reader-zoom-out","zoom-out",crate::i18n::action("reader-zoom-out"),false).on_click(cx.listener(|this,_,_,cx|{let res=this.change_zoom(-15,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
                 .child(ds::action("reader-zoom-in","zoom-in",crate::i18n::action("reader-zoom-in"),false).on_click(cx.listener(|this,_,_,cx|{let res=this.change_zoom(15,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
@@ -1271,15 +1271,12 @@ impl Workbench {
                 .child(ds::action("selection-mode","region",crate::i18n::action("reader.annotation.region"),false).bg(rgb(if r.select_region&&r.markup_armed{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.toggle_markup(reader::AnnotationStyle::Region);}cx.notify();})))
                 .children((r.claim_region_mode||(r.source.delta_id.is_none()&&self.embedded_agent.as_ref().is_some_and(|a|a.read(cx).resident_claim_selection_available(&r.source.unit_id,None)))).then(||ds::action("reader-resident-claim-region","agent-verifier",crate::i18n::action("study.resident.claim-region"),false).bg(rgb(if r.claim_region_mode{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.toggle_claim_region();}cx.notify();}))))
                 .child(ds::action("reader-comment","note",crate::i18n::action("reader-comment"),false).bg(rgb(if r.composer_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.composer_open=!r.composer_open;}cx.notify();})))
-                .child(div().flex_1())
-                .child(ds::action("reader-assistant-history","list",crate::i18n::action("reader.assistant.history"),false).on_click(cx.listener(|this,_,_,cx|this.toggle_reader_assistant_history(cx))))
-                .child(ds::action("reader-search-toggle","search",crate::i18n::action("reader-search-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.search_open=!r.search_open;}cx.notify();})))
-                .child(ds::action("reader-external-pdf","popout",crate::i18n::action("pdf.external.open"),false).when(r.loading||r.exporting,|d|d.opacity(0.4)).on_click(cx.listener(|this,_,window,cx|{let res=this.review_external_reader(window,cx);this.report(res,"");cx.notify();})))
-                .child(ds::action("reader-export-annotated","export",crate::i18n::action("annotated-export"),false).when(r.loading||r.exporting,|d|d.opacity(0.4)).on_click(cx.listener(|this,_,window,cx|{
-                    if let Err(e)=this.review_save_annotated(window,cx){this.report(Err(e),"");}cx.notify();
-                })))
-                .child(ds::action("reader-tools-toggle","more",crate::i18n::action("reader-tools-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.tools_expanded=!r.tools_expanded;}cx.notify();})))
-                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).bg(rgb(if r.right_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();cx.notify();}))))
+                );
+        // Page-specific auxiliary tools belong to the PDF viewport, not the
+        // document-tab strip or global sidebar. Keep the core page/markup
+        // toolbar above and constrain the auxiliary row to the actual center.
+        let page_tools=div().min_w_0().flex_shrink_0().flex().flex_col().bg(rgb(0xF7F7F7))
+            .child(div().id("pdf-expanded-page-tools").w_full().min_w_0().max_h(px(240.)).overflow_y_scroll().flex().flex_col()
             .children((r.search_open || r.tools_expanded || r.search_loading).then(|| {
                 div()
                     .flex()
@@ -1383,7 +1380,19 @@ impl Workbench {
                             .child(button("cancel-reader-pdf-reset",crate::i18n::action("cancel-reader-pdf-reset")).on_click(cx.listener(|this,_,_,cx|{this.pdf_index_reset_review=None;cx.notify();})))
                             .child(button("confirm-reader-pdf-reset",crate::i18n::action("confirm-reader-pdf-reset")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.reset_reader_pdf_index(cx){this.report(Err(e),"");}cx.notify();}))))))
             }))
-            .children(self.render_ocr_review(cx));
+            .children(self.render_ocr_review(cx)))
+            .child(div().id("pdf-page-tools").w_full().min_w_0().h(px(34.)).flex_shrink_0()
+                .overflow_x_scroll().border_t_1().border_color(rgb(BORDER)).flex().items_center().gap_1().px_1()
+                .child(div().flex_1())
+                .child(ds::action("reader-assistant-history","list",crate::i18n::action("reader.assistant.history"),false).bg(rgb(if self.reader_assistant.history_visible{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|this.toggle_reader_assistant_history(cx))))
+                .child(ds::action("reader-search-toggle","search",crate::i18n::action("reader-search-toggle"),false).bg(rgb(if r.search_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.search_open=!r.search_open;}cx.notify();})))
+                .child(ds::action("reader-external-pdf","popout",crate::i18n::action("pdf.external.open"),false).when(r.loading||r.exporting,|d|d.opacity(0.4)).on_click(cx.listener(|this,_,window,cx|{let res=this.review_external_reader(window,cx);this.report(res,"");cx.notify();})))
+                .child(ds::action("reader-export-annotated","export",crate::i18n::action("annotated-export"),false).when(r.loading||r.exporting,|d|d.opacity(0.4)).on_click(cx.listener(|this,_,window,cx|{
+                    if let Err(e)=this.review_save_annotated(window,cx){this.report(Err(e),"");}cx.notify();
+                })))
+                .child(ds::action("reader-tools-toggle","more",crate::i18n::action("reader-tools-toggle"),false).bg(rgb(if r.tools_expanded{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.tools_expanded=!r.tools_expanded;}cx.notify();})))
+            );
+
 
         let results = if r.search_hits.is_empty() {
             muted(if r.search_loading {
@@ -1455,6 +1464,7 @@ impl Workbench {
                     })))))
                 ))
             .children((r.search_open||r.search_loading).then_some(results))
+            .child(page_tools)
             .into_any_element()
     }
 }

@@ -28,6 +28,24 @@ pub enum Inspector {
     Tags,
     Related,
 }
+fn inspector_tool_visible(current:Inspector,visible:bool,history_active:bool,requested:Inspector)->bool{
+    !visible||history_active||current!=requested
+}
+#[cfg(test)]
+mod inspector_tool_tests{
+    use super::*;
+    #[test]
+    fn same_active_tool_collapses_different_tool_replaces_and_hidden_reopens(){
+        let tools=[Inspector::Info,Inspector::Abstract,Inspector::Attachments,Inspector::Notes,Inspector::Annotations,Inspector::Tags,Inspector::Related];
+        for current in tools{
+            for requested in tools{
+                assert_eq!(inspector_tool_visible(current,true,false,requested),current!=requested);
+                assert!(inspector_tool_visible(current,false,false,requested));
+                assert!(inspector_tool_visible(current,true,true,requested));
+            }
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ServiceTab {
     General,
@@ -560,23 +578,40 @@ fn small_badge(icon: &'static str, text: impl Into<SharedString>) -> Div {
 }
 
 impl Workbench {
-    /// Every existing inspector control routes the same visible right slot.
-    /// PDF keeps its own viewer flag; publication/library keep the desktop
-    /// preference. Only an actual hide invalidates the history view and
-    /// pending auto-refresh witness. Reopening never resets the saved width.
-    pub(super) fn toggle_inspector_visibility(&mut self){
+    /// Every inspector control uses the actual visible view, never a
+    /// retained but hidden PDF. Only a genuine owner hide retires pending
+    /// history work; the requested width/selection remain available to reopen.
+    pub(super) fn set_inspector_visibility(&mut self,visible:bool){
+        if visible&&self.reader_inspector_scope().is_some(){self.reader_inspector.ensure_section_open();}
+        if !visible{self.reader_inspector.cancel_press();}
         if self.comparison_open(){
-            // The retained ordinary reader and its assistant history are
-            // hidden, not replaced by the comparison's global inspector.
-            self.desktop.inspector_visible=!self.desktop.inspector_visible;return;
+            self.desktop.inspector_visible=visible;return;
         }
         if self.pdf_reader_in_center(){
             let Some(r)=self.reader.as_mut()else{return;};
-            r.right_open=!r.right_open;r.fit_pending=r.auto_fit;
-            self.reader_assistant.sidebar_visibility_changed(r.right_open);return;
+            if r.right_open!=visible{
+                r.right_open=visible;r.fit_pending=r.auto_fit;
+                self.reader_assistant.sidebar_visibility_changed(visible);
+            }
+            return;
         }
-        self.desktop.inspector_visible=!self.desktop.inspector_visible;
-        self.reader_assistant.sidebar_visibility_changed(self.desktop.inspector_visible);
+        if self.desktop.inspector_visible!=visible{
+            self.desktop.inspector_visible=visible;
+            self.reader_assistant.sidebar_visibility_changed(visible);
+        }
+    }
+    pub(super) fn toggle_inspector_visibility(&mut self){
+        let visible=if self.pdf_reader_in_center(){self.reader.as_ref().is_some_and(|r|r.right_open)}else{self.desktop.inspector_visible};
+        self.set_inspector_visibility(!visible);
+    }
+    fn toggle_inspector_tool(&mut self,requested:Inspector){
+        let history_active=!self.comparison_open()&&self.reader_assistant.history_visible&&self.reader_assistant_current_source().is_some();
+        let next=inspector_tool_visible(self.desktop.inspector,self.library_pane_visibility().right,history_active,requested);
+        self.desktop.inspector=requested;
+        // An explicit ordinary-tool selection supersedes an outstanding
+        // auto-open history witness. Comparison never mutates its retained reader.
+        if !self.comparison_open()&&next{self.reader_assistant.hide_history();}
+        self.set_inspector_visibility(next);
     }
     fn desktop_expected(&self) -> Vec<(String, u64)> {
         if let Some(hits) = &self.search_hits {
@@ -975,9 +1010,7 @@ impl Workbench {
             .children((reading&&self.library_pane_visibility().left==crate::library_split::LeftPane::Hidden).then(||
                 ds::action("reader-library-reopen","library",crate::i18n::action("reader.library.show"),false)
                     .on_click(cx.listener(|this,_,_,cx|this.toggle_library_pane(cx)))))
-            .child(tabs.unwrap_or_else(||div().flex_1()))
-            .children(reading.then(||ds::action("desktop-services","sync",crate::i18n::action("text.sync-and-backup"),false)
-                .on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_service_dialog(ServiceTab::Sync,window,cx){this.report(Err(e),"");}cx.notify();})))))
+            .child(tabs.unwrap_or_else(||div().flex_1())))
     }
 
     /// The same live collection/facet tree and literature table are reused
@@ -1754,11 +1787,12 @@ div().flex_1().min_h_0().id("desktop-collection-scroll").overflow_y_scroll().fle
                 (Inspector::Related,"link",crate::i18n::text("text-related")),
             ].into_iter().enumerate().map(|(i,(tab,icon,label))|{
                 div().id(("desktop-inspector-rail",i)).tab_index(0).size(px(30.)).flex().items_center().justify_center().cursor_pointer().rounded_sm()
-                    .bg(rgb(if self.desktop.inspector==tab && self.library_pane_visibility().right{ds::SELECTED}else{ds::SIDEBAR}))
+                    .bg(rgb(if self.desktop.inspector==tab&&self.library_pane_visibility().right
+                        &&(self.comparison_open()||!self.reader_assistant.history_visible||self.reader_assistant_current_source().is_none()){ds::SELECTED}else{ds::SIDEBAR}))
                     .hover(|s|s.bg(rgb(ds::HOVER)))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(label).build(window,cx))
                     .child(ds::icon(icon,ds::MUTED,18.))
-                    .on_click(cx.listener(move|this,_,_,cx|{this.desktop.inspector=tab;if this.comparison_open(){this.desktop.inspector_visible=true;}else{this.reader_assistant.hide_history();if let Some(r)=this.reader.as_mut(){if !r.right_open{r.right_open=true;r.fit_pending=r.auto_fit;}}else{this.desktop.inspector_visible=true;}}cx.notify();}))
+                    .on_click(cx.listener(move|this,_,_,cx|{this.toggle_inspector_tool(tab);cx.notify();}))
             }))
     }
 

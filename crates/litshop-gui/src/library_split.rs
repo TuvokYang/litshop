@@ -43,7 +43,9 @@ impl PaneVisibility{
             else if !s.desktop_reader_left{LeftPane::Hidden}
             else{LeftPane::Collections};
         let right=!s.results&&s.pdf.map_or(s.desktop_right,|(_,open)|open);
-        let rail=!s.results&&!s.trash&&(s.pdf.is_none()||right);
+        // The tool rail remains available to reopen an explicitly closed
+        // inspector. Its fixed width is independent of the panel width.
+        let rail=!s.results&&!s.trash;
         Self{left,right,rail}
     }
     pub fn has_edge(self,edge:Edge)->bool{match edge{
@@ -181,8 +183,9 @@ mod tests {
         assert_eq!(collapsed.reader_fit_width(total)-both.widths(dragged,total).reader_fit_width(total),277.);
         assert_eq!(dragged.dragged(Edge::Left,collapsed,total,45.),dragged);
         let right_hidden=PaneVisibility::from_state(input(Some((true,false)),true,true));
-        assert!(!right_hidden.right&&!right_hidden.rail);
-        assert_eq!(right_hidden.widths(dragged,1300.-NAV_RAIL).left,277.);
+        assert!(!right_hidden.right&&right_hidden.rail);
+        assert_eq!(right_hidden.widths(dragged,1300.-NAV_RAIL-right_hidden.rail_width()).right,0.);
+        assert_eq!(right_hidden.widths(dragged,1300.-NAV_RAIL-right_hidden.rail_width()).left,277.);
         assert_eq!(both.widths(dragged,total),dragged);
     }
     #[test]fn outer_measured_bands_use_the_same_offsets_as_visible_handles(){
