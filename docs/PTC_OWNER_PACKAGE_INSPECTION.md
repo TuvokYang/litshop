@@ -52,4 +52,4 @@ The two new fixtures verify exact decoded manifest and no log/source
 mutation, revoked disclosure and invalid-ID refusal, missing/ambiguous/
 invalid package distinctions. These are source additions pending actual
 linked tests; physical desktop interaction, compiler execution, and
-executable tool activation are not claimed. 
+executable tool activation are not claimed.
