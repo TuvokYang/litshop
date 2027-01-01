@@ -6,6 +6,7 @@ import type {NativeIndependentAgentClient} from './native_independent_agent';
 // A WebView revision is merely a stale-view fence, never launch authority.
 export class NativeIndependentBridge{
  private current?:NativeIndependentView;private revision=0;private active=false;private disposed=false;private ready=false;private timer?:ReturnType<typeof setTimeout>;
+ private refreshing=false;private rejectedDuringRefresh=false;
  constructor(private readonly client:Pick<NativeIndependentAgentClient,'status'|'control'|'profiles'|'isClosed'>,private readonly locale:NativeIndependentView['locale'],
  private readonly choose:(profiles:ReadonlyArray<NativeIndependentProfileChoice>)=>Promise<NativeIndependentProfileChoice|undefined>,
  private readonly post:(view:NativeIndependentView)=>void,private readonly warn:(kind:'unavailable'|'uncertain'|'archive-failed'|'stale')=>void){}
@@ -25,8 +26,8 @@ export class NativeIndependentBridge{
  }
  private async refresh(){
   if(this.disposed||this.active)return;
-  this.active=true;this.stopTimer();
-  try{await this.read();this.publish(false)}catch{this.fail('unavailable')}finally{this.active=false;this.schedule()}
+  this.active=true;this.refreshing=true;this.rejectedDuringRefresh=false;this.stopTimer();
+  try{await this.read();this.publish(false);if(!this.disposed&&this.rejectedDuringRefresh)this.warn('stale')}catch{this.fail('unavailable')}finally{this.refreshing=false;this.rejectedDuringRefresh=false;this.active=false;this.schedule()}
  }
  async receive(raw:unknown){
   if(this.disposed||this.client.isClosed)return;
@@ -36,7 +37,14 @@ export class NativeIndependentBridge{
   }
   if(!this.ready||!this.current)return;
   // No queue, auto retry, or rebinding to newer actor behind a stale click.
-  if(this.active||intent.revision!==this.current.revision){if(!this.active)this.publish(false);return}
+  if(this.active||intent.revision!==this.current.revision){
+   // An exact click racing a status read cannot reuse that read's later
+   // authority. Report definite non-admission once the fresh state arrives;
+   // never queue or silently retry the click.
+   if(this.refreshing)this.rejectedDuringRefresh=true;
+   else if(!this.active){this.publish(false);this.warn('stale')}
+   return
+  }
   this.active=true;this.stopTimer();this.publish(true);
   const op=intent.operation,state=this.current.state;
   let sent:string|undefined,admitted=false,controlStarted=false;

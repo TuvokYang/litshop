@@ -26,7 +26,7 @@ export class IndependentChatView{
  private icon(name:string){const image=el('img','glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
  render(history:StandaloneHistory,keepScroll=false,live?:StandaloneLiveControls){
   const oldScroll=this.root.querySelector<HTMLElement>('.conversation'),scroll=oldScroll?.scrollTop??0,nearBottom=!oldScroll||oldScroll.scrollHeight-oldScroll.clientHeight-scroll<48;
-  const oldInput=this.root.querySelector('textarea'),focused=oldInput!==null&&document.activeElement===oldInput,selection=focused?[oldInput.selectionStart,oldInput.selectionEnd] as const:undefined;
+  const oldInput=this.root.querySelector('textarea'),focused=oldInput!==null&&document.activeElement===oldInput,selection=focused?[oldInput.selectionStart,oldInput.selectionEnd,oldInput.selectionDirection] as const:undefined;
   const {summary,messages,next}=history;
   const title=summary.title||this.label('新对话','New conversation');
   const header=el('header','independent-chat-header');header.append(this.icon('chat'),el('span','independent-chat-title',title));
@@ -57,7 +57,7 @@ export class IndependentChatView{
    const valid=live.native?validNativeInput:validFixtureInput;
    const update=()=>{send.disabled=live.busy||(live.state.canStop?false:!live.state.canSend||!valid(input.value));};
    const submit=()=>{if(!live.busy&&live.state.canSend&&valid(input.value))live.dispatch('send',input.value)};
-   input.oninput=()=>{this.draft=input.value;update()};input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();submit()}};
+   input.oninput=()=>{this.draft=input.value;update()};input.onkeydown=e=>{if(!e.isComposing&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();submit()}};
    send.onclick=()=>live.state.canStop&&!live.busy?live.dispatch('stop'):submit();update();
    actions.append(hint,spacer,send);composer.append(input,actions);
    const toolbar=el('div','composer-toolbar');toolbar.append(el('span','toolbar-stats',live.native?this.nativePhase(live.state):this.label('固定 ACP 验收 · 非真实模型','Fixed ACP fixture · not a real model')));shell.append(composer,toolbar);

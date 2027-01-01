@@ -1,3 +1,6 @@
+import type {BrowserCapabilities,IndependentChatPage,ProjectPage,ResearchProject} from './browser-host.js';
+import type {ReadProgress} from './contracts.js';
+import type {CoordinatorSnapshot} from './coordinator-presentation.js';
 // Pure presentation of the actual bounded task parent links already
 // supplied by the research read projection. No fabricated coordinator,
 // inferred dependencies, storage read or operation authority.
@@ -52,4 +55,38 @@ export function sidebarSectionSplit(availableHeight:number,requested:number):{fr
  const max=height>0?Math.max(.5,(height-72)/height):.5;
  const fraction=Math.max(min,Math.min(max,Number.isFinite(requested)?requested:.5));
  return {fraction,min,max};
+}
+
+/** One actual width range for both the measured CSS column and the event
+ * reducer. The narrow rail still reserves 65% of the window for content. */
+export function sidebarWidthRange(bodyWidth:number):{min:number;max:number}{
+ const width=Number.isFinite(bodyWidth)?Math.max(0,bodyWidth):0;
+ const narrow=width<=700,max=Math.floor(Math.max(0,Math.min(420,narrow?width*35/100:width-320)));
+ return {min:Math.min(max,narrow?96:144),max};
+}
+export function sidebarMeasuredWidth(bodyWidth:number,requested:number):number{
+ const {min,max}=sidebarWidthRange(bodyWidth);
+ return Math.max(min,Math.min(max,Math.round(Number.isFinite(requested)?requested:228)));
+}
+interface ResearchSidebarPresentation {
+ locale:string;caps?:BrowserCapabilities;page:ProjectPage;project?:ResearchProject;progress?:ReadProgress;
+ coordinator?:CoordinatorSnapshot;expanded:boolean;collapsed:ReadonlySet<string>;
+ selectedTask?:string;coordinatorSelected:boolean;chatPage?:IndependentChatPage;selectedChat?:string;
+}
+/** Only rendered values and exact action-row identities belong to this key.
+ * Journal ticks/tool usage/other non-sidebar observations do not remount
+ * controls. The actual callbacks still use the current host read scope. */
+export function researchSidebarRenderKey(s:ResearchSidebarPresentation):string{
+ const p=s.project,progress=s.progress,active=!!p&&s.expanded;
+ const main=active&&p&&s.coordinator&&s.coordinator.projectId===p.id&&s.coordinator.generation===p.generation?s.coordinator.main:undefined;
+ const chats=s.caps?.independentChatRead===true?s.chatPage:undefined;
+ return JSON.stringify([
+  s.locale,!!s.caps?.researchProgress,!!s.caps?.independentChatRead,!!s.caps?.independentChatCreate,
+  s.page.projects.map(r=>[r.id,r.generation,r.name]),s.page.hasMore,p&&[p.id,p.generation],s.expanded,
+  progress?.taskCounts&&[progress.taskCounts.done,progress.taskCounts.total],!!progress?.canSelectTask,
+  active?progress?.tasks?.map(t=>[t.id,t.parentId,t.title,t.permanentTitle,t.status,t.todoCounts.done,t.todoCounts.total,t.actualAgent?.role,t.assignedRole?.role,t.assignedRole?.name]):undefined,
+  active&&!!progress?.hasMoreTasks,active?[...s.collapsed].sort():undefined,s.selectedTask,s.coordinatorSelected,
+  main&&[main.conversationId,main.name,main.title,main.todoCounts.done,main.todoCounts.total],
+  chats?.chats.map(c=>[c.id,c.revision,c.title]),chats?.hasMore,chats?.nextBefore,s.selectedChat,
+ ]);
 }

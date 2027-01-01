@@ -14,7 +14,7 @@ const action=(text:string,operation:NativeResearchOperation,enabled:boolean,glyp
 function render(){
  const s=snapshot;if(!s)return;
  const oldScroll=workspace.querySelector('.conversation'),scroll=oldScroll?.scrollTop??0,bottom=!oldScroll||oldScroll.scrollHeight-oldScroll.clientHeight-scroll<48;
- const oldInput=workspace.querySelector('textarea'),focused=oldInput!==null&&document.activeElement===oldInput,selection=focused?[oldInput.selectionStart,oldInput.selectionEnd] as const:undefined;
+ const oldInput=workspace.querySelector('textarea'),focused=oldInput!==null&&document.activeElement===oldInput,selection=focused?[oldInput.selectionStart,oldInput.selectionEnd,oldInput.selectionDirection] as const:undefined;
  const view=el('section','mock-chat research-view native-research');const head=el('header','task-head'),tools=el('div','task-header-tools');tools.setAttribute('role','toolbar');
  const collapse=el('button','iconbtn ghost');collapse.type='button';collapse.title=t('折叠摘要','Toggle summary');collapse.setAttribute('aria-label',collapse.title);collapse.setAttribute('aria-expanded',String(summaryExpanded));collapse.disabled=!s.summary;collapse.append(icon(summaryExpanded?'chevron-down':'chevron-right'));collapse.onclick=()=>{summaryExpanded=!summaryExpanded;render()};tools.append(collapse,action(t('刷新','Refresh'),'refresh',!s.busy&&!s.replacementOutcome,'refresh'),el('span','spacer'));
  if(s.kind==='coordinator'&&s.canControlGraph)tools.append(action(t('研究图','Research graph'),'graph',!s.busy,'chain'));
@@ -42,7 +42,7 @@ function render(){
   hint.textContent=invalid?t('/newtask 不接受参数','/newtask takes no arguments'):reserved&&!op&&!s.busy?t('当前任务不能创建后继任务','This task cannot be replaced'):baseHint;
   input.setAttribute('aria-invalid',String(invalid));button.disabled=s.busy||!s.state.canStop&&!op;button.title=s.state.canStop?t('暂停','Stop'):op==='newtask'?t('新任务','New task'):t('发送','Send');button.setAttribute('aria-label',button.title)};
  const submit=()=>{const op=nativeComposerOperation(input.value,s);if(op==='newtask'){draft='/newtask';input.value=draft;send('newtask')}else if(op==='send')send('send',input.value)};
- input.oninput=()=>{draft=input.value;update()};input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();submit()}};button.onclick=()=>{if(!s.busy){if(s.state.canStop)send('stop');else submit()}};update();
+ input.oninput=()=>{draft=input.value;update()};input.onkeydown=e=>{if(!e.isComposing&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();submit()}};button.onclick=()=>{if(!s.busy){if(s.state.canStop)send('stop');else submit()}};update();
  actions.append(hint,el('span','spacer'),button);comp.append(input,actions);shell.append(comp);
  const bar=el('div','composer-toolbar');const phase=s.state.connectionFailure?nativeResearchFailureLabel(s.state.connectionFailure,s.locale):s.state.archiveFailed?t('记录失败，请勿重发','History write failed; do not resend'):({disconnected:t('未连接','Disconnected'),opening:t('连接中','Connecting'),ready:t('就绪','Ready'),running:t('运行中','Running'),closing:t('关闭中','Closing'),closed:t('已关闭','Closed'),failed:t('失败','Failed')})[s.state.phase];const phaseText=el('span','toolbar-stats',phase);phaseText.title=phase;bar.append(phaseText);
  if(s.replacementOutcome)bar.append(el('span','toolbar-stats',s.replacementOutcome==='applied'?t('旧任务已归档；后继任务待执行（未启动）','Old task archived; successor pending (not launched)'):t('续接结果未确认，请检查记录，勿重复操作','Replacement outcome unconfirmed; inspect records, do not replay')));

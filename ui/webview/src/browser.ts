@@ -15,7 +15,7 @@ import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from '.
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
 import {BrowserNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NotificationFocus} from './browser-notifications.js';
 import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
-import {projectSidebarTaskRows,sidebarSectionSplit,sidebarVisualDepth} from './sidebar-tree.js';
+import {projectSidebarTaskRows,researchSidebarRenderKey,sidebarSectionSplit,sidebarVisualDepth,sidebarMeasuredWidth,sidebarWidthRange} from './sidebar-tree.js';
 type Mode='library'|'research';
 type SidebarSection='library'|'research'|'chats';
 // Exact native desktop_app_menu order and full i18n labels; no invented
@@ -50,6 +50,7 @@ class BrowserWorkbench{
  private sidebarResearchShare=.5;
  private sidebarSectionDrag?:{id:number;offset:number};
  private taskBranchScope?:string;
+ private researchSidebarKey?:string;
  private readonly collapsedTaskBranches=new Set<string>();
  private content=el('main','browser-content');
  private status=el('div','browser-status');
@@ -196,12 +197,17 @@ class BrowserWorkbench{
   }
  }
  private installSplitter(splitter:HTMLElement,body:HTMLElement){
-  const setWidth=(width:number)=>{this.sidebarWidth=Math.max(144,Math.min(420,body.clientWidth>0?Math.max(144,body.clientWidth-320):420,Math.round(width)));this.shell.style.setProperty('--browser-sidebar-width',this.sidebarWidth+'px');splitter.setAttribute('aria-valuenow',String(this.sidebarCollapsed?0:this.sidebarWidth))};
-  const toggle=()=>{this.sidebarCollapsed=!this.sidebarCollapsed;this.shell.dataset.sidebarCollapsed=String(this.sidebarCollapsed);this.sidebar.hidden=this.sidebarCollapsed;restore.setAttribute('aria-label',this.sidebarCollapsed?'展开侧栏':'折叠侧栏');restore.replaceChildren(this.glyph(this.sidebarCollapsed?'chevron-right':'chevron-down'));setWidth(this.sidebarWidth);this.syncSidebarSectionSplit()};
-  const restore=button('',toggle,'browser-sidebar-fold');restore.setAttribute('aria-label','折叠侧栏');restore.append(this.glyph('chevron-down'));splitter.append(restore);splitter.setAttribute('aria-valuemin','0');splitter.setAttribute('aria-valuemax','420');setWidth(this.sidebarWidth);
-  splitter.onkeydown=e=>{if(e.target!==splitter)return;if(e.key==='Enter'){toggle();e.preventDefault()}else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){if(this.sidebarCollapsed)toggle();setWidth(this.sidebarWidth+(e.key==='ArrowLeft'?-16:16));e.preventDefault()}};
+  const available=()=>body.clientWidth||document.documentElement.clientWidth;
+  const measured=()=>sidebarMeasuredWidth(available(),this.sidebarWidth);
+  const apply=()=>{const width=measured(),range=sidebarWidthRange(available());this.shell.style.setProperty('--browser-sidebar-width',width+'px');splitter.setAttribute('aria-valuemin',String(this.sidebarCollapsed?0:range.min));splitter.setAttribute('aria-valuemax',String(range.max));splitter.setAttribute('aria-valuenow',String(this.sidebarCollapsed?0:width))};
+  const setWidth=(width:number)=>{this.sidebarWidth=sidebarMeasuredWidth(available(),width);apply()};
+  const toggle=()=>{this.sidebarCollapsed=!this.sidebarCollapsed;this.shell.dataset.sidebarCollapsed=String(this.sidebarCollapsed);this.sidebar.hidden=this.sidebarCollapsed;restore.setAttribute('aria-label',this.sidebarCollapsed?'展开侧栏':'折叠侧栏');restore.replaceChildren(this.glyph(this.sidebarCollapsed?'chevron-right':'chevron-down'));apply();this.syncSidebarSectionSplit()};
+  const restore=button('',toggle,'browser-sidebar-fold');restore.setAttribute('aria-label','折叠侧栏');restore.append(this.glyph('chevron-down'));splitter.append(restore);apply();
+  // Window resizes clamp the displayed width, not the retained preference.
+  if(typeof ResizeObserver==='function')new ResizeObserver(apply).observe(body);
+  splitter.onkeydown=e=>{if(e.target!==splitter)return;if(e.key==='Enter'){toggle();e.preventDefault()}else if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){if(this.sidebarCollapsed)toggle();const range=sidebarWidthRange(available());setWidth(e.key==='Home'?range.min:e.key==='End'?range.max:measured()+(e.key==='ArrowLeft'?-16:16));e.preventDefault()}};
   let drag:{id:number;x:number;width:number}|undefined;
-  splitter.onpointerdown=e=>{if(e.target!==splitter||e.button!==0)return;if(this.sidebarCollapsed)toggle();drag={id:e.pointerId,x:e.clientX,width:this.sidebarWidth};splitter.setPointerCapture(e.pointerId);e.preventDefault()};
+  splitter.onpointerdown=e=>{if(e.target!==splitter||e.button!==0||!e.isPrimary||drag)return;if(this.sidebarCollapsed)toggle();try{splitter.setPointerCapture(e.pointerId)}catch{return}drag={id:e.pointerId,x:e.clientX,width:this.sidebar.getBoundingClientRect().width};e.preventDefault()};
   splitter.onpointermove=e=>{if(drag?.id===e.pointerId)setWidth(drag.width+e.clientX-drag.x)};
   const end=(e:PointerEvent)=>{if(drag?.id===e.pointerId)drag=undefined};splitter.onpointerup=end;splitter.onpointercancel=end;splitter.onlostpointercapture=end;
  }
@@ -260,7 +266,7 @@ class BrowserWorkbench{
  private insertSidebarSectionSplitter(chats:HTMLElement){
   const splitter=el('div','browser-tree-section-splitter');
   splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','horizontal');
-  splitter.setAttribute('aria-controls','browser-sidebar-research browser-sidebar-chats');
+  splitter.setAttribute('aria-controls','browser-sidebar-research browser-sidebar-chats');splitter.dataset.sidebarFocus='section-splitter';
   splitter.setAttribute('aria-label',this.locale==='en-US'?'Research and conversations height':'研究与对话分区高度');splitter.tabIndex=0;
   splitter.addEventListener('pointerdown',event=>{
    if(event.target!==splitter||!event.isPrimary||event.button!==0||splitter.hidden||this.sidebarSectionDrag)return;
@@ -328,7 +334,7 @@ class BrowserWorkbench{
  async switchMode(mode:Mode,restore?:PreviewSelection){
   const previous=this.mode;
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
-  this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.rememberSidebarScroll();this.tree.replaceChildren();this.syncSidebarSectionSplit();this.content.replaceChildren();
+  this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.rememberSidebarScroll();this.tree.replaceChildren();this.researchSidebarKey=undefined;this.syncSidebarSectionSplit();this.content.replaceChildren();
   this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;this.libraryPage=undefined;this.libraryResults=undefined;this.resultRoot=false;this.projectPage=undefined;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
   this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)},undefined,undefined,undefined,q=>this.navigateHandoff(q),q=>this.detailHandoff(q)):undefined;
@@ -386,7 +392,7 @@ class BrowserWorkbench{
    else this.collapsedSidebarSections.delete(key);
    apply();this.syncSidebarSectionSplit();if(!body.hidden)body.scrollTop=this.sidebarScroll.get(key)??0;
   },'browser-tree-section-toggle');
-  toggle.setAttribute('aria-controls',body.id);
+  toggle.setAttribute('aria-controls',body.id);toggle.dataset.sidebarFocus='section:'+key;
   const apply=()=>{
    const expanded=!this.collapsedSidebarSections.has(key);section.dataset.expanded=String(expanded);body.hidden=!expanded;
    toggle.setAttribute('aria-expanded',String(expanded));toggle.setAttribute('aria-label',label);
@@ -408,7 +414,7 @@ class BrowserWorkbench{
    if(focused)[...this.tree.querySelectorAll<HTMLButtonElement>('[data-sidebar-disclosure]')].find(row=>row.dataset.sidebarDisclosure===key)?.focus({preventScroll:true});
   },'browser-tree-toggle');
   const action=this.locale==='en-US'?(expanded?'Collapse':'Expand'):(expanded?'折叠':'展开');
-  toggle.dataset.sidebarDisclosure=key;toggle.append(this.glyph(expanded?'chevron-down':'chevron-right'));toggle.title=action;
+  toggle.dataset.sidebarDisclosure=key;toggle.dataset.sidebarFocus='disclosure:'+key;toggle.append(this.glyph(expanded?'chevron-down':'chevron-right'));toggle.title=action;
   toggle.setAttribute('aria-label',action+' '+label);toggle.setAttribute('aria-expanded',String(expanded));return toggle;
  }
  private renderLibraryNavigation(){
@@ -457,12 +463,18 @@ class BrowserWorkbench{
    row.addEventListener('pointerenter',show);row.addEventListener('focus',show);for(const event of ['pointerleave','blur','pointerdown'])row.addEventListener(event,()=>this.closeRowTooltip());
  }
  private renderResearchTree(){
-  this.rememberSidebarScroll();this.closeRowTooltip();
-  const splitFocused=this.currentSidebarSectionSplit()?.splitter===document.activeElement;
-  this.tree.replaceChildren();if(!this.projectPage){this.syncSidebarSectionSplit();return;}
-  const {body:research}=this.sidebarSection('research',this.locale==='en-US'?'Research':'研究');
   const scope=this.project?JSON.stringify([this.project.id,this.project.generation]):undefined;
   if(scope!==this.taskBranchScope){this.taskBranchScope=scope;this.collapsedTaskBranches.clear();}
+  if(!this.projectPage){this.researchSidebarKey=undefined;this.tree.replaceChildren();this.syncSidebarSectionSplit();return;}
+  const key=researchSidebarRenderKey({locale:this.locale,caps:this.caps,page:this.projectPage,project:this.project,progress:this.projectSnapshot?.progress,coordinator:this.coordinatorSnapshot,expanded:this.expanded,collapsed:this.collapsedTaskBranches,selectedTask:this.researchSnapshot?.taskId,coordinatorSelected:this.coordinatorSelected,chatPage:this.chatPage,selectedChat:this.chatHistory?.summary.id});
+  // Same exact presentation: keep the real pressed/hovered/focused DOM
+  // node through ordinary poll ticks. No prior read permit is extended.
+  if(this.researchSidebarKey===key&&this.tree.querySelector('.browser-tree-section[data-sidebar-section="research"]'))return;
+  this.researchSidebarKey=key;
+  this.rememberSidebarScroll();this.closeRowTooltip();
+  const focused=this.tree.contains(document.activeElement)?(document.activeElement as HTMLElement).dataset.sidebarFocus:undefined;
+  this.tree.replaceChildren();
+  const {body:research}=this.sidebarSection('research',this.locale==='en-US'?'Research':'研究');
   const projectRows=this.projectPage.projects;
   for(const p of projectRows){
    const active=p.id===this.project?.id&&p.generation===this.project?.generation;const expanded=active&&this.expanded;
@@ -473,14 +485,14 @@ class BrowserWorkbench{
     }));
    }else row.append(this.sidebarLeaf());
    const item=this.caps?.researchProgress?button('',()=>void this.selectProject(p),'browser-tree-row'):el('div','browser-tree-row static');
-   item.setAttribute('aria-label',p.name);item.setAttribute('aria-current',active?'page':'false');
+   item.setAttribute('aria-label',p.name);item.setAttribute('aria-current',active?'page':'false');item.dataset.sidebarFocus='project:'+p.id+':'+p.generation;
    item.append(this.glyph('research'),el('span','browser-row-title',p.name));
    if(active&&this.projectSnapshot?.progress){const counts=this.projectSnapshot.progress.taskCounts;item.append(el('small','browser-count',counts.done+'/'+counts.total))}row.append(item);research.append(row);
    const main=this.coordinatorSnapshot?.projectId===p.id&&this.coordinatorSnapshot.generation===p.generation?this.coordinatorSnapshot.main:undefined;
    if(expanded&&main){
     const group=this.sidebarNode(el('div','browser-task-tree-node'),1);group.append(this.sidebarLeaf());
     const entry=button('',()=>void this.selectCoordinator(p),'browser-tree-row task coordinator');
-    entry.setAttribute('aria-label',main.title??main.name);entry.append(this.glyph('agent-coordinator'),el('span','browser-row-title',main.title??main.name),el('small','browser-count',main.todoCounts.done+'/'+main.todoCounts.total));
+    entry.setAttribute('aria-label',main.title??main.name);entry.dataset.sidebarFocus='coordinator:'+p.id+':'+p.generation+':'+main.conversationId;entry.append(this.glyph('agent-coordinator'),el('span','browser-row-title',main.title??main.name),el('small','browser-count',main.todoCounts.done+'/'+main.todoCounts.total));
     group.classList.toggle('selected',this.coordinatorSelected);entry.classList.toggle('selected',this.coordinatorSelected);entry.setAttribute('aria-current',this.coordinatorSelected?'page':'false');group.append(entry);research.append(group);
    }
    if(expanded&&this.projectSnapshot?.progress?.tasks){
@@ -488,12 +500,12 @@ class BrowserWorkbench{
     for(const projected of projectSidebarTaskRows(tasks,this.collapsedTaskBranches)){
      const task=projected.task,display=taskDisplayTitle(task.title,task.permanentTitle);
      const group=this.sidebarNode(el('div','browser-task-tree-node'),projected.depth+1);
-     if(projected.hasChildren)group.append(this.sidebarDisclosure('task:'+task.id,display,projected.expanded,()=>{
+     if(projected.hasChildren)group.append(this.sidebarDisclosure('task:'+p.id+':'+p.generation+':'+task.id,display,projected.expanded,()=>{
       if(projected.expanded)this.collapsedTaskBranches.add(task.id);else this.collapsedTaskBranches.delete(task.id);
       this.renderResearchTree();
      }));else group.append(this.sidebarLeaf());
      const item=this.projectSnapshot.progress?.canSelectTask?button('',()=>void this.selectTask(p,task.id),'browser-tree-row task'):el('div','browser-tree-row task static');
-     item.setAttribute('aria-label',display);if(display!==task.title)this.bindRowTooltip(item,'原始任务：'+task.title);
+     item.setAttribute('aria-label',display);item.dataset.sidebarFocus='task:'+p.id+':'+p.generation+':'+task.id;if(display!==task.title)this.bindRowTooltip(item,'原始任务：'+task.title);
      const selected=!this.coordinatorSelected&&this.researchSnapshot?.taskId===task.id;
      group.classList.toggle('selected',selected);item.classList.toggle('selected',selected);item.setAttribute('aria-current',selected?'page':'false');
      // Role is drawn only from independently recorded actual actor data.
@@ -508,16 +520,17 @@ class BrowserWorkbench{
   if(this.caps?.independentChatRead&&this.chatPage){
    const {section,heading:title,body:chats}=this.sidebarSection('chats',this.locale==='en-US'?'Chats':'对话');
    this.insertSidebarSectionSplitter(section);
-   if(this.caps.independentChatCreate){const add=button('',()=>void this.createChat(),'browser-tree-toggle');add.append(this.glyph('add'));add.title=this.locale==='en-US'?'New conversation':'新建对话';add.setAttribute('aria-label',add.title);title.append(add);}
+   if(this.caps.independentChatCreate){const add=button('',()=>void this.createChat(),'browser-tree-toggle');add.append(this.glyph('add'));add.title=this.locale==='en-US'?'New conversation':'新建对话';add.setAttribute('aria-label',add.title);add.dataset.sidebarFocus='new-chat';title.append(add);}
    for(const chat of this.chatPage.chats){const label=chat.title||(this.locale==='en-US'?'New conversation':'新对话');
     const row=button('',()=>void this.selectChat(chat),'browser-tree-row task browser-chat-row');row.append(this.glyph('chat'),el('span','browser-row-title',label));
-    const selected=this.chatHistory?.summary.id===chat.id;row.classList.toggle('selected',selected);row.setAttribute('aria-current',selected?'page':'false');row.setAttribute('aria-label',label);chats.append(row);
+    const selected=this.chatHistory?.summary.id===chat.id;row.classList.toggle('selected',selected);row.setAttribute('aria-current',selected?'page':'false');row.setAttribute('aria-label',label);row.dataset.sidebarFocus='chat:'+chat.id;chats.append(row);
    }
-   if(this.chatPage.hasMore){if(this.chatPage.nextBefore){const more=button(this.locale==='en-US'?'More conversations':'更多对话',()=>void this.loadMoreChats(),'browser-more-chats ghost');chats.append(more);}
+   if(this.chatPage.hasMore){if(this.chatPage.nextBefore){const more=button(this.locale==='en-US'?'More conversations':'更多对话',()=>void this.loadMoreChats(),'browser-more-chats ghost');more.dataset.sidebarFocus='more-chats';chats.append(more);}
     else chats.append(el('small','browser-truncated',this.locale==='en-US'?'More conversations exist':'还有更多记录'));}
   }
   this.syncSidebarSectionSplit();this.restoreSidebarScroll();
-  const restored=this.currentSidebarSectionSplit()?.splitter;if(splitFocused&&restored&&!restored.hidden)restored.focus({preventScroll:true});
+  const restored=focused&&[...this.tree.querySelectorAll<HTMLElement>('[data-sidebar-focus]')].find(el=>el.dataset.sidebarFocus===focused);
+  if(restored&&!restored.closest('[hidden]')&&!(restored instanceof HTMLButtonElement&&restored.disabled)&&restored.getClientRects().length)restored.focus({preventScroll:true});
  }
  private async loadIndependentChat(row:IndependentChatSummary,signal:AbortSignal,c:AbortController){
   const page=await this.backend.independentHistory(row,undefined,signal);if(!this.current(c))return;

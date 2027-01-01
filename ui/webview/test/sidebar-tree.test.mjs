@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {projectSidebarTaskRows,sidebarSectionSplit,sidebarVisualDepth} from '../dist/sidebar-tree.js';
+import {projectSidebarTaskRows,researchSidebarRenderKey,sidebarSectionSplit,sidebarVisualDepth,sidebarMeasuredWidth,sidebarWidthRange} from '../dist/sidebar-tree.js';
 
 const rows=[
  {id:'a',title:'Researcher'},
@@ -45,4 +45,28 @@ test('section splitter bounds actual viewport and restores requested share on re
  assert.equal(sidebarSectionSplit(0,.2).fraction,.5);
  assert.equal(sidebarSectionSplit(Infinity,.2).fraction,.5);
  assert.equal(sidebarSectionSplit(800,.8).fraction,.8);
+});
+
+test('one measured width range prevents narrow right drag reversing and retains the wide preference',()=>{
+ assert.deepEqual(sidebarWidthRange(450),{min:96,max:157});
+ assert.equal(sidebarMeasuredWidth(450,228),157);
+ assert.equal(sidebarMeasuredWidth(450,157+36),157);
+ assert.equal(sidebarMeasuredWidth(450,96+36),132);
+ assert.equal(sidebarMeasuredWidth(450,132-16),116);
+ assert.equal(sidebarMeasuredWidth(1280,228),228);
+ assert.deepEqual(sidebarWidthRange(1280),{min:144,max:420});
+ assert.equal(sidebarMeasuredWidth(180,144),63);
+});
+test('sidebar key uses visible exact identities, not unrelated poll observations',()=>{
+ const p={id:'p',generation:'2',name:'Project'};
+ const task={id:'t',title:'Original',permanentTitle:'Displayed',parentId:'parent',status:'running',todoCounts:{done:0,total:2},actualAgent:{role:'executor'}};
+ const state={locale:'zh-CN',caps:{researchProgress:true,independentChatRead:true},page:{projects:[p],hasMore:false},project:p,progress:{taskCounts:{done:0,total:1},canSelectTask:true,tasks:[task]},expanded:true,collapsed:new Set(),coordinatorSelected:false,chatPage:{chats:[{id:'c',title:'Chat',revision:'1'}],hasMore:false}};
+ const key=researchSidebarRenderKey(state);
+ assert.equal(researchSidebarRenderKey({...state,progress:{...state.progress,tasks:[{...task,taskRevision:'99',latestTurn:{durationMs:17}}]}}),key);
+ assert.notEqual(researchSidebarRenderKey({...state,project:{...p,generation:'3'}}),key);
+ assert.notEqual(researchSidebarRenderKey({...state,progress:{...state.progress,canSelectTask:false}}),key);
+ assert.notEqual(researchSidebarRenderKey({...state,progress:{...state.progress,tasks:[{...task,status:'completed'}]}}),key);
+ assert.notEqual(researchSidebarRenderKey({...state,progress:{...state.progress,tasks:[{...task,parentId:'other'}]}}),key);
+ assert.notEqual(researchSidebarRenderKey({...state,collapsed:new Set(['t'])}),key);
+ assert.notEqual(researchSidebarRenderKey({...state,chatPage:{...state.chatPage,chats:[{...state.chatPage.chats[0],revision:'2'}]}}),key);
 });
