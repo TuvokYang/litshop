@@ -212,3 +212,14 @@ remain unavailable (404). Actual daemon lifecycle re-run remains the
 separate integration gate; this fixture is not production native or
 commercial provider operation. Prior failure log:
 `native-host-independent-actual-fixture-regression.log`.
+
+The independent sibling check also identified **19** exact static ESM
+modules reachable from `synthetic-agent-preview.js`, with exactly seven
+missing names: research evidence dialog/presentation/graph records,
+handoff presentation/card, native research contract and native task port.
+The separate synthetic controlled ACP fixture's fixed asset ACL now lists
+only those actual dependencies in addition to its originals. Its existing
+genuine HTTP test walks the actual closure and refuses unrelated private
+native/ordinary/independent transports. The previously observed separate
+synthetic daemon exact scope error remains a distinct failure to be
+diagnosed; no scope proof, authorization, or lifecycle rule was weakened.

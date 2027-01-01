@@ -49,6 +49,10 @@ test('actual typed synthetic daemon via exact authenticated loopback: connect, s
   const until=async(pred:(s:SyntheticAgentView)=>boolean)=>{for(let i=0;i<100;i++){const v=await status();if(pred(v))return v;await pause(30)}throw Error('Synthetic actor status deadline')};
   let serial=0;const control=(v:SyntheticAgentView,operation:SyntheticControl['operation'],text?:string):SyntheticControl=>({session:v.session,viewRevision:v.snapshot.revision,requestId:'test-'+(++serial),operation,...(text!==undefined?{text}:{})});
   const page=await request(port,'/');assert.equal(page.status,200);assert(page.body.includes('合成 ACP 验收')&&page.body.includes('synthetic-agent-preview.js'));assert(!page.body.includes(token));assert.equal(page.headers['referrer-policy'],'no-referrer');
+  // Actual static ESM closure of the shared research shell, not a glob.
+  const seen=new Set<string>();const visit=async(name:string)=>{if(seen.has(name))return;seen.add(name);const asset=await request(port,'/'+name);assert.equal(asset.status,200,name);assert(asset.headers['content-type']?.includes('javascript'));for(const match of asset.body.matchAll(/(?:from|import)\s*['"]\.\/([A-Za-z0-9_-]+\.js)['"]/g))await visit(match[1])};await visit('synthetic-agent-preview.js');
+  for(const reachable of ['research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','handoff-presentation.js','handoff-card.js','native-research-contract.js','native-task-port.js'])assert(seen.has(reachable),reachable);
+  for(const unreachable of ['browser.js','native-task-transport.js','independent-agent-preview.js','native-agent-settings-owner.js','native-reader-transport.js'])assert.equal((await request(port,'/'+unreachable)).status,404,unreachable);
   assert.equal((await request(port,'/api/synthetic-agent/status')).status,403);
   assert.equal((await request(port,'/api/synthetic-agent/status','GET',{...headers,Authorization:'Bearer '+'0'.repeat(64)})).status,403);
   assert.equal((await request(port,'/api/synthetic-agent/status','GET',{...headers,Host:'evil.example'})).status,403);
