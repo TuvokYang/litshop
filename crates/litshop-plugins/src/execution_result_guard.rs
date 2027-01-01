@@ -155,6 +155,13 @@ impl ResultGuard {
             if count>65_536||pending.len()>65_536{return self.deny(AlertCategory::DisclosureBoundaryUnavailable);}
             match v {
                 Value::String(s)=>self.check_bytes(s.as_bytes())?,
+                // The wire serializes these scalars as text too. A known
+                // registered numeric credential is not safe simply because
+                // a tool converted it to a JSON number. Apply the existing
+                // matcher, not a heuristic ban on numbers/booleans/null.
+                Value::Number(n)=>self.check_bytes(n.to_string().as_bytes())?,
+                Value::Bool(b)=>self.check_bytes(if *b {b"true"} else {b"false"})?,
+                Value::Null=>self.check_bytes(b"null")?,
                 Value::Array(a)=>{
                     if a.len().saturating_add(pending.len())>65_536{return self.deny(AlertCategory::DisclosureBoundaryUnavailable);}
                     pending.extend(a);
@@ -164,9 +171,10 @@ impl ResultGuard {
                     for(k,v)in o {
                         self.check_bytes(k.as_bytes())?;
                         // An actual credential payload is not an ordinary tool
-                        // argument/result. Null/empty means absent, numbers are
-                        // not credentials, and an exact opaque alias is safe
-                        // metadata, not permission or an execution grant.
+                        // argument/result. Null/empty means absent and an exact
+                        // opaque alias is safe metadata, not permission or an
+                        // execution grant. All scalar values still undergo the
+                        // known-secret matcher independently of the key.
                         if credential_key(k){
                             if !(v.is_null()||v.as_str().is_some_and(|s|s.is_empty()||exact_alias(s))||v.as_array().is_some_and(Vec::is_empty)||v.as_object().is_some_and(serde_json::Map::is_empty)){return self.deny(AlertCategory::CredentialResult);}
                         }
@@ -185,7 +193,6 @@ impl ResultGuard {
                         }
                     }
                 }
-                _=>{},
             }
         }
         Ok(())
@@ -453,6 +460,26 @@ mod tests {
         g.replace_matcher(Arc::new(|_|false));
         let mut stream=g.stream(false)?;assert_eq!(stream.ready(&g,"normal text ")?,"");
         assert_eq!(stream.finish(&g,"normal text ")?, "normal text ");Ok(())
+    }
+    #[test]fn known_canonical_json_scalars_are_guarded_without_banning_ordinary_metrics()->Result<()> {
+        const NUMERIC:&str="73926410582739";
+        let guard=ResultGuard::default();
+        // No heuristic inference from a long ordinary decimal or a normal
+        // usage/timing/statistics field before an owner matcher knows it.
+        let value=json!({"measurements":[73926410582739u64,{"seconds":3.25,"ok":true,"absent":null}]});
+        guard.check_json(&value)?;
+        guard.replace_matcher(Arc::new(|bytes|bytes.windows(NUMERIC.len()).any(|part|part==NUMERIC.as_bytes())));
+        assert!(guard.check_json(&value).is_err());
+        assert!(guard.check_json(&json!(-73926410582739i64)).is_err());
+        assert!(guard.check_json(&json!({"read_tokens":NUMERIC})).is_err());
+        guard.check_json(&json!({"read_tokens":42,"seconds":3.25,"flags":[true,false,null]}))?;
+        // A matcher may also explicitly know a canonical boolean/null
+        // literal; ordinary unrelated typed scalars remain permitted.
+        guard.replace_matcher(Arc::new(|bytes|bytes==b"true"||bytes==b"null"));
+        assert!(guard.check_json(&json!({"flag":true})).is_err());
+        assert!(guard.check_json(&json!([null])).is_err());
+        guard.check_json(&json!({"flag":false,"count":42}))?;
+        Ok(())
     }
     #[test]fn exact_match_keys_nested_and_binary_and_safe_alias()->Result<()> {
         let guard=ResultGuard::default();
