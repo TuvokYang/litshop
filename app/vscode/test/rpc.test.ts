@@ -535,3 +535,145 @@ test('actual framed project board signal RPC85 pages one frozen route receipt pe
  await fixture('progress-board-signal',async scope=>{const c=await ApplicationClient.connect(scope,noPdf);try{assert(c.canReadBoardSignals);const v=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readBoardSignals({...v}),/Board signal scope changed/);const a=await c.readBoardSignals(v,0n,1);assert.equal(a.rows.length,1);assert.equal(a.nextAfterSequence,10n);assert.equal(a.rows[0].route?.outputPort,'result_ready');assert.equal(a.rows[0].detail,undefined);const b=await c.readBoardSignals(v,a.nextAfterSequence!,1);assert.equal(b.rows.length,1);assert.notEqual(b.rows[0].eventId,a.rows[0].eventId);assert.equal(b.highWaterSequence,12n);assert.equal(b.nextAfterSequence,undefined);assert.equal((await c.readBoardSignals(v,11n)).rows.length,0);await c.releaseResearchProgress(v);await assert.rejects(c.readBoardSignals(v),/Board signal scope changed/)}finally{await c.dispose()}});
  await fixture('progress-board-signal-malformed',async scope=>{const c=await ApplicationClient.connect(scope,noPdf);try{const v=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readBoardSignals(v),/Invalid board signal receipt/);assert(c.isClosed)}finally{await c.dispose()}});
 });
+
+import {NativeResearchReadFacade,type NativeResearchReadMessage} from '../src/native_research_read_facade';
+import type {ResearchSnapshot} from '../../../ui/webview/src/contracts';
+
+function facadeBoard(messages:NativeResearchReadMessage[],selection:'project'|'task'='project'):ResearchSnapshot{
+ const m=[...messages].reverse().find(x=>x.type==='research.snapshot');
+ assert(m?.type==='research.snapshot');assert.equal(m.snapshot.progress?.selection,selection);
+ assert(!m.snapshot.canSend&&!m.snapshot.canStop&&!m.snapshot.canAttach&&!m.snapshot.messages.length&&!m.snapshot.queueModes.length);
+ return m.snapshot;
+}
+function selectIntent(board:ResearchSnapshot,taskId:string,requestId=randomUUID()){
+ return {version:1 as const,type:'research.intent' as const,projectId:board.projectId,taskId:board.taskId,
+  expectedRevision:board.revision,requestId,command:{kind:'select_task' as const,taskId}};
+}
+async function waitFacadeMessage(messages:NativeResearchReadMessage[],predicate:(m:NativeResearchReadMessage)=>boolean){
+ const deadline=Date.now()+5000;
+ for(;;){
+  const m=[...messages].reverse().find(predicate);if(m)return m;
+  assert(Date.now()<deadline,'Native facade presentation timed out');
+  await new Promise(r=>setTimeout(r,10));
+ }
+}
+test('native shared read facade uses held framed board, actual Coordinator and event receipts; no renderer mutation or cross scope',{skip:process.platform==='win32'},async()=>{
+ await fixture('progress-coordinator-events',async scope=>{
+  const c=await ApplicationClient.connect(scope,noPdf),messages:NativeResearchReadMessage[]=[],errors:string[]=[];
+  const facade=new NativeResearchReadFacade({post:m=>messages.push(m),unavailable:e=>errors.push(e)});
+  try{
+   assert(c.canReadProgress&&!c.canWrite);
+   assert(facade.receive({version:1,type:'research.ready'}));
+   const project=(await c.studies()).projects[0];
+   assert(await facade.selectReviewedProject(c,project));
+   const board=facadeBoard(messages);
+   const offer=[...messages].reverse().find(m=>m.type==='research.coordinator.offer');
+   assert(offer?.type==='research.coordinator.offer'&&offer.snapshot.main);
+   assert.equal(offer.snapshot.projectId,board.projectId);
+   assert.equal(offer.snapshot.generation,board.progress!.projectGeneration);
+   assert.equal(offer.snapshot.viewRevision,board.revision);
+   assert(!board.progress?.tasks?.some(row=>row.id===offer.snapshot.main?.conversationId));
+   const row=board.progress!.tasks![0];
+   const intent=selectIntent(board,row.id);
+   for(const command of [{kind:'submit',text:'not admitted'},{kind:'stop'},{kind:'set_mode',mode:'scoped_auto'},
+       {kind:'answer_permission',requestId:'forged',optionId:'yes'},{kind:'choose',field:'agent',id:'forged'}]){
+    assert.equal(facade.receive({...intent,command}),false);
+   }
+   assert.equal(facade.receive({...intent,projectId:randomUUID()}),false);
+   assert.equal(facade.receive({...intent,taskId:randomUUID()}),false);
+   assert.equal(facade.receive({...intent,expectedRevision:board.revision+1}),false);
+   assert.equal(facade.receive(selectIntent(board,randomUUID())),false);
+   assert.equal(facade.receive({version:1,type:'nativeResearch.intent',revision:board.revision,operation:'start',approved:true}),false);
+   assert.equal(facade.receive({version:1,type:'research.selectProject',projectId:randomUUID()}),false);
+   const batch=await facade.readBoardEvents();
+   assert(batch?.includesCoordinator);
+   assert.equal(batch.projectId,board.projectId);assert.equal(batch.revision,board.revision);
+   assert(batch.events.some(e=>e.coordinatorConversationId===offer.snapshot.main!.conversationId&&e.childTaskId));
+   const repeated=await facade.readBoardEvents();assert.equal(repeated?.afterSequence,batch.highWaterSequence);assert.equal(repeated?.events.length,0);
+   const main={version:1,type:'research.coordinator.select',projectId:board.projectId,viewRevision:board.revision,
+    conversationId:offer.snapshot.main.conversationId,mainRevision:offer.snapshot.main.revision};
+   assert.equal(facade.receive({...main,projectId:randomUUID()}),false);
+   assert.equal(facade.receive({...main,conversationId:randomUUID()}),false);
+   assert.equal(facade.receive({...main,mainRevision:(BigInt(main.mainRevision)+1n).toString()}),false);
+   assert(facade.receive(main));
+   const selected=await waitFacadeMessage(messages,m=>m.type==='research.coordinator.snapshot');
+   assert(selected.type==='research.coordinator.snapshot');assert.equal(selected.snapshot.main?.conversationId,main.conversationId);
+   assert.equal(await facade.readBoardEvents(),undefined,'selected Coordinator is not a board event selection');
+   assert.equal(facade.receive(intent),false);
+   assert.equal(errors.length,0);assert(!c.isClosed&&!c.canWrite);
+   assert(!JSON.stringify(messages).includes(scope.library));
+   await facade.dispose();assert(!c.isClosed,'read facade borrows, never kills/owns the application client');
+   const reopened=await c.openResearchProgress(project);
+   assert.equal(Number(reopened.scope?.scheduleRevision),board.revision);await c.releaseResearchProgress(reopened);
+  }finally{await facade.dispose();await c.dispose()}
+ });
+});
+test('native shared read facade selected task history is exact and stale board select cannot dispatch',{skip:process.platform==='win32'},async()=>{
+ await fixture('progress-task-history',async scope=>{
+  const c=await ApplicationClient.connect(scope,noPdf),messages:NativeResearchReadMessage[]=[];
+  const facade=new NativeResearchReadFacade({post:m=>messages.push(m)});
+  try{
+   assert(facade.receive({version:1,type:'research.ready'}));
+   assert(await facade.selectReviewedProject(c,(await c.studies()).projects[0]));
+   const board=facadeBoard(messages),row=board.progress!.tasks!.find(t=>!!t.lastAttemptId);assert(row);
+   const intent=selectIntent(board,row.id);
+   assert(!facade.receive({...intent,projectId:randomUUID()}));
+   assert(facade.receive(intent));await facade.settled();
+   const selected=facadeBoard(messages,'task');assert.equal(selected.taskId,row.id);assert.equal(selected.progress?.taskRevision,row.taskRevision);
+   const history=await waitFacadeMessage(messages,m=>m.type==='research.task-history.snapshot');
+   assert(history.type==='research.task-history.snapshot');
+   assert.equal(history.history.taskId,row.id);assert.equal(history.history.attemptId,row.lastAttemptId);
+   assert.equal(history.history.viewRevision,selected.revision);
+   assert(!facade.receive(intent));assert.equal(await facade.readBoardEvents(),undefined);
+   await facade.clear();
+   assert(!facade.receive({...intent,requestId:randomUUID()}));assert(!c.canWrite&&!c.isClosed);
+  }finally{await facade.dispose();await c.dispose()}
+ });
+});
+test('native shared read facade stale server page clears and never silently opens another project',{skip:process.platform==='win32'},async()=>{
+ await fixture('progress-stale',async scope=>{
+  const c=await ApplicationClient.connect(scope,noPdf),messages:NativeResearchReadMessage[]=[],failures:string[]=[];
+  const facade=new NativeResearchReadFacade({post:m=>messages.push(m),unavailable:e=>failures.push(e)});
+  try{
+   assert(facade.receive({version:1,type:'research.ready'}));
+   assert.equal(await facade.selectReviewedProject(c,(await c.studies()).projects[0]),false);
+   assert(!messages.some(m=>m.type==='research.snapshot'));assert.deepEqual(failures,['stale']);
+   assert.equal(await facade.readBoardEvents(),undefined);assert(!c.canWrite);
+  }finally{await facade.dispose();await c.dispose()}
+ });
+});
+test('actual Rust daemon canonical native shared read facade preserves exact selected task and read-only journal',{
+ skip:!(progressDaemon&&progressLibrary&&progressResearch&&progressProjectId),timeout:90000,
+},async()=>{
+ const c=await ApplicationClient.connect(await canonicalScope({executable:progressDaemon!,library:progressLibrary!,researchBase:progressResearch!}),noPdf);
+ const messages:NativeResearchReadMessage[]=[];const facade=new NativeResearchReadFacade({post:m=>messages.push(m)});
+ try{
+  assert(c.canReadProgress&&!c.canWrite);
+  assert(facade.receive({version:1,type:'research.ready'}));
+  const project=(await c.studies()).projects.find(p=>p.id===progressProjectId);assert(project);
+  assert(await facade.selectReviewedProject(c,project));
+  const board=facadeBoard(messages),row=board.progress?.tasks?.find(t=>t.id===process.env.LITSHOP_TEST_PROGRESS_TASK_ID)??board.progress?.tasks?.[0];assert(row);
+  assert(!facade.receive({...selectIntent(board,row.id),projectId:randomUUID()}));
+  assert(!facade.receive({...selectIntent(board,row.id),expectedRevision:board.revision+1}));
+  if(c.canReadProgressEvents){
+   const batch=await facade.readBoardEvents();assert(batch);assert.equal(batch.projectId,project.id);assert.equal(batch.revision,board.revision);
+  }
+  const offer=[...messages].reverse().find(m=>m.type==='research.coordinator.offer');
+  if(offer?.type==='research.coordinator.offer'&&offer.snapshot.main){
+   assert(facade.receive({version:1,type:'research.coordinator.select',projectId:project.id,viewRevision:board.revision,
+    conversationId:offer.snapshot.main.conversationId,mainRevision:offer.snapshot.main.revision}));
+   const main=await waitFacadeMessage(messages,m=>m.type==='research.coordinator.snapshot');
+   assert(main.type==='research.coordinator.snapshot');assert.equal(main.snapshot.main?.conversationId,offer.snapshot.main.conversationId);
+   assert(await facade.selectReviewedProject(c,project));
+  }
+  const fresh=facadeBoard(messages);
+  assert(facade.receive(selectIntent(fresh,row.id)));
+  await facade.settled();
+  const selected=facadeBoard(messages,'task');
+  assert.equal(selected.taskId,row.id);assert.equal(selected.status,row.status);assert.equal(selected.progress?.taskRevision,row.taskRevision);
+  await facade.dispose();assert(!c.isClosed&&!c.canWrite);
+  const after=await c.openResearchProgress(project);
+  assert.equal(after.scope?.scheduleRevision,BigInt(fresh.revision),'read-only facade must not recover or append to the quiescent fixture journal');
+  await c.releaseResearchProgress(after);
+ }finally{await facade.dispose();await c.dispose()}
+});
