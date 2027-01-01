@@ -167,6 +167,52 @@ fn styled_ring(done:usize,total:usize,style:ProgressRingStyle)->impl IntoElement
 }
 fn ring(done:usize,total:usize)->impl IntoElement{styled_ring(done,total,BOARD_RING)}
 fn todo_header_ring(done:usize,total:usize)->impl IntoElement{styled_ring(done,total,TODO_HEADER_RING)}
+#[derive(Debug,PartialEq,Eq)]
+enum TodoHeaderSummary { Current(String), Complete }
+fn todo_header_summary(data:&StudyDashboard,task:Option<&str>)->Option<TodoHeaderSummary>{
+    let (done,total)=data.todo_progress(task);
+    if total==0{return None;}
+    if done==total{return Some(TodoHeaderSummary::Complete);}
+    let current=data.schedule.tasks.iter().filter(|t|t.status!=TaskStatus::Invalidated).map(|t|t.id.as_str()).collect::<BTreeSet<_>>();
+    let matches=|item:&&litshop_research::study_scheduler::StudyTodo|
+        current.contains(item.task_id.as_str())&&task.is_none_or(|id|item.task_id==id);
+    let items=data.todos.iter().filter(matches);
+    items.clone().find(|item|item.status==TodoStatus::Running)
+        .or_else(||items.clone().find(|item|item.status==TodoStatus::Pending))
+        .map(|item|TodoHeaderSummary::Current(item.title.clone()))
+}
+// Popover supplies its actual open state through Selectable. Keep the
+// one-line projection out of the open list, without resizing the header.
+struct TodoProgressTrigger{
+    done:usize,total:usize,summary:Option<TodoHeaderSummary>,preview_width:f32,selected:bool,
+}
+impl gpui_component::Selectable for TodoProgressTrigger{
+    fn selected(mut self,selected:bool)->Self{self.selected=selected;self}
+    fn is_selected(&self)->bool{self.selected}
+}
+impl IntoElement for TodoProgressTrigger{
+    type Element=Div;
+    fn into_element(self)->Div{
+        let Self{done,total,summary,preview_width,selected}=self;
+        let button=gpui_component::Selectable::selected(Button::new("study-todo-collapse").ghost().small().h(px(30.)),selected)
+            .child(div().flex().items_center().gap_2()
+                .child(ds::icon("chevron-down",ds::MUTED,15.))
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("study.progress.table")))
+                .child(todo_header_ring(done,total)).child(muted(format!("{done}/{total}"))));
+        let preview=summary.filter(|_|preview_width>0.).map(|summary|{
+            let mut cell=div().w(px(preview_width)).h(px(30.)).flex().items_center().min_w_0();
+            if !selected{
+                let (label,color)=match summary{
+                    TodoHeaderSummary::Current(title)=>(approval_visible(&title),ds::MUTED),
+                    TodoHeaderSummary::Complete=>(i18n::text("study.native.todos-complete").to_string(),0x278757),
+                };
+                cell=cell.child(div().w_full().min_w_0().text_sm().truncate().text_color(rgb(color)).child(label));
+            }
+            cell
+        });
+        div().flex().items_center().gap_1().h(px(30.)).child(button).children(preview)
+    }
+}
 pub(in crate::agent_ui) fn render_task_todo(measured:research_column::ColumnMeasure,data:&StudyDashboard,task:Option<&str>,_collapsed:bool,editable:bool,history:Option<project_review::ProjectBinding>,cx:&mut Context<AgentWindow>,_toggle:impl Fn(&mut AgentWindow,&mut Context<AgentWindow>)+'static)->Div{
     let lookups=data.schedule.tasks.iter().filter_map(|t|WorkLookup::task(data,t).map(|lookup|(t.id.as_str(),lookup))).collect::<BTreeMap<_,_>>();
     let items=data.todos.iter().filter(|item|task.is_none_or(|id|item.task_id==id)).map(|item|
@@ -176,11 +222,8 @@ pub(in crate::agent_ui) fn render_task_todo(measured:research_column::ColumnMeas
     let weak=cx.weak_entity();
     let popup_id=SharedString::from(format!("study-progress-{}-{}",history.as_ref().map(|b|b.id.as_str()).unwrap_or(""),task.unwrap_or("all")));
     let popup_history=history.clone();
-    let trigger=Button::new("study-todo-collapse").ghost().small().h(px(30.))
-        .child(div().flex().items_center().gap_2()
-            .child(ds::icon("chevron-down",ds::MUTED,15.))
-            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("study.progress.table")))
-            .child(todo_header_ring(done,total)).child(muted(format!("{done}/{total}"))));
+    let trigger=TodoProgressTrigger{done,total,summary:todo_header_summary(data,task),
+        preview_width:(measured.width()-250.-if editable&&task_id.is_some(){38.}else{0.}).clamp(0.,340.),selected:false};
     // A real GPUI overlay, not a child in the column. Closing (Escape, click
     // outside or trigger) never changes the transcript/composer geometry.
     div().w_full().flex().items_center().gap_1().border_b_1().border_color(rgb(ds::LINE))
@@ -519,6 +562,28 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn todo_header_summary_uses_current_scoped_checklist_only(){
+        use litshop_research::study_scheduler::{StudySnapshot,StudyTodo};
+        let mut invalid=task("invalid",&[]);invalid.status=TaskStatus::Invalidated;
+        let mut data=StudyDashboard{schedule:StudySnapshot{title:String::new(),goal:String::new(),revision:1,tasks:vec![task("a",&[]),task("b",&[]),invalid]},
+            timelines:Default::default(),todos:vec![],task_summaries:Default::default(),permanent_task_titles:Default::default()};
+        let todo=|name:&str,task_id:&str,status|StudyTodo{id:name.into(),task_id:task_id.into(),title:name.into(),status,revision:1,created_ms:1,updated_ms:1,
+            started_ms:None,ended_ms:None,invalidated_ms:None,invalidated_reason:None};
+        assert_eq!(todo_header_summary(&data,Some("a")),None);
+        data.todos=vec![todo("other running","b",TodoStatus::Running),todo("invalid task","invalid",TodoStatus::Running),
+            todo("next","a",TodoStatus::Pending),todo("running","a",TodoStatus::Running),todo("prior","a",TodoStatus::Done),todo("removed","a",TodoStatus::Invalidated)];
+        assert_eq!(todo_header_summary(&data,Some("a")),Some(TodoHeaderSummary::Current("running".into())));
+        assert_eq!(todo_header_summary(&data,Some("invalid")),None);
+        data.todos[3].status=TodoStatus::Done;
+        assert_eq!(todo_header_summary(&data,Some("a")),Some(TodoHeaderSummary::Current("next".into())));
+        data.todos[2].status=TodoStatus::Done;
+        assert_eq!(todo_header_summary(&data,Some("a")),Some(TodoHeaderSummary::Complete));
+        assert_eq!(todo_header_summary(&data,None),Some(TodoHeaderSummary::Current("other running".into())));
+        data.todos.retain(|item|item.status==TodoStatus::Invalidated);
+        assert_eq!(todo_header_summary(&data,Some("a")),None);
+    }
+
     #[test]
     fn todo_progress_title_ring_is_compact_and_empty_has_no_completion_arc(){
         let r=TODO_HEADER_RING;
