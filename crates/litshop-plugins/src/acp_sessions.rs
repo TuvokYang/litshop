@@ -398,7 +398,7 @@ pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpE
 use session_logical::SessionLoop;
 pub use session_logical::XmlExecution;
 #[cfg(feature="interactive-test-lane")]
-pub use interactive_fixture::{ControlledInteractiveReady,ControlledPreparedOwnerInput};
+pub use interactive_fixture::{ControlledInteractiveReady,ControlledPreparedOwnerInput,ControlledWriterObservation,ControlledWriterReceipt};
 use crate::agent_loop::{LoopEvent,LoopEffect,LoopPermit,LoopPhase,ProviderEnd,ToolResult,TerminalReason};
 use crate::research_xml::XmlToolCall;
 /// Host-owned turn metadata; never an ACP tool, model profile, system prompt or archive entry.

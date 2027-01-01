@@ -224,6 +224,32 @@ impl WriterObserver{
         Ok(Some(WriterReceipt{identity:bound.identity}))
     }
 }
+
+/// A positive queue-bit observation from the exact existing ACP writer.
+/// The fields are private and this move-only receipt is not a provider
+/// acknowledgment. Research consumes it in its exclusive journal lane.
+#[cfg(feature="interactive-test-lane")]
+pub struct ControlledWriterReceipt(WriterReceipt);
+#[cfg(feature="interactive-test-lane")]
+impl ControlledWriterReceipt{
+    pub fn request_id(&self)->&str{&self.0.identity.request}
+    pub fn logical_id(&self)->&str{&self.0.identity.logical_id}
+    pub fn physical_turn(&self)->u64{self.0.identity.ready.next_turn}
+    pub fn started_count(&self)->u64{self.0.identity.ready.started_count+1}
+    pub fn bound_wire_sha256(&self)->&str{&self.0.identity.bound_sha256}
+    pub fn local_id(&self)->&str{self.0.identity.ready.scope.task_attempt_id.as_deref().unwrap_or("")}
+    pub fn epoch(&self)->&str{&self.0.identity.ready.epoch}
+}
+#[cfg(feature="interactive-test-lane")]
+pub struct ControlledWriterObservation(WriterObserver);
+#[cfg(feature="interactive-test-lane")]
+impl ControlledWriterObservation{
+    pub fn take_admitted(&mut self)->Result<Option<ControlledWriterReceipt>>{
+        let exact=self.0.expected.clone();
+        Ok(self.0.take(&exact)?.map(ControlledWriterReceipt))
+    }
+}
+
 impl PreparedWriterWitness{
     fn bind(self,s:&State,dispatch:&crate::acp::CancelHandle,request:&str,logical:&str,turn:u64,bound:&str)->Result<()>{
         let wanted=&self.identity;
@@ -327,6 +353,52 @@ impl SessionManager{
             &&guard.check_bytes(p.bound.as_bytes()).is_ok()&&authority()
             &&entry.shared.lock().is_ok_and(|s|exact(&s)&&same_guard(&authority,&s.logical.authority_guard()))
     }
+    /// Consumes exactly the prepared reserved window. The sole Research
+    /// owner must retain its original mutable writer while awaiting the
+    /// returned admission observation. No retry on any error or absence.
+    pub fn release_controlled_owner_input(&self,id:&str,ready:&ControlledInteractiveReady,
+        input:ControlledPreparedOwnerInput,host_guard:crate::acp::OwnedTurnGuard,
+        writer_guard:crate::acp::OwnedTurnGuard)->Result<(u64,ControlledWriterObservation)>{
+        ensure!(host_guard()&&self.controlled_owner_input_current(id,ready,&input),"Committed controlled owner input unavailable");
+        let ControlledPreparedOwnerInput{prepared:p,owner_input_sha256,bound_wire_sha256,prefix_sha256,seal,worker}=input;
+        ensure!(sha(p.text.as_bytes())==owner_input_sha256&&sha(p.bound.as_bytes())==bound_wire_sha256&&seal==ready.seal,
+            "Committed controlled owner wire changed");
+        let entry=self.entries.get(id).context("Unknown controlled actor")?;
+        let (authority,guard)={
+            let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled actor unavailable"))?;
+            ensure!(ready.matches_shape(entry,&s)&&s.logical.fixture_reserved(&p.request,&p.logical_id),
+                "Reserved controlled actor changed");
+            (s.logical.authority_guard().context("Controlled actor authority unavailable")?,s.result_guard.clone())
+        };
+        let state=Arc::downgrade(&entry.shared);
+        let exact_ready=p.ready.clone();let logical=p.logical_id.clone();
+        let local=id.to_owned();let input_text=p.text.clone();let bound=p.bound.clone();let life=p.lifetime.clone();
+        let project=p.ready.scope.project_id.as_deref().and_then(|x|uuid::Uuid::parse_str(x).ok());
+        // Same immutable archive prefix and real current role/lifecycle are
+        // checked outside the State mutex before the journal and wire.
+        let current=Arc::new(move||{
+            if !host_guard()||!authority()||!life.live()||worker.strong_count()==0{return false}
+            let actor=||state.upgrade().is_some_and(|a|a.lock().is_ok_and(|s|
+                exact_ready.admitted(&s,&logical)&&same_guard(&authority,&s.logical.authority_guard())));
+            actor()&&verified_ready_transcript(&local,&exact_ready).is_ok_and(|v|v==prefix_sha256)
+                &&guard.project_prompt_for_scope(&input_text,project).is_ok_and(|v|v==input_text)
+                &&guard.check_bytes(bound.as_bytes()).is_ok()&&host_guard()&&authority()&&actor()
+        }) as crate::acp::OwnedTurnGuard;
+        let before_journal=current.clone();
+        let before_writer=Arc::new(move||current()&&writer_guard()&&current()) as crate::acp::OwnedTurnGuard;
+        let identity=WriterIdentity{ready:p.ready.clone(),request:p.request.clone(),logical_id:p.logical_id.clone(),bound_sha256:bound_wire_sha256};
+        let (publish,receiver)=mpsc::sync_channel(1);
+        let witness=PreparedWriterWitness{identity:identity.clone(),expected_generation:p.generation,publish};
+        let observer=WriterObserver{expected:identity,receiver,bound:None,consumed:false};
+        let release=FixtureRelease{ready:p.ready,request:p.request,logical_id:p.logical_id,bound:p.bound,
+            environment:p.environment,before_journal,before_writer,witness:Some(witness)};
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled actor unavailable"))?;
+        ensure!(ready.matches_shape(entry,&s)&&s.logical.fixture_reserved(&release.request,&release.logical_id),
+            "Reserved controlled actor changed before queue admission");
+        let turn=Self::send_locked_reviewed(entry,&mut s,p.text.clone(),p.text,vec![],None,None,true,true,Some(TurnRelease::InteractiveFixture(release)))?;
+        Ok((turn,ControlledWriterObservation(observer)))
+    }
+
 }
 /// Move-only fixture intent. The digest is observed before actual queue
 /// admission, but there is no claim of crash-safe scheduler persistence.
