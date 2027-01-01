@@ -40,7 +40,7 @@ import path from 'node:path';
 test('actual packaged shared production component is loaded; fixture and separate visual are absent',async()=>{
   const root=path.join(__dirname,'webview');
   const assets=await readdir(root);
-  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','chat-history-assembly.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','evidence-client.js','gallery.css','handoff-card.js','handoff-client.js','handoff-presentation.js','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','native-research-contract.js','native-research-index.js','native-research.css','research-board-events.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js']);
+  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','chat-history-assembly.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','evidence-client.js','gallery.css','handoff-card.js','handoff-client.js','handoff-presentation.js','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','native-research-contract.js','native-research-index.js','native-research.css','quick-assistant-history-contract.js','quick-assistant-history-index.js','quick-assistant-history.css','research-board-events.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js']);
   const real=await readFile(path.join(root,'index.html'),'utf8');
   assert(!real.includes('preview.js'));
   const rendered=productionWebviewHtml(real,base);
@@ -51,8 +51,16 @@ test('actual packaged shared production component is loaded; fixture and separat
   assert(!script.includes('preview.js'));assert(!script.includes('agent.settings.review'));
   const settings=await readFile(path.join(root,'agent-settings-index.js'),'utf8');
   assert.match(settings,/agent\.settings\.ready/);assert.match(settings,/AgentSettingsView/);assert(!settings.includes('agent_settings_peer')&&!settings.includes('fetch('));
+  const history=await readFile(path.join(root,'quick-assistant-history-index.js'),'utf8');
+  const historyContract=await readFile(path.join(root,'quick-assistant-history-contract.js'),'utf8');
+  assert.match(history,/quickAssistant\.archiveReady/);
+  assert.match(history,/quickAssistant\.archiveIntent/);
+  assert.match(history,/textContent/);
+  assert(!/\bfetch\s*\(|innerHTML|quickAssistant\.liveIntent/.test(history));
+  assert.match(historyContract,/decodeQuickHistoryState/);
   const excludes=await readFile(path.join(__dirname,'..','.vscodeignore'),'utf8');
   assert(excludes.includes('dist/agent_settings_native.test.js')&&excludes.includes('dist/agent_settings_peer.js'));
+  assert(excludes.includes('dist/quick_assistant_history.test.js')&&excludes.includes('dist/quick_assistant_history_actual*.cjs'));
   const library=await readFile(path.join(root,'library.html'),'utf8');
   const renderedLibrary=productionWebviewHtml(library,{variant:'library',cspSource:base.cspSource,scriptUri:'https://host/library-index.js',styles:{'gallery.css':'https://host/gallery.css','library.css':'https://host/library.css'},nonce:base.nonce});
   assert(!/img-src[^;]+data:/.test(renderedLibrary));assert.match(renderedLibrary,/<main id="workspace"><\/main>/);assert(!renderedLibrary.includes('library-preview'));
