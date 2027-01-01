@@ -42,13 +42,18 @@ fn preview(text:&str,limit:usize)->String{preview_visible(&approval_visible(text
 fn value_name(value:&ConfigValue,name:&str)->String{
     match value{
         ConfigValue::Boolean(value)=>i18n::compact(if *value{"agent.settings.on"}else{"agent.settings.off"}).into(),
-        ConfigValue::Select(id)=>if id==name{approval_visible(name)}else{format!("{} · {}",approval_visible(name),approval_visible(id))},
+        ConfigValue::Select(_)=>approval_visible(name),
     }
 }
-fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>)->PopupMenu{
+fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>,prefix:Option<&str>)->PopupMenu{
     for (value,name) in &option.values{
+        let visible=value_name(value,name);
+        // A user must be able to distinguish the offered choices without
+        // raw protocol IDs. Ambiguous display labels stay in full settings.
+        if option.values.iter().filter(|(v,n)|value_name(v,n)==visible).count()!=1{continue;}
         let value=value.clone();let oid=option.id.clone();let session=id.to_owned();let epoch=epoch.to_owned();let weak=weak.clone();
-        menu=menu.item(PopupMenuItem::new(value_name(&value,name)).checked(value==option.current)
+        let label=if let Some(prefix)=prefix{format!("{prefix} · {visible}")}else{visible};
+        menu=menu.item(PopupMenuItem::new(label).checked(value==option.current)
             .on_click(move|_,_,cx|{
                 let _=weak.update(cx,|this,cx|{
                     // A menu from another tab or older provider projection
@@ -88,21 +93,57 @@ fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:
 fn composer_primary(o:&AgentOptionView)->Option<u8>{
     o.research_control_allowed().then(||composer_primary_kind(o.category.as_deref(),&o.id)).flatten()
 }
+fn append_capacity_choices(mut menu:PopupMenu,choices:&[AgentOptionView],id:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>)->PopupMenu{
+    for option in choices{
+        let key=match option.model_capacity_control(){
+            Some(ModelCapacityControl::ContextWindow)=>"agent.live.context-window-choice",
+            Some(ModelCapacityControl::MaxOutput)=>"agent.live.max-output-choice",
+            None=>continue,
+        };
+        // A flat menu must not force a choice between indistinguishable
+        // labels. Leave ambiguous provider settings in full Agent config.
+        let labels=option.values.iter().map(|(_,name)|approval_visible(name)).collect::<BTreeSet<_>>();
+        if labels.len()!=option.values.len(){continue;}
+        menu=choice_items(menu,option,id,epoch,revision,weak,Some(i18n::text(key)));
+    }
+    menu
+}
+fn model_hover(status:Option<&SessionStatus>,name:&str)->String{
+    // Only live reported capacity, actual selected tiers and current
+    // accepted input modalities. No catalog inference or internal option IDs.
+    let observed=status.filter(|s|matches!(s.phase,SessionPhase::Ready|SessionPhase::Running));
+    let window=observed.and_then(|s|s.usage.context.as_ref()).filter(|u|u.size>0).map(|u|compact_number(u.size)).unwrap_or_else(||"—".into());
+    let choices=observed.and_then(|s|s.negotiated.as_ref()).map(|caps|capacity_groups(&caps.options)).unwrap_or_default();
+    let context_tier=choices.iter().find(|o|o.model_capacity_control()==Some(ModelCapacityControl::ContextWindow)).map(exact_current);
+    let output=choices.iter().find(|o|o.model_capacity_control()==Some(ModelCapacityControl::MaxOutput)).map(exact_current);
+    let modes=observed.and_then(|s|s.negotiated.as_ref()).map(|caps|{
+        let p=caps.prompt_capabilities;
+        [("agent.model.text-input",p.text),("agent.model.image-input",p.image),("agent.model.audio-input",p.audio),("agent.model.embedded-context",p.embedded_resource)]
+            .into_iter().filter_map(|(key,yes)|yes.then(||i18n::text(key))).collect::<Vec<_>>().join(" · ")
+    }).filter(|s|!s.is_empty()).unwrap_or_else(||"—".into());
+    let mut rows=vec![approval_visible(name),format!("{}: {window}",i18n::text("agent.live.context-window-choice"))];
+    if let Some(tier)=context_tier{rows.push(format!("{}: {tier}",i18n::text("agent.live.context-tier")));}
+    rows.push(match output{Some(tier)=>format!("{}: {tier}",i18n::text("agent.live.output-tier")),None=>format!("{}: —",i18n::text("agent.live.max-output-choice"))});
+    rows.push(format!("{}: {modes}",i18n::text("agent.live.input-capabilities")));
+    rows.join("\n")
+}
 fn direct_control(option:&AgentOptionView,index:usize,kind:u8,status:&SessionStatus,enabled:bool,compact:bool,weak:WeakEntity<AgentWindow>,cx:&App)->impl IntoElement{
     let current=exact_current(option);
-    let exact=match &option.current{ConfigValue::Boolean(v)=>v.to_string(),ConfigValue::Select(v)=>approval_visible(v)};
-    let tip=format!("{} · {}\n{} = {}{}",approval_visible(&option.label),current,approval_visible(&option.id),exact,option.description.as_ref().map(|v|format!("\n{}",approval_visible(v))).unwrap_or_default());
+    let tip=if kind==0{model_hover(Some(status),&current)}else{format!("{}: {}",approval_visible(&option.label),current)};
+    let choices=if kind==0{status.negotiated.as_ref().map(|n|capacity_groups(&n.options)).unwrap_or_default()}else{vec![]};
     let id=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
     let icon=if kind==0{"agent"}else{"research"};let option=option.clone();
     let text=preview_visible(&current,16);
     let button=flat_dropdown(SharedString::from(format!("live-acp-option-{}-{}-{}-{index}",status.local_id,status.session_epoch,status.config_revision)),icon,&text,tip,enabled,compact,cx);
-    button.dropdown_menu_with_anchor(gpui::Corner::BottomLeft,move|menu,_,_|choice_items(menu,&option,&id,&epoch,revision,&weak))
+    button.dropdown_menu_with_anchor(gpui::Corner::BottomLeft,move|menu,_,_|{
+        let menu=choice_items(menu,&option,&id,&epoch,revision,&weak,None);
+        append_capacity_choices(menu,&choices,&id,&epoch,revision,&weak)
+    })
 }
-fn readonly_current(id:&'static str,icon:&'static str,label:&'static str,value:&str,compact:bool,palette:ComposerPalette)->gpui::Stateful<Div>{
-    let tip:SharedString=format!("{} · {}",i18n::text(label),approval_visible(value)).into();
+fn readonly_current(id:&'static str,icon:&'static str,tip:String,value:&str,compact:bool,palette:ComposerPalette)->gpui::Stateful<Div>{
+    let tip:SharedString=tip.into();
     div().id(id).min_w_0().flex().items_center().gap_1()
         .h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).px_2().justify_center().rounded(px(6.))
-
         .text_xs().text_color(rgb(palette.muted))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .children(compact.then(||ds::icon(icon,palette.muted,15.)))
@@ -130,8 +171,31 @@ fn action_with_palette(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18
         .children((!compact).then_some(label.label));
     if enabled{control.cursor_pointer().tab_index(0).hover(move|s|s.bg(rgb(palette.hover))).active(move|s|s.bg(rgb(palette.active))).focus(move|s|s.bg(rgb(palette.hover)))}else{control}
 }
-pub(super) fn composer_profile(name:&str,compact:bool,cx:&App)->gpui::Stateful<Div>{
-    readonly_current("live-acp-profile","plug","agent.config",name,compact,composer_palette(cx))
+pub(super) fn composer_profile(name:&str,local:&str,status:Option<&SessionStatus>,disconnect:bool,compact:bool,cx:&mut Context<AgentWindow>)->gpui::AnyElement{
+    let has_model=status.and_then(|s|s.negotiated.as_ref()).is_some_and(|n|n.options.iter().any(|o|composer_primary(o)==Some(0)));
+    let tip=if has_model{approval_visible(name)}else{model_hover(status,name)};
+    if !disconnect{return readonly_current("live-acp-profile","agent",tip,name,compact,composer_palette(cx)).into_any_element();}
+    // If the provider does not report a model selector, this existing Agent
+    // configuration selection retains the same actual flat capacity choices.
+    // No additional selector, unknown config or nested menu is introduced.
+    let editable=status.is_some_and(|s|s.phase==SessionPhase::Ready&&s.active_turn.is_none()&&!s.config_pending&&!s.quota_pending);
+    let choices=if !has_model&&editable{status.and_then(|s|s.negotiated.as_ref()).map(|n|capacity_groups(&n.options)).unwrap_or_default()}else{vec![]};
+    let epoch=status.map(|s|s.session_epoch.clone());let revision=status.map(|s|s.config_revision);
+    let local=local.to_owned();let weak=cx.weak_entity();
+    flat_dropdown("live-acp-profile","agent",&preview(name,16),tip,true,compact,cx)
+        .dropdown_menu_with_anchor(gpui::Corner::BottomLeft,move|menu,_,_|{
+            let menu=match (&epoch,revision){
+                (Some(epoch),Some(revision))=>append_capacity_choices(menu,&choices,&local,epoch,revision,&weak),
+                _=>menu,
+            };
+            let weak=weak.clone();let local=local.clone();let epoch=epoch.clone();
+            menu.item(PopupMenuItem::new(i18n::text("agent.disconnect")).on_click(move|_,_,cx|{
+                let _=weak.update(cx,|agent,cx|{
+                    if agent.active!=local||agent.manager.status(&local).map(|s|s.session_epoch)!=epoch{return;}
+                    let result=agent.disconnect();agent.report(result,cx);
+                });
+            }))
+        }).into_any_element()
 }
 fn context_ratio(used:Option<u64>,size:Option<u64>)->Option<f32>{
     match (used,size){(Some(used),Some(size)) if size>0=>Some((used as f64/size as f64).clamp(0.,1.) as f32),_=>None}
@@ -263,19 +327,16 @@ impl UsageDisplay{
         let ratio=context_ratio(self.context_used,self.context_size);
         let detail=self.clone();let palette=composer_palette(cx);
         let warning=status.is_some_and(|s|s.cache_reuse_warning_revision.is_some());
-        let binding=status.map(ContextChoiceBinding::new);
-        let choices=status.and_then(|s|s.negotiated.as_ref()).map(|caps|capacity_groups(&caps.options)).unwrap_or_default();
-        let weak=cx.weak_entity();
         let mut tip=self.tooltip();
-        if warning{tip.push('\n');tip.push_str(i18n::text("agent.live.cache-reuse-warning"));}
-        let session=binding.as_ref().map(|s|format!("{}-{}-{}",s.local,s.epoch,s.revision)).unwrap_or_else(||format!("draft-{local}"));
+        if warning{tip.push('\n');tip.push_str(i18n::text("agent.live.cache-reuse-warning-label"));}
+        let session=status.map(|s|format!("{}-{}-{}",s.local_id,s.session_epoch,s.config_revision)).unwrap_or_else(||format!("draft-{local}"));
         let trigger=Button::new("live-acp-usage").small().custom(flat_variant(cx)).rounded(px(COMPOSER_CONTROL_SIZE/2.))
             .size(px(COMPOSER_CONTROL_SIZE)).px_0().tooltip(tip).child(context_ring_badged(ratio,22.,warning,palette));
-        // One click surface for context breakdown, the active cache advisory
-        // and actual capacity choices. No extra gear, nested menu or prompt.
+        // Context usage only. Configuration belongs to the existing model
+        // or Agent configuration selection, never this read-only ring.
         gpui_component::popover::Popover::new(SharedString::from(format!("live-acp-context-{session}")))
             .anchor(gpui::Corner::BottomRight).trigger(trigger).appearance(true).overlay_closable(true)
-            .content(move|_,_,_|context_detail(&detail,palette,warning,&choices,binding.as_ref(),&weak))
+            .content(move|_,_,_|context_detail(&detail,palette,warning))
     }
 
 }
@@ -305,14 +366,6 @@ fn context_ring_badged(ratio:Option<f32>,size:f32,warning:bool,palette:ComposerP
     div().relative().size(px(size)).flex_shrink_0().child(context_ring(ratio,size,palette))
         .children(warning.then(||div().absolute().top(px(0.)).right(px(0.)).size(px(5.)).rounded_full().bg(rgb(palette.warning))))
 }
-#[derive(Clone)]
-struct ContextChoiceBinding{local:String,epoch:String,revision:u64,enabled:bool}
-impl ContextChoiceBinding{
-    fn new(status:&SessionStatus)->Self{
-        Self{local:status.local_id.clone(),epoch:status.session_epoch.clone(),revision:status.config_revision,
-            enabled:status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending&&!status.quota_pending}
-    }
-}
 fn unique_capacity_groups<T>(options:&[T],control:impl Fn(&T)->Option<ModelCapacityControl>)->Vec<&T>{
     // Do not guess between two independently advertised options with the
     // same meaning. The full provider configuration remains in Agent settings.
@@ -325,39 +378,13 @@ fn unique_capacity_groups<T>(options:&[T],control:impl Fn(&T)->Option<ModelCapac
 fn capacity_groups(options:&[AgentOptionView])->Vec<AgentOptionView>{
     unique_capacity_groups(options,AgentOptionView::model_capacity_control).into_iter().cloned().collect()
 }
-fn capacity_group(option:&AgentOptionView,index:usize,binding:&ContextChoiceBinding,weak:&WeakEntity<AgentWindow>,palette:ComposerPalette)->Div{
-    let Some(source)=capacity_choice_key(option)else{return div()};
-    let title=match option.model_capacity_control(){
-        Some(ModelCapacityControl::ContextWindow)=>"agent.live.context-window-choice",
-        Some(ModelCapacityControl::MaxOutput)=>"agent.live.max-output-choice",
-        None=>return div(),
-    };
-    div().flex().flex_col().gap_1().py_1()
-        .child(div().id(("live-acp-capacity-heading",index)).text_xs().text_color(rgb(palette.muted)).child(i18n::text(title))
-            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(source)).build(window,cx)))
-        .child(div().flex().flex_wrap().items_center().gap_1()
-            .children(option.values.iter().enumerate().map(|(choice,(value,name))|{
-                let selected=*value==option.current;let value=value.clone();let id=option.id.clone();
-                let label=if selected{format!("✓ {}",approval_visible(name))}else{approval_visible(name)};
-                let binding=binding.clone();let weak=weak.clone();
-                Button::new(SharedString::from(format!("live-acp-capacity-{index}-{choice}"))).small().ghost()
-                    .when(selected,|b|b.outline()).label(label).disabled(!binding.enabled)
-                    .on_click(move|_,_,cx|{
-                        let _=weak.update(cx,|agent,cx|{
-                            if agent.active!=binding.local||agent.manager.status(&binding.local).is_none_or(|s|s.session_epoch!=binding.epoch||s.config_revision!=binding.revision){return;}
-                            let result=agent.manager.set_config_option(&binding.local,binding.revision,&id,value.clone());
-                            agent.report_live_action(&binding.local,result,cx);
-                        });
-                    })
-            })))
-}
 fn displayed_context_breakdown(d:&UsageDisplay)->Vec<(&'static str,Option<u64>)>{
-    let mut rows=["agent.context.tools","agent.context.conversation","agent.context.system","agent.context.mcp"]
-        .into_iter().map(|key|(key,d.breakdown.iter().find(|(k,_)|*k==key).map(|(_,n)|*n))).collect::<Vec<_>>();
-    if let Some((_,n))=d.breakdown.iter().find(|(k,_)|*k=="agent.context.unknown"){rows.push(("agent.context.unknown",Some(*n)));}
-    rows
+    ["agent.context.tools","agent.context.conversation","agent.context.system","agent.context.mcp"]
+        .into_iter().map(|key|(key,d.breakdown.iter().find(|(k,_)|*k==key).map(|(_,n)|*n))).collect()
+    // The actual remainder stays in the telemetry receipt; the ring
+    // intentionally presents only the four requested categories.
 }
-fn context_detail(d:&UsageDisplay,palette:ComposerPalette,warning:bool,choices:&[AgentOptionView],binding:Option<&ContextChoiceBinding>,weak:&WeakEntity<AgentWindow>)->Div{
+fn context_detail(d:&UsageDisplay,palette:ComposerPalette,warning:bool)->Div{
     let ratio=context_ratio(d.context_used,d.context_size);
     // Always disclose unknown values as unknown; never compute categories
     // from selected tiers or copy the aggregate into missing category rows.
@@ -374,9 +401,7 @@ fn context_detail(d:&UsageDisplay,palette:ComposerPalette,warning:bool,choices:&
                     .child(div().flex_1().text_sm().child(i18n::text(key)))
                     .child(div().text_sm().text_color(rgb(if value.is_some(){palette.ink}else{palette.muted})).child(value.map(compact_number).unwrap_or_else(||"—".into())))
             }))
-            .children(warning.then(||div().text_xs().px_2().py_1().text_color(rgb(palette.warning)).child(i18n::text("agent.live.cache-reuse-warning"))))
-            .children(binding.into_iter().flat_map(|binding|choices.iter().enumerate().map(move|(index,option)|capacity_group(option,index,binding,weak,palette))))
-            .children(d.details.iter().cloned().map(|row|div().text_xs().px_2().py_1().child(row))))
+            .children(warning.then(||div().text_xs().px_2().py_1().text_color(rgb(palette.warning)).child(i18n::text("agent.live.cache-reuse-warning-label")))))
 }
 fn token_line(title:&str,counts:&litshop_plugins::agent_telemetry::TokenUsage)->String{
     let rows=[
@@ -549,11 +574,7 @@ impl AgentWindow{
         cx.notify();
     }
     pub(super) fn render_live_session_usage(&self,status:Option<&SessionStatus>,cx:&mut Context<Self>)->Div{
-        let mut display=status.map(|s|usage_display(&s.usage)).unwrap_or_default();
-        if let Some(status)=status{
-            if status.host_context_budget.0.is_some(){display.details.push(format!("{}: {}",i18n::text("agent.budget.label"),status.host_context_budget.display()));}
-            if let Some(stats)=status.turn_statistics.as_deref(){append_turn_statistics(&mut display,stats);}
-        }
+        let display=status.map(|s|usage_display(&s.usage)).unwrap_or_default();
         div().flex().items_center().gap_1().flex_shrink_0()
             .child(display.render(status,&self.active,cx))
     }
@@ -612,7 +633,7 @@ impl AgentWindow{
         let has_model=primary.iter().any(|(kind,_,_)|*kind==0);
         let weak=cx.weak_entity();
         div().flex().min_w_0().items_center().gap_1()
-            .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent","agent.settings.model",v,compact,composer_palette(cx)))).flatten())
+            .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent",model_hover(Some(status),v),v,compact,composer_palette(cx)))).flatten())
             .children(primary.into_iter().map(|(kind,i,o)|direct_control(o,i,kind,status,enabled,compact,weak.clone(),cx)))
     }
 
@@ -621,7 +642,7 @@ impl AgentWindow{
 mod tests{
     use super::*;
     #[test]
-    fn capacity_only_peer_uses_context_ring_not_extra_primary_selector(){
+    fn capacity_only_peer_uses_existing_model_config_not_extra_primary_selector(){
         assert_eq!(composer_primary_kind(Some("context_window"),"contextWindow"),None);
         assert_eq!(composer_primary_kind(Some("max_output_tokens"),"maxOutputTokens"),None);
         assert_eq!(composer_primary_kind(None,"contextWindow"),None);
@@ -634,13 +655,21 @@ mod tests{
         assert_eq!(composer_primary_kind(Some("mode"),"model"),None);
     }
     #[test]
-    fn capacity_popup_keeps_two_flat_unambiguous_provider_groups(){
+    fn model_config_keeps_two_flat_unambiguous_provider_groups(){
         use ModelCapacityControl::{ContextWindow,MaxOutput};
         let actual=[("output",Some(MaxOutput)),("speed",None),("context",Some(ContextWindow)),("model",None)];
         assert_eq!(unique_capacity_groups(&actual,|o|o.1).into_iter().map(|o|o.0).collect::<Vec<_>>(),vec!["context","output"]);
         let ambiguous=[("context",Some(ContextWindow)),("other-context",Some(ContextWindow)),("output",Some(MaxOutput))];
         assert_eq!(unique_capacity_groups(&ambiguous,|o|o.1).into_iter().map(|o|o.0).collect::<Vec<_>>(),vec!["output"]);
         assert!(unique_capacity_groups(&[("model",None)],|o|o.1).is_empty());
+    }
+    #[test]
+    fn model_hover_unknown_capacity_and_capabilities_are_not_inferred(){
+        let hover=model_hover(None,"Fixture");
+        assert!(hover.contains(&format!("{}: —",i18n::text("agent.live.context-window-choice"))));
+        assert!(hover.contains(&format!("{}: —",i18n::text("agent.live.max-output-choice"))));
+        assert!(hover.contains(&format!("{}: —",i18n::text("agent.live.input-capabilities"))));
+        assert!(!hover.contains("ACP"));
     }
     #[test]
     fn unknown_context_rows_remain_unknown_and_zero_remains_observed(){
@@ -651,8 +680,7 @@ mod tests{
         d.breakdown=vec![("agent.context.tools",0),("agent.context.mcp",2),("agent.context.unknown",5)];
         assert_eq!(displayed_context_breakdown(&d),vec![
             ("agent.context.tools",Some(0)),("agent.context.conversation",None),
-            ("agent.context.system",None),("agent.context.mcp",Some(2)),
-            ("agent.context.unknown",Some(5))]);
+            ("agent.context.system",None),("agent.context.mcp",Some(2))]);
     }
     #[test]
     fn selected_session_uses_only_its_current_reported_usage(){
