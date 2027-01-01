@@ -102,6 +102,15 @@ pub(super) enum QuickAssistantPhase{Idle,AwaitingReview,Opening,Ready,Responding
 pub(super) struct QuickAssistantMessage{pub human:bool,pub text:String}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub(super) struct QuickProfileChoice{pub id:Uuid,pub label:String}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct QuickLiteratureChoice{pub unit:String,pub revision:u64,pub title:String}
+#[derive(Clone)]
+pub(super) enum QuickExcerptSelection{
+    Managed{unit:String,revision:u64,attachment:String,version:u64,sha256:String,range:std::ops::Range<usize>,quote:String},
+    Local{source:Arc<litshop_core::editable_text::EditableTextSource>,encoding:litshop_publication::text_encoding::TextEncoding,range:std::ops::Range<usize>,quote:String},
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct QuickMaterialReviewProjection{pub id:Uuid,pub question:String,pub visible:String}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub(super) struct QuickLaunchProjection{pub id:Uuid,pub details:QuickLaunchDetails}
 /// Plain typed review only. No arbitrary serialized internal object is
@@ -132,7 +141,7 @@ pub(super) enum QuickAckOutcome{Accepted,Rejected,Unconfirmed}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct QuickAck{pub request:Uuid,pub outcome:QuickAckOutcome}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub(super) enum QuickHostNotice{ChooseProfile,NoProfiles,ProfileChanged,ReviewFailed,Opening,AuthenticationNeeded,Failed,ArchiveUncertain,CleanupPending,Stopped,Withheld,Pausing,LaunchNotAdmitted}
+pub(super) enum QuickHostNotice{ChooseProfile,NoProfiles,ProfileChanged,ReviewFailed,Opening,AuthenticationNeeded,Failed,ArchiveUncertain,CleanupPending,Stopped,Withheld,Pausing,LaunchNotAdmitted,MaterialReviewChanged,MaterialQuestionRejected}
 impl QuickHostNotice{
     fn key(self)->&'static str{match self{
         Self::ChooseProfile=>"quick-assistant.choose-profile",Self::NoProfiles=>"quick-assistant.no-profiles",
@@ -140,7 +149,8 @@ impl QuickHostNotice{
         Self::AuthenticationNeeded=>"quick-assistant.authentication",Self::Failed=>"quick-assistant.failed",
         Self::ArchiveUncertain=>"quick-assistant.archive-uncertain",Self::CleanupPending=>"quick-assistant.cleanup-pending",
         Self::Stopped=>"quick-assistant.stopped",Self::Withheld=>"quick-assistant.withheld",Self::Pausing=>"quick-assistant.pausing",
-        Self::LaunchNotAdmitted=>"quick-assistant.launch-not-admitted",
+        Self::LaunchNotAdmitted=>"quick-assistant.launch-not-admitted",Self::MaterialReviewChanged=>"quick-assistant.material-changed",
+        Self::MaterialQuestionRejected=>"quick-assistant.material-question-rejected",
     }}
 }
 /// All IDs are host-local binding witnesses; no model/provider or user
@@ -154,6 +164,8 @@ pub(super) struct QuickAssistantSnapshot{
     pub profiles:Vec<QuickProfileChoice>,pub launch_review:Option<QuickLaunchProjection>,pub ack:Option<QuickAck>,
     pub archive:Option<QuickArchiveStamp>,pub notice:Option<QuickHostNotice>,
     pub history_truncated:bool,pub live_incomplete:bool,
+    pub can_material:bool,pub materials:Vec<litshop_research::quick_assistant_materials::QuickMaterialPreview>,
+    pub material_review:Option<QuickMaterialReviewProjection>,
 }
 impl QuickAssistantSnapshot{
     fn valid(&self,panel:Uuid)->bool{
@@ -166,6 +178,10 @@ impl QuickAssistantSnapshot{
             &&(self.profiles.is_empty()||self.phase==QuickAssistantPhase::Idle)
             &&self.launch_review.as_ref().is_none_or(|r|r.details.bounded()&&self.phase==QuickAssistantPhase::AwaitingReview)
             &&self.archive.is_none_or(|v|v.revision>0)
+            &&self.materials.len()<=litshop_research::quick_assistant_materials::MAX_MATERIAL_ITEMS
+            &&serde_json::to_vec(&self.materials).is_ok_and(|v|v.len()<=litshop_research::quick_assistant_materials::MAX_MATERIAL_PROMPT_BYTES)
+            &&(!self.can_material||self.can_edit&&self.phase==QuickAssistantPhase::Ready)
+            &&self.material_review.as_ref().is_none_or(|r|self.phase==QuickAssistantPhase::Ready&&!self.can_send&&!self.can_edit&&!self.can_material&&!self.materials.is_empty()&&r.question.len()<=litshop_research::quick_assistant_materials::MAX_MATERIAL_QUESTION_BYTES&&r.visible.len()<=litshop_research::quick_assistant_materials::MAX_MATERIAL_PROMPT_BYTES)
             &&(!self.can_send||self.can_edit&&self.phase==QuickAssistantPhase::Ready)
             &&(!self.can_pause||self.phase==QuickAssistantPhase::Responding)
             &&(!self.can_new||matches!(self.phase,QuickAssistantPhase::Idle|QuickAssistantPhase::Ready|QuickAssistantPhase::Closed))
@@ -175,7 +191,8 @@ impl QuickAssistantSnapshot{
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct QuickAssistantViewKey{pub panel:Uuid,pub revision:u64}
-pub(super) enum QuickAssistantAction{NewConversation,SelectProfile(Uuid),ApproveLaunch(Uuid),DenyLaunch(Uuid),Send(String),Pause}
+pub(super) enum QuickAssistantAction{NewConversation,SelectProfile(Uuid),ApproveLaunch(Uuid),DenyLaunch(Uuid),Send(String),Pause,
+    AddLiterature{unit:String,revision:u64},AddExcerpt(QuickExcerptSelection),RemoveMaterial(usize),PrepareMaterial(String),ApproveMaterial(Uuid),DenyMaterial(Uuid)}
 /// Queued is a bounded host mailbox receipt, never model admission. The
 /// correlated QuickAck comes only from the actual owner worker.
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -252,7 +269,7 @@ impl QuickAssistantUi{
         let panel=cx.new(|cx|QuickAssistantView::new(weak,id,title_hit,window,cx));
         // Initial avatar click starts only the local owner/registry worker.
         // It neither creates a chat nor contacts a provider.
-        match crate::quick_assistant_bridge_ui::NativeQuickAssistantPort::spawn(id,guard){
+        match crate::quick_assistant_bridge_ui::NativeQuickAssistantPort::spawn_with_library(id,guard,root.clone()){
             Ok(port)=>{let _=panel.update(cx,|view,cx|view.attach(Box::new(port),cx));}
             Err(_)=>{}
         }
@@ -413,7 +430,7 @@ struct QuickAssistantView{
     owner:gpui::WeakEntity<Workbench>,id:Uuid,draft:Entity<InputState>,title_hit:Rc<Cell<Option<TitleHit>>>,
     _draft_subscription:gpui::Subscription,scroll:ScrollHandle,
     port:Option<Box<dyn QuickAssistantUiPort>>,projection:Option<QuickAssistantSnapshot>,
-    pending:Option<PendingAction>,clear_draft:Option<String>,notice:Option<&'static str>,retired:bool,read_fault:bool,last_archive:Option<QuickArchiveStamp>,expanded_review:Option<Uuid>,
+    pending:Option<PendingAction>,clear_draft:Option<String>,notice:Option<&'static str>,retired:bool,read_fault:bool,last_archive:Option<QuickArchiveStamp>,expanded_review:Option<Uuid>,material_picker:bool,material_filter:Entity<InputState>,_filter_subscription:gpui::Subscription,excerpt_available:bool,
 }
 impl QuickAssistantView{
     fn new(owner:gpui::WeakEntity<Workbench>,id:Uuid,title_hit:Rc<Cell<Option<TitleHit>>>,window:&mut Window,cx:&mut Context<Self>)->Self{
@@ -421,7 +438,9 @@ impl QuickAssistantView{
         let sub=cx.subscribe(&draft,|_:&mut Self,_,event:&gpui_component::input::InputEvent,cx|{
             if matches!(event,gpui_component::input::InputEvent::Change){cx.notify();}
         });
-        Self{owner,id,draft,title_hit,_draft_subscription:sub,scroll:ScrollHandle::default(),port:None,projection:None,pending:None,clear_draft:None,notice:None,retired:false,read_fault:false,last_archive:None,expanded_review:None}
+        let material_filter=cx.new(|cx|InputState::new(window,cx).placeholder(i18n::text("quick-assistant.material-filter")));
+        let filter_subscription=cx.subscribe(&material_filter,|_:&mut Self,_,event:&gpui_component::input::InputEvent,cx|{if matches!(event,gpui_component::input::InputEvent::Change){cx.notify();}});
+        Self{owner,id,draft,title_hit,_draft_subscription:sub,scroll:ScrollHandle::default(),port:None,projection:None,pending:None,clear_draft:None,notice:None,retired:false,read_fault:false,last_archive:None,expanded_review:None,material_picker:false,material_filter,_filter_subscription:filter_subscription,excerpt_available:false}
     }
     fn attach(&mut self,port:Box<dyn QuickAssistantUiPort>,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.port.is_none()&&!self.retired,"Assistant view already bound");
@@ -434,6 +453,13 @@ impl QuickAssistantView{
         Ok(())
     }
     fn poll(&mut self,cx:&mut Context<Self>){
+        // Local in-memory selection availability is independent of provider
+        // projection revisions. Notify only when it actually changes.
+        let excerpt_available=self.projection.is_some()&&self.owner.read_with(cx,|owner,_|{
+            owner.quick_assistant.owner.as_ref().is_some_and(|o|o.panel==self.id&&o.current(&owner.root,&owner.library_open_epoch))
+                &&(owner.quick_managed_excerpt().is_some()||owner.quick_local_excerpt_possible())
+        }).unwrap_or(false);
+        if excerpt_available!=self.excerpt_available{self.excerpt_available=excerpt_available;cx.notify();}
         let Some(port)=self.port.as_mut()else{return;};
         let Ok(next)=port.snapshot()else{
             if !self.read_fault{
@@ -470,6 +496,7 @@ impl QuickAssistantView{
         }
         let follow=self.projection.is_none()||f32::from(self.scroll.max_offset().height+self.scroll.offset().y)<=24.;
         if next.launch_review.as_ref().map(|r|r.id)!=self.expanded_review{self.expanded_review=None;}
+        if !next.can_material{self.material_picker=false;}
         self.projection=Some(next);
         if follow{self.scroll.scroll_to_bottom();}
         cx.notify();
@@ -487,20 +514,43 @@ impl QuickAssistantView{
         let owner=self.owner.clone();let id=self.id;let watch=if close{self.retirement_watch()}else{None};
         cx.defer(move|app|{let _=owner.update(app,|this,cx|{this.quick_assistant.close_view(id,close,watch,cx);cx.notify();});});
     }
+    fn capture_quick_excerpt(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let selection=self.owner.update(cx,|owner,ocx|{
+            if owner.quick_assistant.owner.as_ref().is_none_or(|o|o.panel!=self.id||!o.current(&owner.root,&owner.library_open_epoch)){return None;}
+            if owner.editable_text.active(){owner.quick_capture_local_excerpt(window,ocx)}else{owner.quick_managed_excerpt()}
+        }).ok().flatten();
+        match selection{
+            Some(selection)=>self.act(QuickAssistantAction::AddExcerpt(selection),window,cx),
+            None=>{self.notice=Some("quick-assistant.material-select-excerpt");cx.notify();}
+        }
+    }
     fn act(&mut self,action:QuickAssistantAction,_window:&mut Window,cx:&mut Context<Self>){
         let Some(s)=self.projection.as_ref()else{return;};
         if self.retired||self.read_fault||self.pending.is_some(){return;}
+        if matches!(&action,QuickAssistantAction::AddLiterature{..}|QuickAssistantAction::AddExcerpt(_)|QuickAssistantAction::RemoveMaterial(_)|QuickAssistantAction::PrepareMaterial(_)|QuickAssistantAction::ApproveMaterial(_)|QuickAssistantAction::DenyMaterial(_))
+            &&!self.owner.read_with(cx,|owner,_|owner.profiles.superseded_target().is_none()
+                &&owner.quick_assistant.owner.as_ref().is_some_and(|o|o.panel==self.id&&o.current(&owner.root,&owner.library_open_epoch))).unwrap_or(false){return;}
         let allowed=match &action{
             QuickAssistantAction::NewConversation=>s.can_new,
             QuickAssistantAction::SelectProfile(id)=>s.profiles.iter().any(|p|p.id==*id),
             QuickAssistantAction::ApproveLaunch(id)|QuickAssistantAction::DenyLaunch(id)=>s.launch_review.as_ref().is_some_and(|r|r.id==*id),
-            QuickAssistantAction::Send(text)=>s.can_send&&!text.trim().is_empty(),QuickAssistantAction::Pause=>s.can_pause,
+            QuickAssistantAction::Send(text)=>s.can_send&&s.materials.is_empty()&&!text.trim().is_empty(),QuickAssistantAction::Pause=>s.can_pause,
+            QuickAssistantAction::AddLiterature{..}|QuickAssistantAction::AddExcerpt(_)=>s.can_material&&s.materials.len()<litshop_research::quick_assistant_materials::MAX_MATERIAL_ITEMS,
+            QuickAssistantAction::RemoveMaterial(index)=>s.can_material&&*index<s.materials.len(),
+            QuickAssistantAction::PrepareMaterial(text)=>s.can_material&&!s.materials.is_empty()&&!text.trim().is_empty(),
+            QuickAssistantAction::ApproveMaterial(id)=>s.material_review.as_ref().is_some_and(|r|r.id==*id&&self.draft.read(cx).value().as_ref()==r.question.as_str()),
+            QuickAssistantAction::DenyMaterial(id)=>s.material_review.as_ref().is_some_and(|r|r.id==*id),
         };
         if !allowed{return;}
-        let sent=match &action{QuickAssistantAction::Send(text)=>Some(text.clone()),_=>None};
+        let sent=match &action{
+            QuickAssistantAction::Send(text)=>Some(text.clone()),
+            QuickAssistantAction::ApproveMaterial(_)=>s.material_review.as_ref().map(|r|r.question.clone()),
+            _=>None
+        };
         let key=QuickAssistantViewKey{panel:self.id,revision:s.revision};
         let Some(port)=self.port.as_mut()else{return;};
         let request=Uuid::new_v4();
+        self.material_picker=false;
         self.notice=match port.request(key,request,action){
             QuickAssistantReceipt::Queued=>{self.pending=Some(PendingAction{request,text:sent});Some("quick-assistant.awaiting-receipt")},
             QuickAssistantReceipt::Rejected=>Some("quick-assistant.rejected"),
@@ -511,6 +561,13 @@ impl QuickAssistantView{
 }
 impl Drop for QuickAssistantView{
     fn drop(&mut self){let _=self.retire(QuickAssistantRetire::OwnerReleased);}
+}
+fn quick_material_chip(material:&litshop_research::quick_assistant_materials::QuickMaterialPreview)->String{
+    use litshop_research::quick_assistant_materials::QuickMaterialPreview::*;
+    match material{
+        Literature{citation}=>display_untrusted(&citation.title,90),
+        LiteratureExcerpt{excerpt,..}|SelectedTextExcerpt{excerpt}=>display_untrusted(excerpt,90),
+    }
 }
 fn quick_review_overview(label:&'static str,value:&str)->Div{
     div().min_w_0().flex().items_center().gap_2().text_xs()
@@ -571,8 +628,19 @@ impl Render for QuickAssistantView{
         let can_new=idle&&s.is_some_and(|v|v.can_new);
         let can_pause=idle&&s.is_some_and(|v|v.can_pause);
         let editable=idle&&s.is_some_and(|v|v.can_edit);
-        let can_send=idle&&s.is_some_and(|v|v.can_send)&&!self.draft.read(cx).value().trim().is_empty();
+        let can_send=idle&&s.is_some_and(|v|v.can_send&&(v.materials.is_empty()||v.can_material))&&!self.draft.read(cx).value().trim().is_empty();
         let responding=s.is_some_and(|v|matches!(v.phase,QuickAssistantPhase::Responding|QuickAssistantPhase::Closing));
+        let can_material=idle&&s.is_some_and(|v|v.can_material);
+        let can_add=can_material&&s.is_some_and(|v|v.materials.len()<litshop_research::quick_assistant_materials::MAX_MATERIAL_ITEMS);
+        let can_excerpt=can_add&&self.excerpt_available;
+        let material_choices=if can_add&&self.material_picker{
+            let query=self.material_filter.read(cx).value().to_string();
+            self.owner.read_with(cx,|owner,_|{
+                if owner.quick_assistant.owner.as_ref().is_some_and(|o|o.panel==self.id&&o.current(&owner.root,&owner.library_open_epoch)){
+                    owner.quick_literature_choices(&query)
+                }else{vec![]}
+            }).unwrap_or_default()
+        }else{vec![]};
         let title_hit=self.title_hit.clone();let panel=self.id;
         let title_measure=gpui::canvas(|_,_,_|(),move|bounds,(),window,_|{
             let hit=OwnerRect::actual(bounds).zip(OwnerRect::actual(window.content_mask().bounds)).map(|(bounds,clip)|TitleHit{panel,bounds,clip});
@@ -623,19 +691,66 @@ impl Render for QuickAssistantView{
                             .child(Button::new("quick-assistant-launch-approve").small().disabled(!idle)
                                 .label(i18n::compact("quick-assistant.launch-approve"))
                                 .on_click(cx.listener(move|this,_,w,cx|this.act(QuickAssistantAction::ApproveLaunch(id),w,cx)))))
+                }))
+                .children(s.material_review.as_ref().map(|review|{
+                    let id=review.id;
+                    div().min_w_0().flex().flex_col().gap_2().p_2().rounded(px(8.)).bg(rgb(ds::SURFACE))
+                        .child(div().text_sm().child(i18n::text("quick-assistant.material-review")))
+                        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("quick-assistant.material-review-limit")))
+                        // This is the exact persisted approved presentation.
+                        // Full wrapped value, not a title-only or raw JSON review.
+                        .child(div().id("quick-assistant-material-review-text").max_h(px(156.)).overflow_y_scroll()
+                            .min_w_0().flex().flex_col().children(review.visible.split('\n').map(|line|{
+                                if line.is_empty(){div().h(px(8.))}else{quick_review_value(line)}
+                            })))
+                        .child(div().flex().justify_end().gap_2()
+                            .child(Button::new("quick-assistant-material-deny").small().ghost().disabled(!idle)
+                                .label(i18n::compact("quick-assistant.material-cancel"))
+                                .on_click(cx.listener(move|this,_,w,cx|this.act(QuickAssistantAction::DenyMaterial(id),w,cx))))
+                            .child(Button::new("quick-assistant-material-approve").small().disabled(!idle)
+                                .label(i18n::compact("quick-assistant.material-approve"))
+                                .on_click(cx.listener(move|this,_,w,cx|this.act(QuickAssistantAction::ApproveMaterial(id),w,cx)))))
+                }))
+                .children((can_add&&self.material_picker).then(||{
+                    div().min_w_0().flex().flex_col().gap_1().p_2().rounded(px(8.)).bg(rgb(ds::SURFACE))
+                        .child(div().flex().items_center().justify_between().child(div().text_sm().child(i18n::text("quick-assistant.material-picker")))
+                            .child(Button::new("quick-assistant-material-picker-hide").small().ghost().child(ds::icon("close",ds::MUTED,14.))
+                                .on_click(cx.listener(|this,_,_,cx|{this.material_picker=false;cx.notify();}))))
+                        .child(Input::new(&self.material_filter))
+                        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("quick-assistant.material-picker-scope")))
+                        .child(div().id("quick-assistant-material-picker-list").max_h(px(126.)).overflow_y_scroll().flex().flex_col()
+                            .children(material_choices.is_empty().then(||div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("quick-assistant.material-no-matches"))))
+                            .children(material_choices.into_iter().enumerate().map(|(i,choice)|{
+                                let unit=choice.unit;let revision=choice.revision;
+                                div().id(("quick-assistant-material-choice",i)).min_w_0().flex().items_center().px_2().py_1().rounded_sm().cursor_pointer()
+                                    .hover(|s|s.bg(rgb(ds::HOVER))).child(div().min_w_0().truncate().text_sm().child(choice.title))
+                                    .on_click(cx.listener(move|this,_,w,cx|this.act(QuickAssistantAction::AddLiterature{unit:unit.clone(),revision},w,cx)))
+                            })))
                 }));
         }else{
             transcript=transcript.child(div().flex_1().flex().items_center().justify_center().px_3()
                 .child(div().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("quick-assistant.unavailable"))));
         }
-        let material=|id,icon|Button::new(id).small().ghost().disabled(true)
-            .tooltip(i18n::text("quick-assistant.material-unavailable")).child(ds::icon(icon,ds::MUTED,16.));
         let composer=div().flex_shrink_0().min_w_0().px_2().pb_2().flex().flex_col().gap_1()
             .children(self.notice.map(|key|div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text(key))))
+            .children(s.filter(|v|!v.materials.is_empty()&&v.material_review.is_none()).map(|v|{
+                div().id("quick-assistant-material-chips").max_h(px(74.)).overflow_y_scroll().min_w_0().flex().flex_wrap().gap_1()
+                    .children(v.materials.iter().enumerate().map(|(index,material)|{
+                        div().min_w_0().max_w(gpui::relative(1.)).rounded_sm().px_1().bg(rgb(ds::SELECTED)).flex().items_center().gap_1()
+                            .child(div().min_w_0().truncate().text_xs().child(quick_material_chip(material)))
+                            .child(Button::new(("quick-assistant-remove-material",index)).small().ghost().disabled(!can_material)
+                                .tooltip(i18n::text("quick-assistant.material-remove")).child(ds::icon("close",ds::MUTED,12.))
+                                .on_click(cx.listener(move|this,_,w,cx|this.act(QuickAssistantAction::RemoveMaterial(index),w,cx))))
+                    }))
+            }))
             .child(div().min_w_0().child(Input::new(&self.draft).disabled(!editable)))
             .child(div().h(px(30.)).min_w_0().flex().items_center().gap_1()
-                .child(material("quick-assistant-mention","at-sign"))
-                .child(material("quick-assistant-add","add"))
+                .child(Button::new("quick-assistant-mention").small().ghost().disabled(!can_add)
+                    .tooltip(i18n::text("quick-assistant.material-mention")).child(ds::icon("at-sign",ds::MUTED,16.))
+                    .on_click(cx.listener(|this,_,_,cx|{this.material_picker=!this.material_picker;cx.notify();})))
+                .child(Button::new("quick-assistant-add").small().ghost().disabled(!can_excerpt)
+                    .tooltip(i18n::text("quick-assistant.material-select-excerpt")).child(ds::icon("add",ds::MUTED,16.))
+                    .on_click(cx.listener(|this,_,w,cx|this.capture_quick_excerpt(w,cx))))
                 .child(Button::new("quick-assistant-new").small().ghost().disabled(!can_new)
                     .tooltip(i18n::text("quick-assistant.new")).child(ds::icon("compose",ds::MUTED,16.))
                     .on_click(cx.listener(|this,_,window,cx|this.act(QuickAssistantAction::NewConversation,window,cx))))
@@ -647,7 +762,11 @@ impl Render for QuickAssistantView{
                     .child(ds::icon(if responding{"pause"}else{"send"},ds::INK,17.))
                     .on_click(cx.listener(move|this,_,window,cx|{
                         if responding{this.act(QuickAssistantAction::Pause,window,cx);}
-                        else{let text=this.draft.read(cx).value().to_string();this.act(QuickAssistantAction::Send(text),window,cx);}
+                        else{let text=this.draft.read(cx).value().to_string();
+                            if this.projection.as_ref().is_some_and(|s|!s.materials.is_empty()){
+                                this.act(QuickAssistantAction::PrepareMaterial(text),window,cx);
+                            }else{this.act(QuickAssistantAction::Send(text),window,cx);}
+                        }
                     }))));
         div().size_full().min_w_0().min_h_0().rounded(px(14.)).overflow_hidden().border_1().border_color(rgb(ds::LINE))
             .bg(frosted).flex().flex_col().child(header).child(transcript).child(composer)
@@ -656,6 +775,14 @@ impl Render for QuickAssistantView{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn material_chip_distinguishes_bibliography_from_selected_excerpt(){
+        use litshop_research::quick_assistant_materials::{QuickMaterialCitation,QuickMaterialPreview::*};
+        let citation=QuickMaterialCitation{title:"Selected paper".into(),creators:vec![],date:None,publication:None,doi:None};
+        let excerpt="Selected result 中文".to_owned();
+        assert_eq!(quick_material_chip(&Literature{citation:citation.clone()}),"Selected paper");
+        assert_eq!(quick_material_chip(&LiteratureExcerpt{citation,excerpt:excerpt.clone()}),excerpt);
+        assert_eq!(quick_material_chip(&SelectedTextExcerpt{excerpt:excerpt.clone()}),excerpt);
+    }
     #[test]fn typed_launch_review_retains_complete_evidence_and_rejects_oversize(){
         let mut d=QuickLaunchDetails{configuration:"Configured model".into(),program_name:"agent.exe".into(),
             program_path:r"C:\Program Files\agent.exe".into(),sha256:"a".repeat(64),arguments:vec!["a b".into(),"".into()],
@@ -679,7 +806,7 @@ mod tests{
         assert!(!owner.current(std::path::Path::new("library-one"),&Arc::new(())));
         let mut s=QuickAssistantSnapshot{panel:id,revision:1,phase:QuickAssistantPhase::Ready,messages:vec![],active_response:String::new(),
             model_label:None,context_used:None,context_size:None,can_edit:true,can_new:true,can_send:true,can_pause:false,
-            profiles:vec![],launch_review:None,ack:None,archive:None,notice:None,history_truncated:false,live_incomplete:false};
+            profiles:vec![],launch_review:None,ack:None,archive:None,notice:None,history_truncated:false,live_incomplete:false,can_material:false,materials:vec![],material_review:None};
         assert!(s.valid(id));assert!(!s.valid(Uuid::new_v4()));s.phase=QuickAssistantPhase::Responding;assert!(!s.valid(id));
         s.can_edit=false;s.can_send=false;s.can_new=false;s.can_pause=true;assert!(s.valid(id));
         s.active_response="x".repeat(MAX_BYTES+1);assert!(!s.valid(id));
