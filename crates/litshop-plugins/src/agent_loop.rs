@@ -77,7 +77,13 @@ pub enum StartOrigin { OwnerReviewed, QueueReviewed{entry_id:String} }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum LoopPhase { Idle, ProviderTurn, XmlToolReview, XmlToolRunning, XmlResultReview, Stopping, Terminal }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum TerminalReason { Completed, Blocked, Denied, Cancelled, Interrupted, Failed, BudgetExceeded, LocalReferenceCommitted }
+pub enum TerminalReason {
+    Completed, Blocked, Denied, Cancelled, Interrupted, Failed, BudgetExceeded, LocalReferenceCommitted,
+    /// Intermediate logical end, not task completion or permission to send.
+    /// Only the disabled stage-one test reducer can emit this until the
+    /// actual exact interactive owner continuation port is implemented.
+    AwaitingOwnerInput,
+}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct LoopTerminal {
     pub key:LoopKey,pub reason:TerminalReason,pub initial_turn:Option<u64>,pub final_turn:Option<u64>,
@@ -212,6 +218,7 @@ pub struct LoopMachine {
     origin:Option<StartOrigin>,initial_turn:Option<u64>,last_turn:Option<u64>,
     rounds:u32,calls:u32,bytes:u64,seen:BTreeSet<String>,
     report:Option<CompletionOutcome>,local_reference_committed:bool,provider_end_turn_verified:bool,
+    #[cfg(test)] interactive_owner_input:bool,
 }
 impl LoopMachine {
     pub fn new(binding:LoopBinding,policy:LoopPolicy,now:Instant)->Result<Self>{
@@ -219,7 +226,26 @@ impl LoopMachine {
         let deadline=now.checked_add(policy.attempt_timeout).ok_or_else(||anyhow!("Invalid attempt deadline"))?;
         Ok(Self{key:LoopKey{session_epoch:binding.session_epoch.clone(),logical_id:uuid::Uuid::new_v4().to_string()},binding,policy,state:State::Idle,independent_workspace_id:None,
             created:now,deadline,last_time:now,sequence:0,origin:None,initial_turn:None,last_turn:None,rounds:0,calls:0,bytes:0,
-            seen:BTreeSet::new(),report:None,local_reference_committed:false,provider_end_turn_verified:false})
+            seen:BTreeSet::new(),report:None,local_reference_committed:false,provider_end_turn_verified:false,
+            #[cfg(test)] interactive_owner_input:false})
+    }
+    /// Prove per-logical-turn semantics in the actual reducer without making
+    /// an unsupported interactive launch callable by production transports.
+    #[cfg(test)]
+    pub(crate) fn with_interactive_owner_input(mut self)->Result<Self>{
+        ensure!(self.binding.task_attempt.is_some()&&self.binding.requires_completion_report
+            &&self.binding.allowed_tools.contains("complete")
+            &&matches!(self.binding.protocol,LoopProtocol::Native|LoopProtocol::Xml)
+            &&self.independent_workspace_id.is_none()&&matches!(self.state,State::Idle),
+            "Interactive turn requires exact task and completion scope");
+        self.interactive_owner_input=true;Ok(self)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_absolute_deadline(&self)->Instant{self.deadline}
+    #[cfg(test)]
+    pub(crate) fn with_fixture_logical_id(mut self,id:String)->Result<Self>{
+        ensure!(self.interactive_owner_input&&matches!(self.state,State::Idle)&&uuid(&id),"Invalid reserved fixture logical input");
+        self.key.logical_id=id;Ok(self)
     }
     pub(crate) fn with_independent_workspace(mut self,identity:Option<String>)->Result<Self>{
         if let Some(id)=identity.as_ref(){
@@ -306,6 +332,8 @@ impl LoopMachine {
         match self.report{
             Some(CompletionOutcome::Blocked)=>TerminalReason::Blocked,
             Some(CompletionOutcome::Failed)=>TerminalReason::Failed,
+            #[cfg(test)]
+            None if self.interactive_owner_input&&self.binding.requires_completion_report&&self.provider_end_turn_verified=>TerminalReason::AwaitingOwnerInput,
             None if self.binding.requires_completion_report=>TerminalReason::Failed,
             _=>TerminalReason::Completed
         }
@@ -707,6 +735,83 @@ mod tests {
         let n=Instant::now();let mut m=LoopMachine::new(bound,LoopPolicy::default(),n).unwrap();
         start(&mut m,n,StartOrigin::OwnerReviewed);provider(&mut m,n,1,"without completion report".into());
         assert_eq!(m.terminal().unwrap().reason,TerminalReason::Failed);assert!(!m.terminal().unwrap().queue_may_advance);
+    }
+    fn scheduled_binding(protocol:LoopProtocol)->LoopBinding{
+        let mut b=binding(protocol,&["complete","get_item"]);
+        let run=uuid::Uuid::new_v4().to_string();
+        b.local_id=run.clone();b.requires_completion_report=true;
+        b.task_attempt=Some(TaskAttemptBinding{project_id:uuid::Uuid::new_v4().to_string(),project_revision:1,
+            task_id:uuid::Uuid::new_v4().to_string(),task_revision:3,run_id:run});
+        b
+    }
+    #[test]
+    fn reviewed_interactive_logical_end_distinct_from_oneshot_task_success(){
+        for protocol in [LoopProtocol::Native,LoopProtocol::Xml]{
+            let b=scheduled_binding(protocol);let n=Instant::now();
+            let mut one=LoopMachine::new(b.clone(),LoopPolicy::default(),n).unwrap();
+            start(&mut one,n,StartOrigin::OwnerReviewed);provider(&mut one,n,1,"No completion report".into());
+            assert_eq!(one.terminal().unwrap().reason,TerminalReason::Failed);
+            let mut interactive=LoopMachine::new(b.clone(),LoopPolicy::default(),n).unwrap().with_interactive_owner_input().unwrap();
+            start(&mut interactive,n,StartOrigin::OwnerReviewed);
+            let terminal_turn=if protocol==LoopProtocol::Xml{
+                // Physical Ready with an accepted XML tool frame is not a
+                // logical terminal, including this proposed mode.
+                let review=xml_review(&mut interactive,n,1);let permit=execute(&mut interactive,n,review);
+                assert!(interactive.terminal().is_none());
+                let(ticket,wire)=xml_result(&mut interactive,n,&permit);assert!(interactive.terminal().is_none());
+                let mut effects=event(&mut interactive,n,LoopEvent::DecideXmlDisclosure{ticket,approved:true,next_turn:2});
+                let LoopEffect::DispatchProvider{permit,..}=effects.remove(0)else{panic!("XML continuation missing")};
+                permit.claim_payload(wire.as_bytes()).unwrap();2
+            }else{1};
+            provider(&mut interactive,n,terminal_turn,"Waiting for explicit owner input".into());
+            let t=interactive.terminal().unwrap();
+            assert_eq!(t.reason,TerminalReason::AwaitingOwnerInput);
+            assert!(t.provider_end_turn_verified&&t.lifecycle_report.is_none()&&!t.queue_may_advance);
+            assert_eq!(t.final_turn,Some(terminal_turn));
+            assert_eq!(interactive.binding().task_attempt.as_ref().unwrap().run_id,b.task_attempt.as_ref().unwrap().run_id);
+            // No reducer restart/replay can authorize another input in the
+            // same logical machine. Real SessionManager later owns that lane.
+            assert!(interactive.apply(&interactive.key().clone(),n,LoopEvent::Start{turn:terminal_turn+1,origin:StartOrigin::OwnerReviewed,input_sha256:payload_sha256(b"next"),input_bytes:4}).is_err());
+            let ordinary=binding(protocol,&["complete"]);
+            assert!(LoopMachine::new(ordinary,LoopPolicy::default(),n).unwrap().with_interactive_owner_input().is_err());
+            let mut without_completion=b.clone();without_completion.requires_completion_report=false;
+            assert!(LoopMachine::new(without_completion,LoopPolicy::default(),n).unwrap().with_interactive_owner_input().is_err());
+        }
+    }
+    #[test]
+    fn interactive_completion_and_failure_still_require_actual_terminal(){
+        for protocol in [LoopProtocol::Native,LoopProtocol::Xml]{
+            for(outcome,expected) in [("completed",TerminalReason::Completed),("blocked",TerminalReason::Blocked),("failed",TerminalReason::Failed)]{
+                let n=Instant::now();
+                let mut m=LoopMachine::new(scheduled_binding(protocol),LoopPolicy::default(),n).unwrap().with_interactive_owner_input().unwrap();
+                start(&mut m,n,StartOrigin::OwnerReviewed);
+                let args=json!({"outcome":outcome,"report":"fixture","checklist":[],"dependencies":[]});
+                let result=ToolResult::Returned(json!({"report_recorded":true,"terminal":true,"success_verified":false}));
+                if protocol==LoopProtocol::Native{
+                    let permit=native_call(&mut m,n,call("complete","report",args),result);
+                    assert!(m.terminal().is_none());
+                    event(&mut m,n,LoopEvent::NativeReplyAcknowledged{ticket:permit.token().clone()});
+                    assert!(m.terminal().is_none());
+                    provider(&mut m,n,1,"Actual end".into());
+                }else{
+                    // Existing XML final report is admitted from the actual
+                    // provider end-turn tool frame; accepted terminal report
+                    // ends the logical input without a fabricated extra send.
+                    let mut effects=provider(&mut m,n,1,xml_call("report","complete",&args));
+                    let LoopEffect::ReviewXmlTool{ticket,..}=effects.remove(0)else{panic!("XML completion review missing")};
+                    let permit=execute(&mut m,n,ticket);
+                    assert!(m.terminal().is_none());
+                    event(&mut m,n,LoopEvent::XmlResult{ticket:permit.token().clone(),result});
+                }
+                let t=m.terminal().unwrap();
+                assert_eq!(t.reason,expected);assert!(t.provider_end_turn_verified&&t.lifecycle_report.is_some());
+                assert!(!t.queue_may_advance);
+            }
+            let n=Instant::now();let mut m=LoopMachine::new(scheduled_binding(protocol),LoopPolicy::default(),n).unwrap().with_interactive_owner_input().unwrap();
+            start(&mut m,n,StartOrigin::OwnerReviewed);
+            event(&mut m,n,LoopEvent::ProviderFinished{turn:1,result:ProviderEnd::Cancelled});
+            assert_eq!(m.terminal().unwrap().reason,TerminalReason::Cancelled);
+        }
     }
     #[test]
     fn local_reference_commit_late_cancel_never_discloses_or_retries(){

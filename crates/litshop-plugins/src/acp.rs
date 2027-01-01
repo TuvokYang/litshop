@@ -949,6 +949,20 @@ impl CancelHandle {
     pub(crate) fn prompt_enqueued(&self)->bool{
         self.enqueued.lock().map(|state|*state).unwrap_or(true)
     }
+    /// Host-only nonblocking observation of this exact generation's actual
+    /// local ACP writer queue admission. Unknown (busy/poisoned) is not a
+    /// positive receipt; false is not proof against a future enqueue.
+    /// Keep the existing conservative cancellation getter separate.
+    #[cfg_attr(not(test),allow(dead_code))]
+    pub(crate) fn observed_writer_admission(&self)->Option<bool>{
+        self.enqueued.try_lock().ok().map(|state|*state)
+    }
+    /// Identity only, not authority or liveness. Retirement replaces both
+    /// Arcs, and old clones may still observe their original generation.
+    #[cfg_attr(not(test),allow(dead_code))]
+    pub(crate) fn same_prompt_generation(&self,other:&Self)->bool{
+        Arc::ptr_eq(&self.flag,&other.flag)&&Arc::ptr_eq(&self.enqueued,&other.enqueued)
+    }
 }
 #[derive(Debug)]
 struct CancelledBeforeWriterAdmission;
@@ -2753,6 +2767,31 @@ mod tests {
         }
     }
     use super::*;
+    #[test]
+    fn writer_admission_observation_never_promotes_busy_or_poison(){
+        let original=CancelHandle{flag:Arc::new(AtomicBool::new(false)),enqueued:Arc::new(Mutex::new(false))};
+        let same=original.clone();
+        assert!(original.same_prompt_generation(&same));
+        assert_eq!(original.observed_writer_admission(),Some(false));
+        {
+            let held=original.enqueued.lock().unwrap();
+            assert_eq!(same.observed_writer_admission(),None,"busy original generation is unknown");
+            assert!(!*held);
+        }
+        assert_eq!(same.observed_writer_admission(),Some(false));
+        let wrong_flag=CancelHandle{flag:Arc::new(AtomicBool::new(false)),enqueued:original.enqueued.clone()};
+        let wrong_admission=CancelHandle{flag:original.flag.clone(),enqueued:Arc::new(Mutex::new(false))};
+        assert!(!original.same_prompt_generation(&wrong_flag));
+        assert!(!original.same_prompt_generation(&wrong_admission));
+        let poisoned=same.clone();
+        assert!(std::thread::spawn(move||{
+            let _held=poisoned.enqueued.lock().unwrap();
+            panic!("Controlled writer admission poison");
+        }).join().is_err());
+        assert_eq!(original.observed_writer_admission(),None,"poison cannot prove enqueue");
+        assert!(original.prompt_enqueued(),"preserve conservative cancellation classification");
+        assert!(original.same_prompt_generation(&same),"identity alone proves neither health nor admission");
+    }
     #[test]
     fn reviewed_native_setup_capability_and_append_only() {
         let defs=vec![json!({"name":"search_library","inputSchema":{"type":"object"}})];
