@@ -117,7 +117,7 @@ or OS temporary fallback, declined/stale/unavailable no-spawn, and unsafe
 log/scratch paths denied. The owner UI must distinguish a completed check
 from a failed check, a failure to publish diagnostics, and no attempt.
 
-### Linux exact scratch fixture (source checkpoint)
+### Linux exact scratch fixture (actual acceptance)
 
 `cargo test --locked --offline -p litshop-research --lib study_ptc_compiler::compiler_scratch::tests:: -- --test-threads=1 --nocapture`
 
@@ -127,6 +127,13 @@ fixture directory; the parent verifies a success marker, unchanged parent
 CWD and unchanged scratch contents. Negative cases cover absent scratch,
 foreign lease, alternate CWD, relative executable, decline, revoked owner,
 replacement, symlink and revoked workspace lease before the fixture spawn.
-This is a source test awaiting the actual Linux gate; it neither installs
-a compiler nor runs source/plugin code. Production compilation remains
-unavailable and the owner inspection UI is unchanged.
+Actual Linux locked Research lib test build on feature commit
+`2e8c894d045f26b43985afb5916d2430cad7d2bd` (Alpha 84 normal merge):
+**9/9 passed, 0 failed**. The scratch filter passed both tests (the
+standalone controlled child is explicitly ignored and invoked only by its
+parent); all six outer package tests passed; the existing
+`study_workspace::tests::linux_tests::owner_tmp_preparation_is_private_fixed_and_identity_fenced`
+test passed. The child proved actual FD-based CWD identity; no plugin or
+compiler was installed or executed. These are Linux tests, not Windows
+physical acceptance. Production compilation remains unavailable and the
+owner inspection UI is unchanged.
