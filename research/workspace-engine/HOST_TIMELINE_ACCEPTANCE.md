@@ -20,7 +20,13 @@ journal size, generation, event count, operation counter, and exact reader
 scope/actor/session/lease/epoch). It is expired by any appended frame, a
 different owner scope, or reopened Engine; the authorized caller starts
 again. This is not a portable serialized token, grant, or new journal.
-The existing journal unchanged/owner guards bracket projection. No new
+The existing journal unchanged/owner guards bracket projection. An
+in-memory projected-byte watermark and pending/incomplete latch bracket
+the original frame append and the end of its replay projection, including
+recovery actor insertion. If successful durable append is followed by a
+local projection failure, later operations cannot silently skip that event;
+reading the incomplete timeline is denied until complete verified replay.
+This is a read fence, not a second journal or a new commit decision. No new
 version/bytes, relative/absolute path, user contents, credentials or
 provider prompt are included in the row. A caller may separately inspect
 an exact original request via the existing typed authority.
@@ -73,3 +79,24 @@ native/MXC process isolation. No unapproved mounts, external workload,
 filesystem rollback or production/dev integration. Native Windows/macOS,
 actual power-loss durability, and hostile same-user concurrent writers
 remain outside this acceptance.
+
+## Actual source and acceptance evidence
+
+Exact source `4725b7c966c4cfa7776653fc46f96244068fa411` compiled
+under strict GCC C++20 `-O0 -g0 -Wall -Wextra -Wpedantic -Werror`
+with the existing bundled SQLite runtime 3.46.0. Actual isolated fixture
+results **19/19 PASS** across `--host-timeline-sqlite`,
+`--typed-host-driver-sqlite`, `--host-owner-recovery-sqlite`,
+`--typed-view-bridge-sqlite`, and `--host-no-effect-sqlite`:
+bounded chronological actor/action/state, explicit recovery identity,
+verified existing-result deletion and reversal, ordinary result exclusion,
+actual shared lower/copy-up (18 bytes in the controlled typed-view fixture),
+no-effect and lost-response behavior, exact origin and replay.
+
+The follow-up watermark case deliberately interrupts only the **local
+terminal event projection after the actual SQLite terminal committed**.
+It checks the durable generation/frame/request state independently,
+requires a transport-unknown response and refuses the incomplete live
+timeline; complete reopen/replay must recover the original single terminal,
+without producer replay, extra versions or ordinary output changes.
+Actual follow-up acceptance is recorded separately after it runs.

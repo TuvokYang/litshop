@@ -118,3 +118,40 @@ void sqlite_host_timeline_recovery_case(){
     }
     std::cout<<"PASS real PREPARED crash + revoked durable owner admission: held has no published counts; fresh second recovery actor and original single operation/terminal survive exact replay\n";
 }
+
+void sqlite_host_timeline_incomplete_projection_case(){
+    using host::TimelineState;
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"source","before");write_new(live,"ordinary","ordinary untouched");
+    Copier copy(true);auto b=typed_fixture_binding();auto guard=[](){return true;};auto now=[](){return U64{10};};
+    const auto request_id=typed_fixture_id('a');U64 durable_versions{};
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"source"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        FixtureEngineOperationPort port(e,b);host::Bridge bridge(port);
+        require(bridge.timeline(b,{},2,guard).rows.empty(),"initial timeline unavailable");
+        auto blob=port.fixture_stage(typed_fixture_id('b'),"after");host::Request request{b,request_id,0,host::TypedFile{host::TypedAction::Replace,"source",typed_fixture_digest("before"),blob}};
+        auto p=bridge.prepare(request,guard);auto approval=typed_fixture_approve(p.preview());
+        e.fixture_interrupt_timeline_terminal_projection(); // not a mock SQLite write: throw AFTER original durable terminal append
+        auto result=bridge.apply(std::move(p),approval,guard,now);
+        require(result.outcome==host::Outcome::TransportUnknown&&!result.journal_operation&&e.needs_recovery()&&e.events().size()==1&&
+            e.events().front().state=="prepared"&&read_text(live,"source")=="after","actual post-durable projection fault did not occur");
+        Db db(root.reopen_child("journal-storage"),true);auto head=read_sql_state(db);
+        require(head.generation==1&&head.pending==0&&db.scalar("SELECT count(*) FROM frames")==3&&db.scalar("SELECT count(*) FROM host_requests WHERE state='committed'")==1,
+            "terminal was not actually durable before projection interruption");
+        bool denied=false;try{static_cast<void>(bridge.timeline(b,{},2,guard));}catch(const std::exception&){denied=true;}
+        require(denied&&read_text(live,"ordinary")=="ordinary untouched"&&db.scalar("SELECT count(*) FROM frames")==3,
+            "incomplete live projection appeared as valid history or caused a new write");
+        durable_versions=e.version_count();
+    }
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        FixtureEngineOperationPort port(e,b);host::Bridge bridge(port);auto rows=fixture_collect_timeline(bridge,b,guard);auto receipt=bridge.inspect(b,request_id,guard);
+        require(rows.size()==2&&rows[0].phase==TimelineState::Prepared&&rows[0].current_state==TimelineState::Committed&&!rows[0].published&&
+            rows[1].phase==TimelineState::Committed&&rows[1].published==host::EffectCounts{0,1,0}&&rows[1].origin==b&&rows[1].request_id==request_id&&
+            receipt&&receipt->outcome==host::Outcome::Committed&&receipt->journal_operation==rows[1].journal_operation&&e.version_count()==durable_versions&&
+            !e.needs_recovery()&&read_text(live,"ordinary")=="ordinary untouched","full replay did not restore exact original complete projection");
+        Db db(root.reopen_child("journal-storage"),true);require(db.scalar("SELECT count(*) FROM frames")==3&&db.scalar("SELECT count(*) FROM host_requests")==1,"projection replay added an operation");
+    }
+    std::cout<<"PASS actual SQLite terminal durable + interrupted in-memory projection: active timeline fails closed, verified reopen restores original exact receipt, no duplicate frame/version\n";
+}

@@ -968,6 +968,9 @@ class Engine {
     std::map<U64,std::string> host_operation_requests_; // derived only; bounded event paging, no second journal
     std::map<U64,RecoveryOwner> host_recovery_event_owners_; // exact existing durable admission -> event ordinal
     std::shared_ptr<const void> timeline_instance_=std::make_shared<const unsigned char>(0);
+    U64 timeline_projected_bytes_{};
+    bool timeline_projection_pending_=false,timeline_projection_faulted_=false,timeline_replaying_=false;
+    bool fixture_interrupt_timeline_terminal_=false; // research fault injection only
     std::map<std::string,std::vector<host::Change>> host_change_projection_; // immutable prepared delta projection, rebuilt from authority
     std::map<U64,std::map<Path,U64>> host_dependency_revisions_; // derived at original/host reversal terminals; no second log
     U64 generation_ = 0, next_view_ = 0, next_operation_ = 0, next_stage_ = 0;
@@ -983,6 +986,22 @@ class Engine {
         return static_cast<U64>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
     }
+    // This watermark only fences the derived read projection. Never change
+    // the original JournalPort append, receipt or authorization semantics.
+    // A later append cannot hide a missing projection of earlier durable
+    // evidence. Only a complete verified reopen/replay clears the latch.
+    void append_projected_frame(Wire&& frame){
+        require(journal_!=nullptr,"projected frame requires journal");
+        if(timeline_projection_pending_||timeline_projected_bytes_!=journal_->size())timeline_projection_faulted_=true;
+        timeline_projection_pending_=true;
+        journal_->append(std::move(frame));
+    }
+    void finish_timeline_projection(){
+        if(!journal_||timeline_replaying_)return;
+        if(!timeline_projection_pending_)timeline_projection_faulted_=true;
+        if(!timeline_projection_faulted_)timeline_projected_bytes_=journal_->size();
+        timeline_projection_pending_=false;
+    }
     void project_host_operation(const HostRequest& h,U64 operation,U64 generation,std::string_view state){
         project_host(host_requests_,h,operation,generation,state);
         auto [known,inserted]=host_operation_requests_.emplace(operation,h.request_id);
@@ -995,7 +1014,9 @@ class Engine {
         require(host_recovery_event_owners_.emplace(events_.size(),a.owner).second,"duplicate recovery event projection");
     }
     host::Digest timeline_head(const host::Binding& current)const{
-        require(journal_&&host::valid(current),"timeline authority unavailable");
+        require(journal_&&host::valid(current)&&!timeline_projection_pending_&&!timeline_projection_faulted_&&
+            timeline_projected_bytes_==journal_->size()&&host_operation_requests_.size()==host_requests_.size()&&
+            host_recovery_event_owners_.size()==recovery_admissions_.size(),"timeline authority unavailable or replay projection incomplete");
         auto [device,inode]=journal_->storage().identity();auto scope=recovery_owner(current);
         Wire w;w.str("wte:fixture:timeline-head:v1");w.put(static_cast<U64>(device));w.put(static_cast<U64>(inode));w.put(journal_->size());
         w.put(generation_);w.put(next_operation_);w.put(events_.size());
@@ -1053,8 +1074,12 @@ class Engine {
                       std::string_view state,std::optional<U64> reversal,U64 at,std::optional<U64> merged_from=std::nullopt,
                       std::optional<NativeEvidence> native=std::nullopt) {
         require(at<=static_cast<U64>(std::numeric_limits<std::int64_t>::max()/1000000),"journal event time invalid");
+        if(state=="committed"&&std::exchange(fixture_interrupt_timeline_terminal_,false))throw std::runtime_error("fixture interrupted post-durable timeline terminal projection");
         events_.push_back({id,generation,std::string(actor),std::string(action),std::string(state),
                            reversal,std::chrono::system_clock::time_point(std::chrono::milliseconds(at)),merged_from,std::move(native)});
+        // A recovery admission also has an independent exact actor map;
+        // that frame completes projection only after its owner is recorded.
+        if(state!="recovery_admitted")finish_timeline_projection();
     }
     static std::optional<U64> get_id(Wire& w) {
         auto id=w.get(); if(id) return id; return std::nullopt;
@@ -1276,7 +1301,7 @@ class Engine {
             Wire w; w.put(static_cast<U64>(native?Record::NativeCheckpoint:Record::SimpleEvent)); w.put(id); w.put(generation_);
             w.str(actor); w.str(action); w.str(state); w.put(reversal_of.value_or(0)); w.put(at);
             if(native)put_native(w,*native);
-            try { journal_->append(with_host(std::move(w),host)); } catch(...) { recovery_required_=true;throw; }
+            try { append_projected_frame(with_host(std::move(w),host)); } catch(...) { recovery_required_=true;throw; }
         }
         if(host)project_host_operation(*host,id,generation_,state);
         memory_event(id,generation_,actor,action,state,reversal_of,at,std::nullopt,std::move(native));
@@ -1330,7 +1355,7 @@ class Engine {
             if(!p.adopted.empty()){
                 w.put(p.adopted.size());for(const auto& [path,proof]:p.adopted){w.str(path);w.str(proof.sha256);}
             }
-            auto frame=with_host(std::move(w),p.host);p.prepared_digest=sha256_bytes(frame.bytes);journal_->append(std::move(frame));
+            auto frame=with_host(std::move(w),p.host);p.prepared_digest=sha256_bytes(frame.bytes);append_projected_frame(std::move(frame));
         }
         if(p.host){project_host_operation(*p.host,p.operation,p.base,"prepared");remember_host_changes(p);}
         memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
@@ -1495,7 +1520,7 @@ class Engine {
                     w.put(terminal_staging.size());
                     for(const auto& r:terminal_staging){w.str(r.original.staging);put_stamp(w,r.terminal_stamp);}
                 }
-                journal_->append(with_host(std::move(w),p.host)); // no acknowledged commit before fsync
+                append_projected_frame(with_host(std::move(w),p.host)); // no acknowledged commit before fsync
             }
             ensure_fault(Fault::AfterCommit);
             for(const auto& [path,head]:post) heads_[path]=head;
@@ -1576,9 +1601,10 @@ class Engine {
         for(const auto& [path,head]:heads_) {
             w.str(path);put_ref(w,head.version,versions_);put_optional_stamp(w,head.live);
         }
-        journal_->append(std::move(w));
+        append_projected_frame(std::move(w));finish_timeline_projection();
     }
     void replay() {
+        timeline_replaying_=true;
         auto frames=journal_->load();
         bool initialized=false;U64 prefix=0;
         for(auto& w:frames) {
@@ -1735,7 +1761,8 @@ class Engine {
             w.end();
         }
         require(initialized,"empty journal");
-        recovery_required_=prepared_.has_value();
+        recovery_required_=prepared_.has_value();timeline_replaying_=false;
+        timeline_projection_pending_=false;timeline_projection_faulted_=false;timeline_projected_bytes_=journal_->size();
     }
 public:
     Engine(Root live, Root views, Root versions, Copier& copier, const std::vector<Path>& initial,
@@ -1755,6 +1782,10 @@ public:
             heads_[path] = Head{id, stamp(*f)};
         }
         write_init();
+    }
+    void fixture_interrupt_timeline_terminal_projection(){
+        require(journal_&&journal_->unchanged()&&!recovery_required_&&!prepared_&&!fixture_interrupt_timeline_terminal_,"timeline terminal fixture unavailable");
+        fixture_interrupt_timeline_terminal_=true;
     }
     void fixture_fault(Fault f) {
         require(journal_!=nullptr,"fault requires durable journal");
@@ -1837,8 +1868,8 @@ public:
         // crash here cannot create a standing grant: reopen requires a new
         // fresh owner review, and only the original receipt can become terminal.
         try{
-            Wire w;w.put(static_cast<U64>(Record::RecoveryAdmission));put_recovery(w,a);auto at=now_ms();w.put(at);journal_->append(std::move(w));
-            recovery_admissions_.push_back(a);memory_event(a.operation,a.base,a.owner.actor,"recover_continue","recovery_admitted",std::nullopt,at);remember_recovery_event_owner(a);
+            Wire w;w.put(static_cast<U64>(Record::RecoveryAdmission));put_recovery(w,a);auto at=now_ms();w.put(at);append_projected_frame(std::move(w));
+            recovery_admissions_.push_back(a);memory_event(a.operation,a.base,a.owner.actor,"recover_continue","recovery_admitted",std::nullopt,at);remember_recovery_event_owner(a);finish_timeline_projection();
             auto done=finish_prepared(authorized,&a);auto row=host_requests_.at(a.request_id);
             return {done?host::Outcome::Committed:host::Outcome::RecoveryRequired,std::move(row)};
         }catch(...){recovery_required_=true;return {host::Outcome::TransportUnknown,{}};}
@@ -4517,7 +4548,7 @@ int main(int argc, char** argv) {
         }
         if(argc==2 && std::string_view(argv[1])=="--host-timeline-sqlite") {
 #ifdef WTE_WITH_SQLITE
-            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_timeline_case();sqlite_host_timeline_recovery_case();return 0;
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_timeline_case();sqlite_host_timeline_recovery_case();sqlite_host_timeline_incomplete_projection_case();return 0;
 #else
             std::cerr<<"SQLite journal not compiled\n";return 2;
 #endif
