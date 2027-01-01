@@ -14,14 +14,23 @@ export interface SealedResearchResultSummary {
  residentService?:{status:'pending'|'cancelled'|'interrupted'|'failed';attemptCount:string;reservedBeforeFirstLaunch:boolean};
 }
 export interface LibraryItemDetail {summary:LibraryItemSummary;creators:string[];doi?:string;date?:string;publication?:string;itemType?:string;attachments:number;notes:number;annotations:number;editable?:EditableMetadata;manifestSha256?:string;verification?:VerificationSummary;researchResult?:SealedResearchResultSummary}
+/** Present only after a trusted native owner has issued exact attachment
+ * choices for these selected-library coordinates. These opaque handles are
+ * admission references, not paths, attachment IDs or proof by themselves. */
+export interface NativeLibraryReader {
+  owner:string;viewRevision:number;itemId:string;itemRevision:string;
+  choices:{handle:string;title:string;kind:'pdf'|'publication'|'epub'}[];
+  truncated:boolean;
+}
 export interface LibrarySnapshot {
   viewRevision:number;locale:Locale;mode:'detail'|'list_detail';items:LibraryItemSummary[];
-  selectedItemId?:string;detail?:LibraryItemDetail;canSelect:boolean;canSearch:boolean;hasMore:boolean;query?:string;canReviewMetadata:boolean;resultListing?:true;
+  selectedItemId?:string;detail?:LibraryItemDetail;canSelect:boolean;canSearch:boolean;hasMore:boolean;query?:string;canReviewMetadata:boolean;resultListing?:true;nativeReader?:NativeLibraryReader;
 }
 export type LibraryCommand=
   | {kind:'select_item';itemId:string;expectedRevision:string}
   | {kind:'search';query:string}
   | {kind:'load_more'}
+  | {kind:'open_native_document';itemId:string;expectedRevision:string;readerOwner:string;readerViewRevision:number;target:string}
   | {kind:'review_field';itemId:string;expectedRevision:string;expectedManifestSha256:string;field:MetadataField;action:'add'|'edit'};
 export interface LibraryIntent {version:1;type:'library.intent';expectedViewRevision:number;requestId:string;command:LibraryCommand}
 export interface LibraryHost {send(intent:LibraryIntent):void}
@@ -33,6 +42,7 @@ const array=(x:unknown,limit:number,valid:(a:unknown)=>boolean):x is unknown[]=>
 const optional=(x:unknown,valid:(a:unknown)=>boolean)=>x===undefined||valid(x);
 const bool=(x:unknown)=>typeof x==='boolean';
 const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(x)&&x!=='00000000-0000-0000-0000-000000000000';
+const readerAlias=(x:unknown):x is string=>typeof x==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(x);
 const digest=(x:unknown):x is string=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
 export const isItemRevision=(x:unknown):x is string=>typeof x==='string'&&/^[1-9][0-9]{0,19}$/.test(x)&&BigInt(x)<=18446744073709551615n;
 const unsignedDecimal=(x:unknown):x is string=>x==='0'||isItemRevision(x);
@@ -62,13 +72,33 @@ function detail(x:unknown):x is LibraryItemDetail{
  if(d.researchResult!==undefined&&(!validResearchResult(d.researchResult,d.summary.revision,d.attachments)||d.itemType!=='researchResult'||d.editable!==undefined||d.manifestSha256!==undefined||d.notes!==0||d.annotations!==0||d.verification!==undefined))return false;
  return !d.editable||(digest(d.manifestSha256)&&d.editable.title===d.summary.title&&sameStrings(d.editable.creators,d.creators)&&scalarKeys.every(k=>d.editable![k]===d[k]));
 }
+function validNativeReader(x:unknown,s:LibrarySnapshot):x is NativeLibraryReader{
+ // A native-only affordance is scoped to one actual selected item. The
+ // host must revalidate its physical owner and source; this is merely the
+ // closed presentation contract. Never derive choices from attachment count.
+ if(!record(x)||Object.keys(x).some(k=>!['owner','viewRevision','itemId','itemRevision','choices','truncated'].includes(k))
+  ||s.mode!=='list_detail'||!s.canSelect||!s.detail||!s.selectedItemId
+  ||!readerAlias(x.owner)||!uint(x.viewRevision)||x.viewRevision===0
+  ||x.itemId!==s.selectedItemId||x.itemId!==s.detail.summary.id||x.itemRevision!==s.detail.summary.revision
+  ||!bool(x.truncated)||!Array.isArray(x.choices)||x.choices.length<1||x.choices.length>64
+  ||x.choices.length>s.detail.attachments||x.truncated&&(x.choices.length!==64||x.choices.length>=s.detail.attachments))return false;
+ const seen=new Set<string>();
+ for(const choice of x.choices){
+  if(!record(choice)||Object.keys(choice).some(k=>!['handle','title','kind'].includes(k))
+   ||!readerAlias(choice.handle)||choice.handle===x.owner||seen.has(choice.handle)
+   ||!text(choice.title,512)||!choice.title.trim()||choice.title==='.'||choice.title==='..'||/[\\/\p{Cc}\p{Cs}]/u.test(choice.title)
+   ||!['pdf','publication','epub'].includes(choice.kind as string))return false;
+  seen.add(choice.handle);
+ }
+ return true;
+}
 const isLocale=(x:unknown)=>x==='zh-CN'||x==='en-US';
 export function decodeLibraryHostMessage(value:unknown):LibraryHostMessage|undefined{
  if(!record(value)||value.version!==1)return undefined;
  if(value.type==='library.clear')return {version:1,type:'library.clear'};
  if(value.type!=='library.snapshot'||!record(value.snapshot))return undefined;
  const s=value.snapshot;
- if(!Object.keys(s).every(k=>['viewRevision','locale','mode','items','selectedItemId','detail','canSelect','canSearch','hasMore','query','canReviewMetadata','resultListing'].includes(k)))return undefined;
+ if(!Object.keys(s).every(k=>['viewRevision','locale','mode','items','selectedItemId','detail','canSelect','canSearch','hasMore','query','canReviewMetadata','resultListing','nativeReader'].includes(k)))return undefined;
  if(!uint(s.viewRevision)||s.viewRevision===0||!isLocale(s.locale)||(s.mode!=='detail'&&s.mode!=='list_detail')||!array(s.items,256,summary)||!optional(s.selectedItemId,uuid)||!optional(s.detail,detail)||!bool(s.canSelect)||!bool(s.canSearch)||!bool(s.hasMore)||!optional(s.query,y=>text(y,4096))||!bool(s.canReviewMetadata))return undefined;
  const typed=s as unknown as LibrarySnapshot;
  if(s.resultListing!==undefined&&(s.resultListing!==true||typed.mode!=='list_detail'||typed.canSearch||typed.canReviewMetadata||typed.detail&&!typed.detail.researchResult||typed.items.some(i=>BigInt(i.revision)<=1n)))return undefined;
@@ -77,6 +107,7 @@ export function decodeLibraryHostMessage(value:unknown):LibraryHostMessage|undef
  if(typed.selectedItemId&&typed.mode==='list_detail'&&!items.has(typed.selectedItemId))return undefined;
  if(typed.detail){if(typed.detail.summary.id!==typed.selectedItemId)return undefined;const listed=items.get(typed.detail.summary.id);if(listed&&!sameSummary(listed,typed.detail.summary))return undefined;}
  if(typed.canReviewMetadata&&(!typed.detail?.editable||!digest(typed.detail.manifestSha256)))return undefined;
+ if(typed.nativeReader!==undefined&&!validNativeReader(typed.nativeReader,typed))return undefined;
  const bytes=new TextEncoder().encode(JSON.stringify(typed)).length;if(bytes>512*1024)return undefined;
  return {version:1,type:'library.snapshot',snapshot:typed};
 }
@@ -125,6 +156,17 @@ export function matchLibraryIntent(s:LibrarySnapshot,raw:unknown):LibraryCommand
  if(c.kind==='select_item'&&s.mode==='list_detail'&&s.canSelect){const row=s.items.find(item=>item.id===c.itemId&&item.revision===c.expectedRevision);if(row)return {kind:c.kind,itemId:row.id,expectedRevision:row.revision};}
  if(c.kind==='search'&&s.mode==='list_detail'&&s.canSearch&&text(c.query,4096))return {kind:c.kind,query:c.query};
  if(c.kind==='load_more'&&s.mode==='list_detail'&&s.hasMore)return {kind:c.kind};
+ if(c.kind==='open_native_document'&&s.nativeReader&&validNativeReader(s.nativeReader,s)){
+  // Unlike legacy display-only intents, this owner command rejects every
+  // extra field. The independent native host must again check the exact
+  // held row, one-use aliases and physical child conceal before admission.
+  const r=s.nativeReader;
+  if(Object.keys(raw).some(k=>!['version','type','expectedViewRevision','requestId','command'].includes(k))
+    ||Object.keys(c).some(k=>!['kind','itemId','expectedRevision','readerOwner','readerViewRevision','target'].includes(k))
+    ||c.itemId!==r.itemId||c.expectedRevision!==r.itemRevision||c.readerOwner!==r.owner||c.readerViewRevision!==r.viewRevision)return undefined;
+  const choice=r.choices.find(row=>row.handle===c.target);
+  if(choice)return {kind:c.kind,itemId:r.itemId,expectedRevision:r.itemRevision,readerOwner:r.owner,readerViewRevision:r.viewRevision,target:choice.handle};
+ }
  if(c.kind==='review_field'&&s.detail&&s.selectedItemId===c.itemId&&s.detail.summary.id===c.itemId&&s.detail.summary.revision===c.expectedRevision&&s.detail.manifestSha256===c.expectedManifestSha256){
    const allowed=writableFields(s).find(f=>f.field===c.field&&f.action===c.action);
    if(allowed)return {kind:c.kind,itemId:s.detail.summary.id,expectedRevision:s.detail.summary.revision,expectedManifestSha256:s.detail.manifestSha256!,...allowed};
