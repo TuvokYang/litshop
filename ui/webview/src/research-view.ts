@@ -355,18 +355,24 @@ export class ResearchView {
     b.append(el('span','wide-value',current?.label??label+' —'));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));b.append(narrow);
     const wrap=el('div','dropdown up');wrap.append(b);if(enabled&&this.panel===field){const menu=el('div','popup');menu.setAttribute('role','menu');for(const c of group!.choices)menu.append(button(c.label,'ghost',()=>{if(!isCurrent())return;this.panel=undefined;this.intent({kind:'choose',field,id:c.id});this.render()}));wrap.append(menu)}return wrap;
   }
-  private usagePanel(stats:Statistics){
-    const wrap=el('div','popup usage-panel align-right');const breakdown=el('dl');const usage=el('dl');
-    const row=(list:HTMLElement,k:string,v:number|undefined,formatter=formatTokens)=>{if(v!==undefined)list.append(el('dt','',k),el('dd','',formatter(v)))};
-    if(stats.context){const c=stats.context;wrap.append(el('b','',formatTokens(c.used)+' / '+formatTokens(c.size)));
-      const bar=el('div','usagebar'),fill=el('span');fill.style.width=Math.max(0,Math.min(100,c.used/c.size*100))+'%';bar.append(fill);wrap.append(bar);
-      row(breakdown,'系统提示词',c.systemPrompt);row(breakdown,'对话',c.conversation);row(breakdown,'工具',c.tools);row(breakdown,'MCP',c.mcp);if(breakdown.childElementCount)wrap.append(breakdown)
-    }
-    row(usage,'Read',stats.read);row(usage,'Write',stats.write);row(usage,'Read cache',stats.readCache);row(usage,'Write cache',stats.writeCache);
-    if(stats.averageTps!==undefined&&stats.peakTps!==undefined)usage.append(el('dt','','平均 / 最高 TPS'),el('dd','',formatDecimal(stats.averageTps)+' / '+formatDecimal(stats.peakTps)));
-    else {row(usage,'平均 TPS',stats.averageTps,formatDecimal);row(usage,'最高 TPS',stats.peakTps,formatDecimal)}
-    row(usage,'工具轮次',stats.rounds,v=>String(v));row(usage,'工具调用',stats.toolCalls,v=>String(v));row(usage,'RPM',stats.rpm,formatDecimal);row(usage,'缓存命中率',stats.cacheHitPercent,v=>v.toFixed(2)+'%');
-    if(usage.childElementCount){if(stats.context)wrap.append(el('hr'));wrap.append(usage)}return wrap;
+  private usagePanel(stats:Statistics|undefined,locale?:'zh-CN'|'en-US'){
+    // Pure owner-local view of actual reported telemetry only; it cannot
+    // select a model, spend quota, submit a host intent or infer capacity.
+    const zh=locale!=='en-US',context=stats?.context;
+    const wrap=el('div','popup usage-panel align-right'),breakdown=el('dl','context-breakdown'),usage=el('dl');
+    const row=(list:HTMLElement,k:string,v:number|undefined,formatter=formatTokens,includeUnknown=false)=>{if(v!==undefined||includeUnknown)list.append(el('dt','',k),el('dd','',v===undefined?'—':formatter(v)))};
+    wrap.append(el('div','context-usage-heading',zh?'上下文占用':'Context usage'),el('b','',context?formatTokens(context.used)+' / '+formatTokens(context.size):'— / —'));
+    if(context){const bar=el('div','usagebar'),fill=el('span');fill.style.width=Math.max(0,Math.min(100,context.used/context.size*100))+'%';bar.append(fill);wrap.append(bar)}
+    row(breakdown,zh?'工具':'Tools',context?.tools,formatTokens,true);
+    row(breakdown,zh?'对话':'Conversation',context?.conversation,formatTokens,true);
+    row(breakdown,zh?'系统提示词':'System prompt',context?.systemPrompt,formatTokens,true);
+    row(breakdown,'MCP',context?.mcp,formatTokens,true);wrap.append(breakdown);
+    if(!stats)return wrap;
+    row(usage,zh?'输入':'Input',stats.read);row(usage,zh?'输出':'Output',stats.write);row(usage,zh?'缓存读取':'Cache read',stats.readCache);row(usage,zh?'缓存写入':'Cache write',stats.writeCache);
+    if(stats.averageTps!==undefined&&stats.peakTps!==undefined)usage.append(el('dt','',zh?'平均 / 最高 TPS':'Average / Peak TPS'),el('dd','',formatDecimal(stats.averageTps)+' / '+formatDecimal(stats.peakTps)));
+    else {row(usage,zh?'平均 TPS':'Average TPS',stats.averageTps,formatDecimal);row(usage,zh?'最高 TPS':'Peak TPS',stats.peakTps,formatDecimal)}
+    row(usage,zh?'工具轮次':'Tool rounds',stats.rounds,v=>String(v));row(usage,zh?'工具调用':'Tool calls',stats.toolCalls,v=>String(v));row(usage,'RPM',stats.rpm,formatDecimal);row(usage,zh?'缓存命中率':'Cache hit rate',stats.cacheHitPercent,v=>v.toFixed(2)+'%');
+    if(usage.childElementCount){wrap.append(el('hr'));wrap.append(usage)}return wrap;
   }
   private policyPanel(s:Pick<ResearchSnapshot,'policy'>){
     const p=s.policy;if(!p)return undefined;const pop=el('div','popup policy-panel');pop.setAttribute('role','group');pop.setAttribute('aria-label','项目授权');
@@ -437,15 +443,22 @@ export class ResearchView {
     input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&live()&&s.canSend){e.preventDefault();submit()}if(e.key==='Escape'&&this.panel){this.panel=undefined;this.render()}};
     comp.append(input,actions);shell.append(comp);
     const bar=el('div','composer-toolbar'),left=el('div','toolbar-left');
-    left.append(this.choiceControl('agent',enabled?s.agents:undefined,'agent','Agent',live),this.choiceControl('model',enabled?s.models:undefined,'document','模型',live),this.choiceControl('thinking',enabled?s.thinking:undefined,'settings','思考',live));bar.append(left);
+    left.append(this.choiceControl('agent',enabled?s.agents:undefined,'agent','Agent',live),this.choiceControl('model',enabled?s.models:undefined,'document','模型',live),this.choiceControl('thinking',enabled?s.thinking:undefined,'research','思考',live));bar.append(left);
     const stat=enabled?s.stats:undefined,summary=composerStatistics(stat,s.progress?.execution,this.coordinatorHistory,s.locale);
     const info=el('span','toolbar-stats',summary.text);info.title=summary.text+'；'+summary.detail;info.setAttribute('aria-description',summary.detail);bar.append(info);
     const right=el('div','toolbar-right');
     const quota=stat?.quotaRemainingPercent;
     right.append(this.miniUsage('quota',quota!==undefined&&quota<=100?Math.round(quota)+'%':undefined,'clock','剩余额度','—%'));
     right.append(this.miniUsage('balance',stat?.balance?formatBalance(stat.balance.amount,stat.balance.currency):undefined,'document','余额','—'));
-    const known=!!stat&&(!!stat.context||Object.entries(stat).some(([k,v])=>v!==undefined&&!['balance','quotaRemainingPercent'].includes(k)));
-    const usage=button('','meta-control ring-button',()=>{if(known)this.toggle('usage')});usage.disabled=!known;usage.title=stat?.context?'上下文和统计':'上下文：未报告';usage.setAttribute('aria-label',usage.title);usage.setAttribute('aria-expanded',String(known&&this.panel==='usage'));usage.append(stat?.context?this.ring(stat.context.used,stat.context.size,false):el('span','context-unknown'));const usageWrap=el('div','dropdown up');usageWrap.append(usage);if(stat&&known&&this.panel==='usage')usageWrap.append(this.usagePanel(stat));right.append(usageWrap);bar.append(right);
+    // Unknown usage is still a useful local presentation. No provider
+    // controls or cache-warning receipt exist in this WebView contract.
+    const ownerCoordinator=this.coordinator;
+    const currentView=()=>this.snapshot===s||(!this.snapshot&&ownerCoordinator!==undefined&&this.coordinator===ownerCoordinator);
+    const usage=button('','meta-control ring-button',()=>{if(currentView())this.toggle('usage')});
+    const zh=s.locale!=='en-US';usage.title=stat?.context?(zh?'上下文和统计':'Context and statistics'):(zh?'上下文：未报告':'Context: not reported');
+    usage.setAttribute('aria-label',usage.title);usage.setAttribute('aria-expanded',String(this.panel==='usage'));
+    usage.append(stat?.context?this.ring(stat.context.used,stat.context.size,false):el('span','context-unknown'));
+    const usageWrap=el('div','dropdown up');usageWrap.append(usage);if(this.panel==='usage')usageWrap.append(this.usagePanel(stat,s.locale));right.append(usageWrap);bar.append(right);
     shell.append(bar);requestAnimationFrame(resize);return shell;
   }
   private closeStatistics(restoreFocus:boolean){
