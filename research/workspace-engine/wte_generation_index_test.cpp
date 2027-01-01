@@ -1,4 +1,4 @@
-#include "wte_generation_index.hpp"
+#include "wte_generation_checkpoint.hpp"
 #include <iostream>
 
 using namespace wte::index;
@@ -9,6 +9,124 @@ Terminal confirmed_terminal(const Preview& p){
     Terminal t{p.operation,p.base,p.base+1,p.original_base,p.actor,{}};
     for(const auto& delta:p.changes)t.changes.push_back({delta,delta.operation_after?100'000+t.generation*30'000+delta.key:0});
     return t;
+}
+
+ScopeId scope_id(std::uint8_t n){ScopeId x{};x[0]=n;return x;}
+HeadEvidence full_evidence(U64 version,U64 inode){
+    // Synthetic fixed content+metadata by immutable version ID, with
+    // separate per-object native identity/full stamp witness.
+    return {{{wte::fs::Host::Linux,{7,0},{inode,0}},version+7,0600,{1,0},{2,0}},
+        wte::proof::sha256_bytes("content-"+std::to_string(version)),
+        wte::proof::sha256_bytes("metadata-"+std::to_string(version))};
+}
+Terminal full_terminal(const Preview& p){
+    auto t=confirmed_terminal(p);
+    for(auto& c:t.changes)if(c.delta.operation_after)c.evidence=full_evidence(*c.delta.operation_after,c.actual_stamp);
+    return t;
+}
+void committed_point_proofs(){
+    std::vector<std::pair<Key,Head>> initial;
+    for(U64 n=1;n<=20'000;++n){Key key=2*n;initial.push_back({key,{key,0,key,full_evidence(key,key)}});}
+    GenerationIndex index(initial,true);
+    need(index.commitment_hashes()==20'000&&index.allocated()==20'000,"committed initial root must hash each node once");
+    ProofScope scope{ProofSubject::Study,scope_id(1),scope_id(2),scope_id(3),7,8,9};
+    PrefixBinding prefix{scope,1,0,0,wte::proof::sha256_bytes("verified synthetic genesis prefix")};
+    GenerationIndex empty_index({},true);
+    auto empty_pin=empty_index.pin();auto empty_anchor=bind_point_anchor(empty_pin,prefix);
+    auto empty_path=empty_anchor?prove_point(empty_pin,*empty_anchor,1):std::nullopt;
+    need(empty_anchor&&empty_path&&empty_path->nodes.empty()&&verify_point(*empty_anchor,1,*empty_path).valid&&
+        !verify_point(*empty_anchor,1,*empty_path).head,"committed empty root absence");
+    GenerationIndex legacy({{1,{1,0,1}}});
+    need(!bind_point_anchor(legacy.pin(),prefix),"opaque legacy head made proof anchor");
+    auto initial_pin=index.pin();auto anchor=bind_point_anchor(initial_pin,prefix);
+    need(anchor&&anchor->root.count==20'000,"root commitment unavailable");
+    auto actor=index.begin("actor-a"),stale=index.begin("stale-actor");
+    auto generator=index.begin("ordinary-generator");generator.read(40'001);
+    need(index.commitment_hashes()==20'000&&index.allocated()==20'000&&!index.prepare(generator,1),"Begin or ordinary output changed proof root");
+    const auto key=20'000ULL;auto p=prove_point(initial_pin,*anchor,key);
+    need(p&&p->nodes.size()<=anchor->root.height,"bounded point path");
+    auto v=verify_point(*anchor,key,*p);
+    need(v.valid&&v.head==initial_pin.read(key)&&v.head&&v.head->evidence,"full present point proof");
+    auto absent=prove_point(initial_pin,*anchor,key+1);
+    need(absent&&verify_point(*anchor,key+1,*absent).valid&&!verify_point(*anchor,key+1,*absent).head&&
+        !verify_point(*anchor,key,*absent).valid&&!prove_point(initial_pin,*anchor,0),"logical ledger absence distinct from key mismatch");
+    auto reject_tamper=[&](auto change){
+        auto bad=*p;change(bad);need(!verify_point(*anchor,key,bad).valid,"tampered point proof accepted");
+    };
+    reject_tamper([](PointProof& q){q.nodes.back().head.version=999'999;});
+    reject_tamper([](PointProof& q){q.nodes.back().head.revision=1;});
+    reject_tamper([](PointProof& q){++q.nodes.back().head.stamp;});
+    reject_tamper([](PointProof& q){q.nodes.back().head.evidence->content_sha256=wte::proof::sha256_bytes("changed content");});
+    reject_tamper([](PointProof& q){q.nodes.back().head.evidence->metadata_sha256=wte::proof::sha256_bytes("changed metadata");});
+    reject_tamper([](PointProof& q){++q.nodes.back().head.evidence->physical.id.object[1];});
+    reject_tamper([](PointProof& q){++q.nodes.back().head.evidence->physical.mode_or_attributes;});
+    reject_tamper([](PointProof& q){++q.nodes.back().head.evidence->physical.bytes;});
+    reject_tamper([](PointProof& q){++q.nodes.back().head.evidence->physical.modified[1];});
+    reject_tamper([](PointProof& q){++q.nodes.back().head.evidence->physical.changed[1];});
+    reject_tamper([](PointProof& q){++q.nodes.front().left.count;});
+    reject_tamper([](PointProof& q){q.nodes.front().right.digest=wte::proof::sha256_bytes("changed child");});
+    reject_tamper([](PointProof& q){++q.nodes.front().right.height;});
+    reject_tamper([](PointProof& q){++q.nodes.back().key;});
+    reject_tamper([](PointProof& q){q.nodes.pop_back();});
+    reject_tamper([](PointProof& q){q.nodes.push_back(q.nodes.back());});
+    auto foreign_prefix=prefix;foreign_prefix.scope.subject=scope_id(4);
+    auto foreign=bind_point_anchor(initial_pin,foreign_prefix);
+    need(foreign&&foreign->root==anchor->root&&!verify_point(*foreign,key,*p).valid,"foreign scope accepted with equal root");
+    foreign_prefix=prefix;foreign_prefix.scope.writer_epoch++;
+    foreign=bind_point_anchor(initial_pin,foreign_prefix);
+    need(foreign&&!verify_point(*foreign,key,*p).valid,"stale writer epoch");
+    auto later_prefix=prefix;++later_prefix.sequence;later_prefix.prefix_digest=wte::proof::sha256_bytes("synthetic no-file-effect event");
+    auto later=bind_point_anchor(initial_pin,later_prefix);
+    need(later&&later->root==anchor->root&&!verify_point(*later,key,*p).valid,"same generation/different journal prefix");
+    auto forged_anchor=*anchor;forged_anchor.prefix=foreign_prefix;
+    need(!valid_anchor(forged_anchor),"root label altered without exact anchor binding");
+    // Legacy v1 checkpoint cannot silently lose full-head commitments.
+    bool denied=false;
+    try{static_cast<void>(CheckpointCodec::encode(index,{"journal",prefix.prefix_digest,"",1,0,0}));}
+    catch(const std::exception&){denied=true;}
+    need(denied,"legacy checkpoint stripped proof head fields");
+    std::cout<<"PASS bounded point membership/absence; full native stamp/content/metadata, child/key/shape, scope/epoch/prefix tamper denied; legacy cache held\n";
+
+    U64 serial=0;std::vector<Terminal> journal;
+    auto publish=[&](ActorDraft& draft){
+        auto p=index.prepare(draft,++serial);need(p.has_value(),"proof fixture prepare");
+        auto t=full_terminal(*p);need(index.publish_verified(std::move(*p),t),"proof fixture terminal");
+        journal.push_back(std::move(t));
+        prefix.sequence++;prefix.generation=index.generation();prefix.last_operation=serial;
+        // Synthetic independently verified frame-prefix witness ONLY.
+        prefix.prefix_digest=wte::proof::sha256_bytes(prefix.prefix_digest+"fixture-terminal-"+std::to_string(serial));
+    };
+    actor.write(key,key,90'001,ChangeKind::Tracked);stale.write(key,key,90'002,ChangeKind::Tracked);
+    auto preview=index.prepare(actor,1);need(preview.has_value(),"full proof initial preview");
+    auto missing=full_terminal(*preview);missing.changes[0].evidence.reset();
+    need(!index.publish_verified(std::move(*preview),missing)&&index.generation()==0&&index.commitment_hashes()==20'000,"missing physical witness committed");
+    auto before_hashes=index.commitment_hashes(),before_nodes=index.allocated();
+    publish(actor);auto one=index.commitment_hashes()-before_hashes;
+    need(one==index.allocated()-before_nodes&&one<=2*index.root_height()&&index.read(key)->version==90'001,"one touched path did not hash incrementally");
+    auto fresh_anchor=bind_point_anchor(index.pin(),prefix);
+    need(fresh_anchor&&fresh_anchor->root!=anchor->root&&!verify_point(*fresh_anchor,key,*p).valid&&verify_point(*anchor,key,*p).valid,"old snapshot mislabeled current");
+    auto aba=index.begin("reviewed reverse");aba.write(key,90'001,key,ChangeKind::Tracked);publish(aba);
+    need(index.read(key)->version==key&&index.read(key)->revision!=initial_pin.read(key)->revision&&!index.prepare(stale,serial+1),"same version ABA accepted");
+    auto batch=index.begin("batch");for(Key k=200;k<6400;k+=200)batch.write(k,k,100'000+k,ChangeKind::Tracked);
+    before_hashes=index.commitment_hashes();before_nodes=index.allocated();publish(batch);
+    auto many=index.commitment_hashes()-before_hashes;
+    need(batch.changes.size()==31&&many==index.allocated()-before_nodes&&many<=31*2*index.root_height(),"31-key update rehashed untouched nodes");
+    auto erase=index.begin("delete");erase.write(key,key,{},ChangeKind::Tracked);publish(erase);
+    auto final_pin=index.pin();auto final_anchor=bind_point_anchor(final_pin,prefix);need(final_anchor.has_value(),"final anchor");
+    auto tomb=prove_point(final_pin,*final_anchor,key);need(tomb.has_value(),"tombstone proof");
+    auto verified=verify_point(*final_anchor,key,*tomb);
+    need(verified.valid&&verified.head&&!verified.head->version&&verified.head->revision==index.generation()&&!verified.head->evidence,
+        "tombstone conflated with no ledger entry");
+    auto still_absent=prove_point(final_pin,*final_anchor,key+1);
+    need(still_absent&&verify_point(*final_anchor,key+1,*still_absent).valid&&!verify_point(*final_anchor,key+1,*still_absent).head,
+        "untracked ordinary output became ledger entry");
+    GenerationIndex rebuilt(initial,true);
+    for(const auto& terminal:journal)need(rebuilt.replay_terminal(terminal),"proof root verified terminal rebuild");
+    auto rebuilt_anchor=bind_point_anchor(rebuilt.pin(),prefix);
+    need(rebuilt_anchor==final_anchor&&rebuilt.retained_history()==index.retained_history()&&
+        verify_point(*rebuilt_anchor,key,*tomb).valid,"same-authority deterministic proof rebuild");
+    std::cout<<"PASS 20,000 committed heads; one-key hashes="<<one<<"; 31-key hashes="<<many
+        <<"; same-version ABA/tombstone, ordinary output exclusion and exact root replay\n";
 }
 int main(){
     try{
@@ -108,6 +226,7 @@ int main(){
             !rebuilt.replay_terminal(journal.front()),"rebuild or stale terminal replay");
         need(!rebuilt.prepare(index.begin("foreign-owner"),serial+1),"foreign actor root accepted");
         std::cout<<"PASS rebuild derived index from same terminal deltas; replay rejected, no alternate journal\n";
+        committed_point_proofs();
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}
 }

@@ -124,3 +124,12 @@
 | 实际 cache-only GC 页/根删除和 epoch bump 后、SQL COMMIT 前 `_exit(77)` | 重新打开时 root/page/epoch 全部回滚；重试只删除 1 个已知退休 root、**1 个独占页**，当前和 history roots 全部共享页保持、未知 orphan 保留、原 SQLite versions/authority head 完全不变；随后旧 operation 的真实 undo 不覆盖其他已提交路径，普通成果保留 |
 
 阶段边界：这仍是保存完整小 witness 的研究验证，GC O(所有已知 roots/pages) 重算与核对，不是百万页可扩展的持久 pin 引用索引。生产需要同一权威 writer 下认证的 root commitments、实体 process handle/job/tenant 生命周期凭证、boot/owner epoch 与租约回收（未证明死活始终保留）、所有持久 draft/reader pin 清单的 crash 一致性，以及受限 hash 页 traversal/批次 GC 与 SQLite 短事务/读者竞争性能。真实 POSIX/Win/mac native namespace 未接入，未调用任意 exec/MXC/挂载。不存在新产品文件操作接口，未合入 dev。
+
+
+## Alpha.85：可验证 path-copy 节点承诺（纯逻辑候选）
+
+既有 `wte_generation_index.hpp` 的 AVL path-copy 只携带 opaque key/version/stamp token，无可单点验证的完整 head witness；现有 SQLite median 页/前缀重新扫描仍是旧 research 路径。此增量只在同一个 in-memory index 的显式 proof-enabled fixture 模式增加每个节点 canonical SHA-256 commitment。普通模式和原 Engine/持久 SQLite 权威日志不启用它。每个 proof head 包含原 U64 规范 path/version ID、revision、stamp token、完整 synthetic native FileStamp (platform, volume/object IDs, bytes, attributes, modified/changed) 与独立 content+metadata SHA，tombstone 仍是有 revision 的已知缺失。域分离、固定 little-endian 长度、左右子树摘要/height/count 和本节点 height/count 都进入承诺；旧未证明 head 不可混入；路径旋转只对新分配节点 hash，不重扫共享节点。旧 checkpoint-v1 不可编码 proof-enabled head，不默默丢掉 metadata，不解释旧 SQLite median root 为新 AVL root。
+
+`PointAnchor` 绑定 independently verified scope kind/workspace/journal/subject IDs、project/policy/writer epoch、完整 prefix digest/sequence/generation/last operation 与 root commitment；独立 trusted journal owner 必须已有正确绑定（本纯模块从不认证 caller-supplied prefix）。`prove_point` / `verify_point` 验证指定 key 的有界 AVL 逻辑 search path 与 child commitments，区别已存在 head、带 revision 的 tombstone、真正没有受保护 ledger entry；不证明物理路径缺失、目录 membership、scope授权或可写 lease。无证明、不同 root/epoch/scope/prefix 或异常节点/shape 拒绝；同 generation 不同 journal prefix 不能复用旧证明。原真实头/文件打开、metadata/hash、whole writer custody 与 actual terminal authority 检查均未减少；本模块不做 OS I/O、挂载、执行、物化或写新日志。
+
+新增独立测试组：20,000 synthetic完整heads；Begin 0新增节点/hash，1点/31点度量仅新节点 hash；membership/absence/tombstone、逐项篡改内容/metadata/native stamp、child digest/count/height、key/revision、路径截断/追加、scope/epoch/prefix 与旧 proof、legacy checkpoint held；完整同版本 ABA、ordinary output 不入历史、同已验证 terminal 序列重建相同 commitment。GCC C++20 strict `-Werror` syntax-only 检查通过；真实独立执行结果仍待验收，算法计数不是物理磁盘性能或真实 OS proof。

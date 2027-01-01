@@ -3,7 +3,11 @@
 // file permissions, process launch, or path resolution. A physical adapter
 // must feed the actual verified durable terminal records of the existing
 // PREPARED/COMMITTED journal (including PreparedExisting and reversals).
+#include "wte_fs_capability.hpp"
+#include "wte_sha256.hpp"
 #include <algorithm>
+#include <bit>
+#include <string_view>
 #include <cstdint>
 #include <map>
 #include <limits>
@@ -19,14 +23,76 @@ namespace wte::index {
 using U64=std::uint64_t;
 using Key=U64; // opaque already-normalized host path identity, not a raw path
 using Version=std::optional<U64>;
+// Optional full synthetic witness for the proof-enabled derived index.
+// Old fixtures use only opaque tokens; they cannot produce a proof-enabled
+// root. This does not itself prove any physical object or authorize reads.
+struct HeadEvidence {
+    fs::FileStamp physical;
+    std::string content_sha256,metadata_sha256;
+    bool operator==(const HeadEvidence&)const=default;
+};
 struct Head {
     Version version; // empty is a known missing/tombstone, not an unknown name
     U64 revision{},stamp{}; // abstract exact native object proof token
+    std::optional<HeadEvidence> evidence{};
     bool operator==(const Head&)const=default;
 };
 using Before=std::optional<Head>;
 inline void need(bool value,const char* message){if(!value)throw std::runtime_error(message);}
-struct Counters { U64 allocated{},live{},lookups{}; };
+// Domain-separated canonical little-endian encoding. Numeric key and
+// version IDs are the existing opaque index IDs, not raw filesystem paths.
+struct CommitmentWriter {
+    std::string bytes;
+    void word(U64 n){for(unsigned i=0;i<8;++i)bytes.push_back(static_cast<char>((n>>(i*8))&255));}
+    void text(std::string_view s){word(s.size());bytes.append(s);}
+    template<std::size_t N>void id(const std::array<std::uint8_t,N>& v){for(auto b:v)bytes.push_back(static_cast<char>(b));}
+};
+inline bool commitment_digest(std::string_view s){
+    return s.size()==64&&s.find_first_not_of("abcdef0123456789")==s.npos&&s.find_first_not_of('0')!=s.npos;
+}
+inline bool committed_head(const Head& h){
+    if(!h.version)return h.revision>0&&h.stamp==0&&!h.evidence;
+    if(!*h.version||!h.stamp||!h.evidence)return false;
+    const auto& e=*h.evidence;const auto& id=e.physical.id;
+    return (id.host==fs::Host::Linux||id.host==fs::Host::Windows||id.host==fs::Host::Darwin)&&
+        id.volume!=std::array<U64,2>{}&&id.object!=std::array<U64,2>{}&&
+        commitment_digest(e.content_sha256)&&commitment_digest(e.metadata_sha256);
+}
+inline void put_committed_head(CommitmentWriter& w,const Head& h){
+    w.word(h.version.value_or(0));w.word(h.revision);w.word(h.stamp);w.word(h.evidence.has_value()?1:0);
+    if(h.evidence){
+        const auto& e=*h.evidence;const auto& x=e.physical;
+        w.word(static_cast<U64>(x.id.host));for(auto v:x.id.volume)w.word(v);for(auto v:x.id.object)w.word(v);
+        w.word(x.bytes);w.word(x.mode_or_attributes);
+        for(auto v:x.modified)w.word(std::bit_cast<U64>(v));
+        for(auto v:x.changed)w.word(std::bit_cast<U64>(v));
+        w.text(e.content_sha256);w.text(e.metadata_sha256);
+    }
+}
+constexpr U64 MAX_COMMITTED_NODES=1'000'000,MAX_POINT_PROOF_NODES=64;
+struct NodeCommitment {
+    std::string digest;U64 count{},height{};
+    bool operator==(const NodeCommitment&)const=default;
+};
+inline const NodeCommitment& empty_commitment(){
+    static const NodeCommitment empty{proof::sha256_bytes("wte:index:point:empty:v1"),0,0};
+    return empty;
+}
+inline bool commitment_shape(const NodeCommitment& n){
+    if(!n.count)return n==empty_commitment();
+    return n.count<=MAX_COMMITTED_NODES&&n.height>0&&n.height<=MAX_POINT_PROOF_NODES&&n.height<=n.count&&commitment_digest(n.digest);
+}
+inline void put_commitment(CommitmentWriter& w,const NodeCommitment& n){w.text(n.digest);w.word(n.count);w.word(n.height);}
+inline std::optional<NodeCommitment> commit_node(Key key,const Head& head,const NodeCommitment& l,const NodeCommitment& r){
+    if(!key||!committed_head(head)||!commitment_shape(l)||!commitment_shape(r)||
+        l.count+r.count>=MAX_COMMITTED_NODES||l.height>r.height+1||r.height>l.height+1)return {};
+    auto count=l.count+r.count+1,height=1+std::max(l.height,r.height);
+    if(height>MAX_POINT_PROOF_NODES)return {};
+    CommitmentWriter w;w.text("wte:index:point:node:v1");w.word(key);put_committed_head(w,head);
+    put_commitment(w,l);put_commitment(w,r);w.word(count);w.word(height);
+    return NodeCommitment{proof::sha256_bytes(w.bytes),count,height};
+}
+struct Counters { U64 allocated{},live{},lookups{},commitment_hashes{}; };
 struct Node;
 using Root=std::shared_ptr<const Node>;
 struct Node {
@@ -35,10 +101,16 @@ struct Node {
     const Root left,right;
     const unsigned height;
     const std::shared_ptr<Counters> count;
+    const std::optional<NodeCommitment> commitment;
+    static std::optional<NodeCommitment> compute(Key k,const Head& h,const Root& l,const Root& r){
+        if((l&&!l->commitment)||(r&&!r->commitment))return {};
+        return commit_node(k,h,l?*l->commitment:empty_commitment(),r?*r->commitment:empty_commitment());
+    }
     Node(Key k,Head h,Root l,Root r,std::shared_ptr<Counters> c):
         key(k),head(h),left(std::move(l)),right(std::move(r)),
-        height(1+std::max(left?left->height:0u,right?right->height:0u)),count(std::move(c)){
-        ++count->allocated;++count->live;
+        height(1+std::max(left?left->height:0u,right?right->height:0u)),count(std::move(c)),
+        commitment(compute(k,head,left,right)){
+        ++count->allocated;++count->live;if(commitment)++count->commitment_hashes;
     }
     ~Node(){--count->live;}
 };
@@ -110,7 +182,7 @@ inline bool valid_delta(const Delta& d){
     }
     return false;
 }
-struct CommitDelta { Delta delta;U64 actual_stamp{};bool operator==(const CommitDelta&)const=default; };
+struct CommitDelta { Delta delta;U64 actual_stamp{};std::optional<HeadEvidence> evidence{};bool operator==(const CommitDelta&)const=default; };
 struct Terminal {
     U64 operation{},base{},generation{},original_base{};
     std::string actor;
@@ -122,6 +194,7 @@ struct Pin {
     U64 generation{};
     Root root;
     std::shared_ptr<Counters> stats;
+    U64 last_operation{};bool commitments_enabled{};
     Before read(Key key)const{return lookup(root,key,stats);}
 };
 struct ActorDraft {
@@ -161,17 +234,21 @@ class GenerationIndex {
     std::shared_ptr<Counters> stats_=std::make_shared<Counters>();
     Root root_;
     U64 generation_{},last_operation_{};
+    bool require_commitments_{};
     std::set<U64> journal_versions_; // permanent initial + durable before/after, independent of index nodes
 public:
-    explicit GenerationIndex(const std::vector<std::pair<Key,Head>>& initial){
+    explicit GenerationIndex(const std::vector<std::pair<Key,Head>>& initial,bool commitments=false):require_commitments_(commitments){
+        need(!commitments||initial.size()<=MAX_COMMITTED_NODES,"proof-enabled index size bound");
         Key previous=0;
         for(const auto& [key,head]:initial){
             need(key>previous&&head.version&&*head.version>0&&head.revision==0&&head.stamp>0,"invalid initial head");
+            need(commitments?committed_head(head):!head.evidence,"initial full head proof unavailable or legacy mixed");
             previous=key;journal_versions_.insert(*head.version);
         }
         root_=build(stats_,initial,0,initial.size());
+        need(!require_commitments_||!root_||root_->commitment.has_value(),"initial commitment unavailable");
     }
-    Pin pin()const{return {owner_,generation_,root_,stats_};} // O(1), no full map scan or copy
+    Pin pin()const{return {owner_,generation_,root_,stats_,last_operation_,require_commitments_};} // O(1), no full map scan or copy
     ActorDraft begin(std::string actor)const{
         need(!actor.empty(),"missing actor");return {pin(),std::move(actor),true,{},{}};
     }
@@ -180,6 +257,7 @@ public:
     U64 allocated()const{return stats_->allocated;}
     U64 live()const{return stats_->live;}
     U64 lookups()const{return stats_->lookups;}
+    U64 commitment_hashes()const{return stats_->commitment_hashes;}
     unsigned root_height()const{return height(root_);}
     const std::set<U64>& retained_history()const{return journal_versions_;}
 
@@ -187,7 +265,7 @@ public:
     /// writer/owner approval and physical source checks remain separate.
     /// No tree allocation/publication until verified durable terminal.
     std::optional<Preview> prepare(const ActorDraft& draft,U64 operation)const{
-        if(draft.base.owner!=owner_||operation<=last_operation_||draft.base.generation>generation_||draft.actor.empty()||
+        if(draft.base.owner!=owner_||draft.base.commitments_enabled!=require_commitments_||operation<=last_operation_||draft.base.generation>generation_||draft.actor.empty()||
             (!draft.exact_points&&draft.base.generation!=generation_)||draft.changes.empty())return {};
         for(const auto& [key,expected]:draft.observed)
             if(draft.base.read(key)!=expected||read(key)!=expected)return {};
@@ -212,12 +290,14 @@ public:
             const auto& d=c.delta;
             if(d.key<=previous||!valid_delta(d)||read(d.key)!=d.ledger_before||
                 (d.kind==ChangeKind::ReviewedExisting&&frame.original_base!=frame.base)||
-                (c.actual_stamp>0)!=d.operation_after.has_value())return false;
+                (c.actual_stamp>0)!=d.operation_after.has_value()||
+                (require_commitments_?!committed_head(Head{d.operation_after,frame.generation,c.actual_stamp,c.evidence}):c.evidence.has_value()))return false;
             previous=d.key;
         }
         Root next=root_;
         for(const auto& c:frame.changes)
-            next=put(stats_,next,c.delta.key,{c.delta.operation_after,frame.generation,c.actual_stamp});
+            next=put(stats_,next,c.delta.key,{c.delta.operation_after,frame.generation,c.actual_stamp,c.evidence});
+        if(require_commitments_&&next&&!next->commitment)return false;
         for(const auto& c:frame.changes){
             if(c.delta.operation_before)journal_versions_.insert(*c.delta.operation_before);
             if(c.delta.operation_after)journal_versions_.insert(*c.delta.operation_after);
@@ -252,4 +332,82 @@ public:
         return result;
     }
 };
+
+// This is a logical point proof against an INDEPENDENT expected anchor.
+// The anchor's scope/prefix come from a host-verified journal, not from a
+// cache-owned hash or agent text. No proof is physical absence, authority,
+// glob membership, permissions, or durable replay by itself.
+using ScopeId=std::array<std::uint8_t,16>;
+enum class ProofSubject:U64 {Study=1,IndependentChat=2};
+struct ProofScope {
+    ProofSubject kind{};
+    ScopeId workspace,journal,subject;
+    U64 project_revision{},policy_revision{},writer_epoch{};
+    bool operator==(const ProofScope&)const=default;
+};
+struct PrefixBinding {
+    ProofScope scope;U64 sequence{},generation{},last_operation{};
+    std::string prefix_digest;
+    bool operator==(const PrefixBinding&)const=default;
+};
+inline bool valid_prefix(const PrefixBinding& p){
+    const ScopeId zero{};
+    return (p.scope.kind==ProofSubject::Study||p.scope.kind==ProofSubject::IndependentChat)&&
+        p.scope.workspace!=zero&&p.scope.journal!=zero&&p.scope.subject!=zero&&p.scope.writer_epoch>0&&
+        p.sequence>0&&p.sequence>=p.generation&&p.last_operation>=p.generation&&
+        (p.generation==0||p.last_operation>0)&&commitment_digest(p.prefix_digest);
+}
+struct PointAnchor {
+    PrefixBinding prefix;NodeCommitment root;std::string binding_digest;
+    bool operator==(const PointAnchor&)const=default;
+};
+inline std::string anchor_digest(const PrefixBinding& p,const NodeCommitment& root){
+    CommitmentWriter w;w.text("wte:index:point:anchor:v1");w.word(static_cast<U64>(p.scope.kind));w.id(p.scope.workspace);w.id(p.scope.journal);w.id(p.scope.subject);
+    w.word(p.scope.project_revision);w.word(p.scope.policy_revision);w.word(p.scope.writer_epoch);
+    w.word(p.sequence);w.word(p.generation);w.word(p.last_operation);w.text(p.prefix_digest);put_commitment(w,root);
+    return proof::sha256_bytes(w.bytes);
+}
+inline bool valid_anchor(const PointAnchor& a){
+    return valid_prefix(a.prefix)&&commitment_shape(a.root)&&
+        a.binding_digest==anchor_digest(a.prefix,a.root);
+}
+// Pin root must already be independently matched to the supplied prefix by
+// the journal owner; this helper cannot discover or authenticate that fact.
+inline std::optional<PointAnchor> bind_point_anchor(const Pin& pin,const PrefixBinding& p){
+    if(!pin.owner||!pin.commitments_enabled||!valid_prefix(p)||pin.generation!=p.generation||
+        pin.last_operation!=p.last_operation||(pin.root&&!pin.root->commitment))return {};
+    auto root=pin.root?*pin.root->commitment:empty_commitment();
+    return PointAnchor{p,root,anchor_digest(p,root)};
+}
+struct PointNode {Key key;Head head;NodeCommitment left,right;};
+struct PointProof {PointAnchor anchor;Key key{};std::vector<PointNode> nodes;};
+inline std::optional<PointProof> prove_point(const Pin& pin,const PointAnchor& expected,Key key){
+    const auto anchor=bind_point_anchor(pin,expected.prefix);
+    if(!key||!anchor||*anchor!=expected)return {};
+    PointProof result{expected,key,{}};auto cursor=pin.root;
+    while(cursor){
+        if(result.nodes.size()>=MAX_POINT_PROOF_NODES)return {};
+        result.nodes.push_back({cursor->key,cursor->head,cursor->left?*cursor->left->commitment:empty_commitment(),
+            cursor->right?*cursor->right->commitment:empty_commitment()});
+        if(cursor->key==key)break;
+        cursor=key<cursor->key?cursor->left:cursor->right;
+    }
+    return result;
+}
+struct PointVerification {bool valid=false;Before head;};
+inline PointVerification verify_point(const PointAnchor& expected,Key key,const PointProof& proof){
+    if(!key||proof.key!=key||proof.anchor!=expected||!valid_anchor(expected)||proof.nodes.size()>MAX_POINT_PROOF_NODES)return {};
+    auto cursor=expected.root;std::optional<Key> low,high;
+    for(std::size_t i=0;i<proof.nodes.size();++i){
+        const auto& n=proof.nodes[i];
+        if(!cursor.count||(low&&n.key<=*low)||(high&&n.key>=*high)||n.head.revision>expected.prefix.generation)return {};
+        const auto digest=commit_node(n.key,n.head,n.left,n.right);
+        if(!digest||*digest!=cursor)return {};
+        if(n.key==key)return i+1==proof.nodes.size()?PointVerification{true,n.head}:PointVerification{};
+        if(key<n.key){high=n.key;cursor=n.left;}else{low=n.key;cursor=n.right;}
+    }
+    // Distinguish untracked key (valid proof of no ledger entry) from a
+    // protected tombstone (present Head with absent version/revision).
+    return cursor==empty_commitment()?PointVerification{true,{}}:PointVerification{};
+}
 }

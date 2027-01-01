@@ -53,6 +53,9 @@ public:
     // successful terminal receipt. The caller attaches an independent witness
     // to that prefix only if the authoritative host can prove the binding.
     static std::string encode(const GenerationIndex& index,const CheckpointWitness& prefix){
+        // v1 cache stores only legacy numeric head tokens. Do not silently
+        // strip full proof metadata or reinterpret an authenticated AVL root.
+        need(!index.require_commitments_,"legacy checkpoint cannot encode proof-enabled heads");
         need(!prefix.journal_id.empty()&&digest_shape(prefix.prefix_seal)&&prefix.generation==index.generation_&&
             prefix.last_operation==index.last_operation_&&prefix.sequence>0&&prefix.sequence>=prefix.generation,"invalid checkpoint prefix");
         CacheWriter body;write_heads(body,index.root_);const auto count=body.bytes.size()/32;
