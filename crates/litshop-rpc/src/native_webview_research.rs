@@ -559,6 +559,137 @@ mod tests{
         state.clear(&mut scope,&live)?;Ok(())
     }
 
+    fn retained_fixture(
+        env:&str,name:&str
+    )->Result<(std::path::PathBuf,Value,BTreeMap<std::path::PathBuf,String>)>{
+        use std::path::{Path,PathBuf};
+        let root=PathBuf::from(std::env::var_os(env).context("No explicit completed synthetic fixture root")?);
+        ensure!(root.is_absolute()&&root.canonicalize()?==root&&root.file_name().and_then(|v|v.to_str())==Some(name),"Not the exact controlled fixture type");
+        let marker:Value=serde_json::from_slice(&std::fs::read(root.join(".litshop-preview.json"))?)?;
+        let receipt:Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
+        let complete:Value=serde_json::from_slice(&std::fs::read(root.join("live-complete.json"))?)?;
+        ensure!(marker==json!({"version":1,"purpose":"litshop-dev-preview"})&&receipt["syntheticTestOnly"]==true&&receipt["actualLocalAcp"]==true&&receipt["actualChildProcessesReaped"]==true&&complete==json!({"stage":"verified","actualChildProcessesReaped":true}),"No exact successfully reaped fixture receipt");
+        fn digest(path:&Path)->Result<String>{
+            let m=std::fs::symlink_metadata(path)?;ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()<=8*1024*1024,"Unsuitable synthetic fixture member");
+            Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
+        }
+        fn walk(path:&Path,depth:u32,files:&mut BTreeMap<PathBuf,String>)->Result<()>{
+            ensure!(depth<=3&&files.len()<256,"Synthetic archive inventory bound");
+            for entry in std::fs::read_dir(path)?{let entry=entry?;let ty=entry.file_type()?;
+                ensure!(!ty.is_symlink(),"Unexpected synthetic archive link");
+                if ty.is_dir(){walk(&entry.path(),depth+1,files)?;}
+                else if ty.is_file()&&entry.path().extension().and_then(|v|v.to_str())==Some("json"){files.insert(entry.path(),digest(&entry.path())?);}
+            }Ok(())
+        }
+        let project=receipt["projectId"].as_str().filter(|v|id(v)).context("Actual fixture project UUID")?;
+        let study=root.join("studies").join(project);let mut files=BTreeMap::new();
+        for path in [root.join("fixture.json"),root.join("live-complete.json"),study.join("study.json"),study.join("schedule/study-scheduler.sqlite3")]{files.insert(path.clone(),digest(&path)?);}
+        let graph=study.join("prompt-graphs.sqlite3");if graph.is_file(){files.insert(graph.clone(),digest(&graph)?);}
+        for path in [root.join("config/litshop/turn-transcripts-v1"),root.join("config/litshop/turn-telemetry-v1")]{walk(&path,0,&mut files)?;}
+        ensure!(files.len()>6,"No actual retained archive");
+        Ok((root,receipt,files))
+    }
+
+    #[test]
+    #[ignore="requires exact already reaped real five-child synthetic ACP fixture"]
+    fn actual_native_webview_research_retained_five_child_dag_and_archives()->Result<()>{
+        let (root,receipt,before)=retained_fixture("LITSHOP_APPROVED_DAG_FIXTURE_ROOT","litshop-task-runtime-fixture-approved")?;
+        assert_eq!(receipt["childCount"],5);assert_eq!(receipt["peakConcurrency"],2);
+        let project=receipt["projectId"].as_str().context("Project")?;let generation=receipt["projectGeneration"].as_u64().context("Generation")?;
+        let main_id=receipt["mainConversationId"].as_str().context("Main")?;
+        let children=receipt["children"].as_array().context("Child receipts")?;
+        assert_eq!(children.len(),5);
+        let mut scope=ReadScope::open(&root.join("library"),Some(&root.join("studies")))?.with_reviewed_progress_archive_base(&root.join("config/litshop"))?;
+        let mut state=NativeWebviewResearch::new(&scope);let current=||true;
+        let index=state.dispatch(&mut scope,&current,"research",None)?;
+        assert!(index["projects"].as_array().unwrap().iter().any(|x|x["id"]==project&&x["generation"]==generation.to_string()));
+        let select=json!({"projectId":project,"generation":generation.to_string()});
+        let selected=state.dispatch(&mut scope,&current,"research/select",Some(&select))?;
+        let rev=selected["snapshot"]["revision"].as_u64().context("Board revision")?;
+        let rows=selected["snapshot"]["progress"]["tasks"].as_array().context("Actual board")?;
+        assert_eq!(rows.len(),5);assert_eq!(selected["snapshot"]["progress"]["taskCounts"],json!({"done":5,"total":5}));
+        for child in children{
+            let task=child["id"].as_str().context("Child")?;let run=child["run"].as_str().context("Run")?;
+            assert_eq!(child["status"],"succeeded");
+            let row=rows.iter().find(|r|r["id"]==task).context("Child on actual board")?;
+            assert_eq!(row["status"],"completed");assert_eq!(row["dependencies"],child["dependencies"]);
+            assert_eq!(row["lastAttemptId"],run);assert_eq!(row["actualAgent"]["role"],child["role"]);
+            assert_eq!(row["permanentTitle"],child["titleCommitted"]);assert_eq!(row["latestTurn"]["turn"],child["physicalTurn"]);
+        }
+        let q=json!({"projectId":project,"generation":generation.to_string(),"revision":rev});
+        let coordinator=state.dispatch(&mut scope,&current,"research/coordinator",Some(&q))?;
+        assert_eq!(coordinator["main"]["conversationId"],main_id);assert_eq!(coordinator["main"]["delegations"].as_array().unwrap().len(),5);
+        let mut main_history=q.clone();merge(&mut main_history,json!({"conversationId":main_id,"mainRevision":coordinator["main"]["revision"]}));
+        let main=state.dispatch(&mut scope,&current,"research/coordinator-history",Some(&main_history))?;
+        assert_eq!(main["availability"],"available");assert!(!main["turns"].as_array().unwrap().is_empty());
+        let mut events=q.clone();merge(&mut events,json!({"afterSequence":"0"}));
+        let batch=state.dispatch(&mut scope,&current,"research/events",Some(&events))?;
+        assert_eq!(batch["highWaterSequence"],rev.to_string());
+        assert_eq!(batch["events"].as_array().unwrap().iter().filter(|r|r["kind"]==6).count(),5);
+        for child in children{
+            let task=child["id"].as_str().context("Child")?;let run=child["run"].as_str().context("Run")?;
+            let task_view=state.dispatch(&mut scope,&current,"research/task",Some(&json!({"projectId":project,"taskId":task,"revision":rev})))?;
+            assert_eq!(task_view["snapshot"]["progress"]["attempts"][0]["id"],run);
+            let mut request=q.clone();merge(&mut request,json!({"taskId":task,"attemptId":run}));
+            let history=state.dispatch(&mut scope,&current,"research/task-history",Some(&request))?;
+            assert_eq!(history["availability"],"available");assert_eq!(history["totalTurns"],1);
+            assert!(history["turns"][0]["assistantText"].as_str().is_some_and(|x|!x.is_empty()));
+            assert!(history["turns"][0]["metrics"].is_object());
+            let text=history.to_string();for field in ["sessionEpoch","callSha256","telemetryId","profileId","viewId","scheduleSha256"]{assert!(!text.contains(field));}
+            state.dispatch(&mut scope,&current,"research/select",Some(&select))?;
+        }
+        state.clear(&mut scope,&current)?;drop(scope);
+        let (_,after_receipt,after)=retained_fixture("LITSHOP_APPROVED_DAG_FIXTURE_ROOT","litshop-task-runtime-fixture-approved")?;
+        assert_eq!(receipt,after_receipt);assert_eq!(before,after,"Native read must not mutate actual fixture archive or scheduler");Ok(())
+    }
+
+    #[test]
+    #[ignore="requires exact already reaped real Native graph signal fixture"]
+    fn actual_native_webview_research_retained_graph_signal_and_both_handoffs()->Result<()>{
+        let (root,receipt,before)=retained_fixture("LITSHOP_NATIVE_GRAPH_SIGNAL_FIXTURE_ROOT","litshop-graph-signal-fixture-native")?;
+        assert_eq!(receipt["actualBoardSignalProjectionVerified"],true);
+        let project=receipt["projectId"].as_str().context("Project")?;let generation=receipt["projectGeneration"].as_u64().context("Generation")?;
+        let src=receipt["sourceTaskId"].as_str().context("Source task")?;let dst=receipt["targetTaskId"].as_str().context("Target task")?;
+        let source_attempt=receipt["sourceAttemptId"].as_str().context("Source attempt")?;let target_attempt=receipt["targetAttemptId"].as_str().context("Target attempt")?;
+        let original=&receipt["signal"];let event=original["event_id"].as_str().context("Signal event")?;
+        let mut scope=ReadScope::open(&root.join("library"),Some(&root.join("studies")))?.with_reviewed_progress_archive_base(&root.join("config/litshop"))?;
+        let mut state=NativeWebviewResearch::new(&scope);let current=||true;
+        state.dispatch(&mut scope,&current,"research",None)?;let select=json!({"projectId":project,"generation":generation.to_string()});
+        let selected=state.dispatch(&mut scope,&current,"research/select",Some(&select))?;
+        let rev=selected["snapshot"]["revision"].as_u64().context("Board revision")?;
+        assert_eq!(Some(rev),receipt["scheduleHighWater"].as_u64());
+        let q=json!({"projectId":project,"generation":generation.to_string(),"revision":rev});
+        let mut events=q.clone();merge(&mut events,json!({"afterSequence":"0"}));
+        let batch=state.dispatch(&mut scope,&current,"research/events",Some(&events))?;
+        let signals=batch["signals"].as_array().context("Signal stream")?;
+        assert_eq!(signals.len(),1);let r=&signals[0];
+        assert_eq!(r["eventId"],event);assert_eq!(r["sequence"],original["sequence"].as_u64().unwrap().to_string());
+        assert_eq!(r["sourceTaskId"],src);assert_eq!(r["targetTaskId"],dst);assert_eq!(r["sourceAttemptId"],source_attempt);assert_eq!(r["receiveAttemptId"],target_attempt);
+        assert_eq!(r["summary"],original["summary"]);assert_eq!(r["route"]["outputPort"],original["route"]["route"]["output_port"]);assert_eq!(r["route"]["inputSlot"],original["route"]["route"]["input_slot"]);
+        assert_eq!(r["route"]["graphRevision"],original["route"]["route"]["graph_revision"].as_u64().unwrap().to_string());
+        assert_eq!(r["route"]["protocol"],original["route"]["origin"]["protocol"]);assert_eq!(r["route"]["sourceTurn"],original["route"]["origin"]["turn"].as_u64().unwrap().to_string());
+        assert_eq!(r["route"]["schemaKind"],2);assert_eq!(r["route"]["schemaVersion"],1);
+        let mut projected=Vec::new();
+        for (task,attempt,direction) in [(src,source_attempt,"outgoing"),(dst,target_attempt,"incoming")]{
+            state.dispatch(&mut scope,&current,"research/task",Some(&json!({"projectId":project,"taskId":task,"revision":rev})))?;
+            let mut request=q.clone();merge(&mut request,json!({"participantId":task,"participantKind":"task"}));
+            let history=state.dispatch(&mut scope,&current,"research/handoffs",Some(&request))?;
+            let row=history["rows"].as_array().unwrap().iter().find(|r|r["eventId"]==event).context("Actual dual signal row")?;
+            assert_eq!(row["direction"],direction);assert_eq!(row["state"],"api_admitted");assert_eq!(row["route"],r["route"]);
+            assert_eq!(row["source"]["location"],"exact");assert_eq!(row["target"]["location"],"exact");
+            let mut detail=request;merge(&mut detail,json!({"eventId":event}));let payload=state.dispatch(&mut scope,&current,"research/handoff-detail",Some(&detail))?;
+            assert_eq!(payload["eventId"],event);assert_eq!(payload["references"],json!([]));assert_eq!(payload["artifacts"],json!([]));
+            let mut archived=q.clone();merge(&mut archived,json!({"taskId":task,"attemptId":attempt}));
+            assert_eq!(state.dispatch(&mut scope,&current,"research/task-history",Some(&archived))?["availability"],"available");
+            projected.push(row["endpointWitness"].clone());state.dispatch(&mut scope,&current,"research/select",Some(&select))?;
+        }
+        assert_eq!(projected[0],projected[1],"Same original event yields same host witness");
+        let rendered=batch.to_string();for field in ["sessionEpoch","sourceSessionEpoch","permitSequence","callSha256","payloadSha256","graphDigest"]{assert!(!rendered.contains(field));}
+        state.clear(&mut scope,&current)?;drop(scope);
+        let (_,after_receipt,after)=retained_fixture("LITSHOP_NATIVE_GRAPH_SIGNAL_FIXTURE_ROOT","litshop-graph-signal-fixture-native")?;
+        assert_eq!(receipt,after_receipt);assert_eq!(before,after);Ok(())
+    }
+
     #[test]
     #[ignore="requires successfully completed controlled real ACP coordinator fixture"]
     fn actual_native_webview_research_coordinator_and_visible_archive_fixture()->Result<()>{
