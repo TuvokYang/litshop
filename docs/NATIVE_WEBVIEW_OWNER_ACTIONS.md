@@ -265,3 +265,24 @@ The dedicated controlled Chromium script
 for integrated packaged-renderer testing after dist build; syntax
 checked, actual browser run pending. Native original creation and
 physical Windows integration remain distinct gates.
+
+### Held disconnected independent conversation chooser
+
+An existing loaded, writable, persisted independent actor can now render
+the original independent header's “连接” control only when its actual
+native projection offers `kind:independent, canConnect:true`, with all
+live send/stop/close rights false. The same exact text-free trusted
+`connect` request enters the existing native owned chooser/review.
+No model/profile identifier or draft crosses that wire, and no
+chooser result is represented as a running actor, admitted prompt,
+launch or approval. The ordinary history view has no inferred connect
+right. Native clear/ready and exact current re-read remain the only
+automatic presentation return, not an automatic connection attempt.
+
+Actual pinned in-memory controlled source tests **12/12 passed**
+(5 controller/canonical shell and 7 message-shaped transport), including
+the same original independent header, unchanged unsent draft, disabled
+Send, exact no-text request, no premature refresh, and exclusive rights.
+Pinned TypeScript exact changed source no-emit **0 diagnostics**.
+Physical native chooser/owner authorization and actual Windows GUI
+remain separate integration gates.
