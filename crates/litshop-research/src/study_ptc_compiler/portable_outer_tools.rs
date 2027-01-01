@@ -52,7 +52,7 @@ impl ValidatedOuterTools{
     /// Only the checked new research restore stage may select a destination.
     /// No existing project or generic workspace can receive these bytes.
     #[cfg(target_os="linux")]
-    pub(crate) fn restore_into(self,stage:&crate::research_archive::OuterRestoreStage<'_>,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<()>{
+    pub(crate) fn restore_into(self,stage:&crate::research_archive::OuterRestoreStage<'_>,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<RestoredOuterTools>{
         use crate::study_workspace::ptc_outer_transaction::{PortableRestoreMembers,restore_outer_into_new_stage};
         ensure!(current()&&self.section.project_id==stage.project_id()&&self.section.generation==stage.generation(),"Outer tools restored project differs");
         let bytes=serde_json::to_vec(&self.section)?;
@@ -66,7 +66,22 @@ impl ValidatedOuterTools{
             let source=package.members[1].decode(&format!("{prefix}/{entry}"),65536)?;
             packages.push(PortableRestoreMembers{tool:package.tool,entry,manifest,source});
         }
-        restore_outer_into_new_stage(stage,&packages,current)
+        let held=restore_outer_into_new_stage(stage,&packages,current)?;
+        Ok(RestoredOuterTools{held,view:self.view})
+    }
+}
+/// Retained only by the original new-project restore transaction. The
+/// physical outer lock remains held until the actual project rename.
+#[cfg(target_os="linux")]
+pub(crate) struct RestoredOuterTools{
+    held:crate::study_workspace::ptc_outer_transaction::HeldOuterArchive,
+    view:PortableOuterToolsView,
+}
+#[cfg(target_os="linux")]
+impl RestoredOuterTools{
+    pub(crate) fn check_before_project_publish(&self,scope:&crate::study_project::StudySnapshot,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<()>{
+        let (_,view)=linux::make_section(scope,&self.held,guard,current)?;
+        ensure!(view==self.view&&current(),"Restored outer tools changed before research publication");Ok(())
     }
 }
 fn validate_document(doc:Section,bytes:&[u8],project:&str,generation:u64,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<ValidatedOuterTools>{
@@ -118,7 +133,7 @@ mod linux{
     use crate::{study_project::{StudyProject,StudySnapshot},study_workspace::ptc_outer_transaction::HeldOuterArchive};
     use std::{sync::Arc,time::{Duration,Instant}};
     type Current=Arc<dyn Fn()->bool+Send+Sync+'static>;
-    fn make_section(scope:&StudySnapshot,capture:&HeldOuterArchive,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<(Vec<u8>,PortableOuterToolsView)>{
+    pub(super) fn make_section(scope:&StudySnapshot,capture:&HeldOuterArchive,guard:&ResultGuard,current:&dyn Fn()->bool)->Result<(Vec<u8>,PortableOuterToolsView)>{
         capture.revalidate(current)?;
         let packages=capture.packages().iter().map(|p|{
             let prefix=format!("outer-tools/{}",p.tool);
