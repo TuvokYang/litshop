@@ -3126,7 +3126,7 @@ impl Render for Workbench {
                     .min_h_0()
                     .relative()
                     .min_w_0()
-                    .child(self.library_split_capture(cx))
+                    .child(self.library_split_capture(panes,split_total,rail_width,cx))
                     .children(left)
                     .child(div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col().overflow_hidden()
                         .children(self.render_document_tabs(reading,cx))

@@ -1,5 +1,5 @@
 use super::*;
-use crate::library_split::{Edge, Widths, PaneVisibility, PaneInputs, PointerPress, NAV_RAIL};
+use crate::library_split::{Edge, Widths, PaneVisibility, PaneInputs, PointerPress, NAV_RAIL, HANDLE_WIDTH, handle_inset, handle_offset};
 
 /// Host-local pointer gesture; widths are workbench preferences, never
 /// document/attachment operations. A different library or layout retires it.
@@ -61,27 +61,14 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn library_split_handle(&self, edge: Edge, visible: Widths, total: f32, rail: f32, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let id = match edge {Edge::Left => "collections-width-handle", Edge::Right => "inspector-width-handle"};
-        let panes=self.library_pane_visibility();
-        let reading=self.reader_in_center();
-        let requested=self.library_requested_widths();
+    pub(super) fn library_split_handle(&self, edge: Edge, visible: Widths, _total: f32, rail: f32, _cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let id=match edge{Edge::Left=>"collections-width-handle",Edge::Right=>"inspector-width-handle"};
         let handle=div().id(id).group(id).flex().justify_center()
-            .absolute().top_0().h_full().w(px(8.)).cursor(gpui::CursorStyle::ResizeLeftRight).block_mouse_except_scroll()
-            .capture_any_mouse_down(cx.listener(move|this,event:&gpui::MouseDownEvent,window,cx|{
-                if event.button!=gpui::MouseButton::Left||cx.has_active_drag()
-                    ||this.library_pane_visibility()!=panes||this.reader_in_center()!=reading{return;}
-                let (_,actual_total,_)=this.library_split_metrics(window);
-                if (actual_total-total).abs()>0.01{return;}
-                if let Some(press)=PointerPress::begin(edge,f32::from(event.position.x),total,visible,requested,panes,reading){
-                    this.desktop.split_drag=Some(SplitDrag{root:this.root.clone(),press});
-                    window.prevent_default();cx.stop_propagation();cx.notify();
-                }
-            }))
+            .absolute().top_0().h_full().w(px(HANDLE_WIDTH)).cursor(gpui::CursorStyle::ResizeLeftRight).block_mouse_except_scroll()
             .child(div().w(px(1.)).h_full().bg(rgb(design_system::LINE)).group_hover(id,|s|s.bg(rgb(design_system::MUTED))));
-        match edge {
-            Edge::Left => handle.left(px((visible.left-4.).max(0.))),
-            Edge::Right => handle.right(px((rail+visible.right-4.).max(0.))),
+        match edge{
+            Edge::Left=>handle.left(px(handle_inset(edge,visible,rail))),
+            Edge::Right=>handle.right(px(handle_inset(edge,visible,rail))),
         }
     }
 
@@ -99,14 +86,54 @@ impl Workbench {
 
     /// Register the window capture before all three panes. Only a genuine
     /// earlier press on one outer divider owns the subsequent move/release.
-    pub(super) fn library_split_capture(&self,cx:&mut Context<Self>)->impl IntoElement{
+    pub(super) fn library_split_capture(&self,visible:Widths,total:f32,rail:f32,cx:&mut Context<Self>)->impl IntoElement{
         let weak=cx.weak_entity();let pressed=self.desktop.split_drag.is_some();
-        gpui::canvas(|_,_,_|(),move|_,(),window,_|{
+        let panes=self.library_pane_visibility();let requested=self.library_requested_widths();
+        let reading=self.reader_in_center();let root=self.root.clone();
+        gpui::canvas(|_,_,_|(),move|bounds,(),window,_|{
             if pressed{window.set_window_cursor_style(gpui::CursorStyle::ResizeLeftRight);}
+            // The visual handles and these raw press bands share the same
+            // inset and width. Use measured root width, so a right-side
+            // inspector rail or a window resize cannot shift the hit target.
+            let rectangle=|b:gpui::Bounds<gpui::Pixels>|[f32::from(b.left()),f32::from(b.top()),f32::from(b.right()),f32::from(b.bottom())];
+            let measured=rectangle(bounds);let clip=rectangle(window.content_mask().bounds);
+            let width=f32::from(bounds.size.width);
             let down=weak.clone();
-            window.on_mouse_event(move|e:&gpui::MouseDownEvent,phase,_,app|{
-                if !phase.capture()||e.button!=gpui::MouseButton::Left||!down.read_with(app,|this,_|this.desktop.split_drag.is_some()).unwrap_or(false){return;}
-                let _=down.update(app,|this,cx|{this.desktop.split_drag=None;cx.notify();});
+            window.on_mouse_event(move|e:&gpui::MouseDownEvent,phase,window,app|{
+                if !phase.capture()||e.button!=gpui::MouseButton::Left{return;}
+                let point=[f32::from(e.position.x),f32::from(e.position.y)];
+                let hit=|edge|panes.has_edge(edge)&&crate::reader_comparison::pointer_hits_horizontal_band(
+                    measured,clip,handle_offset(edge,visible,rail,width),HANDLE_WIDTH,point);
+                let edge=match(hit(Edge::Left),hit(Edge::Right)){
+                    (true,false)=>Some(Edge::Left),(false,true)=>Some(Edge::Right),_=>None,
+                };
+                if edge.is_none()&&!down.read_with(app,|this,_|this.desktop.split_drag.is_some()).unwrap_or(false){return;}
+                let blocked=app.has_active_drag()||crate::owned_dialog::active(window,app);
+                let _=down.update(app,|this,cx|{
+                    let retired=this.desktop.split_drag.take().is_some();
+                    let mut armed=false;
+                    if let Some(edge)=edge{
+                        let (actual_visible,actual_total,actual_rail)=this.library_split_metrics(window);
+                        if !blocked&&!this.notifications.open&&this.mode==WorkbenchMode::Library&&this.root==root
+                            &&this.library_pane_visibility()==panes&&this.reader_in_center()==reading
+                            &&this.library_requested_widths()==requested&&actual_visible==visible
+                            &&(actual_total-total).abs()<=0.01&&actual_rail==rail{
+                            if let Some(press)=PointerPress::begin(edge,point[0],total,visible,requested,panes,reading){
+                                // This is a fresh physical down. If native
+                                // focus loss swallowed an earlier inner release,
+                                // retire that stale press before the outer
+                                // gesture consumes this event.
+                                if let Some(id)=this.comparison.divider_press_id(){this.comparison.finish_divider_press(id);}
+                                this.desktop.split_drag=Some(SplitDrag{root:root.clone(),press});armed=true;
+                            }
+                        }
+                    }
+                    // Outer capture is registered before the center's own
+                    // compare capture. Nonmatching points flow through,
+                    // never claim a third divider or normal pane selection.
+                    if armed{window.prevent_default();cx.stop_propagation();}
+                    if armed||retired{cx.notify();}
+                });
             });
             let motion=weak.clone();
             window.on_mouse_event(move|e:&gpui::MouseMoveEvent,phase,window,app|{

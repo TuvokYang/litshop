@@ -245,7 +245,7 @@ pub(super) struct PdfViewportJob{
 #[derive(Default)]
 struct Slot{pending:Option<OpenTicket>,ready:Option<PaneView>}
 #[derive(Clone,Copy)]
-struct DividerPress{id:uuid::Uuid,left:PaneToken,right:PaneToken,start_x:f32}
+struct DividerPress{id:uuid::Uuid,left:PaneToken,right:PaneToken,start_x:f32,total:f32,start_left:f32}
 
 pub(super) struct ComparisonViews{
     controller:uuid::Uuid,next:u64,slots:[Slot;2],active:PaneId,focus_after_load:Option<PaneToken>,divider_press:Option<DividerPress>,ratio:f32,root:Option<PathBuf>,
@@ -312,12 +312,13 @@ impl ComparisonViews{
     /// Arm on the divider's capture-phase left press, before either pane's
     /// selection listeners run. Retire only unfinished pointer selections;
     /// completed raw/rendered/PDF selections and both scroll positions stay.
-    pub(super) fn begin_divider_press(&mut self,left:PaneToken,right:PaneToken,start_x:f32)->bool{
-        if !start_x.is_finite()||left.pane!=PaneId::Left||right.pane!=PaneId::Right
+    pub(super) fn begin_divider_press(&mut self,left:PaneToken,right:PaneToken,start_x:f32,total:f32)->bool{
+        if !start_x.is_finite()||!total.is_finite()||total<=0.||left.pane!=PaneId::Left||right.pane!=PaneId::Right
             ||self.loading(PaneId::Left)||self.loading(PaneId::Right)
             ||!self.view(PaneId::Left).is_some_and(|view|view.token()==left)
             ||!self.view(PaneId::Right).is_some_and(|view|view.token()==right){return false;}
-        self.divider_press=Some(DividerPress{id:uuid::Uuid::new_v4(),left,right,start_x});
+        let start_left=self.split_layout(total).left;
+        self.divider_press=Some(DividerPress{id:uuid::Uuid::new_v4(),left,right,start_x,total,start_left});
         for token in [left,right]{
             let Some(view)=self.view_mut(token)else{continue};
             match view.document_mut(){
@@ -333,6 +334,13 @@ impl ComparisonViews{
         self.divider_press.filter(|press|press.left==left&&press.right==right
             &&self.view(PaneId::Left).is_some_and(|view|view.token()==left)
             &&self.view(PaneId::Right).is_some_and(|view|view.token()==right)).map(|press|press.start_x)
+    }
+    /// All pointer positions are absolute logical pixels, not incremental
+    /// deltas. Keep the measured width at the physical press across redraws.
+    pub(super) fn drag_pressed_divider(&mut self,x:f32)->bool{
+        let Some(press)=self.divider_press else{return false;};
+        if !x.is_finite()||self.divider_origin(press.left,press.right).is_none(){return false;}
+        self.drag_divider(press.total,press.start_left+x-press.start_x);true
     }
     pub(super) fn finish_divider_press(&mut self,id:uuid::Uuid)->bool{
         if self.divider_press_id()!=Some(id){return false;}self.divider_press=None;true
@@ -450,6 +458,19 @@ impl SplitLayout{
         let left=(available*ratio.clamp(0.,1.)).clamp(min,available-min);
         Self{left,divider,right:available-left}
     }
+}
+
+/// Test the exact physical horizontal hit band of an already measured
+/// container. Coordinates are window-logical pixels, never screen pixels or
+/// stale requested widths. The end edges are half-open; adjacent bands and
+/// clipped descendants cannot claim the same point.
+pub(super) fn pointer_hits_horizontal_band(bounds:[f32;4],clip:[f32;4],band_offset:f32,band_width:f32,point:[f32;2])->bool{
+    if bounds.into_iter().chain(clip).chain([band_offset,band_width]).chain(point).any(|v|!v.is_finite())
+        ||band_offset<0.||band_width<=0.{return false;}
+    let left=bounds[0]+band_offset;
+    let right=(left+band_width).min(bounds[2]);
+    point[0]>=left&&point[0]<right&&point[1]>=bounds[1]&&point[1]<bounds[3]
+        &&point[0]>=clip[0]&&point[0]<clip[2]&&point[1]>=clip[1]&&point[1]<clip[3]
 }
 
 #[cfg(test)]
@@ -670,8 +691,8 @@ mod tests{
         l.selected_text="Completed selection".into();l.selection=Some(rect);l.selection_rects=vec![rect];
         let Document::Pdf(r)=views.view_mut(right).unwrap().document_mut()else{unreachable!()};
         r.drag_start=Some([0.1,0.1]);r.selection=Some(rect);r.selection_rects=vec![rect];
-        assert!(!views.begin_divider_press(right,left,480.));
-        assert!(views.begin_divider_press(left,right,480.));
+        assert!(!views.begin_divider_press(right,left,480.,1000.));
+        assert!(views.begin_divider_press(left,right,480.,1000.));
         let first=views.divider_press_id().unwrap();assert!(views.divider_pressed());
         assert_eq!(views.divider_origin(left,right),Some(480.));
         assert_eq!(views.divider_origin(right,left),None);
@@ -680,15 +701,69 @@ mod tests{
         let r=pdf_reader(views.view(PaneId::Right).unwrap());
         assert!(r.drag_start.is_none()&&r.selection.is_none()&&r.selection_rects.is_empty());
         // An old deferred mouse-up cannot clear a newer physical press.
-        assert!(views.begin_divider_press(left,right,555.));
+        assert!(views.begin_divider_press(left,right,555.,1000.));
         let second=views.divider_press_id().unwrap();assert_ne!(first,second);
         assert!(!views.finish_divider_press(first));assert_eq!(views.divider_origin(left,right),Some(555.));
         assert!(views.finish_divider_press(second));assert!(!views.divider_pressed());
         assert_eq!(views.divider_origin(left,right),None);
-        assert!(views.begin_divider_press(left,right,620.));
+        assert!(views.begin_divider_press(left,right,620.,1000.));
         let pending=views.begin(PaneId::Right,&lib,location.clone())?;
-        assert!(!views.divider_pressed());assert!(!views.begin_divider_press(left,right,620.));
+        assert!(!views.divider_pressed());assert!(!views.begin_divider_press(left,right,620.,1000.));
         views.clear();assert!(!views.divider_pressed());assert!(pending.cancelled());
+        assert_eq!(std::fs::read(lib.verified_attachment_path(&location.unit,&location.attachment)?)?,bytes);
+        Ok(())
+    }
+    #[test]
+    fn measured_divider_band_accepts_only_real_window_local_visible_pixels(){
+        // Actual inspector-open geometry in local window coordinates:
+        // screenshot x556 minus the native window's desktop x82.
+        let bounds=[63.,70.,885.,750.];
+        let split=SplitLayout::new(822.,0.5);
+        let hit=|p|pointer_hits_horizontal_band(bounds,bounds,split.left,split.divider,p);
+        assert!(hit([474.,400.]));assert!(hit([470.,70.]));
+        assert!(!hit([469.99,400.]));assert!(!hit([478.,400.]));
+        assert!(!hit([474.,69.99]));assert!(!hit([474.,750.]));
+        // A nested clip can hide the whole band or just one portion.
+        assert!(!pointer_hits_horizontal_band(bounds,[63.,70.,470.,750.],split.left,split.divider,[474.,400.]));
+        assert!(pointer_hits_horizontal_band(bounds,[473.,100.,885.,600.],split.left,split.divider,[474.,400.]));
+        assert!(!pointer_hits_horizontal_band(bounds,[473.,100.,885.,600.],split.left,split.divider,[470.,400.]));
+        assert!(!pointer_hits_horizontal_band(bounds,bounds,split.left,split.divider,[f32::NAN,400.]));
+    }
+    #[test]
+    fn physical_divider_pointer_reuses_press_width_and_preserves_completed_selection()->Result<()>{
+        let (_tmp,lib,location,bytes)=library()?;
+        let mut views=ComparisonViews::default();
+        let left=open(&mut views,&lib,PaneId::Left,location.clone())?;
+        let right=open(&mut views,&lib,PaneId::Right,location.clone())?;
+        views.focus_ready(left);
+        let rect=[0.1,0.1,0.2,0.2];
+        let Document::Pdf(l)=views.view_mut(left).unwrap().document_mut()else{unreachable!()};
+        l.selected_text="Completed selection".into();l.selection=Some(rect);l.selection_rects=vec![rect];
+        assert!(!views.drag_pressed_divider(760.));
+        assert!(views.begin_divider_press(left,right,716.,1142.));
+        let id=views.divider_press_id().unwrap();
+        for (x,w) in [(724.,575.),(760.,611.),(796.,647.),(796.,647.)]{
+            assert!(views.drag_pressed_divider(x));
+            assert!((views.split_layout(1142.).left-w).abs()<0.01);
+        }
+        assert!(!views.drag_pressed_divider(f32::NAN));
+        assert!((views.split_layout(1142.).right-487.).abs()<0.01);
+        assert_eq!(views.active(),PaneId::Left);
+        let l=pdf_reader(views.view(PaneId::Left).unwrap());
+        assert_eq!(l.selected_text,"Completed selection");assert_eq!(l.selection,Some(rect));
+        assert!(views.finish_divider_press(id));
+        assert!(!views.drag_pressed_divider(900.));
+        assert!((views.split_layout(1142.).left-647.).abs()<0.01);
+        // A new press uses its own measured width; neither a stale release
+        // nor a replaced pane may mutate the current split.
+        assert!(views.begin_divider_press(left,right,796.,1142.));
+        assert!(!views.finish_divider_press(id));
+        assert!(views.drag_pressed_divider(756.));
+        assert!((views.split_layout(1142.).left-607.).abs()<0.01);
+        let pending=views.begin(PaneId::Right,&lib,location.clone())?;
+        assert!(!views.divider_pressed());assert!(!views.drag_pressed_divider(900.));
+        assert!(!views.begin_divider_press(left,right,756.,1142.));
+        views.clear();assert!(pending.cancelled());
         assert_eq!(std::fs::read(lib.verified_attachment_path(&location.unit,&location.attachment)?)?,bytes);
         Ok(())
     }

@@ -5,6 +5,17 @@ pub const INSPECTOR_RAIL: f32 = 36.;
 const MIN_LEFT: f32 = 128.;
 const MIN_RIGHT: f32 = 184.;
 const MIN_CENTER: f32 = 280.;
+pub const HANDLE_WIDTH:f32=8.;
+
+/// Offset from the corresponding physical edge for both the visual divider
+/// and its real capture band. A half-band straddles the pane boundary.
+pub fn handle_inset(edge:Edge,visible:Widths,rail:f32)->f32{
+    match edge{Edge::Left=>(visible.left-HANDLE_WIDTH/2.).max(0.),Edge::Right=>(rail+visible.right-HANDLE_WIDTH/2.).max(0.)}
+}
+pub fn handle_offset(edge:Edge,visible:Widths,rail:f32,measured_width:f32)->f32{
+    let inset=handle_inset(edge,visible,rail);
+    match edge{Edge::Left=>inset,Edge::Right=>measured_width-inset-HANDLE_WIDTH}
+}
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Edge { Left, Right }
@@ -164,6 +175,20 @@ mod tests {
         assert!(!right_hidden.right&&!right_hidden.rail);
         assert_eq!(right_hidden.widths(dragged,1300.-NAV_RAIL).left,277.);
         assert_eq!(both.widths(dragged,total),dragged);
+    }
+    #[test]fn outer_measured_bands_use_the_same_offsets_as_visible_handles(){
+        let w=Widths{left:280.,right:320.};let width=1177.;let rail=36.;
+        assert_eq!(handle_inset(Edge::Left,w,rail),276.);
+        assert_eq!(handle_offset(Edge::Left,w,rail,width),276.);
+        assert_eq!(handle_inset(Edge::Right,w,rail),352.);
+        assert_eq!(handle_offset(Edge::Right,w,rail,width),817.);
+        // At actual bounds x63 the outer bands are x339..347 and x880..888.
+        let box_=[63.,70.,1240.,750.];
+        let hit=|edge,x|crate::reader_comparison::pointer_hits_horizontal_band(box_,box_,handle_offset(edge,w,rail,width),HANDLE_WIDTH,[x,300.]);
+        assert!(hit(Edge::Left,343.));assert!(!hit(Edge::Right,343.));
+        assert!(hit(Edge::Right,884.));assert!(!hit(Edge::Left,884.));
+        assert!(!hit(Edge::Left,600.)&&!hit(Edge::Right,600.));
+        assert!(!hit(Edge::Left,347.)&&!hit(Edge::Right,888.));
     }
     #[test]fn left_literature_pdf_navigation_and_independent_collapse_share_one_slot(){
         let ordinary_pdf=PaneVisibility::from_state(input(Some((false,true)),true,false));
