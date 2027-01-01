@@ -467,7 +467,7 @@ impl ReaderAssistantRuntime {
         self.guard.check_json(&body)?;
         self.guard.check_bytes(wire.as_bytes())?;
         self.guard.check_bytes(visible.as_bytes())?;
-        let capacity=full_pdf.as_ref().map(|_|ReviewedReaderContextCapacity::capture(&s,wire.len())).transpose()?;
+        let capacity=full_pdf.as_ref().map(|_|self.manager.reviewed_reader_context_capacity(&session.to_string(),&e.epoch,wire.len())).transpose()?;
         if let Some(capacity)=capacity{
             let (used,size)=capacity.reported();
             let mut details:serde_json::Value=serde_json::from_str(history_config.as_deref().context("Full PDF model review missing")?)?;
@@ -499,7 +499,7 @@ impl ReaderAssistantRuntime {
         ensure!(e.launch.full_pdf.is_some()==review.full_pdf.is_some()&&review.full_pdf.is_some()==review.capacity.is_some(),"Full PDF review mode changed");
         if let Some(pdf)=review.full_pdf.as_ref(){
             ensure!(e.launch.full_pdf.as_ref().is_some_and(|d|d.digest==pdf.digest&&d.body==pdf.body),"Reviewed full PDF snapshot differs");
-            ensure!(review.capacity.is_some_and(|capacity|capacity.current(&s)&&capacity.pending_bytes()==review.wire.len()),"Actual model context report changed; review again");
+            ensure!(review.capacity.is_some_and(|capacity|self.manager.reviewed_reader_context_capacity(&id,&e.epoch,review.wire.len()).is_ok_and(|fresh|fresh==capacity)),"Actual model context report changed; review again");
             pdf.check_current(&self.guard,&|| (e.authority)())?;
         }
         if let Some(history)=review.history.as_ref(){

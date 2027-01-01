@@ -512,11 +512,11 @@ base=pathlib.Path(__file__).parent
 sid='full-pdf-fixture'
 def send(o): print(json.dumps(dict(jsonrpc='2.0',**o)),flush=True)
 def report():
- for flag,size in [('small-context',32),('large-context',120000)]:
+ for flag,size,used in [('small-context',32,0),('large-context',120000,0),('after-first-save',120000,1200)]:
   deadline=time.monotonic()+15
   while not (base/flag).exists() and time.monotonic()<deadline: time.sleep(.005)
   if not (base/flag).exists(): return
-  send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':0,'size':size}}})
+  send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':used,'size':size}}})
 for line in sys.stdin:
  r=json.loads(line);m=r['method'];p=r.get('params',{});i=r.get('id')
  if m=='initialize':result={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
@@ -582,6 +582,10 @@ for line in sys.stdin:
         ReaderAssistantMessage{role:ReaderAssistantRole::User,text:first.user_text,created_at_ms:first.admitted_at_ms},
         ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:first.answer.context("No full PDF answer")?,created_at_ms:first.finished_at_ms}])?;
     lib.save_reader_assistant(&record,None,&||true)?;
+    // Initial occupancy is historical now; no fresh report for the first
+    // completed turn has arrived. Autosave alone is not context telemetry.
+    assert!(runtime.prepare_request(session,action()).is_err());
+    fs::write(root.path().join("after-first-save"),b"report current completed turn")?;
     let next=prepare(&runtime)?;assert_eq!(next.key(),&first_key);
     let request=runtime.submit(next,true)?;assert_eq!(finish(&mut runtime,request)?.disposition,ReaderDisposition::Completed);
     let actual=fs::read_to_string(root.path().join("actual-wire"))?;
@@ -593,7 +597,7 @@ for line in sys.stdin:
 #[test]
 #[ignore="requires isolated XDG_CONFIG_HOME/TMPDIR and local controlled ACP peer"]
 fn actual_full_pdf_capacity_drift_before_worker_claim_never_crosses_wire()->Result<()>{
-    use litshop_plugins::{acp::AcpSessionSetup,acp_sessions::{SessionManager,SessionPhase,ReviewedReaderHistoryGuard,ReviewedReaderContextCapacity}};
+    use litshop_plugins::{acp::AcpSessionSetup,acp_sessions::{SessionManager,SessionPhase,ReviewedReaderHistoryGuard}};
     const BODY:&str="EXACT_FULL_PDF_CONTEXT_CAPACITY_FIXTURE";
     let root=tempfile::tempdir_in(std::env::current_dir()?)?;
     let peer=root.path().join("capacity-peer");
@@ -644,11 +648,11 @@ for line in sys.stdin:
     let deadline=Instant::now()+Duration::from_secs(10);
     let ready=loop{let status=manager.status(&id).context("Reader actor disappeared")?;if status.phase==SessionPhase::Ready{break status;}
         ensure!(Instant::now()<deadline&&status.phase!=SessionPhase::Failed,"Fixture opening failed");thread::sleep(Duration::from_millis(5));};
-    assert!(ReviewedReaderContextCapacity::capture(&ready,BODY.len()).is_err());
+    assert!(manager.reviewed_reader_context_capacity(&id,&ready.session_epoch,BODY.len()).is_err());
     fs::write(root.path().join("report-initial"),b"actual usage")?;
     let deadline=Instant::now()+Duration::from_secs(10);
     let (ready,capacity)=loop{let status=manager.status(&id).context("Reader actor disappeared")?;
-        if let Ok(capacity)=ReviewedReaderContextCapacity::capture(&status,BODY.len()){break (status,capacity);}
+        if let Ok(capacity)=manager.reviewed_reader_context_capacity(&id,&status.session_epoch,BODY.len()){break (status,capacity);}
         ensure!(Instant::now()<deadline,"Initial actual usage missing");thread::sleep(Duration::from_millis(5));};
     assert_eq!(capacity.reported(),(0,1000));
     let release=ReviewedReaderHistoryGuard::new(ready.config_revision,"fixture-model".into(),Arc::new(||true))?.with_required_context(capacity)?;
