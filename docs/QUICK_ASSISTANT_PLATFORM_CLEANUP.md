@@ -78,6 +78,12 @@ A target compile is not a physical-platform pass; never lift this hold based
 only on a cross-build. macOS artifact retirement remains held even if its
 empty-root fixtures pass.
 
+Darwin's directory-fd unlink is not an atomic identity-based deletion API.
+The port performs a final named identity/emptiness check and verifies the
+held inode was unlinked plus fixed name disappearance; it does not claim
+to exclude arbitrary mutations by hostile same-UID processes. Keep this
+platform held if the required isolation boundary cannot be established.
+
 A failed or uncertain partial cleanup remains pending/inspectable; no
 automatic resumption or deletion after restart. The owner must separately
 review the conversation/artifact or repair an unavailable root.

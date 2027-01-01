@@ -233,30 +233,43 @@ impl PrivateRoot{
                 // Preflight all three directories before deleting anything.
                 // readdir reads the pinned descriptors below, not paths.
                 if !only_names(&self.session,&["workspace"])?||!only_names(&self.workspace,&["tmp"])?||!only_names(&self.tmp,&[])?{return Ok(false)}
-                if !remove_dir(&self.workspace,"tmp")?{return Ok(false)}
+                if !remove_dir(&self.workspace,"tmp",&self.tmp)?{return Ok(false)}
                 self.removed_tmp=true;self.workspace.sync_all()?;
             }
             if !only_names(&self.workspace,&[])?||!only_names(&self.session,&["workspace"])?{return Ok(false)}
             Self::verify_member(&self.session,"workspace",&self.workspace)?;
-            if !remove_dir(&self.session,"workspace")?{return Ok(false)}
+            if !remove_dir(&self.session,"workspace",&self.workspace)?{return Ok(false)}
             self.removed_workspace=true;self.session.sync_all()?;
         }
         if !only_names(&self.session,&[])?{return Ok(false)}
         Self::verify_member(&self.base,&self.session_name,&self.session)?;
-        if !remove_dir(&self.base,&self.session_name)?{return Ok(false)}
+        if !remove_dir(&self.base,&self.session_name,&self.session)?{return Ok(false)}
         self.removed_session=true;self.base.sync_all()?;self.verify_base()?;Ok(true)
     }
 }
-fn remove_dir(parent:&File,name:&str)->Result<bool>{
+fn remove_dir(parent:&File,name:&str,held:&File)->Result<bool>{
+    ensure!(identity(&open_dir(parent,name)?)?==identity(held)?,"Quick Assistant fixed member changed before cleanup");
+    if !only_names(held,&[])?{return Ok(false)}
     let name=cstr(name)?;
-    if unsafe{libc::unlinkat(parent.as_raw_fd(),name.as_ptr(),libc::AT_REMOVEDIR)}==0{return Ok(true)}
+    if unsafe{libc::unlinkat(parent.as_raw_fd(),name.as_ptr(),libc::AT_REMOVEDIR)}==0{
+        // A successful syscall alone is not identity evidence. Same-UID
+        // hostile mutation cannot be excluded by a Darwin directory fd.
+        // Verify held inode is actually unlinked and fixed name is vacant;
+        // otherwise retain an uncertain journal (no automatic recovery).
+        ensure!(held.metadata()?.nlink()==0,"Quick Assistant held directory removal unconfirmed");
+        let mut st=std::mem::MaybeUninit::<libc::stat>::zeroed();
+        let result=unsafe{libc::fstatat(parent.as_raw_fd(),name.as_ptr(),st.as_mut_ptr(),libc::AT_SYMLINK_NOFOLLOW)};
+        ensure!(result!=0&&std::io::Error::last_os_error().kind()==std::io::ErrorKind::NotFound,"Quick Assistant directory name still occupied after removal");
+        return Ok(true)
+    }
     let e=std::io::Error::last_os_error();
     if matches!(e.raw_os_error(),Some(libc::ENOTEMPTY)|Some(libc::EEXIST)){return Ok(false)}
     Err(e).context("Quick Assistant empty-member cleanup refused")
 }
-/// Linux directory stream from a newly opened "." descriptor with independent
+/// Darwin directory stream from a newly opened "." descriptor with independent
 /// cursor. No attacker-controlled name is passed to open/unlink here.
 fn only_names(dir:&File,expected:&[&str])->Result<bool>{
+    owned_dir(dir)?;
     let dot=CString::new(".")?;
     let fd=unsafe{libc::openat(dir.as_raw_fd(),dot.as_ptr(),libc::O_RDONLY|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)};
     if fd<0{return Err(std::io::Error::last_os_error().into())}
@@ -275,7 +288,7 @@ fn only_names(dir:&File,expected:&[&str])->Result<bool>{
         let Some(expected)=expected.iter().find(|e|e.as_bytes()==name)else{return Ok(false)};
         if !seen.insert(*expected){return Ok(false)}
     }
-    Ok(seen.len()==expected.len())
+    owned_dir(dir)?;Ok(seen.len()==expected.len())
 }
 pub(super) fn inspect(base:&Path,lease_id:Uuid)->Result<QuickAssistantState>{
     ensure!(lease_id.get_version_num()==4&&base.file_name().and_then(|v|v.to_str())==Some("quick-assistant-transient"),"Invalid Quick Assistant journal identity");
@@ -301,20 +314,21 @@ pub(super) fn inspect_pending(base:&Path)->Result<Vec<QuickAssistantState>>{
     match fs::symlink_metadata(base){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(vec![]),Err(e)=>return Err(e.into()),_=>{}}
     let dir=ordinary_dir(base)?;owned_dir(&dir)?;
     let start=identity(&dir)?;
-    let mut pending=Vec::new();
+    let mut pending=Vec::new();let mut names=std::collections::BTreeSet::new();let mut journals=std::collections::BTreeSet::new();
     for (index,entry) in fs::read_dir(base)?.enumerate(){
         ensure!(index<4096,"Quick Assistant recovery directory exceeds observation bound");
-        let name=entry?.file_name();
-        let Some(name)=name.to_str()else{continue};
-        let Some(id)=name.strip_prefix("lease-").and_then(|v|v.strip_suffix(".jsonl"))else{continue};
-        let raw=id;let id=Uuid::parse_str(raw).context("Unrecognized Quick Assistant recovery marker")?;
-        ensure!(id.get_version_num()==4&&id.to_string()==raw,"Unrecognized Quick Assistant recovery marker");
-        let state=inspect_at(&dir,id)?;
-        if state.phase!=QuickAssistantPhase::Cleaned{
-            ensure!(pending.len()<256,"Quick Assistant pending inspection exceeds bound");
-            pending.push(state)
-        }
+        let name=entry?.file_name();let Some(name)=name.to_str()else{anyhow::bail!("Unknown Quick Assistant recovery member")};
+        if let Some(raw)=name.strip_prefix("lease-").and_then(|v|v.strip_suffix(".jsonl")){
+            let id=Uuid::parse_str(raw).context("Unrecognized Quick Assistant recovery marker")?;
+            ensure!(id.get_version_num()==4&&id.to_string()==raw,"Unrecognized Quick Assistant recovery marker");
+            journals.insert(id);let state=inspect_at(&dir,id)?;
+            if state.phase!=QuickAssistantPhase::Cleaned{ensure!(pending.len()<256,"Quick Assistant pending inspection exceeds bound");pending.push(state)}
+        }else if let Ok(id)=Uuid::parse_str(name){
+            ensure!(id.get_version_num()==4&&id.to_string()==name,"Unknown Quick Assistant private member");names.insert(id);
+        }else{anyhow::bail!("Unknown Quick Assistant recovery member")}
     }
+    ensure!(names.is_subset(&journals),"Quick Assistant orphan private directory; no recovery deletion");
+    ensure!(!names.iter().any(|id|!pending.iter().any(|s|s.lease_id==*id)),"Cleaned Quick Assistant marker has unexpected private directory");
     ensure!(identity(&ordinary_dir(base)?)?==start,"Quick Assistant recovery root changed");
     pending.sort_by_key(|s|s.lease_id);Ok(pending)
 }
@@ -358,6 +372,9 @@ pub(super) fn inspect_pending(base:&Path)->Result<Vec<QuickAssistantState>>{
         state.phase=QuickAssistantPhase::Cleaned;root.append(&state)?;
         assert_eq!(inspect(&base,state.lease_id)?.phase,QuickAssistantPhase::Cleaned);
         assert_eq!(inspect_pending(&base)?.iter().map(|s|s.lease_id).collect::<Vec<_>>(),vec![other_state.lease_id]);
+        let orphan=base.join(Uuid::new_v4().to_string());fs::create_dir(&orphan)?;
+        assert!(inspect_pending(&base).is_err());assert!(orphan.is_dir());
+        fs::remove_dir(&orphan)?;
         assert!(!root.workspace().exists()&&other.workspace().exists());
         assert_eq!(fs::read(lib.join("keep"))?,b"library");assert_eq!(fs::read(study.join("keep"))?,b"study");
         Ok(())
