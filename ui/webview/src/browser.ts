@@ -21,7 +21,12 @@ import {connectNativeReader,type NativeReaderTransport} from './native-reader-tr
 import {connectNativeTask,type NativeTaskTransport,type NativeTaskTransportEdge} from './native-task-transport.js';
 import {decodeNativeTaskSelection,type NativeTaskSelection,type NativeTaskSnapshot} from './native-task-port.js';
 type Mode='library'|'research';
-type NativeSettingsModal={dialog:HTMLDialogElement;heading:HTMLElement;close:HTMLButtonElement;owner:AbortController;dispose:()=>void;settled:boolean;editor?:HTMLButtonElement;editorRequested:boolean};
+type SettingsReadRestore={
+ surface:object;started:boolean;
+ task?:{epoch:number;selection:NativeTaskSelection;view:ResearchView|IndependentChatView};
+ reader?:{epoch:number;row:LibraryItemSummary;view:LibraryView;resultRoot:boolean;depth:number};
+};
+type NativeSettingsModal={dialog:HTMLDialogElement;heading:HTMLElement;close:HTMLButtonElement;owner:AbortController;dispose:()=>void;ready:Promise<boolean>;restore:SettingsReadRestore;settled:boolean;editor?:HTMLButtonElement;editorRequested:boolean};
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
 export type BrowserWorkbenchHost=BrowserReadHostMode;
@@ -64,6 +69,8 @@ export class BrowserWorkbench{
  private releaseSettingsClear?:()=>void;
  private settingsCapabilityRefresh?:AbortController;
  private settingsNeedsCapability=false;
+ private settingsSurfaceWitness:object={};
+ private settingsReadCapture?:SettingsReadRestore;
  private libraryView?:LibraryView;
  private researchView?:ResearchView;
  private researchBoard?:ResearchBoardShell<BoardStreamRecord>;
@@ -112,7 +119,15 @@ export class BrowserWorkbench{
   this.releaseSettingsClear=host==='native-read'?connectNativeAgentSettingsClear(window,document,()=>this.retireNativeSettings()):undefined;
   this.nativeReader=host==='native-read'?connectNativeReader(window,document,edge=>this.nativeReaderEdge(edge)):undefined;
   this.nativeTask=host==='native-read'?connectNativeTask(window,document,(edge,snapshot)=>this.nativeTaskEdge(edge,snapshot)):undefined;
-  if(this.nativeTask)this.releaseTaskReadFence=backend.bindNativeTaskReadFence(()=>{const complete=this.nativeTask?.beginRead();if(!complete)return undefined;this.clearNativeTaskProjection();this.stopNativeTaskPoll();return complete});
+  if(this.nativeTask)this.releaseTaskReadFence=backend.bindNativeTaskReadFence(()=>{
+   const complete=this.nativeTask?.beginRead();if(!complete)return undefined;
+   // Settings GET uses the same actual noncapability read fence without
+   // entering work(). Capture its successful start synchronously while the
+   // explicit modal mount calls the read. Clear the old reader aliases too.
+   const capture=this.settingsReadCapture;
+   if(capture){capture.started=true;if(capture.reader){this.nativeReader?.invalidateSelection();this.clearNativeReaderProjection();}}
+   this.clearNativeTaskProjection();this.stopNativeTaskPoll();return complete;
+  });
   this.menuDispatcher=new WorkbenchMenuDispatcher({
    'show-library':()=>{void this.switchMode('library')},'show-research':()=>{void this.switchMode('research')},
    'toggle-inspector':()=>{this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)},
@@ -172,14 +187,50 @@ export class BrowserWorkbench{
   });
  }
  private retireNativeSettings(){
+  this.settingsSurfaceWitness={};this.settingsReadCapture=undefined;
   this.backend.retireAgentSettingsRead();this.settingsNeedsCapability=true;
   this.settingsCapabilityRefresh?.abort();this.settingsCapabilityRefresh=undefined;
   const current=this.nativeSettings;if(current)this.closeSettingsPresentation(current.dialog);
  }
- private closeSettingsPresentation(dialog:HTMLDialogElement){
+ private captureSettingsReadRestore():SettingsReadRestore{
+  const restore:SettingsReadRestore={surface:this.settingsSurfaceWitness,started:false};
+  if(this.busy||this.disposed||this.nativeTask?.pending())return restore;
+  const taskEpoch=this.nativeTask?.epoch(),selection=this.selectedNativeTask(),taskView=this.taskView();
+  if(taskEpoch!==undefined&&selection&&taskView)restore.task={epoch:taskEpoch,selection,view:taskView};
+  const readerEpoch=this.nativeReader?.epoch(),state=this.librarySnapshot,readerView=this.libraryView;
+  if(this.mode==='library'&&readerEpoch!==undefined&&readerView&&state?.nativeReader&&state.detail){
+   const selected=state.items.find(row=>row.id===state.selectedItemId&&row.id===state.detail?.summary.id&&row.revision===state.detail?.summary.revision&&row.title===state.detail?.summary.title);
+   if(selected)restore.reader={epoch:readerEpoch,row:selected,view:readerView,resultRoot:this.resultRoot,depth:this.libraryPageDepth};
+  }
+  return restore;
+ }
+ private restoreAfterSettingsRead(restore:SettingsReadRestore){
+  // Ordinary local close only. Never run an old view's read after a real
+  // native conceal, editor handoff, root/actor/view change or pending job.
+  // The existing refresh paths are read-only and get no trusted selection
+  // permit, automatic native navigation, launch or attachment open.
+  if(!restore.started||restore.surface!==this.settingsSurfaceWitness||this.disposed||this.busy||
+    this.settingsDialog||document.hidden||this.nativeTask?.pending())return;
+  const task=restore.task;
+  if(task&&this.nativeTask?.epoch()===task.epoch&&this.taskView()===task.view&&
+    JSON.stringify(this.selectedNativeTask())===JSON.stringify(task.selection)){
+   this.taskRefreshPending=true;this.refreshNativeTask();return;
+  }
+  const reader=restore.reader,state=this.librarySnapshot;
+  if(reader&&this.mode==='library'&&this.nativeReader?.epoch()===reader.epoch&&this.libraryView===reader.view&&
+    this.resultRoot===reader.resultRoot&&this.libraryPageDepth===reader.depth&&state?.selectedItemId===reader.row.id&&
+    state.detail?.summary.id===reader.row.id&&state.detail.summary.revision===reader.row.revision&&state.detail.summary.title===reader.row.title&&
+    state.items.some(row=>row.id===reader.row.id&&row.revision===reader.row.revision&&row.title===reader.row.title)){
+   this.readerRefreshEpoch=reader.epoch;this.refreshNativeReader();
+  }
+ }
+ private closeSettingsPresentation(dialog:HTMLDialogElement,restore=false){
   const current=this.nativeSettings;
   if(current?.dialog===dialog){
    this.nativeSettings=undefined;current.editorRequested=false;current.owner.abort();current.dispose();
+   // If the user closed during the GET, wait for its actual local read
+   // completion/cancellation before the one safe same-scope re-read.
+   if(restore)void current.ready.then(()=>this.restoreAfterSettingsRead(current.restore));
   }
   if(this.settingsDialog===dialog)this.settingsDialog=undefined;
   if(dialog.open)dialog.close();dialog.remove();
@@ -232,13 +283,15 @@ export class BrowserWorkbench{
    // read data, never owner-write capability. No alternate UI.
    mount.setAttribute('data-litshop-native-settings-owner','');
    const owner=new AbortController();
-   dialog.addEventListener('close',()=>this.closeSettingsPresentation(dialog),{once:true});
+   dialog.addEventListener('close',()=>this.closeSettingsPresentation(dialog,true),{once:true});
    dialog.showModal();
+   const restore=this.captureSettingsReadRestore();this.settingsReadCapture=restore;
    let mounted:ReturnType<typeof mountNativeAgentSettingsFromReadHost>;
    try{mounted=mountNativeAgentSettingsFromReadHost(dialog,mount,this.backend,activation!,AbortSignal.any([owner.signal,this.lifecycle.signal]));}
    catch{owner.abort();this.closeSettingsPresentation(dialog);return;}
+   finally{if(this.settingsReadCapture===restore)this.settingsReadCapture=undefined;}
    if(!mounted){owner.abort();this.closeSettingsPresentation(dialog);return;}
-   const current:NativeSettingsModal={dialog,heading,close,owner,dispose:mounted.dispose,settled:false,editorRequested:false};
+   const current:NativeSettingsModal={dialog,heading,close,owner,dispose:mounted.dispose,ready:mounted.ready,restore,settled:false,editorRequested:false};
    this.nativeSettings=current;this.updateNativeSettingsEditor();
    void mounted.ready.then(()=>{if(this.nativeSettings===current&&dialog.open){current.settled=true;this.updateNativeSettingsEditor();}});
    return;
