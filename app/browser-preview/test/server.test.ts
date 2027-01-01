@@ -281,3 +281,31 @@ test('actual preview sealed-result root lists only verified seals and gates cont
   const first=await ok(get('library/results'));if(first.nextToken){await ok(get('library'));assert.equal((await post('library/results/page',{token:first.nextToken})).status,409);}
  }finally{await server.close()}
 });
+
+const ordinaryPagedRoot=process.env.LITSHOP_PREVIEW_PAGED_ROOT;
+test('actual ordinary library page 65 and 129 can open exact detail, earlier pages and foreign/replayed continuations rejected',{skip:!(daemon&&ordinaryPagedRoot)},async()=>{
+ const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,locale:'en-US'});
+ const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
+ const get=(name:string)=>request(port,'/api/preview/'+name,'GET',header);
+ const post=(name:string,x:unknown)=>request(port,'/api/preview/'+name,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
+ const ok=async(p:Promise<Awaited<ReturnType<typeof request>>>)=>{const r=await p;assert.equal(r.status,200,r.body);assert(!r.body.includes(ordinaryPagedRoot!));return JSON.parse(r.body)};
+ const select=(item:any)=>post('library/select',{itemId:item.id,revision:item.revision});
+ try{
+  const first=await ok(get('library'));assert.equal(first.items.length,64);assert.equal(first.items[0].title,'Fixture literature 001');assert.equal(first.hasMore,true);assert.match(first.nextToken,/^[a-f0-9-]{36}$/);
+  assert.equal((await post('library/page',{token:randomUUID()})).status,409);
+  assert.equal((await post('library/page',{token:first.nextToken,cursor:{}})).status,400);
+  const next=await ok(post('library/page',{token:first.nextToken}));assert.equal(next.items.length,64);assert.equal(next.items[0].title,'Fixture literature 065');assert.equal(next.hasMore,true);assert.notEqual(next.nextToken,first.nextToken);
+  assert.equal((await select(first.items[0])).status,409);
+  assert.equal((await post('library/page',{token:first.nextToken})).status,409);
+  assert.equal((await post('library/results/page',{token:next.nextToken})).status,409);
+  assert.deepEqual((await ok(select(next.items[0]))).snapshot.detail.summary,next.items[0]);
+  assert.deepEqual((await ok(select(next.items[63]))).snapshot.detail.summary,next.items[63]);
+  const last=await ok(post('library/page',{token:next.nextToken}));assert.equal(last.items.length,2);assert.equal(last.items[0].title,'Fixture literature 129');assert.equal(last.hasMore,false);assert.equal(last.nextToken,undefined);
+  assert.deepEqual((await ok(select(last.items[0]))).snapshot.detail.summary,last.items[0]);
+  assert.equal(new Set([...first.items,...next.items,...last.items].map(i=>i.id)).size,130);
+  assert.equal((await post('library/page',{token:next.nextToken})).status,409);
+  const reset=await ok(get('library'));assert.deepEqual(reset.items,first.items);assert.notEqual(reset.nextToken,first.nextToken);
+  assert.deepEqual(await ok(post('clear',{view:'library'})),{ok:true});
+  assert.equal((await post('library/page',{token:reset.nextToken})).status,409);
+ }finally{await server.close()}
+});

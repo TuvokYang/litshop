@@ -42,7 +42,7 @@ export class LibraryView {
   }
   pane.append(rows);
   if(s.resultListing&&!s.items.length)pane.append(el('span','library-empty',s.locale==='en-US'?(s.hasMore?'No verified results on this page. Continue to the next page.':'No verified results on this page.'):(s.hasMore?'本页无已核验成果，可继续下一页。':'本页无已核验成果。')));
-  if(s.hasMore)pane.append(btn(s.resultListing?(s.locale==='en-US'?'Next page':'下一页'):l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
+  if(s.hasMore)pane.append(btn(s.resultListing||s.pageListing?(s.locale==='en-US'?'Next page':'下一页'):l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
  }
  private counts(s:LibrarySnapshot,d:LibraryItemDetail){
   const l=labels[s.locale],box=el('div','library-counts');
