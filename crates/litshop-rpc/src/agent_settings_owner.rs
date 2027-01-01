@@ -12,6 +12,7 @@ use litshop_plugins::{
 use sha2::{Digest,Sha256};
 use std::path::Path;
 type Wire<T> = std::result::Result<T,RpcError>;
+mod saved_mcp;
 
 fn missing()->RpcError{RpcError::new(-32070,"Owner agent settings were not enabled at startup")}
 fn changed()->RpcError{RpcError::new(-32071,"Agent settings changed or unavailable; refresh the reviewed view")}
@@ -193,6 +194,11 @@ impl AgentSettingsOwner{
         // default on corruption or enable a new settings capability.
         self.verify_controls(None).map_err(|_|changed())?;
         Ok(AgentSettingsDisplay{registry,rows,routes,resources})
+    }
+    /// Native settings owner only, never a generic RPC command or inbound
+    /// authorization store. No enable/connect permission is produced.
+    pub(crate) fn read_saved_mcp_display(&self,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<serde_json::Value>{
+        saved_mcp::read(&self.root,guard)
     }
     pub(crate) fn read_global_rules_display(&self,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<(u64,Vec<String>)>{
         use crate::owner_rules_read as rules;

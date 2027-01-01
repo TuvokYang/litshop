@@ -87,3 +87,33 @@ Actual normal-union integration commit
 The latest Chromium DOM/real-gesture fixture source has not yet been
 executed in this combined candidate. These results do not certify
 physical Windows WebView2 rendering or actual settings route activation.
+
+### Device saved outbound MCP presets (native display only)
+
+The existing native MCP management UI's actual outbound preset storage is
+`McpPresetStore` with the fixed device-local `outbound-mcp-presets.json`
+leaf. Saved records hold nonsecret locator and route metadata, not an
+enabled, connected or permitted state. The native read-only SettingsView
+now includes an optional `mcpPresets` array of closed nickname-only rows
+`{name,kind:"outbound",state:"saved"}`. Duplicate human names from
+distinct actual saved IDs are valid; IDs are intentionally not exposed.
+The data is read from the existing owner-reviewed same device root,
+validated by the actual bounded storage loader plus physical root/control
+checks and repeated semantic read. The nickname has a strict 128-byte
+nonempty label bound, no controls/invisible/path separators, and the
+actual current ResultGuard. All URI, endpoint, protocol, ID, path, route,
+auth/argument details are withheld. An absent or actual empty verified
+catalog is `[]`; malformed, aliased, changing, unsafe-name or guarded data
+omits the entire optional category, not a fabricated empty or disabled
+state. Profiles and other categories remain available. No catalog or lock
+is initialized, no DNS/process/network/connection/permission action is
+performed. Inbound grants and actual runtime connection status belong to
+separate existing native owners and are not read or inferred here.
+
+New focused source tests `actual_native_settings_saved_mcp_presets` use
+real saved preset storage (duplicate name across two genuine records),
+verify no endpoint/ID disclosure, no implicit write/initialization, guard
+and path-label rejection, corruption and symlink denial. Actual execution
+requires coordinated locked RPC build; canonical frontend exact optional
+DTO and saved-only UI are independently integrated. No enable/grant
+control is introduced by this projection.
