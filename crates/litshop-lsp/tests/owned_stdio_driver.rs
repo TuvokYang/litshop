@@ -1,11 +1,14 @@
 //! Independent test-only Linux driver experiment for real reviewed LSP stdio.
-//! Never registered as a production server backend, no arbitrary command/path
-//! input. No child descendants; production process-tree containment is separate.
+//! Never registered as a production server backend. The regular cases use
+//! the exact controlled peer. The separate ignored fortls acceptance requires
+//! an explicitly reviewed installed launcher and digest, no discovery or install.
+//! Production process-tree containment is separate.
 #![cfg(target_os="linux")]
 use anyhow::{bail,ensure,Context,Result};
 use litshop_lsp::{editor_host::{EditorPort,EditorWorker,WorkerStatus,EditorRetirementFence},language_registry::*,launch_reservation::EditorLaunchSlot,service::*,read_frame,LspPhase};
 use serde_json::json;
-use std::{fs,io::{self,Cursor,Read,Write},os::fd::AsRawFd,path::{Path,PathBuf},process::{Child,ChildStdin,Command,Stdio},
+use sha2::{Digest,Sha256};
+use std::{fs,io::{self,Cursor,Read,Write},os::{fd::AsRawFd,unix::fs::{MetadataExt,OpenOptionsExt}},path::{Path,PathBuf},process::{Child,ChildStdin,Command,Stdio},
     sync::{Arc,Mutex,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver}},thread::{self,JoinHandle},time::{Duration,Instant}};
 use uuid::Uuid;
 
@@ -60,11 +63,11 @@ impl Write for DeadlineWriter{
     }}
     fn flush(&mut self)->io::Result<()>{self.pipe.flush()}
 }
-struct FixtureTransport{child:Child,reader:FrameReader,writer:DeadlineWriter,pump:Option<JoinHandle<()>>,proof:Arc<Proof>}
+struct FixtureTransport{child:Child,reader:FrameReader,writer:DeadlineWriter,pump:Option<JoinHandle<()>>,proof:Arc<Proof>,natural_exit_limit:Duration}
 impl FixtureTransport{
-    fn start(spec:&LaunchSpec,staged:Arc<Mutex<Cursor<Vec<u8>>>>,sender:mpsc::SyncSender<PumpEvent>,proof:Arc<Proof>)->Result<Self>{
-        // This function exists only inside the explicit controlled fixture.
-        // The owner creates exact private script and argv in start_driver.
+    fn start(spec:&LaunchSpec,staged:Arc<Mutex<Cursor<Vec<u8>>>>,sender:mpsc::SyncSender<PumpEvent>,proof:Arc<Proof>,natural_exit_limit:Duration)->Result<Self>{
+        // Test-only transport. The caller supplies an exact reviewed plan.
+        // No shell, inherited PATH/HOME, model callback or production factory.
         let mut child=Command::new(spec.executable()).args(spec.args()).current_dir(spec.working_directory())
             .env_clear().env("PATH","/usr/bin:/bin").env("HOME",spec.working_directory()).env("PYTHONNOUSERSITE","1").env("PYTHONDONTWRITEBYTECODE","1")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
@@ -77,7 +80,7 @@ impl FixtureTransport{
             match sender.try_send(event){Ok(()) if !terminal=>{},Err(mpsc::TrySendError::Full(_))=>{pump_proof.overflow.store(true,Ordering::Release);break;},_=>break}
         });
         let pump=match spawned{Ok(p)=>p,Err(e)=>{let _=child.kill();let _=child.wait();return Err(e.into());}};
-        Ok(Self{child,reader:FrameReader{current:staged},writer,pump:Some(pump),proof})
+        Ok(Self{child,reader:FrameReader{current:staged},writer,pump:Some(pump),proof,natural_exit_limit})
     }
     fn wait_child(&mut self,limit:Duration)->Result<bool>{let deadline=Instant::now()+limit;
         loop{if let Some(status)=self.child.try_wait()?{self.proof.clean_exit.store(status.success(),Ordering::Release);self.proof.reaped.store(true,Ordering::Release);return Ok(true);}
@@ -87,7 +90,7 @@ impl OwnedLspStdio for FixtureTransport{
     type Reader=FrameReader;type Writer=DeadlineWriter;
     fn io(&mut self)->(&mut Self::Reader,&mut Self::Writer){self.writer.deadline=Instant::now()+WRITE_LIMIT;(&mut self.reader,&mut self.writer)}
     fn retire(&mut self)->Result<()>{
-        if !self.proof.reaped.load(Ordering::Acquire)&&!self.wait_child(Duration::from_millis(70))?{
+        if !self.proof.reaped.load(Ordering::Acquire)&&!self.wait_child(self.natural_exit_limit)?{
             // Only this exact owned test fixture, never a user's process or a child tree.
             self.child.kill()?;self.proof.forced.store(true,Ordering::Release);
             ensure!(self.wait_child(JOIN_LIMIT)?,"Fixture process retirement uncertain");
@@ -130,7 +133,7 @@ fn start_driver(mode:&str)->Result<Driver>{
     let (frame_tx,frames)=mpsc::sync_channel(3);let staged=Arc::new(Mutex::new(Cursor::new(Vec::new())));let reader=staged.clone();
     let thread=thread::Builder::new().name("lsp-test-owner".into()).spawn(move||->Result<Outcome>{
         reservation.start_current(&launch,&registry)?;
-        let mut service=LspService::start(launch,&registry,|spec|FixtureTransport::start(spec,reader,frame_tx,owned_proof.clone()))?;
+        let mut service=LspService::start(launch,&registry,|spec|FixtureTransport::start(spec,reader,frame_tx,owned_proof.clone(),Duration::from_millis(70)))?;
         let first=match frames.recv_timeout(INIT_LIMIT){Ok(v)=>v,Err(mpsc::RecvTimeoutError::Timeout)=>{reservation.retire_unattached(&mut service)?;return Ok(Outcome::InitDeadline);},Err(_)=>{reservation.retire_unattached(&mut service)?;bail!("Fixture pump disconnected before initialize")}};
         stage(first,&staged)?;ensure!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(_)),"Missing actual fixture initialize");
         if cancel_mode{
@@ -223,4 +226,138 @@ fn actual_invalidated_initialized_launch_never_attaches_and_reaps_exact_actor()-
     assert!(driver.slot.reserve(driver.id,&driver.path,LanguageId::Cpp,OLD).is_err());
     driver.go.send(())?;assert!(driver.port.recv_timeout(Duration::from_secs(3)).is_err());
     assert_eq!(join(driver)?,Outcome::CancelledBeforeAttach);Ok(())
+}
+
+
+// The opt-in installed server case is intentionally separate from the regular
+// controlled-peer suite. No environment selection -> explicit failure when
+// named, not a successful fake run or silent fallback to the Python peer.
+const FORTLS_TEXT:&str="program probe\n  implicit none\n  integer :: item\n  integer :: item\nend program probe\n";
+const FORTLS_EDIT:&str="program probe\n  implicit none\n  integer :: item\n  integer :: next\nend program probe\n";
+const FORTLS_LIMIT:Duration=Duration::from_secs(8);
+const FORTLS_OBSERVE:Duration=Duration::from_secs(2);
+
+/// Recheck actual selected launcher bytes and identity, including between the
+/// immutable review and the actual test spawn. This is an identity check,
+/// not authentication of its interpreter, libraries or OS containment.
+fn verify_fortls_launcher(path:&Path,expected:&str)->Result<()>{
+    ensure!(expected.len()==64&&expected.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')),"Expected reviewed lowercase SHA-256");
+    ensure!(path.is_absolute()&&path.file_name().and_then(|p|p.to_str())==Some("fortls")
+        &&path.canonicalize()?==path,"Select exact canonical installed fortls launcher");
+    let mut file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path)?;
+    let stamp=|m:&fs::Metadata|(m.dev(),m.ino(),m.mode(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+    let before=file.metadata()?;
+    ensure!(before.is_file()&&before.mode()&0o111!=0&&before.len()<=64*1024*1024,"Expected bounded executable fortls launcher");
+    let mut h=Sha256::new();let mut n=0u64;let mut buf=[0u8;64*1024];
+    loop{let read=file.read(&mut buf)?;if read==0{break}n+=read as u64;
+        ensure!(n<=before.len(),"Reviewed launcher grew while hashing");h.update(&buf[..read]);}
+    ensure!(n==before.len()&&stamp(&file.metadata()?)==stamp(&before)
+        &&stamp(&fs::symlink_metadata(path)?)==stamp(&before)&&path.canonicalize()?==path,"Reviewed launcher changed while reading");
+    ensure!(format!("{:x}",h.finalize())==expected,"Reviewed launcher digest changed");Ok(())
+}
+
+#[test]
+fn fortls_fixture_refuses_wrong_digest_alias_and_same_size_replacement_before_spawn()->Result<()>{
+    use std::os::unix::fs::{symlink,PermissionsExt};
+    let root=tempfile::tempdir()?;let base=root.path().canonicalize()?;
+    let exe=base.join("fortls");fs::write(&exe,b"fixture-not-executed")?;fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
+    let sha=format!("{:x}",Sha256::digest(b"fixture-not-executed"));
+    verify_fortls_launcher(&exe,&sha)?;
+    let alias_dir=base.join("alias");fs::create_dir(&alias_dir)?;let alias=alias_dir.join("fortls");symlink(&exe,&alias)?;
+    assert!(verify_fortls_launcher(&alias,&sha).is_err());assert!(verify_fortls_launcher(&exe,&"0".repeat(64)).is_err());
+    fs::write(&exe,b"fixture-not-executeD")?;
+    assert!(verify_fortls_launcher(&exe,&sha).is_err());Ok(())
+}
+
+fn observe_fortls(worker:&mut EditorWorker<FixtureTransport>,port:&mut EditorPort,registry:&LanguageServerRegistry,
+    frames:&Receiver<PumpEvent>,staged:&Arc<Mutex<Cursor<Vec<u8>>>>,text:&str,epoch:Uuid,pull:bool,proof:&Proof)->Result<()>{
+    worker.commands(registry)?;
+    if pull{worker.request_diagnostics(registry)?;}
+    let deadline=Instant::now()+FORTLS_OBSERVE;
+    let mut observed=0usize;let mut unavailable=0usize;
+    while Instant::now()<deadline{
+        ensure!(!proof.overflow.load(Ordering::Acquire),"Installed server test frame inbox overflow");
+        match frames.recv_timeout(IDLE){
+            Ok(packet)=>{stage(packet,staged)?;ensure!(!matches!(worker.receive(registry)?,ServiceEvent::Failed|ServiceEvent::Shutdown),"Installed server terminated while observing");},
+            Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(_)=>bail!("Installed server pump disconnected"),
+        }
+        if let Some(delivery)=port.take_current(text){
+            assert_eq!(delivery.frame.stamp.server_epoch,epoch);
+            let EditorUpdate::Diagnostics{items}=delivery.frame.update else{bail!("Unexpected diagnostic DTO")};
+            match delivery.status{
+                DiagnosticStatus::Observed=>{let items=items.context("Observed diagnostics missing their actual rows")?;
+                    observed+=1;println!("Current version {}: {} actual diagnostics",delivery.frame.stamp.version,items.len());},
+                DiagnosticStatus::Unavailable(reason)=>{assert!(items.is_none());unavailable+=1;println!("Current diagnostics unavailable: {reason:?}");},
+                DiagnosticStatus::Awaiting=>bail!("Awaiting must not carry a diagnostic result"),
+            }
+        }
+    }
+    if observed==0&&unavailable==0{println!("No current diagnostic frame observed within the bounded interval; not zero diagnostics");}
+    ensure!(!pull||observed+unavailable>0,"Negotiated diagnostic pull produced no current frame in the observation window");
+    Ok(())
+}
+
+#[test]
+#[ignore="requires separately owner-reviewed installed fortls, exact canonical path and SHA-256; no automatic installation"]
+fn actual_installed_fortls_reserved_owner_exchange()->Result<()>{
+    // Explicit selection is mandatory even for this isolated test. No PATH
+    // search, arbitrary argv, alternate language server or use of real projects.
+    let program=PathBuf::from(std::env::var_os("LITSHOP_TEST_FORTLS").context("No reviewed installed fortls executable specified")?);
+    let expected=std::env::var("LITSHOP_TEST_FORTLS_SHA256").context("No reviewed installed fortls SHA-256 specified")?;
+    verify_fortls_launcher(&program,&expected)?;
+    let root=tempfile::tempdir()?;let base=root.path().canonicalize()?;
+    let path=base.join("selected.f90");fs::write(&path,FORTLS_TEXT)?;
+    let mut registry=LanguageServerRegistry::default();
+    let mut profile=ServerProfile::from_template(ServerKind::Fortls,"installed-fortls-test".into(),program)?;
+    profile.enabled=true;registry.put(profile)?;
+    let launch=registry.review_launch("installed-fortls-test",LanguageId::Fortran,&[base])?.approve(&registry,true,true)?;
+    assert_eq!(launch.args(),&["--disable_autoupdate"]);
+    let id=Uuid::new_v4();let mut slot=EditorLaunchSlot::default();
+    let mut reservation=slot.reserve(id,&path,LanguageId::Fortran,FORTLS_TEXT)?;
+    reservation.begin_start(&launch,&registry)?;assert!(!slot.clear_to_review());
+    let proof=Arc::new(Proof::default());let (frame_tx,frames)=mpsc::sync_channel(8);
+    let staged=Arc::new(Mutex::new(Cursor::new(Vec::new())));
+    reservation.start_current(&launch,&registry)?;
+    let mut service=LspService::start(launch,&registry,|spec|{
+        verify_fortls_launcher(spec.executable(),&expected)?;
+        FixtureTransport::start(spec,staged.clone(),frame_tx,proof.clone(),Duration::from_secs(2))
+    })?;
+    let deadline=Instant::now()+FORTLS_LIMIT;
+    let capabilities=loop{
+        let packet=frames.recv_timeout(deadline.saturating_duration_since(Instant::now())).context("No actual installed fortls initialize result")?;
+        stage(packet,&staged)?;
+        match service.receive(&registry)?{
+            ServiceEvent::Initialized(c)=>break c,ServiceEvent::Failed|ServiceEvent::Shutdown=>bail!("Installed fortls initialization failed"),_=>{}
+        }
+        ensure!(Instant::now()<deadline,"Installed fortls initialize deadline");
+    };
+    println!("Actual initialize: {capabilities:?}");
+    let epoch=service.server_epoch();
+    let (mut worker,mut port)=EditorWorker::attach_reserved(service,&registry,&mut reservation,1,FORTLS_TEXT.into())?;
+    ensure!(reservation.bind_actual_port(&port)?,"Installed server actor changed before owner attach");
+    assert!(port.matches_owner(id,&path,LanguageId::Fortran,FORTLS_TEXT));
+    observe_fortls(&mut worker,&mut port,&registry,&frames,&staged,FORTLS_TEXT,epoch,capabilities.pull_diagnostics,&proof)?;
+    if capabilities.text_sync!=litshop_lsp::TextSync::None{
+        assert!(port.submit_text(FORTLS_EDIT.into())?);
+        assert!(port.take_current(FORTLS_TEXT).is_none());
+        observe_fortls(&mut worker,&mut port,&registry,&frames,&staged,FORTLS_EDIT,epoch,capabilities.pull_diagnostics,&proof)?;
+    }else{println!("Server did not negotiate document changes; no fabricated didChange acceptance");}
+    assert_eq!(fs::read_to_string(&path)?,FORTLS_TEXT);
+    let watch=port.retirement_watch();assert_eq!(watch.epoch(),epoch);
+    assert!(!slot.clear_to_review());port.close();drop(port);
+    worker.commands(&registry)?;
+    let shutdown_deadline=Instant::now()+FORTLS_LIMIT;
+    loop{
+        let packet=frames.recv_timeout(shutdown_deadline.saturating_duration_since(Instant::now())).context("Installed fortls shutdown was not observed")?;
+        stage(packet,&staged)?;
+        match worker.receive(&registry)?{
+            ServiceEvent::Shutdown=>break,ServiceEvent::Failed=>bail!("Installed fortls failed shutdown"),_=>{}
+        }
+        ensure!(Instant::now()<shutdown_deadline,"Installed fortls shutdown deadline");
+    }
+    assert_eq!(watch.status(),Some(WorkerStatus::Retired));assert!(slot.clear_to_review());
+    assert!(proof.reaped.load(Ordering::Acquire)&&proof.pump_joined.load(Ordering::Acquire));
+    assert!(proof.clean_exit.load(Ordering::Acquire)&&!proof.forced.load(Ordering::Acquire)&&!proof.overflow.load(Ordering::Acquire));
+    println!("Actual reserved actor shutdown, clean process exit/reap and reader join observed");
+    Ok(())
 }

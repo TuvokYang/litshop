@@ -22,3 +22,56 @@ Official protocol: https://microsoft.github.io/language-server-protocol/specific
 Fortls upstream implementation and CLI: https://github.com/fortran-lang/fortls and https://fortls.fortran-lang.org/
 
 The Rust regression is a controlled protocol negative, not an external fortls run. It deliberately keeps delayed diagnostic coordinates valid in the changed snapshot, asserts unversioned/old pushes are rejected, exact empty current version works, and reopen cannot accept old version. Report an actual installed-server run separately; do not treat the script's source or silence as successful fortls diagnostics.
+
+## Same native-owner reservation and worker acceptance
+
+The Linux-only ignored Rust case `actual_installed_fortls_reserved_owner_exchange`
+now exercises the same move-only launch review, exact document reservation,
+actual strict-frame driver, `LspService`, `EditorWorker` and real retirement
+watch as the controlled process tests. It takes only an explicitly reviewed
+canonical executable named `fortls` and lowercase SHA-256, rechecks the bounded
+launcher contents/identity immediately before spawning, and uses the reviewed
+Fortls template's sole `--disable_autoupdate` argument. No discovery, fallback
+server, inherited credentials or real project. No installation, download,
+shell launcher or production service is enabled. A launcher digest cannot
+authenticate its interpreter or package dependencies; a trusted installed
+server and an isolated host with appropriate independent process/network
+controls remain prerequisites. The stripped environment is not confinement.
+
+After independently verifying a trusted installed launcher, run explicitly:
+
+```sh
+LITSHOP_TEST_FORTLS=/absolute/canonical/fortls \
+LITSHOP_TEST_FORTLS_SHA256=<reviewed-lowercase-sha256> \
+cargo test --locked --offline -j1 -p litshop-lsp --test owned_stdio_driver \
+  actual_installed_fortls_reserved_owner_exchange -- --ignored --exact --nocapture
+```
+
+The selected case fails if either selection value is absent or verification
+fails. It requires an actual initialize response, correct Fortran owner/epoch
+and didOpen admission, records current diagnostic frames only through the
+native port, and sends didChange/pull only where negotiated. Silence or an
+unversioned push is explicitly not zero diagnostics. The dirty buffer never
+overwrites the synthetic source. Successful shutdown requires the actual
+shutdown response, clean exit/reap, strict-reader join and exact retirement
+watch before admitting any later editor review. Deadlines, overflow,
+unexpected packets or forced shutdown do not count as clean acceptance.
+Observed current diagnostic frames are reported as such, not attributed to a
+specific pull response based on receive order. This test is not a production
+sandbox, process-tree or physical GPUI acceptance.
+
+The complete controlled/ordinary suite, including the nonexecuting launcher
+witness negative, continues to run without an installed language server:
+
+```sh
+cargo test --locked --offline -j1 -p litshop-lsp -- \
+  --include-ignored --test-threads=1 --skip actual_installed_fortls_reserved_owner_exchange
+```
+
+**Current installed-server status:** the existing isolated fortls probe venv
+contains Python and pip only; no fortls executable or package metadata was
+present, and no identifiable verified cached fortls wheel/sdist or matching
+installed server was available in the inspected local toolchain/cache locations.
+No server was installed or invoked. The explicit installed-server case remains
+unexecuted; the existing Python helper above remains a separate observation
+probe and is not substituted for this Rust worker acceptance.
