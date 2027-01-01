@@ -9,7 +9,7 @@ export function mountNativeReadWorkbench(root:HTMLElement,port:NativeWorkbenchRe
  if(!root.hasAttribute('data-litshop-native-host'))throw Error('Explicit native read root required');
  const transport=createNativeWorkbenchReadTransport(port,scope);
  try{
-  const mounted=mountBrowserWorkbench(root,new BrowserReadHost(transport.fetch),'native-read');
+  const mounted=mountBrowserWorkbench(root,BrowserReadHost.nativeRead(transport.fetch));
   return {...mounted,dispose:()=>{mounted.workbench.dispose();transport.dispose();}};
  }catch(error){transport.dispose();throw error;}
 }

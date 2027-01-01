@@ -29,11 +29,15 @@ try{
  const normal=mountBrowserWorkbench(root,new BrowserReadHost(fixtureFetch));
  const before=await visit(normal);normal.workbench.dispose();
  if(root.children.length)throw Error('preview DOM not retired');
+ const protocolRequests=[];
+ const protocol=mountBrowserWorkbench(root,BrowserReadHost.nativeRead(async(url,init)=>{protocolRequests.push(url);return fixtureFetch(url,init)}));
+ const custom=await visit(protocol);await new Promise(r=>setTimeout(r,1600));protocol.workbench.dispose();
+ if(root.children.length||protocolRequests.some(r=>r.endsWith('/assets-version')))throw Error('custom protocol read lifecycle');
  let receiver,closed=false;const requests=[];
  const port={subscribe(fn){receiver=fn;return()=>{closed=true}},send(message){if(message.type!=='workbench.read.request')return;requests.push(message.route);queueMicrotask(()=>receiver({version:1,type:'workbench.read.reply',scope,requestId:message.requestId,route:message.route,status:200,json:JSON.stringify(answer(message.route))}))}};
  const native=mountNativeReadWorkbench(root,port,scope);const after=await visit(native);native.dispose();
  if(!closed||root.children.length||requests.includes('assets-version'))throw Error('native owner lifecycle');
- window.fixtureResult={before,after,requests};
+ window.fixtureResult={before,custom,after,requests,protocolRequests};
 }catch(error){window.fixtureError=String(error)}
 `;
 const html=(await readFile(path.join(dist,'browser.html'),'utf8')).replace('id="browser-root"','id="browser-root" data-litshop-native-host').replace('src="browser.js"','src="native-test-fixture.js"');
@@ -62,6 +66,6 @@ try{
  await call('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/native-test.html'});
  let result;for(let i=0;i<200;i++){const error=await evaluate('window.fixtureError');if(error)throw Error(error);result=await evaluate('window.fixtureResult');if(result)break;await pause(50)}
  assert(result,'shared renderer did not mount');
- assert.deepEqual(result.after,result.before);assert(result.after.research['.browser-content'].html.includes('research-board-card'));assert.deepEqual(errors,[]);
+ assert.deepEqual(result.custom,result.before);assert.deepEqual(result.after,result.before);assert(result.after.research['.browser-content'].html.includes('research-board-card'));assert.deepEqual(errors,[]);
  console.log('Real Chromium same shared header/navigation/sidebars/status/board DOM and bounds; explicit read IPC lifecycle. Controlled host doubles, not native SDK.');
 }finally{ws?.close();browser?.kill();await new Promise(r=>server.close(r));await pause(150);await rm(profile,{recursive:true,force:true,maxRetries:3})}

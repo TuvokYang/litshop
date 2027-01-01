@@ -14,7 +14,7 @@ import {layoutTopologyForViewport,topologyFitScale,routeTopologyEdge,type Topolo
 import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from './research-board-events.js';
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
 import {BrowserNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NotificationFocus} from './browser-notifications.js';
-import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
+import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
 type Mode='library'|'research';
 // Exact native desktop_app_menu order and full i18n labels; no invented
 // command labels. Only the currently wired read-only navigation can execute.
@@ -30,7 +30,7 @@ const menus:Menu[]=[
 
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
-export type BrowserWorkbenchHost='browser-preview'|'native-read';
+export type BrowserWorkbenchHost=BrowserReadHostMode;
 export class BrowserWorkbench{
  private caps?:BrowserCapabilities;
  private mode?:Mode;
@@ -82,7 +82,8 @@ export class BrowserWorkbench{
  private assetTimer?:number;
  private readonly lifecycle=new AbortController();
  private static readonly selectionKey='litshop-preview-selection-v1';
- constructor(root:HTMLElement,private readonly backend:BrowserReadHost,private readonly host:BrowserWorkbenchHost='browser-preview'){
+ constructor(root:HTMLElement,private readonly backend:BrowserReadHost,private readonly host:BrowserWorkbenchHost=backend.hostMode){
+  if(host!==backend.hostMode)throw Error('Workbench host mode mismatch');
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
   const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
@@ -542,8 +543,11 @@ export class BrowserWorkbench{
  * owner hosts. Passing a native host changes only lifetime/storage/transport,
  * not presentation or authority. The marker below merely prevents HTTP
  * autostart; it cannot create an owner connection. */
-export function mountBrowserWorkbench(root:HTMLElement,backend:BrowserReadHost=new BrowserReadHost(),host:BrowserWorkbenchHost='browser-preview'){
+export function mountBrowserWorkbench(root:HTMLElement,backend:BrowserReadHost=new BrowserReadHost(),host:BrowserWorkbenchHost=backend.hostMode){
  const workbench=new BrowserWorkbench(root,backend,host);return {workbench,ready:workbench.start()};
 }
 const root=typeof document==='undefined'?null:document.getElementById('browser-root');
-if(root&&!root.hasAttribute('data-litshop-native-host'))void mountBrowserWorkbench(root).ready
+if(root&&!root.hasAttribute('data-litshop-native-host')){
+ const host=workbenchHostMode(document.URL);
+ if(host)void mountBrowserWorkbench(root,host==='native-read'?BrowserReadHost.nativeRead():new BrowserReadHost()).ready;
+}

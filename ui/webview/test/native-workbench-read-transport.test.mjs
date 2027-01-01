@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createNativeWorkbenchReadTransport,decodeNativeWorkbenchReadMessage} from '../dist/native-workbench-read-transport.js';
-import {BrowserReadHost} from '../dist/browser-host.js';
+import {BrowserReadHost,workbenchHostMode,NATIVE_WORKBENCH_ENTRY} from '../dist/browser-host.js';
 const scope='a'.repeat(64),other='b'.repeat(64),id='321e1794-9eeb-4f19-b41a-1aa1ac00c498',task='321e1794-9eeb-4f19-b41a-1aa1ac00c499';
 const options=(body,signal)=>({method:body===undefined?'GET':'POST',headers:body===undefined?{Accept:'application/json','X-Litshop-Preview':'1'}:{Accept:'application/json','X-Litshop-Preview':'1','Content-Type':'application/json'},credentials:'omit',cache:'no-store',redirect:'error',...(body===undefined?{}:{body}),signal});
 function fixture(){
@@ -15,7 +15,7 @@ const caps={version:1,readOnly:true,library:true,researchProgress:true};
 const project={id,name:'Actual project',generation:'3'};
 const snapshot={projectId:id,taskId:id,revision:8,taskTitle:'Actual project',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'project',projectTitle:'Actual project',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false,canSelectTask:true,tasks:[{id:task,title:'Task',status:'pending',todoCounts:{done:0,total:0}}]}};
 test('optional owner transport uses original BrowserReadHost exact decoder and serial request lifecycle',async()=>{
- const f=fixture(),host=new BrowserReadHost(f.transport.fetch);
+ const f=fixture(),host=BrowserReadHost.nativeRead(f.transport.fetch);
  try{
   const p=host.capabilities();assert.equal(f.sent.length,1);f.answer(f.sent[0],caps);assert.deepEqual(await p,caps);
   const list=host.projects();f.answer(f.sent[1],{projects:[project],hasMore:false});assert.deepEqual(await list,{projects:[project],hasMore:false});
@@ -52,7 +52,7 @@ test('stale, wrong-scope or unsent IDs cannot settle an active receipt; malforme
   f.answer(first,{items:[],hasMore:false});await a;assert.equal(f.sent[1].requestId,2);
   f.answer(first,{});f.answer(f.sent[1],{projects:[],hasMore:false},{route:'library'});await assert.rejects(b);assert.equal(f.sent[2].type,'workbench.read.cancel');
   const c=f.transport.fetch('/api/preview/library',options());f.answer(f.sent[3],{}, {json:'x'.repeat(1024*1024+1)});await assert.rejects(c);
-  const host=new BrowserReadHost(f.transport.fetch),d=host.capabilities();f.answer(f.sent.at(-1),{...caps,independentChatCreate:true});await assert.rejects(d);
+  const host=BrowserReadHost.nativeRead(f.transport.fetch),d=host.capabilities();f.answer(f.sent.at(-1),{...caps,independentChatCreate:true});await assert.rejects(d);
  }finally{f.transport.dispose()}
 });
 test('cancelled queued or active read never reuses an ID; teardown revokes and ignores late reply',async()=>{
@@ -71,4 +71,28 @@ test('bounded queue, opaque native error and raw reply decoder remain fail-close
   f.answer(f.sent[0],{privatePath:'/host/private'},{status:409});const denied=await pending.shift();assert.equal(denied.status,409);assert.deepEqual(await denied.json(),{});
   f.answer(f.sent.at(-1),{}, {json:'not-json'});await assert.rejects(pending.shift());
  }finally{const settled=Promise.allSettled(pending);f.transport.dispose();assert((await settled).every(r=>r.status==='rejected'))}
+});
+
+test('private mapped custom protocol uses the same original fetch decoder and restrictive native policy',async()=>{
+ assert.equal(workbenchHostMode(NATIVE_WORKBENCH_ENTRY),'native-read');
+ for(const alias of ['https://litshop.localhost/browser.html?x=1','https://litshop.localhost/browser.html#x','https://litshop.localhost/preview.html','https://litshop.localhost:443/browser.html','https://litshop.localhost:444/browser.html','http://litshop.localhost/browser.html','https://user@litshop.localhost/browser.html','litshop://localhost/browser.html'])assert.equal(workbenchHostMode(alias),undefined);
+ assert.equal(workbenchHostMode('http://127.0.0.1:4173/browser.html'),'browser-preview');
+ const original=globalThis.fetch,calls=[];
+ globalThis.fetch=async function(url,init){
+  assert.equal(this,globalThis);calls.push(url);assert.equal(init.credentials,'omit');assert.equal(init.redirect,'error');assert.equal(init.headers['X-Litshop-Preview'],'1');
+  if(url.endsWith('/capabilities'))return Response.json(caps);
+  if(url.endsWith('/research'))return Response.json({projects:[project],hasMore:false});
+  if(url.endsWith('/research/select'))return Response.json({version:1,type:'research.snapshot',snapshot});
+  throw Error('Unexpected custom protocol route');
+ };
+ try{
+  const host=BrowserReadHost.nativeRead();
+  assert.equal(host.hostMode,'native-read');assert.deepEqual(await host.capabilities(),caps);await host.projects();assert.equal((await host.selectProject(project)).projectId,id);
+  await assert.rejects(host.assetsVersion());await assert.rejects(host.createIndependentChat(id));
+  assert.deepEqual(calls,['/api/preview/capabilities','/api/preview/research','/api/preview/research/select']);
+ }finally{globalThis.fetch=original}
+ const unsafe=BrowserReadHost.nativeRead(async()=>Response.json({...caps,independentChatRead:true,independentChatCreate:true}));
+ await assert.rejects(unsafe.capabilities());
+ const preview=new BrowserReadHost(async()=>Response.json({...caps,independentChatRead:true,independentChatCreate:true}));
+ assert.equal((await preview.capabilities()).independentChatCreate,true,'existing explicit development preview remains unchanged');
 });
