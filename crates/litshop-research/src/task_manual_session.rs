@@ -12,8 +12,8 @@ use crate::{
     study_scheduler::{StudyScheduleBinding,ProgressCapture,TaskStatus,StudyStore,MainCoordinatorSession,CoordinatorPhase,HandoffEndpoint,ReclaimRequest,ReclaimRecord,ReclaimState},
 };
 use litshop_plugins::{
-    acp::{AcpAuthMethod,AcpEvent,AcpSessionSetup,AcpConnectFailure},acp_sessions::{SessionManager,SessionPhase},
-    agent_profiles::{AgentLaunchReview,AgentRegistry,ProfileChoice,ProfileUseLease,default_registry_path},
+    acp::{AcpAuthMethod,AcpEvent,AcpSessionSetup,AcpConnectFailure},acp_sessions::{SessionBinding,SessionManager,SessionPhase,SessionStatus},
+    agent_profiles::{AgentLaunchReview,AgentProfile,AgentRegistry,ProfileChoice,ProfileUseLease,default_registry_path},
     execution_result_guard::ResultGuard,
     turn_telemetry::TurnTelemetryStore,turn_transcript::TurnTranscriptStore,
 };
@@ -131,6 +131,9 @@ pub struct ManualSessionView{
     pub header:ManualChatHeader,pub epoch:String,pub phase:SessionPhase,pub active_turn:Option<u64>,
     pub preview:String,pub preview_truncated:bool,pub archive_failed:bool,pub worker_reaped:bool,
     pub connection_failure:Option<AcpConnectFailure>,
+    /// Host-only same read-only display shape as the Coordinator, but
+    /// generated from this manual actor's own private SessionManager.
+    pub telemetry:Option<crate::native_research_owner::NativeMainTelemetry>,
 }
 impl ManualSessionView{
     pub fn can_send(&self)->bool{self.fence.can_send}
@@ -142,6 +145,9 @@ pub enum ManualAction{Send(String),Cancel,Close}
 pub struct ManualControlReceipt{pub admitted_turn:Option<u64>,pub history_persisted:bool}
 struct Actor{
     header:ManualChatHeader,epoch:String,presence:ChatPresence,_activity:ManualActivityLease,_profile:ProfileUseLease,
+    // Exact original approved launch binding, held only for current
+    // runtime observation. Neither field is a new grant or display value.
+    telemetry_profile:AgentProfile,telemetry_binding:SessionBinding,
     authority:Arc<Authority>,bytes:usize,pending:Option<u64>,cancelling:bool,preview:String,
     truncated:bool,failed:bool,
 }
@@ -237,7 +243,11 @@ impl TaskManualRuntime{
         }};
         let stored=db.begin(&presence,&header,&epoch,&launch_receipt);
         self.ended=None;self.closing=false;
-        self.actor=Some(Actor{header,epoch:epoch.clone(),presence,_activity:activity,_profile:profile_lease,authority,bytes,
+        let telemetry_binding=SessionBinding{profile_id:launch_receipt.profile().id.clone(),profile_revision:launch_receipt.profile().revision,
+            executable_sha256:launch_receipt.sha256().into(),auxiliary_fingerprint:launch_receipt.auxiliary_fingerprint(),
+            cwd_fingerprint:launch_receipt.cwd_fingerprint().map(str::to_owned),managed:None};
+        self.actor=Some(Actor{header,epoch:epoch.clone(),presence,_activity:activity,_profile:profile_lease,
+            telemetry_profile:launch_receipt.profile().clone(),telemetry_binding,authority,bytes,
             pending:None,cancelling:false,preview:String::new(),truncated:false,failed:stored.is_err()});
         if let Err(error)=stored{
             self.actor.as_ref().unwrap().authority.revoke();let _=self.sessions.request_owned_worker_close(&id);
@@ -315,8 +325,29 @@ impl TaskManualRuntime{
         }
         Ok(())
     }
+    /// Reuse only the typed display reducer, never the Coordinator's or
+    /// ordinary conversation's actor, state, workspace or control token.
+    fn composer_telemetry(&self,a:&Actor,status:&SessionStatus,active:bool)->Option<crate::native_research_owner::NativeMainTelemetry>{
+        let id=&a.header.chat.id;
+        let current_profile=||default_registry_path().ok().as_ref()==Some(&self.registry)
+            &&AgentRegistry::load(&self.registry).is_ok_and(|registry|registry.profiles.iter().any(|p|p==&a.telemetry_profile));
+        if !active||self.closing||a.failed||a.header.chat.readonly||a.presence.id()!=id.as_str()
+            ||a.header.source!=a.authority.source
+            ||a.header.chat.project.as_ref().is_none_or(|p|p.id!=a.authority.snapshot.id||p.generation!=a.authority.snapshot.generation
+                ||p.root.as_path()!=self.project.root())
+            ||status.local_id!=*id||status.session_epoch!=a.epoch||status.binding!=a.telemetry_binding
+            ||status.remote_id.as_ref().is_none_or(String::is_empty)||!matches!(status.phase,SessionPhase::Ready|SessionPhase::Running)
+            ||!self.sessions.owned_worker_present(id)||self.sessions.owned_worker_returned(id)||!current_profile(){return None;}
+        let same=|actual:&SessionStatus|actual.local_id==status.local_id&&actual.session_epoch==status.session_epoch
+            &&actual.config_revision==status.config_revision&&actual.runtime_revision==status.runtime_revision
+            &&actual.phase==status.phase&&actual.binding==status.binding&&actual.remote_id==status.remote_id;
+        if !same(&self.sessions.try_observed_status(id)?){return None;}
+        let view=crate::native_research_owner::NativeMainTelemetry::from_status(&a.telemetry_profile,status,&self.sessions.result_guard())?;
+        (a.authority.current()&&current_profile()&&same(&self.sessions.try_observed_status(id)?)
+            &&!self.sessions.owned_worker_returned(id)).then_some(view)
+    }
     fn projection(&self,nonce:Uuid)->Result<ManualSessionView>{
-        let (header,epoch,phase,turn,preview,truncated,failed,reaped,send,cancel,close,connection_failure)=if let Some(a)=&self.actor{
+        let (header,epoch,phase,turn,preview,truncated,failed,reaped,send,cancel,close,connection_failure,telemetry)=if let Some(a)=&self.actor{
             let status=self.sessions.status(&a.header.chat.id).context("Manual ACP actor unavailable")?;
             let active=a.authority.current();
             let valid=status.session_epoch==a.epoch;ensure!(valid,"Manual epoch changed");
@@ -326,14 +357,15 @@ impl TaskManualRuntime{
                 if safe{a.preview.clone()}else{String::new()},a.truncated||!safe,a.failed,false,
                 active&&!self.closing&&!a.failed&&status.phase==SessionPhase::Ready&&a.pending.is_none()&&a.header.chat.message_count+2<=MAX_CHAT_RECORD_MESSAGES,
                 cancel,
-                !self.closing&&!matches!(status.phase,SessionPhase::Closing|SessionPhase::Closed|SessionPhase::Failed),status.connection_failure)
+                !self.closing&&!matches!(status.phase,SessionPhase::Closing|SessionPhase::Closed|SessionPhase::Failed),status.connection_failure,
+                self.composer_telemetry(a,&status,active))
         }else{
             let e=self.ended.as_ref().context("No manual ACP session")?;
-            (e.header.clone(),e.epoch.clone(),e.phase,None,String::new(),false,e.failed,true,false,false,false,e.connection_failure)
+            (e.header.clone(),e.epoch.clone(),e.phase,None,String::new(),false,e.failed,true,false,false,false,e.connection_failure,None)
         };
         let fence=Fence{manual_id:header.chat.id.clone(),revision:header.chat.revision,epoch:epoch.clone(),phase,turn,can_send:send,can_cancel:cancel,can_close:close};
         Ok(ManualSessionView{owner:self.owner,nonce,fence,header,epoch,phase,active_turn:turn,preview,
-            preview_truncated:truncated,archive_failed:failed,worker_reaped:reaped,connection_failure})
+            preview_truncated:truncated,archive_failed:failed,worker_reaped:reaped,connection_failure,telemetry})
     }
     pub fn status(&mut self)->Result<ManualSessionView>{
         self.view=None;self.observe()?;let nonce=Uuid::new_v4();let view=self.projection(nonce)?;self.view=Some(nonce);Ok(view)
@@ -715,8 +747,14 @@ mod tests{
         let old=store.dashboard()?;
         let revision=old.schedule.tasks.iter().find(|t|t.id==task).unwrap().revision;
         let peer=root.join("peer.py");
-        fs::write(&peer,r#"import json,sys
+        fs::write(&peer,r#"import json,sys,os,time
 ext="litshop.researchTools"
+gate=sys.argv[1]
+def wait_file(suffix):
+ deadline=time.monotonic()+8
+ while not os.path.exists(gate+suffix):
+  assert time.monotonic()<deadline,"manual fixture gate expired"
+  time.sleep(.01)
 def emit(payload): print(json.dumps(dict(jsonrpc="2.0",**payload)),flush=True)
 def reply(r,result): emit(dict(id=r["id"],result=result))
 def call(turn,number,name,args,ok=True):
@@ -725,14 +763,32 @@ def call(turn,number,name,args,ok=True):
  if not ok: assert "error" in answer;return None
  assert "result" in answer,answer
  return answer["result"]["value"]
-r=json.loads(sys.stdin.readline());assert r["method"]=="initialize";reply(r,{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}},"_meta":{ext:{"version":1}}}})
+r=json.loads(sys.stdin.readline());assert r["method"]=="initialize";reply(r,{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}},"_meta":{ext:{"version":1},"litshop.contextBreakdown":{"version":1}},"quota":{},"promptCapabilities":{"image":True,"audio":False}}})
 r=json.loads(sys.stdin.readline());assert r["method"]=="session/new"
 is_coordinator=ext in r["params"].get("_meta",{})
+def update(kind,**fields):
+ emit(dict(method="session/update",params=dict(sessionId="manual-fixture",update=dict(sessionUpdate=kind,**fields))))
+def option(id,name,category,value,choices):
+ return dict(id=id,name=name,category=category,type="select",currentValue=value,options=[dict(value=v,name=n) for v,n in choices])
+def choices(model):
+ return [option("model","Model","model",model,[("gpt-4.1","Coordinator Model" if is_coordinator else "Manual Model First"),("gpt-4.1-mini","Manual Model Second")]),
+  option("effort","Reasoning","thought_level","high",[("high","High")]),
+  option("contextWindow","Context","context_window","200k",[("200k","200k")]),
+  option("maxOutputTokens","Output","max_output_tokens","16k",[("16k","16k")])]
+def observe(used,size,percent,balance):
+ update("usage_update",used=used,size=size,_meta={"litshop.contextBreakdown":dict(version=1,tools=3,conversation=10,systemPrompt=4,mcp=2)})
+ emit(dict(method="quota/status_update",params=dict(pools=[dict(poolId="private-manual-pool",label="Budget",meters=[
+  dict(meterId="private-manual-window",label="Window",usedPercent=percent,window="PT5H"),
+  dict(meterId="private-manual-balance",label="Balance",remaining=balance,unit="USD")])])))
+
 if is_coordinator:
  assert {x["name"] for x in r["params"]["_meta"][ext]["tools"]}=={"load","call_loaded"}
 else:
  assert "systemPrompt" not in r["params"]
-reply(r,{"sessionId":"manual-fixture"})
+reply(r,{"sessionId":"manual-fixture","configOptions":choices("gpt-4.1")})
+emit(dict(method="session/update",params=dict(sessionId="foreign",update=dict(sessionUpdate="usage_update",used=999,size=1000))))
+if is_coordinator: observe(900,1000,80,99.0)
+else: observe(50,200000,42.0,12.25)
 for line in sys.stdin:
  r=json.loads(line)
  if r["method"]=="session/prompt":
@@ -753,12 +809,26 @@ for line in sys.stdin:
   else:
    assert "NEVER_REPLAY_OLD_TASK" not in text and "Original result" not in text
   emit(dict(method="session/update",params=dict(sessionId="manual-fixture",update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text="actual response "+text)))))
+  if not is_coordinator:
+   # This wrong session update comes before the actual terminal response.
+   # The completed-view assertion below proves it never replaced our context.
+   emit(dict(method="session/update",params=dict(sessionId="foreign",update=dict(sessionUpdate="usage_update",used=999,size=1000))))
+   update("token_usage",usage=dict(totalTokens=30,inputTokens=20,outputTokens=10,cachedReadTokens=0,cachedWriteTokens=0))
+   time.sleep(.03)
   reply(r,{"stopReason":"end_turn"})
+ elif r["method"]=="session/set_config_option":
+  assert not is_coordinator and r["params"]["configId"]=="model" and r["params"]["value"]=="gpt-4.1-mini"
+  with open(gate+".pending","w") as f:f.write("actual")
+  wait_file(".release")
+  reply(r,{"configOptions":choices("gpt-4.1-mini")})
+  wait_file(".report")
+  observe(75,128000,18.0,5.5)
  elif r["method"]=="session/cancel": pass
  else: raise ValueError(r["method"])
 "#)?;
         let mut profile=AgentProfile::new("Manual fixture".into(),Path::new("/usr/bin/python3").canonicalize()?)?;
-        profile.args=vec![peer.to_str().unwrap().into()];profile.timeout_seconds=10;
+        let gate=root.join("manual-telemetry");
+        profile.args=vec![peer.to_str().unwrap().into(),gate.to_str().unwrap().into()];profile.timeout_seconds=10;
         profile.research_access=litshop_plugins::agent_profiles::ResearchAccess::ReadWrite;
         profile.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Native;
         profile.research_tools=Some(std::collections::BTreeSet::from([litshop_plugins::todo_wire::DELEGATE.into()]));
@@ -773,7 +843,24 @@ for line in sys.stdin:
         assert!(history.list(&task,0,10)?.is_empty());assert!(!project.root().join("task-manual-chats.sqlite3").exists());
         let review=runtime.prepare(&task,revision,&profile.id,profile.revision)?;
         let epoch=runtime.start(review,true,|_|None)?;
-        let ready=wait(&mut runtime,|v|v.can_send())?;
+        let ready=wait(&mut runtime,|v|v.can_send()&&v.telemetry.as_ref().is_some_and(|t|t.context.is_some()&&t.quota.is_some()))?;
+        let telemetry=ready.telemetry.as_ref().context("Exact manual telemetry unavailable")?;
+        assert_eq!(telemetry.model.as_deref(),Some("Manual Model First"));
+        assert_eq!(telemetry.effort.as_deref(),Some("High"));
+        assert_eq!(telemetry.context_tier.as_deref(),Some("200k"));assert_eq!(telemetry.output_tier.as_deref(),Some("16k"));
+        assert_eq!(telemetry.context.as_ref().map(|c|(c.used,c.size)),Some((50,200000)));
+        let breakdown=telemetry.context.as_ref().unwrap().breakdown.as_ref().unwrap();
+        assert_eq!((breakdown.tools,breakdown.conversation,breakdown.system_prompt,breakdown.mcp),(Some(3),Some(10),Some(4),Some(2)));
+        assert_eq!(telemetry.quota.as_ref().unwrap().pools[0].meters[1].remaining,Some(12.25));
+        assert!(telemetry.average_wall_tps.is_none()&&!telemetry.cache_warning);
+        // Actual held local session: any mismatched epoch or launch binding
+        // is ineligible even if every other observation is byte-identical.
+        let actor=runtime.actor.as_ref().unwrap();let mut wrong=runtime.sessions.status(&actor.header.chat.id).unwrap();
+        wrong.session_epoch=Uuid::new_v4().to_string();
+        assert!(runtime.composer_telemetry(actor,&wrong,true).is_none());
+        let mut wrong=runtime.sessions.status(&actor.header.chat.id).unwrap();
+        wrong.binding.executable_sha256="0".repeat(64);
+        assert!(runtime.composer_telemetry(actor,&wrong,true).is_none());
         let newer=runtime.status()?;
         assert!(runtime.control(ready,ManualAction::Send("stale".into()),true).is_err());
         assert!(runtime.control(newer,ManualAction::Send("consumed".into()),true).is_err());
@@ -786,13 +873,41 @@ for line in sys.stdin:
         let page=history.page(&id,complete.header.chat.revision,ChatMessageCursor::default(),8)?.unwrap();
         assert_eq!(page.chunks[0].text,"真实手工对话");assert!(page.chunks[1].text.contains("actual response"));
         let turns=history.turns(&id,0,8)?;assert_eq!(turns[0].epoch,epoch);assert_eq!(turns[0].outcome,"completed");
-        runtime.control(complete,ManualAction::Close,true)?;
-        let closed=wait(&mut runtime,|v|v.worker_reaped)?;
+        let observed=complete.telemetry.as_ref().context("Actual completed manual telemetry absent")?;
+        assert!(observed.average_wall_tps.is_some_and(|n|n.is_finite()&&n>0.));
+        assert_eq!(observed.context.as_ref().map(|c|(c.used,c.size)),Some((50,200000)),"Foreign session update must not overwrite current context");
+        // Test-only existing exact configuration path on this actor, not a
+        // production Manual model-set action or a Coordinator session.
+        runtime.sessions.set_config_option(&id,observed.config_revision,"model",litshop_plugins::agent_profiles::ConfigValue::Select("gpt-4.1-mini".into()))?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !gate.with_extension("pending").exists(){
+            runtime.status()?;ensure!(Instant::now()<deadline,"Actual manual config pending unavailable");std::thread::sleep(Duration::from_millis(10));
+        }
+        let pending_view=runtime.status()?;assert_eq!(pending_view.epoch,epoch);
+        let pending=pending_view.telemetry.context("Manual pending telemetry unavailable")?;
+        assert!(pending.config_pending&&pending.model.is_none()&&pending.context.is_none()&&pending.quota.is_none()&&pending.average_wall_tps.is_none());
+        fs::write(gate.with_extension("release"),b"actual release")?;
+        let changed=wait(&mut runtime,|v|v.telemetry.as_ref().is_some_and(|t|!t.config_pending&&t.model.as_deref()==Some("Manual Model Second")))?;
+        let changed=changed.telemetry.unwrap();
+        assert!(changed.context.is_none()&&changed.quota.is_none()&&changed.cache_warning&&changed.average_wall_tps.is_none());
+        fs::write(gate.with_extension("report"),b"actual report")?;
+        let fresh=wait(&mut runtime,|v|v.can_send()&&v.telemetry.as_ref().is_some_and(|t|t.context.is_some()&&t.quota.is_some()))?;
+        let report=fresh.telemetry.as_ref().unwrap();assert_eq!(report.context.as_ref().map(|c|(c.used,c.size)),Some((75,128000)));
+        assert_eq!(report.quota.as_ref().unwrap().pools[0].meters[1].remaining,Some(5.5));
+        assert!(report.cache_warning&&report.average_wall_tps.is_none());
+        runtime.control(fresh,ManualAction::Close,true)?;
+        assert!(runtime.projection(Uuid::new_v4())?.telemetry.is_none());
+        let closed=wait(&mut runtime,|v|v.worker_reaped)?;assert!(closed.telemetry.is_none());
         assert_eq!(store.dashboard()?,old);
         let review=runtime.prepare(&task,revision,&profile.id,profile.revision)?;
         assert_eq!(review.prior().unwrap().chat.id,id);
         let fresh=runtime.start(review,true,|_|None)?;assert_ne!(fresh,epoch);
-        let ready=wait(&mut runtime,|v|v.can_send())?;
+        let ready=wait(&mut runtime,|v|v.can_send()&&v.telemetry.as_ref().is_some_and(|t|t.context.is_some()&&t.quota.is_some()))?;
+        let reopened=ready.telemetry.as_ref().unwrap();
+        assert_eq!(ready.epoch,fresh);
+        assert_eq!(reopened.model.as_deref(),Some("Manual Model First"));
+        assert_eq!(reopened.context.as_ref().map(|c|(c.used,c.size)),Some((50,200000)));
+        assert!(reopened.average_wall_tps.is_none()&&!reopened.cache_warning);
         assert_eq!(ready.header.chat.message_count,closed.header.chat.message_count);
         let receipt=runtime.control(ready,ManualAction::Send("second epoch".into()),true)?;
         assert!(receipt.history_persisted);
@@ -802,8 +917,9 @@ for line in sys.stdin:
         // Existing scheduler explicitly invalidates the task, independently of
         // this manual actor. Old manual history remains visible; no new send.
         store.invalidate(&task,revision,"Owner invalidation")?;
+        assert!(runtime.projection(Uuid::new_v4())?.telemetry.is_none(),"Exact source revoked before the worker reap");
         assert!(runtime.control(complete,ManualAction::Send("no stale task".into()),true).is_err());
-        wait(&mut runtime,|v|v.worker_reaped)?;
+        assert!(wait(&mut runtime,|v|v.worker_reaped)?.telemetry.is_none());
         assert_eq!(history.list(&task,0,10)?[0].chat.message_count,4);
         assert_eq!(store.snapshot()?.tasks[0].status,TaskStatus::Invalidated);
 
@@ -839,11 +955,22 @@ for line in sys.stdin:
         let review=runner.prepare_native_manual(&project,&task,revision,&profile.id,profile.revision)?;
         let manual_epoch=runner.start_native_manual(review,true,|_|None)?;
         let deadline=Instant::now()+Duration::from_secs(15);
-        let manual=loop{
-            runner.poll()?;let view=runner.native_manual_status()?;
-            if view.can_send(){break view}
-            ensure!(Instant::now()<deadline,"Fixture manual actor not Ready");std::thread::sleep(Duration::from_millis(20));
+        let coord=loop{
+            runner.poll()?;
+            if let Some(v)=runner.native_coordinator_status()?.filter(|v|v.telemetry.as_ref().is_some_and(|t|t.context.is_some())){break v;}
+            ensure!(Instant::now()<deadline,"Actual distinct Coordinator observation unavailable");std::thread::sleep(Duration::from_millis(10));
         };
+        let t=coord.telemetry.as_ref().unwrap();assert_eq!(t.model.as_deref(),Some("Coordinator Model"));
+        assert_eq!(t.context.as_ref().map(|c|(c.used,c.size)),Some((900,1000)));
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let manual=loop{
+            runner.poll()?;let v=runner.native_manual_status()?;
+            if v.can_send()&&v.telemetry.as_ref().is_some_and(|t|t.context.is_some()&&t.quota.is_some()){break v;}
+            ensure!(Instant::now()<deadline,"Actual distinct Manual observation unavailable");std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_ne!(manual.epoch,coord.epoch);
+        let t=manual.telemetry.as_ref().unwrap();assert_eq!(t.model.as_deref(),Some("Manual Model First"));
+        assert_eq!(t.context.as_ref().map(|c|(c.used,c.size)),Some((50,200000)));
         let abandoned=runner.native_manual_request_reclaim(manual,"Abandoned old manual epoch request".into(),true)?;
         let view=runner.native_manual_status()?;
         runner.native_manual_control(view,ManualAction::Close,true)?;
