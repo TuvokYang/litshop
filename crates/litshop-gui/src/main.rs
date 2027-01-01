@@ -40,6 +40,7 @@ mod reader_assistant_selection;
 mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
+mod reader_view_memory;
 mod reader_cascade_menu;
 mod submenu_aim;
 mod reader_encoding;
@@ -71,6 +72,7 @@ mod workbench_ui;
 mod desktop_ui;
 mod library_split;
 mod library_split_ui;
+mod reader_inspector_ui;
 mod duplicate_merge_ui;
 mod tag_facets_ui;
 mod operation_dialog;
@@ -346,8 +348,10 @@ struct Workbench {
     plaintext_index: plaintext_index_ui::PlaintextIndexUi,
     reader: Option<reader::Reader>,
     reader_assistant: reader_assistant_ui::ReaderAssistantUi,
+    reader_inspector: reader_inspector_ui::ReaderInspectorState,
     library_results:Option<research_results_ui::EmbeddedResults>,
     tabs: reader_tabs::Tabs,
+    reader_view_memory:reader_view_memory::ViewMemory,
     reader_cascade_menu:Option<gpui::Entity<reader_cascade_menu::CascadeMenu>>,
     editable_text:reader_text_edit_ui::EditableTextTab,
     comparison: reader_comparison::ComparisonViews,
@@ -576,8 +580,10 @@ impl Workbench {
             index_autocomplete: true,
             reader: None,
             reader_assistant: Default::default(),
+            reader_inspector: Default::default(),
             library_results:None,
             tabs: reader_tabs::Tabs::default(),
+            reader_view_memory:Default::default(),
             reader_cascade_menu:None,
             editable_text:reader_text_edit_ui::EditableTextTab::default(),
             comparison: reader_comparison::ComparisonViews::default(),
@@ -876,7 +882,12 @@ impl Workbench {
                         if let Some(m) = outcome.media.take() {
                             self.search_source = None;
                             if let Err(e) = self.launch_media(m, cx) {
-                                self.report(Err(e), "");
+                                let failed_saved=self.tabs.pending_memory.is_some().then(||self.tabs.pending_location.as_ref().map(|l|l.unit.clone())).flatten();
+                                self.tabs.abort();
+                                let retried=if self.media.is_none()&&!package_control.cancelled()&&!jobs::is_cancelled_error(&e){
+                                    self.retry_failed_literature_open(failed_saved.as_deref(),cx).unwrap_or(false)
+                                }else{false};
+                                if !retried{self.cancel_literature_default();self.report(Err(e), "");}
                             }
                         }
                         if let Some(batch)=outcome.reader_comparison.take(){self.finish_comparison_batch(batch,package_control.cancelled(),cx);}
@@ -934,7 +945,7 @@ impl Workbench {
                                 u == &source.unit_id && a == &source.attachment_id && v.page == page
                             });
                             if let Err(e) = self.launch_reader(source, page, cx) {
-                                self.report(Err(e), "");
+                                self.tabs.abort();self.cancel_literature_default();self.report(Err(e), "");
                             } else if let (Some((_, _, anchor)), Some(r)) =
                                 (anchor, self.reader.as_mut())
                             {
@@ -1164,6 +1175,7 @@ impl Workbench {
                         }
                     }
                     Err(error) => {
+                        let failed_saved=self.tabs.pending_memory.is_some().then(||self.tabs.pending_location.as_ref().map(|l|l.unit.clone())).flatten();
                         self.trash.invalidate_review();
                         self.tabs.abort();
                         if self.comparison.any_loading(){self.comparison.clear();}
@@ -1174,7 +1186,17 @@ impl Workbench {
                         if self.library.is_some() {
                             let _ = self.refresh();
                         }
-                        if package_completion.is_some()&&jobs::is_cancelled_error(&error){
+                        let cancelled=package_control.cancelled()||jobs::is_cancelled_error(&error);
+                        let retried=if cancelled{
+                            self.cancel_literature_default();false
+                        }else{
+                            match self.retry_failed_literature_open(failed_saved.as_deref(),cx){
+                                Ok(value)=>value,Err(e)=>{self.cancel_literature_default();self.report(Err(e),"");false}
+                            }
+                        };
+                        if retried{
+                            self.notifications.warn_from(notify::Source::Library,"默认阅读附件未能打开，正在尝试当前文献的下一可读附件。",Instant::now());
+                        }else if package_completion.is_some()&&cancelled{
                             // Owner-requested cancellation is a normal partial
                             // completion, not an unrelated red I/O failure.
                             self.report(Ok(()),crate::i18n::text("package.dialog.cancelled"));
@@ -1203,6 +1225,7 @@ impl Workbench {
                 self.sync_modal_worker_disconnected(&package_control);
                 self.package_panel.finish(&package_control,package_ui::Completion::interrupted(),cx);
                 self.job = None;
+                self.tabs.abort();self.cancel_literature_default();
                 self.profiles.finish_transfer_job();
                 if let Some(r)=self.reader.as_mut().filter(|r|r.markup_pending){
                     r.markup_pending=false;
@@ -2402,6 +2425,7 @@ impl Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        self.remember_literature_view();
         self.package_panel.cancel_on_owner_drop();
         self.browser_connector.stop();
         for pending in self.research_writes.drain(..) {
@@ -2605,6 +2629,7 @@ impl Render for Workbench {
         let show_left=pane_visibility.left!=library_split::LeftPane::Hidden;
         let left=show_left.then(||self.render_library_pane(reading,panes.left,cx));
         let inspector_open=pane_visibility.right;
+        self.reconcile_reader_inspector();
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
         let middle = if self.editable_text.active(){
@@ -2822,24 +2847,8 @@ impl Render for Workbench {
                 .into_any_element()
         };
 
-        let right = if self.trash.open || tombstone_selected {
-            div()
-                .w(px(320.))
-                .flex_shrink_0()
-                .h_full()
-                .p_3()
-                .bg(rgb(0xffffff))
-                .border_l_1()
-                .border_color(rgb(BORDER))
-                .child(heading(crate::i18n::text("ui.main.read-only-revision-history")))
-                .child(muted(
-                    crate::i18n::text("ui.main.restore-to-edit"),
-                ))
-        } else if !self.comparison_open() && self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
-            self.render_reader_assistant_history(panes.right,cx)
-        } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
-            self.render_desktop_inspector(cx)
-        } else {
+        // One real note list renderer, reused in the reading split and the ordinary library.
+        let render_notes = |cx:&mut Context<Self>| {
             let active = self.item.as_ref().filter(|item| !item.deleted && self.selected.as_deref() == Some(item.id.as_str()));
             let query = self.note_search_input.read(cx).value().to_string();
             let (matched, note_rows) = active.map(|item| {
@@ -2859,7 +2868,7 @@ impl Render for Workbench {
                 .border_l_1()
                 .border_color(rgb(BORDER))
                 .bg(rgb(0xffffff))
-                .child(self.desktop_inspector_tabs(cx))
+                .children(self.reader_inspector_scope().is_none().then(||self.desktop_inspector_tabs(cx)))
                 .child(div().flex().items_center().justify_between()
                     .child(heading(crate::i18n::text("ui.main.research-notes")))
                     .child(div().flex().gap_1()
@@ -2991,6 +3000,28 @@ impl Render for Workbench {
                                 cx.notify();
                             })))),
                 )
+        };
+        let right = if self.trash.open || tombstone_selected {
+            div()
+                .w(px(320.))
+                .flex_shrink_0()
+                .h_full()
+                .p_3()
+                .bg(rgb(0xffffff))
+                .border_l_1()
+                .border_color(rgb(BORDER))
+                .child(heading(crate::i18n::text("ui.main.read-only-revision-history")))
+                .child(muted(
+                    crate::i18n::text("ui.main.restore-to-edit"),
+                ))
+        } else if self.reader_inspector_scope().is_some() {
+            self.render_split_reader_inspector(panes.right,render_notes,cx)
+        } else if !self.comparison_open() && self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
+            self.render_reader_assistant_history(panes.right,cx)
+        } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
+            self.render_desktop_inspector(panes.right,cx)
+        } else {
+            render_notes(cx)
         };
 
         let scope_preparation=(!self.mcp_preparations.is_empty()).then(||{
