@@ -179,9 +179,12 @@ fn selected(profile:&AgentProfile,ids:&[&str],public:fn(&str)->bool)->(bool,Opti
     }else{None};
     (configured,value)
 }
+// Exact category-less ACP model selector aliases already accepted by the
+// live projection. A saved choice remains a configured reference only.
+const MODEL_CHOICE_IDS:&[&str]=&["model","model_id","modelId","modelSelection","model_selection"];
 /// Saved choices only; never imply that a provider has negotiated them.
 pub fn saved_model_choice(profile:&AgentProfile)->(bool,Option<String>){
-    selected(profile,&["model","model_id","modelId"],public_model_label)
+    selected(profile,MODEL_CHOICE_IDS,public_model_label)
 }
 pub fn saved_thinking_choice(profile:&AgentProfile)->(bool,Option<String>){
     selected(profile,&["thinking","thinking_level","thinkingLevel","thought_level","thoughtLevel","reasoning","reasoning_effort","reasoningEffort","effort"],public_thinking_label)
@@ -198,7 +201,7 @@ fn actual_model(caps:&NegotiatedCapabilities)->Option<&str>{
     let mut candidates=caps.options.iter().filter(|o|
         o.category.as_deref()==Some("model")||
         o.legacy==Some(crate::acp::LegacySelector::Model)||
-        (o.category.is_none()&&matches!(o.id.as_str(),"model"|"modelId"|"model_id"|"modelSelection"|"model_selection")&&o.research_control_allowed()));
+        (o.category.is_none()&&MODEL_CHOICE_IDS.contains(&o.id.as_str())&&o.research_control_allowed()));
     let first=candidates.next();
     if candidates.next().is_some(){return None;}
     let value=match first{
@@ -616,6 +619,53 @@ mod tests{
             host_context_budget:profile.context_budget,turn_statistics:None,last_turn_telemetry:None,
             telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None,
         }
+    }
+    #[test]
+    fn saved_exact_model_selection_aliases_resolve_reference_and_live_model_wins()->anyhow::Result<()>{
+        use crate::agent_profiles::ProfileChoice;
+        use serde_json::json;
+        let catalog=Catalog::bundled_reference()?;
+        let temp=tempfile::tempdir()?;
+        for id in ["modelSelection","model_selection"]{
+            let mut profile=AgentProfile::new("Owner model fixture".into(),std::env::current_exe()?)?;
+            profile.config_choices=vec![ProfileChoice{id:id.into(),value:ConfigValue::Select("gemini-4-carbon".into())}];
+            let mut registry=AgentRegistry::default();registry.insert(profile)?;
+            let path=temp.path().join(id).join("agents.json");
+            registry.save(&path)?;
+            let mut registry=AgentRegistry::load(&path)?;
+            let row=profile_rows_with_catalog(&registry,Some(&catalog))?.pop().unwrap();
+            assert!(row.model_configured);assert_eq!(row.model.as_deref(),Some("gemini-4-carbon"));
+            let overview=row.model_overview.unwrap();
+            assert_eq!(overview.context_window,Some(1_048_576));
+            assert_eq!(overview.max_output_tokens,Some(65_536));
+            assert_eq!(overview.source,ModelInformationSource::CatalogReference);
+            assert!(overview.offer_id.is_none()&&overview.price_info.is_empty()&&overview.acp_prompt_capabilities.is_none());
+
+            let profile=&registry.profiles[0];
+            let status=live_model_fixture(profile,&json!({"configOptions":[{"id":id,"name":"Model","type":"select",
+                "currentValue":"gpt-6.3-astra","options":[{"value":"gpt-6.3-astra","name":"Astra"}]}]}),&json!({}));
+            let actual=model_overview_with_catalog(profile,Some(&status),Some(&catalog))?.unwrap();
+            assert_eq!(actual.model.as_deref(),Some("gpt-6.3-astra"));
+            assert_eq!(actual.context_window,Some(128_000));
+            assert_eq!(actual.context_source,Some(ModelInformationSource::Acp));
+            assert!(actual.offer_id.is_none()&&actual.price_info.is_empty());
+            // A fresh but private/opaque negotiated selector may not fall
+            // back to the saved public model, even with a matching catalog.
+            let opaque=live_model_fixture(profile,&json!({"configOptions":[{"id":id,"name":"Model","type":"select",
+                "currentValue":"/private/opaque-model","options":[{"value":"/private/opaque-model","name":"Private choice"}]}]}),&json!({}));
+            let unknown=model_overview_with_catalog(profile,Some(&opaque),Some(&catalog))?.unwrap();
+            assert!(unknown.model.is_none()&&unknown.catalog_reference.is_none());
+
+            registry.profiles[0].config_choices.push(ProfileChoice{id:"model_id".into(),value:ConfigValue::Select("gpt-6.3-astra".into())});
+            let ambiguous=profile_rows_with_catalog(&registry,Some(&catalog))?.pop().unwrap();
+            assert!(ambiguous.model_configured&&ambiguous.model.is_none()&&ambiguous.model_overview.is_none());
+            registry.profiles[0].config_choices.pop();
+            registry.profiles[0].config_choices[0].value=ConfigValue::Select("/private/opaque-model".into());
+            let opaque=profile_rows_with_catalog(&registry,Some(&catalog))?.pop().unwrap();
+            assert!(opaque.model_configured&&opaque.model.is_none()&&opaque.model_overview.is_none());
+            assert!(!serde_json::to_string(&opaque)?.contains("/private/"));
+        }
+        Ok(())
     }
     #[test]
     fn actual_acp_model_projection_never_guesses_provider_limits_or_transport()->anyhow::Result<()>{
