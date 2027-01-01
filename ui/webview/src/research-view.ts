@@ -432,7 +432,7 @@ export class ResearchView {
         if(e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='Home'||e.key==='End'){
           e.preventDefault();
           const target=e.key==='Home'?0:e.key==='End'?names.length-1:(index+(e.key==='ArrowRight'?1:names.length-1))%names.length;
-          select(target);controls[target].focus();
+          select(target);controls[target]?.focus();
         }else if(e.key==='Escape'){
           e.stopPropagation();this.panel=undefined;this.render();this.root.querySelector<HTMLButtonElement>('.composer-capability-button')?.focus();
         }
