@@ -1,0 +1,220 @@
+# In-process native WebView library read access
+
+The exact independent library checkpoint
+`9b21d872c0d4f1bd434624a753cca2fa46cad05d` (tree
+`dd14f3ada461bae19744cb275657b035e5f67c2c`, parent Alpha.85 dev
+`7bd5d4801b89c3f54d767fb881784b3ad2b7ccb6`) reuses the original
+`ReadScope` domain dispatcher in-process. No Node, HTTP or CLI subprocess,
+arbitrary path selection, raw manifest or writer/provider permission is
+added. The native host constructs one immutable reviewed root scope and
+keeps its serial adapter instance on the background owner.
+
+Library routes are exactly `library`, `library/results`,
+`library/results/page` and `library/select`; the same original read-only
+JSON DTO is returned. The index/selection must retain exact issued ID,
+title and decimal revision; result paging consumes a one-use browser alias
+for the actual host-retained sealed candidate cursor. Changing scope even
+at the same physical path, a stale stored result, cancelled admission and
+metadata-writer scope cannot acquire this reader. The adapter does not
+publish authoring metadata, raw attachments, file paths, note bodies,
+transcripts or execution controls. Root-checked library and research reads
+share one closed internal typed operation allowlist, never generic browser
+RPC `Method`. External transport/visibility admission belongs to the
+actual window owner; the native read port is not OS confinement.
+
+## Actual Linux tests
+
+Root's coordinated locked/offline build of the exact library checkpoint
+completed in 2m57s; the five real Core fixtures passed **5/5**, exit 0,
+1.82s (no failures or skips among those selected):
+
+```sh
+cargo test --locked --offline -j1 -p litshop-rpc --lib \
+  native_webview_library::tests:: -- --nocapture
+```
+
+- Actual indexed library and attachment/note counts, exact visible author
+  metadata, selected revision, unknown/forged route/body refusal, stale
+  revision after a concurrent authorized writer update, explicit clear,
+  same-root new scope rejection, no private source content.
+- Revoked current guard and actual separate metadata-writer scope denied.
+- Sparse real type-labelled but unsealed result candidates, the actual
+  one-use host cursor and refusal to treat a label as a result.
+- Real staged/published sealed library result verified by the full existing
+  domain seal, bounded scalar projection, unchanged original manifest.
+- Actual same-path storage-root physical replacement refused by the existing
+  RootBinding; no silent alternate root or fallback.
+
+A subsequent normal combined initial research + library source test
+(`0cb5df342c1459d59ffeb7892a9f300fac919333`) built in 37.26s, passed
+6 selected tests (both adapters), one explicitly ignored external fixture.
+That is not the final research route review.
+
+The independent test source and receipts are not a physical native WebView
+window, Windows/macOS test, final unified route dispatcher acceptance or
+production mutation/ACP launch capability. Full original WebView UI
+embedding and supported host authority are separate, actual integration
+gates. No dev/main or browser presentation changes were made by this branch.
+
+## Unified serial read-owner adapter
+
+A separate integration feature normally merges the library checkpoint and
+reviewed native research read adapter. `NativeWebviewReadDispatcher` owns
+one ordinary exact `ReadScope` by move, the issued library selection and
+the retained research view. The native owner may construct it on its
+single background worker (the dispatcher does not launch any thread,
+process, service or UI itself). A reviewed, existing research base and
+optional reviewed progress archive base are supplied only during trusted
+local `ReadScope` construction, never read from a UI request.
+
+`dispatch(current, NativeWebviewMethod::{Get,Post}, route, raw_body)`
+accepts only exact canonical route names, not arbitrary URL/path or RPC
+method. GET requires no body. POST takes original raw bytes up to 2 KiB
+and validates a flat object of exact JSON strings or canonical JS-safe
+decimal unsigned integers, strict UTF-8, no duplicates after key
+unescaping, no nesting/trailing values. Do not parse then reserialize an
+untrusted request first. The per-view adapters validate exact field names
+and revisions. The combined response is limited to 1 MiB and returns only
+the existing canonical presentation DTO. Stable error categories do not
+forward internal domain errors or paths.
+
+Capabilities combine the actual ordinary read scope with the actual
+implemented native projections. No unsupported chat, writable metadata,
+live Agent or asset-version route is advertised. Clear takes the original
+`{view:"library"|"research"}` selection and clears only that view. No
+stored literature or research task is deleted. All other route aliases and
+operations fail closed. A stale job rejected before admission leaves
+existing state unchanged; actual observed revocation during an admitted
+job is latched, drops the entire owned read scope and all cursors, and
+returns a retired result. A later host must construct a separately
+reviewed current scope and repeat list/selection; no stale view or implicit
+root rebind. The native host still checks its actual visibility fence
+before releasing any response.
+
+New test source: duplicate/escaped-duplicate keys, invalid UTF-8/method/
+route/scalar denial; actual same-source library and research dispatch,
+genuine project/events, exact empty signal projection and per-view clear
+with unchanged original writer/scheduler; pre-admission denial and
+mid-admission revocation with new exact scope required. The new unified
+module itself has not yet been compiled or executed, and does not establish
+physical native window rendering or any production mutation authority.
+
+## Dedicated standalone conversation read catalog (follow-up)
+
+After the initial unified checkpoint, the separately reviewed native chat
+read adapter is normally merged alongside the latest research read source.
+A trusted application startup may now explicitly call
+`ReadScope::with_reviewed_native_webview_chat_root(existing_config_root)`
+on its ordinary reviewed local scope. The existing catalog directory is
+physically bound and must be disjoint from literature/research storage.
+It binds the existing `independent_chat_owner::Owner` solely as a
+non-writable in-process reader, with **no creation workspace base** and
+no generic owner/runtime negotiation. Before and after every allowed
+native dispatch the actual reviewed catalog directory and optional
+SQLite objects are revalidated. A generic independent-chat owner scope
+(even read-only) remains ineligible; the dedicated scope cannot be passed
+to the generic stdio server. Explicitly configured empty catalog storage
+is an honest empty list and does not initialize a database. An absent
+startup binding omits `independentChatRead`.
+
+The same native serial dispatcher now additionally supports only
+`GET chats`, `POST chats/page` and `POST chats/read`. Its capability
+requires the actual dedicated readonly catalog and matching real adapter
+projection. It retains exact issued row/revision and continuation cursor
+in the same owner scope; clear of the research mode also clears the
+standalone conversation selection/cursors, matching the original preview.
+No `chats/create`, send, live runtime, draft/history mutation, raw
+workspace path or owner session is exposed. A revoked admitted job drops
+all three adapters and their owned scope as before. Actual previously
+stored messages remain readable only within the explicitly reviewed
+catalog; the application-owned source remains unchanged.
+
+Source tests add real configured empty catalog absence/no-create checks,
+actual SQLite archived message selection with per-view clear, generic
+owner exclusion, dedicated stdio denial and physical catalog-root
+replacement rejection. The merged chat module's real 33-record
+pagination/UTF-8 continuation and stale revision fixture remains
+separately exercised by its exact tests. The follow-up is source-only
+until coordinated actual build; no newly run physical GUI or commercial
+provider is claimed.
+
+### Actual unified library/research and retained signal acceptance
+
+The earlier, pre-chat-integration checkpoint was normally merged and
+tested in the supervising root's exact
+`106043f37a07f36f5c541f206b0a830d1332cb5e` /
+`f6b9eb9c4241bda4247afb7232826a20ef03e22a` tree, containing unified
+dispatcher `5147dd61751baa2fb89520a9d4b3227a29e73c06` and research
+`3fa4d13035a291b80f5b6dbbe8655dcb31db4169` source. Locked native RPC
+test graph compiled in 2m23s. Original native WebView read tests:
+**10/10 passed** in 3.60s, three separately ignored fixture tests not
+counted. Breakdown: 5 actual library, 2 actual research, 3 unified
+dispatcher. Strict flat raw ingress, same-scope actual cross-view
+selection/clear, stale-before-admission and latched admitted revocation
+all passed.
+
+The same test binary then ran two exact ignored fixtures separately:
+`actual_native_webview_research_retained_five_child_dag_and_archives`
+**1/1** (0.38s) against the genuine previously reaped five-role DAG,
+and
+`actual_native_webview_research_retained_graph_signal_and_both_handoffs`
+**1/1** (0.18s) against the genuine Native graph-signal fixture. Both
+read-side handoff directions, actual graph source/recipient projection
+and archived turn selection were verified; original fixture hashes
+remained unchanged by inspection. The unused earlier single-Coordinator
+fixture case remains ignored and is not counted. These twelve passes
+belong to the exact pre-chat source, not the later dedicated chat
+startup integration. The latter requires its own coordinated build and
+tests (including same native dispatcher/catalog owner scope). No
+production window, OS sandbox, writable chat/Agent or commercial model
+capability follows from these results.
+
+### Actual dedicated conversation configuration and combined reads
+
+The supervising root normally merged the final chat integration, exact
+source `1ae749cb3eabd2a3e4b6a41415493e172798b7f8` / tree
+`70be39be9606ae46d562e71b5662de1db22089ce`, as local integration
+`641e71b5`. Locked RPC compile completed in 34.08s. The complete
+`native_webview_` selected suite reported **14/14 passed**, 3 ignored,
+in 4.12s (5 unified dispatcher, 2 actual SQLite chat, 5 library, 2
+research). The same binary ran the retained actual DAG and archived
+signal/handoff tests separately: **1/1** (0.41s) and **1/1** (1.54s).
+Original fixture hashes remained unchanged. Total **16/16 actual** for
+this exact pre-witness source, not physical GUI acceptance.
+
+### Same-owner read rebind after admitted job revocation
+
+A native serial worker may capture `dispatcher.root_witness(current)`
+while the exact ordinary read scope is reviewed and current. The opaque
+`NativeWebviewRootWitness` retains only the original library/study/archive/
+chat RootBinding identities and matching read-only directory lifetime
+pins (no live reader, session token, selections, credentials or writer).
+The pins keep the original directory identity alive across dispatcher
+retirement. Optional roots that were not originally bound remain absent,
+even if a previously absent archive directory later appears.
+
+After transient owner visibility revocation, the same native owner may
+call `witness.reopen(current, locale)`. This verifies the original bindings
+before reconstructing the real ordinary reader, compares every actual new
+root binding against the original identities and revalidates physical
+identity and the actual owner callback before returning a wholly new
+dispatcher. Fresh scope epoch, progress/chat sessions and all browser-issued
+rows/cursors are new; the caller must repeat list/selection. There is no
+same-path fallback or automatic default lookup. A genuine new library or
+configuration owner event must discard the witness and explicitly construct
+a newly reviewed ReadScope. This is not a hostile concurrent-filesystem
+sandbox; the native host is additionally responsible for an exact current
+Workbench owner/root epoch and final response visibility fence.
+
+New source regression cases: actual admitted cancellation followed by
+a same-owner fresh read with no stale row; pre/post owner guard failure;
+missing optional archive stays absent; each of four independently reviewed
+root directories replaced at the same path denied, with explicit fresh
+review of the new valid roots still possible; late physical replacement
+at the post-open gate denied; generic owner/writer scope cannot produce a
+witness. These new cases are source-only pending the coordinated locked
+RPC test, separate from the verified 16/16 prior source. Select:
+
+```sh
+cargo test --locked --offline -p litshop-rpc --lib native_webview_dispatch_retained -- --nocapture
+```
