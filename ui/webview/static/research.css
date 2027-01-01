@@ -84,6 +84,15 @@ body{display:flex;flex-direction:column}
 .research-view .composer-shell .composer{border:0;border-top:1px solid var(--line);border-radius:14px;padding:7px 10px 1px}
 .research-view .composer-input-actions .iconbtn{width:30px;min-width:30px;height:30px;min-height:30px;color:var(--ink);background:transparent}
 .research-view .composer-input-actions .iconbtn:hover{background:var(--com-hover)}
+/* Same single-card geometry and grid glyph as the native composer. The
+   negative anchor aligns with the existing @/+ row, not a new toolbar. */
+.research-view .composer-capabilities-trigger{flex:none}
+.research-view .composer-capability-card{left:-66px;right:auto;width:324px;max-width:calc(100vw - 32px);min-width:0;padding:8px}
+.research-view .composer-capability-tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px;align-items:center}
+.research-view .composer-capability-tab{min-width:0;min-height:29px;padding:4px;border-radius:5px;background:transparent;color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.research-view .composer-capability-tab:hover,.research-view .composer-capability-tab[aria-selected=true]{background:var(--com-hover);color:var(--ink)}
+.research-view .composer-capability-body{padding:9px 5px 4px;min-height:42px}
+.research-view .composer-capability-unavailable{margin:0;color:var(--muted);font-size:12px;line-height:1.5}
 .research-view .composer-toolbar>.spacer{min-width:0;flex:1}
 .research-view .composer-toolbar .meta-control .wide-value{display:inline!important}
 .research-view .composer-toolbar .meta-control .narrow-value{display:none!important}
