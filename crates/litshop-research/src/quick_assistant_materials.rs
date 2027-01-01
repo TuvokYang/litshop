@@ -322,25 +322,27 @@ fn build_prompt(draft:&QuickMaterialDraft,question:&str,guard:&ResultGuard)->Res
     let prompt=PromptBody{schema:"litshop.quick-assistant-materials.v1",request:question,materials:draft.previews().collect()};
     let json=serde_json::to_value(&prompt)?;guard.check_json(&json)?;
     let wire=format!("{FRAME}\n{}",serde_json::to_string(&prompt)?);
-    // Exact disclosure is visible to the owner in review/history. The
-    // compatibility instruction frame is not a hidden material.
-    let mut visible=question.to_owned();
-    for (i,material) in prompt.materials.iter().enumerate(){
-        visible.push_str(&format!("\n\nSelected source {}\n",i+1));
+    // Exact disclosure is visible to the owner in review/history. Keep
+    // the canonical user-visible text compact and language-neutral while
+    // retaining every approved value and all original excerpt bytes. The
+    // provider wire and compatibility instruction frame remain unchanged.
+    let mut lines=vec![question.to_owned()];
+    for material in &prompt.materials{
         let (citation,excerpt)=match material{
             QuickMaterialPreview::Literature{citation}=>(Some(citation),None),
             QuickMaterialPreview::LiteratureExcerpt{citation,excerpt}=>(Some(citation),Some(excerpt)),
             QuickMaterialPreview::SelectedTextExcerpt{excerpt}=>(None,Some(excerpt)),
         };
         if let Some(c)=citation{
-            visible.push_str(&format!("Title: {}\n",c.title));
-            for author in &c.creators{visible.push_str(&format!("Author: {author}\n"));}
-            for (label,value) in [("Date",&c.date),("Publication",&c.publication),("DOI",&c.doi)]{
-                if let Some(value)=value{visible.push_str(&format!("{label}: {value}\n"));}
-            }
+            lines.push(format!("@ {}",c.title));
+            let metadata=c.creators.iter().map(String::as_str)
+                .chain([c.date.as_deref(),c.publication.as_deref(),c.doi.as_deref()].into_iter().flatten())
+                .collect::<Vec<_>>();
+            if !metadata.is_empty(){lines.push(metadata.join(" · "));}
         }
-        if let Some(excerpt)=excerpt{visible.push_str("Selected excerpt:\n");visible.push_str(excerpt);}
+        if let Some(excerpt)=excerpt{lines.push(format!("> {excerpt}"));}
     }
+    let visible=lines.join("\n");
     ensure!(wire.len()<=MAX_MATERIAL_PROMPT_BYTES&&visible.len()<=MAX_MATERIAL_PROMPT_BYTES,"Complete material prompt exceeds the bounded text budget");
     guard.check_bytes(wire.as_bytes())?;guard.check_bytes(visible.as_bytes())?;
     Ok((wire,visible))
@@ -415,7 +417,7 @@ mod tests{
     fn real_selected_material_projection_never_sends_locator_or_unselected_text()->Result<()>{
         let temp=tempfile::tempdir()?;let root=temp.path().join("library");let mut library=Library::open(&root)?;
         let unit=library.create("Reviewed paper")?;
-        let metadata=Metadata{creators:vec!["Author Example".into()],date:Some("2024".into()),publication:Some("Journal".into()),
+        let metadata=Metadata{creators:vec!["Author Example".into(),"第二作者".into()],date:Some("2024".into()),publication:Some("Journal".into()),
             doi:Some("https://doi.org/10.1234/example".into()),url:Some("file:///private/material-not-sent".into()),
             abstract_text:Some("ABSTRACT_NOT_SENT".into()),extra:std::collections::BTreeMap::from([("other".into(),"EXTRA_NOT_SENT".into())]),..Default::default()};
         library.set_metadata(&unit,metadata)?;
@@ -443,6 +445,14 @@ mod tests{
         draft.validate_question("Compare the selected claims",&guard)?;
         let review=draft.prepare_bound(binding(),"Compare the selected claims",&guard)?;
         assert_eq!(review.previews().count(),3);
+        assert_eq!(review.visible(),concat!("Compare the selected claims\n",
+            "@ Reviewed paper\nAuthor Example · 第二作者 · 2024 · Journal · 10.1234/example\n",
+            "@ Reviewed paper\nAuthor Example · 第二作者 · 2024 · Journal · 10.1234/example\n",
+            "> Selected lines 中文\n> Owner selected local snippet"));
+        let expected_wire=format!("{FRAME}\n{}",serde_json::to_string(&PromptBody{
+            schema:"litshop.quick-assistant-materials.v1",request:"Compare the selected claims",materials:original.iter().collect()})?);
+        assert_eq!(review.wire(),expected_wire);
+        for labels in ["Selected source ","Title: ","Author: ","Selected excerpt:"]{assert!(!review.visible().contains(labels));}
         for value in [review.wire(),review.visible()]{
             assert!(value.contains("Reviewed paper")&&value.contains("Author Example")&&value.contains("10.1234/example"));
             assert!(value.contains(quote)&&value.contains(local_quote));
