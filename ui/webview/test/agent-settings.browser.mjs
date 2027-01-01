@@ -143,6 +143,44 @@ try{
  await evaluate('window.postMessage('+JSON.stringify({version:1,type:'agent.settings.snapshot',snapshot})+',"*")');
  assert.equal(await evaluate('document.querySelectorAll(".agent-profile-row").length'),0);
  assert.equal(await evaluate('!!document.querySelector(".agent-settings-add")'),false);
+ // Exercise the exact existing component with a controlled, inert native
+ // read projection and no command host. This is real DOM rendering, not
+ // a Windows physical owner transport acceptance.
+ const inert=structuredClone(snapshot);inert.viewId='read-only-view';inert.revision=3;
+ inert.profiles=inert.profiles.slice(0,1);inert.capabilities=Object.fromEntries(Object.keys(caps).map(k=>[k,false]));
+ inert.ownerRules=[{level:'global',savedRevision:'1',rules:['Actual saved fixture rule']}];
+ await call('Emulation.setDeviceMetricsOverride',{width:730,height:620,deviceScaleFactor:1,mobile:false});
+ assert.equal(await evaluate(`(async()=>{const {AgentSettingsView}=await import('./agent-settings-view.js');
+  const root=document.createElement('main');root.id='read-only-settings';document.body.replaceChildren(root);
+  const view=new AgentSettingsView(root,undefined,true);window.readOnlySettings=view;
+  return view.update(${JSON.stringify(inert)});
+ })()`),true);
+ await evaluate('document.querySelector(".agent-profile-row summary").click()');
+ assert.equal(await evaluate('document.querySelectorAll(".agent-profile-row").length'),1);
+ assert.equal(await evaluate('[...document.querySelectorAll(".agent-settings-role-grid input")].every(c=>c.disabled)&&!document.querySelector(".agent-settings-add,.agent-settings-actions")'),true);
+ await evaluate('[...document.querySelectorAll(".agent-settings-nav button")].find(b=>b.textContent==="Rules").click()');
+ assert.equal(await evaluate('document.querySelector(".agent-settings-list").textContent.includes("Actual saved fixture rule")'),true);
+ await evaluate('[...document.querySelectorAll(".agent-settings-nav button")].find(b=>b.textContent==="MCP").click()');
+ assert.equal(await evaluate('document.querySelector(".agent-settings-list").textContent'),'不可用');
+ assert.equal(await evaluate('window.readOnlySettings.update('+JSON.stringify(snapshot)+')'),false,'no command host means no native action flags');
+ await evaluate('window.readOnlySettings.dispose()');
+ assert.equal(await evaluate('document.querySelector("#read-only-settings").children.length'),0);
+ // Explicit native handoff view demands an actual trusted click. The
+ // controlled host records the intent only; it cannot perform a mutation.
+ const staged={...snapshot,viewId:'actual-click-review',revision:4,profiles:inert.profiles};
+ assert.equal(await evaluate(`(async()=>{const {AgentSettingsView}=await import('./agent-settings-view.js');
+  const root=document.querySelector('#read-only-settings');window.nativeGestureIntents=[];
+  const view=new AgentSettingsView(root,{send:m=>window.nativeGestureIntents.push(m)},true,true);window.nativeGestureView=view;
+  return view.update(${JSON.stringify(staged)});
+ })()`),true);
+ await evaluate('document.querySelector(".agent-settings-add").click()');
+ assert.equal(await evaluate('window.nativeGestureIntents.length'),0,'synthetic DOM click cannot issue native owner form request');
+ const actualGesture=await evaluate('(()=>{const r=document.querySelector(".agent-settings-add").getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()');
+ await call('Input.dispatchMouseEvent',{type:'mousePressed',...actualGesture,button:'left',clickCount:1});
+ await call('Input.dispatchMouseEvent',{type:'mouseReleased',...actualGesture,button:'left',clickCount:1});
+ await wait('window.nativeGestureIntents.length===1');
+ assert.equal(await evaluate('window.nativeGestureIntents[0].command.kind'),'add_profile');
+ await evaluate('window.nativeGestureView.dispose()');
  // The production native conversation entry point renders the same approved
  // researcher glyph from a typed isolated host snapshot. No actual provider
  // or permission is fabricated by the component.

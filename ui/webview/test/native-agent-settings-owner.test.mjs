@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {NativeAgentSettingsOwnerController,decodeNativeAgentSettingsOwnerSnapshot} from '../dist/native-agent-settings-owner.js';
+import {NativeAgentSettingsOwnerController,decodeNativeAgentSettingsOwnerSnapshot,NativeAgentSettingsReadOnlyController,decodeNativeAgentSettingsReadOnlySnapshot} from '../dist/native-agent-settings-owner.js';
 const binding='1'.repeat(64);
 const cap={editRoles:false,editWorkspacePolicy:false,editResource:false,reviewPending:false,addProfile:false,editProfile:false,deleteProfile:false};
 const profile={id:'profile-1',revision:3,name:'Actual profile',enabled:true,roles:['researcher']};
@@ -59,4 +59,31 @@ test('transport uncertainty keeps exact request pending, no retry or optimistic 
  f.port.post=()=>{throw Error('unknown admission')};
  assert.equal(f.controller.request(intent(s)),false);assert.equal(f.controller.request(intent(s)),false);
  assert.deepEqual(f.current().profiles[0].roles,['researcher']);
+});
+
+test('actual native read-only settings projection retains saved rows but never action flags or foreign scope',()=>{
+ const s=snapshot(7);
+ assert.deepEqual(decodeNativeAgentSettingsReadOnlySnapshot(s),s);
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot(snapshot(7,true)),undefined,'native form flags require a separate owner handoff');
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot({...s,scope:{projectId:'foreign',generation:1}}),undefined);
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot({...s,resources:[{...s.resources[0],module:'mcp'}]}),undefined);
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot({...s,ownerRules:[{level:'task',savedRevision:'1',rules:['private']}]}),undefined);
+});
+test('actual read-only settings controller serial view lifecycle; stale, denied, and disposed reads have no effect',async()=>{
+ let current,clears=0;
+ const pending=[],updates=[];
+ const controller=new NativeAgentSettingsReadOnlyController({read:signal=>new Promise((resolve,reject)=>pending.push({signal,resolve,reject}))},{
+  clear:()=>{current=undefined;clears++},update:s=>{updates.push(s);current=s;return true}
+ });
+ const first=controller.read(),second=controller.read();
+ assert(pending[0].signal.aborted);assert.equal(current,undefined);
+ pending[0].resolve(snapshot(99));assert.equal(await first,false);
+ pending[1].resolve(snapshot(1));assert.equal(await second,true);assert.equal(current.revision,1);
+ const denied=controller.read();assert.equal(current,undefined);pending[2].resolve(snapshot(2,true));
+ assert.equal(await denied,false);assert.equal(current,undefined);
+ const replay=controller.read();pending[3].resolve(snapshot(1));assert.equal(await replay,false);
+ const fresh=controller.read();pending[4].resolve(snapshot(3));assert.equal(await fresh,true);assert.equal(current.revision,3);
+ const failed=controller.read();pending[5].reject(Error('unavailable'));assert.equal(await failed,false);assert.equal(current,undefined);
+ const closing=controller.read();controller.dispose();assert(pending[6].signal.aborted);pending[6].resolve(snapshot(4));assert.equal(await closing,false);
+ assert.equal(await controller.read(),false);assert.deepEqual(updates.map(s=>s.revision),[1,3]);assert(clears>=7);
 });
