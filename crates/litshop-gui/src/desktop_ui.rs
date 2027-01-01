@@ -1074,50 +1074,32 @@ impl Workbench {
             .border_color(rgb(ds::LINE))
             .px_1().py_1().gap_1()
             .child(
-                ds::action(
-                    "desktop-all",
-                    "library",
-                    crate::i18n::action("desktop-all"),
-                    true,
-                )
-                .justify_start()
-                .bg(rgb(
-                    if self.library_results.is_none()
-                        && self.stable_org.active_collection.is_none()
-                        && self.search_hits.is_none()
-                        && !self.trash.open
-                    {
-                        ds::SELECTED
-                    } else {
-                        ds::SIDEBAR
-                    },
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let r = this.desktop_reset_search(window, cx);
-                    if let Err(e) = r {
-                        this.report(Err(e), "");
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(ds::action("desktop-published-research-results","research",crate::i18n::data(crate::i18n::text("result.title")),true)
-                .justify_start().bg(rgb(if self.library_results.is_some(){ds::SELECTED}else{ds::SIDEBAR}))
-                .on_click(cx.listener(|this,_,window,cx|{
-                    if let Err(e)=this.open_library_research_results(window,cx){this.report(Err(e),"");}cx.notify();
-                })))
-            .child(ds::divider())
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .id("desktop-collection-scroll")
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(self.stable_collection_tree(cx))
+                div().flex_1().min_h_0().id("desktop-collection-scroll").overflow_y_scroll().flex().flex_col().gap_1()
+                    // The root is the actual all-literature filter. Its
+                    // collection descendants live INSIDE this tree, not
+                    // in a separate "Collections" section.
+                    .child(div().flex().items_center().gap_1().min_w_0()
+                        .child(ds::action("desktop-literature-collapse",if self.library_reference_root_open(){"chevron-down"}else{"chevron-right"},crate::i18n::action("stable-collapse"),false)
+                            .w(px(20.)).min_w(px(20.)).px_1().on_click(cx.listener(|this,_,_,cx|this.toggle_library_reference_root(cx))))
+                        .child(ds::action("desktop-all","library",crate::i18n::data(crate::i18n::compact("desktop-all")),true)
+                            .flex_1().min_w_0().justify_start()
+                            .bg(rgb(if self.library_results.is_none()&&self.stable_org.active_collection.is_none()
+                                &&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open{ds::SELECTED}else{ds::SIDEBAR}))
+                            .on_click(cx.listener(|this,_,window,cx|{
+                                if let Err(e)=this.desktop_reset_search(window,cx){this.report(Err(e),"");}cx.notify();
+                            }))))
+                    .when(self.library_reference_root_open(),|d|d.child(self.stable_collection_tree(cx)))
+                    // The genuine published-research projection remains an
+                    // independent top-level sibling, not a collection.
+                    .child(div().flex().items_center().gap_1()
+                        .child(div().w(px(20.)).flex_shrink_0())
+                        .child(ds::action("desktop-published-research-results","research",crate::i18n::data(crate::i18n::text("result.title")),true)
+                            .flex_1().min_w_0().justify_start().bg(rgb(if self.library_results.is_some(){ds::SELECTED}else{ds::SIDEBAR}))
+                            .on_click(cx.listener(|this,_,window,cx|{
+                                if let Err(e)=this.open_library_research_results(window,cx){this.report(Err(e),"");}cx.notify();
+                            }))))
                     .child(self.render_saved_search_sidebar(cx))
-                    .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();}))),
+                    .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
             )
             .child(ds::divider())
             .child(self.render_tag_facets(cx).when(compact,|d|d.h(px(98.))))
@@ -1563,47 +1545,28 @@ impl Workbench {
                                             )
                                             .on_click(cx.listener(
                                                 move |this, event: &gpui::ClickEvent, _, cx| {
+                                                    if event.click_count()>1&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
                                                     if compact{
                                                         let Some(key)=row_binding.as_ref()else{return;};
                                                         if this.tree_key(key.row).as_ref()!=Some(key){return;}
-                                                        if event.click_count()<2&&!matches!(event,gpui::ClickEvent::Keyboard(_)){
-                                                            if has_children{this.tree_toggle(key.clone(),cx);}
-                                                        }else if let Err(e)=this.open_compact_parent(key,hit.as_ref(),cx){this.report(Err(e),"");}
+                                                        // The chevron above remains the independent
+                                                        // disclosure control; opening a unit uses its
+                                                        // actual remembered/default native view.
+                                                        if let Err(e)=this.open_compact_parent(key,hit.as_ref(),cx){this.report(Err(e),"");}
                                                         cx.notify();return;
                                                     }
-                                                    if this.selected.as_ref() != Some(&select_id)
-                                                        || this.trash.open
-                                                    {
-                                                        if !this.guard_switch(cx) {
-                                                            return;
+                                                    if !this.guard_switch(cx){return;}
+                                                    this.desktop.inspector_visible=true;
+                                                    let result=(|| -> Result<()>{
+                                                        let manifest=this.lib()?.load(&select_id)?;
+                                                        anyhow::ensure!(!manifest.deleted,"Literature is deleted");
+                                                        if let Some(h)=hit.as_ref(){
+                                                            this.select_loaded(manifest)?;this.navigate_hit(h,cx);Ok(())
+                                                        }else{
+                                                            this.open_literature_last_view(manifest,cx)
                                                         }
-                                                        if let Err(e) =
-                                                            this.select(select_id.clone())
-                                                        {
-                                                            this.report(Err(e), "");
-                                                            cx.notify();
-                                                            return;
-                                                        }
-                                                    }
-                                                    this.desktop.inspector_visible = true;
-                                                    if let Some(h) = hit.as_ref() {
-                                                        this.navigate_hit(h, cx);
-                                                    } else if event.click_count() >= 2 {
-                                                        if let Some(a) = this
-                                                            .item
-                                                            .as_ref()
-                                                            .and_then(|m| m.attachments.first())
-                                                            .cloned()
-                                                        {
-                                                            if let Err(e) =
-                                                                this.desktop_open_attachment(a, cx)
-                                                            {
-                                                                this.report(Err(e), "");
-                                                            }
-                                                        } else {
-                                                            this.desktop.details = true;
-                                                        }
-                                                    }
+                                                    })();
+                                                    if let Err(e)=result{this.report(Err(e),"");}
                                                     cx.notify();
                                                 },
                                             ));
@@ -1631,13 +1594,14 @@ impl Workbench {
                                                     let w3=weak.clone();let id3=context_id.clone();
                                                     menu.item(PopupMenuItem::new(crate::i18n::text("text.open-attachment")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{
                                                         if compact{if let Some(key)=binding.as_ref(){if let Err(e)=this.open_compact_parent(key,None,cx){this.report(Err(e),"");}}cx.notify();return;}
-                                                        if this.selected.as_ref()!=Some(&id){if !this.guard_switch(cx){return}if let Err(e)=this.select(id.clone()){this.report(Err(e),"");return}}
-                                                        if let Some(a)=this.item.as_ref().and_then(|m|m.attachments.first()).cloned(){if let Err(e)=this.desktop_open_attachment(a,cx){this.report(Err(e),"");}}else{this.desktop.details=true;}cx.notify();
+                                                        if !this.guard_switch(cx){return;}
+                                                        let result=this.lib().and_then(|lib|lib.load(&id)).and_then(|manifest|this.open_literature_last_view(manifest,cx));
+                                                        if let Err(e)=result{this.report(Err(e),"");}cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.edit-and-history")).on_click(move|_,_,cx|{let _=w2.update(cx,|this,cx|{
                                                         if this.selected.as_ref()!=Some(&id2){if !this.guard_switch(cx){return}if let Err(e)=this.select(id2.clone()){this.report(Err(e),"");return}}
-                                                        if compact&&this.reader_in_center(){if let Err(e)=this.desktop_show_library(cx){this.report(Err(e),"");return;}}
-                                                        this.desktop.details=true;this.desktop.inspector_visible=true;cx.notify();
+                                                        if this.reader_in_center(){if !this.guard_switch(cx){return;}if let Err(e)=this.desktop_show_library(cx){this.report(Err(e),"");return;}}
+                                                        this.desktop.details=true;this.desktop.inspector_visible=true;this.remember_literature_details();cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.toggle-batch-selection")).on_click(move|_,_,cx|{let _=w3.update(cx,|this,cx|{if !this.batch_selected.insert(id3.clone()){this.batch_selected.remove(&id3);}this.batch_preview=None;cx.notify();});}))
                                                 }
@@ -1678,6 +1642,7 @@ impl Workbench {
         div().h(px(1.)).bg(rgb(ds::LINE))
     }
     pub fn desktop_inspector_rail(&self,cx:&mut Context<Self>)->Div {
+        if self.reader_inspector_scope().is_some(){return self.reader_inspector_rail(cx);}
         div().w(px(crate::library_split::INSPECTOR_RAIL)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
             .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();cx.notify();})))
             .children([
@@ -1709,10 +1674,9 @@ impl Workbench {
             self.select_loaded(m)?;self.desktop.inspector_visible=true;
             self.navigate_hit(hit,cx);return Ok(());
         }
-        if let Some(a)=m.attachments.first().cloned(){self.open_compact_attachment(m,a,cx)}
-        else{self.select_loaded(m)?;self.desktop.details=true;self.desktop.inspector_visible=true;Ok(())}
+        self.open_literature_last_view(m,cx)
     }
-    fn open_compact_attachment(&mut self,m:litshop_core::UnitManifest,a:litshop_core::Attachment,cx:&mut Context<Self>)->Result<()>{
+    pub(super) fn open_compact_attachment(&mut self,m:litshop_core::UnitManifest,a:litshop_core::Attachment,cx:&mut Context<Self>)->Result<()>{
         // An already registered comparison-compatible tab switches its
         // focused comparison pane through the existing verified loader.
         if self.comparison_open(){
@@ -1752,6 +1716,9 @@ impl Workbench {
     }
 
     pub fn render_desktop_inspector(&self, cx: &mut Context<Self>) -> Div {
+        self.render_desktop_inspector_tab(self.desktop.inspector,cx)
+    }
+    pub(super) fn render_desktop_inspector_tab(&self, inspector:Inspector, cx:&mut Context<Self>)->Div {
         let mut out=div().w(px(ds::INSPECTOR_WIDTH)).flex_shrink_0().h_full().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE));
         let Some(m)=&self.item else {
             return out.child(div().flex_1().flex().items_center().justify_center().text_sm().child(self.visible_unit_count_label()));
@@ -1765,7 +1732,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap_1().px_2().py_1();
-        if self.desktop.inspector == Inspector::Annotations {
+        if inspector == Inspector::Annotations {
             body = body
                 .child(
                     div()
@@ -1830,7 +1797,7 @@ impl Workbench {
                                 ),
                         )
                 }));
-        } else if self.desktop.inspector==Inspector::Attachments {
+        } else if inspector==Inspector::Attachments {
             body=body
                 .child(
                     div()
@@ -1898,15 +1865,15 @@ impl Workbench {
                         .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.review_external_attachment(&id,window,cx){this.report(Err(e),"");}cx.notify();}))))
                 }))
 ;
-        } else if self.desktop.inspector==Inspector::Abstract {
+        } else if inspector==Inspector::Abstract {
             body=body.child(ds::section_label(crate::i18n::text("text.abstract")))
                 .child(div().px_1().text_sm().child(display_untrusted(m.metadata.abstract_text.as_deref().unwrap_or(""),12000)))
                 .child(ds::action("edit-abstract","info",crate::i18n::action("edit-abstract"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})));
-        } else if self.desktop.inspector==Inspector::Tags {
+        } else if inspector==Inspector::Tags {
             body=body.child(ds::section_label(crate::i18n::text("text.tags")))
                 .children(m.metadata.tags.iter().map(|t|div().px_1().py_1().text_sm().child(display_untrusted(t,80))))
                 .child(ds::action("edit-tags","add",crate::i18n::action("edit-tags"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})));
-        } else if self.desktop.inspector==Inspector::Related {
+        } else if inspector==Inspector::Related {
             body=body.child(self.related_card(m,cx));
         } else if self.metadata_editor_is_open_for(&m.id) {
             // Inline field editor stays in the information pane; empty fields
