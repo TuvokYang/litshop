@@ -238,6 +238,17 @@ fn ptc_destination_presence(names:&[String],tool:&str,exists:impl Fn(&str)->Resu
         Ok(OuterPtcDestinationPresence::ExactPackageName)
     }else{Ok(OuterPtcDestinationPresence::Collision)}
 }
+/// Read-only migration preview must not promise vacancy or an identical
+/// no-op while any reserved private transaction is unresolved. Keep the
+/// ordinary exact presence helper unchanged for the held intent/publication
+/// boundary, which independently checks its own exact journal and stage.
+fn ptc_destination_preview_presence(names:&[String],tool:&str,exists:impl Fn(&str)->Result<bool>)->Result<OuterPtcDestinationPresence>{
+    let observed=ptc_destination_presence(names,tool,exists)?;
+    if names.iter().any(|name|{
+        let folded=name.to_ascii_lowercase();
+        folded.starts_with(".litshop-ptc-copy-")||folded.starts_with(".litshop-ptc-stage-")
+    }){Ok(OuterPtcDestinationPresence::Collision)}else{Ok(observed)}
+}
 /// Owner-only existing, private outer tools parent probe. No directory
 /// creation, arbitrary names, source disclosure, filesystems writes or grant.
 pub(crate) fn probe_outer_ptc_destination(project:&crate::study_project::StudyProject,tool:&str)->Result<OuterPtcDestinationProbe>{
@@ -1231,7 +1242,7 @@ mod linux {
             let library=absolute_dir(library_path)?;let mounts=verify_volume_separation(&project,&library,library_path)?;
             let agents=dir_at(&project,".agents")?;private_dir(&agents)?;let tools=dir_at(&agents,"tools")?;private_dir(&tools)?;
             let visible=names(&tools,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
-            let presence=ptc_destination_presence(&visible,tool,|name|match entry_at(&tools,name){
+            let presence=ptc_destination_preview_presence(&visible,tool,|name|match entry_at(&tools,name){
                 Ok(_)=>Ok(true),Err(e)if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(_)=>bail!("Outer PTC destination lookup unavailable")
             })?;
             let stamp=hash(&serde_json::to_vec(&("litshop-outer-ptc-tools-linux-v1",project_path.as_os_str().as_encoded_bytes(),library_path.as_os_str().as_encoded_bytes(),
