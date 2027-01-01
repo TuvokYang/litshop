@@ -6,6 +6,9 @@ use litshop_plugins::acp_sessions::{SessionManager,SessionStatus};
 use serde::{Serialize,Deserialize};
 use std::{path::{Path,PathBuf},time::Duration};
 use uuid::Uuid;
+#[path="quick_assistant_sandbox_port.rs"]
+mod sandbox_port;
+use sandbox_port::TransientExecutionPort;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -53,7 +56,7 @@ fn device_base()->Result<PathBuf>{
 /// generic ACP provider as an isolated OS execution runtime.
 /// Compile-time backend availability; prepare still probes actual openat2.
 pub fn temporary_root_supported()->bool{cfg!(target_os="linux")}
-pub fn execution_available()->bool{false}
+pub fn execution_available()->bool{sandbox_port::execution_available()}
 pub fn network_tool_available()->bool{false}
 
 /// Read-only approval of the fixed device-private root; contains no
@@ -103,19 +106,22 @@ pub(crate) struct QuickArtifactCandidate{pub(crate) bytes:Vec<u8>,pub(crate) ide
 /// No public generic send or tool approval entry point.
 pub struct QuickAssistantHost{
     state:QuickAssistantState,sessions:SessionManager,journal_fault:bool,turn_admitted:Option<u64>,archive_catalog:Option<PathBuf>,
+    execution:TransientExecutionPort,
     #[cfg(target_os="linux")] root:Option<crate::quick_assistant_private_root::PrivateRoot>,
 }
 impl QuickAssistantHost{
     #[cfg(target_os="linux")]
     fn new(state:QuickAssistantState,root:Option<crate::quick_assistant_private_root::PrivateRoot>)->Self{
-        Self{state,sessions:SessionManager::new(),journal_fault:false,turn_admitted:None,archive_catalog:None,root}
+        let execution=TransientExecutionPort::new(&state,root.is_some());
+        Self{state,sessions:SessionManager::new(),journal_fault:false,turn_admitted:None,archive_catalog:None,execution,root}
     }
     /// Explicit text-only mode when no confirmed temporary root is needed.
     /// Does not confer a CWD, filesystem, execution or network grant.
     pub fn text_only(chat_id:Uuid,approved:bool)->Result<Self>{
         ensure!(approved&&chat_id.get_version_num()==4,"Quick Assistant conversation not approved");
         let state=QuickAssistantState::new(chat_id);
-        Ok(Self{state,sessions:SessionManager::new(),journal_fault:false,turn_admitted:None,archive_catalog:None,#[cfg(target_os="linux")]root:None})
+        let execution=TransientExecutionPort::new(&state,false);
+        Ok(Self{state,sessions:SessionManager::new(),journal_fault:false,turn_admitted:None,archive_catalog:None,execution,#[cfg(target_os="linux")]root:None})
     }
     pub fn state(&self)->&QuickAssistantState{&self.state}
     pub fn owned_worker_count(&self)->usize{self.sessions.owned_worker_count()}
@@ -158,19 +164,23 @@ impl QuickAssistantHost{
     /// or unreviewed CWD. ACP trust remains explicit; this is not MXC.
     pub fn open_reviewed(&mut self,review:litshop_plugins::agent_profiles::AgentLaunchReview,
         approved:bool,auth:impl FnOnce(&[litshop_plugins::acp::AcpAuthMethod])->Option<String>+Send+'static)->Result<()>{
-        ensure!(approved&&review.cwd()==self.temporary_workspace()&&review.profile().allows_role(litshop_plugins::agent_profiles::AgentRoleKind::Assistant),"Exact Quick Assistant launch review required");
-        #[cfg(target_os="linux")]if let Some(root)=&self.root{root.verify_current()?;}
+        ensure!(approved&&review.profile().allows_role(litshop_plugins::agent_profiles::AgentRoleKind::Assistant),"Exact Quick Assistant launch review required");
+        // Never hand a root-bearing launch to the unconfined ACP spawn.
+        // This veto precedes even Opening and any provider contact.
+        self.execution.review_text_only(&self.state,self.has_temporary_root(),review.cwd())?;
         let choices=review.profile().config_choices.iter().map(|c|c.acp()).collect();
         let setup=litshop_plugins::acp::AcpSessionSetup::new(None,Some("You are a temporary assistant. Answer the owner's request using the supplied text. No tools, file operations, code execution or task delegation are authorized. Distinguish actual evidence from uncertainty. Do not invent results. Respond in the owner's language.".into()))?;
         let id=self.state.chat_id.to_string();
-        let opened=self.begin_session()?.open_new_with_setup(id,review,choices,setup,true,auth);
+        let opened=self.begin_session(&review)?.open_new_with_setup(id,review,choices,setup,true,auth);
         if let Err(e)=opened{let _=self.request_stop();return Err(e)}
         Ok(())
     }
     /// Record opening before a reviewed actual provider contact. Private to
     /// this module; the caller cannot inject a different session setup.
-    fn begin_session(&mut self)->Result<&mut SessionManager>{
+    fn begin_session(&mut self,review:&litshop_plugins::agent_profiles::AgentLaunchReview)->Result<&mut SessionManager>{
         ensure!(self.state.phase==QuickAssistantPhase::Created&&self.sessions.owned_worker_count()==0&&self.archive_catalog.is_some(),"Quick Assistant already opened or archive not bound");
+        let root_present=self.has_temporary_root();
+        self.execution.claim_text_only(&self.state,root_present,review.cwd())?;
         self.transition(QuickAssistantPhase::Opening,None,None)?;
         Ok(&mut self.sessions)
     }
@@ -241,6 +251,7 @@ impl QuickAssistantHost{
     pub(crate) fn read_artifact_candidate(&self,path:&crate::study_workspace::RelativePath,max_bytes:usize)->Result<QuickArtifactCandidate>{
         ensure!(matches!(self.state.phase,QuickAssistantPhase::ArchivePending|QuickAssistantPhase::CleanupPending)
             &&self.sessions.owned_worker_count()==0&&!self.journal_fault,"Quick Assistant artifact actor not reaped");
+        self.execution.dispose_basis(&self.state,self.has_temporary_root())?;
         #[cfg(target_os="linux")]{self.root.as_ref().context("No reviewed temporary root")?.read_candidate(path.as_str(),max_bytes)}
         #[cfg(not(target_os="linux"))]{let _=(path,max_bytes);anyhow::bail!("Verified Quick Assistant artifact source unavailable")}
     }
@@ -250,6 +261,7 @@ impl QuickAssistantHost{
     pub fn retire_sealed_artifact(&mut self,db:&ChatCatalog,archive:&QuickChatArchiveWitness,seal:&QuickArtifactSeal,approved:bool)->Result<()>{
         ensure!(approved&&self.state.phase==QuickAssistantPhase::CleanupPending&&self.sessions.owned_worker_count()==0&&!self.journal_fault,
             "Quick Assistant artifact retirement not admitted");
+        self.execution.dispose_basis(&self.state,self.has_temporary_root())?;
         ensure!(self.state.archive_revision==Some(self.verified_archive(archive)?),"Quick Assistant artifact archive changed");
         seal.verify_source(self,archive,db)?;
         #[cfg(target_os="linux")]{
@@ -263,6 +275,7 @@ impl QuickAssistantHost{
     /// general artifact persistence/temporary file deletion authority.
     pub(crate) fn finalize_archive(&mut self,proof:&QuickChatArchiveWitness)->Result<()>{
         ensure!(self.state.phase==QuickAssistantPhase::ArchivePending&&self.sessions.owned_worker_count()==0,"Quick Assistant actor not reaped");
+        self.execution.dispose_basis(&self.state,self.has_temporary_root())?;
         let revision=self.verified_archive(proof)?;
         ensure!(revision>0,"Quick Assistant archive receipt missing");
         self.transition(QuickAssistantPhase::CleanupPending,self.state.epoch.clone(),Some(revision))
@@ -273,6 +286,7 @@ impl QuickAssistantHost{
     /// bridge must explicitly verify those bytes before admitting deletion.
     pub(crate) fn cleanup(&mut self,proof:&QuickChatArchiveWitness)->Result<bool>{
         ensure!(self.state.phase==QuickAssistantPhase::CleanupPending&&self.sessions.owned_worker_count()==0&&!self.journal_fault,"Quick Assistant cleanup not admitted");
+        self.execution.dispose_basis(&self.state,self.has_temporary_root())?;
         let revision=self.verified_archive(proof)?;
         ensure!(self.state.archive_revision==Some(revision),"Quick Assistant archived revision changed");
         #[cfg(target_os="linux")]if let Some(root)=self.root.as_mut(){if !root.remove_empty_tree()?{return Ok(false)}}
@@ -335,13 +349,12 @@ impl QuickAssistantConversation{
         self.host.state.phase==QuickAssistantPhase::Active&&!self.archive_uncertain&&self.host.turn_admitted.is_none()
             &&self.actor_status().is_some_and(|s|s.phase==litshop_plugins::acp_sessions::SessionPhase::Ready&&s.active_turn.is_none())
     }
-    /// Construct the actual launch review for an owner-selected Assistant
-    /// profile with an exact private CWD override. Never persist that override
-    /// to the saved profile or use a formal project/workspace as CWD.
+    /// Construct an actual trusted text-only launch review. No configured
+    /// or transient owner workspace is passed to an unconfined ACP actor.
     pub fn review_launch(&self,profile:&litshop_plugins::agent_profiles::AgentProfile)->Result<litshop_plugins::agent_profiles::AgentLaunchReview>{
         ensure!(self.state().phase==QuickAssistantPhase::Created&&profile.allows_role(litshop_plugins::agent_profiles::AgentRoleKind::Assistant),"Quick Assistant launch selection changed");
-        #[cfg(target_os="linux")]if let Some(root)=&self.host.root{root.verify_current()?;}
-        let mut reviewed=profile.clone();reviewed.cwd=self.host.temporary_workspace().map(Path::to_owned);
+        self.host.execution.review_text_only(self.host.state(),self.host.has_temporary_root(),None)?;
+        let mut reviewed=profile.clone();reviewed.cwd=None;
         reviewed.review()
     }
     pub fn open_reviewed(&mut self,review:litshop_plugins::agent_profiles::AgentLaunchReview,approved:bool,
@@ -511,15 +524,9 @@ mod tests{
         use std::{fs,os::unix::fs::PermissionsExt,time::Instant,thread};
         use litshop_plugins::agent_profiles::AgentProfile;
         let tmp=tempfile::tempdir()?;
-        let device=tmp.path().join("device");fs::create_dir(&device)?;
-        let library=tmp.path().join("library");let research=tmp.path().join("studies");
-        fs::create_dir(&library)?;fs::create_dir(&research)?;
-        fs::write(library.join("canary"),b"library")?;fs::write(research.join("canary"),b"research")?;
-        let base=device.join("quick-assistant-transient");
         let id=Uuid::new_v4();
-        let host=QuickAssistantReview::prepare_at(id,&base,&library,&research)?.approve(true)?;
-        let workspace=host.temporary_workspace().unwrap().to_owned();
-        let journal_id=host.state().lease_id;
+        let host=QuickAssistantHost::text_only(id,true)?;
+        assert!(!host.has_temporary_root());
         let db_path=tmp.path().join("chat.sqlite3");let db=ChatCatalog::open(&db_path)?;
         let mut quick=QuickAssistantConversation::create_at(host,db,"Quick fixture",ResultGuard::default())?;
         let exe=tmp.path().join("quick-peer");
@@ -528,7 +535,7 @@ mod tests{
         let mut profile=AgentProfile::new("Controlled quick fixture".into(),exe)?;
         profile.timeout_seconds=10;
         let review=quick.review_launch(&profile)?;
-        assert_eq!(review.cwd(),Some(workspace.as_path()));
+        assert_eq!(review.cwd(),None);
         quick.open_reviewed(review,true,|_|None)?;
         let deadline=Instant::now()+Duration::from_secs(16);
         while !quick.can_send(){
@@ -536,8 +543,7 @@ mod tests{
             quick.poll()?;thread::sleep(Duration::from_millis(10));
         }
         let epoch=quick.state().epoch.clone().unwrap();
-        // File source is not a read capability while the actual actor lives.
-        fs::write(workspace.join("tmp/owner-candidate"),b"selected artifact")?;
+        // The actual trusted text actor has no owner transient artifact root.
         let path=crate::study_workspace::RelativePath::new("tmp/owner-candidate")?;
         assert!(quick.artifact_host().read_artifact_candidate(&path,1024).is_err());
         for index in 1..=2{
@@ -555,17 +561,67 @@ mod tests{
         }
         quick.request_stop()?;
         let deadline=Instant::now()+Duration::from_secs(16);
-        while quick.state().phase!=QuickAssistantPhase::CleanupPending{
+        while quick.state().phase!=QuickAssistantPhase::Cleaned{
             ensure!(Instant::now()<deadline&&!quick.archive_uncertain,"Quick Assistant fixture reap/archive failed");
             quick.poll()?;thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(quick.owned_worker_count(),0);
         let witness=quick.archive().unwrap();witness.verify_persisted()?;
         assert_eq!(witness.chat_id(),id.to_string());assert_eq!(witness.message_count(),4);
-        let file=quick.artifact_host().read_artifact_candidate(&path,1024)?;
-        assert_eq!(file.bytes,b"selected artifact");
-        // Unknown artifact blocks cleanup; only the actual reviewed,
-        // durable BLOB receipt may authorize the one selected retirement.
+        assert!(quick.prepare_artifact(&path).is_err());
+        let db=ChatCatalog::open_readonly(&db_path)?;
+        let row=db.get(&id.to_string())?.unwrap();assert!(row.readonly);assert_eq!(row.body.messages,vec![(true,"quick fixture 1".into()),(false,"answer 1".into()),(true,"quick fixture 2".into()),(false,"answer 2".into())]);
+        assert_eq!(fs::read_to_string(tmp.path().join("spawned"))?,"1\n");
+        assert_eq!(fs::read_to_string(tmp.path().join("prompted"))?,"1\n2\n");
+        Ok(())
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="actual Linux private filesystem and isolated catalog; peer must never spawn"]
+    fn actual_quick_assistant_root_refuses_uncontained_launch_and_retires_only_owner_sealed_file()->Result<()>{
+        use std::{fs,os::unix::fs::PermissionsExt};
+        use litshop_plugins::agent_profiles::AgentProfile;
+        let tmp=tempfile::tempdir()?;
+        let device=tmp.path().join("device");fs::create_dir(&device)?;
+        let library=tmp.path().join("library");let research=tmp.path().join("studies");
+        fs::create_dir(&library)?;fs::create_dir(&research)?;
+        fs::write(library.join("canary"),b"library")?;fs::write(research.join("canary"),b"research")?;
+        let base=device.join("quick-assistant-transient");
+        let id=Uuid::new_v4();
+        let host=QuickAssistantReview::prepare_at(id,&base,&library,&research)?.approve(true)?;
+        let workspace=host.temporary_workspace().unwrap().to_owned();
+        let journal_id=host.state().lease_id;
+        let db_path=tmp.path().join("chat.sqlite3");let db=ChatCatalog::open(&db_path)?;
+        let mut quick=QuickAssistantConversation::create_at(host,db,"Quick root fixture",ResultGuard::default())?;
+        let exe=tmp.path().join("quick-peer");
+        fs::write(&exe,include_str!("../tests/fixtures/quick_assistant_peer.py"))?;
+        fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
+        let mut profile=AgentProfile::new("Controlled quick fixture".into(),exe)?;
+        profile.timeout_seconds=10;
+        assert!(quick.review_launch(&profile).is_err());
+        // Attempt to bypass the normal preview using a real reviewed
+        // external process with the exact owner/private CWD. Host gate
+        // must still deny before Opening and any worker creation.
+        profile.cwd=Some(workspace.clone());
+        let bypass=profile.review()?;
+        assert_eq!(bypass.cwd(),Some(workspace.as_path()));
+        assert!(quick.open_reviewed(bypass,true,|_|None).is_err());
+        assert!(!tmp.path().join("spawned").exists());
+        assert_eq!(quick.owned_worker_count(),0);
+        assert_eq!(quick.state().phase,QuickAssistantPhase::Created);
+        assert_eq!(crate::quick_assistant_private_root::inspect(&base,journal_id)?.phase,QuickAssistantPhase::Created);
+        // Owner-created bytes only. No execution or provider-produced file.
+        fs::write(workspace.join("tmp/owner-candidate"),b"selected artifact")?;
+        let path=crate::study_workspace::RelativePath::new("tmp/owner-candidate")?;
+        assert!(quick.artifact_host().read_artifact_candidate(&path,1024).is_err());
+        quick.request_stop()?;
+        quick.poll()?;
+        assert_eq!(quick.state().phase,QuickAssistantPhase::CleanupPending);
+        assert_eq!(quick.owned_worker_count(),0);
+        let witness=quick.archive().unwrap();witness.verify_persisted()?;
+        assert_eq!(witness.chat_id(),id.to_string());assert_eq!(witness.message_count(),0);
+        assert_eq!(witness.session_epoch(),None);
         assert!(!quick.retry_cleanup(true)?);
         let review=quick.prepare_artifact(&path)?;
         let seal=quick.approve_artifact(review,true)?;
@@ -573,15 +629,12 @@ mod tests{
         assert!(quick.retire_artifact(&seal,false).is_err());
         assert!(workspace.join("tmp/owner-candidate").exists());
         quick.retire_artifact(&seal,true)?;
-        assert!(!workspace.join("tmp/owner-candidate").exists());
         assert!(quick.retry_cleanup(true)?);
         assert_eq!(quick.state().phase,QuickAssistantPhase::Cleaned);assert!(!workspace.exists());
         assert_eq!(crate::quick_assistant_private_root::inspect(&base,journal_id)?.phase,QuickAssistantPhase::Cleaned);
         let db=ChatCatalog::open_readonly(&db_path)?;
         assert_eq!(db.read_quick_artifact(&retained)?,b"selected artifact");
-        let row=db.get(&id.to_string())?.unwrap();assert!(row.readonly);assert_eq!(row.body.messages,vec![(true,"quick fixture 1".into()),(false,"answer 1".into()),(true,"quick fixture 2".into()),(false,"answer 2".into())]);
-        assert_eq!(fs::read_to_string(tmp.path().join("spawned"))?,"1\n");
-        assert_eq!(fs::read_to_string(tmp.path().join("prompted"))?,"1\n2\n");
+        assert!(!tmp.path().join("spawned").exists());
         assert_eq!(fs::read(library.join("canary"))?,b"library");assert_eq!(fs::read(research.join("canary"))?,b"research");
         Ok(())
     }
