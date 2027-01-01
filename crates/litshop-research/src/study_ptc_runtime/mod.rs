@@ -76,6 +76,9 @@ pub fn invoke_checked(
     result
 }
 
+#[cfg(all(test, unix))]
+mod domain_fixture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
