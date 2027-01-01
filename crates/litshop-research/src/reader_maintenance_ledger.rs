@@ -95,7 +95,7 @@ pub struct Record{
     pub sequence:u64,pub previous:Hash,pub event:Event,pub digest:Hash,
 }
 impl Record{
-    fn create(sequence:u64,previous:Hash,event:Event)->Result<Self>{
+    pub(crate) fn create(sequence:u64,previous:Hash,event:Event)->Result<Self>{
         ensure!(sequence>0&&sequence<=MAX_RECORDS as u64,"Maintenance ledger record bound");
         let digest=hash(&serde_json::to_vec(&("litshop-reader-maintenance-v1",sequence,previous,event))?);
         Ok(Self{sequence,previous,event,digest})
@@ -193,6 +193,17 @@ impl Projection{
 pub struct BudgetView{
     pub logical:LogicalReader,pub currency:Currency,pub cap:Amount,pub spent:Amount,pub reserved:Amount,
     pub calls_remaining:u8,pub blocked:bool,pub unresolved:bool,pub head:Hash,
+}
+/// Storage adapter independently validates the complete bounded legal chain,
+/// including the supplied next event, before a database append. A hash-valid
+/// but illegal transition must not survive just because it bypassed Ledger.
+pub(crate) fn validate_storage_chain(logical:LogicalReader,records:&[Record],next:Option<&Record>)->Result<()>{
+    logical.validate()?;ensure!(records.len()<=MAX_RECORDS,"Maintenance journal record limit");
+    let mut p=Projection::default();
+    for record in records{p.apply(record)?;}
+    if let Some(next)=next{p.apply(next)?;}
+    if let Some(budget)=p.budget{ensure!(budget.logical==logical,"Maintenance journal logical scope differs");}
+    Ok(())
 }
 /// Local reviewed plan, reservation and dispatch witnesses are move-only,
 /// not serialized, not reconstructed from a persisted journal, not a
