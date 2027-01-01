@@ -137,3 +137,34 @@ pagination/UTF-8 continuation and stale revision fixture remains
 separately exercised by its exact tests. The follow-up is source-only
 until coordinated actual build; no newly run physical GUI or commercial
 provider is claimed.
+
+### Actual unified library/research and retained signal acceptance
+
+The earlier, pre-chat-integration checkpoint was normally merged and
+tested in the supervising root's exact
+`106043f37a07f36f5c541f206b0a830d1332cb5e` /
+`f6b9eb9c4241bda4247afb7232826a20ef03e22a` tree, containing unified
+dispatcher `5147dd61751baa2fb89520a9d4b3227a29e73c06` and research
+`3fa4d13035a291b80f5b6dbbe8655dcb31db4169` source. Locked native RPC
+test graph compiled in 2m23s. Original native WebView read tests:
+**10/10 passed** in 3.60s, three separately ignored fixture tests not
+counted. Breakdown: 5 actual library, 2 actual research, 3 unified
+dispatcher. Strict flat raw ingress, same-scope actual cross-view
+selection/clear, stale-before-admission and latched admitted revocation
+all passed.
+
+The same test binary then ran two exact ignored fixtures separately:
+`actual_native_webview_research_retained_five_child_dag_and_archives`
+**1/1** (0.38s) against the genuine previously reaped five-role DAG,
+and
+`actual_native_webview_research_retained_graph_signal_and_both_handoffs`
+**1/1** (0.18s) against the genuine Native graph-signal fixture. Both
+read-side handoff directions, actual graph source/recipient projection
+and archived turn selection were verified; original fixture hashes
+remained unchanged by inspection. The unused earlier single-Coordinator
+fixture case remains ignored and is not counted. These twelve passes
+belong to the exact pre-chat source, not the later dedicated chat
+startup integration. The latter requires its own coordinated build and
+tests (including same native dispatcher/catalog owner scope). No
+production window, OS sandbox, writable chat/Agent or commercial model
+capability follows from these results.
