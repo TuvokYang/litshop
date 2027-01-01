@@ -8,6 +8,18 @@ use crate::agent_ui::{AgentWindow,webview_actions::{NativeWebviewOwnerActions,Na
 use std::{cell::Cell,rc::Rc,sync::{Weak as ArcWeak,Arc}};
 use uuid::Uuid;
 
+/// Passive read refresh may follow only the same actual selected actor;
+/// changing any owning project/root/generation or actor ID is a new explicit
+/// selection. Revision changes still require a fresh owner observation.
+pub(super) fn same_actor_selection(a:&NativeWebviewOwnerSelection,b:&NativeWebviewOwnerSelection)->bool{
+    use NativeWebviewOwnerSelection::*;
+    match (a,b){
+        (Coordinator{root:a,project_id:ap,generation:ag,conversation_id:ac,..},Coordinator{root:b,project_id:bp,generation:bg,conversation_id:bc,..})=>a==b&&ap==bp&&ag==bg&&ac==bc,
+        (Task{root:a,project_id:ap,generation:ag,task_id:at,..},Task{root:b,project_id:bp,generation:bg,task_id:bt,..})=>a==b&&ap==bp&&ag==bg&&at==bt,
+        (Independent{catalog:a,chat_id:ac,..},Independent{catalog:b,chat_id:bc,..})=>a==b&&ac==bc,
+        _=>false,
+    }
+}
 struct WorkbenchStamp{
     root:PathBuf,epoch:ArcWeak<()>,window_id:u64,
 }
@@ -83,6 +95,11 @@ impl NativeWebviewTaskOwner{
         let agent=self.agent.upgrade()?;
         (wb.embedded_agent.as_ref()?.entity_id()==agent.entity_id()).then_some(agent)
     }
+    /// The canonical shell may replace the duplicate native view only while
+    /// this exact existing embedded owner and Workbench lifetime remain bound.
+    pub(super) fn owner_present(&self,wb:&Workbench,window:&Window)->bool{
+        (self.current)()&&self.actual_agent(wb,window).is_some()
+    }
     fn native_attention(wb:&Workbench,agent:&AgentWindow)->bool{
         wb.pending_native_review()||!wb.research_writes.is_empty()||agent.webview_requires_native_attention()
     }
@@ -105,6 +122,11 @@ impl NativeWebviewTaskOwner{
     pub(super) fn prime(&self,wb:&mut Workbench,window:&Window,cx:&mut Context<Workbench>)->bool{
         let Some(agent)=self.available(wb,window,cx)else{return false};
         agent.update(cx,|agent,cx|{agent.webview_prime_existing_catalog();cx.notify();});true
+    }
+    /// First-use task navigation waits for the actual original catalog worker;
+    /// never call navigation speculatively before a current native row exists.
+    pub(super) fn selection_ready(&self,wb:&Workbench,window:&Window,cx:&App,selected:&NativeWebviewOwnerSelection)->bool{
+        self.available(wb,window,cx).is_some_and(|a|a.read(cx).native_webview_target_primed(selected))
     }
     /// Install a native-held exact selected row. Pass navigate=true only for
     /// the actual explicit user selection; ordinary read refresh may bind a
@@ -165,6 +187,17 @@ impl Drop for NativeWebviewTaskOwner{fn drop(&mut self){self.retire();}}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn passive_refresh_preserves_only_same_actual_actor(){
+        let a=NativeWebviewOwnerSelection::Task{root:"project".into(),project_id:"p".into(),generation:1,task_id:"t".into(),task_revision:1};
+        let refreshed=NativeWebviewOwnerSelection::Task{root:"project".into(),project_id:"p".into(),generation:1,task_id:"t".into(),task_revision:2};
+        let other=NativeWebviewOwnerSelection::Task{root:"project".into(),project_id:"p".into(),generation:2,task_id:"t".into(),task_revision:2};
+        let sibling=NativeWebviewOwnerSelection::Task{root:"project".into(),project_id:"p".into(),generation:1,task_id:"u".into(),task_revision:2};
+        assert!(same_actor_selection(&a,&refreshed));assert!(!same_actor_selection(&a,&other));assert!(!same_actor_selection(&a,&sibling));
+        let chat=NativeWebviewOwnerSelection::Independent{catalog:"device".into(),chat_id:"chat".into(),catalog_revision:1};
+        let new=NativeWebviewOwnerSelection::Independent{catalog:"other-device".into(),chat_id:"chat".into(),catalog_revision:1};
+        assert!(!same_actor_selection(&chat,&new));assert!(!same_actor_selection(&chat,&a));
+    }
     #[test]
     fn exact_workbench_stamp_rejects_same_path_reopen_and_other_window(){
         let root=Path::new("library");

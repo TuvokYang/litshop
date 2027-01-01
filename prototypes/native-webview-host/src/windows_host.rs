@@ -674,6 +674,13 @@ impl NativeWebViewHost {
     }
     /// Push only an actual changed/reconnected current selected owner projection.
     pub fn publish_task_snapshot(&mut self,bytes:&[u8])->Result<bool>{self.post_task_snapshot(bytes,None)}
+    /// Only live-action projection withdrawn. Keep the exact current read
+    /// offer for explicit user selection, never an old action revision.
+    pub fn withdraw_task_snapshot(&mut self)->Result<()> {
+        self.task.borrow_mut().withdraw_actions();
+        let Some(view)=self.menu_view()else{return Ok(())};
+        let _call=self.owner.call(false)?;let _=native_task::post(view,native_task::withdraw_wire())?;Ok(())
+    }
     /// Presentation retirement, not actor stop/close. Real owner controls
     /// native review/modal and provider lifecycle through existing handlers.
     pub fn clear_task(&mut self)->Result<()>{

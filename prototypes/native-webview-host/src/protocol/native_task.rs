@@ -128,6 +128,7 @@ pub(crate) struct TaskProjectionGate{
 }
 impl TaskProjectionGate{
  pub(crate) fn clear(&mut self){self.offered=None;self.publication=None;}
+ pub(crate) fn withdraw_actions(&mut self){self.publication=None;}
  pub(crate) fn new_document(&mut self){self.clear();self.last_request=0;}
  pub(crate) fn offer_selection(&mut self,selection:NativeTaskSelection,serial:u64)->bool{
   if serial==0{return false}
@@ -184,6 +185,6 @@ impl TaskProjectionGate{
   assert!(g.offer_selection(sel.clone(),2));assert!(!g.offer_request(&req,1));assert!(g.offer_request(&req,2));assert!(g.admit(&req,2));assert!(!g.admit(&req,2));
   let p=TaskProjection::checked(4,sel.clone(),"independent".into(),false,true,false).unwrap();assert!(g.publish(p.clone(),2));let a=action(2,4);let (intent,_)=parse_native_task_request(a.as_bytes()).unwrap();assert!(g.offer_request(&intent,2));assert!(g.admit(&intent,2));assert!(!g.admit(&intent,2));assert!(!g.publish(p,2));
   g.clear();assert!(g.offer_selection(sel.clone(),3));assert!(g.publish(TaskProjection::checked(5,sel,"independent".into(),false,true,false).unwrap(),3));
-  assert!(!g.offer_request(&intent,3));g.new_document();assert!(!g.current(3));
+  assert!(!g.offer_request(&intent,3));g.withdraw_actions();assert!(!g.current(3));assert!(g.offer_request(&parse_native_task_request(select(3).as_bytes()).unwrap().0,3));g.new_document();assert!(!g.current(3));
  }
 }

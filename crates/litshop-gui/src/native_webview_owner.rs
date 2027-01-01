@@ -6,8 +6,8 @@ use super::*;
 use std::{cell::{Cell,RefCell},rc::{Rc,Weak},collections::HashMap,sync::atomic::{AtomicBool,Ordering},
     thread::{self,JoinHandle},time::{Duration,Instant}};
 use litshop_native_webview_host_poc::{
-    protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome,NativeNotifyRequest},
-    windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply,NotifyJob,NotifyReply,ReaderJob,ReaderReply},
+    protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome,NativeNotifyRequest,NativeTaskRequest},
+    windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply,NotifyJob,NotifyReply,ReaderJob,ReaderReply,TaskJob,TaskReply},
 };
 use crate::notify_bridge::NativeNotifyOwnerLane;
 use crate::desktop_ui::menu_owner::{DesktopMenuAction,NativeMenuOwner,NativeMenuIntent,NativeMenuAdmission,NativeMenuDispatchOutcome};
@@ -15,6 +15,9 @@ use litshop_rpc::{ReadScope,native_webview_library::NativeWebviewLocale,native_w
 use gpui::Global;
 mod reader;
 use reader::NativePresentedReaderLane;
+mod task;
+use task::{NativeTaskLane,TaskPresentation};
+use litshop_rpc::native_webview_read::NativeWebviewTaskSelectionReceipt;
 use litshop_rpc::native_webview_library::NativeLibrarySelectionReceipt;
 
 #[derive(Default)]
@@ -32,18 +35,28 @@ struct Control{
     menu:RefCell<Option<NativeMenuOwner>>,
     notify:RefCell<Option<NativeNotifyOwnerLane>>,
     reader:RefCell<NativePresentedReaderLane>,
+    task:RefCell<NativeTaskLane>,
+    task_epoch:Cell<u64>,
 }
 impl Control{
+    // A native modal/worker view change must permanently revoke the route
+    // even if the same window becomes visible again. Cell only: an actual
+    // native handler can synchronously request conceal while task lane is
+    // temporarily moved out for the owner UI update.
+    fn fence_task_route(&self){
+        match self.task_epoch.get().checked_add(1){Some(epoch)=>self.task_epoch.set(epoch),None=>self.retiring.set(true)}
+    }
     fn conceal(&self)->Result<()>{
         self.binding.conceal_surface().map_err(|_|anyhow!("Native WebView is busy; retry the native operation"))?;
-        self.reader.borrow_mut().retire();
+        self.reader.borrow_mut().retire();self.fence_task_route();
         self.visible.set(false);self.suspend.set(true);Ok(())
     }
     fn retire(&self){
         self.retiring.set(true);self.visible.set(false);
         if let Some(mut menu)=self.menu.borrow_mut().take(){menu.retire();}
         if let Some(mut notify)=self.notify.borrow_mut().take(){notify.retire();}
-        self.reader.borrow_mut().retire();
+        self.reader.borrow_mut().retire();self.fence_task_route();
+        if let Ok(mut task)=self.task.try_borrow_mut(){task.retire();}
         if let Some(scope)=self.scope_live.borrow().as_ref(){scope.store(false,Ordering::Release);}
         let _=self.binding.conceal_surface(); // actual foreground retirement follows, never claim this closes.
     }
@@ -115,12 +128,18 @@ impl Workbench{
     fn native_webview_input(&self,window:&Window,cx:&App)->Result<Input>{
         let pinned=self.native_webview_owner.0.binding.capture(window).map_err(|_|anyhow!("Native owner window unavailable"))?;
         let vp=window.viewport_size();
+        let (canonical_task,task_attention)=self.native_webview_owner.0.task.try_borrow().ok()
+            .map(|lane|(lane.canonical_connected(self,window),lane.attention_required(self,window,cx)))
+            .unwrap_or((false,true));
+        // Healthy actual embedded owner shares the canonical shell. Genuine
+        // native review/authority/secret attention and unbound Chat retain
+        // the original native rendering instead of disappearing behind it.
         let native_content=self.editable_text.active()||self.reader.is_some()||self.comparison_open()||self.media.is_some()
             ||self.publication.is_some()||self.rich_visible||self.records.active()||self.trash.open
             ||self.note_source_view.is_some()||self.note_backlink_view.is_some()||self.search_source.is_some()
             ||self.library_results.is_some()||self.note_citation_picker
             ||self.quick_assistant_requires_review_takeover(cx)
-            ||(self.mode==WorkbenchMode::Chat&&self.embedded_agent.is_some());
+            ||task_attention||(self.mode==WorkbenchMode::Chat&&self.embedded_agent.is_some()&&!canonical_task);
         let root=self.library.as_ref().map(|lib|lib.root().to_path_buf());
         Ok(Input{pinned,root,epoch:self.library_open_epoch.clone(),
             allow:!native_content&&!self.pending_native_review()&&self.research_writes.is_empty()
@@ -213,6 +232,42 @@ impl Workbench{
             NativeMenuDispatchOutcome::HandlerFailed=>NativeMenuOutcome::HandlerFailed,
         }
     }
+    /// Existing actual AgentWindow presentation only. Do not call
+    /// show_workspace(Chat) on it: that refreshes native research_context
+    /// from potentially unrelated library selection and can revoke live
+    /// project leases/reviews. This is the same existing UI-only mode change.
+    fn show_existing_agent_presentation(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if self.embedded_agent.is_some()&&self.mode!=WorkbenchMode::Chat{
+            self.clear_operation_feedback();
+            self.picker_epoch=self.picker_epoch.wrapping_add(1);
+            crate::file_picker::cancel(window);
+            self.mode=WorkbenchMode::Chat;cx.notify();
+        }
+    }
+    /// Actual AgentWindow attention is not a WebView popup. Preserve the
+    /// original native owner surface, even if the canonical page had last
+    /// shown the library. Existing workspace switch retains native drafts.
+    fn reveal_task_attention(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let control=self.native_webview_owner.0.clone();
+        let attention=control.task.try_borrow().ok().is_some_and(|lane|lane.attention_required(self,window,cx));
+        if attention{
+            if control.visible.get()&&control.conceal().is_err(){control.retire();control.takeover.set(true);}
+            self.show_existing_agent_presentation(window,cx);
+        }
+    }
+    // Temporarily move the exact local lane out of its RefCell: a real native
+    // modal may synchronously conceal during a handler. It must never borrow
+    // or resurrect a stale owner/task binding in that callback.
+    fn update_native_task<R>(&mut self,window:&mut Window,cx:&mut Context<Self>,
+        update:impl FnOnce(&mut NativeTaskLane,&mut Self,&mut Window,&mut Context<Self>,&Rc<Control>)->R)->R{
+        let control=self.native_webview_owner.0.clone();
+        let mut lane=std::mem::take(&mut *control.task.borrow_mut());
+        let result=update(&mut lane,self,window,cx,&control);
+        if !control.retiring.get()&&Rc::ptr_eq(&control,&self.native_webview_owner.0){
+            *control.task.borrow_mut()=lane;
+        }
+        result
+    }
     pub(super) fn native_webview_takeover(&mut self,cx:&mut Context<Self>)->Result<()>{
         self.native_webview_owner.take_over()?;cx.notify();Ok(())
     }
@@ -243,7 +298,17 @@ impl Workbench{
         cx.spawn_in(window,async move|weak,cx|{
             let mut runtime=Runtime::new();
             loop{
-                let input=cx.update(|window,app|weak.update(app,|this,cx|this.native_webview_input(window,cx))).ok().and_then(|v|v.ok()).and_then(|v|v.ok());
+                // Existing physical job deadline and surface permit remain
+                // alive during the one explicit asynchronous native selection.
+                // No other read/operation runs through that short interval.
+                if runtime.pending_task.as_ref().is_some_and(|job|!job.current()){
+                    if let Some(job)=runtime.pending_task.take(){
+                        control.fence_task_route();
+                        let _=cx.update(|window,app|weak.update(app,|this,cx|this.update_native_task(window,cx,|lane,this,window,cx,_|lane.cancel_pending(this,window,cx))));
+                        runtime.complete_task(job,TaskReply::Unavailable);
+                    }
+                }
+                let input=cx.update(|window,app|weak.update(app,|this,cx|{this.reveal_task_attention(window,cx);this.native_webview_input(window,cx)})).ok().and_then(|v|v.ok()).and_then(|v|v.ok());
                 let before=control.visible.get();
                 let gone=weak.upgrade().is_none()||!control.binding.owner_window_live();
                 if input.is_none()&&!gone&&!control.retiring.get(){timer.timer(Duration::from_millis(40)).await;continue}
@@ -257,6 +322,7 @@ impl Workbench{
                 // Enable only the current actual physical top-frame
                 // reader lane; no read receipt alone grants an intent route.
                 runtime.update_reader_enabled(&control);
+                runtime.update_task_enabled(&control);
                 // Move-only selected-row receipt travels with its actual
                 // read reply. Prepare the native projection in a short
                 // owner update, post OUTSIDE the App borrow, and retain the
@@ -269,18 +335,32 @@ impl Workbench{
                     if let Some(amended)=staged.as_mut().and_then(|view|view.take_amended()){
                         completion.reply=ReadReply::Json(amended);
                     }
+                    let read_serial=completion.job.selection_serial();
                     let delivered=runtime.complete_read(completion.job,completion.reply);
                     if delivered&&runtime.reader_projection_current(){
                         if let Some(staged)=staged{let _=cx.update(|window,app|weak.update(app,|this,cx|{
                             this.native_webview_owner.0.reader.borrow_mut().install(this,window,cx,staged);
                         }));}
                     }
+                    if delivered{
+                        if let Some(receipt)=completion.task_selection.take(){
+                            // Exact actual public row offer after this read
+                            // response (never infer native route from JS coordinates).
+                            if let Ok(public)=serde_json::to_vec(&receipt.public_selection()){
+                                if runtime.offer_task_selection(&public,read_serial){
+                                    let installed=cx.update(|window,app|weak.update(app,|this,cx|this.update_native_task(window,cx,|lane,this,window,cx,control|
+                                        lane.install_read(this,window,cx,control,receipt)))).ok().and_then(|v|v.ok()).unwrap_or(false);
+                                    if !installed{runtime.clear_task();}
+                                }
+                            }
+                        }
+                    }
                     // A failed delivery or failed native update drops the
-                    // unpresented move-only receipt. No fabricated open.
+                    // unpresented move-only receipt. No fabricated open or actor.
                 }
                 // Menu jobs are a distinct actual top-frame owner channel,
                 // never forwarded to the serial read worker.
-                if !control.retiring.get(){
+                if !control.retiring.get()&&runtime.pending_task.is_none(){
                     if let Some(mut job)=runtime.take_menu(){
                         let is_read=matches!(job.request(),NativeMenuRequest::Read);
                         let reply=if is_read{
@@ -308,7 +388,7 @@ impl Workbench{
                 // Notify uses the actual Workbench.Notify, not the read
                 // worker or a browser-side inbox. Attach the actual owner
                 // projection before enabling this separate physical lane.
-                if !control.retiring.get()&&control.visible.get(){
+                if !control.retiring.get()&&control.visible.get()&&runtime.pending_task.is_none(){
                     let snapshot=cx.update(|window,app|weak.update(app,|this,cx|this.actual_notify_snapshot(window,cx)))
                         .ok().and_then(|v|v.ok()).flatten();
                     if let Some(snapshot)=snapshot{
@@ -328,10 +408,10 @@ impl Workbench{
                             }
                         }
                     }else{runtime.clear_notify();}
-                }else{runtime.clear_notify();}
+                }else if runtime.pending_task.is_none(){runtime.clear_notify();}
                 // Reader is its own closed top-frame physical lane, not a
                 // generic menu action or a background read request.
-                if !control.retiring.get(){
+                if !control.retiring.get()&&runtime.pending_task.is_none(){
                     if let Some(mut job)=runtime.take_reader(){
                         let prepared=if job.current(){
                             cx.update(|window,app|weak.update(app,|this,cx|{
@@ -356,6 +436,66 @@ impl Workbench{
                         // The stable native UI, not a fake receipt, owns the
                         // asynchronous open outcome. Never retry.
                         runtime.complete_reader(job,reply);
+                    }
+                }
+                // Task controls are a fourth closed physical STA lane. The
+                // actual read receipt/owner gate is not the read worker itself.
+                if !control.retiring.get()&&runtime.pending_task.is_none(){
+                    if let Some(mut job)=runtime.take_task(){
+                        match job.request(){
+                            NativeTaskRequest::Select{..}=>{
+                                let prepared=cx.update(|window,app|weak.update(app,|this,cx|{
+                                    let control=&this.native_webview_owner.0;
+                                    control.task.borrow().matches_select(this,window,cx,control,&job)
+                                })).ok().and_then(|v|v.ok()).unwrap_or(false);
+                                let admitted=prepared&&runtime.admit_task_request(&mut job);
+                                let started=admitted&&cx.update(|window,app|weak.update(app,|this,cx|{
+                                    this.update_native_task(window,cx,|lane,this,window,cx,control|lane.begin_select(this,window,cx,control,&job))
+                                })).ok().and_then(|v|v.ok()).unwrap_or(false);
+                                if started{runtime.pending_task=Some(job);}
+                                else{runtime.complete_task(job,TaskReply::Unavailable);}
+                            }
+                            NativeTaskRequest::Intent{..}=>{
+                                let prepared=cx.update(|window,app|weak.update(app,|this,cx|{
+                                    let control=&this.native_webview_owner.0;
+                                    control.task.borrow().prepare_action(this,window,cx,control,&job)
+                                })).ok().and_then(|v|v.ok()).flatten();
+                                let admitted=prepared.and_then(|p|p.admit(||runtime.admit_task_request(&mut job)));
+                                let reply=if let Some(admitted)=admitted{
+                                    cx.update(|window,app|weak.update(app,|this,cx|this.update_native_task(window,cx,|lane,this,window,cx,control|
+                                        lane.dispatch_action(this,window,cx,control,admitted,&job)))).ok().and_then(|v|v.ok()).unwrap_or(TaskReply::Unavailable)
+                                }else{TaskReply::Unavailable};
+                                runtime.complete_task(job,reply);
+                            }
+                        }
+                    }
+                }
+                if !control.retiring.get()&&control.visible.get(){
+                    let pending=runtime.pending_task.as_ref();
+                    let state=cx.update(|window,app|weak.update(app,|this,cx|this.update_native_task(window,cx,|lane,this,window,cx,control|
+                        lane.poll(this,window,cx,control,&||pending.is_none_or(|job|job.current())))))
+                        .ok().and_then(|v|v.ok()).unwrap_or(TaskPresentation::Unavailable);
+                    match state{
+                        TaskPresentation::Ready(bytes)=>{
+                            if let Some(job)=runtime.pending_task.take(){runtime.complete_task(job,TaskReply::Snapshot(bytes));}
+                            else{runtime.publish_task(&bytes);}
+                        }
+                        TaskPresentation::Selecting=>{}, // only one real pending native navigation, no premature receipt
+                        TaskPresentation::Attention=>{
+                            // Actual native review/secret/owner attention, never a WebView approval.
+                            if control.visible.get()&&control.conceal().is_err(){control.retire();control.takeover.set(true);}
+                            if let Some(job)=runtime.pending_task.take(){runtime.complete_task(job,TaskReply::Unavailable);}
+                            runtime.clear_task();
+                            let _=cx.update(|window,app|weak.update(app,|this,cx|{this.update_native_task(window,cx,|lane,this,window,cx,_|lane.cancel_pending(this,window,cx));this.reveal_task_attention(window,cx);cx.notify();}));
+                        }
+                        TaskPresentation::Failed|TaskPresentation::Unavailable=>{
+                            if let Some(job)=runtime.pending_task.take(){
+                                control.fence_task_route();
+                                let _=cx.update(|window,app|weak.update(app,|this,cx|this.update_native_task(window,cx,|lane,this,window,cx,_|lane.cancel_pending(this,window,cx))));
+                                runtime.complete_task(job,TaskReply::Unavailable);
+                            }
+                            runtime.withdraw_task();
+                        }
                     }
                 }
                 // Native subclass may have intercepted a real WM_CLOSE before
@@ -427,7 +567,7 @@ fn wire_route(route:ReadRoute)->(&'static str,NativeWebviewMethod){
 fn safe_reply(error:NativeWebviewReadError)->ReadReply{match error.status(){400=>ReadReply::Invalid,404=>ReadReply::Unsupported,409=>ReadReply::Stale,_=>ReadReply::Unavailable}}
 /// Actual serial read scope worker. It constructs/drops ReadScope itself, never
 /// shares Core's writer and never receives a raw path from the WebView.
-struct NativeReadCompletion{job:ReadJob,reply:ReadReply,selection:Option<NativeLibrarySelectionReceipt>}
+struct NativeReadCompletion{job:ReadJob,reply:ReadReply,selection:Option<NativeLibrarySelectionReceipt>,task_selection:Option<NativeWebviewTaskSelectionReceipt>}
 struct Worker{
     live:Arc<AtomicBool>,
     jobs:Option<mpsc::SyncSender<ReadJob>>,
@@ -481,7 +621,7 @@ impl Worker{
             // This worker belongs solely to an explicitly opted-in real
             // native host. Selection receipts remain internal until its
             // actual physical reader action lane is enabled.
-            if dispatcher.enable_reader_selection_receipts(&root_current).is_err(){let _=opened.send(false);return}
+            if dispatcher.enable_reader_selection_receipts(&root_current).is_err()||dispatcher.enable_task_selection_receipts(&root_current).is_err(){let _=opened.send(false);return}
             if opened.send(true).is_err(){return}
             while current.load(Ordering::Acquire){
                 let job=match rx.recv_timeout(Duration::from_millis(100)){Ok(job)=>job,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(_)=>break};
@@ -496,18 +636,18 @@ impl Worker{
                     let reopened=reviewed.reopen(&live,locale);
                     match reopened{
                         Ok(mut fresh) if live()=>{
-                            if fresh.enable_reader_selection_receipts(&live).is_err(){
-                                if answers.try_send(NativeReadCompletion{job,reply:ReadReply::Stale,selection:None}).is_err(){break}
+                            if fresh.enable_reader_selection_receipts(&live).is_err()||fresh.enable_task_selection_receipts(&live).is_err(){
+                                if answers.try_send(NativeReadCompletion{job,reply:ReadReply::Stale,selection:None,task_selection:None}).is_err(){break}
                                 continue
                             }
                             dispatcher=fresh;
                         },
                         _ if !live()=>{
-                            if answers.try_send(NativeReadCompletion{job,reply:ReadReply::Stale,selection:None}).is_err(){break}
+                            if answers.try_send(NativeReadCompletion{job,reply:ReadReply::Stale,selection:None,task_selection:None}).is_err(){break}
                             continue
                         },
                         _=>{
-                            let _=answers.try_send(NativeReadCompletion{job,reply:ReadReply::Unavailable,selection:None});
+                            let _=answers.try_send(NativeReadCompletion{job,reply:ReadReply::Unavailable,selection:None,task_selection:None});
                             break
                         },
                     }
@@ -519,7 +659,8 @@ impl Worker{
                 let selection=if job.route()==ReadRoute::LibrarySelect&&matches!(&reply,ReadReply::Json(_)){
                     dispatcher.take_library_selection(&live)
                 }else{None};
-                if answers.try_send(NativeReadCompletion{job,reply,selection}).is_err(){break}
+                let task_selection=if matches!(&reply,ReadReply::Json(_)){dispatcher.take_task_selection(&live)}else{None};
+                if answers.try_send(NativeReadCompletion{job,reply,selection,task_selection}).is_err(){break}
             }
             dispatcher.retire();current.store(false,Ordering::Release);
         })?;
@@ -537,6 +678,9 @@ impl Worker{
         if self.active{return Ok(())} // one actual serial job through reply publication
         if let Some(job)=host.take_read(){
             control.reader.borrow_mut().read_taken(job.route());
+            if job.route()!=ReadRoute::Capabilities{
+                control.fence_task_route();control.task.borrow_mut().lose_read();
+            }
             self.jobs.as_ref().ok_or_else(||anyhow!("Read worker stopped"))?.try_send(job).map_err(|_|anyhow!("Read worker unavailable"))?;
             self.active=true;
         }
@@ -560,11 +704,15 @@ struct Runtime{
     notify_enabled:bool,
     notify_clear_pending:bool,
     notify_published:Option<Vec<u8>>,
+    task_enabled:bool,
+    task_clear_pending:bool,
+    task_published:Option<Vec<u8>>,
+    pending_task:Option<TaskJob>,
     failure:bool,
     reported:bool,
 }
 impl Runtime{
-    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,notify_enabled:false,notify_clear_pending:false,notify_published:None,failure:false,reported:false}}
+    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,notify_enabled:false,notify_clear_pending:false,notify_published:None,task_enabled:false,task_clear_pending:false,task_published:None,pending_task:None,failure:false,reported:false}}
     fn update_reader_enabled(&mut self,control:&Control){
         let enabled=!control.retiring.get()&&control.visible.get()&&self.host.as_mut().is_some_and(|host|{
             host.visible()&&host.enable_reader().unwrap_or(false)
@@ -633,12 +781,41 @@ impl Runtime{
             self.notify_clear_pending=false;
         }
     }
+    fn update_task_enabled(&mut self,control:&Control){
+        if self.task_clear_pending{self.clear_task();if self.task_clear_pending{return;}}
+        let enabled=!control.retiring.get()&&control.visible.get()&&self.host.as_mut().is_some_and(|host|host.visible()&&host.enable_task().unwrap_or(false));
+        if !enabled{self.clear_task();return;}self.task_enabled=true;
+    }
+    fn offer_task_selection(&mut self,public:&[u8],serial:u64)->bool{
+        self.task_enabled&&self.host.as_mut().is_some_and(|host|host.offer_task_selection(public,serial).unwrap_or(false))
+    }
+    fn take_task(&mut self)->Option<TaskJob>{
+        if !self.task_enabled{return None}self.host.as_mut()?.take_task()
+    }
+    fn admit_task_request(&mut self,job:&mut TaskJob)->bool{self.host.as_mut().is_some_and(|host|host.admit_task_request(job).unwrap_or(false))}
+    fn complete_task(&mut self,job:TaskJob,reply:TaskReply){
+        let published=match &reply{TaskReply::Snapshot(bytes)=>Some(bytes.clone()),_=>None};
+        if self.host.as_mut().is_some_and(|host|host.complete_task(job,reply).unwrap_or(false)){self.task_published=published;}
+        else{self.task_published=None;}
+    }
+    fn publish_task(&mut self,bytes:&[u8]){
+        let Some(host)=self.host.as_mut()else{return};
+        if self.task_published.as_deref()==Some(bytes)&&host.task_projection_current(){return;}
+        if host.publish_task_snapshot(bytes).unwrap_or(false){self.task_published=Some(bytes.to_vec());}
+    }
+    fn withdraw_task(&mut self){
+        if self.task_published.take().is_some(){if let Some(host)=self.host.as_mut(){let _=host.withdraw_task_snapshot();}}
+    }
+    fn clear_task(&mut self){
+        self.task_clear_pending|=self.task_enabled;self.task_enabled=false;self.task_published=None;
+        if self.task_clear_pending&&self.host.as_mut().is_none_or(|host|host.clear_task().is_ok()){self.task_clear_pending=false;}
+    }
     fn tick(&mut self,control:&Control,input:Option<&Input>,locale:NativeWebviewLocale)->Result<()>{
         if let (Some(expected),Some(input))=(&self.epoch,input){
             if !Arc::ptr_eq(expected,&input.epoch){control.retire();}
         }
         if control.retiring.get(){
-            self.clear_notify();control.visible.set(false);
+            self.pending_task.take();self.clear_task();self.clear_notify();control.visible.set(false);
             if let Some(worker)=&mut self.worker{worker.stop();}
             if let Some(host)=&mut self.host{if host.close().is_err(){self.failure=true;}}
             self.host.take();self.context.take();
@@ -650,13 +827,13 @@ impl Runtime{
         }
         let Some(input)=input else{return Ok(())};
         if !input.allow{
-            self.clear_notify();
+            self.clear_task();self.clear_notify();
             control.reader.borrow_mut().retire();
             if let Some(host)=&mut self.host{
                 if !self.suspended||control.suspend.replace(false){
                     // Explicitly retire browser presentation if deliverable;
                     // physical suspension below remains the actual fence.
-                    let _=host.clear_reader();
+                    control.fence_task_route();let _=host.clear_reader();
                     host.suspend().map_err(|_|anyhow!("Native child suspension failed"))?;self.suspended=true;
                 }
             }
@@ -691,7 +868,7 @@ impl Runtime{
                 .map_err(|_|anyhow!("Native WebView measured layout failed"))?;
             self.geometry=Some(shape);self.suspended=false;
         }
-        worker.send_next(host,control)?;
+        if self.pending_task.is_none(){worker.send_next(host,control)?;}
         if host.ready(){
             if !host.visible(){host.resume(&input.pinned,&control.binding,input.rect,input.scale).map_err(|_|anyhow!("Native WebView presentation failed"))?;}
             control.visible.set(host.visible());self.boot=None;

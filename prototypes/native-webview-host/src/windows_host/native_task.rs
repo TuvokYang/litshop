@@ -45,6 +45,7 @@ impl TaskLane{
  pub(super) fn new_document(&mut self){self.disable();self.projection.new_document();match self.document.checked_add(1){Some(v)=>self.document=v,None=>self.closed=true}}
  pub(super) fn close(&mut self){self.disable();self.visible=false;self.closed=true;}
  pub(super) fn disable(&mut self){self.invalidate();self.enabled=false;}
+ pub(super) fn withdraw_actions(&mut self){self.projection.withdraw_actions();}
  pub(super) fn invalidate(&mut self){
   self.projection.clear();
   if let Some(j)=self.queue.take(){j.live.store(false,Ordering::Release);}
@@ -133,6 +134,7 @@ pub(super) fn post(view:&WebView,value:Value)->Result<bool>{
  unsafe{web.PostWebMessageAsJson(&HSTRING::from(wire))?;}Ok(true)
 }
 pub(super) fn ready_wire()->Value{json!({"version":1,"type":"workbench.task.ready"})}
+pub(super) fn withdraw_wire()->Value{json!({"version":1,"type":"workbench.task.withdraw"})}
 pub(super) fn clear_wire()->Value{json!({"version":1,"type":"workbench.task.clear"})}
 pub(super) fn snapshot_wire(snapshot:Value,request_id:Option<u64>)->Value{json!({"version":1,"type":"workbench.task.snapshot","requestId":request_id,"snapshot":snapshot})}
 pub(super) fn result_wire(receipt:Value,request_id:u64)->Value{json!({"version":1,"type":"workbench.task.result","requestId":request_id,"receipt":receipt})}

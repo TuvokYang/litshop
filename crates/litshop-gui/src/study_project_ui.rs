@@ -1313,6 +1313,18 @@ impl AgentWindow {
                 div().text_xs().text_color(rgb(ds::DANGER)).child(approval_visible(error))
             }))
     }
+    /// Read-only first-use readiness. Actual exact project/navigation work
+    /// remains in native_webview_select_agent_target and its checked worker.
+    pub(crate) fn native_webview_target_primed(&self,target:&NativeWebviewOwnerSelection)->bool{
+        if !self.embedded||self.config_open||!self.conversation_navigation_enabled(){return false}
+        let (root,id,generation)=match target{
+            NativeWebviewOwnerSelection::Coordinator{root,project_id,generation,..}|NativeWebviewOwnerSelection::Task{root,project_id,generation,..}=>(root,project_id,*generation),
+            NativeWebviewOwnerSelection::Independent{..}=>return true,
+        };
+        if !self.project_ui.loaded||self.project_ui.busy(){return false}
+        let mut rows=self.project_ui.rows.iter().filter(|row|&row.id==id);
+        rows.next().is_some_and(|row|row.root==*root&&row.generation==generation)&&rows.next().is_none()
+    }
     /// Reuse the native project selection worker and existing Coordinator/task
     /// navigation. Resolve roots from the actual current catalog, never from
     /// model/WebView-supplied path strings; no additional session/grant.
