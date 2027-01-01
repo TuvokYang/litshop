@@ -11602,5 +11602,9 @@
   "reader.compare.open": {"compact": "并行阅读", "full": "并行阅读"},
   "reader.compare.close": {"compact": "结束并行阅读", "full": "结束并行阅读"},
   "reader.compare.loading": {"compact": "正在核验并打开对照文档…", "full": "正在核验并打开对照文档…"},
-  "reader.compare.copy-selection": {"compact": "复制选区", "full": "复制选区"}
+  "reader.compare.copy-selection": {"compact": "复制选区", "full": "复制选区"},
+  "reader.library.show": {"compact":"文献","full":"显示文献栏"},
+  "reader.library.hide": {"compact":"折叠","full":"折叠文献栏"},
+  "reader.library.expand": {"compact":"展开","full":"展开完整文献管理"},
+  "reader.library.pdf-navigation": {"compact":"PDF 导航","full":"PDF 导航"}
 }

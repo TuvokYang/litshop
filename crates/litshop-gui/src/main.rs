@@ -2578,9 +2578,9 @@ impl Render for Workbench {
         let busy = self.job.is_some();
         let (panes, split_total, rail_width) = self.library_split_metrics(window);
         let pane_visibility=self.library_pane_visibility();
-        let left=self.render_desktop_navigation(cx).w(px(panes.left)).h_full().min_h_0().flex_shrink_0().overflow_hidden();
-        let reading=self.comparison_open()||self.reader.is_some()||self.publication.is_some()||self.media.is_some();
-        let show_left=pane_visibility.left==library_split::LeftPane::Collections;
+        let reading=self.reader_in_center();
+        let show_left=pane_visibility.left!=library_split::LeftPane::Hidden;
+        let left=show_left.then(||self.render_library_pane(reading,panes.left,cx));
         let inspector_open=pane_visibility.right;
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
@@ -2608,14 +2608,14 @@ impl Render for Workbench {
             self.render_search_source(cx)
         } else if self.comparison_open(){
             let center=(split_total-panes.left-panes.right).max(0.);
-            self.fit_reader_comparison(center,cx);
+            if self.desktop.split_drag.is_none(){self.fit_reader_comparison(center,cx);}
             self.render_reader_comparison(center,cx)
         } else if self.media.is_some() {
             self.render_media(cx)
         } else if self.publication.is_some() {
             self.render_publication(cx)
         } else if self.reader.is_some() {
-            self.render_reader(panes,split_total,rail_width,cx)
+            self.render_reader(cx)
         } else if !self.desktop.details {
             self.render_desktop_table(cx)
         } else if let Some(item) = self.item.as_ref() {
@@ -3105,7 +3105,7 @@ impl Render for Workbench {
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(INK))
-            .child(self.render_desktop_toolbar(reading,panes,cx))
+            .children((!reading).then(||self.render_desktop_toolbar(false,panes,cx)))
             .children((self.rich_note.is_some() && !self.rich_visible && !self.trash.open && !tombstone_selected).then(|| {
                 button("restore-rich-draft", crate::i18n::action("restore-rich-draft")).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -3126,9 +3126,11 @@ impl Render for Workbench {
                     .min_h_0()
                     .relative()
                     .min_w_0()
-                    .on_drag_move(cx.listener(Self::library_drag_move))
-                    .children(show_left.then_some(left))
-                    .child(div().flex_1().min_w_0().h_full().flex().overflow_hidden().child(middle))
+                    .child(self.library_split_capture(cx))
+                    .children(left)
+                    .child(div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col().overflow_hidden()
+                        .children(self.render_document_tabs(reading,cx))
+                        .child(div().flex_1().min_h_0().min_w_0().flex().overflow_hidden().child(middle)))
                     .children(inspector_open.then_some(right.w(px(panes.right)).h_full().min_h_0().flex_shrink_0().overflow_hidden()))
                     .children(pane_visibility.rail.then(||self.desktop_inspector_rail(cx)))
                     .children(show_left.then(||self.library_split_handle(library_split::Edge::Left,panes,split_total,rail_width,cx)))

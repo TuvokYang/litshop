@@ -11602,5 +11602,9 @@
   "reader.compare.open": {"compact": "Read side by side", "full": "Read side by side"},
   "reader.compare.close": {"compact": "Close comparison", "full": "Close comparison"},
   "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"},
-  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"}
+  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"},
+  "reader.library.show": {"compact":"Library","full":"Show literature pane"},
+  "reader.library.hide": {"compact":"Collapse","full":"Collapse literature pane"},
+  "reader.library.expand": {"compact":"Expand","full":"Expand full literature management"},
+  "reader.library.pdf-navigation": {"compact":"PDF navigation","full":"PDF navigation"}
 }
