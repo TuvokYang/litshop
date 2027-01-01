@@ -43,6 +43,9 @@ pub(super) struct SessionLoop {
     #[cfg(any(test,feature="interactive-test-lane"))] fixture_lifetime:Option<FixtureLifetime>,
     #[cfg(any(test,feature="interactive-test-lane"))] fixture_reservation:Option<(String,String)>, // request, next logical id
     #[cfg(any(test,feature="interactive-test-lane"))] fixture_dispatch:Option<String>,
+    // Bounded retired request/logical identities; a cancelled prepared
+    // message cannot later be reserved with its old nonce.
+    #[cfg(any(test,feature="interactive-test-lane"))] fixture_retired_ids:BTreeSet<String>,
     #[cfg(feature="interactive-test-lane")] controlled_fixture:bool,
 }
 impl SessionLoop {
@@ -53,6 +56,7 @@ impl SessionLoop {
             #[cfg(any(test,feature="interactive-test-lane"))] fixture_lifetime:None,
             #[cfg(any(test,feature="interactive-test-lane"))] fixture_reservation:None,
             #[cfg(any(test,feature="interactive-test-lane"))] fixture_dispatch:None,
+            #[cfg(any(test,feature="interactive-test-lane"))] fixture_retired_ids:BTreeSet::new(),
             #[cfg(feature="interactive-test-lane")] controlled_fixture:false}
     }
     #[cfg(any(test,feature="interactive-test-lane"))]
@@ -102,7 +106,7 @@ impl SessionLoop {
     #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn reserve_fixture(&mut self,request:String,logical:String)->Result<()>{
         ensure!(self.fixture_ready().is_some()&&self.fixture_reservation.is_none()&&self.fixture_dispatch.is_none(),"Fixture Ready window already reserved or unavailable");
-        self.fixture_reservation=Some((request,logical));Ok(())
+        self.reserve_fresh_fixture_ids(request,logical)
     }
     /// Called only by the cross-crate controlled host after validating its
     /// exact captured session authority without the State lock. This reserves
@@ -110,7 +114,26 @@ impl SessionLoop {
     #[cfg(feature="interactive-test-lane")]
     pub(super) fn reserve_fixture_shape(&mut self,request:String,logical:String)->Result<()>{
         ensure!(self.fixture_ready_shape().is_some()&&self.fixture_reservation_available(),"Fixture Ready window already reserved or unavailable");
+        self.reserve_fresh_fixture_ids(request,logical)
+    }
+    #[cfg(any(test,feature="interactive-test-lane"))]
+    fn reserve_fresh_fixture_ids(&mut self,request:String,logical:String)->Result<()>{
+        ensure!(request!=logical&&self.fixture_retired_ids.len()<=62
+            &&!self.fixture_retired_ids.contains(&request)&&!self.fixture_retired_ids.contains(&logical),
+            "Retired or exhausted fixture request identity");
         self.fixture_reservation=Some((request,logical));Ok(())
+    }
+    /// Only the exact host-owned, never-dispatched prepared message may
+    /// abandon its reservation. This does not reset the original deadline,
+    /// logical budget, Ready witness, or consumed dispatch marker.
+    #[cfg(feature="interactive-test-lane")]
+    pub(super) fn abandon_fixture_shape(&mut self,request:&str,logical:&str)->Result<()>{
+        ensure!(self.fixture_ready_shape().is_some()&&self.fixture_reserved(request,logical)
+            &&self.fixture_dispatch.is_none()&&self.fixture_retired_ids.len()<=62,
+            "Exact pre-intent fixture reservation unavailable");
+        let (request,logical)=self.fixture_reservation.take().expect("Exact pre-intent reservation");
+        self.fixture_retired_ids.insert(request);self.fixture_retired_ids.insert(logical);
+        Ok(())
     }
     #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_reservation_available(&self)->bool{

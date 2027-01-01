@@ -290,6 +290,20 @@ impl ControlledOwnerReview{
         Ok(ControlledOwnerReviewView{task_id:task.clone(),run_id:run.clone(),schedule_revision:self.expected_head.seq,
             request_id:input.request_id().into(),review_sha256:self.review_digest()?,safe_input:safe.into(),owner_lifetime:lifetime.clone()})
     }
+    /// Verify the actual owner cancellation identity without consuming the
+    /// stored review. A wrong ID/digest/lifetime must leave it available
+    /// to its genuine owner. A previously retired owner can still abandon,
+    /// but can never subsequently approve this same review.
+    pub(crate) fn validate_decline(&self,id:&str,run:&str,decision:&ControlledOwnerDecision)->Result<()>{
+        let [Action::InteractiveOwnerTurn{task,run:bound,..},_,_]=self.actions.as_slice()else{anyhow::bail!("No prepared owner review")};
+        ensure!(task==id&&bound==run&&!decision.approved&&decision.request_id==self.request_id()
+            &&decision.review_sha256==self.review_digest()?&&self.owner_lifetime.as_ref().is_some_and(|l|l.same(&decision.owner_live)),
+            "Owner decline differs from prepared review");
+        Ok(())
+    }
+    pub(crate) fn retire_owner_review(&self){
+        if let Some(owner)=self.owner_lifetime.as_ref(){owner.revoke();}
+    }
     fn authorizes(&self,seq:u64,task:&str,run:&str,event:&OwnerTurnEvent)->bool{
         seq.checked_sub(self.expected_head.seq).and_then(|n|n.checked_sub(1)).and_then(|n|self.actions.get(n as usize))
             ==Some(&Action::InteractiveOwnerTurn{task:task.into(),run:run.into(),operation:event.clone()})
@@ -536,6 +550,23 @@ impl StudyStore{
         review.validate_batch(&self.head,&review.actions)?;
         Ok(review)
     }
+    /// Exact pre-Intent abandonment cannot modify the schedule, resurrect
+    /// an owned claim, or mint a fresh authority. The original reviewed
+    /// head may have advanced through unrelated rows; the *scope* and
+    /// absence of any owner-turn journal row must still be exact.
+    pub(crate) fn abandon_controlled_owner_review_fixture(&self,id:&str,run:&str,ready:&litshop_plugins::acp_sessions::ControlledInteractiveReady,
+        frozen:&ControlledInteractiveCheckpoint,review:ControlledOwnerReview,decision:ControlledOwnerDecision)
+        ->Result<litshop_plugins::acp_sessions::ControlledPreparedOwnerInput>{
+        review.validate_decline(id,run,&decision)?;
+        review.retire_owner_review();
+        self.validate_controlled_interactive_ready(id,run,ready,frozen)?;
+        ensure!(!self.state.interactive.owner_turns.rows.contains_key(run)&&!self.controlled_owner_reservations.contains_key(run),
+            "Durable owner intention cannot be abandoned");
+        review.validate_batch(&review.expected_head,&review.actions)?;
+        let ControlledOwnerProof::Prepared(input)=review.proof else{anyhow::bail!("Original prepared owner input unavailable")};
+        Ok(input)
+    }
+
     /// Consume an actual private review and commit the three adjacent events
     /// atomically with the existing scheduler head CAS. Revalidation callback
     /// checks exact live worker, immutable archive, disclosure and role/lease

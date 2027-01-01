@@ -280,3 +280,54 @@ requires separate actual native owner review integration, verified
 asynchronous author denial semantics (including production signals),
 and physical/native GUI acceptance. This is not a reusable paused
 provider, repeated owner queue, or automatic Coordinator continuation.
+
+
+### Linked asynchronous acceptance and pre-Intent withdrawal follow-up
+
+The exact asynchronous source `e1e909e86e16d876430916c9b95c56b75cef4730`
+was built with the locked Research test graph in 2m06s. All eleven
+controlled/replay tests passed, including the real two-actor
+Native/XML asynchronous reservation fixture (7.13s). This evidence
+is for the preceding test-only implementation, not a production mode.
+
+A prepared owner's draft is not yet an Intent. An explicit refusal
+with the matching request, review digest and original owner lifetime
+now consumes only the original private prepared review. Wrong
+identities cannot take the stored review slot. The genuine decision's
+lifetime is irrevocably retired; the sole scheduler requires the exact
+active mode, original committed checklist/dependency/lifecycle scope,
+no owner-turn journal row and no durable reservation. An unrelated
+journal head may have advanced; abandonment never re-stamps approval
+and writes no journal event.
+
+The same real SessionManager requires the original attached worker,
+remote/epoch/config/setup/Ready and persisted transcript, the exact
+still-reserved request/logical identity and the same known-false
+writer generation before locally clearing the reservation. The existing
+monotonic attempt lifetime and cumulative limits are not reset. Keep
+at most 32 withdrawn request/logical pairs in the actor; neither
+identity may be re-used. A new prepared message receives new host
+identities. Changed scope, ambiguous state, expiry, or a durable Intent
+does not regain a Ready window: retire/close/reap instead. The previous
+test-only direct commit-denial fixture still proves no partial intent
+on refusal; an explicit pre-Intent withdrawal is a separate action.
+
+New controlled real fixture (pending linked acceptance):
+
+```sh
+cargo test --locked --offline -p litshop-research --lib \
+  study_runner::tests::actual_controlled_pre_intent_decline_restores_original_ready_without_replay \
+  -- --exact --nocapture
+```
+
+Linux Native and XML cover wrong decline digest/lifetime preserving
+the original review slot, genuine withdrawal, already retired owner
+with unrelated head advancement, exact scope edit refusing release,
+same-worker/new-request retry of a *new* owner operation, no old
+request/transcript/wire, no withdrawal of a committed intent, and
+actual final completion/join/reopen. The fixture uses a local controlled
+Python protocol peer, not an external provider or executable PTC.
+There is no production change. Later ordinary owner-authored Send is
+itself the consent for the exact visible draft/actor, with no redundant
+confirmation dialog; independent material authority changes and actual
+launch continue to require the existing explicit owner reviews.

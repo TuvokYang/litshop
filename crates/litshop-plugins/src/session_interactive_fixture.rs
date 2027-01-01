@@ -436,6 +436,31 @@ impl SessionManager{
             &&guard.check_bytes(p.bound.as_bytes()).is_ok()&&authority()
             &&entry.shared.lock().is_ok_and(|s|exact(&s)&&same_guard(&authority,&s.logical.authority_guard()))
     }
+    /// Test-only pre-Intent abandonment. The sole Research scheduler has
+    /// established that no durable owner intent exists. Consume this
+    /// exact prepared token, recheck the identical physical/Ready state,
+    /// and clear only its never-dispatched reservation. No prompt or
+    /// transcript changes; the original lifetime and limits are retained.
+    pub fn abandon_controlled_owner_input(&self,id:&str,ready:&ControlledInteractiveReady,input:ControlledPreparedOwnerInput)->Result<()>{
+        ensure!(self.controlled_owner_input_current(id,ready,&input),"Exact prepared owner input changed before abandonment");
+        let entry=self.entries.get(id).context("Controlled actor unavailable")?;
+        let p=&input.prepared;
+        let authority={
+            let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled actor unavailable"))?;
+            ensure!(ready.matches_shape(entry,&s)&&s.logical.fixture_reserved(&p.request,&p.logical_id)
+                &&s.cancel.as_ref().is_some_and(|c|c.same_prompt_generation(&p.generation))
+                &&p.generation.observed_writer_admission()==Some(false),"Owner reservation is no longer pre-dispatch");
+            s.logical.authority_guard().context("Controlled owner authority unavailable")?
+        };
+        ensure!(authority()&&p.lifetime.live()&&verified_ready_transcript(id,&p.ready)?==input.prefix_sha256,"Owner abandonment authority or transcript changed");
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled actor unavailable"))?;
+        ensure!(ready.matches_shape(entry,&s)&&same_guard(&authority,&s.logical.authority_guard())
+            &&s.logical.fixture_reserved(&p.request,&p.logical_id)
+            &&s.cancel.as_ref().is_some_and(|c|c.same_prompt_generation(&p.generation))
+            &&p.generation.observed_writer_admission()==Some(false)&&p.lifetime.live(),
+            "Owner reservation changed before local abandonment");
+        s.logical.abandon_fixture_shape(&p.request,&p.logical_id)
+    }
     /// Consumes exactly the prepared reserved window. The sole Research
     /// owner must retain its original mutable writer while awaiting the
     /// returned admission observation. No retry on any error or absence.

@@ -2309,6 +2309,37 @@ impl StudyRunner {
         let view=review.native_review_view(&s.sessions.result_guard())?;
         Ok((review,view))
     }
+    /// Test-only native pre-Intent refusal. Check identity before removing
+    /// the actual host-owned review slot (wrong replies cannot destroy it).
+    /// A valid withdrawal permanently retires that decision; only a fully
+    /// current never-dispatched actor may regain the *same* Ready window.
+    #[cfg(test)]
+    fn abandon_controlled_owner_review(&mut self,id:&str,run:&str,slot:&mut Option<crate::study_scheduler::ControlledOwnerReview>,
+        decision:crate::study_scheduler::ControlledOwnerDecision)->Result<()>{
+        let review=slot.as_ref().context("Original owner review unavailable")?;
+        review.validate_decline(id,run,&decision)?;
+        let review=slot.take().expect("Exact owner decline");
+        review.retire_owner_review();
+        let s=self.state_mut();
+        let result=(||{
+            let active=s.active.get(run).context("Current controlled actor missing")?;
+            ensure!(!s.faulted&&active.controlled_interactive&&active.controlled_pending.is_none()&&active.task_id==id&&active.current(&s.store,run),
+                "Controlled owner abandonment authority changed");
+            let Phase::InteractiveAwaiting{ready,checkpoint}=&active.phase else{anyhow::bail!("Task is not awaiting exact owner input")};
+            let grant=active.grant.as_ref().context("Reviewed task lease missing")?;
+            let life=grant.lease.lifecycle().context("Reviewed lifecycle lease missing")?;
+            checkpoint.validate_live_lifecycle(&life.snapshot()?)?;
+            let input=s.store.abandon_controlled_owner_review_fixture(id,run,ready,checkpoint,review,decision)?;
+            s.sessions.abandon_controlled_owner_input(run,ready,input)
+        })();
+        // The exact owner's review is gone. If we cannot prove release,
+        // do not create a usable Ready window or replay. Retire this actor.
+        if result.is_err()&&s.active.get(run).is_some_and(|a|a.task_id==id&&!matches!(a.phase,Phase::Closing{..})){
+            s.close(run,Terminal::interrupted())?;
+        }
+        result
+    }
+
     /// Sole existing scheduler owner. Persist exact reviewed safe owner
     /// input digests first, never send from the review or on DB failure.
     /// Actual mailbox/writer settlement is deliberately not enabled here.
@@ -4035,6 +4066,119 @@ for line in sys.stdin:
                 assert_eq!(trace.lines().filter(|line|*line=="prompt").count(),success_frames+if allow{success_frames}else{first_frames});
                 let history=runner.history(0,200)?;let root=project.root().join("schedule");drop(runner);
                 let reopened=StudyStore::open(&root)?;assert_eq!(reopened.history(0,200)?,history);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_controlled_pre_intent_decline_restores_original_ready_without_replay()->Result<()>{
+        use crate::study_scheduler::TaskAgentChoice;
+        use litshop_core::Library;
+        use litshop_plugins::{agent_profiles::{AgentRegistry,AgentRoles,ResearchAccess,ResearchTransport},
+            turn_transcript::TurnTranscriptStore};
+        for transport in ["native","xml"]{
+            for scenario in ["decline","retired-owner","stale-scope"]{
+                let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");let _library=Library::open(&library)?;
+                let project=StudyProject::create(&tmp.path().join("projects"),&library,"Controlled owner withdrawal","")?;
+                let trace=tmp.path().join("actual-worker-trace");
+                let mut profile=executable_fixture(tmp.path(),CONTROLLED_INTERACTIVE_PEER);
+                profile.args=vec![transport.into(),trace.to_str().context("Fixture trace path")?.into(),"second".into()];
+                profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:false,translator:false,assistant:false,researcher:true};
+                profile.research_access=ResearchAccess::Off;
+                profile.research_transport=if transport=="native"{ResearchTransport::Native}else{ResearchTransport::Xml};
+                let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();
+                registry.insert(profile)?;registry.save(&registry_path)?;
+                let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+                let p=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Researcher,"Research",&profile.id,&profile.name)?;
+                let role=p.agent_bindings[0].clone();let mut runner=project_runner(&project);
+                let id=runner.store_mut()?.add_task(spec("A","First reviewed independent plan",vec![]))?;
+                let revision=task(&runner,&id).revision;
+                runner.assign_agent(&id,revision,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,
+                    binding:Some((role.id.clone(),role.revision))})?;
+                let review=runner.review(&id,profile.review()?)?.with_agent_role(project.clone(),role,registry_path)?
+                    .with_lifecycle(project.clone(),vec![])?.with_interactive_worker_fixture()?;
+                let factory=|binding|LifecycleLease::new(binding,&litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect(),|_,_|Ok(None));
+                let run=runner.approve_with_lifecycle(review,None,true,factory)?;
+                poll_until(&mut runner,|r|r.state().active.get(&run).is_some_and(|a|matches!(&a.phase,Phase::InteractiveAwaiting{..})));
+                let status=runner.state().sessions.status(&run).context("Actual first actor missing")?;
+                let epoch=status.session_epoch;let first=status.completed_turn.context("Actual first turn missing")?;
+                assert_eq!(first,if transport=="native"{1}else{3});
+                let request=uuid::Uuid::new_v4().to_string();let cursor=runner.snapshot()?.revision;
+                let before=runner.history(0,200)?;
+                let (review,view)=runner.review_controlled_owner_input(&id,&run,cursor,request.clone(),"This owner draft was withdrawn")?;
+                let mut slot=Some(review);let owner=view.owner_lifetime();
+                let wrong=crate::study_scheduler::ControlledOwnerDecision::from_native_response(view.request_id().into(),"0".repeat(64),false,owner.clone());
+                assert!(runner.abandon_controlled_owner_review(&id,&run,&mut slot,wrong).is_err());
+                assert!(slot.is_some()&&owner.live());
+                let foreign=crate::study_scheduler::ControlledOwnerDecision::from_native_response(view.request_id().into(),view.review_sha256().into(),false,
+                    crate::study_scheduler::ControlledOwnerLifetime::new());
+                assert!(runner.abandon_controlled_owner_review(&id,&run,&mut slot,foreign).is_err());
+                assert!(slot.is_some()&&owner.live());
+                let approve=crate::study_scheduler::ControlledOwnerDecision::from_native_response(view.request_id().into(),view.review_sha256().into(),true,owner.clone());
+                assert!(runner.abandon_controlled_owner_review(&id,&run,&mut slot,approve).is_err());
+                assert!(slot.is_some()&&owner.live());
+                assert_eq!(runner.history(0,200)?,before);
+                if scenario=="retired-owner"{
+                    // The owner closed its review surface; an unrelated
+                    // scheduler row also advanced the global head.
+                    owner.revoke();
+                    runner.state_mut().store.add_task(spec("Unrelated pending task","No provider launch",vec![]))?;
+                    assert!(runner.snapshot()?.revision>cursor);
+                }
+                if scenario=="stale-scope"{
+                    let expected=task(&runner,&id).revision;
+                    runner.state_mut().store.add_todo(cursor,&id,expected,Some(run.clone()),"New exact scope item",&||true)?;
+                }
+                let before_abandon=runner.history(0,200)?;
+                let decline=crate::study_scheduler::ControlledOwnerDecision::from_native_response(view.request_id().into(),view.review_sha256().into(),false,owner.clone());
+                let outcome=runner.abandon_controlled_owner_review(&id,&run,&mut slot,decline);
+                assert!(slot.is_none()&&!owner.live(),"Original decision is irreversibly retired");
+                assert_eq!(runner.history(0,200)?,before_abandon,"Pre-Intent release cannot append a claim or intent");
+                if scenario=="stale-scope"{
+                    assert!(outcome.is_err());
+                    poll_until(&mut runner,|r|r.active_count()==0);
+                    assert_eq!(task(&runner,&id).status,TaskStatus::Interrupted);
+                    assert!(!task(&runner,&id).result_usable);
+                    let raw=std::fs::read_to_string(&trace)?;
+                    assert_eq!(raw.lines().filter(|line|*line=="prompt").count(),first as usize);
+                    assert_eq!(runner.state().sessions.owned_worker_count(),0);
+                    continue;
+                }
+                outcome?;
+                assert_eq!(runner.active_count(),1);
+                let parked=runner.state().sessions.status(&run).context("Original Ready missing")?;
+                assert_eq!(parked.session_epoch,epoch);assert_eq!(parked.completed_turn,Some(first));
+                let cursor=runner.snapshot()?.revision;
+                assert!(runner.review_controlled_owner_input(&id,&run,cursor,request.clone(),"Review the additional observation").is_err(),"Retired original request cannot be prepared again");
+                let new_request=uuid::Uuid::new_v4().to_string();
+                let (review,view)=runner.review_controlled_owner_input(&id,&run,cursor,new_request.clone(),"Review the additional observation")?;
+                let live=view.owner_lifetime();
+                assert!(live.live()&&view.request_id()!=request);
+                let decision=crate::study_scheduler::ControlledOwnerDecision::from_native_response(view.request_id().into(),view.review_sha256().into(),true,live);
+                let intent=runner.commit_controlled_owner_input(&id,&run,review,decision,&||true)?;
+                // The former review slot is empty. Neither an old decline
+                // nor a fresh empty slot can retire a durable intent.
+                let stale=crate::study_scheduler::ControlledOwnerDecision::from_native_response(request.clone(),"0".repeat(64),false,owner);
+                assert!(runner.abandon_controlled_owner_review(&id,&run,&mut slot,stale).is_err());
+                runner.begin_controlled_owner_intent(&id,&run,intent,Arc::new(||true))?;
+                poll_until(&mut runner,|r|r.active_count()==0);
+                assert_eq!(runner.state().sessions.owned_worker_count(),0);
+                assert_eq!(task(&runner,&id).status,TaskStatus::Succeeded);
+                assert!(task(&runner,&id).result_usable);
+                let transcript=TurnTranscriptStore::device_existing()?.context("Actual transcript unavailable")?;
+                let rows=transcript.list_session(&run,10)?;
+                assert_eq!(rows.len(),if transport=="native"{2}else{5});
+                assert!(rows.iter().all(|row|row.session_epoch==epoch));
+                assert_eq!(transcript.read(&epoch,first+1)?.start.user_text,"Review the additional observation");
+                let history=runner.history(0,200)?;
+                assert!(!serde_json::to_string(&history)?.contains(&request),"Withdrawn request absent from durable journal");
+                let trace=std::fs::read_to_string(&trace)?;
+                assert_eq!(trace.lines().filter(|line|*line=="spawn").count(),1);
+                assert_eq!(trace.lines().filter(|line|*line=="prompt").count(),if transport=="native"{2}else{5});
+                let root=project.root().join("schedule");drop(runner);
+                assert_eq!(StudyStore::open(&root)?.history(0,200)?,history);
             }
         }
         Ok(())
