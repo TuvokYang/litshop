@@ -16,6 +16,10 @@ use wry::{http::{Request,Response}, NewWindowResponse, Rect, RequestAsyncRespond
 include!(concat!(env!("OUT_DIR"),"/approved_assets.rs"));
 mod owner_guard;
 mod native_menu;
+mod native_notify;
+pub use native_notify::{NotifyJob,NotifyReply};
+use native_notify::NotifyLane;
+use crate::protocol::NativeNotifyRequest;
 pub use native_menu::{MenuJob,MenuReply};
 use native_menu::MenuLane;
 use crate::protocol::{NativeMenuCapability,NativeMenuOutcome,NativeMenuRequest};
@@ -181,7 +185,7 @@ impl Drop for ProvisionalView<'_>{
 }
 /// Hold in the exact GPUI root entity, never in an unrelated detached modal.
 pub struct NativeWebViewHost {
-    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
+    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, notify:Rc<RefCell<NotifyLane>>, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
 }
 impl NativeWebViewHost {
     /// # Safety
@@ -203,14 +207,16 @@ impl NativeWebViewHost {
         let page_loaded=Rc::new(std::cell::Cell::new(false));let page_state=page_loaded.clone();
         let menu=Rc::new(RefCell::new(MenuLane::new(owner.inner.clone())));
         let nav_menu=menu.clone();let load_menu=menu.clone();
+        let notify=Rc::new(RefCell::new(NotifyLane::new(owner.inner.clone())));
+        let nav_notify=notify.clone();let load_notify=notify.clone();
         let view=WebViewBuilder::new_with_web_context(context)
             .with_https_scheme(true).with_visible(false).with_devtools(false)
             .with_incognito(true).with_clipboard(false).with_autoplay(false)
             .with_default_context_menus(false).with_browser_accelerator_keys(false)
             .with_new_window_req_handler(|_,_|NewWindowResponse::Deny)
             .with_download_started_handler(|_,_|false)
-            .with_navigation_handler(move|url|{let allow=url==ENTRY_URL && nav_router.borrow().active();if allow{nav_menu.borrow_mut().new_document();}allow})
-            .with_on_page_load_handler(move|event,url|{if url==ENTRY_URL||url=="litshop://localhost/browser.html"{let done=matches!(event,wry::PageLoadEvent::Finished);page_state.set(done);if !done{load_menu.borrow_mut().new_document();}}})
+            .with_navigation_handler(move|url|{let allow=url==ENTRY_URL && nav_router.borrow().active();if allow{nav_menu.borrow_mut().new_document();nav_notify.borrow_mut().new_document();}allow})
+            .with_on_page_load_handler(move|event,url|{if url==ENTRY_URL||url=="litshop://localhost/browser.html"{let done=matches!(event,wry::PageLoadEvent::Finished);page_state.set(done);if !done{load_menu.borrow_mut().new_document();load_notify.borrow_mut().new_document();}}})
             .with_asynchronous_custom_protocol(protocol::SCHEME.into(),move|_,request,responder|route_request(&protocol_router,request,responder))
             .build_as_child(&container)?;
         let mut provisional=ProvisionalView{view:Some(view),container:&container,owner:owner.inner.clone()};
@@ -220,13 +226,14 @@ impl NativeWebViewHost {
         }
         install_filters(provisional.view.as_ref().expect("provisional view"))?;
         native_menu::install(provisional.view.as_ref().expect("provisional view"),menu.clone())?;
+        native_notify::install(provisional.view.as_ref().expect("provisional view"),notify.clone())?;
         if !container.current()||!owner.pin_current(hwnd){return Err(denied("native owner changed while installing filters").into())}
         // Close request during construction: drop actual view/container while
         // the native creation guard still holds; no child publication. The
         // owner subsequently replays the exact deferred ordinary close.
         if !creation.publish(){return Err(denied("owner close deferred during attach").into())}
         let view=provisional.take();drop(provisional);
-        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
+        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,notify,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
     }
     fn check(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<&WebView>{
         if !Rc::ptr_eq(&self.owner,&owner.inner)||!self.owner.live.get()||!owner.pin_current(self.hwnd)||!self.owner_pin.current(self.hwnd)||exact_hwnd(window)?!=self.hwnd {
@@ -240,7 +247,7 @@ impl NativeWebViewHost {
     /// Failure => drop/close child before opening modal; never rely on an
     /// overlapping GPUI overlay to prevent child-window input.
     pub fn suspend(&mut self)->Result<()>{
-        self.visible=false;self.menu.borrow_mut().visibility(false);self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
+        self.visible=false;self.menu.borrow_mut().visibility(false);self.notify.borrow_mut().visibility(false);self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
         if let Some(view)=&self.view {
             let _call=self.owner.call(true)?;
             let container=self.container.as_ref().ok_or_else(||denied("private child missing"))?;
@@ -295,7 +302,7 @@ impl NativeWebViewHost {
             if !self.started {view.load_url(ENTRY_URL)?;}
             Ok(())
         })();
-        if result.is_ok(){self.started=true;self.visible=show;self.menu.borrow_mut().visibility(show);} else if self.suspend().is_err(){let _=self.close_inner();}
+        if result.is_ok(){self.started=true;self.visible=show;self.menu.borrow_mut().visibility(show);self.notify.borrow_mut().visibility(show);} else if self.suspend().is_err(){let _=self.close_inner();}
         result
     }
     pub fn focus(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<()>{
@@ -426,12 +433,91 @@ impl NativeWebViewHost {
             _=>Ok(false),
         }
     }
+    /// Enable only after the actual Workbench has connected its same-window
+    /// NativeNotifyBridge. Visibility and initial read readiness alone grant nothing.
+    pub fn enable_notify(&mut self)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.notify.borrow_mut().disable();return Ok(false)}
+        Ok(self.notify.borrow_mut().enable())
+    }
+    /// The existing view still holds an actual Notify projection. Repeated
+    /// identical updates are unnecessary, but a new hidden/reloaded document
+    /// must be re-projected even when the underlying Notify has not changed.
+    pub fn notify_projection_current(&self)->bool{
+        self.menu_view().is_some()&&self.notify.borrow().projection_current()
+    }
+    /// Owner STA only; not part of the serial read dispatcher.
+    pub fn take_notify(&mut self)->Option<NotifyJob>{
+        let Some(view)=self.menu_view()else{self.notify.borrow_mut().disable();return None};
+        let _call=self.owner.call(false).ok()?;
+        if !native_menu::current_document(view){self.notify.borrow_mut().disable();return None}
+        self.notify.borrow_mut().take()
+    }
+    /// Before actual NativeNotifyBridge::apply, consume this exact one-use
+    /// displayed revision, without running any operation in this transport.
+    /// Job.current remains the live physical permit for the owner's final check.
+    pub fn admit_notify_intent(&mut self,job:&mut NotifyJob)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.notify.borrow_mut().disable();return Ok(false)}
+        Ok(self.notify.borrow_mut().admit_intent(job))
+    }
+    fn post_notify_snapshot(&self,bytes:&[u8],job:Option<&NotifyJob>)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.notify.borrow_mut().disable();return Ok(false)}
+        let Some((snapshot,receipt))=native_notify::checked_snapshot(bytes)else{return Ok(false)};
+        let publication={let lane=self.notify.borrow();if job.is_some_and(|j|!lane.same_document(j)){return Ok(false)}lane.publication_context(&receipt)};
+        let Some((document,surface))=publication else{return Ok(false)};
+        if !native_notify::post(view,native_notify::snapshot_wire(snapshot,job.map(|j|j.request().request_id())))?{return Ok(false)}
+        Ok(self.notify.borrow_mut().publish_after_post(receipt,document,surface))
+    }
+    /// Push real actual owner projection only while no request is outstanding.
+    /// The owner compares NativeNotifyView revision before periodic publication.
+    pub fn publish_notify_snapshot(&mut self,bytes:&[u8])->Result<bool>{
+        if !self.notify.borrow_mut().idle(){return Ok(false)}
+        self.post_notify_snapshot(bytes,None)
+    }
+    /// Retire actual Notify presentation explicitly, not clear the real inbox.
+    /// No old actions on resume until owner explicitly reconnects and projects.
+    pub fn clear_notify(&mut self)->Result<()>{
+        self.notify.borrow_mut().disable();
+        if !self.owner.live.get()||!self.owner_pin.current(self.hwnd)||!self.container.as_ref().is_some_and(|c|c.current()){return Ok(())}
+        if let Some(view)=self.view.as_ref(){let _call=self.owner.call(true)?;let _=native_notify::post(view,native_notify::clear_wire())?;}
+        Ok(())
+    }
+    /// An action response requires the actual owner's higher revision, not an
+    /// inferred empty inbox or acknowledgement. On stale/read failure send
+    /// unavailable if still current. Never retry a mutation automatically.
+    pub fn complete_notify(&mut self,job:NotifyJob,reply:NotifyReply)->Result<bool>{
+        if !self.notify.borrow_mut().consume(&job){return Ok(false)}
+        let request_id=job.request().request_id();
+        if let NotifyReply::Snapshot(bytes)=reply{
+            let checked=native_notify::checked_snapshot(&bytes);
+            let valid=match (job.request(),checked.as_ref()){
+                (NativeNotifyRequest::Read{..},Some(_))=>true,
+                (NativeNotifyRequest::Intent{intent,..},Some((_,receipt)))=>job.admitted()&&receipt.scope==intent.scope()&&receipt.epoch==intent.epoch()&&receipt.revision>intent.revision(),
+                _=>false,
+            };
+            if valid&&self.post_notify_snapshot(&bytes,Some(&job))?{return Ok(true)}
+        }
+        // Drop locally displayed capability on an unavailable/invalid owner
+        // reply; a fresh explicit read may restore verified current revision.
+        if !self.notify.borrow().same_document(&job){return Ok(false)}
+        self.notify.borrow_mut().invalidate();
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view)||!self.notify.borrow().same_document(&job){return Ok(false)}
+        let _=native_notify::post(view,native_notify::unavailable_wire(request_id))?;
+        Ok(false)
+    }
     /// Existing native close/dirty guard calls this only after it has itself
     /// approved closure. A failed child cleanup remains observable; ordinary
     /// user close must not be silently converted to a direct window removal.
     pub fn close(&mut self)->Result<()>{self.close_inner()}
     fn close_inner(&mut self)->Result<()>{
-        self.visible=false;self.menu.borrow_mut().close();self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
+        self.visible=false;self.menu.borrow_mut().close();self.notify.borrow_mut().close();self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
         if self.view.is_none()&&self.container.is_none(){return Ok(())}
         self.owner.begin_drop();
         if self.container.as_ref().is_some_and(|c|c.current()){respond_pending(pending,409);}else{drop(pending);}

@@ -120,7 +120,7 @@ impl MenuLane{
 /// Read an actual null-terminated COM wide string without unbounded Rust
 /// allocation. COM allocates it before our callback; the existing trusted
 /// immutable page/CSP boundary still matters. Free even invalid/oversized.
-fn bounded_text(raw:PWSTR,max:usize)->Option<String>{
+pub(super) fn bounded_text(raw:PWSTR,max:usize)->Option<String>{
     if raw.is_null(){return None}
     let result=(||{
         let mut units=Vec::with_capacity(max.min(128));
@@ -134,20 +134,20 @@ fn bounded_text(raw:PWSTR,max:usize)->Option<String>{
     unsafe{CoTaskMemFree(Some(raw.0.cast()));}
     result
 }
-fn sender_source(web:&ICoreWebView2)->bool{
+pub(super) fn sender_source(web:&ICoreWebView2)->bool{
     let mut raw=PWSTR::null();
     let ok=unsafe{web.Source(&mut raw)}.is_ok();
     let source=bounded_text(raw,128);
     ok&&source.as_deref()==Some(ENTRY_URL)
 }
 pub(super) fn current_document(view:&WebView)->bool{sender_source(&view.webview())}
-fn event_source(args:&ICoreWebView2WebMessageReceivedEventArgs)->bool{
+pub(super) fn event_source(args:&ICoreWebView2WebMessageReceivedEventArgs)->bool{
     let mut raw=PWSTR::null();
     let ok=unsafe{args.Source(&mut raw)}.is_ok();
     let source=bounded_text(raw,128);
     ok&&source.as_deref()==Some(ENTRY_URL)
 }
-fn no_additional_objects(args:&ICoreWebView2WebMessageReceivedEventArgs)->bool{
+pub(super) fn no_additional_objects(args:&ICoreWebView2WebMessageReceivedEventArgs)->bool{
     // The newer Runtime required by the existing all-source filter also
     // supports this interface. Permit a successful null collection or an
     // actual empty collection; never inspect/unwrap a transferred File or
