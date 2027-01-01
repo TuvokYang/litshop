@@ -356,7 +356,7 @@ fn handoff_prompt(mut prompt:String,review:Option<&ReviewedHandoffs>)->Result<St
 /// Explicit test-only owner review for atomic launch evidence, with no
 /// worker spawn until a separate real interactive mode is implemented.
 #[cfg(test)]
-struct InteractiveLaunchFixtureReview{owner_nonce:String,deny_commit:bool}
+struct InteractiveLaunchFixtureReview{owner_nonce:String,deny_commit:bool,start_worker:bool}
 
 /// Nonserializable, single-use review tied to this exact running scheduler
 /// instance and dependency revisions, not merely a task ID or profile name.
@@ -397,8 +397,14 @@ impl StudyAttemptReview {
             &&self.delegated_admission.is_none()&&self.role.as_ref().is_some_and(|role|role.binding.role!=StudyAgentRole::Coordinator)
             &&self.lifecycle.is_some()&&self.owner_rules.is_some(),
             "Interactive launch fixture requires explicitly reviewed registered child and lifecycle");
-        self.interactive_launch_fixture=Some(InteractiveLaunchFixtureReview{owner_nonce:uuid::Uuid::new_v4().to_string(),deny_commit});
+        self.interactive_launch_fixture=Some(InteractiveLaunchFixtureReview{owner_nonce:uuid::Uuid::new_v4().to_string(),deny_commit,start_worker:false});
         Ok(self)
+    }
+    #[cfg(test)]
+    fn with_interactive_worker_fixture(self)->Result<Self>{
+        let mut review=self.with_interactive_launch_fixture(false)?;
+        review.interactive_launch_fixture.as_mut().expect("controlled review").start_worker=true;
+        Ok(review)
     }
     pub fn is_resident_literature_verifier(&self)->bool{self.resident_verifier}
     pub fn prompt_graph_receipt(&self)->Option<&crate::prompt_framework::PromptGraphAttemptReceipt>{self.prompt_binding.as_ref().and_then(|b|b.durable_receipt())}
@@ -685,6 +691,8 @@ enum Phase {
     Opening { prompt: String },
     Waiting { turn: u64 },
     ResidentIdle,
+    #[cfg(test)]
+    InteractiveAwaiting{ready:litshop_plugins::acp_sessions::ControlledInteractiveReady},
     Closing { terminal: Terminal, joined: bool },
 }
 struct Active {
@@ -705,6 +713,7 @@ struct Active {
     resident:Option<ResidentValidationRuntime>,
     handoffs:Option<ReviewedHandoffs>,
     prompt_binding:Option<crate::prompt_framework::FrozenTaskBinding>,
+    #[cfg(test)] controlled_interactive:bool,
 }
 impl Active {
     fn current(&self,store:&StudyStore,run:&str)->bool{
@@ -841,6 +850,10 @@ impl RunnerState {
         changed
     }
     fn close(&mut self, run: &str, terminal: Terminal) -> Result<()> {
+        #[cfg(test)]
+        let terminal=if terminal.status==TaskStatus::Succeeded&&self.active.get(run).is_some_and(|a|a.controlled_interactive){
+            Terminal{status:TaskStatus::Interrupted,output:"Controlled interactive final success remains disabled".into()}
+        }else{terminal};
         if let Some(driver)=self.native_resident.as_mut().filter(|driver|driver.owns_run(run)){
             if driver.revoke_pending(&mut self.store,terminal.status==TaskStatus::Cancelled).is_err(){self.faulted=true;}
         }
@@ -937,6 +950,13 @@ impl RunnerState {
             };
             return Ok(true);
         }
+        #[cfg(test)]
+        if self.active[run].controlled_interactive&&!self.sessions.controlled_interactive_worker_live(run){
+            // Do not free the slot on lifetime expiry: close and join
+            // actual owned worker on the normal terminal path.
+            self.close(run,Terminal{status:TaskStatus::Interrupted,output:"Controlled interactive actor expired or unavailable".into()})?;
+            return Ok(true);
+        }
         let status = self.sessions.status(run).context("Owned ACP session disappeared")?;
         if let Some(pending)=self.active[run].resident.as_ref().and_then(|r|r.pending.as_ref()){
             if !pending.claim.current(&||true){
@@ -1021,6 +1041,27 @@ impl RunnerState {
                     // merely because the provider has returned a batch.
                     if self.active[run].resident.is_some(){return Ok(observation);}
                     let turn=*turn;
+                    #[cfg(test)]
+                    if self.active[run].controlled_interactive&&self.active[run].xml_job.is_none()
+                        &&self.sessions.logical_terminal(run).is_some_and(|t|t.reason==litshop_plugins::agent_loop::TerminalReason::AwaitingOwnerInput){
+                        let id=self.active[run].task_id.clone();
+                        let witness=self.sessions.take_controlled_interactive_ready(run);
+                        match witness{
+                            Ok(Some(ready)) if self.store.validate_controlled_interactive_ready(&id,run,&ready).is_ok()
+                                &&self.sessions.controlled_interactive_ready_current(run,&ready)=>{
+                                // Only the real current worker can enter
+                                // the parked state. Keep the durable task
+                                // Running, same owned worker and slot. No
+                                // owner input or final success is sent here.
+                                self.active.get_mut(run).unwrap().phase=Phase::InteractiveAwaiting{ready};
+                                return Ok(true)
+                            }
+                            _=>{
+                                self.close(run,Terminal{status:TaskStatus::Interrupted,output:"Exact controlled interactive Ready unavailable".into()})?;
+                                return Ok(true)
+                            }
+                        }
+                    }
                     if self.active[run].xml{return self.poll_xml(run,turn,observation);}
                     let saved = self.sessions.last_turn(run);
                     let terminal = if let Some(saved) = saved.filter(|s| s.turn == turn && status.completed_turn == Some(turn)) {
@@ -1043,6 +1084,15 @@ impl RunnerState {
                     Ok(true)
                 }
                 Phase::ResidentIdle=>Ok(observation),
+                #[cfg(test)]
+                Phase::InteractiveAwaiting{ready}=>{
+                    let id=&self.active[run].task_id;
+                    if self.sessions.controlled_interactive_ready_current(run,ready)
+                        &&self.store.validate_controlled_interactive_ready(id,run,ready).is_ok(){
+                        return Ok(observation)
+                    }
+                    self.close(run,Terminal::stale())?;Ok(true)
+                }
                 Phase::Closing { .. } => unreachable!(),
             },
             SessionPhase::Opening | SessionPhase::Running | SessionPhase::Closing => Ok(observation),
@@ -1895,6 +1945,10 @@ impl StudyRunner {
         })();
         let setup=match setup{Ok(setup)=>setup,Err(error)=>{s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Reviewed session setup failed; no process started")?;return Err(error);}};
         #[cfg(test)]
+        let mut normal_setup=Some(setup);
+        #[cfg(test)]
+        let mut controlled_setup=None;
+        #[cfg(test)]
         if let Some(fixture)=review.interactive_launch_fixture.as_ref(){
             // Actual existing owner-reviewed role/profile/rules/grant,
             // actual sole Claim and exact original setup. The fixture
@@ -1904,7 +1958,7 @@ impl StudyRunner {
             let active_grant=grant.as_ref().context("Interactive launch fixture authority missing")?;
             let rules=review.owner_rules.as_ref().context("Interactive launch fixture owner rules missing")?;
             let guard=s.sessions.result_guard();
-            let sealed=match review.launch.effective_tool_transport().and_then(|transport|setup.freeze_reviewed_task_setup(transport,&guard)){
+            let sealed=match review.launch.effective_tool_transport().and_then(|transport|normal_setup.take().context("Missing original task setup")?.freeze_reviewed_task_setup(transport,&guard)){
                 Ok(setup)=>setup,
                 Err(error)=>{s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Reviewed interactive setup unavailable; no process started")?;return Err(error);}
             };
@@ -1913,10 +1967,16 @@ impl StudyRunner {
                 let next=checks.get()+1;checks.set(next);
                 role.current()&&active_grant.lease.authorized()&&(!fixture.deny_commit||next==1)
             };
-            let result=s.store.commit_reviewed_interactive_launch_fixture(&task.id,&run,agent_receipt,
+            let result=s.store.commit_reviewed_interactive_launch_fixture(&task.id,&run,agent_receipt.clone(),
                 review.lifecycle.as_ref().is_some_and(|c|c.descriptor_title.is_some()),sealed,fixture.owner_nonce.clone(),
                 rules,&active_grant.definitions,&guard,&authorize);
             let outcome=match result{
+                Ok(sealed) if fixture.start_worker=>{
+                    match s.store.controlled_interactive_launch_lifetime(&task.id,&run,&sealed){
+                        Ok(lifetime)=>{controlled_setup=Some((sealed,lifetime));Ok(())}
+                        Err(error)=>Err(error),
+                    }
+                }
                 Ok(sealed)=>{
                     ensure!(s.store.finish(&task.id,&run,TaskStatus::Succeeded,"Unsupported interactive completion").is_err(),
                         "A launch receipt cannot authorize final success");
@@ -1927,19 +1987,27 @@ impl StudyRunner {
                 }
                 Err(error)=>Err(error),
             };
-            if let Err(e)=active_grant.revoke(){s.faulted=true;return Err(e.context("Controlled interactive launch grant could not retire"));}
-            if s.store.snapshot().is_err(){s.faulted=true;return Err(anyhow!("Controlled launch journal uncertain; reopen to recover, no process started"));}
-            if let Err(e)=s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Controlled reviewed interactive launch CAS; no process started"){
-                s.faulted=true;return Err(e);
+            if controlled_setup.is_none(){
+                if let Err(e)=active_grant.revoke(){s.faulted=true;return Err(e.context("Controlled interactive launch grant could not retire"));}
+                if s.store.snapshot().is_err(){s.faulted=true;return Err(anyhow!("Controlled launch journal uncertain; reopen to recover, no process started"));}
+                if let Err(e)=s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Controlled reviewed interactive launch CAS; no process started"){
+                    s.faulted=true;return Err(e);
+                }
+                if outcome.is_ok(){s.store.assert_interactive_launch_fixture_replay_denied(&run)?;}
+                return outcome.map(|()|run);
             }
-            if outcome.is_ok(){s.store.assert_interactive_launch_fixture_replay_denied(&run)?;}
-            return outcome.map(|()|run);
         }
-        // Never dispatch before this durable event, even if launch itself
-        // fails. Reopening a crashed scheduler interrupts; never replays.
-        if let Err(e) = s.store.mark_running_with_agent_descriptor(&task.id, &run,Some(agent_receipt),review.lifecycle.as_ref().is_some_and(|c|c.descriptor_title.is_some())) {
-            s.faulted = true;
-            return Err(e.context("Could not commit running attempt; no process was launched"));
+        // Never dispatch before the durable Running event. The controlled
+        // fixture has already committed it atomically with its mode.
+        #[cfg(test)]
+        let controlled_interactive=controlled_setup.is_some();
+        #[cfg(not(test))]
+        let controlled_interactive=false;
+        if !controlled_interactive{
+            if let Err(e) = s.store.mark_running_with_agent_descriptor(&task.id, &run,Some(agent_receipt),review.lifecycle.as_ref().is_some_and(|c|c.descriptor_title.is_some())) {
+                s.faulted = true;
+                return Err(e.context("Could not commit running attempt; no process was launched"));
+            }
         }
         let choices = review.launch.profile().config_choices.iter().map(|c| c.acp()).collect();
         // Recheck project authority after the durable claim, immediately
@@ -1952,7 +2020,15 @@ impl StudyRunner {
             }
             return Err(anyhow!("Reviewed research authority changed before launch"));
         }
-        if let Err(_) = s.sessions.open_new_with_setup(run.clone(), review.launch, choices, setup, true, |_| None) {
+        #[cfg(test)]
+        let opened=if let Some((sealed,lifetime))=controlled_setup{
+            s.sessions.open_controlled_interactive_fixture(run.clone(),review.launch,choices,sealed,lifetime)
+        }else{
+            s.sessions.open_new_with_setup(run.clone(),review.launch,choices,normal_setup.take().expect("Original OneShot setup"),true,|_|None)
+        };
+        #[cfg(not(test))]
+        let opened=s.sessions.open_new_with_setup(run.clone(),review.launch,choices,setup,true,|_|None);
+        if let Err(_) = opened {
             // No owned worker was created on an immediate open error.
             if let Err(e) = s.store.finish(&task.id, &run, TaskStatus::Failed, "ACP launch could not be started.") {
                 s.faulted = true;
@@ -1980,7 +2056,8 @@ impl StudyRunner {
         let bound_ok=bound.is_ok();
         let environment=bound.ok().flatten();
         s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
-            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),live_text_turn:None,transcript_scope:scope,environment,xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs,prompt_binding:review.prompt_binding });
+            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),live_text_turn:None,transcript_scope:scope,environment,xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs,prompt_binding:review.prompt_binding,
+            #[cfg(test)] controlled_interactive });
         if !bound_ok{s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
         Ok(run)
     }

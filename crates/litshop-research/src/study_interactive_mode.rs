@@ -238,6 +238,51 @@ impl StudyStore{
             &&guard.check_json(&domain_schema).is_ok()&&launch.setup.revalidate(guard).is_ok(),Some(&launch))?;
         Ok(launch.setup)
     }
+    /// Exact durable fresh Running+mode receipt must bind the same original
+    /// owned setup before the controlled worker can launch.
+    pub(crate) fn controlled_interactive_launch_lifetime(&self,id:&str,run:&str,
+        setup:&litshop_plugins::acp::ReviewedTaskSetup)->Result<std::time::Duration>{
+        self.healthy()?;
+        let mode=self.state.interactive.receipts.get(run).context("Interactive mode was not durably recorded")?;
+        let record=self.state.attempt(id,run)?;
+        mode.validate_running(record)?;
+        let seal=mode.launch_seal.as_ref().context("Reviewed interactive setup seal missing")?;
+        let binding=setup.task_binding();
+        ensure!(mode.task_id==id&&mode.run_id==run&&setup.digest()==seal.setup_sha256&&binding.task_revision==seal.pending_revision
+            &&binding.project_id==mode.project_id&&binding.project_revision==mode.project_generation
+            &&binding.task_id==id&&binding.run_id==run,"Owned setup differs from committed interactive mode");
+        let ExecutionMode::Interactive{limits}=&mode.execution else{anyhow::bail!("Interactive launch mode missing")};
+        Ok(std::time::Duration::from_millis(limits.max_lifetime_ms))
+    }
+    /// Validate the real move-only first logical Ready witness against
+    /// durable current mode/role/setup, actual Claim source revision and
+    /// lifecycle/dependency/checklist. No current owner-turn action
+    /// authoring yet; this is a controlled parked actor proof only.
+    pub(crate) fn validate_controlled_interactive_ready(&self,id:&str,run:&str,
+        ready:&litshop_plugins::acp_sessions::ControlledInteractiveReady)->Result<()>{
+        self.healthy()?;
+        let mode=self.state.interactive.receipts.get(run).context("Interactive mode missing")?;
+        let record=self.state.attempt(id,run)?;
+        let seal=mode.launch_seal.as_ref().context("Reviewed interactive setup seal missing")?;
+        ensure!(ready.setup_sha256()==seal.setup_sha256&&mode.task_id==id&&mode.run_id==run
+            &&!self.state.resident_task(id,true),"Actual Ready differs from durable reviewed actor");
+        let prefix=self.state.interactive.owner_turns.prefix(run).context("Missing actual lifecycle commitment")?;
+        let (checklist_sha256,dependency_fence_sha256)=self.state.interactive_scope_commitments(id,run)?;
+        let terminal=ready.terminal();let binding=ready.binding();
+        let checkpoint=owner_turn::AwaitCheckpoint{
+            actor:owner_turn::Actor{project_id:mode.project_id.clone(),generation:mode.project_generation,
+                task_id:id.into(),run_id:run.into(),task_revision:record.task.revision,mode_sha256:owner_turn::mode_fingerprint(mode)?,
+                session_epoch:terminal.key.session_epoch.clone(),remote_sha256:ready.remote_sha256().into(),config_revision:binding.config_revision},
+            completed_logical_id:terminal.key.logical_id.clone(),
+            first_physical_turn:terminal.initial_turn.context("Missing actual first physical turn")?,
+            final_physical_turn:terminal.final_turn.context("Missing actual final physical turn")?,
+            started_count:ready.started_count(),provider_rounds:terminal.provider_rounds,tool_calls:terminal.admitted_tool_calls,
+            bounded_bytes:terminal.bounded_bytes,transcript_prefix_sha256:ready.transcript_prefix_sha256().into(),
+            lifecycle_count:prefix.count,lifecycle_prefix_sha256:prefix.sha256.clone(),checklist_sha256,dependency_fence_sha256,
+        };
+        checkpoint.validate_ready_identity(mode,record,binding,terminal,prefix,
+            &checkpoint.checklist_sha256,&checkpoint.dependency_fence_sha256)
+    }
     pub(crate) fn assert_interactive_launch_fixture_replay_denied(&mut self,run:&str)->Result<()>{
         let receipt=self.state.interactive.receipts.get(run).context("Missing reviewed interactive receipt")?.clone();
         let before=self.head.clone();
