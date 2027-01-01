@@ -6,6 +6,12 @@ use super::*;
 use crate::agent_loop::{LoopTerminal,TaskAttemptBinding};
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 
+#[cfg(feature="interactive-test-lane")]
+pub const CONTROLLED_MAX_ROUNDS:u32=32;
+#[cfg(feature="interactive-test-lane")]
+pub const CONTROLLED_MAX_CALLS:u32=32;
+#[cfg(feature="interactive-test-lane")]
+pub const CONTROLLED_MAX_BYTES:u64=1024*1024;
 fn sha(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
 
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -177,6 +183,80 @@ impl SessionManager{
         ensure!(witness.matches_shape(entry,&s),"Stale controlled interactive expiry");
         s.logical.fixture_lifetime().context("Controlled interactive lifetime missing")?.advance_to_deadline();
         Ok(())
+    }
+}
+
+
+#[cfg(feature="interactive-test-lane")]
+pub struct ControlledCompletedTurn{
+    first:FixtureReady,terminal:LoopTerminal,seal:String,prefix_sha256:String,final_sha256:String,
+    native_output_sha256:Option<String>,
+}
+#[cfg(feature="interactive-test-lane")]
+impl ControlledCompletedTurn{
+    pub fn terminal(&self)->&LoopTerminal{&self.terminal}
+    pub fn first_terminal(&self)->&LoopTerminal{&self.first.previous}
+    pub fn setup_sha256(&self)->&str{&self.seal}
+    pub fn transcript_prefix_sha256(&self)->&str{&self.prefix_sha256}
+    pub fn final_transcript_sha256(&self)->&str{&self.final_sha256}
+    pub fn native_output_sha256(&self)->Option<&str>{self.native_output_sha256.as_deref()}
+    pub fn remote_sha256(&self)->&str{&self.first.remote_sha256}
+    pub fn config_revision(&self)->u64{self.first.config_revision}
+    pub fn local_id(&self)->&str{self.first.scope.task_attempt_id.as_deref().unwrap_or("")}
+}
+#[cfg(feature="interactive-test-lane")]
+impl SessionManager{
+    /// Actual logical completion, separate from writer admission. Verify
+    /// same attached actor and full exact persisted physical transcript;
+    /// the scheduler still must validate actual lifecycle report and reap.
+    pub fn controlled_completed_turn(&self,id:&str,ready:&ControlledInteractiveReady)->Result<ControlledCompletedTurn>{
+        use crate::{agent_loop::TerminalReason,turn_telemetry::TurnOutcome,turn_transcript::TurnTranscriptStore};
+        let entry=self.entries.get(id).context("Controlled completion actor unavailable")?;
+        let observe=|s:&State|->Result<(LoopTerminal,crate::acp::OwnedTurnGuard)>{
+            let t=s.logical.machine.as_ref().and_then(|m|m.terminal()).context("Actual logical terminal absent")?;
+            let final_turn=t.final_turn.context("Actual final turn absent")?;
+            ensure!(!entry.worker.is_finished()&&entry.worker_liveness.ptr_eq(&ready.worker)
+                &&s.controlled_interactive.as_ref().is_some_and(|c|c.ready_taken&&c.seal==ready.seal)
+                &&s.runtime_idle()&&!s.cancel_requested&&!s.status.transcript_persist_failed
+                &&s.status.local_id==id&&s.status.session_epoch==ready.ready.epoch
+                &&s.status.remote_id.as_ref().is_some_and(|v|sha(v.as_bytes())==ready.ready.remote_sha256)
+                &&s.transcript_scope.as_ref()==Some(&ready.ready.scope)&&s.status.binding==ready.ready.binding
+                &&s.status.config_revision==ready.ready.config_revision
+                &&s.logical.fixture_loop_binding().as_ref()==Some(&ready.binding)
+                &&s.logical.fixture_lifetime().is_some_and(|life|life.deadline()==ready.ready.deadline&&life.live())
+                &&t.reason==TerminalReason::Completed&&t.provider_end_turn_verified&&t.lifecycle_report.is_some()
+                &&t.key.session_epoch==ready.ready.epoch&&t.key.logical_id!=ready.ready.previous.key.logical_id
+                &&t.initial_turn==Some(ready.ready.next_turn)&&final_turn>=ready.ready.next_turn
+                &&final_turn-ready.ready.next_turn+1==u64::from(t.provider_rounds)
+                &&s.status.completed_turn==Some(final_turn)&&s.status.started_turn_count==Some(final_turn)
+                &&s.last_turn.as_ref().is_some_and(|v|v.turn==final_turn&&v.result.stop_reason=="end_turn"),
+                "Exact actual controlled final terminal unavailable");
+            Ok((t.clone(),s.logical.authority_guard().context("Controlled final authority unavailable")?))
+        };
+        let (terminal,authority)=observe(&*entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled actor unavailable"))?)?;
+        ensure!(authority()&&verified_ready_transcript(id,&ready.ready)?==ready.prefix_sha256,"First actual transcript changed");
+        let final_turn=terminal.final_turn.context("Actual final turn absent")?;
+        ensure!(final_turn<=256,"Controlled final transcript bound");
+        let store=TurnTranscriptStore::default_device()?;
+        let mut commitment=Sha256::new();commitment.update(b"litshop.controlled-final-transcript.v1");commitment.update(ready.prefix_sha256.as_bytes());
+        let mut bytes=0usize;let mut native_output_sha256=None;
+        for turn in ready.ready.next_turn..=final_turn{
+            let record=store.read(&ready.ready.epoch,turn)?;
+            let end=record.terminal.context("Actual second logical turn transcript incomplete")?;
+            ensure!(record.start.local_id==id&&record.start.session_epoch==ready.ready.epoch&&record.start.turn==turn
+                &&record.start.scope==ready.ready.scope&&end.outcome==TurnOutcome::Completed&&!end.truncated,"Actual second transcript changed");
+            if turn==final_turn&&ready.binding.protocol==crate::agent_loop::LoopProtocol::Native{
+                native_output_sha256=Some(sha(end.assistant_text.as_bytes()));
+            }
+            let encoded=serde_json::to_vec(&(&record.start,&end))?;
+            bytes=bytes.checked_add(encoded.len()).context("Final transcript length overflow")?;
+            ensure!(bytes<=128*1024*1024,"Controlled final transcript exceeds bound");
+            commitment.update(turn.to_be_bytes());commitment.update(Sha256::digest(encoded));
+        }
+        let (now,current)=observe(&*entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled actor unavailable"))?)?;
+        ensure!(now==terminal&&Arc::ptr_eq(&authority,&current)&&authority(),"Actual controlled terminal changed");
+        Ok(ControlledCompletedTurn{first:ready.ready.clone(),terminal,seal:ready.seal.clone(),prefix_sha256:ready.prefix_sha256.clone(),
+            final_sha256:format!("{:x}",commitment.finalize()),native_output_sha256})
     }
 }
 

@@ -398,7 +398,7 @@ pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpE
 use session_logical::SessionLoop;
 pub use session_logical::XmlExecution;
 #[cfg(feature="interactive-test-lane")]
-pub use interactive_fixture::{ControlledInteractiveReady,ControlledPreparedOwnerInput,ControlledWriterObservation,ControlledWriterReceipt};
+pub use interactive_fixture::{ControlledInteractiveReady,ControlledPreparedOwnerInput,ControlledWriterObservation,ControlledWriterReceipt,ControlledCompletedTurn,CONTROLLED_MAX_ROUNDS,CONTROLLED_MAX_CALLS,CONTROLLED_MAX_BYTES};
 use crate::agent_loop::{LoopEvent,LoopEffect,LoopPermit,LoopPhase,ProviderEnd,ToolResult,TerminalReason};
 use crate::research_xml::XmlToolCall;
 /// Host-owned turn metadata; never an ACP tool, model profile, system prompt or archive entry.
@@ -919,7 +919,7 @@ impl SessionManager{
         #[cfg(feature="interactive-test-lane")]
         let controlled_interactive=if let Some(lifetime)=setup.controlled_interactive_lifetime{
             let seal=setup.reviewed_task_setup_digest().context("Controlled interactive launch requires exact sealed setup")?.to_owned();
-            logical.enable_interactive_fixture(lifetime)?;
+            logical.enable_controlled_interactive_fixture(lifetime)?;
             Some(interactive_fixture::ControlledInteractiveState::new(seal))
         }else{None};
         let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,logical,

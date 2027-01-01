@@ -715,6 +715,8 @@ struct Active {
     handoffs:Option<ReviewedHandoffs>,
     prompt_binding:Option<crate::prompt_framework::FrozenTaskBinding>,
     #[cfg(test)] controlled_interactive:bool,
+    #[cfg(test)] controlled_followup:Option<litshop_plugins::acp_sessions::ControlledInteractiveReady>,
+    #[cfg(test)] controlled_final:Option<litshop_plugins::acp_sessions::ControlledCompletedTurn>,
 }
 impl Active {
     fn current(&self,store:&StudyStore,run:&str)->bool{
@@ -731,7 +733,7 @@ impl Active {
     }
 }
 
-fn finish_terminal(store:&mut StudyStore, active:&Active,run:&str,mut terminal:Terminal)->Result<()>{
+fn finish_terminal(store:&mut StudyStore, active:&mut Active,run:&str,mut terminal:Terminal)->Result<()>{
     if let Some(resident)=&active.resident{
         let role=active.role.as_ref().context("Missing retired resident role")?;
         // Caller has already joined the worker. Driver shutdown ordinarily
@@ -752,6 +754,17 @@ fn finish_terminal(store:&mut StudyStore, active:&Active,run:&str,mut terminal:T
     }
     if terminal.status==TaskStatus::Succeeded && store.unresolved_todos(&active.task_id)? {
         terminal=Terminal{status:TaskStatus::Failed,output:"Agent returned before the owner checklist was completed; no success recorded.".into()};
+    }
+    #[cfg(test)]
+    if terminal.status==TaskStatus::Succeeded&&active.controlled_interactive{
+        let proof=active.controlled_final.take().context("Controlled final proof missing after actual reap")?;
+        let report=active.grant.as_ref().and_then(|g|g.lease.lifecycle()).context("Controlled lifecycle unavailable")?
+            .snapshot()?.completion.context("Controlled lifecycle completion unavailable")?;
+        if store.finish_controlled_owner_completion(&active.task_id,run,proof,&report,&terminal.output,
+            &||active.role.as_ref().is_some_and(ReviewedStudyRole::current)&&active.executor.as_ref().is_none_or(ReviewedExecutor::current))?{
+            return Ok(())
+        }
+        terminal=Terminal::stale();
     }
     if terminal.status==TaskStatus::Succeeded {
         if store.finish_success_guarded(&active.task_id,run,&terminal.output,
@@ -853,7 +866,12 @@ impl RunnerState {
     fn close(&mut self, run: &str, terminal: Terminal) -> Result<()> {
         #[cfg(test)]
         let terminal=if terminal.status==TaskStatus::Succeeded&&self.active.get(run).is_some_and(|a|a.controlled_interactive){
-            Terminal{status:TaskStatus::Interrupted,output:"Controlled interactive final success remains disabled".into()}
+            let proof=self.active.get(run).and_then(|a|a.controlled_followup.as_ref())
+                .and_then(|ready|self.sessions.controlled_completed_turn(run,ready).ok());
+            if let Some(proof)=proof{
+                self.active.get_mut(run).expect("Owned controlled actor").controlled_final=Some(proof);
+                terminal
+            }else{Terminal{status:TaskStatus::Interrupted,output:"Exact controlled final completion unavailable".into()}}
         }else{terminal};
         if let Some(driver)=self.native_resident.as_mut().filter(|driver|driver.owns_run(run)){
             if driver.revoke_pending(&mut self.store,terminal.status==TaskStatus::Cancelled).is_err(){self.faulted=true;}
@@ -913,7 +931,7 @@ impl RunnerState {
                     if self.sessions.forget_closed(run).is_err() { return Ok(observation); }
                     self.active.get_mut(run).unwrap().phase = Phase::Closing { terminal, joined: true };
                 }
-                let active = self.active.get(run).unwrap();
+                let active = self.active.get_mut(run).unwrap();
                 let Phase::Closing { terminal, joined: true } = &active.phase else { unreachable!() };
                 let mut terminal=terminal.clone();
                 if terminal.status==TaskStatus::Succeeded && !active.current(&self.store,run){
@@ -1220,7 +1238,7 @@ impl RunnerState {
         if let Some(owner)=self.native_owner.as_mut(){let _=owner.shutdown(&mut self.store);}
         for run in self.active.keys().cloned().collect::<Vec<_>>() {
             if let Some((_,job))=self.active.get_mut(&run).and_then(|a|a.xml_job.take()){let _=job.join();}
-            let Some(a) = self.active.get(&run) else { continue };
+            let Some(a) = self.active.get_mut(&run) else { continue };
             let (mut terminal, joined) = match &a.phase {
                 Phase::Closing { terminal, joined } => (terminal.clone(), *joined),
                 _ => (Terminal::interrupted(), false),
@@ -2057,7 +2075,9 @@ impl StudyRunner {
         let environment=bound.ok().flatten();
         s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
             phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),live_text_turn:None,transcript_scope:scope,environment,xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs,prompt_binding:review.prompt_binding,
-            #[cfg(test)] controlled_interactive });
+            #[cfg(test)] controlled_interactive,
+            #[cfg(test)] controlled_followup:None,
+            #[cfg(test)] controlled_final:None });
         if !bound_ok{s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
         Ok(run)
     }
@@ -2149,7 +2169,10 @@ impl StudyRunner {
         }
         if let Some(turn)=observed_turn{
             let active=s.active.get_mut(run).context("Controlled actor disappeared")?;
-            active.live_text.clear();active.phase=Phase::Waiting{turn};
+            active.live_text.clear();
+            let previous=std::mem::replace(&mut active.phase,Phase::Waiting{turn});
+            let Phase::InteractiveAwaiting{ready,..}=previous else{unreachable!("Exact consumed Ready")};
+            active.controlled_followup=Some(ready);
             return Ok(true)
         }
         s.close(run,Terminal::interrupted())?;Ok(false)
@@ -3504,9 +3527,12 @@ for line in sys.stdin:
                 let trace=std::fs::read_to_string(&trace)?;
                 assert_eq!(trace.lines().filter(|line|*line=="spawn").count(),1);
                 assert_eq!(trace.lines().filter(|line|*line=="prompt").count(),if allow{if transport=="native"{2}else{5}}else{first as usize});
-                // Current scheduler still cannot infer science success from a
-                // transport queue bit; actual completion receipt is separate.
-                assert!(!task(&runner,&id).result_usable);
+                // Success only after actual owned worker reap, exact
+                // logical/physical transcript and matching completion event.
+                assert_eq!(task(&runner,&id).result_usable,allow);
+                assert_eq!(task(&runner,&id).status,if allow{TaskStatus::Succeeded}else{TaskStatus::Interrupted});
+                assert_eq!(history.iter().any(|e|e.payload["operation"]["step"]=="final_completed"),allow);
+                if allow{assert_eq!(task(&runner,&id).last_output.as_deref(),Some("Actual final controlled result"));}
                 let root=project.root().join("schedule");drop(runner);
                 let reopened=StudyStore::open(&root)?;
                 assert_eq!(reopened.history(0,100)?,history);

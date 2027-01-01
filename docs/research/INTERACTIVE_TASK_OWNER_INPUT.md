@@ -114,3 +114,48 @@ turns and keep the one original absolute attempt lifetime; the present
 controlled batch only tests the initial remaining input bound and
 reserves settlement capacity, not full cumulative production policy.
 Opening an already recorded history record cannot activate an actor.
+
+
+## Controlled second-input and final-completion checkpoint
+
+This followup extends the same experimental branch (no production capability).
+The sole existing StudyRunner consumes the exact durable intent once. It
+does not poll another journal author until positive actual writer-generation
+observation or explicit uncertainty has been persisted. No SQLite transaction
+is held while waiting. The real worker rechecks its frozen source transcript,
+current role/lease/lifecycle, exact logical identity, and disclosure at both
+journal and writer boundaries. A denied/unknown observation does not imply
+unsent and cannot authorize a repeat. The owner actor is closed and reaped.
+
+The controlled two-input worker uses one absolute lifetime and one
+cumulative provider-round/tool/byte budget: the second logical reducer gets
+only the first's remaining allowance. The actual completed logical receipt
+must match the same local actor, remote digest, epoch, config, sealed setup,
+original archive prefix, admitted logical ID and exact physical sequence.
+The Plugin reads and hashes every completed physical transcript before a
+private final observation. A positive queue bit alone is never completion.
+The sole StudyRunner still checks the real lifecycle completion report and
+authoritative checklist/dependency state, revokes and joins the actual
+worker, and commits the exact final receipt plus Finish in one journal
+transaction. Replay checks the adjacent final receipt and its matching
+recorded lifecycle/output digest and cumulative counts. Generic current
+writes and ordinary production builds continue to deny interactive mode,
+admission and final success. Unknown provider or journal outcomes must not
+cause replay; no production UI or Coordinator auto-trigger is introduced.
+
+Actual acceptance **pending** for this new source. In addition to the prior
+filters, run (isolated device config/data/home/TMPDIR):
+
+```sh
+cargo test --locked --offline -p litshop-research --lib \
+  study_runner::tests::actual_controlled_owner_intent_reaches_same_native_xml_worker_once_and_settles \
+  -- --exact --nocapture
+```
+
+This fixture covers positive and actual before-writer denial in both Native
+and XML, verifies the writer callback was reached, one process and same epoch,
+exact durable second-input physical transcript, no repeat, correct actual
+final lifecycle report and successful result only after the worker reaps;
+denial records uncertainty and never accepted scientific success. Reopen
+the original scheduler history and compare exact rows. A real provider
+or production interactive mode is not being claimed.

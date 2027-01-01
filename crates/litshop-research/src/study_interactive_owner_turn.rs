@@ -45,11 +45,12 @@ impl Actor{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub(in crate::study_scheduler) struct LifecyclePrefix{
     pub(in crate::study_scheduler) count:u32,pub(in crate::study_scheduler) sha256:String,pending_question:Option<String>,question_interrupted:bool,completed:bool,
+    completion_sha256:Option<String>,completion_output_sha256:Option<String>,
 }
 impl LifecyclePrefix{
     fn empty()->Self{
         Self{count:0,sha256:format!("{:x}",Sha256::digest(b"litshop.interactive.lifecycle.v1")),
-            pending_question:None,question_interrupted:false,completed:false}
+            pending_question:None,question_interrupted:false,completed:false,completion_sha256:None,completion_output_sha256:None}
     }
     fn append(&mut self,index:u32,event:&LifecycleEvent)->Result<()>{
         ensure!(index==self.count&&index<128&&!self.completed,"Interactive lifecycle prefix changed");
@@ -70,9 +71,13 @@ impl LifecyclePrefix{
                     "Interactive lifecycle interrupted question differs");
                 next.question_interrupted=true;
             }
-            LifecycleEvent::Completion{..}=>{
+            LifecycleEvent::Completion{report}=>{
                 ensure!(next.pending_question.is_none(),"Interactive lifecycle completion with pending question");
                 next.completed=true;
+                if report.claimed_ready(){
+                    next.completion_sha256=Some(digest(report)?);
+                    next.completion_output_sha256=Some(format!("{:x}",Sha256::digest(report.report.as_bytes())));
+                }
             }
             _=>ensure!(next.pending_question.is_none(),"Interactive lifecycle event while owner review pending"),
         }
@@ -196,6 +201,17 @@ impl HostAdmitted{
         Ok(())
     }
 }
+
+#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::study_scheduler) struct FinalCompletion{
+    pub(in crate::study_scheduler) actor:Actor,pub(in crate::study_scheduler) logical_id:String,
+    pub(in crate::study_scheduler) initial_turn:u64,pub(in crate::study_scheduler) final_turn:u64,
+    pub(in crate::study_scheduler) provider_rounds:u32,pub(in crate::study_scheduler) tool_calls:u32,pub(in crate::study_scheduler) bounded_bytes:u64,
+    pub(in crate::study_scheduler) transcript_sha256:String,pub(in crate::study_scheduler) report_sha256:String,
+    pub(in crate::study_scheduler) output_sha256:String,
+}
+
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 #[serde(tag="step",rename_all="snake_case",deny_unknown_fields)]
 pub(in crate::study_scheduler) enum OwnerTurnEvent{
@@ -205,6 +221,7 @@ pub(in crate::study_scheduler) enum OwnerTurnEvent{
     RejectedBeforeIntent{expected:u64,request_id:String},
     HostAdmitted{expected:u64,receipt:HostAdmitted},
     Uncertain{expected:u64,request_id:String},
+    FinalCompleted{expected:u64,receipt:FinalCompletion},
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub(in crate::study_scheduler) enum OwnerTurnState{
@@ -223,6 +240,7 @@ pub(in crate::study_scheduler) enum Retired{
 pub(in crate::study_scheduler) struct OwnerTurnRecord{
     pub(in crate::study_scheduler) sequence:u64,pub(in crate::study_scheduler) checkpoint:AwaitCheckpoint,pub(in crate::study_scheduler) state:OwnerTurnState,
     pub(in crate::study_scheduler) retired:Option<(u64,Retired)>,
+    pub(in crate::study_scheduler) final_completion:Option<(u64,FinalCompletion)>,
 }
 #[derive(Clone,Default)]
 pub(in crate::study_scheduler) struct OwnerTurnProjection{
@@ -290,6 +308,35 @@ impl OwnerTurnProjection{
         };
         row.sequence=seq;row.state=next;Ok(())
     }
+
+    /// Final receipt is a distinct replay-validated event, never inferred
+    /// from HostAdmitted. Exact accepted lifecycle report and cumulative
+    /// two-input budget must match the recorded mode and physical cursor.
+    fn complete(&mut self,seq:u64,mode:&InteractiveAttemptReceipt,record:&TaskRecord,expected:u64,receipt:&FinalCompletion)->Result<()>{
+        let row=self.rows.get_mut(&mode.run_id).context("Interactive owner row unavailable")?;
+        let OwnerTurnState::HostAdmitted{claim,receipt:admission}=&row.state else{anyhow::bail!("Actual owner admission missing")};
+        let prefix=self.prefixes.get(&mode.run_id).context("Interactive lifecycle prefix unavailable")?;
+        let ExecutionMode::Interactive{limits}=&mode.execution else{anyhow::bail!("Interactive mode missing")};
+        receipt.actor.validate(mode,record)?;
+        ensure!(row.retired.is_none()&&row.final_completion.is_none()&&expected==row.sequence&&seq>expected
+            &&receipt.actor==row.checkpoint.actor&&receipt.logical_id==claim.next_logical_id
+            &&receipt.initial_turn==admission.physical_turn&&receipt.final_turn>=receipt.initial_turn
+            &&receipt.final_turn-receipt.initial_turn+1==u64::from(receipt.provider_rounds)
+            &&row.checkpoint.provider_rounds.checked_add(receipt.provider_rounds).is_some_and(|v|v<=limits.max_provider_rounds)
+            &&row.checkpoint.tool_calls.checked_add(receipt.tool_calls).is_some_and(|v|v<=limits.max_tool_calls)
+            &&row.checkpoint.bounded_bytes.checked_add(receipt.bounded_bytes).is_some_and(|v|v<=limits.max_bytes)
+            &&receipt.bounded_bytes>0&&valid_digest(&receipt.transcript_sha256)
+            &&prefix.completed&&prefix.pending_question.is_none()
+            &&prefix.completion_sha256.as_deref()==Some(receipt.report_sha256.as_str())
+            &&prefix.completion_output_sha256.as_deref()==Some(receipt.output_sha256.as_str()),
+            "Interactive final completion differs from exact admission or lifecycle report");
+        row.final_completion=Some((seq,receipt.clone()));row.sequence=seq;Ok(())
+    }
+    pub(in crate::study_scheduler) fn final_finish_matches(&self,run:&str,seq:u64,output:&str)->bool{
+        self.rows.get(run).is_some_and(|row|row.retired.is_none()&&row.final_completion.as_ref().is_some_and(|(stamp,receipt)|
+            stamp.checked_add(1)==Some(seq)&&row.sequence==*stamp&&receipt.output_sha256==format!("{:x}",Sha256::digest(output.as_bytes()))))
+    }
+
     fn apply(&mut self,seq:u64,mode:&InteractiveAttemptReceipt,record:&TaskRecord,event:&OwnerTurnEvent,checklist_sha:&str,dependency_sha:&str)->Result<()>{
         let run=mode.run_id.as_str();
         let prefix=self.prefixes.get(run).context("Interactive lifecycle source missing")?;
@@ -298,7 +345,7 @@ impl OwnerTurnProjection{
                 &&!self.logical_ids.contains(&receipt.completed_logical_id)&&!self.requests.contains(&receipt.completed_logical_id),"Interactive first checkpoint already recorded or stale");
             receipt.validate(mode,record,prefix,checklist_sha,dependency_sha)?;
             self.logical_ids.insert(receipt.completed_logical_id.clone());
-            self.rows.insert(run.into(),OwnerTurnRecord{sequence:seq,checkpoint:receipt.clone(),state:OwnerTurnState::AwaitingCheckpoint,retired:None});
+            self.rows.insert(run.into(),OwnerTurnRecord{sequence:seq,checkpoint:receipt.clone(),state:OwnerTurnState::AwaitingCheckpoint,retired:None,final_completion:None});
             return Ok(())
         }
         let row=self.rows.get(run).context("Interactive owner checkpoint missing")?;
@@ -350,6 +397,11 @@ impl Projection{
         let mode=self.interactive.receipts.get(run).context("Interactive attempt mode missing")?.clone();
         ensure!(mode.task_id==task&&!self.resident_task(task,true),"Interactive owner continuation scope changed");
         let record=self.attempt(task,run)?.clone();
+        if let OwnerTurnEvent::FinalCompleted{expected,receipt}=event{
+            ensure!(!self.unresolved_todos(task),"Incomplete owner checklist prevents interactive completion");
+            let _=self.interactive_scope_commitments(task,run)?;
+            return self.interactive.owner_turns.complete(seq,&mode,&record,*expected,receipt)
+        }
         if matches!(event,OwnerTurnEvent::RejectedBeforeIntent{..}|OwnerTurnEvent::Uncertain{..}){
             // Dependency evaluation itself can fail after a claim. A refusal
             // or possible-send uncertainty must not require a fresh grant.

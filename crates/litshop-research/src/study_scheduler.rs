@@ -1156,9 +1156,19 @@ impl Projection {
             } => {
                 let record = self.attempt(id, run)?;
                 ensure!(!self.resident_task(id,current)||*status!=TaskStatus::Succeeded,"Persistent verifier cannot complete as one-shot success");
-                // Stage-one schema cannot attest an actual interactive final
-                // receipt. No legacy finish can promote it to success.
-                ensure!(*status!=TaskStatus::Succeeded||!self.interactive.contains(run),"Interactive final completion receipt not supported");
+                // No legacy/current generic Finish may promote interactive
+                // work. Historical replay requires the exact adjacent final
+                // receipt; the sole test-only writer additionally owns its
+                // actual worker observation and batch review.
+                if *status==TaskStatus::Succeeded&&self.interactive.contains(run){
+                    ensure!(self.interactive.owner_turns.final_finish_matches(run,seq,output),"Interactive final completion receipt not supported");
+                    if current{
+                        #[cfg(not(test))]
+                        anyhow::bail!("Interactive final completion is not enabled");
+                        #[cfg(test)]
+                        ensure!(owner.is_some(),"Interactive final completion review required");
+                    }
+                }
                 ensure!(
                     status.finishable()
                         && (*status != TaskStatus::Succeeded

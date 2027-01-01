@@ -43,7 +43,7 @@ pub(super) struct SessionLoop {
     #[cfg(any(test,feature="interactive-test-lane"))] fixture_lifetime:Option<FixtureLifetime>,
     #[cfg(any(test,feature="interactive-test-lane"))] fixture_reservation:Option<(String,String)>, // request, next logical id
     #[cfg(any(test,feature="interactive-test-lane"))] fixture_dispatch:Option<String>,
-
+    #[cfg(feature="interactive-test-lane")] controlled_fixture:bool,
 }
 impl SessionLoop {
     pub(super) fn new(catalog:Option<(BTreeSet<String>,bool)>,native:Option<BTreeSet<String>>,task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,independent_workspace_id:Option<String>,live:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Self{
@@ -52,7 +52,8 @@ impl SessionLoop {
         Self{boundary:None,protocol,task_attempt,independent_workspace_id,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false,
             #[cfg(any(test,feature="interactive-test-lane"))] fixture_lifetime:None,
             #[cfg(any(test,feature="interactive-test-lane"))] fixture_reservation:None,
-            #[cfg(any(test,feature="interactive-test-lane"))] fixture_dispatch:None}
+            #[cfg(any(test,feature="interactive-test-lane"))] fixture_dispatch:None,
+            #[cfg(feature="interactive-test-lane")] controlled_fixture:false}
     }
     #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn enable_interactive_fixture(&mut self,max_lifetime:std::time::Duration)->Result<()>{
@@ -64,6 +65,10 @@ impl SessionLoop {
         // including parked owner input. Never renew on physical/XML or
         // logical turns. Expiry still leaves the mode (and worker) owned.
         self.fixture_lifetime=Some(FixtureLifetime::new(max_lifetime)?);Ok(())
+    }
+    #[cfg(feature="interactive-test-lane")]
+    pub(super) fn enable_controlled_interactive_fixture(&mut self,lifetime:std::time::Duration)->Result<()>{
+        self.enable_interactive_fixture(lifetime)?;self.controlled_fixture=true;Ok(())
     }
     #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_interactive(&self)->bool{self.fixture_lifetime.is_some()}
@@ -77,6 +82,8 @@ impl SessionLoop {
     pub(super) fn fixture_task_binding(&self)->Option<crate::agent_loop::TaskAttemptBinding>{self.task_attempt.clone()}
     #[cfg(feature="interactive-test-lane")]
     pub(super) fn fixture_loop_binding(&self)->Option<LoopBinding>{self.machine.as_ref().map(|machine|machine.binding().clone())}
+    #[cfg(feature="interactive-test-lane")]
+    pub(super) fn fixture_terminal(&self)->Option<LoopTerminal>{self.machine.as_ref()?.terminal().cloned()}
 
     #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_ready(&self)->Option<LoopTerminal>{
@@ -203,6 +210,21 @@ impl SessionLoop {
                 ensure!(lifetime.live(),"Fixture attempt lifetime expired");
                 let remaining=lifetime.deadline().checked_duration_since(now).filter(|d|!d.is_zero()).context("Fixture attempt lifetime expired")?;
                 LoopPolicy{attempt_timeout:remaining,..policy}
+            }else{policy};
+            // Controlled scheduler has one two-input cumulative budget,
+            // not a fresh default 256-round/128MiB budget per logical input.
+            #[cfg(feature="interactive-test-lane")]
+            let policy=if self.controlled_fixture{
+                use super::interactive_fixture::{CONTROLLED_MAX_ROUNDS,CONTROLLED_MAX_CALLS,CONTROLLED_MAX_BYTES};
+                let (rounds,calls,bytes)=if let Some(previous)=self.machine.as_ref(){
+                    let t=previous.terminal().context("Controlled prior logical terminal missing")?;
+                    ensure!(t.reason==crate::agent_loop::TerminalReason::AwaitingOwnerInput&&t.initial_turn==Some(1),
+                        "Controlled second input already consumed");
+                    (t.provider_rounds,t.admitted_tool_calls,t.bounded_bytes)
+                }else{(0,0,0)};
+                LoopPolicy{max_provider_rounds:CONTROLLED_MAX_ROUNDS.checked_sub(rounds).context("Controlled provider budget exhausted")?,
+                    max_tool_calls:CONTROLLED_MAX_CALLS.checked_sub(calls).context("Controlled tool budget exhausted")?,
+                    max_bytes:CONTROLLED_MAX_BYTES.checked_sub(bytes).context("Controlled byte budget exhausted")?,..policy}
             }else{policy};
             let machine=LoopMachine::new(binding,policy,now)?;
             #[cfg(any(test,feature="interactive-test-lane"))]

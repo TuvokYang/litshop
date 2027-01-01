@@ -216,6 +216,7 @@ pub(crate) struct ControlledOwnerReview{
 enum ControlledOwnerProof{
     Prepared(litshop_plugins::acp_sessions::ControlledPreparedOwnerInput),
     Settlement(ControlledPendingSettlement,Option<litshop_plugins::acp_sessions::ControlledWriterReceipt>),
+    Final(litshop_plugins::acp_sessions::ControlledCompletedTurn),
 }
 #[cfg(test)]
 impl ControlledOwnerReview{
@@ -231,6 +232,14 @@ impl ControlledOwnerReview{
         ensure!(&self.expected_head==head&&self.actions==actions,"Reviewed owner input cursor or batch changed");
         if let ControlledOwnerProof::Settlement(pending,receipt)=&self.proof{
             ensure!(actions==[pending.action(receipt.as_ref())?],"Exact consumed owner intent settlement changed");
+            return Ok(())
+        }
+        if let ControlledOwnerProof::Final(proof)=&self.proof{
+            let [Action::InteractiveOwnerTurn{task,run,operation:OwnerTurnEvent::FinalCompleted{receipt,..}},
+                Action::Finish{id,run:finish_run,status:TaskStatus::Succeeded,output}]=actions else{anyhow::bail!("Final completion requires exact receipt plus Finish")};
+            ensure!(task==id&&run==finish_run&&run==proof.local_id()&&receipt.actor.run_id==*run
+                &&receipt.transcript_sha256==proof.final_transcript_sha256()&&receipt.logical_id==proof.terminal().key.logical_id
+                &&receipt.output_sha256==format!("{:x}",Sha256::digest(output.as_bytes())),"Exact controlled final batch changed");
             return Ok(())
         }
         let input=self.prepared()?;
@@ -318,7 +327,7 @@ impl StudyStore{
             project_id:role.project_id.clone(),project_generation:role.project_generation,role:role.role,binding_id:role.binding_id.clone(),
             binding_revision:role.binding_revision,graph:agent.prompt_graph.clone(),agent_receipt_sha256:fingerprint(&agent)?,
             owner_review_nonce,execution:ExecutionMode::Interactive{limits:InteractiveLimits{max_logical_inputs:2,
-                max_provider_rounds:32,max_tool_calls:32,max_bytes:1024*1024,max_lifetime_ms:60_000}},
+                max_provider_rounds:litshop_plugins::acp_sessions::CONTROLLED_MAX_ROUNDS,max_tool_calls:litshop_plugins::acp_sessions::CONTROLLED_MAX_CALLS,max_bytes:litshop_plugins::acp_sessions::CONTROLLED_MAX_BYTES,max_lifetime_ms:60_000}},
             launch_seal:Some(ReviewedLaunchSeal{pending_revision:bound.task_revision,setup_sha256:setup.digest().into(),
                 domain_schema_sha256:format!("{:x}",Sha256::digest(encoded)),owner_rules_sha256,descriptor_reviewed})};
         receipt.validate()?;
@@ -464,6 +473,48 @@ impl StudyStore{
         let review=ControlledOwnerReview{expected_head:self.head.clone(),actions:vec![action.clone()],
             proof:ControlledOwnerProof::Settlement(pending,receipt)};
         self.append_guarded_with_interactive_admissions(vec![action],&||true,None,Some(&review))
+    }
+
+
+    /// Actual completed logical turn, exact lifecycle report already
+    /// persisted and actual owned worker joined by StudyRunner. Publish
+    /// the proof and Finish in the same original scheduler transaction.
+    pub(crate) fn finish_controlled_owner_completion(&mut self,id:&str,run:&str,proof:litshop_plugins::acp_sessions::ControlledCompletedTurn,
+        report:&litshop_plugins::lifecycle_wire::CompletionReport,output:&str,guard:&dyn Fn()->bool)->Result<bool>{
+        use litshop_plugins::agent_loop::TerminalReason;
+        self.healthy()?;
+        let row=self.state.interactive.owner_turns.rows.get(run).context("Controlled owner admission missing")?;
+        let owner_turn::OwnerTurnState::HostAdmitted{claim,receipt:admission}=&row.state else{anyhow::bail!("Controlled owner delivery unverified")};
+        let mode=self.state.interactive.receipts.get(run).context("Controlled mode missing")?;
+        let seal=mode.launch_seal.as_ref().context("Controlled reviewed setup missing")?;
+        let t=proof.terminal();
+        let first=proof.first_terminal();
+        let actor=&row.checkpoint.actor;
+        let output_sha256=format!("{:x}",Sha256::digest(output.as_bytes()));
+        ensure!(row.retired.is_none()&&row.final_completion.is_none()&&id==actor.task_id&&run==actor.run_id&&proof.local_id()==run
+            &&proof.setup_sha256()==seal.setup_sha256&&proof.transcript_prefix_sha256()==row.checkpoint.transcript_prefix_sha256
+            &&proof.remote_sha256()==actor.remote_sha256&&proof.config_revision()==actor.config_revision
+            &&first.key.logical_id==row.checkpoint.completed_logical_id&&first.key.session_epoch==actor.session_epoch
+            &&first.final_turn==Some(row.checkpoint.final_physical_turn)&&first.provider_rounds==row.checkpoint.provider_rounds
+            &&first.admitted_tool_calls==row.checkpoint.tool_calls&&first.bounded_bytes==row.checkpoint.bounded_bytes
+            &&t.reason==TerminalReason::Completed&&t.provider_end_turn_verified&&t.key.session_epoch==actor.session_epoch
+            &&t.key.logical_id==claim.next_logical_id&&t.initial_turn==Some(admission.physical_turn)
+            &&t.lifecycle_report==Some(report.outcome.clone())&&report.claimed_ready()&&report.report==output
+            &&proof.native_output_sha256().is_none_or(|v|v==output_sha256),
+            "Actual controlled final terminal, report or original actor changed");
+        let receipt=owner_turn::FinalCompletion{actor:actor.clone(),logical_id:t.key.logical_id.clone(),
+            initial_turn:t.initial_turn.context("Missing actual initial physical turn")?,final_turn:t.final_turn.context("Missing actual final physical turn")?,
+            provider_rounds:t.provider_rounds,tool_calls:t.admitted_tool_calls,bounded_bytes:t.bounded_bytes,
+            transcript_sha256:proof.final_transcript_sha256().into(),report_sha256:format!("{:x}",Sha256::digest(serde_json::to_vec(report)?)),
+            output_sha256};
+        let actions=vec![Action::InteractiveOwnerTurn{task:id.into(),run:run.into(),operation:OwnerTurnEvent::FinalCompleted{expected:row.sequence,receipt}},
+            Action::Finish{id:id.into(),run:run.into(),status:TaskStatus::Succeeded,output:output.into()}];
+        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions:actions.clone(),proof:ControlledOwnerProof::Final(proof)};
+        let denied=std::cell::Cell::new(false);
+        let current=||{let valid=guard();if !valid{denied.set(true);}valid};
+        match self.append_guarded_with_interactive_admissions(actions,&current,None,Some(&review)){
+            Ok(())=>Ok(true),Err(_) if denied.get()=>{self.healthy()?;Ok(false)},Err(e)=>Err(e)
+        }
     }
 
     /// Controlled actual fixture inspection only. Verify reopened history
