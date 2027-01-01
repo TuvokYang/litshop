@@ -108,3 +108,30 @@ LITSHOP_TEST_SYNTHETIC_DAEMON=/absolute/path/to/exact/litshopd \
 No actual rerun is claimed until the integrated matching daemon build
 and tests are performed. Do not substitute an obsolete binary or any
 external/commercial provider.
+
+
+### Actual subprocess scope acceptance and browser stop fixture timing
+
+The normally merged scope correction (`e96`, matching the dedicated
+read-scope source) completed its locked/offline Rust integration build in
+44.05 s and all four actual subprocess cases passed in 23.06 s. The
+cross-language browser fixture subsequently passed its strict initial
+capability check, genuine connect, first stream and completion, and second
+send admission. It failed the second exact Stop with HTTP 409 at the
+browser test's positive cancellation request, not at startup. The
+negative wrong-turn request correctly returned 409 without reaching the
+native worker. The old test was waiting only for mailbox-visible Running
+and captured that status before actual second-turn wire text; the real
+worker may still be installing its cancellation handle and advancing
+runtime revision during journal/observer preparation. The controlled
+Rust fixture already waits for the actual peer's second wire chunk and
+then obtains a fresh same-turn status before cancellation.
+
+The browser test now deliberately follows that sequence, checks the same
+conversation, session epoch, exact physical second turn and newly issued
+view before one Stop request, and requires the actual partial second
+response rather than the full naturally completed echo. It does not retry
+an attempted Stop or relax any host/RPC/current-turn validation. If the
+one-second controlled peer has already completed before the fresh review,
+the fixture fails explicitly. No new delay, production authority change
+or new successful browser run is claimed by this test correction.
