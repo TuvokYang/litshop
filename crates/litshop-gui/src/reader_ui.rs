@@ -136,13 +136,13 @@ impl Workbench {
         self.reader_serial = self.reader_serial.wrapping_add(1);
         let mut viewer = reader::Reader::new(source, page, self.reader_serial);
         if let Some(reader_tabs::Location {
-            cursor: reader_tabs::Cursor::Pdf { zoom, offset_milli,.. },
+            cursor: reader_tabs::Cursor::Pdf { zoom, fit, offset_milli,.. },
             ..
         }) = self.tabs.pending_location.as_ref()
         {
             viewer.zoom_percent = *zoom;
             viewer.restore_fraction=*offset_milli;
-            viewer.fit_pending=false;viewer.auto_fit=false;
+            viewer.fit_pending=*fit;viewer.auto_fit=*fit;
         }
         let weak=cx.weak_entity();let open_serial=viewer.open_serial;
         viewer.list.set_scroll_handler(move|event,_,app|{

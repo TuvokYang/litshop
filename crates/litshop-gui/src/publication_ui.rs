@@ -1196,9 +1196,10 @@ impl Workbench {
         }else{Some(p.blocks[start..end].iter().map(|block|block.runs.iter().map(|run|run.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n"))};
         let can_copy=copied.is_some();
         let (toggle_icon,toggle_label)=publication_mode_toggle_spec(source);
-        let toolbar=div().w_full().min_w_0().h(px(36.)).flex_shrink_0().px_3().flex().items_center().gap_1()
+        let toolbar=div().w_full().min_w_0().when(owner.comparison(),|d|d.min_w(px(320.)))
+            .h(px(36.)).flex_shrink_0().px_3().flex().items_center().gap_1()
             .border_b_1().border_color(rgb(ds::LINE))
-            .child(div().min_w_0().max_w(px(180.)).truncate().text_sm().child(p.name.clone()))
+            .child(div().min_w_0().max_w(px(180.)).when(owner.comparison(),|d|d.flex_1()).truncate().text_sm().child(p.name.clone()))
             .child(publication_toolbar_icon("publication-previous","chevron-left",i18n::action(previous_label),prev,false)
                 .when(prev,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if this.publication_at(target).is_none(){return;}this.focus_publication(owner,cx);
@@ -1207,7 +1208,9 @@ impl Workbench {
                     else if let Some(p)=this.publication_at_mut(target){p.offset=start.saturating_sub(BLOCK_PAGE);p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);p.assistant_selection=None;}
                     cx.notify();
                 }))))
-             .child(div().min_w_0().max_w(px(250.)).truncate().text_xs().text_color(rgb(ds::MUTED)).child(indicator))
+             .child(div().min_w_0().text_xs().text_color(rgb(ds::MUTED))
+                .when(owner.comparison(),|d|d.flex_shrink_0().whitespace_nowrap())
+                .when(!owner.comparison(),|d|d.max_w(px(250.)).truncate()).child(indicator))
             .child(publication_toolbar_icon("publication-next","chevron-right",i18n::action(next_label),next,false)
                 .when(next,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if this.publication_at(target).is_none(){return;}this.focus_publication(owner,cx);

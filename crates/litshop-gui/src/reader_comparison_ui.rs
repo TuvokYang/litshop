@@ -95,11 +95,29 @@ impl Workbench{
                         // callback. Read committed top after dispatch.
                         app.defer(move|app|{let _=weak.update(app,|this,cx|this.comparison_scrolled(token,cx));});
                     });
-                    Some(r.page)
+                    (!r.fit_pending).then_some(r.page)
                 }else{None}
             }else{None};
             if let Some(page)=page{
                 if let Err(e)=self.comparison_request_page(token,page,true,cx){self.report(Err(e),"");}
+            }
+        }
+    }
+    /// Called before drawing both actual split viewports. Auto-fit follows
+    /// only the owning pane's measured width; explicit zoom stays untouched.
+    pub(super) fn fit_reader_comparison(&mut self,total_center:f32,cx:&mut Context<Self>){
+        if cx.has_active_drag(){return;}
+        let layout=self.comparison.split_layout(total_center);
+        for (pane,width) in [(PaneId::Left,layout.left),(PaneId::Right,layout.right)]{
+            let Some(view)=self.comparison.view(pane)else{continue;};
+            let Document::Pdf(r)=view.document()else{continue;};
+            let desired=compare::fit_zoom_for_pane(width);
+            if self.comparison.loading(pane)||!r.auto_fit||r.loading||r.selection.is_some()||r.region_loading||r.drag_start.is_some()
+                ||(!r.fit_pending&&r.zoom_percent==desired){continue;}
+            let token=view.token();
+            match self.comparison.request_pdf_fit(token,desired){
+                Ok(job)=>self.wait_comparison_viewport(token,job,cx),
+                Err(error)=>self.report(Err(error),""),
             }
         }
     }
@@ -260,6 +278,14 @@ impl Workbench{
                 .when(!ready||zoom>=400,|d|d.opacity(0.4))
                 .when(ready&&zoom<400,|d|d.on_click(cx.listener(move|this,_,_,cx|{
                     if let Err(e)=this.comparison_zoom(token,(zoom+10).min(400),cx){this.report(Err(e),"");}cx.notify();
+                }))))
+            .child(ds::action(("cmp-fit",idx),"expand",crate::i18n::action("reader-fit"),false)
+                .bg(rgb(if r.auto_fit{ds::SELECTED}else{ds::APP_BG})).when(!ready,|d|d.opacity(0.4))
+                .when(ready,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    this.focus_reader_comparison(token,cx);
+                    if let Some(view)=this.comparison.view_mut(token){if let Document::Pdf(r)=view.document_mut(){
+                        r.clear_selection();r.auto_fit=true;r.fit_pending=true;
+                    }}cx.notify();
                 }))))
             .child(ds::action(("cmp-region",idx),"region",crate::i18n::action("reader.annotation.region"),false)
                 .bg(rgb(if r.select_region{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(move|this,_,_,cx|{

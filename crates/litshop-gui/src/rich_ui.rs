@@ -1554,6 +1554,7 @@ impl Workbench {
                 delta: source.delta_id.clone(),
                 page,
                 zoom: 100,
+                fit:false,
                 offset_milli:0,
             }
         } else if a.media_type == "application/epub+zip"

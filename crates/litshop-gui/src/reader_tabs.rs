@@ -73,6 +73,7 @@ pub enum Cursor {
         delta: Option<String>,
         page: u32,
         zoom: u32,
+        fit: bool,
         offset_milli:u16,
     },
     Publication {
@@ -212,6 +213,7 @@ impl Workbench {
                     delta: r.source.delta_id.clone(),
                     page: visible,
                     zoom: r.zoom_percent,
+                    fit: r.auto_fit,
                     offset_milli:(fraction*1000.).round() as u16,
                 },
             });
@@ -572,7 +574,7 @@ mod tests {
         let location = |unit: &str, attachment: &str, version: u64| Location {
             unit: unit.into(), attachment: attachment.into(), version,
             title: "document".into(), cursor: Cursor::Pdf {
-                delta: None, page: 1, zoom: 100, offset_milli: 0,
+                delta: None, page: 1, zoom: 100, fit:false, offset_milli: 0,
             },
         };
         assert_eq!(tabs.open_literature_count(), 0);
@@ -606,7 +608,7 @@ mod tests {
     fn opening_keeps_prior_visual_tab_until_actual_commit_or_abort() {
         let mut tabs=Tabs::default();
         let loc=|unit:&str|Location{unit:unit.into(),attachment:"a".into(),version:1,
-            title:unit.into(),cursor:Cursor::Pdf{delta:None,page:1,zoom:100,offset_milli:0}};
+            title:unit.into(),cursor:Cursor::Pdf{delta:None,page:1,zoom:100,fit:false,offset_milli:0}};
         let a=loc("a");let b=loc("b");
         tabs.record(b.clone());tabs.record(a.clone());
         let order=tabs.items.iter().map(Location::key).collect::<Vec<_>>();
@@ -625,7 +627,7 @@ mod tests {
     #[test]
     fn comparison_keyboard_cycles_only_registered_supported_tabs_in_same_pane(){
         let location=|unit:&str,cursor:Cursor|Location{unit:unit.into(),attachment:"a".into(),version:1,title:unit.into(),cursor};
-        let pdf=location("pdf",Cursor::Pdf{delta:None,page:1,zoom:100,offset_milli:0});
+        let pdf=location("pdf",Cursor::Pdf{delta:None,page:1,zoom:100,fit:false,offset_milli:0});
         let media=location("media",Cursor::Media{time_ms:0});
         let md=location("md",Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None});
         let html=location("html",Cursor::Publication{epub:false,streamed:false,chapter:1,offset:0,fragment:None});
@@ -647,6 +649,7 @@ mod tests {
                 delta: None,
                 page: 1,
                 zoom: 100,
+                fit:false,
                 offset_milli:0,
             },
         };
@@ -655,6 +658,7 @@ mod tests {
             delta: None,
             page: 33,
             zoom: 125,
+            fit:true,
             offset_milli:450,
         };
         assert_eq!(l.key(), first);
@@ -665,6 +669,7 @@ mod tests {
             delta: Some("d".into()),
             page: 1,
             zoom: 100,
+            fit:false,
             offset_milli:0,
         };
         assert_ne!(l.key(), first);

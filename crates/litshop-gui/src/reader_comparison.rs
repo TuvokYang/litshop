@@ -133,10 +133,10 @@ impl PaneView{
         let LoadedDocument{ticket,content}=loaded;
         let document=match content{
             LoadedContent::Pdf(source)=>{
-                let Cursor::Pdf{page,zoom,offset_milli,..}=&ticket.location.cursor else{unreachable!()};
+                let Cursor::Pdf{page,zoom,fit,offset_milli,..}=&ticket.location.cursor else{unreachable!()};
                 let mut r=reader::Reader::new(source,*page,ticket.token.generation);
                 r.zoom_percent=(*zoom).clamp(25,400);
-                r.restore_fraction=(*offset_milli).min(1000);r.fit_pending=false;r.auto_fit=false;
+                r.restore_fraction=(*offset_milli).min(1000);r.fit_pending=*fit;r.auto_fit=*fit;
                 Document::Pdf(r)
             }
             LoadedContent::Publication(publication)=>Document::Publication{
@@ -175,7 +175,7 @@ impl PaneView{
         location.cursor=match &self.document{
             Document::Pdf(r)=>{
                 let view=r.view();
-                Cursor::Pdf{delta:r.source.delta_id.clone(),page:view.page,zoom:view.zoom,
+                Cursor::Pdf{delta:r.source.delta_id.clone(),page:view.page,zoom:view.zoom,fit:view.fit,
                     offset_milli:if r.viewport_source.is_none(){r.restore_fraction}else{(view.offset_millionths/1000).min(1000) as u16}}
             }
             Document::Publication{publication:p,..}=>Cursor::Publication{
@@ -335,6 +335,26 @@ impl ComparisonViews{
         }
         result
     }
+    /// Width fit is independent per pane and preserves the page-relative
+    /// scroll anchor. Manual zoom switches that pane out of this mode.
+    pub(super) fn request_pdf_fit(&mut self,token:PaneToken,zoom:u32)->Result<PdfViewportJob>{
+        let view=self.view_mut(token).context("Stale comparison pane")?;
+        let Document::Pdf(r)=view.document_mut()else{anyhow::bail!("Not a PDF comparison pane")};
+        ensure!(r.auto_fit&&!r.loading&&(25..=250).contains(&zoom),"Comparison fit unavailable");
+        let page=r.visible_page;let fraction=r.view().offset_millionths as f32/1_000_000.;
+        let previous=r.zoom_percent;let changed=previous!=zoom;
+        r.zoom_percent=zoom;r.fit_pending=false;
+        let result=view.request_pdf_viewport(page,false);
+        let Document::Pdf(r)=view.document_mut()else{unreachable!()};
+        if result.is_err(){
+            // Do not retry a rejected worker submission on every render.
+            r.zoom_percent=previous;r.auto_fit=false;r.fit_pending=false;
+        }else if changed&&r.pages>0{
+            r.list.reset(r.pages as usize);
+            r.list.scroll_to(gpui::ListOffset{item_ix:(page-1) as usize,offset_in_item:gpui::px(fraction*r.page_size(page).1)});
+        }
+        result
+    }
     pub(super) fn finish_pdf_viewport(&mut self,ticket:PdfViewportTicket,result:Result<reader::Reply>)->Result<bool>{
         let Some(view)=self.view_mut(ticket.pane)else{return Ok(false)};
         let Document::Pdf(r)=view.document_mut()else{return Ok(false)};
@@ -376,6 +396,12 @@ impl ComparisonViews{
             self.ratio=(left_pixels/available).clamp(MIN_PANE/available,1.-MIN_PANE/available);
         }
     }
+}
+/// Match Reader::logical_width (620px at 100%) and the comparison page row's
+/// explicit 24px horizontal gutter; do not subtract global panes twice.
+pub(super) fn fit_zoom_for_pane(width:f32)->u32{
+    let available=((if width.is_finite(){width}else{0.})-24.).max(0.);
+    ((available/620.*100.).floor() as u32).clamp(25,250)
 }
 const MIN_PANE:f32=240.;
 const DIVIDER:f32=5.;
@@ -429,7 +455,7 @@ mod tests{
         let unit=lib.create("Comparison fixture")?;lib.add_attachment(&unit,&source)?;
         let m=lib.load(&unit)?;let a=m.attachments.first().context("Fixture attachment missing")?;
         let location=Location{unit,attachment:a.id.clone(),version:a.version,title:m.title.clone(),
-            cursor:Cursor::Pdf{delta:None,page:1,zoom:100,offset_milli:0}};
+            cursor:Cursor::Pdf{delta:None,page:1,zoom:100,fit:false,offset_milli:0}};
         Ok((dir,lib,location,bytes))
     }
     fn open(views:&mut ComparisonViews,lib:&Library,pane:PaneId,location:Location)->Result<PaneToken>{
@@ -479,10 +505,32 @@ mod tests{
         Ok(())
     }
     #[test]
+    fn comparison_auto_fit_uses_own_page_gutter_and_retains_manual_zoom_intent()->Result<()>{
+        let (_tmp,lib,manual,_)=library()?;
+        let mut auto=manual.clone();auto.cursor=Cursor::Pdf{delta:None,page:2,zoom:183,fit:true,offset_milli:320};
+        assert_eq!(auto.key(),manual.key());
+        let mut views=ComparisonViews::default();
+        let left=open(&mut views,&lib,PaneId::Left,auto)?;
+        let right=open(&mut views,&lib,PaneId::Right,manual)?;
+        let l=pdf_reader(views.view(PaneId::Left).unwrap());
+        let r=pdf_reader(views.view(PaneId::Right).unwrap());
+        assert!(l.auto_fit&&l.fit_pending);assert_eq!(l.restore_fraction,320);
+        assert!(!r.auto_fit&&!r.fit_pending);assert_eq!(r.zoom_percent,100);
+        assert_ne!(left,right);
+        // Default fixture app center is 410px per pane; 183% was a
+        // full-window fit, not a deliberately selected enlarged view.
+        assert_eq!(fit_zoom_for_pane(410.),62);
+        assert!(620.*fit_zoom_for_pane(410.) as f32/100.+24.<=410.);
+        assert_eq!(fit_zoom_for_pane(900.),141);
+        assert_eq!(fit_zoom_for_pane(f32::NAN),25);
+        assert_eq!(fit_zoom_for_pane(0.),25);
+        Ok(())
+    }
+    #[test]
     fn actual_verified_same_attachment_has_independent_native_panes()->Result<()>{
         let (_tmp,lib,location,bytes)=library()?;let mut views=ComparisonViews::default();
         let left=open(&mut views,&lib,PaneId::Left,location.clone())?;
-        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,offset_milli:320};
+        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,fit:false,offset_milli:320};
         let right=open(&mut views,&lib,PaneId::Right,other.clone())?;
         assert_ne!(left,right);
         assert_eq!(views.view(PaneId::Right).unwrap().location(),other);
@@ -597,16 +645,19 @@ mod tests{
         let (_tmp,lib,location,bytes)=library()?;
         let revision=lib.load(&location.unit)?.revision;
         let mut views=ComparisonViews::default();
-        let left=open(&mut views,&lib,PaneId::Left,location.clone())?;
-        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,offset_milli:0};
+        let mut fit_location=location.clone();fit_location.cursor=Cursor::Pdf{delta:None,page:1,zoom:183,fit:true,offset_milli:0};
+        let left=open(&mut views,&lib,PaneId::Left,fit_location)?;
+        let mut other=location.clone();other.cursor=Cursor::Pdf{delta:None,page:2,zoom:80,fit:false,offset_milli:0};
         let right=open(&mut views,&lib,PaneId::Right,other)?;
-        let a=views.request_pdf_viewport(left,1,true)?;
+        let a=views.request_pdf_fit(left,fit_zoom_for_pane(410.))?;
         let b=views.request_pdf_viewport(right,2,true)?;
         assert!(views.finish_pdf_viewport(a.ticket,block_on(a.receiver)?)?);
         assert!(views.finish_pdf_viewport(b.ticket,block_on(b.receiver)?)?);
         let l=pdf_reader(views.view(PaneId::Left).unwrap());
         let r=pdf_reader(views.view(PaneId::Right).unwrap());
         assert_eq!((l.page,r.page),(1,2));assert!(l.text.contains("First source page")&&r.text.contains("Second source page"));
+        assert_eq!(l.zoom_percent,62);assert!(l.auto_fit&&l.logical_width()+24.<=410.);
+        assert_eq!(r.zoom_percent,80);assert!(!r.auto_fit);
         let a=views.request_pdf_selection(left,1,SelectionGeometry::Region([0.,0.,1.,1.]))?;
         let b=views.request_pdf_selection(right,2,SelectionGeometry::Region([0.,0.,1.,1.]))?;
         assert!(views.finish_pdf_selection(a.ticket,block_on(a.receiver)?)?);
