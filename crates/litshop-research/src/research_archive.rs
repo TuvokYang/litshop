@@ -697,6 +697,18 @@ mod tests{
         assert_eq!(fs::read(journal.join("intent.json"))?,b"unresolved state");
         fs::rename(journal,project.root().join("fixture-retained-intent"))?;
         let review=prepare()?;let view=review.view().clone();
+        // Actual archive progress runs after adding the reviewed section.
+        // Change the disposable source in the gap before final publication.
+        let mut changed=false;
+        let raced=export_research_reviewed_outer_tools(&lib,&project,&archive,Some(&history),review,&view,true,&guard,&||true,&mut |event|{
+            if !changed&&event.phase=="export"&&event.files_done>=3{
+                fs::write(package.join("main.py"),b"def run(input,ctx): return 9\n").unwrap();changed=true;
+            }
+        });
+        assert!(changed&&raced.is_err()&&!archive.exists(),"changed approved source must block ZIP publication");
+        assert_eq!(fs::read(package.join("main.py"))?,b"def run(input,ctx): return 9\n");
+        fs::write(package.join("main.py"),SOURCE_BYTES)?;
+        let review=prepare()?;let view=review.view().clone();
         let receipt=export_research_reviewed_outer_tools(&lib,&project,&archive,Some(&history),review,&view,true,&guard,&||true,&mut |_|{})?;
         let (manifest,observed)=inspect(&archive,None,&||true,&mut |_|{})?;
         assert_eq!(manifest.version,3);assert_eq!(receipt.sha256,observed.sha256);
@@ -728,11 +740,12 @@ mod tests{
                 let mut item=z.by_index(i)?;let name=item.name().to_owned();if name==MANIFEST{continue}
                 writer.start_file(&name,SimpleFileOptions::default())?;
                 if name==OUTER_TOOLS&&!wrong_version{
-                    let mut value:serde_json::Value=serde_json::from_reader(item)?;
-                    // Concrete invalid member locator; even a canonical
-                    // section with a valid ZIP checksum must never escape.
-                    value["packages"][0]["members"][1]["relative"]=serde_json::json!("outer-tools/ptc_archive/../outside.py");
-                    let bytes=serde_json::to_vec(&value)?;
+                    let mut original=String::new();item.read_to_string(&mut original)?;
+                    // Replace only the exact canonical locator, preserving
+                    // typed JSON field order and all other hashes/lengths.
+                    let changed=original.replacen("outer-tools/ptc_archive/main.py","outer-tools/ptc_archive/../outside.py",1);
+                    assert_ne!(changed,original);
+                    let bytes=changed.into_bytes();
                     m.items.insert(name,Item{bytes:bytes.len() as u64,sha256:format!("{:x}",Sha256::digest(&bytes))});
                     writer.write_all(&bytes)?;
                 }else{std::io::copy(&mut item,&mut writer)?;}
