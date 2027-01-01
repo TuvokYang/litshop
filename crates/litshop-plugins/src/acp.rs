@@ -248,6 +248,7 @@ pub struct AcpSessionSetup {
     pub(crate) project_launch:Option<crate::turn_transcript::TranscriptScope>,
     pub(crate) independent_workspace_id:Option<String>,
     pub(crate) reader_history_actor:Option<String>,
+    pub(crate) quick_assistant_actor:Option<String>,
     pub(crate) security_alerts:Option<crate::execution_security_signal::SecurityAlertChannel>,
     pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
     pub(crate) xml_lazy:Option<Arc<dyn LazyNativeView>>,
@@ -272,7 +273,7 @@ impl AcpSessionSetup {
             );
         }
         Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,xml_main_coordinator_id:None,expected_tool_transport:None,reviewed_compaction_digest:None,reviewed_task_setup_digest:None,
-            #[cfg(feature="interactive-test-lane")] controlled_interactive_lifetime:None,native_loop:None,project_launch:None,independent_workspace_id:None,reader_history_actor:None,task_attempt:None,security_alerts:None })
+            #[cfg(feature="interactive-test-lane")] controlled_interactive_lifetime:None,native_loop:None,project_launch:None,independent_workspace_id:None,reader_history_actor:None,quick_assistant_actor:None,task_attempt:None,security_alerts:None })
     }
 
     /// Only a new, tool-free reading assistant may accept a separately
@@ -282,6 +283,13 @@ impl AcpSessionSetup {
         let id=uuid::Uuid::parse_str(local)?;
         ensure!(!id.is_nil()&&id.get_version_num()==4&&id.to_string()==local&&self.reader_history_actor.is_none(),"Invalid reviewed reader actor");
         self.reader_history_actor=Some(local.to_owned());self.validate_workload_catalog()?;Ok(self)
+    }
+    /// Mark an actual fresh native Quick Assistant host's text-only actor.
+    /// No tool, path, workspace, remote restore or general context grant.
+    pub fn for_quick_assistant(mut self,local:&str)->Result<Self>{
+        let id=uuid::Uuid::parse_str(local)?;
+        ensure!(!id.is_nil()&&id.get_version_num()==4&&id.to_string()==local&&self.quick_assistant_actor.is_none(),"Invalid Quick Assistant actor");
+        self.quick_assistant_actor=Some(local.to_owned());self.validate_workload_catalog()?;Ok(self)
     }
     /// Bind an app-launched research conversation before any process spawn.
     /// This labels ownership; it grants no library or workspace access.
@@ -477,6 +485,12 @@ impl AcpSessionSetup {
     /// profile capability flag. Both raw and lazy native names are checked
     /// against the full immutable ceiling; XML checks its full reviewed list.
     pub(crate) fn validate_workload_catalog(&self)->Result<()> {
+        if self.quick_assistant_actor.is_some(){
+            ensure!(self.native.is_none()&&self.project_launch.is_none()&&self.task_attempt.is_none()
+                &&self.independent_workspace_id.is_none()&&self.reader_history_actor.is_none()&&self.security_alerts.is_none()
+                &&self.native_loop.is_none()&&self.xml_lazy.is_none()&&self.xml_catalog.is_none()
+                &&self.lifecycle_renewal.is_none()&&self.reviewed_compaction_digest.is_none(),"Quick Assistant requires a fresh tool-free owner session");
+        }
         if self.reader_history_actor.is_some(){
             ensure!(self.native.is_none()&&self.system_prompt.is_none()&&self.project_launch.is_none()&&self.task_attempt.is_none()
                 &&self.independent_workspace_id.is_none()&&self.security_alerts.is_none()&&self.native_loop.is_none()&&self.xml_lazy.is_none()
@@ -528,6 +542,7 @@ impl AcpSessionSetup {
             ||self.xml_catalog.as_ref().is_some_and(|(names,_)|names.iter().any(|v|crate::workspace_wire::is_workspace_tool(v)));
         self.independent_workspace_id.as_deref().is_none_or(|id|id==local)
             &&self.reader_history_actor.as_deref().is_none_or(|id|id==local)
+            &&self.quick_assistant_actor.as_deref().is_none_or(|id|id==local)
             &&self.xml_main_coordinator_id.as_deref().is_none_or(|id|id==local)
             &&(!workspace||self.project_launch.is_some()||self.independent_workspace_id.is_some())
     }
