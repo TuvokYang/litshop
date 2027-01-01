@@ -695,6 +695,9 @@ impl Workbench {
         if self.job.is_some() || self.library.is_some() {
             return;
         }
+        // Revoke the actual Quick owner before publishing a new library epoch.
+        // Do not wait for a later paint to retire queued material disclosure.
+        self.quick_assistant.release_owner(cx);
         self.library_open_epoch=Arc::new(());
         self.clear_operation_feedback();
         let root = self.root.clone();
@@ -2631,7 +2634,7 @@ impl Render for Workbench {
         if pane_visibility.left!=library_split::LeftPane::Collections||self.notifications.open||!window.is_window_active()||crate::owned_dialog::active(window,cx){self.cancel_library_section_drag();}
         let left=show_left.then(||self.render_library_pane(reading,panes.left,cx));
         let inspector_open=pane_visibility.right;
-        self.reconcile_reader_inspector();
+        self.reconcile_reader_inspector(cx);
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
         let middle = if self.editable_text.active(){

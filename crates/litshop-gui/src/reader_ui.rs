@@ -1139,7 +1139,9 @@ impl Workbench {
             // The palette remains attached after commit; swatches never append a second annotation.
             if r.page==page && !r.region_loading && r.drag_start.is_none() && !r.markup_pending {
                 if let Some(rect)=r.selection.filter(|_|r.saved_markup.is_some() || !r.selected_text.trim().is_empty()){
-                    let x=(rect[0]*w).min((w-188.).max(0.));let y=(rect[3]*h+8.).min((h-64.).max(0.));
+                    let reading_selection=(!r.claim_region_mode).then(||crate::reader_assistant_selection::pdf_selection(r)).flatten();
+                    let palette_height=64.+(if reading_selection.is_some(){32.}else{0.})+(if r.claim_region_mode||available{32.}else{0.});
+                    let x=(rect[0]*w).min((w-188.).max(0.));let y=(rect[3]*h+8.).min((h-palette_height).max(0.));
                     let palette_source=(r.open_serial,r.selection_token,page);
                     paper=paper.child(div().id(("selection-palette",page as usize)).block_mouse_except_scroll().absolute().left(px(x)).top(px(y)).w(px(188.)).bg(rgb(0xffffff)).border_1().border_color(rgb(0xBBBBBB)).rounded_md().shadow_md().p_1().flex().flex_col().gap_1()
                         .children((!r.claim_region_mode&&!r.markup_reopen_required).then(||div().flex().gap_1().items_center().justify_center().children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("palette",i),color,label,r.annotation_color==color).on_click(cx.listener(move|this,_,_,cx|{
@@ -1153,11 +1155,16 @@ impl Workbench {
                         .children((!r.claim_region_mode).then(||div().flex().gap_1().items_center().justify_center()
                             .children(reader::AnnotationStyle::TEXT.into_iter().filter(|_|r.saved_markup.is_none()).enumerate().map(|(i,style)|ds::action(("palette-style",i),style.icon(),crate::i18n::action(style.label()),false).bg(rgb(if r.annotation_kind==style.kind(){ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_kind=style.kind().into();}cx.notify();}))))
                             .children((!r.selected_text.is_empty()).then(||ds::action("palette-excerpt","quote",crate::i18n::action("palette-excerpt"),false).on_click(cx.listener(|this,_,window,cx|{let res=this.note_from_selection(window,cx);this.report(res,crate::i18n::text("status.excerpt-and-source-added-to-note-draft"));cx.notify();}))))
-                            .children(crate::reader_assistant_selection::pdf_selection(r).map(|selection|ds::action("reader-assistant-selection","chat",crate::i18n::action("reader.assistant.open"),false).on_click(cx.listener(move|this,_,window,cx|{
-                                let current=this.reader.as_ref().filter(|r|(r.open_serial,r.selection_token,r.page)==palette_source).and_then(crate::reader_assistant_selection::pdf_selection);
-                                if current.as_ref()==Some(&selection){if let Err(e)=this.open_reader_assistant(selection.clone(),window,cx){this.report(Err(e),"");}}
-                                cx.notify();
-                            }))))))
+                        ))
+                        .children(reading_selection.map(|selection|div().flex().gap_1().items_center().justify_center()
+                            .children(crate::reader_assistant_ui::reader_selection_actions().into_iter().map(|(purpose,id,icon,label)|{
+                                let selection=selection.clone();
+                                ds::action(id,icon,crate::i18n::action(label),false).on_click(cx.listener(move|this,_,window,cx|{
+                                    let current=this.reader.as_ref().filter(|r|(r.open_serial,r.selection_token,r.page)==palette_source).and_then(crate::reader_assistant_selection::pdf_selection);
+                                    if current.as_ref()==Some(&selection){if let Err(e)=this.open_reader_assistant(selection.clone(),purpose,window,cx){this.report(Err(e),"");}}
+                                    cx.notify();
+                                }))
+                            }))))
                         .children((r.claim_region_mode||available).then(||ds::action("reader-resident-claim-send","agent-verifier",crate::i18n::action(if available{"study.resident.claim-send"}else{"study.resident.claim-no-verifier"}),available)
                             .when(!available,|d|d.opacity(0.4)).when(available,|d|d.on_click(cx.listener(move|this,_,window,cx|{
                                 let result:anyhow::Result<()>=(||{let r=this.reader.as_ref().filter(|r|(r.open_serial,r.selection_token,r.page)==palette_source).context(crate::i18n::text("study.resident.claim-region-failed"))?;

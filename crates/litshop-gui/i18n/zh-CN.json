@@ -1,4 +1,17 @@
 {
+  "quick-assistant.material-filter": {"compact":"搜索当前列表","full":"搜索当前列表"},
+  "quick-assistant.material-picker": {"compact":"选择文献","full":"选择文献"},
+  "quick-assistant.material-picker-scope": {"compact":"只列当前已加载文献或搜索结果。更多文献请在文献库搜索。","full":"只列当前已加载文献或搜索结果。更多文献请在文献库搜索。"},
+  "quick-assistant.material-no-matches": {"compact":"当前列表无匹配文献","full":"当前列表无匹配文献"},
+  "quick-assistant.material-mention": {"compact":"选择当前文献资料（仅书目信息）","full":"选择当前文献资料（仅书目信息）"},
+  "quick-assistant.material-select-excerpt": {"compact":"请在原文 UTF-8 源码视图或已保存的普通文本中选取一段文字，再添加。不会上传文件。","full":"请在原文 UTF-8 源码视图或已保存的普通文本中选取一段文字，再添加。不会上传文件。"},
+  "quick-assistant.material-remove": {"compact":"移除资料","full":"移除资料"},
+  "quick-assistant.material-review": {"compact":"确认发送资料","full":"确认发送资料"},
+  "quick-assistant.material-review-limit": {"compact":"只发送以下问题及选定书目/摘录，不上传全文、不授予文件或执行权限。","full":"只发送以下问题及选定书目/摘录，不上传全文、不授予文件或执行权限。"},
+  "quick-assistant.material-cancel": {"compact":"取消","full":"取消"},
+  "quick-assistant.material-approve": {"compact":"确认发送","full":"确认发送"},
+  "quick-assistant.material-question-rejected": {"compact":"问题或所选资料不符合发送限制，请修改问题后重试。","full":"问题或所选资料不符合发送限制，请修改问题后重试。"},
+  "quick-assistant.material-changed": {"compact":"资料或当前会话已变化，未确认发送。请检查并重新选择。","full":"资料或当前会话已变化，未确认发送。请检查并重新选择。"},
   "reader.annotation.clear-saved": {
     "compact": "清空批注",
     "full": "清空当前 PDF 版本的已保存批注"
@@ -11464,6 +11477,46 @@
   "reader.assistant.loading": {
     "full": "处理中…",
     "compact": "处理"
+  },
+  "reader.assistant.context-usage": {
+    "full": "上下文使用量",
+    "compact": "上下文使用量"
+  },
+  "reader.assistant.host-limit": {
+    "full": "本地上限",
+    "compact": "本地上限"
+  },
+  "reader.assistant.context-budget-denied": {
+    "full": "上下文预算不足，本次未发送。请缩短问题或调整模型配置。",
+    "compact": "上下文不足"
+  },
+  "reader.assistant.archive-budget-denied": {
+    "full": "当前对话记录无法容纳完整回答，本次未发送。请缩短问题；仍不足时保留历史并开启新对话。",
+    "compact": "记录容量不足"
+  },
+  "reader.assistant.summarize": {
+    "full": "总结选中内容",
+    "compact": "总结选中内容"
+  },
+  "reader.assistant.summary-source": {
+    "full": "来源：当前文献的选中内容（不是全文摘要）",
+    "compact": "选中内容"
+  },
+  "reader.assistant.translation-window": {
+    "full": "翻译",
+    "compact": "翻译"
+  },
+  "reader.assistant.summary-window": {
+    "full": "选区摘要",
+    "compact": "选区摘要"
+  },
+  "reader.assistant.no-translator-model": {
+    "full": "未配置翻译模型。请在「工具 → Agent 配置」中添加。",
+    "compact": "未配置翻译模型"
+  },
+  "reader.assistant.no-assistant-model": {
+    "full": "未配置助手模型。请在「工具 → Agent 配置」中添加。",
+    "compact": "未配置助手模型"
   },
   "reader.assistant.unavailable": {
     "full": "阅读助手当前不可用",

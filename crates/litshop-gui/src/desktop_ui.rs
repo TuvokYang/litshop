@@ -613,6 +613,28 @@ impl Workbench {
         if !self.comparison_open()&&next{self.reader_assistant.hide_history();}
         self.set_inspector_visibility(next);
     }
+    /// Native local picker projection only: bounded already-loaded rows and
+    /// exact selected manifest; no full-library scan or provider query.
+    pub(super) fn quick_literature_choices(&self,query:&str)->Vec<crate::quick_assistant_ui::QuickLiteratureChoice>{
+        use crate::quick_assistant_ui::QuickLiteratureChoice;
+        if self.library.is_none()||self.trash.open||self.profiles.superseded_target().is_some(){return vec![];}
+        let needle=query.chars().take(128).collect::<String>().to_lowercase();
+        let mut choices=Vec::new();let mut seen=BTreeSet::new();
+        let mut push=|id:&str,revision:u64,title:&str|{
+            if choices.len()<32&&revision>0&&!title.is_empty()&&title.to_lowercase().contains(&needle)&&seen.insert(id.to_owned()){
+                choices.push(QuickLiteratureChoice{unit:id.to_owned(),revision,title:display_untrusted(title,220)});
+            }
+        };
+        if let Some(item)=self.item.as_ref().filter(|m|!m.deleted&&self.selected.as_deref()==Some(m.id.as_str())){
+            push(&item.id,item.revision,&item.title);
+        }
+        if let Some(hits)=self.search_hits.as_ref(){
+            for hit in hits.iter().take(512){push(&hit.item_id,hit.revision,&hit.title);}
+        }else{
+            for (id,title) in self.rows.iter().take(512){if let Some(rev)=self.desktop.revisions.get(id){push(id,*rev,title);}}
+        }
+        choices
+    }
     fn desktop_expected(&self) -> Vec<(String, u64)> {
         if let Some(hits) = &self.search_hits {
             let mut seen = BTreeSet::new();

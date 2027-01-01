@@ -541,6 +541,23 @@ impl Publication {
     pub(super) fn assistant_source(&self)->Option<litshop_core::reader_assistant::ReaderAssistantSource>{
         (!self.epub&&!self.is_streamed()&&!self.undecoded_original&&self.decoded_text().is_none_or(|d|d.encoding==TextEncoding::Utf8&&!d.bom)).then(||litshop_core::reader_assistant::ReaderAssistantSource{unit_id:self.unit_id.clone(),attachment_id:self.attachment_id.clone(),attachment_version:self.version,delta_id:None,sha256:self.sha256.clone()})
     }
+    /// Read actual completed original-source selection coordinates, never a
+    /// rendered HTML/PDF occurrence or guessed quote. The domain rereads
+    /// the complete bounded original against this exact attachment witness.
+    fn quick_material_source_excerpt(&self,item:&UnitManifest)->Option<crate::quick_assistant_ui::QuickExcerptSelection>{
+        use litshop_research::quick_assistant_materials::{MAX_MANAGED_TEXT_BYTES,MAX_EXCERPT_BYTES};
+        if self.epub||self.undecoded_original||self.bytes>MAX_MANAGED_TEXT_BYTES||!self.source_mode()
+            ||self.decoded_text().is_some_and(|d|d.encoding!=TextEncoding::Utf8||d.bom)||item.deleted||item.id!=self.unit_id{return None;}
+        let attachment=item.attachments.iter().find(|a|a.id==self.attachment_id&&a.version==self.version&&a.sha256==self.sha256&&a.size==self.bytes)?;
+        let page=self.source_view.page.as_ref().filter(|p|!p.escaped&&p.offset==self.source_view.offset)?;
+        let selection=self.source_view.selection.as_ref().filter(|s|!s.dragging)?;
+        let range=selection.range();let selected=self.source_view.selected_text()?;
+        if selected.trim().is_empty()||selected.len()>MAX_EXCERPT_BYTES{return None;}
+        let offset=usize::try_from(page.offset).ok()?;let start=offset.checked_add(range.start)?;let end=offset.checked_add(range.end)?;
+        if start>=end||end as u64>self.bytes||start==0&&end as u64==self.bytes{return None;}
+        Some(crate::quick_assistant_ui::QuickExcerptSelection::Managed{unit:item.id.clone(),revision:item.revision,attachment:attachment.id.clone(),
+            version:attachment.version,sha256:attachment.sha256.clone(),range:start..end,quote:selected.to_owned()})
+    }
     pub(super) fn assistant_selection(&self,index:usize)->Option<crate::reader_assistant_selection::Selection>{
         use litshop_core::reader_assistant::ReaderAssistantAnchor;
         if self.source_mode(){return None;}
@@ -757,6 +774,12 @@ impl Publication{
     }
 }
 impl Workbench {
+    pub(super) fn quick_managed_excerpt(&self)->Option<crate::quick_assistant_ui::QuickExcerptSelection>{
+        if !self.reader_in_center()||self.comparison_open()||self.editable_text.active(){return None;}
+        let p=self.publication.as_ref()?;
+        let item=self.item.as_ref().filter(|m|self.selected.as_deref()==Some(m.id.as_str()))?;
+        p.quick_material_source_excerpt(item)
+    }
     /// Native, read-only projection of the *actual focused* publication.
     /// No document-body or index scan/IO here; reuse the existing exact
     /// visible-pane check; rendered text has no source cursor. A clicked
@@ -1317,12 +1340,16 @@ impl Workbench {
                 }
             }
         }else if let Some(selection)=p.assistant_selection(index){
-            row=row.child(div().flex().justify_end().child(ds::action(("reader-assistant-text",index),"chat",crate::i18n::action("reader.assistant.open"),false)
-                .on_click(cx.listener(move|this,_,window,cx|{
-                    if this.publication.as_ref().and_then(|p|p.assistant_selection(index)).as_ref()==Some(&selection){
-                        if let Err(e)=this.open_reader_assistant(selection.clone(),window,cx){this.report(Err(e),"");}
-                    }cx.notify();
-                }))));
+            row=row.child(div().flex().justify_end().gap_1().children(
+                crate::reader_assistant_ui::reader_selection_actions().into_iter().map(|(purpose,id,icon,label)|{
+                    let selection=selection.clone();
+                    ds::action((id,index),icon,crate::i18n::action(label),false)
+                        .on_click(cx.listener(move|this,_,window,cx|{
+                            if this.publication.as_ref().and_then(|p|p.assistant_selection(index)).as_ref()==Some(&selection){
+                                if let Err(e)=this.open_reader_assistant(selection.clone(),purpose,window,cx){this.report(Err(e),"");}
+                            }cx.notify();
+                        }))
+                })));
         }else if p.markdown&&p.assistant_selection.as_ref().is_some_and(|s|s.block==index&&!s.dragging&&!s.range().is_empty()){
             row=row.child(muted(crate::i18n::text("reader.assistant.selection-unavailable")));
         }

@@ -99,13 +99,13 @@ impl Workbench {
         else if self.reader_inspector.lower==LowerTab::History&&self.reader_assistant_current_source().is_none(){LowerTab::History}
         else{LowerTab::Summary}
     }
-    pub(super) fn reconcile_reader_inspector(&mut self){
+    pub(super) fn reconcile_reader_inspector(&mut self,cx:&mut Context<Self>){
         let scope=self.reader_inspector_scope();
         let visible=self.library_pane_visibility().right;
         if self.reader_inspector.press.as_ref().is_some_and(|p|!visible||scope.as_ref()!=Some(&p.scope)||!Arc::ptr_eq(&self.library_open_epoch,&p.library_epoch)){
             self.reader_inspector.press=None;
         }
-        if scope.is_none(){self.reader_inspector.last_request=None;return;}
+        if scope.is_none(){self.reader_inspector.last_request=None;self.reader_assistant.hide_summary_if_visible();return;}
         let requested=self.desktop.inspector;
         if self.reader_inspector.last_request!=Some(requested)||(visible&&!self.reader_inspector.any()){
             self.reader_inspector.last_request=Some(requested);
@@ -117,6 +117,13 @@ impl Workbench {
                 self.reader_inspector.upper=requested;
             }
         }
+        if visible&&self.reader_inspector.bottom_open&&self.reader_inspector_lower()==LowerTab::Summary{
+            self.ensure_reader_assistant_summary(cx);
+        }else{self.reader_assistant.hide_summary_if_visible();}
+    }
+    pub(super) fn reveal_reader_assistant_summary(&mut self,cx:&mut Context<Self>){
+        self.choose_reader_inspector_lower(LowerTab::Summary,cx);
+        self.ensure_reader_assistant_summary(cx);
     }
     fn choose_reader_inspector_lower(&mut self,choice:LowerTab,cx:&mut Context<Self>){
         if self.reader_inspector_scope().is_none(){return;}
@@ -214,7 +221,8 @@ impl Workbench {
                             .on_click(cx.listener(move|this,_,_,cx|this.choose_reader_inspector_lower(kind,cx)))
                     })));
             bottom=bottom.child(match lower{
-                LowerTab::Summary=>div().w(px(width)).min_w(px(width)).max_w(px(width)).flex_1().min_h_0().p_3().child(div().w(px(text_width)).min_w(px(text_width)).max_w(px(text_width)).flex_shrink_0().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::text("reader.inspector.no-ai-summary"))),
+                LowerTab::Summary if self.reader_assistant_current_source().is_none()=>div().w(px(width)).min_w(px(width)).max_w(px(width)).flex_1().min_h_0().p_3().child(div().w(px(text_width)).min_w(px(text_width)).max_w(px(text_width)).flex_shrink_0().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::text("reader.assistant.unavailable"))),
+                LowerTab::Summary=>self.render_reader_assistant_history(width,cx).flex_1().min_h_0().overflow_hidden(),
                 LowerTab::History if self.reader_assistant_current_source().is_none()=>div().w(px(width)).min_w(px(width)).max_w(px(width)).flex_1().min_h_0().p_3().child(div().w(px(text_width)).min_w(px(text_width)).max_w(px(text_width)).flex_shrink_0().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::text("reader.assistant.unavailable"))),
                 LowerTab::History=>self.render_reader_assistant_history(width,cx).flex_1().min_h_0().overflow_hidden(),
                 LowerTab::Notes=>render_notes(cx).w(px(width)).flex_1().min_h_0().overflow_hidden(),
