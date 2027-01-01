@@ -926,7 +926,21 @@ impl Runtime{
         }
         let host=self.host.as_mut().expect("native child");
         let shape=(input.rect,input.scale);
-        if self.geometry!=Some(shape)||self.suspended||control.suspend.replace(false)||!host.admission_current(){
+        // A real immediate HWND conceal and modal close may both happen
+        // between ticks. Do not resume that same physical document without
+        // settling its old presentation queues (including settings.clear).
+        let forced_suspend=control.suspend.replace(false);
+        if forced_suspend&&!self.suspended{
+            control.fence_task_route();control.reader.borrow_mut().retire();
+            self.task_clear_pending|=self.task_enabled;self.notify_clear_pending|=self.notify_enabled;
+            self.task_enabled=false;self.task_published=None;self.notify_enabled=false;self.notify_published=None;
+            if self.task_clear_pending&&host.clear_task().is_ok(){self.task_clear_pending=false;}
+            if self.notify_clear_pending&&host.clear_notify().is_ok(){self.notify_clear_pending=false;}
+            let _=host.clear_reader();
+            host.suspend().map_err(|_|anyhow!("Native child suspension failed"))?;
+            self.suspended=true;
+        }
+        if self.geometry!=Some(shape)||self.suspended||forced_suspend||!host.admission_current(){
             (if host.ready(){host.resume(&input.pinned,&control.binding,input.rect,input.scale)}
             else{host.warm_hidden(&input.pinned,&control.binding,input.rect,input.scale)})
                 .map_err(|_|anyhow!("Native WebView measured layout failed"))?;

@@ -197,7 +197,7 @@ impl Drop for ProvisionalView<'_>{
 }
 /// Hold in the exact GPUI root entity, never in an unrelated detached modal.
 pub struct NativeWebViewHost {
-    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, notify:Rc<RefCell<NotifyLane>>, reader:Rc<RefCell<ReaderLane>>,reader_busy:Rc<std::cell::Cell<bool>>,task:Rc<RefCell<TaskLane>>,task_busy:Rc<std::cell::Cell<bool>>,task_delivered_offer:Option<(u64,String)>, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
+    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, notify:Rc<RefCell<NotifyLane>>, reader:Rc<RefCell<ReaderLane>>,reader_busy:Rc<std::cell::Cell<bool>>,task:Rc<RefCell<TaskLane>>,task_busy:Rc<std::cell::Cell<bool>>,task_delivered_offer:Option<(u64,String)>,settings_clear_pending:bool, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
 }
 impl NativeWebViewHost {
     /// # Safety
@@ -252,7 +252,7 @@ impl NativeWebViewHost {
         // owner subsequently replays the exact deferred ordinary close.
         if !creation.publish(){return Err(denied("owner close deferred during attach").into())}
         let view=provisional.take();drop(provisional);
-        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,notify,reader,reader_busy,task,task_busy,task_delivered_offer:None,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
+        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,notify,reader,reader_busy,task,task_busy,task_delivered_offer:None,settings_clear_pending:false,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
     }
     fn check(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<&WebView>{
         if !Rc::ptr_eq(&self.owner,&owner.inner)||!self.owner.live.get()||!owner.pin_current(self.hwnd)||!self.owner_pin.current(self.hwnd)||exact_hwnd(window)?!=self.hwnd {
@@ -265,8 +265,24 @@ impl NativeWebViewHost {
     /// deactivation or destruction: reject pending reads and hide true HWND.
     /// Failure => drop/close child before opening modal; never rely on an
     /// overlapping GPUI overlay to prevent child-window input.
+    /// Fixed presentation-only event for the actual current native top
+    /// document. Never a settings write/capability. A required immediate
+    /// HWND conceal under an App borrow cannot call COM; the foreground
+    /// suspend below posts before Wry visibility changes, or keeps the
+    /// surface hidden until a real clear can be delivered on resume.
+    fn clear_settings_presentation(&mut self)->Result<bool>{
+        if !self.owner.live.get()||!self.owner_pin.current(self.hwnd)||!self.container.as_ref().is_some_and(|c|c.current()){return Ok(false)}
+        let Some(view)=self.view.as_ref()else{return Ok(false)};
+        let _call=self.owner.call(true)?;
+        let posted=native_menu::post(view,serde_json::json!({"version":1,"type":"workbench.settings.clear"}))?;
+        if posted{self.settings_clear_pending=false;}
+        Ok(posted)
+    }
     pub fn suspend(&mut self)->Result<()>{
         self.visible=false;self.menu.borrow_mut().visibility(false);self.notify.borrow_mut().visibility(false);self.reader.borrow_mut().visibility(false);self.task.borrow_mut().visibility(false);self.task_delivered_offer=None;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
+        self.settings_clear_pending=true;
+        // Physical hide is mandatory even on a failed presentation event.
+        let _=self.clear_settings_presentation();
         if let Some(view)=&self.view {
             let _call=self.owner.call(true)?;
             let container=self.container.as_ref().ok_or_else(||denied("private child missing"))?;
@@ -295,6 +311,10 @@ impl NativeWebViewHost {
         self.layout(window,owner,logical_rect,scale,true)
     }
     fn layout(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,logical_rect:[f64;4],scale:f64,show:bool)->Result<()>{
+        if show&&self.settings_clear_pending{
+            self.check(window,owner)?;
+            if !self.clear_settings_presentation()?{return Err(denied("native settings presentation retirement pending").into())}
+        }
         let result=(||->Result<()>{
             let view=self.check(window,owner)?;
             let _call=self.owner.call(false)?;
@@ -748,6 +768,9 @@ impl NativeWebViewHost {
     pub fn close(&mut self)->Result<()>{self.close_inner()}
     fn close_inner(&mut self)->Result<()>{
         self.visible=false;self.menu.borrow_mut().close();self.notify.borrow_mut().close();self.reader.borrow_mut().close();self.task.borrow_mut().close();self.task_delivered_offer=None;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
+        // Last best-effort exact private page presentation retirement. A
+        // genuinely closing/destroyed page never resumes even if this fails.
+        self.settings_clear_pending=true;let _=self.clear_settings_presentation();
         if self.view.is_none()&&self.container.is_none(){return Ok(())}
         self.owner.begin_drop();
         if self.container.as_ref().is_some_and(|c|c.current()){respond_pending(pending,409);}else{drop(pending);}
