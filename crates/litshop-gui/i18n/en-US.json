@@ -1901,6 +1901,10 @@
     "compact": "Library",
     "full": "Open my literature library"
   },
+  "library-reference-load": {
+    "compact": "Load",
+    "full": "Load references"
+  },
   "desktop-load-more": {
     "compact": "More",
     "full": "Show more items"

@@ -1901,6 +1901,10 @@
     "compact": "文献",
     "full": "我的文献库"
   },
+  "library-reference-load": {
+    "compact": "加载",
+    "full": "加载文献"
+  },
   "desktop-load-more": {
     "compact": "更多",
     "full": "更多"

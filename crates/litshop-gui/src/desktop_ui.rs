@@ -1074,50 +1074,32 @@ impl Workbench {
             .border_color(rgb(ds::LINE))
             .px_1().py_1().gap_1()
             .child(
-                ds::action(
-                    "desktop-all",
-                    "library",
-                    crate::i18n::action("desktop-all"),
-                    true,
-                )
-                .justify_start()
-                .bg(rgb(
-                    if self.library_results.is_none()
-                        && self.stable_org.active_collection.is_none()
-                        && self.search_hits.is_none()
-                        && !self.trash.open
-                    {
-                        ds::SELECTED
-                    } else {
-                        ds::SIDEBAR
-                    },
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let r = this.desktop_reset_search(window, cx);
-                    if let Err(e) = r {
-                        this.report(Err(e), "");
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(ds::action("desktop-published-research-results","research",crate::i18n::data(crate::i18n::text("result.title")),true)
-                .justify_start().bg(rgb(if self.library_results.is_some(){ds::SELECTED}else{ds::SIDEBAR}))
-                .on_click(cx.listener(|this,_,window,cx|{
-                    if let Err(e)=this.open_library_research_results(window,cx){this.report(Err(e),"");}cx.notify();
-                })))
-            .child(ds::divider())
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .id("desktop-collection-scroll")
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(self.stable_collection_tree(cx))
+                div().flex_1().min_h_0().id("desktop-collection-scroll").overflow_y_scroll().flex().flex_col().gap_1()
+                    // The root is the actual all-literature filter. Its
+                    // collection descendants live INSIDE this tree, not
+                    // in a separate "Collections" section.
+                    .child(div().flex().items_center().gap_1().min_w_0()
+                        .child(ds::action("desktop-literature-collapse",if self.library_reference_root_open(){"chevron-down"}else{"chevron-right"},crate::i18n::action("stable-collapse"),false)
+                            .w(px(20.)).min_w(px(20.)).px_1().on_click(cx.listener(|this,_,_,cx|this.toggle_library_reference_root(cx))))
+                        .child(ds::action("desktop-all","library",crate::i18n::data(crate::i18n::compact("desktop-all")),true)
+                            .flex_1().min_w_0().justify_start()
+                            .bg(rgb(if self.library_results.is_none()&&self.stable_org.active_collection.is_none()
+                                &&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open{ds::SELECTED}else{ds::SIDEBAR}))
+                            .on_click(cx.listener(|this,_,window,cx|{
+                                if let Err(e)=this.desktop_reset_search(window,cx){this.report(Err(e),"");}cx.notify();
+                            }))))
+                    .when(self.library_reference_root_open(),|d|d.child(self.stable_collection_tree(cx)))
+                    // The genuine published-research projection remains an
+                    // independent top-level sibling, not a collection.
+                    .child(div().flex().items_center().gap_1()
+                        .child(div().w(px(20.)).flex_shrink_0())
+                        .child(ds::action("desktop-published-research-results","research",crate::i18n::data(crate::i18n::text("result.title")),true)
+                            .flex_1().min_w_0().justify_start().bg(rgb(if self.library_results.is_some(){ds::SELECTED}else{ds::SIDEBAR}))
+                            .on_click(cx.listener(|this,_,window,cx|{
+                                if let Err(e)=this.open_library_research_results(window,cx){this.report(Err(e),"");}cx.notify();
+                            }))))
                     .child(self.render_saved_search_sidebar(cx))
-                    .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();}))),
+                    .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
             )
             .child(ds::divider())
             .child(self.render_tag_facets(cx).when(compact,|d|d.h(px(98.))))
@@ -1712,7 +1694,7 @@ impl Workbench {
         if let Some(a)=m.attachments.first().cloned(){self.open_compact_attachment(m,a,cx)}
         else{self.select_loaded(m)?;self.desktop.details=true;self.desktop.inspector_visible=true;Ok(())}
     }
-    fn open_compact_attachment(&mut self,m:litshop_core::UnitManifest,a:litshop_core::Attachment,cx:&mut Context<Self>)->Result<()>{
+    pub(super) fn open_compact_attachment(&mut self,m:litshop_core::UnitManifest,a:litshop_core::Attachment,cx:&mut Context<Self>)->Result<()>{
         // An already registered comparison-compatible tab switches its
         // focused comparison pane through the existing verified loader.
         if self.comparison_open(){
