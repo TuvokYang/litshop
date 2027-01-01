@@ -122,6 +122,7 @@ pub struct Tabs {
     pending_previous: Option<Location>,
     pending_mode: Option<HistoryMode>,
     pub pending_location: Option<Location>,
+    pub(super) pending_memory:Option<crate::reader_view_memory::Memory>,
 }
 impl Tabs {
     pub(super) fn reveal_editable_text(&self){self.strip_scroll.scroll_to_item(self.items.len());}
@@ -188,15 +189,18 @@ impl Tabs {
             self.forward.remove(0);
         }
         self.pending_location = None;
+        self.pending_memory = None;
         self.record(location);
         if let Some(index) = self.items.iter().position(|t| self.active.as_deref() == Some(t.key().as_str())) {
             self.strip_scroll.scroll_to_item(index);
         }
     }
+    pub(super) fn stage_default_previous(&mut self,previous:Option<Location>){self.pending_previous=previous;self.pending_mode=Some(HistoryMode::Normal);}
     pub fn abort(&mut self) {
         self.pending_previous = None;
         self.pending_mode = None;
         self.pending_location = None;
+        self.pending_memory = None;
     }
 }
 impl Workbench {
@@ -236,6 +240,7 @@ impl Workbench {
         self.media.as_ref().map(|m| m.location())
     }
     pub fn remember_reader_tab(&mut self) {
+        self.remember_literature_view();
         if let Some(location) = self.current_location() {
             self.tabs.record(location);
         }
@@ -254,8 +259,8 @@ impl Workbench {
         // Actual ordinary document opening (e.g. from an attachment in
         // the global inspector) exits compare. Comparison opens never use
         // this primary reader/tab-history path.
-        self.comparison.clear();
         self.remember_reader_tab();
+        self.comparison.clear();
         if self.tabs.pending_mode.is_none() {
             self.tabs.pending_previous = self.current_location();
             self.tabs.pending_mode = Some(HistoryMode::Normal);
@@ -263,6 +268,9 @@ impl Workbench {
         Ok(())
     }
     pub fn finish_reader_open(&mut self) {
+        if let (Some(memory),Some(p))=(self.tabs.pending_memory.as_ref(),self.publication.as_ref()){
+            if let Some(scroll)=memory.publication_scroll(p){self.publication_viewport.restore_memory_scroll(p,scroll);}
+        }
         if let Some(mut loc) = self.current_location() {
             if let Some(pending) = self.tabs.pending_location.as_ref() {
                 if let (Cursor::Media { time_ms }, Cursor::Media { time_ms: expected }) =
@@ -274,12 +282,15 @@ impl Workbench {
                 }
             }
             self.tabs.commit(loc);
+            self.cancel_literature_default();
+            self.remember_literature_view();
         }
     }
     pub fn close_active_view(&mut self) {
+        self.cancel_literature_default();
+        self.remember_reader_tab();
         self.editable_text.deactivate();
         self.comparison.clear();
-        self.remember_reader_tab();
         self.library_results=None;
         self.pdf_index_reset_review = None;
         self.reader_assistant.clear();
@@ -288,6 +299,7 @@ impl Workbench {
         self.search_source = None;
         self.media = None;
         self.tabs.active = None;
+        if self.desktop.details{self.remember_literature_details();}
     }
     pub fn navigate_location(&mut self, location: Location, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(self.guard_switch(cx), "先处理当前草稿或后台任务");
