@@ -133,7 +133,11 @@ pub(crate) fn record_intent(root:&Path,library:&Path,token:crate::study_ptc_comp
         let mut f=new_file(&j,"intent.json")?;
         f.write_all(&bytes)?;f.sync_all()?;j.sync_all()?;p.tools.sync_all()?;
         p.vacant(r,true,false)?;
-        ensure!(p.read_intent(r)?==*r&&current(),"Private intent changed");p.verify()?;Ok(())
+        let named_j=dir_at(&p.tools,&r.journal())?;
+        ensure!(id(&private_dir(&j)?)==id(&private_dir(&named_j)?)
+            &&unchanged(&ordinary_file(&f)?,&ordinary_file(&file_at(&named_j,"intent.json")?)?)
+            &&p.read_intent(r)?==*r&&current(),"Private intent changed");
+        p.verify()?;Ok(())
     })();
     if result.is_ok(){IntentWrite::RecordedAndSynced}else if attempted{IntentWrite::Unknown}else{IntentWrite::NotAttempted}
 }
@@ -217,7 +221,10 @@ fn publish_stage(root:&Path,library:&Path,r:&IntentRecord,current:&dyn Fn()->boo
         stage.verify(&p,r,&r.tool)?;
         let n=names(&p.tools,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
         ensure!(!p.exists(&r.stage())?&&ptc_destination_presence(&n,&r.tool,|s|p.exists(s))?==OuterPtcDestinationPresence::ExactPackageName
-            &&p.read_intent(r)?==*r&&p.stamp()?==r.parent_stamp&&current(),"Outer PTC publication uncertain");
+            &&n.iter().all(|name|{
+                let k=name.to_ascii_lowercase();
+                (!k.starts_with(".litshop-ptc-copy-")||name==&r.journal())&&!k.starts_with(".litshop-ptc-stage-")
+            })&&p.read_intent(r)?==*r&&p.stamp()?==r.parent_stamp&&current(),"Outer PTC publication uncertain");
         Ok(())
     })();
     if result.is_ok(){PublicationBoundary::PublishedAndSynced}else if attempted{PublicationBoundary::PublicationUnknown}else{PublicationBoundary::NotPublished}
