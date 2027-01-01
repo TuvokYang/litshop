@@ -1087,6 +1087,9 @@ mod tests{
 }
 
 pub mod agent_chat_catalog;
+pub mod quick_assistant_lifecycle;
+#[cfg(target_os="linux")]
+mod quick_assistant_private_root;
 pub mod independent_subagents;
 pub mod independent_lazy_tools;
 pub mod archive_history;

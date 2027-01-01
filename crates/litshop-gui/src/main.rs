@@ -4,6 +4,8 @@
 //! the UI is not a second data store.
 mod annotation_merge_ui;
 mod agent_ui;
+mod quick_assistant_ui;
+mod quick_assistant_bridge_ui;
 mod prompt_attachment_preview;
 mod backup_ui;
 mod conflict_ui;
@@ -311,6 +313,7 @@ struct Workbench {
     // rendering, not the entity, active session, transcript, or drafts.
     embedded_agent: Option<Entity<agent_ui::AgentWindow>>,
     embedded_agent_notice: Option<String>,
+    quick_assistant:quick_assistant_ui::QuickAssistantUi,
     research_host: Option<litshop_research::ResearchHost>,
     research_rx: Option<mpsc::Receiver<native_research_review::PendingWrite>>,
     research_writes: VecDeque<native_research_review::PendingWrite>,
@@ -542,6 +545,7 @@ impl Workbench {
             mode: WorkbenchMode::Library,
             embedded_agent: None,
             embedded_agent_notice: None,
+            quick_assistant:quick_assistant_ui::QuickAssistantUi::default(),
             research_host: None,
             research_rx: None,
             research_writes: VecDeque::new(),
@@ -2569,8 +2573,13 @@ impl Workbench {
             .children(self.render_research_review_banner(cx))
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
-                .child(div().relative().flex_1().min_w_0().min_h_0().h_full().child(body)
-                    .children(self.notification_history(cx))))
+                .child(div().relative().flex_1().min_w_0().min_h_0().h_full()
+                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
+                        .then(||self.quick_assistant.capture(&self.root,&self.library_open_epoch,cx)))
+                    .child(body)
+                    .children(self.notification_history(cx))
+                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
+                        .then(||self.quick_assistant.overlay(&self.root,&self.library_open_epoch,window,cx)))))
             .child(self.notification_footer(cx))
             .children(self.reader_cascade_menu_view(cx));
         crate::owned_dialog::guard_content(shell,window,cx)
@@ -2580,6 +2589,9 @@ impl Workbench {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.retire_reader_cascade_menu(window,cx);
+        if self.profiles.superseded_target().is_some(){self.quick_assistant.release_owner(cx);}
+        else{self.quick_assistant.reconcile(&self.root,&self.library_open_epoch,cx);}
+        if self.notifications.open||!window.is_window_active()||crate::owned_dialog::active(window,cx){self.quick_assistant.cancel_drag();}
         agent_ui::register_settings_workbench(window,&self.root,cx);
         if let Some(path) = self.profiles.superseded_target() {
             let message = crate::i18n::format_text(

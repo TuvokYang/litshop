@@ -253,7 +253,8 @@ impl Workbench {
                 let point=[f32::from(e.position.x),f32::from(e.position.y)];
                 let hit=seam_hit(measured,clip,ratio,point);
                 if !hit&&!down.read_with(app,|this,_|this.reader_inspector.press.is_some()).unwrap_or(false){return;}
-                let blocked=app.has_active_drag()||crate::owned_dialog::active(window,app);
+                let covered=down.read_with(app,|this,_|this.quick_assistant_blocks_divider(point)).unwrap_or(false);
+                let blocked=covered||app.has_active_drag()||crate::owned_dialog::active(window,app);
                 let _=down.update(app,|this,cx|{
                     let retired=this.reader_inspector.press.take().is_some();
                     let valid=hit&&!blocked&&!this.notifications.open&&this.mode==WorkbenchMode::Library
