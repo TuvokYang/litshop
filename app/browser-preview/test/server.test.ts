@@ -261,7 +261,7 @@ test('actual marked standalone preview creates one real catalog row, exposes no 
     const get=(route:string)=>request(preview!.port,'/api/preview/'+route,'GET',{'X-Litshop-Preview':'1'});
     const post=(route:string,data:unknown)=>request(preview!.port,'/api/preview/'+route,'POST',{'X-Litshop-Preview':'1',Origin:'http://127.0.0.1:'+preview!.port,'Content-Type':'application/json'},JSON.stringify(data));
     let result=await get('capabilities');assert.equal(result.status,200);const caps=JSON.parse(result.body);assert.equal(caps.independentChatRead,true);assert.equal(caps.independentChatCreate,true);
-    assert.equal((await request(preview.port,'/independent-chat-view.js')).status,200);assert.equal((await request(preview.port,'/native-task-port.js')).status,200);assert.equal((await request(preview.port,'/icons/chat.svg')).status,200);
+    assert.equal((await request(preview.port,'/independent-chat-view.js')).status,200);assert.equal((await request(preview.port,'/native-task-port.js')).status,200);assert.equal((await request(preview.port,'/native-task-transport.js')).status,200);assert.equal((await request(preview.port,'/icons/chat.svg')).status,200);
     assert.deepEqual(JSON.parse((await get('chats')).body),{chats:[],hasMore:false});
     assert.equal((await post('chats/create',{chatId:id,path:'/forbidden'})).status,400);
     result=await post('chats/create',{chatId:id});assert.equal(result.status,200,result.body);const row=JSON.parse(result.body);assert.deepEqual(row,{id,title:'',revision:'1',messageCount:0,workspaceReady:true});

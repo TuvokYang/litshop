@@ -93,6 +93,7 @@ export function workbenchHostMode(documentUrl:string):BrowserReadHostMode|undefi
 }
 export class BrowserReadHost {
  private capabilitiesValue?:BrowserCapabilities;
+ private nativeTaskReadFence?:()=>((offerId:string|undefined)=>void)|undefined;
  // Window.fetch requires the Window receiver in Chromium. Never capture it
  // as an unbound instance method (Illegal invocation before any HTTP request).
  constructor(private readonly transport:typeof fetch=(input,init)=>globalThis.fetch(input,init),readonly hostMode:BrowserReadHostMode='browser-preview'){}
@@ -100,8 +101,16 @@ export class BrowserReadHost {
   * A controlled port may be injected for independent transport tests only.
   * Either uses the same strict read mode, routes and DTO decoder. */
  static nativeRead(transport?:typeof fetch){return new BrowserReadHost(transport,'native-read')}
+ /** Native-only local presentation/read overlap fence. No new read route or
+  * authority. Every noncapability request crosses it before actual fetch. */
+ bindNativeTaskReadFence(fence:()=>((offerId:string|undefined)=>void)|undefined):()=>void{
+  if(this.hostMode!=='native-read'||this.nativeTaskReadFence)throw new PreviewError('projection');
+  this.nativeTaskReadFence=fence;return ()=>{if(this.nativeTaskReadFence===fence)this.nativeTaskReadFence=undefined}
+ }
  private async request(route:Route,body?:Record<string,string|number>,signal?:AbortSignal):Promise<unknown>{
   if(this.hostMode==='native-read'&&(route==='chats/create'||route==='assets-version'))throw new PreviewError('projection');
+  const taskFence=this.hostMode==='native-read'&&route!=='capabilities'?this.nativeTaskReadFence:undefined;
+  const taskRead=taskFence?.();if(taskFence&&!taskRead)throw new PreviewError('http-stale');
   const timeout=AbortSignal.timeout(20_000);const combined=signal?AbortSignal.any([signal,timeout]):timeout;
   let response:Response;try{response=await this.transport('/api/preview/'+route,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json',Accept:'application/json','X-Litshop-Preview':'1'}:{Accept:'application/json','X-Litshop-Preview':'1'},...(body?{body:JSON.stringify(body)}:{}),signal:combined,credentials:'omit',cache:'no-store',redirect:'error'})}catch{throw new PreviewError('transport')}
   if(!response.ok)throw new PreviewError(response.status===409?'http-stale':'http-unavailable');
@@ -109,7 +118,10 @@ export class BrowserReadHost {
   // Streaming bound even where a Content-Length is absent or untrusted.
   demand(response.body);const reader=response.body.getReader();const chunks:Uint8Array[]=[];let count=0;
   try{for(;;){const {done,value}=await reader.read();if(done)break;if(!value)continue;count+=value.byteLength;if(count>1024*1024){await reader.cancel();throw new PreviewError('too-large')}chunks.push(value)}}finally{reader.releaseLock()}
-  const bytes=new Uint8Array(count);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))}catch{throw new PreviewError('invalid-json')}
+  const bytes=new Uint8Array(count);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}let raw:unknown;try{raw=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))}catch{throw new PreviewError('invalid-json')}
+  // Actual private native successful read response only. No browser-preview
+  // header or raw response body can establish this local offer correlation.
+  if(taskRead)taskRead(response.headers.get('X-Litshop-Task-Offer')??undefined);return raw
  }
  async capabilities(signal?:AbortSignal):Promise<BrowserCapabilities>{
   const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean'&&(this.hostMode!=='native-read'||!Object.hasOwn(value,'independentChatCreate')));demand(value.sealedResearchResultList===undefined||value.sealedResearchResultList===true);demand(value.researchProgressEvents===undefined||value.researchProgressEvents===true&&value.researchProgress===true);demand(value.researchCoordinatorProgress===undefined||value.researchCoordinatorProgress===true&&value.researchProgress===true);demand(value.researchTaskDetails===undefined||value.researchTaskDetails===true&&value.researchProgress===true);demand(value.researchCoordinatorHistory===undefined||value.researchCoordinatorHistory===true&&value.researchCoordinatorProgress===true);demand(value.researchProgressCoordinatorEvents===undefined||value.researchProgressCoordinatorEvents===true&&value.researchCoordinatorProgress===true&&value.researchProgressEvents===true);demand(value.researchHandoffHistory===undefined||value.researchHandoffHistory===true&&value.researchProgress===true);demand(value.researchEvidence===undefined||value.researchEvidence===true&&value.researchProgress===true);demand(value.researchBoardSignals===undefined||value.researchBoardSignals===true&&value.researchHandoffHistory===true&&value.researchProgressEvents===true);demand(value.researchTaskHistory===undefined||value.researchTaskHistory===true&&value.researchProgress===true);demand(value.independentChatRead===undefined||value.independentChatRead===true);demand(value.independentChatCreate===undefined||value.independentChatCreate===true&&value.independentChatRead===true);return this.capabilitiesValue={version:1,readOnly:true,library:true,researchProgress:value.researchProgress,...(value.sealedResearchResultList===true?{sealedResearchResultList:true as const}:{}),...(value.independentChatRead===true?{independentChatRead:true as const}:{}),...(value.independentChatCreate===true?{independentChatCreate:true as const}:{}),...(value.researchProgressEvents===true?{researchProgressEvents:true as const}:{}),...(value.researchTaskDetails===true?{researchTaskDetails:true as const}:{}),...(value.researchCoordinatorProgress===true?{researchCoordinatorProgress:true as const}:{}),...(value.researchCoordinatorHistory===true?{researchCoordinatorHistory:true as const}:{}),...(value.researchTaskHistory===true?{researchTaskHistory:true as const}:{}),...(value.researchHandoffHistory===true?{researchHandoffHistory:true as const}:{}),...(value.researchBoardSignals===true?{researchBoardSignals:true as const}:{}),...(value.researchEvidence===true?{researchEvidence:true as const}:{}),...(value.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true as const}:{})};
