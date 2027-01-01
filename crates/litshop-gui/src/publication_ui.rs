@@ -413,6 +413,13 @@ fn verify_publication(lib: &Library, p: &Publication) -> Result<()> {
     );
     Ok(())
 }
+/// The one source/render control always names its destination, including
+/// while a source request is loading or failed. Kept separate from the
+/// actual owner-bound callbacks so independent comparison panes can reuse it.
+pub(super) fn publication_mode_toggle_spec(source:bool)->(&'static str,&'static str){
+    if source{("publication-preview","reader.publication.view-rendered")}
+    else{("publication-code","reader.publication.view-source")}
+}
 /// Neutral icon-only publication command. Current mode is indicated by
 /// glyph contrast, never a colored tile; disabled controls are not clickable.
 fn publication_toolbar_icon(id:impl Into<ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,current:bool)->Stateful<Div>{
@@ -1040,7 +1047,7 @@ impl Workbench {
             p.source_view.page.as_ref().filter(|page|!page.escaped).map(|page|page.display.clone())
         }else{Some(p.blocks[start..end].iter().map(|block|block.runs.iter().map(|run|run.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n"))};
         let can_copy=copied.is_some();
-        let source_action=!source||p.source_view.error;
+        let (toggle_icon,toggle_label)=publication_mode_toggle_spec(source);
         let toolbar=div().w_full().min_w_0().h(px(36.)).flex_shrink_0().px_3().flex().items_center().gap_1()
             .border_b_1().border_color(rgb(ds::LINE))
             .child(div().min_w_0().max_w(px(180.)).truncate().text_sm().child(p.name.clone()))
@@ -1070,14 +1077,17 @@ impl Workbench {
                         if let Some(text)=copied.as_ref(){cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));}
                     }
                 }))))
-            .child(publication_toolbar_icon("publication-source-mode","publication-code",i18n::action("reader.publication.view-source"),source_action,source)
-                .when(source_action,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    let result=this.publication_source_page(view,offset,cx);this.report(result,"");
-                }))))
-            .child(publication_toolbar_icon("publication-rendered-mode","document",i18n::action("reader.publication.view-rendered"),source,!source)
-                .when(source,|d|d.on_click(cx.listener(move|this,_,_,cx|{
-                    if let Some(p)=this.publication.as_mut().filter(|p|p.view_id==view){p.set_rendered();cx.notify();}
-                }))));
+            .child(publication_toolbar_icon("publication-view-toggle",toggle_icon,i18n::action(toggle_label),true,false)
+                .on_click(cx.listener(move|this,_,_,cx|{
+                    // The glyph names the destination. One stable control
+                    // toggles the exact currently painted publication/mode.
+                    if !this.publication.as_ref().is_some_and(|p|p.view_id==view&&p.source_mode()==source){return;}
+                    if source{
+                        if let Some(p)=this.publication.as_mut(){p.set_rendered();cx.notify();}
+                    }else{
+                        let result=this.publication_source_page(view,offset,cx);this.report(result,"");
+                    }
+                })));
         let mut content=div().w_full().min_w_0().flex_shrink_0().px_4().py_3().flex().flex_col().gap_3();
         if source{
             if busy{content=content.child(div().w_full().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("reader.publication.source-loading")));}
@@ -1165,6 +1175,23 @@ impl Workbench {
         p.assistant_selection=Some(BlockSelection{block,start:range.start,end:range.end,dragging:false});
         let s=p.assistant_selection(block).context("Exact selection unavailable")?;
         ReaderAssistantKey::new(s.source,s.anchor,&s.text,None,"a".repeat(64),ReaderAssistantKind::Conversation)
+    }
+    #[test]fn publication_toggle_icon_matches_destination_and_can_cancel_source_request(){
+        let mut state=PublicationSourceView::default();
+        assert_eq!(publication_mode_toggle_spec(state.active),("publication-code","reader.publication.view-source"));
+        let pending=state.request(0);
+        assert_eq!(publication_mode_toggle_spec(state.active),("publication-preview","reader.publication.view-rendered"));
+        state.rendered();
+        assert!(!pending.live.load(Ordering::Acquire));
+        assert!(!state.finish(pending.request,0,Ok(source_view_page(0,b"late".to_vec()))));
+        assert_eq!(publication_mode_toggle_spec(state.active),("publication-code","reader.publication.view-source"));
+        let failed=state.request(0);
+        assert!(state.finish(failed.request,0,Err(anyhow::anyhow!("fixture read failure"))));
+        assert!(state.error);
+        assert_eq!(publication_mode_toggle_spec(state.active),("publication-preview","reader.publication.view-rendered"));
+        state.rendered();
+        assert!(!state.error);
+        assert_eq!(publication_mode_toggle_spec(state.active),("publication-code","reader.publication.view-source"));
     }
     #[test]fn publication_worker_data_stays_send(){
         fn require_send<T:Send>(){}require_send::<Publication>();

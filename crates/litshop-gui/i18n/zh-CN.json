@@ -3395,6 +3395,10 @@
     "compact": "文献",
     "full": "篇"
   },
+  "footer.open-literature": {
+    "compact": "打开",
+    "full": "已打开文献：{count}"
+  },
   "footer.library": {
     "compact": "文献",
     "full": "文献库"
@@ -7211,6 +7215,8 @@
     "compact": "额度",
     "full": "额度（Agent 报告）"
   },
+  "agent.live.cache-reuse-warning-label": {"compact":"缓存","full":"缓存可能不复用"},
+  "agent.live.cache-reuse-warning": {"compact":"缓存","full":"模型或配置已变化，服务商先前的提示词缓存可能无法复用。仍可发送，实际开始新一轮后此提示消失。"},
   "agent.live.unreported": {
     "compact": "未知",
     "full": "未提供"
@@ -8178,6 +8184,22 @@
   "agent.settings.unverified": {
     "compact": "待验",
     "full": "需要重新验证"
+  },
+  "agent.settings.acp-context-choice": {
+    "compact": "窗口",
+    "full": "ACP 提供方实际上下文选择"
+  },
+  "agent.settings.acp-output-choice": {
+    "compact": "输出",
+    "full": "ACP 提供方实际最大输出选择"
+  },
+  "agent.settings.acp-choice-unavailable": {
+    "compact": "只读",
+    "full": "当前 ACP 提供方未报告受支持的可编辑档位。"
+  },
+  "agent.settings.acp-capacity-note": {
+    "compact": "档位",
+    "full": "仅可选择 ACP 当前实际报告的档位。档位不等于模型报告容量、目录参考或 Litshop 主机预算。"
   },
   "agent.settings.options-none": {
     "compact": "无项",

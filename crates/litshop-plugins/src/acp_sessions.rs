@@ -164,7 +164,15 @@ pub struct AgentOptionView {
     pub values:Vec<(ConfigValue,String)>,
     research_control_allowed:bool,
 }
+pub use crate::research_controls::ModelCapacityControl;
 impl AgentOptionView {
+    /// A genuine currently parsed provider selection, neither measured
+    /// usage nor a guessed catalog model limit. Other options keep their
+    /// existing generic presentation; legacy/read-only values do not qualify.
+    pub fn model_capacity_control(&self)->Option<ModelCapacityControl>{
+        if !self.research_control_allowed||self.legacy.is_some()||!matches!(&self.current,ConfigValue::Select(_)){return None;}
+        crate::research_controls::capacity_control(self.category.as_deref(),&self.id)
+    }
     /// Explicit composer policy, including original grouped metadata.
     /// Provider option display is not a host authorization.
     pub fn research_control_allowed(&self)->bool{self.research_control_allowed}
@@ -384,6 +392,10 @@ pub struct SessionStatus{
     pub transport_observation:Option<crate::transport_probe::ObservedToolCapabilities>,
     /// Compare-and-set revision of the provider's full editable config state.
     pub config_revision:u64,
+    /// Owner-only advisory for a positively observed changed model/setting.
+    /// Not a provider cache statistic or a permission. Cleared only by
+    /// evidence of a prompt actually beginning with this change revision.
+    pub cache_reuse_warning_revision:Option<u64>,
     /// Any runtime data change, including telemetry on an idle session.
     pub runtime_revision:u64,
     pub config_pending:bool,pub quota_pending:bool,
@@ -441,7 +453,23 @@ struct State{
     updates:VecDeque<SessionUpdate>,update_bytes:usize,
     #[cfg(target_os="linux")] verification_job:Option<Arc<VerificationJobState>>,
 }
+// A label, candidate-list replacement or disappearance of an unsupported
+// descriptor is not evidence of an actual effective selection change. Only
+// compare positive, previously and currently reported selections; the more
+// conservative existing telemetry invalidation remains separate.
+fn cache_selection_changed(previous:&NegotiatedCapabilities,next:&NegotiatedCapabilities)->bool{
+    let model_changed=previous.reviewed_reader_model().zip(next.reviewed_reader_model())
+        .is_some_and(|(old,new)|old!=new);
+    model_changed||previous.options.iter().filter(|o|o.research_control_allowed()).any(|old|
+        next.options.iter().any(|new|new.research_control_allowed()&&new.id==old.id
+            &&new.legacy==old.legacy&&new.current!=old.current))
+}
 impl State{
+    fn cache_reuse_started(&mut self,revision:Option<u64>){
+        if revision.is_some()&&self.status.cache_reuse_warning_revision==revision{
+            self.status.cache_reuse_warning_revision=None;self.runtime_changed();
+        }
+    }
     fn queue_owner(&self,scope:QueueScope)->Result<QueueOwner>{
         Ok(QueueOwner{local_id:self.status.local_id.clone(),session_epoch:self.status.session_epoch.clone(),
             remote_sha256:format!("{:x}",Sha256::digest(self.status.remote_id.as_ref().context("session not attached")?.as_bytes())),
@@ -485,6 +513,7 @@ impl State{
     }
     fn config_changed(&mut self,next:NegotiatedCapabilities){
         if self.status.negotiated.as_deref()==Some(&next){return;}
+        let cache_changed=self.status.negotiated.as_deref().is_some_and(|previous|cache_selection_changed(previous,&next));
         let selection_changed=self.status.negotiated.as_deref().is_none_or(|previous|{
             previous.current_model!=next.current_model||previous.current_model_reported!=next.current_model_reported||previous.current_mode!=next.current_mode
                 ||previous.options.len()!=next.options.len()
@@ -492,6 +521,7 @@ impl State{
         });
         self.status.negotiated=Some(Arc::new(next));
         self.status.config_revision=self.status.config_revision.saturating_add(1);
+        if cache_changed{self.status.cache_reuse_warning_revision=Some(self.status.config_revision);}
         self.logical.revoke();self.publish_logical();
         // Merely changing a display label or available list still invalidates
         // stale menus. An actual selection change additionally invalidates
@@ -936,7 +966,7 @@ impl SessionManager{
         let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,reader_history_actor:setup.reader_history_actor.clone(),logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,reader_history_actor:setup.reader_history_actor.clone(),logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,cache_reuse_warning_revision:None,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,compacted_context:None,compacted_pending:false,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
@@ -1176,6 +1206,7 @@ impl SessionManager{
                             // Writer admission is not a provider acknowledgement.
                             let dispatch=client.cancel_handle();
                             let mut archive=None;
+                            let mut cache_reuse_revision=None;
                             let mut partial=String::new();
                             let mut partial_truncated=false;
                             let result=guard.verify(&review).and_then(|_|{
@@ -1234,6 +1265,9 @@ impl SessionManager{
                                     ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn),"Admitted turn identity changed before provider claim");
                                     if let Some(TurnRelease::ReaderHistory(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before provider claim");}
                                     s.logical.claim_provider(turn,&bound)?;
+                                    // Pin before the actual writer call; a newer provider config
+                                    // arriving during this prompt belongs to the NEXT turn.
+                                    cache_reuse_revision=s.status.cache_reuse_warning_revision;
                                 }
                                 // Source and credential I/O outside State lock; observed exact
                                 // model/config fence rechecked at actual writer admission.
@@ -1249,7 +1283,17 @@ impl SessionManager{
                                 // local transcript. Do not render an ACP echo
                                 // of the compatibility envelope as user text.
                                 if compatibility&&matches!(&event,AcpEvent::UserText{..}){return;}
-                                let mut s=cb.lock().unwrap();if s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn){s.event(Some(turn),event);}
+                                let mut s=cb.lock().unwrap();if s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn){
+                                    // Writer admission alone is insufficient. A real prompt-scoped
+                                    // agent response or verified native call establishes progress;
+                                    // never consume on user echoes, idle/config updates or quota.
+                                    if dispatch.prompt_enqueued()&&matches!(&event,AcpEvent::AgentText{text} if !text.is_empty()){
+                                        s.cache_reuse_started(cache_reuse_revision);
+                                    }else if dispatch.prompt_enqueued()&&matches!(&event,AcpEvent::NativeResearchTool{..}|AcpEvent::NativeResearchReceipt{..}){
+                                        s.cache_reuse_started(cache_reuse_revision);
+                                    }
+                                    s.event(Some(turn),event);
+                                }
                             })});
                             let prompt_attempted=dispatch.prompt_enqueued();
                             let cancelled_before_dispatch=!prompt_attempted&&result.as_ref().is_ok_and(|r|r.stop_reason=="cancelled");
@@ -1264,6 +1308,13 @@ impl SessionManager{
                             }
                             let mut s=worker_state.lock().unwrap();
                             s.cancel=Some(client.cancel_handle());
+                            // Some successful providers report no text (e.g. a
+                            // tool-only or empty response). A real accepted
+                            // end-turn is sufficient; refusal, local cancel or
+                            // transport failure without progress is not.
+                            if prompt_attempted&&result.as_ref().is_ok_and(|r|matches!(r.stop_reason.as_str(),"end_turn"|"max_tokens"|"max_turn_requests")){
+                                s.cache_reuse_started(cache_reuse_revision);
+                            }
                             s.status.active_turn=None;
                             let normal=matches!(&result,Ok(r) if r.stop_reason=="end_turn")&&!s.cancel_requested&&s.status.phase!=SessionPhase::Closing;
                             let queue_outcome=match &result{Ok(_) if normal=>QueueEntryState::Completed{turn},Ok(_)=>QueueEntryState::Stopped{turn},Err(_) if !prompt_attempted=>QueueEntryState::Stopped{turn},Err(_)=>QueueEntryState::Uncertain{turn}};
