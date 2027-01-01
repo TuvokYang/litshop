@@ -89,5 +89,9 @@ test('detail selection retains exact row focus and scroll, never retargets a cha
   const current=root.querySelectorAll('button.lit-row')[1];assert.equal(doc.activeElement,current);assert.equal(root.querySelector('.shared-library-rows').scrollTop,72);old.onclick();assert.equal(intents.length,1);
   assert(view.applyHostMessage(wrap({...basic,viewRevision:4,items:[item,{...second,revision:'2'}]})));assert.equal(doc.activeElement,null);
   const outside=new Button(doc,'button');outside.focus();assert(view.applyHostMessage(wrap({...basic,viewRevision:5})));assert.equal(doc.activeElement,outside);
+  const paged={...basic,viewRevision:6,pageListing:true,hasMore:true};
+  assert(view.applyHostMessage(wrap(paged)));const next=root.querySelector('.library-more');assert.equal(next.textContent,'Next page');next.onclick();assert.deepEqual(intents.at(-1).command,{kind:'load_more'});
+  const issued=intents.length;assert(view.applyHostMessage(wrap({...paged,viewRevision:7,items:[second],hasMore:false})));assert.equal(root.querySelector('.library-more'),null);next.onclick();assert.equal(intents.length,issued);
+  for(const invalid of [{...paged,canSearch:true},{...paged,canReviewMetadata:true},{...paged,resultListing:true},{...paged,pageListing:false}])assert.equal(decodeLibraryHostMessage(wrap(invalid)),undefined);
  }finally{globalThis.document=previousDoc;globalThis.HTMLButtonElement=previousButton}
 });
