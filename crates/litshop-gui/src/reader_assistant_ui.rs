@@ -136,6 +136,7 @@ impl Workbench {
             self.reader_assistant.hide_history();cx.notify();return;
         }
         self.reader_assistant.history_visible=true;
+        self.reader_inspector.reveal_history();
         if let Some(r)=self.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}else{self.desktop.inspector_visible=true;}
         self.refresh_reader_assistant_history(cx);
     }
@@ -499,6 +500,7 @@ impl Dialog {
                     // a newer navigation/close/record selection.
                     if !owner.reader_assistant.current(&stamp,&owner.root,owner.reader_assistant_current_source().as_ref()){return;}
                     owner.reader_assistant.history_visible=true;
+                    owner.reader_inspector.reveal_history();
                     if let Some(r)=owner.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}else{owner.desktop.inspector_visible=true;}
                     owner.refresh_reader_assistant_history(cx);
                 });}cx.notify();

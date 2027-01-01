@@ -74,13 +74,14 @@ impl Workbench {
         let unit_id = self.selected_id()?;
         let tab_part = format!("pdf:{}", delta_id.as_deref().unwrap_or("original"));
         self.prepare_reader_open(&unit_id, &attachment_id, &tab_part)?;
+        let memory=self.tabs.pending_memory.clone();let probe=self.literature_default_probe_pending();
         if !self.reader_comment_input.read(cx).value().trim().is_empty() {
             return Err(anyhow!("{}",crate::i18n::text("reader-label.reader.pending-draft")));
         }
         self.start_job(
             crate::i18n::text("reader-label.reader.open-verifying"),
             false,
-            move |lib, _| {
+            move |lib, control| {
                 let item = lib.load(&unit_id)?;
                 let a = item
                     .attachments
@@ -109,6 +110,18 @@ impl Workbench {
                         a.file_name.clone(),a.sha256.clone(),a.size,
                     )
                 };
+                if let Some(memory)=&memory{memory.match_original(&unit_id,&attachment_id,a,delta_id.as_deref(),&sha256)?;}
+                if probe{
+                    control.check()?;
+                    let runtime=env::var_os("LIT_PDFIUM_PATH").map(PathBuf::from);
+                    let pdf=litshop_pdf::PdfEngine::bind(runtime.as_deref())?;
+                    let actual=pdf.inspect_viewport_source(&path,&sha256,bytes,None)?;
+                    let focus=page.clamp(1,actual.page_count);
+                    let request=litshop_pdf::ViewportPageRequest{page:focus,width:64,embedded_annotations:true,include_text:false};
+                    let batch=pdf.render_viewport_batch(&path,&actual,&[request],64*1024*1024,None,|_,_|control.check())?;
+                    anyhow::ensure!(batch.pages.len()==1&&batch.pages[0].request.page==focus,"Initial PDF page could not be rendered");
+                    control.check()?;
+                }
                 let source = reader::Source {
                     unit_id,
                     attachment_id,
@@ -135,6 +148,7 @@ impl Workbench {
         }
         self.reader_serial = self.reader_serial.wrapping_add(1);
         let mut viewer = reader::Reader::new(source, page, self.reader_serial);
+        if self.literature_default_probe_pending(){viewer.right_open=true;}
         if let Some(reader_tabs::Location {
             cursor: reader_tabs::Cursor::Pdf { zoom, fit, offset_milli,.. },
             ..

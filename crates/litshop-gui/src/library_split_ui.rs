@@ -127,6 +127,7 @@ impl Workbench {
                                 // retire that stale press before the outer
                                 // gesture consumes this event.
                                 if let Some(id)=this.comparison.divider_press_id(){this.comparison.finish_divider_press(id);}
+                                this.reader_inspector.cancel_press();
                                 this.desktop.split_drag=Some(SplitDrag{root:root.clone(),press});armed=true;
                             }
                         }

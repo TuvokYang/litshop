@@ -8,6 +8,7 @@ pub struct MediaSource {
     pub unit_id: String,
     pub attachment_id: String,
     pub version: u64,
+    pub sha256: String,
     pub path: PathBuf,
     pub name: String,
 }
@@ -134,6 +135,11 @@ impl Media {
             },
         }
     }
+    pub(super) fn memory_location(&self)->Option<(reader_tabs::Location,&str)>{
+        let time=self.status.as_ref()?.position_seconds?;
+        if !time.is_finite()||time<0.||self.error.is_some(){return None;}
+        Some((self.location(),self.source.sha256.as_str()))
+    }
     fn send(&self, command: Command) -> Result<()> {
         self.tx
             .try_send(command)
@@ -149,23 +155,22 @@ impl Workbench {
     ) -> Result<()> {
         let unit_id = self.selected_id()?;
         self.prepare_reader_open(&unit_id, &attachment_id, "media")?;
+        let memory=self.tabs.pending_memory.clone();
         self.start_job(
             crate::i18n::text("reader-label.media.verify-job"),
             false,
             move |lib, _| {
                 let path = lib.verified_attachment_path(&unit_id, &attachment_id)?;
-                let version = lib
-                    .load(&unit_id)?
-                    .attachments
-                    .iter()
-                    .find(|a| a.id == attachment_id)
-                    .context("缺少媒体附件")?
-                    .version;
+                let manifest=lib.load(&unit_id)?;
+                let a=manifest.attachments.iter().find(|a|a.id==attachment_id).context("缺少媒体附件")?;
+                if let Some(memory)=&memory{memory.match_original(&unit_id,&attachment_id,a,None,&a.sha256)?;}
+                let version=a.version;let sha256=a.sha256.clone();
                 Ok(jobs::Outcome {
                     media: Some(MediaSource {
                         unit_id,
                         attachment_id,
                         version,
+                        sha256,
                         path,
                         name,
                     }),
