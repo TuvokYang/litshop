@@ -223,3 +223,45 @@ genuine HTTP test walks the actual closure and refuses unrelated private
 native/ordinary/independent transports. The previously observed separate
 synthetic daemon exact scope error remains a distinct failure to be
 diagnosed; no scope proof, authorization, or lifecycle rule was weakened.
+
+Actual independent controlled fixture re-run after the exact closure
+repair (local root normal merge `0551130`): **2/2 passed**, genuine
+HTTP→compiled controlled local ACP→SQLite create, send/stream, stop,
+close and reopen normalized history (23.42 s). Log
+`native-host-independent-fixture-closure-real.log`. This is the isolated
+fixture only, not production native or commercial provider proof.
+
+### Canonical independent conversation creation
+
+The existing conversation list's plus is rendered in the packaged native
+shell only when the physical owner's actual closed menu capability
+includes `new-independent-chat`. It is not a new top menu entry,
+HTTP write, fake task, model/profile selection, or generic command.
+The same native menu dispatcher consumes one fresh exact presentation
+and shared monotonic request serial on the actual trusted sidebar
+activation. The old task projection and periodic poll withdraw before
+the native action. Ordinary browser-preview capability and behavior
+remain unchanged.
+
+A native handler-return only acknowledges invocation, never creation.
+Only the actual private host's fixed durable
+`workbench.independent.created` event requests a new actual independent
+catalog read. It supplies no row or ID. The renderer observes the returned
+catalog, does not insert or auto-select a guessed row, and does not
+connect or launch a provider. The prior selected content is retired only
+if the initiating view remained current; a user's subsequent view
+remains the selected read-only view. The physical owner independently
+fences task routes while original native catalog/workspace filing is
+pending. The actual native chooser for a disconnected independent actor
+is not exposed by this change.
+
+Pinned in-memory Node menu/transport source suite **9/9 passed**, with
+exact sidebar-only capability, shared request sequence, no synthetic top
+entry, one-use presentation, handler-return not settlement and malformed
+event denial. Exact edited browser/menu sources checked with real
+integrated dependencies using pinned TypeScript no-emit: **0 diagnostics**.
+The dedicated controlled Chromium script
+`ui/webview/test/native-independent-create.browser.mjs` is provided
+for integrated packaged-renderer testing after dist build; syntax
+checked, actual browser run pending. Native original creation and
+physical Windows integration remain distinct gates.

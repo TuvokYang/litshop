@@ -41,6 +41,9 @@ export class BrowserWorkbench{
  private inspectorVisible=true;
  private readonly menuDispatcher:WorkbenchMenuDispatcher;
  private readonly nativeMenu?:NativeWorkbenchMenuTransport;
+ private nativeChatCapabilityWanted=false;
+ private nativeChatCatalogRefreshPending=false;
+ private nativeChatCreateAnchor?:AbortController;
  private readonly nativeReader?:NativeReaderTransport;
  private readonly nativeTask?:NativeTaskTransport;
  private taskRefreshPending=false;
@@ -114,8 +117,8 @@ export class BrowserWorkbench{
    }else if(this.started){void this.nativeNotifications.refresh();}
   },()=>{this.nativeNotifications?.invalidate()}):undefined;
   this.nativeMenu=host==='native-read'?connectNativeWorkbenchMenu(window,document,()=>{
-   if(!this.disposed){this.onSettingsMenuCapability();if(this.openMenu!==undefined)this.renderMenu();}
-  }):undefined;
+   if(!this.disposed){this.onSettingsMenuCapability();if(this.openMenu!==undefined)this.renderMenu();if(this.mode==='research'&&this.chatPage)this.renderResearchTree();}
+  },()=>this.nativeIndependentCreated()):undefined;
   this.releaseSettingsClear=host==='native-read'?connectNativeAgentSettingsClear(window,document,()=>this.retireNativeSettings()):undefined;
   this.nativeReader=host==='native-read'?connectNativeReader(window,document,edge=>this.nativeReaderEdge(edge)):undefined;
   this.nativeTask=host==='native-read'?connectNativeTask(window,document,(edge,snapshot)=>this.nativeTaskEdge(edge,snapshot)):undefined;
@@ -146,7 +149,7 @@ export class BrowserWorkbench{
   this.menuBar.replaceChildren();const view=this.menuDispatcher.present(this.locale,this.mode);
   view.sections.forEach((menu,index)=>{
    const drop=el('div','dropdown');const trigger=button(menu.label,()=>{},'ghost menu-trigger');
-   trigger.onclick=event=>{this.openMenu=this.openMenu===index?undefined:index;if(this.openMenu!==undefined){this.nativeMenu?.request();if(event.isTrusted&&menu.groups.some(group=>group.some(row=>row.action==='agent-settings')))this.refreshNativeSettingsCapability();}this.renderMenu()};
+   trigger.onclick=event=>{this.openMenu=this.openMenu===index?undefined:index;if(this.openMenu!==undefined){this.nativeMenu?.request();if(this.mode==='research'&&this.chatPage)this.renderResearchTree();if(event.isTrusted&&menu.groups.some(group=>group.some(row=>row.action==='agent-settings')))this.refreshNativeSettingsCapability();}this.renderMenu()};
    trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-expanded',String(this.openMenu===index));trigger.setAttribute('role','menuitem');drop.append(trigger);
    if(this.openMenu===index){const popup=el('div','popup');popup.setAttribute('role','menu');
     // Preserve the existing menu DOM and styles. Native logical groups
@@ -234,6 +237,7 @@ export class BrowserWorkbench{
   }
   if(this.settingsDialog===dialog)this.settingsDialog=undefined;
   if(dialog.open)dialog.close();dialog.remove();
+  if(restore)queueMicrotask(()=>{this.refreshNativeChatCatalog();this.refreshNativeChatCapability()});
  }
  private updateNativeSettingsEditor(){
   const current=this.nativeSettings;if(!current||!current.dialog.open)return;
@@ -491,11 +495,11 @@ export class BrowserWorkbench{
   // receipt. Remove its choices before starting a different scope.
   this.nativeReader?.invalidateSelection();this.clearNativeReaderProjection();
   this.active?.abort();const c=new AbortController(),source=this.mode??'workbench';this.active=c;this.busy=true;this.resetError();
-  try{await operation(c.signal,c)}catch(error){if(this.current(c)){const category=previewErrorCategory(error);console.warn('[litshop-preview]',category);this.showError(category,source)}}finally{if(this.current(c)){this.busy=false;this.refreshNativeReader();this.refreshNativeTask()}}
+  try{await operation(c.signal,c)}catch(error){if(this.current(c)){const category=previewErrorCategory(error);console.warn('[litshop-preview]',category);this.showError(category,source)}}finally{if(this.current(c)){this.busy=false;this.refreshNativeChatCatalog();this.refreshNativeReader();this.refreshNativeTask();this.refreshNativeChatCapability()}}
  }
  async switchMode(mode:Mode,restore?:PreviewSelection){
   if(this.disposed||this.nativeTask?.pending())return;
-  this.taskRefreshPending=false;this.stopNativeTaskPoll();this.researchView?.detachNativeTaskPort();this.chatView?.detachNativeTaskPort();
+  this.taskRefreshPending=false;this.nativeChatCapabilityWanted=false;this.nativeChatCatalogRefreshPending=false;this.nativeChatCreateAnchor=undefined;this.stopNativeTaskPoll();this.researchView?.detachNativeTaskPort();this.chatView?.detachNativeTaskPort();
   const previous=this.mode;
   if(previous&&previous!==mode&&this.settingsDialog)this.closeSettingsPresentation(this.settingsDialog);
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
@@ -515,7 +519,7 @@ export class BrowserWorkbench{
     if(item)await this.fetchLibraryItem(item,signal,c);
    }else{
     const page=await this.backend.projects(signal);if(!this.current(c))return;this.projectPage=page;
-    if(caps.independentChatRead){this.chatPage=await this.backend.independentChats(undefined,signal);if(!this.current(c))return;}
+    if(caps.independentChatRead){this.chatPage=await this.backend.independentChats(undefined,signal);if(!this.current(c))return;this.nativeChatCapabilityWanted=this.host==='native-read';}
     this.renderResearchTree();
     const restoredChat=restore?.mode==='research'&&restore.chatId?this.chatPage?.chats.find(r=>r.id===restore.chatId):undefined;
     if(restoredChat){await this.loadIndependentChat(restoredChat,signal,c);return;}
@@ -577,13 +581,14 @@ export class BrowserWorkbench{
    this.clearNativeTaskProjection();this.stopNativeTaskPoll();
    this.taskRefreshPending=edge==='ready';
    this.projectPageRefreshNeeded=edge==='ready'&&!!this.caps?.researchPagination;
+   this.nativeChatCapabilityWanted=edge==='ready'&&this.mode==='research'&&!!this.caps?.independentChatRead;
   }else if(edge==='refresh')this.taskRefreshPending=true;
-  this.refreshNativeTask()
+  this.refreshNativeChatCatalog();this.refreshNativeTask();this.refreshNativeChatCapability()
  }
  /** Refresh only the displayed actual actor's read-only history. No
   * selection permit, agent start, retry or automatic owner prompt. */
  private refreshNativeTask(){
-  if(!this.taskRefreshPending||this.disposed||this.busy||this.nativeTask?.pending()||this.nativeTask?.epoch()===undefined||document.hidden)return;
+  if(!this.taskRefreshPending||this.disposed||this.busy||this.nativeTask?.pending()||this.nativeTask?.epoch()===undefined||document.hidden||this.nativeChatCreateAnchor!==undefined&&this.nativeChatCreateAnchor===this.active)return;
   this.taskRefreshPending=false;const selected=this.selectedNativeTask();if(!selected)return;
   if(selected.kind==='independent'){void this.refreshChat();return}
   const project=this.project;if(!project||project.id!==selected.projectId||project.generation!==selected.generation)return;
@@ -746,7 +751,9 @@ export class BrowserWorkbench{
   }
   if(this.caps?.independentChatRead&&this.chatPage){
    const title=el('div','browser-research-heading browser-chat-heading',this.locale==='en-US'?'Chats':'对话');
-   if(this.caps.independentChatCreate){const add=button('',()=>void this.createChat(),'browser-tree-toggle');add.append(this.glyph('add'));add.title=this.locale==='en-US'?'New conversation':'新建对话';add.setAttribute('aria-label',add.title);title.append(add);}
+   const nativeCreate=this.host==='native-read'?this.menuDispatcher.presentIndependentCreate(this.mode):undefined;
+   if(nativeCreate||this.caps.independentChatCreate){const add=button('',()=>{},'browser-tree-toggle');add.append(this.glyph('add'));add.title=this.locale==='en-US'?'New conversation':'新建对话';add.setAttribute('aria-label',add.title);
+    add.onclick=event=>{if(nativeCreate)this.createNativeIndependent(nativeCreate,event);else if(this.host==='browser-preview')void this.createChat()};title.append(add);}
    this.tree.append(title);
    for(const chat of this.chatPage.chats){const label=chat.title||(this.locale==='en-US'?'New conversation':'新对话');
     const row=button('',()=>void this.selectChat(chat),'browser-tree-row task');row.append(this.glyph('chat'),el('span','browser-row-title',label));row.classList.toggle('selected',this.chatHistory?.summary.id===chat.id);row.setAttribute('aria-label',label);this.tree.append(row);
@@ -754,6 +761,45 @@ export class BrowserWorkbench{
    if(this.chatPage.hasMore){if(this.chatPage.nextBefore){const more=button(this.locale==='en-US'?'More conversations':'更多对话',()=>void this.loadMoreChats(),'browser-more-chats ghost');this.tree.append(more);}
     else this.tree.append(el('small','browser-truncated',this.locale==='en-US'?'More conversations exist':'还有更多记录'));}
   }
+ }
+ /** The actual physical host's menu capability is read after a genuine
+  * current catalog/ready edge, never inferred from the native URL or a
+  * browser-create capability. No repeated polls, only one presentation. */
+ private refreshNativeChatCapability(){
+  if(!this.nativeChatCapabilityWanted||this.disposed||this.host!=='native-read'||this.mode!=='research'||!this.chatPage||!this.caps?.independentChatRead||!this.nativeMenu||this.busy||this.nativeTask?.pending()||this.settingsDialog?.open||this.openMenu!==undefined||document.hidden)return;
+  this.nativeChatCapabilityWanted=false;this.nativeMenu.request();this.renderResearchTree();
+ }
+ private createNativeIndependent(presentation:object,event:MouseEvent){
+  if(!event.isTrusted||this.host!=='native-read'||this.disposed||this.mode!=='research'||!this.chatPage||!this.caps?.independentChatRead||this.busy||this.nativeTask?.pending()||this.settingsDialog?.open)return;
+  // The existing real owner may change its selected actor. Withdraw the old
+  // local action projection before any potentially admitted menu request.
+  this.nativeChatCapabilityWanted=false;this.taskRefreshPending=false;this.stopNativeTaskPoll();this.nativeTask?.invalidateSelection();this.clearNativeTaskProjection();
+  this.nativeChatCreateAnchor=this.active;
+  if(!this.menuDispatcher.dispatchIndependentCreate(presentation))this.nativeChatCreateAnchor=undefined;
+  this.renderResearchTree();
+ }
+ private nativeIndependentCreated(){
+  if(this.disposed||this.host!=='native-read'||this.mode!=='research'||!this.caps?.independentChatRead)return;
+  this.nativeChatCatalogRefreshPending=true;this.refreshNativeChatCatalog();
+ }
+ private refreshNativeChatCatalog(){
+  if(!this.nativeChatCatalogRefreshPending||this.disposed||this.host!=='native-read'||this.mode!=='research'||!this.caps?.independentChatRead||this.busy||this.nativeTask?.pending()||this.settingsDialog?.open||document.hidden)return;
+  this.nativeChatCatalogRefreshPending=false;
+  // A durable native settlement does not identify a row or authorize native
+  // navigation. Reread only the actual list; if the user has not navigated
+  // since the originating click, retire the old displayed selection.
+  const retireSelection=this.nativeChatCreateAnchor!==undefined&&this.nativeChatCreateAnchor===this.active;
+  this.nativeChatCreateAnchor=undefined;this.taskRefreshPending=false;this.stopNativeTaskPoll();this.stopBoardPoll();
+  void this.work(async(signal,c)=>{
+   const page=await this.backend.independentChats(undefined,signal);if(!this.current(c)||this.mode!=='research')return;
+   this.chatPage=page;
+   if(retireSelection){this.clearProjectSelection();this.leaveIndependent();}
+   this.renderResearchTree();this.rememberSelection();this.nativeChatCapabilityWanted=true;
+   // A user-selected different actual conversation stays displayed. Only
+   // its ordinary read-only refresh may restore a genuine current actor.
+   if(!retireSelection&&this.selectedNativeTask())this.taskRefreshPending=true;
+   if(!retireSelection&&this.researchBoard)this.scheduleBoardPoll();
+  });
  }
  private async loadIndependentChat(row:IndependentChatSummary,signal:AbortSignal,c:AbortController){
   const page=await this.backend.independentHistory(row,undefined,signal);if(!this.current(c))return;

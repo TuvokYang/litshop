@@ -179,3 +179,36 @@ test('canonical native read settings consumes its local view; actual editor rema
  settingsRead=true;const stale=d.present('zh-CN','library');settingsRead=false;
  assert(!d.consumeNativeSettingsRead(stale));assert.equal(requests.length,2);
 });
+
+test('independent create is sidebar-only real capability using the same exact one-use menu request serial',()=>{
+ const sent=[],log=[];let current=cap(['new-independent-chat','about'],1);
+ const d=new WorkbenchMenuDispatcher(locals(log),{capability:()=>current,dispatch:v=>sent.push(v)},true);
+ assert(!rows(d.present('zh-CN','research')).some(r=>r.action==='new-independent-chat'));
+ assert.equal(d.presentIndependentCreate('library'),undefined);
+ const side=d.presentIndependentCreate('research');assert(side);
+ const stale=d.presentIndependentCreate('research');assert(stale);
+ assert.equal(d.dispatchIndependentCreate(side),false);assert.equal(sent.length,0);
+ const fresh=d.presentIndependentCreate('research');assert(d.dispatchIndependentCreate(fresh));
+ assert.deepEqual(sent,[intent('new-independent-chat',1,1)]);assert(!d.dispatchIndependentCreate(fresh));
+ current=cap(['about'],2);assert.equal(d.presentIndependentCreate('research'),undefined);
+ assert(d.dispatch(d.present('zh-CN','research'),'about'));assert.deepEqual(sent.at(-1),intent('about',2,2));
+ assert.deepEqual(log,[]);
+ assert.equal(new WorkbenchMenuDispatcher(locals([]),{capability:()=>cap(['new-independent-chat']),dispatch(){}},false).presentIndependentCreate('research'),undefined);
+});
+test('native creation handler return is not settlement; exact private no-ID created event only observes actual catalog',()=>{
+ let receive,changed=0,observed=0;
+ const posts=[],port={postMessage:m=>posts.push(m),addEventListener:(_,f)=>receive=f,removeEventListener:()=>{receive=undefined}};
+ const transport=new NativeWorkbenchMenuTransport(port,()=>changed++,()=>observed++);
+ const d=new WorkbenchMenuDispatcher(locals([]),transport,true);
+ transport.request();receive({data:{version:1,type:'workbench.menu.capability',capability:cap(['new-independent-chat'],1)}});
+ const selection=d.presentIndependentCreate('research');assert(selection&&d.dispatchIndependentCreate(selection));assert.equal(posts.length,2);
+ receive({data:{version:1,type:'workbench.menu.result',binding,revision:1,requestId:1,outcome:'handler-returned'}});
+ assert.equal(observed,0);assert.equal(d.presentIndependentCreate('research'),undefined);
+ receive({data:{version:1,type:'workbench.independent.created',chatId:'fabricated'}});assert.equal(observed,0);
+ // A physical clear/return may forfeit the handler receipt. The actual
+ // durable no-ID event can only request a read of the real catalog.
+ receive({data:{version:1,type:'workbench.menu.clear'}});
+ receive({data:{version:1,type:'workbench.independent.created'}});assert.equal(observed,1);
+ assert.deepEqual(posts.filter(x=>x.type==='workbench.menu.intent'),[intent('new-independent-chat')]);
+ assert.equal(d.presentIndependentCreate('research'),undefined);transport.dispose();assert(changed>0);
+});
