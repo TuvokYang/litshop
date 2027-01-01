@@ -123,3 +123,37 @@ This is actual shared TypeScript regression evidence, not physical
 Windows WebView2 activation or latest modal visual acceptance. The
 actual native host must still wire the reviewed device settings read
 route, capability and existing canonical modal opening.
+
+## Existing canonical settings modal and real native editor handoff
+
+Source `9f079d10a08db0f65109af4d8578651c979972e5` follows the normal
+two-parent settings/pagination merge `0b1b0ea4a415b5ef56d7e47915e98ba49fc20456`
+and retains the exact integrated BrowserReadHost and asset whitelist.
+The existing Agent settings menu opens the original shared read-only
+modal only on a trusted user click with the current real native settings
+read capability. A single explicit Edit settings header action is
+offered only if the native menu reports its actual existing AgentSettings
+action. It re-fetches the real current menu capability and retires the
+canonical modal and read projection before invoking original native
+action19. That genuine editor retains its existing owner, form, save and
+confirmation semantics. No per-profile action, role toggle or permission
+is fabricated. Without a settings read capability the original native
+editor menu action remains the actual fallback.
+
+The exact physical `workbench.settings.clear` top-frame presentation
+retirement event independently invalidates the modal and read permit.
+It does not reuse reader or task clear events, launch a new modal or
+authorize a write. A subsequent explicit Tools menu open may verify a
+new actual read capability; there is no automatic read or reopen.
+
+Actual integrated source `8baa5c6d9add826dcda4e3ad124423352620bb78`
+(tree `e3f31b14fa7c6ed2e5cb84914ac68aa2687a0bb8`): full shared WebView
+`npm test` 185 total, 184 passed, 0 failed, 1 skipped in 8.28s. The
+new exact settings menu consumption/native-editor distinction and
+settings-specific clear tests passed along with the existing settings
+read and lifecycle tests. The optional
+`node test/native-settings-workbench.browser.mjs` source uses a controlled
+private-origin transport and real Chromium pointer events; this latest
+fixture has not run successfully because the available Chromium wrapper/
+CDP environment could not launch the required browser. No physical
+Windows GUI or latest Chromium visual/click acceptance is claimed.
