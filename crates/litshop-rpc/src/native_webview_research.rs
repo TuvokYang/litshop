@@ -4,7 +4,7 @@
 //! listener, no mutation/live ACP authority or arbitrary path/scope input.
 use crate::{application_response::Result as Reply, research_progress_page::Rows,
     research_progress_selection::Kind, server::{NativeWebviewRead as Op,ReadScope}, *};
-use anyhow::{anyhow,ensure,Context,Result};
+use anyhow::{ensure,Context,Result};
 use serde_json::{json,Map,Value};
 use prost::Message;
 use sha2::{Digest,Sha256};
@@ -18,22 +18,31 @@ const MAX_TIME:u64=8_640_000_000_000_000;
 const MAX_JSON:usize=1024*1024;
 const HISTORY_BYTES:usize=131072;
 
-fn invalid()->anyhow::Error{anyhow!("Invalid native research read request")}
-fn stale()->anyhow::Error{anyhow!("Native research selection is stale; select the current project")}
-fn unavailable()->anyhow::Error{anyhow!("Native research read unavailable")}
+/// Local typed presentation failures; the desktop router can map these
+/// without inspecting raw storage/provider errors or returning their text.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum NativeWebviewResearchError{Invalid,Stale,Unavailable}
+impl std::fmt::Display for NativeWebviewResearchError{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(match self{
+        Self::Invalid=>"Invalid native research read request",Self::Stale=>"Native research selection is stale; select the current project",Self::Unavailable=>"Native research read unavailable"})}
+}
+impl std::error::Error for NativeWebviewResearchError{}
+fn invalid()->anyhow::Error{NativeWebviewResearchError::Invalid.into()}
+fn stale()->anyhow::Error{NativeWebviewResearchError::Stale.into()}
+fn unavailable()->anyhow::Error{NativeWebviewResearchError::Unavailable.into()}
 fn id(v:&str)->bool{Uuid::parse_str(v).is_ok_and(|u|!u.is_nil()&&u.to_string()==v)}
 fn clean(v:Value)->Value{match v{Value::Object(mut m)=>{m.retain(|_,v|!v.is_null());Value::Object(m.into_iter().map(|(k,v)|(k,clean(v))).collect())},Value::Array(a)=>Value::Array(a.into_iter().map(clean).collect()),v=>v}}
 fn output(v:Value)->Result<Value>{let v=clean(v);ensure!(serde_json::to_vec(&v)?.len()<=MAX_JSON,"Native research display limit");Ok(v)}
 fn object<'a>(body:Option<&'a Value>,required:&[&str],optional:&[&str])->Result<&'a Map<String,Value>>{
     let m=body.and_then(Value::as_object).ok_or_else(invalid)?;
-    ensure!(required.iter().all(|k|m.contains_key(*k))&&m.keys().all(|k|required.contains(&k.as_str())||optional.contains(&k.as_str())), "Invalid native research read request");
+    if !required.iter().all(|k|m.contains_key(*k))||!m.keys().all(|k|required.contains(&k.as_str())||optional.contains(&k.as_str())){return Err(invalid())}
     Ok(m)
 }
 fn string<'a>(m:&'a Map<String,Value>,key:&str)->Result<&'a str>{m.get(key).and_then(Value::as_str).ok_or_else(invalid)}
-fn identifier<'a>(m:&'a Map<String,Value>,key:&str)->Result<&'a str>{let v=string(m,key)?;ensure!(id(v),"Invalid native research identifier");Ok(v)}
+fn identifier<'a>(m:&'a Map<String,Value>,key:&str)->Result<&'a str>{let v=string(m,key)?;if !id(v){return Err(invalid())}Ok(v)}
 fn decimal(m:&Map<String,Value>,key:&str,zero:bool)->Result<u64>{
     let s=string(m,key)?;let n=s.parse::<u64>().map_err(|_|invalid())?;
-    ensure!(n.to_string()==s&&(zero||n>0),"Invalid native research revision");Ok(n)
+    if n.to_string()!=s||(!zero&&n==0){return Err(invalid())}Ok(n)
 }
 fn revision(m:&Map<String,Value>,key:&str)->Result<u64>{m.get(key).and_then(Value::as_u64).filter(|n|*n>0&&*n<=MAX_NUMBER).ok_or_else(invalid)}
 fn number(n:u64)->Option<u64>{(n<=MAX_NUMBER).then_some(n)}
@@ -115,7 +124,7 @@ impl Held{
     fn revision(&self)->Result<u64>{let s=self.scope()?;number(s.schedule_revision.unwrap_or(s.project_generation)).filter(|v|*v>0).ok_or_else(unavailable)}
     fn matching(&self,m:&Map<String,Value>,generation:bool)->Result<()>{
         let s=self.scope()?;
-        ensure!(identifier(m,"projectId")?==s.project_id&&revision(m,"revision")?==self.revision()?&&(!generation||decimal(m,"generation",false)?==s.project_generation),"Native research selection is stale");
+        if identifier(m,"projectId")?!=s.project_id||revision(m,"revision")?!=self.revision()?||(generation&&decimal(m,"generation",false)?!=s.project_generation){return Err(stale())}
         Ok(())
     }
 }
@@ -151,9 +160,9 @@ fn read_attempts(scope:&mut ReadScope,current:&dyn Fn()->bool,epoch:Uuid,session
     ensure!(rows.rows.iter().all(|a|a.task_id==task&&a.claim_revision>0&&a.claim_revision<=held.schedule_revision.unwrap_or(0)),"Attempt scope changed");Ok(rows)
 }
 fn rpc(scope:&mut ReadScope,current:&dyn Fn()->bool,epoch:Uuid,op:Op)->Result<Reply>{
-    ensure!(scope.native_webview_epoch()==epoch&&current(),"Native research owner retired");
+    if scope.native_webview_epoch()!=epoch||!current(){return Err(stale())}
     let r=scope.dispatch_native_webview_read(op)?;
-    ensure!(scope.native_webview_epoch()==epoch&&current(),"Native research owner retired");Ok(r)
+    if scope.native_webview_epoch()!=epoch||!current(){return Err(stale())}Ok(r)
 }
 fn capabilities(scope:&mut ReadScope,current:&dyn Fn()->bool,epoch:Uuid)->Result<Capabilities>{
     let Reply::Capabilities(c)=rpc(scope,current,epoch,Op::Capabilities)? else{return Err(unavailable())};
@@ -227,7 +236,7 @@ impl NativeWebviewResearch{
     }
     fn task(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
         let m=object(body,&["projectId","taskId","revision"],&[])?;let task_id=identifier(m,"taskId")?;
-        let mut h=self.held.as_ref().ok_or_else(stale)?.clone();h.matching(m,false)?;ensure!(h.selected.is_none(),"Select the current board first");
+        let mut h=self.held.as_ref().ok_or_else(stale)?.clone();h.matching(m,false)?;if h.selected.is_some(){return Err(stale())}
         let task=h.tasks.iter().find(|t|t.id==task_id).ok_or_else(stale)?.clone();let session=self.session.as_ref().ok_or_else(stale)?.clone();let wire=h.scope()?.clone();
         let result=(||{let todos=read_todos(scope,current,self.epoch,&session,&wire,Some(task.id.clone()))?;let attempts=read_attempts(scope,current,self.epoch,&session,&wire,&task.id)?;
             let out=presentation(&h,&todos,Some(&task),Some(&attempts),false)?;self.handoffs=None;h.selected=Some(task.id.clone());h.attempts=attempts.rows;self.held=Some(h);Ok(out)})();
@@ -235,16 +244,16 @@ impl NativeWebviewResearch{
     }
     fn task_detail(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
         let m=object(body,&["projectId","taskId","generation","revision"],&["taskRevision"])?;let task_id=identifier(m,"taskId")?;
-        let h=self.held.as_ref().ok_or_else(stale)?;h.matching(m,true)?;ensure!(h.selected.is_none(),"Select the current board first");
+        let h=self.held.as_ref().ok_or_else(stale)?;h.matching(m,true)?;if h.selected.is_some(){return Err(stale())}
         let task=h.tasks.iter().find(|t|t.id==task_id).ok_or_else(stale)?;
-        if m.contains_key("taskRevision"){ensure!(decimal(m,"taskRevision",false)?==task.revision,"Task card changed");}
+        if m.contains_key("taskRevision"){if decimal(m,"taskRevision",false)?!=task.revision{return Err(stale())}}
         let session=self.session.as_ref().ok_or_else(stale)?;let wire=h.scope()?;
         let todos=read_todos(scope,current,self.epoch,session,wire,Some(task.id.clone()))?;
         ensure!(todos.total<=ROWS as u32,"Task card limit");
         output(json!({"projectId":wire.project_id,"generation":wire.project_generation.to_string(),"revision":h.revision()?,"taskId":task.id,"taskRevision":task.revision.to_string(),"total":todos.total,"hasMore":todos.rows.len()<(todos.total as usize),"todos":todos.rows.iter().map(todo_projection).collect::<Result<Vec<_>>>()?}))
     }
     pub fn dispatch(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,route:&str,body:Option<&Value>)->Result<Value>{
-        ensure!(scope.native_webview_epoch()==self.epoch&&current(),"Native research owner retired");
+        if scope.native_webview_epoch()!=self.epoch||!current(){return Err(stale())}
         let value=match route{
             "research" if body.is_none()=>self.index(scope,current),
             "research/select"=>self.select(scope,current,body),
@@ -259,13 +268,13 @@ impl NativeWebviewResearch{
             "research/events"=>self.events(scope,current,body),
             _=>Err(invalid())
         }?;
-        ensure!(scope.native_webview_epoch()==self.epoch&&current(),"Native research owner retired");Ok(value)
+        if scope.native_webview_epoch()!=self.epoch||!current(){return Err(stale())}Ok(value)
     }
 }
 impl NativeWebviewResearch{
     fn coordinator(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
         let m=object(body,&["projectId","generation","revision"],&[])?;
-        let h=self.held.as_ref().ok_or_else(stale)?.clone();h.matching(m,true)?;ensure!(h.selected.is_none(),"Select the current board first");
+        let h=self.held.as_ref().ok_or_else(stale)?.clone();h.matching(m,true)?;if h.selected.is_some(){return Err(stale())}
         let wire=h.scope()?.clone();let session=self.session.as_ref().ok_or_else(stale)?;
         let mut base=json!({"projectId":wire.project_id,"generation":wire.project_generation.to_string(),"viewRevision":h.revision()?});
         let read=|scope:&mut ReadScope,selection:i32,offset:u32|->Result<CoordinatorProgressPage>{
@@ -306,8 +315,9 @@ impl NativeWebviewResearch{
     }
     fn coordinator_history(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
         let m=object(body,&["projectId","generation","revision","conversationId","mainRevision"],&[])?;
-        let h=self.held.as_ref().ok_or_else(stale)?;h.matching(m,true)?;ensure!(h.selected.is_none(),"Select the current board first");
-        let main=h.main.as_ref().filter(|v|v.conversation_id==identifier(m,"conversationId").unwrap_or("")&&decimal(m,"mainRevision",false).ok()==Some(v.revision)).ok_or_else(stale)?;
+        let h=self.held.as_ref().ok_or_else(stale)?;h.matching(m,true)?;if h.selected.is_some(){return Err(stale())}
+        let conversation=identifier(m,"conversationId")?;let expected_main=decimal(m,"mainRevision",false)?;
+        let main=h.main.as_ref().filter(|v|v.conversation_id==conversation&&v.revision==expected_main).ok_or_else(stale)?;
         let wire=h.scope()?.clone();let session=self.session.as_ref().ok_or_else(stale)?.clone();
         let mut result=json!({"projectId":wire.project_id,"generation":wire.project_generation.to_string(),"viewRevision":h.revision()?,"conversationId":main.conversation_id,"mainRevision":main.revision.to_string()});
         let body=assemble_history(|cursor|{
@@ -321,9 +331,9 @@ impl NativeWebviewResearch{
         let m=object(body,&["projectId","generation","revision","taskId","attemptId"],&[])?;
         let h=self.held.as_ref().ok_or_else(stale)?;h.matching(m,true)?;
         let task_id=identifier(m,"taskId")?;let attempt_id=identifier(m,"attemptId")?;
-        ensure!(h.selected.as_deref()==Some(task_id),"Task history selection changed");
+        if h.selected.as_deref()!=Some(task_id){return Err(stale())}
         let task=h.tasks.iter().find(|t|t.id==task_id).ok_or_else(stale)?;
-        ensure!(task.times.as_ref().and_then(|t|t.last_run.as_deref())==Some(attempt_id),"Task history is not the selected retained attempt");
+        if task.times.as_ref().and_then(|t|t.last_run.as_deref())!=Some(attempt_id){return Err(stale())}
         let attempt=h.attempts.iter().find(|a|a.task_id==task_id&&a.attempt_id==attempt_id).ok_or_else(stale)?;
         let wire=h.scope()?.clone();let session=self.session.as_ref().ok_or_else(stale)?.clone();
         let mut result=json!({"projectId":wire.project_id,"generation":wire.project_generation.to_string(),"viewRevision":h.revision()?,"taskId":task_id,"attemptId":attempt_id,"claimRevision":attempt.claim_revision.to_string()});
@@ -337,13 +347,13 @@ impl NativeWebviewResearch{
     }
     fn events(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
         let m=object(body,&["projectId","generation","revision","afterSequence"],&[])?;
-        let h=self.held.as_ref().ok_or_else(stale)?;h.matching(m,true)?;ensure!(h.selected.is_none(),"Select the current board first");
+        let h=self.held.as_ref().ok_or_else(stale)?;h.matching(m,true)?;if h.selected.is_some(){return Err(stale())}
         let wire=h.scope()?.clone();let revision=h.revision()?;let session=self.session.as_ref().ok_or_else(stale)?.clone();
         let c=self.cap(scope,current)?;ensure!(c.research_progress_events,"Research event read unavailable");
         let coordinator=c.research_progress_coordinator_events&&c.research_coordinator_progress;let signals=c.research_handoff_history&&c.research_board_signals;
-        let after=decimal(m,"afterSequence",true)?;let high=wire.schedule_revision.unwrap_or(0);ensure!(after<=high,"Research event cursor changed");
+        let after=decimal(m,"afterSequence",true)?;let high=wire.schedule_revision.unwrap_or(0);if after>high{return Err(stale())}
         let earlier=EventCheckpoint{project:wire.project_id.clone(),generation:wire.project_generation,watermark:after,coordinator,signals};
-        ensure!(after==0||self.journal.as_ref()==Some(&earlier),"Research event cursor was not issued by this owner");
+        if after!=0&&self.journal.as_ref()!=Some(&earlier){return Err(stale())}
         self.journal=None;
         let mut cursor=after;let mut discarded=None;let mut gap=false;let mut rows=Vec::new();let mut last=after;let mut ended=false;
         for _ in 0..128{
@@ -470,7 +480,7 @@ mod tests{
         let caps=state.capabilities(&mut scope,&current)?;assert_eq!(caps["researchProgress"],true);assert_eq!(caps["researchTaskHistory"],true);
         let selection=json!({"projectId":p.id,"generation":p.generation.to_string()});
         // The WebView cannot invent a project merely because its UUID exists.
-        assert!(state.dispatch(&mut scope,&current,"research/select",Some(&selection)).is_err());
+        assert_eq!(state.dispatch(&mut scope,&current,"research/select",Some(&selection)).unwrap_err().downcast_ref::<NativeWebviewResearchError>(),Some(&NativeWebviewResearchError::Stale));
         assert!(state.dispatch(&mut scope,&current,"research",None)?["projects"].as_array().is_some_and(|a|a.len()==2));
         let board=state.dispatch(&mut scope,&current,"research/select",Some(&selection))?;
         let snapshot=&board["snapshot"];let revision=snapshot["revision"].as_u64().unwrap();
@@ -519,7 +529,7 @@ mod tests{
         }
         assert_eq!(store.dashboard()?,before);
         let mut other=ReadScope::open(&library,Some(&studies))?;
-        assert!(state.dispatch(&mut other,&current,"research",None).is_err());
+        assert_eq!(state.dispatch(&mut other,&current,"research",None).unwrap_err().downcast_ref::<NativeWebviewResearchError>(),Some(&NativeWebviewResearchError::Stale));
         live.store(false,Ordering::SeqCst);assert!(state.dispatch(&mut scope,&current,"research",None).is_err());live.store(true,Ordering::SeqCst);
         state.clear(&mut scope,&current)?;
         assert!(state.dispatch(&mut scope,&current,"research/select",Some(&selection)).is_err());
@@ -582,7 +592,7 @@ impl NativeWebviewResearch{
     fn evidence(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
         let m=object(body,&["projectId","generation","viewRevision","selection","offset"],&[])?;
         let h=self.held.as_ref().ok_or_else(stale)?;let wire=h.scope()?.clone();
-        ensure!(h.selected.is_none()&&identifier(m,"projectId")?==wire.project_id&&decimal(m,"generation",false)?==wire.project_generation&&revision(m,"viewRevision")?==h.revision()?,"Evidence view changed");
+        if h.selected.is_some()||identifier(m,"projectId")?!=wire.project_id||decimal(m,"generation",false)?!=wire.project_generation||revision(m,"viewRevision")?!=h.revision()?{return Err(stale())}
         let selection=match string(m,"selection")?{"references"=>1,"claims"=>2,_=>return Err(invalid())};
         let offset=m.get("offset").and_then(Value::as_u64).and_then(|n|u32::try_from(n).ok()).ok_or_else(invalid)?;
         let session=self.session.as_ref().ok_or_else(stale)?;
@@ -680,7 +690,7 @@ impl NativeWebviewResearch{
         let m=object(body,&keys,&[])?;let h=self.held.as_ref().ok_or_else(stale)?.clone();h.matching(m,true)?;
         let wire=h.scope()?.clone();let session=self.session.as_ref().ok_or_else(stale)?.clone();
         let participant=identifier(m,"participantId")?;let kind=string(m,"participantKind")?;
-        let p_kind=match kind{"task"=>{ensure!(h.selected.as_deref()==Some(participant)&&h.tasks.iter().any(|t|t.id==participant),"Handoff task view changed");1},"coordinator"=>{ensure!(h.selected.is_none()&&h.main.as_ref().is_some_and(|m|m.conversation_id==participant),"Handoff Coordinator view changed");2},_=>return Err(invalid())};
+        let p_kind=match kind{"task"=>{if h.selected.as_deref()!=Some(participant)||!h.tasks.iter().any(|t|t.id==participant){return Err(stale())}1},"coordinator"=>{if h.selected.is_some()||!h.main.as_ref().is_some_and(|m|m.conversation_id==participant){return Err(stale())}2},_=>return Err(invalid())};
         let mut base=json!({"projectId":wire.project_id,"generation":wire.project_generation.to_string(),"viewRevision":h.revision()?,"participant":{"kind":kind,"id":participant}});
         let read=|scope:&mut ReadScope,cursor:u64,event:Option<String>|->Result<HandoffHistoryPage>{
             let limit=if event.is_some(){1}else{LIMIT};
@@ -696,7 +706,7 @@ impl NativeWebviewResearch{
             let mut row=page.rows.pop().ok_or_else(stale)?;let d=row.detail.take().ok_or_else(stale)?;
             // Compare the entire typed retained row, not just its event UUID or
             // display summary; epochs stay host-private.
-            ensure!(&row==previous&&d.references.len()==row.reference_count as usize&&d.artifacts.len()==row.artifact_count as usize&&d.remaining_todo_ids.len()==row.todo_count as usize,"Handoff detail changed");
+            if &row!=previous||d.references.len()!=row.reference_count as usize||d.artifacts.len()!=row.artifact_count as usize||d.remaining_todo_ids.len()!=row.todo_count as usize{return Err(stale())}
             let refs=d.references.iter().map(|v|->Result<Value>{
                 let (page,section)=match v.locator.as_ref(){Some(research_handoff_reference::Locator::PdfPage(n))=>(Some(*n),None),Some(research_handoff_reference::Locator::SectionTitle(s))=>(None,Some(s)),None=>(None,None)};
                 Ok(json!({"status":enum_text(v.status,&["","attached","missing","detached"])?,"doi":v.doi,"page":page,"section":section}))
