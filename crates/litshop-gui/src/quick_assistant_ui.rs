@@ -565,8 +565,8 @@ impl Drop for QuickAssistantView{
 fn quick_material_chip(material:&litshop_research::quick_assistant_materials::QuickMaterialPreview)->String{
     use litshop_research::quick_assistant_materials::QuickMaterialPreview::*;
     match material{
-        Literature{citation}|LiteratureExcerpt{citation,..}=>display_untrusted(&citation.title,90),
-        SelectedTextExcerpt{excerpt}=>display_untrusted(excerpt,90),
+        Literature{citation}=>display_untrusted(&citation.title,90),
+        LiteratureExcerpt{excerpt,..}|SelectedTextExcerpt{excerpt}=>display_untrusted(excerpt,90),
     }
 }
 fn quick_review_overview(label:&'static str,value:&str)->Div{
@@ -775,6 +775,14 @@ impl Render for QuickAssistantView{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn material_chip_distinguishes_bibliography_from_selected_excerpt(){
+        use litshop_research::quick_assistant_materials::{QuickMaterialCitation,QuickMaterialPreview::*};
+        let citation=QuickMaterialCitation{title:"Selected paper".into(),creators:vec![],date:None,publication:None,doi:None};
+        let excerpt="Selected result 中文".to_owned();
+        assert_eq!(quick_material_chip(&Literature{citation:citation.clone()}),"Selected paper");
+        assert_eq!(quick_material_chip(&LiteratureExcerpt{citation,excerpt:excerpt.clone()}),excerpt);
+        assert_eq!(quick_material_chip(&SelectedTextExcerpt{excerpt:excerpt.clone()}),excerpt);
+    }
     #[test]fn typed_launch_review_retains_complete_evidence_and_rejects_oversize(){
         let mut d=QuickLaunchDetails{configuration:"Configured model".into(),program_name:"agent.exe".into(),
             program_path:r"C:\Program Files\agent.exe".into(),sha256:"a".repeat(64),arguments:vec!["a b".into(),"".into()],
