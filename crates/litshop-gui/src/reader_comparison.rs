@@ -460,6 +460,19 @@ impl SplitLayout{
     }
 }
 
+/// Test the exact physical horizontal hit band of an already measured
+/// container. Coordinates are window-logical pixels, never screen pixels or
+/// stale requested widths. The end edges are half-open; adjacent bands and
+/// clipped descendants cannot claim the same point.
+pub(super) fn pointer_hits_horizontal_band(bounds:[f32;4],clip:[f32;4],band_offset:f32,band_width:f32,point:[f32;2])->bool{
+    if bounds.into_iter().chain(clip).chain([band_offset,band_width]).chain(point).any(|v|!v.is_finite())
+        ||band_offset<0.||band_width<=0.{return false;}
+    let left=bounds[0]+band_offset;
+    let right=(left+band_width).min(bounds[2]);
+    point[0]>=left&&point[0]<right&&point[1]>=bounds[1]&&point[1]<bounds[3]
+        &&point[0]>=clip[0]&&point[0]<clip[2]&&point[1]>=clip[1]&&point[1]<clip[3]
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -699,6 +712,22 @@ mod tests{
         views.clear();assert!(!views.divider_pressed());assert!(pending.cancelled());
         assert_eq!(std::fs::read(lib.verified_attachment_path(&location.unit,&location.attachment)?)?,bytes);
         Ok(())
+    }
+    #[test]
+    fn measured_divider_band_accepts_only_real_window_local_visible_pixels(){
+        // Actual inspector-open geometry in local window coordinates:
+        // screenshot x556 minus the native window's desktop x82.
+        let bounds=[63.,70.,885.,750.];
+        let split=SplitLayout::new(822.,0.5);
+        let hit=|p|pointer_hits_horizontal_band(bounds,bounds,split.left,split.divider,p);
+        assert!(hit([474.,400.]));assert!(hit([470.,70.]));
+        assert!(!hit([469.99,400.]));assert!(!hit([478.,400.]));
+        assert!(!hit([474.,69.99]));assert!(!hit([474.,750.]));
+        // A nested clip can hide the whole band or just one portion.
+        assert!(!pointer_hits_horizontal_band(bounds,[63.,70.,470.,750.],split.left,split.divider,[474.,400.]));
+        assert!(pointer_hits_horizontal_band(bounds,[473.,100.,885.,600.],split.left,split.divider,[474.,400.]));
+        assert!(!pointer_hits_horizontal_band(bounds,[473.,100.,885.,600.],split.left,split.divider,[470.,400.]));
+        assert!(!pointer_hits_horizontal_band(bounds,bounds,split.left,split.divider,[f32::NAN,400.]));
     }
     #[test]
     fn physical_divider_pointer_reuses_press_width_and_preserves_completed_selection()->Result<()>{
