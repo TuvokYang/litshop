@@ -120,3 +120,44 @@ owner tests, not physical GPUI diagnostics rendering, an installed
 language-server test, Windows/macOS runtime acceptance, or production
 external-process authorization. No external server installation, discovery
 or permission extension was introduced by this guard.
+
+
+## Actual reserved didOpen final writer fence
+
+Exact source `46b9e0a888298b15a77f3ff4953a6f36553247f7`, tree
+`d417fea596eac6aa20b091e86a58baef0ba6dbc7`, extends the same actual
+framed writer admission to the retained, explicitly reserved first
+`didOpen`. A reservation can be invalidated after physical source checks
+and transport I/O access while the first dirty source and JSON frame are
+being prepared. The final guard now admits the complete bounded frame only
+immediately before its first writer call. Rejection writes no frame,
+allocates no wire version, inserts no document or successful stamp, and the
+existing exact `retire_unattached` path settles the same transport.
+Already-admitted writing cannot be undone by a later invalidation; the
+actual returned port must still pass the reservation's attachment gate,
+otherwise it is refused and its real retirement fence is retained.
+
+Actual locked/offline results on this source:
+
+- New lib test `did_open_final_guard_none_has_no_wire_version_or_document`:
+  **1/1**.
+- New reviewed-service actual memory-transport tests
+  `reserved_did_open_close_before_writer_admission_retires_then_explicit_new_source`
+  and `reserved_did_open_admitted_writer_finishes_but_invalidated_owner_cannot_attach`:
+  **2/2**.
+- Full ordinary suite: **30 passed, 0 failures, 9 ignored**.
+- Explicit controlled Python peer tests: **8/8**, for **38 distinct actual
+  passing tests** total. Targeted cases are already included in the ordinary
+  suite, not counted twice.
+
+Logs: `lsp-reserved-did-open-lib.log`,
+`lsp-reserved-did-open-service.log`, `lsp-reserved-did-open-full.log`,
+`lsp-reserved-did-open-controlled.log`.
+
+The memory fixtures validate real framed wire, actual reservation
+invalidation, no withdrawn first-source delivery, no speculative version,
+explicit fresh review for a new source, and refusal to attach a stale port
+after an admitted frame. The controlled process regressions actually ran on
+Linux. Installed fortls, physical editor rendering, Windows/macOS runtime
+and production external-server authority are not part of this evidence.
+The long-running LSP feature remains separate from the development release.
