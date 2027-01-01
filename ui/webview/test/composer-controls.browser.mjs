@@ -68,6 +68,14 @@ try{
  assert.deepEqual(await evaluate('[...document.querySelectorAll(".quota-control .wide-value")].map(n=>n.textContent)'),['92%','￥12.34']);
  assert.equal(await evaluate('document.querySelector(".composer-toolbar .ring").style.getPropertyValue("--used")'),'26.5%');
  await capture('live-composer.png');
+ // A real selected draft survives an arriving host snapshot: all range
+ // endpoints and direction are retained, not just a collapsed caret.
+ const beforeIme=await evaluate('window.testIntents.filter(m=>m.type==="research.intent").length');
+ await evaluate(`(()=>{const t=document.querySelector('textarea');t.value='甲乙丙丁';t.focus();t.dispatchEvent(new Event('input',{bubbles:true}));t.setSelectionRange(1,3,'backward');t.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,isComposing:true,bubbles:true}))})()`);
+ assert.equal(await evaluate('window.testIntents.filter(m=>m.type==="research.intent").length'),beforeIme);
+ await push({...active,revision:3,stats:{...active.stats,currentTps:43.12}});await wait('document.querySelector(".toolbar-stats").textContent.includes("43.12")');
+ assert.deepEqual(await evaluate(`(()=>{const t=document.querySelector('textarea');return {value:t.value,start:t.selectionStart,end:t.selectionEnd,direction:t.selectionDirection,focused:document.activeElement===t}})()`),{value:'甲乙丙丁',start:1,end:3,direction:'backward',focused:true});
+
  const beforeCapabilities=await evaluate('window.testIntents.filter(m=>m.type==="research.intent").length');
  await evaluate('document.querySelector(".composer-capability-button").click()');
  await evaluate('document.querySelectorAll(".composer-capability-tab")[3].click()');
@@ -95,7 +103,7 @@ try{
  await evaluate('document.querySelector("[aria-label=语音输入]").click()');assert.deepEqual(await evaluate('window.testIntents.filter(m=>m.type==="research.intent").at(-1).command'),{kind:'voice_input'});
  await evaluate('(()=>{const i=document.querySelector("textarea");i.value="synthetic draft";i.dispatchEvent(new Event("input",{bubbles:true}));document.querySelector("[aria-label=发送]").click()})()');
  const submission=await evaluate('window.testIntents.filter(m=>m.type==="research.intent").at(-1)');assert.deepEqual(submission.command,{kind:'submit',text:'synthetic draft'});
- await push({...active,revision:3,canSend:false,canStop:true,submissionResult:{requestId:submission.requestId,accepted:true}});await wait('!!document.querySelector("[aria-label=暂停]")');
+ await push({...active,revision:4,canSend:false,canStop:true,submissionResult:{requestId:submission.requestId,accepted:true}});await wait('!!document.querySelector("[aria-label=暂停]")');
  assert.equal(await evaluate('document.querySelector("textarea").value'),'');
  await evaluate('document.querySelector("[aria-label=暂停]").click()');assert.deepEqual(await evaluate('window.testIntents.filter(m=>m.type==="research.intent").at(-1).command'),{kind:'stop'});
  await call('Emulation.setDeviceMetricsOverride',{width:480,height:740,deviceScaleFactor:1,mobile:false});await pause(180);
@@ -107,7 +115,7 @@ try{
  const count=await evaluate('window.testIntents.filter(m=>m.type==="research.intent").length');
  // Production main-coordinator branch must retain the same disabled layout;
  // no write authority comes from a real historical identity alone.
- const main={projectId:snapshot.projectId,generation:'1',viewRevision:4,main:{conversationId:'00000000-0000-4000-8000-000000000003',revision:'1',phase:'closed',name:'合成协调者',todoCounts:{done:0,total:0},todos:[],delegations:[],hasMoreDelegations:false}};
+ const main={projectId:snapshot.projectId,generation:'1',viewRevision:5,main:{conversationId:'00000000-0000-4000-8000-000000000003',revision:'1',phase:'closed',name:'合成协调者',todoCounts:{done:0,total:0},todos:[],delegations:[],hasMoreDelegations:false}};
  await evaluate('window.postMessage('+JSON.stringify({version:1,type:'research.coordinator.snapshot',snapshot:main})+',"*")');await wait('document.querySelector(".task-title").textContent.includes("合成协调者")');
  assert.deepEqual(await evaluate('[...document.querySelectorAll(".composer-shell button:not(:disabled)")].map(b=>b.className)'),['iconbtn composer-capability-button','meta-control ring-button']);
  await evaluate('document.querySelectorAll(".composer-shell button").forEach(b=>b.click())');
