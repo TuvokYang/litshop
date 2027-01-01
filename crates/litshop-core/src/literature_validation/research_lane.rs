@@ -81,17 +81,40 @@ pub fn claim_research_validation(root:&Path,actor:&ResearchValidationActor,appro
     ensure!(current(),"Research verifier revoked before claim");
     tx.execute("INSERT INTO research_validation_actors(project,task,generation,attempt,epoch,coordinator_epoch,lease,until_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project) DO UPDATE SET generation=excluded.generation,attempt=excluded.attempt,epoch=excluded.epoch,coordinator_epoch=excluded.coordinator_epoch,lease=excluded.lease,until_ms=excluded.until_ms",params![actor.project_id,actor.task_id,actor.project_generation,actor.attempt_id,actor.session_epoch,actor.coordinator_epoch,token,t.saturating_add(LEASE_MS)])?;
     tx.commit()?;}
-    let mut claim=ResearchValidationClaim{root,actor:actor.clone(),token,keys:claimed,queries:vec![],released:false};
+    let mut claim=ResearchValidationClaim{root,actor:actor.clone(),token,keys:claimed,queries:vec![],released:false,wire_live:Arc::new(AtomicBool::new(true))};
     let result=(||->Result<Vec<CitationQuery>>{let mut queries=vec![];for k in &claim.keys{ensure!(claim.live_db(&db,current),"Research verifier revoked");let(m,key)=current_manifest(&claim.root,&k.unit_id)?;ensure!(!m.deleted&&key==*k,"Validation revision changed");queries.push(CitationQuery{key,fields:local_fields(&m)});}Ok(queries)})();
     match result{Ok(queries)=>{claim.queries=queries;Ok(Some(claim))},Err(e)=>{claim.release(current())?;Err(e)}}
 }
 /// Opaque durable claim; the scheduler can keep it across nonblocking
 /// provider events without holding a SQLite transaction or opening a second
 /// agent. Drop cooperatively releases a claim; process crash uses lease expiry.
-pub struct ResearchValidationClaim{root:PathBuf,actor:ResearchValidationActor,token:String,keys:Vec<ValidationKey>,queries:Vec<CitationQuery>,released:bool}
+pub struct ResearchValidationClaim{root:PathBuf,actor:ResearchValidationActor,token:String,keys:Vec<ValidationKey>,queries:Vec<CitationQuery>,released:bool,wire_live:Arc<AtomicBool>}
+/// Read-only host witness for the already held exact batch. It cannot claim,
+/// release, publish results, keep a dropped claim alive or expose its token.
+pub struct ResearchValidationWireFence{
+    root:PathBuf,actor:ResearchValidationActor,token:String,keys:Vec<ValidationKey>,live:Arc<AtomicBool>,
+}
+impl ResearchValidationWireFence{
+    pub fn current(&self)->bool{
+        self.live.load(Ordering::Acquire)&&open_db(&self.root,false).is_ok_and(|db|
+            actor_current(&db,&self.actor,&self.token,now())
+            &&db.query_row("SELECT paused FROM validation_control WHERE singleton=1",[],|r|r.get::<_,bool>(0)).is_ok_and(|v|!v)
+            &&self.keys.iter().all(|k|db.query_row("SELECT 1 FROM research_validation_jobs WHERE project=?1 AND unit=?2 AND revision=?3 AND sha=?4 AND state='running' AND lease=?5",
+                params![self.actor.project_id,k.unit_id,k.revision,k.manifest_sha256,self.token],|r|r.get::<_,u32>(0)).is_ok()))
+            &&self.live.load(Ordering::Acquire)
+    }
+    /// Final bounded physical metadata/manifest proof, at most four exact
+    /// claimed keys. No original attachment read, network or SQLite write.
+    pub fn sources_current(&self)->bool{
+        self.current()&&self.keys.iter().all(|key|current_key(&self.root,key))&&self.current()
+    }
+}
 impl ResearchValidationClaim{
     pub fn actor(&self)->&ResearchValidationActor{&self.actor}
     pub fn queries(&self)->&[CitationQuery]{&self.queries}
+    pub fn wire_fence(&self)->ResearchValidationWireFence{
+        ResearchValidationWireFence{root:self.root.clone(),actor:self.actor.clone(),token:self.token.clone(),keys:self.keys.clone(),live:self.wire_live.clone()}
+    }
     /// Validate host connector receipts before any provider disclosure. An
     /// absent receipt is allowed; source-authentication is the caller's
     /// independently reviewed responsibility, not a model-supplied flag.
@@ -101,9 +124,10 @@ impl ResearchValidationClaim{
     }
     fn live_db(&self,db:&Connection,current:&dyn Fn()->bool)->bool{!self.released&&current()&&actor_current(db,&self.actor,&self.token,now())&&db.query_row("SELECT paused FROM validation_control WHERE singleton=1",[],|r|r.get::<_,bool>(0)).is_ok_and(|v|!v)}
     pub fn current(&self,guard:&dyn Fn()->bool)->bool{open_db(&self.root,false).is_ok_and(|db|self.live_db(&db,guard))}
-    fn release(&mut self,failed:bool)->Result<()>{if !self.released{let mut db=open_db(&self.root,true)?;release_batch(&mut db,&self.actor,&self.token,failed)?;self.released=true;}Ok(())}
+    fn release(&mut self,failed:bool)->Result<()>{self.wire_live.store(false,Ordering::Release);if !self.released{let mut db=open_db(&self.root,true)?;release_batch(&mut db,&self.actor,&self.token,failed)?;self.released=true;}Ok(())}
     pub fn fail(mut self)->Result<()>{self.release(true)}
     pub fn finish(mut self,evidence:Vec<OfficialCitationEvidence>,current:&dyn Fn()->bool)->Result<usize>{
+        self.wire_live.store(false,Ordering::Release);
         let result=(||->Result<usize>{
             self.validate_evidence(&evidence)?;let mut db=open_db(&self.root,true)?;
             let reports={let live=||self.live_db(&db,current);ensure!(live()&&evidence.len()<=self.keys.len(),"Invalid research verifier batch");
@@ -146,6 +170,31 @@ mod tests {
             ensure!(actor==&self.expected&&current()&&queries.len()<=MAX_BATCH,"fixture actor mismatch");self.calls+=1;
             Ok(queries.iter().map(|q|OfficialCitationEvidence{key:q.key.clone(),provider:"trusted test-only source".into(),url:"https://fixture.invalid/article".into(),receipt_sha256:"ab".repeat(32),retrieved_unix_ms:now(),fields:q.fields.clone()}).collect())
         }
+    }
+    #[test]
+    fn actual_batch_wire_fence_checks_exact_claim_pause_source_and_retirement()->Result<()> {
+        let td=tempfile::tempdir()?;let mut lib=Library::open(td.path().join("library"))?;drop(lib.validation_worker.take());
+        let unit=lib.create_with_metadata("Wire fixture",Metadata{doi:Some("10.1234/wire".into()),..Default::default()})?;
+        let key=research_validation_key(lib.root(),&unit,lib.load(&unit)?.revision)?;
+        let actor=ResearchValidationActor{project_id:id(),project_generation:1,task_id:id(),attempt_id:id(),session_epoch:id(),coordinator_epoch:id()};
+        let claim=claim_research_validation(lib.root(),&actor,&[key.clone()],&||true)?.context("Missing exact batch")?;
+        let fence=claim.wire_fence();
+        assert!(fence.current()&&fence.sources_current());
+        let db=open_db(lib.root(),true)?;
+        db.execute("UPDATE validation_control SET paused=1 WHERE singleton=1",[])?;
+        assert!(!fence.current()&&!fence.sources_current());
+        db.execute("UPDATE validation_control SET paused=0 WHERE singleton=1",[])?;
+        assert!(fence.sources_current());drop(db);
+        let mut metadata=lib.load(&unit)?.metadata;metadata.publication=Some("Changed local metadata".into());
+        lib.set_metadata(&unit,metadata)?;
+        assert!(fence.current(),"SQL lease intact, but not source authority");
+        assert!(!fence.sources_current());
+        drop(claim);
+        assert!(!fence.current()&&!fence.sources_current());
+        // A fence cannot transfer authority to a fresh claim.
+        let next=research_validation_key(lib.root(),&unit,lib.load(&unit)?.revision)?;
+        let fresh=claim_research_validation(lib.root(),&actor,&[next],&||true)?.context("Missing fresh batch")?;
+        assert!(fresh.wire_fence().sources_current());assert!(!fence.current());Ok(())
     }
     #[test]
     fn actual_shared_library_scope_batch_is_serial_and_same_actor_is_reused()->Result<()> {

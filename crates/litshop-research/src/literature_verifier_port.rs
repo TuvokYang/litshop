@@ -87,6 +87,10 @@ impl CoordinatorLiteratureVerifier {
         let check:litshop_plugins::acp::OwnedTurnGuard=std::sync::Arc::new(move||live()&&project.try_snapshot().is_ok_and(|p|p==snapshot)&&project.role_routing().is_ok_and(|routes|receipts.iter().all(|receipt|receipt.role.as_ref().is_some_and(|r|r.project_id==snapshot.id&&r.project_generation==snapshot.generation&&routes.find(&snapshot,&r.binding_id).is_some_and(|b|b.role==r.role&&b.revision==r.binding_revision&&b.profile_id==receipt.profile_id)))));
         ensure!(check(),"Coordinator or reviewed task role changed");Ok(check)
     }
+    pub(crate) fn wire_association_guard(&self)->litshop_plugins::acp::OwnedTurnGuard{
+        let association=self.association.clone();
+        std::sync::Arc::new(move||association.scope_current())
+    }
     pub fn revoke_association(&self){self.association.revoke();}
     pub fn approved_keys(&self)->&[ValidationKey]{&self.keys}
     pub(crate) fn current(&self,store:&StudyStore,coordinator_sessions:&SessionManager,verifier_sessions:&SessionManager)->bool{
