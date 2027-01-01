@@ -153,8 +153,13 @@ maxima on every append/replay. Capacity rejection occurs before insertion;
 no changed head, no validly rehashed over-capacity replay. Separate branches
 test SQL rollback, backup/readback, two fresh receipts, third denial,
 no reconstructed live approval, and remaining durable terminal **or** held.
-The exact amended source passed GCC C++20 strict `-Werror` syntax-only
-checking; independent executable compile/run is pending. These are stricter
+The exact amended source `7192f86dc08b822a82e0bc5905417856db8669da`
+was independently compiled under strict GCC C++20 `-Werror`, linked with
+actual SQLite 3.46.0, and executed: **10/10 PASS** (5 portable SQLite
+receipt/capacity/recovery checks and 5 shared retention layout checks).
+This includes independent exact frame/byte preflight, SQLite rollback,
+backup/reopen, finite fresh reviews and reserved terminal/held receipts.
+No real OS publication or power-loss guarantee is demonstrated. These are stricter
 candidate admission/replay semantics, not a migration of any existing product
 journal or authority. Previously admitted exhausting synthetic histories may
 now be rejected rather than assigned fictional free capacity.
