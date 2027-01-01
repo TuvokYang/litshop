@@ -7,7 +7,7 @@ use crate::{application_response::Result as Reply,
     native_webview_library::{NativeWebviewLibrary,NativeWebviewLibraryError,NativeWebviewLocale},
     native_webview_research::{NativeWebviewResearch,NativeWebviewResearchError},
     native_webview_chat::{NativeWebviewChat,NativeWebviewChatError},
-    server::NativeWebviewRead,ReadScope,RpcError,MAX_SAFE_ID};
+    server::{NativeWebviewRead,NativeWebviewPhysicalRoots},ReadScope,RpcError,MAX_SAFE_ID};
 use serde_json::{json,Map,Value};
 use std::cell::Cell;
 
@@ -151,11 +151,36 @@ struct Owned{
     chat:NativeWebviewChat,
 }
 
+/// Opaque physical roots of an already reviewed ordinary native read
+/// scope. Retains only read-only directory lifetime pins and identities. Holds
+/// no reader, cursor, session identifier, credentials, owner
+/// grant or selected item. Not a startup review or path-based constructor.
+/// The native worker retains this witness only for the same owner scope;
+/// a genuine new library open/switch must use a separately reviewed
+/// ReadScope. Like RootBinding, identity checks are not a hostile concurrent
+/// filesystem sandbox.
+pub struct NativeWebviewRootWitness{roots:NativeWebviewPhysicalRoots,_pins:Vec<std::fs::File>}
+impl NativeWebviewRootWitness{
+    /// Reconstruct fresh readers/adapters after a transient owner visibility
+    /// revocation. The callback is the actual current owner/root epoch guard
+    /// (not JavaScript input). A false observation or changed physical root
+    /// prevents returning any replacement scope; there is no path fallback.
+    pub fn reopen(&self,current:&dyn Fn()->bool,locale:NativeWebviewLocale)->Result<NativeWebviewReadDispatcher>{
+        if !current(){return Err(E::Stale)}
+        let scope=self.roots.reopen().map_err(|_|E::Stale)?;
+        if !current(){return Err(E::Stale)}
+        self.roots.verify().map_err(|_|E::Stale)?;
+        if !current(){return Err(E::Stale)}
+        Ok(NativeWebviewReadDispatcher::new(scope,locale))
+    }
+}
+
 /// One instance is owned by one native serial worker. It cannot move a
 /// cursor, project selection or issued literature row to a replacement
 /// scope. Do not make a second dispatch lane over the same window or invoke
 /// blocking reads from paint. The owner may rebuild only with a separately
-/// reviewed current local ReadScope after retirement.
+/// reviewed current local ReadScope after retirement, or a retained exact
+/// NativeWebviewRootWitness with the current same-owner guard.
 pub struct NativeWebviewReadDispatcher{owned:Option<Owned>}
 impl NativeWebviewReadDispatcher{
     pub fn new(scope:ReadScope,locale:NativeWebviewLocale)->Self{
@@ -163,6 +188,20 @@ impl NativeWebviewReadDispatcher{
         let research=NativeWebviewResearch::new(&scope);
         let chat=NativeWebviewChat::new(&scope);
         Self{owned:Some(Owned{scope,library,research,chat})}
+    }
+    /// Capture exact physical root identities before retirement, only from
+    /// the same currently reviewed ordinary scope. Callers must preserve
+    /// the native owner/root epoch separately and discard this witness on
+    /// a genuine library/config/scope switch.
+    pub fn root_witness(&self,current:&dyn Fn()->bool)->Result<NativeWebviewRootWitness>{
+        if !current(){return Err(E::Stale)}
+        let roots=self.owned.as_ref().ok_or(E::Retired)?.scope.native_webview_physical_roots().map_err(|_|E::Unavailable)?;
+        if !current(){return Err(E::Stale)}
+        let pins=roots.hold_directories().map_err(|_|E::Stale)?;
+        if !current(){return Err(E::Stale)}
+        roots.verify().map_err(|_|E::Stale)?;
+        if !current(){return Err(E::Stale)}
+        Ok(NativeWebviewRootWitness{roots,_pins:pins})
     }
     pub fn retired(&self)->bool{self.owned.is_none()}
     pub fn retire(&mut self){drop(self.owned.take());}
@@ -357,6 +396,103 @@ mod tests{
         assert!(matches!(post(&mut fresh,"library/select",query.clone()),Err(E::Stale)));
         get(&mut fresh,"library")?;assert!(post(&mut fresh,"library/select",query).is_ok());
         fresh.retire();assert_eq!(get(&mut fresh,"capabilities"),Err(E::Retired));
+        Ok(())
+    }
+
+    #[test]
+    fn native_webview_dispatch_retained_root_witness_reopens_fresh_after_admitted_revocation()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let studies=base.join("studies");
+        let config=base.join("catalog");let absent=base.join("absent-archive");
+        let mut writer=Library::open(&library)?;let item=writer.create("Original reviewed item")?;
+        let revision=writer.load(&item)?.revision.to_string();
+        std::fs::create_dir(&studies)?;std::fs::create_dir(&config)?;
+        let scope=ReadScope::open(&library,Some(&studies))?
+            .with_reviewed_progress_archive_base(&absent)?
+            .with_reviewed_native_webview_chat_root(&config)?;
+        let epoch=scope.native_webview_epoch();
+        let mut d=NativeWebviewReadDispatcher::new(scope,NativeWebviewLocale::EnUs);
+        assert!(matches!(d.root_witness(&||false),Err(E::Stale)));
+        let witness=d.root_witness(&||true)?;
+        assert_eq!(witness._pins.len(),3); // library + studies + chat, not absent archive
+        assert!(witness._pins.iter().all(|p|p.metadata().is_ok_and(|m|m.is_dir())));
+        get(&mut d,"library")?;
+        let query=json!({"itemId":item,"revision":revision});
+        assert!(post(&mut d,"library/select",query.clone()).is_ok());
+        let calls=Cell::new(0);let revoke=||{let n=calls.get();calls.set(n+1);n!=2};
+        assert_eq!(d.dispatch(&revoke,NativeWebviewMethod::Get,"library",None),Err(E::Retired));
+        assert!(d.retired());assert!(matches!(d.root_witness(&||true),Err(E::Retired)));
+        assert!(matches!(witness.reopen(&||false,NativeWebviewLocale::EnUs),Err(E::Stale)));
+        let calls=Cell::new(0);let revoke=||{let n=calls.get();calls.set(n+1);n==0};
+        assert!(matches!(witness.reopen(&revoke,NativeWebviewLocale::EnUs),Err(E::Stale)));
+        // An absent optional archive was not reviewed; its later appearance
+        // cannot silently add it to the same owner's reopened scope.
+        std::fs::create_dir(&absent)?;
+        let mut fresh=witness.reopen(&||true,NativeWebviewLocale::EnUs)?;
+        assert_ne!(fresh.owned.as_ref().unwrap().scope.native_webview_epoch(),epoch);
+        assert!(matches!(post(&mut fresh,"library/select",query.clone()),Err(E::Stale)));
+        let caps=get(&mut fresh,"capabilities")?;
+        assert_eq!(caps["researchProgress"],true);assert_eq!(caps["independentChatRead"],true);
+        assert!(caps.get("researchTaskHistory").is_none());
+        assert!(caps.get("independentChatCreate").is_none());
+        assert_eq!(get(&mut fresh,"chats")?,json!({"chats":[],"hasMore":false}));
+        assert!(!config.join("research-chats.sqlite3").exists());
+        assert_eq!(get(&mut fresh,"library")?["items"][0]["id"],item);
+        assert!(post(&mut fresh,"library/select",query).is_ok());
+        assert_eq!(writer.load(&item)?.revision.to_string(),revision);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_webview_dispatch_retained_root_witness_denies_each_physical_replacement()->anyhow::Result<()>{
+        for name in ["library","studies","archive","catalog"]{
+            let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+            let library=base.join("library");let studies=base.join("studies");
+            let archive=base.join("archive");let catalog=base.join("catalog");
+            drop(Library::open(&library)?);
+            for root in [&studies,&archive,&catalog]{std::fs::create_dir(root)?;}
+            let scope=ReadScope::open(&library,Some(&studies))?
+                .with_reviewed_progress_archive_base(&archive)?
+                .with_reviewed_native_webview_chat_root(&catalog)?;
+            let mut d=NativeWebviewReadDispatcher::new(scope,NativeWebviewLocale::EnUs);
+            let witness=d.root_witness(&||true)?;d.retire();
+            assert_eq!(witness._pins.len(),4);
+            let path=base.join(name);std::fs::rename(&path,base.join("retired"))?;
+            if name=="library"{drop(Library::open(&path)?);}else{std::fs::create_dir(&path)?;}
+            assert!(matches!(witness.reopen(&||true,NativeWebviewLocale::EnUs),Err(E::Stale)),"{name}");
+            assert!(!catalog.join("research-chats.sqlite3").exists());
+            // A genuinely new owner review can still use the new valid
+            // storage; the old witness is not a global library switch lock.
+            let mut reviewed=NativeWebviewReadDispatcher::new(ReadScope::open(&library,Some(&studies))?
+                .with_reviewed_progress_archive_base(&archive)?
+                .with_reviewed_native_webview_chat_root(&catalog)?,NativeWebviewLocale::EnUs);
+            assert_eq!(get(&mut reviewed,"capabilities")?["library"],true);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_webview_dispatch_retained_witness_fences_late_root_change_and_owner_modes()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let library=base.join("library");let catalog=base.join("catalog");
+        drop(Library::open(&library)?);std::fs::create_dir(&catalog)?;
+        let generic=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?
+            .with_reviewed_independent_chat_root(&catalog,None)?,NativeWebviewLocale::EnUs);
+        assert!(matches!(generic.root_witness(&||true),Err(E::Unavailable)));
+        let writer=NativeWebviewReadDispatcher::new(ReadScope::open_metadata_writer(&library,None)?,NativeWebviewLocale::EnUs);
+        assert!(matches!(writer.root_witness(&||true),Err(E::Unavailable)));drop(writer);
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&library,None)?
+            .with_reviewed_native_webview_chat_root(&catalog)?,NativeWebviewLocale::EnUs);
+        let witness=d.root_witness(&||true)?;d.retire();
+        let calls=Cell::new(0);let replace=||{
+            let n=calls.get();calls.set(n+1);
+            if n==1{std::fs::rename(&catalog,base.join("retired-catalog")).unwrap();std::fs::create_dir(&catalog).unwrap();}
+            true
+        };
+        assert!(matches!(witness.reopen(&replace,NativeWebviewLocale::EnUs),Err(E::Stale)));
+        assert!(!catalog.join("research-chats.sqlite3").exists());
         Ok(())
     }
 

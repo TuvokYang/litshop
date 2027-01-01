@@ -36,6 +36,7 @@ impl Owner{
     }
     /// Recheck the actual existing catalog root and optional SQLite objects,
     /// not a cached label or merely an active flag. No schema initialization.
+    pub(crate) fn native_webview_root_binding(&self)->&RootBinding{&self.root}
     pub(crate) fn native_webview_read_current(&self)->bool{
         self.active&&self.workspace_base.is_none()&&self.revalidate().is_ok()
     }

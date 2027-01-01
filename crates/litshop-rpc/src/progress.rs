@@ -362,6 +362,7 @@ fn roots_current(library:&RootBinding,studies:&RootBinding,archive:Option<&RootB
 impl ProgressViews{
     pub(crate) fn new()->Self{Self{session:Uuid::new_v4().to_string(),archive:None,entries:BTreeMap::new()}}
     pub(crate) fn session(&self)->&str{&self.session}
+    pub(crate) fn archive_binding(&self)->Option<&RootBinding>{self.archive.as_ref()}
     pub(crate) fn bind_archive(&mut self,base:&Path,library:&RootBinding,studies:&RootBinding)->anyhow::Result<()>{
         anyhow::ensure!(self.entries.is_empty()&&self.archive.is_none(),"Archive root can only be reviewed at startup");
         // Missing base means no archive evidence, not an attempt to create it.

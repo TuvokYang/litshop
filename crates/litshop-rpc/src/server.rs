@@ -107,6 +107,43 @@ pub(crate) enum NativeWebviewRead {
     ReadIndependentChat(ReadIndependentChat),
 }
 
+/// Physical root identities only, not a live ReadScope or any of its
+/// session, owner, cursor or selection state. Kept privately by the native
+/// host witness, never serialized or constructed from a WebView request.
+#[derive(PartialEq,Eq)]
+pub(crate) struct NativeWebviewPhysicalRoots{
+    library:RootBinding,
+    studies:Option<RootBinding>,
+    archive:Option<RootBinding>,
+    chat:Option<RootBinding>,
+}
+impl NativeWebviewPhysicalRoots{
+    pub(crate) fn verify(&self)->Result<()>{
+        self.library.verify_projection()?;
+        for root in [&self.studies,&self.archive,&self.chat].into_iter().flatten(){root.verify()?;}
+        Ok(())
+    }
+    pub(crate) fn hold_directories(&self)->Result<Vec<std::fs::File>>{
+        self.verify()?;
+        let pins=std::iter::once(&self.library).chain([&self.studies,&self.archive,&self.chat].into_iter().flatten())
+            .map(RootBinding::hold_directory_identity).collect::<Result<Vec<_>>>()?;
+        self.verify()?;
+        Ok(pins)
+    }
+    pub(crate) fn reopen(&self)->Result<ReadScope>{
+        self.verify()?;
+        let mut fresh=ReadScope::open(self.library.path(),self.studies.as_ref().map(RootBinding::path))?;
+        if let Some(archive)=&self.archive{fresh=fresh.with_reviewed_progress_archive_base(archive.path())?;}
+        if let Some(chat)=&self.chat{fresh=fresh.with_reviewed_native_webview_chat_root(chat.path())?;}
+        // Reopening a string alone is NOT a review. Compare every binding
+        // from the actual newly opened reader (including absent options)
+        // with the original owner-reviewed physical identities.
+        ensure!(fresh.native_webview_physical_roots()?==*self,"Reviewed native WebView roots changed");
+        self.verify()?;
+        Ok(fresh)
+    }
+}
+
 /// Exactly one startup-reviewed library and optional explicitly selected
 /// study base; no default Documents/home probing or path parameter on RPC.
 pub struct ReadScope {
@@ -255,6 +292,17 @@ impl ReadScope {
     /// Process-local identity: even reopening the same reviewed directory
     /// produces a new epoch. Never serialize this into a WebView request.
     pub(crate) fn native_webview_epoch(&self)->uuid::Uuid{self.native_webview_epoch}
+
+    pub(crate) fn native_webview_physical_roots(&self)->Result<NativeWebviewPhysicalRoots>{
+        ensure!(self.native_webview_scope_current(),"Ordinary reviewed native WebView scope required");
+        let roots=NativeWebviewPhysicalRoots{
+            library:self.library.clone(),studies:self.studies.clone(),
+            archive:self.progress.as_ref().and_then(|p|p.archive_binding()).cloned(),
+            chat:self.independent_chat.as_ref().map(|c|c.native_webview_root_binding().clone()),
+        };
+        roots.verify()?;
+        Ok(roots)
+    }
 
     fn native_webview_scope_current(&self)->bool{
         self.writer.is_none()&&self.agent_settings.is_none()&&self.research_archive.is_none()

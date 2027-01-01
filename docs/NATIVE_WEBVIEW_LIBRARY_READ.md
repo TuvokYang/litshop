@@ -168,3 +168,53 @@ startup integration. The latter requires its own coordinated build and
 tests (including same native dispatcher/catalog owner scope). No
 production window, OS sandbox, writable chat/Agent or commercial model
 capability follows from these results.
+
+### Actual dedicated conversation configuration and combined reads
+
+The supervising root normally merged the final chat integration, exact
+source `1ae749cb3eabd2a3e4b6a41415493e172798b7f8` / tree
+`70be39be9606ae46d562e71b5662de1db22089ce`, as local integration
+`641e71b5`. Locked RPC compile completed in 34.08s. The complete
+`native_webview_` selected suite reported **14/14 passed**, 3 ignored,
+in 4.12s (5 unified dispatcher, 2 actual SQLite chat, 5 library, 2
+research). The same binary ran the retained actual DAG and archived
+signal/handoff tests separately: **1/1** (0.41s) and **1/1** (1.54s).
+Original fixture hashes remained unchanged. Total **16/16 actual** for
+this exact pre-witness source, not physical GUI acceptance.
+
+### Same-owner read rebind after admitted job revocation
+
+A native serial worker may capture `dispatcher.root_witness(current)`
+while the exact ordinary read scope is reviewed and current. The opaque
+`NativeWebviewRootWitness` retains only the original library/study/archive/
+chat RootBinding identities and matching read-only directory lifetime
+pins (no live reader, session token, selections, credentials or writer).
+The pins keep the original directory identity alive across dispatcher
+retirement. Optional roots that were not originally bound remain absent,
+even if a previously absent archive directory later appears.
+
+After transient owner visibility revocation, the same native owner may
+call `witness.reopen(current, locale)`. This verifies the original bindings
+before reconstructing the real ordinary reader, compares every actual new
+root binding against the original identities and revalidates physical
+identity and the actual owner callback before returning a wholly new
+dispatcher. Fresh scope epoch, progress/chat sessions and all browser-issued
+rows/cursors are new; the caller must repeat list/selection. There is no
+same-path fallback or automatic default lookup. A genuine new library or
+configuration owner event must discard the witness and explicitly construct
+a newly reviewed ReadScope. This is not a hostile concurrent-filesystem
+sandbox; the native host is additionally responsible for an exact current
+Workbench owner/root epoch and final response visibility fence.
+
+New source regression cases: actual admitted cancellation followed by
+a same-owner fresh read with no stale row; pre/post owner guard failure;
+missing optional archive stays absent; each of four independently reviewed
+root directories replaced at the same path denied, with explicit fresh
+review of the new valid roots still possible; late physical replacement
+at the post-open gate denied; generic owner/writer scope cannot produce a
+witness. These new cases are source-only pending the coordinated locked
+RPC test, separate from the verified 16/16 prior source. Select:
+
+```sh
+cargo test --locked --offline -p litshop-rpc --lib native_webview_dispatch_retained -- --nocapture
+```
