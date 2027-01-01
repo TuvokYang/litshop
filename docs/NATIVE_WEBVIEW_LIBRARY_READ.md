@@ -280,3 +280,18 @@ and task and rechecks original file hashes. Select
 retained fixture command above. These tests are source-only pending the
 coordinated locked check; no physical native send or production owner
 permission is enabled by this read-side feature.
+
+Actual selected-actor receipt acceptance: final feature source
+`3456b84f57e1855450cb21cf9c27454d0dc0f565` normally merged at
+`ae60893e471e7159231986a65442ff342dfa12aa` / tree
+`69548a7efe921c80ccfe4e0837eb7c384e100e29`. All six affected Rust
+files match that feature source. Locked RPC compilation took 37.66s;
+`native_webview_dispatch_task_receipt` passed **2/2** in 0.19s on
+real scheduler/project and SQLite records (default opt-in off, exact
+receipt/revocation, no fake Coordinator, same-actor refresh, physical
+catalog replacement denial). The same binary ran the separately ignored
+`actual_native_webview_research_retained_five_child_dag_and_archives`
+against the genuine previously reaped five-child fixture: **1/1** in
+0.49s, including actual Coordinator and task receipt retirement plus
+unchanged archive/journal hashes. This verifies the read-side lane,
+not physical native navigation, live Agent send, or Windows runtime.
