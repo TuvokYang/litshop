@@ -25,6 +25,7 @@ mod media_ui;
 mod native_sync_ui;
 mod coverage_notice;
 mod notify;
+mod notify_bridge;
 mod notify_ui;
 mod ocr_ui;
 mod organization;

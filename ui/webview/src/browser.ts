@@ -13,7 +13,7 @@ import {createBoardGraphMount} from './research-board-graph.js';
 import {layoutTopologyForViewport,topologyFitScale,routeTopologyEdge,type TopologyLayout} from './topology-layout.js';
 import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from './research-board-events.js';
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
-import {BrowserNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NotificationFocus} from './browser-notifications.js';
+import {BrowserNotificationInbox,NativeNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NativeNotificationPort,type NotificationFocus} from './browser-notifications.js';
 import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
 type Mode='library'|'research';
 // Exact native desktop_app_menu order and full i18n labels; no invented
@@ -48,6 +48,8 @@ export class BrowserWorkbench{
  private status=el('div','browser-status');
  private statusFooter=el('footer','browser-global-status');
  private notifications=new BrowserNotificationInbox();
+ private nativeNotifications?:NativeNotificationInbox;
+ private get notificationState(){return this.host==='native-read'?this.nativeNotifications:this.notifications}
  private notificationButton?: HTMLButtonElement;
  private notificationPopover?:HTMLElement;
  private notificationTimer?:number;
@@ -82,15 +84,16 @@ export class BrowserWorkbench{
  private assetTimer?:number;
  private readonly lifecycle=new AbortController();
  private static readonly selectionKey='litshop-preview-selection-v1';
- constructor(root:HTMLElement,private readonly backend:BrowserReadHost,private readonly host:BrowserWorkbenchHost=backend.hostMode){
-  if(host!==backend.hostMode)throw Error('Workbench host mode mismatch');
+ constructor(root:HTMLElement,private readonly backend:BrowserReadHost,private readonly host:BrowserWorkbenchHost=backend.hostMode,notifications?:NativeNotificationPort){
+  if(host!==backend.hostMode||notifications&&host!=='native-read')throw Error('Workbench host mode mismatch');
+  if(notifications)this.nativeNotifications=new NativeNotificationInbox(notifications,()=>{if(!this.disposed){this.renderTransient();this.updateNotification()}});
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
   const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
   this.installSplitter(splitter,body);body.append(this.nav,this.sidebar,splitter,surface);
   const bell=button('',()=>this.toggleNotifications(),'browser-notification');bell.setAttribute('aria-label',this.locale==='en-US'?'Notifications':'通知');bell.setAttribute('aria-expanded','false');this.notificationButton=bell;this.statusFooter.append(el('span','spacer'),this.status,bell);this.updateNotification();this.shell.append(header,body,this.statusFooter);root.replaceChildren(this.shell);this.renderNav();this.renderMenu();
-  document.addEventListener('pointerdown',event=>{if(this.notifications.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node))this.closeNotifications();if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}},{signal:this.lifecycle.signal});
-  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.notifications.open){event.preventDefault();this.closeNotifications();this.notificationButton?.focus();return}if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}},{signal:this.lifecycle.signal});
+  document.addEventListener('pointerdown',event=>{if(this.notificationState?.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node))this.closeNotifications();if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}},{signal:this.lifecycle.signal});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.notificationState?.open){event.preventDefault();this.closeNotifications();this.notificationButton?.focus();return}if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}},{signal:this.lifecycle.signal});
  }
  private glyph(name:string){const image=el('img','browser-glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
  private renderMenu(){
@@ -130,30 +133,57 @@ export class BrowserWorkbench{
  }
  private current(controller:AbortController){return !this.disposed&&this.active===controller&&!controller.signal.aborted}
  private showError(category:ReturnType<typeof previewErrorCategory>,source:Mode|'workbench'){
-  this.notifications.record(category,source,Date.now());this.renderTransient();this.updateNotification();
+  // Native errors are recorded by the actual native owner/Notify, never as
+  // a second browser inbox. The explicit development preview remains unchanged.
+  if(this.host==='browser-preview')this.notifications.record(category,source,Date.now());
+  this.renderTransient();this.updateNotification();
  }
- private resetError(){this.notifications.dismissTransient();this.renderTransient()}
+ private resetError(){if(this.host==='browser-preview')this.notifications.dismissTransient();this.renderTransient()}
  private renderTransient(){
   window.clearTimeout(this.notificationTimer);
-  const entry=this.notifications.transient(Date.now());this.status.hidden=!entry;
+  const entry=this.host==='native-read'?this.nativeNotifications?.transient():this.notifications.transient(Date.now());this.status.hidden=!entry;
   this.status.textContent=entry?notificationText(entry,this.locale):'';
-  if(entry){this.status.dataset.severity=entry.severity;this.notificationTimer=window.setTimeout(()=>this.renderTransient(),entry.severity==='error'?20_000:8_000)}
+  if(entry){
+   this.status.dataset.severity=entry.severity;
+   // Native transient expiry is an observed owner snapshot, not a guessed JS timer.
+   if(this.host==='browser-preview')this.notificationTimer=window.setTimeout(()=>this.renderTransient(),entry.severity==='error'?20_000:8_000);
+  }
  }
  private updateNotification(){
   const bell=this.notificationButton;if(!bell)return;
-  bell.dataset.severity=this.notifications.badge;bell.setAttribute('aria-expanded',String(this.notifications.open));
-  const icon=this.notifications.muted?'bell-off':'bell';if(bell.dataset.icon!==icon){bell.dataset.icon=icon;bell.replaceChildren(this.glyph(icon))}
-  if(this.notifications.open)this.renderNotificationHistory();
+  const n=this.notificationState;
+  if(this.host==='native-read'){
+   const available=this.nativeNotifications?.available===true;
+   bell.disabled=!available;
+   bell.setAttribute('aria-busy',String(this.nativeNotifications?.pending===true));
+   if(!available){
+    bell.dataset.notificationAvailability='unavailable';delete bell.dataset.severity;
+    bell.title=this.locale==='en-US'?'Native notifications unavailable':'原生通知暂不可用';
+    bell.setAttribute('aria-label',bell.title);bell.setAttribute('aria-expanded','false');
+    this.notificationPopover?.remove();this.notificationPopover=undefined;
+    if(bell.dataset.icon!=='bell'){bell.dataset.icon='bell';bell.replaceChildren(this.glyph('bell'))}
+    return;
+   }
+   delete bell.dataset.notificationAvailability;bell.removeAttribute('title');bell.setAttribute('aria-label',this.locale==='en-US'?'Notifications':'通知');
+  }
+  if(!n)return;
+  bell.dataset.severity=n.badge??'normal';bell.setAttribute('aria-expanded',String(n.open));
+  const icon=n.muted?'bell-off':'bell';if(bell.dataset.icon!==icon){bell.dataset.icon=icon;bell.replaceChildren(this.glyph(icon))}
+  if(n.open)this.renderNotificationHistory();
+  else if(this.host==='native-read'){this.notificationPopover?.remove();this.notificationPopover=undefined}
  }
  private closeNotifications(){
+  if(this.host==='native-read'){if(this.nativeNotifications?.open)void this.nativeNotifications.command({kind:'toggle'});return}
   this.notifications.hide();this.notificationPopover?.remove();this.notificationPopover=undefined;this.updateNotification();
  }
  private toggleNotifications(){
+  if(this.host==='native-read'){void this.nativeNotifications?.command({kind:'toggle'});return}
   if(this.notifications.open){this.closeNotifications();return}
   this.notifications.show();this.renderTransient();this.updateNotification();
  }
  private renderNotificationHistory(){
-  const n=this.notifications,isEn=this.locale==='en-US';const t=(zh:string,en:string)=>isEn?en:zh;
+  const n=this.notificationState;if(!n)return;
+  const isEn=this.locale==='en-US';const t=(zh:string,en:string)=>isEn?en:zh,pending=this.host==='native-read'&&this.nativeNotifications?.pending===true;
   let pop=this.notificationPopover;
   if(!pop){pop=el('div','browser-notification-history');pop.setAttribute('role','region');pop.setAttribute('aria-label',t('通知记录','Notification history'));this.statusFooter.append(pop);this.notificationPopover=pop}
   const before=pop.querySelector('.browser-notification-list')?.scrollTop??0;
@@ -165,23 +195,34 @@ export class BrowserWorkbench{
    const action=active.dataset.notificationAction;
    if(action==='mute'||action==='clear'||action==='close')focused={action};
    else if(action==='remove'){
-    const index=Array.from(pop.querySelectorAll('[data-notification-action="remove"]')).indexOf(active),id=Number(active.dataset.notificationRow);
-    if(index>=0&&Number.isSafeInteger(id)&&id>0)focused={action,id,index};
+    const index=Array.from(pop.querySelectorAll('[data-notification-action="remove"]')).indexOf(active),id=this.host==='native-read'?active.dataset.notificationRow:Number(active.dataset.notificationRow);
+    if(index>=0&&id!==undefined&&n.history.some(entry=>entry.id===id))focused={action,id,index};
    }
   }
   const header=el('div','browser-notification-header');header.append(this.glyph('bell'),el('span','browser-notification-title',t('通知','Notifications')+' ('+n.history.length+')'));
   const action=(kind:NotificationFocus['action'],glyph:string,label:string,doIt:()=>void)=>{const b=button('',doIt,'browser-notification-action');b.dataset.notificationAction=kind;b.title=label;b.setAttribute('aria-label',label);b.append(this.glyph(glyph));return b};
-  const mute=action('mute','bell-off',n.muted?t('恢复通知','Unmute notifications'):t('不通知','Mute notifications'),()=>{n.toggleMuted();this.renderTransient();this.updateNotification()});mute.setAttribute('aria-pressed',String(n.muted));
-  const clear=action('clear','trash',t('清除全部通知','Clear all notifications'),()=>{n.clear();this.renderTransient();this.updateNotification()});clear.disabled=n.history.length===0;
-  header.append(mute,clear,action('close','close',t('关闭通知记录','Close notification history'),()=>{this.closeNotifications();this.notificationButton?.focus()}));
+  const mute=action('mute','bell-off',n.muted?t('恢复通知','Unmute notifications'):t('不通知','Mute notifications'),()=>{
+   if(this.host==='native-read'){void this.nativeNotifications?.command({kind:'mute'});return}
+   this.notifications.toggleMuted();this.renderTransient();this.updateNotification()
+  });mute.setAttribute('aria-pressed',String(n.muted));if(pending)mute.setAttribute('aria-disabled','true');
+  const clear=action('clear','trash',t('清除全部通知','Clear all notifications'),()=>{
+   if(this.host==='native-read'){void this.nativeNotifications?.command({kind:'clear'});return}
+   this.notifications.clear();this.renderTransient();this.updateNotification()
+  });clear.disabled=n.history.length===0;if(pending)clear.setAttribute('aria-disabled','true');
+  const close=action('close','close',t('关闭通知记录','Close notification history'),()=>{this.closeNotifications();this.notificationButton?.focus()});if(pending)close.setAttribute('aria-disabled','true');
+  header.append(mute,clear,close);
   const list=el('div','browser-notification-list');
   if(!n.history.length)list.append(el('span','browser-notification-empty',t('暂无通知','No notifications')));
   for(const entry of n.history){
    const row=el('div','browser-notification-row'),dot=el('span','browser-notification-severity');dot.dataset.severity=entry.severity;dot.setAttribute('aria-hidden','true');
-   const details=el('div','browser-notification-details'),meta=el('div','browser-notification-meta'),date=new Date(entry.time);
-   meta.append(el('span','',notificationSource(entry.source,this.locale)),el('time','',date.toLocaleString(this.locale,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})));
+   const details=el('div','browser-notification-details'),meta=el('div','browser-notification-meta');
+   const date=entry.time===null?'—':new Date(entry.time).toLocaleString(this.locale,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+   meta.append(el('span','',notificationSource(entry.source,this.locale)),el('time','',date));
    details.append(el('div','browser-notification-message',notificationText(entry,this.locale)),meta);
-   const remove=action('remove','close',t('移除此条通知','Remove notification'),()=>{n.remove(entry.id);this.updateNotification()});remove.dataset.notificationRow=String(entry.id);row.append(dot,details,remove);list.append(row);
+   const remove=action('remove','close',t('移除此条通知','Remove notification'),()=>{
+    if(this.host==='native-read'){if(typeof entry.id==='string')void this.nativeNotifications?.command({kind:'remove',id:entry.id});return}
+    if(typeof entry.id==='number')this.notifications.remove(entry.id);this.updateNotification()
+   });if(pending)remove.setAttribute('aria-disabled','true');remove.dataset.notificationRow=String(entry.id);row.append(dot,details,remove);list.append(row);
   }
   pop.replaceChildren(header,list);list.scrollTop=before;
   const restore=notificationFocusAfterUpdate(focused,n.history.map(entry=>entry.id));
@@ -217,6 +258,7 @@ export class BrowserWorkbench{
  async start(){
   if(this.started||this.disposed)return;
   this.started=true;
+  if(this.nativeNotifications)void this.nativeNotifications.start();
   const restore=this.savedSelection();await this.switchMode(restore?.mode??'library',restore);
   if(this.host==='browser-preview'&&!this.disposed)this.pollAssets();
  }
@@ -224,7 +266,7 @@ export class BrowserWorkbench{
   * The host independently revokes the corresponding read/IPC scope. */
  dispose(){
   if(this.disposed)return;
-  this.disposed=true;this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
+  this.disposed=true;this.nativeNotifications?.dispose();this.lifecycle.abort();this.active?.abort();this.stopBoardPoll();
   this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.researchView?.applyHostMessage({version:1,type:'research.clear'});
   this.libraryView?.applyHostMessage({version:1,type:'library.clear'});
@@ -543,8 +585,8 @@ export class BrowserWorkbench{
  * owner hosts. Passing a native host changes only lifetime/storage/transport,
  * not presentation or authority. The marker below merely prevents HTTP
  * autostart; it cannot create an owner connection. */
-export function mountBrowserWorkbench(root:HTMLElement,backend:BrowserReadHost=new BrowserReadHost(),host:BrowserWorkbenchHost=backend.hostMode){
- const workbench=new BrowserWorkbench(root,backend,host);return {workbench,ready:workbench.start()};
+export function mountBrowserWorkbench(root:HTMLElement,backend:BrowserReadHost=new BrowserReadHost(),host:BrowserWorkbenchHost=backend.hostMode,notifications?:NativeNotificationPort){
+ const workbench=new BrowserWorkbench(root,backend,host,notifications);return {workbench,ready:workbench.start()};
 }
 const root=typeof document==='undefined'?null:document.getElementById('browser-root');
 if(root&&!root.hasAttribute('data-litshop-native-host')){
