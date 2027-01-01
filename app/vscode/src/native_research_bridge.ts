@@ -9,20 +9,20 @@ export interface NativeResearchPort<T extends NativeResearchChoice>{
  readonly isClosed:boolean;
  status(more?:boolean):Promise<NativeResearchStatus>;
  choices():Promise<ReadonlyArray<T>>;
- control(operation:Exclude<NativeResearchOperation,'refresh'|'more'|'graph'|'resident'>,text?:string,choice?:T):Promise<NativeResearchReceipt>;
+ control(operation:Exclude<NativeResearchOperation,'refresh'|'more'|'graph'|'resident'|'newtask'>,text?:string,choice?:T):Promise<NativeResearchReceipt>;
 }
 export type NativeResearchWarning='unavailable'|'uncertain'|'archive-failed'|'stale';
 /** The selected actor is fixed by the trusted panel/daemon for its lifetime.
  * A view cannot select another actor or submit an approval. Reclaim reason
  * is entered in a trusted native widget, never read from a WebView flag. */
 export class NativeResearchBridge<T extends NativeResearchChoice>{
- private current?:NativeResearchView;private revision=0;private active=false;private disposed=false;private ready=false;private timer?:ReturnType<typeof setTimeout>;
+ private current?:NativeResearchView;private revision=0;private active=false;private retired=false;private disposed=false;private ready=false;private timer?:ReturnType<typeof setTimeout>;
  constructor(private readonly client:NativeResearchPort<T>,private readonly locale:NativeResearchView['locale'],
  private readonly select:(profiles:ReadonlyArray<T>)=>Promise<T|undefined>,
  private readonly reason:()=>Promise<string|undefined>,private readonly post:(view:NativeResearchView)=>void,
- private readonly warn:(kind:NativeResearchWarning)=>void,private readonly graph?:()=>Promise<void>,private readonly resident?:()=>Promise<void>){}
+ private readonly warn:(kind:NativeResearchWarning)=>void,private readonly graph?:()=>Promise<void>,private readonly resident?:()=>Promise<void>,private readonly replacement?:()=>Promise<'applied'|'cancelled'|'uncertain'>){}
  private stopTimer(){if(this.timer)clearTimeout(this.timer);this.timer=undefined}
- private schedule(){this.stopTimer();if(!this.disposed&&!this.active&&this.current&&(!this.current.state.workerReaped||this.current.state.reclaim==='requested'||this.current.state.reclaim==='approved'))this.timer=setTimeout(()=>void this.refresh(),250)}
+ private schedule(){this.stopTimer();if(!this.disposed&&!this.retired&&!this.active&&this.current&&(!this.current.state.workerReaped||this.current.state.reclaim==='requested'||this.current.state.reclaim==='approved'))this.timer=setTimeout(()=>void this.refresh(),250)}
  private publish(busy:boolean,clearDraft?:string){
   if(!this.current||this.disposed)return;
   const next=decodeNativeResearchView({...this.current,busy,...(clearDraft!==undefined?{clearDraft}:{})});
@@ -34,7 +34,7 @@ export class NativeResearchBridge<T extends NativeResearchChoice>{
   if(!next||this.current&&(next.kind!==this.current.kind||next.role!==this.current.role))throw Error('Native research actor presentation changed');this.current=next;
  }
  private async refresh(){
-  if(this.disposed||this.active)return;this.active=true;this.stopTimer();
+  if(this.disposed||this.retired||this.active)return;this.active=true;this.stopTimer();
   try{await this.read();this.publish(false)}catch{this.fail('unavailable')}finally{this.active=false;this.schedule()}
  }
  /** A real native editor command shares the same poll/control serialization.
@@ -45,13 +45,23 @@ export class NativeResearchBridge<T extends NativeResearchChoice>{
   try{await work();await this.read();return true}finally{this.active=false;this.publish(false);this.schedule()}
  }
  async receive(raw:unknown){
-  if(this.disposed||this.client.isClosed)return;const i=decodeNativeResearchIntent(raw);if(!i)return;
+  if(this.disposed||this.client.isClosed||this.retired)return;const i=decodeNativeResearchIntent(raw);if(!i)return;
   if(i.type==='nativeResearch.ready'){if(this.ready)return;this.ready=true;await this.refresh();return}
   if(!this.ready||!this.current)return;
   if(this.active||i.revision!==this.current.revision){if(!this.active)this.publish(false);return}
   const expected=this.current,op=i.operation,eligible=()=>op==='start'?this.current?.state.canStart:op==='send'?this.current?.state.canSend:op==='stop'?this.current?.state.canStop:op==='close'?this.current?.state.canClose:op==='reclaim'?this.current?.state.canReclaim:false;
   this.active=true;this.stopTimer();this.publish(true);let started=false,clearDraft:string|undefined;
   try{
+   if(op==='newtask'){
+    if(expected.kind!=='manual'||!expected.canReplaceTask||!this.replacement)return;
+    const result=await this.replacement();
+    if(result==='cancelled'){await this.read();return}
+    // The old revision was consumed, or the commit outcome is unknown.
+    // Keep the already-loaded historical view inert; a fresh read of the
+    // now-stale old scope must not turn a durable receipt into UI failure.
+    this.retired=true;this.current={...expected,revision:++this.revision,busy:false,canReplaceTask:undefined,replacementOutcome:result,hasMore:false,...(expected.hasMore?{historyIssue:'limited' as const}:{}),state:{...expected.state,canStart:false,canSend:false,canStop:false,canClose:false,canReclaim:false}};
+    if(result==='applied')clearDraft='/newtask';return;
+   }
    if(op==='resident'){if(expected.kind==='coordinator'&&expected.canControlResident&&this.resident){await this.resident();await this.read()}return}
    if(op==='graph'){if(expected.kind==='coordinator'&&expected.canControlGraph&&this.graph){await this.graph();await this.read()}return}
    if(op==='refresh'||op==='more'){if(op==='refresh'||expected.hasMore)await this.read(op==='more');return}
@@ -83,7 +93,7 @@ export class NativeResearchBridge<T extends NativeResearchChoice>{
  }
  private fail(kind:NativeResearchWarning){
   this.stopTimer();this.warn(kind);if(this.current){
-   this.current={...this.current,revision:++this.revision,busy:true,state:{...this.current.state,phase:'failed',canStart:false,canSend:false,canStop:false,canClose:false,canReclaim:false,archiveFailed:kind==='archive-failed'||this.current.state.archiveFailed,activeText:undefined,previewTruncated:false}};
+   this.current={...this.current,revision:++this.revision,busy:true,canReplaceTask:undefined,state:{...this.current.state,phase:'failed',canStart:false,canSend:false,canStop:false,canClose:false,canReclaim:false,archiveFailed:kind==='archive-failed'||this.current.state.archiveFailed,activeText:undefined,previewTruncated:false}};
    this.post(this.current);
   }this.disposed=true;
  }

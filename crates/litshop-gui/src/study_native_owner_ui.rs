@@ -4,6 +4,8 @@ use super::*;
 #[path="native_graph_control_ui.rs"] mod graph_control_ui;
 #[path="native_resident_verification_ui.rs"] mod resident_verification_ui;
 #[path="native_group_read_scope_ui.rs"] mod group_read_ui;
+#[path="task_replacement_ui.rs"] mod replacement_ui;
+pub(in crate::agent_ui) use replacement_ui::reserved_replacement_command;
 use group_read_ui::{GroupReadDraft,attached_literature,reviewed_read_text,READ_PAGE};
 use litshop_research::{
     native_research_owner::{NativeMainAction,NativeMainLaunchReview,NativeMainView,NativeResearchNotice},
@@ -24,6 +26,7 @@ pub(super) struct NativeOwnerUi{
     manual_input:Option<(String,u64,Option<String>,Entity<InputState>)>,
     main:Option<NativeMainView>,
     manual:Option<ManualSessionView>,
+    replacement:Option<replacement_ui::ReplacementView>,
     pending_main:bool,
     pending_manual:Option<(String,u64)>,
     group_status:Option<DelegatedRunScopeStatus>,
@@ -45,6 +48,7 @@ pub(super) struct NativeOwnerUi{
     main_checked:bool,
     manual_source:Option<(String,u64,String,u64)>,
     manual_key:Option<(String,u64)>,
+    manual_archived_source:bool,
     manual_cursor:Option<ChatMessageCursor>,
     manual_page:Option<ChatMessageCursor>,
     manual_next:Option<ChatMessageCursor>,
@@ -103,7 +107,7 @@ impl NativeOwnerUi{
         };
         self.main_page=Some(cursor);self.main_next=rows.next;self.history=rows.chunks;self.main_checked=true;Ok(())
     }
-    fn refresh_manual_history(&mut self,p:&StudyProject,task:&StudyTask)->Result<()>{
+    fn refresh_manual_history(&mut self,p:&StudyProject,task:&StudyTask,replacement:Option<&litshop_research::study_scheduler::TaskReplacementReceipt>)->Result<()>{
         self.manual_checked=false;
         let snap=p.snapshot()?;let source=(snap.id,snap.generation,task.id.clone(),task.revision);
         if self.manual_source.as_ref()!=Some(&source){
@@ -111,10 +115,21 @@ impl NativeOwnerUi{
             self.manual_next=None;self.manual_back.clear();self.manual_source=Some(source.clone());
         }
         let h=TaskManualHistory::open(p)?;
-        let Some(header)=h.current(&task.id,task.revision)? else {
+        let mut header=h.current(&task.id,task.revision)?;let mut archived=false;let mut expected_revision=source.3;
+        // Archiving changes scheduler task revision but must not hide the
+        // old exact terminal manual dialogue. Never infer from the new task
+        // or reuse an old manual actor as the current live actor.
+        if header.is_none(){if let Some(r)=replacement.filter(|r|task.status==TaskStatus::Invalidated&&r.old_task_id==task.id&&r.sequence==task.revision&&r.project_id==source.0&&r.project_generation==source.1){
+            if let Some(old)=h.current(&task.id,r.old_revision)?{
+                anyhow::ensure!(old.source.status==r.old_status&&old.source.attempt_id.as_deref()==Some(r.old_attempt_id.as_str()),"Archived manual history receipt changed");
+                expected_revision=r.old_revision;archived=true;header=Some(old);
+            }
+        }}
+        if archived!=self.manual_archived_source{self.manual_cursor=None;self.manual_back.clear();self.manual_archived_source=archived;}
+        let Some(header)=header else {
             self.manual_history.clear();self.manual_key=None;self.manual_page=None;self.manual_next=None;self.manual_checked=true;return Ok(())
         };
-        anyhow::ensure!(header.source.project_id==source.0&&header.source.project_generation==source.1&&header.source.task_id==source.2&&header.source.task_revision==source.3,"Manual history source changed");
+        anyhow::ensure!(header.source.project_id==source.0&&header.source.project_generation==source.1&&header.source.task_id==source.2&&header.source.task_revision==expected_revision,"Manual history source changed");
         let key=(header.chat.id.clone(),header.chat.revision);
         let cursor=self.manual_cursor.clone().filter(|c|c.message_index<header.chat.message_count)
             .unwrap_or(ChatMessageCursor{message_index:header.chat.message_count.saturating_sub(16),byte_offset:0});
@@ -487,11 +502,13 @@ impl SchedulerUi{
         if let Some(t)=self.selected_task().filter(|t|!t.status.is_active()&&t.status!=TaskStatus::Pending).cloned(){
             let scope=self.project_id.as_ref().map(|p|(p.clone(),self.project_generation,t.id.clone(),t.revision));
             if self.native_owner.manual_source!=scope||manual_before!=manual_now||!self.native_owner.manual_checked{
-                let result=self.assert_project().and_then(|p|self.native_owner.refresh_manual_history(&p,&t));
+                let replacement=if t.status==TaskStatus::Invalidated{self.runner.as_ref().and_then(|r|r.task_replacement_history(&t.id).ok()).and_then(|rows|rows.into_iter().find(|r|r.old_task_id==t.id&&r.sequence==t.revision))}else{None};
+                let result=self.assert_project().and_then(|p|self.native_owner.refresh_manual_history(&p,&t,replacement.as_ref()));
                 if result.is_err(){self.native_owner.manual_source=scope;self.native_owner.manual_history.clear();self.native_owner.manual_key=None;self.native_owner.manual_checked=true;self.error=Some(i18n::text("study.native.history-unavailable").into());}
                 self.invalidate_archive_tail();changed=true;
             }
         }
+        changed|=self.refresh_replacement_view();
         changed||before!=now||manual_before!=manual_now||self.native_owner.main.as_ref().is_some_and(|v|v.active_turn.is_some())||self.native_owner.manual.as_ref().is_some_and(|v|v.active_turn.is_some())
     }
 }
@@ -592,6 +609,7 @@ impl AgentWindow{
         let s=&mut self.scheduler_ui;expected.check(s)?;let main=expected.selection.main;
         let input=if main{s.native_owner.main_input.clone()}else{s.native_owner.manual_input.as_ref().map(|(_,_,_,input)|input.clone())}.context("Research composer unavailable")?;
         let text=input.read(cx).value().to_string();
+        if matches!(intent,NativeComposerIntent::Send){anyhow::ensure!(!replacement_ui::reserved_replacement_command(&text),"{}",i18n::text("study.replacement.unavailable"));}
         if main{
             anyhow::ensure!(s.native_owner.main_selected,"Coordinator changed");
             let view=s.native_owner.main.take().context("Coordinator unavailable")?;
@@ -638,11 +656,15 @@ impl AgentWindow{
         let pending=if main{ui.pending_main}else{ui.pending_manual.as_ref()==selection.task.as_ref()&&ui.pending_manual.is_some()};
         let other_manual=!main&&ui.manual.as_ref().is_some_and(|v|!v.worker_reaped)&&!present;
         let can_connect=!present&&!pending&&!other_manual&&state.input_action_available();
+        let command_available=!main&&can_connect&&state.replacement_available(&selection);
+        let command=command_available&&replacement_ui::replacement_command(input.read(cx).value().as_ref());
+        let command_scope=selection.clone();
         let transition=if pending{Some(SessionPhase::Opening)}else if present{stamp.as_ref().map(|v|v.phase)}else{None};
         let close_stamp=stamp.clone();let reclaim_stamp=stamp.clone();let action_stamp=stamp;
         let intent=if cancel{NativeComposerIntent::Cancel}else{NativeComposerIntent::Send};
         Some(div().w_full().flex_none().flex().justify_center().pb_3().child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).flex().flex_col().p_3()
-            .child(Input::new(&input).appearance(false).disabled(!send).w_full())
+            .child(Input::new(&input).appearance(false).disabled(!send&&!command_available).w_full())
+            .children(command_available.then(||muted(i18n::text("study.replacement.command-hint"))))
             .child(div().h(px(34.)).flex().items_center().gap_1()
                 .children(can_connect.then(||button(if main{"native-main-connect"}else{"native-manual-connect"},i18n::action("study.native.connect")).on_click(cx.listener(move|this,_,w,cx|{let r=this.open_native_launch(&selection,w,cx);this.report(r,cx);}))))
                 .children(transition.filter(|p|matches!(p,SessionPhase::Opening|SessionPhase::Closing)).map(|p|muted(i18n::text(if p==SessionPhase::Opening{"study.native.connecting"}else{"study.native.closing"}))))
@@ -650,6 +672,8 @@ impl AgentWindow{
                 .children(reclaim_stamp.filter(|_|!main&&send&&ui.main.as_ref().is_some_and(NativeMainView::can_send)).map(|stamp|button("native-manual-reclaim",i18n::action("study.native.reclaim")).on_click(cx.listener(move|this,_,_,cx|{let r=this.native_manual_reclaim(&stamp);this.report(r,cx);}))))
                 .child(div().flex_1())
                 .children(close_stamp.filter(|_|close).map(|stamp|ds::chat_action(if main{"native-main-close"}else{"native-manual-close"},"close",i18n::action("study.agent.close"),true).on_click(cx.listener(move|this,_,_,cx|{let r=this.native_owner_close(&stamp);this.report(r,cx);}))))
+                .children(command_available.then(||session_controls::composer_action("native-manual-replacement","send",i18n::action("study.replacement.review"),command,true)
+                    .on_click(cx.listener(move|this,_,w,cx|{if command{let result=this.open_replacement_dialog(&command_scope,w,cx);this.report(result,cx);}}))))
                 .children(action_stamp.map(|stamp|session_controls::composer_action(if main{"native-main-send"}else{"native-manual-send"},if cancel{"stop"}else{"send"},i18n::action(if cancel{"study.task.stop"}else{"agent.send"}),cancel||send&&typed,true)
                     .on_click(cx.listener(move|this,_,w,cx|{if cancel||send&&typed{let r=this.native_owner_submit(&stamp,intent,w,cx);this.report(r,cx);}})))))))
     }
@@ -676,7 +700,8 @@ impl AgentWindow{
             HistoryMove::Next=>{let next=ui.manual_next.clone().context("No next history page")?;let current=ui.manual_page.clone().context("History page unavailable")?;push_back_cursor(&mut ui.manual_back,current);ui.manual_cursor=Some(next);}
             HistoryMove::Recent=>{ui.manual_back.clear();ui.manual_cursor=None;}
         }
-        let p=s.assert_project()?;let result=s.native_owner.refresh_manual_history(&p,&t);s.invalidate_archive_tail();result
+        let replacement=if t.status==TaskStatus::Invalidated{s.runner.as_ref().and_then(|r|r.task_replacement_history(&t.id).ok()).and_then(|rows|rows.into_iter().find(|r|r.old_task_id==t.id&&r.sequence==t.revision))}else{None};
+        let p=s.assert_project()?;let result=s.native_owner.refresh_manual_history(&p,&t,replacement.as_ref());s.invalidate_archive_tail();result
     }
     fn main_history_controls(&self,cx:&mut Context<Self>)->Option<Div>{
         let selection=NativeSelectionStamp::current(&self.scheduler_ui,true)?;
@@ -776,6 +801,7 @@ impl AgentWindow{
         let controls=self.manual_history_controls(cx);
         if slices.is_empty()&&live.is_none()&&controls.is_none(){return None;}
         Some(div().w_full().min_w_0().flex().flex_col().gap_3()
+            .children(ui.manual_archived_source.then(||muted(i18n::text("study.replacement.archived-manual"))))
             .children(controls)
             .children(slices.into_iter().map(|row|render_history_slice(window,row,true)))
             .children(live.map(|v|div().flex().flex_col().gap_1().child(message_row::text(window,message_row::Origin::ApiResponse,&v.preview)).children(v.preview_truncated.then(||muted(i18n::text("agent.history-truncated")))))))

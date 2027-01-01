@@ -944,6 +944,7 @@ impl AgentWindow {
         anyhow::ensure!(state.pending_prompt_editable()&&state.input_binding().as_ref()==Some(binding)&&binding.run.is_none(),"Task input review changed");
         let task=state.selected_task().cloned().context("Select a task")?;
         let draft=state.composers.get(&task.id).filter(|d|d.revision==task.revision&&d.run.is_none()).context("Task draft changed")?;
+        anyhow::ensure!(!native_owner_ui::reserved_replacement_command(draft.input.read(cx).value().as_ref()),"{}",i18n::text("study.replacement.unavailable"));
         let prompt=super::execution_secret_ui::project_prompt(draft.input.read(cx).value().as_ref(),Some(&binding.project_id),cx)?;
         anyhow::ensure!(!prompt.trim().is_empty(),"Task prompt is empty");
         if prompt==task.prompt{return Ok(());}
@@ -971,6 +972,7 @@ impl AgentWindow {
         anyhow::ensure!(state.owner_input_editable()&&state.input_binding().as_ref()==Some(binding),"Task attempt input review changed");
         let run=binding.run.as_deref().context("Missing task attempt")?;
         let draft=state.composers.get(&binding.task_id).filter(|d|d.revision==binding.task_revision&&d.run==binding.run).context("Task attempt draft changed")?;
+        anyhow::ensure!(!native_owner_ui::reserved_replacement_command(draft.input.read(cx).value().as_ref()),"{}",i18n::text("study.replacement.unavailable"));
         let text=super::execution_secret_ui::project_prompt(draft.input.read(cx).value().as_ref(),Some(&binding.project_id),cx)?;let input=draft.input.clone();
         anyhow::ensure!(!text.trim().is_empty(),"Owner task input is empty");
         let project=state.assert_project()?;let expected=project.snapshot()?;
@@ -1475,7 +1477,7 @@ impl AgentWindow {
                     let other=state.snapshot.as_ref()?.tasks.iter().find(|other|&other.id==task_id)?;
                     let exact=same_generation&&handoff_task_current(endpoint,&item.record,other,dashboard.as_ref().and_then(|d|d.timelines.get(task_id)));
                     let icon=if exact{super::study_agent_roles_ui::task_role_icon(other,dashboard.as_ref(),&state.role_bindings).unwrap_or("agent")}else{"agent"};
-                    (approval_visible(&other.title),icon,exact.then(||endpoint.clone()))
+                    (approval_visible(dashboard.as_ref().map(|d|d.display_task_title(other)).unwrap_or(other.title.as_str())),icon,exact.then(||endpoint.clone()))
                 }
                 HandoffEndpoint::Coordinator{..}=>(state.native_owner.main_title().unwrap_or_else(||i18n::text("study.agent.coordinator").to_string()),"agent-coordinator",same_generation.then(||endpoint.clone()))
             };
@@ -1493,6 +1495,7 @@ impl AgentWindow {
             let row=div().id(SharedString::from(format!("task-handoff-{}",entry.id))).w_full().max_w(gpui::relative(fraction)).min_w_0().rounded_lg().border_1().border_color(rgb(ds::LINE)).px_3().py_2().flex().flex_col().gap_1()
                 .child(title_row)
                 .children(target.is_none().then(||muted(i18n::text("study.handoff.historical"))))
+                .children(item.owner_replacement.as_ref().filter(|r|r.owner_reviewed).map(|r|muted(format!("{} · {} {}",i18n::text("study.replacement.owner-handoff"),i18n::text("study.replacement.saved-terminal"),i18n::compact(status_key(r.archived_source_status))))))
                 .child(div().text_sm().whitespace_normal().child(approval_visible(&entry.submission.summary)))
                 .children(entry.submission.verification.as_ref().map(|v|div().text_sm().child(approval_visible(&v.summary))))
                 .children((!detail.is_empty()).then(||div().text_xs().text_color(rgb(ds::MUTED)).whitespace_normal().child(detail.join(" · "))))
@@ -1605,6 +1608,7 @@ impl AgentWindow {
                 .child(div().text_xs().text_color(rgb(if t.status==TaskStatus::Succeeded&&!t.result_usable{ds::MUTED}else{status_color(t.status)})).child(i18n::compact(if t.status==TaskStatus::Succeeded&&!t.result_usable{"study.task.stale"}else{status_key(t.status)})))
                 .children((!deps.is_empty()).then(||div().flex_1().min_w_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(format!("{} · {}",i18n::text("study.task.dependencies"),deps.join(", ")))))
                 .child(div().flex_1()).child(action_menu))
+            .children(self.render_replacement_links(t,snap,cx))
             .child(div().flex_1().min_h_0().min_w_0()
                 .children(state.archive.as_ref().filter(|a|a.scope.task==t.id&&state.project_id.as_ref()==Some(&a.scope.project)&&state.root.as_ref()==Some(&a.scope.root)).map(|a|{
                     gpui::list(a.list.clone(),cx.processor(|this,index,window,cx|this.render_task_archive_item(index,window,cx).into_any_element())).size_full().min_h_0()

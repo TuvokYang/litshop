@@ -125,6 +125,7 @@ impl HandoffSubmission{
         }
         ensure!(serde_json::to_vec(self)?.len()<=MAX_PAYLOAD,"Handoff payload exceeds size limit");Ok(())
     }
+    pub(super) fn validate_replacement_references(&self,project:&ProjectSnapshot)->Result<()>{self.validate_references(project)}
     fn validate_references(&self,project:&ProjectSnapshot)->Result<()>{
         for r in &self.references{
             let current=project.references.iter().find(|v|v.id==r.reference_id).and_then(|v|v.current()).context("Reference not attached to this research record")?;
@@ -171,6 +172,8 @@ pub struct HandoffProgressSummary{
     pub state:HandoffState,pub created_ms:u64,pub updated_ms:u64,pub attempts:u8,
     pub reference_count:u32,pub artifact_count:u32,pub todo_count:u32,pub payload_sha256:String,
     #[serde(default,skip_serializing_if="Option::is_none")] pub route:Option<RoutedHandoffReceipt>,
+    /// Replay-derived owner attribution, never inferred from handoff text.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub owner_replacement:Option<ReplacementHandoffOrigin>,
 }
 impl HandoffProgressSummary{
     pub fn direction(&self,participant:&str)->Option<HandoffDirection>{
@@ -200,6 +203,43 @@ pub(super) enum HandoffEvent{
 }
 impl HandoffEvent{fn id(&self)->&str{match self{Self::Enqueue{id,..}|Self::Offer{id,..}|Self::Resolve{id,..}|Self::Delivery{id,..}|Self::Reclaim{id,..}=>id}}}
 impl Projection{
+    /// Replacement is not ordinary handoff retargeting. Refuse any existing
+    /// unsettled handoff or reclaim involving the source to preserve history.
+    pub(super) fn replacement_handoffs_clear(&self,id:&str)->Result<()>{
+        ensure!(!self.handoffs.records.values().any(|r|(r.submission.source.id()==id||r.submission.target.id()==id)
+            &&(r.state.pending()||matches!(r.state,HandoffState::ApiClaimed{..}))),"Replacement has unsettled handoff; explicit disposition required");
+        ensure!(!self.handoffs.reclaims.values().any(|r|r.request.task_id==id&&r.superseded_by.is_none()&&matches!(r.state,ReclaimState::Requested|ReclaimState::Approved{..})),"Replacement has an undecided/unconsumed reclaim");Ok(())
+    }
+    pub(super) fn required_pending_replacement_handoff(&self,task:&str)->Result<Option<&str>>{
+        let Some(replacement)=self.replacement_for_successor(task) else{return Ok(None)};
+        let record=self.handoffs.records.get(&replacement.handoff_id).context("Replacement handoff missing")?;
+        Ok(record.state.pending().then_some(record.id.as_str()))
+    }
+    pub(super) fn replacement_remaining_todos(&self,id:&str)->Vec<String>{
+        self.todos.values().filter(|t|t.task_id==id&&matches!(t.status,TodoStatus::Pending|TodoStatus::Running)).map(|t|t.id.clone()).collect()
+    }
+    pub(super) fn check_replacement_handoff(&self,old:&str,attempt:&str,old_revision:u64,new:&str,new_revision:u64,id:&str,payload:&HandoffSubmission)->Result<()>{
+        payload.validate()?;
+        ensure!(handoff_id(id)&&payload.kind==HandoffKind::PhaseReport&&payload.verification.is_none()
+            &&payload.source==(HandoffEndpoint::Task{task_id:old.to_owned(),revision:old_revision,attempt_id:Some(attempt.to_owned())})
+            &&payload.target==(HandoffEndpoint::Task{task_id:new.to_owned(),revision:new_revision,attempt_id:None})
+            &&payload.remaining_todo_ids==self.replacement_remaining_todos(old),"Replacement handoff source/target/checklist differs");
+        self.validate_handoff_todos(&payload.source,&payload.remaining_todo_ids)
+    }
+    pub(super) fn insert_replacement_handoff(&mut self,seq:u64,project_id:&str,generation:u64,id:&str,payload:&HandoffSubmission)->Result<()>{
+        ensure!(handoff_id(id)&&handoff_id(project_id)&&generation>0&&self.handoffs.project_id.as_ref().is_none_or(|p|p==project_id)
+            &&!self.handoffs.records.contains_key(id)&&!self.handoffs.keys.contains_key(&payload.idempotency_key)&&self.handoffs.records.len()<MAX_HANDOFFS,"Replacement handoff ID or capacity invalid");
+        let r=HandoffRecord{id:id.into(),project_id:project_id.into(),project_generation:generation,submission:payload.clone(),sequence:seq,revision:seq,
+            created_ms:0,updated_ms:0,attempts:0,state:HandoffState::Queued,route:None};
+        ensure!(self.validate_archived_replacement_source(&r)?,"Replacement provenance unavailable");
+        self.validate_handoff_endpoint(&payload.target,project_id,generation,false,true)?;
+        self.handoffs.project_id=Some(project_id.into());self.handoffs.keys.insert(payload.idempotency_key.clone(),id.into());self.handoffs.records.insert(id.into(),r);Ok(())
+    }
+    pub(super) fn observe_replacement_handoff(&mut self,id:&str,time:u64){if let Some(r)=self.handoffs.records.get_mut(id){r.created_ms=time;r.updated_ms=time;}}
+    pub(super) fn validate_handoff_source_for_delivery(&self,r:&HandoffRecord)->Result<()>{
+        if self.validate_archived_replacement_source(r)?{return Ok(())}
+        self.validate_handoff_endpoint(&r.submission.source,&r.project_id,r.project_generation,true,false)
+    }
     pub(super) fn pending_handoff_for_task_revision(&self,id:&str,revision:u64)->bool{
         self.handoffs.records.values().any(|r|matches!(&r.submission.target,HandoffEndpoint::Task{task_id,revision:rev,attempt_id:None} if task_id==id&&*rev==revision)&&r.state.pending())
     }
@@ -210,6 +250,7 @@ impl Projection{
             created_ms:r.created_ms,updated_ms:r.updated_ms,attempts:r.attempts,reference_count:r.submission.references.len() as u32,
             artifact_count:r.submission.artifacts.len() as u32,todo_count:r.submission.remaining_todo_ids.len() as u32,
             payload_sha256:signal::handoff_payload_digest(&r.submission,r.route.as_ref())?,route:r.route.clone(),
+            owner_replacement:self.replacement_handoff_origin(&r.id),
         })).collect::<Result<Vec<_>>>()?;
         rows.sort_by_key(|r|r.sequence);Ok(rows)
     }
@@ -275,7 +316,7 @@ impl Projection{
             }
             HandoffEvent::Offer{id,expected,offer_id}=>{
                 let r=self.handoffs.records.get(id).context("Handoff missing")?;
-                ensure!(r.route.is_none()&&r.revision==*expected&&handoff_id(offer_id)&&!self.handoffs.offers.contains(offer_id)&&r.attempts<MAX_HANDOFF_ATTEMPTS&&matches!(r.state,HandoffState::Queued|HandoffState::RetryPending),"Stale, already offered, or exhausted handoff");
+                ensure!(r.route.is_none()&&self.replacement_for_handoff(id).is_none()&&r.revision==*expected&&handoff_id(offer_id)&&!self.handoffs.offers.contains(offer_id)&&r.attempts<MAX_HANDOFF_ATTEMPTS&&matches!(r.state,HandoffState::Queued|HandoffState::RetryPending),"Stale, already offered, or exhausted handoff");
                 self.validate_handoff_endpoint(&r.submission.source,&r.project_id,r.project_generation,true,false)?;
                 self.validate_handoff_endpoint(&r.submission.target,&r.project_id,r.project_generation,false,true)?;
                 let r=self.handoffs.records.get_mut(id).unwrap();r.attempts+=1;r.revision=seq;r.state=HandoffState::Offered{offer_id:offer_id.clone()};self.handoffs.offers.insert(offer_id.clone());

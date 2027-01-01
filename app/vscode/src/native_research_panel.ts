@@ -7,9 +7,12 @@ import {create,toBinary} from '@bufbuild/protobuf';
 import {canonicalNativeResearchLaunch,NativeResearchAgentClient,type NativeResearchSelection,type MainHistoryRead} from './native_research_agent';
 import {confirmNativeResident,showNativeResidentConfiguration} from './native_resident_panel';
 import {confirmNativeGraph,showNativeGraphConfiguration} from './native_graph_panel';
+import {collectReplacementDraft,confirmNativeTaskReplacement} from './native_task_replacement_panel';
+import {validReplacementWitness,replaceableStatus,type ReplacementWitness} from './native_task_replacement_model';
+import {taskDisplayTitle} from '../../../ui/webview/src/contracts';
 import {NativeResearchBridge} from './native_research_bridge';
 import {RpcProblem,type ApplicationClient,type Scope} from './rpc';
-import {NativeResidentOriginalScopeSchema,NativeResidentClaimSourceSchema,NativeResidentOriginalKind,type ReviewNativeResidentAction,NativeResearchWorkflowSchema,ResearchRole,ResearchTaskStatus,type NativeResidentOriginalDisplay,type NativeResearchProfileChoice,type ResearchSummary,type ResearchProgressCursor,type NativeResearchStatus,type ReviewNativeResearchAction} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {NativeResidentOriginalScopeSchema,NativeResidentClaimSourceSchema,NativeResidentOriginalKind,type ReviewNativeResidentAction,NativeResearchWorkflowSchema,ResearchRole,ResearchTaskStatus,type NativeResidentOriginalDisplay,type NativeResearchProfileChoice,type ResearchSummary,type ResearchProgressCursor,type NativeResearchStatus,type ReviewNativeResearchAction,type NativeTaskReplacementResult} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {readCoordinatorSnapshot} from './coordinator_progress_model';
 import {readCoordinatorHistorySnapshot} from './coordinator_history_model';
 import type {Role} from '../../../ui/webview/src/contracts';
@@ -24,7 +27,7 @@ type Current={project:ResearchSummary;read:ApplicationClient;client:NativeResear
 export class NativeResearchPanel implements vscode.Disposable{
  private current?:Current;private draining?:NativeResearchAgentClient;private opening?:AbortController;private disposed=false;
  private readonly editorSubscriptions:vscode.Disposable[];
- constructor(private readonly extensionUri:vscode.Uri){
+ constructor(private readonly extensionUri:vscode.Uri,private readonly openReplacementHistory?:(project:ResearchSummary,receipt:NativeTaskReplacementResult)=>Promise<boolean>){
   this.editorSubscriptions=[vscode.window.onDidChangeActiveTextEditor(()=>this.originalContext()),vscode.workspace.onDidChangeTextDocument(e=>{if(e.document===vscode.window.activeTextEditor?.document)this.originalContext()}),vscode.workspace.onDidCloseTextDocument(()=>this.originalContext())];
   this.originalContext();
  }
@@ -48,7 +51,17 @@ export class NativeResearchPanel implements vscode.Disposable{
    if(header.scheduleInitialized){let cursor:ResearchProgressCursor|undefined;
     for(let page=0;page<128;page++){
      const p=await read.readResearchProgress(header,{case:'tasks',value:{}},cursor);if(p.rows.case!=='tasks')throw Error('Task history unavailable');
-     for(const row of p.rows.value.rows){const r=role(row.actualAttemptAgent?.role?.role??row.assignedRole?.role);if(selectionStatus.includes(row.status)&&!row.activeRun&&row.times?.lastRun&&r)options.push({kind:'manual',title:row.committedSummary?.title??row.title,role:r,taskId:row.id,taskRevision:row.revision})}
+     for(const row of p.rows.value.rows){
+      const r=role(row.actualAttemptAgent?.role?.role??row.assignedRole?.role);
+      if(!selectionStatus.includes(row.status)||row.activeRun||!row.times?.lastRun||!r)continue;
+      const actual=row.actualAttemptAgent?.role;
+      let replacementWitness:ReplacementWitness|undefined;
+      if(actual&&replaceableStatus(row.status)){
+       const candidate={taskId:row.id,revision:row.revision,attemptId:row.times.lastRun,authoredTitle:row.title,permanentTitle:row.permanentTitle,status:row.status,resultUsable:row.resultUsable,role:actual,profileName:row.actualAttemptAgent!.profileName,dependencies:[...row.dependencies],parentId:row.parentId};
+       if(validReplacementWitness(candidate)&&actual.projectId===project.id&&actual.projectGeneration===project.generation)replacementWitness=candidate;
+      }
+      options.push({kind:'manual',title:taskDisplayTitle(row.title,row.permanentTitle),role:r,taskId:row.id,taskRevision:row.revision,...(replacementWitness?{replacementWitness}:{})});
+     }
      if(!p.next)break;cursor=p.next;
     }
    }
@@ -97,7 +110,7 @@ export class NativeResearchPanel implements vscode.Disposable{
      if(!alive()||this.current?.client!==client)return false;const start=t('启动','Start');
      const choice=await vscode.window.showWarningMessage(t('审核研究 Agent 启动','Review research Agent launch'),{modal:true,detail:this.reviewText(review,zh)},start);
      return choice===start&&alive()&&this.current?.client===client;
-    },nativeOriginalEditor:vscode.workspace.isTrusted&&typeof vscode.workspace.openTextDocument==='function'&&typeof vscode.window.showTextDocument==='function',confirmResident:(review,view)=>confirmNativeResident(review,view,zh,()=>alive()&&this.current?.client===client&&this.originalReviewCurrent(this.current,review)),confirmGraph:(review,view)=>confirmNativeGraph(review,view,zh,()=>alive()&&this.current?.client===client),readMainHistory:s=>this.mainHistory(read,project,s)
+    },nativeOriginalEditor:vscode.workspace.isTrusted&&typeof vscode.workspace.openTextDocument==='function'&&typeof vscode.window.showTextDocument==='function',confirmResident:(review,view)=>confirmNativeResident(review,view,zh,()=>alive()&&this.current?.client===client&&this.originalReviewCurrent(this.current,review)),confirmGraph:(review,view)=>confirmNativeGraph(review,view,zh,()=>alive()&&this.current?.client===client),confirmReplacement:review=>confirmNativeTaskReplacement(review,zh,()=>alive()&&this.current?.client===client),readMainHistory:s=>this.mainHistory(read,project,s)
    },abort.signal);
    if(!alive())return;
    const root=vscode.Uri.joinPath(this.extensionUri,'dist','webview');panel=vscode.window.createWebviewPanel('litshop.nativeResearch',project.name,vscode.ViewColumn.Active,{enableScripts:true,enableCommandUris:false,localResourceRoots:[root],retainContextWhenHidden:true});
@@ -118,13 +131,39 @@ export class NativeResearchPanel implements vscode.Disposable{
    if(!live())return;const text=await vscode.window.showInputBox({title:t('向协调器请求收回任务','Request Coordinator to reclaim task'),prompt:t('简述原因（协调器将决定是否恢复待分派）','Reason (Coordinator decides whether task returns to pending)'),validateInput:v=>!v.trim()||Buffer.byteLength(v)>1024||Array.from(v).length>128?t('请输入简短原因','Enter a short reason'):undefined});return live()?text:undefined;
   },s=>{if(live())void current.panel.webview.postMessage(s)},kind=>{
    if(!live())return;const msg={stale:t('操作未执行，状态已刷新。','Action not admitted; state refreshed.'),unavailable:t('研究状态不可用。','Research state unavailable.'),uncertain:t('操作结果未确认，请勿重发。','Action outcome unconfirmed; do not resend.'),'archive-failed':t('操作已受理，记录失败。请勿重发。','Action admitted; history write failed. Do not resend.')}[kind];void vscode.window.showWarningMessage(msg);if(kind!=='stale')void current.client.dispose();
-  },async()=>{try{await showNativeGraphConfiguration(current.client,zh,live)}catch(error){if(!live())return;const code=error instanceof RpcProblem?error.code:undefined;if(code===-32162)return;void vscode.window.showWarningMessage(code===-32163?t('图可能已提交；请检查记录，勿重复操作。','Graph may have committed; inspect records, do not replay.'):code===-32161?t('图状态已变化，请重新查看。','Graph state changed; inspect it again.'):t('图操作未确认，请刷新后检查。','Graph action unconfirmed; refresh and inspect records.'))}},async()=>{try{await showNativeResidentConfiguration(current.client,zh,live,current.client.canOpenOriginalSource?d=>this.openOriginalDisplay(current,d,live):undefined)}catch(error){if(!live())return;const code=error instanceof RpcProblem?error.code:undefined;if(code===-32166)return;void vscode.window.showWarningMessage(code===-32167?t('核验操作可能已提交；请检查记录，勿重复操作。','Verification may have committed; inspect records, do not replay.'):code===-32165?t('核验状态已变化，请重新查看。','Verification state changed; inspect it again.'):t('核验操作未确认，请刷新后检查。','Verification action unconfirmed; refresh and inspect records.'))}});current.bridge=bridge;
+  },async()=>{try{await showNativeGraphConfiguration(current.client,zh,live)}catch(error){if(!live())return;const code=error instanceof RpcProblem?error.code:undefined;if(code===-32162)return;void vscode.window.showWarningMessage(code===-32163?t('图可能已提交；请检查记录，勿重复操作。','Graph may have committed; inspect records, do not replay.'):code===-32161?t('图状态已变化，请重新查看。','Graph state changed; inspect it again.'):t('图操作未确认，请刷新后检查。','Graph action unconfirmed; refresh and inspect records.'))}},async()=>{try{await showNativeResidentConfiguration(current.client,zh,live,current.client.canOpenOriginalSource?d=>this.openOriginalDisplay(current,d,live):undefined)}catch(error){if(!live())return;const code=error instanceof RpcProblem?error.code:undefined;if(code===-32166)return;void vscode.window.showWarningMessage(code===-32167?t('核验操作可能已提交；请检查记录，勿重复操作。','Verification may have committed; inspect records, do not replay.'):code===-32165?t('核验状态已变化，请重新查看。','Verification state changed; inspect it again.'):t('核验操作未确认，请刷新后检查。','Verification action unconfirmed; refresh and inspect records.'))}},()=>this.replaceSelectedTask(current,zh,live));current.bridge=bridge;
   // One subscription for the current view; older callback generations are
   // inert on a typed actor switch. No command is sourced from the WebView.
   current.messageSub=current.panel.webview.onDidReceiveMessage(raw=>{if(live()&&current.bridge===bridge)void bridge.receive(raw)});
   const root=vscode.Uri.joinPath(this.extensionUri,'dist','webview'),view=current.panel.webview,nonce=randomBytes(24).toString('base64'),source=view.cspSource,asset=(n:string)=>escape(view.asWebviewUri(vscode.Uri.joinPath(root,n)).toString());
   const policy=`default-src 'none'; connect-src 'none'; img-src ${source}; style-src ${source} 'unsafe-inline'; frame-src 'none'; script-src ${source} 'nonce-${nonce}';`;
   current.panel.title=selection.title;view.html=`<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escape(policy)}">${['gallery.css','research.css','rich-content.css','api-statistics.css','native-research.css'].map(f=>`<link rel="stylesheet" href="${asset(f)}">`).join('')}<title>Litshop</title></head><body class="native-research-body"><main id="workspace"></main><script type="module" nonce="${nonce}" src="${asset('native-research-index.js')}"></script></body></html>`;
+ }
+ private async replaceSelectedTask(current:Current,zh:boolean,live:()=>boolean):Promise<'applied'|'cancelled'|'uncertain'>{
+  const t=(a:string,b:string)=>zh?a:b;
+  if(!live()||!current.client.canReplaceTask)return 'cancelled';
+  const draft=await collectReplacementDraft(zh,live);if(!draft||!live()||!current.client.canReplaceTask)return 'cancelled';
+  let result:NativeTaskReplacementResult;
+  try{result=await current.client.replaceTask(draft)}
+  catch(error){
+   const code=error instanceof RpcProblem?error.code:undefined;
+   if([-32168,-32169,-32170,-32602].includes(code??0)){
+    if(code!==-32170&&live())void vscode.window.showWarningMessage(t('续接未执行，研究状态已变化或不可用。','Replacement not admitted; research changed or is unavailable.'));return 'cancelled';
+   }
+   if(live())void vscode.window.showWarningMessage(t('续接结果未确认，请检查历史，勿重复操作。','Replacement outcome unconfirmed; inspect history, do not replay.'));return 'uncertain';
+  }
+  // Durable receipt already independently verified. History navigation is
+  // a separate read; its failure must never downgrade a committed result.
+  if(live()){
+   const open=t('查看旧任务历史','View archived task history');
+   const notice=t('已归档旧任务并创建待执行后继任务，未启动。','Old task archived and pending successor created; not launched.');
+   if(this.openReplacementHistory)void vscode.window.showInformationMessage(notice,open).then(async choice=>{
+    if(choice!==open||!live())return;
+    try{if(await this.openReplacementHistory!(current.project,result))return}catch{}
+    if(live())void vscode.window.showWarningMessage(t('后继任务已保存；旧任务历史暂无法定位，请在研究看板查看。','Successor saved; archived history cannot be located from this view. Inspect the research board.'));
+   });else void vscode.window.showInformationMessage(notice);
+  }
+  return 'applied';
  }
  private async openOriginalDisplay(c:Current,display:NativeResidentOriginalDisplay,live:()=>boolean){
   if(!live()||!c.client.canOpenOriginalSource||!display.choice||!display.source)return;c.original=undefined;this.originalContext();

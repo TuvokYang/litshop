@@ -359,6 +359,7 @@ impl Client {
             native_research_review:native_research.is_some()&&declared.native_research_review,
             native_graph_review:native_research.is_some()&&declared.native_research_review&&declared.native_graph_review,
             native_resident_review:native_research.is_some()&&declared.native_research_review&&declared.native_resident_review,
+            native_task_replacement_review:native_research.is_some()&&declared.native_research_review&&declared.native_task_replacement_review,
             native_resident_original_editor:native_research.is_some()&&declared.native_research_review&&declared.native_resident_review&&declared.native_resident_original_editor,
             ..Default::default()
         };
@@ -372,6 +373,7 @@ impl Client {
         };
         ensure!(caps.native_graph_control==(native_research.is_some()&&declared.native_research_review&&declared.native_graph_review),"Unexpected native GraphControl scope");
         ensure!(caps.native_resident_verification==(native_research.is_some()&&declared.native_research_review&&declared.native_resident_review),"Unexpected native resident verification scope");
+        ensure!(caps.native_task_replacement==(native_research.is_some()&&declared.native_research_review&&declared.native_task_replacement_review),"Unexpected native task replacement scope");
         ensure!(caps.native_resident_original_selection==(native_research.is_some()&&declared.native_research_review&&declared.native_resident_review&&declared.native_resident_original_editor),"Unexpected native original source scope");
         ensure!(caps.native_research_owner==native_research.is_some()&&(if caps.native_research_owner{crate::native_independent_agent::uuid(&caps.native_research_session)}else{caps.native_research_session.is_empty()}),"Unexpected native Research owner scope");
         ensure!(!caps.independent_agent_runtime&&caps.independent_agent_session.is_empty()
@@ -701,6 +703,12 @@ impl Client {
                 ||row.reference_count>16||row.artifact_count>16||row.todo_count>32||claimed!=row.receive_attempt_id.is_some()||claimed!=row.receive_session_epoch.is_some()
                 ||row.receive_attempt_id.as_ref().is_some_and(|v|!id(v))||row.receive_session_epoch.as_ref().is_some_and(|v|!id(v))
                 ||admitted!=row.admitted_turn.is_some()||row.admitted_turn==Some(0)||event_id.is_some()!=row.detail.is_some(){return self.unexpected()}
+            if let Some(owner)=&row.owner_replacement{
+                if !owner.owner_reviewed||!matches!(ResearchTaskStatus::try_from(owner.archived_source_status),Ok(ResearchTaskStatus::Succeeded|ResearchTaskStatus::Failed|ResearchTaskStatus::Cancelled|ResearchTaskStatus::Interrupted))
+                    ||row.kind!=ResearchHandoffKind::PhaseReport as i32||row.route.is_some()||source.kind!=ResearchHandoffEndpointKind::Task as i32
+                    ||target.kind!=ResearchHandoffEndpointKind::Task as i32||source.attempt_id.is_none()||target.attempt_id.is_some()
+                    ||source.revision>=row.sequence||target.revision!=row.sequence{return self.unexpected()}
+            }
             if let Some(route)=&row.route{
                 let port=|v:&str|!v.is_empty()&&v.len()<=64&&v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
                 let kind=match ResearchSignalKind::try_from(route.schema_kind){
@@ -750,7 +758,7 @@ impl Client {
         for row in &v.rows{
             let (Some(source),Some(target),Some(route))=(&row.source,&row.target,&row.route)else{return self.unexpected()};
             let kind=match ResearchSignalKind::try_from(route.schema_kind){Ok(ResearchSignalKind::ExperimentPlan)=>ResearchHandoffKind::ExperimentPlan,Ok(ResearchSignalKind::Result)=>ResearchHandoffKind::Result,Ok(ResearchSignalKind::Note)=>ResearchHandoffKind::Evidence,Ok(ResearchSignalKind::Verification|ResearchSignalKind::VerificationFailed|ResearchSignalKind::VerificationSupported|ResearchSignalKind::VerificationInconclusive)=>ResearchHandoffKind::Verification,_=>return self.unexpected()};
-            if !id(&row.event_id)||!seen.insert(&row.event_id)||row.project_generation!=scope.project_generation||row.sequence<=prior||row.revision<row.sequence||row.revision>high||row.direction!=ResearchHandoffDirection::Outgoing as i32||row.detail.is_some()||row.kind!=kind as i32
+            if !id(&row.event_id)||!seen.insert(&row.event_id)||row.project_generation!=scope.project_generation||row.sequence<=prior||row.revision<row.sequence||row.revision>high||row.direction!=ResearchHandoffDirection::Outgoing as i32||row.detail.is_some()||row.owner_replacement.is_some()||row.kind!=kind as i32
                 ||!id(&source.participant_id)||!id(&target.participant_id)||source.participant_id==target.participant_id||source.kind!=ResearchHandoffEndpointKind::Task as i32||target.kind!=ResearchHandoffEndpointKind::Task as i32||source.revision==0||target.revision==0||source.session_epoch.is_some()||target.session_epoch.is_some()||!source.attempt_id.as_ref().is_some_and(|x|id(x))||target.attempt_id.is_some()
                 ||!port(&route.output_port)||!port(&route.input_slot)||route.graph_revision==0||route.schema_version!=1||route.source_turn==0||!id(&route.source_session_epoch)||!matches!(ResearchSignalProtocol::try_from(route.origin_protocol),Ok(ResearchSignalProtocol::Native|ResearchSignalProtocol::Xml))
                 ||row.summary.trim().is_empty()||row.summary.chars().count()>128||row.summary.chars().any(char::is_control)||guard.check_bytes(row.summary.as_bytes()).is_err()||row.created_ms==0||row.updated_ms<row.created_ms||row.state==0||ResearchHandoffState::try_from(row.state).is_err()||row.attempts>3||row.reference_count>16||row.artifact_count>16||row.todo_count>32{return self.unexpected()}
@@ -926,13 +934,17 @@ impl Client {
         self.require_research_scope(&scope)?;match self.request(Method::NativeResearchProfiles(NativeResearchProfilesRequest{scope:Some(scope.clone())}))?{Reply::NativeResearchProfiles(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&crate::native_independent_agent::uuid(&v.list_id)&&v.profiles.len()<=64,"Invalid native research profile response");let mut ids=std::collections::BTreeSet::new();ensure!(v.profiles.iter().all(|p|crate::native_independent_agent::uuid(&p.selection_id)&&ids.insert(&p.selection_id)&&p.profile_revision>0&&p.name.len()<=256&&!p.name.trim().is_empty()),"Invalid native research profile choices");Ok(v)},_=>self.unexpected()}
     }
     pub fn native_research_status(&mut self,scope:NativeResearchScope)->Result<NativeResearchStatus>{
-        self.require_research_scope(&scope)?;match self.request(Method::NativeResearchStatus(NativeResearchStatusRequest{scope:Some(scope.clone())}))?{Reply::NativeResearchStatus(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&crate::native_independent_agent::uuid(&v.view_id)&&v.revision>0&&v.session_epoch.as_ref().is_none_or(|e|crate::native_independent_agent::uuid(e))&&IndependentAgentPhase::try_from(v.phase).is_ok_and(|p|p!=IndependentAgentPhase::Unspecified)&&NativeResearchConnectionFailure::try_from(v.connection_failure).is_ok_and(|f|f==NativeResearchConnectionFailure::Unspecified||v.phase==IndependentAgentPhase::Failed as i32)&&v.preview_text.as_ref().is_none_or(|s|s.len()<=128*1024&&v.phase==IndependentAgentPhase::Running as i32)&&(!v.can_start||v.worker_reaped&&!v.archive_failed)&&(!v.worker_reaped||!v.can_send&&!v.can_stop&&!v.can_close&&v.active_turn.is_none()),"Invalid native research status response");Ok(v)},_=>self.unexpected()}
+        self.require_research_scope(&scope)?;match self.request(Method::NativeResearchStatus(NativeResearchStatusRequest{scope:Some(scope.clone())}))?{Reply::NativeResearchStatus(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&crate::native_independent_agent::uuid(&v.view_id)&&v.revision>0&&v.session_epoch.as_ref().is_none_or(|e|crate::native_independent_agent::uuid(e))&&IndependentAgentPhase::try_from(v.phase).is_ok_and(|p|p!=IndependentAgentPhase::Unspecified)&&NativeResearchConnectionFailure::try_from(v.connection_failure).is_ok_and(|f|f==NativeResearchConnectionFailure::Unspecified||v.phase==IndependentAgentPhase::Failed as i32)&&v.preview_text.as_ref().is_none_or(|s|s.len()<=128*1024&&v.phase==IndependentAgentPhase::Running as i32)&&(!v.can_start||v.worker_reaped&&!v.archive_failed)&&v.can_replace.is_none_or(|can|self.capabilities().native_task_replacement&&scope.target==NativeResearchTarget::Manual as i32&&(!can||v.worker_reaped&&!v.archive_failed&&v.active_turn.is_none()&&!v.can_send&&!v.can_stop&&!v.can_close))&&(!v.worker_reaped||!v.can_send&&!v.can_stop&&!v.can_close&&v.active_turn.is_none()),"Invalid native research status response");Ok(v)},_=>self.unexpected()}
     }
     pub fn native_research_control(&mut self,req:NativeResearchControlRequest)->Result<NativeResearchControlResult>{
         self.require_research_scope(req.scope.as_ref().context("Native research scope required")?)?;match self.request(Method::NativeResearchControl(req))?{Reply::NativeResearchControlResult(v)=>Ok(v),_=>self.unexpected()}
     }
     pub fn native_research_history(&mut self,req:NativeResearchHistoryRequest)->Result<NativeResearchHistory>{
         let scope=req.scope.clone().context("Native research scope required")?;self.require_research_scope(&scope)?;let id=req.conversation_id.clone();let revision=req.expected_revision;match self.request(Method::NativeResearchHistory(req))?{Reply::NativeResearchHistory(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&v.history.as_ref().and_then(|h|h.summary.as_ref()).is_some_and(|h|h.chat_id==id&&h.revision==revision),"Invalid native research history scope");Ok(v)},_=>self.unexpected()}
+    }
+    pub fn native_task_replacement(&mut self,req:NativeTaskReplacementRequest)->Result<NativeTaskReplacementResult>{
+        ensure!(self.capabilities().native_task_replacement,"Native task replacement unavailable");self.require_research_scope(req.scope.as_ref().context("Native task replacement scope required")?)?;
+        match self.request(Method::NativeTaskReplacement(req))?{Reply::NativeTaskReplacementResult(v)=>Ok(v),_=>self.unexpected()}
     }
     pub fn native_resident_original_list(&mut self,req:NativeResidentOriginalListRequest)->Result<NativeResidentOriginalList>{
         ensure!(self.capabilities().native_resident_original_selection,"Native original source unavailable");self.require_research_scope(req.source.as_ref().and_then(|s|s.scope.as_ref()).context("Native original scope required")?)?;
@@ -1055,6 +1067,7 @@ impl Client {
         let native_request=match &method{Method::NativeIndependentControl(request)=>Some(request.clone()),_=>None};
         let native_research_request=match &method{Method::NativeResearchControl(request)=>Some(request.clone()),_=>None};
         let graph_request=match &method{Method::NativeGraphControl(request)=>Some(request.clone()),_=>None};
+        let replacement_request=match &method{Method::NativeTaskReplacement(request)=>Some(request.clone()),_=>None};
         let resident_request=match &method{Method::NativeResidentControl(request)=>Some(request.clone()),_=>None};
         let native_status_request=match &method{Method::NativeIndependentStatus(request)=>Some(request.clone()),_=>None};
         let request = Frame {
@@ -1074,6 +1087,7 @@ impl Client {
         let mut native_approved=None;
         let mut research_approved=None;
         let mut graph_approved=None;let mut graph_review=None;
+        let mut replacement_approved=None;let mut replacement_review=None;
         let mut resident_approved=None;let mut resident_review=None;
         loop {
             ensure!(
@@ -1123,6 +1137,10 @@ impl Client {
                             let approved=self.host.review_agent_settings_role(&review);
                             role_approved=Some(approved);
                             HostReply::AgentSettingsRoleDecision(AgentSettingsRoleDecision{review_id:review.review_id,requested:review.requested,approved})
+                        }
+                        Some(HostMethod::ReviewNativeTaskReplacement(review)) if replacement_approved.is_none()&&self.caps.as_ref().is_some_and(|c|c.native_task_replacement)&&replacement_request.as_ref().is_some_and(|req|crate::native_task_replacement::valid_review(req,&review))=>{
+                            let approved=self.host.review_native_task_replacement(&review);replacement_approved=Some(approved);replacement_review=Some(review.clone());
+                            HostReply::NativeTaskReplacementDecision(NativeTaskReplacementDecision{review_id:review.review_id,request_sha256:review.request_sha256,review_sha256:review.review_sha256,approved})
                         }
                         Some(HostMethod::ReviewNativeResidentAction(review)) if resident_approved.is_none()&&self.caps.as_ref().is_some_and(|c|c.native_resident_verification)&&resident_request.as_ref().is_some_and(|req|crate::native_resident_verification::valid_review(req,&review))=>{
                             let approved=self.host.review_native_resident_action(&review);resident_approved=Some(approved);resident_review=Some(review.clone());
@@ -1186,6 +1204,9 @@ impl Client {
                             ensure!(role_approved.is_some()&&(!result.applied||role_approved==Some(true)),"Role result without exact native review");
                             Ok(Reply::AgentSettingsRoleResult(result))
                         },
+                        Some(Reply::NativeTaskReplacementResult(result)) if replacement_request.is_some()=>{
+                            ensure!(replacement_approved==Some(true)&&replacement_review.as_ref().is_some_and(|r|crate::native_task_replacement::valid_result_review(r,&result)),"Invalid or unreviewed native task replacement outcome");Ok(Reply::NativeTaskReplacementResult(result))
+                        },
                         Some(Reply::NativeResidentControlResult(result)) if resident_request.is_some()=>{
                             ensure!(resident_approved==Some(true)&&resident_review.as_ref().is_some_and(|r|crate::native_resident_verification::valid_result_review(resident_request.as_ref().unwrap(),&result,r)),"Invalid or unreviewed native resident outcome");Ok(Reply::NativeResidentControlResult(result))
                         },
@@ -1216,6 +1237,7 @@ impl Client {
                             Ok(Reply::NativeIndependentControlResult(result))
                         }
                         Some(Reply::NativeGraphControlResult(_))=>bail!("Unexpected native graph mutation outcome"),
+                        Some(Reply::NativeTaskReplacementResult(_))=>bail!("Unexpected native task replacement mutation outcome"),
                         Some(Reply::NativeResidentControlResult(_))=>bail!("Unexpected native resident mutation outcome"),
                         Some(result) => Ok(result),
                         None => Err(anyhow::anyhow!("Missing application RPC result")),
