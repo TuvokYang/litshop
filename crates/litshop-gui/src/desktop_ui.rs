@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 #[path="library_section_layout.rs"]
 pub(super) mod library_section_layout;
 use library_section_layout as sections;
+#[path="workbench_menu_owner.rs"]
+pub(crate) mod menu_owner;
+use menu_owner::DesktopMenuAction;
 
 /// The visible pane is already measured by library_split. GPUI may measure
 /// percentage-only children at min-content inside a nested scroll/flex
@@ -115,17 +118,21 @@ pub(super) const SETTINGS_PAGES: &[(ServiceTab,&str)] = &[
     (ServiceTab::Agent,"text.ai-assistant"),
 ];
 
-fn native_menu_sections(can_reopen:bool)->[(&'static str,Vec<(&'static str,u8)>);5]{
-    let text=crate::i18n::text;
-    let mut file=vec![(text("text.new-literature-item"),0u8),(text("text.import-literature-package"),1),(text("text.import-from-zotero"),3),(text("text.export-literature-package"),2),("",255),(text("open-library"),20),("",255),(text("reader.text.open"),28)];
-    if can_reopen{file.push((text("reopen-library"),27));}
+/// Canonical typed menu catalog. Separators are presentation only.
+fn native_menu_catalog(can_reopen:bool)->[(&'static str,Vec<(&'static str,Option<DesktopMenuAction>)>);5]{
+    use DesktopMenuAction as A;
+    let mut file=vec![("text.new-literature-item",Some(A::NewLiterature)),("text.import-literature-package",Some(A::ImportLiteraturePackage)),("text.import-from-zotero",Some(A::ImportZotero)),("text.export-literature-package",Some(A::ExportLiteraturePackage)),("",None),("open-library",Some(A::OpenLibraryFolder)),("",None),("reader.text.open",Some(A::OpenEditableText))];
+    if can_reopen{file.push(("reopen-library",Some(A::ReopenLibrary)));}
     [
-        (text("text.file"),file),
-        (text("text.edit"),vec![(text("text.find"),5),(text("text.advanced-search"),6),(text("text.batch-edit"),7),(text("duplicate.finder"),25)]),
-        (text("text.view"),vec![(text("text.library"),9),("",255),(text("text.toggle-inspector"),10),(text("text.more-default-columns"),11),(text("text.toggle-reader-navigation"),12)]),
-        (text("text.tools"),vec![(text("text.library-configuration"),4),(text("text.sync-and-backup"),13),(text("text.plugins"),15),(text("text.citations"),17),(text("acquisition.open"),18),("",255),(text("workspace.research"),22),(text("agent.config"),19),("",255),(text("text.settings"),8)]),
-        (text("text.help"),vec![(text("text.about-litshop"),21)]),
+        ("text.file",file),
+        ("text.edit",vec![("text.find",Some(A::Find)),("text.advanced-search",Some(A::AdvancedSearch)),("text.batch-edit",Some(A::BatchEdit)),("duplicate.finder",Some(A::DuplicateFinder))]),
+        ("text.view",vec![("text.library",Some(A::ShowLibrary)),("",None),("text.toggle-inspector",Some(A::ToggleInspector)),("text.more-default-columns",Some(A::ToggleColumns)),("text.toggle-reader-navigation",Some(A::ToggleReaderNavigation))]),
+        ("text.tools",vec![("text.library-configuration",Some(A::LibraryConfiguration)),("text.sync-and-backup",Some(A::SyncAndBackup)),("text.plugins",Some(A::Plugins)),("text.citations",Some(A::Citations)),("acquisition.open",Some(A::LiteratureSearch)),("",None),("workspace.research",Some(A::ShowResearch)),("agent.config",Some(A::AgentSettings)),("",None),("text.settings",Some(A::Settings))]),
+        ("text.help",vec![("text.about-litshop",Some(A::About))]),
     ]
+}
+fn native_menu_sections(can_reopen:bool)->[(&'static str,Vec<(&'static str,Option<DesktopMenuAction>)>);5]{
+    native_menu_catalog(can_reopen).map(|(label,entries)|(crate::i18n::text(label),entries.into_iter().map(|(key,action)|(if action.is_some(){crate::i18n::text(key)}else{""},action)).collect()))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
@@ -799,49 +806,63 @@ impl Workbench {
         self.refresh_rows()
     }
 
+    /// Single local typed handler for the original native desktop menu.
+    /// Does not authorize edits, file selection, provider launch or operations
+    /// by itself; the existing owner dialogs and data guards remain in charge.
+    fn dispatch_desktop_menu_action(&mut self,action:DesktopMenuAction,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        use DesktopMenuAction as A;
+        // Only explicit navigation/focus changes the main workspace.
+        // Operation windows retain its content.
+        if matches!(action,A::Find|A::ShowLibrary|A::ToggleInspector|A::ToggleColumns|A::ToggleReaderNavigation){
+            self.show_workspace(crate::WorkbenchMode::Library,window,cx);
+        }
+        match action{
+            A::NewLiterature=>self.open_operation(OperationKind::New,window,cx),
+            A::ImportLiteraturePackage=>self.open_package_panel(package_ui::PackageMode::Import,window,cx),
+            A::ExportLiteraturePackage=>self.open_export_panel(window,cx),
+            A::ImportZotero=>self.open_package_panel(package_ui::PackageMode::Zotero,window,cx),
+            A::LibraryConfiguration=>self.open_operation(OperationKind::Profiles,window,cx),
+            A::Find=>{use gpui::Focusable as _;self.filter_input.read(cx).focus_handle(cx).focus(window);Ok(())},
+            A::AdvancedSearch=>self.open_operation(OperationKind::Search,window,cx),
+            A::BatchEdit=>self.open_operation(OperationKind::Batch,window,cx),
+            A::Settings=>self.open_service_dialog(ServiceTab::General,window,cx),
+            A::SyncAndBackup=>self.open_service_dialog(ServiceTab::Sync,window,cx),
+            A::Plugins=>self.open_service_dialog(ServiceTab::Plugins,window,cx),
+            A::Citations=>self.open_service_dialog(ServiceTab::Citations,window,cx),
+            A::LiteratureSearch=>self.open_literature_search(window,cx),
+            A::AgentSettings=>crate::agent_ui::open_agent_config_owned(self.root.clone(),window,cx),
+            A::ShowLibrary=>self.desktop_show_library(cx),
+            A::ToggleInspector=>{self.toggle_inspector_visibility();Ok(())},
+            A::ToggleColumns=>{self.desktop.extra_columns=!self.desktop.extra_columns;Ok(())},
+            A::ToggleReaderNavigation=>{self.toggle_reader_navigation(cx);Ok(())},
+            A::ShowResearch=>{self.show_workspace(crate::WorkbenchMode::Chat,window,cx);Ok(())},
+            A::OpenLibraryFolder=>{cx.open_with_system(&self.root);Ok(())},
+            A::ReopenLibrary=>{if self.library.is_none()&&self.job.is_none(){self.begin_open(None,cx);}Ok(())},
+            A::OpenEditableText=>self.pick_editable_text(window,cx),
+            A::DuplicateFinder=>self.open_duplicate_finder(window,cx),
+            A::About=>{MessageDialog::new().set_title("litshop").set_description("litshop").show();Ok(())},
+        }
+    }
+
     pub(super) fn desktop_app_menu(&self, cx: &mut Context<Self>) -> Div {
         // The shared workspace header owns height and separator; menus are
         // composited next to the brand slot above both Library and Chat.
         let mut bar=div().h_full().flex_shrink_0().min_w_0().flex().items_center().px_1();
-        // Native menus route existing reviewed actions; no ambient operations.
+        // Same native menu DOM, labels, input ownership and real handlers.
         for (i,(label,entries)) in native_menu_sections(self.library.is_none()&&self.job.is_none()).into_iter().enumerate(){
             let weak=cx.weak_entity();
+            let root=self.root.clone();let epoch=self.library_open_epoch.clone();
             bar=bar.child(Button::new(("lit-app-menu",i)).label(label).ghost().small().dropdown_menu(move |menu,_,_|{
                 let mut menu=menu;
-                for (title,op) in entries.iter().copied() {
-                    if op==255{menu=menu.separator();continue;}
-                    let weak=weak.clone();
+                for (title,action) in entries.iter().copied(){
+                    let Some(action)=action else{menu=menu.separator();continue;};
+                    let weak=weak.clone();let root=root.clone();let epoch=epoch.clone();
                     menu=menu.item(PopupMenuItem::new(title).on_click(move|_,window,cx|{
                         let _=weak.update(cx,|this,cx|{
-                            // Only explicit navigation/focus changes the main
-                            // workspace. Operation windows retain its content.
-                            if matches!(op,5|9|10|11|12) {
-                                this.show_workspace(crate::WorkbenchMode::Library,window,cx);
-                            }
-                            let result:Result<()>=match op {
-                                0=>this.open_operation(OperationKind::New,window,cx),
-                                1=>this.open_package_panel(package_ui::PackageMode::Import,window,cx),
-                                2=>this.open_export_panel(window,cx),
-                                3=>this.open_package_panel(package_ui::PackageMode::Zotero,window,cx),
-                                4=>this.open_operation(OperationKind::Profiles,window,cx),
-                                5=>{use gpui::Focusable as _;this.filter_input.read(cx).focus_handle(cx).focus(window);Ok(())},
-                                6=>this.open_operation(OperationKind::Search,window,cx),
-                                7=>this.open_operation(OperationKind::Batch,window,cx),
-                                8|13|15|17=>this.open_service_dialog(match op{8=>ServiceTab::General,15=>ServiceTab::Plugins,17=>ServiceTab::Citations,_=>ServiceTab::Sync},window,cx),
-                                18=>this.open_literature_search(window,cx),
-                                19=>crate::agent_ui::open_agent_config_owned(this.root.clone(),window,cx),
-                                9=>this.desktop_show_library(cx),
-                                10=>{this.toggle_inspector_visibility();Ok(())},
-                                11=>{this.desktop.extra_columns=!this.desktop.extra_columns;Ok(())},
-                                12=>{this.toggle_reader_navigation(cx);Ok(())},
-                                22=>{this.show_workspace(crate::WorkbenchMode::Chat,window,cx);Ok(())},
-                                20=>{cx.open_with_system(&this.root);Ok(())},
-                                27=>{if this.library.is_none()&&this.job.is_none(){this.begin_open(None,cx);}Ok(())},
-                                28=>this.pick_editable_text(window,cx),
-                                25=>this.open_duplicate_finder(window,cx),
-                                _=>{MessageDialog::new().set_title("litshop").set_description("litshop").show();Ok(())},
-                            };
-                            if let Err(e)=result{this.report(Err(e),"");}
+                            // A menu opened before a library owner change can
+                            // never retarget this action to the new writer.
+                            if this.root!=root||!Arc::ptr_eq(&this.library_open_epoch,&epoch)||this.profiles.superseded_target().is_some(){return;}
+                            if let Err(e)=this.dispatch_desktop_menu_action(action,window,cx){this.report(Err(e),"");}
                             cx.notify();
                         });
                     }));
@@ -2152,13 +2173,13 @@ mod native_menu_workflow_tests{
     fn file_tools_and_settings_have_one_intended_entry_for_each_workflow(){
         for reopen in [false,true]{
             let sections=native_menu_sections(reopen);
-            let file=sections[0].1.iter().map(|(_,op)|*op).filter(|op|*op!=255).collect::<Vec<_>>();
-            let tools=sections[3].1.iter().map(|(_,op)|*op).filter(|op|*op!=255).collect::<Vec<_>>();
+            let file=sections[0].1.iter().filter_map(|(_,action)|action.map(|a|a as u8)).collect::<Vec<_>>();
+            let tools=sections[3].1.iter().filter_map(|(_,action)|action.map(|a|a as u8)).collect::<Vec<_>>();
             assert_eq!(file,if reopen{vec![0,1,3,2,20,28,27]}else{vec![0,1,3,2,20,28]});
             for op in [4,13,15,17,18,22,19,8]{assert_eq!(tools.iter().filter(|n|**n==op).count(),1);}
             assert!(!tools.contains(&14)&&!tools.contains(&23));
-            assert!(!sections[2].1.iter().any(|(_,op)|*op==26));
-            assert!(!sections.iter().any(|(_,entries)|entries.iter().any(|(_,op)|*op==23)));
+            assert!(!sections[2].1.iter().any(|(_,action)|action.is_some_and(|a|a as u8==26)));
+            assert!(!sections.iter().any(|(_,entries)|entries.iter().any(|(_,action)|action.is_some_and(|a|a as u8==23))));
         }
         assert!(ServiceTab::Sync.same_settings_section(ServiceTab::Recovery));
         assert!(!ServiceTab::Sync.same_settings_section(ServiceTab::Capture));

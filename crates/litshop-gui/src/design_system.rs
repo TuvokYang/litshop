@@ -236,9 +236,10 @@ pub fn dialog_button(id: impl Into<ElementId>, label: crate::i18n::ActionText) -
 /// An icon-only field companion matches a GPUI Medium Input's 32px height.
 /// It intentionally remains distinct from unbordered 28px toolbar actions.
 pub fn dialog_field_icon(id: impl Into<ElementId>, name: &'static str, label: crate::i18n::ActionText) -> Stateful<Div> {
+    // action() already supplies the identical hover style. GPUI permits
+    // only one hover registration on a div.
     action(id,name,label,false).size(px(32.)).flex_shrink_0().px_0()
         .border_1().border_color(rgb(LINE)).bg(rgb(SURFACE))
-        .hover(|s|s.bg(rgb(HOVER)))
 }
 
 /// Compact conversation controls share the same embedded icon system as the
@@ -343,13 +344,51 @@ mod tests {
         assert!(!agent.contains("M12 3.5 14.7 9"));
     }
     #[test]
+    fn shared_native_command_glyphs_are_exact_webview_assets(){
+        // Byte identity is stronger than path/name or visual similarity.
+        // Native-only reader, annotation, model-add and window icons are
+        // deliberately not substituted by the shared command assets.
+        macro_rules! same {
+            ($($name:literal),+ $(,)?) => {$(
+                let path=concat!("lit/icons/",$name,".svg");
+                let embedded=gpui::AssetSource::load(&DesignAssets,path).unwrap().unwrap();
+                let canonical=include_bytes!(concat!("../../../ui/webview/static/icons/",$name,".svg"));
+                assert_eq!(embedded.as_ref(),&canonical[..],"{path}");
+            )+};
+        }
+        same!("add","agent-coordinator","agent-executor","agent-researcher",
+            "agent-reviewer","agent-verifier","agent-writer","agent","app-mark",
+            "at-sign","attachment","bell-off","bell","chat","check","chevron-down",
+            "chevron-right","clock","close","code-file","compose","copy","document",
+            "folder","grid","highlight","info","library","list","lit-unit","mic",
+            "more","note","pdf","quick-assistant","refresh","region","research",
+            "search","send","settings","shield","stop","trash");
+        use sha2::{Digest,Sha256};
+        for (name,sha) in [
+            ("bell","4c14c1666090e9b42637173ed853f85d8ef4c37d9809c6955b23a15a6f980ab2"),
+            ("copy","5ea997512e0f55795f7b4919df90fda23f1e83ba266420f49918250545f20268"),
+            ("refresh","a0e44f7133d7f13d7909dbf1afeff7cb4dd920e328e2ea7ecc5d0f996402ad00"),
+            ("trash","ef779d758367c1a7facc67644f3ce9f83b3fac05179f310dd8506f5b5cd99220"),
+        ]{
+            let path=format!("lit/icons/{name}.svg");
+            let embedded=gpui::AssetSource::load(&DesignAssets,&path).unwrap().unwrap();
+            assert_eq!(format!("{:x}",Sha256::digest(embedded.as_ref())),sha,"confirmed {name}");
+        }
+    }
+    #[test]
     fn icon_bundle_is_unique_embedded_vector_only() {
         let mut seen = std::collections::BTreeSet::new();
         for (path,bytes) in ASSETS {
             assert!(seen.insert(*path));
             assert!(path.starts_with("lit/icons/") && path.ends_with(".svg"));
             let text=std::str::from_utf8(bytes).unwrap();
-            assert!(text.contains("viewBox=\"0 0 24 24\"") && !text.contains("<script") && !text.contains("href="));
+            // The confirmed shared Quick Assistant avatar intentionally
+            // uses its original 40×40 design viewBox (and is byte-checked
+            // against WebView above). All other bundled glyphs stay 24×24.
+            let expected_viewbox=if *path=="lit/icons/quick-assistant.svg"{
+                "viewBox=\"0 0 40 40\""
+            }else{"viewBox=\"0 0 24 24\""};
+            assert!(text.contains(expected_viewbox) && !text.contains("<script") && !text.contains("href="),"{path}");
         }
         assert!(ASSETS.len()>=58);
         let conversational = ["chat", "compose", "sidebar", "send", "stop",

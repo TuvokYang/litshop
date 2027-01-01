@@ -26,6 +26,7 @@ const progressSession='00000000-0000-4000-8000-000000000011';
 const projectId='00000000-0000-4000-8000-000000000012';
 const taskA='00000000-0000-4000-8000-000000000021',taskB='00000000-0000-4000-8000-000000000022';
 const attemptId='00000000-0000-4000-8000-000000000031';
+const coordinatorMainId='00000000-0000-4000-8000-000000000099',coordinatorTodoId='00000000-0000-4000-8000-000000000098';
 const projectSummary={id:projectId,name:'Actual synthetic research',generation:5n,references:0};
 const scope={viewId:'00000000-0000-4000-8000-000000000013',projectId,projectGeneration:5n,scheduleRevision:12n,scheduleSha256:'7'.repeat(64)};
 const counts=(done:number,total:number)=>({done,total});
@@ -77,13 +78,13 @@ const decoder=new FrameDecoder(frame=>{
   if(method.case==='readCoordinatorProgress'){
     const v=method.value;
     if(!progressOpen||!mode.startsWith('progress-coordinator')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256||v.limit<1||v.limit>32)process.exit(122);
-    const mainId='00000000-0000-4000-8000-000000000099';
+    const mainId=coordinatorMainId,withEvents=mode.startsWith('progress-coordinator-events');
     const coordinatorRole={...actualAgent.role,role:ResearchRole.COORDINATOR,name:'Main coordinator'};
-    const main={conversationId:mainId,revision:12n,recordedPhase:CoordinatorRecordedPhase.ACTIVE,profileId:actualAgent.profileId,profileRevision:1n,role:coordinatorRole,updatedMs:times.updatedMs,
+    const main={conversationId:mainId,revision:12n,recordedPhase:CoordinatorRecordedPhase.ACTIVE,profileId:actualAgent.profileId,profileRevision:1n,role:coordinatorRole,updatedMs:withEvents?1700000003000n:times.updatedMs,
       title:{value:'研究',sequence:8n,committedMs:times.createdMs,sourceProjectGeneration:5n,sourceProfileId:actualAgent.profileId,sourceProfileRevision:1n,sourceRole:coordinatorRole},
       ownChecklistProgress:counts(1,1)};
-    const checklist=[{id:'00000000-0000-4000-8000-000000000098',title:'核对',revision:9n,status:ResearchTodoStatus.DONE,createdMs:times.createdMs,updatedMs:times.updatedMs,endedMs:times.updatedMs}];
-    const delegations=[{childTaskId:mode==='progress-coordinator-bad'?mainId:taskB,sourceConversationId:mainId,sequence:10n,createdMs:times.updatedMs,sourceRole:coordinatorRole,targetRole:actualAgent.role}];
+    const checklist=[{id:coordinatorTodoId,title:'核对',revision:withEvents?11n:9n,status:ResearchTodoStatus.DONE,createdMs:times.createdMs,updatedMs:withEvents?1700000002000n:times.updatedMs,endedMs:withEvents?1700000002000n:times.updatedMs}];
+    const delegations=[{childTaskId:mode==='progress-coordinator-bad'?mainId:taskB,sourceConversationId:mainId,sequence:withEvents?12n:10n,createdMs:withEvents?1700000003000n:times.updatedMs,sourceRole:coordinatorRole,targetRole:actualAgent.role}];
     const absent=mode==='progress-coordinator-absent';
     const values=absent?[]:v.selection===CoordinatorPageKind.CHECKLIST?checklist:delegations;
     const page=values.slice(v.offset,v.offset+v.limit);
@@ -95,9 +96,9 @@ const decoder=new FrameDecoder(frame=>{
     const v=method.value;
     if(mode.startsWith('progress-coordinator-events')){
       if(!progressOpen||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256)process.exit(124);
-      const main='00000000-0000-0000-0000-000000000099';
+      const main=coordinatorMainId;
       const rows=[{sequence:10n,timeMs:1700000001000n,kind:ResearchProgressEventKind.COORDINATOR_RESERVED,taskId:'',coordinatorConversationId:main},
-        {sequence:11n,timeMs:1700000002000n,kind:ResearchProgressEventKind.COORDINATOR_TODO_STATUS,taskId:'',coordinatorConversationId:main,todoId:'00000000-0000-0000-0000-000000000098',todoStatus:ResearchTodoStatus.DONE,coordinatorOwner:true},
+        {sequence:11n,timeMs:1700000002000n,kind:ResearchProgressEventKind.COORDINATOR_TODO_STATUS,taskId:'',coordinatorConversationId:main,todoId:coordinatorTodoId,todoStatus:ResearchTodoStatus.DONE,coordinatorOwner:true},
         {sequence:12n,timeMs:1700000003000n,kind:ResearchProgressEventKind.COORDINATOR_DELEGATED,taskId:'',coordinatorConversationId:main,childTaskId:mode.endsWith('bad')?main:taskB}];
       const remaining=v.includeCoordinatorEvents?rows.filter(r=>r.sequence>v.afterSequence):[];
       const page=remaining.slice(0,v.limit);

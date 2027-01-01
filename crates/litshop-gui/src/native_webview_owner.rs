@@ -5,9 +5,17 @@
 use super::*;
 use std::{cell::{Cell,RefCell},rc::{Rc,Weak},collections::HashMap,sync::atomic::{AtomicBool,Ordering},
     thread::{self,JoinHandle},time::{Duration,Instant}};
-use litshop_native_webview_host_poc::{protocol::ReadRoute,windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext}};
+use litshop_native_webview_host_poc::{
+    protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome,NativeNotifyRequest},
+    windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply,NotifyJob,NotifyReply,ReaderJob,ReaderReply},
+};
+use crate::notify_bridge::NativeNotifyOwnerLane;
+use crate::desktop_ui::menu_owner::{DesktopMenuAction,NativeMenuOwner,NativeMenuIntent,NativeMenuAdmission,NativeMenuDispatchOutcome};
 use litshop_rpc::{ReadScope,native_webview_library::NativeWebviewLocale,native_webview_read::{NativeWebviewReadDispatcher,NativeWebviewMethod,NativeWebviewReadError}};
 use gpui::Global;
+mod reader;
+use reader::NativePresentedReaderLane;
+use litshop_rpc::native_webview_library::NativeLibrarySelectionReceipt;
 
 #[derive(Default)]
 struct Control{
@@ -21,14 +29,21 @@ struct Control{
     close_requested:Cell<bool>,
     scope_live:RefCell<Option<Arc<AtomicBool>>>,
     bound_epoch:RefCell<Option<Arc<()>>>,
+    menu:RefCell<Option<NativeMenuOwner>>,
+    notify:RefCell<Option<NativeNotifyOwnerLane>>,
+    reader:RefCell<NativePresentedReaderLane>,
 }
 impl Control{
     fn conceal(&self)->Result<()>{
         self.binding.conceal_surface().map_err(|_|anyhow!("Native WebView is busy; retry the native operation"))?;
+        self.reader.borrow_mut().retire();
         self.visible.set(false);self.suspend.set(true);Ok(())
     }
     fn retire(&self){
         self.retiring.set(true);self.visible.set(false);
+        if let Some(mut menu)=self.menu.borrow_mut().take(){menu.retire();}
+        if let Some(mut notify)=self.notify.borrow_mut().take(){notify.retire();}
+        self.reader.borrow_mut().retire();
         if let Some(scope)=self.scope_live.borrow().as_ref(){scope.store(false,Ordering::Release);}
         let _=self.binding.conceal_surface(); // actual foreground retirement follows, never claim this closes.
     }
@@ -104,14 +119,99 @@ impl Workbench{
             ||self.publication.is_some()||self.rich_visible||self.records.active()||self.trash.open
             ||self.note_source_view.is_some()||self.note_backlink_view.is_some()||self.search_source.is_some()
             ||self.library_results.is_some()||self.note_citation_picker
+            ||self.quick_assistant_requires_review_takeover(cx)
             ||(self.mode==WorkbenchMode::Chat&&self.embedded_agent.is_some());
         let root=self.library.as_ref().map(|lib|lib.root().to_path_buf());
         Ok(Input{pinned,root,epoch:self.library_open_epoch.clone(),
             allow:!native_content&&!self.pending_native_review()&&self.research_writes.is_empty()
-                &&!crate::owned_dialog::active(window,cx)&&self.profiles.superseded_target().is_none()
+                &&!crate::owned_dialog::active(window,cx)&&!crate::file_picker::active(window)&&self.profiles.superseded_target().is_none()
                 &&!self.native_webview_owner.0.takeover.get()&&!self.native_webview_owner.0.retiring.get()
                 &&self.job.is_none(),
             rect:[0.,0.,f64::from(f32::from(vp.width)),f64::from(f32::from(vp.height))],scale:f64::from(window.scale_factor())})
+    }
+    fn actual_menu_available(&self,window:&Window,cx:&App)->bool{
+        let control=&self.native_webview_owner.0;
+        control.visible.get()&&!control.retiring.get()&&!control.takeover.get()
+            &&control.binding.owner_window_live()&&control.binding.current_native_cookie(window).is_ok()
+            &&self.library.is_some()&&self.job.is_none()&&self.profiles.superseded_target().is_none()
+            &&!self.pending_native_review()&&self.research_writes.is_empty()
+            &&!crate::owned_dialog::active(window,cx)&&!crate::file_picker::active(window)
+    }
+    /// Same physical foreground owner and actual library-open identity,
+    /// never a fresh Notify for WebView. Native takeover/modal conceal
+    /// disables presentation; a new owner/root retires the scope.
+    fn actual_notify_available(&self,window:&Window,cx:&App)->bool{
+        self.actual_menu_available(window,cx)&&self.native_webview_owner.0.bound_epoch.borrow().as_ref()
+            .is_some_and(|epoch|Arc::ptr_eq(epoch,&self.library_open_epoch))
+    }
+    fn actual_notify_snapshot(&self,window:&Window,cx:&App)->Option<Vec<u8>>{
+        if !self.actual_notify_available(window,cx){return None;}
+        let root=self.library.as_ref()?.root();
+        let control=&self.native_webview_owner.0;
+        let mut held=control.notify.borrow_mut();
+        if held.is_none(){*held=Some(NativeNotifyOwnerLane::new(root,&self.library_open_epoch,&self.notifications).ok()?);}
+        let view=held.as_mut()?.snapshot(root,&self.library_open_epoch,&self.notifications,Instant::now(),self.desktop.operation.is_none()).ok()?;
+        serde_json::to_vec(&view).ok()
+    }
+    fn actual_notify_read(&self,window:&Window,cx:&App,job:&NotifyJob)->NotifyReply{
+        if !job.current(){return NotifyReply::Unavailable;}
+        self.actual_notify_snapshot(window,cx).map(NotifyReply::Snapshot).unwrap_or(NotifyReply::Unavailable)
+    }
+    fn actual_notify_apply(&mut self,window:&Window,cx:&mut Context<Self>,job:&NotifyJob)->NotifyReply{
+        // The physical lane consumed the intent outside the GPUI borrow
+        // and intentionally keeps this exact job live until settlement.
+        // Recheck the HWND/cookie, scope, owner and real Notify revision
+        // before its only synchronous presentation-state mutation.
+        if !job.current()||!self.actual_notify_available(window,cx){return NotifyReply::Unavailable;}
+        let Some(body)=job.intent_body()else{return NotifyReply::Unavailable};
+        let Some(root)=self.library.as_ref().map(|library|library.root().to_path_buf())else{return NotifyReply::Unavailable};
+        let control=self.native_webview_owner.0.clone();
+        let view={
+            let mut held=control.notify.borrow_mut();
+            let Some(lane)=held.as_mut()else{return NotifyReply::Unavailable};
+            lane.apply(&root,&self.library_open_epoch,&mut self.notifications,&body,Instant::now(),self.desktop.operation.is_none(),||job.current())
+        };
+        match view{
+            Ok(view)=>{cx.notify();serde_json::to_vec(&view).map(NotifyReply::Snapshot).unwrap_or(NotifyReply::Unavailable)},
+            Err(_)=>NotifyReply::Unavailable,
+        }
+    }
+    fn actual_menu_capability(&self,window:&Window,cx:&App,job:&MenuJob)->MenuReply{
+        if !job.current()||!self.actual_menu_available(window,cx){return MenuReply::Unavailable;}
+        let control=&self.native_webview_owner.0;
+        let mut held=control.menu.borrow_mut();
+        let gate=held.get_or_insert_with(||NativeMenuOwner::new(self,window,cx));
+        match gate.present_wired(self,window,cx,WIRED_MENU_ACTIONS).and_then(|v|serde_json::to_vec(&v).ok()){
+            Some(bytes)=>MenuReply::Capability(bytes),None=>MenuReply::Unavailable,
+        }
+    }
+    fn actual_menu_prepare(&self,window:&Window,cx:&App,job:&MenuJob)->Option<NativeMenuAdmission>{
+        if !job.current()||!self.actual_menu_available(window,cx){return None;}
+        let request:NativeMenuIntent=serde_json::from_slice(job.body()).ok()?;
+        let control=&self.native_webview_owner.0;
+        let mut held=control.menu.borrow_mut();
+        let admission=held.as_mut()?.prepare_wired(self,window,cx,request)?;
+        WIRED_MENU_ACTIONS.contains(&admission.action()).then_some(admission)
+    }
+    fn actual_menu_dispatch(&mut self,window:&mut Window,cx:&mut Context<Self>,admission:NativeMenuAdmission)->NativeMenuOutcome{
+        // Physical job admission was consumed outside the App borrow. Its
+        // queue-current bit is intentionally false after consumption; never
+        // demand it again. Re-check the same actual native HWND owner/cookie,
+        // root, active modal/picker and owner admission before intentional conceal.
+        if !self.actual_menu_available(window,cx){return NativeMenuOutcome::Rejected;}
+        if admission.action()!=DesktopMenuAction::OpenLibraryFolder{
+            // Hide actual HWND before invoking any existing modal/editor,
+            // including modeless Agent settings which is not an owned_dialog.
+            // No persistent takeover flag: the foreground owner resumes the
+            // same canonical shell when true native content/modal/picker ends.
+            if self.native_webview_owner.0.conceal().is_err(){return NativeMenuOutcome::Rejected;}
+            cx.notify();
+        }
+        match admission.dispatch(self,window,cx){
+            NativeMenuDispatchOutcome::Rejected=>NativeMenuOutcome::Rejected,
+            NativeMenuDispatchOutcome::HandlerReturned=>NativeMenuOutcome::HandlerReturned,
+            NativeMenuDispatchOutcome::HandlerFailed=>NativeMenuOutcome::HandlerFailed,
+        }
     }
     pub(super) fn native_webview_takeover(&mut self,cx:&mut Context<Self>)->Result<()>{
         self.native_webview_owner.take_over()?;cx.notify();Ok(())
@@ -154,6 +254,110 @@ impl Workbench{
                     let user_close=control.binding.deferred_close_pending();
                     control.retire();control.takeover.set(true);if !user_close{runtime.failure=true;}
                 }
+                // Enable only the current actual physical top-frame
+                // reader lane; no read receipt alone grants an intent route.
+                runtime.update_reader_enabled(&control);
+                // Move-only selected-row receipt travels with its actual
+                // read reply. Prepare the native projection in a short
+                // owner update, post OUTSIDE the App borrow, and retain the
+                // exact same native owner only on an accepted physical reply.
+                while let Some(mut completion)=runtime.take_read_completion(){
+                    let mut staged=cx.update(|window,app|weak.update(app,|this,cx|{
+                        this.native_webview_owner.0.reader.borrow_mut().stage(
+                            this,window,cx,&completion.job,&completion.reply,completion.selection.take())
+                    })).ok().and_then(|v|v.ok()).flatten();
+                    if let Some(amended)=staged.as_mut().and_then(|view|view.take_amended()){
+                        completion.reply=ReadReply::Json(amended);
+                    }
+                    let delivered=runtime.complete_read(completion.job,completion.reply);
+                    if delivered&&runtime.reader_projection_current(){
+                        if let Some(staged)=staged{let _=cx.update(|window,app|weak.update(app,|this,cx|{
+                            this.native_webview_owner.0.reader.borrow_mut().install(this,window,cx,staged);
+                        }));}
+                    }
+                    // A failed delivery or failed native update drops the
+                    // unpresented move-only receipt. No fabricated open.
+                }
+                // Menu jobs are a distinct actual top-frame owner channel,
+                // never forwarded to the serial read worker.
+                if !control.retiring.get(){
+                    if let Some(mut job)=runtime.take_menu(){
+                        let is_read=matches!(job.request(),NativeMenuRequest::Read);
+                        let reply=if is_read{
+                                cx.update(|window,app|weak.update(app,|this,cx|this.actual_menu_capability(window,cx,&job)))
+                                    .ok().and_then(|v|v.ok()).unwrap_or(MenuReply::Unavailable)
+                            }else{
+                                let prepared=cx.update(|window,app|weak.update(app,|this,cx|this.actual_menu_prepare(window,cx,&job)))
+                                    .ok().and_then(|v|v.ok()).flatten();
+                                let outcome=if let Some(admission)=prepared{
+                                    // Physical exact one-use admission outside
+                                    // GPUI borrow; no tiny read fallback.
+                                    if runtime.admit_menu_intent(&mut job){
+                                        cx.update(|window,app|weak.update(app,|this,cx|this.actual_menu_dispatch(window,cx,admission)))
+                                            .ok().and_then(|v|v.ok()).unwrap_or(NativeMenuOutcome::Rejected)
+                                    }else{NativeMenuOutcome::Rejected}
+                                }else{NativeMenuOutcome::Rejected};
+                                MenuReply::Intent(outcome)
+                        };
+                        // Posting is outside GPUI borrow. Intentional modal
+                        // conceal may invalidate the old physical response.
+                        // No response in that case, never fabricated success.
+                        runtime.complete_menu(job,reply);
+                    }
+                }
+                // Notify uses the actual Workbench.Notify, not the read
+                // worker or a browser-side inbox. Attach the actual owner
+                // projection before enabling this separate physical lane.
+                if !control.retiring.get()&&control.visible.get(){
+                    let snapshot=cx.update(|window,app|weak.update(app,|this,cx|this.actual_notify_snapshot(window,cx)))
+                        .ok().and_then(|v|v.ok()).flatten();
+                    if let Some(snapshot)=snapshot{
+                        if runtime.enable_notify(){
+                            if let Some(mut job)=runtime.take_notify(){
+                                let is_read=matches!(job.request(),NativeNotifyRequest::Read{..});
+                                let reply=if is_read{
+                                    cx.update(|window,app|weak.update(app,|this,cx|this.actual_notify_read(window,cx,&job)))
+                                        .ok().and_then(|v|v.ok()).unwrap_or(NotifyReply::Unavailable)
+                                }else if runtime.admit_notify_intent(&mut job){
+                                    cx.update(|window,app|weak.update(app,|this,cx|this.actual_notify_apply(window,cx,&job)))
+                                        .ok().and_then(|v|v.ok()).unwrap_or(NotifyReply::Unavailable)
+                                }else{NotifyReply::Unavailable};
+                                runtime.complete_notify(job,reply);
+                            }else{
+                                runtime.publish_notify(&snapshot);
+                            }
+                        }
+                    }else{runtime.clear_notify();}
+                }else{runtime.clear_notify();}
+                // Reader is its own closed top-frame physical lane, not a
+                // generic menu action or a background read request.
+                if !control.retiring.get(){
+                    if let Some(mut job)=runtime.take_reader(){
+                        let prepared=if job.current(){
+                            cx.update(|window,app|weak.update(app,|this,cx|{
+                                this.native_webview_owner.0.reader.borrow_mut().prepare_open(this,window,cx,job.body())
+                            })).ok().and_then(|v|v.ok()).flatten()
+                        }else{None};
+                        let reply=if let Some(prepared)=prepared{
+                            // Exact physical transport admission is consumed
+                            // OUTSIDE the App borrow. Then the same native
+                            // owner claims the move-only selected receipt and
+                            // conceals the real child before actual open.
+                            if runtime.admit_reader_intent(&mut job){
+                                cx.update(|window,app|weak.update(app,|this,cx|{
+                                    match prepared.dispatch(this,window,cx){
+                                        Ok(())=>ReaderReply::Admitted,
+                                        Err(error)=>{this.report(Err(error),"");cx.notify();ReaderReply::Rejected}
+                                    }
+                                })).ok().and_then(|v|v.ok()).unwrap_or(ReaderReply::Unavailable)
+                            }else{ReaderReply::Rejected}
+                        }else{ReaderReply::Rejected};
+                        // Actual successful conceal may forfeit the reply.
+                        // The stable native UI, not a fake receipt, owns the
+                        // asynchronous open outcome. Never retry.
+                        runtime.complete_reader(job,reply);
+                    }
+                }
                 // Native subclass may have intercepted a real WM_CLOSE before
                 // the borrowed GPUI callback ever ran. Replay its exact owner
                 // cookie after native calls return, not only when the GPUI
@@ -193,6 +397,19 @@ impl Workbench{
     }
 }
 
+// These are existing native handlers that can act on the actual root
+// without borrowing a selected item/collection/query from the independent
+// canonical read projection. Local canonical navigation/inspector are NOT
+// GPUI view switches. Export, Batch, Search result, Columns, ReaderNav and
+// Reopen remain unavailable until exact canonical selection/result binding.
+const WIRED_MENU_ACTIONS:&[DesktopMenuAction]=&[
+    DesktopMenuAction::NewLiterature,DesktopMenuAction::ImportLiteraturePackage,DesktopMenuAction::ImportZotero,
+    DesktopMenuAction::OpenLibraryFolder,DesktopMenuAction::OpenEditableText,DesktopMenuAction::DuplicateFinder,
+    DesktopMenuAction::LibraryConfiguration,DesktopMenuAction::SyncAndBackup,DesktopMenuAction::Plugins,
+    DesktopMenuAction::Citations,DesktopMenuAction::LiteratureSearch,DesktopMenuAction::AgentSettings,
+    DesktopMenuAction::Settings,DesktopMenuAction::About,
+];
+
 fn wire_route(route:ReadRoute)->(&'static str,NativeWebviewMethod){
     use NativeWebviewMethod::{Get,Post};
     use ReadRoute::*;
@@ -210,10 +427,12 @@ fn wire_route(route:ReadRoute)->(&'static str,NativeWebviewMethod){
 fn safe_reply(error:NativeWebviewReadError)->ReadReply{match error.status(){400=>ReadReply::Invalid,404=>ReadReply::Unsupported,409=>ReadReply::Stale,_=>ReadReply::Unavailable}}
 /// Actual serial read scope worker. It constructs/drops ReadScope itself, never
 /// shares Core's writer and never receives a raw path from the WebView.
+struct NativeReadCompletion{job:ReadJob,reply:ReadReply,selection:Option<NativeLibrarySelectionReceipt>}
 struct Worker{
     live:Arc<AtomicBool>,
     jobs:Option<mpsc::SyncSender<ReadJob>>,
-    replies:mpsc::Receiver<(ReadJob,ReadReply)>,
+    replies:mpsc::Receiver<NativeReadCompletion>,
+    active:bool,
     ready:mpsc::Receiver<bool>,
     join:Option<JoinHandle<()>>,
     opened:bool,
@@ -252,31 +471,74 @@ impl Worker{
             })();
             let scope=match scope{Ok(s)=>s,Err(_)=>{let _=opened.send(false);return}};
             let mut dispatcher=NativeWebviewReadDispatcher::new(scope,locale);
+            // Retain only the actual startup-reviewed physical roots for
+            // transient surface revocation. Reopened readers are fresh
+            // scopes with no previous selected row or alias.
+            let root_current=||current.load(Ordering::Acquire);
+            let reviewed=match dispatcher.root_witness(&root_current){
+                Ok(witness)=>witness,Err(_)=>{let _=opened.send(false);return}
+            };
+            // This worker belongs solely to an explicitly opted-in real
+            // native host. Selection receipts remain internal until its
+            // actual physical reader action lane is enabled.
+            if dispatcher.enable_reader_selection_receipts(&root_current).is_err(){let _=opened.send(false);return}
             if opened.send(true).is_err(){return}
             while current.load(Ordering::Acquire){
                 let job=match rx.recv_timeout(Duration::from_millis(100)){Ok(job)=>job,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(_)=>break};
                 let (route,method)=wire_route(job.route());
                 let body=if method==NativeWebviewMethod::Get{None}else{Some(job.body())};
                 let live=||current.load(Ordering::Acquire)&&job.current();
+                if dispatcher.retired(){
+                    // Real child hide can revoke a read while it is running.
+                    // Do not restart from a pathname or reuse the retired
+                    // read scope. A fresh current physical job may reopen
+                    // only the retained original reviewed root witness.
+                    let reopened=reviewed.reopen(&live,locale);
+                    match reopened{
+                        Ok(mut fresh) if live()=>{
+                            if fresh.enable_reader_selection_receipts(&live).is_err(){
+                                if answers.try_send(NativeReadCompletion{job,reply:ReadReply::Stale,selection:None}).is_err(){break}
+                                continue
+                            }
+                            dispatcher=fresh;
+                        },
+                        _ if !live()=>{
+                            if answers.try_send(NativeReadCompletion{job,reply:ReadReply::Stale,selection:None}).is_err(){break}
+                            continue
+                        },
+                        _=>{
+                            let _=answers.try_send(NativeReadCompletion{job,reply:ReadReply::Unavailable,selection:None});
+                            break
+                        },
+                    }
+                }
                 let reply=match dispatcher.dispatch(&live,method,route,body){
                     Ok(value)=>serde_json::to_vec(&value).map(ReadReply::Json).unwrap_or(ReadReply::Unavailable),
                     Err(error)=>safe_reply(error),
                 };
-                if answers.try_send((job,reply)).is_err()||dispatcher.retired(){break}
+                let selection=if job.route()==ReadRoute::LibrarySelect&&matches!(&reply,ReadReply::Json(_)){
+                    dispatcher.take_library_selection(&live)
+                }else{None};
+                if answers.try_send(NativeReadCompletion{job,reply,selection}).is_err(){break}
             }
             dispatcher.retire();current.store(false,Ordering::Release);
         })?;
-        Ok(Self{live,jobs:Some(tx),replies,ready,join:Some(join),opened:false})
+        Ok(Self{live,jobs:Some(tx),replies,ready,join:Some(join),opened:false,active:false})
     }
     fn poll_ready(&mut self)->Result<bool>{
         if self.opened{return Ok(true)}
         match self.ready.try_recv(){Ok(true)=>{self.opened=true;Ok(true)},Err(mpsc::TryRecvError::Empty)=>Ok(false),_=>Err(anyhow!("Native read scope unavailable"))}
     }
-    fn pump(&mut self,host:&mut NativeWebViewHost)->Result<()>{
-        while let Ok((job,reply))=self.replies.try_recv(){host.complete_read(job,reply);}
+    fn take_completion(&mut self)->Option<NativeReadCompletion>{
+        let result=self.replies.try_recv().ok()?;self.active=false;Some(result)
+    }
+    fn send_next(&mut self,host:&mut NativeWebViewHost,control:&Control)->Result<()>{
         if !self.live.load(Ordering::Acquire){return Err(anyhow!("Native read scope retired"))}
+        if self.active{return Ok(())} // one actual serial job through reply publication
         if let Some(job)=host.take_read(){
+            control.reader.borrow_mut().read_taken(job.route());
             self.jobs.as_ref().ok_or_else(||anyhow!("Read worker stopped"))?.try_send(job).map_err(|_|anyhow!("Read worker unavailable"))?;
+            self.active=true;
         }
         Ok(())
     }
@@ -295,17 +557,88 @@ struct Runtime{
     geometry:Option<([f64;4],f64)>,
     boot:Option<Instant>,
     suspended:bool,
+    notify_enabled:bool,
+    notify_clear_pending:bool,
+    notify_published:Option<Vec<u8>>,
     failure:bool,
     reported:bool,
 }
 impl Runtime{
-    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,failure:false,reported:false}}
+    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,notify_enabled:false,notify_clear_pending:false,notify_published:None,failure:false,reported:false}}
+    fn update_reader_enabled(&mut self,control:&Control){
+        let enabled=!control.retiring.get()&&control.visible.get()&&self.host.as_mut().is_some_and(|host|{
+            host.visible()&&host.enable_reader().unwrap_or(false)
+        });
+        control.reader.borrow_mut().set_enabled(enabled);
+    }
+    fn reader_projection_current(&self)->bool{
+        self.host.as_ref().is_some_and(|host|host.reader_projection_current())
+    }
+    fn take_reader(&mut self)->Option<ReaderJob>{self.host.as_mut()?.take_reader()}
+    fn admit_reader_intent(&mut self,job:&mut ReaderJob)->bool{
+        self.host.as_mut().is_some_and(|host|host.admit_reader_intent(job).unwrap_or(false))
+    }
+    fn complete_reader(&mut self,job:ReaderJob,reply:ReaderReply){
+        if let Some(host)=self.host.as_mut(){let _=host.complete_reader(job,reply);}
+    }
+    fn take_read_completion(&mut self)->Option<NativeReadCompletion>{self.worker.as_mut()?.take_completion()}
+    fn complete_read(&mut self,job:ReadJob,reply:ReadReply)->bool{
+        self.host.as_mut().is_some_and(|host|host.complete_read(job,reply))
+    }
+    fn take_menu(&mut self)->Option<MenuJob>{
+        let host=self.host.as_mut()?;
+        if !host.visible()||!host.enable_menu().ok()?{return None;}
+        host.take_menu()
+    }
+    fn admit_menu_intent(&mut self,job:&mut MenuJob)->bool{
+        self.host.as_mut().is_some_and(|host|host.admit_menu_intent(job).unwrap_or(false))
+    }
+    fn complete_menu(&mut self,job:MenuJob,reply:MenuReply){
+        if let Some(host)=self.host.as_mut(){let _=host.complete_menu(job,reply);}
+    }
+    fn enable_notify(&mut self)->bool{
+        if self.notify_clear_pending{self.clear_notify();if self.notify_clear_pending{return false;}}
+        let enabled=self.host.as_mut().is_some_and(|host|host.visible()&&host.enable_notify().unwrap_or(false));
+        if !enabled{self.clear_notify();return false;}
+        self.notify_enabled=true;true
+    }
+    fn take_notify(&mut self)->Option<NotifyJob>{
+        if !self.notify_enabled{return None;}
+        self.host.as_mut()?.take_notify()
+    }
+    fn admit_notify_intent(&mut self,job:&mut NotifyJob)->bool{
+        self.host.as_mut().is_some_and(|host|host.admit_notify_intent(job).unwrap_or(false))
+    }
+    fn complete_notify(&mut self,job:NotifyJob,reply:NotifyReply){
+        let published=match &reply{NotifyReply::Snapshot(bytes)=>Some(bytes.clone()),NotifyReply::Unavailable=>None};
+        if self.host.as_mut().is_some_and(|host|host.complete_notify(job,reply).unwrap_or(false)){
+            self.notify_published=published;
+        }else{self.notify_published=None;}
+    }
+    fn publish_notify(&mut self,snapshot:&[u8]){
+        let Some(host)=self.host.as_mut()else{return};
+        // Scope is retained across concealment. New physical document or
+        // invalidated displayed capability must get the exact current view
+        // even if the native Notify itself did not change.
+        if self.notify_published.as_deref()==Some(snapshot)&&host.notify_projection_current(){return;}
+        if host.publish_notify_snapshot(snapshot).unwrap_or(false){self.notify_published=Some(snapshot.to_vec());}
+    }
+    fn clear_notify(&mut self){
+        self.notify_clear_pending|=self.notify_enabled;
+        self.notify_enabled=false;self.notify_published=None;
+        // Revocation is idempotent transport presentation, never an inbox
+        // clear. If a transient COM call fails, retry only this revocation
+        // before enabling again, not any user mutation.
+        if self.notify_clear_pending&&self.host.as_mut().is_none_or(|host|host.clear_notify().is_ok()){
+            self.notify_clear_pending=false;
+        }
+    }
     fn tick(&mut self,control:&Control,input:Option<&Input>,locale:NativeWebviewLocale)->Result<()>{
         if let (Some(expected),Some(input))=(&self.epoch,input){
             if !Arc::ptr_eq(expected,&input.epoch){control.retire();}
         }
         if control.retiring.get(){
-            control.visible.set(false);
+            self.clear_notify();control.visible.set(false);
             if let Some(worker)=&mut self.worker{worker.stop();}
             if let Some(host)=&mut self.host{if host.close().is_err(){self.failure=true;}}
             self.host.take();self.context.take();
@@ -317,8 +650,15 @@ impl Runtime{
         }
         let Some(input)=input else{return Ok(())};
         if !input.allow{
+            self.clear_notify();
+            control.reader.borrow_mut().retire();
             if let Some(host)=&mut self.host{
-                if !self.suspended||control.suspend.replace(false){host.suspend().map_err(|_|anyhow!("Native child suspension failed"))?;self.suspended=true;}
+                if !self.suspended||control.suspend.replace(false){
+                    // Explicitly retire browser presentation if deliverable;
+                    // physical suspension below remains the actual fence.
+                    let _=host.clear_reader();
+                    host.suspend().map_err(|_|anyhow!("Native child suspension failed"))?;self.suspended=true;
+                }
             }
             control.visible.set(false);return Ok(())
         }
@@ -351,7 +691,7 @@ impl Runtime{
                 .map_err(|_|anyhow!("Native WebView measured layout failed"))?;
             self.geometry=Some(shape);self.suspended=false;
         }
-        worker.pump(host)?;
+        worker.send_next(host,control)?;
         if host.ready(){
             if !host.visible(){host.resume(&input.pinned,&control.binding,input.rect,input.scale).map_err(|_|anyhow!("Native WebView presentation failed"))?;}
             control.visible.set(host.visible());self.boot=None;
@@ -359,5 +699,19 @@ impl Runtime{
             return Err(anyhow!("Native WebView boot unavailable"))
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod actual_menu_wiring_tests{
+    use super::*;
+    #[test]
+    fn canonical_menu_wiring_excludes_wrong_native_selection_and_view_switches(){
+        use DesktopMenuAction as A;
+        assert_eq!(WIRED_MENU_ACTIONS.len(),14);
+        assert!(WIRED_MENU_ACTIONS.contains(&A::AgentSettings)&&WIRED_MENU_ACTIONS.contains(&A::OpenEditableText));
+        for forbidden in [A::ExportLiteraturePackage,A::BatchEdit,A::AdvancedSearch,A::Find,A::ShowLibrary,A::ShowResearch,A::ToggleInspector,A::ToggleColumns,A::ToggleReaderNavigation,A::ReopenLibrary]{
+            assert!(!WIRED_MENU_ACTIONS.contains(&forbidden));
+        }
     }
 }

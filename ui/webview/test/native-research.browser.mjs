@@ -42,6 +42,13 @@ try{
  const geometry=await evaluate(`(()=>{const p=document.querySelector('.composer-shell').getBoundingClientRect(),h=document.querySelector('.message.human').getBoundingClientRect(),a=document.querySelector('.message.api-result').getBoundingClientRect(),c=document.querySelector('.conversation').getBoundingClientRect();return {composer:p.width,conversation:c.width,humanRight:c.left+document.querySelector('.conversation').clientWidth-h.right,apiLeft:a.left-c.left,human:h.width,api:a.width}})()`);
  assert.equal(geometry.composer,780);assert.ok(geometry.conversation<=780&&Math.abs(geometry.humanRight)<2&&Math.abs(geometry.apiLeft)<2&&geometry.human<=780*.7&&geometry.api<=780*.9,JSON.stringify(geometry));
  assert.equal(await evaluate('document.body.innerText.includes("固定 ACP")'),false);
+ assert.equal(await evaluate('document.querySelectorAll(".task-head").length'),1);
+ assert.equal(await evaluate('document.querySelectorAll(".composer-shell").length'),1);
+ assert.deepEqual(await evaluate(`[...document.querySelectorAll('.composer-input-actions > button, .composer-input-actions > .dropdown > button')].map(b=>b.querySelector('img')?.src.split('/').at(-1))`),['at-sign.svg','add.svg','grid.svg','mic.svg','send.svg']);
+ assert.equal(await evaluate('document.querySelectorAll(".context-unknown").length'),1);
+ await evaluate('document.querySelector(".ring-button").click()');
+ assert.deepEqual(await evaluate('[...document.querySelectorAll(".context-breakdown dd")].map(n=>n.textContent)'),['—','—','—','—']);
+ await evaluate('document.querySelector(".ring-button").click()');
  await evaluate('document.querySelector(\'button[aria-label="请求收回任务"]\').click()');assert.deepEqual(await evaluate('window.testIntents.at(-1)'),{version:1,type:'nativeResearch.intent',revision:1,operation:'reclaim'});
  await writeFile(path.join(evidence,'native-research-ready.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
  await evaluate(`(()=>{const t=document.querySelector('textarea');t.value='手动发送';t.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('button[aria-label="发送"]').click()})()`);
@@ -70,7 +77,8 @@ try{
  await evaluate('document.querySelector(".task-progress-trigger").click()');await wait('document.querySelectorAll(".progress-overlay .todo-record").length===2');
  assert.equal(await evaluate('document.querySelector(".composer-shell").getBoundingClientRect().top'),before);
  await writeFile(path.join(evidence,'native-research-coordinator.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
- await send({...coordinator,revision:2,state:{phase:'failed',canStart:true,canSend:false,canStop:false,canClose:false,canReclaim:false,archiveFailed:false,workerReaped:true,connectionFailure:'handshake'}});await wait('document.body.innerText.includes("ACP 握手失败")');assert.ok(await evaluate("[...document.querySelectorAll('button')].some(b=>b.getAttribute('aria-label')==='连接 Agent')"));
+ await send({...coordinator,revision:2,state:{phase:'failed',canStart:true,canSend:false,canStop:false,canClose:false,canReclaim:false,archiveFailed:false,workerReaped:true,connectionFailure:'handshake'}});await wait('document.body.innerText.includes("ACP 握手失败")');await evaluate('document.querySelector(\'button[data-field="agent"]\').click()');assert.ok(await evaluate("[...document.querySelectorAll('button')].some(b=>b.getAttribute('aria-label')==='连接 Agent')"));
+ await evaluate('[...document.querySelectorAll("button")].find(b=>b.getAttribute("aria-label")==="连接 Agent").click()');assert.deepEqual(await evaluate('window.testIntents.at(-1)'),{version:1,type:'nativeResearch.intent',revision:2,operation:'start'});
  assert.deepEqual(errors,[]);assert.ok(requests.every(url=>url.startsWith(base+'/')));
  console.log('Native research production WebView: exact host intents, 780px, left/right alignment, light/dark, no fixture disclosure.');
 }finally{ws?.close();browser?.kill();await new Promise(r=>server.close(r));await pause(200);await rm(temporary,{recursive:true,force:true,maxRetries:3})}

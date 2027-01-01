@@ -329,6 +329,9 @@ impl Render for RequestDialog{
 }
 
 impl AgentWindow{
+    pub(crate) fn webview_secret_attention(&self)->bool{
+        self.secret_requests.pending.iter().any(|p|current(p)&&self.lifecycle_question_current(&p.review.binding))
+    }
     pub(super) fn maybe_open_secret_request(&mut self,window:&mut Window,cx:&mut Context<Self>){
         if owned_dialog::active(window,cx)||cx.active_window().is_none_or(|h|h.window_id()!=window.window_handle().window_id()){return}
         let Some(p)=self.secret_requests.pending.iter().find(|p|current(p)&&self.lifecycle_question_current(&p.review.binding))else{return};

@@ -1,0 +1,66 @@
+# Native WebView owner actions — evidence and boundaries
+
+This independent host-side feature is not a public browser action route. It reuses the existing embedded GPUI AgentWindow navigation and owner handlers, rather than creating a separate scheduler or session manager.
+
+## Actual local acceptance
+
+The normally merged GUI candidate `2753e76d65e8abe0f3ed7ec3b82ffcc08a9e80ce` (tree `26fb1d2d93a797b9265be5ace24ab8ece429d03f`) includes the exact source through `8b45214df5f8823711b95c3a34bb65614d590bc0`. The root's locked GUI test build and local test execution passed **5/5**:
+
+| Selector | Result |
+| --- | --- |
+| `webview_actions::tests` | 3/3 |
+| `native_webview_selection_rechecks_actual_project_task_and_retired_route` | 1/1 (0.20 s) |
+| `lightweight_sidebar_load_requires_exact_record_and_presence` | 1/1 (0.10 s) |
+
+The first selection fixture execution failed because it passed a nonexistent scheduler directory to `StudyStore::create`; `8b45214` corrects only that fixture to use the same create-new directory boundary as native initialization. The prior production checks were not relaxed. The subsequent actual fixture passed.
+
+This proves the tested wire admission constraints, one-use revision and retired navigation ticket, actual temporary project/SQLite scheduler task revision and identity rechecks, and actual lightweight independent catalog exact-header/held-presence loading. It does not establish that a physical WebView owner has permitted, rendered, or executed these actions.
+
+## Remaining production integration
+
+The physical owner must retain and validate the native top-level owner cookie, actual window, held physical read scope, exact selected project/catalog row and continuously current route. The host-only selection receives no renderer-supplied path, raw profile or actor credential. Navigation succeeds only as a request and can be retired before asynchronous installation; the gate must observe the exact actual native selection before issuing a one-use action. Existing review modals and owner handlers remain authoritative. The native read worker cannot mutate, launch or dispatch an agent. Scheduled running-task local inbox remains distinct from provider Send; it cannot be advertised as resumable Pause or ACP delivery.
+
+Full physical Windows product/workbench acceptance remains unverified (the combined platform check is blocked on missing MSVC `lib.exe`). No release to dev or production enablement is implied by these passing local tests.
+
+## Canonical private desktop conversation port
+
+The confirmed canonical composer branch `0450189503bcd7d721df82d26c1a17d7868f015b`
+was normally merged (two parents) into the independent owner feature at
+`80073b06b3efe0ad46fe18a0d80065f9616250af`. The shared ResearchView uses its
+single original composer for child/manual tasks and Coordinator, and the
+existing IndependentChatView shell uses the same closed native task port when
+explicitly injected. Normal browser preview and existing VS Code/native owner
+routes have no such port and are unchanged. There is no new generic HTTP
+mutation, native IPC listener, or live agent creation/launch.
+
+`attachNativeTaskPort` is a private host injection seam; `selectNativeTask`
+is called only from an explicit owner selection after actual retained read
+selection, and `applyNativeTaskSnapshot` / `clearNativeTaskSnapshot` accept
+the corresponding real host projection or withdraw it. The native host must
+retain its independently verified physical read receipt; public selection
+coordinates alone are not authority. The payload is the existing closed
+`nativeOwner.intent` with positive safe action revision and actual
+send/stop/close, text only for send. No profile, grant, raw path, provider
+address, model or actor epoch is accepted. Launch/start, tool permission
+choices, scheduled-task cancellation/inbox and `/newtask` are not exposed by
+this lane. The port consumes the actual action revision before calling the
+transport and clears only the unchanged admitted draft on an exact real
+`prompt_admitted` receipt. An unknown/absent receipt is explicitly uncertain,
+retains the draft and cannot replay the same revision. Read-only history
+remains the only conversation content until a separately implemented actual
+live owner transcript/telemetry projection; no speculative streaming, agent
+model, outcome, quota or token numbers are synthesized.
+
+Actual lightweight local verification used the existing pinned TypeScript
+compiler with an in-memory host, no emit (0 diagnostics), and existing pinned
+esbuild with in-memory exact source bundling (`write:false`) followed by real
+Node tests: **4/4** new strict port/receipt/stale/draft/presentation tests,
+including the actual canonical ResearchView child and Coordinator shells and
+IndependentChatView, plus **4/4** pre-existing canonical composer regression
+tests. The DOM fixtures are inert, not an actual browser or real provider.
+Full packaged native resource closure must include `native-task-port.js`
+because it is a static dependency even when the port is absent. Physical
+WebView task job/read receipt admission, true native owner review takeover,
+real streaming data, full packaged build and Windows physical acceptance
+remain separate gates. These tests are not evidence of an actual commercial
+provider prompt or real physical native transport.

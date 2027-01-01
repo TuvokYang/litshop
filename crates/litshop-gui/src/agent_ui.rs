@@ -861,16 +861,35 @@ impl AgentWindow{
             .set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show()==MessageDialogResult::Yes
     }
     fn toggle_settings_profile(&mut self,id:String,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.select_settings_profile(id,None,window,cx).map(|_|())
+    }
+    /// Trusted native settings-owner handoff: exact saved profile witness,
+    /// same existing editor and normal visible Save/Delete confirmation.
+    /// Never switch a dirty draft or silently select a changed profile.
+    fn open_settings_profile_exact(&mut self,id:String,revision:u64,expected:&litshop_rpc::native_agent_settings_view::NativeAgentSettingsSnapshot,window:&mut Window,cx:&mut Context<Self>)->Result<bool>{
+        if self.settings_dirty(cx)||self.global_extensions.dirty()||self.global_extensions.busy(){return Ok(false);}
+        self.select_settings_profile(id,Some((revision,expected)),window,cx)
+    }
+    fn select_settings_profile(&mut self,id:String,exact:Option<(u64,&litshop_rpc::native_agent_settings_view::NativeAgentSettingsSnapshot)>,window:&mut Window,cx:&mut Context<Self>)->Result<bool>{
         anyhow::ensure!(self.config_open,"profile editing requires settings");
         anyhow::ensure!(self.test_return.is_none()&&self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
-        if !self.confirm_discard_settings(cx){return Ok(())}
-        let collapse=self.profile_expanded&&self.form.edit.as_ref().is_some_and(|(current,_)|current==&id);
-        self.reload()?;self.clear_review();
+        if !self.confirm_discard_settings(cx){return Ok(false);}
+        let collapse=exact.is_none()&&self.profile_expanded&&self.form.edit.as_ref().is_some_and(|(current,_)|current==&id);
+        self.reload()?;
+        if let Some((revision,expected))=exact{
+            anyhow::ensure!(expected.matches_registry(&self.registry)&&expected.matches_selection(&id,revision,None),i18n::text("agent.settings.stale"));
+            // Same confirmed Models category/native form; the host has
+            // already required no dirty/saving extensions or pending review.
+            self.settings_category=SettingsCategory::Models;
+            self.global_extensions.clear();
+            self.profile_list_viewport.reset();
+        }
+        self.clear_review();
         anyhow::ensure!(self.registry.profiles.iter().any(|p|p.id==id),i18n::text("agent.settings.missing"));
         self.reset_profile_form(Some(&id),window,cx);
         self.profile_expanded=!collapse;
         self.settings_page=if self.settings_category==SettingsCategory::Rules{SettingsPage::Prompt}else{SettingsPage::Connection};
-        self.settings_notice=None;Ok(())
+        self.settings_notice=None;Ok(true)
     }
     fn select_settings_category(&mut self,page:SettingsCategory,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         if page==self.settings_category{return Ok(())}
@@ -2619,6 +2638,8 @@ mod agent_composer_palette;
 mod settings_view;
 #[path="owner_rules_ui.rs"]
 mod owner_rules_ui;
+#[path="native_agent_settings_bridge.rs"]
+pub(crate) mod native_agent_settings_bridge;
 #[path="agent_settings_extensions_ui.rs"]
 mod settings_extensions;
 #[path="agent_catalog_ui.rs"]
@@ -2635,6 +2656,7 @@ mod study_project_ui;
 mod study_agent_roles_ui;
 #[path="study_scheduler_ui.rs"]
 mod study_scheduler_ui;
+pub(crate) use study_scheduler_ui::webview_actions;
 #[path="agent_project_review.rs"]
 mod project_review;
 #[path="agent_tool_presentation.rs"]

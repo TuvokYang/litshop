@@ -4,8 +4,10 @@
 //! the UI is not a second data store.
 mod annotation_merge_ui;
 mod agent_ui;
+mod native_webview_task_owner;
 mod quick_assistant_ui;
 mod quick_assistant_bridge_ui;
+mod native_quick_assistant_bridge;
 mod prompt_attachment_preview;
 mod backup_ui;
 mod conflict_ui;
@@ -25,6 +27,7 @@ mod media_ui;
 mod native_sync_ui;
 mod coverage_notice;
 mod notify;
+mod notify_bridge;
 mod notify_ui;
 mod ocr_ui;
 mod organization;
@@ -37,8 +40,10 @@ mod profiles_ui;
 mod html_attachment;
 mod publication_ui;
 mod reader_assistant_selection;
+mod native_reader_translation_bridge;
 mod reader_assistant_ui;
 mod reader;
+mod native_reader_host;
 mod reader_tabs;
 mod reader_view_memory;
 mod reader_cascade_menu;
@@ -2582,6 +2587,7 @@ impl Workbench {
             // second set of system caption buttons.
             .child(if cfg!(all(windows,feature="native-webview-host")){div().flex_1()}else{crate::window_chrome::drag_space(window)})
             .child(if cfg!(all(windows,feature="native-webview-host")){div()}else{crate::window_chrome::controls(window,true,true)});
+        let quick_presentation=self.quick_assistant_presentation(cx);
         let shell = div()
             .size_full()
             .flex()
@@ -2599,12 +2605,12 @@ impl Workbench {
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
                 .child(div().relative().flex_1().min_w_0().min_h_0().h_full()
-                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
+                    .children((quick_presentation.visible()&&!self.notifications.open&&self.profiles.superseded_target().is_none())
                         .then(||self.quick_assistant.capture(&self.root,&self.library_open_epoch,cx)))
                     .child(body)
                     .children(self.notification_history(cx))
-                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
-                        .then(||self.quick_assistant.overlay(&self.root,&self.library_open_epoch,window,cx)))))
+                    .children((quick_presentation.visible()&&!self.notifications.open&&self.profiles.superseded_target().is_none())
+                        .then(||self.quick_assistant.overlay(&self.root,&self.library_open_epoch,quick_presentation,window,cx)))))
             .child(self.notification_footer(cx))
             .children(self.reader_cascade_menu_view(cx));
         crate::owned_dialog::guard_content(shell,window,cx)
@@ -2616,6 +2622,8 @@ impl Render for Workbench {
         self.retire_reader_cascade_menu(window,cx);
         if self.profiles.superseded_target().is_some(){self.quick_assistant.release_owner(cx);}
         else{self.quick_assistant.reconcile(&self.root,&self.library_open_epoch,cx);}
+        let quick_presentation=self.quick_assistant_presentation(cx);
+        self.quick_assistant.reflect_presentation(quick_presentation);
         if self.notifications.open||!window.is_window_active()||crate::owned_dialog::active(window,cx){self.quick_assistant.cancel_drag();}
         agent_ui::register_settings_workbench(window,&self.root,cx);
         if let Some(path) = self.profiles.superseded_target() {
