@@ -21,8 +21,9 @@ const tasks=[
 ];
 const chat={id:uid(20),title:'已有独立对话',revision:'1',messageCount:0,workspaceReady:false};
 const caps={version:1,readOnly:true,library:true,researchProgress:true,sealedResearchResultList:true,independentChatRead:true};
+let projectRevision=8;
 const snapshot=(p,task)=>({version:1,type:'research.snapshot',snapshot:{
- projectId:p.id,taskId:task?.id??p.id,revision:8,taskTitle:task?.title??p.name,status:task?.status??'pending',todos:[],messages:[],
+ projectId:p.id,taskId:task?.id??p.id,revision:projectRevision,taskTitle:task?.title??p.name,status:task?.status??'pending',todos:[],messages:[],
  canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:task?'task':'project',
  projectTitle:p.name,projectGeneration:p.generation,taskCounts:{done:1,total:4},todoCounts:{done:task?.todoCounts.done??1,total:task?.todoCounts.total??4},
  transcriptAvailable:false,...(task?{actualAgent:task.actualAgent}:{canSelectTask:true,tasks})}}});
@@ -42,6 +43,7 @@ const server=createServer(async(req,res)=>{
    else if(route==='chats'){get();value={chats:[chat],hasMore:false};}
    else if(route==='clear'){post();assert(['research','library'].includes(body.view));value={ok:true};}
    else if(route==='research/select'){post();assert.deepEqual(body,{projectId:project.id,generation:'3'});value=snapshot(project);}
+   else if(route==='research/events'){post();assert.deepEqual(body,{projectId:project.id,generation:'3',revision:projectRevision,afterSequence:'0'});value={projectId:project.id,generation:'3',revision:projectRevision,afterSequence:'0',highWaterSequence:'0',discardedThrough:'0',historyGap:false,events:[]};}
    else if(route==='research/task'){post();assert.equal(body.projectId,project.id);const task=tasks.find(t=>t.id===body.taskId);assert(task);value=snapshot(project,task);}
    else if(route==='assets-version'){get();value={version:1,cssRevision:'a'.repeat(64),jsRevision:'a'.repeat(64)};}
    else throw Error('Unexpected read route '+route);
@@ -136,6 +138,32 @@ try{
  await call('Emulation.setDeviceMetricsOverride',{width:450,height:660,deviceScaleFactor:1,mobile:false});await pause(100);
  assert(await evaluate('[...document.querySelectorAll(".browser-tree-section-body")].every(e=>e.scrollWidth<=e.clientWidth+1)'));
  await capture('sidebar-narrow.png');
+ const widthSplit=()=>evaluate(`(()=>{const h=document.querySelector('.browser-sidebar-splitter'),r=h.getBoundingClientRect();
+ return {x:r.x+r.width/2,y:r.y+80,width:document.querySelector('.browser-sidebar').getBoundingClientRect().width,now:Number(h.getAttribute('aria-valuenow')),max:Number(h.getAttribute('aria-valuemax'))}})()`);
+ const widthKey=async(name,code)=>{await evaluate('document.querySelector(".browser-sidebar-splitter").focus()');await call('Input.dispatchKeyEvent',{type:'rawKeyDown',key:name,code:name,windowsVirtualKeyCode:code});await call('Input.dispatchKeyEvent',{type:'keyUp',key:name,code:name,windowsVirtualKeyCode:code});};
+ const narrow=await widthSplit();assert(Math.abs(narrow.width-narrow.now)<2&&narrow.max<=157);
+ await widthKey('Home',36);const narrowMin=await widthSplit();assert(narrowMin.width<narrow.width);
+ await call('Input.dispatchMouseEvent',{type:'mousePressed',x:narrowMin.x,y:narrowMin.y,button:'left',clickCount:1});
+ await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:narrowMin.x+36,y:narrowMin.y,button:'left',buttons:1});
+ await call('Input.dispatchMouseEvent',{type:'mouseReleased',x:narrowMin.x+36,y:narrowMin.y,button:'left',clickCount:1});
+ const narrowMoved=await widthSplit();assert(narrowMoved.width>narrowMin.width+30&&Math.abs(narrowMoved.width-narrowMoved.now)<2);
+ await widthKey('Enter',13);assert.equal((await widthSplit()).now,0);await widthKey('Enter',13);assert(Math.abs((await widthSplit()).width-narrowMoved.width)<2);
+ // Only now enable the actual browser event polling route. The preceding
+ // branch-fold tests intentionally used a stable closed backend without it.
+ caps.researchProgressEvents=true;
+ await call('Emulation.setDeviceMetricsOverride',{width:1140,height:780,deviceScaleFactor:1,mobile:false});
+ await click('document.querySelector(".browser-nav-item[aria-label=研究]")');await wait('!!document.querySelector(".browser-project-row")');
+ await click('document.querySelector(".browser-project-row .browser-tree-row")');await wait('!!('+task('实验执行')+')');
+ const pollCount=()=>calls.filter(c=>c.route==='research/events').length;
+ const waitPoll=async(before)=>{for(let i=0;i<100&&pollCount()<=before;i++)await pause(50);assert(pollCount()>before,'Expected actual browser poll');};
+ // A real changed title must replace the old projection yet restore only
+ // the same project/generation/task focus; no task selection is emitted.
+ await waitPoll(pollCount());await evaluate('('+task('实验执行')+').focus()');const priorPoll=pollCount();tasks[1].title='实验执行已更新';projectRevision++;
+ await waitPoll(priorPoll);await wait('!!('+task('实验执行已更新')+')');assert(await evaluate('document.activeElement===('+task('实验执行已更新')+')'));
+ const press=await evaluate('(()=>{const b='+task('实验执行已更新')+';window.__litshopPressedSidebar=b;const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()');
+ await call('Input.dispatchMouseEvent',{type:'mousePressed',...press,button:'left',clickCount:1});
+ await waitPoll(pollCount());assert(await evaluate('window.__litshopPressedSidebar===('+task('实验执行已更新')+')&&document.activeElement===window.__litshopPressedSidebar'));
+ await call('Input.dispatchMouseEvent',{type:'mouseReleased',...press,button:'left',clickCount:1});await wait('('+task('实验执行已更新')+').classList.contains("selected")');
  assert.deepEqual(errors,[]);
  console.log('Actual Chromium left sidebar geometry and pointer: factual nested roles, guide lines, full row hover/selection, independent no-read section/branch folds, mouse/touch/keyboard vertical section sizing, original width drag, narrow clipping. Controlled backend only.');
 }finally{ws?.close();browser?.kill();await new Promise(resolve=>server.close(resolve));await pause(150);await rm(profile,{recursive:true,force:true,maxRetries:3});}

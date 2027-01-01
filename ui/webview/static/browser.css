@@ -153,7 +153,7 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 :root[data-theme=dark] .browser-status[data-severity=warning]{color:#e1ad64}
 :root[data-theme=dark] .browser-notification[data-severity=warning]::after,:root[data-theme=dark] .browser-notification-severity[data-severity=warning]{background:#e1ad64}
 :root[data-theme=dark] .browser-notification[data-severity=error]::after,:root[data-theme=dark] .browser-notification-severity[data-severity=error]{background:#e28578}
-@media(max-width:700px){.browser-workbench-body,.browser-shell[data-mode=research] .browser-workbench-body{grid-template-columns:52px minmax(0,min(var(--browser-sidebar-width,228px),35vw)) 5px minmax(0,1fr)}.browser-nav{width:52px}.browser-nav .browser-nav-item{width:44px}.browser-shell[data-sidebar-collapsed=true] .browser-workbench-body{grid-template-columns:52px 0 5px minmax(0,1fr)}}
+@media(max-width:700px){.browser-workbench-body,.browser-shell[data-mode=research] .browser-workbench-body{grid-template-columns:52px minmax(0,var(--browser-sidebar-width,142px)) 5px minmax(0,1fr)}.browser-nav{width:52px}.browser-nav .browser-nav-item{width:44px}.browser-shell[data-sidebar-collapsed=true] .browser-workbench-body{grid-template-columns:52px 0 5px minmax(0,1fr)}}
 .browser-settings-dialog{width:min(730px,calc(100% - 36px));height:min(620px,calc(100% - 64px));box-sizing:border-box;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:0;box-shadow:var(--shadow);overflow:hidden}
 .browser-settings-dialog::backdrop{background:rgba(0,0,0,.18)}
 .browser-settings-dialog[open]{display:flex;flex-direction:column}

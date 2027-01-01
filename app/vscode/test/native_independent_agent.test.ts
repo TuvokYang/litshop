@@ -7,7 +7,9 @@ import {randomUUID} from 'node:crypto';
 import {canonicalNativeIndependentLaunch,NativeIndependentAgentClient} from '../src/native_independent_agent';
 import {NativeIndependentBridge} from '../src/native_independent_bridge';
 import {ApplicationClient,canonicalScope,PreviewAvailability} from '../src/rpc';
-import type {NativeIndependentView} from '../../../ui/webview/src/native-independent-contract';
+import {create} from '@bufbuild/protobuf';
+import {NativeIndependentControlResultSchema} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import type {NativeIndependentState,NativeIndependentView} from '../../../ui/webview/src/native-independent-contract';
 async function setup(mode='normal'){
  const dir=await mkdtemp(path.join(os.tmpdir(),'litshop-native-chat-test-')),library=path.join(dir,'library'),configRoot=path.join(dir,'litshop'),executable=path.join(dir,'litshopd');
  await mkdir(library);await mkdir(configRoot);await writeFile(path.join(configRoot,'fixture-mode'),mode);
@@ -39,7 +41,7 @@ test('native ordinary chat exact reverse launch/auth and admitted send/stop/clos
   assert.equal(latest().history[0].chunks[0].text,'actual native click');assert.equal(latest().clearDraft,'actual native click');
   await click('send','replay',before);await click('stop');assert.equal(latest().state.canSend,true);
   await click('close');assert.equal(latest().state.phase,'closed');assert.equal(launchReviews,2);
-  assert.deepEqual(warnings,[]);assert.equal(await readFile(path.join(f.configRoot,'native-receipts'),'utf8'),'1:false\n1:true\n2:true\n3:true\n4:true\n');
+  assert.deepEqual(warnings,['stale','stale']);assert.equal(await readFile(path.join(f.configRoot,'native-receipts'),'utf8'),'1:false\n1:true\n2:true\n3:true\n4:true\n');
   const wire=JSON.stringify(snapshots);assert(!wire.includes('SERVICE_KEY')&&!wire.includes('Reviewed profile')&&!wire.includes(f.configRoot)&&!wire.includes('ownerSession')&&!wire.includes('selectionId')&&!wire.includes('reviewSha256')&&!wire.includes('sessionEpoch'));
  }finally{bridge?.dispose();await client?.dispose();await rm(f.dir,{recursive:true,force:true})}
 });
@@ -178,4 +180,23 @@ test('actual native TS HostBridge drives Rust ACP owner and reopens SQLite histo
   const saved=await reopened.status();assert.equal(saved.history[0].summary.messageCount,count);
   assert.ok(saved.history[0].chunks.every(c=>!c.text.includes(secret)));assert.equal(saved.state.canStart,true);
  }finally{bridge?.dispose();await client?.dispose();await reopened?.dispose();await rm(dir,{recursive:true,force:true})}
+});
+
+
+test('native ordinary Stop during actual bridge poll reports definite non-admission, never auto-stops',{timeout:5000},async()=>{
+ let state:NativeIndependentState={phase:'running',outcome:'unspecified',canStart:false,canSend:false,canStop:true,canClose:true,archiveFailed:false,workerReaped:false};
+ const history=[{summary:{id:randomUUID(),revision:'1',title:'Ordinary',workspaceReady:true,messageCount:0},chunks:[]}];
+ let reads=0,entered!:()=>void,release!:()=>void,published!:()=>void;
+ const polling=new Promise<void>(r=>entered=r),hold=new Promise<void>(r=>release=r),fresh=new Promise<void>(r=>published=r);
+ const controls:string[]=[],warnings:string[]=[],views:NativeIndependentView[]=[];
+ const client:Pick<NativeIndependentAgentClient,'status'|'control'|'profiles'|'isClosed'>={isClosed:false,profiles:async()=>[],status:async()=>{if(++reads===2){entered();await hold}return {state,history}},control:async operation=>{controls.push(operation);state={...state,phase:'ready',outcome:'cancelled',canSend:true,canStop:false};return create(NativeIndependentControlResultSchema,{applied:true,historyPersisted:true})}};
+ const bridge=new NativeIndependentBridge(client,'zh-CN',async()=>undefined,v=>{views.push(v);if(v.revision===2&&!v.busy)published()},w=>warnings.push(w));
+ const stop=(revision:number)=>bridge.receive({version:1,type:'nativeChat.intent',revision,operation:'stop'});
+ try{
+  await bridge.receive({version:1,type:'nativeChat.ready'});assert.equal(views.at(-1)?.revision,1);
+  await polling;await stop(1);assert.deepEqual(controls,[]);assert.deepEqual(warnings,[]);
+  release();await fresh;assert.deepEqual(warnings,['stale']);assert.deepEqual(controls,[]);
+  assert.equal(views.at(-1)?.state.canStop,true);await stop(2);assert.deepEqual(controls,['stop']);
+  assert.equal(views.at(-1)?.state.canSend,true);assert.equal(views.at(-1)?.state.outcome,'cancelled');
+ }finally{release();bridge.dispose()}
 });
