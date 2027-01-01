@@ -4,7 +4,66 @@
 use super::*;
 #[path = "reader_tab_actions.rs"]
 mod actions;
+#[path = "reader_tab_transition.rs"]
+mod transition;
 use actions::CloseScope;
+use std::cell::RefCell;
+use std::time::Instant;
+/// A 20px line box with 20% vertical padding; all tab titles stay fixed.
+pub(super) const TAB_HEIGHT: f32 = 24.;
+const TAB_WIDTH: f32 = 200.;
+const TAB_LINE_HEIGHT: f32 = 20.;
+const TAB_FLARE: f32 = 6.;
+
+/// The filled surface closes for the tessellator only. The separate stroke
+/// never closes across the bottom, and both lower sides curve *outwards*
+/// tangent to the header/page seam. A single contour is painted for a reader
+/// transition, not one animated background per tab.
+fn paint_tab_shape(bounds: gpui::Bounds<gpui::Pixels>, left: f32, right: f32,
+                   surface: u32, window: &mut Window) {
+    let top=f32::from(bounds.top())+0.5;
+    let bottom=f32::from(bounds.bottom());
+    let radius=5.;
+    let left=left+TAB_FLARE+0.5;
+    let right=right-TAB_FLARE-0.5;
+    if right-left<radius*2. || bottom-top<TAB_FLARE+radius ||
+        right+TAB_FLARE<f32::from(bounds.left()) || left-TAB_FLARE>f32::from(bounds.right()) {return;}
+    let trace=|path:&mut gpui::PathBuilder,seam:f32| {
+        let point=|x:f32,y:f32|gpui::point(px(x),px(y));
+        path.move_to(point(left-TAB_FLARE,seam));
+        path.curve_to(point(left,seam-TAB_FLARE),point(left,seam));
+        path.line_to(point(left,top+radius));
+        path.curve_to(point(left+radius,top),point(left,top));
+        path.line_to(point(right-radius,top));
+        path.curve_to(point(right,top+radius),point(right,top));
+        path.line_to(point(right,seam-TAB_FLARE));
+        path.curve_to(point(right+TAB_FLARE,seam),point(right,seam));
+    };
+    window.with_content_mask(Some(gpui::ContentMask{bounds}), |window| {
+        let mut fill=gpui::PathBuilder::fill();
+        trace(&mut fill,bottom);fill.close();
+        if let Ok(path)=fill.build(){window.paint_path(path,rgb(surface));}
+        let mut border=gpui::PathBuilder::stroke(px(1.));
+        trace(&mut border,bottom-0.5);
+        if let Ok(path)=border.build(){window.paint_path(path,rgb(design_system::LINE));}
+    });
+}
+
+/// Fixed library entrance retains its existing position and action. It uses
+/// the same seam geometry, without animating across independent history/
+/// scrollbar controls (reader-to-reader uses the one moving shape below).
+pub(super) fn library_tab_background() -> gpui::Canvas<()> {
+    gpui::canvas(|_,_,_|(),|bounds,_,window,_| {
+        paint_tab_shape(bounds,f32::from(bounds.left()),f32::from(bounds.right()),0xF7F7F7,window);
+    }).absolute().left_0().right_0().bottom_0().h(px(TAB_HEIGHT))
+}
+fn reader_tab_surface(location:&Location)->u32 {
+    match location.cursor {
+        Cursor::Pdf{..}=>0xF7F7F7, // native PDF toolbar
+        Cursor::Publication{epub:false,..}=>design_system::SURFACE,
+        _=>design_system::APP_BG,
+    }
+}
 const MAX_TABS: usize = 32;
 const MAX_HISTORY: usize = 128;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +114,7 @@ pub struct Tabs {
     pub items: Vec<Location>,
     pub active: Option<String>,
     strip_scroll: gpui::ScrollHandle,
+    transition: RefCell<transition::Transition>,
     back: Vec<Location>,
     forward: Vec<Location>,
     pending_previous: Option<Location>,
@@ -68,6 +128,19 @@ impl Tabs {
             .collect::<std::collections::BTreeSet<_>>().len()
     }
 
+    /// An accepted background open may temporarily remove the old reader
+    /// while its tab remains registered. Hold its contour until the new
+    /// real tab commits (or the open aborts), rather than flash an empty bar.
+    fn visual_index(&self, order:&[String])->Option<usize> {
+        if let Some(active)=&self.active {
+            return order.iter().position(|key|key==active);
+        }
+        if self.pending_mode.is_some() {
+            let key=self.pending_previous.as_ref()?.key();
+            return order.iter().position(|candidate|candidate==&key);
+        }
+        None
+    }
     fn record(&mut self, location: Location) {
         let key = location.key();
         if let Some(existing) = self.items.iter_mut().find(|v| v.key() == key) {
@@ -319,14 +392,36 @@ impl Workbench {
         };
         self.navigate_location(self.tabs.items[next].clone(), cx)
     }
+    pub(super) fn library_tab_selected(&self,reading:bool)->bool {
+        !reading && self.tabs.visual_index(&self.tabs.items.iter().map(Location::key).collect::<Vec<_>>()).is_none()
+    }
     pub fn render_reader_tabs(&self, cx: &mut Context<Self>) -> Option<Div> {
         use crate::design_system as ds;
         use gpui_component::{
             menu::{ContextMenuExt, PopupMenuItem},
             scroll::{Scrollbar, ScrollbarShow},
         };
+        let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
+        let target=self.tabs.visual_index(&order);
+        let sample=self.tabs.transition.borrow_mut().sample(&order,target,Instant::now());
         if self.tabs.items.is_empty() { return None; }
         let n = self.tabs.items.len();
+        let selected_surface=target.and_then(|index|self.tabs.items.get(index)).map(reader_tab_surface);
+        let scroll=self.tabs.strip_scroll.clone();
+        let contour=sample.zip(selected_surface).map(|(sample,surface)|
+            gpui::canvas(|_,_,_|(),move|bounds,_,window,_| {
+                // GPUI records these unscrolled child rectangles in prepaint.
+                // Sample them and the current offset during paint, after
+                // any scroll-to-active or resize. Do not cache pixel x.
+                let lo=sample.position.floor() as usize;
+                let hi=sample.position.ceil() as usize;
+                if let (Some(a),Some(b))=(scroll.bounds_for_item(lo),scroll.bounds_for_item(hi)) {
+                    let t=sample.position-lo as f32;
+                    let mix=|a:gpui::Pixels,b:gpui::Pixels|f32::from(a)+(f32::from(b)-f32::from(a))*t+f32::from(scroll.offset().x);
+                    paint_tab_shape(bounds,mix(a.left(),b.left()),mix(a.right(),b.right()),surface,window);
+                }
+                if sample.moving {window.request_animation_frame();}
+            }).absolute().left_0().right_0().bottom_0().h(px(TAB_HEIGHT)));
         let history = |back, id, icon| {
             ds::action(id, icon, crate::i18n::action(id), false)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -338,18 +433,19 @@ impl Workbench {
             .track_scroll(&self.tabs.strip_scroll).flex().items_center().gap_1()
             .children(self.tabs.items.iter().enumerate().map(|(i,loc)| {
                 let key = loc.key();
-                let active = self.tabs.active.as_deref() == Some(&key);
+                let active = self.tabs.active.as_deref()==Some(&key);
+                let visual = target==Some(i);
                 let icon = match &loc.cursor { Cursor::Pdf{..}=>"pdf", Cursor::Publication{..}=>"book", Cursor::Media{..}=>"document" };
                 let title = loc.title.clone();
                 let open = loc.clone();
                 let reference = loc.clone();
                 let weak = cx.weak_entity();
                 // Stable per-tab parent id also scopes gpui-component's context menu state.
-                div().id(gpui::SharedString::from(format!("reader-tab-host:{key}"))).w(px(200.)).h(px(29.)).flex_shrink_0()
-                    .child(div().id(("reader-tab",i)).size_full().flex().items_center().gap_1().px_1().rounded_sm()
-                        .cursor_pointer().text_sm().bg(rgb(if active{0xffffff}else{ds::SIDEBAR}))
-                        .border_1().border_color(rgb(if active{ds::LINE}else{ds::SIDEBAR}))
-                        .hover(|s|s.bg(rgb(ds::HOVER)))
+                div().id(gpui::SharedString::from(format!("reader-tab-host:{key}"))).w(px(TAB_WIDTH)).h(px(TAB_HEIGHT)).flex_shrink_0()
+                    .child(div().id(("reader-tab",i)).size_full().flex().items_center().gap_1().px_3()
+                        .cursor_pointer().text_sm().line_height(px(TAB_LINE_HEIGHT))
+                        .text_color(rgb(if visual{ds::INK}else{ds::MUTED}))
+                        .hover(|s|s.text_color(rgb(ds::INK)))
                         .child(ds::icon(icon,ds::ACCENT,14.))
                         .child(div().flex_1().min_w_0().truncate().child(display_untrusted(&title,120)))
                         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(window,cx))
@@ -395,13 +491,15 @@ impl Workbench {
                             menu
                         }))
             }));
-        Some(div().flex().items_center().gap_1().flex_1().min_w_0().h(px(32.))
+        Some(div().flex().items_center().gap_1().flex_1().min_w_0().h_full()
             .children((!self.tabs.back.is_empty()).then(||history(true,"read-history-back","chevron-left")))
             .children((!self.tabs.forward.is_empty()).then(||history(false,"read-history-forward","chevron-right")))
-            .child(div().relative().group("reader-tab-strip").flex_1().min_w_0().h_full().child(strip)
+            .child(div().flex().items_end().flex_1().min_w_0().h_full()
+                .child(div().relative().group("reader-tab-strip").flex_1().min_w_0().h(px(TAB_HEIGHT)).overflow_hidden()
+                .children(contour).child(strip)
                 .child(div().absolute().inset_0().invisible().group_hover("reader-tab-strip",|s|s.visible())
                     .child(Scrollbar::horizontal(&self.tabs.strip_scroll).id("reader-tab-scrollbar")
-                        .scrollbar_show(ScrollbarShow::Always)))))
+                        .scrollbar_show(ScrollbarShow::Always))))))
     }
 
 }
@@ -442,6 +540,26 @@ mod tests {
         assert_eq!(tabs.open_literature_count(), 1);
         tabs.items.clear();
         assert_eq!(tabs.open_literature_count(), 0);
+    }
+
+    #[test]
+    fn opening_keeps_prior_visual_tab_until_actual_commit_or_abort() {
+        let mut tabs=Tabs::default();
+        let loc=|unit:&str|Location{unit:unit.into(),attachment:"a".into(),version:1,
+            title:unit.into(),cursor:Cursor::Pdf{delta:None,page:1,zoom:100,offset_milli:0}};
+        let a=loc("a");let b=loc("b");
+        tabs.record(b.clone());tabs.record(a.clone());
+        let order=tabs.items.iter().map(Location::key).collect::<Vec<_>>();
+        assert_eq!(tabs.visual_index(&order),Some(1));
+        tabs.pending_mode=Some(HistoryMode::Normal);
+        tabs.pending_previous=Some(a.clone());tabs.pending_location=Some(b.clone());
+        tabs.active=None; // select_loaded closes the previous native reader
+        assert_eq!(tabs.visual_index(&order),Some(1));
+        tabs.commit(b.clone());
+        assert_eq!(tabs.visual_index(&order),Some(0));
+        tabs.pending_mode=Some(HistoryMode::Normal);tabs.pending_previous=Some(b);
+        tabs.active=None;tabs.abort();
+        assert_eq!(tabs.visual_index(&order),None);
     }
 
     #[test]

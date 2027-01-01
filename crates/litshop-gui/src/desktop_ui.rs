@@ -942,8 +942,19 @@ impl Workbench {
             }))
             .child(menu);
         div().flex().flex_col().flex_shrink_0()
-            .child(div().h(px(36.)).bg(rgb(0xF0F0F0)).border_b_1().border_color(rgb(ds::LINE)).flex().items_center().px_2().gap_1()
-                .child(ds::action("desktop-library","library",crate::i18n::action("desktop-library"),true).w(px(200.)).justify_start().bg(rgb(if reading{ds::SIDEBAR}else{ds::SURFACE})).border_1().border_color(rgb(ds::LINE)).on_click(cx.listener(|this,_,_,cx|{let r=this.desktop_show_library(cx);if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
+            .child(div().relative().h(px(36.)).bg(rgb(ds::SIDEBAR)).flex().items_center().px_2().gap_1()
+                // Paint the one-pixel page seam behind the tabs, so the
+                // selected contour can erase it instead of closing its base.
+                .child(div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(rgb(ds::LINE)))
+                .child(div().relative().h_full().w(px(200.)).flex_shrink_0().flex().items_end()
+                    .children(self.library_tab_selected(reading).then(crate::reader_tabs::library_tab_background))
+                    .child(div().id("desktop-library").tab_index(0).w_full().h(px(crate::reader_tabs::TAB_HEIGHT))
+                        .flex().items_center().px_3().text_sm().line_height(px(20.)).cursor_pointer()
+                        .text_color(rgb(if self.library_tab_selected(reading){ds::INK}else{ds::MUTED}))
+                        .hover(|s|s.text_color(rgb(ds::INK))).focus(|s|s.text_color(rgb(ds::INK)))
+                        .child(crate::i18n::compact("desktop-library"))
+                        .tooltip(|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::text("desktop-library")).build(window,cx))
+                        .on_click(cx.listener(|this,_,_,cx|{let r=this.desktop_show_library(cx);if let Err(e)=r{this.report(Err(e),"");}cx.notify();}))))
                 .child(self.render_reader_tabs(cx).unwrap_or_else(||div().flex_1()))
                 .child(ds::action("desktop-services","sync",crate::i18n::action("text.sync-and-backup"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_service_dialog(ServiceTab::Sync,window,cx){this.report(Err(e),"");}cx.notify();}))))
             .children((!reading).then_some(bar))
