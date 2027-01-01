@@ -285,3 +285,48 @@ unsafe, torn, unknown, or unresolved intent/stage/collision. Do not put private
 journal/stage/owner authority or device identity stamps in portable packages.
 Uncertain migrations need explicit inspect/repair and final durable settlement;
 do not auto-resume from a recovered record or remove either source or target.
+
+### Private V3 outer-tools section, not the research ZIP version switch
+
+The independent portable outer-tools section prototype has a canonical
+bounded V3 document with exact logical project/generation, ordered package
+IDs and only two exact relative member records per package:
+`outer-tools/<ptc_id>/manifest.json` and its declared `index.ts` or `main.py`.
+Each record includes byte length, SHA-256 and canonical base64 content.
+No device trust stamps, grants, private transaction state, credentials,
+runtime artifact, diagnostic or scratch files enter the section. Raw and
+decoded manifest/source validation and the existing ResultGuard apply.
+Unknown, extra, linked or ambiguous entries and any unresolved private
+journal/stage deny the capture rather than dropping material; another outer
+extension directory is not assumed reviewed. This prototype refuses packages
+with logs/tests/extra members until a separate safe full-package policy is
+reviewed. Existing inner legacy files remain separate and untouched.
+
+The private Linux capture uses the existing physical outer parent and
+cooperating lock, exact member identity and full-byte rereads. Owner preview
+displays relative members, lengths and hashes; original source identity is
+kept privately. It does not hold a lock while waiting for review. An exact
+one-use approval within 120s recaptures and compares current project, parent,
+member identities and complete data; the resulting private capture holds the
+tools lock and rechecks source/guard before returning exact section bytes.
+Windows/macOS capture is not available. The cross-platform parser validates
+canonical V3 section bytes only, not provider validity or owner authority.
+
+There is deliberately **no V3 ZIP import/export entry point or stage writer
+wired yet**. Existing V1/V2 archive behavior and legacy omission fixture remain
+unchanged; their whole-research export does not include these outer resources.
+Future integration must hold the actual reviewed project snapshot and the
+approved outer capture's physical lock through final no-replace ZIP
+publication, release the exact section only within that transaction, and bind
+its exact SHA/length in a versioned archive manifest. The current standalone
+checked-section accessor is an observation, not a durable publication fence.
+Restore must validate the entire section and exact archive SHA before library
+mutation or target publication; write only fixed selected members inside the
+new private project stage, verify and flush both package and ancestors, then
+use the existing whole-project no-replace commit. A local restore or parse
+must never grant loader activation or recreate a device trust/approval state.
+Existing archive staging is not yet a typed outer writer admission token; no
+standalone filesystem restore is provided here. Explicit legacy export may
+retain documented omission, but a future whole-research default must require
+the approved V3 route or give a specific unavailable reason when real outer
+authored resources exist. No dual-root or WebDAV change is introduced.
