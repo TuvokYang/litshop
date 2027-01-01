@@ -677,6 +677,8 @@ pub(super) struct AgentWindow{
     embedded:bool,
     caption_minimizable:bool,
     sidebar_collapsed:bool,
+    sidebar_width:f32,
+    pane_drag_pointer_x:f32,
     error:Option<String>,
     review:Option<(String,AgentLaunchReview,String,ReviewToken)>,
     launch_review_job:Option<LaunchReviewJob>,
@@ -739,7 +741,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,sidebar_width:research_panes::LEFT_DEFAULT,pane_drag_pointer_x:0.,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -2008,7 +2010,7 @@ impl AgentWindow{
         let palette=session_controls::composer_palette(cx);
         let c=&self.conversations[&self.active];
         let composer_focused=c.composer.read(cx).focus_handle(cx).is_focused(window)||c.source.read(cx).focus_handle(cx).is_focused(window);
-        let compact_composer=session_controls::composer_is_compact(f32::from(viewport.width)-self.research_dock_width(f32::from(viewport.width)).unwrap_or(0.),self.embedded,self.floating,self.sidebar_collapsed);
+        let compact_composer=session_controls::composer_is_compact(self.research_pane_layout(f32::from(viewport.width)).center);
         let weak=cx.weak_entity();
         let suggested=c.suggested_coordinator.as_ref().and_then(|(id,revision)|self.registry.profiles.iter().find(|p| &p.id==id&&p.revision==*revision&&litshop_research::study_project::StudyAgentRole::Coordinator.allows_profile(p)));
         let mut picker=agent_picker_choices(&self.registry);
@@ -2516,13 +2518,14 @@ impl Render for AgentWindow{
         let project_visible=self.project_ui.is_open()&&!self.project_navigation_blocked();
         let navigation_enabled=self.conversation_navigation_enabled();
         let weak=cx.weak_entity();
-        let side=div().w(px(if self.floating{142.}else{228.})).h_full().min_h_0().flex_shrink_0()
+        let pane_layout=self.research_pane_layout(f32::from(window.viewport_size().width));
+        let side=div().relative().w(px(pane_layout.left)).h_full().min_h_0().flex_shrink_0()
           .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().px_2().py_2().gap_2()
           .child(study_project_ui::research_sidebar_heading()
               .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().px_1().child(i18n::compact("workspace.research")))
               .child(self.render_research_create_menu(navigation_enabled, cx))
-              .children((!project_visible).then(||ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
-                .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))))
+              .child(ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
+                .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();}))))
           .child(div().id("agent-research-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
             .child(self.render_project_sidebar(cx))
             .child(study_project_ui::research_sidebar_heading().child(research_sidebar_title().flex_1().min_w_0().px_1().text_sm().child(i18n::compact("agent.chats")))
@@ -2540,7 +2543,8 @@ impl Render for AgentWindow{
                     let _=resume.update(cx,|this,cx|{let r=this.load_history(true,window,cx);this.report(r,cx);});
                 })).item(PopupMenuItem::new(i18n::text("lifecycle.history")).on_click(move|_,window,cx|{let _=lifecycle.update(cx,|this,cx|{let r=this.open_lifecycle_history(window,cx);this.report(r,cx);});}))
              }))
-            .child(div().flex_1()));
+            .child(div().flex_1()))
+          .children((!self.floating&&pane_layout.left>0.).then(||self.research_pane_handle(research_panes::Edge::Left,pane_layout,cx)));
         let body=if project_visible{self.render_study_projects(window,cx)}else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
                  else if self.add_profile_dialog{self.render_add_agent_picker(cx)}
                  else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,window,cx)}else{
@@ -2575,7 +2579,13 @@ impl Render for AgentWindow{
          .children(self.render_lifecycle_question(cx))
          .children(self.render_secret_request(cx))
          .children(self.render_lifecycle_recovery(cx))
-         .child(div().flex_1().min_h_0().flex().children((!self.sidebar_collapsed&&!self.config_open&&!self.project_navigation_blocked()).then_some(side))
+         .child(div().id("research-pane-layout").flex_1().min_h_0().min_w_0().flex()
+            .on_drag_move(cx.listener(Self::research_pane_drag_move))
+            .children((pane_layout.left>0.).then_some(side))
+            .children((pane_layout.left_rail>0.).then(||div().w(px(pane_layout.left_rail)).h_full().flex_shrink_0()
+                .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().items_center().py_1()
+                .child(ds::chat_action("research-left-reopen","sidebar",i18n::action("agent.expand-sidebar"),true)
+                    .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=false;cx.notify();})))))
             .child(div().flex_1().min_w_0().min_h_0().flex().child(body))
             .children((!self.floating&&!self.config_open&&!self.project_navigation_blocked()).then(||self.render_artifact_dock(f32::from(window.viewport_size().width),cx)).flatten()))
          .children(self.error.as_ref().filter(|_|!self.embedded).map(|e|div().max_h(px(100.)).id("agent-error").overflow_y_scroll().p_2().text_sm().text_color(rgb(0xB42318)).child(e.clone())));
@@ -2632,6 +2642,8 @@ mod context_compaction_ui;
 mod mcp_grant_ui;
 #[path="agent_browser_review.rs"]
 mod browser_review;
+#[path="research_panes.rs"]
+mod research_panes;
 #[path="agent_artifact_dock.rs"]
 mod artifact_dock;
 #[path="agent_lifecycle_review_ui.rs"]
