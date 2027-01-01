@@ -20,6 +20,7 @@ pub use agent_pdf_original::{AgentPdfOriginalProof,AgentPdfOriginalStage,MAX_AGE
 pub use agent_source::{AgentSourceLocator, AgentSourceSelection, AgentSourceSnapshot};
 mod evidence_note;
 pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSourceCheck, EvidenceVerificationReport, RecordedAnnotationLocation};
+pub mod editable_text;
 mod attachment_resources;
 mod attachment_ingest;
 mod import_unit;
