@@ -157,3 +157,25 @@ test('private native WebView2 menu transport consumes exact actual capability, n
  assert.equal(connectNativeWorkbenchMenu({...win,top:{}},{URL:'https://litshop.localhost/browser.html'},()=>{}),undefined);
  transport.dispose();assert.equal(receive,undefined);assert(changed>0);
 });
+
+test('canonical native read settings consumes its local view; actual editor remains original separately offered action',()=>{
+ let settingsRead=true,current;const requests=[],log=[];
+ const d=new WorkbenchMenuDispatcher(locals(log),{capability:()=>current,dispatch:v=>requests.push(v)},true,()=>settingsRead);
+ const readView=d.present('zh-CN','library');
+ assert(available(readView).includes('agent-settings'));
+ assert(d.consumeNativeSettingsRead(readView));assert(!d.consumeNativeSettingsRead(readView));
+ assert(!d.dispatch(readView,'agent-settings'));assert.deepEqual(requests,[]);assert.deepEqual(log,[]);
+ // Actual physical menu has now provided a fresh editor capability. The
+ // explicit editor request is the original action, never a local fake form.
+ current=cap(['agent-settings'],2);
+ const editView=d.present('zh-CN','library');assert.equal(d.dispatch(editView,'agent-settings'),true);
+ assert.deepEqual(requests,[intent('agent-settings',2,1)]);assert.deepEqual(log,[]);
+ assert.equal(d.dispatch(editView,'agent-settings'),false);
+ settingsRead=false;current=cap(['agent-settings'],3);
+ const fallback=d.present('zh-CN','library');assert(!d.consumeNativeSettingsRead(fallback));
+ assert(d.dispatch(fallback,'agent-settings'));assert.deepEqual(requests.at(-1),intent('agent-settings',3,2));
+ current=undefined;
+ const unavailable=d.present('zh-CN','library');assert(!available(unavailable).includes('agent-settings'));assert(!d.dispatch(unavailable,'agent-settings'));
+ settingsRead=true;const stale=d.present('zh-CN','library');settingsRead=false;
+ assert(!d.consumeNativeSettingsRead(stale));assert.equal(requests.length,2);
+});

@@ -3,7 +3,9 @@
  * approval, path or settings persistence is introduced. A physical owner must
  * supply an origin/frame-validated port and the actual AgentWindow bridge. */
 import {AgentSettingsView} from './agent-settings-view.js';
-import {decodeAgentSettings,matchSettingsIntent,type SettingsIntent,type SettingsSnapshot} from './agent-settings-contract.js';
+import {decodeNativeAgentSettingsOwnerSnapshot,decodeNativeAgentSettingsReadOnlySnapshot,matchSettingsIntent,type SettingsIntent,type SettingsSnapshot} from './agent-settings-contract.js';
+import type {BrowserReadHost} from './browser-host.js';
+export {decodeNativeAgentSettingsOwnerSnapshot,decodeNativeAgentSettingsReadOnlySnapshot} from './agent-settings-contract.js';
 
 type OwnerRead=Readonly<{version:1;type:'agent.settings.owner.read';binding:string}>;
 type OwnerRequest=Readonly<{version:1;type:'agent.settings.owner.request';binding:string;intent:SettingsIntent}>;
@@ -20,16 +22,6 @@ const uuid4=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-[0-9a-f]
 const record=(x:unknown):x is Record<string,unknown>=>x!==null&&typeof x==='object'&&!Array.isArray(x);
 const exact=(x:Record<string,unknown>,keys:readonly string[])=>Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
 
-/** Device-global owner read only. Never infer project/task configuration,
- * a pending permission review, workspace authority or an MCP grant here. */
-export function decodeNativeAgentSettingsOwnerSnapshot(raw:unknown):SettingsSnapshot|undefined{
- const s=decodeAgentSettings(raw,true);
- if(!s||!s.profiles||s.scope!==undefined||s.roleBindings!==undefined||s.workspacePolicy!==undefined||s.pending!==undefined||
-    s.capabilities.editResource||s.capabilities.editWorkspacePolicy||s.capabilities.reviewPending||
-    s.resources?.some(r=>r.level!=='global'||(r.module!=='skills'&&r.module!=='workflows')||r.editable||r.applied!==undefined)||
-    s.ownerRules?.some(r=>r.level!=='global'))return;
- return s;
-}
 export class NativeAgentSettingsOwnerController{
  private current?:SettingsSnapshot;
  private pending?:Pending;
@@ -92,10 +84,105 @@ export class NativeAgentSettingsOwnerController{
 export function mountNativeAgentSettingsOwner(root:HTMLElement,port:NativeAgentSettingsOwnerPort){
  if(!root.hasAttribute('data-litshop-native-settings-owner'))throw Error('Explicit native settings root required');
  let controller:NativeAgentSettingsOwnerController|undefined;
- const view=new AgentSettingsView(root,{send:intent=>{controller?.request(intent)}},true);
+ const view=new AgentSettingsView(root,{send:intent=>{controller?.request(intent)}},true,true);
  try{
   controller=new NativeAgentSettingsOwnerController(port,{update:s=>view.update(s),clear:()=>view.clear()});
   controller.read();
-  return {view,dispose:()=>controller?.dispose(),refresh:()=>controller?.read()};
- }catch(error){controller?.dispose();view.clear();throw error;}
+  return {view,dispose:()=>{controller?.dispose();view.dispose()},refresh:()=>controller?.read()};
+ }catch(error){controller?.dispose();view.dispose();throw error;}
+}
+
+/** Closed actual device-global read-only lane. A physical native owner must
+ * supply the bound GET adapter; this component never discovers a URL,
+ * opens an editor, sends a SettingsIntent or exposes settings write flags. */
+export interface NativeAgentSettingsReadOnlyPort{
+ read(signal:AbortSignal):Promise<unknown>;
+}
+export class NativeAgentSettingsReadOnlyController{
+ private current?:AbortController;
+ private last=0;
+ private disposed=false;
+ constructor(private readonly port:NativeAgentSettingsReadOnlyPort,private readonly sink:SettingsSink){}
+ async read():Promise<boolean>{
+  if(this.disposed)return false;
+  this.current?.abort();const current=new AbortController();this.current=current;this.sink.clear();
+  const live=()=>!this.disposed&&this.current===current&&!current.signal.aborted;
+  try{
+   const raw=await this.port.read(current.signal);
+   if(!live())return false;
+   const next=decodeNativeAgentSettingsReadOnlySnapshot(raw);
+   if(!next||next.revision<=this.last){this.sink.clear();return false;}
+   if(!this.sink.update(next)){this.sink.clear();return false;}
+   this.last=next.revision;return true;
+  }catch{if(live())this.sink.clear();return false;}
+  finally{if(this.current===current)this.current=undefined;}
+ }
+ dispose(){
+  if(this.disposed)return;
+  this.disposed=true;this.current?.abort();this.current=undefined;this.sink.clear();
+ }
+}
+/** Mount the existing canonical modal content only after the caller proves
+ * the actual native private main document and its read capability. No
+ * second DOM/CSS layout, default preview activation or fake settings. */
+export function mountNativeAgentSettingsReadOnly(root:HTMLElement,port:NativeAgentSettingsReadOnlyPort){
+ const doc=root.ownerDocument,win=doc.defaultView;
+ if(!root.hasAttribute('data-litshop-native-settings-owner')||doc.URL!=='https://litshop.localhost/browser.html'||!win||win.top!==win)
+  throw Error('Actual native settings owner required');
+ const view=new AgentSettingsView(root,undefined,true);
+ const controller=new NativeAgentSettingsReadOnlyController(port,{update:s=>view.update(s),clear:()=>view.clear()});
+ const ready=controller.read();
+ return {view,ready,refresh:()=>controller.read(),dispose:()=>{controller.dispose();view.dispose()}};
+}
+
+/** Bind an already existing canonical modal to the current real native
+ * BrowserReadHost. The caller supplies the original trusted menu click
+ * and exact owner-lifetime abort signal; no global mount or route guessing.
+ * Until a real capability exists, return no mount and issue no GET.
+ * Returns admission to presentation only, never permission to edit/save. */
+export function mountNativeAgentSettingsFromReadHost(
+ dialog:HTMLDialogElement,root:HTMLElement,backend:BrowserReadHost,activation:Event,owner:AbortSignal,
+){
+ if(activation.type!=='click'||activation.isTrusted!==true||owner.aborted||!backend.canReadAgentSettings())return undefined;
+ const doc=root.ownerDocument,win=doc.defaultView;
+ if(!root.hasAttribute('data-litshop-native-settings-owner')||doc.URL!=='https://litshop.localhost/browser.html'||!win||win.top!==win)return undefined;
+ const current=()=>!owner.aborted&&dialog.open&&dialog.isConnected&&root.isConnected&&dialog.contains(root)&&
+  root.ownerDocument===dialog.ownerDocument&&backend.canReadAgentSettings();
+ if(!current())return undefined;
+ // The existing lower mount checks the exact private top document.
+ const mounted=mountNativeAgentSettingsReadOnly(root,{read:async signal=>{
+  if(!current()||signal.aborted)throw Error('Native settings view retired');
+  const snapshot=await backend.agentSettings(AbortSignal.any([signal,owner]));
+  if(!current()||signal.aborted)throw Error('Native settings view retired');
+  return snapshot;
+ }});
+ let disposed=false;
+ const dispose=()=>{
+  if(disposed)return;
+  disposed=true;dialog.removeEventListener('close',dispose);owner.removeEventListener('abort',dispose);
+  mounted.dispose();
+ };
+ dialog.addEventListener('close',dispose,{once:true});owner.addEventListener('abort',dispose,{once:true});
+ if(!current())dispose();
+ // No automatic polling/retry or additional refresh UI.
+ return {ready:mounted.ready,dispose};
+}
+
+/** Exact actual top-frame presentation retirement event. This is not a
+ * capability, command, generic callback or auto-reopen. The physical
+ * host independently clears its real settings read lane before conceal. */
+export function connectNativeAgentSettingsClear(win:Window,doc:Document,clear:()=>void):(()=>void)|undefined{
+ if(doc.URL!=='https://litshop.localhost/browser.html'||win.top!==win)return;
+ try{
+  type Port={addEventListener(type:'message',listener:(event:{data:unknown})=>void):void;removeEventListener(type:'message',listener:(event:{data:unknown})=>void):void};
+  const port=(win as unknown as {chrome?:{webview?:Port}}).chrome?.webview;
+  if(!port||typeof port.addEventListener!=='function'||typeof port.removeEventListener!=='function')return;
+  let live=true;
+  const receive=(event:{data:unknown})=>{
+   const data=event.data;
+   if(live&&record(data)&&exact(data,['version','type'])&&data.version===1&&data.type==='workbench.settings.clear')clear();
+  };
+  port.addEventListener('message',receive);
+  return ()=>{if(!live)return;live=false;try{port.removeEventListener('message',receive)}catch{/* actual owner retirement is independent */}};
+ }catch{return;}
 }

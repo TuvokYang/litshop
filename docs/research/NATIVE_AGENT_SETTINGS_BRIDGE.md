@@ -1,0 +1,159 @@
+# Native Agent configuration owner boundary
+
+The canonical `AgentSettingsView` retains its original model configuration,
+MCP, Skills, Workflows and Rules presentation. The native-only entry is
+`mountNativeAgentSettingsOwner`; the ordinary browser preview continues to
+have no owner settings channel.
+
+`NativeAgentSettingsRead` reuses the existing settings owner's physical
+device configuration fence and read projection. Profile rows contain only
+the closed owner-display summary, not executable paths, arguments, custom
+prompt bodies, secret values or arbitrary provider configuration. Exact
+profile identity and revision remain private local presentation witnesses.
+Catalog values are labelled reference data, not live ACP observations.
+Global built-in selections and the global saved Rules layer are read from
+their actual catalogues. Unavailable optional data is omitted; no project,
+task or workspace permission is inferred from global settings.
+
+`NativeAgentSettingsBridge` binds the existing native settings AgentWindow
+to its actual Workbench/library epoch. Reading runs on the background lane.
+A read-only presentation has no editing capabilities. A physical host that
+can demonstrably reveal the existing GPUI native forms may request a
+one-use form handoff; the exact view, profile revision, complete private
+registry witness and owner lifetime are rechecked. Add uses the existing
+owned add dialog, edit selects the same actual form, delete opens the
+existing confirmation only, and a role switch changes only the visible
+native draft. The original explicit Save or Delete confirmation and the
+existing registry revision/CAS remain the sole persistence paths. The
+renderer cannot provide a save decision, permission approval, arbitrary
+path, resource write, model launch, or research/task Rules scope.
+
+## Actual acceptance
+
+- Read projection source `0179afba20c78dc8b0680a14e37f0b8bea40e6e1`,
+  independently combined candidate
+  `fefb42ef94253135d3e8d2463fedaa51be991cbe`: locked RPC test build and the
+  two targeted tests in `native_agent_settings_view::tests` passed (2/2,
+  0.16s), including real absent-config read without initialization, exact
+  saved configuration projection, dynamic credential guard and stale
+  registry refusal.
+- Native bridge and canonical source
+  `6d4844142c2a69d446d8549f85192898d73c6a50`, combined candidate
+  `82d3b91f99f063123e24b383098d64f71aba99f9`: actual locked GUI test build
+  completed in 1m44s. `native_agent_settings_bridge::tests` passed (2/2)
+  for the exact existing owner scope and closed intent wire. The new
+  TypeScript owner-controller tests passed (3/3), including the global-only
+  display, stale/duplicate/forged intents and uncertainty without retry.
+
+Reproduce with `cargo test --locked --offline -p litshop-rpc --lib native_agent_settings_view::tests::`,
+the GUI binary's `native_agent_settings_bridge::tests::` selector, and
+`cd ui/webview && node build.mjs && node --test test/native-agent-settings-owner.test.mjs`.
+These are actual read-projection, owner-gate and presentation-contract
+checks, not physical Windows WebView2 acceptance. The source does not
+register a physical settings IPC lane or automatically activate native
+form capabilities; that requires the genuine window owner and a proven
+surface-takeover path.
+
+## Read-only canonical settings lane
+
+Source checkpoint `9bc65938149a373dd0a015cbf1185c693288ec90` adds the
+host-only `NativeAgentSettingsReadLane` bound to the explicitly reviewed
+same device config root and the actual owner/job lifetime. Each read has
+a fresh view and revision; all seven action capabilities remain false.
+The same `AgentSettingsView` can present the validated owner-only read
+snapshot with no command host. The physical private main-frame read-only
+mount does not discover a URL or enable ordinary preview. The existing
+native form handoff mount requires a trusted user activation. Closing or
+retiring views does not mutate the settings database or live prompts.
+
+Future physical routing must enable only the closed `GET agent/settings`
+read (no request body) if the actual host retains this same reviewed
+device owner. The canonical top-level modal must not claim a new editor,
+MCP connection, research/task Rules, save, or approval capability until
+each is independently wired. The existing native GPUI editor remains an
+actual separate handler. No physical route has been activated by this
+checkpoint.
+
+Actual normal-union integration commit
+`41a5d419a49be6a88a029b0a3e01e58bfa8f6a2e`
+(tree `e12d3c8c1b00552b06e53dabee270c81b6ef0402`):
+- Locked RPC full suite: 42 passed, 0 failed, 3 ignored, 19.78s. All four
+  settings read tests passed, including both new lane tests for exact
+  reviewed root, owner retirement, truthful empty state, saved-config
+  refresh, dynamic guard refusal and physical root replacement.
+- Shared WebView `npm test`: 169 total, 168 passed, 0 failed, 1 browser
+  skip. All five settings owner/read-only controller tests passed.
+
+The latest Chromium DOM/real-gesture fixture source has not yet been
+executed in this combined candidate. These results do not certify
+physical Windows WebView2 rendering or actual settings route activation.
+
+## Closed native GET adapter and saved MCP presentation
+
+Source `e263cb2178ba7f1077e2f579cef65c31fe7e300d` follows the normal
+merge of the settings bridge and canonical host-mode ancestor
+`3aea9b78b9ab0c2a971792918c677c05e7e02b37`. The original shared SettingsView
+remains the only layout. The native BrowserReadHost's closed GET
+`/api/preview/agent/settings` requires the actual native-only optional
+`agentSettingsRead: true` capability. A later capability probe, owner
+retirement or abort fences that read. The modal helper requires a trusted
+menu click, exact private top document, an already-open existing modal
+and current owner lifetime; closing/retirement aborts and clears the view.
+No automatic read on the HTTP preview, polling, save, role mutation,
+provider launch or synthetic approval is introduced.
+
+The optional saved MCP list depicts actual saved outbound device presets
+only. The strict bounded shape carries name/kind/saved state, with no
+endpoint, preset ID, enable control, connection status or permission.
+Absent data is unavailable; an actual empty list means unconfigured.
+Equal saved names are not fabricated into one preset.
+
+Actual normal-union integration
+`7ef7cf4ba9dd0c02ea6b3d1262cccfdcf15d3591`
+(tree `d3019c47eb87d2f51a12db01cd44e9e6ba2b8162`) included the saved-MCP
+Rust projection, settings GET adapter and actual Task transport. The
+working BrowserReadHost's settings prevalidation and Task read fence
+were preserved together; exact static asset whitelist entries were
+unioned. Actual shared WebView `npm test`: 176 total, 175 passed,
+0 failed, 1 skipped in 7.73s. All eight settings tests passed, including
+saved MCP absent/empty/forged-row validation, closed native GET,
+capability epoch, abort and owner retirement.
+
+This is actual shared TypeScript regression evidence, not physical
+Windows WebView2 activation or latest modal visual acceptance. The
+actual native host must still wire the reviewed device settings read
+route, capability and existing canonical modal opening.
+
+## Existing canonical settings modal and real native editor handoff
+
+Source `9f079d10a08db0f65109af4d8578651c979972e5` follows the normal
+two-parent settings/pagination merge `0b1b0ea4a415b5ef56d7e47915e98ba49fc20456`
+and retains the exact integrated BrowserReadHost and asset whitelist.
+The existing Agent settings menu opens the original shared read-only
+modal only on a trusted user click with the current real native settings
+read capability. A single explicit Edit settings header action is
+offered only if the native menu reports its actual existing AgentSettings
+action. It re-fetches the real current menu capability and retires the
+canonical modal and read projection before invoking original native
+action19. That genuine editor retains its existing owner, form, save and
+confirmation semantics. No per-profile action, role toggle or permission
+is fabricated. Without a settings read capability the original native
+editor menu action remains the actual fallback.
+
+The exact physical `workbench.settings.clear` top-frame presentation
+retirement event independently invalidates the modal and read permit.
+It does not reuse reader or task clear events, launch a new modal or
+authorize a write. A subsequent explicit Tools menu open may verify a
+new actual read capability; there is no automatic read or reopen.
+
+Actual integrated source `8baa5c6d9add826dcda4e3ad124423352620bb78`
+(tree `e3f31b14fa7c6ed2e5cb84914ac68aa2687a0bb8`): full shared WebView
+`npm test` 185 total, 184 passed, 0 failed, 1 skipped in 8.28s. The
+new exact settings menu consumption/native-editor distinction and
+settings-specific clear tests passed along with the existing settings
+read and lifecycle tests. The optional
+`node test/native-settings-workbench.browser.mjs` source uses a controlled
+private-origin transport and real Chromium pointer events; this latest
+fixture has not run successfully because the available Chromium wrapper/
+CDP environment could not launch the required browser. No physical
+Windows GUI or latest Chromium visual/click acceptance is claimed.

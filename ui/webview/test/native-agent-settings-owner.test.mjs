@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {NativeAgentSettingsOwnerController,decodeNativeAgentSettingsOwnerSnapshot} from '../dist/native-agent-settings-owner.js';
+import {NativeAgentSettingsOwnerController,decodeNativeAgentSettingsOwnerSnapshot,NativeAgentSettingsReadOnlyController,decodeNativeAgentSettingsReadOnlySnapshot,mountNativeAgentSettingsFromReadHost,connectNativeAgentSettingsClear} from '../dist/native-agent-settings-owner.js';
+import {BrowserReadHost} from '../dist/browser-host.js';
+import {decodeAgentSettings} from '../dist/agent-settings-contract.js';
 const binding='1'.repeat(64);
 const cap={editRoles:false,editWorkspacePolicy:false,editResource:false,reviewPending:false,addProfile:false,editProfile:false,deleteProfile:false};
 const profile={id:'profile-1',revision:3,name:'Actual profile',enabled:true,roles:['researcher']};
@@ -59,4 +61,117 @@ test('transport uncertainty keeps exact request pending, no retry or optimistic 
  f.port.post=()=>{throw Error('unknown admission')};
  assert.equal(f.controller.request(intent(s)),false);assert.equal(f.controller.request(intent(s)),false);
  assert.deepEqual(f.current().profiles[0].roles,['researcher']);
+});
+
+test('actual native read-only settings projection retains saved rows but never action flags or foreign scope',()=>{
+ const s=snapshot(7);
+ assert.deepEqual(decodeNativeAgentSettingsReadOnlySnapshot(s),s);
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot(snapshot(7,true)),undefined,'native form flags require a separate owner handoff');
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot({...s,scope:{projectId:'foreign',generation:1}}),undefined);
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot({...s,resources:[{...s.resources[0],module:'mcp'}]}),undefined);
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot({...s,ownerRules:[{level:'task',savedRevision:'1',rules:['private']}]}),undefined);
+});
+test('actual read-only settings controller serial view lifecycle; stale, denied, and disposed reads have no effect',async()=>{
+ let current,clears=0;
+ const pending=[],updates=[];
+ const controller=new NativeAgentSettingsReadOnlyController({read:signal=>new Promise((resolve,reject)=>pending.push({signal,resolve,reject}))},{
+  clear:()=>{current=undefined;clears++},update:s=>{updates.push(s);current=s;return true}
+ });
+ const first=controller.read(),second=controller.read();
+ assert(pending[0].signal.aborted);assert.equal(current,undefined);
+ pending[0].resolve(snapshot(99));assert.equal(await first,false);
+ pending[1].resolve(snapshot(1));assert.equal(await second,true);assert.equal(current.revision,1);
+ const denied=controller.read();assert.equal(current,undefined);pending[2].resolve(snapshot(2,true));
+ assert.equal(await denied,false);assert.equal(current,undefined);
+ const replay=controller.read();pending[3].resolve(snapshot(1));assert.equal(await replay,false);
+ const fresh=controller.read();pending[4].resolve(snapshot(3));assert.equal(await fresh,true);assert.equal(current.revision,3);
+ const failed=controller.read();pending[5].reject(Error('unavailable'));assert.equal(await failed,false);assert.equal(current,undefined);
+ const closing=controller.read();controller.dispose();assert(pending[6].signal.aborted);pending[6].resolve(snapshot(4));assert.equal(await closing,false);
+ assert.equal(await controller.read(),false);assert.deepEqual(updates.map(s=>s.revision),[1,3]);assert(clears>=7);
+});
+
+const mcp={name:'Research provider',kind:'outbound',state:'saved'};
+test('device saved MCP presets are inert exact display rows; missing differs from genuine empty',()=>{
+ const s=snapshot(7);
+ const actual={...s,mcpPresets:[mcp,{...mcp}]}; // duplicate names are different real saved presets
+ assert.deepEqual(decodeNativeAgentSettingsReadOnlySnapshot(actual),actual);
+ assert.deepEqual(decodeNativeAgentSettingsReadOnlySnapshot({...s,mcpPresets:[]}).mcpPresets,[]);
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot(s).mcpPresets,undefined);
+ assert.equal(decodeAgentSettings({...s,profiles:undefined,resources:undefined,ownerRules:undefined,mcpPresets:[]},false),undefined);
+ for(const row of [{...mcp,id:'private'},{...mcp,enabled:true},{...mcp,endpoint:'https://example.com'},
+  {...mcp,state:'connected'},{...mcp,kind:'inbound'},{...mcp,name:'x/y'},{...mcp,name:'C:\\private'},
+  {...mcp,name:'\u202Ehidden'},{...mcp,name:' api-key '},{...mcp,name:'sk-fixture'},{...mcp,name:'文'.repeat(43)}])
+  assert.equal(decodeNativeAgentSettingsReadOnlySnapshot({...s,mcpPresets:[row]}),undefined);
+ assert.equal(decodeNativeAgentSettingsReadOnlySnapshot({...s,mcpPresets:Array(65).fill(mcp)}),undefined);
+});
+const baseCaps={version:1,readOnly:true,library:true,researchProgress:true};
+const realSettings={...snapshot(1),viewId:'11111111-1111-4111-8111-111111111111',mcpPresets:[mcp]};
+test('actual native BrowserReadHost requires current capability and uses only closed settings GET',async()=>{
+ const calls=[];let nextCaps=baseCaps,nextSettings=realSettings;
+ const fetcher=async(url,init)=>{
+  calls.push({url,init});
+  return Response.json(url.endsWith('/capabilities')?nextCaps:nextSettings);
+ };
+ const native=BrowserReadHost.nativeRead(fetcher);
+ assert.equal(native.canReadAgentSettings(),false);
+ await assert.rejects(native.agentSettings());assert.equal(calls.length,0);
+ assert.equal((await native.capabilities()).agentSettingsRead,undefined);
+ await assert.rejects(native.agentSettings());assert.equal(calls.length,1);
+ nextCaps={...baseCaps,agentSettingsRead:true};
+ const browser=new BrowserReadHost(fetcher);
+ await assert.rejects(browser.capabilities());
+ assert.equal(browser.canReadAgentSettings(),false);
+ await assert.rejects(browser.agentSettings());
+ assert.equal((await native.capabilities()).agentSettingsRead,true);
+ assert(native.canReadAgentSettings());
+ const before=calls.length;
+ assert.deepEqual(await native.agentSettings(),realSettings);
+ assert.equal(calls.length,before+1);
+ const {url,init}=calls.at(-1);
+ assert.equal(url,'/api/preview/agent/settings');assert.equal(init.method,'GET');assert.equal(init.body,undefined);
+ assert.equal(init.headers['X-Litshop-Preview'],'1');assert.equal(init.credentials,'omit');assert.equal(init.cache,'no-store');assert.equal(init.redirect,'error');
+ // Existing canonical modal opener must not issue even a read for an
+ // untrusted synthetic DOM click or an already retired owner.
+ const noReads=calls.length;
+ assert.equal(mountNativeAgentSettingsFromReadHost({}, {}, native,{type:'click',isTrusted:false},new AbortController().signal),undefined);
+ const owner=new AbortController();owner.abort();
+ assert.equal(mountNativeAgentSettingsFromReadHost({}, {}, native,{type:'click',isTrusted:true},owner.signal),undefined);
+ assert.equal(calls.length,noReads);
+ for(const malformed of [{...realSettings,viewId:'arbitrary'},{...realSettings,scope:{projectId:'foreign',generation:1}},
+  {...realSettings,capabilities:{...cap,editRoles:true}},{...realSettings,mcpPresets:[{...mcp,endpoint:'https://example.com'}]}]){
+  nextSettings=malformed;await assert.rejects(native.agentSettings());
+ }
+ nextCaps={...baseCaps,agentSettingsRead:false};
+ await assert.rejects(native.capabilities());assert.equal(native.canReadAgentSettings(),false);
+ const rejected=calls.length;await assert.rejects(native.agentSettings());assert.equal(calls.length,rejected);
+});
+test('actual settings read is fenced by new capability epoch, abort, and owner retirement',async()=>{
+ let held,reads=0;
+ const host=BrowserReadHost.nativeRead(async(url)=>{
+  if(url.endsWith('/capabilities'))return Response.json({...baseCaps,agentSettingsRead:true});
+  reads++;return new Promise(resolve=>{held=resolve});
+ });
+ await host.capabilities();
+ const old=host.agentSettings();assert.equal(reads,1);
+ await host.capabilities();held(Response.json(realSettings));await assert.rejects(old,'new physical capability supersedes previous read');
+ const c=new AbortController(),aborted=host.agentSettings(c.signal);assert.equal(reads,2);c.abort();
+ held(Response.json(realSettings));await assert.rejects(aborted);
+ const closing=host.agentSettings();assert.equal(reads,3);host.retireAgentSettingsRead();held(Response.json(realSettings));
+ await assert.rejects(closing);assert.equal(host.canReadAgentSettings(),false);
+ await assert.rejects(host.agentSettings());assert.equal(reads,3);
+});
+
+test('only actual private top-frame settings clear event retires; no task/reader reuse or automatic opening',()=>{
+ let receive,cleared=0,removed=false;
+ const port={addEventListener(type,fn){assert.equal(type,'message');receive=fn},removeEventListener(type,fn){assert.equal(type,'message');assert.equal(fn,receive);removed=true}};
+ const win={chrome:{webview:port}};win.top=win;
+ assert.equal(connectNativeAgentSettingsClear(win,{URL:'http://127.0.0.1/browser.html'},()=>{cleared++}),undefined);
+ assert.equal(connectNativeAgentSettingsClear(win,{URL:'https://litshop.localhost/browser.html?other'},()=>{cleared++}),undefined);
+ assert.equal(connectNativeAgentSettingsClear({top:win,chrome:win.chrome},{URL:'https://litshop.localhost/browser.html'},()=>{cleared++}),undefined);
+ const release=connectNativeAgentSettingsClear(win,{URL:'https://litshop.localhost/browser.html'},()=>{cleared++});assert(release);
+ for(const data of [{version:1,type:'workbench.task.clear'},{version:1,type:'workbench.reader.clear'},{version:1,type:'workbench.settings.ready'},
+  {version:2,type:'workbench.settings.clear'},{version:1,type:'workbench.settings.clear',other:true}])receive({data});
+ assert.equal(cleared,0);
+ receive({data:{version:1,type:'workbench.settings.clear'}});assert.equal(cleared,1);
+ release();assert(removed);receive({data:{version:1,type:'workbench.settings.clear'}});assert.equal(cleared,1);
 });

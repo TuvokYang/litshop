@@ -3,7 +3,7 @@
 //! no daemon, provider probe, file initialization, write capability, mutable
 //! form, raw AgentProfile, authentication secret or arbitrary path crosses
 //! this boundary.
-use crate::{agent_settings_owner::{AgentSettingsDisplay,AgentSettingsOwner},MAX_SAFE_ID};
+use crate::{agent_settings_owner::{AgentSettingsDisplay,AgentSettingsOwner},roots::RootBinding,MAX_SAFE_ID};
 use anyhow::{ensure,Context,Result};
 use litshop_plugins::{agent_profiles::{default_registry_path,AgentRegistry,AgentRoleKind},
     execution_result_guard::ResultGuard};
@@ -71,8 +71,17 @@ impl NativeAgentSettingsRead{
     }
     fn at_existing_root(root:&Path)->Result<Self>{Ok(Self{owner:AgentSettingsOwner::open(root,false)?})}
     pub fn verify_device_path(&self)->Result<()>{
-        ensure!(default_registry_path()?==self.owner.registry_path(),"Device settings owner changed");
-        self.owner.verify_controls(None)
+        self.verify_expected_registry(&default_registry_path()?)
+    }
+    fn verify_expected_registry(&self,expected:&Path)->Result<()>{
+        // Compare physically validated canonical root, not the lexical
+        // default path (Windows may return a verbatim drive prefix).
+        // Both the expected root and the retained owner independently
+        // validate their current physical identity without path fallback.
+        let root=expected_config_root(expected)?;
+        ensure!(root.path().join("agent-profiles.json")==self.owner.registry_path(),"Device settings owner changed");
+        self.owner.verify_controls(None)?;
+        root.verify()
     }
     pub fn read(&self,locale:&str,view_id:&str,revision:u64,guard:&ResultGuard)->Result<NativeAgentSettingsSnapshot>{
         self.verify_device_path()?;
@@ -151,10 +160,142 @@ impl NativeAgentSettingsRead{
         self.owner.verify_controls(None)
     }
 }
+
+/// Device-global configuration only; the request never supplies an arbitrary
+/// file or path. This checks ordinary physical identity, not a hostile OS
+/// filesystem sandbox.
+fn expected_config_root(expected_registry:&Path)->Result<RootBinding>{
+    ensure!(expected_registry.file_name().and_then(|n|n.to_str())==Some("agent-profiles.json"),"Device configuration unavailable");
+    RootBinding::open(expected_registry.parent().context("Device configuration unavailable")?)
+}
+
+/// Actual host-owned read-only serial lane for the canonical SettingsView.
+/// It deliberately has no command, approval, profile update, provider or
+/// launch methods. The foreground/physical owner must opt in with its
+/// already reviewed device root and current owner/job epoch callback; hold
+/// the existing lifetime witness when rebuilding the lane after retirement.
+/// No renderer-supplied path or implicit config initialization.
+pub struct NativeAgentSettingsReadLane{
+    reader:NativeAgentSettingsRead,
+    reviewed:RootBinding,
+    guard:ResultGuard,
+    revision:u64,
+    retired:bool,
+}
+impl NativeAgentSettingsReadLane{
+    pub fn open_reviewed_device(reviewed_config:&Path,guard:ResultGuard,current:&dyn Fn()->bool)->Result<Self>{
+        Self::bind(reviewed_config,&default_registry_path()?,guard,current)
+    }
+    fn bind(reviewed_config:&Path,expected_registry:&Path,guard:ResultGuard,current:&dyn Fn()->bool)->Result<Self>{
+        ensure!(current(),"Native settings owner changed");
+        let reviewed=RootBinding::open(reviewed_config)?;
+        let expected=expected_config_root(expected_registry)?;
+        ensure!(reviewed.path()==expected.path(),"Device settings root differs from reviewed configuration");
+        reviewed.verify()?;expected.verify()?;
+        let reader=NativeAgentSettingsRead::at_existing_root(reviewed.path())?;
+        reader.verify_expected_registry(expected_registry)?;
+        reviewed.verify()?;
+        ensure!(current(),"Native settings owner changed");
+        Ok(Self{reader,reviewed,guard,revision:0,retired:false})
+    }
+    fn verify(&mut self,expected_registry:&Path,current:&dyn Fn()->bool)->Result<()>{
+        ensure!(!self.retired,"Native settings owner retired");
+        let result=(||{
+            ensure!(current(),"Native settings owner changed");
+            self.reviewed.verify()?;
+            self.reader.verify_expected_registry(expected_registry)?;
+            ensure!(current(),"Native settings owner changed");
+            Ok(())
+        })();
+        if result.is_err(){self.retired=true;}
+        result
+    }
+    pub fn retired(&self)->bool{self.retired}
+    pub fn retire(&mut self){self.retired=true;}
+    /// Only a fresh explicit GET agent/settings on the real owner lane
+    /// should call this. Host supplies locale; renderer selects no scope.
+    /// Fresh registry edits can be observed on later explicit reads, not
+    /// used as grants. A revoked owner/root cannot be resurrected here.
+    pub fn read(&mut self,locale:&str,current:&dyn Fn()->bool)->Result<Value>{
+        let expected=default_registry_path().inspect_err(|_|self.retire())?;
+        self.read_expected(locale,&expected,current)
+    }
+    fn read_expected(&mut self,locale:&str,expected_registry:&Path,current:&dyn Fn()->bool)->Result<Value>{
+        self.verify(expected_registry,current)?;
+        ensure!(matches!(locale,"zh-CN"|"en-US"),"Invalid owner settings locale");
+        let revision=self.revision.checked_add(1).filter(|n|*n<=MAX_SAFE_ID).context("Native settings view limit")?;
+        self.revision=revision;
+        let snapshot=self.reader.read_current(locale,&uuid::Uuid::new_v4().to_string(),revision,&self.guard);
+        // Even error results recheck owner/root so that a failed old view
+        // cannot allow later reuse of a revoked or replaced owner.
+        self.verify(expected_registry,current)?;
+        let snapshot=snapshot?;
+        let value=snapshot.value().clone();
+        ensure!(value["capabilities"].as_object().is_some_and(|caps|caps.len()==7&&caps.values().all(|v|v.as_bool()==Some(false))),"Read-only settings capability changed");
+        self.guard.check_json(&value)?;
+        let bytes=serde_json::to_vec(&value)?;
+        ensure!(bytes.len()<=crate::MAX_FRAME_BYTES,"Agent settings projection bound");
+        self.guard.check_bytes(&bytes)?;
+        self.verify(expected_registry,current)?;
+        Ok(value)
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
     use litshop_plugins::agent_profiles::AgentProfile;
+
+    #[test]
+    fn actual_native_settings_read_lane_exact_root_owner_and_empty_read_only()->Result<()>{
+        let tmp=tempfile::tempdir()?;let base=tmp.path().canonicalize()?;
+        let root=base.join("litshop");std::fs::create_dir(&root)?;
+        let other=base.join("other");std::fs::create_dir(&other)?;
+        let registry=root.join("agent-profiles.json");
+        let guard=ResultGuard::default();
+        assert!(NativeAgentSettingsReadLane::bind(&other,&registry,guard.clone(),&||true).is_err());
+        assert!(NativeAgentSettingsReadLane::bind(&root,&registry,guard.clone(),&||false).is_err());
+        let mut lane=NativeAgentSettingsReadLane::bind(&root,&registry,guard,&||true)?;
+        let first=lane.read_expected("zh-CN",&registry,&||true)?;
+        assert_eq!(first["revision"],1);assert_eq!(first["profiles"],json!([]));
+        assert_eq!(first["ownerRules"],json!([{"level":"global","savedRevision":"0","rules":[]}]));
+        assert!(first["capabilities"].as_object().unwrap().values().all(|b|b==false));
+        let second=lane.read_expected("en-US",&registry,&||true)?;
+        assert_eq!(second["revision"],2);assert_ne!(first["viewId"],second["viewId"]);
+        assert_eq!(second["locale"],"en-US");assert_eq!(std::fs::read_dir(&root)?.count(),0);
+        assert_eq!(std::fs::read_dir(&other)?.count(),0);
+        assert!(lane.read_expected("zh-CN",&registry,&||false).is_err()&&lane.retired());
+        assert!(lane.read_expected("zh-CN",&registry,&||true).is_err());
+        Ok(())
+    }
+    #[test]
+    fn actual_native_settings_read_lane_rechecks_registry_and_retires_replaced_root()->Result<()>{
+        let tmp=tempfile::tempdir()?;let base=tmp.path().canonicalize()?;
+        let root=base.join("litshop");std::fs::create_dir(&root)?;
+        let registry=root.join("agent-profiles.json");
+        let mut stored=AgentRegistry::default();
+        let profile=AgentProfile::new("Saved fixture".into(),root.join("private-program"))?;
+        let revision=profile.revision;stored.insert(profile)?;stored.save(&registry)?;
+        let guard=ResultGuard::default();
+        let mut lane=NativeAgentSettingsReadLane::bind(&root,&registry,guard.clone(),&||true)?;
+        let before=lane.read_expected("en-US",&registry,&||true)?;
+        assert_eq!(before["profiles"][0]["name"],"Saved fixture");
+        assert!(!serde_json::to_string(&before)?.contains("private-program"));
+        let mut changed=AgentRegistry::load(&registry)?;
+        let mut p=changed.profiles[0].clone();p.name="Changed fixture".into();p.revision+=1;
+        changed.update(p,revision)?;changed.save(&registry)?;
+        let after=lane.read_expected("en-US",&registry,&||true)?;
+        assert_eq!(after["profiles"][0]["name"],"Changed fixture");
+        guard.replace_matcher(std::sync::Arc::new(|bytes|bytes.windows(b"Changed fixture".len()).any(|part|part==b"Changed fixture")));
+        assert!(lane.read_expected("en-US",&registry,&||true).is_err());
+        assert!(!lane.retired(),"data disclosure failure isn't a root replacement");
+        let old=base.join("held");std::fs::rename(&root,&old)?;std::fs::create_dir(&root)?;
+        assert!(lane.read_expected("en-US",&registry,&||true).is_err()&&lane.retired());
+        assert_eq!(std::fs::read_dir(&root)?.count(),0);
+        std::fs::remove_dir(&root)?;std::fs::rename(&old,&root)?;
+        assert!(lane.read_expected("en-US",&registry,&||true).is_err(),"old retired lane cannot resurrect even after root restored");
+        Ok(())
+    }
     #[test]
     fn actual_native_settings_snapshot_absent_registry_is_read_only()->Result<()>{
         let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
