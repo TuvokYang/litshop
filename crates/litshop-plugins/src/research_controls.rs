@@ -20,11 +20,29 @@ pub(crate) fn forbidden_descriptor(s: &str) -> bool {
         || ["权限","自动批准","自动审批","自动允许","免确认","跳过确认","无需确认","全部信任","全权访问","沙箱","工作树","计划模式","执行模式","绕过"]
             .iter().any(|word|s.contains(word))
 }
+/// A source-labeled provider selection, not a measured model capacity or
+/// a numeric interpretation of the provider's arbitrary choice IDs.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ModelCapacityControl{ContextWindow,MaxOutput}
+fn output_id(id:&str)->bool{
+    matches!(normalized(id).as_str(),"maxoutput"|"maxoutputtokens"|"outputtokenlimit"|"outputlimit")
+}
+fn output_category(category:Option<&str>)->bool{
+    matches!(category,Some("max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit"))
+}
+pub(crate) fn capacity_control(category:Option<&str>,id:&str)->Option<ModelCapacityControl>{
+    let context_category=matches!(category,None|Some("model_config"|"context_size"|"_context_size"|"context_window"|"_context_window"));
+    let context_id=matches!(normalized(id).as_str(),"context"|"contextsize"|"contextwindow"|"contexttokens"|"contextwindowtokens");
+    if context_category&&context_id{return Some(ModelCapacityControl::ContextWindow);}
+    if output_id(id)&&(matches!(category,None|Some("model_config"))||output_category(category)){return Some(ModelCapacityControl::MaxOutput);}
+    None
+}
 pub(crate) fn descriptor_allowed(category:Option<&str>,id:&str,label:&str,description:Option<&str>)->bool {
     let category_allowed=match category{
         Some("model"|"thought_level"|"model_config"|"context_size"|"_context_size"|"context_window"|"_context_window"|"speed"|"_speed")=>true,
+        category if output_category(category)=>output_id(id),
         None=>matches!(normalized(id).as_str(),
-            "model"|"modelid"|"modelselection"|"thoughtlevel"|"reasoningeffort"|"reasoning"|"reasoninglevel"|"context"|"contextsize"|"contextwindow"|"speed"|"fastmode"),
+            "model"|"modelid"|"modelselection"|"thoughtlevel"|"reasoningeffort"|"reasoning"|"reasoninglevel"|"context"|"contextsize"|"contextwindow"|"speed"|"fastmode")||output_id(id),
         _=>false,
     };
     category_allowed&&!forbidden_descriptor(id)&&!forbidden_descriptor(label)&&description.is_none_or(|s|!forbidden_descriptor(s))
@@ -57,6 +75,9 @@ pub(crate) fn raw_option_allowed(row:&Value)->bool {
     let category=match row.get("category"){None|Some(Value::Null)=>None,Some(Value::String(v))=>Some(v.as_str()),_=>return false};
     let description=match row.get("description"){None|Some(Value::Null)=>None,Some(Value::String(v))=>Some(v.as_str()),_=>return false};
     if !descriptor_allowed(category,id,label,description){return false;}
+    // Output capacity is an exact advertised selection, never a Boolean
+    // toggle or inferred arbitrary numeric input from a catalog value.
+    if (output_category(category)||output_id(id))&&row["type"].as_str()!=Some("select"){return false;}
     match row["type"].as_str(){
         Some("select")=>row["currentValue"].as_str().is_some_and(|s|!forbidden_descriptor(s))&&select_values_allowed(&row["options"]),
         Some("boolean")=>row["currentValue"].is_boolean()&&row.get("options").is_none(),
@@ -73,6 +94,21 @@ pub(crate) fn raw_choice_allowed(state:&Value,id:&str)->bool{
 mod tests{
     use super::*;
     use serde_json::json;
+    #[test]fn capacity_choices_are_explicit_selects_and_never_permission_aliases(){
+        let exact=json!({"category":"max_output_tokens","id":"maxOutputTokens","name":"Max output tokens","type":"select",
+            "currentValue":"4096","options":[{"value":"4096","name":"4K"},{"value":"8192","name":"8K"}]});
+        assert!(raw_option_allowed(&exact));
+        assert_eq!(capacity_control(Some("max_output_tokens"),"maxOutputTokens"),Some(ModelCapacityControl::MaxOutput));
+        assert_eq!(capacity_control(Some("model_config"),"context"),Some(ModelCapacityControl::ContextWindow));
+        let mut ungrouped=exact.clone();ungrouped.as_object_mut().unwrap().remove("category");assert!(raw_option_allowed(&ungrouped));
+        let mut spoof=exact.clone();spoof["id"]=json!("approvalMode");assert!(!raw_option_allowed(&spoof));
+        let mut other=exact.clone();other["id"]=json!("arbitrary");assert!(!raw_option_allowed(&other));
+        let mut deceptive=exact.clone();deceptive["options"][1]["value"]=json!("allowAlways");assert!(!raw_option_allowed(&deceptive));
+        let toggle=json!({"category":"max_output_tokens","id":"maxOutputTokens","name":"Max output tokens","type":"boolean","currentValue":true});
+        assert!(!raw_option_allowed(&toggle));
+        let mut ambiguous=exact.clone();ambiguous["category"]=json!("unknown");assert!(!raw_option_allowed(&ambiguous));
+        assert_eq!(capacity_control(Some("model_config"),"max_tokens"),None);
+    }
     #[test]fn exact_research_controls_only(){
         for (category,id,label) in [(Some("model"),"model","Model"),(Some("thought_level"),"effort","Reasoning"),
             (Some("model_config"),"context","Context Size"),(Some("speed"),"fast","Fast"),(None,"model","Model")]{
