@@ -3,7 +3,7 @@
 //! input. No child descendants; production process-tree containment is separate.
 #![cfg(target_os="linux")]
 use anyhow::{bail,ensure,Context,Result};
-use litshop_lsp::{editor_host::{EditorPort,EditorWorker,WorkerStatus},language_registry::*,service::*,read_frame,LspPhase};
+use litshop_lsp::{editor_host::{EditorPort,EditorWorker,WorkerStatus,EditorRetirementFence},language_registry::*,service::*,read_frame,LspPhase};
 use serde_json::json;
 use std::{fs,io::{self,Cursor,Read,Write},os::fd::AsRawFd,path::{Path,PathBuf},process::{Child,ChildStdin,Command,Stdio},
     sync::{Arc,Mutex,atomic::{AtomicBool,Ordering},mpsc::{self,Receiver}},thread::{self,JoinHandle},time::{Duration,Instant}};
@@ -168,14 +168,17 @@ fn actual_quiet_stdio_driver_accepts_latest_edit_and_reaps_after_shutdown()->Res
     assert!(port.submit_text("int intermediate = 0;\n".into())?);assert!(port.submit_text(NEW.into())?);
     driver.go.send(())?;
     let deadline=Instant::now()+Duration::from_secs(2);
-    loop{if let Some(delivery)=port.take_current(NEW){
+    let observed_epoch=loop{if let Some(delivery)=port.take_current(NEW){
         assert_eq!(delivery.status,DiagnosticStatus::Observed);
         let EditorUpdate::Diagnostics{items:Some(items)}=delivery.frame.update else{bail!("Missing real diagnostics")};
-        assert_eq!(items[0].message,"Exact latest diagnostic");break;
-    }ensure!(Instant::now()<deadline,"Quiet peer failed actual latest edit delivery");thread::sleep(IDLE);}
+        assert_eq!(items[0].message,"Exact latest diagnostic");break delivery.frame.stamp.server_epoch;
+    }ensure!(Instant::now()<deadline,"Quiet peer failed actual latest edit delivery");thread::sleep(IDLE);};
     wait_marker(driver.root.path(),"changed-once")?;assert_eq!(fs::read_to_string(&driver.path)?,OLD);
-    port.close();assert!(port.take_current(NEW).is_none());assert_eq!(join(driver)?,Outcome::Graceful);
-    assert_eq!(port.status(),WorkerStatus::Retired);Ok(())
+    let watch=port.retirement_watch();let mut fence=EditorRetirementFence::default();fence.track(watch.clone());
+    assert_eq!(watch.key(),port.key());assert_eq!(watch.document(),driver.id);assert_eq!(watch.epoch(),observed_epoch);assert!(!fence.clear_to_review());
+    port.close();assert!(port.take_current(NEW).is_none());drop(port);
+    assert_eq!(join(driver)?,Outcome::Graceful);assert_eq!(watch.status(),Some(WorkerStatus::Retired));
+    assert!(fence.clear_to_review());Ok(())
 }
 #[test]
 #[ignore="explicit controlled Linux fixture process; not a production language-server backend"]
@@ -183,9 +186,10 @@ fn actual_partial_header_and_body_do_not_block_close_or_fake_diagnostics()->Resu
     for mode in ["half-header","half-body"]{
         let driver=start_driver(mode)?;let mut port=driver.port.recv_timeout(Duration::from_secs(3))?;
         wait_marker(driver.root.path(),"partial-ready")?;driver.go.send(())?;
-        let start=Instant::now();port.close();assert!(port.take_current(OLD).is_none());
+        let watch=port.retirement_watch();let mut fence=EditorRetirementFence::default();fence.track(watch.clone());assert!(!fence.clear_to_review());
+        let start=Instant::now();port.close();assert!(port.take_current(OLD).is_none());drop(port);
         assert_eq!(join(driver)?,Outcome::CloseDeadline);assert!(start.elapsed()<Duration::from_secs(2));
-        assert_eq!(port.status(),WorkerStatus::Retired);assert!(port.take_current(OLD).is_none());
+        assert_eq!(watch.status(),Some(WorkerStatus::Retired));assert!(fence.clear_to_review());
     }Ok(())
 }
 #[test]

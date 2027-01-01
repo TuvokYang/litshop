@@ -27,6 +27,41 @@ struct Mailbox{
     closed:bool,status:WorkerStatus,revision:u64,hash:[u8;32],
     latest:Option<Snapshot>,delivery:Option<DiagnosticDelivery>,semantic_delivery:Option<SemanticDelivery>,
 }
+/// Read-only identity-bound lifetime observation of the existing actual
+/// owner mailbox. Keeping this after dropping the edit port grants no
+/// document, process, or launch authority. Busy/poisoned is unknown, never
+/// an observed physical retirement.
+#[derive(Clone)]
+pub struct EditorRetirementWatch{key:Uuid,document:Uuid,epoch:Uuid,shared:Arc<Mutex<Mailbox>>}
+impl EditorRetirementWatch{
+    pub fn key(&self)->Uuid{self.key}
+    pub fn document(&self)->Uuid{self.document}
+    pub fn epoch(&self)->Uuid{self.epoch}
+    pub fn status(&self)->Option<WorkerStatus>{self.shared.try_lock().ok().map(|m|m.status)}
+    pub fn confirmed(&self)->bool{self.status()==Some(WorkerStatus::Retired)}
+    fn same_generation(&self,other:&Self)->bool{
+        self.key==other.key&&self.document==other.document&&self.epoch==other.epoch&&Arc::ptr_eq(&self.shared,&other.shared)
+    }
+}
+/// Native owner reattachment fence only. This observes real retirement;
+/// even an empty fence is not process permission, backend availability or
+/// launch admission. A future launch owner must separately reserve a slot
+/// before spawning. Saturation is permanently closed, not silent eviction
+/// of a live or uncertain worker to make room for a new one.
+#[derive(Default)]
+pub struct EditorRetirementFence{pending:Vec<EditorRetirementWatch>,overflowed:bool}
+impl EditorRetirementFence{
+    const MAX_PENDING:usize=4;
+    pub fn track(&mut self,watch:EditorRetirementWatch){
+        self.pending.retain(|w|!w.confirmed());
+        if watch.confirmed()||self.pending.iter().any(|w|w.same_generation(&watch)){return;}
+        if self.pending.len()>=Self::MAX_PENDING{self.overflowed=true;return;}
+        self.pending.push(watch);
+    }
+    /// Only means no observed outstanding retirement fence. An actual
+    /// reviewed, supported launch backend is still mandatory.
+    pub fn clear_to_review(&self)->bool{!self.overflowed&&self.pending.iter().all(EditorRetirementWatch::confirmed)}
+}
 /// Native UI endpoint. A unique owner lease and exact local selected path
 /// are not serialized into any remote protocol.
 pub struct EditorPort{
@@ -35,6 +70,9 @@ pub struct EditorPort{
 }
 impl EditorPort{
     pub fn key(&self)->Uuid{self.key}
+    pub fn retirement_watch(&self)->EditorRetirementWatch{
+        EditorRetirementWatch{key:self.key,document:self.document,epoch:self.epoch,shared:self.shared.clone()}
+    }
     /// The actual reviewed didOpen language is part of the native lease,
     /// not inferred from a server label or an ambiguous filename.
     pub fn language(&self)->LanguageId{self.language}
@@ -255,5 +293,34 @@ impl<T:OwnedLspStdio> Drop for EditorWorker<T>{
         if let Ok(mut m)=self.shared.lock(){
             m.closed=true;m.latest=None;m.delivery=None;m.semantic_delivery=None;m.status=WorkerStatus::RetirementUncertain;
         }
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests{
+    use super::*;
+    fn watch(status:WorkerStatus)->EditorRetirementWatch{
+        EditorRetirementWatch{key:Uuid::new_v4(),document:Uuid::new_v4(),epoch:Uuid::new_v4(),shared:Arc::new(Mutex::new(Mailbox{
+            closed:status!=WorkerStatus::Active,status,revision:1,hash:digest("source"),latest:None,delivery:None,semantic_delivery:None}))}
+    }
+    #[test]
+    fn retirement_fence_deduplicates_actual_identity_and_refuses_busy_uncertain_or_poisoned(){
+        // Synthetic mailbox states isolate the fence, not real process
+        // retirement. The actual process proof lives in owned_stdio_driver.
+        let a=watch(WorkerStatus::Closing);let mut fence=EditorRetirementFence::default();
+        fence.track(a.clone());fence.track(a.clone());assert_eq!(fence.pending.len(),1);assert!(!fence.clear_to_review());
+        {let mut held=a.shared.lock().unwrap();held.status=WorkerStatus::Retired;assert_eq!(a.status(),None);assert!(!fence.clear_to_review());}
+        assert!(a.confirmed()&&fence.clear_to_review());
+        let b=watch(WorkerStatus::RetirementUncertain);fence.track(b.clone());assert!(!fence.clear_to_review());
+        let poison=std::panic::catch_unwind(||{let _held=b.shared.lock().unwrap();panic!("controlled mailbox poison")});assert!(poison.is_err());
+        assert_eq!(b.status(),None);assert!(!fence.clear_to_review());
+    }
+    #[test]
+    fn retirement_fence_overflow_cannot_masquerade_as_new_launch_availability(){
+        let mut fence=EditorRetirementFence::default();let mut watches=vec![];
+        for _ in 0..=EditorRetirementFence::MAX_PENDING{let w=watch(WorkerStatus::Closing);fence.track(w.clone());watches.push(w);}
+        assert!(fence.overflowed&&!fence.clear_to_review());assert_eq!(fence.pending.len(),EditorRetirementFence::MAX_PENDING);
+        for w in watches{w.shared.lock().unwrap().status=WorkerStatus::Retired;}
+        assert!(!fence.clear_to_review(),"Untracked overflow is never silently released");
     }
 }

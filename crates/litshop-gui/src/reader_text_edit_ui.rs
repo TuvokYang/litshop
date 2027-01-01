@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct EditableTextTab{
     document:Option<TextDocument>,active:bool,opening:Option<Uuid>,close_review:bool,
+    lsp_retirement:litshop_lsp::editor_host::EditorRetirementFence,
 }
 struct TextDocument{
     id:Uuid,source:Arc<EditableTextSource>,decoded:Option<DecodedText>,input:Entity<InputState>,
@@ -146,8 +147,15 @@ impl EditableTextTab{
     pub(super) fn dirty(&self,cx:&Context<Workbench>)->bool{self.document.as_ref().is_some_and(|d|d.exact_dirty(cx))}
     pub(super) fn saving(&self)->bool{self.document.as_ref().is_some_and(|d|d.saving)}
     pub(super) fn title(&self)->Option<String>{self.document.as_ref().map(|d|d.source.path().file_name().map(|v|v.to_string_lossy().into_owned()).unwrap_or_default())}
-    pub(super) fn deactivate(&mut self){self.active=false;self.opening=None;if let Some(doc)=self.document.as_mut(){doc.lsp=None;}}
-    fn clear(&mut self){*self=Self::default();}
+    fn retire_lsp(&mut self){
+        if let Some(lsp)=self.document.as_mut().and_then(|doc|doc.lsp.take()){self.lsp_retirement.track(lsp.retire());}
+    }
+    pub(super) fn deactivate(&mut self){self.active=false;self.opening=None;self.retire_lsp();}
+    fn clear(&mut self){
+        // The actual worker is independent of this tab; never discard its
+        // unresolved retirement when closing/replacing an ordinary editor.
+        self.retire_lsp();self.document=None;self.active=false;self.opening=None;self.close_review=false;
+    }
 }
 fn draft_chunks_dirty<'a>(decoded:Option<&DecodedText>,chunks:impl IntoIterator<Item=&'a str>)->bool{
     let Some(decoded)=decoded else{return false;};
@@ -237,7 +245,8 @@ impl Workbench{
     pub(super) fn review_native_editor_lsp(&self,cx:&Context<Self>)->Result<NativeEditorLspReview>{
         self.profiles.require_current()?;
         anyhow::ensure!(self.mode==WorkbenchMode::Library&&self.editable_text.active()
-            &&!self.profiles.transfer_active()&&!self.pending_native_review(),"Ordinary editor not available for language service review");
+            &&!self.profiles.transfer_active()&&!self.pending_native_review()
+            &&self.editable_text.lsp_retirement.clear_to_review(),"Ordinary editor not available for language service review");
         let doc=self.editable_text.document.as_ref().filter(|d|!d.saving&&d.decoded.is_some()&&d.lsp.is_none()).context("No exact ordinary editor for language service")?;
         let language=doc.language.confirmed.context("Select the exact file language before reviewing a language service")?;
         doc.source.check_current()?;
@@ -247,6 +256,7 @@ impl Workbench{
     pub(super) fn native_editor_lsp_review_current(&self,review:&NativeEditorLspReview,cx:&Context<Self>)->bool{
         self.mode==WorkbenchMode::Library&&self.editable_text.active()&&self.root==review.root
             &&!self.profiles.transfer_active()&&self.profiles.superseded_target().is_none()&&!self.pending_native_review()
+            &&self.editable_text.lsp_retirement.clear_to_review()
             &&self.editable_text.document.as_ref().is_some_and(|d|d.id==review.id&&!d.saving&&d.decoded.is_some()&&d.lsp.is_none()
                 &&d.encoding_revision==review.encoding_revision&&Arc::ptr_eq(&d.source,&review.source)
                 &&d.language.revision==review.language_revision&&d.language.confirmed==Some(review.language)
@@ -256,11 +266,16 @@ impl Workbench{
     /// initialize/didOpen. A stale review is discarded and its port Drop
     /// requests actual worker closure; no automatic startup or reconnect.
     pub(super) fn attach_native_editor_lsp(&mut self,review:NativeEditorLspReview,port:litshop_lsp::editor_host::EditorPort,cx:&mut Context<Self>)->Result<()>{
-        anyhow::ensure!(self.native_editor_lsp_review_current(&review,cx),"Ordinary editor changed after language service review");
-        review.source.check_current()?;
-        let native=crate::lsp_editor_host::NativeEditorLsp::attach(port,review.id,review.path(),review.language(),review.text())?;
-        let key=native.key();let id=review.id;
-        self.editable_text.document.as_mut().context("Ordinary editor closed")?.lsp=Some(native);
+        let watch=port.retirement_watch();let id=review.id;
+        let attached=(||->Result<Uuid>{
+            anyhow::ensure!(self.native_editor_lsp_review_current(&review,cx),"Ordinary editor changed after language service review");
+            review.source.check_current()?;
+            let native=crate::lsp_editor_host::NativeEditorLsp::attach(port,review.id,review.path(),review.language(),review.text())?;
+            let key=native.key();self.editable_text.document.as_mut().context("Ordinary editor closed")?.lsp=Some(native);Ok(key)
+        })();
+        // A stale/error path drops the actual port, which requests close.
+        // Preserve its watch too, including when a new editor is selected.
+        let key=match attached{Ok(key)=>key,Err(error)=>{self.editable_text.lsp_retirement.track(watch);return Err(error);}};
         let executor=cx.background_executor().clone();
         cx.spawn(async move|weak,cx|loop{
             executor.timer(std::time::Duration::from_millis(100)).await;
@@ -271,7 +286,7 @@ impl Workbench{
     }
     fn poll_native_editor_lsp(&mut self,id:Uuid,key:Uuid,cx:&mut Context<Self>)->bool{
         if self.mode!=WorkbenchMode::Library||self.profiles.transfer_active()||self.profiles.superseded_target().is_some()||!self.editable_text.active(){
-            if let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&d.lsp.as_ref().is_some_and(|l|l.key()==key)){doc.lsp=None;}
+            if self.editable_text.document.as_ref().is_some_and(|d|d.id==id&&d.lsp.as_ref().is_some_and(|l|l.key()==key)){self.editable_text.retire_lsp();}
             cx.notify();return false
         }
         let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&!d.saving)else{return false};
@@ -337,7 +352,8 @@ impl Workbench{
     pub(super) fn freeze_editable_text_for_relocation(&mut self,cx:&mut Context<Self>){
         self.editable_text.opening=None;
         self.editable_text.close_review=false;
-        if let Some(doc)=self.editable_text.document.as_mut(){doc.editing=false;doc.lsp=None;}
+        if let Some(doc)=self.editable_text.document.as_mut(){doc.editing=false;}
+        self.editable_text.retire_lsp();
         cx.notify();
     }
     /// Called only in the same owner event after the final clean check
@@ -418,7 +434,7 @@ impl Workbench{
                     doc.update_dirty(cx);
                     if let Some(lsp)=doc.lsp.as_mut(){
                         let text=doc.input.read(cx).value().to_string();
-                        if lsp.change(text).is_err(){doc.lsp=None;}
+                        if lsp.change(text).is_err(){if let Some(lsp)=doc.lsp.take(){this.editable_text.lsp_retirement.track(lsp.retire());}}
                     }
                 }
                 cx.notify();
@@ -429,9 +445,11 @@ impl Workbench{
         cx.observe(&input,move|this,_,cx|{if this.editable_text.active()&&this.editable_text.stamp()==Some(id){cx.notify();}}).detach();
         let language=NativeLanguageChoice::new(source.path());
         self.close_active_view();self.mode=WorkbenchMode::Library;
-        self.editable_text=EditableTextTab{document:Some(TextDocument{id,source:Arc::new(source),decoded,input,encoding,
+        self.editable_text.clear();
+        self.editable_text.document=Some(TextDocument{id,source:Arc::new(source),decoded,input,encoding,
             encoding_revision:Uuid::new_v4(),remember_encoding,indentation,indent_revision:Uuid::new_v4(),
-            remember_indent:selected_indent.is_some(),indent_warning,editing:false,dirty:false,saving:false,error,language,lsp:None}),active:true,opening:None,close_review:false};
+            remember_indent:selected_indent.is_some(),indent_warning,editing:false,dirty:false,saving:false,error,language,lsp:None});
+        self.editable_text.active=true;
         self.tabs.reveal_editable_text();cx.notify();
     }
     pub(super) fn activate_editable_text(&mut self,cx:&mut Context<Self>)->Result<()>{
@@ -489,7 +507,7 @@ impl Workbench{
             Ok(decoded)=>{
                 stamp.source.check_current()?;
                 // A real codec/source generation change retires the exact server binding.
-                doc.lsp=None;
+                if let Some(lsp)=doc.lsp.take(){self.editable_text.lsp_retirement.track(lsp.retire());}
                 doc.input.update(cx,|s,cx|s.set_value(decoded.text.clone(),window,cx));
                 doc.decoded=Some(decoded);doc.encoding=encoding;doc.encoding_revision=Uuid::new_v4();doc.remember_encoding=true;doc.dirty=false;doc.error=None;
                 if EditableEncodingStore::open(&stamp.root).and_then(|store|store.write(&doc.source,encoding)).is_err(){
@@ -547,7 +565,7 @@ impl Workbench{
         let source=doc.source.clone();let codec=decoded.clone();
         let remember=doc.remember_encoding;let indent=doc.indentation;let remember_indent=doc.remember_indent;let root=self.root.clone();
         // Atomic save can replace the reviewed physical source; no implicit LSP re-open.
-        doc.lsp=None;
+        if let Some(lsp)=doc.lsp.take(){self.editable_text.lsp_retirement.track(lsp.retire());}
         doc.saving=true;doc.error=None;
         let task=cx.background_executor().spawn(async move{
             let bytes=codec.encode_strict(&draft).map_err(|_|anyhow!(i18n::text("reader.text.encode-failed")))?;

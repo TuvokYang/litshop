@@ -59,6 +59,9 @@ impl NativeEditorLsp{
         Ok(Self{port,projection:NativeProjection::default()})
     }
     pub(super) fn key(&self)->Uuid{self.port.key()}
+    pub(super) fn retire(mut self)->litshop_lsp::editor_host::EditorRetirementWatch{
+        let watch=self.port.retirement_watch();self.port.close();watch
+    }
     pub(super) fn change(&mut self,text:String)->anyhow::Result<bool>{
         let changed=self.port.submit_text(text)?;
         if changed{self.projection.clear();}
