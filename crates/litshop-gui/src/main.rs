@@ -38,6 +38,7 @@ mod reader_assistant_selection;
 mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
+mod reader_text_edit_ui;
 mod reader_comparison;
 mod reader_comparison_ui;
 mod reader_research_link;
@@ -341,6 +342,7 @@ struct Workbench {
     reader_assistant: reader_assistant_ui::ReaderAssistantUi,
     library_results:Option<research_results_ui::EmbeddedResults>,
     tabs: reader_tabs::Tabs,
+    editable_text:reader_text_edit_ui::EditableTextTab,
     comparison: reader_comparison::ComparisonViews,
     publication: Option<publication_ui::Publication>,
     publication_viewport: publication_ui::PublicationViewport,
@@ -568,6 +570,7 @@ impl Workbench {
             reader_assistant: Default::default(),
             library_results:None,
             tabs: reader_tabs::Tabs::default(),
+            editable_text:reader_text_edit_ui::EditableTextTab::default(),
             comparison: reader_comparison::ComparisonViews::default(),
             publication: None,
             publication_viewport: publication_ui::PublicationViewport::default(),
@@ -2579,12 +2582,14 @@ impl Render for Workbench {
         let (panes, split_total, rail_width) = self.library_split_metrics(window);
         let pane_visibility=self.library_pane_visibility();
         let left=self.render_desktop_navigation(cx).w(px(panes.left)).h_full().min_h_0().flex_shrink_0().overflow_hidden();
-        let reading=self.comparison_open()||self.reader.is_some()||self.publication.is_some()||self.media.is_some();
+        let reading=self.editable_text.active()||self.comparison_open()||self.reader.is_some()||self.publication.is_some()||self.media.is_some();
         let show_left=pane_visibility.left==library_split::LeftPane::Collections;
         let inspector_open=pane_visibility.right;
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
-        let middle = if let Some(results)=self.library_results.as_ref(){
+        let middle = if self.editable_text.active(){
+            self.render_editable_text(cx)
+        }else if let Some(results)=self.library_results.as_ref(){
             results.view.clone().into_any_element()
         }else if self.trash.open {
             self.render_trash(cx)

@@ -288,6 +288,7 @@ fn open_library_window_with(
             let view = cx.new(|cx| Workbench::new(root, startup, prepared, window, cx));
             let weak=view.downgrade();
             window.on_window_should_close(cx,move|window,cx|{
+                if !weak.update(cx,|view,cx|view.editable_text_window_may_close(cx)).unwrap_or(true){return false;}
                 let agent=weak.upgrade().and_then(|view|view.read(cx).embedded_agent.clone());
                 agent.is_none_or(|agent|agent.update(cx,|agent,cx|agent.may_close_filed_window(window,cx)))
             });

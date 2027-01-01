@@ -51,7 +51,7 @@ pub(super) const SETTINGS_PAGES: &[(ServiceTab,&str)] = &[
 
 fn native_menu_sections(can_reopen:bool)->[(&'static str,Vec<(&'static str,u8)>);5]{
     let text=crate::i18n::text;
-    let mut file=vec![(text("text.new-literature-item"),0u8),(text("text.import-literature-package"),1),(text("text.import-from-zotero"),3),(text("text.export-literature-package"),2),("",255),(text("open-library"),20)];
+    let mut file=vec![(text("text.new-literature-item"),0u8),(text("text.import-literature-package"),1),(text("text.import-from-zotero"),3),(text("text.export-literature-package"),2),("",255),(text("open-library"),20),("",255),(text("reader.text.open"),28)];
     if can_reopen{file.push((text("reopen-library"),27));}
     [
         (text("text.file"),file),
@@ -722,6 +722,7 @@ impl Workbench {
                                 22=>{this.show_workspace(crate::WorkbenchMode::Chat,window,cx);Ok(())},
                                 20=>{cx.open_with_system(&this.root);Ok(())},
                                 27=>{if this.library.is_none()&&this.job.is_none(){this.begin_open(None,cx);}Ok(())},
+                                28=>this.pick_editable_text(window,cx),
                                 25=>this.open_duplicate_finder(window,cx),
                                 _=>{MessageDialog::new().set_title("litshop").set_description("litshop").show();Ok(())},
                             };
@@ -935,12 +936,12 @@ impl Workbench {
             .children((panes.right>0.).then(||div().w(px((panes.right+crate::library_split::INSPECTOR_RAIL-108.).max(0.))).flex_shrink_0().h_full().border_l_1().border_color(rgb(ds::LINE))))
             // The active PDF has its own existing toolbar pair. Other
             // readers use these two generic controls, not a duplicate pair.
-            .children((reading&&!pdf_center).then(|| {
+            .children((reading&&!pdf_center&&!self.editable_text.active()).then(|| {
                 ds::action("desktop-reader-sidebar", "layout", crate::i18n::action("desktop-reader-sidebar"), false)
                     .bg(rgb(if panes.left>0.{ds::SELECTED}else{ds::APP_BG}))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_reader_navigation(cx)))
             }))
-            .children((!pdf_center).then(||{
+            .children((!pdf_center&&!self.editable_text.active()).then(||{
                 ds::action("desktop-inspector", "info", crate::i18n::action("desktop-inspector"), false)
                     .bg(rgb(if panes.right>0.{ds::SELECTED}else{ds::APP_BG}))
                     .on_click(cx.listener(|this, _, _, cx| {this.toggle_inspector_visibility();cx.notify();}))
@@ -1864,7 +1865,7 @@ mod native_menu_workflow_tests{
             let sections=native_menu_sections(reopen);
             let file=sections[0].1.iter().map(|(_,op)|*op).filter(|op|*op!=255).collect::<Vec<_>>();
             let tools=sections[3].1.iter().map(|(_,op)|*op).filter(|op|*op!=255).collect::<Vec<_>>();
-            assert_eq!(file,if reopen{vec![0,1,3,2,20,27]}else{vec![0,1,3,2,20]});
+            assert_eq!(file,if reopen{vec![0,1,3,2,20,28,27]}else{vec![0,1,3,2,20,28]});
             for op in [4,13,15,17,18,22,19,8]{assert_eq!(tools.iter().filter(|n|**n==op).count(),1);}
             assert!(!tools.contains(&14)&&!tools.contains(&23));
             assert!(!sections[2].1.iter().any(|(_,op)|*op==26));

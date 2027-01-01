@@ -124,6 +124,7 @@ pub struct Tabs {
     pub pending_location: Option<Location>,
 }
 impl Tabs {
+    pub(super) fn reveal_editable_text(&self){self.strip_scroll.scroll_to_item(self.items.len());}
     pub(super) fn contains_location(&self,location:&Location)->bool{
         let key=location.key();self.items.iter().any(|item|item.key()==key)
     }
@@ -276,6 +277,7 @@ impl Workbench {
         }
     }
     pub fn close_active_view(&mut self) {
+        self.editable_text.deactivate();
         self.comparison.clear();
         self.remember_reader_tab();
         self.library_results=None;
@@ -348,7 +350,12 @@ impl Workbench {
         let Some(clicked) = self.tabs.items.iter().position(|t| t.key() == key) else {
             return Ok(()); // A stale menu cannot close a different tab.
         };
-        if !scope.enabled(clicked,self.tabs.items.len()) { return Ok(()); }
+        let text_index=self.tabs.items.len();
+        if !scope.enabled(clicked,text_index+usize::from(self.editable_text.has_tab())) { return Ok(()); }
+        let closes_text=self.editable_text.has_tab()&&scope.includes(clicked,text_index);
+        if closes_text&&(self.editable_text.dirty()||self.editable_text.saving()){
+            self.request_close_editable_text(cx);return Ok(()); // explicit review; do not partially close the range
+        }
         anyhow::ensure!(self.tabs.pending_mode.is_none() && self.tabs.pending_location.is_none(),
             "正在打开附件，请稍后关闭标签");
         let active_index=self.tabs.items.iter().position(|t|self.tabs.active.as_deref()==Some(t.key().as_str()));
@@ -367,6 +374,7 @@ impl Workbench {
             self.comparison.clear();
             if closes_active{self.close_active_view();}
         }
+        if closes_text&&!self.request_close_editable_text(cx){return Ok(());}
         let mut i = 0;
         self.tabs.items.retain(|_| {
             let keep = !scope.includes(clicked,i);
@@ -387,13 +395,18 @@ impl Workbench {
         }
         let n = self.tabs.items.len();
         if n == 0 {
+            if self.editable_text.has_tab(){return self.activate_editable_text(cx);}
             return Ok(());
         }
+        if self.editable_text.active(){return self.navigate_location(self.tabs.items[if reverse{n-1}else{0}].clone(),cx);}
         let i = self
             .tabs
             .active
             .as_ref()
             .and_then(|id| self.tabs.items.iter().position(|l| l.key() == *id));
+        if self.editable_text.has_tab()&&(if reverse{i.is_none_or(|v|v==0)}else{i==Some(n-1)}){
+            return self.activate_editable_text(cx);
+        }
         let next = match i {
             None => {
                 if reverse {
@@ -429,7 +442,7 @@ impl Workbench {
             scroll::{Scrollbar, ScrollbarShow},
         };
         let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
-        let target=if self.comparison_open(){
+        let target=if self.editable_text.active(){None}else if self.comparison_open(){
             match self.comparison.focused_tab_key(){
                 Some(key)=>order.iter().position(|candidate|candidate==&key),
                 // Initial comparison has not installed either pane yet. The
@@ -438,8 +451,8 @@ impl Workbench {
             }
         }else{self.tabs.visual_index(&order)};
         self.tabs.transition.borrow_mut().retarget(&order,target);
-        if self.tabs.items.is_empty() { return None; }
-        let n = self.tabs.items.len();
+        if self.tabs.items.is_empty()&&!self.editable_text.has_tab() { return None; }
+        let n = self.tabs.items.len()+usize::from(self.editable_text.has_tab());
         let selected_surface=target.and_then(|index|self.tabs.items.get(index)).map(reader_tab_surface);
         let scroll=self.tabs.strip_scroll.clone();
         let clock=self.tabs.transition.clone();
@@ -541,6 +554,30 @@ impl Workbench {
                                     }); }));
                             }
                             menu
+                        }))
+            }))
+            .children(self.editable_text.title().zip(self.editable_text.stamp()).map(|(title,stamp)|{
+                let active=self.editable_text.active();let dirty=self.editable_text.dirty();let weak=cx.weak_entity();
+                div().id("editable-document-tab-host").relative().w(px(TAB_WIDTH)).h(px(TAB_HEIGHT)).flex_shrink_0()
+                    .children(active.then(||gpui::canvas(|_,_,_|(),|bounds,_,window,_|{
+                        paint_tab_shape(bounds,f32::from(bounds.left()),f32::from(bounds.right()),design_system::SURFACE,window);
+                    }).absolute().left_0().right_0().bottom_0().h(px(TAB_HEIGHT))))
+                    .child(div().id("editable-document-tab").size_full().flex().items_center().gap_1().px_3()
+                        .cursor_pointer().text_sm().line_height(px(TAB_LINE_HEIGHT))
+                        .text_color(rgb(if active{ds::INK}else{ds::MUTED}))
+                        .child(ds::icon("document",ds::ACCENT,14.))
+                        .child(div().flex_1().min_w_0().truncate().child(display_untrusted(&title,120)))
+                        .children(dirty.then(||div().flex_shrink_0().child("*")))
+                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(window,cx))
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            if this.editable_text.stamp()==Some(stamp){let r=this.activate_editable_text(cx);if let Err(e)=r{this.report(Err(e),"");}}
+                            cx.notify();
+                        }))
+                        .context_menu(move|menu,_,_|{
+                            let weak=weak.clone();menu.item(PopupMenuItem::new(i18n::text("reader.text.close"))
+                                .on_click(move|_,_,cx|{let _=weak.update(cx,|this,cx|{
+                                    if this.editable_text.stamp()==Some(stamp){this.request_close_editable_text(cx);}
+                                });}))
                         }))
             }));
         Some(div().flex().items_center().gap_1().flex_1().min_w_0().h_full()

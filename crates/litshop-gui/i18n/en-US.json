@@ -11602,5 +11602,21 @@
   "reader.compare.open": {"compact": "Read side by side", "full": "Read side by side"},
   "reader.compare.close": {"compact": "Close comparison", "full": "Close comparison"},
   "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"},
-  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"}
+  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"},
+  "reader.text.open": {"compact":"Text","full":"Open editable ordinary text…"},
+  "reader.text.files": {"compact":"Text","full":"Markdown, HTML and plain text"},
+  "reader.text.finish-first": {"compact":"Unsaved","full":"Save or explicitly discard the existing ordinary text draft before opening another file."},
+  "reader.text.ordinary": {"compact":"Local","full":"Ordinary editable text · not a literature attachment"},
+  "reader.text.edit": {"compact":"Edit","full":"Edit text"},
+  "reader.text.save": {"compact":"Save","full":"Save to the selected file"},
+  "reader.text.saving": {"compact":"Saving","full":"Saving the exact selected local file…"},
+  "reader.text.unsaved": {"compact":"Unsaved","full":"Unsaved changes"},
+  "reader.text.local-only": {"compact":"Local","full":"Local text file · no library history or index changes"},
+  "reader.text.unsupported": {"compact":"Read-only","full":"Safe atomic replacement is unavailable on this platform; read-only."},
+  "reader.text.decode-failed": {"compact":"Encoding","full":"This encoding cannot decode the selected file exactly. Choose a correct encoding; nothing was changed."},
+  "reader.text.encode-failed": {"compact":"Encoding","full":"The edited text cannot be encoded exactly in the selected encoding. Nothing was saved."},
+  "reader.text.discard-question": {"compact":"Unsaved","full":"Close this text tab without saving the draft?"},
+  "reader.text.keep": {"compact":"Keep","full":"Keep editing"},
+  "reader.text.discard": {"compact":"Discard","full":"Discard unsaved changes"},
+  "reader.text.close": {"compact":"Close","full":"Close text tab"}
 }

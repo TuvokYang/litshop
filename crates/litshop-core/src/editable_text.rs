@@ -263,6 +263,22 @@ mod tests{
         let pdf=t.path().join("file.pdf");fs::write(&pdf,b"PDF")?;assert!(EditableTextSource::open(&pdf,&library).is_err());
         let source=EditableTextSource::open(&file,&library)?;assert!(source.save(b"cancel",&||false).is_err());assert_eq!(fs::read(&file)?,b"plain");Ok(())
     }
+    #[test]fn selected_encoding_save_is_exact_and_unrepresentable_text_never_writes()->Result<()>{
+        use litshop_publication::text_encoding::TextEncoding;
+        let t=tempfile::tempdir()?;let library=t.path().join("library");fs::create_dir(&library)?;
+        let folder=t.path().join("workspace");fs::create_dir(&folder)?;
+        let path=folder.join("title.txt");
+        let raw=TextEncoding::Gbk.encode_strict("你好\r\n",false)?;fs::write(&path,&raw)?;
+        let source=EditableTextSource::open(&path,&library)?;
+        let selected=TextEncoding::Gbk.decode_strict(source.bytes())?;
+        assert_eq!(selected.text,"你好\r\n");
+        assert!(selected.encode_strict("cannot represent 😀").is_err());assert_eq!(fs::read(&path)?,raw);
+        let encoded=selected.encode_strict("新标题\r\n")?;
+        let saved=source.save(&encoded,&||true)?;
+        assert_eq!(fs::read(&path)?,encoded);assert_eq!(TextEncoding::Gbk.decode_strict(saved.bytes())?.text,"新标题\r\n");
+        assert_eq!(fs::read_dir(&folder)?.count(),1);
+        Ok(())
+    }
     #[test]fn concurrent_edit_at_exchange_keeps_external_content()->Result<()>{
         let t=tempfile::tempdir()?;let library=t.path().join("library");fs::create_dir(&library)?;
         let folder=t.path().join("workspace");fs::create_dir(&folder)?;
