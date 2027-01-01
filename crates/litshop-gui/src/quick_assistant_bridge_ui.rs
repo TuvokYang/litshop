@@ -11,6 +11,7 @@ use litshop_plugins::{
     execution_result_guard::ResultGuard,
 };
 use litshop_research::quick_assistant_lifecycle::{QuickAssistantConversation,QuickAssistantHost,QuickAssistantPhase as OwnerPhase};
+use litshop_research::quick_assistant_materials::{QuickMaterialDraft,QuickMaterialReview};
 use std::{path::PathBuf,sync::{Arc,Mutex,mpsc,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
 use uuid::Uuid;
 
@@ -25,7 +26,10 @@ pub(super) struct NativeQuickAssistantPort{
     close:Arc<AtomicBool>,retirement:Arc<QuickWorkerRetirement>,
 }
 impl NativeQuickAssistantPort{
-    pub(super) fn spawn(panel:Uuid,guard:ResultGuard)->Result<Self>{
+    #[cfg(test)]
+    pub(super) fn spawn(panel:Uuid,guard:ResultGuard)->Result<Self>{Self::spawn_inner(panel,guard,None)}
+    pub(super) fn spawn_with_library(panel:Uuid,guard:ResultGuard,library:PathBuf)->Result<Self>{Self::spawn_inner(panel,guard,Some(library))}
+    fn spawn_inner(panel:Uuid,guard:ResultGuard,library:Option<PathBuf>)->Result<Self>{
         let (sender,receiver)=mpsc::sync_channel(1);
         let initial=empty(panel);
         let projection=Arc::new(Mutex::new(initial.clone()));
@@ -36,7 +40,7 @@ impl NativeQuickAssistantPort{
         // No model or archive action here. Constructing the worker only
         // observes the ordinary configured profile registry.
         thread::Builder::new().name("litshop-quick-assistant-owner".into()).spawn(move||{
-            let mut worker=Worker::new(panel,guard,title,initial,worker_projection);
+            let mut worker=Worker::new(panel,guard,title,initial,worker_projection,library);
             worker.run(receiver,&worker_close,&worker_retirement);
         })?;
         Ok(Self{panel,sender,projection,last:None,close,retirement})
@@ -73,10 +77,11 @@ impl Drop for NativeQuickAssistantPort{
 fn empty(panel:Uuid)->QuickAssistantSnapshot{
     QuickAssistantSnapshot{panel,revision:1,phase:QuickAssistantPhase::Idle,messages:vec![],active_response:String::new(),model_label:None,
         context_used:None,context_size:None,can_edit:false,can_new:false,can_send:false,can_pause:false,profiles:vec![],launch_review:None,
-        ack:None,archive:None,notice:None,history_truncated:false,live_incomplete:false}
+        ack:None,archive:None,notice:None,history_truncated:false,live_incomplete:false,can_material:false,materials:vec![],material_review:None}
 }
 struct SavedProfile{alias:Uuid,profile:AgentProfile}
 struct PreparedLaunch{id:Uuid,profile:AgentProfile,review:AgentLaunchReview,details:QuickLaunchDetails,deadline:Instant}
+struct PreparedMaterial{id:Uuid,review:QuickMaterialReview,question:String}
 struct DurableDisplay{chat:Uuid,revision:u64,messages:Vec<(bool,String)>,verified_at:Instant}
 struct Worker{
     panel:Uuid,guard:ResultGuard,title:String,registry:Option<PathBuf>,profiles:Vec<SavedProfile>,selecting:bool,
@@ -84,11 +89,12 @@ struct Worker{
     status:Option<SessionStatus>,cached:Option<DurableDisplay>,uncertain:bool,cleanup_pending:bool,
     want_new:bool,notice:Option<QuickHostNotice>,ack:Option<QuickAck>,
     current:QuickAssistantSnapshot,projection:Arc<Mutex<QuickAssistantSnapshot>>,
+    library:Option<PathBuf>,materials:Option<QuickMaterialDraft>,material_review:Option<PreparedMaterial>,
 }
 impl Worker{
-    fn new(panel:Uuid,guard:ResultGuard,title:String,current:QuickAssistantSnapshot,projection:Arc<Mutex<QuickAssistantSnapshot>>)->Self{
+    fn new(panel:Uuid,guard:ResultGuard,title:String,current:QuickAssistantSnapshot,projection:Arc<Mutex<QuickAssistantSnapshot>>,library:Option<PathBuf>)->Self{
         let mut this=Self{panel,guard,title,registry:default_registry_path().ok(),profiles:vec![],selecting:false,conversation:None,prepared:None,
-            profile_lease:None,status:None,cached:None,uncertain:false,cleanup_pending:false,want_new:false,notice:None,ack:None,current,projection};
+            profile_lease:None,status:None,cached:None,uncertain:false,cleanup_pending:false,want_new:false,notice:None,ack:None,current,projection,library,materials:None,material_review:None};
         this.reload_profiles();this
     }
     fn reload_profiles(&mut self){
@@ -104,12 +110,12 @@ impl Worker{
         self.notice=Some(if self.profiles.is_empty(){QuickHostNotice::NoProfiles}else{QuickHostNotice::ChooseProfile});
     }
     fn begin_selection(&mut self){
-        self.conversation=None;self.prepared=None;self.profile_lease=None;self.status=None;self.cached=None;
+        self.conversation=None;self.prepared=None;self.profile_lease=None;self.status=None;self.cached=None;self.materials=None;self.material_review=None;
         self.uncertain=false;self.cleanup_pending=false;self.want_new=false;self.selecting=true;
         self.reload_profiles();
     }
     fn stop(&mut self)->bool{
-        self.prepared=None;self.selecting=false;
+        self.prepared=None;self.selecting=false;self.materials=None;self.material_review=None;
         if let Some(conversation)=self.conversation.as_mut(){
             if conversation.request_stop().is_err(){self.uncertain=true;self.notice=Some(QuickHostNotice::ArchiveUncertain);return false;}
         }
@@ -118,6 +124,11 @@ impl Worker{
     fn actual_poll(&mut self){
         if self.prepared.as_ref().is_some_and(|p|Instant::now()>=p.deadline){self.stop();self.notice=Some(QuickHostNotice::ReviewFailed);}
         else if self.prepared.as_ref().is_some_and(|p|launch_details(&p.review,&self.guard).ok().as_ref()!=Some(&p.details)){self.stop();self.notice=Some(QuickHostNotice::Withheld);}
+        if self.material_review.as_ref().is_some_and(|r|self.conversation.as_ref().is_none_or(|c|!c.material_review_current(&r.review))){
+            if let Some(r)=self.material_review.take(){let draft=r.review.cancel();self.materials=draft.display_safe(&self.guard).then_some(draft);}
+            self.notice=Some(QuickHostNotice::MaterialReviewChanged);
+        }
+        if self.materials.as_ref().is_some_and(|d|!d.display_safe(&self.guard)){self.materials=None;self.notice=Some(QuickHostNotice::Withheld);}
         let Some(conversation)=self.conversation.as_mut()else{return;};
         // A final poll can physically reap the failed actor and return no
         // status. Preserve only the actual earlier typed failure, never its
@@ -245,7 +256,60 @@ impl Worker{
             Err(_)=>QuickAckOutcome::Rejected,
         }
     }
-    fn command(&mut self,command:Command,close:&AtomicBool){
+    fn add_material(&mut self,selection:QuickAssistantAction,close:&AtomicBool)->QuickAckOutcome{
+        if close.load(Ordering::Acquire)||!self.current.can_material||self.material_review.is_some(){return QuickAckOutcome::Rejected;}
+        let Some(root)=self.library.as_ref()else{return QuickAckOutcome::Rejected;};
+        if self.materials.is_none(){
+            match QuickMaterialDraft::new(root){Ok(d)=>self.materials=Some(d),Err(_)=>{self.notice=Some(QuickHostNotice::MaterialReviewChanged);return QuickAckOutcome::Rejected;}}
+        }
+        let draft=self.materials.as_mut().unwrap();
+        let result=match selection{
+            QuickAssistantAction::AddLiterature{unit,revision}=>draft.add_literature(&unit,revision,&self.guard),
+            QuickAssistantAction::AddExcerpt(QuickExcerptSelection::Managed{unit,revision,attachment,version,sha256,range,quote})=>
+                draft.add_managed_excerpt(&unit,revision,&attachment,version,&sha256,range,&quote,&self.guard),
+            QuickAssistantAction::AddExcerpt(QuickExcerptSelection::Local{source,encoding,range,quote})=>
+                draft.add_local_excerpt(source,encoding,range,&quote,&self.guard),
+            _=>return QuickAckOutcome::Rejected,
+        };
+        if result.is_ok(){self.notice=None;QuickAckOutcome::Accepted}else{self.notice=Some(QuickHostNotice::MaterialReviewChanged);QuickAckOutcome::Rejected}
+    }
+    fn prepare_material(&mut self,question:String,close:&AtomicBool)->QuickAckOutcome{
+        if close.load(Ordering::Acquire)||!self.current.can_material||self.material_review.is_some(){return QuickAckOutcome::Rejected;}
+        let Some(draft)=self.materials.as_ref()else{return QuickAckOutcome::Rejected;};
+        if draft.is_empty(){return QuickAckOutcome::Rejected;}
+        // A correctable question/budget rejection must not consume the
+        // selected draft. Full actual source/actor checks still consume it.
+        if draft.validate_question(&question,&self.guard).is_err(){
+            self.notice=Some(QuickHostNotice::MaterialQuestionRejected);return QuickAckOutcome::Rejected;
+        }
+        let Some(draft)=self.materials.take()else{return QuickAckOutcome::Rejected;};
+        let Some(conversation)=self.conversation.as_ref()else{return QuickAckOutcome::Rejected;};
+        match conversation.prepare_material_review(draft,&question){
+            Ok(review)=>{self.material_review=Some(PreparedMaterial{id:Uuid::new_v4(),review,question});self.notice=None;QuickAckOutcome::Accepted},
+            Err(_)=>{self.notice=Some(QuickHostNotice::MaterialReviewChanged);QuickAckOutcome::Rejected}
+        }
+    }
+    fn finish_material_review(&mut self,id:Uuid,approved:bool,close:&Arc<AtomicBool>)->QuickAckOutcome{
+        if close.load(Ordering::Acquire)||self.material_review.as_ref().is_none_or(|r|r.id!=id){return QuickAckOutcome::Rejected;}
+        let review=self.material_review.take().unwrap();
+        if !approved{
+            let draft=review.review.cancel();self.materials=draft.display_safe(&self.guard).then_some(draft);
+            self.notice=None;return QuickAckOutcome::Accepted;
+        }
+        let Some(conversation)=self.conversation.as_mut()else{return QuickAckOutcome::Rejected;};
+        if !conversation.material_review_current(&review.review){self.notice=Some(QuickHostNotice::MaterialReviewChanged);return QuickAckOutcome::Rejected;}
+        let digest=review.review.review_sha256().to_owned();
+        let close=close.clone();
+        let owner_current:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||!close.load(Ordering::Acquire));
+        match conversation.send_material_review(review.review,&digest,true,owner_current){
+            Ok(_)=>{self.notice=None;QuickAckOutcome::Accepted},
+            Err(_)=>{
+                if conversation.can_send(){self.notice=Some(QuickHostNotice::MaterialReviewChanged);QuickAckOutcome::Rejected}
+                else{self.uncertain=true;self.notice=Some(QuickHostNotice::ArchiveUncertain);let _=conversation.request_stop();QuickAckOutcome::Unconfirmed}
+            }
+        }
+    }
+    fn command(&mut self,command:Command,close:&Arc<AtomicBool>){
         let outcome=if close.load(Ordering::Acquire)||command.view.panel!=self.panel||command.view.revision!=self.current.revision{
             QuickAckOutcome::Rejected
         }else{
@@ -260,7 +324,14 @@ impl Worker{
                 QuickAssistantAction::SelectProfile(id)=>self.prepare(id,close),
                 QuickAssistantAction::ApproveLaunch(id)=>self.launch(id,true,close),
                 QuickAssistantAction::DenyLaunch(id)=>self.launch(id,false,close),
-                QuickAssistantAction::Send(text) if self.current.can_send=>self.send(text,close),
+                QuickAssistantAction::Send(text) if self.current.can_send&&self.current.materials.is_empty()=>self.send(text,close),
+                action@(QuickAssistantAction::AddLiterature{..}|QuickAssistantAction::AddExcerpt(_))=>self.add_material(action,close),
+                QuickAssistantAction::RemoveMaterial(index) if self.current.can_material=>{
+                    if self.materials.as_mut().is_some_and(|d|d.remove(index)){self.notice=None;QuickAckOutcome::Accepted}else{QuickAckOutcome::Rejected}
+                },
+                QuickAssistantAction::PrepareMaterial(question)=>self.prepare_material(question,close),
+                QuickAssistantAction::ApproveMaterial(id)=>self.finish_material_review(id,true,close),
+                QuickAssistantAction::DenyMaterial(id)=>self.finish_material_review(id,false,close),
                 QuickAssistantAction::Pause if self.current.can_pause=>self.pause(close),
                 _=>QuickAckOutcome::Rejected,
             }
@@ -297,6 +368,16 @@ impl Worker{
                 out.notice=None;self.notice=None;
             }
         }
+        if let Some(review)=self.material_review.as_ref(){
+            if conversation.material_review_current(&review.review){
+                out.materials=review.review.previews().cloned().collect();
+                out.material_review=Some(QuickMaterialReviewProjection{id:review.id,question:review.question.clone(),visible:review.review.visible().to_owned()});
+                out.can_send=false;out.can_edit=false;out.can_new=false;
+            }
+        }else{
+            out.can_material=self.library.is_some()&&out.can_send&&conversation.can_review_materials();
+            if let Some(draft)=self.materials.as_ref().filter(|d|d.display_safe(&self.guard)){out.materials=draft.previews().cloned().collect();}
+        }
         if let Some(status)=self.status.as_ref().filter(|s|state.epoch.as_ref()==Some(&s.session_epoch)){
             if let Some(context)=status.usage.context.as_ref().filter(|v|v.size>0){out.context_used=Some(context.used);out.context_size=Some(context.size);}
             out.model_label=status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model())
@@ -329,7 +410,7 @@ impl Worker{
             }
             Err(_)=>{
                 out.notice=Some(if self.uncertain{QuickHostNotice::ArchiveUncertain}else{QuickHostNotice::Withheld});
-                out.can_send=false;out.can_edit=false;out.can_new=false;
+                out.can_send=false;out.can_edit=false;out.can_new=false;out.can_material=false;out.material_review=None;
             }
         }
         out
@@ -342,7 +423,7 @@ impl Worker{
         if let Ok(mut shared)=self.projection.lock(){*shared=next.clone();}
         self.current=next;
     }
-    fn run(&mut self,receiver:mpsc::Receiver<Command>,close:&AtomicBool,retirement:&QuickWorkerRetirement){
+    fn run(&mut self,receiver:mpsc::Receiver<Command>,close:&Arc<AtomicBool>,retirement:&QuickWorkerRetirement){
         let mut closing=false;
         loop{
             if close.load(Ordering::Acquire)&&!closing{closing=true;self.want_new=false;self.stop();}
@@ -442,6 +523,87 @@ mod tests{
         port.retire(panel,QuickAssistantRetire::ExplicitClose).unwrap();
         assert!(!port.retirement_watch().done.load(Ordering::Acquire));
         assert!(matches!(port.request(view,Uuid::new_v4(),QuickAssistantAction::NewConversation),QuickAssistantReceipt::Rejected));
+    }
+    /// Native view command path through the actual background owner, same
+    /// actions as the compact @/+ controls. No provider contact until the
+    /// original launch review and the distinct material review are approved.
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="controlled local ACP; requires compiled native GUI test binary"]
+    fn actual_native_quick_material_picker_review_send()->Result<()>{
+        use std::{fs,process::Command};
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
+        for folder in ["home","config","tmp"]{fs::create_dir(root.join(folder))?;}
+        let child=Command::new(std::env::current_exe()?).env_clear().env("PATH","/usr/bin:/bin")
+            .env("HOME",root.join("home")).env("XDG_CONFIG_HOME",root.join("config")).env("TMPDIR",root.join("tmp"))
+            .env("LITSHOP_TEST_QUICK_MATERIAL_BRIDGE",&root)
+            .args(["--exact","quick_assistant_bridge_ui::tests::actual_native_quick_material_child","--ignored","--nocapture"]).output()?;
+        let stdout=String::from_utf8_lossy(&child.stdout);let stderr=String::from_utf8_lossy(&child.stderr);
+        ensure!(child.status.success()&&stdout.contains("actual_native_quick_material_child ... ok"),"Controlled native material child failed: {stdout}\n{stderr}");
+        Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="isolated parent fixture only"]
+    fn actual_native_quick_material_child()->Result<()>{
+        use std::{fs,os::unix::fs::PermissionsExt};
+        let root=PathBuf::from(std::env::var_os("LITSHOP_TEST_QUICK_MATERIAL_BRIDGE").context("Run isolated parent only")?);
+        let registry_path=default_registry_path()?;
+        ensure!(root.canonicalize()?==root&&registry_path==root.join("config/litshop/agent-profiles.json")&&!registry_path.exists()
+            &&std::env::var_os("HOME")==Some(root.join("home").into_os_string())&&std::env::var_os("TMPDIR")==Some(root.join("tmp").into_os_string()),"Fixture not isolated");
+        let library_root=root.join("library");let mut library=litshop_core::Library::open(&library_root)?;
+        let unit=library.create("Selected paper")?;let file=root.join("not-sent-managed.txt");
+        let doc="UNSELECTED_BEFORE\nSelected result 中文\nUNSELECTED_AFTER";fs::write(&file,doc)?;library.add_attachment(&unit,&file)?;
+        let m=library.load(&unit)?;let a=m.attachments[0].clone();let q="Selected result 中文";let at=doc.find(q).unwrap();
+        let exe=root.join("quick-material-peer");fs::write(&exe,include_str!("../../litshop-research/tests/fixtures/quick_assistant_material_peer.py"))?;
+        fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
+        let mut p=AgentProfile::new("Controlled native material".into(),exe)?;p.timeout_seconds=10;
+        let mut registry=AgentRegistry::load(&registry_path)?;registry.insert(p)?;registry.save(&registry_path)?;
+        let panel=Uuid::new_v4();let mut port=NativeQuickAssistantPort::spawn_with_library(panel,ResultGuard::default(),library_root)?;
+        fn wait(port:&mut NativeQuickAssistantPort,stage:&str,check:impl Fn(&QuickAssistantSnapshot)->bool)->Result<QuickAssistantSnapshot>{
+            let deadline=Instant::now()+Duration::from_secs(18);
+            loop{if let Ok(s)=port.snapshot(){if check(&s){return Ok(s);}}ensure!(Instant::now()<deadline,"Native material stage timed out: {stage}");thread::sleep(Duration::from_millis(20));}
+        }
+        fn action(port:&mut NativeQuickAssistantPort,s:&QuickAssistantSnapshot,stage:&str,action:QuickAssistantAction,expected:QuickAckOutcome)->Result<QuickAssistantSnapshot>{
+            let request=Uuid::new_v4();ensure!(port.request(QuickAssistantViewKey{panel:s.panel,revision:s.revision},request,action)==QuickAssistantReceipt::Queued,"Native material request not queued at {stage}");
+            let out=wait(port,stage,|s|s.ack.is_some_and(|a|a.request==request))?;assert_eq!(out.ack.unwrap().outcome,expected,"{stage}");Ok(out)
+        }
+        let idle=wait(&mut port,"idle",|s|s.can_new)?;assert!(!idle.can_material);
+        let choices=action(&mut port,&idle,"new",QuickAssistantAction::NewConversation,QuickAckOutcome::Accepted)?;
+        let picked=action(&mut port,&choices,"profile",QuickAssistantAction::SelectProfile(choices.profiles[0].id),QuickAckOutcome::Accepted)?;
+        action(&mut port,&picked,"launch",QuickAssistantAction::ApproveLaunch(picked.launch_review.as_ref().unwrap().id),QuickAckOutcome::Accepted)?;
+        let ready=wait(&mut port,"material eligible actual actor",|s|s.can_material)?;
+        let chat=ready.archive.context("Missing actual archive")?.chat;
+        let one=action(&mut port,&ready,"at selected unit",QuickAssistantAction::AddLiterature{unit:unit.clone(),revision:m.revision},QuickAckOutcome::Accepted)?;
+        let two=action(&mut port,&one,"plus exact excerpt",QuickAssistantAction::AddExcerpt(QuickExcerptSelection::Managed{
+            unit,revision:m.revision,attachment:a.id,version:a.version,sha256:a.sha256,range:at..at+q.len(),quote:q.into()
+        }),QuickAckOutcome::Accepted)?;
+        assert_eq!(two.materials.len(),2);
+        assert!(!root.join("material-prompted").exists());
+        let bypass=action(&mut port,&two,"ordinary send cannot omit reviewed selection",QuickAssistantAction::Send("Explain selected evidence".into()),QuickAckOutcome::Rejected)?;
+        let rejected=action(&mut port,&bypass,"recoverable oversized question",QuickAssistantAction::PrepareMaterial("q".repeat(litshop_research::quick_assistant_materials::MAX_MATERIAL_QUESTION_BYTES+1)),QuickAckOutcome::Rejected)?;
+        assert_eq!(rejected.materials,two.materials);
+        assert!(rejected.material_review.is_none()&&rejected.can_material&&!root.join("material-prompted").exists());
+        assert_eq!(rejected.notice,Some(QuickHostNotice::MaterialQuestionRejected));
+        let review=action(&mut port,&rejected,"prepare material review",QuickAssistantAction::PrepareMaterial("Explain selected evidence".into()),QuickAckOutcome::Accepted)?;
+        let old=review.material_review.as_ref().context("Missing material review")?.id;
+        assert!(!review.can_send&&!review.can_material&&!root.join("material-prompted").exists());
+        let cancelled=action(&mut port,&review,"cancel review",QuickAssistantAction::DenyMaterial(old),QuickAckOutcome::Accepted)?;
+        assert!(cancelled.material_review.is_none()&&cancelled.materials.len()==2&&!root.join("material-prompted").exists());
+        let review=action(&mut port,&cancelled,"fresh review",QuickAssistantAction::PrepareMaterial("Explain selected evidence".into()),QuickAckOutcome::Accepted)?;
+        let new=review.material_review.as_ref().context("Missing fresh review")?;
+        assert_ne!(new.id,old);let approved_id=new.id;let visible=new.visible.clone();
+        assert!(visible.contains(q)&&!visible.contains("UNSELECTED_")&&!visible.contains(root.to_str().unwrap()));
+        let stale=action(&mut port,&review,"stale review ID",QuickAssistantAction::ApproveMaterial(old),QuickAckOutcome::Rejected)?;
+        action(&mut port,&stale,"explicit material approval",QuickAssistantAction::ApproveMaterial(approved_id),QuickAckOutcome::Accepted)?;
+        let done=wait(&mut port,"actual material answer",|s|s.can_send&&s.messages.len()==2)?;
+        assert!(done.materials.is_empty()&&done.material_review.is_none());
+        assert_eq!(done.messages[0].text,visible);assert_eq!(done.messages[1].text,"Material answer");
+        assert_eq!(done.archive.unwrap().chat,chat);
+        assert_eq!(fs::read_to_string(root.join("material-prompted"))?,"1\n");
+        port.retire(panel,QuickAssistantRetire::ExplicitClose)?;let watch=port.retirement_watch();let deadline=Instant::now()+Duration::from_secs(18);
+        while !watch.done.load(Ordering::Acquire){ensure!(Instant::now()<deadline,"Material owner retirement timed out");thread::sleep(Duration::from_millis(20));}
+        assert!(!watch.unresolved.load(Ordering::Acquire));Ok(())
     }
     /// Actual isolated profile -> owner review -> real ACP peer -> exact
     /// durable messages -> explicit retirement through this native port.
