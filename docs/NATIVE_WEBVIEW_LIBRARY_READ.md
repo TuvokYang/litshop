@@ -218,3 +218,19 @@ RPC test, separate from the verified 16/16 prior source. Select:
 ```sh
 cargo test --locked --offline -p litshop-rpc --lib native_webview_dispatch_retained -- --nocapture
 ```
+
+Actual retained-root witness acceptance: the supervising root normally
+merged feature source `9f88a428cf1d4d97248193212438c75e2660ee0e` into
+integration `e9b233d4a7f75fa489422bf16a4208f7cd112b9c` / tree
+`95a4095eb6cb8c827aa628af9617b8bb137613c1`. All five affected Rust
+source files match the feature source exactly. Locked RPC test compile
+completed in 2m59s. The three exact
+`native_webview_dispatch_retained` tests ran **3/3 passed** (0.48s,
+35 filtered): same-owner fresh scope after actual admitted revocation,
+replacement of each of the four reviewed root directories denied, and
+late physical replacement/other owner modes denied. No failures or ignored
+cases in this selector. This is real Linux local Core/storage and read
+scope acceptance, independent of the earlier 16/16 passed on the
+pre-witness integration. Native Workbench physical view recovery and
+Windows actual runtime/GUI are separate forthcoming checks; no claim of
+physical native visual acceptance follows from this test.
