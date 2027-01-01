@@ -98,3 +98,17 @@ The complete integrated TypeScript build and native Windows host gate are
 still required. All original canonical DOM/CSS, native review and actual
 owner receipt requirements remain unchanged; `native-task-transport.js`
 is an explicit static preview asset.
+
+Integrated acceptance of the exact parent source plus physical host
+`20461ba` (local normal merge `6ae9d42b`, tree prefix `9339cf49`):
+shared WebView full Node suite **172 passed, 0 failed, 1 skipped (173
+total)**, including the four transport tests above. The locked
+browser-preview build and exact static closure, cold missing-module
+negative, and actual persisted daemon library/research read through the
+retained approved-board fixture passed **3/3**. The initial DAG fixture's
+library was empty; the subsequent actual test used the appropriate
+existing populated fixture without changing the assertion. Logs:
+`native-host-actual-task-transport-webview.log` and
+`native-host-actual-task-transport-preview-real-board.log`.
+These are integrated Linux/shared transport and real backend read checks,
+not Windows physical WebView, ACP writer, or commercial-provider proof.
