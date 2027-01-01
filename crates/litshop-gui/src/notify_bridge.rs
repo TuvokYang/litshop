@@ -123,6 +123,42 @@ impl NativeNotifyBridge{
     }
 }
 
+/// UI-thread physical owner lane: the same actual Notify is borrowed for
+/// each observation/mutation. Concealing is transport revocation only;
+/// retain this domain revision and scope for the same real owner on resume.
+pub(super) struct NativeNotifyOwnerLane{
+    root:std::path::PathBuf,epoch:std::sync::Weak<()>,bridge:NativeNotifyBridge,live:bool,
+}
+impl NativeNotifyOwnerLane{
+    pub(super) fn new(root:&std::path::Path,epoch:&Arc<()>,notify:&Notify)->Result<Self,NativeNotifyError>{
+        if !root.is_absolute(){return Err(NativeNotifyError::Invalid)}
+        // A distinct opaque scope for each retained native owner physical
+        // lifetime; epoch 1 is local to that unique scope. Neither contains
+        // a real path, native handle, provider or configuration identity.
+        let scope=format!("{}{}",uuid::Uuid::new_v4().simple(),uuid::Uuid::new_v4().simple());
+        Ok(Self{root:root.to_owned(),epoch:Arc::downgrade(epoch),bridge:NativeNotifyBridge::new(notify,scope,1)?,live:true})
+    }
+    pub(super) fn retire(&mut self){self.live=false;self.bridge.retire();}
+    fn current(&mut self,root:&std::path::Path,epoch:&Arc<()>)->Result<(),NativeNotifyError>{
+        if !self.live||self.root!=root||self.epoch.upgrade().is_none_or(|old|!Arc::ptr_eq(&old,epoch)){
+            self.retire();return Err(NativeNotifyError::Unavailable)
+        }
+        Ok(())
+    }
+    pub(super) fn snapshot(&mut self,root:&std::path::Path,epoch:&Arc<()>,notify:&Notify,now:Instant,show_transient:bool)->Result<NativeNotifyView,NativeNotifyError>{
+        self.current(root,epoch)?;self.bridge.snapshot(notify,now,show_transient)
+    }
+    /// Called only after exact private physical intent admission. Final
+    /// current permit is checked at the same synchronous UI-thread owner
+    /// borrow, before the existing Notify's one actual state change.
+    pub(super) fn apply(&mut self,root:&std::path::Path,epoch:&Arc<()>,notify:&mut Notify,raw:&[u8],now:Instant,
+        show_transient:bool,physical_current:impl FnOnce()->bool)->Result<NativeNotifyView,NativeNotifyError>{
+        self.current(root,epoch)?;
+        if !physical_current(){return Err(NativeNotifyError::Unavailable)}
+        self.bridge.apply(notify,raw,now,show_transient)
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -131,6 +167,31 @@ mod tests{
     fn scope()->String{"a".repeat(64)}
     fn intent(view:&NativeNotifyView,command:serde_json::Value)->Vec<u8>{
         to_vec(&json!({"version":1,"scope":view.scope,"epoch":view.epoch,"revision":view.revision,"command":command})).unwrap()
+    }
+    #[test]
+    fn physical_owner_lane_retains_same_notify_across_conceal_and_refuses_changed_owner(){
+        let now=Instant::now();let temp=tempfile::tempdir().unwrap();let root=temp.path().canonicalize().unwrap();
+        let epoch=Arc::new(());let mut notify=Notify::default();notify.warn("actual local warning",now);
+        let mut lane=NativeNotifyOwnerLane::new(&root,&epoch,&notify).unwrap();
+        let before=lane.snapshot(&root,&epoch,&notify,now,true).unwrap();
+        let wire=intent(&before,json!({"kind":"toggle"}));
+        assert_eq!(lane.apply(&root,&epoch,&mut notify,&wire,now,true,||false),Err(NativeNotifyError::Unavailable));
+        assert!(!notify.open&&notify.history().len()==1);
+        // Same actual owner resumes. Native events received during conceal
+        // are projected, not lost or copied into a sibling inbox.
+        notify.record("real message while concealed",false,now);
+        let resumed=lane.snapshot(&root,&epoch,&notify,now,true).unwrap();
+        assert_eq!(resumed.scope,before.scope);assert_eq!(resumed.epoch,before.epoch);
+        assert_ne!(resumed.revision,before.revision);assert_eq!(resumed.state.entries.len(),2);
+        assert_eq!(lane.apply(&root,&epoch,&mut notify,&wire,now,true,||true),Err(NativeNotifyError::Stale));
+        let wire=intent(&resumed,json!({"kind":"toggle"}));
+        let open=lane.apply(&root,&epoch,&mut notify,&wire,now,true,||true).unwrap();
+        assert!(notify.open&&open.state.open&&notify.history().len()==2);
+        assert_eq!(lane.apply(&root,&epoch,&mut notify,&wire,now,true,||true),Err(NativeNotifyError::Stale));
+        let foreign=Arc::new(());
+        assert_eq!(lane.snapshot(&root,&foreign,&notify,now,true),Err(NativeNotifyError::Unavailable));
+        assert_eq!(lane.snapshot(&root,&epoch,&notify,now,true),Err(NativeNotifyError::Unavailable));
+        assert!(notify.open&&notify.history().len()==2);
     }
     #[test]
     fn actual_notify_projection_is_bounded_sanitized_and_same_owner(){

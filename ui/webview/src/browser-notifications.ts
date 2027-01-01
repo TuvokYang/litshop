@@ -112,7 +112,7 @@ export function decodeNativeNotificationSnapshot(x:unknown,scope:string,epoch:st
  * inert and an unavailable capability does not masquerade as an empty inbox. */
 export class NativeNotificationInbox{
  private state?:NativeNotificationSnapshot;
- private closed=false;private started=false;private working=false;private unsub?:()=>void;private highest=0n;private receipt?:string;
+ private closed=false;private started=false;private working=false;private unsub?:()=>void;private highest=0n;private receipt?:string;private observation=0;
  private readonly scope:string;private readonly epoch:string;
  constructor(private readonly port:NativeNotificationPort,private readonly changed:()=>void){
   if(!scopeKey(port.scope)||!rev(port.epoch))throw Error('Native notification scope unavailable');
@@ -142,7 +142,18 @@ export class NativeNotificationInbox{
  }
  async start(){
   if(this.closed||this.started)return;this.started=true;
-  try{this.unsub=this.port.subscribe(raw=>{this.receive(raw)});this.receive(await this.port.read(),true)}catch{/* unavailable, no local synthetic history */}
+  try{this.unsub=this.port.subscribe(raw=>{this.receive(raw)});await this.refresh()}catch{/* unavailable, no local synthetic history */}
+ }
+ /** Native physical conceal/revocation only: clear presentation without
+  * forgetting the highest exact owner receipt or mutating the real inbox. */
+ invalidate(){
+  if(this.closed)return;
+  this.observation++;this.state=undefined;this.changed();
+ }
+ async refresh(){
+  if(this.closed)return;
+  const observation=this.observation;
+  try{const raw=await this.port.read();if(observation===this.observation)this.receive(raw,true)}catch{/* actual owner unavailable */}
  }
  async command(command:NativeNotificationCommand){
   if(this.closed||this.working||!this.state)return false;
@@ -150,15 +161,16 @@ export class NativeNotificationInbox{
   if(!record(command)||!['toggle','mute','clear','remove'].includes(command.kind))return false;
   if(command.kind==='remove'?(!exact(command,['kind','id'])||!rowId(command.id)||!previous.entries.some(e=>e.id===command.id)):(!exact(command,['kind'])||command.kind==='clear'&&!previous.entries.length))return false;
   const intent:NativeNotificationIntent={version:1,scope:previous.scope,epoch:previous.epoch,revision:previous.revision,command:{...command}};
+  const observation=this.observation,exactCommand=intent.command;
   this.working=true;this.changed();
   try{
    const raw=await this.port.action(intent);
-   if(this.closed)return false;
+   if(this.closed||observation!==this.observation)return false;
    const response=decodeNativeNotificationSnapshot(raw,this.scope,this.epoch);
    const expected=response&&BigInt(response.revision)>BigInt(previous.revision)&&(
-    command.kind==='toggle'?response.open!==previous.open:
-    command.kind==='mute'?response.muted!==previous.muted:
-    command.kind==='clear'?response.entries.length===0:!response.entries.some(e=>e.id===command.id));
+    exactCommand.kind==='toggle'?response.open!==previous.open:
+    exactCommand.kind==='mute'?response.muted!==previous.muted:
+    exactCommand.kind==='clear'?response.entries.length===0:!response.entries.some(e=>e.id===exactCommand.id));
    if(expected){this.receive(response);return true;}
    // Authority may have changed while the request was outstanding. Never
    // retry a toggle/clear/remove or infer that the action was committed.
@@ -170,9 +182,124 @@ export class NativeNotificationInbox{
  private async refreshAfterFailure(previous:NativeNotificationSnapshot){
   if(this.closed||this.state!==previous)return;
   this.state=undefined;this.changed();
-  try{this.receive(await this.port.read(),true)}catch{/* unavailable until real owner data arrives */}
+  await this.refresh();
  }
  dispose(){
-  if(this.closed)return;this.closed=true;this.state=undefined;try{this.unsub?.()}catch{/* owner revocation independent */}
+  if(this.closed)return;this.closed=true;this.observation++;this.state=undefined;try{this.unsub?.()}catch{/* owner revocation independent */}
  }
+}
+
+/** Actual private top-frame WebView2 owner transport. Merely running the
+ * canonical native-read renderer does not create this capability. A verified
+ * host-pushed snapshot binds the immutable physical scope/epoch. Requests
+ * have a strictly increasing requestId and one outstanding request; an
+ * action is never replayed. The native host independently checks its exact
+ * physical owner and one-use displayed projection. */
+interface PhysicalNotificationPort{
+ postMessage(message:unknown):void;
+ addEventListener(type:'message',listener:(event:{data:unknown})=>void):void;
+ removeEventListener(type:'message',listener:(event:{data:unknown})=>void):void;
+}
+const PRIVATE_NOTIFY_ENTRY='https://litshop.localhost/browser.html';
+type PendingNotify={id:number;kind:'read'|'intent';resolve:(value:unknown)=>void;reject:(reason:Error)=>void;timer:ReturnType<typeof setTimeout>};
+function physicalNotifyPort(win:Window,doc:Document):PhysicalNotificationPort|undefined{
+ if(doc.URL!==PRIVATE_NOTIFY_ENTRY||win.top!==win)return;
+ try{
+  const chrome=(win as unknown as {chrome?:unknown}).chrome;
+  if(!record(chrome))return;
+  const webview=chrome.webview;
+  if(!record(webview)||typeof webview.postMessage!=='function'||typeof webview.addEventListener!=='function'||typeof webview.removeEventListener!=='function')return;
+  return webview as unknown as PhysicalNotificationPort;
+ }catch{return undefined;}
+}
+const safeRequestId=(id:unknown):id is number=>typeof id==='number'&&Number.isSafeInteger(id)&&id>0;
+export class NativeWorkbenchNotificationTransport implements NativeNotificationPort{
+ private binding?:{scope:string;epoch:string};
+ private latest?:NativeNotificationSnapshot;
+ private highest=0n;private fingerprint?:string;
+ private active=false;private disposed=false;private next=0;
+ private pending?:PendingNotify;private receiveSnapshot?:(snapshot:unknown)=>void;
+ private readonly receiveMessage=(event:{data:unknown})=>this.receive(event.data);
+ constructor(private readonly port:PhysicalNotificationPort,
+  private readonly connected:(port:NativeNotificationPort)=>void,private readonly revoked:()=>void){
+  port.addEventListener('message',this.receiveMessage);
+ }
+ get scope(){return this.binding?.scope??''}
+ get epoch(){return this.binding?.epoch??''}
+ subscribe(receive:(snapshot:unknown)=>void):()=>void{
+  if(this.disposed||this.receiveSnapshot)throw Error('Native notification subscriber unavailable');
+  this.receiveSnapshot=receive;
+  if(this.active&&this.latest)receive(this.latest);
+  return ()=>{if(this.receiveSnapshot===receive)this.receiveSnapshot=undefined};
+ }
+ private takePending(){
+  const pending=this.pending;this.pending=undefined;
+  if(pending)clearTimeout(pending.timer);
+  return pending;
+ }
+ private failPending(){
+  this.active=false;this.latest=undefined;
+  this.takePending()?.reject(Error('Native notification receipt unavailable'));
+ }
+ private receive(raw:unknown){
+  if(this.disposed||!record(raw)||raw.version!==1)return;
+  if(raw.type==='workbench.notify.clear'&&exact(raw,['version','type'])){
+   this.failPending();this.revoked();return;
+  }
+  if(raw.type==='workbench.notify.unavailable'&&exact(raw,['version','type','requestId'])&&safeRequestId(raw.requestId)&&this.pending?.id===raw.requestId){
+   const kind=this.pending.kind;
+   this.failPending();if(kind==='read')this.revoked();return;
+  }
+  if(raw.type!=='workbench.notify.snapshot'||!exact(raw,['version','type','requestId','snapshot']))return;
+  const pushed=raw.requestId===null;
+  if(!pushed&&(!safeRequestId(raw.requestId)||this.pending?.id!==raw.requestId))return;
+  if(!record(raw.snapshot))return;
+  if(!this.binding&&!pushed)return; // only an unsolicited verified host bootstrap binds
+  const scope=this.binding?.scope??raw.snapshot.scope,epoch=this.binding?.epoch??raw.snapshot.epoch;
+  if(!scopeKey(scope)||!rev(epoch))return;
+  const decoded=decodeNativeNotificationSnapshot(raw.snapshot,scope,epoch);
+  if(!decoded){if(!pushed)this.failPending();return;}
+  const revision=BigInt(decoded.revision),fingerprint=JSON.stringify(decoded);
+  if(revision<this.highest||revision===this.highest&&fingerprint!==this.fingerprint){
+   if(!pushed)this.failPending();return;
+  }
+  const reconnect=!this.active;
+  this.binding??={scope,epoch};this.highest=revision;this.fingerprint=fingerprint;this.latest=decoded;this.active=true;
+  if(pushed){
+   // Initial host proof or recovery after explicit native revocation. The
+   // inbox retains its prior highest receipt and explicitly reads on
+   // reconnect, so an equal-revision push is not a forged action receipt.
+   if(reconnect)this.connected(this);
+   this.receiveSnapshot?.(decoded);
+  }else{this.takePending()?.resolve(decoded);}
+ }
+ private request(kind:'read'|'intent',fields:Record<string,unknown>):Promise<unknown>{
+  if(this.disposed||!this.binding||this.pending||this.next===Number.MAX_SAFE_INTEGER)return Promise.reject(Error('Native notification request unavailable'));
+  const id=++this.next;
+  return new Promise((resolve,reject)=>{
+   const timer=setTimeout(()=>{if(this.pending?.id===id)this.failPending()},11_000);
+   this.pending={id,kind,resolve,reject,timer};
+   try{this.port.postMessage({version:1,type:'workbench.notify.'+kind,requestId:id,...fields})}
+   catch{if(this.pending?.id===id)this.failPending();}
+  });
+ }
+ read():Promise<unknown>{return this.request('read',{})}
+ action(intent:NativeNotificationIntent):Promise<unknown>{
+  const held=this.latest;
+  if(!this.active||!held||!record(intent)||!exact(intent,['version','scope','epoch','revision','command'])||intent.version!==1
+   ||intent.scope!==held.scope||intent.epoch!==held.epoch||intent.revision!==held.revision||!record(intent.command))return Promise.reject(Error('Native notification view unavailable'));
+  const command=intent.command;
+  if(!['toggle','mute','clear','remove'].includes(command.kind)
+   ||(command.kind==='remove'?(!exact(command,['kind','id'])||!rowId(command.id)||!held.entries.some(e=>e.id===command.id)):(!exact(command,['kind'])||command.kind==='clear'&&!held.entries.length)))
+   return Promise.reject(Error('Native notification action unavailable'));
+  return this.request('intent',{scope:held.scope,epoch:held.epoch,revision:held.revision,command:command.kind,...(command.kind==='remove'?{id:command.id}:{})});
+ }
+ dispose(){
+  if(this.disposed)return;this.disposed=true;this.failPending();this.receiveSnapshot=undefined;
+  try{this.port.removeEventListener('message',this.receiveMessage)}catch{/* physical owner independently revokes */}
+ }
+}
+export function connectNativeWorkbenchNotifications(win:Window,doc:Document,connected:(port:NativeNotificationPort)=>void,revoked:()=>void):NativeWorkbenchNotificationTransport|undefined{
+ const port=physicalNotifyPort(win,doc);if(!port)return;
+ try{return new NativeWorkbenchNotificationTransport(port,connected,revoked)}catch{return undefined;}
 }

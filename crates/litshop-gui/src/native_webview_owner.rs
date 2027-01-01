@@ -6,9 +6,10 @@ use super::*;
 use std::{cell::{Cell,RefCell},rc::{Rc,Weak},collections::HashMap,sync::atomic::{AtomicBool,Ordering},
     thread::{self,JoinHandle},time::{Duration,Instant}};
 use litshop_native_webview_host_poc::{
-    protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome},
-    windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply},
+    protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome,NativeNotifyRequest},
+    windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply,NotifyJob,NotifyReply},
 };
+use crate::notify_bridge::NativeNotifyOwnerLane;
 use crate::desktop_ui::menu_owner::{DesktopMenuAction,NativeMenuOwner,NativeMenuIntent,NativeMenuAdmission,NativeMenuDispatchOutcome};
 use litshop_rpc::{ReadScope,native_webview_library::NativeWebviewLocale,native_webview_read::{NativeWebviewReadDispatcher,NativeWebviewMethod,NativeWebviewReadError}};
 use gpui::Global;
@@ -26,6 +27,7 @@ struct Control{
     scope_live:RefCell<Option<Arc<AtomicBool>>>,
     bound_epoch:RefCell<Option<Arc<()>>>,
     menu:RefCell<Option<NativeMenuOwner>>,
+    notify:RefCell<Option<NativeNotifyOwnerLane>>,
 }
 impl Control{
     fn conceal(&self)->Result<()>{
@@ -35,6 +37,7 @@ impl Control{
     fn retire(&self){
         self.retiring.set(true);self.visible.set(false);
         if let Some(mut menu)=self.menu.borrow_mut().take(){menu.retire();}
+        if let Some(mut notify)=self.notify.borrow_mut().take(){notify.retire();}
         if let Some(scope)=self.scope_live.borrow().as_ref(){scope.store(false,Ordering::Release);}
         let _=self.binding.conceal_surface(); // actual foreground retirement follows, never claim this closes.
     }
@@ -126,6 +129,45 @@ impl Workbench{
             &&self.library.is_some()&&self.job.is_none()&&self.profiles.superseded_target().is_none()
             &&!self.pending_native_review()&&self.research_writes.is_empty()
             &&!crate::owned_dialog::active(window,cx)&&!crate::file_picker::active(window)
+    }
+    /// Same physical foreground owner and actual library-open identity,
+    /// never a fresh Notify for WebView. Native takeover/modal conceal
+    /// disables presentation; a new owner/root retires the scope.
+    fn actual_notify_available(&self,window:&Window,cx:&App)->bool{
+        self.actual_menu_available(window,cx)&&self.native_webview_owner.0.bound_epoch.borrow().as_ref()
+            .is_some_and(|epoch|Arc::ptr_eq(epoch,&self.library_open_epoch))
+    }
+    fn actual_notify_snapshot(&self,window:&Window,cx:&App)->Option<Vec<u8>>{
+        if !self.actual_notify_available(window,cx){return None;}
+        let root=self.library.as_ref()?.root();
+        let control=&self.native_webview_owner.0;
+        let mut held=control.notify.borrow_mut();
+        if held.is_none(){*held=Some(NativeNotifyOwnerLane::new(root,&self.library_open_epoch,&self.notifications).ok()?);}
+        let view=held.as_mut()?.snapshot(root,&self.library_open_epoch,&self.notifications,Instant::now(),self.desktop.operation.is_none()).ok()?;
+        serde_json::to_vec(&view).ok()
+    }
+    fn actual_notify_read(&self,window:&Window,cx:&App,job:&NotifyJob)->NotifyReply{
+        if !job.current(){return NotifyReply::Unavailable;}
+        self.actual_notify_snapshot(window,cx).map(NotifyReply::Snapshot).unwrap_or(NotifyReply::Unavailable)
+    }
+    fn actual_notify_apply(&mut self,window:&Window,cx:&mut Context<Self>,job:&NotifyJob)->NotifyReply{
+        // The physical lane consumed the intent outside the GPUI borrow
+        // and intentionally keeps this exact job live until settlement.
+        // Recheck the HWND/cookie, scope, owner and real Notify revision
+        // before its only synchronous presentation-state mutation.
+        if !job.current()||!self.actual_notify_available(window,cx){return NotifyReply::Unavailable;}
+        let Some(body)=job.intent_body()else{return NotifyReply::Unavailable};
+        let Some(root)=self.library.as_ref().map(|library|library.root().to_path_buf())else{return NotifyReply::Unavailable};
+        let control=self.native_webview_owner.0.clone();
+        let view={
+            let mut held=control.notify.borrow_mut();
+            let Some(lane)=held.as_mut()else{return NotifyReply::Unavailable};
+            lane.apply(&root,&self.library_open_epoch,&mut self.notifications,&body,Instant::now(),self.desktop.operation.is_none(),||job.current())
+        };
+        match view{
+            Ok(view)=>{cx.notify();serde_json::to_vec(&view).map(NotifyReply::Snapshot).unwrap_or(NotifyReply::Unavailable)},
+            Err(_)=>NotifyReply::Unavailable,
+        }
     }
     fn actual_menu_capability(&self,window:&Window,cx:&App,job:&MenuJob)->MenuReply{
         if !job.current()||!self.actual_menu_available(window,cx){return MenuReply::Unavailable;}
@@ -232,6 +274,30 @@ impl Workbench{
                         runtime.complete_menu(job,reply);
                     }
                 }
+                // Notify uses the actual Workbench.Notify, not the read
+                // worker or a browser-side inbox. Attach the actual owner
+                // projection before enabling this separate physical lane.
+                if !control.retiring.get()&&control.visible.get(){
+                    let snapshot=cx.update(|window,app|weak.update(app,|this,cx|this.actual_notify_snapshot(window,cx)))
+                        .ok().and_then(|v|v.ok()).flatten();
+                    if let Some(snapshot)=snapshot{
+                        if runtime.enable_notify(){
+                            if let Some(mut job)=runtime.take_notify(){
+                                let is_read=matches!(job.request(),NativeNotifyRequest::Read{..});
+                                let reply=if is_read{
+                                    cx.update(|window,app|weak.update(app,|this,cx|this.actual_notify_read(window,cx,&job)))
+                                        .ok().and_then(|v|v.ok()).unwrap_or(NotifyReply::Unavailable)
+                                }else if runtime.admit_notify_intent(&mut job){
+                                    cx.update(|window,app|weak.update(app,|this,cx|this.actual_notify_apply(window,cx,&job)))
+                                        .ok().and_then(|v|v.ok()).unwrap_or(NotifyReply::Unavailable)
+                                }else{NotifyReply::Unavailable};
+                                runtime.complete_notify(job,reply);
+                            }else{
+                                runtime.publish_notify(&snapshot);
+                            }
+                        }
+                    }else{runtime.clear_notify();}
+                }else{runtime.clear_notify();}
                 // Native subclass may have intercepted a real WM_CLOSE before
                 // the borrowed GPUI callback ever ran. Replay its exact owner
                 // cookie after native calls return, not only when the GPUI
@@ -386,11 +452,14 @@ struct Runtime{
     geometry:Option<([f64;4],f64)>,
     boot:Option<Instant>,
     suspended:bool,
+    notify_enabled:bool,
+    notify_clear_pending:bool,
+    notify_published:Option<Vec<u8>>,
     failure:bool,
     reported:bool,
 }
 impl Runtime{
-    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,failure:false,reported:false}}
+    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,notify_enabled:false,notify_clear_pending:false,notify_published:None,failure:false,reported:false}}
     fn take_menu(&mut self)->Option<MenuJob>{
         let host=self.host.as_mut()?;
         if !host.visible()||!host.enable_menu().ok()?{return None;}
@@ -402,12 +471,49 @@ impl Runtime{
     fn complete_menu(&mut self,job:MenuJob,reply:MenuReply){
         if let Some(host)=self.host.as_mut(){let _=host.complete_menu(job,reply);}
     }
+    fn enable_notify(&mut self)->bool{
+        if self.notify_clear_pending{self.clear_notify();if self.notify_clear_pending{return false;}}
+        let enabled=self.host.as_mut().is_some_and(|host|host.visible()&&host.enable_notify().unwrap_or(false));
+        if !enabled{self.clear_notify();return false;}
+        self.notify_enabled=true;true
+    }
+    fn take_notify(&mut self)->Option<NotifyJob>{
+        if !self.notify_enabled{return None;}
+        self.host.as_mut()?.take_notify()
+    }
+    fn admit_notify_intent(&mut self,job:&mut NotifyJob)->bool{
+        self.host.as_mut().is_some_and(|host|host.admit_notify_intent(job).unwrap_or(false))
+    }
+    fn complete_notify(&mut self,job:NotifyJob,reply:NotifyReply){
+        let published=match &reply{NotifyReply::Snapshot(bytes)=>Some(bytes.clone()),NotifyReply::Unavailable=>None};
+        if self.host.as_mut().is_some_and(|host|host.complete_notify(job,reply).unwrap_or(false)){
+            self.notify_published=published;
+        }else{self.notify_published=None;}
+    }
+    fn publish_notify(&mut self,snapshot:&[u8]){
+        let Some(host)=self.host.as_mut()else{return};
+        // Scope is retained across concealment. New physical document or
+        // invalidated displayed capability must get the exact current view
+        // even if the native Notify itself did not change.
+        if self.notify_published.as_deref()==Some(snapshot)&&host.notify_projection_current(){return;}
+        if host.publish_notify_snapshot(snapshot).unwrap_or(false){self.notify_published=Some(snapshot.to_vec());}
+    }
+    fn clear_notify(&mut self){
+        self.notify_clear_pending|=self.notify_enabled;
+        self.notify_enabled=false;self.notify_published=None;
+        // Revocation is idempotent transport presentation, never an inbox
+        // clear. If a transient COM call fails, retry only this revocation
+        // before enabling again, not any user mutation.
+        if self.notify_clear_pending&&self.host.as_mut().is_none_or(|host|host.clear_notify().is_ok()){
+            self.notify_clear_pending=false;
+        }
+    }
     fn tick(&mut self,control:&Control,input:Option<&Input>,locale:NativeWebviewLocale)->Result<()>{
         if let (Some(expected),Some(input))=(&self.epoch,input){
             if !Arc::ptr_eq(expected,&input.epoch){control.retire();}
         }
         if control.retiring.get(){
-            control.visible.set(false);
+            self.clear_notify();control.visible.set(false);
             if let Some(worker)=&mut self.worker{worker.stop();}
             if let Some(host)=&mut self.host{if host.close().is_err(){self.failure=true;}}
             self.host.take();self.context.take();
@@ -419,6 +525,7 @@ impl Runtime{
         }
         let Some(input)=input else{return Ok(())};
         if !input.allow{
+            self.clear_notify();
             if let Some(host)=&mut self.host{
                 if !self.suspended||control.suspend.replace(false){host.suspend().map_err(|_|anyhow!("Native child suspension failed"))?;self.suspended=true;}
             }
