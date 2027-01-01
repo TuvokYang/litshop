@@ -30,7 +30,7 @@ export class LibraryView {
  }
  private list(s:LibrarySnapshot){
   const l=labels[s.locale],pane=el('section','lib-table shared-library-list');
-  if(s.canSearch){const form=el('form','lib-tools');const search=el('label','searchbox');search.append(this.glyph('search'));const input=el('input');input.type='search';input.maxLength=1024;input.value=s.query??'';input.placeholder=l.search;input.setAttribute('aria-label',l.search);search.append(input);form.append(search);form.onsubmit=e=>{e.preventDefault();this.intent(s,{kind:'search',query:input.value})};pane.append(form)}
+  if(s.canSearch){const form=el('form','lib-tools');const search=el('label','searchbox');search.append(this.glyph('search'));const input=el('input');input.type='search';input.maxLength=1024;input.value=s.query??'';input.dataset.libraryQuery=s.query??'';const searchLabel=s.pageListing?(s.locale==='en-US'?'Search literature metadata':'搜索文献元数据'):l.search;input.placeholder=searchLabel;input.setAttribute('aria-label',searchLabel);search.append(input);form.append(search);form.onsubmit=e=>{e.preventDefault();this.intent(s,{kind:'search',query:input.value})};pane.append(form)}
   const head=el('div','lib-col',l.title);pane.append(head);
   const rows=el('div','shared-library-rows');rows.setAttribute('role','listbox');rows.setAttribute('aria-label',l.title);
   for(const item of s.items){
@@ -41,6 +41,7 @@ export class LibraryView {
     const title=el('span','row-title');const compound=this.glyph(s.resultListing?'research':'lit-unit');compound.classList.add('compound');title.append(compound,el('span','library-title',item.title));row.title=item.title;row.append(title);rows.append(row);
   }
   pane.append(rows);
+  if(s.pageListing&&s.query&&!s.items.length)pane.append(el('span','library-empty',s.locale==='en-US'?'No matching literature.':'没有匹配的文献。'));
   if(s.resultListing&&!s.items.length)pane.append(el('span','library-empty',s.locale==='en-US'?(s.hasMore?'No verified results on this page. Continue to the next page.':'No verified results on this page.'):(s.hasMore?'本页无已核验成果，可继续下一页。':'本页无已核验成果。')));
   if(s.hasMore)pane.append(btn(s.resultListing||s.pageListing?(s.locale==='en-US'?'Next page':'下一页'):l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
  }
@@ -83,12 +84,18 @@ export class LibraryView {
   const s=this.state;if(!s)return;
   const oldList=this.root.querySelector<HTMLElement>('.shared-library-rows'),scroll=oldList?.scrollTop;
   const active=this.root.ownerDocument.activeElement;
+  const oldSearch=this.root.querySelector<HTMLInputElement>('input[type=search]');
+  const searchDraft=s.pageListing&&s.canSearch&&oldSearch&&active===oldSearch&&oldSearch.dataset.libraryQuery===(s.query??'')?{value:oldSearch.value,start:oldSearch.selectionStart,end:oldSearch.selectionEnd,direction:oldSearch.selectionDirection}:undefined;
   const focused=active instanceof HTMLButtonElement&&oldList?.contains(active)?{id:active.dataset.libraryItem,revision:active.dataset.libraryRevision}:undefined;
   const pane=el('div','shared-library-view '+(s.mode==='detail'?'detail-only':'list-detail'));
   pane.lang=s.locale;
   if(s.mode==='list_detail')pane.append(this.list(s));
   if(s.detail)pane.append(this.inspector(s));
   this.root.replaceChildren(pane);
+  if(searchDraft){
+   const input=pane.querySelector<HTMLInputElement>('input[type=search]');
+   if(input){input.value=searchDraft.value;input.focus({preventScroll:true});if(searchDraft.start!==null&&searchDraft.end!==null)input.setSelectionRange(searchDraft.start,searchDraft.end,searchDraft.direction??undefined);}
+  }
   const list=pane.querySelector<HTMLElement>('.shared-library-rows');
   if(list&&scroll!==undefined)list.scrollTop=scroll;
   if(list&&s.canSelect&&focused?.id&&focused.revision){
