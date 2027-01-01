@@ -203,6 +203,19 @@ impl NativeWebviewReadDispatcher{
         if !current(){return Err(E::Stale)}
         Ok(NativeWebviewRootWitness{roots,_pins:pins})
     }
+    /// Explicit trusted native host opt-in to the selection-receipt lane.
+    /// No read JSON capability, mutation, file open or arbitrary path.
+    pub fn enable_reader_selection_receipts(&mut self,current:&dyn Fn()->bool)->Result<()>{
+        if !current(){return Err(E::Stale)}
+        let owned=self.owned.as_mut().ok_or(E::Retired)?;
+        owned.library.enable_reader_selection_receipts(&owned.scope,current).map_err(safe_error)
+    }
+    /// Call only on the corresponding successful LibrarySelect response.
+    /// The owner must independently deliver exactly that actual response;
+    /// a transport failure drops/revokes the unpresented receipt.
+    pub fn take_library_selection(&mut self,current:&dyn Fn()->bool)->Option<crate::native_webview_library::NativeLibrarySelectionReceipt>{
+        self.owned.as_mut()?.library.take_selection(current)
+    }
     pub fn retired(&self)->bool{self.owned.is_none()}
     pub fn retire(&mut self){drop(self.owned.take());}
     /// Body bytes must be the exact originally admitted WebView request,
@@ -212,13 +225,17 @@ impl NativeWebviewReadDispatcher{
     pub fn dispatch(&mut self,current:&dyn Fn()->bool,method:NativeWebviewMethod,route:&str,raw_body:Option<&[u8]>)->Result<Value>{
         if self.retired(){return Err(E::Retired)}
         let (route,body)=Route::parse(method,route,raw_body)?;
-        if !current(){return Err(E::Stale)} // no admitted state change
+        if !current(){if let Some(owned)=self.owned.as_mut(){owned.library.revoke_selection();}return Err(E::Stale)} // no admitted state change
         let revoked=Cell::new(false);
         // Latch actual mid-dispatch revocation even if a misbehaving caller
         // later reports true. A cancelled admitted selection cannot survive.
         let live=||{if revoked.get(){return false}if !current(){revoked.set(true);false}else{true}};
         let outcome={
             let owned=self.owned.as_mut().ok_or(E::Retired)?;
+            // Any later admitted request other than capabilities is a new
+            // view action. Retire old document authority before dispatch;
+            // only an actual successful select can replace it.
+            if !matches!(route,Route::Capabilities){owned.library.revoke_selection();}
             match route{
                 Route::Capabilities=>owned.capabilities(&live),
                 Route::Library(route)=>owned.library.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
@@ -235,6 +252,7 @@ impl NativeWebviewReadDispatcher{
             if serde_json::to_vec(&value).map_err(|_|E::Unavailable)?.len()>MAX_RESPONSE{Err(E::Unavailable)}else{Ok(value)}
         });
         if !live(){self.retire();return Err(E::Retired)}
+        if outcome.is_err(){if let Some(owned)=self.owned.as_mut(){owned.library.revoke_selection();}}
         outcome
     }
 }
@@ -329,6 +347,56 @@ mod tests{
         d.dispatch(&||true,NativeWebviewMethod::Post,route,Some(&raw))
     }
     fn get(d:&mut NativeWebviewReadDispatcher,route:&str)->Result<Value>{d.dispatch(&||true,NativeWebviewMethod::Get,route,None)}
+
+    #[test]
+    fn native_webview_reader_selection_receipt_tracks_real_scope_and_retires_on_next_view()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let root=base.join("library");let foreign=base.join("foreign");let mut writer=Library::open(&root)?;
+        let mut other=Library::open(&foreign)?;other.create("Other library")?;
+        let a=writer.create("Exact selected document")?;let b=writer.create("Different document")?;
+        let md=base.join("actual.md");std::fs::write(&md,b"# Actual document")?;writer.add_attachment(&a,&md)?;
+        let rev=writer.load(&a)?.revision;let other_rev=writer.load(&b)?.revision;
+        let a_query=json!({"itemId":a,"revision":rev.to_string()});
+        let b_query=json!({"itemId":b,"revision":other_rev.to_string()});
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&root,None)?,NativeWebviewLocale::EnUs);
+        get(&mut d,"library")?;post(&mut d,"library/select",a_query.clone())?;
+        assert!(d.take_library_selection(&||true).is_none()); // ordinary read never opts in
+        d.enable_reader_selection_receipts(&||true)?;
+        let detail=post(&mut d,"library/select",a_query.clone())?;
+        assert!(detail["snapshot"].get("nativeReader").is_none()); // no JSON grant
+        let receipt=d.take_library_selection(&||true).unwrap();
+        assert_eq!(receipt.item_id(),a);assert_eq!(receipt.item_revision(),rev);
+        assert_eq!(receipt.attachment_count(),1);assert_eq!(Some(receipt.read_view_revision()),detail["snapshot"]["viewRevision"].as_u64());
+        receipt.verify_current(&root)?;
+        assert!(receipt.verify_current(&foreign).is_err());
+        assert!(d.take_library_selection(&||true).is_none());
+        // The originally presented first row no longer authorizes opening
+        // after an actual successful different selection, even before its
+        // attachment aliases are refreshed in the native shell.
+        post(&mut d,"library/select",b_query.clone())?;
+        assert!(receipt.claim(&root).is_err());
+        let newer=d.take_library_selection(&||true).unwrap();
+        assert_eq!(newer.item_id(),b);assert_eq!(newer.attachment_count(),0);
+        let adopted=newer.claim(&root)?;adopted.verify_library(&root)?;
+        assert_eq!(adopted.item_id(),b);assert!(adopted.verify_library(&foreign).is_err());
+        assert!(d.take_library_selection(&||true).is_none());
+        post(&mut d,"library/select",a_query.clone())?;
+        let old=d.take_library_selection(&||true).unwrap();
+        // Same title/row and same physical library do not revive a retired
+        // selection. A fresh successful read gets its own receipt.
+        get(&mut d,"library")?;assert!(old.verify_current(&root).is_err());
+        post(&mut d,"library/select",a_query.clone())?;
+        let old=d.take_library_selection(&||true).unwrap();
+        post(&mut d,"clear",json!({"view":"library"}))?;
+        assert!(old.claim(&root).is_err());
+        assert!(post(&mut d,"library/select",a_query.clone()).is_err());
+        assert!(d.take_library_selection(&||true).is_none());
+        get(&mut d,"library")?;post(&mut d,"library/select",a_query.clone())?;
+        let old=d.take_library_selection(&||true).unwrap();d.retire();
+        assert!(old.verify_current(&root).is_err());
+        assert_eq!(writer.load(&a)?.revision,rev);assert_eq!(writer.load(&a)?.attachments.len(),1);
+        Ok(())
+    }
 
     #[test]
     fn native_webview_dispatch_actual_same_scope_library_research_clear_and_honest_capabilities()->anyhow::Result<()>{

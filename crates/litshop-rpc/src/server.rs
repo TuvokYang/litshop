@@ -123,6 +123,13 @@ impl NativeWebviewPhysicalRoots{
         for root in [&self.studies,&self.archive,&self.chat].into_iter().flatten(){root.verify()?;}
         Ok(())
     }
+    /// Compare the actual trusted native Workbench library root to this
+    /// previously retained physical read scope, not to a request string.
+    pub(crate) fn verify_library_path(&self,root:&Path)->Result<()>{
+        self.library.verify_projection()?;
+        ensure!(RootBinding::open(root)?==self.library,"Native selected library identity changed");
+        self.library.verify_projection()
+    }
     pub(crate) fn hold_directories(&self)->Result<Vec<std::fs::File>>{
         self.verify()?;
         let pins=std::iter::once(&self.library).chain([&self.studies,&self.archive,&self.chat].into_iter().flatten())
