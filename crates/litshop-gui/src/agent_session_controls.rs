@@ -222,6 +222,70 @@ pub(super) fn study_composer_toolbar(agent:impl IntoElement,scope:&'static str,c
         .child(composer_unknown_tps(cx)).child(composer_unknown_account(compact,cx))
         .child(study_composer_unknown_context(scope,cx))
 }
+/// Fill only the existing research composer slots with a host-private
+/// exact actor projection. The unknown layout is the same; no setter,
+/// account refresh, extra permission, or ordinary conversation manager.
+pub(super) fn study_composer_toolbar_observed(agent:impl IntoElement,scope:&'static str,compact:bool,
+    telemetry:Option<(&litshop_research::native_research_owner::NativeMainTelemetry,&str)>,cx:&App)->Div{
+    let Some((view,epoch))=telemetry else{return study_composer_toolbar(agent,scope,compact,cx)};
+    if view.config_pending{return study_composer_toolbar(agent,scope,compact,cx);}
+    let palette=composer_palette(cx);
+    let session=format!("native-{scope}-{epoch}-{}",view.config_revision);
+    let model=view.model.as_deref().unwrap_or("—");
+    let mut tip=vec![approval_visible(model),
+        format!("{}: {}",i18n::text("agent.live.context-window-choice"),view.context.as_ref().map(|v|compact_number(v.size)).unwrap_or_else(||"—".into()))];
+    if let Some(tier)=&view.context_tier{tip.push(format!("{}: {}",i18n::text("agent.live.context-tier"),approval_visible(tier)));}
+    tip.push(match &view.output_tier{Some(tier)=>format!("{}: {}",i18n::text("agent.live.output-tier"),approval_visible(tier)),None=>format!("{}: —",i18n::text("agent.live.max-output-choice"))});
+    let modes=view.capabilities.map(|p|[("agent.model.text-input",p.text),("agent.model.image-input",p.image),("agent.model.audio-input",p.audio),("agent.model.embedded-context",p.embedded_resource)]
+        .into_iter().filter_map(|(key,yes)|yes.then(||i18n::text(key))).collect::<Vec<_>>().join(" · ")).filter(|s|!s.is_empty()).unwrap_or_else(||"—".into());
+    tip.push(format!("{}: {modes}",i18n::text("agent.live.input-capabilities")));
+    let model_control=readonly_current("study-model-observed","document",tip.join("\n"),
+        &view.model.as_deref().map(str::to_owned).unwrap_or_else(||format!("{} —",i18n::compact("agent.settings.model"))),compact,palette);
+    let effort_control=view.effort.as_ref().map(|value|readonly_current("study-effort-observed","research",approval_visible(value),value,compact,palette))
+        .unwrap_or_else(||composer_unknown_effort(compact,cx));
+    let display=view.context.as_ref().map(|v|{
+        let breakdown=v.breakdown.as_ref().map(|b|[
+            ("agent.context.tools",b.tools),("agent.context.conversation",b.conversation),
+            ("agent.context.system",b.system_prompt),("agent.context.mcp",b.mcp),
+        ].into_iter().filter_map(|(key,count)|count.map(|n|(key,n))).collect()).unwrap_or_default();
+        UsageDisplay{context_used:Some(v.used),context_size:Some(v.size),breakdown,..Default::default()}
+    }).unwrap_or_default();
+    // Percent/rate allowance and actual currency/credit balance remain
+    // distinct. Never treat used cost, a nonmoney remaining count or catalog
+    // reference as a balance, or manufacture a percentage from used/limit.
+    let quota=view.quota.as_ref();
+    let mut allowances=reported_percentages(quota).into_iter().take(2).collect::<Vec<_>>();
+    if allowances.is_empty(){
+        if let Some(badge)=quota.and_then(|q|q.pools.iter().find_map(|pool|pool.meters.iter().find_map(|meter|{
+            let unit=meter.unit.as_ref().filter(|u|!balance_unit(u)&&!u.is_empty())?;
+            let metric=meter.remaining.filter(|n|n.is_finite()).map(|amount|ReportedQuotaMetric::Remaining{amount,unit:unit.clone()})
+                .or_else(||meter.used.filter(|n|n.is_finite()&&*n>=0.).map(|amount|ReportedQuotaMetric::Used{amount,unit:unit.clone()}))?;
+            Some(meter_badge(pool,meter,metric))
+        }))){allowances.push(badge);}
+    }
+    let balance=reported_balance(quota).filter(|b|matches!(&b.metric,ReportedQuotaMetric::Remaining{unit,..} if balance_unit(unit)));
+    let details=quota_lines(quota);
+    let allowance=if let Some(label)=quota_badge_text(&allowances){
+        let trigger=flat_dropdown("study-quota-observed","clock",&label,allowances.iter().map(QuotaBadge::label).collect::<Vec<_>>().join("\n"),true,compact,cx);
+        let details_id=SharedString::from(format!("{session}-quota-details"));
+        gpui_component::popover::Popover::new(SharedString::from(format!("{session}-quota"))).trigger(trigger)
+            .anchor(gpui::Corner::BottomRight).appearance(true).overlay_closable(true)
+            .content(move|_,_,_|div().id(details_id.clone()).w(px(320.)).max_h(px(320.)).overflow_y_scroll().flex().flex_col().gap_1()
+                .children(details.iter().map(|line|div().text_xs().child(line.clone())))).into_any_element()
+    }else{neutral_value("study-quota-neutral","clock","agent.live.quota","—%",compact,cx).into_any_element()};
+    let balance=balance.as_ref().map(|badge|readonly_current("study-balance-observed","document",badge.label(),&badge.value(true),compact,palette))
+        .unwrap_or_else(||neutral_value("study-balance-neutral","document","agent.live.balance","—",compact,cx));
+    let tps=view.average_wall_tps.map(|value|{
+        let tip=format!("{}: {value:.2} TPS",i18n::text("agent.metrics.latest-turn-tps"));
+        div().id("study-tps-observed").min_w_0().h(px(COMPOSER_CONTROL_SIZE)).flex().items_center().px_1().text_xs().text_color(rgb(palette.muted))
+            .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(w,cx)).child(format!("{value:.2} TPS")).into_any_element()
+    }).unwrap_or_else(||composer_unknown_tps(cx).into_any_element());
+    canonical_composer_toolbar()
+        .child(div().id(SharedString::from(format!("study-composer-choices-{scope}"))).flex_1().min_w_0().flex().items_center().gap_1().overflow_x_scroll()
+            .child(agent).child(model_control).child(effort_control))
+        .child(tps).child(div().flex().items_center().gap_1().flex_shrink_0().child(allowance).child(balance))
+        .child(display.render_scoped("study-composer-context-ring",session,view.cache_warning,cx))
+}
 /// Narrow uses only icons; wide uses only compact localized text. The
 /// sidebar and shell dimensions are subtracted before the composer width cap.
 pub(super) fn composer_is_compact(viewport:f32,embedded:bool,floating:bool,sidebar_collapsed:bool)->bool{

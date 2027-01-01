@@ -2367,7 +2367,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn executable_fixture(dir:&Path, content:&[u8])->AgentProfile{
+    pub(super) fn executable_fixture(dir:&Path, content:&[u8])->AgentProfile{
         use std::os::unix::fs::PermissionsExt;
         let path=dir.join("reviewed-acp-fixture");
         std::fs::write(&path,content).unwrap();
@@ -2418,7 +2418,7 @@ mod tests {
         Ok(())
     }
     #[cfg(unix)]
-    fn project_runner(project:&crate::study_project::StudyProject)->StudyRunner{
+    pub(super) fn project_runner(project:&crate::study_project::StudyProject)->StudyRunner{
         let path=project.root().join("schedule");
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -4029,6 +4029,178 @@ for line in sys.stdin:
     #[test]
     #[ignore="actual isolated XML main/native child ACP group graph fixture"]
     fn actual_xml_coordinator_group_dispatch_uses_exact_graph_pins_and_signal()->Result<()>{actual_coordinator_pinned_group(true,false)}
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_native_coordinator_composer_telemetry_tracks_only_current_actor()->Result<()>{
+        // Like the existing manual and group runtime fixtures, the actual
+        // subprocess must never write a test profile into the real registry.
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().canonicalize()?.join(format!("litshop-coordinator-telemetry-{}",uuid::Uuid::new_v4()));
+        for x in ["config/litshop","home","cache","data","tmp"]{fs::create_dir_all(root.join(x))?;}
+        let result=std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact","study_runner::actual_child_runtime::isolated_native_coordinator_telemetry_worker","--ignored","--nocapture"])
+            .env_clear().env("PATH","/usr/bin:/bin").env("HOME",root.join("home"))
+            .env("XDG_CONFIG_HOME",root.join("config")).env("XDG_CACHE_HOME",root.join("cache"))
+            .env("XDG_DATA_HOME",root.join("data")).env("TMPDIR",root.join("tmp"))
+            .env("LITSHOP_COORDINATOR_TELEMETRY_TEST_ROOT",&root).output()?;
+        let stdout=String::from_utf8_lossy(&result.stdout);
+        ensure!(result.status.success()&&stdout.contains("test study_runner::actual_child_runtime::isolated_native_coordinator_telemetry_worker ... ok"),
+            "Actual Coordinator telemetry isolated fixture failed:\n{}\n{}",stdout,String::from_utf8_lossy(&result.stderr));
+        Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="isolated actual Coordinator telemetry ACP worker"]
+    fn isolated_native_coordinator_telemetry_worker()->Result<()>{
+        use super::tests::{executable_fixture,project_runner};
+        use crate::native_research_owner::NativeMainAction;
+        use crate::study_scheduler::MainWorkflowSelection;
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::{AgentRegistry,ConfigValue,ResearchAccess,ResearchTransport};
+        let root=PathBuf::from(std::env::var_os("LITSHOP_COORDINATOR_TELEMETRY_TEST_ROOT").context("Isolated Coordinator telemetry root required")?);
+        let suffix=root.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("litshop-coordinator-telemetry-")).context("Invalid fixture root")?;
+        ensure!(uuid::Uuid::parse_str(suffix)?.get_version_num()==4&&root.canonicalize()?==root&&!root.join("library").exists(),"Refusing nonfresh fixture");
+        ensure!(litshop_plugins::agent_profiles::default_registry_path()?.starts_with(root.join("config")),"Refusing nonisolated registry");
+        let library=root.join("library");let _library=Library::open(&library)?;
+        let project=StudyProject::create(&root.join("projects"),&library,"Actual owner telemetry","")?;
+        let gate=root.join("telemetry");
+        let peer=br#"#!/usr/bin/env python3
+import os,sys,json,time
+gate=sys.argv[1];remote='coordinator-telemetry'
+def emit(v):print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def update(kind,**fields):emit(dict(method='session/update',params=dict(sessionId=remote,update=dict(sessionUpdate=kind,**fields))))
+def option(id,name,category,current,values):
+    return dict(id=id,name=name,category=category,type='select',currentValue=current,options=[dict(value=v,name=n) for v,n in values])
+def options(model):
+    return [option('model','Model','model',model,[('gpt-4.1','Model First'),('gpt-4.1-mini','Model Second')]),
+        option('effort','Reasoning','thought_level','high',[('high','High')]),
+        option('contextWindow','Context','context_window','200k',[('200k','200k')]),
+        option('maxOutputTokens','Output','max_output_tokens','16k',[('16k','16k')])]
+def observe(used,size,percent,balance):
+    update('usage_update',used=used,size=size,_meta={'litshop.contextBreakdown':dict(version=1,tools=12,conversation=20,systemPrompt=4,mcp=2)})
+    emit(dict(method='quota/status_update',params=dict(pools=[dict(poolId='private-pool-reference',label='Budget',meters=[
+        dict(meterId='private-meter-reference',label='Window',usedPercent=percent,window='PT5H'),
+        dict(meterId='private-balance-reference',label='Balance',remaining=balance,unit='USD')])])))
+def wait_file(suffix):
+    deadline=time.monotonic()+8
+    while not os.path.exists(gate+suffix):
+        assert time.monotonic()<deadline,'fixture gate expired'
+        time.sleep(.01)
+for line in sys.stdin:
+    r=json.loads(line);kind=r.get('method')
+    if kind=='initialize':
+        emit(dict(id=r['id'],result=dict(protocolVersion=1,
+            agentCapabilities={'sessionCapabilities':{'systemPrompt':{}},'_meta':{'litshop.researchTools':{'version':1},'litshop.contextBreakdown':{'version':1}},
+                'promptCapabilities':{'image':True,'audio':False,'embeddedContext':True},'quota':{}},authMethods=[])))
+    elif kind=='session/new':
+        emit(dict(id=r['id'],result=dict(sessionId=remote,configOptions=options('gpt-4.1'))))
+        emit(dict(method='session/update',params=dict(sessionId='foreign',update=dict(sessionUpdate='usage_update',used=999,size=1000))))
+        observe(50,200000,42.4,12.25)
+    elif kind=='session/set_config_option':
+        assert r['params']['configId']=='model' and r['params']['value']=='gpt-4.1-mini'
+        with open(gate+'.pending','w') as f:f.write('received')
+        wait_file('.release')
+        emit(dict(id=r['id'],result=dict(configOptions=options('gpt-4.1-mini'))))
+        wait_file('.report');observe(75,128000,18,5.50)
+    elif kind=='session/prompt':
+        update('agent_message_chunk',content=dict(type='text',text='Actual telemetry actor reply'))
+        update('token_usage',usage=dict(totalTokens=30,inputTokens=20,outputTokens=10,cachedReadTokens=0,cachedWriteTokens=0))
+        # Positive wall duration, never synthetic output speed or a
+        # claimed generation timer. The Rust receipt derives its own TPS.
+        time.sleep(.03)
+        emit(dict(id=r['id'],result=dict(stopReason='end_turn')))
+    elif kind=='session/close':
+        emit(dict(id=r['id'],result={}));break
+    else:raise ValueError(kind)
+"#;
+        let mut profile=executable_fixture(&root,peer);
+        profile.args=vec![gate.to_str().context("Fixture telemetry marker path")?.into()];
+        profile.roles=exact_roles(StudyAgentRole::Coordinator);
+        profile.research_access=ResearchAccess::Off;profile.research_transport=ResearchTransport::Native;
+        let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
+        let mut registry=AgentRegistry::load(&registry_path)?;registry.insert(profile.clone())?;registry.save(&registry_path)?;
+        let p=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Coordinator,"Telemetry Coordinator",&profile.id,&profile.name)?;
+        let binding=p.agent_bindings.iter().find(|b|b.profile_id==profile.id).context("Actual Coordinator binding missing")?;
+        let mut runner=project_runner(&project);
+        let review=runner.prepare_native_coordinator(&project,&binding.id,MainWorkflowSelection::none())?;
+        runner.start_native_coordinator(review,true)?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        let initial=loop{
+            runner.poll()?;
+            if let Some(v)=runner.native_coordinator_status()?.filter(|v|v.can_send()&&v.telemetry.as_ref().is_some_and(|t|t.context.is_some()&&t.quota.is_some())){break v}
+            ensure!(Instant::now()<deadline,"Controlled Coordinator telemetry unavailable");thread::sleep(Duration::from_millis(10));
+        };
+        let epoch=initial.epoch.clone();let local=initial.progress.conversation_id.clone();
+        let view=initial.telemetry.as_ref().context("Initial exact telemetry absent")?;
+        assert_eq!(view.model.as_deref(),Some("Model First"));assert_eq!(view.effort.as_deref(),Some("High"));
+        assert_eq!(view.context_tier.as_deref(),Some("200k"));assert_eq!(view.output_tier.as_deref(),Some("16k"));
+        let usage=view.context.as_ref().unwrap();assert_eq!((usage.used,usage.size),(50,200000));
+        let counts=usage.breakdown.as_ref().unwrap();
+        assert_eq!((counts.tools,counts.conversation,counts.system_prompt,counts.mcp),(Some(12),Some(20),Some(4),Some(2)));
+        assert!(view.capabilities.unwrap().image&&!view.capabilities.unwrap().audio);
+        let quota=view.quota.as_ref().unwrap();assert_eq!(quota.pools[0].meters[0].used_percent,Some(42.4));
+        assert_eq!(quota.pools[0].meters[1].remaining,Some(12.25));assert_eq!(quota.pools[0].meters[1].unit.as_deref(),Some("USD"));
+        assert_eq!(quota.pools[0].pool_id,"—");assert!(quota.pools[0].meters.iter().all(|m|m.meter_id=="—"));
+        assert!(!view.cache_warning);assert!(view.average_wall_tps.is_none());
+        let first_turn=runner.native_coordinator_control(initial,NativeMainAction::Send("First observed turn".into()),true)?.context("First actual owner prompt not admitted")?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let initial_ready=loop{
+            runner.poll()?;
+            if let Some(v)=runner.native_coordinator_status()?.filter(|v|v.can_send()&&v.completed_turn==Some(first_turn)){break v}
+            ensure!(Instant::now()<deadline,"First actual owner prompt unavailable");thread::sleep(Duration::from_millis(10));
+        };
+        let view=initial_ready.telemetry.as_ref().context("Exact first completed telemetry absent")?;
+        assert!(view.average_wall_tps.is_some_and(|n|n.is_finite()&&n>0.));
+        // Test-only actual already-supported live setter. No production
+        // Coordinator model-set or quota RPC is added by this feature.
+        let owner=runner.state().native_owner.as_ref().context("Native owner unavailable")?;
+        owner.coordinator_sessions().set_config_option(&local,view.config_revision,"model",ConfigValue::Select("gpt-4.1-mini".into()))?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !gate.with_extension("pending").exists(){runner.poll()?;ensure!(Instant::now()<deadline,"Actual config pending gate unavailable");thread::sleep(Duration::from_millis(10));}
+        let pending=runner.native_coordinator_status()?.context("Pending owner actor unavailable")?;
+        assert_eq!(pending.epoch,epoch);let pending=pending.telemetry.unwrap();assert!(pending.config_pending);
+        assert!(pending.model.is_none()&&pending.effort.is_none()&&pending.context_tier.is_none()&&pending.output_tier.is_none()
+            &&pending.context.is_none()&&pending.quota.is_none()&&!pending.cache_warning&&pending.average_wall_tps.is_none());
+        std::fs::write(gate.with_extension("release"),b"actual release")?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let changed=loop{
+            runner.poll()?;
+            if let Some(v)=runner.native_coordinator_status()?.filter(|v|v.telemetry.as_ref().is_some_and(|t|!t.config_pending&&t.model.as_deref()==Some("Model Second"))){break v;}
+            ensure!(Instant::now()<deadline,"Actual model update unavailable");thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(changed.epoch,epoch);let changed=changed.telemetry.unwrap();
+        assert!(changed.context.is_none()&&changed.quota.is_none()&&changed.cache_warning&&changed.average_wall_tps.is_none(),"Prior usage cannot cross an accepted model change");
+        std::fs::write(gate.with_extension("report"),b"actual refresh")?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let fresh=loop{
+            runner.poll()?;
+            if let Some(v)=runner.native_coordinator_status()?.filter(|v|v.can_send()&&v.telemetry.as_ref().is_some_and(|t|t.context.is_some()&&t.quota.is_some())){break v;}
+            ensure!(Instant::now()<deadline,"Current actor's fresh observation unavailable");thread::sleep(Duration::from_millis(10));
+        };
+        let report=fresh.telemetry.as_ref().unwrap();assert_eq!(report.context.as_ref().map(|c|(c.used,c.size)),Some((75,128000)));
+        assert_eq!(report.quota.as_ref().unwrap().pools[0].meters[0].used_percent,Some(18.));
+        assert!(report.cache_warning&&report.average_wall_tps.is_none());
+        let turn=runner.native_coordinator_control(fresh,NativeMainAction::Send("Observe the real peer".into()),true)?.context("Actual owner prompt not admitted")?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let ready=loop{
+            runner.poll()?;
+            if let Some(v)=runner.native_coordinator_status()?.filter(|v|v.can_send()&&v.completed_turn==Some(turn)){break v}
+            ensure!(Instant::now()<deadline,"Actual owner prompt unavailable");thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(ready.epoch,epoch);let report=ready.telemetry.as_ref().unwrap();
+        assert!(!report.cache_warning&&report.average_wall_tps.is_some_and(|n|n.is_finite()&&n>0.));
+        runner.native_coordinator_control(ready,NativeMainAction::Close,true)?;
+        if let Some(closing)=runner.native_coordinator_status()?{assert!(closing.telemetry.is_none());}
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop{
+            runner.poll()?;
+            if runner.native_coordinator_status()?.is_none(){break;}
+            ensure!(Instant::now()<deadline,"Actual Coordinator did not retire");thread::sleep(Duration::from_millis(10));
+        }
+        assert!(runner.native_coordinator_status()?.is_none());
+        Ok(())
+    }
+
     #[cfg(target_os="linux")]
     #[test]
     #[ignore="actual isolated native main/native child ACP group graph fixture"]
