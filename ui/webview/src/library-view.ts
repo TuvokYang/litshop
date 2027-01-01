@@ -36,6 +36,7 @@ export class LibraryView {
   for(const item of s.items){
     const selected=item.id===s.selectedItemId;
     const row=s.canSelect?btn('','lit-row',()=>this.intent(s,{kind:'select_item',itemId:item.id,expectedRevision:item.revision})):el('div','lit-row');
+    row.dataset.libraryItem=item.id;row.dataset.libraryRevision=item.revision;
     if(selected)row.classList.add('selected');row.setAttribute('role','option');row.setAttribute('aria-selected',String(selected));
     const title=el('span','row-title');const compound=this.glyph(s.resultListing?'research':'lit-unit');compound.classList.add('compound');title.append(compound,el('span','library-title',item.title));row.title=item.title;row.append(title);rows.append(row);
   }
@@ -80,10 +81,19 @@ export class LibraryView {
  }
  private render(){
   const s=this.state;if(!s)return;
+  const oldList=this.root.querySelector<HTMLElement>('.shared-library-rows'),scroll=oldList?.scrollTop;
+  const active=this.root.ownerDocument.activeElement;
+  const focused=active instanceof HTMLButtonElement&&oldList?.contains(active)?{id:active.dataset.libraryItem,revision:active.dataset.libraryRevision}:undefined;
   const pane=el('div','shared-library-view '+(s.mode==='detail'?'detail-only':'list-detail'));
   pane.lang=s.locale;
   if(s.mode==='list_detail')pane.append(this.list(s));
   if(s.detail)pane.append(this.inspector(s));
   this.root.replaceChildren(pane);
+  const list=pane.querySelector<HTMLElement>('.shared-library-rows');
+  if(list&&scroll!==undefined)list.scrollTop=scroll;
+  if(list&&s.canSelect&&focused?.id&&focused.revision){
+   const row=[...list.querySelectorAll<HTMLButtonElement>('button.lit-row')].find(b=>b.dataset.libraryItem===focused.id&&b.dataset.libraryRevision===focused.revision);
+   if(row&&!row.disabled)row.focus({preventScroll:true});
+  }
  }
 }
