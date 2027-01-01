@@ -55,3 +55,46 @@ window, Windows/macOS test, final unified route dispatcher acceptance or
 production mutation/ACP launch capability. Full original WebView UI
 embedding and supported host authority are separate, actual integration
 gates. No dev/main or browser presentation changes were made by this branch.
+
+## Unified serial read-owner adapter
+
+A separate integration feature normally merges the library checkpoint and
+reviewed native research read adapter. `NativeWebviewReadDispatcher` owns
+one ordinary exact `ReadScope` by move, the issued library selection and
+the retained research view. The native owner may construct it on its
+single background worker (the dispatcher does not launch any thread,
+process, service or UI itself). A reviewed, existing research base and
+optional reviewed progress archive base are supplied only during trusted
+local `ReadScope` construction, never read from a UI request.
+
+`dispatch(current, NativeWebviewMethod::{Get,Post}, route, raw_body)`
+accepts only exact canonical route names, not arbitrary URL/path or RPC
+method. GET requires no body. POST takes original raw bytes up to 2 KiB
+and validates a flat object of exact JSON strings or canonical JS-safe
+decimal unsigned integers, strict UTF-8, no duplicates after key
+unescaping, no nesting/trailing values. Do not parse then reserialize an
+untrusted request first. The per-view adapters validate exact field names
+and revisions. The combined response is limited to 1 MiB and returns only
+the existing canonical presentation DTO. Stable error categories do not
+forward internal domain errors or paths.
+
+Capabilities combine the actual ordinary read scope with the actual
+implemented native projections. No unsupported chat, writable metadata,
+live Agent or asset-version route is advertised. Clear takes the original
+`{view:"library"|"research"}` selection and clears only that view. No
+stored literature or research task is deleted. All other route aliases and
+operations fail closed. A stale job rejected before admission leaves
+existing state unchanged; actual observed revocation during an admitted
+job is latched, drops the entire owned read scope and all cursors, and
+returns a retired result. A later host must construct a separately
+reviewed current scope and repeat list/selection; no stale view or implicit
+root rebind. The native host still checks its actual visibility fence
+before releasing any response.
+
+New test source: duplicate/escaped-duplicate keys, invalid UTF-8/method/
+route/scalar denial; actual same-source library and research dispatch,
+genuine project/events, exact empty signal projection and per-view clear
+with unchanged original writer/scheduler; pre-admission denial and
+mid-admission revocation with new exact scope required. The new unified
+module itself has not yet been compiled or executed, and does not establish
+physical native window rendering or any production mutation authority.

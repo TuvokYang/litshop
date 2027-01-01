@@ -1,0 +1,341 @@
+//! Serial in-process native host for the original WebView's exact read
+//! routes. A trusted local native owner constructs the ordinary reviewed
+//! ReadScope, moves it here and supplies the actual window/job lifetime
+//! guard. No HTTP listener, daemon, raw RPC Method, external program,
+//! user-selected request path, mutation, live ACP, or new OS authority.
+use crate::{application_response::Result as Reply,
+    native_webview_library::{NativeWebviewLibrary,NativeWebviewLibraryError,NativeWebviewLocale},
+    native_webview_research::{NativeWebviewResearch,NativeWebviewResearchError},
+    server::NativeWebviewRead,ReadScope,RpcError,MAX_SAFE_ID};
+use serde_json::{json,Map,Value};
+use std::cell::Cell;
+
+const MAX_BODY:usize=2048;
+const MAX_RESPONSE:usize=1024*1024;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum NativeWebviewMethod{Get,Post}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum NativeWebviewReadError{Invalid,Stale,Unavailable,Unsupported,Retired}
+impl NativeWebviewReadError{
+    /// Stable local host status categories; no domain error strings, paths,
+    /// implementation diagnostics or private session identity exposed.
+    pub fn status(self)->u16{match self{Self::Invalid=>400,Self::Stale|Self::Retired=>409,Self::Unavailable=>503,Self::Unsupported=>404}}
+}
+impl std::fmt::Display for NativeWebviewReadError{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str(match self{Self::Invalid=>"Invalid read request",Self::Stale=>"Read selection changed",
+            Self::Unavailable=>"Read unavailable",Self::Unsupported=>"Read route unsupported",Self::Retired=>"Native read owner retired"})
+    }
+}
+impl std::error::Error for NativeWebviewReadError{}
+use NativeWebviewReadError as E;
+type Result<T>=std::result::Result<T,E>;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Route{Capabilities,Library(&'static str),Research(&'static str),Clear}
+impl Route{
+    fn parse(method:NativeWebviewMethod,route:&str,body:Option<&[u8]>)->Result<(Self,Option<Value>)>{
+        use NativeWebviewMethod::*;
+        let (expected,kind)=match route{
+            "capabilities"=>(Get,Self::Capabilities),
+            "library"=>(Get,Self::Library("library")),
+            "library/results"=>(Get,Self::Library("library/results")),
+            "library/results/page"=>(Post,Self::Library("library/results/page")),
+            "library/select"=>(Post,Self::Library("library/select")),
+            "research"=>(Get,Self::Research("research")),
+            "research/select"=>(Post,Self::Research("research/select")),
+            "research/task"=>(Post,Self::Research("research/task")),
+            "research/task-details"=>(Post,Self::Research("research/task-details")),
+            "research/evidence"=>(Post,Self::Research("research/evidence")),
+            "research/events"=>(Post,Self::Research("research/events")),
+            "research/coordinator"=>(Post,Self::Research("research/coordinator")),
+            "research/coordinator-history"=>(Post,Self::Research("research/coordinator-history")),
+            "research/task-history"=>(Post,Self::Research("research/task-history")),
+            "research/handoffs"=>(Post,Self::Research("research/handoffs")),
+            "research/handoff-detail"=>(Post,Self::Research("research/handoff-detail")),
+            "clear"=>(Post,Self::Clear),
+            // No chat route until a genuinely reviewed readonly owner scope
+            // and exact native projection exist. Assets are the native host's
+            // separate static delivery, not a data API.
+            _=>return Err(E::Unsupported),
+        };
+        if method!=expected{return Err(E::Invalid)}
+        let body=match (method,body){
+            (Get,None)=>None,
+            (Post,Some(bytes))=>Some(flat_object(bytes)?),
+            _=>return Err(E::Invalid),
+        };
+        Ok((kind,body))
+    }
+}
+
+/// Strict bounded JSON object ingress. The existing browser's data route
+/// bodies contain only string identities/selectors and safe unsigned integer
+/// positions; no arrays, nested objects, booleans, floats or null. Decode
+/// individual JSON tokens with serde_json, retaining decoded keys so that
+/// even escaped duplicate names are refused before a map can overwrite them.
+/// No lossy UTF-8 or parse-then-reserialize path on untrusted raw bytes.
+fn flat_object(raw:&[u8])->Result<Value>{
+    if raw.is_empty()||raw.len()>MAX_BODY{return Err(E::Invalid)}
+    let s=std::str::from_utf8(raw).map_err(|_|E::Invalid)?;
+    let mut pos=0usize;
+    ws(s,&mut pos);consume(s,&mut pos,b'{')?;ws(s,&mut pos);
+    let mut map=Map::new();
+    if s.as_bytes().get(pos)==Some(&b'}'){pos+=1;ws(s,&mut pos);return if pos==s.len(){Ok(Value::Object(map))}else{Err(E::Invalid)}}
+    loop{
+        if s.as_bytes().get(pos)!=Some(&b'"'){return Err(E::Invalid)}
+        let key=token(s,&mut pos)?.as_str().ok_or(E::Invalid)?.to_owned();
+        if key.is_empty()||key.len()>64||key.chars().any(char::is_control)||map.contains_key(&key)||map.len()>=16{return Err(E::Invalid)}
+        ws(s,&mut pos);consume(s,&mut pos,b':')?;ws(s,&mut pos);
+        let start=pos;
+        let ch=s.as_bytes().get(pos).copied().ok_or(E::Invalid)?;
+        if ch!=b'"'&&!ch.is_ascii_digit(){return Err(E::Invalid)}
+        let value=token(s,&mut pos)?;
+        match &value{
+            Value::String(v) if !v.chars().any(char::is_control)=>{},
+            Value::Number(n)=>{
+                let n=n.as_u64().filter(|n|*n<=MAX_SAFE_ID).ok_or(E::Invalid)?;
+                // Reject exponent, fraction, sign and noncanonical spelling.
+                if s.get(start..pos)!=Some(n.to_string().as_str()){return Err(E::Invalid)}
+            },
+            _=>return Err(E::Invalid),
+        }
+        map.insert(key,value);
+        ws(s,&mut pos);
+        match s.as_bytes().get(pos){
+            Some(b'}')=>{pos+=1;ws(s,&mut pos);return if pos==s.len(){Ok(Value::Object(map))}else{Err(E::Invalid)}},
+            Some(b',')=>{pos+=1;ws(s,&mut pos);},
+            _=>return Err(E::Invalid),
+        }
+    }
+}
+fn ws(s:&str,pos:&mut usize){while s.as_bytes().get(*pos).is_some_and(|b|matches!(b,b' '|b'\n'|b'\r'|b'\t')){*pos+=1;}}
+fn consume(s:&str,pos:&mut usize,expected:u8)->Result<()>{
+    if s.as_bytes().get(*pos)==Some(&expected){*pos+=1;Ok(())}else{Err(E::Invalid)}
+}
+fn token(s:&str,pos:&mut usize)->Result<Value>{
+    let tail=s.get(*pos..).ok_or(E::Invalid)?;
+    let mut stream=serde_json::Deserializer::from_str(tail).into_iter::<Value>();
+    let value=stream.next().ok_or(E::Invalid)?.map_err(|_|E::Invalid)?;
+    let bytes=stream.byte_offset();
+    if bytes==0||!tail.is_char_boundary(bytes){return Err(E::Invalid)}
+    *pos+=bytes;Ok(value)
+}
+
+fn safe_error(err:anyhow::Error)->E{
+    if let Some(error)=err.downcast_ref::<NativeWebviewLibraryError>(){
+        return match error{NativeWebviewLibraryError::Invalid=>E::Invalid,NativeWebviewLibraryError::Stale=>E::Stale,NativeWebviewLibraryError::Unavailable=>E::Unavailable}
+    }
+    if let Some(error)=err.downcast_ref::<NativeWebviewResearchError>(){
+        return match error{NativeWebviewResearchError::Invalid=>E::Invalid,NativeWebviewResearchError::Stale=>E::Stale,NativeWebviewResearchError::Unavailable=>E::Unavailable}
+    }
+    if let Some(error)=err.downcast_ref::<RpcError>(){
+        return match error.code{-32602=>E::Invalid,-32004|-32031|-32032=>E::Stale,_=>E::Unavailable}
+    }
+    // Unknown/internal details never become native view data or an asserted
+    // success. Do not infer classification from error-message text.
+    E::Unavailable
+}
+
+struct Owned{
+    scope:ReadScope,
+    library:NativeWebviewLibrary,
+    research:NativeWebviewResearch,
+}
+
+/// One instance is owned by one native serial worker. It cannot move a
+/// cursor, project selection or issued literature row to a replacement
+/// scope. Do not make a second dispatch lane over the same window or invoke
+/// blocking reads from paint. The owner may rebuild only with a separately
+/// reviewed current local ReadScope after retirement.
+pub struct NativeWebviewReadDispatcher{owned:Option<Owned>}
+impl NativeWebviewReadDispatcher{
+    pub fn new(scope:ReadScope,locale:NativeWebviewLocale)->Self{
+        let library=NativeWebviewLibrary::new(&scope,locale);
+        let research=NativeWebviewResearch::new(&scope);
+        Self{owned:Some(Owned{scope,library,research})}
+    }
+    pub fn retired(&self)->bool{self.owned.is_none()}
+    pub fn retire(&mut self){drop(self.owned.take());}
+    /// Body bytes must be the exact originally admitted WebView request,
+    /// not a reserialization of an already lossy parsed object. This method
+    /// takes &mut self for serial execution; the native host—not JavaScript—
+    /// defines the scope/visibility guard and checks it again before reply.
+    pub fn dispatch(&mut self,current:&dyn Fn()->bool,method:NativeWebviewMethod,route:&str,raw_body:Option<&[u8]>)->Result<Value>{
+        if self.retired(){return Err(E::Retired)}
+        let (route,body)=Route::parse(method,route,raw_body)?;
+        if !current(){return Err(E::Stale)} // no admitted state change
+        let revoked=Cell::new(false);
+        // Latch actual mid-dispatch revocation even if a misbehaving caller
+        // later reports true. A cancelled admitted selection cannot survive.
+        let live=||{if revoked.get(){return false}if !current(){revoked.set(true);false}else{true}};
+        let outcome={
+            let owned=self.owned.as_mut().ok_or(E::Retired)?;
+            match route{
+                Route::Capabilities=>owned.capabilities(&live),
+                Route::Library(route)=>owned.library.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
+                Route::Research(route)=>owned.research.dispatch(&mut owned.scope,&live,route,body.as_ref()).map_err(safe_error),
+                Route::Clear=>owned.clear(&live,body.as_ref()),
+            }
+        };
+        // If an admitted job lost its lifetime at any observed point, drop
+        // the one owned scope (and all held progress views/cursors) instead of
+        // attempting a new read/release under false authority. No reply.
+        if !live(){self.retire();return Err(E::Retired)}
+        let outcome=outcome.and_then(|value|{
+            if serde_json::to_vec(&value).map_err(|_|E::Unavailable)?.len()>MAX_RESPONSE{Err(E::Unavailable)}else{Ok(value)}
+        });
+        if !live(){self.retire();return Err(E::Retired)}
+        outcome
+    }
+}
+impl Owned{
+    fn clear(&mut self,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
+        let map=body.and_then(Value::as_object).ok_or(E::Invalid)?;
+        if map.len()!=1{return Err(E::Invalid)}
+        match map.get("view").and_then(Value::as_str){
+            Some("library")=>self.library.clear(&mut self.scope,current).map_err(safe_error),
+            Some("research")=>self.research.clear(&mut self.scope,current).map_err(safe_error),
+            _=>Err(E::Invalid),
+        }
+    }
+    fn capabilities(&mut self,current:&dyn Fn()->bool)->Result<Value>{
+        if !current(){return Err(E::Stale)}
+        let Reply::Capabilities(c)=self.scope.dispatch_native_webview_read(NativeWebviewRead::Capabilities).map_err(|_|E::Unavailable)? else{return Err(E::Unavailable)};
+        if !current(){return Err(E::Stale)}
+        if !c.library_read||c.mutation||c.independent_chat_create||c.independent_agent_runtime
+            ||c.native_research_owner||c.native_independent_agent_owner||c.agent_settings_owner
+            ||c.inbound_mcp_owner||c.research_archive_owner||c.synthetic_agent_runtime{
+            return Err(E::Unavailable)
+        }
+        let research=self.research.capabilities(&mut self.scope,current).map_err(safe_error)?;
+        let r=research.as_object().ok_or(E::Unavailable)?;
+        let ready=c.research_read&&c.research_progress&&!c.research_progress_session.is_empty();
+        if r.get("researchProgress").and_then(Value::as_bool)!=Some(ready){return Err(E::Unavailable)}
+        let flags=[
+            ("researchTaskDetails",ready),
+            ("researchProgressEvents",ready&&c.research_progress_events),
+            ("researchCoordinatorProgress",ready&&c.research_coordinator_progress),
+            ("researchCoordinatorHistory",ready&&c.research_coordinator_progress&&c.research_coordinator_history),
+            ("researchTaskHistory",ready&&c.research_task_history),
+            ("researchEvidence",ready&&c.research_evidence),
+            ("researchHandoffHistory",ready&&c.research_handoff_history),
+            ("researchBoardSignals",ready&&c.research_board_signals&&c.research_handoff_history&&c.research_progress_events),
+            ("researchProgressCoordinatorEvents",ready&&c.research_progress_events&&c.research_coordinator_progress&&c.research_progress_coordinator_events),
+        ];
+        if r.keys().any(|k|k!="researchProgress"&&!flags.iter().any(|(name,_)|*name==k)){return Err(E::Unavailable)}
+        let mut base=json!({"version":1,"readOnly":true,"library":true,"researchProgress":ready});
+        if c.sealed_research_result_list{base["sealedResearchResultList"]=json!(true)}
+        for (flag,supported) in flags{
+            if let Some(v)=r.get(flag){
+                if v.as_bool()!=Some(true)||!supported{return Err(E::Unavailable)}
+                base[flag]=json!(true);
+            }
+        }
+        // Never emit a capability for merely existing domain plumbing if
+        // its corresponding native route/owner isn't actually implemented.
+        Ok(base)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use litshop_core::Library;
+    use litshop_research::{study_project::StudyProject,study_scheduler::{StudyStore,TaskSpec}};
+
+    #[test]
+    fn native_webview_dispatch_raw_flat_json_rejects_duplicate_utf8_and_method_alias()->anyhow::Result<()>{
+        assert_eq!(flat_object(br#" {"id":"a","offset":0,"escaped":"\u4e2d"} "#)?,json!({"id":"a","offset":0,"escaped":"中"}));
+        for bad in [br#"{"view":"library","view":"research"}"#.as_slice(),
+            br#"{"view":"library","\u0076iew":"research"}"#,br#"{"a":[1]}"#,br#"{"a":{}}"#,
+            br#"{"a":true}"#,br#"{"a":null}"#,br#"{"a":1.0}"#,br#"{"a":1e0}"#,br#"{"a":-0}"#,
+            br#"{"a":01}"#,br#"{"a":9007199254740992}"#,br#"{"a":"\u0000"}"#,br#"{"a":1,}"#,
+            br#"{"a":1} {}"#,br#"["a"]"#,b"{\"a\":\"\xff\"}",b"{}",b""
+        ]{
+            if bad==b"{}"{assert!(flat_object(bad).is_ok())}else{assert_eq!(flat_object(bad),Err(E::Invalid));}
+        }
+        assert_eq!(flat_object(&vec![b' ';MAX_BODY+1]),Err(E::Invalid));
+        assert!(matches!(Route::parse(NativeWebviewMethod::Post,"library",Some(b"{}")),Err(E::Invalid)));
+        assert!(matches!(Route::parse(NativeWebviewMethod::Get,"library",Some(b"")),Err(E::Invalid)));
+        assert!(matches!(Route::parse(NativeWebviewMethod::Get,"/api/preview/library",None),Err(E::Unsupported)));
+        assert!(matches!(Route::parse(NativeWebviewMethod::Post,"research/task/../select",Some(b"{}")),Err(E::Unsupported)));
+        assert!(matches!(Route::parse(NativeWebviewMethod::Post,"library/select",None),Err(E::Invalid)));
+        Ok(())
+    }
+    fn post(d:&mut NativeWebviewReadDispatcher,route:&str,body:Value)->Result<Value>{
+        let raw=serde_json::to_vec(&body).map_err(|_|E::Invalid)?;
+        d.dispatch(&||true,NativeWebviewMethod::Post,route,Some(&raw))
+    }
+    fn get(d:&mut NativeWebviewReadDispatcher,route:&str)->Result<Value>{d.dispatch(&||true,NativeWebviewMethod::Get,route,None)}
+
+    #[test]
+    fn native_webview_dispatch_actual_same_scope_library_research_clear_and_honest_capabilities()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;let lib=base.join("library");
+        let mut writer=Library::open(&lib)?;let a=writer.create("Actual paper")?;
+        let revision=writer.load(&a)?.revision.to_string();
+        let studies=base.join("studies");
+        let project=StudyProject::create(&studies,&lib,"Actual study","PRIVATE_GOAL")?;
+        let p=project.snapshot()?;let schedule=project.root().join("schedule");
+        std::fs::create_dir(&schedule)?;let mut store=StudyStore::create(&schedule,"Actual tasks","PRIVATE_PROMPT")?;
+        let task=store.add_task(TaskSpec{title:"Read evidence".into(),prompt:"PRIVATE_BODY".into(),dependencies:vec![],parent_id:None,prompt_config:None})?;
+        let head=store.snapshot()?.revision;
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&lib,Some(&studies))?,NativeWebviewLocale::ZhCn);
+        let c=get(&mut d,"capabilities")?;
+        assert_eq!(c["version"],1);assert_eq!(c["readOnly"],true);assert_eq!(c["library"],true);assert_eq!(c["researchProgress"],true);
+        assert_eq!(c["researchProgressEvents"],true);assert_eq!(c["researchBoardSignals"],true);
+        for absent in ["independentChatRead","independentChatCreate","researchCoordinatorHistory","researchTaskHistory","mutation","ownerSession","researchProgressSession"]{assert!(c.get(absent).is_none(),"{absent}");}
+        assert!(matches!(get(&mut d,"chats"),Err(E::Unsupported)));
+        assert!(matches!(post(&mut d,"chats/create",json!({"chatId":a})),Err(E::Unsupported)));
+        assert_eq!(get(&mut d,"library")?["items"][0]["id"],a);
+        let l=post(&mut d,"library/select",json!({"itemId":a,"revision":revision}))?;
+        assert_eq!(l["snapshot"]["selectedItemId"],a);
+        assert_eq!(get(&mut d,"research")?["projects"][0]["id"],p.id);
+        let r=post(&mut d,"research/select",json!({"projectId":p.id,"generation":p.generation.to_string()}))?;
+        let board=&r["snapshot"];assert_eq!(board["taskId"],p.id);let view=board["revision"].as_u64().unwrap();
+        assert_eq!(view,head);
+        assert_eq!(board["progress"]["tasks"][0]["id"],task);
+        let batch=post(&mut d,"research/events",json!({"projectId":p.id,"generation":p.generation.to_string(),"revision":view,"afterSequence":"0"}))?;
+        assert_eq!(batch["highWaterSequence"],head.to_string());
+        assert!(!batch["events"].as_array().unwrap().is_empty());assert_eq!(batch["signals"],json!([]));
+        // Explicit library clear cannot release the independently selected
+        // research scope, and neither clear is a data mutation.
+        assert_eq!(post(&mut d,"clear",json!({"view":"library"}))?,json!({"ok":true}));
+        assert!(matches!(post(&mut d,"library/select",json!({"itemId":a,"revision":revision})),Err(E::Stale)));
+        let child=post(&mut d,"research/task",json!({"projectId":p.id,"taskId":task,"revision":view}))?;
+        assert_eq!(child["snapshot"]["taskId"],task);
+        assert_eq!(post(&mut d,"clear",json!({"view":"research"}))?,json!({"ok":true}));
+        assert!(post(&mut d,"research/task",json!({"projectId":p.id,"taskId":task,"revision":view})).is_err());
+        assert_eq!(get(&mut d,"library")?["items"][0]["revision"],revision);
+        assert_eq!(writer.load(&a)?.revision.to_string(),revision);assert_eq!(store.snapshot()?.revision,head);
+        assert!(!r.to_string().contains("PRIVATE_")&&!child.to_string().contains("PRIVATE_"));
+        Ok(())
+    }
+
+    #[test]
+    fn native_webview_dispatch_pre_admission_stale_preserves_state_admitted_revocation_retires_once()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().canonicalize()?.join("library");let mut writer=Library::open(&root)?;
+        let a=writer.create("Actual metadata")?;let rev=writer.load(&a)?.revision.to_string();
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&root,None)?,NativeWebviewLocale::EnUs);
+        let c=get(&mut d,"capabilities")?;assert_eq!(c["researchProgress"],false);
+        assert!(c.get("researchProgressEvents").is_none()&&c.get("researchTaskDetails").is_none());
+        get(&mut d,"library")?;
+        let query=json!({"itemId":a,"revision":rev});
+        // A malformed duplicate request cannot replace a visible selection.
+        let dup=format!(r#"{{"itemId":"{}","revision":"{}","revision":"0"}}"#,a,rev);
+        assert_eq!(d.dispatch(&||true,NativeWebviewMethod::Post,"library/select",Some(dup.as_bytes())),Err(E::Invalid));
+        assert_eq!(d.dispatch(&||false,NativeWebviewMethod::Get,"library",None),Err(E::Stale));
+        assert!(!d.retired());assert!(post(&mut d,"library/select",query.clone()).is_ok());
+        // Initial owner admission + first adapter guard true, then revoke.
+        // A later true from this fixture cannot resurrect the old scope.
+        let calls=Cell::new(0);let current=||{let n=calls.get();calls.set(n+1);n!=2};
+        assert_eq!(d.dispatch(&current,NativeWebviewMethod::Get,"library",None),Err(E::Retired));
+        assert!(d.retired());assert_eq!(get(&mut d,"library"),Err(E::Retired));
+        let mut fresh=NativeWebviewReadDispatcher::new(ReadScope::open(&root,None)?,NativeWebviewLocale::EnUs);
+        assert!(matches!(post(&mut fresh,"library/select",query.clone()),Err(E::Stale)));
+        get(&mut fresh,"library")?;assert!(post(&mut fresh,"library/select",query).is_ok());
+        fresh.retire();assert_eq!(get(&mut fresh,"capabilities"),Err(E::Retired));
+        Ok(())
+    }
+}
