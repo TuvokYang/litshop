@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
-use std::{collections::BTreeSet,sync::{Arc,Mutex}};
+use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex}};
 use crate::effective_work::{self,WorkRecorder,WorkScope,ReviewedWorkItem,WorkKind};
 
 struct DelegatedReadResultFence{
@@ -316,6 +316,16 @@ impl ResearchSessionLease {
     }
     pub fn tool_definitions(&self) -> &[Value] {
         &self.definitions
+    }
+    pub(crate) fn pinned_recipe_revisions(&self)->BTreeMap<String,String>{
+        self.ptc.as_ref().map(|pins|pins.preload_revisions()).unwrap_or_default()
+    }
+    /// Require a still-authorized recipe AND already-held workspace scope;
+    /// never acquire a new file capability or reopen a historical grant.
+    pub(crate) fn pinned_recipe_preload_current(&self,name:&str,digest:&str)->bool{
+        if !self.authorized(){return false}
+        self.ptc.as_ref().zip(self.workspace.as_ref())
+            .is_some_and(|(pins,workspace)|pins.preload_source_current(name,digest,workspace))&&self.authorized()
     }
     pub fn tool_names(&self) -> &[String] {
         &self.names

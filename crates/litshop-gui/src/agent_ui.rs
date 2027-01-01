@@ -1337,7 +1337,7 @@ impl AgentWindow{
                 lease.with_filed_lifecycle(lifecycle.filing_review.approve(true)?,control)?
             }else{lease});
             anyhow::ensure!(compose_research_prompt(mode,lease.tool_definitions(),profile_prompt.as_deref())?==prompt,"reviewed research prompt changed");
-            let lazy=litshop_research::lazy_transport::LazyTransport::new(uuid::Uuid::parse_str(&archive_project.as_ref().context("project")?.id)?,Some(uuid::Uuid::parse_str(&id)?),lease.tool_definitions(),extensions)?;
+            let lazy=litshop_research::lazy_transport::LazyTransport::for_research_lease(uuid::Uuid::parse_str(&archive_project.as_ref().context("project")?.id)?,Some(uuid::Uuid::parse_str(&id)?),&lease,extensions)?;
             let setup=if mode.xml(){
                 litshop_plugins::acp::AcpSessionSetup::new(None,Some(prompt))?.with_xml_loop(&lazy.xml_names(),control.is_some())?.with_xml_lazy(lazy.clone())?
             }else{
@@ -1353,7 +1353,7 @@ impl AgentWindow{
         }else if let (Some(lifecycle),Some(control))=(lifecycle,control){
             let lease=Arc::new(litshop_research::ResearchSessionLease::filed_lifecycle_only(lifecycle.filing_review.approve(true)?,control.clone())?);
             anyhow::ensure!(compose_research_prompt(lifecycle.mode,lease.tool_definitions(),profile_prompt.as_deref())?==lifecycle.prompt,"lifecycle prompt changed");
-            let lazy=litshop_research::lazy_transport::LazyTransport::new(uuid::Uuid::parse_str(&lifecycle.filing.id)?,Some(uuid::Uuid::parse_str(&id)?),lease.tool_definitions(),extensions)?;
+            let lazy=litshop_research::lazy_transport::LazyTransport::for_research_lease(uuid::Uuid::parse_str(&lifecycle.filing.id)?,Some(uuid::Uuid::parse_str(&id)?),&lease,extensions)?;
             let native=if lifecycle.mode.xml(){None}else{let dispatch=lease.clone();Some(lazy.native(litshop_plugins::acp::AcpNativeTools::new_guarded(lease.tool_definitions().to_vec(),move|n,a,g|dispatch.call_tool_guarded(n,a,g))?)?)};
             let live=lease.clone();let setup=litshop_plugins::acp::AcpSessionSetup::new(native,Some(lifecycle.prompt))?.with_session_authority_guard(move||live.authorized()).with_lifecycle_renewal(move||control.renew_ordinary_attempt());
             let setup=if lifecycle.mode.xml(){setup.with_xml_loop(&lazy.xml_names(),true)?.with_xml_lazy(lazy.clone())?}else{setup};

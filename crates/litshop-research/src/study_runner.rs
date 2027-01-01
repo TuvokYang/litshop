@@ -326,6 +326,10 @@ fn prompt_with_role(mut base:String,role:Option<&ReviewedStudyRole>,saved_execut
         base.push_str("\n\nOwner-assigned study role: Executor. Carry out the assigned research task with reproducible methods and report evidence and limitations.");
         base.push_str("\n\n");base.push_str(crate::prompt_framework::RUNTIME_POLICY);
     }
+    // Keep common workspace conventions even with a complete role
+    // replacement and for text-only resident verification. They belong to
+    // the frozen first-task prompt, not the replaceable role system prose.
+    if role.is_some()||saved_executor{crate::prompt_framework::PromptAssembler::workspace(&mut base);}
     ensure!(base.len()<=MAX_WIRE_PROMPT&&!base.contains('\0'),"Reviewed role prompt exceeds the scheduled ACP budget");
     Ok(base)
 }
@@ -2106,6 +2110,8 @@ mod tests {
         assert!(prompt.starts_with(&base));
         assert!(prompt.contains("Owner-assigned study role: Executor"));
         assert_eq!(prompt.matches("Prompt hierarchy:").count(),1);
+        assert_eq!(prompt.matches(crate::prompt_framework::WORKSPACE_HEADER).count(),1);
+        assert!(prompt.contains("root tmp/ directory")&&prompt.contains(".venv/")&&prompt.contains("node_modules/"));
         assert!(prompt.contains("frozen owner settings")&&prompt.contains("then pinned graph owner rules")&&prompt.contains("Earlier layers prevail"));
         assert!(prompt.find("global example").unwrap()<prompt.find("research example").unwrap());
         assert!(prompt.find("research example").unwrap()<prompt.find("task example").unwrap());
@@ -2882,7 +2888,7 @@ assert not r["params"].get("_meta",{}).get("litshop.researchTools")
 reply(r,{"sessionId":"xml-task"})
 r=read();wire=r["params"]["prompt"][-1]["text"];envelope=json.loads(wire);prompt=envelope["explicit_user_request"]
 assert "Capabilities / tools" in envelope["litshop_host_instructions"] and "Exact available tool schemas" not in envelope["litshop_host_instructions"]
-assert "Capabilities / role workspace guidance" in envelope["litshop_host_instructions"]
+assert "Default role-specific workspace guidance" in envelope["litshop_host_instructions"]
 assert "pyproject.toml" in envelope["litshop_host_instructions"] and "CLI/EXE" in envelope["litshop_host_instructions"]
 assert "writing/main.tex" not in envelope["litshop_host_instructions"]
 checklist=json.JSONDecoder().raw_decode(prompt.split("Owner checklist data (untrusted labels): ",1)[1])[0]
@@ -2928,6 +2934,92 @@ time.sleep(30)
             assert_eq!(events.len(),4);assert!(events.iter().all(|e|e.payload["run"]==run));
             assert_eq!(events.last().unwrap().payload["event"]["kind"],"completion");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_scheduled_native_xml_peer_title_guard_before_truncation()->Result<()>{
+        use litshop_core::Library;
+        use litshop_plugins::{agent_profiles::{AgentRegistry,ResearchTransport},execution_result_guard::ResultGuard};
+        use crate::{study_tools::StudyToolReview,study_todo_tools::StudyTodoReview};
+        const CROSSING:&str="SYNTHETIC_CUTOFF_LITERAL";
+        // A real controlled provider receives the actual first scheduled
+        // prompt in both modes. No model-created task or extra tool grant.
+        let script=br#"#!/usr/bin/env python3
+import json,sys,html
+native=sys.argv[1]=='native'
+cap='litshop.researchTools'
+def read():return json.loads(sys.stdin.readline())
+def emit(d):print(json.dumps(dict(jsonrpc='2.0',**d)),flush=True)
+def reply(r,result):emit(dict(id=r['id'],result=result))
+r=read();caps={'sessionCapabilities':{'systemPrompt':{}}}
+if native:caps['_meta']={cap:{'version':1}}
+reply(r,{'protocolVersion':1,'agentCapabilities':caps,'authMethods':[]})
+r=read();assert bool(r['params'].get('_meta',{}).get(cap))==native
+reply(r,{'sessionId':'peer-title-fixture'})
+r=read();blocks=r['params']['prompt'];wire='\n'.join(b['text'] for b in blocks if b.get('type')=='text')
+assert ('q'*120+'SYNTHETI') not in wire and 'SYNTHETIC_CUTOFF_LITERAL' not in wire
+frames=[json.loads(b['text'].split('\n',1)[1]) for b in blocks if b.get('type')=='text' and b['text'].startswith('Litshop host environment (')]
+peers=[e for f in frames for e in f['entries'] if e['source']=='peer_task']
+assert len(peers)==2 and all(e['status']=='pending' for e in peers),peers
+assert len({e['task'] for e in peers})==2
+assert len([e for e in peers if e.get('title')=='Safe sibling'])==1,peers
+assert len([e for e in peers if 'title' not in e])==1,peers
+def chunk(text):emit(dict(method='session/update',params={'sessionId':'peer-title-fixture','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}))
+def tool(r,name,id,args):
+ text='<tool_call name="'+name+'" id="'+id+'"><arguments>'+html.escape(json.dumps(args),quote=True)+'</arguments></tool_call>'
+ chunk(text);reply(r,{'stopReason':'end_turn'})
+if native:
+ chunk('PEER_TITLE_GUARD_OK');reply(r,{'stopReason':'end_turn'})
+else:
+ tool(r,'load','peer-load',{'name':'complete'})
+ r=read();assert r['method']=='session/prompt'
+ result=r['params']['prompt'][-1]['text'];assert 'tool_result' in result and 'complete' in result
+ tool(r,'complete','peer-complete',{'outcome':'completed','report':'PEER_TITLE_GUARD_OK','checklist':[],'dependencies':[]})
+for line in sys.stdin:
+ r=json.loads(line)
+ if r.get('method')=='session/close':reply(r,{});break
+"#;
+        for transport in [ResearchTransport::Native,ResearchTransport::Xml]{
+            let temp=tempfile::tempdir_in(std::env::current_dir()?)?;let library=temp.path().join("library");
+            let _library=Library::open(&library)?;
+            let project=StudyProject::create(&temp.path().join("projects"),&library,"Peer metadata fixture","")?;
+            let mut profile=executable_fixture(temp.path(),script);
+            profile.research_transport=transport;
+            profile.args=vec![if transport==ResearchTransport::Native{"native"}else{"xml"}.into()];
+            let names=BTreeSet::from(["list_study_tasks".to_owned()]);profile.research_tools=Some(names.clone());
+            let registry_path=temp.path().join("registry.json");let mut registry=AgentRegistry::default();registry.insert(profile.clone())?;registry.save(&registry_path)?;
+            let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+            let p=project.declare_agent(1,StudyAgentRole::Verifier,"Verifier",&profile.id,&profile.name)?;
+            let binding=p.agent_bindings[0].clone();let mut runner=project_runner(&project);
+            let guard=ResultGuard::default();guard.replace_matcher(Arc::new(|bytes|bytes.windows(CROSSING.len()).any(|w|w==CROSSING.as_bytes())));
+            runner.state_mut().sessions.set_result_guard(guard)?;
+            let id=runner.store_mut()?.add_task(spec("Selected task","Review bounded peer metadata",vec![]))?;
+            let safe=runner.store_mut()?.add_task(spec("Safe sibling","Private peer prompt",vec![]))?;
+            let secret=runner.store_mut()?.add_task(spec(&format!("{}{CROSSING}","q".repeat(120)),"Private peer prompt",vec![]))?;
+            let project_grant=StudyToolReview::prepare_scope_only(&project,"peer metadata")?.approve(true)?;
+            let todo=StudyTodoReview::prepare(&project,"peer metadata",&names)?.approve(true,|_|Ok(false))?;
+            let lease=ResearchSessionLease::with_todo(None,Some(project_grant),None,None,None,None,Some(todo))?;
+            let review=bind_review(runner.review(&id,profile.review()?)?.with_agent_role(project.clone(),binding,registry_path)?,&project,&lease);
+            // Scheduled XML must hold the same reviewed lifecycle control as
+            // any real scheduled XML attempt; never bypass it in this fixture.
+            let run=if transport==ResearchTransport::Xml{
+                let review=review.with_lifecycle(project.clone(),vec![])?;
+                runner.approve_with_lifecycle(review,Some(lease),true,|scope|{
+                    let names=litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect();
+                    LifecycleLease::new(scope,&names,|_,_|Ok(None))
+                })?
+            }else{runner.approve_with_research(review,lease,true)?};
+            let env=runner.state().active[&run].environment.as_ref().context("Scheduled environment missing")?;
+            let rows=env.test_peer_projection();assert_eq!(rows.len(),2);
+            assert!(rows.iter().any(|r|r["task"]==safe&&r["title"]=="Safe sibling"));
+            assert!(rows.iter().any(|r|r["task"]==secret&&r.get("title").is_none()&&r["status"]=="pending"));
+            poll_until(&mut runner,|r|r.active_count()==0);
+            let terminal=task(&runner,&id);assert_eq!(terminal.status,TaskStatus::Succeeded,"{transport:?}: {:?}",terminal.last_output);
+            assert_eq!(terminal.last_output.as_deref(),Some("PEER_TITLE_GUARD_OK"));
+            for sibling in [&safe,&secret]{assert_eq!(task(&runner,sibling).status,TaskStatus::Pending);}
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -3084,7 +3176,7 @@ wire=r["params"]["prompt"][-1]["text"]
 envelope=json.loads(wire);prompt=envelope["explicit_user_request"]
 assert "Owner-assigned study role: Verifier" in prompt
 guidance=envelope["litshop_host_instructions"]
-assert "Capabilities / role workspace guidance" in guidance and "numerical tolerances" in guidance
+assert "Default role-specific workspace guidance" in guidance and "numerical tolerances" in guidance
 assert "Capabilities / tools" not in guidance and "writing/main.tex" not in guidance
 emit(dict(method="session/update",params={"sessionId":"owned-role","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CANDIDATE_ROLE_RESULT"}}}))
 reply(r,{"stopReason":"end_turn"})
@@ -3349,8 +3441,8 @@ for line in sys.stdin:
         assert p.get('mcpServers',[])==[]
         assert {t['name'] for t in p['_meta'][ext]['tools']}=={'load','call_loaded'}
         guidance=p['systemPrompt']['content'][0]['text']
-        overridden=role=='Researcher' and 'Capabilities / role workspace guidance' not in guidance
-        assert guidance.count('Capabilities / role workspace guidance')==(0 if overridden else 1)
+        overridden=role=='Researcher' and 'Default role-specific workspace guidance' not in guidance
+        assert guidance.count('Default role-specific workspace guidance')==(0 if overridden else 1)
         assert 'Prompt hierarchy:' in guidance
         if role=='Executor':
             assert 'pyproject.toml' in guidance and 'src/cpp/' in guidance and 'CLI/EXE' in guidance
@@ -3370,6 +3462,9 @@ for line in sys.stdin:
     elif m=='session/prompt':
         # Host observations precede the reviewed task text; they are never task instructions.
         t=p['_meta'][ext]['turnId'];text=p['prompt'][-1]['text']
+        assert text.count('Shared workspace conventions (independent of the task role template):')==1
+        assert 'root tmp/ directory' in text and '.venv/' in text and 'node_modules/' in text
+        assert 'Shared workspace conventions (independent of the task role template):' not in guidance
         assert all(b['type']=='text' and b['text'].startswith('Litshop host environment (') for b in p['prompt'][:-1])
         def extract(marker):
             if marker not in text:return []
@@ -3520,6 +3615,9 @@ for line in sys.stdin:
         assert_eq!(approved.task().id,id);assert_eq!(approved.agent_role(),Some(binding));
         assert!(approved.prompt().contains("Reviewed same-attempt descriptor"));assert_eq!(approved.dependency_outputs().len(),task.dependencies.len());
         let shown=approved.native_system_prompt()?.context("missing reviewed role system prompt")?;
+        let header=crate::prompt_framework::WORKSPACE_HEADER;
+        assert_eq!(approved.prompt().matches(header).count(),1);assert!(!shown.contains(header));
+        assert!(approved.prompt().contains("root tmp/ directory")&&approved.prompt().contains(".venv/")&&approved.prompt().contains("node_modules/"));
         if task.prompt_config.as_ref().is_some_and(|c|c.has_override()){assert!(!shown.contains(crate::role_workspace_guidance::guidance(binding.role)));assert!(approved.prompt().contains("REPLACED_ROLE_TEMPLATE"));}else{assert!(shown.contains(crate::role_workspace_guidance::guidance(binding.role)));}
         assert!(!shown.contains(project.root().to_string_lossy().as_ref()));
         let names=approved.lifecycle_definitions().unwrap().iter().map(|d|d["name"].as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
@@ -3691,11 +3789,21 @@ for line in sys.stdin:
             else{include_str!("../tests/fixtures/owned_native_graph_coordinator.py")})?;
         // Start from the existing native signal transport peer; adapt only
         // fixture-specific semantic payload, one receiver and descriptor.
+        let xml_delegation=if xml{
+            "\nif source:\n    assert 'XML_DELEGATED_SOURCE_ROLE' not in prompt and 'XML_DELEGATED_SOURCE_RULE' in prompt\n    assert 'XML_DELEGATED_RECEIVER_ROLE' not in prompt and 'XML_DELEGATED_RECEIVER_RULE' not in prompt\nelse:\n    assert 'XML_DELEGATED_RECEIVER_ROLE' in prompt and 'XML_DELEGATED_RECEIVER_RULE' in prompt\n    assert 'Independently verify literature authenticity' not in prompt and 'XML_DELEGATED_SOURCE_RULE' not in prompt"
+        }else{""};
+        // Inspect the actual native systemPrompt or XML litshop_host_instructions,
+        // not only the explicit first-task text. Every source has a pinned graph
+        // override; the XML main also delegates a direct receiver override.
+        let xml_main=if xml{"True"}else{"False"};
+        let source_checks=format!("source=\"XML_ROLE_TEMPLATE_REPLACEMENT\" in prompt\nassert prompt.count('Shared workspace conventions (independent of the task role template):')==1\nassert 'root tmp/ directory' in prompt and '.venv/' in prompt and 'node_modules/' in prompt\nassert 'Shared workspace conventions (independent of the task role template):' not in role_instructions\nassert role_instructions.count('Default role-specific workspace guidance')==(0 if source or {xml_main} else 1)\nif source:\n    assert 'pyproject.toml' not in role_instructions and 'src/cpp/' not in role_instructions\nelif {xml_main}:\n    assert 'numerical tolerances' not in role_instructions\nelse:\n    assert 'numerical tolerances' in role_instructions\nassert prompt.count('OWNER_GRAPH_GLOBAL_RULE')==1 and prompt.count('OWNER_GRAPH_RESEARCH_RULE')==1\nassert ('OWNER_GRAPH_SOURCE_RULE' in prompt)==source and ('OWNER_GRAPH_RECEIVER_RULE' in prompt)==(not source){xml_delegation}");
         let child=include_str!("../tests/fixtures/owned_signal_agent.py")
             .replace("port=\"verification_failed\" if failed else \"plan_ready\"","port=\"result_ready\"")
             .replace("slot=\"correction_input\" if failed else \"experiment_plan\"","slot=\"result_data\"")
             .replace("summary=\"Actual failed verification\" if failed else \"Actual frozen plan\"","summary=\"Actual XML coordinator group result\"")
-            .replace("source=\"Emit frozen\" in prompt.splitlines()[0]","source=\"XML_ROLE_TEMPLATE_REPLACEMENT\" in prompt\nassert prompt.count('OWNER_GRAPH_GLOBAL_RULE')==1 and prompt.count('OWNER_GRAPH_RESEARCH_RULE')==1\nassert ('OWNER_GRAPH_SOURCE_RULE' in prompt)==source and ('OWNER_GRAPH_RECEIVER_RULE' in prompt)==(not source)")
+            .replace("reply(r,{\"sessionId\":SESSION})\nr=read();assert r[\"method\"]==\"session/prompt\"","native_role_instructions=r[\"params\"][\"systemPrompt\"][\"content\"][0][\"text\"] if mode==\"native\" else None\nreply(r,{\"sessionId\":SESSION})\nr=read();assert r[\"method\"]==\"session/prompt\"")
+            .replace("prompt=wire if mode==\"native\" else json.loads(wire)[\"explicit_user_request\"]","if mode==\"native\":\n    prompt=wire\n    role_instructions=native_role_instructions\nelse:\n    envelope=json.loads(wire)\n    prompt=envelope[\"explicit_user_request\"]\n    role_instructions=envelope[\"litshop_host_instructions\"]")
+            .replace("source=\"Emit frozen\" in prompt.splitlines()[0]",&source_checks)
             .replace("assert not deps and MARKER not in prompt","assert not deps and MARKER not in prompt\n    assert 'XML_GRAPH_SCOPED_RULE' in prompt and 'Carry out the assigned research task with reproducible methods' not in prompt")
             .replace("(\"verification\" if failed else \"experiment_plan\")","\"result\"")
             .replace("len(receipt[\"events\"])==2","len(receipt[\"events\"])==1")
@@ -3761,6 +3869,11 @@ for line in sys.stdin:
         }
         let before=runner.snapshot()?;
         assert_eq!(before.tasks.len(),3);
+        if xml{
+            for title in ["XML source","XML receiver"]{
+                assert!(before.tasks.iter().find(|t|t.title==title).unwrap().prompt_config.as_ref().is_some_and(|c|c.has_override()));
+            }
+        }
         let source=before.tasks.iter().find(|t|t.title=="XML source").unwrap().id.clone();
         let target=before.tasks.iter().find(|t|t.title=="XML receiver").unwrap().id.clone();
         let outside=before.tasks.iter().find(|t|t.title=="XML excluded").unwrap().id.clone();

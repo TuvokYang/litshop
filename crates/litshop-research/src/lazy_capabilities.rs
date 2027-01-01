@@ -1,6 +1,7 @@
 //! Host-only activation ledger. Discovery, activation, authorization and successful
 //! execution are four separate events. No host policy enters the model view.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet},sync::{Arc,Weak}};
+use crate::research_session::ResearchSessionLease;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use uuid::Uuid;
@@ -74,7 +75,23 @@ impl SubagentCapability {
 struct Usage {calls:u64,last:u64}
 /// Host-to-host only, deliberately not serializable or cloneable. Consumed at
 /// confirmed compaction handoff, never created from an agent's summary.
-pub struct PreloadReceipt {scope:CatalogScope,source:Uuid, frequent: Vec<(String,String)>}
+pub struct PreloadReceipt {scope:CatalogScope,source:Uuid, frequent: Vec<(String,String)>,
+    // Declarative recipes additionally require the exact already-reviewed
+    // source lease. A receipt cannot keep that authority alive or transfer
+    // it to a freshly approved lease, including a same-ID restored project.
+    recipe_source:Option<Weak<ResearchSessionLease>>,
+}
+impl PreloadReceipt{
+    pub(crate) fn bind_recipe_source(&mut self,source:Weak<ResearchSessionLease>){
+        self.recipe_source=Some(source);
+    }
+    pub(crate) fn same_recipe_source(&self,held:&Arc<ResearchSessionLease>)->bool{
+        self.recipe_source.as_ref().and_then(Weak::upgrade).is_some_and(|source|Arc::ptr_eq(&source,held))
+    }
+    pub(crate) fn candidates(&self)->impl Iterator<Item=(&str,&str)>{
+        self.frequent.iter().map(|(name,revision)|(name.as_str(),revision.as_str()))
+    }
+}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum CatalogScope { Research{workspace:Uuid,task:Option<Uuid>}, IndependentChat(Uuid) }
 
@@ -153,13 +170,18 @@ impl SessionCatalog {
         let mut freq=self.uses.iter().filter(|(n,u)|u.calls>=MIN_CALLS && n.as_str()!=READER &&
             self.get(n).is_some_and(|e|matches!(e.kind,CapabilityKind::Tool|CapabilityKind::Mcp))).collect::<Vec<_>>();
         freq.sort_by(|(na,a),(nb,b)| b.calls.cmp(&a.calls).then_with(||b.last.cmp(&a.last)).then_with(||na.cmp(nb)));
-        PreloadReceipt{scope:self.scope,source:self.session,frequent:freq.into_iter().take(MAX_PRELOAD)
+        PreloadReceipt{scope:self.scope,source:self.session,recipe_source:None,frequent:freq.into_iter().take(MAX_PRELOAD)
             .filter_map(|(n,_)|self.get(n).map(|e|(n.clone(),e.revision.clone()))).collect()}
     }
     /// Call only after the compaction manager confirms a successful fresh
     /// session handoff, while assembling its first (not already sent) context.
+    /// Check the exact destination before expensive host-side source
+    /// witnesses; the mutating handoff repeats this check under its lock.
+    pub(crate) fn accepts_handoff(&self,receipt:&PreloadReceipt)->bool{
+        self.fresh&&receipt.source!=self.session&&receipt.scope==self.scope
+    }
     pub fn apply_handoff(&mut self,receipt:PreloadReceipt,mut live:impl FnMut(&Entry)->bool)->Result<Vec<String>> {
-        ensure!(self.fresh && receipt.source!=self.session && receipt.scope==self.scope,"wrong or already active compaction destination");
+        ensure!(self.accepts_handoff(&receipt),"wrong or already active compaction destination");
         self.fresh=false;
         let mut restored=vec![];
         for (name,revision) in receipt.frequent{
