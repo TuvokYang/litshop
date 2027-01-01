@@ -2251,7 +2251,8 @@ mod tests {
         let main=NativeWebviewOwnerSelection::Coordinator{root:root.clone(),project_id:snap.id.clone(),generation:snap.generation,conversation_id:None,main_revision:None};
         assert!(checked_webview_project(&root,&library,&main).is_ok());
         assert!(!root.join("schedule").exists(),"read selection must not initialize scheduler");
-        let mut scheduler=StudyStore::create(&root.join("schedule"),"Selected project","")?;
+        let control=root.join("schedule");std::fs::create_dir(&control)?;
+        let mut scheduler=StudyStore::create(&control,"Selected project","")?;
         let spec=|prompt:&str|TaskSpec{title:"Task".into(),prompt:prompt.into(),dependencies:vec![],parent_id:None,prompt_config:None};
         let task=scheduler.add_task(spec("Initial"))?;
         let revision=scheduler.snapshot()?.tasks[0].revision;
