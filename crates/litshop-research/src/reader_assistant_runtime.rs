@@ -189,6 +189,9 @@ struct Entry {
     _profile_lease: ProfileUseLease,
     sequence: u64,
     active: Option<Active>,
+    /// Initial actual provider configuration accepted for this distinct
+    /// rehydrated session; any later observed drift retires the actor.
+    retained_config_revision:Option<u64>,
 }
 pub struct ReaderAssistantRuntime {
     manager: SessionManager,
@@ -237,7 +240,7 @@ impl ReaderAssistantRuntime {
             self.manager.open_new_with_setup(id.to_string(), review.launch.clone(), choices, setup, true, |_| None)
         })?;
         let epoch = self.manager.status(&id.to_string()).context("Reading assistant actor unavailable")?.session_epoch;
-        self.entries.insert(id, Entry { launch: review, epoch, authority, _profile_lease: lease, sequence: 0, active: None });
+        self.entries.insert(id, Entry { launch: review, epoch, authority, _profile_lease: lease, sequence: 0, active: None, retained_config_revision:None });
         Ok(id)
     }
     pub fn prepare_request(&self, session: Uuid, action: ReaderAction) -> Result<ReaderPromptReview> {
@@ -251,7 +254,17 @@ impl ReaderAssistantRuntime {
             && s.session_epoch == e.epoch && !s.config_pending && !s.transcript_persist_failed, "Reading assistant not ready or selection changed");
         let caps = s.negotiated.as_ref().context("Provider capabilities unavailable")?;
         ensure!(caps.prompt_capabilities.text, "Selected provider does not support text prompts");
-        let model = if e.launch.history.is_some(){caps.reviewed_reader_model()}else{actual_model(caps)};
+        let resumed=e.launch.history.is_some();
+        let model = if resumed{caps.reviewed_reader_model()}else{actual_model(caps)};
+        if resumed{
+            let current=e.launch.expected_model.as_deref().is_some_and(|expected|model==Some(expected))
+                &&caps.reviewed_reader_accepts_choices(&e.launch.launch.profile().config_choices)
+                &&(e.sequence==0||e.retained_config_revision==Some(s.config_revision));
+            if !current{
+                self.manager.close(&session.to_string())?;
+                anyhow::bail!("Retained reader model/config changed; explicitly reopen the saved dialogue or start a new conversation");
+            }
+        }
         if let Some(expected) = e.launch.expected_model.as_deref() {
             ensure!(model == Some(expected), "Selected provider model differs from reviewed model");
         }
@@ -278,8 +291,9 @@ impl ReaderAssistantRuntime {
         let key = ReaderAssistantKey::new(e.launch.source.clone(), e.launch.anchor.clone(), &e.launch.selected, lang, model_key, kind)?;
         // JSON is only an untrusted text envelope. Never include unit IDs,
         // locator, attachment path, source hash or model configuration.
+        if resumed{ensure!(e.launch.history.as_ref().is_some_and(|history|history.record.key==key),"Retained reader key changed; explicit new conversation required");}
         let history=e.launch.history.as_ref().filter(|_|e.sequence==0).cloned();
-        let history_config=if history.is_some(){
+        let history_config=if resumed{
             ensure!(caps.reviewed_reader_accepts_choices(&e.launch.launch.profile().config_choices),"Reviewed saved reader option not reported as accepted");
             let config=serde_json::to_string(&json!({"reported_model":model,"reported_mode":caps.current_mode,"reported_options":caps.options.iter().map(|o|json!({"id":o.id,"value":o.current})).collect::<Vec<_>>()}))?;
             ensure!(config.len()<=32*1024,"Reader configuration review exceeds display limit");self.guard.check_bytes(config.as_bytes())?;Some(config)
@@ -303,17 +317,37 @@ impl ReaderAssistantRuntime {
             "Reader request role differs or translation was already used");
         ensure!(approved && (e.authority)() && e.active.is_none() && e.sequence == review.sequence
             && s.phase == SessionPhase::Ready && s.session_epoch == review.epoch && s.session_epoch == e.epoch
-            && s.config_revision == review.config_revision && !s.transcript_persist_failed, "Reading assistant request was denied or became stale");
+            && !s.transcript_persist_failed, "Reading assistant request was denied or became stale");
+        let resumed=e.launch.history.is_some();
+        if resumed{
+            let current=s.config_revision==review.config_revision&&(e.sequence==0||e.retained_config_revision==Some(s.config_revision))
+                &&s.negotiated.as_ref().is_some_and(|caps|e.launch.expected_model.as_deref().is_some_and(|model|caps.reviewed_reader_model()==Some(model))
+                    &&caps.reviewed_reader_accepts_choices(&e.launch.launch.profile().config_choices));
+            if !current{self.manager.close(&id)?;anyhow::bail!("Retained reader model/config changed; explicit new review required");}
+        }else{ensure!(s.config_revision==review.config_revision,"Reading assistant request became stale");}
         review.key.validate_selection(&review.selected)?;
         self.guard.check_bytes(review.wire.as_bytes())?;
         self.guard.check_bytes(review.user_text.as_bytes())?;
-        let turn=if let Some(history)=review.history.as_ref(){
-            ensure!(e.sequence==0&&e.launch.history.as_ref().is_some_and(|held|Arc::ptr_eq(held,history)),"Saved conversation review changed");
-            let history=history.clone();let authority=e.authority.clone();let guard=self.guard.clone();let wire=review.wire.clone();let visible=review.user_text.clone();
+        let turn=if resumed{
+            if let Some(history)=review.history.as_ref(){
+                ensure!(e.sequence==0&&e.launch.history.as_ref().is_some_and(|held|Arc::ptr_eq(held,history)),"Saved conversation review changed");
+            }else{ensure!(e.sequence>0&&e.retained_config_revision==Some(review.config_revision),"Saved first history review missing");}
+            let history=review.history.clone();let authority=e.authority.clone();let guard=self.guard.clone();let wire=review.wire.clone();let visible=review.user_text.clone();
             let expected=e.launch.expected_model.clone().context("Reviewed reader model unavailable")?;
-            let release=ReviewedReaderHistoryGuard::new(review.config_revision,expected,Arc::new(move||authority()&&history.current()&&history.check_text(&guard).is_ok()
+            let expected_turn=e.sequence.checked_add(1).context("Reader request sequence exhausted")?;
+            let release=ReviewedReaderHistoryGuard::for_turn(expected_turn,review.config_revision,expected,Arc::new(move||authority()
+                &&history.as_ref().is_none_or(|history|history.current()&&history.check_text(&guard).is_ok())
                 &&guard.check_bytes(wire.as_bytes()).is_ok()&&guard.check_bytes(visible.as_bytes()).is_ok()))?;
-            self.manager.send_exact_reader_history_guarded(&id,&e.epoch,review.wire.clone(),review.user_text.clone(),true,release)?
+            let turn=match self.manager.send_exact_reader_history_guarded(&id,&e.epoch,review.wire.clone(),review.user_text.clone(),true,release){
+                Ok(turn)=>turn,
+                Err(error)=>{
+                    if self.manager.status(&id).is_some_and(|now|now.config_revision!=review.config_revision||!now.negotiated.as_ref().is_some_and(|caps|e.launch.expected_model.as_deref().is_some_and(|model|caps.reviewed_reader_model()==Some(model))
+                        &&caps.reviewed_reader_accepts_choices(&e.launch.launch.profile().config_choices))){self.manager.close(&id)?;}
+                    return Err(error);
+                }
+            };
+            if e.sequence==0{e.retained_config_revision=Some(review.config_revision);}
+            turn
         }else{self.manager.send_visible(&id,review.wire.clone(),review.user_text.clone(),true)?};
         let request = ReaderRequestId { session: review.session, request: Uuid::new_v4(), turn };
         e.sequence += 1; e.active = Some(Active { request, review, admitted_at_ms: now_ms(), streamed_bytes: 0, stream_incomplete: false });
@@ -357,7 +391,10 @@ impl ReaderAssistantRuntime {
         let terminal = if terminal_ready {
             let active = e.active.take().context("Reading assistant request unavailable")?;
             let saved = self.manager.last_turn(&id).filter(|t|t.turn == active.request.turn);
-            let model_unchanged = s.config_revision == active.review.config_revision;
+            let model_unchanged = s.config_revision == active.review.config_revision
+                &&(e.launch.history.is_none()||e.retained_config_revision==Some(s.config_revision)
+                    &&s.negotiated.as_ref().is_some_and(|caps|e.launch.expected_model.as_deref().is_some_and(|model|caps.reviewed_reader_model()==Some(model))
+                        &&caps.reviewed_reader_accepts_choices(&e.launch.launch.profile().config_choices)));
             let reply = saved.as_ref().map(|t| t.result.stop_reason.as_str());
             let candidate = saved.as_ref().map(|t| &t.result.text).filter(|v| valid_text(v, MAX_ANSWER)
                 && self.guard.check_bytes(v.as_bytes()).is_ok());
@@ -374,7 +411,10 @@ impl ReaderAssistantRuntime {
                 admitted_at_ms: active.admitted_at_ms, finished_at_ms: now_ms().max(active.admitted_at_ms) })
         } else { None };
         let failed_history_first=e.sequence==1&&e.launch.history.is_some()&&terminal.as_ref().is_some_and(|t|t.disposition!=ReaderDisposition::Completed);
-        if (terminal.is_some()&&e.launch.purpose==ReaderAssistantKind::Translation||failed_history_first)
+        let retained_config_drift=e.retained_config_revision.is_some_and(|revision|s.config_revision!=revision
+            ||!s.negotiated.as_ref().is_some_and(|caps|e.launch.expected_model.as_deref().is_some_and(|model|caps.reviewed_reader_model()==Some(model))
+                &&caps.reviewed_reader_accepts_choices(&e.launch.launch.profile().config_choices)));
+        if (terminal.is_some()&&e.launch.purpose==ReaderAssistantKind::Translation||failed_history_first||retained_config_drift)
             &&!matches!(phase,ReaderPhase::Closed|ReaderPhase::Failed|ReaderPhase::Closing){
             // Translation is one-shot. A failed first rehydration likewise
             // must not reuse an actor whose history admission is uncertain.

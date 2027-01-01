@@ -694,18 +694,23 @@ impl ReviewedTaskEvidenceGuard{
 }
 /// Owner-held original/record identity and same complete-wire guard. Only
 /// the reader's one new first turn consumes this release proof.
-pub struct ReviewedReaderHistoryGuard{expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard}
+pub struct ReviewedReaderHistoryGuard{expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard}
 impl ReviewedReaderHistoryGuard{
     pub fn new(expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
-        ensure!(expected_config_revision>0&&expected_config_revision<u64::MAX&&!expected_model.trim().is_empty()&&expected_model.len()<=256&&!expected_model.chars().any(char::is_control),"Invalid exact reader model/config review");
-        Ok(Self{expected_config_revision,expected_model,current})
+        Self::for_turn(1,expected_config_revision,expected_model,current)
+    }
+    /// The resumed reader pins the exact first accepted configuration on
+    /// every following owner-reviewed turn without resending its history.
+    pub fn for_turn(expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
+        ensure!(expected_turn>0&&expected_turn<u64::MAX&&expected_config_revision>0&&expected_config_revision<u64::MAX&&!expected_model.trim().is_empty()&&expected_model.len()<=256&&!expected_model.chars().any(char::is_control),"Invalid exact reader turn/model/config review");
+        Ok(Self{expected_turn,expected_config_revision,expected_model,current})
     }
     fn config_current(&self,s:&State)->bool{
         s.status.config_revision==self.expected_config_revision&&!s.status.config_pending
             &&s.status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model())==Some(self.expected_model.as_str())
     }
     fn admitted_current(&self,s:&State,turn:u64)->bool{
-        s.reader_history_actor.as_deref()==Some(s.status.local_id.as_str())&&turn==1&&s.status.active_turn==Some(turn)&&s.status.phase==SessionPhase::Running&&!s.cancel_requested&&self.config_current(s)
+        s.reader_history_actor.as_deref()==Some(s.status.local_id.as_str())&&turn==self.expected_turn&&s.next_turn==turn+1&&s.status.active_turn==Some(turn)&&s.status.phase==SessionPhase::Running&&!s.cancel_requested&&self.config_current(s)
     }
 }
 enum TurnRelease{
@@ -1671,13 +1676,14 @@ impl SessionManager{
         ensure!(exact(&s),"Reviewed evidence actor changed");
         Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,release.map(TurnRelease::ExactTaskEvidence))
     }
-    /// Exactly one owner-reviewed first prompt on a new tool-free reader.
-    /// Ordinary chats/tasks cannot claim this path or supply a fake task ID.
+    /// Exact owner-reviewed turn of a new tool-free retained-history reader.
+    /// Its first turn sends the history; following turns retain the model/
+    /// configuration fence. Ordinary chats/tasks cannot claim this path.
     pub fn send_exact_reader_history_guarded(&self,id:&str,epoch:&str,text:String,visible:String,approved:bool,release:ReviewedReaderHistoryGuard)->Result<u64>{
         ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Explicit reader history approval required");
         let entry=self.entries.get(id).context("Unknown reader actor")?;
-        let exact=|s:&State|s.reader_history_actor.as_deref()==Some(id)&&s.status.session_epoch==epoch&&s.next_turn==1
-            &&s.status.completed_turn.is_none()&&s.runtime_idle()&&s.transcript_scope.is_none()&&s.queue.is_none()
+        let exact=|s:&State|s.reader_history_actor.as_deref()==Some(id)&&s.status.session_epoch==epoch&&s.next_turn==release.expected_turn
+            &&s.status.completed_turn==release.expected_turn.checked_sub(1).filter(|n|*n>0)&&s.runtime_idle()&&s.transcript_scope.is_none()&&s.queue.is_none()
             &&s.environment.is_none()&&s.fallback_prompt.is_none()&&!s.compacted_pending&&release.config_current(s);
         {let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Reader actor unavailable"))?;ensure!(exact(&s),"Reader history actor or reviewed configuration changed");}
         ensure!((release.current)(),"Reviewed reader history unavailable");
@@ -1689,9 +1695,10 @@ impl SessionManager{
         Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false,None)
     }
     fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool,release:Option<TurnRelease>)->Result<u64>{
-        if s.reader_history_actor.is_some()&&s.next_turn==1{ensure!(matches!(&release,Some(TurnRelease::ReaderHistory(_))),"Reader first history prompt requires exact owner review");}
+        if s.reader_history_actor.is_some(){ensure!(matches!(&release,Some(TurnRelease::ReaderHistory(_))),"Retained-history reader prompt requires exact owner review");}
         match &release{
-            Some(TurnRelease::ReaderHistory(g))=>ensure!(g.config_current(s)&&s.reader_history_actor.is_some()&&s.next_turn==1&&continuation.is_none()&&fresh&&exact
+            Some(TurnRelease::ReaderHistory(g))=>ensure!(g.config_current(s)&&s.reader_history_actor.is_some()&&s.next_turn==g.expected_turn
+                &&s.status.completed_turn==g.expected_turn.checked_sub(1).filter(|n|*n>0)&&continuation.is_none()&&fresh&&exact
                 &&attachments.is_empty()&&queue_claim.is_none()&&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
                 &&s.fallback_prompt.is_none()&&!s.compacted_pending,"Reader history release requires exact fresh tool-free reader"),
             Some(TurnRelease::XmlRead(_))=>ensure!(continuation.is_some()&&!fresh&&!exact&&attachments.is_empty()&&queue_claim.is_none(),"Read result release guard requires an exact continuation"),

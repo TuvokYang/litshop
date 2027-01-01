@@ -11,11 +11,20 @@ use uuid::Uuid;
 
 const SELECTION: &str = "A selected reading passage.";
 const PEER: &str = r#"#!/usr/bin/python3
-import json,sys,pathlib
+import json,sys,pathlib,threading,time
 with pathlib.Path(__file__).with_name('spawned').open('a') as f: f.write('spawn\n')
-sid='reader-owned-fixture'; count=0; active=None
+sid='reader-owned-fixture'; count=0; active=None; rehydrated=False
 def send(o): print(json.dumps(o),flush=True)
 def chunk(t): send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':t}}}})
+def same_model_drift():
+    base=pathlib.Path(__file__).parent
+    deadline=time.monotonic()+10
+    while not (base/'trigger-same-model-config-drift').exists() and time.monotonic()<deadline:time.sleep(.005)
+    if not (base/'trigger-same-model-config-drift').exists():return
+    opts=[{'id':'model','category':'model','name':'Model','type':'select','currentValue':'fixture-model','options':[{'value':'fixture-model','name':'Same fixture model'}]},
+          {'id':'thinking','category':'thinking','name':'Thinking','type':'select','currentValue':'high','options':[{'value':'high','name':'High'}]}]
+    send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'config_option_update','configOptions':opts}}})
+    (base/'same-model-config-drift-flushed').write_text('actual configuration notification')
 for line in sys.stdin:
     r=json.loads(line); method=r.get('method'); p=r.get('params',{}); i=r.get('id')
     if method=='initialize':
@@ -32,12 +41,17 @@ for line in sys.stdin:
         assert data['selection']=='A selected reading passage.'
         req=data['reading_request']; count+=1
         if 'retained_dialogue' in data:
+            rehydrated=True
             assert count==1 and req=={'action':'discuss','question':'Continue saved dialogue'}
             assert data['retained_dialogue']==[{'role':'user','text':'Explain this passage'},{'role':'assistant','text':'Reader discussion turn 1.'},{'role':'user','text':'Continue discussing the passage'},{'role':'assistant','text':'Reader discussion turn 3.'}]
             chunk('Continued from exact saved history.'); result={'stopReason':'end_turn'}
         elif req.get('question')=='Continue newly opened dialogue':
-            assert count==2 and 'retained_dialogue' not in data
+            assert rehydrated and count==2 and 'retained_dialogue' not in data
             chunk('No repeated history.'); result={'stopReason':'end_turn'}
+            threading.Thread(target=same_model_drift,daemon=True).start()
+        elif req.get('question')=='Must not send after drift':
+            (pathlib.Path(__file__).parent/'unexpected-post-drift-prompt').write_text('unexpected actual prompt')
+            raise ValueError('configuration drift did not retire reader')
         elif req['action']=='translate':
             assert count==1 and req=={'action':'translate','target_language':'zh-CN'}
             chunk('Translated selection.'); result={'stopReason':'end_turn'}
@@ -192,8 +206,20 @@ fn actual_reading_assistant_translation_cache_conversation_and_cancel()->Result<
     assert!(!following.includes_retained_history()&&!following.outgoing_prompt().contains("retained_dialogue"));
     let request=runtime.submit(following,true)?;let followed=finish(&mut runtime,request)?;
     assert_eq!(followed.answer.as_deref(),Some("No repeated history."));
-    runtime.close(resumed)?;reap(&mut runtime,resumed)?;
-    assert_eq!(reader.load_reader_assistant(&unit,&chat.id)?,chat);
+    assert_eq!(followed.key,chat.key);
+    let revision=chat.revision;chat.append_messages(vec![ReaderAssistantMessage{role:ReaderAssistantRole::User,text:followed.user_text,created_at_ms:followed.admitted_at_ms},ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:followed.answer.unwrap(),created_at_ms:followed.finished_at_ms}])?;
+    library.save_reader_assistant(&chat,Some(revision),&||true)?;
+    let before_drift=chat.clone();
+    // Same reported model, but actual non-model config change after a
+    // genuinely accepted later turn. Retire the actor; don't append or replay.
+    fs::write(root.path().join("trigger-same-model-config-drift"),b"change only config")?;
+    let deadline=Instant::now()+Duration::from_secs(5);
+    while !root.path().join("same-model-config-drift-flushed").exists(){ensure!(Instant::now()<deadline,"Controlled peer did not flush config update");thread::sleep(Duration::from_millis(5));}
+    wait(&mut runtime,resumed,|p|matches!(p.phase,ReaderPhase::Closing|ReaderPhase::Closed|ReaderPhase::Failed))?;
+    assert!(runtime.prepare_request(resumed,ReaderAction::Chat{question:"Must not send after drift".into()}).is_err());
+    assert!(!root.path().join("unexpected-post-drift-prompt").exists());
+    reap(&mut runtime,resumed)?;
+    assert_eq!(reader.load_reader_assistant(&unit,&chat.id)?,before_drift);
     assert_eq!(fs::read_to_string(root.path().join("spawned"))?,"spawn\nspawn\nspawn\n");
     assert_eq!(library.load(&unit)?.attachments[0],original);
     Ok(())
@@ -267,6 +293,13 @@ for line in sys.stdin:
     assert_eq!(final_status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model()),Some("changed-model"));
     assert!(!root.path().join("history-crossed-wire").exists());
     assert!(manager.last_turn(&id).is_none());
+    // Inspect the exact physical epoch/turn archive, not only live memory.
+    // Existing isolated fixture config may have no transcript store at all.
+    if let Some(store)=litshop_plugins::turn_transcript::TurnTranscriptStore::device_existing()?{
+        let missing=store.read(&ready.session_epoch,1).err().context("Unexpected durable rejected history transcript")?;
+        assert!(missing.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound),"Expected exact transcript absence, not corruption: {missing:#}");
+        assert!(!store.list_recent(128)?.iter().any(|row|row.local_id==id&&row.session_epoch==ready.session_epoch&&row.turn==1));
+    }
     manager.close(&id)?;let deadline=Instant::now()+Duration::from_secs(10);
     while !manager.worker_reaped(&id,&ready.session_epoch){ensure!(Instant::now()<deadline,"Reader worker not reaped");thread::sleep(Duration::from_millis(5));}
     Ok(())
