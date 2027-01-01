@@ -5,7 +5,8 @@
 use crate::{application_response::Result as Reply,server::NativeWebviewRead,*};
 use anyhow::Result;
 use serde_json::{json,Map,Value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap,path::Path,sync::{Arc,atomic::{AtomicBool,Ordering}}};
+use crate::server::NativeWebviewPhysicalRoots;
 use uuid::Uuid;
 
 const RESULT_LIMIT:u32=12;
@@ -31,6 +32,61 @@ impl NativeWebviewLocale{
     fn wire(self)->&'static str{match self{Self::ZhCn=>"zh-CN",Self::EnUs=>"en-US"}}
 }
 
+/// Move-only receipt from a successful exact issued-row read. It never
+/// crosses a JSON/protobuf boundary and cannot be constructed from a title,
+/// attachment count, browser selection or a path. The physical scope and
+/// read-view epoch remain private. A later admitted view retires the receipt.
+pub struct NativeLibrarySelectionReceipt{
+    item:ItemSummary,attachment_count:u32,view_revision:u64,
+    roots:Option<NativeWebviewPhysicalRoots>,pins:Vec<std::fs::File>,live:Arc<AtomicBool>,
+}
+impl NativeLibrarySelectionReceipt{
+    fn capture(scope:&ReadScope,item:ItemSummary,attachment_count:u32,view_revision:u64)->Result<Self>{
+        let roots=scope.native_webview_physical_roots()?;
+        let pins=roots.hold_directories()?;
+        Ok(Self{item,attachment_count,view_revision,roots:Some(roots),pins,live:Arc::new(AtomicBool::new(true))})
+    }
+    pub fn item_id(&self)->&str{&self.item.id}
+    pub fn item_revision(&self)->u64{self.item.revision}
+    pub fn attachment_count(&self)->u32{self.attachment_count}
+    pub fn read_view_revision(&self)->u64{self.view_revision}
+    /// The actual trusted native Workbench root, never a request path.
+    pub fn verify_current(&self,root:&Path)->Result<()>{
+        if !self.live.load(Ordering::Acquire){return Err(stale())}
+        self.roots.as_ref().ok_or_else(stale)?.verify_library_path(root).map_err(|_|stale())?;
+        if !self.live.load(Ordering::Acquire){return Err(stale())}Ok(())
+    }
+    /// One admission immediately before actual physical takeover, after the
+    /// caller's independent current native surface/transport proof. A later
+    /// read selection/dropped scope wins atomically if it revoked first.
+    /// No file or native view is opened merely by taking this receipt.
+    pub fn claim(mut self,root:&Path)->Result<AdmittedNativeLibrarySelection>{
+        self.verify_current(root)?;
+        if self.live.compare_exchange(true,false,Ordering::AcqRel,Ordering::Acquire).is_err(){return Err(stale())}
+        let roots=self.roots.take().ok_or_else(stale)?;
+        roots.verify_library_path(root).map_err(|_|stale())?;
+        Ok(AdmittedNativeLibrarySelection{item:self.item.clone(),attachment_count:self.attachment_count,
+            view_revision:self.view_revision,roots,_pins:std::mem::take(&mut self.pins)})
+    }
+}
+impl Drop for NativeLibrarySelectionReceipt{
+    fn drop(&mut self){self.live.store(false,Ordering::Release);}
+}
+/// Consumed exact selection only. Not a physical Wry permit or an attachment
+/// payload proof: native owner must still conceal its real child and recheck
+/// the exact retained attachment/version/SHA before opening.
+pub struct AdmittedNativeLibrarySelection{
+    item:ItemSummary,attachment_count:u32,view_revision:u64,
+    roots:NativeWebviewPhysicalRoots,_pins:Vec<std::fs::File>,
+}
+impl AdmittedNativeLibrarySelection{
+    pub fn item_id(&self)->&str{&self.item.id}
+    pub fn item_revision(&self)->u64{self.item.revision}
+    pub fn attachment_count(&self)->u32{self.attachment_count}
+    pub fn read_view_revision(&self)->u64{self.view_revision}
+    pub fn verify_library(&self,root:&Path)->Result<()>{self.roots.verify_library_path(root).map_err(|_|stale())}
+}
+
 /// Two trusted host-bound state components: issued rows and the one-use
 /// native sealed-result cursor. No browser-supplied cursor escapes this map.
 /// The immutable private scope epoch prevents reusing states with another
@@ -39,16 +95,32 @@ pub struct NativeWebviewLibrary{
     scope:Uuid,locale:NativeWebviewLocale,view_revision:u64,
     issued:BTreeMap<String,ItemSummary>,sealed_listing:bool,
     cursor:Option<(String,SealedResultCursor)>,
+    selection_receipts:bool,selection_live:Option<Arc<AtomicBool>>,pending_selection:Option<NativeLibrarySelectionReceipt>,
 }
 impl NativeWebviewLibrary{
     pub fn new(scope:&ReadScope,locale:NativeWebviewLocale)->Self{
-        Self{scope:scope.native_webview_epoch(),locale,view_revision:0,issued:BTreeMap::new(),sealed_listing:false,cursor:None}
+        Self{scope:scope.native_webview_epoch(),locale,view_revision:0,issued:BTreeMap::new(),sealed_listing:false,cursor:None,
+            selection_receipts:false,selection_live:None,pending_selection:None}
     }
     fn check(&mut self,scope:&ReadScope,current:&dyn Fn()->bool)->Result<()>{
         if scope.native_webview_epoch()!=self.scope||!current(){self.clear_state();return Err(stale())}
         Ok(())
     }
+    pub(crate) fn enable_reader_selection_receipts(&mut self,scope:&ReadScope,current:&dyn Fn()->bool)->Result<()>{
+        self.check(scope,current)?;
+        self.revoke_selection();
+        self.selection_receipts=true;Ok(())
+    }
+    pub(crate) fn revoke_selection(&mut self){
+        if let Some(live)=self.selection_live.take(){live.store(false,Ordering::Release);}
+        self.pending_selection.take();
+    }
+    pub(crate) fn take_selection(&mut self,current:&dyn Fn()->bool)->Option<NativeLibrarySelectionReceipt>{
+        if !current(){self.revoke_selection();return None}
+        self.pending_selection.take().filter(|receipt|receipt.live.load(Ordering::Acquire))
+    }
     fn clear_state(&mut self){
+        self.revoke_selection();
         self.issued.clear();self.cursor=None;self.sealed_listing=false;
     }
     /// Clears only this host's issued selection/cursor, not the library or
@@ -61,6 +133,7 @@ impl NativeWebviewLibrary{
     /// no direct generic RPC method or browser path is admitted.
     pub fn dispatch(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,route:&str,body:Option<&Value>)->Result<Value>{
         self.check(scope,current)?;
+        self.revoke_selection();
         match (route,body){
             ("library",None)=>self.list(scope,current),
             ("library/results",None)=>self.results(scope,current),
@@ -121,6 +194,7 @@ impl NativeWebviewLibrary{
     }
     pub fn select(&mut self,scope:&mut ReadScope,item_id:&str,revision:&str,current:&dyn Fn()->bool)->Result<Value>{
         self.check(scope,current)?;
+        self.revoke_selection();
         let revision=parse_revision(revision)?;
         if !id(item_id){return Err(invalid())}
         let expected=self.issued.get(item_id).filter(|s|s.revision==revision).cloned().ok_or_else(stale)?;
@@ -128,6 +202,7 @@ impl NativeWebviewLibrary{
         let Reply::ItemDetail(detail)=reply else{return Err(stale())};
         if detail.summary.as_ref()!=Some(&expected)||self.sealed_listing&&detail.research_result.is_none(){return Err(stale())}
         let next=self.view_revision.checked_add(1).filter(|v|*v<=MAX_SAFE_ID).ok_or_else(unavailable)?;
+        let attachment_count=detail.attachments;
         let projection=project_detail(detail)?;
         let snapshot=bounded(json!({
             "viewRevision":next,"locale":self.locale.wire(),"mode":"detail","items":[],
@@ -136,9 +211,22 @@ impl NativeWebviewLibrary{
         }),MAX_SNAPSHOT)?;
         self.check(scope,current)?;
         self.view_revision=next;
+        // An ordinary read remains read-only and has no native selection
+        // receipt by default. Explicit native host request may capture one;
+        // inability to pin the scope omits the affordance, not the actual read.
+        if self.selection_receipts{
+            if let Ok(receipt)=NativeLibrarySelectionReceipt::capture(scope,expected,attachment_count,next){
+                self.check(scope,current)?;
+                self.selection_live=Some(receipt.live.clone());
+                self.pending_selection=Some(receipt);
+            }
+        }
+        self.check(scope,current)?;
         Ok(json!({"version":1,"type":"library.snapshot","snapshot":snapshot}))
     }
 }
+
+impl Drop for NativeWebviewLibrary{fn drop(&mut self){self.revoke_selection();}}
 
 fn id(s:&str)->bool{Uuid::parse_str(s).is_ok_and(|u|!u.is_nil()&&u.to_string()==s)}
 fn parse_revision(s:&str)->Result<u64>{
