@@ -293,9 +293,11 @@ bounded V3 document with exact logical project/generation, ordered package
 IDs and only two exact relative member records per package:
 `outer-tools/<ptc_id>/manifest.json` and its declared `index.ts` or `main.py`.
 Each record includes byte length, SHA-256 and canonical base64 content.
-No device trust stamps, grants, private transaction state, credentials,
+No device trust stamps, grants, private transaction state, credential store,
 runtime artifact, diagnostic or scratch files enter the section. Raw and
-decoded manifest/source validation and the existing ResultGuard apply.
+decoded manifest/source validation and the existing ResultGuard apply to
+known/recognized credential values and locators; this does not prove arbitrary
+unknown secrets absent from authored code.
 Unknown, extra, linked or ambiguous entries and any unresolved private
 journal/stage deny the capture rather than dropping material; another outer
 extension directory is not assumed reviewed. This prototype refuses packages
