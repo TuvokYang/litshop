@@ -317,7 +317,7 @@ impl Runtime{
         }
         let host=self.host.as_mut().expect("native child");
         let shape=(input.rect,input.scale);
-        if self.geometry!=Some(shape)||self.suspended||control.suspend.replace(false){
+        if self.geometry!=Some(shape)||self.suspended||control.suspend.replace(false)||!host.admission_current(){
             (if host.ready(){host.resume(&input.pinned,&control.binding,input.rect,input.scale)}
             else{host.warm_hidden(&input.pinned,&control.binding,input.rect,input.scale)})
                 .map_err(|_|anyhow!("Native WebView measured layout failed"))?;

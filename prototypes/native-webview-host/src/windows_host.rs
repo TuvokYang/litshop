@@ -251,6 +251,7 @@ impl NativeWebViewHost {
     /// temporarily re-enable the parent behind an owned dialog.
     pub fn ready(&self)->bool{self.page_loaded.get()&&self.library_ready&&self.capabilities_ready}
     pub fn visible(&self)->bool{self.visible}
+    pub fn admission_current(&self)->bool{self.owner.read_current()}
     /// Warm the actual hidden document with the actual owner read facade;
     /// no native shell is replaced until its navigation and boot read succeed.
     pub fn warm_hidden(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,logical_rect:[f64;4],scale:f64)->Result<()>{
