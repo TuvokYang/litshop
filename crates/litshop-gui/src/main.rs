@@ -4,6 +4,7 @@
 //! the UI is not a second data store.
 mod annotation_merge_ui;
 mod agent_ui;
+mod native_webview_task_owner;
 mod quick_assistant_ui;
 mod quick_assistant_bridge_ui;
 mod prompt_attachment_preview;

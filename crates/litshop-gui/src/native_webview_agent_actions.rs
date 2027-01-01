@@ -45,6 +45,12 @@ impl NativeWebviewOwnerIntent{
         let has_text=raw.as_object().is_some_and(|v|v.contains_key("text"));
         anyhow::ensure!(value.valid()&&has_text==(value.operation==NativeWebviewOwnerOperation::Send),"Invalid owner action");Ok(value)
     }
+    /// The physical task transport only exposes existing live conversation
+    /// input/stop/close. Launch, scheduled-task cancel and review remain in
+    /// the real native owner path until separately wired and accepted.
+    pub(crate) fn live_prompt_control(&self)->bool{
+        matches!(self.operation,NativeWebviewOwnerOperation::Send|NativeWebviewOwnerOperation::Stop|NativeWebviewOwnerOperation::Close)
+    }
     fn valid(&self)->bool{
         self.version==1&&self.kind=="nativeOwner.intent"&&self.revision>0&&self.revision<=MAX_REVISION&&match self.operation{
             NativeWebviewOwnerOperation::Send=>self.text.as_ref().is_some_and(|v|valid_text(v)),
@@ -77,6 +83,11 @@ impl Rights{
 pub(crate) struct NativeWebviewOwnerProjection{
     pub revision:u64,pub kind:NativeWebviewOwnerKind,
     #[serde(flatten)] rights:Rights,
+}
+impl NativeWebviewOwnerProjection{
+    pub(crate) fn live_prompt_only(mut self)->Self{
+        self.rights.can_connect=false;self.rights.can_review_task=false;self.rights.can_cancel_task=false;self
+    }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 #[serde(rename_all="snake_case")]
@@ -161,6 +172,7 @@ impl NativeWebviewOwnerActions{
     }
     fn cancel_navigation(&mut self){retire_navigation(&mut self.navigation);}
     pub(crate) fn retire(&mut self){self.cancel_navigation();self.views.retire();}
+    pub(crate) fn hide_observation(&mut self){self.views.hide();}
     /// Native UI-owned selection only, never a renderer action payload.
     /// The monotonic route predicate must become permanently false when the
     /// physical owner/route is replaced. A second navigation or retirement also
@@ -297,6 +309,37 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
     };
     Some(Observed{selected:selected.clone(),library:agent.library_root.clone(),kind,actor,rights})
 }
+impl AgentWindow{
+    /// Headless presentation of the same existing native actor: one UI-STA
+    /// tick drives the ordinary catalog and pending navigation/composer.
+    /// No extra scheduler, start, prompt, or generic permission release.
+    pub(crate) fn webview_prime_existing_catalog(&mut self){
+        if !self.config_open&&!self.project_navigation_blocked(){self.ensure_project_catalog();}
+    }
+    pub(crate) fn webview_drive_existing_selection(&mut self,selected:&NativeWebviewOwnerSelection,window:&mut Window,cx:&mut Context<Self>){
+        if self.webview_requires_native_attention(){return;}
+        self.drive_exact_webview_project_selection(selected,window,cx);
+        match selected{
+            NativeWebviewOwnerSelection::Coordinator{root,project_id,generation,..}
+                if verified_project(self,root,project_id,*generation).is_some()&&self.scheduler_ui.native_owner.main_selected=>self.ensure_task_composer(window,cx),
+            NativeWebviewOwnerSelection::Task{root,project_id,generation,task_id,task_revision}
+                if verified_project(self,root,project_id,*generation).is_some()&&!self.scheduler_ui.native_owner.main_selected&&self.scheduler_ui.selected_task().is_some_and(|t|&t.id==task_id&&t.revision==*task_revision)=>self.ensure_task_composer(window,cx),
+            NativeWebviewOwnerSelection::Independent{chat_id,..}
+                if &self.active==chat_id&&self.conversations.get(chat_id).is_some_and(|c|c.independent)=>self.ensure_prompt_draft(window,cx),
+            _=>{},
+        }
+    }
+    /// A real review may arise after an admitted prompt. The physical host
+    /// must reveal the actual native modal/banner, not approve it or leave
+    /// that owner waiting behind a visible WebView. This is read-only.
+    pub(crate) fn webview_requires_native_attention(&self)->bool{
+        self.config_open||!self.auth_pending.is_empty()||self.review.is_some()||self.active_launch_review()
+            ||self.grant_review.is_some()||self.workspace_policy_open.is_some()
+            ||self.workspace_reviews.has_pending()||self.webview_lifecycle_attention()||self.webview_secret_attention()
+            ||self.conversations.get(&self.active).is_some_and(|c|c.xml_pending.is_some()||c.xml_result.is_some())
+            ||self.scheduler_ui.review.is_some()||self.scheduler_ui.grant_form.is_some()||self.scheduler_ui.grant_review.is_some()
+    }
+}
 fn input_for(agent:&AgentWindow,actor:&Actor)->Option<Entity<InputState>>{
     match actor{
         Actor::Research{stamp,..} if stamp.main=>agent.scheduler_ui.native_owner.main_input.clone(),
@@ -399,6 +442,11 @@ mod tests{
         assert!(!draft_compatible("existing unsent owner draft","different input"));
         assert!(draft_compatible("","real input"));assert!(draft_compatible("same","same"));
         let pending=Rights{can_review_task:true,..Default::default()};let running=Rights{can_cancel_task:true,..Default::default()};
+        assert!(!decode(r#"{"version":1,"type":"nativeOwner.intent","revision":7,"operation":"review_task"}"#).unwrap().live_prompt_control());
+        assert!(decode(r#"{"version":1,"type":"nativeOwner.intent","revision":7,"operation":"stop"}"#).unwrap().live_prompt_control());
+        let projected=NativeWebviewOwnerProjection{revision:7,kind:NativeWebviewOwnerKind::Coordinator,
+            rights:Rights{can_connect:true,can_send:true,can_stop:true,can_close:true,can_review_task:true,can_cancel_task:true}}.live_prompt_only();
+        assert_eq!(projected.rights,Rights{can_send:true,can_stop:true,can_close:true,..Default::default()});
         assert!(pending.permits(NativeWebviewOwnerOperation::ReviewTask)&&!pending.permits(NativeWebviewOwnerOperation::Send));
         assert!(running.permits(NativeWebviewOwnerOperation::CancelTask)&&!running.permits(NativeWebviewOwnerOperation::Send)&&!running.permits(NativeWebviewOwnerOperation::Stop));
     }

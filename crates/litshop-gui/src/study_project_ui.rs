@@ -1333,6 +1333,13 @@ impl AgentWindow {
         self.project_ui.native_webview_pending=Some(NativeProjectSelection{root,target:target.clone(),current});
         cx.notify();Ok(())
     }
+    /// Non-rendered native owner bridge may finish only the exact navigation
+    /// ticket it originated, never a different pending native sidebar click.
+    pub(crate) fn drive_exact_webview_project_selection(&mut self,target:&NativeWebviewOwnerSelection,window:&mut Window,cx:&mut Context<Self>){
+        if self.project_ui.native_webview_pending.as_ref().is_some_and(|p|&p.target==target&&(p.current)()){
+            self.open_selected_task_if_requested(window,cx);
+        }
+    }
     pub(super) fn open_selected_task_if_requested(&mut self,window:&mut Window,cx:&mut Context<Self>){
         if self.project_ui.busy()||!self.conversation_navigation_enabled(){return;}
         let native=self.project_ui.native_webview_pending.take();
