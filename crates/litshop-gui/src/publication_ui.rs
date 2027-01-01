@@ -1134,7 +1134,7 @@ impl Workbench {
     fn selectable_comparison_source(&self,p:&Publication,page:&SourceViewPage,target:PublicationTarget,cx:&mut Context<Self>)->Div{
         // Only exact UTF-8 source bytes. Escaped malformed/split data stays
         // visible literal text, never selected/copied as though it were UTF-8.
-        let mut row=div().w_full().min_w_0().flex_shrink_0().font_family("monospace").text_sm().line_height(px(20.)).whitespace_normal();
+        let row=div().w_full().min_w_0().flex_shrink_0().font_family("monospace").text_sm().line_height(px(20.)).whitespace_normal();
         if !target.owner.comparison()||page.escaped{return row.child(gpui::StyledText::new(page.display.clone()))}
         let highlights=p.source_view.selection.as_ref().map(SourceSelection::range).filter(|range|
             !range.is_empty()&&page.display.get(range.clone()).is_some()).map(|range|vec![(range,gpui::HighlightStyle{

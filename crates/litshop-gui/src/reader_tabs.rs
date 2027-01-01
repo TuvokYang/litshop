@@ -165,6 +165,10 @@ impl Workbench {
             self.tabs.items.len() < MAX_TABS || existing,
             "阅读标签已达 32 个，请先关闭一个标签"
         );
+        // Actual ordinary document opening (e.g. from an attachment in
+        // the global inspector) exits compare. Comparison opens never use
+        // this primary reader/tab-history path.
+        self.comparison.clear();
         self.remember_reader_tab();
         if self.tabs.pending_mode.is_none() {
             self.tabs.pending_previous = self.current_location();

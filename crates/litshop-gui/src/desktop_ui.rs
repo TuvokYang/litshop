@@ -551,11 +551,14 @@ impl Workbench {
     /// preference. Only an actual hide invalidates the history view and
     /// pending auto-refresh witness. Reopening never resets the saved width.
     pub(super) fn toggle_inspector_visibility(&mut self){
-        if !self.comparison_open(){
-            if let Some(r)=self.reader.as_mut(){
-                r.right_open=!r.right_open;r.fit_pending=r.auto_fit;
-                self.reader_assistant.sidebar_visibility_changed(r.right_open);return;
-            }
+        if self.comparison_open(){
+            // The retained ordinary reader and its assistant history are
+            // hidden, not replaced by the comparison's global inspector.
+            self.desktop.inspector_visible=!self.desktop.inspector_visible;return;
+        }
+        if let Some(r)=self.reader.as_mut(){
+            r.right_open=!r.right_open;r.fit_pending=r.auto_fit;
+            self.reader_assistant.sidebar_visibility_changed(r.right_open);return;
         }
         self.desktop.inspector_visible=!self.desktop.inspector_visible;
         self.reader_assistant.sidebar_visibility_changed(self.desktop.inspector_visible);
@@ -1609,7 +1612,7 @@ impl Workbench {
                     .hover(|s|s.bg(rgb(ds::HOVER)))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(label).build(window,cx))
                     .child(ds::icon(icon,ds::MUTED,18.))
-                    .on_click(cx.listener(move|this,_,_,cx|{this.reader_assistant.hide_history();this.desktop.inspector=tab;if this.comparison_open(){this.desktop.inspector_visible=true;}else if let Some(r)=this.reader.as_mut(){if !r.right_open{r.right_open=true;r.fit_pending=r.auto_fit;}}else{this.desktop.inspector_visible=true;}cx.notify();}))
+                    .on_click(cx.listener(move|this,_,_,cx|{this.desktop.inspector=tab;if this.comparison_open(){this.desktop.inspector_visible=true;}else{this.reader_assistant.hide_history();if let Some(r)=this.reader.as_mut(){if !r.right_open{r.right_open=true;r.fit_pending=r.auto_fit;}}else{this.desktop.inspector_visible=true;}}cx.notify();}))
             }))
     }
 
