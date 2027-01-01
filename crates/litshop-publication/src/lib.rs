@@ -1179,3 +1179,6 @@ pub use html_semantic_stream::*;
 
 mod caption_index;
 pub use caption_index::*;
+
+// Explicit owner-selected decoding (not an inferred source encoding).
+pub mod text_encoding;

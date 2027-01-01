@@ -422,10 +422,85 @@ impl Workbench {
     pub(super) fn library_tab_selected(&self,reading:bool)->bool {
         !reading && self.tabs.visual_index(&self.tabs.items.iter().map(Location::key).collect::<Vec<_>>()).is_none()
     }
+    fn open_reader_tab_context(&mut self,key:&str,position:gpui::Point<gpui::Pixels>,window:&mut Window,cx:&mut Context<Self>){
+        use crate::reader_cascade_menu::{CascadeMenu,MenuItem};
+        if self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()||self.pending_native_review(){return;}
+        let Some(index)=self.tabs.items.iter().position(|loc|loc.key()==key)else{return};
+        let location=self.tabs.items[index].clone();let count=self.tabs.items.len();
+        let root=self.root.clone();let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
+        // A later owner project/tab change cannot turn the old row into an
+        // operation against a different document or the new tab order.
+        let binding_root=root.clone();let binding_order=order.clone();
+        let current=move|this:&Workbench|this.mode==WorkbenchMode::Library&&this.root==binding_root
+            &&this.profiles.superseded_target().is_none()&&!this.pending_native_review()
+            &&this.tabs.items.iter().map(Location::key).eq(binding_order.iter().cloned());
+        let current=std::rc::Rc::new(current);
+        let mut studies=Vec::new();
+        for (study,title) in self.recent_reader_studies().into_iter().take(5){
+            let weak=cx.weak_entity();let doc=location.clone();let current=current.clone();
+            studies.push(MenuItem::action(display_untrusted(&title,120),false,move|_,app|{
+                let _=weak.update(app,|this,cx|{
+                    if !current(this){return;}
+                    if let Err(e)=this.link_reader_tab_to_study(&doc,&study,cx){this.report(Err(e),"");}cx.notify();
+                });
+            }));
+        }
+        if !studies.is_empty(){studies.push(MenuItem::separator());}
+        let weak=cx.weak_entity();let doc=location.clone();let more_current=current.clone();
+        studies.push(MenuItem::action(i18n::text("reader.tabs.more"),false,move|window,app|{
+            let _=weak.update(app,|this,cx|{
+                if !more_current(this){return;}
+                if let Err(e)=this.add_reader_tab_to_research(&doc,window,cx){this.report(Err(e),"");}cx.notify();
+            });
+        }));
+        let mut items=vec![MenuItem::submenu(i18n::text("reader.tabs.link-research"),false,studies),MenuItem::separator()];
+        // Explicit owner choice only. The encoding host performs the real
+        // exact-source decode and remembers it only after accepting the view.
+        if let Some(choices)=crate::reader_encoding::encoding_choices(&location){
+            let mut encodings=Vec::with_capacity(choices.len());
+            for &encoding in choices{
+                let weak=cx.weak_entity();let doc=location.clone();let current=current.clone();
+                encodings.push(MenuItem::action(encoding.label(),false,move|_,app|{
+                    let _=weak.update(app,|this,cx|{
+                        if !current(this){return;}
+                        if let Err(e)=this.reopen_reader_with_encoding(doc.clone(),encoding,cx){this.report(Err(e),"");}
+                        cx.notify();
+                    });
+                }));
+            }
+            if !encodings.is_empty(){
+                items.push(MenuItem::submenu(i18n::text("reader.encoding.reopen"),false,encodings));
+                items.push(MenuItem::separator());
+            }
+        }
+        let compare_eligible=crate::reader_comparison::supports(&location)
+            &&(self.comparison_open()||self.current_location().as_ref().is_some_and(crate::reader_comparison::supports));
+        if compare_eligible{
+            let weak=cx.weak_entity();let doc=location.clone();let current=current.clone();
+            items.push(MenuItem::action(i18n::text("reader.compare.open"),false,move|_,app|{
+                let _=weak.update(app,|this,cx|{
+                    if !current(this){return;}
+                    if let Err(e)=this.open_reader_comparison(doc.clone(),cx){this.report(Err(e),"");}cx.notify();
+                });
+            }));
+            items.push(MenuItem::separator());
+        }
+        for (scope,label) in CloseScope::MENU{
+            if scope==CloseScope::Others{items.push(MenuItem::separator());}
+            let weak=cx.weak_entity();let key=key.to_owned();let current=current.clone();
+            items.push(MenuItem::action(i18n::text(label),!scope.enabled(index,count),move|_,app|{
+                let _=weak.update(app,|this,cx|{
+                    if !current(this){return;}
+                    if let Err(e)=this.close_reader_tabs(&key,scope,cx){this.report(Err(e),"");}cx.notify();
+                });
+            }));
+        }
+        if let Some(old)=self.reader_cascade_menu.take(){old.update(cx,|menu,cx|menu.dismiss(window,cx));}
+        self.reader_cascade_menu=Some(CascadeMenu::open(root,key.to_owned(),order,items,position,window,cx));cx.notify();
+    }
     pub fn render_reader_tabs(&self, cx: &mut Context<Self>) -> Option<Div> {
         use crate::design_system as ds;
         use gpui_component::{
-            menu::{ContextMenuExt, PopupMenuItem},
             scroll::{Scrollbar, ScrollbarShow},
         };
         let order=self.tabs.items.iter().map(Location::key).collect::<Vec<_>>();
@@ -474,14 +549,10 @@ impl Workbench {
                 let key = loc.key();
                 let active = self.tabs.active.as_deref()==Some(&key);
                 let visual = target==Some(i);
-                let compare_eligible=crate::reader_comparison::supports(loc)
-                    &&(self.comparison_open()||self.current_location().as_ref().is_some_and(crate::reader_comparison::supports));
                 let icon = match &loc.cursor { Cursor::Pdf{..}=>"pdf", Cursor::Publication{..}=>"book", Cursor::Media{..}=>"document" };
                 let title = loc.title.clone();
                 let open = loc.clone();
-                let reference = loc.clone();
-                let weak = cx.weak_entity();
-                // Stable per-tab parent id also scopes gpui-component's context menu state.
+                // Stable per-tab parent identity retains ordinary tab behavior.
                 div().id(gpui::SharedString::from(format!("reader-tab-host:{key}"))).w(px(TAB_WIDTH)).h(px(TAB_HEIGHT)).flex_shrink_0()
                     .child(div().id(("reader-tab",i)).size_full().flex().items_center().gap_1().px_3()
                         .cursor_pointer().text_sm().line_height(px(TAB_LINE_HEIGHT))
@@ -496,52 +567,10 @@ impl Workbench {
                             }else if !active { if let Err(e)=this.navigate_location(open.clone(),cx){this.report(Err(e),"");} }
                             cx.notify();
                         }))
-                        .context_menu(move|menu,window,menu_cx| {
-                            let w = weak.clone();
-                            let doc = reference.clone();
-                            let mut menu=menu.submenu(crate::i18n::text("reader.tabs.link-research"), window,menu_cx,move |mut sub,_,cx| {
-                                // Resolve cached recents when the menu is opened, not while laying out tabs.
-                                let recents=w.upgrade().map(|v|v.read(cx).recent_reader_studies()).unwrap_or_default();
-                                let has_recent=!recents.is_empty();
-                                for (study,title) in recents.into_iter().take(5) {
-                                    let w=w.clone(); let doc=doc.clone();
-                                    sub=sub.item(PopupMenuItem::new(display_untrusted(&title,120)).on_click(move|_,_,cx|{
-                                        let _=w.update(cx,|this,cx|{
-                                            if let Err(e)=this.link_reader_tab_to_study(&doc,&study,cx){this.report(Err(e),"");}
-                                            cx.notify();
-                                        });
-                                    }));
-                                }
-                                if has_recent { sub=sub.separator(); }
-                                let w=w.clone(); let doc=doc.clone();
-                                sub.item(PopupMenuItem::new(crate::i18n::text("reader.tabs.more")).on_click(move|_,window,cx|{
-                                    let _=w.update(cx,|this,cx|{
-                                        if let Err(e)=this.add_reader_tab_to_research(&doc,window,cx){this.report(Err(e),"");}
-                                        cx.notify();
-                                    });
-                                }))
-                            }).separator();
-                            if compare_eligible{
-                                let w=weak.clone();let doc=reference.clone();
-                                menu=menu.item(PopupMenuItem::new(crate::i18n::text("reader.compare.open")).on_click(move|_,_,cx|{
-                                    let _=w.update(cx,|this,cx|{
-                                        if let Err(e)=this.open_reader_comparison(doc.clone(),cx){this.report(Err(e),"");}
-                                        cx.notify();
-                                    });
-                                })).separator();
-                            }
-                            for (scope,label) in CloseScope::MENU {
-                                if scope == CloseScope::Others { menu=menu.separator(); }
-                                let w=weak.clone();
-                                let key=key.clone();
-                                menu=menu.item(PopupMenuItem::new(crate::i18n::text(label)).disabled(!scope.enabled(i,n))
-                                    .on_click(move|_,_,cx|{ let _=w.update(cx,|this,cx|{
-                                        if let Err(e)=this.close_reader_tabs(&key,scope,cx){this.report(Err(e),"");}
-                                        cx.notify();
-                                    }); }));
-                            }
-                            menu
-                        }))
+                        .on_mouse_down(gpui::MouseButton::Right,cx.listener(move|this,event:&gpui::MouseDownEvent,window,cx|{
+                            this.open_reader_tab_context(&key,event.position,window,cx);
+                            cx.stop_propagation();
+                        })))
             }));
         Some(div().flex().items_center().gap_1().flex_1().min_w_0().h_full()
             .children((!self.tabs.back.is_empty()).then(||history(true,"read-history-back","chevron-left")))
