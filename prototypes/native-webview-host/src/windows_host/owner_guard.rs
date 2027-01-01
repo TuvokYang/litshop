@@ -5,8 +5,8 @@ use crate::protocol::OwnerLifecycle;
 use std::{cell::{Cell,RefCell},num::NonZeroIsize,rc::Rc,sync::{Arc,atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering}}};
 use raw_window_handle::{HasWindowHandle,HandleError,RawWindowHandle,WindowHandle,Win32WindowHandle};
 use windows::{core::w,Win32::{Foundation::{HWND,LPARAM,LRESULT,WPARAM},
-    UI::{Shell::{DefSubclassProc,GetWindowSubclass,RemoveWindowSubclass,SetWindowSubclass},
-        WindowsAndMessaging::{CreateWindowExW,DestroyWindow,GetParent,IsWindow,IsWindowVisible,PostMessageW,RegisterWindowMessageW,SetWindowPos,ShowWindow,
+    UI::{Input::KeyboardAndMouse::IsWindowEnabled,Shell::{DefSubclassProc,GetWindowSubclass,RemoveWindowSubclass,SetWindowSubclass},
+        WindowsAndMessaging::{CreateWindowExW,DestroyWindow,GetParent,IsIconic,IsWindow,IsWindowVisible,PostMessageW,RegisterWindowMessageW,SetWindowPos,ShowWindow,
             SC_CLOSE,SWP_NOACTIVATE,SWP_NOZORDER,SW_HIDE,SW_SHOWNOACTIVATE,WINDOW_EX_STYLE,WM_CLOSE,WM_NCDESTROY,
             WM_SYSCOMMAND,WS_CHILD,WS_CLIPCHILDREN,WS_CLIPSIBLINGS}}}};
 
@@ -34,6 +34,15 @@ impl OwnerState {
     pub(super) fn fault(&self){self.cleanup_fault.set(true);self.fence_reads();}
     pub(super) fn fence_reads(&self){self.admission.fence();}
     pub(super) fn admit_reads(&self)->bool{if !self.live.get()||self.cleanup_fault.get()||!self.lifecycle.get().allow_reads(){return false}self.admission.enable()}
+    pub(super) fn menu_surface_visible(&self)->bool{
+        let pin=self.surface.borrow().as_ref().and_then(|p|p.upgrade());
+        let Some(pin)=pin else{return false};
+        if !pin.current(pin.hwnd){return false}
+        // Independently check the real native child and actual enabled
+        // parent as well as the logical read admission. A missed modal hide
+        // or minimized/hidden root never admits a native menu operation.
+        unsafe{IsWindowVisible(pin.hwnd).as_bool()&&GetParent(pin.hwnd).is_ok_and(|parent|IsWindowEnabled(parent).as_bool()&&!IsIconic(parent).as_bool())}
+    }
     pub(super) fn read_permit(&self)->Option<SurfacePermit>{self.read_current().then(||SurfacePermit{state:self.admission.clone(),epoch:self.admission.epoch.load(Ordering::Acquire)})}
 }
 /// Cross-thread read witness; never carries HWND or permission to acquire a
@@ -49,6 +58,7 @@ impl SurfaceAdmission{
     }
     fn enable(&self)->bool{if self.epoch.load(Ordering::Acquire)==u64::MAX{return false}self.enabled.store(true,Ordering::Release);true}
 }
+#[derive(Clone)]
 pub(super) struct SurfacePermit{state:Arc<SurfaceAdmission>,epoch:u64}
 impl SurfacePermit{pub(super) fn current(&self)->bool{self.state.enabled.load(Ordering::Acquire)&&self.state.epoch.load(Ordering::Acquire)==self.epoch}}
 pub(super) struct NativeCall(Rc<OwnerState>);

@@ -15,6 +15,10 @@ use wry::{http::{Request,Response}, NewWindowResponse, Rect, RequestAsyncRespond
     WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 include!(concat!(env!("OUT_DIR"),"/approved_assets.rs"));
 mod owner_guard;
+mod native_menu;
+pub use native_menu::{MenuJob,MenuReply};
+use native_menu::MenuLane;
+use crate::protocol::{NativeMenuCapability,NativeMenuOutcome,NativeMenuRequest};
 pub use owner_guard::{OwnerBinding,CapturedOwnerWindow};
 pub use wry::WebContext;
 use owner_guard::{OwnerState,NativePin,PrivateContainer,SurfacePermit};
@@ -177,7 +181,7 @@ impl Drop for ProvisionalView<'_>{
 }
 /// Hold in the exact GPUI root entity, never in an unrelated detached modal.
 pub struct NativeWebViewHost {
-    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
+    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
 }
 impl NativeWebViewHost {
     /// # Safety
@@ -197,14 +201,16 @@ impl NativeWebViewHost {
         let container=PrivateContainer::new(hwnd,owner.inner.clone())?;
         let protocol_router=router.clone(); let nav_router=router.clone();
         let page_loaded=Rc::new(std::cell::Cell::new(false));let page_state=page_loaded.clone();
+        let menu=Rc::new(RefCell::new(MenuLane::new(owner.inner.clone())));
+        let nav_menu=menu.clone();let load_menu=menu.clone();
         let view=WebViewBuilder::new_with_web_context(context)
             .with_https_scheme(true).with_visible(false).with_devtools(false)
             .with_incognito(true).with_clipboard(false).with_autoplay(false)
             .with_default_context_menus(false).with_browser_accelerator_keys(false)
             .with_new_window_req_handler(|_,_|NewWindowResponse::Deny)
             .with_download_started_handler(|_,_|false)
-            .with_navigation_handler(move|url|url==ENTRY_URL && nav_router.borrow().active())
-            .with_on_page_load_handler(move|event,url|{if url==ENTRY_URL||url=="litshop://localhost/browser.html"{page_state.set(matches!(event,wry::PageLoadEvent::Finished));}})
+            .with_navigation_handler(move|url|{let allow=url==ENTRY_URL && nav_router.borrow().active();if allow{nav_menu.borrow_mut().new_document();}allow})
+            .with_on_page_load_handler(move|event,url|{if url==ENTRY_URL||url=="litshop://localhost/browser.html"{let done=matches!(event,wry::PageLoadEvent::Finished);page_state.set(done);if !done{load_menu.borrow_mut().new_document();}}})
             .with_asynchronous_custom_protocol(protocol::SCHEME.into(),move|_,request,responder|route_request(&protocol_router,request,responder))
             .build_as_child(&container)?;
         let mut provisional=ProvisionalView{view:Some(view),container:&container,owner:owner.inner.clone()};
@@ -213,13 +219,14 @@ impl NativeWebViewHost {
             return Err(denied("owner changed during attach").into())
         }
         install_filters(provisional.view.as_ref().expect("provisional view"))?;
+        native_menu::install(provisional.view.as_ref().expect("provisional view"),menu.clone())?;
         if !container.current()||!owner.pin_current(hwnd){return Err(denied("native owner changed while installing filters").into())}
         // Close request during construction: drop actual view/container while
         // the native creation guard still holds; no child publication. The
         // owner subsequently replays the exact deferred ordinary close.
         if !creation.publish(){return Err(denied("owner close deferred during attach").into())}
         let view=provisional.take();drop(provisional);
-        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
+        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
     }
     fn check(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<&WebView>{
         if !Rc::ptr_eq(&self.owner,&owner.inner)||!self.owner.live.get()||!owner.pin_current(self.hwnd)||!self.owner_pin.current(self.hwnd)||exact_hwnd(window)?!=self.hwnd {
@@ -233,7 +240,7 @@ impl NativeWebViewHost {
     /// Failure => drop/close child before opening modal; never rely on an
     /// overlapping GPUI overlay to prevent child-window input.
     pub fn suspend(&mut self)->Result<()>{
-        self.visible=false;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
+        self.visible=false;self.menu.borrow_mut().visibility(false);self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
         if let Some(view)=&self.view {
             let _call=self.owner.call(true)?;
             let container=self.container.as_ref().ok_or_else(||denied("private child missing"))?;
@@ -288,7 +295,7 @@ impl NativeWebViewHost {
             if !self.started {view.load_url(ENTRY_URL)?;}
             Ok(())
         })();
-        if result.is_ok(){self.started=true;self.visible=show;} else if self.suspend().is_err(){let _=self.close_inner();}
+        if result.is_ok(){self.started=true;self.visible=show;self.menu.borrow_mut().visibility(show);} else if self.suspend().is_err(){let _=self.close_inner();}
         result
     }
     pub fn focus(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<()>{
@@ -334,12 +341,97 @@ impl NativeWebViewHost {
         if valid&&reply.status().is_success(){match job.route{ReadRoute::Capabilities=>self.capabilities_ready=true,ReadRoute::Library=>self.library_ready=true,_=>{}}}
         p.responder.respond(reply); valid
     }
+    fn menu_view(&self)->Option<&WebView>{
+        if !self.visible||!self.ready()||!self.owner.read_current()||!self.owner.menu_surface_visible()||!self.owner_pin.current(self.hwnd)
+            ||!self.container.as_ref().is_some_and(|c|c.current()){return None}
+        self.view.as_ref()
+    }
+    /// Physical owner explicitly enables only its menu projection after
+    /// actual page and boot read readiness. A page message cannot enable it.
+    pub fn enable_menu(&mut self)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.menu.borrow_mut().invalidate();return Ok(false)}
+        Ok(self.menu.borrow_mut().enable())
+    }
+    /// Actual UI-STA owner loop only: no generic IPC dispatch/read worker.
+    pub fn take_menu(&mut self)->Option<MenuJob>{
+        let Some(view)=self.menu_view()else{self.menu.borrow_mut().invalidate();return None};
+        let _call=self.owner.call(false).ok()?;
+        if !native_menu::current_document(view){self.menu.borrow_mut().invalidate();return None}
+        self.menu.borrow_mut().take()
+    }
+    /// After the real owner validates/prepares its exact menu action and
+    /// BEFORE intentional physical conceal, consume the same live transport
+    /// job once. This is NOT action approval or successful handler execution.
+    pub fn admit_menu_intent(&mut self,job:&mut MenuJob)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.menu.borrow_mut().invalidate();return Ok(false)}
+        Ok(self.menu.borrow_mut().admit_intent(job))
+    }
+    /// Send a fresh actual owner's typed capability through precisely the
+    /// current top-level private WebView; old/lost view gets no capability.
+    pub fn publish_menu_capability(&mut self,capability:NativeMenuCapability)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.menu.borrow_mut().invalidate();return Ok(false)}
+        let publication={self.menu.borrow().publication_context(&capability)};
+        let Some((document,surface))=publication else{return Ok(false)};
+        if !native_menu::post(view,native_menu::capability_wire(&capability))?{return Ok(false)}
+        Ok(self.menu.borrow_mut().publish_after_post(capability,document,surface))
+    }
+    /// Invalidate locally even if the exact source vanished. Clear contains
+    /// no private projection; send only to the still-matching real top page.
+    pub fn clear_menu(&mut self)->Result<()>{
+        self.menu.borrow_mut().invalidate();
+        if !self.owner.live.get()||!self.owner_pin.current(self.hwnd)||
+            !self.container.as_ref().is_some_and(|c|c.current()){return Ok(())}
+        if let Some(view)=self.view.as_ref(){
+            let _call=self.owner.call(true)?;
+            let _=native_menu::post(view,native_menu::clear_wire())?;
+        }
+        Ok(())
+    }
+    /// A reply is an exact owner presentation/admission outcome, never
+    /// inferred native completion. Failed/stale/hidden view returns false.
+    /// Only a separately admitted intent may report handler-returned/failed.
+    pub fn complete_menu(&mut self,job:MenuJob,reply:MenuReply)->Result<bool>{
+        match reply{
+            MenuReply::Capability(bytes) if matches!(job.request(),NativeMenuRequest::Read)=>{
+                if !self.menu.borrow_mut().consume(&job){return Ok(false)}
+                let Some(cap)=native_menu::parse_capability(&bytes)else{self.clear_menu()?;return Ok(false)};
+                self.publish_menu_capability(cap)
+            }
+            MenuReply::Unavailable if matches!(job.request(),NativeMenuRequest::Read)=>{
+                if !self.menu.borrow_mut().consume(&job){return Ok(false)}
+                self.clear_menu()?;Ok(false)
+            }
+            MenuReply::Intent(outcome)=>{
+                let Some(wire)=native_menu::result_wire(&job,outcome)else{return Ok(false)};
+                let current=if job.admitted() {self.menu.borrow().reply_current(&job)}
+                    else if outcome==NativeMenuOutcome::Rejected{self.menu.borrow_mut().consume(&job)}else{false};
+                if !current{return Ok(false)}
+                let Some(view)=self.menu_view()else{return Ok(false)};
+                let _call=self.owner.call(false)?;
+                native_menu::post(view,wire)
+            }
+            MenuReply::Unavailable=>{
+                let Some(wire)=native_menu::result_wire(&job,NativeMenuOutcome::Rejected)else{return Ok(false)};
+                if job.admitted()||!self.menu.borrow_mut().consume(&job){return Ok(false)}
+                let Some(view)=self.menu_view()else{return Ok(false)};
+                let _call=self.owner.call(false)?;
+                native_menu::post(view,wire)
+            }
+            _=>Ok(false),
+        }
+    }
     /// Existing native close/dirty guard calls this only after it has itself
     /// approved closure. A failed child cleanup remains observable; ordinary
     /// user close must not be silently converted to a direct window removal.
     pub fn close(&mut self)->Result<()>{self.close_inner()}
     fn close_inner(&mut self)->Result<()>{
-        self.visible=false;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
+        self.visible=false;self.menu.borrow_mut().close();self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
         if self.view.is_none()&&self.container.is_none(){return Ok(())}
         self.owner.begin_drop();
         if self.container.as_ref().is_some_and(|c|c.current()){respond_pending(pending,409);}else{drop(pending);}

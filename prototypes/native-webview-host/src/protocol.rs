@@ -234,3 +234,7 @@ mod owner_lifecycle_tests {
         assert!(!o.start_creation()); assert!(!o.may_remove()); assert!(!o.intercept_close());
     }
 }
+
+mod native_menu;
+pub use native_menu::{NativeMenuAction,NativeMenuCapability,NativeMenuIntent,NativeMenuOutcome,NativeMenuRequest,parse_native_menu_request,MAX_MENU_BODY};
+pub(crate) use native_menu::MenuProjectionGate;
