@@ -354,7 +354,11 @@ impl Workbench {
         if !scope.enabled(clicked,text_index+usize::from(self.editable_text.has_tab())) { return Ok(()); }
         let closes_text=self.editable_text.has_tab()&&scope.includes(clicked,text_index);
         if closes_text&&(self.editable_text.dirty(cx)||self.editable_text.saving()){
-            self.request_close_editable_text(cx);return Ok(()); // explicit review; do not partially close the range
+            self.request_close_editable_text(cx);
+            // Do not retain an old close-range authority while the editor
+            // is independently reviewed. Explain that a fresh range action
+            // is required after saving or discarding this tab.
+            anyhow::bail!("{}",i18n::text("reader.text.close-range-first"));
         }
         anyhow::ensure!(self.tabs.pending_mode.is_none() && self.tabs.pending_location.is_none(),
             "正在打开附件，请稍后关闭标签");
