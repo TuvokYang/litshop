@@ -47,11 +47,11 @@ impl QuickAssistantState{
 fn device_base()->Result<PathBuf>{
     Ok(litshop_plugins::agent_profiles::default_registry_path()?.with_file_name("quick-assistant-transient"))
 }
-/// Strict private directory lifecycle is only available on the reviewed
-/// Linux openat2 implementation. Other platforms may use a separately
-/// reviewed text-only actor without a temporary directory. Never treat a
-/// generic ACP provider as an isolated OS execution runtime.
-/// Compile-time backend availability; prepare still probes actual openat2.
+/// Released private root lifecycle is limited to the reviewed Linux backend.
+/// Windows/macOS implementations are compiled on their own targets and have
+/// explicit physical-platform conformance fixtures, but are held until those
+/// fixtures pass on actual NTFS/APFS. Text-only remains separately available.
+/// This is not evidence of provider process or sandbox isolation.
 pub fn temporary_root_supported()->bool{cfg!(target_os="linux")}
 pub fn execution_available()->bool{false}
 pub fn network_tool_available()->bool{false}
@@ -60,7 +60,7 @@ pub fn network_tool_available()->bool{false}
 /// provider, process, sandbox or filesystem tool grant.
 pub struct QuickAssistantReview{
     state:QuickAssistantState,
-    #[cfg(target_os="linux")] root:crate::quick_assistant_private_root::RootReview,
+    #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))] root:crate::quick_assistant_private_root::RootReview,
 }
 impl QuickAssistantReview{
     pub fn prepare(chat_id:Uuid,library:&Path,research_base:&Path)->Result<Self>{
@@ -68,23 +68,24 @@ impl QuickAssistantReview{
     }
     pub(crate) fn prepare_at(chat_id:Uuid,base:&Path,library:&Path,research_base:&Path)->Result<Self>{
         ensure!(chat_id.get_version_num()==4,"Invalid quick assistant conversation");
-        #[cfg(target_os="linux")]{
+        ensure!(temporary_root_supported() || cfg!(test),"Private temporary-root backend has not passed platform acceptance; use reviewed text-only mode");
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]{
             let state=QuickAssistantState::new(chat_id);
             let root=crate::quick_assistant_private_root::RootReview::prepare(base,library,research_base)?;
             Ok(Self{state,root})
         }
-        #[cfg(not(target_os="linux"))]{
+        #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]{
             let _=(base,library,research_base);
             anyhow::bail!("Verified private temporary-root cleanup unavailable on this platform")
         }
     }
     pub fn approve(self,approved:bool)->Result<QuickAssistantHost>{
         ensure!(approved,"Quick Assistant temporary root not approved");
-        #[cfg(target_os="linux")]{
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]{
             let root=self.root.create(&self.state)?;
             Ok(QuickAssistantHost::new(self.state,Some(root)))
         }
-        #[cfg(not(target_os="linux"))]{
+        #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]{
             anyhow::bail!("Verified private temporary-root cleanup unavailable on this platform")
         }
     }
@@ -103,10 +104,10 @@ pub(crate) struct QuickArtifactCandidate{pub(crate) bytes:Vec<u8>,pub(crate) ide
 /// No public generic send or tool approval entry point.
 pub struct QuickAssistantHost{
     state:QuickAssistantState,sessions:SessionManager,journal_fault:bool,turn_admitted:Option<u64>,archive_catalog:Option<PathBuf>,
-    #[cfg(target_os="linux")] root:Option<crate::quick_assistant_private_root::PrivateRoot>,
+    #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))] root:Option<crate::quick_assistant_private_root::PrivateRoot>,
 }
 impl QuickAssistantHost{
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
     fn new(state:QuickAssistantState,root:Option<crate::quick_assistant_private_root::PrivateRoot>)->Self{
         Self{state,sessions:SessionManager::new(),journal_fault:false,turn_admitted:None,archive_catalog:None,root}
     }
@@ -115,19 +116,19 @@ impl QuickAssistantHost{
     pub fn text_only(chat_id:Uuid,approved:bool)->Result<Self>{
         ensure!(approved&&chat_id.get_version_num()==4,"Quick Assistant conversation not approved");
         let state=QuickAssistantState::new(chat_id);
-        Ok(Self{state,sessions:SessionManager::new(),journal_fault:false,turn_admitted:None,archive_catalog:None,#[cfg(target_os="linux")]root:None})
+        Ok(Self{state,sessions:SessionManager::new(),journal_fault:false,turn_admitted:None,archive_catalog:None,#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]root:None})
     }
     pub fn state(&self)->&QuickAssistantState{&self.state}
     pub fn owned_worker_count(&self)->usize{self.sessions.owned_worker_count()}
     pub fn cleanup_uncertain(&self)->bool{self.journal_fault}
     pub fn has_temporary_root(&self)->bool{
-        #[cfg(target_os="linux")]{self.root.is_some()}
-        #[cfg(not(target_os="linux"))]{false}
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]{self.root.is_some()}
+        #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]{false}
     }
     /// Trusted host only; no model or frontend receives this path.
     pub(crate) fn temporary_workspace(&self)->Option<&Path>{
-        #[cfg(target_os="linux")]{self.root.as_ref().map(|r|r.workspace())}
-        #[cfg(not(target_os="linux"))]{None}
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]{self.root.as_ref().map(|r|r.workspace())}
+        #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]{None}
     }
     /// One actual independent archive catalog, outside the entire transient
     /// base. Never create a writable conversation inside a cleanup root.
@@ -148,7 +149,7 @@ impl QuickAssistantHost{
         ensure!(!self.journal_fault,"Quick Assistant journal outcome unknown");
         let mut next=self.state.clone();next.phase=phase;next.epoch=epoch;next.archive_revision=archive_revision;
         ensure!(next.follows(&self.state),"Invalid Quick Assistant lifecycle transition");
-        #[cfg(target_os="linux")]if let Some(root)=self.root.as_mut(){
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]if let Some(root)=self.root.as_mut(){
             if let Err(e)=root.append(&next){self.journal_fault=true;return Err(e)}
         }
         self.state=next;Ok(())
@@ -159,7 +160,7 @@ impl QuickAssistantHost{
     pub fn open_reviewed(&mut self,review:litshop_plugins::agent_profiles::AgentLaunchReview,
         approved:bool,auth:impl FnOnce(&[litshop_plugins::acp::AcpAuthMethod])->Option<String>+Send+'static)->Result<()>{
         ensure!(approved&&review.cwd()==self.temporary_workspace()&&review.profile().allows_role(litshop_plugins::agent_profiles::AgentRoleKind::Assistant),"Exact Quick Assistant launch review required");
-        #[cfg(target_os="linux")]if let Some(root)=&self.root{root.verify_current()?;}
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]if let Some(root)=&self.root{root.verify_current()?;}
         let choices=review.profile().config_choices.iter().map(|c|c.acp()).collect();
         let setup=litshop_plugins::acp::AcpSessionSetup::new(None,Some("You are a temporary assistant. Answer the owner's request using the supplied text. No tools, file operations, code execution or task delegation are authorized. Distinguish actual evidence from uncertainty. Do not invent results. Respond in the owner's language.".into()))?;
         let id=self.state.chat_id.to_string();
@@ -241,8 +242,8 @@ impl QuickAssistantHost{
     pub(crate) fn read_artifact_candidate(&self,path:&crate::study_workspace::RelativePath,max_bytes:usize)->Result<QuickArtifactCandidate>{
         ensure!(matches!(self.state.phase,QuickAssistantPhase::ArchivePending|QuickAssistantPhase::CleanupPending)
             &&self.sessions.owned_worker_count()==0&&!self.journal_fault,"Quick Assistant artifact actor not reaped");
-        #[cfg(target_os="linux")]{self.root.as_ref().context("No reviewed temporary root")?.read_candidate(path.as_str(),max_bytes)}
-        #[cfg(not(target_os="linux"))]{let _=(path,max_bytes);anyhow::bail!("Verified Quick Assistant artifact source unavailable")}
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]{self.root.as_ref().context("No reviewed temporary root")?.read_candidate(path.as_str(),max_bytes)}
+        #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]{let _=(path,max_bytes);anyhow::bail!("Verified Quick Assistant artifact source unavailable")}
     }
     /// Explicit owner retirement of only a selected artifact whose exact
     /// source and durable archive BLOB have both been verified. A failed
@@ -252,11 +253,11 @@ impl QuickAssistantHost{
             "Quick Assistant artifact retirement not admitted");
         ensure!(self.state.archive_revision==Some(self.verified_archive(archive)?),"Quick Assistant artifact archive changed");
         seal.verify_source(self,archive,db)?;
-        #[cfg(target_os="linux")]{
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]{
             let header=seal.header();
             self.root.as_mut().context("No reviewed temporary root")?.retire_artifact(header.relative_path(),seal.source_identity(),header.byte_count(),header.sha256(),||seal.verify(db,archive))
         }
-        #[cfg(not(target_os="linux"))]{anyhow::bail!("Verified Quick Assistant artifact retirement unavailable")}
+        #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]{anyhow::bail!("Verified Quick Assistant artifact retirement unavailable")}
     }
     /// Requires the archive adapter's actual durable typed receipt after
     /// the sole actor was joined. The current source intentionally has no
@@ -275,7 +276,7 @@ impl QuickAssistantHost{
         ensure!(self.state.phase==QuickAssistantPhase::CleanupPending&&self.sessions.owned_worker_count()==0&&!self.journal_fault,"Quick Assistant cleanup not admitted");
         let revision=self.verified_archive(proof)?;
         ensure!(self.state.archive_revision==Some(revision),"Quick Assistant archived revision changed");
-        #[cfg(target_os="linux")]if let Some(root)=self.root.as_mut(){if !root.remove_empty_tree()?{return Ok(false)}}
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]if let Some(root)=self.root.as_mut(){if !root.remove_empty_tree()?{return Ok(false)}}
         self.transition(QuickAssistantPhase::Cleaned,self.state.epoch.clone(),Some(revision))?;
         Ok(true)
     }
@@ -288,7 +289,7 @@ impl Drop for QuickAssistantHost{
         if self.sessions.owned_worker_count()==0{return}
         let _=self.request_stop();
         let mut sessions=std::mem::replace(&mut self.sessions,SessionManager::new());
-        #[cfg(target_os="linux")]let mut root=self.root.take();
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]let mut root=self.root.take();
         let prior=self.state.clone();let faulted=self.journal_fault;
         let _=std::thread::Builder::new().name("litshop-quick-assistant-reap".into()).spawn(move||{
             while sessions.owned_worker_count()!=0{
@@ -296,10 +297,10 @@ impl Drop for QuickAssistantHost{
                 if sessions.owned_worker_count()!=0{std::thread::sleep(Duration::from_millis(50));}
             }
             // Recovery remains archive-pending, never deletes anything.
-            #[cfg(target_os="linux")]if !faulted&&prior.phase==QuickAssistantPhase::Stopping{
+            #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]if !faulted&&prior.phase==QuickAssistantPhase::Stopping{
                 if let Some(root)=root.as_mut(){let mut next=prior;next.phase=QuickAssistantPhase::ArchivePending;let _=root.append(&next);}
             }
-            #[cfg(not(target_os="linux"))]let _=(prior,faulted);
+            #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]let _=(prior,faulted);
         });
     }
 }
@@ -340,7 +341,7 @@ impl QuickAssistantConversation{
     /// to the saved profile or use a formal project/workspace as CWD.
     pub fn review_launch(&self,profile:&litshop_plugins::agent_profiles::AgentProfile)->Result<litshop_plugins::agent_profiles::AgentLaunchReview>{
         ensure!(self.state().phase==QuickAssistantPhase::Created&&profile.allows_role(litshop_plugins::agent_profiles::AgentRoleKind::Assistant),"Quick Assistant launch selection changed");
-        #[cfg(target_os="linux")]if let Some(root)=&self.host.root{root.verify_current()?;}
+        #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]if let Some(root)=&self.host.root{root.verify_current()?;}
         let mut reviewed=profile.clone();reviewed.cwd=self.host.temporary_workspace().map(Path::to_owned);
         reviewed.review()
     }
@@ -481,12 +482,12 @@ impl QuickAssistantConversation{
 /// recreation or automatic deletion. Unknown/truncated journal is an error,
 /// not evidence of success. UI should surface unresolved cleanup.
 pub fn inspect_pending_quick_assistants()->Result<Vec<QuickAssistantState>>{
-    #[cfg(target_os="linux")]{crate::quick_assistant_private_root::inspect_pending(&device_base()?)}
-    #[cfg(not(target_os="linux"))]{Ok(vec![])}
+    #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]{crate::quick_assistant_private_root::inspect_pending(&device_base()?)}
+    #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]{Ok(vec![])}
 }
 pub fn inspect_quick_assistant(lease_id:Uuid)->Result<QuickAssistantState>{
-    #[cfg(target_os="linux")]{crate::quick_assistant_private_root::inspect(&device_base()?,lease_id)}
-    #[cfg(not(target_os="linux"))]{let _=lease_id;anyhow::bail!("Private Quick Assistant journal unavailable")}
+    #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]{crate::quick_assistant_private_root::inspect(&device_base()?,lease_id)}
+    #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]{let _=lease_id;anyhow::bail!("Private Quick Assistant journal unavailable")}
 }
 
 #[cfg(test)]
