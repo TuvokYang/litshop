@@ -73,7 +73,7 @@ impl Binding{
     fn admit_source(&self,host:&QuickAssistantHost,archive:&QuickChatArchiveWitness)->Result<()>{
         let state=host.state();
         ensure!(matches!(state.phase,QuickAssistantPhase::ArchivePending|QuickAssistantPhase::CleanupPending)
-            &&host.owned_worker_count()==0&&host.has_temporary_root()&&!host.cleanup_uncertain()
+            &&host.owned_worker_count()==0&&host.has_temporary_root()&&!host.cleanup_uncertain()&&host.archive_catalog_matches(archive)
             &&state.lease_id==self.lease_id&&state.chat_id.to_string()==self.header.chat_id
             &&state.epoch==self.epoch&&state.archive_revision.is_none_or(|r|r==self.header.archive_revision)
             &&archive.chat_id()==self.header.chat_id&&archive.session_epoch()==self.epoch.as_deref()
@@ -96,7 +96,7 @@ impl QuickArtifactReview{
 /// Durable immutable artifact copy receipt, not authority to unlink. Cleanup
 /// must independently recheck the actual held source file (including its
 /// physical identity) and the archive receipt at its deletion boundary.
-pub struct QuickArtifactSeal{catalog:PathBuf,binding:Binding}
+pub struct QuickArtifactSeal{catalog:PathBuf,catalog_binding:QuickCatalogBinding,binding:Binding}
 impl QuickArtifactSeal{
     pub fn header(&self)->&QuickArtifactHeader{&self.binding.header}
     pub(crate) fn source_identity(&self)->&str{&self.binding.identity}
@@ -107,12 +107,13 @@ impl QuickArtifactSeal{
         ensure!(db.path==self.catalog&&archive.chat_id()==self.binding.header.chat_id
             &&archive.revision()==self.binding.header.archive_revision&&archive.session_epoch()==self.binding.epoch.as_deref(),
             "Quick artifact receipt belongs to another archive");
+        db.verify_quick_binding(&self.catalog_binding)?;
         let tx=db.db.unchecked_transaction()?;
-        archive.verify_connection(&tx,&db.path)?;
+        archive.verify_connection(&tx,&self.catalog_binding)?;
         let (binding,payload)=read_exact(&tx,self.binding.header.id())?.context("Missing durable quick artifact")?;
         ensure!(binding==self.binding&&payload.len() as u64==self.binding.header.byte_count
             &&sha(&payload)==self.binding.header.sha256,"Durable quick artifact copy changed");
-        tx.commit()?;Ok(())
+        tx.commit()?;db.verify_quick_binding(&self.catalog_binding)
     }
     /// Host-side verified comparison for a cleanup implementation. Separate
     /// fd-relative quarantine/unlink still must recheck identity/content
@@ -151,6 +152,7 @@ impl ChatCatalog{
     /// Host-only read metadata from the actual finalized conversation. The
     /// hard count cap means no pages or unbounded scans are necessary.
     pub fn list_quick_artifacts(&self,chat:&str,expected_revision:u64)->Result<Vec<QuickArtifactHeader>>{
+        let catalog_binding=self.quick_catalog_binding()?;
         let tx=self.db.unchecked_transaction()?;
         finalized_header(&tx,chat,expected_revision)?;
         let rows={
@@ -160,17 +162,17 @@ impl ChatCatalog{
         };
         ensure!(rows.len()<=MAX_QUICK_ARTIFACTS&&rows.iter().all(|h|h.archive_revision==expected_revision),"Quick artifact index changed");
         for h in &rows{h.validate()?;}
-        tx.commit()?;Ok(rows)
+        tx.commit()?;self.verify_quick_binding(&catalog_binding)?;Ok(rows)
     }
     /// Exact bounded owner read for a selected sealed artifact, independent
     /// of the original temporary directory's lifetime. No model attachment
     /// or export is inferred from this receipt.
     pub fn read_quick_artifact(&self,header:&QuickArtifactHeader)->Result<Vec<u8>>{
-        header.validate()?;let tx=self.db.unchecked_transaction()?;
+        header.validate()?;let catalog_binding=self.quick_catalog_binding()?;let tx=self.db.unchecked_transaction()?;
         finalized_header(&tx,header.chat_id(),header.archive_revision())?;
         let (binding,payload)=read_exact(&tx,header.id())?.context("Selected quick artifact unavailable")?;
         ensure!(&binding.header==header,"Selected quick artifact changed");
-        tx.commit()?;Ok(payload)
+        tx.commit()?;self.verify_quick_binding(&catalog_binding)?;Ok(payload)
     }
 }
 impl QuickAssistantHost{
@@ -183,7 +185,7 @@ impl QuickAssistantHost{
         ensure!(matches!(state.phase,QuickAssistantPhase::ArchivePending|QuickAssistantPhase::CleanupPending)
             &&state.chat_id.to_string()==archive.chat_id()&&state.epoch.as_deref()==archive.session_epoch()
             &&state.archive_revision.is_none_or(|r|r==archive.revision())&&self.owned_worker_count()==0
-            &&self.has_temporary_root()&&!self.cleanup_uncertain()&&path.as_str().len()<=MAX_RELATIVE_BYTES,
+            &&self.has_temporary_root()&&!self.cleanup_uncertain()&&self.archive_catalog_matches(archive)&&path.as_str().len()<=MAX_RELATIVE_BYTES,
             "Quick artifact requires the exact reaped temporary owner");
         let base=self.temporary_workspace().and_then(|p|p.parent()).and_then(|p|p.parent()).context("Quick temporary root unavailable")?;
         ensure!(!archive.catalog_path().starts_with(base),"Quick artifact archive must be outside transient storage");
@@ -209,8 +211,10 @@ impl QuickAssistantHost{
         let candidate=self.read_artifact_candidate(&path,MAX_QUICK_ARTIFACT_BYTES)?;
         ensure!(binding.exact_candidate(&candidate),"Quick artifact changed since owner review");
         guard.check_bytes(path.as_str().as_bytes())?;guard.check_bytes(&candidate.bytes)?;
+        let catalog_binding=db.quick_catalog_binding()?;
+        ensure!(catalog_binding.same(archive.catalog_binding()),"Quick artifact belongs to another physical archive");
         let tx=db.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        archive.verify_connection(&tx,&db.path)?;
+        archive.verify_connection(&tx,&catalog_binding)?;
         let (count,bytes):(usize,u64)=tx.query_row("SELECT count(*),coalesce(sum(byte_count),0) FROM quick_artifact WHERE chat_id=?",
             [binding.header.chat_id()],|r|Ok((r.get(0)?,r.get(1)?)))?;
         ensure!(count<MAX_QUICK_ARTIFACTS&&bytes.checked_add(binding.header.byte_count).is_some_and(|n|n<=MAX_QUICK_ARTIFACT_TOTAL_BYTES),
@@ -224,15 +228,55 @@ impl QuickAssistantHost{
         let current=self.read_artifact_candidate(&path,MAX_QUICK_ARTIFACT_BYTES)?;
         ensure!(binding.exact_candidate(&current)&&current.bytes==candidate.bytes,"Quick artifact source changed before commit");
         guard.check_bytes(path.as_str().as_bytes())?;guard.check_bytes(&current.bytes)?;
-        tx.commit()?;
-        let receipt=QuickArtifactSeal{catalog:db.path.clone(),binding};
-        receipt.verify(db,archive)?;Ok(receipt)
+        tx.commit()?;db.verify_quick_binding(&catalog_binding)?;
+        let receipt=QuickArtifactSeal{catalog:db.path.clone(),catalog_binding,binding};
+        // Verify independently through the current named catalog, not just
+        // the original SQLite handle (which could still address a moved file).
+        receipt.verify(&ChatCatalog::open_readonly(&db.path)?,archive)?;Ok(receipt)
     }
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    /// Explicit acceptance lane: actual native archive writer and physical
+    /// sealed artifact, real application daemon and real TypeScript host.
+    /// Never falls back to a synthetic peer or silently skips a missing tool.
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore = "requires reviewed test daemon, Node and bundled actual host smoke script"]
+    fn cross_language_quick_assistant_history_reads_real_sealed_archive()->Result<()>{
+        use crate::quick_assistant_lifecycle::QuickAssistantReview;
+        use std::{fs,process::Command};
+        let daemon=PathBuf::from(std::env::var_os("LITSHOP_QUICK_HISTORY_SMOKE_DAEMON").context("Set exact built litshopd for actual smoke")?).canonicalize()?;
+        let node=PathBuf::from(std::env::var_os("LITSHOP_QUICK_HISTORY_SMOKE_NODE").context("Set exact Node executable for actual smoke")?).canonicalize()?;
+        let script=PathBuf::from(std::env::var_os("LITSHOP_QUICK_HISTORY_SMOKE_BUNDLE").context("Set exact bundled actual host script")?).canonicalize()?;
+        ensure!(daemon.is_file()&&daemon.file_name().and_then(|n|n.to_str())==Some("litshopd")&&node.is_file()&&script.is_file(),"Missing actual smoke tools");
+        let tmp=tempfile::tempdir()?;let root=tmp.path().canonicalize()?;
+        let library=root.join("library");drop(litshop_core::Library::open(&library)?);
+        let config=root.join("config/litshop");let research=root.join("research");fs::create_dir_all(&config)?;fs::create_dir(&research)?;
+        let mut db=ChatCatalog::open(&config.join("research-chats.sqlite3"))?;let guard=ResultGuard::default();
+        // Real durable text history from the existing reviewed archive writer.
+        let chat=ChatCatalog::new_id();let epoch=ChatCatalog::new_id();let mut writer=QuickChatWriter::create(&mut db,&chat,"History fixture",&guard)?;
+        writer.bind_actor(&mut db,&epoch)?;writer.append_admitted_user(&mut db,&epoch,1,"Actual stored question",&guard)?;
+        writer.complete_turn(&mut db,&epoch,1,QuickChatOutcome::Completed,"Actual stored answer",&guard)?;writer.finish(&mut db,QuickChatOutcome::Closed)?.verify(&db)?;
+        let legacy=ChatCatalog::new_id();db.import_legacy(&legacy,&ChatBody{title:"Legacy not quick".into(),..Default::default()})?;
+        // Actual reviewed temporary owner produces one known fixture file and
+        // seals it after real lifecycle reap; no executed program or provider.
+        let chat=Uuid::new_v4();let mut host=QuickAssistantReview::prepare_at(chat,&config.join("quick-assistant-transient"),&library,&research)?.approve(true)?;
+        let workspace=host.temporary_workspace().context("Missing private fixture workspace")?.to_owned();let payload=b"actual sealed fixture";
+        fs::write(workspace.join("tmp/result.txt"),payload)?;
+        let archive=QuickChatWriter::create(&mut db,&chat.to_string(),"Sealed artifact fixture",&guard)?.finish(&mut db,QuickChatOutcome::Closed)?;
+        host.bind_archive_catalog(&db)?;host.request_stop()?;ensure!(host.poll_reap()?,"Fixture owner not reaped");host.finalize_archive(&archive)?;
+        let path=RelativePath::new("tmp/result.txt")?;let review=host.prepare_artifact_seal(&archive,&path,&guard)?;
+        let seal=host.approve_artifact_seal(&mut db,&archive,review,true,&guard)?;seal.verify(&db,&archive)?;
+        assert_eq!(db.read_quick_artifact(seal.header())?,payload);
+        host.retire_sealed_artifact(&db,&archive,&seal,true)?;assert!(host.cleanup(&archive)?);assert!(!workspace.exists());drop(host);drop(db);
+        // The independently built JS imports the actual production client and
+        // bridge. All arguments identify only this ephemeral owner fixture.
+        let status=Command::new(&node).arg(&script).arg(&daemon).arg(&library).arg(&config).status()?;
+        ensure!(status.success(),"Actual cross-language Quick Assistant archive smoke failed");Ok(())
+    }
     #[cfg(target_os="linux")]
     #[test]
     fn actual_reaped_quick_root_seals_selected_bytes_and_preserves_unknown_or_changed_files()->Result<()>{
@@ -265,6 +309,13 @@ mod tests{
         let inside_archive=QuickChatWriter::create(&mut inside,&chat.to_string(),"Inside fixture",&guard)?
             .finish(&mut inside,QuickChatOutcome::Closed)?;
         assert!(host.prepare_artifact_seal(&inside_archive,&path,&guard).is_err());drop(inside);
+        // Also deny a foreign *persistent* catalog with an otherwise valid
+        // finalized same-chat/revision/epoch witness outside the temp root.
+        let mut foreign=ChatCatalog::open(&device.join("foreign.sqlite3"))?;
+        let foreign_archive=QuickChatWriter::create(&mut foreign,&chat.to_string(),"Foreign fixture",&guard)?
+            .finish(&mut foreign,QuickChatOutcome::Closed)?;
+        assert!(host.prepare_artifact_seal(&foreign_archive,&path,&guard).is_err());
+        assert!(foreign.list_quick_artifacts(foreign_archive.chat_id(),foreign_archive.revision())?.is_empty());
         assert!(host.prepare_artifact_seal(&archive,&RelativePath::new("tmp/outside-link")?,&guard).is_err());
         assert!(host.prepare_artifact_seal(&archive,&RelativePath::new("tmp/hardlink")?,&guard).is_err());
         assert!(host.prepare_artifact_seal(&archive,&RelativePath::new("tmp/oversized")?,&guard).is_err());

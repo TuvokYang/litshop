@@ -32,27 +32,45 @@ fn summary(row:&FinalizedQuickChat)->Wire<QuickAssistantArchiveSummary>{
     };
     Ok(QuickAssistantArchiveSummary{chat_id:h.id.clone(),revision:h.revision,title:h.title.clone(),message_count:h.message_count.try_into().map_err(|_|denied())?,outcome:outcome as i32})
 }
-pub(crate) struct Owner{root:RootBinding,library:RootBinding,session:String,active:bool}
+pub(crate) struct Owner{root:RootBinding,library:RootBinding,catalog:Option<ChatCatalog>,session:String,active:bool}
 impl Owner{
     pub(crate) fn new(root:&Path,library:&RootBinding)->anyhow::Result<Self>{
         let root=RootBinding::open(root)?;validate_disjoint(root.path(),library.path())?;
-        let this=Self{root,library:library.clone(),session:Uuid::new_v4().to_string(),active:false};this.revalidate()?;Ok(this)
+        library.verify_projection()?;Self::verify_catalog_paths(&root)?;
+        // Retain one read-only connection and its QuickCatalogBinding for
+        // this session. Never silently adopt a replaced SQLite file or an
+        // initially absent catalog that later appears at the same spelling.
+        let path=root.path().join(DB);
+        let catalog=match std::fs::symlink_metadata(&path){
+            Ok(_)=>Some(ChatCatalog::open_readonly(&path)?),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+            Err(e)=>return Err(e.into()),
+        };
+        let this=Self{root,library:library.clone(),catalog,session:Uuid::new_v4().to_string(),active:false};this.revalidate()?;Ok(this)
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>){self.active=host.is_some_and(|h|h.quick_assistant_history_owner);}
     pub(crate) fn active(&self)->bool{self.active}
     pub(crate) fn session(&self)->&str{if self.active{&self.session}else{""}}
+    fn verify_catalog_paths(root:&RootBinding)->anyhow::Result<()>{
+        root.verify()?;
+        for name in [DB,"research-chats.sqlite3-wal","research-chats.sqlite3-shm","research-chats.sqlite3-journal"]{root.verify_optional_plain_file(name)?;}
+        Ok(())
+    }
     fn revalidate(&self)->anyhow::Result<()>{
-        self.library.verify_projection()?;self.root.verify()?;
-        for name in [DB,"research-chats.sqlite3-wal","research-chats.sqlite3-shm","research-chats.sqlite3-journal"]{self.root.verify_optional_plain_file(name)?;}
+        self.library.verify_projection()?;Self::verify_catalog_paths(&self.root)?;
+        if let Some(db)=&self.catalog{db.verify_quick_archive_read_scope()?;}else{
+            match std::fs::symlink_metadata(self.root.path().join(DB)){
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                _=>anyhow::bail!("Quick Assistant history catalog changed; renew reviewed owner scope"),
+            }
+        }
         Ok(())
     }
     fn authorize(&self,session:&str)->Wire<()>{
         if !self.active||session!=self.session{return Err(denied())}self.revalidate().map_err(|_|denied())
     }
-    fn read_db(&self)->Wire<Option<ChatCatalog>>{
-        let path=self.root.path().join(DB);
-        match std::fs::symlink_metadata(&path){Ok(_)=>ChatCatalog::open_readonly(&path).map(Some).map_err(|_|denied()),
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(_)=>Err(denied())}
+    fn read_db(&self)->Wire<Option<&ChatCatalog>>{
+        self.revalidate().map_err(|_|denied())?;Ok(self.catalog.as_ref())
     }
     pub(crate) fn list(&self,req:ListQuickAssistantArchives)->Wire<QuickAssistantArchivePage>{
         self.authorize(&req.owner_session)?;

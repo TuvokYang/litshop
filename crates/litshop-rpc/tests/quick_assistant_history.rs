@@ -11,7 +11,7 @@ impl Drop for Peer{fn drop(&mut self){self.input.take();let until=Instant::now()
 impl Peer{
     fn spawn(root:&Path,reviewed:bool,claim:bool)->Result<Self>{
         let mut cmd=Command::new(env!("CARGO_BIN_EXE_litshopd"));cmd.arg("--library").arg(root.join("library"));
-        if reviewed{cmd.arg("--quick-assistant-history-root").arg(root.join("config"));}
+        if reviewed{cmd.arg("--quick-assistant-history-root").arg(root.join("config/litshop"));}
         let mut child=cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let input=child.stdin.take();let output=child.stdout.take().context("daemon output")?;
         let mut peer=Self{child,input,output,id:0,session:String::new()};
@@ -31,8 +31,8 @@ impl Peer{
 #[test]
 fn private_quick_history_real_archive_scope_revision_pages_and_artifact_index()->Result<()>{
     let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
-    drop(litshop_core::Library::open(&root.join("library"))?);std::fs::create_dir(root.join("config"))?;
-    let path=root.join("config/research-chats.sqlite3");let mut db=ChatCatalog::open(&path)?;let guard=ResultGuard::default();
+    drop(litshop_core::Library::open(&root.join("library"))?);std::fs::create_dir_all(root.join("config/litshop"))?;
+    let path=root.join("config/litshop/research-chats.sqlite3");let mut db=ChatCatalog::open(&path)?;let guard=ResultGuard::default();
     let legacy=ChatCatalog::new_id();db.import_legacy(&legacy,&ChatBody{title:"Legacy not quick".into(),..Default::default()})?;
     let id=ChatCatalog::new_id();let actor=ChatCatalog::new_id();let mut writer=QuickChatWriter::create(&mut db,&id,"Quick",&guard)?;
     writer.bind_actor(&mut db,&actor)?;writer.append_admitted_user(&mut db,&actor,1,"Actual stored question",&guard)?;
@@ -55,9 +55,31 @@ fn private_quick_history_real_archive_scope_revision_pages_and_artifact_index()-
     // The ordinary reader must still refuse Quick origin, even with this
     // separately scoped owner session string.
     assert!(matches!(peer.call(Method::ReadIndependentChat(ReadIndependentChat{owner_session:session.clone(),chat_id:id.clone(),expected_revision:row.revision,cursor:None,limit:1}))?,Reply::Error(_)));
-    // Exact root binding is checked on every call; a replaced directory is
-    // not a request to read a different catalog, even at the same spelling.
-    std::fs::rename(root.join("config"),root.join("old_config"))?;std::fs::create_dir(root.join("config"))?;
-    assert!(matches!(peer.list_with(session,None,32)?,Reply::Error(_)));assert!(!root.join("config/research-chats.sqlite3").exists());
+    // A new catalog inode at the same spelling is not the reviewed scope.
+    // Use the exact same valid SQLite bytes, so a header/revision-only check
+    // could not distinguish it. No writes from these old handles afterward.
+    drop(pending_writer);drop(db);
+    let old=root.join("config/litshop/old-catalog.sqlite3");std::fs::rename(&path,&old)?;std::fs::copy(&old,&path)?;
+    assert!(matches!(peer.list_with(session.clone(),None,32)?,Reply::Error(_)));
+    assert!(matches!(peer.read(&id,row.revision,None)?,Reply::Error(_)));
+    assert!(matches!(peer.call(Method::ListQuickAssistantArtifacts(ListQuickAssistantArtifacts{owner_session:session,chat_id:id,expected_revision:row.revision}))?,Reply::Error(_)));
+    drop(peer);
+    // A newly reviewed owner may inspect the copy; replacing the root
+    // itself then invalidates this new session independently.
+    let mut renewed=Peer::spawn(&root,true,true)?;let session=renewed.session.clone();
+    assert!(matches!(renewed.list_with(session.clone(),None,32)?,Reply::QuickAssistantArchivePage(_)));
+    std::fs::rename(root.join("config/litshop"),root.join("old_config"))?;std::fs::create_dir(root.join("config/litshop"))?;
+    assert!(matches!(renewed.list_with(session,None,32)?,Reply::Error(_)));assert!(!root.join("config/litshop/research-chats.sqlite3").exists());
     Ok(())
+}
+#[test]
+fn absent_catalog_scope_does_not_silently_adopt_new_sqlite_file()->Result<()>{
+    let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
+    drop(litshop_core::Library::open(&root.join("library"))?);std::fs::create_dir_all(root.join("config/litshop"))?;
+    let mut peer=Peer::spawn(&root,true,true)?;let token=peer.session.clone();
+    let Reply::QuickAssistantArchivePage(page)=peer.list_with(token.clone(),None,32)?else{panic!("Missing catalog should be a genuine empty page")};assert!(page.chats.is_empty());
+    let path=root.join("config/litshop/research-chats.sqlite3");assert!(!path.exists());drop(ChatCatalog::open(&path)?);
+    assert!(matches!(peer.list_with(token,None,32)?,Reply::Error(_)));drop(peer);
+    let mut fresh=Peer::spawn(&root,true,true)?;let token=fresh.session.clone();
+    let Reply::QuickAssistantArchivePage(page)=fresh.list_with(token,None,32)?else{panic!("Renewed review failed")};assert!(page.chats.is_empty());Ok(())
 }
