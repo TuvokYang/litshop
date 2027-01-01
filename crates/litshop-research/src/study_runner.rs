@@ -692,7 +692,8 @@ enum Phase {
     Waiting { turn: u64 },
     ResidentIdle,
     #[cfg(test)]
-    InteractiveAwaiting{ready:litshop_plugins::acp_sessions::ControlledInteractiveReady},
+    InteractiveAwaiting{ready:litshop_plugins::acp_sessions::ControlledInteractiveReady,
+        checkpoint:crate::study_scheduler::ControlledInteractiveCheckpoint},
     Closing { terminal: Terminal, joined: bool },
 }
 struct Active {
@@ -1045,22 +1046,21 @@ impl RunnerState {
                     if self.active[run].controlled_interactive&&self.active[run].xml_job.is_none()
                         &&self.sessions.logical_terminal(run).is_some_and(|t|t.reason==litshop_plugins::agent_loop::TerminalReason::AwaitingOwnerInput){
                         let id=self.active[run].task_id.clone();
-                        let witness=self.sessions.take_controlled_interactive_ready(run);
-                        match witness{
-                            Ok(Some(ready)) if self.store.validate_controlled_interactive_ready(&id,run,&ready).is_ok()
-                                &&self.sessions.controlled_interactive_ready_current(run,&ready)=>{
-                                // Only the real current worker can enter
-                                // the parked state. Keep the durable task
-                                // Running, same owned worker and slot. No
-                                // owner input or final success is sent here.
-                                self.active.get_mut(run).unwrap().phase=Phase::InteractiveAwaiting{ready};
-                                return Ok(true)
-                            }
-                            _=>{
-                                self.close(run,Terminal{status:TaskStatus::Interrupted,output:"Exact controlled interactive Ready unavailable".into()})?;
-                                return Ok(true)
+                        if let Ok(Some(ready))=self.sessions.take_controlled_interactive_ready(run){
+                            if let Ok(checkpoint)=self.store.capture_controlled_interactive_ready(&id,run,&ready){
+                                if self.sessions.controlled_interactive_ready_current(run,&ready){
+                                    // Only the real current worker can enter
+                                    // the parked state. Keep the durable task
+                                    // Running, same owned worker, slot and
+                                    // frozen original scheduler commitments.
+                                    // No owner input or final success here.
+                                    self.active.get_mut(run).unwrap().phase=Phase::InteractiveAwaiting{ready,checkpoint};
+                                    return Ok(true)
+                                }
                             }
                         }
+                        self.close(run,Terminal{status:TaskStatus::Interrupted,output:"Exact controlled interactive Ready unavailable".into()})?;
+                        return Ok(true)
                     }
                     if self.active[run].xml{return self.poll_xml(run,turn,observation);}
                     let saved = self.sessions.last_turn(run);
@@ -1085,10 +1085,10 @@ impl RunnerState {
                 }
                 Phase::ResidentIdle=>Ok(observation),
                 #[cfg(test)]
-                Phase::InteractiveAwaiting{ready}=>{
+                Phase::InteractiveAwaiting{ready,checkpoint}=>{
                     let id=&self.active[run].task_id;
                     if self.sessions.controlled_interactive_ready_current(run,ready)
-                        &&self.store.validate_controlled_interactive_ready(id,run,ready).is_ok(){
+                        &&self.store.validate_controlled_interactive_ready(id,run,ready,checkpoint).is_ok(){
                         return Ok(observation)
                     }
                     self.close(run,Terminal::stale())?;Ok(true)
@@ -3162,14 +3162,14 @@ for line in sys.stdin:
             let run_a=runner.approve_with_lifecycle(review(&runner,&a)?,None,true,factory)?;
             let run_b=runner.approve_with_lifecycle(review(&runner,&b)?,None,true,factory)?;
             let parked=|runner:&StudyRunner,run:&str|runner.state().active.get(run).is_some_and(|active|
-                matches!(&active.phase,Phase::InteractiveAwaiting{ready} if runner.state().sessions.controlled_interactive_ready_current(run,ready)));
+                matches!(&active.phase,Phase::InteractiveAwaiting{ready,..} if runner.state().sessions.controlled_interactive_ready_current(run,ready)));
             poll_until(&mut runner,|r|parked(r,&run_a)&&parked(r,&run_b));
             assert_eq!(runner.active_count(),2);assert_eq!(runner.state().sessions.owned_worker_count(),2);
             let state=runner.state();
             let check_parked=|run:&str,id:&str|->Result<String>{
                 let active=state.active.get(run).context("Held worker missing")?;
-                let Phase::InteractiveAwaiting{ready}=&active.phase else{anyhow::bail!("Actual first logical Ready missing");};
-                state.store.validate_controlled_interactive_ready(id,run,ready)?;
+                let Phase::InteractiveAwaiting{ready,checkpoint}=&active.phase else{anyhow::bail!("Actual first logical Ready missing");};
+                state.store.validate_controlled_interactive_ready(id,run,ready,checkpoint)?;
                 assert_eq!(ready.binding().task_attempt.as_ref().unwrap().run_id,run);
                 assert!(ready.terminal().lifecycle_report.is_none()&&ready.terminal().provider_end_turn_verified);
                 assert_eq!(ready.terminal().provider_rounds,if transport=="native"{1}else{3});
@@ -3189,7 +3189,7 @@ for line in sys.stdin:
             // until a later real join/terminal poll.
             {
                 let state=runner.state();
-                let Phase::InteractiveAwaiting{ready}=&state.active[&run_a].phase else{unreachable!()};
+                let Phase::InteractiveAwaiting{ready,..}=&state.active[&run_a].phase else{unreachable!()};
                 state.sessions.expire_controlled_interactive_ready(&run_a,ready)?;
             }
             runner.poll()?;

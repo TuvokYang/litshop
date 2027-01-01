@@ -186,6 +186,11 @@ impl Projection{
     }
 }
 
+/// Private move-only captured scheduler commitments paired with the real
+/// held Ready witness. Do not recapture these when the parked state is polled.
+#[cfg(test)]
+pub(crate) struct ControlledInteractiveCheckpoint{checkpoint:owner_turn::AwaitCheckpoint}
+
 #[cfg(test)]
 impl StudyStore{
     /// Test-only sole-owner route, after the genuine approved StudyRunner
@@ -258,8 +263,8 @@ impl StudyStore{
     /// durable current mode/role/setup, actual Claim source revision and
     /// lifecycle/dependency/checklist. No current owner-turn action
     /// authoring yet; this is a controlled parked actor proof only.
-    pub(crate) fn validate_controlled_interactive_ready(&self,id:&str,run:&str,
-        ready:&litshop_plugins::acp_sessions::ControlledInteractiveReady)->Result<()>{
+    pub(crate) fn capture_controlled_interactive_ready(&self,id:&str,run:&str,
+        ready:&litshop_plugins::acp_sessions::ControlledInteractiveReady)->Result<ControlledInteractiveCheckpoint>{
         self.healthy()?;
         let mode=self.state.interactive.receipts.get(run).context("Interactive mode missing")?;
         let record=self.state.attempt(id,run)?;
@@ -280,8 +285,26 @@ impl StudyStore{
             bounded_bytes:terminal.bounded_bytes,transcript_prefix_sha256:ready.transcript_prefix_sha256().into(),
             lifecycle_count:prefix.count,lifecycle_prefix_sha256:prefix.sha256.clone(),checklist_sha256,dependency_fence_sha256,
         };
-        checkpoint.validate_ready_identity(mode,record,binding,terminal,prefix,
-            &checkpoint.checklist_sha256,&checkpoint.dependency_fence_sha256)
+        let frozen=ControlledInteractiveCheckpoint{checkpoint};
+        self.validate_controlled_interactive_ready(id,run,ready,&frozen)?;
+        Ok(frozen)
+    }
+    pub(crate) fn validate_controlled_interactive_ready(&self,id:&str,run:&str,
+        ready:&litshop_plugins::acp_sessions::ControlledInteractiveReady,frozen:&ControlledInteractiveCheckpoint)->Result<()>{
+        self.healthy()?;
+        let mode=self.state.interactive.receipts.get(run).context("Interactive mode missing")?;
+        let record=self.state.attempt(id,run)?;
+        let seal=mode.launch_seal.as_ref().context("Reviewed interactive setup seal missing")?;
+        let checkpoint=&frozen.checkpoint;
+        ensure!(ready.setup_sha256()==seal.setup_sha256&&mode.task_id==id&&mode.run_id==run
+            &&!self.state.resident_task(id,true)&&checkpoint.transcript_prefix_sha256==ready.transcript_prefix_sha256()
+            &&checkpoint.actor.remote_sha256==ready.remote_sha256()&&checkpoint.started_count==ready.started_count(),
+            "Actual parked witness differs from captured checkpoint");
+        let prefix=self.state.interactive.owner_turns.prefix(run).context("Missing actual lifecycle commitment")?;
+        let (checklist_sha256,dependency_fence_sha256)=self.state.interactive_scope_commitments(id,run)?;
+        // Crucially use the original captured checkpoint, not a newly
+        // synthesized one from changed lifecycle/checklist/dependency state.
+        checkpoint.validate_ready_identity(mode,record,ready.binding(),ready.terminal(),prefix,&checklist_sha256,&dependency_fence_sha256)
     }
     pub(crate) fn assert_interactive_launch_fixture_replay_denied(&mut self,run:&str)->Result<()>{
         let receipt=self.state.interactive.receipts.get(run).context("Missing reviewed interactive receipt")?.clone();
