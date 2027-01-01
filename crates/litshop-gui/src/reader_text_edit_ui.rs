@@ -267,7 +267,20 @@ impl Workbench{
         let selected_indent=indent_preferred.as_ref().ok().copied().flatten();
         let indentation=selected_indent.unwrap_or_default();
         let indent_warning=indent_preferred.is_err().then(||i18n::text("reader.text.indent-preference-failed").to_owned());
-        let input=cx.new(|cx|InputState::new(window,cx).multi_line(true).tab_size(indentation.native()).rows(20).soft_wrap(true).default_value(initial));
+        // The locked native highlighter currently contains only JSON.
+        // Use an exact registered grammar, never the registry's fallback
+        // for another language. No LSP process or external decorations
+        // are admitted by opening a document.
+        let grammar=crate::lsp_editor_native::available_grammar(source.path())
+            .filter(|_|initial.lines().take(50_001).count()<=50_000);
+        let input=cx.new(|cx|{
+            let state=InputState::new(window,cx);
+            let state=match grammar{
+                Some(language)=>state.code_editor(language).line_number(false).searchable(false),
+                None=>state.multi_line(true),
+            };
+            state.tab_size(indentation.native()).rows(20).soft_wrap(true).default_value(initial)
+        });
         let id=Uuid::new_v4();
         cx.subscribe(&input,move|this,_,event,cx|{
             if matches!(event,gpui_component::input::InputEvent::Change){
