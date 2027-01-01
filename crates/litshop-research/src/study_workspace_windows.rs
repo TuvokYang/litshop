@@ -703,7 +703,7 @@ pub(super) fn probe_outer_ptc_destination(project_path:&Path,library_path:&Path,
         let agents=dir_child(&project,".agents",false,true,false)?;
         let tools=dir_child(&agents,"tools",false,true,false)?;
         let visible=names_pinned(&tools,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
-        let presence=ptc_destination_presence(&visible,tool,|name|match entry_at(&tools,name){
+        let presence=ptc_destination_preview_presence(&visible,tool,|name|match entry_at(&tools,name){
             Ok(_)=>Ok(true),Err(e)if e.kind()==io::ErrorKind::NotFound=>Ok(false),Err(_)=>bail!("Outer PTC destination lookup unavailable")
         })?;
         let stamp=hash(&serde_json::to_vec(&("litshop-outer-ptc-tools-windows-v1",project_path.as_os_str().as_encoded_bytes(),library_path.as_os_str().as_encoded_bytes(),ids(&tools)?,ids(&library)?))?);
