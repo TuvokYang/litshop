@@ -16,6 +16,12 @@ add_executable(wte_generation_index_test wte_generation_index_test.cpp)
 target_compile_features(wte_generation_index_test PRIVATE cxx_std_20)
 target_compile_options(wte_generation_index_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME persistent_generation_index_contract COMMAND wte_generation_index_test)
+# Same immutable generation index, bounded touched-page export/verification
+# only: no new operation journal, filesystem or SQLite authority.
+add_executable(wte_incremental_page_pack_test wte_incremental_page_pack_test.cpp)
+target_compile_features(wte_incremental_page_pack_test PRIVATE cxx_std_20)
+target_compile_options(wte_incremental_page_pack_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME incremental_committed_page_pack_contract COMMAND wte_incremental_page_pack_test)
 add_executable(wte_generation_checkpoint_test wte_generation_checkpoint_test.cpp)
 target_compile_features(wte_generation_checkpoint_test PRIVATE cxx_std_20)
 target_compile_options(wte_generation_checkpoint_test PRIVATE -Wall -Wextra -Wpedantic -Werror)

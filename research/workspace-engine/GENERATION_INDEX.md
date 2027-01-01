@@ -133,3 +133,23 @@
 `PointAnchor` 绑定 independently verified scope kind/workspace/journal/subject IDs、project/policy/writer epoch、完整 prefix digest/sequence/generation/last operation 与 root commitment；独立 trusted journal owner 必须已有正确绑定（本纯模块从不认证 caller-supplied prefix）。`prove_point` / `verify_point` 验证指定 key 的有界 AVL 逻辑 search path 与 child commitments，区别已存在 head、带 revision 的 tombstone、真正没有受保护 ledger entry；不证明物理路径缺失、目录 membership、scope授权或可写 lease。无证明、不同 root/epoch/scope/prefix 或异常节点/shape 拒绝；同 generation 不同 journal prefix 不能复用旧证明。原真实头/文件打开、metadata/hash、whole writer custody 与 actual terminal authority 检查均未减少；本模块不做 OS I/O、挂载、执行、物化或写新日志。
 
 新增独立测试组：20,000 synthetic完整heads；Begin 0新增节点/hash，1点/31点度量仅新节点 hash；membership/absence/tombstone、逐项篡改内容/metadata/native stamp、child digest/count/height、key/revision、路径截断/追加、scope/epoch/prefix 与旧 proof、legacy checkpoint held；完整同版本 ABA、ordinary output 不入历史、同已验证 terminal 序列重建相同 commitment。精确源 `ee2e4aedcbe8fd46cda702e597ff96c28b212c37` 已由独立归档在 GCC C++20 `-O0 -g0 -Wall -Wextra -Wpedantic -Werror` 下实际编译、执行两个测试程序，**13/13 PASS**（index 8/8 + checkpoint 5/5，均 exit 0）。20,000 节点证明模式 Begin 不增加 hash/节点，单点更新实际 14 新节点/14 hashes，31 点同事务实际 414 新节点/414 hashes；point/absence/tamper、旧 checkpoint 拒绝丢字段、原 checkpoint/pin GC 等回归均通过。算法计数不是物理磁盘性能或真实 OS proof。
+
+
+## Alpha.85 后：同一已核验 root 的增量 immutable page packet（纯逻辑候选）
+
+现有 path-copy 已证明单点只新建 O(log N) 个 AVL 节点，但旧实际 SQLite 派生缓存仍完整重放/重算全部 heads 和 prefix、逐页核验。因此本阶段只研究 **在已经独立核验的同一 owner 连续 root 之间，避免日常单次操作重新序列化全部 N 个不可变元数据页**。不将派生页作为文件授权、前像或 terminal 的证据。没有改动 Engine、SQLite journal、恢复、GC、实际物理文件或 MXC。
+
+- 复用原 committed AVL 节点格式；从 `commit_node` 抽出同一 `encode_committed_node`，保持原域分离、规范字段字节、SHA-256 和 count/height 语义。无新格式/历史更改，也不将旧 SQLite median-root cache 当成此 AVL。
+- `pack_incremental_pages` 只接受同一进程的 exact retained owner/stats、两个 independently verified prefix/root anchor，以及同作用域/项目/策略/writer epoch 的连续 generation（或经独立确认的同 generation 无文件事件）。比较 current node 的 key 在旧 AVL 的 O(log N) 定位结果与 **实际共享 immutable node 指针**；相同即剪枝整个旧子树，AVL 旋转也不必按对应左右位置猜测。新仍可达节点由原规范编码验证后按 children-first 顺序发出；旧 frontier 只保存该 key/commitment，不重写旧页。普通非文件事件不产生新页。
+- `verify_incremental_pages` 独立使用已核验的 prior Pin 和 expected current anchor，而非相信 pack 声称的 root/旧 hash。只建立有界新页/frontier map，验证 canonical payload、child digest/count/height、排序区间、严格 postorder、缺失/多余/重复/循环、root closure；对共享 frontier 在旧 AVL 查 exact key+commitment，并仅沿两端下降验证它在新的合法 key 范围内。未知/篡改/不同 owner or scope 或 guard 不明一律拒绝。统计值不构成权威。
+- 每包最多 8192 新页、8 MiB canonical page bytes、8193 旧 frontier；超限不返回部分包。对于 P 个新可达节点和 F 个共享 frontier，导出 O((P+F) log N) 旧树查找、O(P) 规范编码，验证同阶且加有界极端路径检查；包只是局部元数据，不是物理工作目录或数据文件副本。旧 immutable 版本、先前 root 与历史引用均不删除；旧数据行如未来重复存储必须再比较 exact payload。
+- 前提仍是可信宿主先证明真实 journal/terminal、root/epoch 与实际 FD/HANDLE/bytes/目录身份，未合作外部 writer、unknown exec/range、未决 recovery、旧 cache-only root 一律不得借此减少原 physical fencing。跨进程持久 prior-root membership/lease、同 DB atomic derived commit、完整真实 prefix 和 physical source 检验仍未接入。日常真实 Engine 当前仍完整核验，不声称此研究已实现产品 O(log N) 总体延迟。
+
+复现：在本研究目录使用现有 GCC C++20，不新增依赖、不读取任何用户 workspace：
+
+```sh
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror wte_incremental_page_pack_test.cpp -o /path/to/private-test-binary
+/path/to/private-test-binary
+```
+
+测试的 20,000 个 synthetic heads、1 个更新、31 个更新报告新可达页、共享 frontier、实际访问/旧树比较次数与规范 payload bytes；显式测试 oracle 另全走两棵树，核验「已有页 + packet」确实包含全部新 root 所需页且不更改旧页。实际 AVL root 旋转、非文件帧、tombstone、同版本 ABA、旧历史引用、非法字段/重复/顺序/超限/foreign scope/prefix 负例均在测试。当前源码已通过 GCC14.2 strict `-fsyntax-only`（新 fixture 与原 generation/checkpoint index fixture）；尚待独立实际 binary 运行，不能把预计计数写成测量或产品性能。没有创建/挂载/修改实际用户文件或执行外部 workload。

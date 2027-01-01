@@ -83,14 +83,24 @@ inline bool commitment_shape(const NodeCommitment& n){
     return n.count<=MAX_COMMITTED_NODES&&n.height>0&&n.height<=MAX_POINT_PROOF_NODES&&n.height<=n.count&&commitment_digest(n.digest);
 }
 inline void put_commitment(CommitmentWriter& w,const NodeCommitment& n){w.text(n.digest);w.word(n.count);w.word(n.height);}
-inline std::optional<NodeCommitment> commit_node(Key key,const Head& head,const NodeCommitment& l,const NodeCommitment& r){
+struct EncodedNode {NodeCommitment commitment;std::string payload;};
+/// Single canonical encoding for path-copy commitments and the derived
+/// incremental page packet. The original digest domain and bytes remain
+/// exactly the same; no cache record becomes terminal authority.
+inline std::optional<EncodedNode> encode_committed_node(Key key,const Head& head,const NodeCommitment& l,const NodeCommitment& r){
     if(!key||!committed_head(head)||!commitment_shape(l)||!commitment_shape(r)||
         l.count+r.count>=MAX_COMMITTED_NODES||l.height>r.height+1||r.height>l.height+1)return {};
     auto count=l.count+r.count+1,height=1+std::max(l.height,r.height);
     if(height>MAX_POINT_PROOF_NODES)return {};
     CommitmentWriter w;w.text("wte:index:point:node:v1");w.word(key);put_committed_head(w,head);
     put_commitment(w,l);put_commitment(w,r);w.word(count);w.word(height);
-    return NodeCommitment{proof::sha256_bytes(w.bytes),count,height};
+    auto digest=proof::sha256_bytes(w.bytes);
+    return EncodedNode{NodeCommitment{std::move(digest),count,height},std::move(w.bytes)};
+}
+inline std::optional<NodeCommitment> commit_node(Key key,const Head& head,const NodeCommitment& l,const NodeCommitment& r){
+    auto encoded=encode_committed_node(key,head,l,r);
+    if(!encoded)return {};
+    return std::move(encoded->commitment);
 }
 struct Counters { U64 allocated{},live{},lookups{},commitment_hashes{}; };
 struct Node;
