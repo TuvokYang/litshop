@@ -65,3 +65,33 @@ completion stay native-owned. Unsupported media remains unavailable to the
 bridge, while the legacy native path remains unchanged. Actual integrated
 ingress, window lifetime, focus, and physical visual acceptance are separate
 gates; this checkpoint does not claim them.
+
+
+## Native takeover dark chrome acceptance
+
+Exact source `40ed0b3c78b29dcb85b51200a684ed96c1d8fc92`, tree
+`5d261a86689a7c784042b68f524012074e5b9881`, is based on the integrated
+canonical workbench `9dc23a095fd6f99fa565694b7e6d5784a241df69`.
+Root's actual locked Linux GUI compile succeeded, and
+`native_palette::tests::` passed **4/4** (including the canonical
+header/selected-navigation token assertion, selected-glyph contrast and
+constant PDF paper test).
+
+This targeted change only replaces legacy palette lookup for the actual
+native takeover's dark workspace header and selected navigation. The
+existing light values, geometry, SVGs, toolbar positions and document
+rendering stay unchanged. The dark header uses the canonical
+`--sidebar` (#212227), selected navigation and its selected hover use
+`--selected` (#3b424c), and selected glyphs use `--ink` (#e7e7ed).
+Calculated selected-glyph contrast changes from 1.61:1 to 8.24:1.
+The test compares the actual WebView CSS tokens; it is not pixel screenshot
+comparison and does not claim Windows physical rendering.
+
+The currently integrated physical host still conceals its whole private
+WebView child when actual native reader content is active. Merely matching
+these semantic colors does not turn whole-client native takeover into a
+composited canonical WebView frame/content-island. The native PDF,
+HTML/Markdown full-page source/preview controls and independent floating
+reader assistant remain their existing actual native implementations.
+Integrated physical Windows focus, window lifetime, reader interaction and
+whole-workbench visual parity remain separate acceptance gates.
