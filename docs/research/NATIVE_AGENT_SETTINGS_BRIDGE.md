@@ -155,3 +155,20 @@ snapshot revision, and retirement/same-root witness rebind with stale
 physical config replacement refused. These are source-only pending the
 coordinated locked actual RPC check; default-device actual host setup is
 also tested separately by the production native physical owner.
+
+Actual saved MCP and dispatcher-settings read acceptance: exact final
+feature `789d3fb3c74caef352cff86f99609350eaf1c763` matches all four
+changed Rust source files in normal integrated root
+`7af62cd091b57f2ef001c9b172092c0e7ebc5d81` / tree
+`93d58747ff04edb0f86a9a343b2bc89e1e835196`. Locked native RPC compile
+36.40s, full unit suite **46 passed, 0 failed, 3 ignored** in 13.55s.
+Both new actual saved MCP cases and both exact native settings dispatcher
+cases passed, along with the four prior settings-read tests. The separate
+`actual_native_settings_saved_mcp_presets` selector reran **2/2** in
+0.17s, verifying genuine duplicate-name saved storage, output filtering,
+no implicit writes, corrupt/alias denial. The dispatcher fixture used
+actual persisted profile and preset data and the exact current native
+scope with no arbitrary path input; a different or retired root cannot
+rebind settings authority. These results establish the actual Rust
+read-side contract, not physical Windows native GUI acceptance or MCP
+connection/permission mutation.
