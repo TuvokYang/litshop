@@ -2598,6 +2598,14 @@ mod composer_capabilities;
 mod message_width;
 #[path="agent_message_row.rs"]
 mod message_row;
+/// Quick assistant is deliberately direct dialogue text only, using the
+/// same control-escaping/responsive row renderer as the native transcript.
+pub(super) fn quick_assistant_text(window:&Window,human:bool,text:&str)->Div{
+    message_row::text(window,if human{message_row::Origin::ConversationUser}else{message_row::Origin::ApiResponse},text)
+}
+pub(super) fn quick_assistant_ring(used:Option<u64>,size:Option<u64>,cx:&App)->gpui::AnyElement{
+    session_controls::quick_assistant_ring(used,size,cx)
+}
 #[path="agent_voice_ui.rs"]
 mod agent_voice_ui;
 #[path="agent_workspace_policy_ui.rs"]

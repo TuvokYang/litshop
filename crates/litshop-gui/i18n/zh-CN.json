@@ -11650,5 +11650,21 @@
   "reader.text.relocation-copy-not-activated": {"full":"目标位置已完成复制或合并，但普通文件出现未保存内容；未切换默认文献库，也未关闭原窗口。请先保存或放弃草稿后重新选择目标。","compact":"未切换"},
   "reader.text.close-range-first": {"full":"未关闭其它标签。请先保存或放弃普通文件草稿，再重新执行批量关闭。","compact":"先处理普通文件"},
   "reader.text.indent-preference-failed": {"compact":"缩进偏好","full":"无法读取或保存缩进偏好，文档内容未改变。"},
-  "reader.text.indent-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其缩进偏好。"}
+  "reader.text.indent-save-failed": {"compact":"已保存","full":"文件已保存成功，但无法保存其缩进偏好。"},
+  "quick-assistant.open": {"compact":"打开快捷助手","full":"打开快捷助手"},
+  "quick-assistant.title": {"compact":"助手","full":"助手"},
+  "quick-assistant.placeholder": {"compact":"向助手提问…","full":"向助手提问…"},
+  "quick-assistant.new": {"compact":"新建对话","full":"新建对话"},
+  "quick-assistant.collapse": {"compact":"收起助手","full":"收起助手"},
+  "quick-assistant.close": {"compact":"关闭助手会话","full":"关闭助手会话"},
+  "quick-assistant.send": {"compact":"发送消息","full":"发送消息"},
+  "quick-assistant.pause": {"compact":"暂停当前回复","full":"暂停当前回复"},
+  "quick-assistant.material-unavailable": {"compact":"此助手会话暂不支持引用或附件","full":"此助手会话暂不支持引用或附件"},
+  "quick-assistant.unavailable": {"compact":"助手会话尚未连接。","full":"助手会话尚未连接。"},
+  "quick-assistant.stale": {"compact":"助手会话已变化，等待最新状态。","full":"助手会话已变化，等待最新状态。"},
+  "quick-assistant.review": {"compact":"等待完成本机授权确认。","full":"等待完成本机授权确认。"},
+  "quick-assistant.rejected": {"compact":"请求未获准，草稿已保留。","full":"请求未获准，草稿已保留。"},
+  "quick-assistant.unconfirmed": {"compact":"请求结果未确认，不会自动重试。","full":"请求结果未确认，不会自动重试。"},
+  "quick-assistant.awaiting-receipt": {"compact":"等待真实会话状态…","full":"等待真实会话状态…"},
+  "quick-assistant.close-unconfirmed": {"compact":"关闭请求未确认，请检查会话。","full":"关闭请求未确认，请检查会话。"}
 }

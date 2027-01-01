@@ -362,6 +362,16 @@ fn context_ring(ratio:Option<f32>,size:f32,palette:ComposerPalette)->impl IntoEl
         if let Some(r)=ratio{draw(window,r,if r>=0.9{palette.warning}else{palette.ink});}
     }).size(px(size)).flex_shrink_0()
 }
+/// Small read-only actual usage ring for the owner-local quick assistant.
+/// Unknown usage/capacity uses the existing neutral track, not zero.
+pub(super) fn quick_assistant_ring(used:Option<u64>,size:Option<u64>,cx:&App)->gpui::AnyElement{
+    let ratio=context_ratio(used,size);
+    let exact=used.zip(size).map(|(a,b)|format!("{} / {}",compact_number(a),compact_number(b))).unwrap_or_else(||"— / —".into());
+    let tip=format!("{}: {}",i18n::text("agent.live.context"),exact);
+    div().id("quick-assistant-context").flex_shrink_0().size(px(24.)).flex().items_center().justify_center()
+        .child(context_ring(ratio,20.,composer_palette(cx)))
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)).into_any_element()
+}
 fn context_ring_badged(ratio:Option<f32>,size:f32,warning:bool,palette:ComposerPalette)->impl IntoElement{
     div().relative().size(px(size)).flex_shrink_0().child(context_ring(ratio,size,palette))
         .children(warning.then(||div().absolute().top(px(0.)).right(px(0.)).size(px(5.)).rounded_full().bg(rgb(palette.warning))))
