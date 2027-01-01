@@ -96,17 +96,20 @@ impl Parent{
         ensure!(allow_journal==self.exists(&j)?&&allow_stage==self.exists(&s)?,"PTC private namespace changed");
         Ok(())
     }
-    fn read_intent(&self,r:&IntentRecord)->Result<IntentRecord>{
-        let j=dir_at(&self.tools,&r.journal())?;private_dir(&j)?;
+    fn read_intent(&self,r:&IntentRecord)->Result<IntentRecord>{self.read_selected_intent(&r.tool)}
+    fn read_selected_intent(&self,tool:&str)->Result<IntentRecord>{
+        ensure!(litshop_plugins::ptc_wire::is_name(tool),"Invalid PTC package ID");
+        let journal=format!(".litshop-ptc-copy-{tool}");
+        let j=dir_at(&self.tools,&journal)?;private_dir(&j)?;
         ensure!(names(&j,2)?==["intent.json"],"Unexpected private intent contents");
         let mut f=file_at(&j,"intent.json")?;let before=ordinary_file(&f)?;
         ensure!(before.mode()&0o777==0o600&&before.len()<=MAX_RECORD as u64,"Invalid intent file");
         let mut bytes=Vec::new();(&mut f).take(MAX_RECORD as u64+1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64==before.len()&&unchanged(&before,&ordinary_file(&f)?)
             &&unchanged(&before,&ordinary_file(&file_at(&j,"intent.json")?)?)
-            &&id(&private_dir(&j)?)==id(&private_dir(&dir_at(&self.tools,&r.journal())?)?),"Intent changed");
+            &&id(&private_dir(&j)?)==id(&private_dir(&dir_at(&self.tools,&journal)?)?),"Intent changed");
         let parsed:IntentRecord=serde_json::from_slice(&bytes)?;parsed.validate()?;
-        ensure!(serde_json::to_vec(&parsed)?==bytes,"Noncanonical private intent");
+        ensure!(parsed.tool==tool&&serde_json::to_vec(&parsed)?==bytes,"Noncanonical private intent");
         Ok(parsed)
     }
 }
@@ -146,6 +149,27 @@ pub(crate) fn inspect_intent(root:&Path,library:&Path,r:&IntentRecord,current:&d
         p.vacant(r,true,false)?;
         ensure!(p.read_intent(r)?==*r&&current(),"Private intent changed");p.verify()?;
         Ok(IntentObservation::IntactIntentObserved)
+    })().unwrap_or(IntentObservation::Unknown)
+}
+/// Inspect a selected fixed namespace after restart. Decoding a record does
+/// not reconstruct a consumed approval. Compare current authority/source in
+/// the caller predicate while the physical outer parent remains held.
+pub(crate) fn inspect_selected(root:&Path,library:&Path,tool:&str,current:&dyn Fn()->bool,accept:&dyn Fn(&IntentRecord)->bool)->IntentObservation{
+    (||->Result<IntentObservation>{
+        ensure!(litshop_plugins::ptc_wire::is_name(tool)&&current(),"Owner inspection unavailable");
+        let p=Parent::open(root,library)?;
+        let journal=format!(".litshop-ptc-copy-{tool}");
+        if !p.exists(&journal)?{
+            let names=names(&p.tools,crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
+            ensure!(ptc_destination_presence(&names,tool,|s|p.exists(s))?==OuterPtcDestinationPresence::Vacant
+                &&!names.iter().any(|s|{let k=s.to_ascii_lowercase();k.starts_with(".litshop-ptc-copy-")||k.starts_with(".litshop-ptc-stage-")}),
+                "Unresolved outer PTC namespace");
+            p.verify()?;ensure!(current(),"Owner inspection unavailable");return Ok(IntentObservation::NotObserved)
+        }
+        let r=p.read_selected_intent(tool)?;
+        p.vacant(&r,true,false)?;
+        ensure!(accept(&r)&&p.read_selected_intent(tool)?==r&&current(),"Private intent changed");
+        p.verify()?;Ok(IntentObservation::IntactIntentObserved)
     })().unwrap_or(IntentObservation::Unknown)
 }
 struct Stage {dir:File,files:[File;2],ids:[(u64,u64);2]}
