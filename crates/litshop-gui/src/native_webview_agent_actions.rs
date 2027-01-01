@@ -7,7 +7,7 @@ use super::*;
 use litshop_plugins::acp_sessions::SessionBinding;
 use litshop_research::agent_chat_catalog::{ChatCatalog,ChatPresence};
 use serde::{Deserialize,Serialize};
-use std::{marker::PhantomData,rc::Rc,sync::{Weak as ArcWeak,Arc,atomic::Ordering}};
+use std::{marker::PhantomData,rc::Rc,cell::Cell,sync::{Weak as ArcWeak,Arc,atomic::Ordering}};
 use uuid::Uuid;
 
 const MAX_TEXT:usize=128*1024;
@@ -17,12 +17,14 @@ const MAX_REVISION:u64=9_007_199_254_740_991;
 /// Native-only selected read receipt, established by the physical UI owner
 /// from the actual currently displayed retained row. Never deserialized from
 /// an action payload. An uninitialized Coordinator slot has both fields None;
-/// it is not an invented task or actor.
+/// it is not an invented task or actor. Roots/catalog paths stay host-private:
+/// the native owner must retain the physical read-scope identity and provide
+/// its continuously current route predicate, not reconstruct one from UUIDs.
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) enum NativeWebviewOwnerSelection{
-    Coordinator{project_id:String,generation:u64,conversation_id:Option<String>,main_revision:Option<u64>},
-    Task{project_id:String,generation:u64,task_id:String,task_revision:u64},
-    Independent{chat_id:String,catalog_revision:u64},
+    Coordinator{root:PathBuf,project_id:String,generation:u64,conversation_id:Option<String>,main_revision:Option<u64>},
+    Task{root:PathBuf,project_id:String,generation:u64,task_id:String,task_revision:u64},
+    Independent{catalog:PathBuf,chat_id:String,catalog_revision:u64},
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -131,7 +133,7 @@ impl<S:Clone+PartialEq> OnceView<S>{
         if self.retired{return None}
         if self.consumed.as_ref()==Some(&state){self.issued=None;return None}
         if let Some((r,old))=&self.issued{if old==&state{return Some(*r)}}
-        self.revision=self.revision.checked_add(1).filter(|n|*n<=MAX_REVISION)?;
+        let Some(next)=self.revision.checked_add(1).filter(|n|*n<=MAX_REVISION)else{self.retire();return None};self.revision=next;
         self.issued=Some((self.revision,state));Some(self.revision)
     }
     fn hide(&mut self){self.issued=None;}
@@ -144,26 +146,46 @@ impl<S:Clone+PartialEq> OnceView<S>{
     }
     fn retire(&mut self){self.retired=true;self.hide();self.consumed=None;}
 }
+fn retire_navigation(slot:&mut Option<Rc<Cell<bool>>>){if let Some(ticket)=slot.take(){ticket.set(false);}}
 /// Owner identity and the exact GPUI window are native-held; the Rc marker
 /// prevents moving this admission gate onto the background read/RPC worker.
 pub(crate) struct NativeWebviewOwnerActions{
-    owner:Uuid,window_id:u64,views:OnceView<Observed>,_sta:PhantomData<Rc<()>>,
+    owner:Uuid,window_id:u64,views:OnceView<Observed>,navigation:Option<Rc<Cell<bool>>>,_sta:PhantomData<Rc<()>>,
 }
 impl NativeWebviewOwnerActions{
     pub(crate) fn new(owner:Uuid,window:&Window)->Self{
-        Self{owner,window_id:window.window_handle().window_id().as_u64(),views:Default::default(),_sta:PhantomData}
+        Self{owner,window_id:window.window_handle().window_id().as_u64(),views:Default::default(),navigation:None,_sta:PhantomData}
     }
     fn current_owner(&self,owner:Uuid,window:&Window)->bool{
         !self.views.retired&&!owner.is_nil()&&owner==self.owner&&window.window_handle().window_id().as_u64()==self.window_id
     }
-    pub(crate) fn retire(&mut self){self.views.retire();}
+    fn cancel_navigation(&mut self){retire_navigation(&mut self.navigation);}
+    pub(crate) fn retire(&mut self){self.cancel_navigation();self.views.retire();}
+    /// Native UI-owned selection only, never a renderer action payload.
+    /// The monotonic route predicate must become permanently false when the
+    /// physical owner/route is replaced. A second navigation or retirement also
+    /// cancels the prior asynchronous ticket, even if its external guard lives.
+    /// Success means navigation was requested, not that an Agent was launched.
+    pub(crate) fn navigate(&mut self,owner:Uuid,current:Rc<dyn Fn()->bool>,selected:&NativeWebviewOwnerSelection,agent:&mut AgentWindow,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<()>{
+        anyhow::ensure!(self.current_owner(owner,window)&&current(),"Native WebView owner retired");
+        self.cancel_navigation();self.views.hide();
+        let ticket=Rc::new(Cell::new(true));let held=ticket.clone();
+        let guard:Rc<dyn Fn()->bool>=Rc::new(move||held.get()&&current());
+        let result=agent.native_webview_select_agent_target(selected,guard,window,cx);
+        if result.is_ok(){self.navigation=Some(ticket);}
+        else{ticket.set(false);}
+        // Navigation alone must not rearm an identical consumed actor. Only
+        // explicit native review settlement may do that through invalidate.
+        result
+    }
     pub(crate) fn invalidate(&mut self,owner:Uuid,window:&Window){
         // Only trusted physical UI navigation calls this, not a web action
         // or routine telemetry poll. A new revision always advances.
-        if self.current_owner(owner,window){self.views.rearm()}
+        if self.current_owner(owner,window){self.cancel_navigation();self.views.rearm()}
     }
     pub(crate) fn issue(&mut self,owner:Uuid,current:&dyn Fn()->bool,selected:&NativeWebviewOwnerSelection,agent:&AgentWindow,window:&Window,cx:&App)->Option<NativeWebviewOwnerProjection>{
-        if !self.current_owner(owner,window)||!current(){self.views.hide();return None}
+        if !self.current_owner(owner,window){return None}
+        if !current(){self.views.hide();return None}
         let Some(observed)=observe(agent,selected,cx)else{self.views.hide();return None};
         if !current(){self.views.hide();return None}
         let revision=self.views.issue(observed.clone())?;
@@ -192,9 +214,9 @@ impl NativeWebviewOwnerActions{
     }
 }
 fn draft_compatible(existing:&str,text:&str)->bool{valid_text(text)&&(existing.is_empty()||existing==text)}
-fn verified_project(agent:&AgentWindow,project:&str,generation:u64)->Option<()>{
+fn verified_project(agent:&AgentWindow,root:&Path,project:&str,generation:u64)->Option<()>{
     let state=&agent.scheduler_ui;let binding=agent.project_ui.current_binding()?;
-    if binding.id!=project||binding.generation!=generation||state.project_id.as_deref()!=Some(project)||state.project_generation!=generation||
+    if binding.root!=root||binding.id!=project||binding.generation!=generation||state.project_id.as_deref()!=Some(project)||state.project_generation!=generation||
       state.root.as_deref()!=Some(binding.root.as_path())||state.group_overview(){return None}
     let opened=state.assert_project().ok()?;
     (opened.root()==binding.root.as_path()).then_some(())
@@ -207,8 +229,8 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
     if !agent.embedded||agent.closing.load(Ordering::Acquire)||agent.config_open||agent.project_navigation_blocked()||agent.scheduler_ui.navigation_blocked(){return None}
     let s=&agent.scheduler_ui;
     let (kind,actor,rights)=match selected{
-        NativeWebviewOwnerSelection::Coordinator{project_id,generation,conversation_id,main_revision}=>{
-            verified_project(agent,project_id,*generation)?;let selection=NativeSelectionStamp::current(s,true)?;
+        NativeWebviewOwnerSelection::Coordinator{root,project_id,generation,conversation_id,main_revision}=>{
+            verified_project(agent,root,project_id,*generation)?;let selection=NativeSelectionStamp::current(s,true)?;
             let (id,rev)=main_identity(&s.native_owner);
             if id!=conversation_id.as_deref()||rev!=*main_revision{return None}
             let control=NativeControlStamp::current(s,true);
@@ -218,8 +240,8 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
             let rights=Rights{can_connect,can_send:view.is_some_and(NativeMainView::can_send),can_stop:view.is_some_and(NativeMainView::can_cancel),can_close:view.is_some_and(NativeMainView::can_close),..Default::default()};
             let _=input.read(cx);(NativeWebviewOwnerKind::Coordinator,Actor::Research{stamp:selection,control},rights)
         }
-        NativeWebviewOwnerSelection::Task{project_id,generation,task_id,task_revision}=>{
-            verified_project(agent,project_id,*generation)?;
+        NativeWebviewOwnerSelection::Task{root,project_id,generation,task_id,task_revision}=>{
+            verified_project(agent,root,project_id,*generation)?;
             if s.native_owner.main_selected{return None}
             let task=s.selected_task().filter(|t|&t.id==task_id&&t.revision==*task_revision)?;
             if task.status==TaskStatus::Pending&&task.active_run.is_none(){
@@ -247,7 +269,7 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
                 let _=input.read(cx);(NativeWebviewOwnerKind::Manual,Actor::Research{stamp:selection,control},rights)
             }else{return None}
         }
-        NativeWebviewOwnerSelection::Independent{chat_id,catalog_revision}=>{
+        NativeWebviewOwnerSelection::Independent{catalog,chat_id,catalog_revision}=>{
             if &agent.active!=chat_id{return None}
             let c=agent.conversations.get(chat_id).filter(|c|c.independent&&c.owner_project.is_none()&&!c.test_only&&agent.writable_chat(c))?;
             let presence=agent.held_chat_presence(chat_id)?;if presence.id()!=chat_id{return None}
@@ -255,7 +277,9 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
             // Read only the exact selected current device record, not a raw
             // path from the view. Never open/create a second catalog writer.
             let registry=litshop_plugins::agent_profiles::default_registry_path().ok()?;
-            let db=ChatCatalog::open_readonly(&registry.parent()?.join("research-chats.sqlite3")).ok()?;
+            let device=registry.parent()?.join("research-chats.sqlite3");
+            if std::fs::canonicalize(&device).ok()?.as_path()!=catalog.as_path(){return None}
+            let db=ChatCatalog::open_readonly(&device).ok()?;
             let row=db.get_header(chat_id).ok()??;
             if !row.is_independent()||row.revision!=*catalog_revision||db.independent_workspace(chat_id).ok().as_ref()!=Some(&workspace){return None}
             let status=agent.manager.try_observed_status(chat_id)?;
@@ -342,6 +366,16 @@ fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOper
 mod tests{
     use super::*;
     #[test]
+    fn native_navigation_ticket_cannot_reopen_after_retirement(){
+        let first=Rc::new(Cell::new(true));let observed=first.clone();
+        let source=Rc::new(Cell::new(true));let owner=source.clone();
+        let pending:Rc<dyn Fn()->bool>=Rc::new(move||observed.get()&&owner.get());
+        let mut slot=Some(first);
+        assert!(pending());retire_navigation(&mut slot);assert!(!pending());assert!(slot.is_none());
+        slot=Some(Rc::new(Cell::new(true)));source.set(false);source.set(true);
+        assert!(!pending(),"old ticket cannot become live after a new route");
+    }
+    #[test]
     fn owner_action_wire_cannot_name_authority_or_smuggle_text(){
         let decode=|v:&str|NativeWebviewOwnerIntent::decode(v.as_bytes());
         assert!(decode(r#"{"version":1,"type":"nativeOwner.intent","revision":7,"operation":"send","text":"Exact visible owner input 中文"}"#).is_ok());
@@ -387,5 +421,6 @@ mod tests{
         // next view still advances; old action messages cannot be replayed.
         views.rearm();let refreshed=views.issue(changed).unwrap();assert!(refreshed>new);
         views.retire();assert!(views.claim(refreshed,&changed).is_none());assert!(views.issue(changed).is_none());
+        let mut exhausted=OnceView::default();exhausted.revision=MAX_REVISION;assert!(exhausted.issue(a).is_none());assert!(exhausted.retired);
     }
 }
