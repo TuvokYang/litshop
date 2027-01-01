@@ -482,10 +482,10 @@ fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,e
     let project=StudyProject::archive_bind(&root,library.root())?;
     let s=project.snapshot()?;
     ensure!(s.id==m.project_id&&s.name==m.name&&s.generation==m.generation,"archive project metadata mismatch");
-    if m.items.contains_key(OUTER_TOOLS){
-        #[cfg(not(target_os="linux"))]
-        bail!("V3 outer tools restoration requires the verified Linux private stage writer");
-        #[cfg(target_os="linux")]
+    #[cfg(not(target_os="linux"))]
+    if m.items.contains_key(OUTER_TOOLS){bail!("V3 outer tools restoration requires the verified Linux private stage writer");}
+    #[cfg(target_os="linux")]
+    let restored_outer=if m.items.contains_key(OUTER_TOOLS){
         {
             let expected=&m.items[OUTER_TOOLS];
             let mut file=open_archive(&extracted.join(OUTER_TOOLS))?;
@@ -493,9 +493,9 @@ fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,e
             ensure!(got.bytes==expected.bytes&&got.sha256==expected.sha256,"Outer tools staged section changed");
             let validated=portable_outer_tools::validate_section(&bytes,&s.id,s.generation,result_guard,guard)?;
             let token=OuterRestoreStage{root:&root,parent:stage.path(),library:library.root(),snapshot:&s};
-            project.try_with_reviewed_snapshot(&s,||validated.restore_into(&token,result_guard,guard))?;
+            Some(project.try_with_reviewed_snapshot(&s,||validated.restore_into(&token,result_guard,guard))?)
         }
-    }
+    }else{None};
     if root.join(SCHED).exists(){drop(StudyStore::archive_quiescent(&root.join("schedule"))?);}
     let mut packages=BTreeMap::new();
     for id in &r.linked_literature{packages.insert(id.clone(),extracted.join("literature").join(format!("{id}.lit")));}
@@ -544,7 +544,17 @@ fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,e
     // after the rename can never lose the only pointer to unfinished work.
     write_history_pending_bound(&root,&s,&m.items[HISTORY].sha256,history_base)?;
     for d in ["workspace",&m.project_id]{let p=if d=="workspace"{root.join(d)}else{root.clone()};sync_dir(&p)?;}
-    current(guard)?;rename_new(&root,&target)?;sync_dir(&base)?;
+    #[cfg(target_os="linux")]
+    if let Some(outer)=&restored_outer{
+        ensure!(project.snapshot()?==s,"Staged research identity changed");
+        outer.check_before_project_publish(&s,result_guard,guard)?;
+    }
+    current(guard)?;rename_new(&root,&target)?;
+    sync_dir(&base).context("Research root was published; directory durability acknowledgement unavailable; inspect before retry")?;
+    // The old staging pathname is no longer current; release held outer
+    // descriptors only after actual no-replace publication and parent flush.
+    #[cfg(target_os="linux")]
+    drop(restored_outer);
     let result=StudyProject::open(&target,library.root())?;
     retry_history_inner(&result,history_base,guard)
         .context("研究根已安全恢复。历史索引恢复未完成，可在研究菜单中恢复历史。")?;
