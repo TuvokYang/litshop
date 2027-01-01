@@ -700,6 +700,14 @@ base=pathlib.Path(__file__).parent
 model=sys.argv[1] if len(sys.argv)>1 else 'fixture-model';sid='full-pdf-'+model; count=0
 def send(o): print(json.dumps(dict(jsonrpc='2.0',**o)),flush=True)
 def report():
+ # The new actor must emit its own telemetry only after its physical
+ # session/new has been observed Ready. Old generation gate files persist.
+ if model=='fixture-model-v2':
+  deadline=time.monotonic()+15
+  while not (base/'generation-v2-ready').exists() and time.monotonic()<deadline:time.sleep(.005)
+  if not (base/'generation-v2-ready').exists():return
+  send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'usage_update','used':0,'size':120000}}})
+  return
  for flag,size,used in [('small-context',32,0),('large-context',120000,0),('after-first-save',120000,1200),('after-second-turn',120000,2400)]:
   deadline=time.monotonic()+15
   while not (base/flag).exists() and time.monotonic()<deadline: time.sleep(.005)
@@ -841,6 +849,7 @@ for line in sys.stdin:
     assert!(reviewed.is_transition());assert_eq!(reviewed.full_pdf_review_summary(),Some((a.size,2,0,true)));
     let new_session=runtime.open(reviewed.approve(true)?,true,Arc::new(||true))?;
     wait(&mut runtime,new_session,|p|p.phase==ReaderPhase::Ready)?;
+    fs::write(root.path().join("generation-v2-ready"),b"actual new model session qualified for its own context report")?;
     let next_action=||ReaderAction::Chat{question:"New model reviews full PDF".into()};
     let prepare_new=|runtime:&ReaderAssistantRuntime|->Result<_>{
         let deadline=Instant::now()+Duration::from_secs(10);
