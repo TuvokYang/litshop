@@ -17,6 +17,7 @@ pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
         StudyAgentRole::Verifier => "study.agent.verifier",
         StudyAgentRole::Writer => "study.agent.writer",
         StudyAgentRole::Reviewer => "study.agent.reviewer",
+        StudyAgentRole::Researcher => "study.agent.researcher",
         StudyAgentRole::Custom => "study.agent.custom",
     }
 }
@@ -24,7 +25,7 @@ pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
 /// grants a role or changes whether a selected profile can dispatch work.
 pub(super) fn profile_role_icon_name(role:litshop_plugins::agent_profiles::AgentRoleKind)->&'static str {
     use litshop_plugins::agent_profiles::AgentRoleKind::*;
-    match role {Coordinator=>"agent-coordinator",Executor=>"agent-executor",Verifier=>"agent-verifier",Writer=>"agent-writer",Reviewer=>"agent-reviewer"}
+    match role {Coordinator=>"agent-coordinator",Executor=>"agent-executor",Verifier=>"agent-verifier",Writer=>"agent-writer",Reviewer=>"agent-reviewer",Translator=>"agent-translator",Assistant=>"agent-assistant",Researcher=>"agent-researcher"}
 }
 pub(super) fn role_icon_name(role:StudyAgentRole)->&'static str{
     role.profile_role().map(profile_role_icon_name).unwrap_or("agent")
@@ -52,12 +53,35 @@ fn retained_profile(registry:&AgentRegistry,role:Option<StudyAgentRole>,selected
     role.is_some_and(|r|r.allows_profile(selected))
         &&registry.profiles.iter().any(|p|p==selected)
 }
-fn profile_label(profile: &AgentProfile) -> String {
-    format!(
-        "{} · {}",
-        approval_visible(&profile.name),
-        profile.id.chars().take(8).collect::<String>()
-    )
+/// A list-scoped display label, never an authority selector. Manual names
+/// can collide (including after sanitization); if they do, prefix each visible
+/// name with its stable saved-list ordinal. Distinct prefixes remain unique
+/// even for a user-authored name that already resembles an ordinal label.
+pub(in crate::agent_ui) fn profile_picker_labels(profiles:&[AgentProfile])->std::collections::BTreeMap<String,String>{
+    let names=profiles.iter().map(|p|approval_visible(&p.name)).collect::<Vec<_>>();
+    let ambiguous=names.iter().map(|n|n.to_lowercase()).collect::<std::collections::BTreeSet<_>>().len()!=names.len();
+    profiles.iter().zip(names).enumerate().map(|(i,(p,name))|
+        (p.id.clone(),if ambiguous{format!("{} · {name}",i+1)}else{name})).collect()
+}
+pub(in crate::agent_ui) fn profile_picker_label(labels:&std::collections::BTreeMap<String,String>,profile:&AgentProfile)->String{
+    labels.get(&profile.id).cloned().unwrap_or_else(||approval_visible(&profile.name))
+}
+pub(in crate::agent_ui) fn profile_picker_enabled(busy:bool,has_candidates:bool,can_clear:bool)->bool{
+    !busy&&(has_candidates||can_clear)
+}
+/// Preserve the existing role alias convention, but disambiguate newly
+/// generated aliases without copying a private profile-ID prefix into the
+/// persistent/member-facing name. Existing aliases are never rewritten.
+fn default_member_name<'a>(profile_name:&str,role_label:&str,existing:impl IntoIterator<Item=&'a str>)->String{
+    let mut base=format!("{profile_name} · {role_label}");
+    if base.len()>112{let mut end=112;while !base.is_char_boundary(end){end-=1;}base.truncate(end);}
+    let names=existing.into_iter().map(str::to_lowercase).collect::<std::collections::BTreeSet<_>>();
+    if !names.contains(&base.to_lowercase()){return base;}
+    for ordinal in 2..{
+        let name=format!("{base} · {ordinal}");
+        if !names.contains(&name.to_lowercase()){return name;}
+    }
+    unreachable!("bounded member aliases")
 }
 #[derive(Clone)]
 struct Draft {
@@ -68,11 +92,30 @@ struct Draft {
     preferred:bool,
     profile: Option<AgentProfile>,
 }
+// A single background reader per dialog. App-local commits trigger immediate
+// refresh; periodic bounded reads also cover separate Litshop processes. The
+// existing checked mutation still revalidates against the registry on disk.
+const REGISTRY_POLL:Duration=Duration::from_secs(4);
+struct ProfileRefresh {
+    epoch:u64,
+    requested:bool,
+    ready:bool,
+    next:Instant,
+    job:Option<(u64,mpsc::Receiver<Result<AgentRegistry>>)>,
+    failed:bool,
+}
+impl ProfileRefresh {
+    fn new()->Self{Self{epoch:0,requested:true,ready:false,next:Instant::now(),job:None,failed:false}}
+    fn invalidate(&mut self){self.epoch=self.epoch.wrapping_add(1);self.requested=true;self.ready=false;}
+    fn accepts(&self,epoch:u64)->bool{self.epoch==epoch}
+    fn due(&self,now:Instant)->bool{self.job.is_none()&&(self.requested||now>=self.next)}
+}
 struct StudyAgentsDialog {
     owner: DialogOwner<AgentWindow>,
     root: PathBuf,
     snapshot: StudySnapshot,
     registry: AgentRegistry,
+    refresh: ProfileRefresh,
     draft: Option<Draft>,
     draft_subscription: Option<gpui::Subscription>,
     retire: Option<String>,
@@ -80,17 +123,25 @@ struct StudyAgentsDialog {
     error: Option<String>,
 }
 impl StudyAgentsDialog {
+    fn close(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let weak=cx.weak_entity();
+        window.defer(cx,move|w,cx|{
+            if owned_dialog::prepare_child_close(w,cx){w.remove_window();}
+            else{let _=weak.update(cx,|this,cx|{this.error=Some(i18n::text("agent.settings.close-owner-unavailable").into());cx.notify();});}
+        });
+    }
     fn new(
         owner: DialogOwner<AgentWindow>,
         root: PathBuf,
         snapshot: StudySnapshot,
-        registry: Result<AgentRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (registry, error) = match registry {
-            Ok(r) => (r, None),
-            Err(e) => (AgentRegistry::default(), Some(format!("{e:#}"))),
-        };
+        cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
+            // Invalidate in-flight old generations, but do not replace a
+            // draft name/purpose/role or retarget the selected profile.
+            this.refresh.invalidate();
+            cx.notify();
+        }).detach();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |weak, cx| {
             loop {
@@ -105,15 +156,17 @@ impl StudyAgentsDialog {
             owner,
             root,
             snapshot,
-            registry,
+            registry:AgentRegistry::default(),
+            refresh:ProfileRefresh::new(),
             draft: None,
             draft_subscription: None,
             retire: None,
             pending: false,
-            error,
+            error:None,
         }
     }
     fn poll(&mut self, cx: &mut Context<Self>) {
+        self.poll_profiles(cx);
         if !self.pending {
             return;
         }
@@ -147,31 +200,42 @@ impl StudyAgentsDialog {
         }
         cx.notify();
     }
-    fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
-        if self.pending {
-            return;
-        }
-        match litshop_plugins::agent_profiles::default_registry_path()
-            .and_then(|path| AgentRegistry::load(&path))
-        {
-            Ok(r) => {
-                self.registry = r;
-                self.error = None;
-                if let Some(d) = self.draft.as_mut() {
-                    if let Some(p) = d.profile.as_ref() {
-                        if !retained_profile(&self.registry,d.role,p) {
-                            d.profile = None;
-                        }
+    fn poll_profiles(&mut self,cx:&mut Context<Self>){
+        let result=self.refresh.job.as_ref().and_then(|(epoch,rx)|match rx.try_recv(){
+            Ok(result)=>Some((*epoch,result)),
+            Err(mpsc::TryRecvError::Empty)=>None,
+            Err(mpsc::TryRecvError::Disconnected)=>Some((*epoch,Err(anyhow!("Profile registry reader unavailable")))),
+        });
+        if let Some((epoch,result))=result{
+            self.refresh.job=None;
+            if self.refresh.accepts(epoch){
+                let was_ready=self.refresh.ready;let was_failed=self.refresh.failed;
+                match result{
+                    Ok(registry)=>{
+                        // Compare exact revisions/content. Do not notify the
+                        // window on unchanged background polls.
+                        let changed=self.registry.profiles!=registry.profiles||self.registry.default_id!=registry.default_id;
+                        self.registry=registry;self.refresh.ready=true;self.refresh.failed=false;
+                        if changed||!was_ready||was_failed{cx.notify();}
+                    }
+                    Err(_)=>{
+                        self.registry=AgentRegistry::default();self.refresh.ready=false;self.refresh.failed=true;
+                        if was_ready||!was_failed{cx.notify();}
                     }
                 }
-            }
-            Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                self.registry = AgentRegistry::default();
-                if let Some(d)=self.draft.as_mut(){d.profile=None;}
+                self.refresh.next=Instant::now()+REGISTRY_POLL;
             }
         }
-        cx.notify();
+        if self.refresh.due(Instant::now()){
+            self.refresh.requested=false;
+            let epoch=self.refresh.epoch;
+            let(tx,rx)=mpsc::sync_channel(1);
+            self.refresh.job=Some((epoch,rx));
+            cx.background_executor().spawn(async move{
+                let result=litshop_plugins::agent_profiles::default_registry_path().and_then(|path|AgentRegistry::load(&path));
+                let _=tx.send(result);
+            }).detach();
+        }
     }
     fn edit(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending {
@@ -256,16 +320,10 @@ impl StudyAgentsDialog {
         // A saved profile is sufficient. A user-supplied role alias is
         // optional; default to its actual name plus role, never an empty entry.
         let name=if name.is_empty() {
-            let mut base=format!("{} · {}", profile.name, i18n::compact(role_key(role)));
-            if base.len()>112 {
-                let mut end=112;while !base.is_char_boundary(end){end-=1;}base.truncate(end);
-            }
-            if self.snapshot.agent_bindings.iter().any(|b|!b.retired && Some(&b.id)!=d.id.as_ref() && b.name.eq_ignore_ascii_case(&base)) {
-                base.push(' ');base.push_str(&profile.id.chars().take(8).collect::<String>());
-            }
-            base
+            default_member_name(&profile.name,i18n::compact(role_key(role)),self.snapshot.agent_bindings.iter()
+                .filter(|b|!b.retired&&Some(&b.id)!=d.id.as_ref()).map(|b|b.name.as_str()))
         }else{name};
-        if !retained_profile(&self.registry,Some(role),&profile){
+        if !self.refresh.ready||!retained_profile(&self.registry,Some(role),&profile){
             self.error=Some(i18n::text("study.agent.ineligible").into());cx.notify();return;
         }
         let operation = if let Some(id) = d.id.clone() {
@@ -289,7 +347,7 @@ impl StudyAgentsDialog {
     // The three operational roles are always discoverable. Selecting a saved
     // profile declares only the missing role; no process, access or run.
     fn pool_header(&self, role:StudyAgentRole, cx:&mut Context<Self>) -> Div {
-        let can_add= !self.pending && self.draft.is_none() && self.retire.is_none();
+        let can_add= self.refresh.ready && !self.pending && self.draft.is_none() && self.retire.is_none();
         div().w_full().h(px(30.)).px_1().flex().items_center().gap_2()
             .child(ds::icon(role_icon_name(role),ds::MUTED,22.))
             .child(div().flex_1().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text(role_key(role))))
@@ -331,23 +389,24 @@ impl StudyAgentsDialog {
                 m
             });
         let weak = cx.weak_entity();
-        let candidates=eligible_profiles(&self.registry,d.role);
+        let candidates=if self.refresh.ready{eligible_profiles(&self.registry,d.role)}else{vec![]};
         let have_candidates=!candidates.is_empty();
+        let labels=profile_picker_labels(&self.registry.profiles);
         let profile_menu = Button::new("study-role-profile")
             .small()
             .disabled(!have_candidates||self.pending)
             .label(
-                d.profile.as_ref().filter(|p|retained_profile(&self.registry,d.role,p))
-                    .map(profile_label)
-                    .unwrap_or_else(||i18n::compact(if expected_role.is_some()&&!have_candidates{"study.agent.no-eligible-profiles"}else{"study.agent.choose-profile"}).into()),
+                d.profile.as_ref().filter(|p|self.refresh.ready&&retained_profile(&self.registry,d.role,p))
+                    .map(|p|profile_picker_label(&labels,p))
+                    .unwrap_or_else(||i18n::compact(if d.profile.is_some(){"study.agent.profile-stale"}else if expected_role.is_some()&&!have_candidates{"study.agent.no-eligible-profiles"}else{"study.agent.choose-profile"}).into()),
             )
             .dropdown_menu(move |menu, _, _| {
                 let mut m=menu;
                 for profile in candidates.clone(){
                     let w=weak.clone();
-                    m=m.item(PopupMenuItem::new(profile_label(&profile)).on_click(move|_,_,cx|{
+                    m=m.item(PopupMenuItem::new(profile_picker_label(&labels,&profile)).on_click(move|_,_,cx|{
                         let _=w.update(cx,|this,cx|{
-                            if this.pending{return;}
+                            if this.pending||!this.refresh.ready{return;}
                             if let Some(d)=this.draft.as_mut().filter(|d|d.name.entity_id()==draft_id&&d.role==expected_role){
                                 if retained_profile(&this.registry,d.role,&profile){d.profile=Some(profile.clone());}
                             }
@@ -357,7 +416,7 @@ impl StudyAgentsDialog {
                 }
                 m
             });
-        let ready = !self.pending
+        let ready = self.refresh.ready && !self.pending
             && d.profile.as_ref().is_some_and(|p|retained_profile(&self.registry,d.role,p));
         div()
             .flex()
@@ -423,7 +482,10 @@ impl StudyAgentsDialog {
 }
 impl Render for StudyAgentsDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Retiring an existing membership does not depend on the registry.
+        // Keep that action available even if the catalog reader fails.
         let editable = !self.pending && self.draft.is_none() && self.retire.is_none();
+        let labels=profile_picker_labels(&self.registry.profiles);
         div()
             .size_full()
             .bg(rgb(ds::SURFACE))
@@ -445,22 +507,13 @@ impl Render for StudyAgentsDialog {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(approval_visible(&self.snapshot.name)),
                     )
-                    .child(
-                        ds::action(
-                            "study-role-refresh",
-                            "refresh",
-                            i18n::action("agent.refresh"),
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_profiles(cx))),
-                    )
             )
             .children(
                 self.registry
                     .profiles
                     .iter()
                     .all(|p| !p.enabled)
-                    .then(|| muted(i18n::text("study.agent.no-profiles"))),
+                    .then(|| muted(i18n::text(if self.refresh.failed{"agent.catalog.scan-failed"}else if !self.refresh.ready{"study.busy"}else{"study.agent.no-profiles"}))),
             )
             .children(self.draft.as_ref().map(|d| self.render_draft(d, cx)))
             .children(
@@ -551,7 +604,7 @@ impl Render for StudyAgentsDialog {
                                     }
                                 };
                                 let name = profile
-                                    .map(|p| approval_visible(&p.name))
+                                    .map(|p| profile_picker_label(&labels,p))
                                     .unwrap_or_else(|| approval_visible(&b.profile_name_hint));
                                 div()
                                     .rounded_md()
@@ -656,7 +709,7 @@ impl Render for StudyAgentsDialog {
                             i18n::action("study.agent.close"),
                             true,
                         )
-                        .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                        .on_click(cx.listener(|this, _, window, cx| this.close(window,cx))),
                     ),
             )
     }
@@ -677,13 +730,16 @@ impl AgentWindow {
             .context(i18n::text("study.stale"))?;
         let root = root.to_owned();
         let snapshot = snapshot.clone();
-        let registry = litshop_plugins::agent_profiles::default_registry_path()
-            .and_then(|p| AgentRegistry::load(&p));
         owned_dialog::open(
             window,
             cx,
             DialogSpec::new(i18n::text("study.agent.title"), 590., 440.).min_size(480., 340.),
-            move |owner, _, cx| StudyAgentsDialog::new(owner, root, snapshot, registry, cx),
+            move |owner, window, cx| {
+                // WM_CLOSE (X/Alt-F4) must restore the same native owner
+                // before its modal HWND is removed, just like the footer.
+                window.on_window_should_close(cx,|w,cx|owned_dialog::prepare_child_close(w,cx));
+                StudyAgentsDialog::new(owner, root, snapshot, cx)
+            },
         )?;
         Ok(())
     }
@@ -694,9 +750,9 @@ impl AgentWindow {
 mod eligibility_tests{
     use super::*;
     #[test]
-    fn all_five_role_glyphs_are_distinct_embedded_and_neutral(){
+    fn all_six_role_glyphs_are_distinct_embedded_and_neutral(){
         let glyphs=StudyAgentRole::SELECTABLE.map(role_icon_name);
-        assert_eq!(glyphs,["agent-coordinator","agent-executor","agent-verifier","agent-writer","agent-reviewer"]);
+        assert_eq!(glyphs,["agent-coordinator","agent-executor","agent-verifier","agent-writer","agent-reviewer","agent-researcher"]);
         let mut figures=std::collections::BTreeSet::new();
         for name in glyphs {
             let bytes=gpui::AssetSource::load(&ds::DesignAssets,&format!("lit/icons/{name}.svg")).unwrap().unwrap();
@@ -705,6 +761,56 @@ mod eligibility_tests{
             assert!(!svg.contains("cx=\"17.2\" cy=\"17.2\" r=\"5.4\""),"role glyph must not use the retired corner badge");
             assert!(figures.insert(svg.to_owned()),"role glyphs must be distinct");
         }
+    }
+    #[test]
+    fn registry_refresh_discards_older_worker_and_retries_automatic_poll(){
+        let mut refresh=ProfileRefresh::new();
+        assert!(refresh.due(Instant::now()));
+        let initial=refresh.epoch;
+        let(_tx,rx)=mpsc::sync_channel(1);
+        refresh.job=Some((initial,rx));
+        refresh.invalidate();
+        assert!(!refresh.accepts(initial));
+        assert!(!refresh.ready);
+        assert!(!refresh.due(Instant::now()),"at most one reader");
+        refresh.job=None;
+        assert!(refresh.due(Instant::now()),"new generation starts automatically");
+        assert!(refresh.accepts(refresh.epoch));
+        refresh.requested=false;
+        refresh.next=Instant::now()+REGISTRY_POLL;
+        assert!(!refresh.due(Instant::now()));
+        assert!(refresh.due(refresh.next));
+    }
+    #[test]
+    fn duplicate_picker_labels_are_human_readable_and_exact_selection_stays_private(){
+        let dir=tempfile::tempdir().unwrap();
+        let first=AgentProfile::new("同名模型".into(),dir.path().join("first")).unwrap();
+        let mut second=AgentProfile::new("同名模型".into(),dir.path().join("second")).unwrap();
+        let third=AgentProfile::new("1 · 同名模型".into(),dir.path().join("third")).unwrap();
+        second.roles.verifier=false;
+        let mut registry=AgentRegistry::default();registry.profiles.extend([first.clone(),second.clone(),third.clone()]);
+        let labels=profile_picker_labels(&registry.profiles);
+        assert_eq!(profile_picker_label(&labels,&first),"1 · 同名模型");
+        assert_eq!(profile_picker_label(&labels,&second),"2 · 同名模型");
+        assert_eq!(profile_picker_label(&labels,&third),"3 · 1 · 同名模型");
+        assert_eq!(labels.values().collect::<std::collections::BTreeSet<_>>().len(),3);
+        assert!(labels.values().all(|label|!registry.profiles.iter().any(|p|label.contains(p.id.as_str())||label.contains(&p.id[..8]))));
+        assert!(retained_profile(&registry,Some(StudyAgentRole::Executor),&second));
+        assert!(!retained_profile(&registry,Some(StudyAgentRole::Verifier),&second));
+        assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Verifier)),vec![first.clone(),third]);
+        let unique=profile_picker_labels(&[first.clone()]);assert_eq!(profile_picker_label(&unique,&first),"同名模型");
+        // An unavailable old assignment may be cleared even when no new
+        // profile can be selected. No candidate and no assignment is inert.
+        assert!(!profile_picker_enabled(false,false,false));
+        assert!(profile_picker_enabled(false,false,true));
+        assert!(profile_picker_enabled(false,true,false));
+        assert!(!profile_picker_enabled(true,true,true));
+        // Existing aliases and case differences are respected, with a bounded,
+        // human-readable suffix and no generated profile identifier.
+        assert_eq!(default_member_name("Same","执行",["same · 执行","Same · 执行 · 2"]),"Same · 执行 · 3");
+        let long="研究".repeat(100);
+        let base=default_member_name(&long,"执行",[]);let next=default_member_name(&long,"执行",[base.as_str()]);
+        assert!(base.len()<=112&&next.len()<=128&&next.ends_with(" · 2"));
     }
     #[test]
     fn role_picker_uses_only_exact_enabled_matching_profiles(){
@@ -717,9 +823,9 @@ mod eligibility_tests{
         disabled.enabled=false;
         let reviewer=AgentProfile::new("All roles".into(),dir.path().join("reviewer")).unwrap();
         let mut verifier=AgentProfile::new("Only verifier".into(),dir.path().join("verifier")).unwrap();
-        for role in AgentRoles::ALL{verifier.roles.set(role,role==AgentRoleKind::Verifier);}
+        for role in AgentRoles::RESEARCH{verifier.roles.set(role,role==AgentRoleKind::Verifier);}
         let mut writer=AgentProfile::new("Only writer".into(),dir.path().join("writer")).unwrap();
-        for role in AgentRoles::ALL{writer.roles.set(role,role==AgentRoleKind::Writer);}
+        for role in AgentRoles::RESEARCH{writer.roles.set(role,role==AgentRoleKind::Writer);}
         let mut registry=AgentRegistry::default();registry.profiles.extend([coordinator.clone(),executor.clone(),disabled.clone(),reviewer.clone(),verifier.clone(),writer.clone()]);
         assert!(eligible_profiles(&registry,None).is_empty());
         assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Coordinator)),vec![coordinator.clone(),reviewer.clone()]);
@@ -734,3 +840,5 @@ mod eligibility_tests{
         assert!(!retained_profile(&registry,Some(StudyAgentRole::Coordinator),&coordinator));
     }
 }
+
+#[path="study_board_role_dialog.rs"] mod board_role_dialog;

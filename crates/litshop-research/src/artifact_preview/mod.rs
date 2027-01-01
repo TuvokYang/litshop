@@ -1,0 +1,161 @@
+//! Local owner artifact presentation. The host must hold the independently
+//! approved, still-live ResearchSessionLease. This module is not an Agent
+//! tool, unauthenticated RPC command, path resolver or workspace browser.
+//! Only exact current verified committed receipts may issue opaque tickets.
+pub mod svg;
+pub mod static_html;
+use crate::{ResearchSessionLease,study_workspace::RelativePath,workspace_artifact::{ArtifactSnapshot,MAX_ARTIFACT_BYTES}};
+use anyhow::{ensure,Context,Result};
+use base64::{engine::general_purpose::STANDARD,Engine};
+use litshop_plugins::acp::WorkspaceArtifactReceipt;
+use serde::{Deserialize,Serialize};
+use std::{collections::BTreeMap,sync::Arc,time::{Duration,Instant}};
+use uuid::Uuid;
+
+const MAX_TICKETS:usize=256;
+const TICKET_LIFETIME:Duration=Duration::from_secs(300);
+const MAX_SAFE_INTEGER:u64=9_007_199_254_740_991;
+const MAX_DOCUMENT_JSON:usize=450*1024; // below the 512 KiB framed host budget
+const MAX_RASTER_EDGE:u32=224;
+fn canonical_uuid(s:&str)->bool{Uuid::parse_str(s).is_ok_and(|id|!id.is_nil()&&id.to_string()==s)}
+fn digest(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct ArtifactPreviewScope{pub project_id:String,pub task_id:String,pub view_revision:u64}
+impl ArtifactPreviewScope{fn valid(&self)->bool{canonical_uuid(&self.project_id)&&canonical_uuid(&self.task_id)&&(1..=MAX_SAFE_INTEGER).contains(&self.view_revision)}}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum ArtifactDocumentKind{Source,Svg,Html}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum ArtifactAction{Open,Preview}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct ArtifactFileRef{pub workspace_id:String,pub generation:u64,pub relative_path:String,pub sha256:String}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct ArtifactRef{pub project_id:String,pub receipt_id:String,pub file:ArtifactFileRef,pub kind:ArtifactDocumentKind,pub document_handle:String,pub actions:Vec<ArtifactAction>}
+/// Exact current view request; no raw path, root or arbitrary file selector.
+/// The relative path inside the reference is checked against the held ticket
+/// byte-for-byte, never used as the authority to select a file.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct ArtifactPreviewRequest{pub project_id:String,pub task_id:String,pub view_revision:u64,pub artifact:ArtifactRef,pub action:ArtifactAction}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ArtifactDocumentProjection{
+    pub project_id:String,pub task_id:String,pub view_revision:u64,pub artifact:ArtifactRef,pub source_text:String,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub rendered:Option<StaticArtifactProjection>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub preview_unavailable:Option<bool>,
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+#[serde(tag="kind",rename_all="camelCase",rename_all_fields="camelCase")]
+pub enum StaticArtifactProjection{
+    /// Straight-alpha RGBA bytes produced by the restricted Rust renderer.
+    /// The client paints ImageData; no original SVG enters a live DOM.
+    SvgRaster{width:u32,height:u32,rgba_base64:String},
+    /// Text/layout-only; no URI, active element, link action or style fields.
+    HtmlDocument{blocks:Vec<HtmlBlock>,omitted_resources:usize},
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub enum HtmlTextStyle{Paragraph,Heading,Quote,Code,ListItem,Formula}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct HtmlCell{pub text:String,pub header:bool}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+#[serde(tag="kind",rename_all="camelCase",rename_all_fields="camelCase")]
+pub enum HtmlBlock{
+    Text{style:HtmlTextStyle,text:String,#[serde(skip_serializing_if="Option::is_none")] heading_level:Option<u8>},
+    TableRow{cells:Vec<HtmlCell>},
+    Divider,
+}
+struct Ticket{reference:ArtifactRef,receipt:WorkspaceArtifactReceipt,expires:Instant}
+/// Owned by the actual local application view. Clear/drop on view replacement
+/// or close. Tickets are random per instance, strictly bound to the current
+/// project/task/view revision and live READ lease, and never persisted/synced.
+pub struct OwnerArtifactPreview{lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,workspace_id:String,generation:u64,tickets:BTreeMap<String,Ticket>,revoked:bool}
+impl OwnerArtifactPreview{
+    pub fn new(lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope)->Result<Self>{
+        ensure!(scope.valid(),"invalid artifact view scope");
+        let (project,task,generation)=lease.artifact_preview_scope().context("artifact workspace read unavailable")?;
+        ensure!(project==scope.project_id&&task==scope.task_id&&(1..=MAX_SAFE_INTEGER).contains(&generation),"artifact view scope differs from reviewed lease");
+        Ok(Self{lease,scope,workspace_id:Uuid::new_v4().simple().to_string(),generation,tickets:BTreeMap::new(),revoked:false})
+    }
+    pub fn scope(&self)->&ArtifactPreviewScope{&self.scope}
+    fn current(&self)->Result<()>{
+        ensure!(!self.revoked&&self.lease.artifact_preview_scope()==Some((self.scope.project_id.as_str(),self.scope.task_id.as_str(),self.generation)),"artifact authority unavailable");Ok(())
+    }
+    /// A receipt comes from the trusted actual committed workspace mutation,
+    /// not a provider text claim or untrusted webview. Independently verify
+    /// the durable current transaction/read now, before publishing the opaque
+    /// reference; bytes are discarded until an exact current owner action.
+    pub fn publish(&mut self,receipt:WorkspaceArtifactReceipt)->Result<ArtifactRef>{
+        self.current()?;
+        ensure!(receipt.project_id==self.scope.project_id&&receipt.generation==self.generation&&canonical_uuid(&receipt.receipt_id)&&digest(&receipt.sha256),"invalid artifact receipt scope");
+        RelativePath::new(receipt.path.clone())?;
+        let kind=kind_for_path(&receipt.path).context("unsupported artifact source")?;
+        let snapshot=self.lease.read_workspace_artifact(receipt.clone())?;
+        checked_text(&snapshot)?;self.current()?;
+        let now=Instant::now();self.tickets.retain(|_,t|t.expires>now);
+        if let Some(ticket)=self.tickets.values().find(|t|t.receipt==receipt){return Ok(ticket.reference.clone());}
+        ensure!(self.tickets.len()<MAX_TICKETS,"artifact ticket budget exceeded");
+        let handle=Uuid::new_v4().simple().to_string();
+        let actions=if kind==ArtifactDocumentKind::Source{vec![ArtifactAction::Open]}else{vec![ArtifactAction::Open,ArtifactAction::Preview]};
+        let reference=ArtifactRef{project_id:receipt.project_id.clone(),receipt_id:receipt.receipt_id.clone(),file:ArtifactFileRef{workspace_id:self.workspace_id.clone(),generation:receipt.generation,relative_path:receipt.path.clone(),sha256:receipt.sha256.clone()},kind,document_handle:handle.clone(),actions};
+        self.tickets.insert(handle,Ticket{reference:reference.clone(),receipt,expires:now+TICKET_LIFETIME});Ok(reference)
+    }
+    /// Host-only adapter for exact issued UI intent. No fallback to a direct
+    /// filesystem read, no new grant, no lookup by user-supplied path/hash.
+    pub fn read(&self,request:&ArtifactPreviewRequest)->Result<ArtifactDocumentProjection>{
+        self.current()?;
+        ensure!(request.project_id==self.scope.project_id&&request.task_id==self.scope.task_id&&request.view_revision==self.scope.view_revision,"stale artifact view");
+        let ticket=self.tickets.get(&request.artifact.document_handle).context("artifact ticket unavailable")?;
+        ensure!(ticket.expires>Instant::now()&&ticket.reference==request.artifact&&ticket.reference.actions.contains(&request.action),"artifact ticket mismatch or expired");
+        let snapshot=self.lease.read_workspace_artifact(ticket.receipt.clone())?;
+        let source_text=checked_text(&snapshot)?.to_owned();
+        let mut document=ArtifactDocumentProjection{project_id:self.scope.project_id.clone(),task_id:self.scope.task_id.clone(),view_revision:self.scope.view_revision,artifact:ticket.reference.clone(),source_text,rendered:None,preview_unavailable:None};
+        if request.action==ArtifactAction::Preview{
+            match render_static(ticket.reference.kind,&snapshot){Ok(rendered)=>document.rendered=Some(rendered),Err(_)=>document.preview_unavailable=Some(true)}
+            if serde_json::to_vec(&document)?.len()>MAX_DOCUMENT_JSON{document.rendered=None;document.preview_unavailable=Some(true);}
+        }
+        ensure!(serde_json::to_vec(&document)?.len()<=MAX_DOCUMENT_JSON,"artifact response exceeds view budget");
+        self.current()?;ensure!(ticket.expires>Instant::now(),"artifact ticket expired");Ok(document)
+    }
+    pub fn revoke(&mut self){self.revoked=true;self.tickets.clear()}
+}
+fn checked_text(snapshot:&ArtifactSnapshot)->Result<&str>{
+    let text=snapshot.text().context("artifact source is not UTF-8")?;
+    ensure!(text.len()<=MAX_ARTIFACT_BYTES&&!text.contains('\0'),"artifact source outside text budget");Ok(text)
+}
+fn kind_for_path(path:&str)->Option<ArtifactDocumentKind>{
+    let name=path.rsplit('/').next()?;let suffix=name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match suffix.as_str(){"svg"=>Some(ArtifactDocumentKind::Svg),"html"|"htm"=>Some(ArtifactDocumentKind::Html),"md"|"markdown"|"txt"|"rs"|"py"|"r"|"js"|"mjs"|"jsx"|"ts"|"tsx"|"c"|"h"|"cpp"|"hpp"|"java"|"css"|"json"|"toml"|"yaml"|"yml"|"csv"|"tsv"|"tex"|"sh"|"ps1"|"log"|"xml"|"sql"=>Some(ArtifactDocumentKind::Source),_=>None}
+}
+fn render_static(kind:ArtifactDocumentKind,snapshot:&ArtifactSnapshot)->Result<StaticArtifactProjection>{
+    match kind{
+        ArtifactDocumentKind::Svg=>{
+            let raster=svg::render_bounded(snapshot.bytes(),MAX_RASTER_EDGE)?;
+            let mut rgba=raster.rgba;
+            // tiny-skia uses premultiplied RGBA; browser ImageData expects
+            // straight alpha. No browser SVG parser, navigation or URL.
+            for p in rgba.chunks_exact_mut(4){let a=u32::from(p[3]);if a==0{p[..3].fill(0);}else if a<255{for c in &mut p[..3]{*c=((u32::from(*c)*255+a/2)/a).min(255) as u8;}}}
+            ensure!(raster.width<=MAX_RASTER_EDGE&&raster.height<=MAX_RASTER_EDGE&&rgba.len()==(raster.width as usize)*(raster.height as usize)*4,"invalid SVG raster");
+            Ok(StaticArtifactProjection::SvgRaster{width:raster.width,height:raster.height,rgba_base64:STANDARD.encode(rgba)})
+        }
+        ArtifactDocumentKind::Html=>{
+            let document=static_html::parse(snapshot.bytes())?;
+            let blocks=document.blocks.into_iter().map(|block|match block{
+                static_html::Block::Text{kind,text}=>{let (style,heading_level)=match kind{
+                    static_html::TextKind::Paragraph=>(HtmlTextStyle::Paragraph,None),static_html::TextKind::Heading(level)=>(HtmlTextStyle::Heading,Some(level)),static_html::TextKind::Quote=>(HtmlTextStyle::Quote,None),static_html::TextKind::Code=>(HtmlTextStyle::Code,None),static_html::TextKind::ListItem=>(HtmlTextStyle::ListItem,None),static_html::TextKind::Formula=>(HtmlTextStyle::Formula,None)};HtmlBlock::Text{style,text,heading_level}},
+                static_html::Block::TableRow(row)=>HtmlBlock::TableRow{cells:row.into_iter().map(|c|HtmlCell{text:c.text,header:c.header}).collect()},
+                static_html::Block::Divider=>HtmlBlock::Divider,
+            }).collect();
+            Ok(StaticArtifactProjection::HtmlDocument{blocks,omitted_resources:document.omitted_resources})
+        }
+        ArtifactDocumentKind::Source=>anyhow::bail!("source-only artifact"),
+    }
+}

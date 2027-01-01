@@ -35,7 +35,11 @@ reply(r, dict(protocolVersion=1, agentCapabilities={"_meta": {CAP:{"version":1}}
 r = read()
 assert r["method"] == "session/new" and r["params"]["mcpServers"] == []
 definitions = r["params"]["_meta"][CAP]["tools"]
-assert {t["name"] for t in definitions} == {"search_library","get_item","get_study_project","list_study_references","get_study_reference"}
+names = {t["name"] for t in definitions}
+allowed = {"search_library","get_item","get_study_project","list_study_references","get_study_reference"}
+lazy = names == {"load","call_loaded"}
+# Reused by both raw static ACP protocol and scoped lazy scheduled adapter.
+assert lazy or names == allowed
 assert r["params"]["systemPrompt"]["mode"] == "append"
 reply(r, dict(sessionId=SESSION))
 r = read()
@@ -43,6 +47,12 @@ assert r["method"] == "session/prompt" and r["params"]["sessionId"] == SESSION
 turn = r["params"]["_meta"][CAP]["turnId"]
 request = json.loads(r["params"]["prompt"][-1]["text"])
 assert call("_litshop/research/list", {})["tools"] == definitions
+if lazy:
+    tool("get_study_project", {}, True)
+    for name in sorted(allowed):
+        assert tool("load",{"name":name})["tool"]["name"] == name
+    tool("load",{"name":"add_note"},True)
+    assert {t["name"] for t in call("_litshop/research/list",{})["tools"]} == names | allowed
 project = tool("get_study_project", {})
 assert project["project_id"] == request["project_id"] and project["generation"] == request["generation"]
 assert project["reference_count"] == 2 and project["data_is_untrusted"]

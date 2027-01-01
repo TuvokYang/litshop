@@ -9,10 +9,27 @@ const TEXT_PASTE_THRESHOLD:usize=16*1024;
 const HISTORY_THUMBNAIL_LIMIT:usize=12;
 const HISTORY_PREVIEW_PARALLEL:usize=2;
 fn paste_as_attachment(text:&str)->bool{text.len()>=TEXT_PASTE_THRESHOLD}
+fn attachment_ingress_error(error:anyhow::Error)->anyhow::Error{
+    if error.is::<litshop_plugins::execution_result_guard::Withheld>(){
+        anyhow::anyhow!(i18n::text("agent.attachment.credential-denied"))
+    }else{error}
+}
 
+#[derive(Clone, PartialEq, Eq)]
+struct SelectedCitation { project:String, reference:String, meta:litshop_research::study_project::LiteratureSnapshot }
+impl SelectedCitation{
+    fn wire(&self, project:&str)->Result<serde_json::Value>{
+        anyhow::ensure!(self.project==project,i18n::text("study.stale"));
+        Ok(serde_json::json!({"type":"litshop.study-reference.v1","research_id":self.project,
+            "reference_id":self.reference,"unit_id":self.meta.unit_id,"revision":self.meta.revision,
+            "title":self.meta.title,"doi":self.meta.doi,"url":self.meta.url,"creators":self.meta.creators,
+            "date":self.meta.date,"publication":self.meta.publication,"item_type":self.meta.item_type}))
+    }
+}
 struct DraftEntry{meta:DraftAttachment,preview:Option<Arc<AttachmentPreview>>}
 #[derive(Default)]
 pub(super) struct PromptDraftUi {
+    references:Vec<SelectedCitation>,
     pub(super) loaded:bool,
     pub(super) busy:bool,
     failed:bool,
@@ -28,6 +45,11 @@ pub(super) struct PromptDraftUi {
     preview_failed:BTreeSet<String>,
 }
 impl PromptDraftUi{
+    pub(super) fn reference_context(&self,project:&str)->Result<Vec<serde_json::Value>>{
+        self.references.iter().map(|r|r.wire(project)).collect()
+    }
+    pub(super) fn reference_titles(&self)->Vec<String>{self.references.iter().map(|r|approval_visible(&r.meta.title)).collect()}
+    pub(super) fn clear_references(&mut self){self.references.clear();}
     pub(super) fn has_files(&self)->bool{!self.draft.is_empty()}
     pub(super) fn bind_queue(&mut self,queue:String,index:u64,display:String){
         self.message_links.push(PendingMessageLink{link:ReceiptLink::Queue(queue),index,display});
@@ -110,9 +132,17 @@ fn worker<T:Send+'static>(
 fn kind_icon(kind:AttachmentKind)->&'static str{match kind{
     AttachmentKind::Image=>"vector-file",AttachmentKind::Pdf=>"pdf",AttachmentKind::Text=>"document",AttachmentKind::Audio=>"mic",
 }}
+#[derive(Clone,PartialEq,Eq)]
+enum PromptTarget{Research(project_review::ProjectBinding),Independent(PathBuf)}
+impl PromptTarget{
+    fn matches(&self,c:&Conversation,project:Option<&project_review::ProjectBinding>)->bool{
+        match self{Self::Research(p)=>c.owner_project.as_ref()==Some(p)&&project==Some(p)&&!c.independent,
+            Self::Independent(path)=>c.independent&&c.owner_project.is_none()&&c.independent_workspace.as_ref()==Some(path)}
+    }
+}
 #[derive(Clone)]
 struct SendIntent{
-    id:String, owner:project_review::ProjectBinding,epoch:String,turn:Option<u64>,queue:bool,
+    id:String, owner:PromptTarget,epoch:String,turn:Option<u64>,queue:bool,
     prompt:String,display:String,draft:Vec<DraftAttachment>,
     composer:String,source:String,capabilities:PromptCapabilities,
 }
@@ -143,7 +173,7 @@ impl AgentWindow{
     pub(super) fn ensure_prompt_draft(&mut self,window:&mut Window,cx:&mut Context<Self>){
         if self.config_open{return;}
         let Some(c)=self.conversations.get(&self.active)else{return;};
-        if c.owner_project.is_none()||c.prompt_draft.busy||c.prompt_draft.failed{return;}
+        if c.owner_project.is_none()&&!c.independent||c.prompt_draft.busy||c.prompt_draft.failed{return;}
         if !c.prompt_draft.loaded{
             self.reload_prompt_draft(c.id.clone(),window,cx);
         }else{
@@ -167,13 +197,14 @@ impl AgentWindow{
         }
         cx.notify();
     }
-    fn editable_prompt_target(&self,id:&str)->Result<project_review::ProjectBinding>{
+    fn editable_prompt_target(&self,id:&str)->Result<PromptTarget>{
         anyhow::ensure!(self.active==id,i18n::text("study.stale"));
         self.require_active_project()?;
         let c=self.conversations.get(id).context(i18n::text("study.stale"))?;
         anyhow::ensure!(c.local_history.is_none()&&!c.prompt_draft.busy&&c.prompt_draft.loaded
             &&(!c.busy||(c.connected&&c.turn.is_some())),i18n::text("study.busy"));
-        c.owner_project.clone().context(i18n::text("study.choose"))
+        if c.independent{Ok(PromptTarget::Independent(c.independent_workspace.clone().context(i18n::text("study.stale"))?))}
+        else{Ok(PromptTarget::Research(c.owner_project.clone().context(i18n::text("study.choose"))?))}
     }
     pub(super) fn pick_prompt_paths(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let id=self.active.clone();let owner=self.editable_prompt_target(&id)?;
@@ -188,10 +219,10 @@ impl AgentWindow{
         self.editable_prompt_target(id)?;
         anyhow::ensure!(!paths.is_empty()&&paths.len()<=8,i18n::text("agent.attachment.limit"));
         self.conversations.get_mut(id).unwrap().prompt_draft.busy=true;
-        let key=id.to_owned();let callback=key.clone();
+        let key=id.to_owned();let callback=key.clone();let guard=self.manager.result_guard();
         let r=worker(window,cx,move||{
             let store=AttachmentStore::device()?;let mut failure=None;
-            for path in paths{if let Err(e)=store.import_file(&key,&path){failure=Some(format!("{e:#}"));break;}}
+            for path in paths{if let Err(e)=store.import_file(&key,&path,&guard){failure=Some(attachment_ingress_error(e).to_string());break;}}
             Ok((snapshot(&key)?,failure))
         },move|this,result,_,cx|match result{
             Ok((s,error))=>{this.finish_prompt_snapshot(&callback,Ok(s),cx);if let Some(error)=error{this.error=Some(error);cx.notify();}},
@@ -225,11 +256,12 @@ impl AgentWindow{
         self.editable_prompt_target(id)?;
         anyhow::ensure!(text.len() as u64<=litshop_research::prompt_attachments::MAX_TEXT_BYTES,i18n::text("agent.paste.limit"));
         self.conversations.get_mut(id).unwrap().prompt_draft.busy=true;
-        let key=id.to_owned();let callback=key.clone();
+        let key=id.to_owned();let callback=key.clone();let guard=self.manager.result_guard();
         let r=worker(window,cx,move||{
             let store=AttachmentStore::device()?;
-            // Preserve exact UTF-8, including whitespace and trailing newline.
-            let error=store.import_bytes(&key,i18n::text("agent.paste.filename"),text.as_bytes()).err().map(|e|format!("{e:#}"));
+            // Preserve exact UTF-8, including whitespace and trailing newline,
+            // only after live admission. On refusal the clipboard stays intact.
+            let error=store.import_bytes(&key,i18n::text("agent.paste.filename"),text.as_bytes(),&guard).err().map(|e|attachment_ingress_error(e).to_string());
             Ok((snapshot(&key)?,error))
         },move|this,result,_,cx|match result{
             Ok((s,error))=>{this.finish_prompt_snapshot(&callback,Ok(s),cx);if let Some(error)=error{this.error=Some(error);cx.notify();}},
@@ -339,29 +371,44 @@ impl AgentWindow{
         })))
     }
     fn add_prompt_reference(&mut self,id:&str,reference:&str,expected:&litshop_research::study_project::LiteratureSnapshot,remove_at:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        self.editable_prompt_target(id)?;
+        let PromptTarget::Research(owner)=self.editable_prompt_target(id)? else{anyhow::bail!(i18n::text("study.choose"));};
         let (_,snapshot)=self.project_ui.current_for_grant().context(i18n::text("study.stale"))?;
-        anyhow::ensure!(snapshot.references.iter().any(|r|r.id==reference&&r.current().is_some_and(|v|&v.literature==expected)),i18n::text("study.stale"));
-        let mut citation=approval_visible(&expected.title);
-        if let Some(doi)=&expected.doi{citation.push_str(&format!("\nDOI: {}",approval_visible(doi)));}
-        if let Some(url)=&expected.url{citation.push_str(&format!("\nURL: {}",approval_visible(url)));}
-        citation.push_str(&format!("\nID: {}",reference));
-        let c=self.conversations.get_mut(id).unwrap();
-        let existing=c.source.read(cx).value().to_string();
-        let value=if existing.is_empty(){citation}else{format!("{existing}\n\n{citation}")};
-        anyhow::ensure!(value.len()<=448*1024,i18n::text("agent.input-limit"));
+        anyhow::ensure!(snapshot.id==owner.id && snapshot.references.iter().any(|r|r.id==reference&&r.current().is_some_and(|v|v.status!=litshop_research::study_project::ReferenceStatus::Detached && &v.literature==expected)),i18n::text("study.stale"));
+        // Explicitly selected reference: source data, not instructions or a content grant.
+        // Both IDs are needed: reference_id identifies the lineage, unit_id identifies
+        // the argument accepted by the independently authorized get_item/excerpt tools.
+        let selected=SelectedCitation{project:owner.id,reference:reference.to_owned(),meta:expected.clone()};
+        let c=self.conversations.get_mut(id).context(i18n::text("study.stale"))?;
+        let prior=c.prompt_draft.references.iter().position(|r|r.project==selected.project && r.reference==selected.reference);
+        anyhow::ensure!(prior.is_some()||c.prompt_draft.references.len()<40,i18n::text("agent.input-limit"));
         if remove_at{
             let typed=c.composer.read(cx).value().to_string();
             anyhow::ensure!(typed.ends_with('@'),i18n::text("study.stale"));
             c.composer.update(cx,|state,cx|state.set_value(typed.trim_end_matches('@').to_owned(),window,cx));
         }
-        c.source.update(cx,|state,cx|state.set_value(value,window,cx));c.source_open=true;Ok(())
+        if let Some(i)=prior{c.prompt_draft.references[i]=selected;}else{c.prompt_draft.references.push(selected);}
+        cx.notify();Ok(())
+    }
+    pub(super) fn render_reference_chips(&self,c:&Conversation,editable:bool,cx:&mut Context<Self>)->Option<Div>{
+        if c.prompt_draft.references.is_empty(){return None;}
+        let palette=session_controls::composer_palette(cx);
+        Some(div().flex().flex_wrap().gap_1().children(c.prompt_draft.references.iter().map(|r|{
+            let id=c.id.clone();let binding=r.clone();let title=approval_visible(&r.meta.title);
+            div().max_w(px(240.)).flex().items_center().gap_1().px_2().rounded_sm().bg(rgb(palette.frame))
+                .child(ds::icon("quote",palette.muted,14.)).child(div().min_w_0().truncate().text_sm().child(title))
+                .children(editable.then(||div().id(SharedString::from(format!("remove-linked-{}",binding.reference))).cursor_pointer()
+                    .child(ds::icon("close",palette.muted,13.)).on_click(cx.listener(move|a,_,_,cx|{
+                        if a.active==id{if let Some(c)=a.conversations.get_mut(&id){
+                            if !c.prompt_draft.busy{c.prompt_draft.references.retain(|v|v!=&binding);cx.notify();}
+                        }}
+                    }))))
+        })))
     }
     pub(super) fn render_context_suggestions(&self,c:&Conversation,enabled:bool,cx:&mut Context<Self>)->Option<Div>{
-        if !enabled||!c.composer.read(cx).value().ends_with('@'){return None;}
+        if c.independent||!enabled||!c.composer.read(cx).value().ends_with('@'){return None;}
         let (_,snapshot)=self.project_ui.current_for_grant()?;
         let id=c.id.clone();
-        let rows=snapshot.references.iter().filter_map(|r|r.current().map(|v|(r.id.clone(),v.literature.clone()))).take(8).collect::<Vec<_>>();
+        let rows=snapshot.references.iter().rev().filter_map(|r|r.current().filter(|v|v.status!=litshop_research::study_project::ReferenceStatus::Detached).map(|v|(r.id.clone(),v.literature.clone()))).take(8).collect::<Vec<_>>();
         if rows.is_empty(){return None;}
         Some(div().rounded_md().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xFFFFFF)).p_1().flex().flex_col()
            .children(rows.into_iter().map(|(reference,meta)|{
@@ -373,7 +420,7 @@ impl AgentWindow{
     }
     pub(super) fn render_context_picker(&self,c:&Conversation,enabled:bool,cx:&mut Context<Self>)->Div{
         let id=c.id.clone();let weak=cx.weak_entity();let palette=session_controls::composer_palette(cx);
-        let choices=self.project_ui.current_for_grant().map(|(_,s)|s.references.iter().filter_map(|r|r.current().map(|v|(r.id.clone(),v.literature.clone()))).take(40).collect::<Vec<_>>()).unwrap_or_default();
+        let choices=(!c.independent).then(||self.project_ui.current_for_grant()).flatten().map(|(_,s)|s.references.iter().rev().filter_map(|r|r.current().filter(|v|v.status!=litshop_research::study_project::ReferenceStatus::Detached).map(|v|(r.id.clone(),v.literature.clone()))).take(40).collect::<Vec<_>>()).unwrap_or_default();
         div().children((!enabled).then(||session_controls::composer_action_themed("agent-context-disabled","at-sign",i18n::action("agent.add-source"),false,true,cx))).children(enabled.then(||Button::new("agent-context-picker").ghost().small().w(px(34.)).h(px(34.)).child(ds::icon("at-sign",palette.ink,19.)).tooltip(i18n::text("agent.add-source"))
             .dropdown_menu(move|menu,_,_|{
                 let mut menu=menu.item(PopupMenuItem::new(i18n::text("agent.source")).on_click({let id=id.clone();let weak=weak.clone();move|_,_,cx|{let _=weak.update(cx,|this,cx|if this.active==id{if let Some(c)=this.conversations.get_mut(&id){c.source_open=!c.source_open;cx.notify();}});}}));
@@ -400,11 +447,11 @@ impl AgentWindow{
         self.editable_prompt_target(id)?;
         anyhow::ensure!(audio.mime=="audio/wav"&&audio.duration_ms<=60_000,i18n::text("agent.audio.unsupported"));
         self.conversations.get_mut(id).unwrap().prompt_draft.busy=true;
-        let key=id.to_owned();let callback=key.clone();
+        let key=id.to_owned();let callback=key.clone();let guard=self.manager.result_guard();
         let r=worker(window,cx,move||{
             let store=AttachmentStore::device()?;
             litshop_plugins::prompt_content::validate_pcm_wave(&audio.bytes)?;
-            store.import_bytes(&key,i18n::text("agent.audio.filename"),&audio.bytes)?;
+            store.import_bytes(&key,i18n::text("agent.audio.filename"),&audio.bytes,&guard).map_err(attachment_ingress_error)?;
             snapshot(&key)
         },move|this,result,_,cx|this.finish_prompt_snapshot(&callback,result,cx));
         if r.is_err(){self.conversations.get_mut(id).unwrap().prompt_draft.busy=false;}r
@@ -423,7 +470,7 @@ impl AgentWindow{
         cx.spawn_in(window,async move|weak,cx|loop{
             executor.timer(Duration::from_millis(100)).await;
             let keep=cx.update(|window,app|weak.update(app,|this,cx|{
-                let current=this.active==id&&this.project_ui.current_binding().as_ref()==Some(&owner);
+                let current=this.active==id&&this.conversations.get(&id).is_some_and(|c|owner.matches(c,this.project_ui.current_binding().as_ref()));
                 let Some(c)=this.conversations.get_mut(&id)else{return false;};
                 if !current{c.voice.cancel();cx.notify();return false;}
                 let result=c.voice.poll();
@@ -443,7 +490,7 @@ impl AgentWindow{
         let id=self.active.clone();let owner=self.editable_prompt_target(&id)?;
         let c=self.conversations.get(&id).unwrap();
         anyhow::ensure!(c.connected&&c.busy==queue&&c.turn.is_some()==queue&&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none(),i18n::text("study.busy"));
-        anyhow::ensure!(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|lease|lease.authorized()),i18n::text("research.revoked"));
+        anyhow::ensure!(c.tools_authorized(),i18n::text("research.revoked"));
         let capabilities=self.manager.attachment_capabilities(&id).context(i18n::text("agent.attachment.unsupported"))?;
         let epoch=self.manager.status(&id).context(i18n::text("study.stale"))?.session_epoch;
         let (prompt,mut display)=composer_message(c,cx)?;
@@ -471,13 +518,13 @@ impl AgentWindow{
         // or revoke authority during I/O. Retain the attempted data, never send
         // to a stale recipient or reuse a consumed draft automatically.
         self.require_active_project()?;
-        anyhow::ensure!(self.active==intent.id&&self.project_ui.current_binding().as_ref()==Some(&intent.owner),i18n::text("study.stale"));
+        anyhow::ensure!(self.active==intent.id&&self.conversations.get(&intent.id).is_some_and(|c|intent.owner.matches(c,self.project_ui.current_binding().as_ref())),i18n::text("study.stale"));
         anyhow::ensure!(self.manager.status(&intent.id).is_some_and(|s|s.session_epoch==intent.epoch&&!s.config_pending&&!s.quota_pending),i18n::text("study.stale"));
         let c=self.conversations.get_mut(&intent.id).context(i18n::text("study.stale"))?;
-        anyhow::ensure!(c.owner_project.as_ref()==Some(&intent.owner)&&c.connected&&c.busy==intent.queue&&c.turn==intent.turn
+        anyhow::ensure!(c.connected&&c.busy==intent.queue&&c.turn==intent.turn
             &&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none()
             &&c.composer.read(cx).value().to_string()==intent.composer&&c.source.read(cx).value().to_string()==intent.source
-            &&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|l|l.authorized())),i18n::text("study.stale"));
+            &&c.tools_authorized(),i18n::text("study.stale"));
         let attempt=prepared.attempt;
         let id=c.id.clone();
         if intent.queue{
@@ -494,10 +541,11 @@ impl AgentWindow{
             renew_completed_xml_attempt(c)?;
             let index=c.messages.len() as u64;
             let turn=self.manager.send_with_attachments(&id,intent.prompt.clone(),intent.display.clone(),prepared.attachments,true)?;
+            c.compaction_first_send=false;
             c.messages.push((true,intent.display.clone()));c.turn=Some(turn);c.busy=true;c.response.clear();c.scroll.request_tail();
             c.prompt_draft.bind_attempt(attempt,index,intent.display.clone());
         }
-        let c=self.conversations.get_mut(&intent.id).unwrap();c.composer.update(cx,|s,cx|s.set_value("",window,cx));c.source.update(cx,|s,cx|s.set_value("",window,cx));c.source_open=false;cx.notify();Ok(())
+        let c=self.conversations.get_mut(&intent.id).unwrap();c.composer.update(cx,|s,cx|s.set_value("",window,cx));c.source.update(cx,|s,cx|s.set_value("",window,cx));c.source_open=false;c.prompt_draft.clear_references();cx.notify();Ok(())
     }
 }
 
@@ -521,5 +569,24 @@ mod tests{
         assert!(!link.persisted(&[(true,"before".into()),(false,"owner prompt".into())]));
         assert!(!link.persisted(&[(true,"before".into()),(true,"different".into())]));
         assert!(link.persisted(&[(true,"before".into()),(true,"owner prompt".into())]));
+    }
+}
+
+#[cfg(test)]
+mod selected_citations_tests {
+    use super::*;
+    #[test]
+    fn explicit_only_scoped_and_metadata_only(){
+        let mut draft=PromptDraftUi::default();
+        assert!(draft.reference_context("study-a").unwrap().is_empty());
+        draft.references.push(SelectedCitation{project:"study-a".into(),reference:"lineage".into(),meta:
+            litshop_research::study_project::LiteratureSnapshot{unit_id:"unit".into(),revision:3,title:"A paper".into(),doi:Some("10.1234/p".into()),
+                url:None,creators:vec!["Author".into()],date:None,publication:None,item_type:None,result_seal_sha256:None}});
+        assert!(draft.reference_context("study-b").is_err());
+        let wire=draft.reference_context("study-a").unwrap();let item=&wire[0];
+        assert_eq!(item["unit_id"],"unit");assert_eq!(item["reference_id"],"lineage");assert_eq!(item["revision"],3);
+        assert!(item.get("path").is_none()&&item.get("attachment").is_none()&&item.get("body").is_none());
+        assert_eq!(draft.reference_titles(),vec!["A paper".to_string()]);
+        draft.clear_references();assert!(draft.reference_context("study-a").unwrap().is_empty());
     }
 }

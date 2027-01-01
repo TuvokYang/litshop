@@ -8,9 +8,15 @@ use crate::{
 };
 use gpui::{Animation, AnimationExt as _, ScrollHandle, WeakEntity};
 
-const PATH_DIALOG_HEIGHT: f32 = 308.;
+const PATH_DIALOG_HEIGHT: f32 = 234.;
 const PROGRESS_DIALOG_HEIGHT: f32 = 500.;
 const LOG_ROW_HEIGHT: f32 = 24.;
+
+fn background_action() -> i18n::ActionText {
+    let mut action = i18n::action("package.dialog.background");
+    action.label = action.full.clone();
+    action
+}
 
 // ScrollHandle offsets are negative toward the bottom. As the bounded ring
 // drops old rows, move the viewport by exactly the removed row heights. A
@@ -61,14 +67,15 @@ impl PackageMode {
     }
     fn icon(&self) -> &'static str {
         match self {
-            Self::Import | Self::Zotero => "import",
+            Self::Import | Self::Zotero => "library-import",
             Self::Export { .. } => "export",
             Self::RecoverDirectory => "folder",
         }
     }
-    fn cancellable(&self) -> bool {
-        matches!(self, Self::Zotero)
+    fn is_import(&self) -> bool {
+        matches!(self, Self::Import | Self::Zotero)
     }
+    fn cancellable(&self) -> bool { self.is_import() }
     fn requires_lit(&self) -> bool {
         matches!(self, Self::Import | Self::Export { .. })
     }
@@ -98,8 +105,9 @@ struct Active {
 }
 struct Running {
     control: jobs::Control,
-    view: WeakEntity<PackageDialog>,
-    cancellable: bool,
+    view: Option<WeakEntity<PackageDialog>>,
+    mode: PackageMode,
+    path: String,
 }
 pub struct PackagePanel {
     generation: u64,
@@ -117,10 +125,19 @@ impl PackagePanel {
             .as_ref()
             .is_some_and(|a| a.generation == generation)
     }
-    fn clear(&mut self, generation: u64) {
-        if self.current(generation) {
+    // Closing a progress view releases only that incarnation of the UI.
+    // The owner keeps the original worker/control until completion.
+    fn view_closed(&mut self, generation: u64) {
+        if !self.current(generation) { return; }
+        if let Some(running) = self.active.as_mut().and_then(|a| a.running.as_mut()) {
+            running.view = None;
+        } else {
             self.active = None;
         }
+    }
+    fn background(&self) -> Option<&Running> {
+        self.active.as_ref()?.running.as_ref()
+            .filter(|r| r.mode.is_import() && r.view.is_none())
     }
     pub fn owns_job(&self, control: &jobs::Control) -> bool {
         self.active
@@ -132,8 +149,9 @@ impl PackagePanel {
         if !self.owns_job(control) {
             return;
         }
-        if let Some(running) = self.active.as_ref().and_then(|a| a.running.as_ref()) {
-            let _ = running.view.update(cx, |view, cx| view.update_progress(cx));
+        if let Some(view) = self.active.as_ref().and_then(|a| a.running.as_ref())
+            .and_then(|r| r.view.as_ref()) {
+            let _ = view.update(cx, |view, cx| view.update_progress(cx));
         }
     }
     pub fn finish(
@@ -148,11 +166,17 @@ impl PackagePanel {
         let Some(running) = self.active.as_mut().and_then(|a| a.running.take()) else {
             return;
         };
-        let _ = running.view.update(cx, |view, cx| {
+        let Some(view) = running.view else {
+            // poll_job already published the real completion/partial/error to
+            // the owner's feedback. Release the background slot, not the writer.
+            self.active = None;
+            return;
+        };
+        let _ = view.update(cx, |view, cx| {
             view.update_progress(cx);
             let mut result = result;
             // The importer only emits Finished after successful conversion
-            // and indexing. A subsequent report-publication error must not
+            // and index verification (which permits verified derivation warnings). A subsequent report-publication error must not
             // misrepresent the already committed work as failed conversion.
             if result.kind == TerminalKind::Failed
                 && view.progress.as_ref().is_some_and(|p| {
@@ -161,10 +185,11 @@ impl PackagePanel {
                         .is_some_and(|entry| matches!(entry.event, ImportProgress::Finished { .. }))
                 })
             {
-                result.kind = TerminalKind::Completed;
+                let deferred = view.progress.as_ref().is_some_and(|p| p.index_warning_count != 0);
+                result.kind = if deferred { TerminalKind::IndexDeferred } else { TerminalKind::Completed };
                 let warning = std::mem::replace(
                     &mut result.detail,
-                    i18n::text("package.dialog.complete").into(),
+                    i18n::text(if deferred { "package.dialog.index-deferred" } else { "package.dialog.complete" }).into(),
                 );
                 result.refresh_warning = Some(match result.refresh_warning.take() {
                     Some(previous) => format!("{warning}\n{previous}"),
@@ -181,15 +206,40 @@ impl PackagePanel {
             .active
             .as_ref()
             .and_then(|a| a.running.as_ref())
-            .filter(|r| r.cancellable)
+            .filter(|r| r.mode.cancellable())
         {
             running.control.cancel();
         }
     }
 }
+/// Project a successful converter return independently of its optional
+/// report publication. Only name the report path once its write is verified.
+pub(super) fn zotero_committed_outcome(imported:usize,skipped:usize,index_warnings:usize,saved_report:Option<&Path>)->jobs::Outcome{
+    let mut args=vec![("imported",imported.to_string()),("skipped",skipped.to_string())];
+    if index_warnings!=0{args.push(("warnings",index_warnings.to_string()));}
+    if let Some(path)=saved_report{args.push(("path",crate::path_display::visible_path(path)));}
+    let key=match (index_warnings==0,saved_report.is_some()){
+        (true,true)=>"package.dialog.zotero-finished",
+        (false,true)=>"package.dialog.zotero-index-deferred",
+        (true,false)=>"package.dialog.zotero-report-unverified",
+        (false,false)=>"package.dialog.zotero-index-report-unverified",
+    };
+    let mut outcome=jobs::Outcome::message(i18n::format_text(key,&args));
+    outcome.import_index_warning_count=index_warnings;
+    outcome.import_report_unverified=saved_report.is_none();
+    outcome
+}
+/// Route the same committed warning to the inbox even when the import
+/// progress modal was closed in favor of background execution.
+pub(super) fn notify_import_report_warning(outcome:&jobs::Outcome,notifications:&mut notify::Notify,now:Instant)->bool{
+    if !outcome.import_report_unverified{return false}
+    notifications.warn_from(notify::Source::Library,&outcome.message,now);
+    true
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalKind {
     Completed,
+    IndexDeferred,
     Cancelled,
     Failed,
 }
@@ -202,7 +252,7 @@ impl Completion {
     pub fn from_result(result: &Result<jobs::Outcome>) -> Self {
         match result {
             Ok(outcome) => Self {
-                kind: TerminalKind::Completed,
+                kind: if outcome.import_index_warning_count != 0 { TerminalKind::IndexDeferred } else { TerminalKind::Completed },
                 detail: outcome.message.clone(),
                 refresh_warning: None,
             },
@@ -260,7 +310,7 @@ impl PackageDialog {
         // Also clear exact parent state if the native window is closed
         // outside our buttons (the framework checks actual incarnation).
         let _ = owner.on_closed(cx, move |owner, _, cx| {
-            owner.package_panel.clear(generation);
+            owner.package_panel.view_closed(generation);
             cx.notify();
         });
         let close = cx.weak_entity();
@@ -290,19 +340,14 @@ impl PackageDialog {
         }
     }
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(control) = &self.control {
-            // Native X requests cancellation at a safe boundary, not a
-            // force-close. Noncancellable single-package jobs must finish.
-            if self.mode.cancellable() {
-                control.cancel();
-            }
-            cx.notify();
-            return false;
-        }
+        // Export/recovery still finish in their visible non-cancellable
+        // operation. Closing an import is never a cancellation request.
+        if self.control.is_some() && !self.mode.is_import() { return false; }
+        if !owned_dialog::prepare_child_close(window, cx) { return false; }
         crate::file_picker::cancel(window);
         let generation = self.generation;
         let _ = self.owner.update_entity(cx, |owner, cx| {
-            owner.package_panel.clear(generation);
+            owner.package_panel.view_closed(generation);
             cx.notify();
         });
         true
@@ -363,7 +408,7 @@ impl PackageDialog {
             cx.notify();
         })
     }
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    fn submit(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(
             self.control.is_none()
                 && self.terminal.is_none()
@@ -385,6 +430,10 @@ impl PackageDialog {
         self.error = None;
         // Enlarge the compact chooser exactly once when work starts. Never
         // resize on subsequent events or while the progress viewport scrolls.
+        if background {
+            self.close(window, cx);
+            return Ok(());
+        }
         let viewport = window.viewport_size();
         if viewport.height < px(PROGRESS_DIALOG_HEIGHT) {
             window.resize(size(viewport.width, px(PROGRESS_DIALOG_HEIGHT)));
@@ -424,15 +473,6 @@ impl PackageDialog {
         cx.notify();
     }
 }
-impl Drop for PackageDialog {
-    fn drop(&mut self) {
-        if self.mode.cancellable() {
-            if let Some(control) = &self.control {
-                control.cancel();
-            }
-        }
-    }
-}
 fn resolve_review_path(mode:&PackageMode, displayed:&str, picked:Option<&(String,PathBuf)>)->Result<PathBuf> {
     if let Some((_, exact))=picked.filter(|(label,_)|label==displayed) {
         // Validate the original authority, not the UI projection.
@@ -463,19 +503,21 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if self.package_panel.active.is_some() {
-            if owned_dialog::active(window, cx) {
-                owned_dialog::focus_active(window, cx);
-                return Ok(());
-            }
-            // Shared modal owner already closed this child; never reuse its
-            // token or a result from an unrelated writer.
-            self.package_panel.active = None;
-        }
-        self.lib()?;
-        if !matches!(mode, PackageMode::Export { .. }) && !self.guard_switch(cx) {
+        if owned_dialog::active(window, cx) {
+            owned_dialog::focus_active(window, cx);
             return Ok(());
         }
+        let resume = self.package_panel.background().map(|r| (r.mode.clone(), r.path.clone(), r.control.clone()));
+        let mode = if let Some((running_mode, _, _)) = &resume {
+            anyhow::ensure!(mode.is_import(), i18n::text("package.dialog.pending"));
+            running_mode.clone()
+        } else {
+            self.lib()?;
+            if !matches!(mode, PackageMode::Export { .. }) && !self.guard_switch(cx) {
+                return Ok(());
+            }
+            mode
+        };
         let generation = self
             .package_panel
             .generation
@@ -483,21 +525,49 @@ impl Workbench {
             .context("package dialog generation exhausted")?;
         let target = Target::capture(self);
         let title = i18n::text(mode.title());
+        let dialog_icon = mode.icon();
+        let height = if resume.is_some() { PROGRESS_DIALOG_HEIGHT } else { PATH_DIALOG_HEIGHT };
+        let mounted = std::cell::RefCell::new(None);
+        let mut running = resume.map(|(mode, path, control)| Running { mode, path, control, view: None });
+        let display = running.as_ref().map(|r| (r.path.clone(), r.control.clone()));
+        let mounted = std::rc::Rc::new(mounted);
+        let mount = mounted.clone();
         owned_dialog::open(
             window,
             cx,
-            DialogSpec::new(title, 680., PATH_DIALOG_HEIGHT).min_size(560., PATH_DIALOG_HEIGHT),
+            DialogSpec::new(title, 680., height).icon(dialog_icon).min_size(560., PATH_DIALOG_HEIGHT),
             move |owner, window, cx| {
-                PackageDialog::new(owner, generation, target, mode, window, cx)
+                let mut dialog = PackageDialog::new(owner, generation, target, mode, window, cx);
+                if let Some((path, control)) = display {
+                    dialog.phase = control.text();
+                    dialog.progress = control.import_progress_since(None);
+                    dialog.control = Some(control);
+                    dialog.accepted_path = Some(path);
+                    *mount.borrow_mut() = Some(cx.weak_entity());
+                }
+                dialog
             },
         )?;
+        if let Some(running) = &mut running { running.view = mounted.take(); }
         self.package_panel.generation = generation;
-        self.package_panel.active = Some(Active {
-            generation,
-            running: None,
-        });
+        self.package_panel.active = Some(Active { generation, running });
         cx.notify();
         Ok(())
+    }
+    pub(super) fn background_import_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let running = self.package_panel.background()?;
+        let mode = running.mode.clone();
+        let control = running.control.clone();
+        let mut label = background_action();
+        label.full = control.text().into();
+        Some(button("package-background-resume", label).on_click(cx.listener(move |this, _, window, cx| {
+            if this.package_panel.background().is_some_and(|r| Arc::ptr_eq(&r.control.flag(), &control.flag())) {
+                if let Err(e) = this.open_package_panel(mode.clone(), window, cx) {
+                    this.report(Err(e), "");
+                }
+                cx.notify();
+            }
+        })))
     }
     pub fn open_export_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let item = self
@@ -535,6 +605,7 @@ impl Workbench {
         if !matches!(mode, PackageMode::Export { .. }) {
             anyhow::ensure!(self.guard_switch(cx), i18n::text("package.dialog.draft"));
         }
+        let accepted_path = crate::path_display::visible_path(&path);
         match &mode {
             PackageMode::Import => self.import_package(path, cx)?,
             PackageMode::Zotero => self.import_zotero(path, cx)?,
@@ -562,8 +633,9 @@ impl Workbench {
             .expect("validated active package dialog")
             .running = Some(Running {
             control: control.clone(),
-            view,
-            cancellable: mode.cancellable(),
+            view: Some(view),
+            path: accepted_path,
+            mode,
         });
         Ok(control)
     }
@@ -668,6 +740,7 @@ pub fn progress_line(event: &ImportProgress) -> String {
             annotations,
             unresolved,
             skipped_deleted,
+            ..
         } => i18n::format_text(
             "package.event.finished",
             &[
@@ -770,39 +843,12 @@ impl PackageDialog {
             .px_4()
             .pt_4()
             .pb_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap_3()
-                    .child(
-                        div()
-                            .size(px(38.))
-                            .rounded_lg()
-                            .bg(rgb(ds::ACCENT_HOVER))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .child(ds::icon(self.mode.icon(), ds::ACCENT, 24.)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(heading(i18n::text(self.mode.title())))
-                            .children(match &self.mode {
-                                PackageMode::Export { title, .. } => {
-                                    Some(muted(approval_visible(title)).truncate())
-                                }
-                                _ => None,
-                            }),
-                    ),
-            )
+            // The native operation caption already names this action and
+            // carries its icon. There is no duplicate interior title/banner.
+            .children(match &self.mode {
+                PackageMode::Export { title, .. } => Some(muted(approval_visible(title)).truncate()),
+                _ => None,
+            })
             .child(data_row(
                 i18n::text("package.dialog.library"),
                 &crate::path_display::visible_path(&self.target.library),
@@ -823,11 +869,10 @@ impl PackageDialog {
                             .min_w_0()
                             .child(div().flex_1().min_w_0().child(Input::new(&self.path)))
                             .child(
-                                ds::action(
+                                ds::dialog_field_icon(
                                     "package-path-browse",
-                                    "folder",
+                                    "folder-open",
                                     i18n::action("package-path-browse"),
-                                    false,
                                 )
                                 .when(picker, |d| d.opacity(0.45))
                                 .on_click(cx.listener(
@@ -841,11 +886,10 @@ impl PackageDialog {
                                 )),
                             )
                             .children(matches!(self.mode, PackageMode::Zotero).then(|| {
-                                ds::action(
+                                ds::dialog_field_icon(
                                     "package-path-database",
                                     "document",
                                     i18n::action("package.dialog.database"),
-                                    false,
                                 )
                                 .when(picker, |d| d.opacity(0.45))
                                 .on_click(cx.listener(
@@ -895,6 +939,7 @@ impl PackageDialog {
         let cancelling = running.is_some_and(jobs::Control::cancelled);
         let status = match self.terminal.as_ref().map(|t| t.kind) {
             Some(TerminalKind::Completed) => "package.dialog.complete",
+            Some(TerminalKind::IndexDeferred) => "package.dialog.index-deferred",
             Some(TerminalKind::Cancelled) => "package.dialog.cancelled",
             Some(TerminalKind::Failed) => "package.dialog.failed",
             None if cancelling => "package.dialog.cancelling",
@@ -902,15 +947,16 @@ impl PackageDialog {
         };
         let color = match self.terminal.as_ref().map(|t| t.kind) {
             Some(TerminalKind::Completed) => 0x217A52,
-            Some(TerminalKind::Cancelled) => ds::WARN,
+            Some(TerminalKind::Cancelled | TerminalKind::IndexDeferred) => ds::WARN,
             Some(TerminalKind::Failed) => ds::DANGER,
-            None => ds::ACCENT,
+            None => ds::INK,
         };
         let icon = match self.terminal.as_ref().map(|t| t.kind) {
             Some(TerminalKind::Completed) => "check",
             Some(TerminalKind::Cancelled) => "stop",
-            Some(TerminalKind::Failed) => "warning",
-            None => "refresh",
+            Some(TerminalKind::Failed | TerminalKind::IndexDeferred) => "warning",
+            None if self.mode.is_import() => "library-import",
+            None => self.mode.icon(),
         };
         let total = self.progress.as_ref().and_then(|p| p.total);
         let done = self.progress.as_ref().map_or(0, |p| p.done);
@@ -1056,7 +1102,7 @@ impl PackageDialog {
                                     && self
                                         .terminal
                                         .as_ref()
-                                        .is_some_and(|t| t.kind == TerminalKind::Completed))
+                                        .is_some_and(|t| matches!(t.kind, TerminalKind::Completed | TerminalKind::IndexDeferred)))
                                 .then(|| div().w_full().h_full().rounded_full().bg(rgb(color))),
                             ),
                     ),
@@ -1261,11 +1307,21 @@ impl Render for PackageDialog {
                     .justify_end()
                     .gap_2()
                     .children(selected.then(|| {
-                        button("package-path-cancel", i18n::action("package-path-cancel"))
+                        ds::dialog_button("package-path-cancel", i18n::action("package-path-cancel"))
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
                     }))
+                    .children((selected && self.mode.is_import()).then(|| {
+                        ds::dialog_button("package-start-background", background_action())
+                            .when(!can_start, |d| d.opacity(0.45))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if crate::file_picker::active(window) { return; }
+                                if let Err(error) = this.submit(true, window, cx) {
+                                    this.report(Err(error), cx);
+                                }
+                            }))
+                    }))
                     .children(selected.then(|| {
-                        button(
+                        ds::dialog_button(
                             "package-path-commit",
                             i18n::selected(i18n::action(self.mode.action()), true),
                         )
@@ -1274,12 +1330,16 @@ impl Render for PackageDialog {
                             if crate::file_picker::active(window) {
                                 return;
                             }
-                            let r = this.submit(window, cx);
+                            let r = this.submit(false, window, cx);
                             this.report(r, cx);
                         }))
                     }))
+                    .children((running && self.mode.is_import()).then(|| {
+                        ds::dialog_button("package-background", background_action())
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+                    }))
                     .children((running && self.mode.cancellable()).then(|| {
-                        button("package-cancel-job", i18n::action("cancel-job"))
+                        ds::dialog_button("package-cancel-job", i18n::action("cancel-job"))
                             .when(!cancellable, |d| d.opacity(0.45))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(control) = &this.control {
@@ -1289,7 +1349,7 @@ impl Render for PackageDialog {
                             }))
                     }))
                     .children(self.terminal.is_some().then(|| {
-                        button(
+                        ds::dialog_button(
                             "package-dialog-acknowledge",
                             i18n::action("package.dialog.close"),
                         )
@@ -1302,6 +1362,31 @@ impl Render for PackageDialog {
 #[cfg(test)]
 mod modal_tests {
     use super::*;
+    #[test]
+    fn closing_a_progress_view_preserves_the_exact_import_and_never_requests_cancel() {
+        for mode in [PackageMode::Zotero, PackageMode::Import] {
+            let ctrl = jobs::Control::new("Importing");
+            let mut panel = PackagePanel {
+                generation: 8,
+                active: Some(Active {
+                    generation: 8,
+                    running: Some(Running { control: ctrl.clone(), view: None, mode: mode.clone(), path: "reviewed".into() }),
+                }),
+            };
+            panel.view_closed(8);
+            assert!(panel.owns_job(&ctrl));
+            let job = panel.background().unwrap();
+            assert!(job.mode == mode);
+            assert_eq!(job.path, "reviewed");
+            assert!(!ctrl.cancelled());
+            // Even a delayed on_closed for the old window cannot clear a new chooser.
+            panel.active = Some(Active { generation: 9, running: None });
+            panel.view_closed(8);
+            assert!(panel.current(9));
+            panel.view_closed(9);
+            assert!(panel.active.is_none());
+        }
+    }
     #[test]
     fn displayed_picker_label_does_not_replace_exact_authority(){
         let exact=if cfg!(windows){PathBuf::from(r"\\?\C:\owned\source.lit")}else{PathBuf::from("/owned/source.lit")};
@@ -1361,6 +1446,36 @@ mod modal_tests {
         );
     }
     #[test]
+    fn committed_zotero_import_reports_actual_counts_and_unverified_report_as_warning(){
+        let now=Instant::now();
+        for count in [0,3]{
+            let outcome=zotero_committed_outcome(11,7,count,None);
+            let mut expected=vec![("imported","11".into()),("skipped","7".into())];
+            let key=if count==0{"package.dialog.zotero-report-unverified"}else{
+                expected.push(("warnings","3".into()));"package.dialog.zotero-index-report-unverified"
+            };
+            assert_eq!(outcome.message,i18n::format_text(key,&expected));
+            assert!(outcome.import_report_unverified);
+            assert_eq!(outcome.import_index_warning_count,count);
+            assert!(!outcome.message.contains("last-zotero-import-report.json"));
+            let mut inbox=notify::Notify::default();
+            assert!(notify_import_report_warning(&outcome,&mut inbox,now));
+            let notification=inbox.history().next().unwrap();
+            assert_eq!(notification.severity,notify::Severity::Warning);
+            assert_eq!(notification.source,notify::Source::Library);
+            assert_eq!(notification.message,outcome.message);
+            let completion=Completion::from_result(&Ok(outcome));
+            assert_eq!(completion.kind,if count==0{TerminalKind::Completed}else{TerminalKind::IndexDeferred});
+        }
+        let path=PathBuf::from("last-zotero-import-report.json");
+        let verified=zotero_committed_outcome(11,7,0,Some(&path));
+        assert!(!verified.import_report_unverified);
+        assert!(verified.message.contains("last-zotero-import-report.json"));
+        let mut inbox=notify::Notify::default();
+        assert!(!notify_import_report_warning(&verified,&mut inbox,now));
+        assert!(inbox.history().next().is_none());
+    }
+    #[test]
     fn cancellation_classification_does_not_treat_late_cancel_as_failure() {
         let control = jobs::Control::new("import");
         control.cancel();
@@ -1369,6 +1484,9 @@ mod modal_tests {
             Completion::from_result(&cancelled).kind,
             TerminalKind::Cancelled
         );
+        let mut partial = jobs::Outcome::message("committed with a verified warning");
+        partial.import_index_warning_count = 1;
+        assert_eq!(Completion::from_result(&Ok(partial)).kind, TerminalKind::IndexDeferred);
         let unrelated: Result<jobs::Outcome> = Err(anyhow!("unrelated failure"));
         assert_eq!(
             Completion::from_result(&unrelated).kind,

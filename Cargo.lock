@@ -3798,7 +3798,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litshop"
-version = "0.1.0-alpha.32"
+version = "0.1.0-alpha.85"
 dependencies = [
  "anyhow",
  "clap",
@@ -3918,7 +3918,7 @@ dependencies = [
 
 [[package]]
 name = "litshop-gui"
-version = "0.1.0-alpha.32"
+version = "0.1.0-alpha.85"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3941,12 +3941,14 @@ dependencies = [
  "litshop-plugins",
  "litshop-publication",
  "litshop-research",
+ "litshop-rpc",
  "litshop-sync",
  "litshop-sync-native",
  "raw-window-handle",
  "resvg",
  "rfd",
  "roxmltree 0.20.0",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "smallvec",
@@ -4012,6 +4014,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "litshop-model-catalog"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "litshop-native-runtime-build"
 version = "0.1.0"
 dependencies = [
@@ -4039,6 +4054,13 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "url",
+]
+
+[[package]]
+name = "litshop-path-policy"
+version = "0.1.0"
+dependencies = [
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -4090,7 +4112,9 @@ dependencies = [
  "flate2",
  "fs2",
  "libc",
+ "litshop-model-catalog",
  "litshop-network",
+ "litshop-path-policy",
  "reqwest",
  "serde",
  "serde_json",
@@ -4109,6 +4133,7 @@ dependencies = [
  "anyhow",
  "ego-tree",
  "encoding_rs",
+ "markdown",
  "png 0.18.1",
  "roxmltree 0.21.3",
  "scraper",
@@ -4133,14 +4158,20 @@ dependencies = [
  "litshop-plugins",
  "litshop-publication",
  "litshop-sync",
+ "memchr",
+ "resvg",
+ "roxmltree 0.20.0",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "unicode-normalization",
  "url",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -4150,6 +4181,8 @@ dependencies = [
  "anyhow",
  "hex",
  "litshop-core",
+ "litshop-mcp",
+ "litshop-plugins",
  "litshop-research",
  "prost",
  "prost-build",
@@ -4168,7 +4201,9 @@ dependencies = [
  "anyhow",
  "chacha20poly1305",
  "hex",
+ "libc",
  "litshop-network",
+ "litshop-path-policy",
  "reqwest",
  "roxmltree 0.20.0",
  "serde",
@@ -4177,6 +4212,7 @@ dependencies = [
  "tempfile",
  "unicode-normalization",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

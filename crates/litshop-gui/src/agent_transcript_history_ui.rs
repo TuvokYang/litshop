@@ -20,7 +20,7 @@ struct TranscriptHistory{
     single:Option<TranscriptSummary>,
 }
 pub(super) fn outcome_key(o:Option<TurnOutcome>)->&'static str{
-    match o{Some(TurnOutcome::Completed)=>"agent.archive.completed",Some(TurnOutcome::Cancelled)=>"agent.cancelled",Some(TurnOutcome::Failed)=>"agent.failed",Some(TurnOutcome::Interrupted)=>"agent.archive.interrupted",None=>"agent.archive.uncertain"}
+    match o{Some(TurnOutcome::Completed)=>"agent.archive.completed",Some(TurnOutcome::Cancelled)=>"agent.cancelled",Some(TurnOutcome::CancelledBeforeDispatch)=>"agent.cancelled-before-dispatch",Some(TurnOutcome::Failed)=>"agent.failed",Some(TurnOutcome::Interrupted)=>"agent.archive.interrupted",None=>"agent.archive.uncertain"}
 }
 fn outcome(o:Option<TurnOutcome>)->&'static str{i18n::text(outcome_key(o))}
 fn epoch_label(row:&TranscriptSummary)->String{

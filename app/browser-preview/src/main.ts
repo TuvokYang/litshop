@@ -5,10 +5,13 @@ async function main(){
   const daemon=process.env.LITSHOP_PREVIEW_DAEMON,root=process.env.LITSHOP_PREVIEW_ROOT;
   const {port,visibleOrigin}=launchOptions(process.argv.slice(2),process.env);
   if(!daemon||!root)throw Error('Explicit local preview configuration required');
+  const history=process.env.LITSHOP_PREVIEW_HISTORY;if(history!==undefined&&history!=='0'&&history!=='1')throw Error('Invalid explicit history opt-in');
+  const independent=process.env.LITSHOP_PREVIEW_INDEPENDENT_CHATS;
+  if(independent!==undefined&&independent!=='read'&&independent!=='create')throw Error('Invalid reviewed standalone chat opt-in');
   const shared=path.resolve(__dirname,'../../../ui/webview');
   const compiler=path.resolve(__dirname,'../../vscode/node_modules/typescript/lib/tsc.js');
-  const preview=await openPreview({daemon,root,assets:path.join(shared,'dist'),watchSource:{root:shared,compiler,onBuild:ok=>{if(!ok)process.stderr.write('Preview assets kept last successful version.\n');}},port,visibleOrigin,diagnostics:process.env.LITSHOP_PREVIEW_DIAGNOSTICS==='1',locale:process.env.LITSHOP_PREVIEW_LOCALE==='en-US'?'en-US':'zh-CN'});
-  process.stdout.write(`Litshop read-only development preview: http://127.0.0.1:${preview.port}\n`);
+  const preview=await openPreview({daemon,root,history:history==='1',independent,assets:path.join(shared,'dist'),watchSource:{root:shared,compiler,onBuild:ok=>{if(!ok)process.stderr.write('Preview assets kept last successful version.\n');}},port,visibleOrigin,diagnostics:process.env.LITSHOP_PREVIEW_DIAGNOSTICS==='1',locale:process.env.LITSHOP_PREVIEW_LOCALE==='en-US'?'en-US':'zh-CN'});
+  process.stdout.write(`Litshop development preview: http://127.0.0.1:${preview.port}\n`);
   const stop=()=>{void preview.close().then(()=>process.exit(0),()=>process.exit(1));};process.once('SIGINT',stop);process.once('SIGTERM',stop);
 }
 void main().catch(()=>{console.error('Litshop preview unavailable. Check explicit marked development fixture, daemon and built browser assets.');process.exitCode=1;});

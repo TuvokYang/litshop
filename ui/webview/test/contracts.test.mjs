@@ -23,7 +23,7 @@ test('production source imports no synthetic fixture and preview is labeled',asy
  const html=await readFile(new URL('../dist/index.html',import.meta.url),'utf8');const preview=await readFile(new URL('../dist/preview.html',import.meta.url),'utf8');
  assert.ok(!production.includes('fixture-project')&&!production.includes('preview.js')&&!html.includes('preview.js'));
  assert.ok(preview.includes('合成测试数据')&&preview.includes('preview.js'));
- assert.equal(formatTokens(1000000),'1.00M');assert.equal(formatTokens(34120),'34.12K');
+ assert.equal(formatTokens(1000000),'1.00M');assert.equal(formatTokens(1000000000),'1.00B');assert.equal(formatTokens(34120),'34.12k');
 });
 test('read-only project and task projections preserve real status and measurements',()=>{
  const turn={attemptId:'a',turn:2,startedMs:100,endedMs:150,outcome:'interrupted',tokenBasis:'observed_model_calls',observedModelCalls:2,elapsedMs:50,stats:{read:200,readCache:0},providerTools:{started:2,completed:1,failed:1,denied:0,unresolved:0}};

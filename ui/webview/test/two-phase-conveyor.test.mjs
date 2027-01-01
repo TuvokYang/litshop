@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {prepareAppend,stageAt,projectConveyor,projectLive,boardReservation,containedWidth,ConveyorRoll,applyProjection,RESERVE_MS,ROLL_MS} from '../dist/two-phase-conveyor.js';
+import {prepareAppend,stageAt,projectConveyor,projectLive,boardReservation,containedWidth,ConveyorRoll,applyProjection,applyVisibleProjection,RESERVE_MS,ROLL_MS} from '../dist/two-phase-conveyor.js';
 const keys=n=>Array.from({length:n},(_,i)=>'receipt:'+i),metrics=(W,H)=>({planeWidth:W,planeHeight:H,contentWidth:W-10,centerOffset:0,topOffset:0});
 const setup=(n,W=780,H=120)=>{const records=keys(n+1),plan=prepareAppend(records.slice(0,-1),records,records.at(-1));assert(plan);return {records,plan,H,m:metrics(W,H),plane:{left:300,top:500,width:W,height:H},source:{eventKey:plan.eventKey,card:{left:400,top:200,width:200,height:100},graph:{left:280,top:50,width:900,height:450},viewport:{left:0,top:0,width:1090,height:800}}}};
 const input=s=>({records:s.records,logicalScrollTop:0,height:s.H,metrics:s.m,append:s.plan});
@@ -24,4 +24,60 @@ test('marker full bounds required: partially offscreen tiny source or impossibly
  const partial={...s.source,graph:{left:500,top:50,width:500,height:450},card:{left:499,top:100,width:8,height:20}};assert(!projectLive(input(s),0,s.plane,partial).drop);
  const shifted={...s,m:{planeWidth:300,planeHeight:126,contentWidth:276,centerOffset:12,topOffset:3},plane:{left:250,top:497,width:300,height:126}},last=frame(shifted,ROLL_MS-.000001).drop,settled=frame(shifted,ROLL_MS).rows.at(-1);assert(last);assert(near(last.left+last.width/2,412));assert(near(last.top,shifted.plane.top+shifted.m.topOffset+settled.top));assert(near(last.width,settled.width));assert(near(last.height,settled.height));
  for(let i=0;i<100;i++){const d=frame(shifted,ROLL_MS*i/100).drop;assert(d);assert(d.left>=0&&d.top>=0&&d.left+d.width<=shifted.source.viewport.width&&d.top+d.height<=shifted.source.viewport.height);if(d.phase==='unfold')assert(near(d.left+d.width/2,412))}
+});
+
+test('continuous tangent at every queued receipt boundary, with smooth idle entrance/exit',()=>{
+ const h=.001,a=(t,carryIn=false,carryOut=false)=>stageAt(t,carryIn,carryOut).advance;
+ const speed=(before,after)=>(after-before)/h*ROLL_MS;
+ assert(Math.abs(speed(a(0),a(h)))<.0001);
+ assert(Math.abs(speed(a(ROLL_MS-h),a(ROLL_MS)))<.0001);
+ assert(Math.abs(speed(a(ROLL_MS-h,false,true),a(ROLL_MS,false,true))-1)<.0001);
+ assert(Math.abs(speed(a(0,true,false),a(h,true,false))-1)<.0001);
+ for(const b of [false,true])for(const c of [false,true]){
+  let previous=0;for(let i=0;i<=720;i++){const t=ROLL_MS*i/720,v=a(t,b,c);assert(v>=previous&&v<=1);previous=v}
+  const t=ROLL_MS/2;assert.equal(a(t,b,c),.5);
+  assert(Math.abs(speed(a(t-h,b,c),a(t,b,c))-1)<.0001);
+  assert(Math.abs(speed(a(t,b,c),a(t+h,b,c))-1)<.0001)
+ }
+ // Choosing whether to coast out only at the shared midpoint changes no
+ // previously observed position or velocity, including a late new receipt.
+ for(let i=0;i<=360;i++)assert.equal(a(i,false,false),a(i,false,true));
+});
+
+test('rapid actual-key receipts use one continuous roll with exact shared row geometry',async()=>{
+ let now=0,id=0,waiting=0;const q=new Map(),driver={now:()=>now,requestFrame:f=>{q.set(++id,f);return id},cancelFrame:k=>q.delete(k)},roll=new ConveyorRoll(driver),signal=new AbortController().signal,stages=[];
+ const tick=dt=>{now+=dt;const pending=[...q.values()];q.clear();pending.forEach(f=>f(now))};
+ const s1=setup(12),s2=setup(13),s3=setup(14),run=(s,carryIn)=>roll.run(s.plan,signal,(stage,p,elapsed)=>stages.push({stage,key:p.eventKey,frame:projectLive(input(s),elapsed,s.plane,s.source,stage)}),false,{carryIn,hasNext:()=>waiting>0});
+ const first=run(s1,false);tick(180);waiting=2;tick(180);tick(180);tick(180);assert(await first);const end1=stages.at(-1);assert(end1.stage.carryOut);
+ waiting--;const second=run(s2,end1.stage.carryOut);const start2=stages.at(-1);assert.deepEqual(start2.frame.rows,end1.frame.rows);assert.equal(start2.frame.logicalScrollTop,end1.frame.logicalScrollTop);
+ for(let i=0;i<4;i++)tick(180);assert(await second);const end2=stages.at(-1);assert(end2.stage.carryOut);
+ waiting--;const third=run(s3,end2.stage.carryOut);assert.deepEqual(stages.at(-1).frame.rows,end2.frame.rows);
+ for(let i=0;i<4;i++)tick(180);assert(await third);assert(!stages.at(-1).stage.carryOut);assert.equal(q.size,0);
+ const settled=stages.filter(s=>s.stage.phase==='settled');assert.deepEqual(settled.map(s=>s.key),[s1.plan.eventKey,s2.plan.eventKey,s3.plan.eventKey]);assert(!settled.some(s=>s.frame.drop));
+ for(const {frame,key} of stages)assert.equal(frame.rows.filter(r=>r.key===key).length,frame.drop?0:1);
+});
+
+test('drop has a continuous positive vertical tangent through horizontal alignment/contact and matching final visual style',()=>{
+ const s=setup(12),delta=.001,position=t=>{const d=frame(s,t).drop;return d.top+d.height/2};
+ for(const t of [.36,.65].map(x=>x*ROLL_MS)){
+  const l=(position(t)-position(t-delta))/delta,r=(position(t+delta)-position(t))/delta;
+  assert(l>0&&r>0);assert(Math.abs(l-r)<.001,JSON.stringify({t,l,r}));
+ }
+ const d=frame(s,ROLL_MS-.000001).drop,r=frame(s,ROLL_MS).rows.at(-1);
+ assert(near(d.stripPercent,r.stripPercent)&&near(d.shapeRadius,3)&&near(d.stripInset,1)&&near(d.opacity,r.opacity)&&near(d.textOpacity,r.textOpacity));
+ for(const carryIn of [false,true])for(const carryOut of [false,true]){
+  let previousY=-Infinity;
+  for(let i=0;i<720;i++){
+   const f=projectLive(input(s),i,s.plane,s.source,stageAt(i,carryIn,carryOut)),d=f.drop;
+   assert(d);const y=d.top+d.height/2;assert(y>=previousY-1e-8);previousY=y;
+   if(d.phase==='unfold'){const top=d.top-s.plane.top;assert(top+1e-7>=f.rows.at(-1).top+f.rows.at(-1).height);assert(top+d.height<=s.H+1e-7);}
+  }
+ }
+});
+
+test('large retained history patches only visible and newly exiting rows, not every archived node per frame',()=>{
+ const records=keys(4096),H=120,m=metrics(780,H),writes=new Set(),nodes=new Map(records.map(eventKey=>[eventKey,{dataset:{eventKey},style:{setProperty:()=>writes.add(eventKey),removeProperty:()=>writes.add(eventKey)},setAttribute:()=>writes.add(eventKey),removeAttribute:()=>writes.add(eventKey)}]));
+ const before=projectConveyor({records,height:H,metrics:m,logicalScrollTop:0});const first=applyVisibleProjection(nodes,new Set(),before);assert.equal(writes.size,5);
+ writes.clear();const next=projectConveyor({records,height:H,metrics:m,logicalScrollTop:records.length*24-H});const last=applyVisibleProjection(nodes,first,next);assert.equal(writes.size,10);
+ writes.clear();applyVisibleProjection(nodes,last,next);assert.equal(writes.size,5);assert.deepEqual([...writes],[...last]);assert.equal(nodes.size,4096);
 });

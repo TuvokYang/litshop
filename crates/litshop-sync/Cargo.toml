@@ -5,6 +5,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+litshop-path-policy = { path = "../litshop-path-policy" }
 anyhow = "1"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 hex = "0.4"
@@ -19,3 +20,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 roxmltree = "0.20"
 
 unicode-normalization = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

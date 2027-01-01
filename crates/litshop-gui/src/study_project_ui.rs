@@ -9,10 +9,16 @@ use litshop_research::study_scheduler::{StudyDashboard, read_study_dashboard};
 use litshop_plugins::turn_telemetry::{TurnStatistics,TurnTelemetryRecord,TurnTelemetryStore};
 use litshop_plugins::turn_transcript::{TranscriptRecord,TurnTranscriptStore};
 use litshop_research::study_scheduler::TaskStatus;
+#[path="study_archive_dialog.rs"]
+mod archive_dialog;
+#[path="study_create_dialog.rs"]
+mod create_dialog;
 #[path="study_dashboard_ui.rs"]
 pub(super) mod dashboard;
 #[path="study_todo_history_ui.rs"]
 mod todo_history_ui;
+#[path="study_extension_ui.rs"]
+mod extension_ui;
 #[path="study_workspace_sync_ui.rs"]
 mod workspace_sync_ui;
 #[path="study_work_cache.rs"]
@@ -31,18 +37,7 @@ const HISTORY_PAGE: usize = 20;
 const PROJECTS_PAGE: usize = 80;
 const SELECTED_LIMIT: usize = 128;
 
-/// Statistics cannot survive a task retry unless the durable attempt UUID
-/// still agrees with the current dashboard. Both cache and live projection
-/// carry their own run rather than trusting a task-ID-only map merge.
-#[derive(Clone)]
-pub(super) struct TaskRunStatistics{
-    pub(super) run:String,
-    pub(super) epoch:String,
-    pub(super) turn:u64,
-    pub(super) terminal:bool,
-    pub(super) live_elapsed_ms:Option<u64>,
-    pub(super) statistics:TurnStatistics,
-}
+pub(super) use litshop_research::study_runner::TaskRunStatistics;
 #[derive(Clone)]
 struct ProjectRow {
     generation: u64,
@@ -102,7 +97,6 @@ struct Pending {
     rx: mpsc::Receiver<Result<ProjectReply>>,
 }
 enum FormTarget {
-    New,
     Edit { root: PathBuf, generation: u64 },
 }
 struct ProjectForm {
@@ -131,6 +125,7 @@ impl TreeTaskTarget{
 }
 #[derive(Default)]
 pub(super) struct ProjectUi {
+    archive_owner: Option<gpui::WeakEntity<crate::Workbench>>,
     open: bool,
     loaded: bool,
     rows: Vec<ProjectRow>,
@@ -143,11 +138,14 @@ pub(super) struct ProjectUi {
     reference_page: usize,
     project_page: usize,
     history_page: usize,
+    reference_sync:crate::reference_sync_ui::ReferenceUi,
     expanded: Option<String>,
     expanded_projects: BTreeSet<PathBuf>,
     graph_project: Option<PathBuf>,
+    group_references_open:bool,
     selected_tree_task: Option<String>,
     open_task_requested:Option<TreeTaskTarget>,
+    open_coordinator_requested:Option<(PathBuf,String,u64)>,
     todo_collapsed: bool,
     work_current:WorkCache,
     work_graph:WorkCache,
@@ -159,6 +157,14 @@ pub(super) enum AgentRoleOp{
     Retire{id:String},
 }
 impl ProjectUi {
+    fn group_board_project(&self,scheduler_conversation_selected:bool)->Option<&OpenProject>{
+        if !self.open||self.busy()||self.form.is_some()||self.group_references_open||self.selected_tree_task.is_some()||scheduler_conversation_selected{return None;}
+        let current=self.current.as_ref()?;
+        if self.graph_project.as_ref().is_some_and(|root|root!=&current.root){return None;}
+        Some(current)
+    }
+    pub(super) fn clear_local_task_selection(&mut self){self.selected_tree_task=None;self.open_task_requested=None;self.open_coordinator_requested=None;}
+    pub(super) fn confirm_local_task_selection(&mut self,task:&str){self.selected_tree_task=Some(task.to_owned());self.open_task_requested=None;self.open_coordinator_requested=None;}
     pub(super) fn current_effective_work(&self,library:&Path,binding:&project_review::ProjectBinding,lookup:&WorkLookup)->Option<&litshop_research::effective_work::EffectiveWorkSummary>{
         let p=self.current.as_ref()?;
         if self.busy()||!self.open||self.form.is_some()||p.root!=binding.root||p.snapshot.id!=binding.id||p.snapshot.generation!=binding.generation{return None}
@@ -168,6 +174,9 @@ impl ProjectUi {
         if self.open&&!self.busy()&&self.form.is_none()&&self.current.as_ref().is_some_and(|p|p.root==root&&p.snapshot.id==id&&p.snapshot.generation==generation){&self.work_current}else{&self.work_graph}
     }
     pub(super) fn entry(research:bool)->Self{Self{open:research,..Self::default()}}
+    pub(super) fn chat_open_view_identity(&self)->(bool,Option<String>,Option<String>,Option<PathBuf>){
+        (self.open,self.selected_tree_task.clone(),self.open_task_requested.as_ref().map(|t|t.task_id.clone()),self.graph_project.clone())
+    }
     pub(super) fn select_chat_parent(&mut self,library:&Path,owner:&project_review::ProjectBinding)->Result<()>{
         anyhow::ensure!(self.contains_sidebar_project(owner),i18n::text("study.not-found"));
         self.select(library.to_path_buf(),owner.root.clone())
@@ -180,20 +189,35 @@ impl ProjectUi {
     fn sidebar_project_index(&self,binding:&project_review::ProjectBinding)->Option<usize>{
         self.rows.iter().position(|r|r.root==binding.root&&r.id==binding.id)
     }
+    fn toggle_sidebar_project(&mut self,root:&Path)->bool{
+        if self.expanded_projects.remove(root){false}else{self.expanded_projects.insert(root.to_owned());true}
+    }
     pub(super) fn reveal_sidebar_project(&mut self,binding:&project_review::ProjectBinding){
         if let Some(index)=self.sidebar_project_index(binding){
             self.expanded_projects.insert(binding.root.clone());
             self.project_page=index/PROJECTS_PAGE;
         }
     }
+    fn header_has_project(&self) -> bool { self.current.is_some() }
     pub(super) fn is_open(&self) -> bool {
         self.open
     }
     /// An owner selection, never an agent grant. A busy project mutation or
     /// selection must not be reused as the current reviewed context.
+    pub(super) fn rules_notice_owner(&self)->Option<gpui::WeakEntity<crate::Workbench>>{self.archive_owner.clone()}
     pub(super) fn current_binding(&self) -> Option<project_review::ProjectBinding> {
         let (root,snapshot)=self.current_for_grant()?;
         Some(project_review::ProjectBinding::from_snapshot(root,snapshot))
+    }
+    pub(super) fn current_workspace_path(&self) -> Option<&Path> {
+        self.current_for_grant()?;
+        Some(self.current.as_ref()?.workspace.as_path())
+    }
+    pub(super) fn observe_environment(&self,env:&litshop_research::environment_sources::HostEnvironment){
+        if !env.wants_peers()||self.busy()||self.form.is_some(){return;}
+        if let Some(p)=&self.current{if let Some(d)=&p.dashboard{
+            env.observe_schedule(&p.root,&p.snapshot.id,p.snapshot.generation,&d.schedule);
+        }}
     }
     pub(super) fn current_for_grant(&self) -> Option<(&Path,&StudySnapshot)> {
         if self.busy() || self.form.is_some() { return None; }
@@ -223,6 +247,16 @@ impl ProjectUi {
     }
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+    pub(super) fn poll_reference_sync(&mut self,library:&Path)->bool {
+        let owner=if self.open&&!self.busy()&&self.form.is_none(){
+            self.current.as_ref().filter(|p|!p.snapshot.references.is_empty()).map(|p|{
+                let ids=p.snapshot.references.iter().skip(self.reference_page*REFERENCES_PAGE)
+                    .take(REFERENCES_PAGE).map(|r|r.id.clone()).collect();
+                crate::reference_sync_ui::Owner::new(&p.root,library,&p.snapshot.id,p.snapshot.generation,ids)
+            })
+        }else{None};
+        self.reference_sync.poll(owner)
     }
     fn upsert(&mut self, project: OpenProject) {
         let row = ProjectRow {
@@ -255,6 +289,7 @@ impl ProjectUi {
         work: impl FnOnce() -> Result<ProjectReply> + Send + 'static,
     ) -> Result<()> {
         anyhow::ensure!(!self.busy(), i18n::text("study.busy"));
+        self.reference_sync.invalidate();
         self.generation = self
             .generation
             .checked_add(1)
@@ -358,7 +393,9 @@ impl ProjectUi {
         );
         self.launch(false, move || {
             let store = StudyProject::open(&root, &library)?;
-            Ok(ProjectReply::Selected(opened(&store)?))
+            let selected=opened(&store)?;
+            crate::reader_research_link::note_open(&library,&root,&selected.snapshot);
+            Ok(ProjectReply::Selected(selected))
         })
     }
     fn submit(&mut self, library: PathBuf, cx: &Context<AgentWindow>) -> Result<()> {
@@ -370,14 +407,6 @@ impl ProjectUi {
         let description = form.description.read(cx).value().to_string();
         anyhow::ensure!(!name.is_empty(), i18n::text("study.name-required"));
         match &form.target {
-            FormTarget::New => self.launch(true, move || {
-                let base = default_project_base()?;
-                let store = StudyProject::create(&base, &library, &name, &description)?;
-                Ok(ProjectReply::Written {
-                    project: opened(&store)?,
-                    notice: None,
-                })
-            }),
             FormTarget::Edit { root, generation } => {
                 let root = root.clone();
                 let expected = *generation;
@@ -678,6 +707,16 @@ fn apply_reference(
     }
 }
 
+// Keep native navigation geometry stable as the project catalog switches
+// from an empty view to a selection or refreshes its authority snapshot.
+pub(super) const RESEARCH_HEADER_HEIGHT:f32 = 34.;
+pub(super) fn research_sidebar_heading() -> Div {
+    div().h(px(RESEARCH_HEADER_HEIGHT)).flex_none().min_w_0().flex().items_center().gap_1()
+}
+fn research_header_action() -> Div {
+    div().size(px(RESEARCH_HEADER_HEIGHT)).flex_none().flex().items_center().justify_center()
+}
+
 fn compact(
     enabled: bool,
     id: impl Into<ElementId>,
@@ -685,6 +724,19 @@ fn compact(
     key: &str,
 ) -> Stateful<Div> {
     ds::chat_action(id, icon, i18n::action(key), enabled)
+}
+// A disclosure chevron belongs to the research row, not the generic
+// chat toolbar button. Keep the established hitbox and keyboard activation,
+// but paint no independent background, border, rounding or hover treatment.
+// Actual focus has only a thin neutral underline (no floating bright tile).
+fn research_tree_chevron(id:impl Into<ElementId>,expanded:bool)->Stateful<Div>{
+    div().id(id).tab_index(0).cursor_pointer()
+        .size(px(34.)).flex_shrink_0().flex().items_center().justify_center()
+        // Same pointer-focus suppression used by GPUI component Button;
+        // its actual on_click still handles mouse and keyboard activation.
+        .on_mouse_down(gpui::MouseButton::Left,|_,window,_|window.prevent_default())
+        .focus(|s|s.border_b_1().border_color(rgb(ds::MUTED)))
+        .child(ds::icon(if expanded{"chevron-down"}else{"chevron-right"},ds::MUTED,19.))
 }
 fn label_action(
     enabled: bool,
@@ -702,6 +754,7 @@ fn field_title(key: &str) -> Div {
 }
 
 impl AgentWindow {
+    pub(crate) fn bind_research_archive_owner(&mut self,owner:gpui::WeakEntity<crate::Workbench>){self.project_ui.archive_owner=Some(owner);}
     /// Reviews and pending ACP callbacks always remain visible. Project
     /// switching never clears a pending consent or changes an existing lease.
     pub(super) fn project_navigation_blocked(&self) -> bool {
@@ -727,9 +780,11 @@ impl AgentWindow {
             && !self.project_ui.busy() && self.project_ui.form.is_none()
     }
     pub(super) fn leave_project_view(&mut self) {
+        self.chat_filing.cancel_open();
         self.project_ui.open = false;
+        self.project_ui.graph_project=None;
         self.project_ui.selected_tree_task=None;
-        self.project_ui.open_task_requested=None;
+        self.project_ui.open_task_requested=None;self.project_ui.open_coordinator_requested=None;
     }
     fn project_form(&mut self, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.project_navigation_blocked()
@@ -738,21 +793,16 @@ impl AgentWindow {
         {
             return;
         }
-        let (target, name, description) = if edit {
-            let Some(p) = self.project_ui.current.as_ref() else {
-                return;
-            };
-            (
-                FormTarget::Edit {
-                    root: p.root.clone(),
-                    generation: p.snapshot.generation,
-                },
-                p.snapshot.name.clone(),
-                p.snapshot.description.clone(),
-            )
-        } else {
-            (FormTarget::New, String::new(), String::new())
-        };
+        self.chat_filing.cancel_open();
+        if !edit {
+            let result = create_dialog::open(self, window, cx);
+            self.report(result, cx);
+            return;
+        }
+        let Some(p) = self.project_ui.current.as_ref() else { return };
+        let target = FormTarget::Edit {root:p.root.clone(), generation:p.snapshot.generation};
+        let name = p.snapshot.name.clone();
+        let description = p.snapshot.description.clone();
         self.project_ui.open = true;
         self.project_ui.form = Some(ProjectForm {
             target,
@@ -797,10 +847,7 @@ impl AgentWindow {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(heading(i18n::text(match &form.target {
-                        FormTarget::New => "study.create",
-                        FormTarget::Edit { .. } => "study.edit",
-                    })))
+                    .child(heading(i18n::text("study.edit")))
                     .child(
                         div()
                             .flex()
@@ -878,9 +925,29 @@ impl AgentWindow {
         let b=self.project_ui.work_graph.poll(graph_request,now);
         a||b
     }
-    pub(super) fn render_research_graph_body(&self,cx:&mut Context<Self>)->Option<Div>{
-        let root=self.project_ui.graph_project.as_ref()?;
-        let row=self.project_ui.rows.iter().find(|r| &r.root==root)?;
+    fn current_group_board(&self)->Option<&OpenProject>{
+        let current=self.project_ui.current.as_ref()?;
+        self.project_ui.group_board_project(self.scheduler_ui.owns_project(&current.root)&&!self.scheduler_ui.group_overview())
+    }
+    fn select_group_board(&mut self,root:PathBuf,cx:&mut Context<Self>){
+        if !self.conversation_navigation_enabled(){return;}
+        self.chat_filing.cancel_open();
+        let result=self.project_ui.select(self.library_root.clone(),root.clone());
+        if result.is_ok(){
+            self.project_ui.open=true;
+            self.project_ui.graph_project=Some(root.clone());
+            self.project_ui.group_references_open=false;
+            self.project_ui.selected_tree_task=None;
+            self.project_ui.open_task_requested=None;
+            self.project_ui.open_coordinator_requested=None;
+            self.scheduler_ui.select_group_overview(&root);
+        }
+        self.project_ui.report(result);cx.notify();
+    }
+    fn render_research_graph_body(&self,cx:&mut Context<Self>)->Option<Div>{
+        let project=self.current_group_board()?;
+        let root=&project.root;
+        let row=self.project_ui.rows.iter().find(|r| &r.root==root&&r.id==project.snapshot.id&&r.generation==project.snapshot.generation)?;
         let data=self.project_dashboard(row);
         let live=self.scheduler_ui.statistics_for(&row.root);
         let stats=data.as_ref().map(|d|graph_statistics(d,&row.statistics,&live)).unwrap_or_default();
@@ -890,14 +957,34 @@ impl AgentWindow {
             .map(|p|p.snapshot.agent_bindings.as_slice()).unwrap_or_default();
         let owner=WorkOwner::new(root,&self.library_root,&row.id,row.generation);
         let work=self.project_ui.graph_work_cache(root,&row.id,row.generation);
-        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,bindings,work,&owner,selected,self.conversation_navigation_enabled(),cx))
+        let publish=data.as_ref().filter(|d|self.embedded&&self.project_ui.archive_owner.is_some()&&dashboard::publication_ready(d))
+            .map(|d|crate::research_results_ui::PublicationTarget{root:row.root.clone(),id:row.id.clone(),generation:row.generation,schedule_revision:d.schedule.revision});
+        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,bindings,work,&owner,selected,self.conversation_navigation_enabled(),publish,cx))
+    }
+    pub(super) fn publish_board_result(&mut self,target:&crate::research_results_ui::PublicationTarget,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.embedded&&self.conversation_navigation_enabled()&&self.current_group_board().is_some_and(|p|p.root==target.root&&p.snapshot.id==target.id&&p.snapshot.generation==target.generation),i18n::text("study.stale"));
+        let row=self.project_ui.rows.iter().find(|r|r.root==target.root&&r.id==target.id&&r.generation==target.generation)
+            .ok_or_else(||anyhow!(i18n::text("study.stale")))?;
+        let dashboard=self.project_dashboard(row).ok_or_else(||anyhow!(i18n::text("study.stale")))?;
+        // UI readiness only; ArchiveProject rechecks exact durable generation,
+        // task/TODO success, result evidence and immutable archive stage.
+        anyhow::ensure!(dashboard.schedule.revision==target.schedule_revision&&dashboard::publication_ready(&dashboard),i18n::text("study.stale"));
+        anyhow::ensure!(!self.conversations.values().any(|c|c.sidebar_project().is_some_and(|p|p.id==target.id&&p.root==target.root)&&(c.busy||c.connected)),i18n::text("study.archive.stop-active"));
+        let writer=self.project_ui.archive_owner.clone().ok_or_else(||anyhow!(i18n::text("study.archive.unavailable")))?;
+        self.scheduler_ui.release_idle_for_archive(&target.root)?;
+        let library=self.library_root.clone();let target=target.clone();
+        writer.update(cx,move|wb,cx|{
+            anyhow::ensure!(wb.root==library,i18n::text("study.stale"));
+            wb.open_research_results_for_project(target,window,cx)
+        })?
     }
     /// Both the existing left tree and the graph use the same navigation.
     /// Re-check the exact target; this never grants Agent access, dispatches
     /// a task, or overrides the existing project-switch revocation policy.
     fn select_tree_target(&mut self,target:TreeTaskTarget)->Result<()>{
         if !self.conversation_navigation_enabled(){return Ok(());}
-        anyhow::ensure!(target.graph_matches(self.project_ui.graph_project.as_deref()),i18n::text("study.stale"));
+        self.chat_filing.cancel_open();
+        anyhow::ensure!(target.graph_matches(self.current_group_board().map(|p|p.root.as_path())),i18n::text("study.stale"));
         let (index,row)=self.project_ui.rows.iter().enumerate().find(|(_,row)|target.matches_project(&row.root,&row.id)).context(i18n::text("study.not-found"))?;
         let data=self.project_dashboard(row);
         anyhow::ensure!(target.exists_in(data.as_ref()),i18n::text("study.stale"));
@@ -907,20 +994,17 @@ impl AgentWindow {
             && self.scheduler_ui.select_tree_task(&target.root,&target.task_id){
             self.project_ui.open=true;
             self.project_ui.selected_tree_task=Some(target.task_id);
-            self.project_ui.open_task_requested=None;
+            self.project_ui.graph_project=None;
+            self.project_ui.open_task_requested=None;self.project_ui.open_coordinator_requested=None;
             return Ok(());
         }
         self.project_ui.select(self.library_root.clone(),target.root.clone())?;
         self.project_ui.open=true;
         self.project_ui.selected_tree_task=None;
-        self.project_ui.open_task_requested=Some(target);
+        self.project_ui.graph_project=target.from_graph.then(||target.root.clone());
+        self.project_ui.open_task_requested=Some(target);self.project_ui.open_coordinator_requested=None;
         Ok(())
     }
-    pub(super) fn research_graph_title(&self)->Option<String>{
-        let root=self.project_ui.graph_project.as_ref()?;
-        self.project_ui.rows.iter().find(|r|&r.root==root).map(|r|r.name.clone())
-    }
-    pub(super) fn close_research_graph(&mut self){self.project_ui.graph_project=None;}
     pub(super) fn expand_project_tree(&mut self,root:&Path){
         self.project_ui.expanded_projects.insert(root.to_path_buf());
     }
@@ -929,28 +1013,35 @@ impl AgentWindow {
             let r=self.project_ui.refresh(self.library_root.clone());self.project_ui.report(r);
         }
     }
-    pub(super) fn research_graph_open(&self)->bool{
-        self.project_ui.graph_project.is_some()
-    }
     /// A single creation entry belongs to the tree header, not to each kind
     /// of child. A reload is useful after external changes, but needs no row.
     pub(super) fn render_research_create_menu(&self, enabled: bool, cx: &mut Context<Self>) -> Div {
         let owner = cx.weak_entity();
         let selected = self.project_ui.current_binding();
-        if selected.is_none() {
-            return div().child(compact(enabled,"study-new","folder-add","study.create").on_click(cx.listener(|this,_,window,cx| {
+        let archive_available=self.project_ui.archive_owner.is_some();
+        let history_pending=selected.as_ref().is_some_and(|b|litshop_research::research_archive::history_retry_pending_at(&b.root));
+        // current_binding() intentionally disappears during project I/O: it
+        // is an authority check, not the identity of the visible toolbar.
+        // Keep the selected-project control mounted, disabled, while loading.
+        // The full workbench always offers archive import, even with no study.
+        if !archive_available && !self.project_ui.header_has_project() {
+            return research_header_action().child(compact(enabled,"study-new","folder-add","study.create").on_click(cx.listener(|this,_,window,cx| {
                 if this.conversation_navigation_enabled() { this.project_form(false,window,cx); }
             })));
         }
-        div().child(Button::new("research-create-menu").ghost().small()
+        let enabled=enabled && (!self.project_ui.header_has_project() || selected.is_some());
+        research_header_action().child(Button::new("research-create-menu").ghost().small()
+            .w(px(RESEARCH_HEADER_HEIGHT)).h(px(RESEARCH_HEADER_HEIGHT)).disabled(!enabled)
             .child(ds::icon("add", ds::MUTED, 17.))
             .tooltip(i18n::compact("study.agent.add"))
             .dropdown_menu(move |menu, _, _| {
                 let chat = owner.clone();
                 let selected = selected.clone();
-                let menu = menu.item(PopupMenuItem::new(i18n::text("agent.new-chat")).disabled(!enabled).on_click(move |_, window, cx| {
+                let can_chat=selected.is_some();
+                let history=selected.clone();
+                let menu = menu.item(PopupMenuItem::new(i18n::text("agent.new-chat")).disabled(!enabled||!can_chat).on_click(move |_, window, cx| {
                     let _ = chat.update(cx, |this, cx| {
-                        if this.conversation_navigation_enabled() && this.project_ui.current_binding()==selected {
+                        if selected.is_some() && this.conversation_navigation_enabled() && this.project_ui.current_binding()==selected {
                             let result = this.new_conversation(window, cx);
                             if result.is_ok() { this.leave_project_view(); }
                             this.report(result, cx);
@@ -958,12 +1049,28 @@ impl AgentWindow {
                     });
                 }));
                 let project = owner.clone();
-                let reload = owner.clone();
-                menu.item(PopupMenuItem::new(i18n::text("study.create")).disabled(!enabled).on_click(move |_, window, cx| {
+                let import=owner.clone(); let export=owner.clone();
+                let reload = owner.clone();let recover=owner.clone();
+                let menu=menu.item(PopupMenuItem::new(i18n::text("study.create")).disabled(!enabled).on_click(move |_, window, cx| {
                     let _ = project.update(cx, |this, cx| {
                         if this.conversation_navigation_enabled() { this.project_form(false, window, cx); }
                     });
-                })).item(PopupMenuItem::new(i18n::text("study.reload")).disabled(!enabled).on_click(move |_, _, cx| {
+                })).item(PopupMenuItem::new(i18n::text("study.archive.import")).disabled(!enabled||!archive_available).on_click(move|_,window,cx|{
+                    let _=import.update(cx,|this,cx|{let r=archive_dialog::open(this,false,window,cx);this.report(r,cx);});
+                })).item(PopupMenuItem::new(i18n::text("study.archive.export")).disabled(!enabled||!archive_available||!can_chat).on_click(move|_,window,cx|{
+                    let _=export.update(cx,|this,cx|{let r=archive_dialog::open(this,true,window,cx);this.report(r,cx);});
+                }));
+                let menu=if history_pending{
+                    menu.item(PopupMenuItem::new(i18n::text("study.archive.history-retry")).disabled(!enabled||!archive_available).on_click(move|_,window,cx|{
+                        let _=recover.update(cx,|this,cx|{
+                            if let Some(binding)=history.as_ref(){
+                                let result=archive_dialog::retry(this,binding,window,cx);
+                                this.report(result,cx);
+                            }
+                        });
+                    }))
+                }else{menu};
+                menu.item(PopupMenuItem::new(i18n::text("study.reload")).disabled(!enabled).on_click(move |_, _, cx| {
                     let _ = reload.update(cx, |this, cx| {
                         if this.conversation_navigation_enabled() { this.refresh_project_tree(); cx.notify(); }
                     });
@@ -1026,16 +1133,17 @@ impl AgentWindow {
                                 let active=state.open && state.current.as_ref().is_some_and(|p|p.root==row.root);
                                 let expanded=state.expanded_projects.contains(&root);
                                 let folded_conversation=!expanded&&!state.open&&self.conversations.get(&self.active).and_then(|c|c.sidebar_project()).is_some_and(|b|b.root==row.root&&b.id==row.id);
-                                let graph=state.graph_project.as_ref()==Some(&root);
+                                let graph=self.current_group_board().is_some_and(|p|p.root==root);
                                 let data=self.project_dashboard(row);
                                 let title=approval_visible(&row.name);
-                                let tip:SharedString=format!("{}\n{}",title,row.id).into();
+                                let tip:SharedString=title.clone().into();
                                 div().flex_shrink_0().flex().flex_col().gap_1()
                                     .child(div().flex().items_center().gap_1().rounded_md()
                                         .when(active||folded_conversation,|d|d.bg(rgb(0xE6E7E9)))
-                                        .child(compact(true,("study-tree-toggle",index),if expanded{"chevron-down"}else{"chevron-right"},"study.projects")
+                                        .when(!active&&!folded_conversation,|d|d.hover(|s|s.bg(rgb(ds::HOVER))))
+                                        .child(research_tree_chevron(("study-tree-toggle",index),expanded)
                                             .on_click(cx.listener(move|this,_,_,cx|{
-                                                if !this.project_ui.expanded_projects.remove(&root_toggle){this.project_ui.expanded_projects.insert(root_toggle.clone());}
+                                                this.project_ui.toggle_sidebar_project(&root_toggle);
                                                 cx.notify();
                                             })))
                                         .child(div().id(("study-project-row",index)).h(px(27.)).flex_1().min_w_0().tab_index(0)
@@ -1045,30 +1153,39 @@ impl AgentWindow {
                                             }))
                                             .flex().items_center().gap_1().cursor_pointer().px_1().py_1()
                                             .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                                            .child(ds::icon("folder",if active{ds::ACCENT}else{ds::MUTED},16.))
-                                            .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
+                                            .child(ds::icon("research",if active{ds::ACCENT}else{ds::MUTED},16.))
+                                            .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(title))
                                             .children(data.as_ref().map(|d|{let (done,total)=d.progress();muted(format!("{done}/{total}"))}))
                                             .on_click(cx.listener(move|this,_,_,cx|{
-                                                if !this.conversation_navigation_enabled(){return;}
-                                                let r=this.project_ui.select(this.library_root.clone(),root_select.clone());
-                                                if r.is_ok(){this.project_ui.open=true;this.project_ui.selected_tree_task=None;this.project_ui.open_task_requested=None;}
-                                                this.project_ui.report(r);cx.notify();
+                                                this.select_group_board(root_select.clone(),cx);
                                             })))
                                         .child(compact(true,("study-tree-graph",index),"grid","study.task.board")
                                             .when(graph,|el|el.bg(rgb(0xE4EDFA)))
                                             .on_click(cx.listener(move|this,_,_,cx|{
-                                                this.project_ui.graph_project=Some(root_graph.clone());
-                                                this.select_research_graph_tab();
-                                                cx.notify();
+                                                this.select_group_board(root_graph.clone(),cx);
                                             }))))
                                     .children(expanded.then(|| {
                                         let tasks=data.as_ref().map(|d|d.schedule.tasks.as_slice()).unwrap_or_default();
-                                        div().flex().flex_col().pl_3().gap_1().children(tasks.iter().map(|t|{
+                                        let coordinator_root=root.clone();let coordinator_id=row.id.clone();let coordinator_gen=row.generation;
+                                        let coordinator_title=self.scheduler_ui.coordinator_tree_title(&root).unwrap_or_else(||i18n::text("study.agent.coordinator").into());
+                                        div().flex().flex_col().pl_3().gap_1()
+                                            .child(div().id(("study-tree-coordinator",index)).h(px(27.)).min_w_0().flex().items_center().gap_1().pl_1().rounded_md().cursor_pointer().tab_index(0)
+                                                .when(active&&self.scheduler_ui.coordinator_tree_selected(&root),|d|d.bg(rgb(0xE6E7E9)))
+                                                .child(ds::icon("agent-coordinator",ds::MUTED,18.))
+                                                .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(coordinator_title))
+                                                .on_click(cx.listener(move|this,_,_,cx|{
+                                                    if !this.conversation_navigation_enabled(){return}
+                                                    let result=this.project_ui.select(this.library_root.clone(),coordinator_root.clone());
+                                                    if result.is_ok(){this.project_ui.open=true;this.project_ui.graph_project=None;this.project_ui.selected_tree_task=None;this.project_ui.open_task_requested=None;this.project_ui.open_coordinator_requested=Some((coordinator_root.clone(),coordinator_id.clone(),coordinator_gen));}
+                                                    this.project_ui.report(result);cx.notify();
+                                                })))
+                                            .children(tasks.iter().map(|t|{
                                             let task_id=t.id.clone();
                                             let target=TreeTaskTarget{root:root.clone(),project_id:row.id.clone(),task_id:task_id.clone(),from_graph:false};
                                             let chosen=active&&(state.selected_tree_task.as_ref()==Some(&task_id)||self.scheduler_ui.tree_selection(&root)==Some(task_id.as_str()));
                                             let (done,total)=data.as_ref().map(|d|d.todo_progress(Some(&task_id))).unwrap_or_default();
-                                            let tip:SharedString=format!("{} · {}",approval_visible(&t.title),i18n::compact(dashboard::task_status_key(t))).into();
+                                            let title=approval_visible(data.as_ref().map(|d|d.display_task_title(t)).unwrap_or(t.title.as_str()));
+                                            let tip:SharedString=format!("{} · {}",title,i18n::compact(dashboard::task_status_key(t))).into();
                                             div().id(SharedString::from(format!("study-tree-task-{}",task_id)))
                                                 .h(px(27.)).min_w_0().flex().items_center().gap_1().pl_1().rounded_md().cursor_pointer().tab_index(0)
                                                 .when(chosen,|d|d.bg(rgb(0xE6E7E9)))
@@ -1078,7 +1195,7 @@ impl AgentWindow {
                                                     state.current.as_ref().filter(|p|p.root==row.root&&p.snapshot.id==row.id)
                                                         .map(|p|p.snapshot.agent_bindings.as_slice()).unwrap_or_default())
                                                     .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
-                                                .child(div().flex_1().min_w_0().truncate().text_sm().child(approval_visible(&t.title)))
+                                                .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(title))
                                                 .child(muted(format!("{done}/{total}")))
                                                 .on_click(cx.listener(move|this,_,_,cx|{
                                                     let r=this.select_tree_target(target.clone());
@@ -1143,6 +1260,12 @@ impl AgentWindow {
     }
     pub(super) fn open_selected_task_if_requested(&mut self,window:&mut Window,cx:&mut Context<Self>){
         if self.project_ui.busy()||!self.conversation_navigation_enabled(){return;}
+        if let Some((root,id,generation))=self.project_ui.open_coordinator_requested.take(){
+            if let Some(project)=self.project_ui.current.as_ref().filter(|p|p.root==root&&p.snapshot.id==id&&p.snapshot.generation==generation){
+                let name=project.snapshot.name.clone();self.select_native_coordinator(root,name,generation,window,cx);
+            }
+            return;
+        }
         let Some(target)=self.project_ui.open_task_requested.take()else{return;};
         let Some(project)=self.project_ui.current.as_ref()else{return;};
         // The background project read must still identify the same root and
@@ -1150,11 +1273,17 @@ impl AgentWindow {
         if !target.graph_matches(self.project_ui.graph_project.as_deref())||!target.matches_project(&project.root,&project.snapshot.id)||!target.exists_in(project.dashboard.as_ref()){return;}
         let root=project.root.clone();let name=project.snapshot.name.clone();let generation=project.snapshot.generation;
         self.project_ui.selected_tree_task=Some(target.task_id.clone());
+        self.project_ui.graph_project=None;
         self.open_scheduler_board(root.clone(),name,generation,window,cx);
         self.scheduler_ui.select_tree_task(&root,&target.task_id);
     }
+
     pub(super) fn render_study_projects(&self, window:&Window, cx: &mut Context<Self>) -> Div {
-        if self.project_ui.form.is_none() && self.project_ui.current.as_ref().is_some_and(|p|self.scheduler_ui.owns_project(&p.root)){return self.render_scheduler_board(cx);}
+        if self.project_ui.graph_project.as_ref().is_some_and(|root|self.project_ui.current.as_ref().is_none_or(|p|&p.root!=root)){
+            return div().size_full().flex().items_center().justify_center().child(muted(
+                self.project_ui.error.as_deref().unwrap_or_else(||i18n::text("study.busy")).to_owned()));
+        }
+        if self.project_ui.form.is_none() && !self.scheduler_ui.group_overview() && self.project_ui.current.as_ref().is_some_and(|p|self.scheduler_ui.owns_project(&p.root)){return self.render_scheduler_board(window,cx);}
         let state = &self.project_ui;
         let detail = if let Some(form) = &state.form {
             self.render_project_form(form, cx)
@@ -1169,7 +1298,7 @@ impl AgentWindow {
                     .child(self.study_column.observe(cx))
                     .child(dashboard::render_task_todo(self.study_column.clone(),project.dashboard.as_ref().unwrap(),Some(&task_id),state.todo_collapsed,false,Some(project_review::ProjectBinding::from_snapshot(&project.root,&project.snapshot)),cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();}))
                     .child(div().w_full().min_w_0().flex().items_center().gap_2()
-                        .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title)))
+                        .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(project.dashboard.as_ref().unwrap().display_task_title(task))))
                         .child(dashboard::render_task_prompt_header(task,project.dashboard.as_ref().unwrap(),self.scheduler_ui.statistics_for(&project.root).get(&task.id),work,self.study_column.clone())))
                     // This read-only view has no composer/transcript paging:
                     // show the retained instruction once, with neutral origin.
@@ -1181,7 +1310,7 @@ impl AgentWindow {
                         this.scheduler_ui.select_tree_task(&root,&task_id);cx.notify();
                     }))))
             }else{div().flex_1().min_w_0().min_h_0().flex().flex_col()
-                .children(project.dashboard.as_ref().map(|data|div().w_full().px_3().flex().justify_center()
+                .children((!state.group_references_open).then(||self.scheduler_ui.dashboard_for(&project.root).or_else(||project.dashboard.clone())).flatten().as_ref().map(|data|div().w_full().px_3().flex().justify_center()
                     .child(div().relative().w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0()
                         .child(self.study_column.observe(cx))
                         .child(dashboard::render_task_todo(self.study_column.clone(),data,None,state.todo_collapsed,false,Some(project_review::ProjectBinding::from_snapshot(&project.root,&project.snapshot)),cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();})))))
@@ -1343,9 +1472,8 @@ impl AgentWindow {
         let can_link = enabled && (1..=SELECTED_LIMIT).contains(&selected_count);
         let root = project.root.clone();
         let generation = snapshot.generation;
-        let workspace = super::agent_review_view::path_review_text(&project.workspace.to_string_lossy());
-        let workspace_tip: SharedString = workspace.clone().into();
         let total = snapshot.references.len();
+        let show_refs=state.group_references_open;
         let pages = total.div_ceil(REFERENCES_PAGE).max(1);
         let page = state.reference_page.min(pages - 1);
         div()
@@ -1407,13 +1535,42 @@ impl AgentWindow {
                                         },
                                     )),
                             )
-                            .child(label_action(enabled,"study-agent-roles","agent","study.agent.title").on_click(cx.listener(move|this,_,window,cx|{
-                                if enabled {let r=this.open_study_agents(window,cx);this.report(r,cx);}
-                            })))
-                            .child({let root=project.root.clone();let name=snapshot.name.clone();
-                                label_action(enabled,"study-task-board","check","study.task.board").on_click(cx.listener(move |this,_,window,cx| {
-                                    if enabled {this.open_scheduler_board(root.clone(),name.clone(),generation,window,cx);}
+                            .child({
+                                let owner=cx.weak_entity();
+                                let sync_root=project.root.clone();
+                                Button::new("study-extension-menu").ghost().small().w(px(34.)).h(px(34.)).disabled(!enabled)
+                                    .child(ds::icon("list",ds::MUTED,17.)).tooltip(i18n::compact("study.extensions"))
+                                    .dropdown_menu(move|menu,_,_|{
+                                        let ext=owner.clone();let ptc=owner.clone();
+                                        menu.item(PopupMenuItem::new(i18n::text("study.extensions")).on_click(move|_,w,cx|{
+                                            let _=ext.update(cx,|this,cx|{let r=this.open_study_extensions(w,cx);this.report(r,cx);});
+                                        })).item(PopupMenuItem::new(i18n::text("ptc.title")).on_click(move|_,w,cx|{
+                                            let _=ptc.update(cx,|this,cx|{let r=this.open_ptc_tools(w,cx);this.report(r,cx);});
+                                        })).item({
+                                            let sync=owner.clone();let root=sync_root.clone();
+                                            PopupMenuItem::new(i18n::text("workspace.sync.title")).on_click(move|_,w,cx|{
+                                                let _=sync.update(cx,|this,cx|{
+                                                    if this.project_ui.current_binding().is_some_and(|b|b.root==root&&b.generation==generation){
+                                                        let r=this.open_workspace_sync(w,cx);this.report(r,cx);
+                                                    }
+                                                });
+                                            })
+                                        })
+                                    })
+                            })
+                            .children(show_refs.then(||{let root=project.root.clone();let id=snapshot.id.clone();
+                                label_action(enabled,"study-agent-roles","settings","study.agent.routing").on_click(cx.listener(move|this,_,window,cx|{
+                                    if enabled {let r=this.open_board_role_routing(&root,&id,window,cx);this.report(r,cx);}
                                 }))
+                            }))
+                            .child({
+                                let root=project.root.clone();let id=snapshot.id.clone();
+                                label_action(enabled,"study-task-board",if show_refs{"grid"}else{"link"},if show_refs{"study.task.board"}else{"study.references"})
+                                    .on_click(cx.listener(move|this,_,_,cx|{
+                                        if this.conversation_navigation_enabled()&&this.project_ui.current_binding().is_some_and(|b|b.root==root&&b.id==id&&b.generation==generation){
+                                            this.project_ui.group_references_open=!show_refs;cx.notify();
+                                        }
+                                    }))
                             })
                             .child(
                                 compact(enabled, "study-edit", "compose", "study.edit").on_click(
@@ -1423,53 +1580,9 @@ impl AgentWindow {
                                 ),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(ds::icon("folder", ds::MUTED, 15.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(ds::MUTED))
-                                    .flex_shrink_0()
-                                    .child(i18n::text("study.workspace")),
-                            )
-                            .child(
-                                div()
-                                    .id("study-workspace-path")
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(ds::MUTED))
-                                    .child(workspace)
-                                    .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(workspace_tip.clone())
-                                            .build(window, cx)
-                                    }),
-                            )
-                            .child(compact(enabled,"study-workspace-sync","sync","workspace.sync.title")
-                                .when(enabled,|el|el.on_click(cx.listener(|this,_,window,cx|{
-                                    let result=this.open_workspace_sync(window,cx);this.report(result,cx);
-                                }))))
-                            .child(
-                                compact(true, "study-copy-workspace", "copy", "study.copy")
-                                    .on_click(cx.listener({
-                                        let workspace =
-                                            crate::path_display::visible_path(&project.workspace);
-                                        move |_, _, _, cx| {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                workspace.clone(),
-                                            ))
-                                        }
-                                    })),
-                            ),
-                    ),
             )
-            .child(
+            .children(show_refs.then(||div().flex_1().min_w_0().min_h_0().flex().flex_col()
+                .child(
                 div()
                     .h(px(44.))
                     .px_3()
@@ -1595,7 +1708,8 @@ impl AgentWindow {
                             cx.notify();
                         })),
                     )
-            }))
+            }))))
+            .children((!show_refs).then(||self.render_research_graph_body(cx)).flatten())
     }
     fn render_reference(
         &self,
@@ -1625,7 +1739,13 @@ impl AgentWindow {
         let weak = cx.weak_entity();
         let menu_root = root.clone();
         let menu_id = id.clone();
-        let status_label = i18n::compact(status_key(status));
+        let observation=self.project_ui.reference_sync.row(&project.root,&self.library_root,&project.snapshot.id,generation,&reference.id)
+            .filter(|row|row.original_unit_id==citation.unit_id&&row.original_revision==citation.revision);
+        let badge=crate::reference_sync_ui::Badge::for_ref(status,observation);
+        let status_label=i18n::compact(badge.key());
+        let status_tip:SharedString=i18n::text(badge.key()).into();
+        let classification=observation.and_then(|_|self.project_ui.reference_sync.path(
+            &project.root,&self.library_root,&project.snapshot.id,generation,&reference.id));
         let tip: SharedString = approval_visible(&citation.title).into();
         div()
             .min_w_0()
@@ -1664,7 +1784,9 @@ impl AgentWindow {
                             .child(citation_fields(
                                 &format!("current-{}", reference.id),
                                 citation,
-                            )),
+                            ))
+                            .children(classification.map(|value|citation_line(
+                                &format!("current-{}",reference.id),i18n::text("field.collections"),value))),
                     )
                     .child(
                         div()
@@ -1674,8 +1796,10 @@ impl AgentWindow {
                             .py_1()
                             .text_xs()
                             .border_1()
-                            .border_color(rgb(status_color(status)))
-                            .text_color(rgb(status_color(status)))
+                            .border_color(rgb(badge.color()))
+                            .text_color(rgb(badge.color()))
+                            .id(("study-reference-state",index))
+                            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(status_tip.clone()).build(window,cx))
                             .child(status_label),
                     )
                     .child(
@@ -1942,6 +2066,66 @@ impl AgentWindow {
 mod tests {
     use super::*;
 
+    #[test]
+    fn research_tree_chevron_has_transparent_base_and_toggles_only_its_group(){
+        // The native disclosure target retains its previous 34px geometry
+        // and its two actual expansion states without a separate painted tile.
+        for expanded in [false,true]{
+            let mut arrow=research_tree_chevron(("research-test-arrow",0usize),expanded);
+            let style=arrow.style();
+            assert_eq!(style.size.width,Some(px(34.).into()));assert_eq!(style.size.height,Some(px(34.).into()));
+            assert!(style.background.is_none());assert!(style.border_color.is_none());
+            assert!(style.border_widths.top.is_none()&&style.border_widths.bottom.is_none()&&style.border_widths.left.is_none()&&style.border_widths.right.is_none());
+        }
+        let mut ui=ProjectUi::entry(true);let a=Path::new("fixture/a");let b=Path::new("fixture/b");
+        assert!(ui.toggle_sidebar_project(a));assert!(ui.toggle_sidebar_project(b));assert!(!ui.toggle_sidebar_project(a));
+        assert!(!ui.expanded_projects.contains(a)&&ui.expanded_projects.contains(b));
+    }
+    #[test]
+    fn central_board_uses_only_current_project_not_reference_or_conversation_route(){
+        let td=tempfile::tempdir().unwrap();
+        let library=td.path().join("lib");
+        let _library=litshop_core::Library::open(&library).unwrap();
+        let store=StudyProject::create(&td.path().join("studies"),&library,"Board","").unwrap();
+        let mut ui=ProjectUi::entry(true);ui.upsert(opened(&store).unwrap());ui.open=true;
+        let root=store.root().to_path_buf();
+        assert_eq!(ui.group_board_project(false).map(|p|p.root.as_path()),Some(root.as_path()));
+        assert!(ui.group_board_project(true).is_none());
+        ui.group_references_open=true;assert!(ui.group_board_project(false).is_none());ui.group_references_open=false;
+        ui.selected_tree_task=Some("task".into());assert!(ui.group_board_project(false).is_none());ui.selected_tree_task=None;
+        ui.graph_project=Some(root.join("different"));assert!(ui.group_board_project(false).is_none());
+        ui.graph_project=Some(root.clone());assert!(ui.group_board_project(false).is_some());
+        let (_tx,rx)=mpsc::channel();ui.pending=Some(Pending{generation:0,close_form:false,rx});
+        assert!(ui.group_board_project(false).is_none());
+        ui.pending=None;ui.open=false;assert!(ui.group_board_project(false).is_none());
+    }
+    #[test]
+    fn research_header_keeps_its_size_and_selection_while_worker_is_pending() {
+        let mut heading=research_sidebar_heading();
+        let mut action=research_header_action();
+        let height=Some(px(RESEARCH_HEADER_HEIGHT).into());
+        assert_eq!(heading.style().size.height,height);
+        assert_eq!(action.style().size.height,height);
+        assert_eq!(action.style().size.width,height);
+        assert_eq!(heading.style().flex_shrink,Some(0.));
+        assert_eq!(action.style().flex_shrink,Some(0.));
+        let td=tempfile::tempdir().unwrap();
+        let library=td.path().join("lib");
+        let _library=litshop_core::Library::open(&library).unwrap();
+        let store=StudyProject::create(&td.path().join("studies"),&library,"Header","").unwrap();
+        let mut ui=ProjectUi::entry(true);
+        assert!(!ui.header_has_project());
+        ui.upsert(opened(&store).unwrap());
+        let binding=ui.current_binding().unwrap();
+        assert!(ui.header_has_project());
+        let (_tx,rx)=mpsc::channel();
+        ui.pending=Some(Pending{generation:0,close_form:false,rx});
+        assert!(ui.header_has_project());
+        assert!(ui.current_binding().is_none());
+        ui.pending=None;
+        assert_eq!(ui.current_binding().as_ref(),Some(&binding));
+    }
+
     fn sample_metrics(value:u64)->TurnStatistics{
         use litshop_plugins::turn_telemetry::{TokenBasis,ToolObservation};
         TurnStatistics{tokens:litshop_plugins::agent_telemetry::CanonicalTokens{write:Some(value),..Default::default()},
@@ -1959,8 +2143,8 @@ mod tests {
         assert!(target.matches_project(Path::new("a"),"project-a"));
         assert!(!target.matches_project(Path::new("a"),"project-b"));
         assert!(!target.matches_project(other,"project-a"));
-        let mut data=StudyDashboard{task_summaries:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
-            StudyTask{id:"task-a".into(),title:"Evidence".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,
+        let mut data=StudyDashboard{task_summaries:Default::default(),permanent_task_titles:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
+            StudyTask{prompt_config:None, id:"task-a".into(),title:"Evidence".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,
                 revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None}
         ]},timelines:Default::default(),todos:vec![]};
         assert!(target.exists_in(Some(&data)));
@@ -1993,8 +2177,8 @@ mod tests {
     #[test]
     fn graph_metrics_never_reuse_previous_run_during_retry_or_active_unreported(){
         use litshop_research::study_scheduler::{StudySnapshot,StudyTask,TaskTimeline};
-        let mut data=StudyDashboard{task_summaries:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
-            StudyTask{id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
+        let mut data=StudyDashboard{task_summaries:Default::default(),permanent_task_titles:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
+            StudyTask{prompt_config:None, id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
                 revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:true,assigned_agent:None}
         ]},timelines:BTreeMap::from([("task".into(),TaskTimeline{last_run:Some("old".into()),..Default::default()})]),todos:vec![]};
         let old=TaskRunStatistics{run:"old".into(),epoch:"old-epoch".into(),turn:1,terminal:true,live_elapsed_ms:None,statistics:sample_metrics(10)};
@@ -2028,11 +2212,11 @@ mod tests {
     fn graph_persisted_metrics_require_exact_transcript_epoch_turn_run_and_receipt(){
         use litshop_plugins::turn_telemetry::{TurnConfigSnapshot,TurnOutcome};
         use litshop_plugins::turn_transcript::{TranscriptScope,TranscriptStart,TranscriptTerminal};
-        let r=TurnTelemetryRecord{id:"receipt".into(),local_session_id:"run".into(),session_epoch:Some("epoch".into()),profile_id:"profile".into(),
+        let r=TurnTelemetryRecord{environment:None,id:"receipt".into(),local_session_id:"run".into(),session_epoch:Some("epoch".into()),profile_id:"profile".into(),
             profile_revision:1,executable_sha256:"hash".into(),turn:2,started_at_unix_ms:1,ended_at_unix_ms:2,outcome:TurnOutcome::Completed,
             config_before:TurnConfigSnapshot::default(),config_after:TurnConfigSnapshot::default(),context_before:None,context_after:None,cumulative_before:None,
             cumulative_after:None,cost_before:None,cost_after:None,quota_before:None,quota_after:None,quota_after_observed:false,reported_turn:None,
-            model_calls:vec![],model_calls_truncated:false,statistics:sample_metrics(12)};
+            model_calls:vec![],model_calls_truncated:false,statistics:sample_metrics(12),native_tool_timing:None};
         let t=TranscriptRecord{start:TranscriptStart{local_id:"run".into(),session_epoch:"epoch".into(),turn:2,
             scope:TranscriptScope{project_id:Some("project".into()),project_revision:Some(1),task_id:Some("task".into()),task_attempt_id:Some("run".into())},
             started_at_unix_ms:1,user_text:"prompt".into()},

@@ -3,21 +3,32 @@
 mod agy_session;
 pub mod acp;
 pub mod acp_sessions;
+pub mod context_compaction;
+pub mod context_compaction_cli;
 pub mod acp_queue;
 pub mod agent_loop;
+pub mod execution_security_signal;
 pub mod prompt_content;
 pub mod agent_telemetry;
 pub mod turn_telemetry;
+pub mod native_tool_timing;
 pub mod turn_transcript;
 mod research_controls;
 pub mod agent_profiles;
+pub mod transport_probe;
+pub mod agent_settings_projection;
 pub mod approval_policy;
 pub mod agent_runtime_options;
 mod agent_home;
 mod workspace_wire;
-pub use workspace_wire::validate_workspace_relative_path;
+pub use workspace_wire::{validate_workspace_relative_path, validate_workspace_path_shape, validate_workspace_cleanup_path};
+pub use litshop_path_policy as sensitive_locator;
+pub mod execution_result_guard;
 pub mod todo_wire;
+pub mod signal_wire;
 pub mod reference_wire;
+pub mod acquisition_wire;
+pub mod execution_secret_wire;
 pub mod lifecycle_wire;
 pub mod evidence_wire;
 pub mod evidence_receipt_wire;
@@ -196,6 +207,9 @@ pub fn dispatch(request: ServiceRequest) -> ServiceResponse {
 
 mod strict_json;
 pub mod research_xml;
+pub mod subagent_wire;
 
 // Owner-reviewed research artifact receipts (no code execution).
 pub mod research_verification;
+pub mod ptc_wire;
+pub mod ptc_program_wire;

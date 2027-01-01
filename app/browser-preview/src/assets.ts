@@ -5,8 +5,8 @@ import {spawn,type ChildProcess} from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 
-const scripts=['browser.js','browser-host.js','contracts.js','research-view.js','library-view.js','library-contracts.js','research-board-shell.js','research-board-graph.js','topology-layout.js','two-phase-conveyor.js','projected-conveyor.js','projected-scrollbar.js','research-board-events.js'];
-const styles=['browser.css','gallery.css','research.css','library.css','projected-conveyor.css'];
+const scripts=['browser.js','browser-host.js','independent-chat-view.js','chat-history-assembly.js','contracts.js','research-view.js','rich-content.js','api-statistics.js','library-view.js','library-contracts.js','research-board-shell.js','research-task-history.js','research-board-graph.js','topology-layout.js','two-phase-conveyor.js','projected-conveyor.js','projected-scrollbar.js','research-board-events.js','agent-settings-contract.js','agent-settings-view.js','artifact-tab-panel.js','artifact-document.js','coordinator-presentation.js','coordinator-history-presentation.js','task-card-details.js','task-card-hover.js','task-card-client.js','handoff-presentation.js','handoff-card.js','native-independent-contract.js'];
+const styles=['browser.css','gallery.css','research.css','library.css','projected-conveyor.css','agent-settings.css','rich-content.css','api-statistics.css'];
 const fixed=['browser.html',...styles];
 const cssRoutes=new Set(styles.map(name=>'/'+name));
 const type=(name:string)=>name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.css')?'text/css; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':'image/svg+xml';
@@ -69,7 +69,7 @@ export class LiveAssets{
     for(const [directory,compile] of [[path.join(root,'src'),true],[path.join(root,'static'),false],[path.join(root,'static','icons'),false]] as const){
       await plainPath(directory,'directory');const w=watch(directory,{persistent:false},()=>this.mark(compile));this.watchers.push(w);w.on('error',()=>this.mark(compile));
     }
-    const w=watch(root,{persistent:false},(_event,name)=>{if(name==='tsconfig.json')this.mark(true);});this.watchers.push(w);w.on('error',()=>this.mark(true));
+    const w=watch(root,{persistent:false},(_event,name)=>{if(name==='tsconfig.json'||name==='build.mjs'||name==='package-lock.json')this.mark(true);});this.watchers.push(w);w.on('error',()=>this.mark(true));
   }
   private mark(compile:boolean){
     if(this.closed)return;this.dirty=true;this.compileDirty||=compile;
@@ -84,10 +84,10 @@ export class LiveAssets{
   private async compile(out:string){
     const source=this.source!;
     // Never run user-supplied shell commands or accept source paths from HTTP.
-    const compiler=await realpath(source.compiler);await plainPath(compiler,'file');
+    const compiler=await realpath(source.compiler);await plainPath(compiler,'file');const builder=await plainPath(path.join(source.root,'build.mjs'),'file');
     await new Promise<void>((resolve,reject)=>{
       if(this.closed){reject(Error('Asset owner closed'));return;}
-      const child=spawn(process.execPath,[compiler,'-p','tsconfig.json','--outDir',out,'--noEmitOnError'],{cwd:source.root,stdio:'ignore',shell:false,windowsHide:true});this.child=child;
+      const child=spawn(process.execPath,[builder,'--outDir',out],{cwd:source.root,env:{...process.env,TSC_JS:compiler},stdio:'ignore',shell:false,windowsHide:true});this.child=child;
       const timer=setTimeout(()=>child.kill(),20000);
       child.once('error',e=>{clearTimeout(timer);this.child=undefined;reject(e);});
       child.once('exit',code=>{clearTimeout(timer);this.child=undefined;code===0?resolve():reject(Error('Asset compilation failed'));});

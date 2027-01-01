@@ -6,11 +6,13 @@ use crate::owned_dialog::{self, DialogOwner, DialogSpec};
 use gpui_component::Disableable;
 use litshop_research::{
     study_project::{ReferenceStatus, StudyAgentBinding, StudyProject, StudySnapshot as ProjectSnapshot},
-    study_scheduler::{OwnerTaskInput, StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskAgentChoice, TaskSpec, TaskStatus, StudyTodo, StudyTodoEdit, TodoStatus},
+    study_scheduler::{OwnerTaskInput, StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskAgentChoice, TaskSpec, TaskStatus, StudyTodo, StudyTodoEdit, TodoStatus, HandoffDirection, HandoffEndpoint, HandoffHistoryItem, HandoffHistoryPage, HandoffState},
 };
 #[path = "study_runner.rs"]
 mod study_runner;
 use study_runner::{StudyAttemptReview, StudyRunner};
+#[path="study_native_owner_ui.rs"] mod native_owner_ui;
+use native_owner_ui::NativeOwnerUi;
 
 #[derive(Clone)]
 pub(super) enum ChecklistOperation { Add, Rename(StudyTodo), Status(StudyTodo,TodoStatus) }
@@ -82,6 +84,7 @@ fn scheduler_role_label(profile: &AgentProfile, binding: &StudyAgentBinding) -> 
         StudyAgentRole::Verifier => &["Verifier", "验证", "验证器", "核验", "核验代理"],
         StudyAgentRole::Writer => &["Writer", "写作", "写作者", "撰写"],
         StudyAgentRole::Reviewer => &["Reviewer", "审查", "审查代理", "审查器"],
+        StudyAgentRole::Researcher => &["Researcher", "研究", "研究器", "研究代理"],
         StudyAgentRole::Custom => &["Custom", "自定", "自定角色"],
     };
     let is_role = |name: &str| name.eq_ignore_ascii_case(role) || equivalents.iter().any(|v| name.eq_ignore_ascii_case(v));
@@ -112,7 +115,7 @@ fn scheduler_profile_choices(registry: &AgentRegistry, bindings: &[StudyAgentBin
             .map(|p| choice(p, None)).collect();
     }
     let mut pool:Vec<_>=bindings.iter().filter(|r|!r.retired).collect();
-    pool.sort_by_key(|b|(match b.role.profile_role(){Some(AgentRoleKind::Coordinator)=>0,Some(AgentRoleKind::Executor)=>1,Some(AgentRoleKind::Verifier)=>2,Some(AgentRoleKind::Writer)=>3,Some(AgentRoleKind::Reviewer)=>4,None=>5}, !b.preferred, b.name.to_lowercase()));
+    pool.sort_by_key(|b|(match b.role.profile_role(){Some(AgentRoleKind::Coordinator)=>0,Some(AgentRoleKind::Executor)=>1,Some(AgentRoleKind::Verifier)=>2,Some(AgentRoleKind::Writer)=>3,Some(AgentRoleKind::Reviewer)=>4,Some(AgentRoleKind::Researcher)=>5,Some(AgentRoleKind::Translator|AgentRoleKind::Assistant)|None=>6}, !b.preferred, b.name.to_lowercase()));
     pool.into_iter().filter_map(|r| registry.profiles.iter().find(|p| eligible_task_profile(p, Some(r)))
         .map(|p|{
             let mut c=choice(p, Some(r)); if r.preferred { c.label=format!("★ {}",c.label); } c
@@ -204,13 +207,16 @@ fn selectable_tools(profile: &AgentProfile) -> Vec<SelectableTool> {
                 write: true,
             }),
     );
-    rows.retain(|r| ceiling.contains(r.name) && profile.allows_research(r.write, study_runner::scheduled_xml(profile), false)&&(!study_runner::scheduled_xml(profile)||study_runner::scheduled_xml_tool(r.name)));
+    let Some(mode)=litshop_plugins::transport_probe::configured_mode_hint(profile)else{return vec![]};
+    let xml=mode==litshop_plugins::transport_probe::EffectiveToolMode::Xml;
+    rows.retain(|r| ceiling.contains(r.name) && profile.allows_research(r.write,xml,false)&&(!xml||study_runner::scheduled_xml_tool(r.name)));
     rows
 }
 fn role_tools(profile:&AgentProfile,role:Option<&StudyAgentBinding>)->Vec<SelectableTool>{
     let mut rows=selectable_tools(profile);
+    if let Some(binding)=role { rows.retain(|row|binding.role.allows_scheduled_tool(row.name)); }
     if role.is_some_and(|r|!r.retired&&r.role==litshop_research::study_project::StudyAgentRole::Coordinator) &&
-        !study_runner::scheduled_xml(profile)&&profile.tool_ceiling().contains(litshop_plugins::todo_wire::DELEGATE) && profile.allows_research(true,false,false) {
+        litshop_plugins::transport_probe::configured_mode_hint(profile)==Some(litshop_plugins::transport_probe::EffectiveToolMode::Native)&&profile.tool_ceiling().contains(litshop_plugins::todo_wire::DELEGATE) && profile.allows_research(true,false,false) {
         rows.push(SelectableTool{name:litshop_plugins::todo_wire::DELEGATE,domain:GrantDomain::Project,write:true});
     }
     rows
@@ -254,7 +260,7 @@ fn grant_options(form: &TaskGrantForm) -> Result<(ResearchMode, ResearchScopeCho
         );
     }
     Ok((
-        if study_runner::scheduled_xml(&form.profile){ResearchMode::XmlRead}else if write {
+        if study_runner::scheduled_xml(&form.profile)?{ResearchMode::XmlRead}else if write {
             ResearchMode::NativeWrite
         } else {
             ResearchMode::NativeRead
@@ -288,6 +294,8 @@ struct PendingReview {
 
 #[derive(Default)]
 pub(super) struct SchedulerUi {
+    result_guard:litshop_plugins::execution_result_guard::ResultGuard,
+    secret_requests_available:bool,
     root: Option<PathBuf>,
     project_name: String,
     project_id:Option<String>,
@@ -307,6 +315,7 @@ pub(super) struct SchedulerUi {
     workspace_sessions: BTreeMap<String, (String, String)>,
     finished_workspace_sessions: Vec<String>,
     role_bindings: Vec<StudyAgentBinding>,
+    legacy_unbound_allowed: bool,
     profile_auth: bool,
     goal: Option<Entity<InputState>>,
     page: usize,
@@ -318,10 +327,18 @@ pub(super) struct SchedulerUi {
     composers:BTreeMap<String,TaskComposer>,
     owner_inputs:Vec<OwnerTaskInput>,
     owner_input_count:usize,
+    handoff_history:Option<(ArchiveScope,u64,u64,u64,HandoffHistoryPage)>,
+    native_owner:NativeOwnerUi,
+    group_overview:bool,
     archive:Option<TaskArchive>,
     error: Option<String>,
 }
 impl SchedulerUi {
+    pub(super) fn with_result_guard(result_guard:litshop_plugins::execution_result_guard::ResultGuard)->Self{
+        Self{result_guard,..Default::default()}
+    }
+    pub(super) fn set_secret_requests_available(&mut self,value:bool){self.secret_requests_available=value;}
+
     fn clear_attempt_review(&mut self) {
         // Dropping the receiver cancels an unapproved preparation. It has
         // not issued a lease or opened an agent process.
@@ -334,6 +351,17 @@ impl SchedulerUi {
     pub(super) fn is_open(&self) -> bool {
         self.root.is_some()
     }
+    fn selected_live_tail(&self,task:&StudyTask)->Option<litshop_research::study_runner::LiveTaskTail>{
+        // Reuse the selected task's current durable attempt, not a historical
+        // run from the archive cursor or a sibling's live session.
+        let current=self.selected_task()?;
+        if current.id!=task.id||current.revision!=task.revision||current.active_run!=task.active_run{return None;}
+        let run=task.active_run.as_deref()?;
+        let tail=self.runner.as_ref()?.live_task_tail(&task.id,run)?;
+        let scope=&tail.identity.scope;
+        (scope.project_id.as_deref()==self.project_id.as_deref()&&self.project_id.is_some()&&scope.project_revision==Some(self.project_generation)
+            &&scope.task_id.as_deref()==Some(task.id.as_str())&&scope.task_attempt_id.as_deref()==Some(run)).then_some(tail)
+    }
     fn poll_archive(&mut self)->bool{
         let Some(root)=self.root.clone()else{return self.archive.take().is_some();};
         let Some(project)=self.project_id.clone()else{return self.archive.take().is_some();};
@@ -343,20 +371,37 @@ impl SchedulerUi {
         let scope=ArchiveScope{root,project,task:task.id.clone()};
         let replaced=self.archive.as_ref().is_none_or(|a|a.scope!=scope);
         if replaced{self.archive=Some(TaskArchive::new(scope));}
-        let tail=self.runner.as_ref().and_then(|r|r.live_task_text(&task.id)).or(task.last_output);
-        let signature=TailSignature{run,status:task.status,revision:task.revision,started};
+        let live=self.selected_live_tail(&task);
+        let (live_turn,tail)=match live{
+            Some(t)=>(Some(t.identity),Some(t.text)),
+            None=>(None,task.last_output),
+        };
+        let signature=TailSignature{run,status:task.status,revision:task.revision,started,live_turn};
         self.archive.as_mut().unwrap().poll(signature,tail)||replaced
     }
     pub(super) fn navigation_blocked(&self)->bool{
         self.form.is_some()||self.mutation.is_some()||self.pending.is_some()||self.review.is_some()||self.grant_form.is_some()
     }
-    pub(super) fn can_edit_roles(&self) -> bool { !self.navigation_blocked() && self.active_count()==0 }
+    pub(super) fn can_edit_roles(&self) -> bool { !self.navigation_blocked() && self.active_count()==0 && !self.runner.as_ref().is_some_and(StudyRunner::native_owner_live) }
     pub(super) fn reload_project_roles(&mut self, root:&std::path::Path, project:&ProjectSnapshot) {
         if self.owns_project(root) && self.project_id.as_deref()==Some(project.id.as_str()) && self.can_edit_roles() {
             self.project_generation=project.generation;
-            self.role_bindings=project.agent_bindings.clone();
+            self.legacy_unbound_allowed=project.agent_bindings.is_empty();
+            self.role_bindings=StudyProject::open(root,&self.library).and_then(|p|p.role_routing()).map_or_else(|_|project.agent_bindings.clone(),|r|r.bindings(project));
             self.profile_auth=false;
         }
+    }
+    // Legacy pending tasks keep their exact unbound assignment after a new
+    // named default is issued. Never offer an unbound route for a new choice.
+    fn choices_for_task(&self,registry:&AgentRegistry,assigned:Option<&TaskAgentChoice>)->Vec<SchedulerProfileChoice>{
+        let mut choices=scheduler_profile_choices(registry,&self.role_bindings);
+        if self.legacy_unbound_allowed&&!self.role_bindings.is_empty()&&assigned.is_some_and(|a|a.binding.is_none()){
+            choices.extend(scheduler_profile_choices(registry,&[]).into_iter().filter(|c|Some(&c.assignment)==assigned));
+        }
+        choices
+    }
+    pub(super) fn routing_changed(&mut self,root:&std::path::Path,bindings:Vec<StudyAgentBinding>){
+        if self.owns_project(root){self.role_bindings=bindings;}
     }
     pub(super) fn owns_project(&self,root:&std::path::Path)->bool{self.root.as_deref()==Some(root)}
     pub(super) fn active_lifecycle_binding(&self,binding:&litshop_research::lifecycle_tools::LifecycleBinding)->bool{
@@ -370,6 +415,11 @@ impl SchedulerUi {
         if self.root.as_deref()!=Some(root){return None;}
         self.runner.as_ref()?.dashboard().ok()
     }
+    pub(super) fn coordinator_tree_selected(&self,root:&std::path::Path)->bool{self.owns_project(root)&&self.native_owner.main_selected&&!self.group_overview}
+    pub(super) fn group_overview(&self)->bool{self.group_overview}
+    pub(super) fn select_group_overview(&mut self,root:&std::path::Path){if self.owns_project(root){self.group_overview=true;self.native_owner.main_selected=false;self.selected=None;self.archive=None;self.handoff_history=None;}}
+
+    pub(super) fn coordinator_tree_title(&self,root:&std::path::Path)->Option<String>{if self.owns_project(root){self.native_owner.main_title()}else{None}}
     pub(super) fn tree_selection(&self,root:&std::path::Path)->Option<&str>{
         (self.root.as_deref()==Some(root)).then(||self.selected.as_deref()).flatten()
     }
@@ -377,8 +427,8 @@ impl SchedulerUi {
         if self.root.as_deref()!=Some(root)||self.form.is_some()||self.mutation.is_some()||self.pending.is_some()||self.review.is_some()||self.grant_form.is_some(){return false;}
         if self.snapshot.as_ref().is_some_and(|s|s.tasks.iter().any(|t|t.id==id)){
             if self.selected.as_deref()!=Some(id){self.archive=None;self.profile_auth=false;}
-            self.selected=Some(id.to_owned());self.history=None;
-            if let Err(error)=self.refresh_owner_inputs(){self.error=Some(format!("{error:#}"));}
+            self.selected=Some(id.to_owned());self.history=None;self.native_owner.main_selected=false;self.group_overview=false;
+            if let Err(error)=self.refresh_owner_inputs().and_then(|_|self.refresh_handoff_history(None)){self.error=Some(format!("{error:#}"));}
             true
         }else{false}
     }
@@ -427,6 +477,52 @@ impl SchedulerUi {
             _=>Default::default(),
         };self.owner_input_count=page.total;self.owner_inputs=page.entries;Ok(())
     }
+    /// One bounded, owner-scoped page of the shared journal. Never retain a
+    /// previous task's payload after navigation or project generation change.
+    fn refresh_handoff_history(&mut self, cursor:Option<u64>)->Result<()>{
+        let participant=if self.native_owner.main_selected{self.native_owner.main_id().map(str::to_owned)}else{self.selected_task().map(|task|task.id.clone())};
+        let Some(participant)=participant else{self.handoff_history=None;return Ok(())};
+        let (Some(root),Some(project_id))=(self.root.clone(),self.project_id.clone()) else{self.handoff_history=None;return Ok(())};
+        let scope=ArchiveScope{root,project:project_id,task:participant};
+        let journal=self.snapshot.as_ref().map(|r|r.revision).unwrap_or(0);
+        let after=cursor.or_else(||self.handoff_history.as_ref().filter(|(s,g,_,_,_)|s==&scope&&*g==self.project_generation).map(|(_,_,_,a,_)|*a)).unwrap_or(0);
+        if self.handoff_history.as_ref().is_some_and(|(s,g,j,a,_)|s==&scope&&*g==self.project_generation&&*j==journal&&*a==after){return Ok(())}
+        self.handoff_history=None;
+        let Some(runner)=self.runner.as_ref()else{return Ok(())};
+        let project=self.assert_project()?;let snapshot=project.snapshot()?;
+        let page=runner.handoff_history(&project,&snapshot,&scope.task,after,32,&||true)?;
+        self.handoff_history=Some((scope,snapshot.generation,journal,after,page));self.invalidate_archive_tail();Ok(())
+    }
+    fn invalidate_archive_tail(&mut self){if let Some(a)=self.archive.as_mut(){let i=a.records.len()+1;a.list.splice(i..i+1,1);}}
+    /// Exact current native Rules scope, using only this SchedulerUi's held
+    /// runner. No secondary writer, workspace scan, or synthetic project.
+    pub(super) fn scope_owner_rules_target(&self,binding:&project_review::ProjectBinding,scope:super::owner_rules_ui::RuleScope)->Result<super::owner_rules_ui::RuleProjectTarget>{
+        use super::owner_rules_ui::{RuleScope,RuleProjectTarget,RuleTaskTarget};
+        anyhow::ensure!(scope!=RuleScope::Global&&self.root.as_deref()==Some(binding.root.as_path())&&self.project_id.as_ref()==Some(&binding.id)&&self.project_generation==binding.generation,"Rules research selection changed");
+        let runner=self.runner.as_ref().context("Owner Rules requires the held research scheduler")?;
+        let task=if scope==RuleScope::Research{None}else if self.native_owner.main_selected{
+            let main=runner.native_coordinator_progress()?.context("Coordinator task unavailable")?;
+            anyhow::ensure!(main.project_id==binding.id&&self.native_owner.main_id()==Some(main.conversation_id.as_str()),"Selected Coordinator changed");
+            Some(RuleTaskTarget{id:main.conversation_id,revision:main.revision,title:main.title.map(|v|v.value).unwrap_or_else(||i18n::text("study.agent.coordinator").into()),main:true})
+        }else{
+            let t=self.selected_task().context("Selected task unavailable")?;
+            let title=runner.permanent_task_descriptor_title(&t.id)?.unwrap_or_else(||t.title.clone());
+            Some(RuleTaskTarget{id:t.id.clone(),revision:t.revision,title,main:false})
+        };
+        Ok(RuleProjectTarget{binding:binding.clone(),task})
+    }
+    pub(super) fn prepare_scoped_owner_rules(&self,registry:&Path,target:&super::owner_rules_ui::RuleProjectTarget)->Result<litshop_research::study_runner::NativeOwnerRuleReview>{
+        anyhow::ensure!(self.scope_owner_rules_target(&target.binding,target.scope())?==*target,"Rules selection changed");
+        let project=self.assert_project()?;let snapshot=project.snapshot()?;
+        let review=self.runner.as_ref().context("Rules scheduler unavailable")?.prepare_owner_rules_project_interactive(registry,&project,&snapshot,target.task.as_ref().map(|t|t.id.as_str()),vec![])?;
+        anyhow::ensure!(review.task_revision()==target.task.as_ref().map(|t|t.revision),"Rules task revision changed");Ok(review)
+    }
+    pub(super) fn set_scoped_owner_rules_draft(&self,registry:&Path,review:&mut litshop_research::study_runner::NativeOwnerRuleReview,next:Vec<String>)->Result<()>{
+        self.runner.as_ref().context("Rules scheduler unavailable")?.set_owner_rules_draft(registry,review,next)
+    }
+    pub(super) fn apply_scoped_owner_rules(&self,registry:&Path,review:litshop_research::study_runner::NativeOwnerRuleReview)->Result<litshop_research::owner_rule_policy::OwnerRuleEditReceipt>{
+        self.runner.as_ref().context("Rules scheduler unavailable")?.approve_owner_rules_project(registry,review,true)
+    }
     fn assert_project(&self) -> Result<StudyProject> {
         let p = StudyProject::open(
             self.root.as_ref().context("Project unavailable")?,
@@ -441,13 +537,13 @@ impl SchedulerUi {
     }
     fn selected_role(&self, project:&StudyProject)->Result<Option<StudyAgentBinding>>{
         let snapshot=project.snapshot()?;
-        anyhow::ensure!(snapshot.generation==self.project_generation&&snapshot.agent_bindings==self.role_bindings,i18n::text("study.stale"));
+        anyhow::ensure!(snapshot.generation==self.project_generation&&self.project_id.as_ref().is_none_or(|id|id==&snapshot.id),i18n::text("study.stale"));
         let choice = self.selected_task().and_then(|t| t.assigned_agent.as_ref()).context(i18n::text("study.task.choose-agent"))?;
-        if snapshot.agent_bindings.is_empty() {
-            anyhow::ensure!(choice.binding.is_none(), i18n::text("study.stale"));
+        if snapshot.agent_bindings.is_empty() && choice.binding.is_none() {
             return Ok(None);
         }
-        let binding = snapshot.agent_bindings.iter().find(|b| !b.retired && choice.binding.as_ref() == Some(&(b.id.clone(), b.revision))
+        let bindings=project.role_routing()?.bindings(&snapshot);
+        let binding = bindings.iter().find(|b| !b.retired && choice.binding.as_ref() == Some(&(b.id.clone(), b.revision))
             && b.profile_id == choice.profile_id).context(i18n::text("study.agent.profile-stale"))?;
         Ok(Some(binding.clone()))
     }
@@ -468,9 +564,10 @@ impl SchedulerUi {
                 .as_ref()
                 .map_or(0, |s| s.tasks.len().saturating_sub(1) / PAGE),
         );
-        self.refresh_owner_inputs()
-
+        self.refresh_owner_inputs()?;
+        self.refresh_handoff_history(None)
     }
+    pub(super) fn notification_error(&self)->Option<&str>{self.error.as_deref()}
     fn report(&mut self, result: Result<()>) {
         self.error = result.err().map(|e| format!("{e:#}"));
     }
@@ -529,15 +626,22 @@ impl SchedulerUi {
                         "Task changed during review"
                     );
                     let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
+                    let permits_execution_secrets=p.role.as_ref().is_none_or(|binding|binding.role.allows_scheduled_tool(litshop_plugins::execution_secret_wire::TOOL));
                     if let Some(role)=p.role{
                         review=review.with_agent_role(project.clone(),role,registry_path)?;
                     }else{
                         review=review.with_saved_executor(project.clone(),registry_path)?;
                     }
+                    review=self.runner.as_ref().context("Study unavailable")?.review_saved_graph_binding(review)?;
                     {
                         let checklist=self.runner.as_ref().context("Study unavailable")?.dashboard()?.todos.into_iter()
                             .filter(|t|t.task_id==p.task_id&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
                         review=review.with_lifecycle(project,checklist)?;
+                        if review.agent_role().is_some(){
+                            let title=self.runner.as_ref().context("Study unavailable")?.permanent_task_descriptor_title(&p.task_id)?;
+                            review=review.with_attempt_descriptor(title)?;
+                        }
+                        if self.secret_requests_available&&permits_execution_secrets{review=review.with_execution_secret_request()?;}
                     }
                     if let Some(grant) = grant {
                         let binding = grant
@@ -562,8 +666,14 @@ impl SchedulerUi {
                             scope,
                             grant.owner_project()?,
                         )?;
+                        // Existing owner-selected future-session recipe pins
+                        // may contribute only over these exact selected base
+                        // tools. The full recipe is shown in this same
+                        // launch consent; delegated/plain launch paths do not attach.
+                        review=review.with_scheduled_pinned_recipes()?;
                         self.grant_review = Some(grant);
                     }
+                    review=self.runner.as_ref().context("Study unavailable")?.review_pending_handoffs(review)?;
                     self.review = Some(review);
                     self.review_token = Some(Arc::new(()));
                     Ok(())
@@ -599,6 +709,7 @@ impl SchedulerUi {
             }
         }
         changed|=self.poll_archive();
+        changed|=self.poll_native_owner();
         changed
     }
     pub(super) fn drain_finished_workspace_sessions(&mut self) -> Vec<String> {
@@ -611,9 +722,16 @@ impl SchedulerUi {
             let _ = r.shutdown();
         }
     }
+    /// Export needs the real durable scheduler closed while taking its
+    /// quiescent snapshot. Never terminate running work to make an export fit.
+    pub(super) fn release_idle_for_archive(&mut self,root:&std::path::Path)->Result<()> {
+        if !self.owns_project(root){return Ok(())}
+        anyhow::ensure!(self.idle_edit() && self.workspace_sessions.is_empty(),i18n::text("study.task.close-busy"));
+        self.close()
+    }
     fn close(&mut self) -> Result<()> {
         anyhow::ensure!(
-            self.active_count() == 0 && self.pending.is_none(),
+            self.active_count() == 0 && self.pending.is_none() && !self.runner.as_ref().is_some_and(StudyRunner::native_owner_live),
             i18n::text("study.task.close-busy")
         );
         anyhow::ensure!(
@@ -621,7 +739,7 @@ impl SchedulerUi {
             i18n::text("study.task.close-busy")
         );
         let labels = std::mem::take(&mut self.finished_workspace_sessions);
-        *self = Self::default();
+        *self = Self{result_guard:self.result_guard.clone(),secret_requests_available:self.secret_requests_available,..Default::default()};
         self.finished_workspace_sessions = labels;
         Ok(())
     }
@@ -642,9 +760,9 @@ impl SchedulerUi {
         let control = p.root().join("schedule");
         // Never overwrite an existing, failed, or corrupt control directory.
         std::fs::create_dir(&control)?;
-        self.runner = Some(StudyRunner::new(
+        self.runner = Some(StudyRunner::new_with_result_guard(
             StudyStore::create(&control, &plan_title, goal)?,
-            2,
+            2,self.result_guard.clone(),
         )?);
         self.goal = None;
         self.refresh()
@@ -667,10 +785,10 @@ impl SchedulerUi {
             .find(|t| Some(&t.id) == self.selected.as_ref())
     }
     fn apply_form(&mut self, cx: &Context<AgentWindow>) -> Result<()> {
-        self.assert_project()?;
+        let project=self.assert_project()?;
         let f = self.form.as_ref().context("Task form unavailable")?;
         let spec = TaskSpec {
-            title: f.title.read(cx).value().to_string(),
+            prompt_config:None, title: f.title.read(cx).value().to_string(),
             prompt: f.prompt.read(cx).value().to_string(),
             dependencies: f.dependencies.iter().cloned().collect(),
             parent_id: f.parent.clone(),
@@ -681,7 +799,10 @@ impl SchedulerUi {
             s.edit_task(&id, revision, spec)?;
             self.selected = Some(id);
         } else {
-            self.selected = Some(s.add_task(spec)?);
+            let snapshot=project.snapshot()?;
+            let registry=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
+            self.selected=Some(s.add_task_for_role(&project,&snapshot,&registry,litshop_research::study_project::StudyAgentRole::Executor,spec)?);
+            self.role_bindings=project.role_routing()?.bindings(&snapshot);
             self.profile_auth=false;
         }
         self.form = None;
@@ -708,6 +829,33 @@ impl SchedulerUi {
     }
 }
 
+fn handoff_counterpart<'a>(item:&'a HandoffHistoryItem,participant:&str)->Option<&'a HandoffEndpoint>{
+    fn identity(endpoint:&HandoffEndpoint)->&str{match endpoint{HandoffEndpoint::Task{task_id,..}=>task_id,HandoffEndpoint::Coordinator{conversation_id,..}=>conversation_id}}
+    let (source,target)=(&item.record.submission.source,&item.record.submission.target);
+    if identity(source)==identity(target){return None;}
+    match item.direction{HandoffDirection::Incoming if identity(target)==participant=>Some(source),HandoffDirection::Outgoing if identity(source)==participant=>Some(target),_=>None}
+}
+fn handoff_task_current(endpoint:&HandoffEndpoint,record:&litshop_research::study_scheduler::HandoffRecord,task:&StudyTask,timeline:Option<&litshop_research::study_scheduler::TaskTimeline>)->bool{
+    let HandoffEndpoint::Task{task_id,revision,attempt_id}=endpoint else{return false};
+    if task_id!=&task.id||task.revision<*revision{return false}
+    let last=timeline.and_then(|t|t.last_run.as_deref());
+    if let Some(attempt)=attempt_id{return last==Some(attempt.as_str())}
+    // A pending recipient becomes a concrete run only through the same
+    // journal's exact claim, never through whichever run happens to be latest.
+    let claim=match &record.state{HandoffState::ApiClaimed{claim}|HandoffState::ApiAdmitted{claim,..}|HandoffState::ApiUncertain{claim}=>Some(claim),_=>None};
+    if let Some(claim)=claim.filter(|c|c.recipient.task_id==*task_id&&c.recipient.pending_revision==*revision){
+        return task.revision>=claim.recipient.task_revision&&last==Some(claim.recipient.attempt_id.as_str())
+    }
+    task.revision==*revision&&task.status==TaskStatus::Pending&&task.active_run.is_none()
+}
+fn handoff_status(state:&HandoffState)->&'static str{match state{
+    HandoffState::Queued|HandoffState::Offered{..}|HandoffState::RetryPending=>"study.handoff.pending",
+    HandoffState::ApiClaimed{..}=>"study.handoff.sending",
+    HandoffState::ApiAdmitted{..}=>"study.handoff.admitted",
+    HandoffState::Acknowledged{..}=>"study.handoff.received",
+    HandoffState::Uncertain{..}|HandoffState::ApiUncertain{..}=>"study.handoff.uncertain",
+    HandoffState::Exhausted=>"study.handoff.failed",
+}}
 fn label(key: &str) -> Div {
     div()
         .text_xs()
@@ -794,6 +942,7 @@ impl AgentWindow {
         }
         self.expand_project_tree(&root);
         self.scheduler_ui = SchedulerUi {
+            result_guard:self.secret_requests.guard(),secret_requests_available:self.secret_requests.available(),
             root: Some(root),
             project_name: name,
             project_generation: generation,
@@ -805,12 +954,13 @@ impl AgentWindow {
             let p = self.scheduler_ui.assert_project()?;
             let snapshot=p.snapshot()?;
             self.scheduler_ui.project_id=Some(snapshot.id.clone());
-            self.scheduler_ui.role_bindings=snapshot.agent_bindings.clone();
+            self.scheduler_ui.legacy_unbound_allowed=snapshot.agent_bindings.is_empty();
+            self.scheduler_ui.role_bindings=p.role_routing()?.bindings(&snapshot);
             let control = p.root().join("schedule");
             match std::fs::symlink_metadata(&control) {
                 Ok(_) => {
                     self.scheduler_ui.runner =
-                        Some(StudyRunner::new(StudyStore::open(&control)?, 2)?)
+                        Some(StudyRunner::new_with_result_guard(StudyStore::open(&control)?,2,self.scheduler_ui.result_guard.clone())?)
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -821,6 +971,7 @@ impl AgentWindow {
         cx.notify();
     }
     pub(super) fn ensure_task_composer(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        self.ensure_native_owner_composer(window,cx);
         let Some(task)=self.scheduler_ui.selected_task().cloned()else{return;};
         let run=match task.status{
             TaskStatus::Pending=>None,
@@ -842,7 +993,8 @@ impl AgentWindow {
         anyhow::ensure!(state.pending_prompt_editable()&&state.input_binding().as_ref()==Some(binding)&&binding.run.is_none(),"Task input review changed");
         let task=state.selected_task().cloned().context("Select a task")?;
         let draft=state.composers.get(&task.id).filter(|d|d.revision==task.revision&&d.run.is_none()).context("Task draft changed")?;
-        let prompt=draft.input.read(cx).value().to_string();
+        anyhow::ensure!(!native_owner_ui::reserved_replacement_command(draft.input.read(cx).value().as_ref()),"{}",i18n::text("study.replacement.unavailable"));
+        let prompt=super::execution_secret_ui::project_prompt(draft.input.read(cx).value().as_ref(),Some(&binding.project_id),cx)?;
         anyhow::ensure!(!prompt.trim().is_empty(),"Task prompt is empty");
         if prompt==task.prompt{return Ok(());}
         let project=state.assert_project()?;let expected=project.snapshot()?;
@@ -864,12 +1016,20 @@ impl AgentWindow {
     /// Actual local retained inbox, not an ACP send. Unsolicited mid-turn
     /// delivery is unnegotiated; never cast this as an ordinary chat queue
     /// or a lifecycle question answer. Existing ask_question remains exact.
+    fn task_capability_button(&self,binding:TaskInputBinding,cx:&mut Context<Self>)->Div{
+        self.composer_capabilities_button("task-composer-capabilities",move|this|{
+            let state=&this.scheduler_ui;
+            if state.native_owner.main_selected||state.group_overview||state.input_binding().as_ref()!=Some(&binding){return None}
+            state.runner.as_ref()?.composer_task_capabilities(&binding.project_id,binding.project_generation,&binding.task_id,binding.run.as_deref()?)
+        },cx)
+    }
     fn retain_task_composer(&mut self,binding:&TaskInputBinding,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let state=&mut self.scheduler_ui;
         anyhow::ensure!(state.owner_input_editable()&&state.input_binding().as_ref()==Some(binding),"Task attempt input review changed");
         let run=binding.run.as_deref().context("Missing task attempt")?;
         let draft=state.composers.get(&binding.task_id).filter(|d|d.revision==binding.task_revision&&d.run==binding.run).context("Task attempt draft changed")?;
-        let text=draft.input.read(cx).value().to_string();let input=draft.input.clone();
+        anyhow::ensure!(!native_owner_ui::reserved_replacement_command(draft.input.read(cx).value().as_ref()),"{}",i18n::text("study.replacement.unavailable"));
+        let text=super::execution_secret_ui::project_prompt(draft.input.read(cx).value().as_ref(),Some(&binding.project_id),cx)?;let input=draft.input.clone();
         anyhow::ensure!(!text.trim().is_empty(),"Owner task input is empty");
         let project=state.assert_project()?;let expected=project.snapshot()?;
         anyhow::ensure!(expected.id==binding.project_id&&expected.generation==binding.project_generation,"Project review changed");
@@ -1061,7 +1221,7 @@ impl AgentWindow {
                 i18n::text("research.project.stale")
             );
             let (mode, scope, workspace) = grant_options(form)?;
-            let binding = LaunchReviewBinding {
+            let binding = LaunchReviewBinding {independent_workspace:None,independent_context:None,
                 local_id: format!("task-{}-r{}", id, revision),
                 profile: profile.clone(),
                 mode,
@@ -1152,38 +1312,28 @@ impl AgentWindow {
             "Agent profile changed; review again"
         );
         anyhow::ensure!(review.lifecycle_definitions().is_some(),"Scheduled attempt lacks host lifecycle");
+        let allow_secret=review.lifecycle_definitions().is_some_and(|v|v.iter().any(|d|d["name"]==litshop_plugins::execution_secret_wire::TOOL));
+        let descriptor=review.descriptor_title().cloned();
         if let Some(grant) = grant {
-            let workspace = grant.owner_workspace()?.is_some();
-            let todo = grant.has_todo();
-            let id = review.task().id.clone();
-            let label = format!("Research task-{}-r{}", id, review.task().revision);
-            // Queue gate is unique for this exact attempt review. If issuing
-            // a lease or dispatch fails, deny every late card for this label.
-            let result = (|| {
-                let reviewer = self.workspace_reviews.reviewer_for_session(&label);
-                let todo_reviewer = todo.then(|| self.workspace_reviews.external_reviewer_for_session(&label,"research.todo.action"));
-                let lease = grant.approve_with_todo_reviewer(self.research_control.as_ref(),Some(reviewer),None,None,None,todo_reviewer)?;
-                let questions=&mut self.lifecycle_questions;
-                self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|questions.lease(binding))
-            })();
-            match result {
-                Ok(run) => {
-                    if workspace || todo {
-                        self.scheduler_ui
-                            .workspace_sessions
-                            .insert(run, (id, label));
-                    } else {
-                        self.workspace_reviews.deny_session(&label);
-                    }
-                }
-                Err(e) => {
-                    self.workspace_reviews.deny_session(&label);
-                    return Err(e);
-                }
-            }
+            // Scheduled agent effects never fall back to a human modal.
+            // The device has no attested isolated reviewer launcher yet.
+            // The explicit project/launch consent stays intact; scoped reads
+            // and the task lifecycle continue, unapproved effects are denied.
+            let reviewer:workspace_review_ui::WorkspaceReviewer=Arc::new(|_|Ok(false));
+            let todo_reviewer:Option<workspace_review_ui::ExternalReviewer>=grant.has_todo()
+                .then(||Arc::new(|_:&str,_:serde_json::Value,_:std::time::Instant|Ok(false)) as workspace_review_ui::ExternalReviewer);
+            let lease=grant.approve_with_todo_reviewer(self.research_control.as_ref(),Some(reviewer),None,None,None,todo_reviewer)?;
+            let questions=&mut self.lifecycle_questions;
+            let secrets=&self.secret_requests;
+            self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|{
+                let life=questions.lease_with_descriptor(binding,descriptor.clone())?;if allow_secret{secrets.attach(life)}else{Ok(life)}
+            })?;
         }else{
             let questions=&mut self.lifecycle_questions;
-            self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,None,true,|binding|questions.lease(binding))?;
+            let secrets=&self.secret_requests;
+            self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,None,true,|binding|{
+                let life=questions.lease_with_descriptor(binding,descriptor.clone())?;if allow_secret{secrets.attach(life)}else{Ok(life)}
+            })?;
         }
         self.scheduler_ui.refresh()
     }
@@ -1195,8 +1345,14 @@ impl AgentWindow {
         self.scheduler_ui.current_runner()?.cancel(id, token)?;
         self.scheduler_ui.refresh()
     }
-    pub(super) fn render_scheduler_board(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_scheduler_board(&self,window:&Window,cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
+        if state.native_owner.main_selected{
+            return div().flex_1().min_h_0().min_w_0().flex().flex_col().items_center().px_3()
+                .child(div().relative().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex_1().min_w_0().min_h_0().flex().flex_col()
+                    .child(self.study_column.observe(cx)).child(self.render_native_coordinator(window,cx))
+                    .children((!self.embedded).then_some(state.error.as_ref()).flatten().map(|error|div().text_sm().text_color(rgb(ds::DANGER)).child(full_text(error)))))
+        }
         let header = div()
             .h(px(42.)).flex_shrink_0().px_1().flex().items_center().gap_2().border_b_1().border_color(rgb(ds::LINE))
             .child(div().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_else(||approval_visible(&state.project_name))))
@@ -1257,7 +1413,7 @@ impl AgentWindow {
             .child(self.study_column.observe(cx))
             .child(header)
             .child(body)
-            .children(state.error.as_ref().map(|error| {
+            .children((!self.embedded).then_some(state.error.as_ref()).flatten().map(|error| {
                 div()
                     .id("study-task-error")
                     .max_h(px(100.))
@@ -1271,9 +1427,9 @@ impl AgentWindow {
     fn render_task_list(&self, snap: &StudySnapshot, cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
         let idle = state.idle_edit();
-        let profiles=scheduler_profile_choices(&self.registry,&state.role_bindings);
         let selected = state.selected_task();
         let assigned = selected.and_then(|t| t.assigned_agent.as_ref());
+        let profiles=state.choices_for_task(&self.registry,assigned);
         let selection = selected.filter(|t| t.status == TaskStatus::Pending)
             .map(|t| (t.id.clone(), t.revision, state.root.clone(), state.project_generation));
         let chosen = profiles.iter().find(|p| Some(&p.assignment) == assigned).map(|p| approval_visible(&p.label))
@@ -1298,8 +1454,8 @@ impl AgentWindow {
                                 let state = &mut this.scheduler_ui;
                                 anyhow::ensure!(!state.navigation_blocked() && &state.root == root && state.project_generation == *generation
                                     && state.selected_task().is_some_and(|t| &t.id == id && t.revision == *rev), i18n::text("study.stale"));
-                                let current = state.assert_project()?.snapshot()?;
-                                anyhow::ensure!(scheduler_profile_choices(&this.registry, &current.agent_bindings).contains(&choice), i18n::text("study.agent.ineligible"));
+                                let project=state.assert_project()?;let current=project.snapshot()?;
+                                anyhow::ensure!(scheduler_profile_choices(&this.registry,&project.role_routing()?.bindings(&current)).contains(&choice), i18n::text("study.agent.ineligible"));
                                 if state.selected_task().and_then(|t|t.assigned_agent.as_ref()) == Some(&choice.assignment) { return Ok(()); }
                                 state.current_runner()?.assign_agent(id, *rev, choice.assignment.clone())?;
                                 state.profile_auth = false;
@@ -1322,6 +1478,7 @@ impl AgentWindow {
                     let _=edit_roles.update(cx,|this,cx|{let r=this.open_study_agents(window,cx);this.report(r,cx);});
                 }));
                 let mut m=menu.item(PopupMenuItem::new(i18n::text("study.task.history")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{let r=this.scheduler_ui.load_history(0);this.scheduler_ui.report(r);cx.notify();});}));
+                let rules_owner=settings_weak.clone();m=m.item(PopupMenuItem::new(i18n::text("agent.rules.research")).on_click(move|_,window,cx|{let _=rules_owner.update(cx,|this,cx|{let r=this.open_owner_rules(super::owner_rules_ui::RuleScope::Research,window,cx);this.report(r,cx);});}));
                 for n in [1usize,2,4]{
                     let w=settings_weak.clone();
                     m=m.item(PopupMenuItem::new(format!("{}: {}{}",i18n::text("study.task.cap"),n,if cap==n{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){let r=this.scheduler_ui.current_runner().and_then(|r|r.set_max_active(n));this.scheduler_ui.report(r);cx.notify();}});}));
@@ -1346,7 +1503,7 @@ impl AgentWindow {
                 .children(selected.and_then(|t|super::study_agent_roles_ui::task_role_icon(t,task_dashboard.as_ref(),&state.role_bindings))
                     .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
                 .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_default()))
+                    .child(state.selected_task().map(|t|approval_visible(task_dashboard.as_ref().map(|d|d.display_task_title(t)).unwrap_or(t.title.as_str()))).unwrap_or_default()))
                 .children(prompt_overlay)
                 .children(selected.is_some().then_some(menu)).child(settings))
             .children(task_dashboard.as_ref().map(|d|super::study_project_ui::dashboard::render_task_todo(
@@ -1363,6 +1520,68 @@ impl AgentWindow {
             .child(state.selected_task().map(|t|self.render_task_detail(t,snap,cx))
                 .unwrap_or_else(||div().flex_1().min_w_0().flex().items_center().justify_center().child(muted(i18n::text("study.task.choose")))))
 
+    }
+    fn render_task_handoffs(&self,participant:&str,cx:&mut Context<Self>)->Option<Div>{
+        let state=&self.scheduler_ui;
+        let (scope,generation,journal,after,page)=state.handoff_history.as_ref().filter(|(scope,g,j,_,_)|*g==state.project_generation&&state.snapshot.as_ref().is_some_and(|s|s.revision==*j)&&scope.task==participant&&state.project_id.as_ref()==Some(&scope.project)&&state.root.as_ref()==Some(&scope.root))?;let generation=*generation;let journal=*journal;
+        if page.records.is_empty()&&*after==0{return None;}
+        let dashboard=state.runner.as_ref().and_then(|r|r.dashboard().ok());
+        let cards=page.records.iter().filter_map(|item|{
+            let endpoint=handoff_counterpart(item,&scope.task)?;
+            let same_generation=item.record.project_generation==generation;
+            let (title,icon,target)=match endpoint{
+                HandoffEndpoint::Task{task_id,..}=>{
+                    let other=state.snapshot.as_ref()?.tasks.iter().find(|other|&other.id==task_id)?;
+                    let exact=same_generation&&handoff_task_current(endpoint,&item.record,other,dashboard.as_ref().and_then(|d|d.timelines.get(task_id)));
+                    let icon=if exact{super::study_agent_roles_ui::task_role_icon(other,dashboard.as_ref(),&state.role_bindings).unwrap_or("agent")}else{"agent"};
+                    (approval_visible(dashboard.as_ref().map(|d|d.display_task_title(other)).unwrap_or(other.title.as_str())),icon,exact.then(||endpoint.clone()))
+                }
+                HandoffEndpoint::Coordinator{..}=>(state.native_owner.main_title().unwrap_or_else(||i18n::text("study.agent.coordinator").to_string()),"agent-coordinator",same_generation.then(||endpoint.clone()))
+            };
+            let direction=i18n::text(match item.direction{HandoffDirection::Incoming=>"study.handoff.incoming",HandoffDirection::Outgoing=>"study.handoff.outgoing"});
+            let status=i18n::compact(handoff_status(&item.record.state));
+            let entry=item.record.clone();let click_scope=scope.clone();
+            let detail=entry.submission.references.iter().filter_map(|r|r.doi.as_ref()).map(|doi|approval_visible(doi)).chain(entry.submission.artifacts.iter().map(|a|approval_visible(&a.relative_path))).collect::<Vec<_>>();
+            let title_row=div().flex().items_center().gap_2().min_w_0()
+                .child(ds::icon(icon,ds::MUTED,22.))
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(title.clone()))
+                .child(muted(direction)).child(muted(status));
+            let wide=entry.submission.summary.chars().count()>72||!detail.is_empty()||entry.submission.verification.is_some();
+            let column=self.study_column.width();let narrow=column>0.&&column<=560.;
+            let fraction=match (wide,narrow){(true,true)=>0.90,(true,false)=>0.70,(false,true)=>0.70,(false,false)=>0.40};
+            let row=div().id(SharedString::from(format!("task-handoff-{}",entry.id))).w_full().max_w(gpui::relative(fraction)).min_w_0().rounded_lg().border_1().border_color(rgb(ds::LINE)).px_3().py_2().flex().flex_col().gap_1()
+                .child(title_row)
+                .children(target.is_none().then(||muted(i18n::text("study.handoff.historical"))))
+                .children(item.owner_replacement.as_ref().filter(|r|r.owner_reviewed).map(|r|muted(format!("{} · {} {}",i18n::text("study.replacement.owner-handoff"),i18n::text("study.replacement.saved-terminal"),i18n::compact(status_key(r.archived_source_status))))))
+                .child(div().text_sm().whitespace_normal().child(approval_visible(&entry.submission.summary)))
+                .children(entry.submission.verification.as_ref().map(|v|div().text_sm().child(approval_visible(&v.summary))))
+                .children((!detail.is_empty()).then(||div().text_xs().text_color(rgb(ds::MUTED)).whitespace_normal().child(detail.join(" · "))))
+                .children((!entry.submission.remaining_todo_ids.is_empty()).then(||muted(format!("{} {}",i18n::compact("study.progress.table"),entry.submission.remaining_todo_ids.len()))));
+            Some(if let Some(target)=target{row.cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER))).on_click(cx.listener(move|this,_,window,cx|{
+                let current=this.scheduler_ui.handoff_history.as_ref().is_some_and(|(s,g,j,_,p)|s==&click_scope&&*g==generation&&*j==journal&&this.scheduler_ui.snapshot.as_ref().is_some_and(|r|r.revision==journal)&&this.scheduler_ui.project_generation==generation&&((this.scheduler_ui.native_owner.main_selected&&this.scheduler_ui.native_owner.main_id()==Some(s.task.as_str()))||(!this.scheduler_ui.native_owner.main_selected&&this.scheduler_ui.selected.as_deref()==Some(s.task.as_str())))&&p.records.iter().any(|i|i.record==entry));
+                if !current||entry.project_generation!=generation{return}
+                match &target{
+                    HandoffEndpoint::Coordinator{conversation_id,revision,session_epoch}=>{
+                        let verified=this.scheduler_ui.assert_project().and_then(|p|{let snapshot=p.snapshot()?;litshop_research::study_scheduler::read_main_coordinator(&p,&snapshot).map(|r|r.main.is_some_and(|m|m.conversation_id==*conversation_id&&m.revision>=*revision&&m.actor.as_ref().is_some_and(|a|a.session_epoch==*session_epoch)))}).unwrap_or(false);
+                        if verified{let name=this.scheduler_ui.project_name.clone();this.project_ui.clear_local_task_selection();this.select_native_coordinator(click_scope.root.clone(),name,generation,window,cx);}
+                        else{this.report(Err(anyhow!(i18n::text("study.handoff.historical"))),cx);}
+                    }
+                    HandoffEndpoint::Task{task_id,..}=>{
+                        let verified=this.scheduler_ui.runner.as_ref().and_then(|r|r.dashboard().ok()).is_some_and(|d|d.schedule.tasks.iter().find(|t|&t.id==task_id).is_some_and(|other|handoff_task_current(&target,&entry,other,d.timelines.get(task_id))));
+                        if verified&&this.scheduler_ui.select_tree_task(&click_scope.root,task_id){this.project_ui.confirm_local_task_selection(task_id);cx.notify();}
+                        else{this.report(Err(anyhow!(i18n::text("study.handoff.historical"))),cx);}
+                    }
+                }
+            }))}else{row})
+        }).collect::<Vec<_>>();
+        let back_scope=scope.clone();let more_scope=scope.clone();let more=page.next_after;
+        Some(div().w_full().flex().flex_col().gap_2().children(cards)
+            .children((*after>0).then(||button("handoff-history-first",i18n::action("study.handoff.first")).on_click(cx.listener(move|this,_,_,cx|{
+                if this.scheduler_ui.handoff_history.as_ref().is_some_and(|(s,g,j,_,_)|s==&back_scope&&*g==generation&&*j==journal&&this.scheduler_ui.project_generation==generation){let r=this.scheduler_ui.refresh_handoff_history(Some(0));this.scheduler_ui.report(r);cx.notify();}
+            }))))
+            .children(more.map(|after|button("handoff-history-next",i18n::action("agent.more")).on_click(cx.listener(move|this,_,_,cx|{
+                if this.scheduler_ui.handoff_history.as_ref().is_some_and(|(s,g,j,_,p)|s==&more_scope&&*g==generation&&*j==journal&&this.scheduler_ui.project_generation==generation&&p.next_after==Some(after)){let r=this.scheduler_ui.refresh_handoff_history(Some(after));this.scheduler_ui.report(r);cx.notify();}
+            })))))
     }
     fn render_task_archive_item(&self,index:usize,window:&Window,cx:&mut Context<Self>)->Div{
         let state=&self.scheduler_ui;
@@ -1401,7 +1620,8 @@ impl AgentWindow {
         }else{
             let run=archive.run();
             let current_archive_complete=run.is_some_and(|run|archive.records.iter().rev().find(|r|r.summary.scope.task_attempt_id.as_deref()==Some(run)).is_some_and(|r|r.summary.outcome.is_some()));
-            let live=state.runner.as_ref().and_then(|r|r.live_task_text(&t.id));
+            let live=state.selected_live_tail(t);
+            let live_text=live.as_ref().filter(|tail|!tail.text.is_empty()&&!archive.completed_live_turn(&tail.identity)).map(|tail|tail.text.clone());
             let pending_archived=run.is_some_and(|run|archive.records.iter().any(|r|r.summary.scope.task_attempt_id.as_deref()==Some(run)));
             let refresh_scope=archive.scope.clone();let retry_scope=archive.scope.clone();
             div().flex().flex_col().gap_4()
@@ -1411,8 +1631,10 @@ impl AgentWindow {
                 .children(archive.error.then(||div().flex().items_center().gap_1()
                     .child(muted(i18n::text("agent.archive.error")))
                     .child(ds::chat_action("task-archive-tail-retry","refresh",i18n::action("agent.refresh"),true).on_click(cx.listener(move|this,_,_,cx|{if let Some(a)=this.scheduler_ui.archive.as_mut().filter(|a|a.scope==retry_scope){a.retry();}cx.notify();})))))
+                .children(self.render_task_handoffs(&t.id,cx))
+                .children(self.render_native_manual_history(t,window,cx))
                 .children((!pending_archived&&run.is_some()&&archive.started()).then(||task_prompt(t.prompt.clone())))
-                .children((!current_archive_complete).then(||live.clone()).flatten().map(assistant_text))
+                .children(live_text.map(assistant_text))
                 .children((live.is_none()&&!current_archive_complete).then(||t.last_output.clone()).flatten().map(assistant_text))
                 .children((!t.blocked_by.is_empty()).then(||muted(i18n::text("study.task.blocked"))))
         };
@@ -1420,13 +1642,16 @@ impl AgentWindow {
     }
     fn render_task_detail(&self,t:&StudyTask,snap:&StudySnapshot,cx:&mut Context<Self>)->Div{
         let state=&self.scheduler_ui;let idle=state.idle_edit();
-        let can_run=state.selected_ready()&&t.assigned_agent.as_ref().is_some_and(|a|scheduler_profile_choices(&self.registry,&state.role_bindings).iter().any(|p|&p.assignment==a))&&state.active_count()<state.runner.as_ref().map_or(0,StudyRunner::max_active);
+        let can_run=state.selected_ready()&&t.assigned_agent.as_ref().is_some_and(|a|state.choices_for_task(&self.registry,Some(a)).iter().any(|p|&p.assignment==a))&&state.active_count()<state.runner.as_ref().map_or(0,StudyRunner::max_active);
         let task_id=t.id.clone();let token=t.active_run.clone();let task_status=t.status;
         let deps=t.dependencies.iter().filter_map(|id|snap.tasks.iter().find(|p|&p.id==id).map(|p|approval_visible(&p.title))).collect::<Vec<_>>();
-        let weak=cx.weak_entity();
+        let weak=cx.weak_entity();let rule_task=(t.id.clone(),t.revision,state.root.clone(),state.project_generation);
         let action_menu=Button::new("task-more").small().ghost().child(ds::icon("more",ds::MUTED,16.)).tooltip(i18n::text("agent.more"))
             .dropdown_menu(move|menu,_,_|{
-                let mut m=menu;
+                let rules_owner=weak.clone();let expected=rule_task.clone();
+                let mut m=menu.item(PopupMenuItem::new(i18n::text("agent.rules.task")).on_click(move|_,window,cx|{let _=rules_owner.update(cx,|this,cx|{
+                    let r=if this.scheduler_ui.root==expected.2&&this.scheduler_ui.project_generation==expected.3&&this.scheduler_ui.selected_task().is_some_and(|t|t.id==expected.0&&t.revision==expected.1){this.open_owner_rules(super::owner_rules_ui::RuleScope::Task,window,cx)}else{Err(anyhow!(i18n::text("agent.rules.unavailable")))};this.report(r,cx);
+                });}));
                 if task_status==TaskStatus::Pending{
                     let w=weak.clone();m=m.item(PopupMenuItem::new(i18n::text("study.edit")).disabled(!idle).on_click(move|_,window,cx|{let _=w.update(cx,|this,cx|this.task_form(true,window,cx));}));
                     let w=weak.clone();m=m.item(PopupMenuItem::new(i18n::text("study.task.cancel")).disabled(!idle).on_click(move|_,window,cx|{let _=w.update(cx,|this,cx|this.task_mutation(Mutation::Cancel,window,cx));}));
@@ -1444,6 +1669,7 @@ impl AgentWindow {
                 .child(div().text_xs().text_color(rgb(if t.status==TaskStatus::Succeeded&&!t.result_usable{ds::MUTED}else{status_color(t.status)})).child(i18n::compact(if t.status==TaskStatus::Succeeded&&!t.result_usable{"study.task.stale"}else{status_key(t.status)})))
                 .children((!deps.is_empty()).then(||div().flex_1().min_w_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(format!("{} · {}",i18n::text("study.task.dependencies"),deps.join(", ")))))
                 .child(div().flex_1()).child(action_menu))
+            .children(self.render_replacement_links(t,snap,cx))
             .child(div().flex_1().min_h_0().min_w_0()
                 .children(state.archive.as_ref().filter(|a|a.scope.task==t.id&&state.project_id.as_ref()==Some(&a.scope.project)&&state.root.as_ref()==Some(&a.scope.root)).map(|a|{
                     gpui::list(a.list.clone(),cx.processor(|this,index,window,cx|this.render_task_archive_item(index,window,cx).into_any_element())).size_full().min_h_0()
@@ -1460,6 +1686,7 @@ impl AgentWindow {
                     .child(div().id("owner-task-input-last").flex_1().min_w_0().truncate().child(approval_visible(&input.text))
                         .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(w,cx)))))
             }))
+            .children(self.render_native_manual_composer(t,cx))
             .children(state.composers.get(&t.id).filter(|c|c.revision==t.revision&&c.run.is_none()&&t.status==TaskStatus::Pending)
                 .zip(state.input_binding()).map(|(c,binding)|{
                 let draft=c.input.read(cx).value().to_string();
@@ -1467,10 +1694,12 @@ impl AgentWindow {
                 let ready=can_run&&!draft.trim().is_empty()&&editable;
                 let changed=editable&&!draft.trim().is_empty()&&draft!=t.prompt;
                 let save_binding=binding.clone();let grant_binding=binding.clone();let run_binding=binding;
+                let capability_binding=run_binding.clone();
                 div().w_full().flex_none().flex().flex_col().items_center().pb_3()
                     .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
                         .child(Input::new(&c.input).appearance(false).disabled(!editable).w_full())
                         .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
+                            .child(self.task_capability_button(capability_binding,cx))
                             .child(session_controls::composer_action("task-grant-run","shield",i18n::action("study.task.grant-tools"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
                                 if ready{let r=this.submit_task_composer(&grant_binding,true,window,cx);this.scheduler_ui.report(r);cx.notify();}
                             })))
@@ -1488,10 +1717,13 @@ impl AgentWindow {
                 let editable=state.owner_input_editable();
                 let save=active.as_ref().is_some_and(|(c,_)|editable&&!c.input.read(cx).value().trim().is_empty());
                 let binding=active.as_ref().map(|(_,b)|b.clone());
+                let capability_binding=state.input_binding();
                 div().w_full().flex_none().flex().flex_col().items_center().pb_3()
                     .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
                         .children(active.map(|(c,_)|Input::new(&c.input).appearance(false).disabled(!editable).w_full()))
                         .child(div().h(px(34.)).flex().items_center().gap_1().justify_end()
+                            .children(capability_binding.map(|b|self.task_capability_button(b,cx)))
+                            .child(div().flex_1())
                             .children(binding.filter(|_|save).map(|binding|button("task-retain-input",i18n::action("study.task.retain-input")).on_click(cx.listener(move|this,_,window,cx|{
                                 let r=this.retain_task_composer(&binding,window,cx);this.scheduler_ui.report(r);cx.notify();
                             }))))
@@ -2339,6 +2571,7 @@ fn tool_label(name: &str) -> &'static str {
         "get_attachment_excerpt" => "agent.tool.attachment-text",
         "list_workspace" => "agent.tool.workspace-list",
         "read_workspace_file" => "agent.tool.workspace-read",
+        "inspect_workspace_cleanup_candidate" => "agent.tool.workspace-cleanup-inspect",
         "verify_workspace_artifact" => "agent.tool.workspace-verify",
         "list_workspace_transactions" => "agent.tool.workspace-history",
         "create_workspace_directory" => "agent.tool.workspace-mkdir",
@@ -2477,12 +2710,21 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
     if let Some(role) = r.agent_role() {
         review_field(rows, "study.agent.role", &scheduler_role_label(profile, role));
     }
+    if r.research().is_some()||r.lifecycle_definitions().is_some(){
+        if let Ok(mode)=launch.effective_tool_transport(){review_field(rows,"agent.settings.transport",i18n::text(if mode.uses_xml(){"agent.settings.xml"}else{"agent.settings.native"}));}
+    }
     if let Some(scope) = r.research() {
         review_lines(rows, i18n::compact("study.task.grant-summary"), &scope.project_root.to_string_lossy(), true);
         attempt_scope_summary(rows, &scope.owner_scope);
         if scope.owner_project.is_some() {
             review_lines(rows, i18n::compact("study.task.project-disclosure"), i18n::text("study.task.review-retained"), false);
         }
+    }
+    // Complete inert recipe dataflow in the ordinary approval view (not
+    // hidden behind expanded diagnostics); previous pins alone do not
+    // authorize this task's launch or any additional base tool.
+    for recipe in r.scheduled_recipe_descriptors(){
+        review_value(rows,i18n::text("ptc.title"),recipe);
     }
     review_field(rows, "study.task.scope", i18n::text(if r.research().is_some() {
         "study.task.granted-scope-value"
@@ -2539,12 +2781,15 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
         "agent.settings.on"
     } else { "agent.settings.off" }));
     if let Some(scope) = r.research() {
-        if !study_runner::scheduled_xml(profile) {
-            review_field(rows, "study.task.system-instructions", &scope.system_prompt);
-        }
         if let Ok(definitions) = serde_json::to_value(&scope.definitions) {
             review_value(rows, i18n::text("study.task.tool-definitions"), &definitions);
         }
+    }
+    for recipe in r.scheduled_recipe_descriptors(){
+        review_value(rows,i18n::text("ptc.title"),recipe);
+    }
+    if let Ok(Some(prompt)) = r.native_system_prompt() {
+        review_field(rows, "study.task.system-instructions", &prompt);
     }
     if let Ok(Some(prompt)) = r.xml_system_prompt() {
         review_field(rows, "study.task.system-instructions", &prompt);
@@ -2563,6 +2808,25 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn handoff_navigation_never_substitutes_a_retry_or_new_epoch(){
+        use litshop_research::study_scheduler::{HandoffApiClaim,HandoffApiRecipient,HandoffKind,HandoffRecord,HandoffSubmission,TaskTimeline};
+        let endpoint=HandoffEndpoint::Task{task_id:"target".into(),revision:2,attempt_id:None};
+        let mut task=StudyTask{id:"target".into(),title:"Target".into(),prompt:"".into(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,revision:2,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None,prompt_config:None};
+        let mut timeline=TaskTimeline::default();
+        let mut record=HandoffRecord{id:"handoff".into(),project_id:"project".into(),project_generation:1,submission:HandoffSubmission{idempotency_key:"origin".into(),source:HandoffEndpoint::Task{task_id:"source".into(),revision:5,attempt_id:Some("source-run".into())},target:endpoint.clone(),kind:HandoffKind::Result,summary:"Evidence".into(),references:vec![],artifacts:vec![],remaining_todo_ids:vec![],verification:None},sequence:9,revision:9,created_ms:1,updated_ms:1,attempts:0,state:HandoffState::Queued,route:None};
+        assert!(handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
+        task.revision=3;assert!(!handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
+        let claim=HandoffApiClaim{claim_id:"claim".into(),request_id:"request".into(),event_id:"handoff".into(),payload_sha256:"x".into(),batch_sha256:"y".into(),recipient:HandoffApiRecipient{task_id:"target".into(),pending_revision:2,task_revision:3,attempt_id:"target-run".into(),session_epoch:"epoch".into()}};
+        record.state=HandoffState::ApiAdmitted{claim,turn:1};
+        task.status=TaskStatus::Running;task.active_run=Some("target-run".into());timeline.last_run=Some("target-run".into());
+        assert!(handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
+        task.revision=8;timeline.last_run=Some("target-retry".into());task.active_run=Some("target-retry".into());
+        assert!(!handoff_task_current(&endpoint,&record,&task,Some(&timeline)));
+        let old=HandoffEndpoint::Task{task_id:"target".into(),revision:3,attempt_id:Some("target-run".into())};
+        assert!(!handoff_task_current(&old,&record,&task,Some(&timeline)));
+    }
+
     use super::*;
     #[test]
     fn semantic_attempt_summary_keeps_actual_scope_without_raw_schema() {
@@ -2644,7 +2908,7 @@ mod tests {
         let s=p.declare_agent(original.generation,litshop_research::study_project::StudyAgentRole::Executor,"Analysis","profile-one","Local ACP").unwrap();
         board.project_generation=s.generation;board.role_bindings=s.agent_bindings.clone();
         board.initialize("Goal").unwrap();
-        let id=board.current_runner().unwrap().store_mut().unwrap().add_task(TaskSpec{title:"A".into(),prompt:"Evidence".into(),dependencies:vec![],parent_id:None}).unwrap();
+        let id=board.current_runner().unwrap().store_mut().unwrap().add_task(TaskSpec{prompt_config:None, title:"A".into(),prompt:"Evidence".into(),dependencies:vec![],parent_id:None}).unwrap();
         board.refresh().unwrap();
         assert!(board.select_tree_task(p.root(),&id));
         assert!(board.selected_role(&p).is_err());
@@ -2682,7 +2946,7 @@ mod tests {
             .store_mut()
             .unwrap()
             .add_task(TaskSpec {
-                title: "Source".into(),
+                prompt_config:None, title: "Source".into(),
                 prompt: "Find evidence".into(),
                 dependencies: vec![],
                 parent_id: None,
@@ -2694,7 +2958,7 @@ mod tests {
             .store_mut()
             .unwrap()
             .add_task(TaskSpec {
-                title: "Review".into(),
+                prompt_config:None, title: "Review".into(),
                 prompt: "Summarize evidence".into(),
                 dependencies: vec![parent.clone()],
                 parent_id: Some(parent.clone()),

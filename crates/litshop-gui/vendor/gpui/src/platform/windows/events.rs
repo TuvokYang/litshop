@@ -30,6 +30,12 @@ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
 
+/// A native resize border must never dispatch a title-bar click.
+fn resize_hit(hit: u32) -> bool {
+    matches!(hit, HTRIGHT | HTLEFT | HTTOPLEFT | HTTOP | HTTOPRIGHT
+        | HTBOTTOMRIGHT | HTBOTTOM | HTBOTTOMLEFT)
+}
+
 impl WindowsWindowInner {
     pub(crate) fn handle_msg(
         self: &Rc<Self>,
@@ -864,6 +870,35 @@ impl WindowsWindowInner {
             return None;
         }
 
+        if self.hide_title_bar && !self.state.borrow().is_maximized() {
+            // Prefer Win32 resize edges over full-height caption buttons, not
+            // vice versa. Paint the entire header; only the hit zone is inset.
+            let hit = unsafe { DefWindowProcW(handle, msg, wparam, lparam) };
+            if hit.0 as u32 == HTNOWHERE || resize_hit(hit.0 as u32) {
+                return Some(hit.0);
+            }
+            let style = unsafe { get_window_long(handle, GWL_STYLE) } as u32;
+            if style & WS_THICKFRAME.0 != 0 {
+                let dpi = unsafe { GetDpiForWindow(handle) };
+                let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) };
+                let mut cursor = POINT {
+                    x: lparam.signed_loword().into(),
+                    y: lparam.signed_hiword().into(),
+                };
+                if unsafe { ScreenToClient(handle, &mut cursor) }.as_bool()
+                    && (0..frame_y).contains(&cursor.y)
+                {
+                    let mut client = RECT::default();
+                    if unsafe { GetClientRect(handle, &mut client) }.is_ok() {
+                        let frame_x = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) };
+                        if cursor.x < client.left + frame_x { return Some(HTTOPLEFT as _); }
+                        if cursor.x >= client.right - frame_x { return Some(HTTOPRIGHT as _); }
+                    }
+                    return Some(HTTOP as _);
+                }
+            }
+        }
+
         let mut lock = self.state.borrow_mut();
         if let Some(mut callback) = lock.callbacks.hit_test_window_control.take() {
             drop(lock);
@@ -884,39 +919,6 @@ impl WindowsWindowInner {
         if !self.hide_title_bar {
             // If the OS draws the title bar, we don't need to handle hit test messages.
             return None;
-        }
-
-        // default handler for resize areas
-        let hit = unsafe { DefWindowProcW(handle, msg, wparam, lparam) };
-        if matches!(
-            hit.0 as u32,
-            HTNOWHERE
-                | HTRIGHT
-                | HTLEFT
-                | HTTOPLEFT
-                | HTTOP
-                | HTTOPRIGHT
-                | HTBOTTOMRIGHT
-                | HTBOTTOM
-                | HTBOTTOMLEFT
-        ) {
-            return Some(hit.0);
-        }
-
-        if self.state.borrow().is_fullscreen() {
-            return Some(HTCLIENT as _);
-        }
-
-        let dpi = unsafe { GetDpiForWindow(handle) };
-        let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) };
-
-        let mut cursor_point = POINT {
-            x: lparam.signed_loword().into(),
-            y: lparam.signed_hiword().into(),
-        };
-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-        if !self.state.borrow().is_maximized() && cursor_point.y >= 0 && cursor_point.y <= frame_y {
-            return Some(HTTOP as _);
         }
 
         Some(HTCLIENT as _)
@@ -953,6 +955,10 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if resize_hit(wparam.0 as u32) {
+            self.state.borrow_mut().nc_button_pressed = None;
+            return None; // Native sizing loop, never a GPUI caption action.
+        }
         let mut lock = self.state.borrow_mut();
         if let Some(mut func) = lock.callbacks.input.take() {
             let scale_factor = lock.scale_factor;
@@ -1004,6 +1010,10 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if resize_hit(wparam.0 as u32) {
+            self.state.borrow_mut().nc_button_pressed = None;
+            return None; // Native sizing loop, never a GPUI caption action.
+        }
         let mut lock = self.state.borrow_mut();
         if let Some(mut func) = lock.callbacks.input.take() {
             let scale_factor = lock.scale_factor;

@@ -1,0 +1,33 @@
+/** Independent protocol regressions. All UUIDs/records below are deliberate
+ * synthetic wire cases, never a fabricated production agent sender or message. */
+import test from 'node:test';import assert from 'node:assert/strict';
+import {decodeBoardEventBatch,projectBoardEvents} from '../dist/research-board-events.js';
+const P='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',M='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',T='cccccccc-cccc-4ccc-8ccc-cccccccccccc',N='dddddddd-dddd-4ddd-8ddd-dddddddddddd',R='eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',I='ffffffff-ffff-4fff-8fff-ffffffffffff',foreign='11111111-1111-4111-8111-111111111111';
+const e=(sequence,kind,fields={})=>({sequence:String(sequence),timeMs:1700000000000+sequence,kind,taskId:'',...fields});
+const ownAdd=e(2,19,{coordinatorConversationId:M,todoId:I,todoStatus:1});
+const owner=e(3,20,{coordinatorConversationId:M,todoId:I,todoStatus:3,coordinatorOwner:true});
+const actor=e(4,20,{coordinatorConversationId:M,todoId:I,todoStatus:2,coordinatorOwner:false});
+const delegate=e(5,21,{coordinatorConversationId:M,childTaskId:T});
+const child=e(6,2,{taskId:N,parentTaskId:T,parentAttemptId:R,taskStatus:1});
+const batch={projectId:P,generation:'3',revision:9,afterSequence:'0',highWaterSequence:'9',discardedThrough:'0',historyGap:false,includesCoordinator:true,events:[e(1,15,{coordinatorConversationId:M}),ownAdd,owner,actor,delegate,child]};
+const view={projectId:P,generation:'3',revision:9,title:'Synthetic fixture only',partial:false,canSelectTask:true,nodes:[{id:'coordinator:'+M,title:'Main identity',coordinator:{conversationId:M,revision:'9',phase:'closed',name:'Coordinator',title:'Main identity',todoCounts:{done:1,total:1},todos:[{id:I,title:'Current checklist name',status:'done'}],delegations:[],hasMoreDelegations:false}},{id:'task:'+T,title:'Child target',task:{id:T,title:'Child target',status:'completed',todoCounts:{done:0,total:0}}},{id:'task:'+N,title:'Second child',task:{id:N,title:'Second child',status:'pending',todoCounts:{done:0,total:0}}}],edges:[],coordinatorId:'coordinator:'+M};
+test('expanded structural main event is never accepted in the legacy stream, and mixed owner/main/child identities remain closed',()=>{
+ assert.equal(decodeBoardEventBatch({...batch,includesCoordinator:undefined}),undefined);
+ const decoded=decodeBoardEventBatch(batch);assert(decoded);assert.equal(decoded.includesCoordinator,true);assert.deepEqual(decoded.events.map(x=>x.sequence),['1','2','3','4','5','6']);assert.equal(decoded.events[2].coordinatorOwner,true);assert.equal(decoded.events[3].coordinatorOwner,false);assert.equal(decoded.events[4].taskId,'');assert.equal(decoded.events[4].childTaskId,T);assert.equal(decoded.events[5].parentTaskId,T);
+ const malformed=[{...owner,taskId:T},{...owner,coordinatorOwner:undefined},{...owner,childTaskId:T},{...owner,parentTaskId:T},{...owner,todoId:undefined},{...owner,coordinatorConversationId:''},{...actor,coordinatorOwner:'false'},{...delegate,childTaskId:M},{...delegate,taskStatus:1},{...delegate,todoId:I},{...child,coordinatorConversationId:M},{...child,coordinatorOwner:true},{...child,parentTaskId:N},{...ownAdd,todoStatus:3},{...owner,rawPrompt:'invalid'},{...owner,kind:24}];
+ for(const invalid of malformed)assert.equal(decodeBoardEventBatch({...batch,events:[invalid]}),undefined,JSON.stringify(invalid));
+ assert.equal(decodeBoardEventBatch({...batch,events:[owner,owner]}),undefined,'duplicate sequence');assert.equal(decodeBoardEventBatch({...batch,events:[actor,owner]}),undefined,'reordered sequence');assert.equal(decodeBoardEventBatch({...batch,afterSequence:'3',events:[owner]}),undefined,'replayed cursor');assert.equal(decodeBoardEventBatch({...batch,discardedThrough:'2',historyGap:false}),undefined,'unreported history gap');
+});
+test('owner main status is neutral, actual main delegation keeps matching main identity, stale or unbound events never get a fake sender',()=>{
+ const records=projectBoardEvents(decodeBoardEventBatch(batch),view,'en-US');assert(records);const [reserved,add,ownerRow,actorRow,delegation,childRow]=records;
+ assert.equal(reserved.taskId,'');assert.equal(reserved.coordinatorConversationId,M);assert.equal(ownerRow.taskId,'');assert.equal(ownerRow.coordinatorConversationId,M);assert.match(ownerRow.text,/Owner/);assert.equal(ownerRow.sourceCoordinatorId,undefined,'owner event cannot visually originate from Coordinator actor');assert.equal(ownerRow.sourceTaskId,undefined);
+ assert.equal(actorRow.coordinatorConversationId,M);assert.equal(actorRow.sourceCoordinatorId,M,'verified main actor context');assert.equal(delegation.coordinatorConversationId,M);assert.equal(delegation.sourceCoordinatorId,M);assert.equal(delegation.taskId,'');assert.equal(delegation.childTaskId,T,'retained exact delegation target, separate from source main');assert.match(delegation.text,/Child target/);assert.equal(childRow.taskId,N);assert(records.every(r=>!('sender' in r)&&!('message' in r)),'structural receipts are not A2A conversation');
+ assert.equal(projectBoardEvents(decodeBoardEventBatch(batch),{...view,revision:10},'en-US'),undefined);assert.equal(projectBoardEvents(decodeBoardEventBatch(batch),{...view,generation:'4'},'en-US'),undefined);assert.equal(projectBoardEvents(decodeBoardEventBatch(batch),{...view,projectId:foreign},'en-US'),undefined);
+ const unrelated=decodeBoardEventBatch({...batch,events:[{...delegate,coordinatorConversationId:foreign}]});assert(unrelated);const [unbound]=projectBoardEvents(unrelated,view,'en-US');assert.equal(unbound.sourceCoordinatorId,undefined);assert.equal(unbound.title,undefined);assert.equal(unbound.sourceTaskId,undefined);
+});
+
+test('canonical structural receipt fingerprints are independent of mutable current card labels but reject changed durable event content',()=>{
+ const decoded=decodeBoardEventBatch(batch),initial=projectBoardEvents(decoded,view,'en-US');assert(initial);const newer={...view,revision:10,nodes:view.nodes.map(n=>n.task?.id===T?{...n,title:'Renamed child',task:{...n.task,title:'Renamed child'}}:n)};
+ const replay=projectBoardEvents(decodeBoardEventBatch({...batch,revision:10,highWaterSequence:'10'}),newer,'en-US');assert(replay);assert.notEqual(initial[4].text,replay[4].text);assert.equal(typeof initial[4].receiptFingerprint,'string');assert(initial[4].receiptFingerprint);assert.equal(initial[4].receiptFingerprint,replay[4].receiptFingerprint,'historical receipt identity cannot change with current title or view head');
+ const altered=projectBoardEvents(decodeBoardEventBatch({...batch,events:[{...delegate,childTaskId:N}]}),view,'en-US');assert(altered);assert.notEqual(initial[4].receiptFingerprint,altered[0].receiptFingerprint,'same sequence cannot change actual target');
+});

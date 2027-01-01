@@ -1,6 +1,6 @@
 # litshop — Rust 文献研究工作台
 
-**开发版本：0.1.0-alpha.32。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
+**开发版本：0.1.0-alpha.85。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
 
 > **Windows 交付门槛：** 每个开发版、修补版或正式构建必须用准确待交付的 EXE 在真实 Windows 桌面通过启动、检索、新增、保存及关闭重开验收。仅编译通过不算交付。详见 [Windows 交付验收](docs/WINDOWS_DELIVERY_GATE.md)。开发版必须区分 Windows 交叉构建与实机运行验收。
 
@@ -19,9 +19,9 @@ litshop 是独立 Rust/GPUI 文献研究工作台。
 cargo build --locked -p litshop -p litshop-gui --release
 ```
 
-首次构建需要联网下载 Rust 依赖以及固定版本 PDFium 8179、libmpv 0.42.0 LGPL 原生运行库。Cargo 的构建步骤自动选择已安装的 SDK x64 着色器编译器，下载或复用 SHA-256 校验通过的运行库，保存对应上游许可证与来源记录，并把运行文件放在可执行文件旁。无须先运行任何安装脚本。
+首次构建需要联网下载 Rust 依赖以及固定版本 PDFium 8179、libmpv 0.42.0 LGPL 原生运行库。Cargo 的构建步骤使用 Windows 自带的 D3DCompiler_47.dll 编译着色器，下载或复用 SHA-256 校验通过的运行库，保存对应上游许可证与来源记录，并把运行文件放在可执行文件旁。无须先运行任何安装脚本。
 
-普通原生 Cargo release 输出在 `target\release\`，调试构建去掉 `--release`，输出在 `target\debug\`。可直接从资源管理器打开 `litshop-gui.exe`（GUI），或在终端运行 `litshop.exe --help`（CLI）。
+普通原生 Cargo release 输出在 `target\release\`，调试构建去掉 `--release`，输出在 `target\debug\`。 如需同时编译应用 RPC 后端（VS Code / 浏览器预览），在同一条命令后增加 `-p litshop-rpc`，生成 `litshopd.exe`。浏览器开发预览是只读诊断入口，不替代原生文献库的写入功能。可直接从资源管理器打开 `litshop-gui.exe`（GUI），或在终端运行 `litshop.exe --help`（CLI）。
 
 可选的 CMD 构建入口在编译后额外检查两个 EXE 的 PE 子系统：
 

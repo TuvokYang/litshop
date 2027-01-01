@@ -1,4 +1,4 @@
-//! Width policy for right-aligned research message bubbles. Use actual
+//! Responsive width and semantic alignment for research message bubbles. Use actual
 //! shaped text widths, not character counts; preserve an upper bound on
 //! expensive measurement during transcript rendering.
 /// Presentation origin is separate from execution/authorization. A
@@ -18,6 +18,7 @@ impl MessageOrigin {
             Self::ApiResponse => 0.90,
         }
     }
+    pub(super) const fn anchors_right(self)->bool{matches!(self,Self::ConversationUser)}
     pub(super) const fn has_input_bubble(self) -> bool {
         !matches!(self, Self::ApiResponse)
     }
@@ -85,6 +86,12 @@ pub(super) fn bubble_width(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_user_bubbles_anchor_right(){
+        assert!(MessageOrigin::ConversationUser.anchors_right());
+        assert!(!MessageOrigin::TaskInstruction.anchors_right());
+        assert!(!MessageOrigin::ApiResponse.anchors_right());
+    }
     #[test]
     fn origin_caps_track_the_real_conversation_column_in_narrow_and_wide_windows() {
         for available in [240.0_f32, 390., 580., 780., 1100.] {

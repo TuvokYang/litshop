@@ -25,7 +25,11 @@ pub struct HtmlIndexSegment {
 pub struct HtmlIndexExtraction {
     pub segments: Vec<HtmlIndexSegment>,
     pub consumed_bytes: usize,
+    /// Bytes supplied to the native HTML5 parser after bounded inline-media projection.
     pub consumed_markup_bytes: u64,
+    /// Physical source bytes read, independently of compact markup size.
+    #[serde(default)]
+    pub consumed_raw_bytes: u64,
     pub total_blocks: u32,
     pub next_cursor: Option<HtmlIndexCursor>,
     pub complete: bool,
@@ -43,6 +47,7 @@ impl HtmlIndexExtraction {
             segments: vec![],
             consumed_bytes: 0,
             consumed_markup_bytes: 0,
+            consumed_raw_bytes: 0,
             total_blocks: 0,
             next_cursor: if status == DerivedParseStatus::BudgetExceeded {
                 start.or(Some(HtmlIndexCursor {
@@ -132,31 +137,34 @@ fn extract_html_index_impl(
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "HTML source is not a regular file");
     let size = meta.len();
-    if size > MAX_MARKUP as u64 {
-        return Ok(HtmlIndexExtraction::incomplete(
-            start,
-            DerivedParseStatus::Unsupported,
-            "HTML source exceeds parser markup limit; no partial raw-markup projection",
-        ));
-    }
-    if size > max_markup_bytes {
-        return Ok(HtmlIndexExtraction::incomplete(
-            start,
-            DerivedParseStatus::BudgetExceeded,
-            "HTML source exceeds remaining aggregate markup work budget",
-        ));
-    }
-    let mut data = Vec::with_capacity(size as usize);
-    file.take(size + 1).read_to_end(&mut data)?;
-    ensure!(
-        data.len() as u64 == size,
-        "HTML source changed during bounded read"
-    );
+    let mut stream = file.take(size.saturating_add(1));
+    let projection = snapshot::project(&mut stream, size, max_markup_bytes)?;
+    let raw_read = size.saturating_add(1) - stream.limit();
+    let source = match projection {
+        snapshot::Projection::Ready(source) => source,
+        other => {
+            let (status, reason) = match other {
+                snapshot::Projection::Budget => (
+                    DerivedParseStatus::BudgetExceeded,
+                    "HTML source exceeds remaining aggregate markup work budget",
+                ),
+                snapshot::Projection::Unsupported(reason) => (DerivedParseStatus::Unsupported, reason),
+                snapshot::Projection::Ready(_) => unreachable!(),
+            };
+            let mut result = HtmlIndexExtraction::incomplete(start, status, reason);
+            result.consumed_raw_bytes = raw_read;
+            return Ok(result);
+        }
+    };
+    let compact_size = source.bytes.len() as u64;
     let base = path
         .file_name()
         .and_then(|s| s.to_str())
         .context("HTML filename is not UTF-8")?;
-    let layout = match parse_html_layout(&data, base) {
+    let layout = match zip_name(base)
+        .and_then(|_| source.tree())
+        .and_then(|doc| layout::layout_from_tree(doc, base))
+    {
         Ok(layout) => layout,
         Err(e) => {
             let mut result = HtmlIndexExtraction::incomplete(
@@ -164,7 +172,8 @@ fn extract_html_index_impl(
                 DerivedParseStatus::Unsupported,
                 format!("HTML semantic parser unavailable: {e}"),
             );
-            result.consumed_markup_bytes = size;
+            result.consumed_raw_bytes = raw_read;
+            result.consumed_markup_bytes = compact_size;
             return Ok(result);
         }
     };
@@ -172,7 +181,8 @@ fn extract_html_index_impl(
     let mut result = HtmlIndexExtraction {
         segments: vec![],
         consumed_bytes: 0,
-        consumed_markup_bytes: size,
+        consumed_markup_bytes: compact_size,
+        consumed_raw_bytes: raw_read,
         total_blocks,
         next_cursor: None,
         complete: false,

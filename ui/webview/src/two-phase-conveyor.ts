@@ -10,7 +10,7 @@ const finite=(n:number)=>Number.isFinite(n)?n:0;
 const eased=(t:number)=>{const q=clamp(finite(t),0,1);return q*q*(3-2*q)};
 export interface PlaneMetrics {planeWidth:number;planeHeight:number;contentWidth:number;centerOffset:number;topOffset:number}
 export interface ProjectedRecord {key:string;index:number;top:number;height:number;width:number;fontSize:number;iconSize:number;inkPercent:number;iconOpacity:number;stripPercent:number;opacity:number;textOpacity:number;depth:number;front:boolean}
-export interface ConveyorStage {phase:'roll'|'settled',advance:number,fill:number}
+export interface ConveyorStage {phase:'roll'|'settled',advance:number,fill:number;carryOut?:boolean}
 export const restStage:ConveyorStage={phase:'settled',advance:0,fill:0};
 /** A single monotone continuous transform governs both interval boundaries. */
 export function projectY(logical:number,height:number){return height>0?height*Math.expm1(1.04*clamp(logical/height,0,1))/Math.expm1(1.04):0}
@@ -18,9 +18,15 @@ export function containedWidth(rowTop:number,m:PlaneMetrics){
  const H=Math.max(1,finite(m.planeHeight)),p=clamp((finite(rowTop)+finite(m.topOffset))/H,0,1),W=Math.max(0,finite(m.planeWidth)),c=Math.max(0,finite(m.contentWidth));
  return Math.max(0,Math.min(c,W*(.34+.66*p)-8-2*Math.abs(finite(m.centerOffset))));
 }
-export function stageAt(elapsedMs:number):ConveyorStage{
- const elapsed=Math.max(0,finite(elapsedMs)),advance=eased(elapsed/ROLL_MS);
- return {phase:elapsed>=ROLL_MS?'settled':'roll',advance,fill:advance};
+/** Half-interval Hermite curves share a unit tangent at the midpoint.
+ * A queued successor keeps the same tangent across the receipt boundary;
+ * only entering/exiting an idle stream accelerates/decelerates. Choosing the
+ * outgoing tangent at the midpoint cannot change any already painted frame. */
+function hermite(a:number,b:number,va:number,vb:number,t:number){return (2*t*t*t-3*t*t+1)*a+(t*t*t-2*t*t+t)*va+(-2*t*t*t+3*t*t)*b+(t*t*t-t*t)*vb}
+export function stageAt(elapsedMs:number,carryIn=false,carryOut=false):ConveyorStage{
+ const elapsed=Math.max(0,finite(elapsedMs)),t=clamp(elapsed/ROLL_MS,0,1);
+ const advance=clamp(t<=.5?hermite(0,.5,carryIn ? .5 : 0,.5,t*2):hermite(.5,1,.5,carryOut ? .5 : 0,(t-.5)*2),0,1);
+ return {phase:elapsed>=ROLL_MS?'settled':'roll',advance,fill:advance,...(elapsed>=ROLL_MS&&carryOut?{carryOut:true}:{})};
 }
 export interface AppendPlan {readonly preceding:readonly string[];readonly records:readonly string[];readonly eventKey:string}
 /** Exact identity enforcement, NOT a grant to invent or approve events. The
@@ -54,6 +60,7 @@ export function projectConveyor(input:ProjectionInput):ProjectionFrame{
  return {rows,logicalExtent:extent,logicalScrollTop:scroll,...(stage&&append?{phase:stage.phase,eventKey:append.eventKey}:{})};
 }
 export interface FrameDriver {now():number;requestFrame(callback:(now:number)=>void):number;cancelFrame(id:number):void}
+export interface RollContinuity {carryIn:boolean;hasNext():boolean}
 /** This controller consumes a single reviewed plan at a time. The existing
  * BrowserWorkbench awaits each call before preparing the following receipt;
  * the same true record is rendered in place, not a duplicated moving packet.
@@ -62,13 +69,13 @@ export interface FrameDriver {now():number;requestFrame(callback:(now:number)=>v
 export class ConveyorRoll {
  private busy=false;private readonly driver:FrameDriver;
  constructor(driver:FrameDriver){this.driver=driver;}
- run(plan:AppendPlan,signal:AbortSignal,render:(stage:ConveyorStage,plan:AppendPlan,elapsed:number)=>void,reduceMotion=false):Promise<boolean>{
+ run(plan:AppendPlan,signal:AbortSignal,render:(stage:ConveyorStage,plan:AppendPlan,elapsed:number)=>void,reduceMotion=false,continuity?:RollContinuity):Promise<boolean>{
   if(this.busy||signal.aborted||reduceMotion)return Promise.resolve(false);
-  this.busy=true;const start=this.driver.now();let id:number|undefined,done=false;
+  this.busy=true;const start=this.driver.now();let id:number|undefined,done=false,carryOut:boolean|undefined;
   return new Promise(resolve=>{
    const finish=(ok:boolean)=>{if(done)return;done=true;this.busy=false;if(id!==undefined)this.driver.cancelFrame(id);signal.removeEventListener('abort',cancel);resolve(ok)};
    const cancel=()=>finish(false);signal.addEventListener('abort',cancel,{once:true});
-   const tick=(now:number)=>{if(done||signal.aborted){finish(false);return}const stage=stageAt(now-start);try{render(stage,plan,now-start)}catch{finish(false);return}if(signal.aborted){finish(false);return}if(stage.phase==='settled')finish(true);else id=this.driver.requestFrame(tick)};
+   const tick=(now:number)=>{if(done||signal.aborted){finish(false);return}const elapsed=Math.max(0,now-start);if(carryOut===undefined&&elapsed>=ROLL_MS/2)carryOut=continuity?.hasNext()===true;const stage=stageAt(elapsed,continuity?.carryIn,carryOut);try{render(stage,plan,elapsed)}catch{finish(false);return}if(signal.aborted){finish(false);return}if(stage.phase==='settled')finish(true);else id=this.driver.requestFrame(tick)};
    tick(start);
   });
  }
@@ -84,6 +91,15 @@ export function applyProjection(nodes:readonly RowHandle[],frame:ProjectionFrame
  for(const n of nodes)if(n.dataset.eventKey&&!visible.has(n.dataset.eventKey)){n.removeAttribute('data-stream-depth');n.removeAttribute('data-stream-front');for(const k of properties)n.style.removeProperty(k)}
 }
 
+/** Patch only entering/current/exiting viewport rows. Retained real records
+ * may number thousands; clearing already-hidden DOM nodes on every frame
+ * would make the live trajectory progressively stutter as history grows. */
+export function applyVisibleProjection(nodes:ReadonlyMap<string,RowHandle>,previous:ReadonlySet<string>,frame:ProjectionFrame,physicalScrollTop=frame.logicalScrollTop):Set<string>{
+ const visible=new Set(frame.rows.map(row=>row.key)),patch:RowHandle[]=[];
+ for(const key of new Set([...previous,...visible])){const node=nodes.get(key);if(node)patch.push(node)}
+ applyProjection(patch,frame,physicalScrollTop);return visible;
+}
+
 export interface Reservation {phase:'reserve'|'ready';available:number;graphHeight:number;planeHeight:number;bottomGap:number;trackHeight:number;empty:boolean;slots:number}
 /** On first track opening, actual upper graph flex space smoothly contracts.
  * Message projection remains empty until the reserved plane is fully open.
@@ -94,7 +110,7 @@ export function boardReservation(availableHeight:number,recordCount:number,elaps
 }
 export interface StreamRect {left:number;top:number;width:number;height:number}
 export interface ActualSource {eventKey:string;card:StreamRect;graph:StreamRect;viewport:StreamRect}
-export interface DropGeometry {eventKey:string;left:number;top:number;width:number;height:number;opacity:number;textOpacity:number;phase:'fall'|'unfold';fontSize:number;iconSize:number;stripPercent:number;inkPercent:number;iconOpacity:number}
+export interface DropGeometry {eventKey:string;left:number;top:number;width:number;height:number;opacity:number;textOpacity:number;phase:'fall'|'unfold';fontSize:number;iconSize:number;stripPercent:number;inkPercent:number;iconOpacity:number;shapeRadius:number;stripInset:number}
 export interface LiveProjection extends ProjectionFrame {drop?:DropGeometry;motion:'fall'|'unfold'|'roll'|'settled'}
 const validRect=(r:StreamRect)=>[r.left,r.top,r.width,r.height].every(Number.isFinite)&&r.width>0&&r.height>0;
 const inside=(x:number,y:number,r:StreamRect)=>x>=r.left&&x<=r.left+r.width&&y>=r.top&&y<=r.top+r.height;
@@ -105,8 +121,8 @@ const lerp=(a:number,b:number,t:number)=>a+(b-a)*t;
  * During final vertical descent, the SAME admitted record unfolds inside its
  * simultaneously opening front slot. At t=1 its geometry exactly matches
  * the canonical projected row. No duplicate text/row is published. */
-export function projectLive(input:Omit<ProjectionInput,'stage'>,elapsed:number,plane:StreamRect,source?:ActualSource):LiveProjection{
- const stage=stageAt(elapsed),append=input.append,H=input.height,m=input.metrics,normal=()=>({...projectConveyor({...input,stage}),motion:stage.phase} as LiveProjection);
+export function projectLive(input:Omit<ProjectionInput,'stage'>,elapsed:number,plane:StreamRect,source?:ActualSource,timing:ConveyorStage=stageAt(elapsed)):LiveProjection{
+ const stage=timing,append=input.append,H=input.height,m=input.metrics,normal=()=>({...projectConveyor({...input,stage}),motion:stage.phase} as LiveProjection);
  // `plane` is the measured OUTER trapezoid (without the status safety
  // gap). The actual scrolling content may have asymmetric insets/gutters.
  // Require these two descriptions to agree, then derive the true centre and
@@ -119,23 +135,27 @@ export function projectLive(input:Omit<ProjectionInput,'stage'>,elapsed:number,p
  if(!rectInside(origin,source.card)||!rectInside(origin,source.graph)||!rectInside(origin,source.viewport)||!rectInside(destination,plane)||!rectInside(destination,source.viewport)||sy>=contentTop)return normal();
  if(stage.phase==='settled')return normal();
  const t=clamp(finite(elapsed)/ROLL_MS,0,1),handoff=.65,align=.36,slot=(progress:number)=>{const y=projectY(H-ROW_HEIGHT*progress,H);return {top:y,height:H-y}};
- const atContact=slot(eased(handoff)),end=slot(1),contactCenter=contentTop+atContact.top+dot/2,finalCenter=contentTop+end.top+end.height/2;
- // Contact must be earlier than the final vertical destination, with room
- // for the dot; otherwise use normal rolling instead of fake upward fall.
+ // The slowest admissible outgoing timing opens this much space. Faster
+ // queued motion only enlarges it. Contact does not move when a new receipt
+ // joins the FIFO, so the trajectory is frozen once the actual source leaves.
+ const atContact=slot(stageAt(ROLL_MS*handoff).advance),end=slot(1),contactCenter=contentTop+atContact.top+dot/2,finalCenter=contentTop+end.top+end.height/2;
  if(atContact.height<dot||contactCenter>finalCenter||sy>=contactCenter)return normal();
  const old=projectConveyor({...input,stage:{...stage,fill:0}}),activeSlot=slot(stage.advance);
- let x=cx,y=contactCenter,w=dot,h=dot,opacity=.9,textOpacity=0,phase:DropGeometry['phase']='fall';
- if(t<align){const p=eased(t/align);x=lerp(sx,cx,p);y=lerp(sy,sy+(contactCenter-sy)*.45,p)}
- else if(t<handoff){const p=eased((t-align)/(handoff-align));y=lerp(sy+(contactCenter-sy)*.45,contactCenter,p)}
- else {
-  phase='unfold';const u=eased((t-handoff)/(1-handoff));y=lerp(contactCenter,finalCenter,u);
+ // A single monotone vertical trajectory has a shared tangent at contact.
+ // Unlike three independent easings, horizontal alignment and unfolding
+ // no longer bring the falling marker to a visible stop halfway through.
+ const tangent=Math.min((contactCenter-sy)/handoff,(finalCenter-contactCenter)/(1-handoff))*1.5;
+ let x=lerp(sx,cx,eased(t/align)),y=t<handoff?hermite(sy,contactCenter,0,tangent*handoff,t/handoff):hermite(contactCenter,finalCenter,tangent*(1-handoff),0,(t-handoff)/(1-handoff));
+ let w=dot,h=dot,opacity=.9,textOpacity=0,phase:DropGeometry['phase']='fall',stripPercent=65,shapeRadius=4,stripInset=0;
+ if(t>=handoff){
+  phase='unfold';const u=eased((t-handoff)/(1-handoff));
   const freeHeight=2*Math.min(y-contentTop-activeSlot.top,contentTop+H-y);h=Math.max(0,Math.min(lerp(dot,end.height,u),freeHeight));
   const top=y-contentTop-h/2;w=Math.min(lerp(dot,containedWidth(end.top,m),u),containedWidth(top,m));
   opacity=lerp(.9,1,u);textOpacity=clamp((h-17)/5,0,1)*clamp((w-50)/60,0,1);
+  stripPercent=lerp(65,10,u);shapeRadius=lerp(4,3,u);stripInset=u;
  }
- // The drop is a single real event, with no old-record text crossing. While
- // the tiny transit marker may pass over the board, text appears exclusively
- // in the new, disjoint slot during its vertical arrival and unfolding.
- const drop:DropGeometry={eventKey:append.eventKey,left:x-w/2,top:y-h/2,width:w,height:h,opacity,textOpacity,phase,fontSize:13,iconSize:15,stripPercent:10,inkPercent:100,iconOpacity:1};
+ // Geometry and strip styling both converge to the canonical row; the same
+ // element moves from the fixed overlay to the track exactly once.
+ const drop:DropGeometry={eventKey:append.eventKey,left:x-w/2,top:y-h/2,width:w,height:h,opacity,textOpacity,phase,fontSize:13,iconSize:15,stripPercent,inkPercent:100,iconOpacity:1,shapeRadius,stripInset};
  return {...old,drop,motion:phase};
 }

@@ -24,6 +24,8 @@ fn verify_restored(client: &DavClient, pin: &WorkspaceSnapshotRef, files: &[(&st
     assert_eq!(r.snapshot(), pin);
     let path = r.retain(true).unwrap();
     assert!(path.join("empty").is_dir());
+    assert!(path.join("tmp").is_dir());
+    assert!(fs::read_dir(path.join("tmp")).unwrap().next().is_none());
     for (p, b) in files {
         assert_eq!(&fs::read(path.join(p)).unwrap(), b);
     }
@@ -299,4 +301,106 @@ fn path_policy_and_collision_reject_before_reading_any_file() {
         )
         .is_err());
     }
+}
+
+
+#[test]
+fn legacy_v1_root_tmp_is_verified_not_restored_and_nested_tmp_survives(){
+    use sha2::{Digest,Sha256};
+    let server=Server::start();
+    let client=DavClient::new(&server.addr,None,None).unwrap();
+    let id=Uuid::new_v4();
+    assert!(validate_workspace_snapshot_path("tmp/cache.bin").is_err());
+    assert!(validate_workspace_snapshot_path("TMP/cache.bin").is_err());
+    assert!(validate_workspace_snapshot_path("results/tmp/final.txt").is_ok());
+    assert!(PreparedWorkspaceSnapshot::prepare(id,vec!["tmp/secret.bin".into()],vec![],MIN_CHUNK_SIZE,
+        |_|panic!("temporary file must be excluded before reading")).is_err());
+    let prepared=prepare(id,&[("cache.bin",b"old temporary data".to_vec()),
+        ("results/tmp/final.txt",b"actual result".to_vec())],MIN_CHUNK_SIZE);
+    let published=client.publish_workspace_snapshot(&prepared,None,true).unwrap();
+    let mut old=client.workspace_snapshot_manifest(&published.snapshot).unwrap();
+    old.files.iter_mut().find(|f|f.relative_path=="cache.bin").unwrap().relative_path="tmp/cache.bin".into();
+    old.files.sort_by(|a,b|a.relative_path.cmp(&b.relative_path));
+    old.directories.push("tmp".into());old.directories.sort();
+    // Fixture only: the old release could publish this valid V1 manifest.
+    old.validate().unwrap();
+    let bytes=serde_json::to_vec(&old).unwrap();
+    let mut pin=published.snapshot;
+    pin.manifest_sha256=format!("{:x}",Sha256::digest(&bytes));
+    let manifest_path=format!("/litshop-workspaces-v1/{id}/revisions/{}/manifest.json",pin.revision_id);
+    server.state.lock().unwrap().files.insert(manifest_path,(bytes,r#""old-v1""#.into()));
+    let restored=client.stage_workspace_restore(&pin,true).unwrap().retain(true).unwrap();
+    assert!(restored.join("tmp").is_dir());
+    assert!(fs::read_dir(restored.join("tmp")).unwrap().next().is_none());
+    assert_eq!(fs::read(restored.join("results/tmp/final.txt")).unwrap(),b"actual result");
+    fs::remove_dir_all(restored).unwrap(); // only fixture's retained staging
+    let chunk=&old.files.iter().find(|f|f.relative_path=="tmp/cache.bin").unwrap().chunks[0];
+    let path=format!("/litshop-workspaces-v1/{id}/revisions/{}/chunks/{}",chunk.revision_id,chunk.sha256);
+    server.state.lock().unwrap().files.get_mut(&path).unwrap().0[0]^=1;
+    assert!(client.stage_workspace_restore(&pin,true).is_err(),"ignored tmp bytes must still pass original digest checks");
+}
+
+
+#[test]
+fn formal_dependency_directories_preserve_regular_members_lockfiles_and_empty_dirs(){
+    let server=Server::start();
+    let c=DavClient::new(&server.addr,None,None).unwrap();
+    let id=Uuid::new_v4();
+    let contents:BTreeMap<String,Vec<u8>>=BTreeMap::from([
+        (".venv/pyvenv.cfg".into(),b"version = 3.13".to_vec()),
+        (".venv/lib/python/site-packages/token.py".into(),b"def parse(): pass".to_vec()),
+        ("project/node_modules/.bin/tool.cmd".into(),b"command fixture".to_vec()),
+        ("project/node_modules/.pnpm/pkg@1/node_modules/pkg/index.js".into(),b"export const f=1".to_vec()),
+        ("project/node_modules/.package-lock.json".into(),b"{}".to_vec()),
+        ("uv.lock".into(),b"locked".to_vec()),
+        ("results/tmp/final.txt".into(),b"keep".to_vec()),
+    ]);
+    for path in contents.keys(){assert!(validate_workspace_snapshot_path(path).is_ok(),"{path}");}
+    for path in ["tmp/file",".venv/.env","project/node_modules/.ssh/key","node_modules/pkg/key.pem",
+        ".venv/.litshop-workspace/transaction"]{assert!(validate_workspace_snapshot_path(path).is_err());}
+    let snap=PreparedWorkspaceSnapshot::prepare(id,contents.keys().cloned().collect(),
+        vec![".venv/empty".into(),"project/node_modules/pkg/empty".into()],MIN_CHUNK_SIZE,
+        |p|Ok(contents[p].clone())).unwrap();
+    let published=c.publish_workspace_snapshot(&snap,None,true).unwrap();
+    let out=c.stage_workspace_restore(&published.snapshot,true).unwrap().retain(true).unwrap();
+    for(path,data)in &contents{assert_eq!(&fs::read(out.join(path)).unwrap(),data);}
+    assert!(out.join(".venv/empty").is_dir());
+    assert!(out.join("project/node_modules/pkg/empty").is_dir());
+    assert!(fs::read_dir(out.join("tmp")).unwrap().next().is_none());
+    fs::remove_dir_all(out).unwrap();
+}
+
+
+#[test]
+fn internal_dependency_link_is_portable_external_and_missing_targets_remain_records(){
+    let server=Server::start();
+    let client=DavClient::new(&server.addr,None,None).unwrap();
+    let id=Uuid::new_v4();
+    assert_eq!(internal_dependency_target("node_modules/.bin/tool","../pkg/bin.js").as_deref(),Some("node_modules/pkg/bin.js"));
+    for target in ["/home/private/tool","../../../../host","../.ssh/id_rsa","foo/../pkg","C:\\outside"]{
+        assert!(internal_dependency_target("node_modules/.bin/tool",target).is_none());
+    }
+    let links=vec![
+        WorkspaceDependencyLink::internal("node_modules/.bin/tool".into(),"node_modules/pkg/bin.js".into()),
+        WorkspaceDependencyLink::unresolved(".venv/bin/python".into(),DependencyLinkIssue::OutsideOrUnavailable),
+        WorkspaceDependencyLink::internal("node_modules/.bin/another".into(),"unselected/file.js".into()),
+    ];
+    let prepared=PreparedWorkspaceSnapshot::prepare_with_dependency_links(id,
+        vec!["node_modules/pkg/bin.js".into(),".venv/pyvenv.cfg".into()],vec![],links,MIN_CHUNK_SIZE,
+        |_|Ok(b"dependency file bytes".to_vec())).unwrap();
+    assert_eq!(prepared.review().dependency_links.len(),3);
+    assert!(prepared.review().dependency_links.iter().any(|l|l.issue==Some(DependencyLinkIssue::TargetNotIncluded)));
+    let publication=client.publish_workspace_snapshot(&prepared,None,true).unwrap();
+    let stage=client.stage_workspace_restore(&publication.snapshot,true).unwrap();
+    #[cfg(unix)] assert_eq!(stage.unresolved_links().len(),2);
+    #[cfg(not(unix))] assert_eq!(stage.unresolved_links().len(),3);
+    let out=stage.retain(true).unwrap();
+    #[cfg(unix)]{
+        assert_eq!(fs::read_link(out.join("node_modules/.bin/tool")).unwrap(),std::path::PathBuf::from("../pkg/bin.js"));
+        assert_eq!(fs::read(out.join("node_modules/pkg/bin.js")).unwrap(),b"dependency file bytes");
+    }
+    assert!(fs::symlink_metadata(out.join(".venv/bin/python")).is_err());
+    let report:serde_json::Value=serde_json::from_slice(&fs::read(out.join(".litshop-dependency-links.json")).unwrap()).unwrap();
+    assert_eq!(report["links"].as_array().unwrap().len(),3);
+    fs::remove_dir_all(out).unwrap();
 }

@@ -69,6 +69,19 @@ impl ExecutionAvailability {
     }
 }
 
+/// Runtime audit is deliberately distinct from a policy hash, denied-access
+/// diagnostic, or before/after mutation inventory. Nothing in this build
+/// can prove complete allowed/denied file read, write and delete coverage.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum FileAccessAuditStatus { Unavailable }
+pub const fn file_access_audit_status()->FileAccessAuditStatus{FileAccessAuditStatus::Unavailable}
+/// Host-only fail-closed fence for any result release requiring complete
+/// audited execution. A caller's report or flag cannot create authority.
+pub fn require_verified_file_access_audit()->Result<()>{
+    anyhow::bail!("Complete verified file access audit unavailable")
+}
+
 /// Advisory fixed-system-path observations only, no version command, sandbox
 /// launch, network request, privilege change or inherited Agent PATH lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

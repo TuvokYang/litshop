@@ -1,0 +1,12 @@
+/* Reuse the approved shared research geometry. This is a dedicated native
+   owner pane, not a second board, and never changes the read-only browser. */
+html,body.native-research-body{margin:0;padding:0;width:100%;height:100%;overflow:hidden}
+.native-research-body #workspace{height:100%;width:100%;display:flex;justify-content:center}
+.native-research-body .native-research{width:100%;height:100%;min-height:0;max-width:none;border:0;border-radius:0}
+.native-research .conversation-pane{display:flex;flex-direction:column;flex:1;min-height:0}
+.native-research .conversation{height:auto;max-height:none;min-height:0;overflow-y:auto}
+.native-research .task-header-tools .ghost:not(.iconbtn){height:25px;min-height:25px;padding:2px 7px;font-size:12px;font-weight:400;color:var(--ink)}
+.native-research .task-header-tools .spacer{flex:1}
+.native-research .composer-toolbar{gap:8px;justify-content:flex-end}
+.native-research .conversation>.message{flex-shrink:0}
+.native-research .composer-input-actions .spacer{flex:1}

@@ -6,6 +6,8 @@ edition = "2021"
 description = "First-party citation and ACP services for litshop"
 
 [dependencies]
+litshop-model-catalog = { path = "../litshop-model-catalog" }
+litshop-path-policy = { path = "../litshop-path-policy" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -18,7 +20,7 @@ zip = { version = "2.6", default-features = false, features = ["deflate"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 litshop-network = { path = "../litshop-network" }
 fs2 = "0.4"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [features]
 test-agent = []

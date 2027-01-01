@@ -79,3 +79,59 @@ User decision 2026-12-30: make the current ACP path usable first, but ensure the
 - Alpha31: define and adopt a thin transport-neutral AgentRuntimePort (connect, negotiate, create/attach session, submit typed prompt, queue, cancel, subscribe, request configuration, respond to interaction, close), TaskBackend (create/attach/start/stop/observe), and one domain ToolHandler/canonical descriptor/result interface. Existing ACP SessionManager/StudyRunner implement temporary versions behind these ports; do not clone their state or build a second execution loop. Keep backend capabilities explicit and derive controls from actual negotiation. The same ResearchContext/Attachment receipts and domain handlers remain stable across implementations.
 - With Dline standalone available: implement DlineBackend by the Host API above; Dline can choose its direct provider model adapter or its own external ACP agent adapter. Litshop receives the same normalized Session events, configuration/usage, task and tool results, without needing to know which model interface Dline used. Only use native model tool registration where the actual adapter supports it; stock ACP agents without a negotiated native registration mechanism may use an explicitly selected XML compatibility mode, not an invisible MCP or native fallback.
 - Pin backend ownership for each conversation; existing active ACP sessions remain on their current backend until safely settled or explicitly closed. New sessions default to Dline once accepted. Preserve existing transcripts and attachments, and when provider session identities are incompatible, explicitly create a new Dline Session with reviewed historical context/links rather than silently reusing foreign state or replaying effects. Final cutover retires temporary model configuration, approval orchestration, task execution and duplicate transport paths. Litshop domain state remains the sole authority for its literature/research data.
+
+## Temporary ACP transport evidence and the future domain receipt port
+
+The current native Litshop extension is a **specific negotiated protocol** (`_meta.litshop.researchTools` version 1, `_litshop/research/call`), not a feature all ACP agents obtain from standard tool progress events. The recorded AGY 1.6.2 initialization did not advertise it; AGY's separate system prompt append capability is not native function declaration. A Codex ACP initialize or installed executable is not proof of this extension either. See the actual existing acceptance evidence in `DEVELOPMENT_STATE.md`; do not infer authenticated model access.
+
+The transitional transport branch introduces a bounded, device-local observation keyed to the exact saved profile revision and reviewed executable/auxiliary/argv/route identity. Actual initialize supplies safe capability booleans even if authentication or session attachment fails. A Both profile selects precisely one observed Native or XML mode **before** approving the corresponding catalogue/prompt. A fresh initialize must match the frozen observation before any session is attached; an incompatible change is a refusal, not a second automatic attach or mode fallback. Explicit Native remains extension-required, explicit XML remains intentionally selected compatibility. A previously observed capability and a profile tool ceiling grant no tool. Unknown or stale exact observations require a reviewed connection check or an explicit transport choice. Generic or AGY-specific system append is distinct from fallback first-input instructions. No real third-party credential or model behavior is established by the controlled fixture. Scheduled XML uses the same reviewed Task descriptor/lifecycle reducer; unsupported program/OS-isolated execution, scoped writes and provider-native registration are not silently enabled.
+
+The existing `ToolCatalog` describes possible `surface + owner + name + input schema`; `LazyTransport` freezes selected definitions and maintains the `load`/`call_loaded` capability catalogue. Neither is a second executable registry or a grant. The direct native and claimed XML adapters converge on the existing `ResearchSessionLease`/Main Coordinator typed handlers. That is the extraction boundary for Dline, not a new autonomous Litshop provider loop. In particular, the same name can have different meanings in a main workflow and child catalogue; a stable future domain key must include the owning surface and provider namespace, not just that name.
+
+Proposed Dline-facing domain adapter contract (not implemented by the current ACP transport):
+
+- Immutable selected declaration receipt: `{tool_id, owner_namespace, schema_revision, input_schema_digest, output_schema_digest, effect_class, scope_contract_revision, cancellation/disposition contract, host_binding_id}`. Canonical public schemas and product DPTL contributions have separate versioned digests; dynamic workspace PTC/selected resources use their exact reviewed revision. The model receives useful descriptions/schema, never raw grants, executable paths, account profiles or private policy details. Selection/prompt Extend/Override/Exclusive is Dline-owned and independently versioned.
+- `invoke` receives the original admitted **Dline** Task/Session/attempt/tool-call identity, exact selected declaration receipt and validated data. It translates the real host-verified Dline admission into the existing domain handler's authority guard. Do not counterfeit a `NativeInvocation` ACP permit or accept a model-supplied task ID as authorization. The host rechecks local project generation, domain scope, revision and revocation at commit; asynchronous review/cancel uses the same original occurrence ID. Repeated/uncertain effects reconcile the original durable receipt rather than execute again.
+- Return the existing typed result/disposition and a durable domain effect receipt where relevant. Dline owns provider result delivery, Task/Session state, scheduling, A2A, prompt selection, compaction, and its approval winner. Litshop owns its literature/workspace/result domain handles and source evidence. Temporary scheduler/Coordinator/`emit_signal` tools are runtime control specific to the current adapter; Dline must not adopt them as a parallel domain scheduler. No new generic relay server, duplicate journal, MCP substitution for native, or silent XML retry.
+- Verify first with the exact synthetic native-capable and AGY-like ACP capability cases, authentication refusal, stale capability fencing, cancelled effects and same-task lifecycle across transports. Then verify a real Dline admitted call through the original domain handler with exact selection and one durable receipt, old attempt/call refusal, authority revocation, and resume/recovery. Dline owns the provider-specific declaration and result protocol after cutover. No commercial model use or Windows/macOS physical acceptance is implied by these Linux controlled tests.
+
+### Independent-chat lazy capability adapter
+
+Independent ordinary chat uses a typed chat UUID catalogue scope, distinct
+from a research/project scope even if UUID spellings match. The existing
+reviewed chat workspace lease and same-chat temporary helper provider are
+both retained by one host adapter. Initial capabilities list names and short
+descriptions, logical helper aliases and descriptions, and the already
+available reviewed file reader. Native and XML share the load ledger:
+non-reader tools and temporary helpers cannot dispatch until loaded, and
+existing call-time review/permit/result checks still apply. Native publishes
+the dynamic function list and call_loaded compatibility handle only to a
+provider with the verified native extension. XML uses the exact existing
+logical permit and XML continuation without exposing research task controls.
+The adapter neither adds MCP/skill access to independent chat nor enables
+compaction for that chat; that requires a distinct accepted history scope.
+
+### Explicit compaction capability preload review (ordinary project conversation)
+
+The fresh continuation setup is a move-only host object, not model-supplied
+instructions or an authorization token. After the owner accepts the exact
+summary, resolve the current enabled extension snapshot and select successful
+frequent tool revisions from the still-idle source actor. Restore that bounded
+selection once into a fresh private lazy catalogue. The resulting complete
+model-facing prompt (including the restored schemas) is shown in the existing
+continuation review before confirmation. The confirmation digest binds the
+prompt, visible native/XML schemas, transport catalogue and project scope to
+the exact source receipt/epoch, through-turn, config and launch identity. A
+changed source, digest, projected credential text or destination catalogue
+rejects the prepared setup. No implicit prompt rebuild occurs after review.
+The prepared object is consumed by one staging attempt; dropping it or
+rejecting the confirmation does not alter the old actor. Actual ACP setup
+checks the seal again prior to session creation, and existing compaction CAS
+retains the old actor until the new negotiated model/configuration is ready.
+
+This is the existing ordinary filed project chat continuation path. Scheduled
+research task, resident verifier, actual main Coordinator and independent-chat
+compaction are not enabled by this change. Changing rules, skills, workflows
+or MCP configuration is not a compaction trigger; old prompt snapshots are not
+rewritten. Existing live leases still govern each load/dispatch and may revoke
+access without changing the prompt.

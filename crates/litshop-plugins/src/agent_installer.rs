@@ -172,15 +172,16 @@ fn pinned_plan(kind: AgentKind, os: &str, arch: &str) -> Result<InstallPlan> {
             InstallPlan { kind,version,publisher,source,program, entry:Some(entry),args,distribution:Distribution::Node {runtime,runtime_entry,packages},route:None}
         }
         Antigravity => {
-            let (suffix, name, sha, format, program) = match (os,arch) {
-                ("linux","x86_64") => ("linux-x64","cli_linux_x64.tar.gz","5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a",Format::Tar,"antigravity"),
-                ("linux","aarch64") => ("linux-arm","cli_linux_arm64.tar.gz","857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69",Format::Tar,"antigravity"),
-                ("macos","x86_64") => ("darwin-x64","cli_mac_x64.tar.gz","a721cb3281d1e503a5e176f2ad6747f163e4a9c89b2293fcc5b2105f1967c2e3",Format::Tar,"antigravity"),
-                ("macos","aarch64") => ("darwin-arm","cli_mac_arm64.tar.gz","4efcdc73c64d8b4021f0eab2b448da902fad8d7398c632fc32de66964e82e59a",Format::Tar,"antigravity"),
-                ("windows","x86_64") => ("windows-x64","cli_windows_x64.exe","3f01a04dff7563f0d88090016de55a3efcbc30fce91b129b0e74565474eb1054",Format::Raw,"cli_windows_x64.exe"),
-                ("windows","aarch64") => ("windows-arm","cli_windows_arm64.exe","ca742caff430143c711c7d8742351ec5a40683a6160f6b9649d47fb36ccc8e3e",Format::Raw,"cli_windows_arm64.exe"),
+            let (suffix, name, sha, format) = match (os,arch) {
+                ("linux","x86_64") => ("linux-x64","cli_linux_x64.tar.gz","5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a",Format::Tar),
+                ("linux","aarch64") => ("linux-arm","cli_linux_arm64.tar.gz","857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69",Format::Tar),
+                ("macos","x86_64") => ("darwin-x64","cli_mac_x64.tar.gz","a721cb3281d1e503a5e176f2ad6747f163e4a9c89b2293fcc5b2105f1967c2e3",Format::Tar),
+                ("macos","aarch64") => ("darwin-arm","cli_mac_arm64.tar.gz","4efcdc73c64d8b4021f0eab2b448da902fad8d7398c632fc32de66964e82e59a",Format::Tar),
+                ("windows","x86_64") => ("windows-x64","cli_windows_x64.exe","3f01a04dff7563f0d88090016de55a3efcbc30fce91b129b0e74565474eb1054",Format::Raw),
+                ("windows","aarch64") => ("windows-arm","cli_windows_arm64.exe","ca742caff430143c711c7d8742351ec5a40683a6160f6b9649d47fb36ccc8e3e",Format::Raw),
                 _ => bail!("no verified Antigravity release for this platform"),
             };
+            let program=crate::agent_catalog::antigravity_standalone_leaf(os,arch).context("No matching Antigravity executable leaf")?;
             InstallPlan{kind,version:"1.6.2",publisher:"Google LLC",source:"https://antigravity.google/docs/ide/extensions",program:program.into(),entry:None,args:vec!["acp","--process-per-session"],
                 distribution:Distribution::Native(asset(format!("https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/{suffix}/{name}"),sha,format)),route:None}
         }
@@ -570,7 +571,7 @@ fn verify_slot(root:&Path,kind:AgentKind,version:&str,cancel:&AtomicBool)->Resul
         AgentKind::Codex=>(if cfg!(windows){"runtime/node.exe"}else{"runtime/node"},Some("node_modules/@agentclientprotocol/codex-acp/dist/index.js"),vec![]),
         AgentKind::Gemini=>(if cfg!(windows){"runtime/node.exe"}else{"runtime/node"},Some("node_modules/@google/gemini-cli/bundle/gemini.js"),vec!["--acp"]),
         AgentKind::OpenCode=>(if cfg!(windows){"opencode.exe"}else{"opencode"},None,vec!["acp"]),
-        AgentKind::Antigravity=>(if cfg!(windows){if cfg!(target_arch="aarch64"){"cli_windows_arm64.exe"}else{"cli_windows_x64.exe"}}else{"antigravity"},None,vec!["acp","--process-per-session"]),
+        AgentKind::Antigravity=>(crate::agent_catalog::antigravity_standalone_leaf(std::env::consts::OS,std::env::consts::ARCH).context("No matching Antigravity executable leaf")?,None,vec!["acp","--process-per-session"]),
     };
     ensure!(r.program==expected_program && r.entry.as_deref()==expected_entry && r.args.iter().map(String::as_str).eq(expected_args.into_iter()),"managed launch contract mismatch");
     if let Some(entry)=&r.entry {

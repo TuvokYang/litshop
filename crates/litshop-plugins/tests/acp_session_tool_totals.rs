@@ -62,6 +62,7 @@ fn wait(m:&SessionManager,id:&str,p:impl Fn(&SessionStatus)->bool)->SessionStatu
 fn profile(mode:&str,td:&tempfile::TempDir)->anyhow::Result<AgentProfile>{
     let script=td.path().join("peer.py");fs::write(&script,PEER)?;
     let mut p=AgentProfile::new(format!("Observed {mode}"),PathBuf::from("/usr/bin/python3").canonicalize()?)?;
+    p.research_transport=if mode=="xml"{litshop_plugins::agent_profiles::ResearchTransport::Xml}else{litshop_plugins::agent_profiles::ResearchTransport::Native};
     p.args=vec![script.to_str().unwrap().into(),mode.into()];p.cwd=Some(td.path().to_owned());p.timeout_seconds=10;Ok(p)
 }
 fn ready(m:&SessionManager,id:&str)->SessionStatus{wait(m,id,|s|s.phase==SessionPhase::Ready)}

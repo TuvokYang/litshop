@@ -120,6 +120,8 @@ pub struct ApprovalRequest {
 }
 
 type ApprovalHandler = Arc<dyn Fn(ApprovalRequest) -> bool + Send + Sync>;
+// Present only for explicitly bound native-owner serving.
+type OwnerServeGuard=Arc<dyn Fn()->Result<()>+Send+Sync>;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Client {
@@ -666,6 +668,23 @@ pub struct McpControl {
     state: Arc<ServerState>,
 }
 impl McpControl {
+    /// Native management only: distinguish a faulted/expired server from an
+    /// empty collection of grants. Revalidates actual library identity.
+    pub fn owner_available(&self)->bool{
+        !self.state.stopping.load(Ordering::Acquire) &&
+            self.state.auth.lock().is_ok_and(|mut a| a.verify_library())
+    }
+    /// True only after serving initialized the durable read-audit group.
+    pub fn owner_ready(&self)->bool{self.state.read_audit.get().is_some()&&self.owner_available()}
+    /// Internal native callback fence. The browser polling request ID must
+    /// remain private to the host; never expose it in a management DTO.
+    pub fn owner_approval_waiting(&self, request_id:&str)->bool{
+        let Ok(mut a)=self.state.auth.lock() else{return false};
+        a.prune();
+        !self.state.stopping.load(Ordering::Acquire) && a.verify_library() &&
+            a.pending.get(request_id).is_some_and(|p|p.decision==Decision::Waiting)
+    }
+
     pub fn scope_preparations(&self)->Vec<ScopePreparationSummary>{
         let mut a=self.state.auth.lock().unwrap();a.prune();
         if self.state.stopping.load(Ordering::Acquire)||!a.verify_library(){return vec![];}
@@ -794,17 +813,44 @@ pub fn serve_controlled_with_store(
     approve:impl Fn(ApprovalRequest)->bool+Send+Sync+'static,
     ready:impl FnOnce(McpControl),
 )->Result<()> {
+    serve_controlled_with_store_inner(library_root,address,shutdown,store_base,None,approve,ready)
+}
+/// Native owner host may retain an additional startup-reviewed physical root
+/// binding. Revalidate before opening storage and again before publishing a
+/// handle / serving any requests. The existing OAuth library marker guard
+/// remains in force for every request; this does not authorize a new root.
+pub fn serve_controlled_with_store_checked(
+    library_root:&Path,address:SocketAddr,shutdown:Arc<AtomicBool>,store_base:&Path,
+    verify:impl Fn()->Result<()>+Send+Sync+'static,
+    approve:impl Fn(ApprovalRequest)->bool+Send+Sync+'static,
+    ready:impl FnOnce(McpControl),
+)->Result<()> {
+    serve_controlled_with_store_inner(library_root,address,shutdown,store_base,Some(Arc::new(verify)),approve,ready)
+}
+fn verify_owner_binding(guard:&Option<OwnerServeGuard>)->Result<()>{
+    if let Some(verify)=guard{verify()?;}
+    Ok(())
+}
+fn serve_controlled_with_store_inner(
+    library_root:&Path,address:SocketAddr,shutdown:Arc<AtomicBool>,store_base:&Path,
+    verify:Option<OwnerServeGuard>,
+    approve:impl Fn(ApprovalRequest)->bool+Send+Sync+'static,
+    ready:impl FnOnce(McpControl),
+)->Result<()> {
+    verify_owner_binding(&verify)?;
+    anyhow::ensure!(!shutdown.load(Ordering::Acquire),"native owner closed");
     let root = LibraryReader::open(library_root)?;
     let state = make_state(root.root(), address, Arc::new(approve))?;
     let server = tiny_http::Server::http(address)
         .map_err(|e| anyhow::anyhow!("binding loopback MCP server: {e}"))?;
+    verify_owner_binding(&verify)?;
     *state.auth.lock().unwrap() = AuthState::persistent(Store::open(
         store_base,root.root(),&state.origin,
     )?)?;
-    ready(McpControl {
-        state: state.clone(),
-    });
-    run_server(state, server, shutdown)
+    verify_owner_binding(&verify)?;
+    anyhow::ensure!(!shutdown.load(Ordering::Acquire),"native owner closed");
+    ready(McpControl { state: state.clone() });
+    run_server_checked(state, server, shutdown, verify)
 }
 /// Explicitly enabled write mode. The native host must display each
 /// MutationRequest and call its sealed apply method on the sole Core writer
@@ -855,6 +901,14 @@ fn run_server(
     server: tiny_http::Server,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
+    run_server_checked(state,server,shutdown,None)
+}
+fn run_server_checked(
+    state: Arc<ServerState>,
+    server: tiny_http::Server,
+    shutdown: Arc<AtomicBool>,
+    verify:Option<OwnerServeGuard>,
+) -> Result<()> {
     // Invalidate the native handle and close the read-audit sender on every
     // server exit, including startup or receive errors.
     struct ServerExit<'a>(&'a ServerState);
@@ -881,7 +935,8 @@ fn run_server(
     }
     eprintln!("MCP resource: {}", state.resource);
     let mut next_stage_cleanup=Instant::now();
-    while !shutdown.load(Ordering::Acquire) {
+    while !shutdown.load(Ordering::Acquire)&&!state.stopping.load(Ordering::Acquire) {
+        verify_owner_binding(&verify)?;
         if state.mutator.is_some()&&Instant::now()>=next_stage_cleanup{
             next_stage_cleanup=Instant::now()+Duration::from_secs(60);
             let weak=Arc::downgrade(&state);
@@ -892,16 +947,18 @@ fn run_server(
         let Some(mut request) = server.recv_timeout(Duration::from_millis(100))? else {
             continue;
         };
-        if shutdown.load(Ordering::Acquire) {
+        if shutdown.load(Ordering::Acquire)||state.stopping.load(Ordering::Acquire) {
             let _ = request.respond(oauth_error(503, "temporarily_unavailable"));
             break;
         }
+        verify_owner_binding(&verify)?;
         if state.active_requests.load(Ordering::Acquire) >= 16 {
             let _ = request.respond(oauth_error(429, "temporarily_unavailable"));
             continue;
         }
         state.active_requests.fetch_add(1, Ordering::AcqRel);
         let inner = state.clone();
+        let worker_guard=verify.clone();
         #[cfg(test)] let accepted=Instant::now();
         let worker = thread::Builder::new()
             .name("lit-mcp-request".into())
@@ -914,8 +971,23 @@ fn run_server(
                 }
                 let _active = Active(&inner.active_requests);
                 #[cfg(test)] if inner.profile.is_some(){phase_profile::begin();phase_profile::record("http_admit_to_worker",accepted.elapsed());}
-                let reply = phase!("http_dispatch",dispatch(&inner, &mut request));
-                let reply = if inner.stopping.load(Ordering::Acquire) {
+                // The listening loop is not a data-release boundary. A
+                // queued/running worker may outlive the latest receive-side
+                // identity check. Revalidate at dispatch and immediately
+                // before response, including OAuth metadata/token responses.
+                // The new owner-mode guard is optional; legacy serving adds
+                // no new filesystem walk or callback.
+                let permitted=||{
+                    if inner.stopping.load(Ordering::Acquire){return false;}
+                    if verify_owner_binding(&worker_guard).is_err(){
+                        inner.stopping.store(true,Ordering::Release);
+                        return false;
+                    }
+                    !inner.stopping.load(Ordering::Acquire)
+                };
+                let reply=if permitted(){phase!("http_dispatch",dispatch(&inner, &mut request))}
+                    else{oauth_error(503,"temporarily_unavailable")};
+                let reply = if !permitted() {
                     oauth_error(503, "temporarily_unavailable")
                 } else {
                     reply
@@ -929,6 +1001,11 @@ fn run_server(
             state.active_requests.fetch_sub(1, Ordering::AcqRel);
         }
     }
+    // An independent request worker can discover binding loss before the
+    // listener does. The stopping flag is one-way; even if the path changes
+    // back, this instance is unavailable and must be explicitly restarted.
+    anyhow::ensure!(!state.stopping.load(Ordering::Acquire)||shutdown.load(Ordering::Acquire),
+        "native owner serving authority changed");
     Ok(())
 }
 
@@ -3938,6 +4015,81 @@ mod tests {
         let events=events.iter().filter(|e|e.event=="search_library").map(|e|e.outcome.as_str()).collect::<Vec<_>>();
         assert_eq!(events,vec!["release_denied","success","request"]);
         stop.store(true,Ordering::Release);runner.join().unwrap().unwrap();
+    }
+
+    /// A successful read may already be serialized and durably audited while
+    /// its reviewed device authorization directory is replaced. Exercise the
+    /// worker's independent check specifically (listener-side polling is
+    /// deliberately not the test's detector).
+    #[cfg(unix)]
+    #[test]
+    fn native_owner_worker_rejects_replaced_store_before_release() {
+        use litshop_core::Library;
+        use std::net::TcpListener;
+        use std::os::unix::fs::{DirBuilderExt,MetadataExt};
+        use std::sync::mpsc;
+        let td=tempfile::tempdir().unwrap();
+        let mut library=Library::open(td.path().join("library")).unwrap();
+        library.create("PRIVATE NATIVE OWNER RELEASE EVIDENCE").unwrap();
+        let base=td.path().join("auth");
+        let socket=TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=socket.local_addr().unwrap();drop(socket);
+        let mut state=make_state(library.root(),addr,Arc::new(|_|true)).unwrap();
+        let store=Store::open(&base,library.root(),&state.origin).unwrap();
+        *state.auth.lock().unwrap()=AuthState::persistent(store).unwrap();
+        let identity=std::fs::metadata(&base).unwrap();let expected=(identity.dev(),identity.ino());
+        let reviewed_path=base.clone();
+        let guard:OwnerServeGuard=Arc::new(move||{
+            // Only in this test suppress the listener check, so an accepted
+            // request cannot pass because the listener had already stopped.
+            // Production supplies the same physical guard to both actors.
+            if thread::current().name()==Some("lit-mcp-request"){
+                let m=std::fs::symlink_metadata(&reviewed_path)?;
+                anyhow::ensure!(m.is_dir()&&(m.dev(),m.ino())==expected,"reviewed auth directory replaced");
+            }
+            Ok(())
+        });
+        let (ready_tx,ready_rx)=mpsc::sync_channel(1);
+        let (go_tx,go_rx)=mpsc::sync_channel(1);
+        let go_rx=Mutex::new(go_rx);
+        Arc::get_mut(&mut state).unwrap().release_hook=Some(Arc::new(move||{
+            ready_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let client=reg(&state);let verifier=secret();let pending=auth(&state,&client,&verifier);
+        let callback=wait_decision(&state,&pending);
+        let code=callback.query_pairs().find(|(k,_)| k=="code").unwrap().1.into_owned();
+        let token=data(exchange(&state,&client,&code,&verifier));
+        let bearer=token["access_token"].as_str().unwrap().to_owned();
+        let control=McpControl{state:state.clone()};
+        let stop=Arc::new(AtomicBool::new(false));let stop_server=stop.clone();let state_server=state.clone();
+        struct Stopper(Arc<AtomicBool>);impl Drop for Stopper{fn drop(&mut self){self.0.store(true,Ordering::Release);}}
+        let _guard=Stopper(stop.clone());
+        let server=tiny_http::Server::http(addr).unwrap();
+        let runner=thread::spawn(move||run_server_checked(state_server,server,stop_server,Some(guard)));
+        let requester=thread::spawn(move||{
+            let body=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_library","arguments":{"query":"NATIVE OWNER RELEASE"}}}).to_string();
+            let mut socket=std::net::TcpStream::connect(addr).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            write!(socket,"POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            socket.flush().unwrap();let mut r=String::new();let _=socket.read_to_string(&mut r);r
+        });
+        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(control.audit(100).unwrap().iter().any(|e|e.event=="search_library"&&e.outcome=="success"));
+        // Replace the actual reviewed directory while its original database
+        // connection and the completed response are still held in memory.
+        let preserved=td.path().join("preserved-auth");
+        std::fs::rename(&base,&preserved).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        assert!(!state.stopping.load(Ordering::Acquire),"listener did not detect the fault");
+        go_tx.send(()).unwrap();
+        let response=requester.join().unwrap();
+        assert!(!response.contains("PRIVATE NATIVE OWNER RELEASE EVIDENCE"));
+        assert!(response.is_empty()||response.starts_with("HTTP/1.1 503")||response.starts_with("HTTP/1.0 503"),"{response}");
+        assert!(!control.owner_available());
+        assert!(runner.join().unwrap().is_err(),"worker binding loss must stop the listener");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(),0);
+        assert!(std::fs::read_dir(&preserved).unwrap().count()>0);
     }
 
     #[test]

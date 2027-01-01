@@ -11,8 +11,15 @@ are false. No ACP or MCP tool is registered by the common crate.
 - Session review binds a selected surface and separate screenshot, accessibility
   tree, click, set-text and scroll ceilings. Action ceilings require element-tree
   access. Neither session review nor a read grants permission to act.
-- Snapshots are bounded, generation-tagged **owner-local** untrusted data, not automatically disclosed. A separate one-shot exact snapshot disclosure review (current generation/digest, actual pixels/text, no implicit permission) is required before a serializable result. Accessibility
-  elements use opaque snapshot-specific UUIDs; PNGs are dimension/size-checked,
+- Snapshots are bounded, generation-tagged **owner-local** untrusted data, not
+  automatically disclosed. A separate one-shot exact disclosure review of
+  current generation/digest and actual pixels/text is required before a
+  serializable result. Approval revalidates the exact native lease/incarnation
+  and current OS capability using the same bounded worker, without a new
+  capture or permission prompt. Loss/change, timeout or cancellation during
+  validation revokes the lease and releases no serializable result. Already
+  disclosed bytes cannot be retrospectively recalled. Accessibility elements
+  use opaque snapshot-specific UUIDs; PNGs are dimension/size-checked,
   fully decoded and canonically re-encoded without native ancillary metadata.
 - An action requires immutable preview of target, exact argument, surface and
   current snapshot digest, followed by separate owner approval. The broker

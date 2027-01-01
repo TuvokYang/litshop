@@ -1882,17 +1882,25 @@ pub struct Identifier {
     pub kind: IdentifierKind,
     pub value: String,
 }
-/// Use the platform trust store (Windows certificate store, macOS Keychain,
-/// normal Linux CA files). Certificate and hostname validation stay enabled.
-/// Keep this explicit even when workspace dependency features are unified.
-pub(crate) fn metadata_http_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder()
-        .use_rustls_tls()
-        .tls_built_in_native_certs(true)
+/// Metadata identifiers and feeds use the same device-local Literature
+/// route as public search, not reqwest's implicit ambient proxy detection.
+/// The route builder retains platform trust/hostname validation and explicit
+/// module exclusions. Callers add their existing operation-specific redirect
+/// and timeout constraints. System environment is read only if selected.
+pub(crate) fn metadata_http_client_builder() -> Result<reqwest::blocking::ClientBuilder> {
+    metadata_http_client_builder_for_manager(&litshop_network::ProxyManager::load_device()?)
+}
+
+fn metadata_http_client_builder_for_manager(
+    manager: &litshop_network::ProxyManager,
+) -> Result<reqwest::blocking::ClientBuilder> {
+    manager
+        .resolve(&litshop_network::ProxyTarget::Literature)?
+        .blocking_client_builder()
 }
 
 fn client() -> Result<reqwest::blocking::Client> {
-    Ok(metadata_http_client_builder()
+    Ok(metadata_http_client_builder()?
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::limited(4))
@@ -1928,6 +1936,7 @@ mod snapshot_css;
 use identifier_lookup::{arxiv_matches, normalize_crossref, normalize_datacite};
 pub use identifier_lookup::{
     parse_identifier_response, parse_identifier_text, resolve_identifier, IdentifierProvider,
+    resolve_reviewed_doi_registry, ReviewedDoiRegistryReceipt,
 };
 
 pub fn parse_feed(bytes: &[u8]) -> Result<Vec<FeedEntry>> {
@@ -2272,6 +2281,80 @@ pub fn serve_connector(library_root: &Path, bind_port: u16, token: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_http_builder_uses_only_the_selected_literature_route() -> Result<()> {
+        use litshop_network::{ProxyManager, ProxyRoute, ProxyTarget};
+        use std::net::TcpListener;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
+        let server_addr = server.server_addr().to_ip().unwrap();
+        let proxy = tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
+        let proxy_addr = proxy.server_addr().to_ip().unwrap();
+        // Keep a decoy listening but never serve a request. A wrong module
+        // route will time out; a direct fallback must not receive requests.
+        let decoy = TcpListener::bind("127.0.0.1:0")?;
+        decoy.set_nonblocking(true)?;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("network-routes.json");
+        let explicit = |addr| ProxyRoute::Explicit {
+            endpoint: format!("http://{addr}"),
+            bypass: Vec::new(),
+        };
+        let mut manager = ProxyManager::load(&path)?;
+        manager.set_route(ProxyTarget::Default, explicit(decoy.local_addr()?))?;
+        manager.set_route(ProxyTarget::Registry, explicit(decoy.local_addr()?))?;
+        manager.set_route(ProxyTarget::Download, explicit(decoy.local_addr()?))?;
+        manager.set_route(ProxyTarget::Literature, explicit(proxy_addr))?;
+        manager.save(&path)?;
+        let manager = ProxyManager::load(&path)?;
+
+        // Use a reserved synthetic hostname, pinned to our loopback server.
+        // Neither external DNS nor the network outside the test is needed,
+        // even if the implementation wrongly tries a direct connection.
+        let endpoint = format!("http://metadata.invalid:{}/fixture", server_addr.port());
+        let worker = std::thread::spawn(move || -> Result<String> {
+            let request = proxy.recv_timeout(Duration::from_secs(5))?
+                .context("reviewed Literature proxy did not receive request")?;
+            let received = request.url().to_owned();
+            request.respond(tiny_http::Response::from_string("literature"))?;
+            Ok(received)
+        });
+        let client = metadata_http_client_builder_for_manager(&manager)?
+            .resolve("metadata.invalid", server_addr)
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let body = client.get(&endpoint).send()?.error_for_status()?.text()?;
+        assert_eq!(body, "literature");
+        assert_eq!(worker.join().unwrap()?, endpoint);
+        assert_eq!(decoy.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(server.recv_timeout(Duration::from_millis(30))?.is_none());
+
+        // Explicit Direct overrides the application's and other modules'
+        // proxy assignments. Keep the same synthetic address mapping.
+        let mut manager = manager;
+        manager.set_route(ProxyTarget::Literature, ProxyRoute::Direct)?;
+        manager.save(&path)?;
+        let worker = std::thread::spawn(move || -> Result<String> {
+            let request = server.recv_timeout(Duration::from_secs(5))?
+                .context("explicit Direct literature route did not reach target")?;
+            let received = request.url().to_owned();
+            request.respond(tiny_http::Response::from_string("direct"))?;
+            Ok(received)
+        });
+        let client = metadata_http_client_builder_for_manager(&ProxyManager::load(&path)?)?
+            .resolve("metadata.invalid", server_addr)
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        assert_eq!(client.get(&endpoint).send()?.error_for_status()?.text()?, "direct");
+        assert_eq!(worker.join().unwrap()?, "/fixture");
+        assert_eq!(decoy.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(ProxyManager::default().resolve(&ProxyTarget::Literature)?,
+            litshop_network::ResolvedRoute::direct());
+        Ok(())
+    }
+
     #[test]
     fn imported_raw_csl_cannot_inject_native_bibliographic_edit_authority() -> Result<()> {
         let raw = json!({"title":"External record", "volume":"7", "lit_citation_field_overrides_v1":"[\"volume\"]", "lit_citation_field_source_before_edit_v1":"{}"});

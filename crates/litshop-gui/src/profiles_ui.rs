@@ -12,15 +12,16 @@ use litshop_core::{
     LibraryRestoreReport, LibraryTransferApplied, LibraryTransferMode as Mode,
     LibraryTransferReview,
 };
-/// Compact initial path selector, larger only after an actual transfer starts.
-pub(super) const LOCATION_CHOOSER_HEIGHT: f32 = 218.;
-const LOCATION_PROGRESS_HEIGHT: f32 = 480.;
+/// Compact chooser; existing libraries get a separate merge review.
+pub(super) const LOCATION_CHOOSER_HEIGHT: f32 = 166.;
+pub(super) const LOCATION_REVIEW_HEIGHT: f32 = 440.;
 pub struct Profiles {
     pub show: bool,
     owner: gpui::AnyWindowHandle,
     config: Config,
     error: Option<String>,
     target: Entity<InputState>,
+    target_picked: Option<PickedLibraryPath>,
     _target_subscription: gpui::Subscription,
     active: bool,
     review: Option<LibraryTransferReview>,
@@ -30,6 +31,27 @@ pub struct Profiles {
     // and external-session UI if needed, but never let it reopen or mutate
     // the old library after the selected location became authoritative.
     superseded: Option<PathBuf>,
+}
+/// A native picker supplies the exact selected path, independently of its
+/// human-facing spelling. In particular, do not derive a Windows verbatim
+/// path's authority from the displayed DOS or UNC text.
+struct PickedLibraryPath {
+    shown: String,
+    exact: PathBuf,
+}
+impl PickedLibraryPath {
+    fn new(exact: PathBuf) -> Result<Self> {
+        let shown=crate::path_display::visible_text(exact.to_str().context("Target location cannot be represented as text")?);
+        Ok(Self{shown,exact})
+    }
+    fn resolve(picked:Option<&Self>, input:&str)->PathBuf{
+        picked.filter(|p|p.shown==input).map(|p|p.exact.clone()).unwrap_or_else(||PathBuf::from(input))
+    }
+    fn changed(picked:&mut Option<Self>,input:&str){
+        // Once manually edited, even retyping the old visible spelling is
+        // an explicit path rather than resurrection of the prior picker.
+        if picked.as_ref().is_some_and(|p|p.shown!=input){*picked=None;}
+    }
 }
 fn ordinary(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
@@ -141,6 +163,9 @@ impl Profiles {
         }
         Ok(())
     }
+    pub(super) fn has_transfer_review(&self) -> bool {
+        self.review.is_some()
+    }
     pub(super) fn transfer_active(&self) -> bool {
         self.active
     }
@@ -163,15 +188,16 @@ impl Profiles {
             input,
             window,
             |this, _, event: &gpui_component::input::InputEvent, window, cx| {
+                if matches!(event,gpui_component::input::InputEvent::Change){
+                    let input=this.profiles.target.read(cx).value().to_string();
+                    PickedLibraryPath::changed(&mut this.profiles.target_picked,&input);
+                }
                 if matches!(event, gpui_component::input::InputEvent::PressEnter { .. })
                     && this.profiles.show
                     && !this.profiles.active
                     && this.profiles.review.is_none()
                 {
-                    if let Err(error) = this.begin_library_transfer(window, cx) {
-                        this.report(Err(error), "");
-                    }
-                    cx.notify();
+                    this.submit_library_location(window, cx);
                 }
             },
         )
@@ -195,6 +221,12 @@ impl Profiles {
             crate::i18n::text("library.transfer.path"),
             false,
         );
+        if self.review.is_none() {
+            self.target_picked=None;
+            self.target.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            self.last_report = None;
+            self.notice = None;
+        }
         self._target_subscription = Self::subscribe_target(&self.target, window, cx);
     }
     pub fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
@@ -212,6 +244,7 @@ impl Profiles {
             config,
             error,
             target,
+            target_picked:None,
             _target_subscription: target_subscription,
             active: false,
             review: None,
@@ -255,10 +288,11 @@ fn open_library_window_with(
             let view = cx.new(|cx| Workbench::new(root, startup, prepared, window, cx));
             let weak=view.downgrade();
             window.on_window_should_close(cx,move|window,cx|{
+                if !weak.update(cx,|view,cx|view.editable_text_window_may_close(cx)).unwrap_or(true){return false;}
                 let agent=weak.upgrade().and_then(|view|view.read(cx).embedded_agent.clone());
                 agent.is_none_or(|agent|agent.update(cx,|agent,cx|agent.may_close_filed_window(window,cx)))
             });
-            cx.new(|cx| Root::new(view, window, cx))
+            cx.new(|cx| crate::native_theme::root(view, window, cx))
         },
     )?;
     cx.activate(true);
@@ -273,6 +307,7 @@ struct StartupLibraryRecovery {
     original_error: String,
     error: Option<String>,
     input: Entity<InputState>,
+    picked: Option<PickedLibraryPath>,
     startup: Option<PathBuf>,
     busy: bool,
 }
@@ -282,7 +317,7 @@ impl StartupLibraryRecovery {
             return;
         }
         let input = self.input.read(cx).value().to_string();
-        let path = PathBuf::from(input);
+        let path=PickedLibraryPath::resolve(self.picked.as_ref(),&input);
         if !path.is_absolute() {
             self.error = Some(crate::i18n::text("library.recovery.absolute").into());
             cx.notify();
@@ -332,9 +367,14 @@ impl gpui::Render for StartupLibraryRecovery {
                         if let Err(error) = crate::file_picker::request(request, window, cx, |this, result, window, cx| {
                             match result {
                                 Ok(Some(paths)) if paths.len()==1 => {
-                                    match paths[0].to_str() {
-                                        Some(text) => {this.input.update(cx, |input,cx| input.set_value(crate::path_display::visible_text(text),window,cx)); this.error=None;}
-                                        None => this.error=Some(crate::i18n::text("library.recovery.absolute").into()),
+                                    match PickedLibraryPath::new(paths[0].clone()) {
+                                        Ok(picked) => {
+                                            let shown=picked.shown.clone();
+                                            this.picked=Some(picked);
+                                            this.input.update(cx, |input,cx| input.set_value(shown,window,cx));
+                                            this.error=None;
+                                        }
+                                        Err(_) => this.error=Some(crate::i18n::text("library.recovery.absolute").into()),
                                     }
                                 }
                                 Ok(_) => {}
@@ -364,9 +404,15 @@ pub(super) fn open_library_recovery_window(error: String, startup: Option<PathBu
     },move|window,cx|{
         let view=cx.new(|cx|{
             let input=cx.new(|cx|InputState::new(window,cx).placeholder(crate::i18n::text("library.transfer.path")));
-            StartupLibraryRecovery{original_error:error,error:None,input,startup,busy:false}
+            cx.subscribe(&input,|this:&mut StartupLibraryRecovery,_,event,cx|{
+                if matches!(event,gpui_component::input::InputEvent::Change){
+                    let input=this.input.read(cx).value().to_string();
+                    PickedLibraryPath::changed(&mut this.picked,&input);
+                }
+            }).detach();
+            StartupLibraryRecovery{original_error:error,error:None,input,picked:None,startup,busy:false}
         });
-        cx.new(|cx|Root::new(view,window,cx))
+        cx.new(|cx|crate::native_theme::root(view,window,cx))
     })?;
     cx.activate(true);
     Ok(())
@@ -424,16 +470,36 @@ impl Workbench {
                     this.job.is_none() && this.profiles.review.is_none(),
                     "Library operation changed"
                 );
-                this.begin_library_transfer_to(path, window, cx)
+                // Browsing stages a path only. Applying is the sole action
+                // that authorizes a transfer or saves the default.
+                anyhow::ensure!(this.profiles.show && !this.desktop.close_operation_for_review,
+                    "Library location dialog closed");
+                let picked=PickedLibraryPath::new(path)?;
+                let shown=picked.shown.clone();
+                this.profiles.target_picked=Some(picked);
+                this.profiles.target.update(cx, |state, cx| state.set_value(shown, window, cx));
+                Ok(())
             },
         )
+    }
+    fn submit_library_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.profiles.show || self.desktop.close_operation_for_review { return; }
+        if let Err(error) = self.begin_library_transfer(window, cx) {
+            self.report(Err(error), "");
+        }
+        // Close the configuration window, even for rejected input. Errors
+        // and ongoing transfers belong to the owner's normal feedback.
+        self.desktop.close_operation_for_review = true;
+        self.profiles.show = false;
+        cx.notify();
     }
     fn begin_library_transfer(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let entered = PathBuf::from(self.profiles.target.read(cx).value().to_string());
+        let input=self.profiles.target.read(cx).value().to_string();
+        let entered=PickedLibraryPath::resolve(self.profiles.target_picked.as_ref(),&input);
         self.begin_library_transfer_to(entered, window, cx)
     }
     fn begin_library_transfer_to(
@@ -442,6 +508,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        // Ordinary text drafts are retained across normal navigation, but
+        // replacing the library owner can destroy its window directly.
+        self.require_clean_editable_text_for_relocation(cx)?;
         anyhow::ensure!(
             self.guard_switch(cx),
             "Save or discard current drafts before changing libraries"
@@ -506,24 +575,21 @@ impl Workbench {
             cx,
         )?;
         self.profiles.active = true;
-        // The ordinary path selection is compact. Expand exactly once after
-        // dispatching a real transfer, for its progress and potential merge
-        // review. Resizing from the click/picker completion, not per render,
-        // avoids scrolling jitter and synchronous layout reentrancy.
-        if self.desktop.operation == Some(crate::operation_dialog::OperationKind::Profiles) {
-            let viewport = window.viewport_size();
-            if viewport.height < px(LOCATION_PROGRESS_HEIGHT) {
-                window.resize(size(viewport.width, px(LOCATION_PROGRESS_HEIGHT)));
-            }
-        }
+        self.freeze_editable_text_for_relocation(cx);
         Ok(())
     }
     pub(super) fn receive_library_transfer_review(&mut self, review: LibraryTransferReview) {
         // A review completed after the dialog was closed is not implicitly
         // approved. It remains inert and requires an explicit second click.
         self.profiles.review = Some(review);
+        // The chooser is already closing or closed. Queue a *new* modal,
+        // rather than re-expanding the closed chooser.
+        self.desktop.pending_operation = Some(crate::operation_dialog::OperationKind::Profiles);
     }
     fn apply_library_transfer(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        // Ordinary text drafts are retained across normal navigation, but
+        // replacing the library owner can destroy its window directly.
+        self.require_clean_editable_text_for_relocation(cx)?;
         anyhow::ensure!(
             self.guard_switch(cx),
             "Save or discard current drafts before changing libraries"
@@ -553,7 +619,18 @@ impl Workbench {
             cx,
         )?;
         self.profiles.active = true;
+        self.freeze_editable_text_for_relocation(cx);
         Ok(())
+    }
+    fn submit_library_merge(&mut self, cx: &mut Context<Self>) {
+        if !self.profiles.show || self.desktop.close_operation_for_review { return; }
+        if let Err(error) = self.apply_library_transfer(cx) {
+            self.report(Err(error), "");
+            self.profiles.cancel_transfer_review();
+        }
+        self.desktop.close_operation_for_review = true;
+        self.profiles.show = false;
+        cx.notify();
     }
     pub(super) fn receive_library_transfer_result(
         &mut self,
@@ -563,6 +640,16 @@ impl Workbench {
         self.profiles.last_report = applied.report;
         if let Some(library) = applied.library {
             let root = library.root().to_owned();
+            // The old source remains intact. If an already queued editor
+            // event bypassed presentation freeze, the copy is not permission
+            // to supersede or destroy this window. Recheck actual Rope and
+            // save state before the durable location preference is committed.
+            if self.require_clean_editable_text_for_relocation(cx).is_err(){
+                let message=crate::i18n::text("reader.text.relocation-copy-not-activated").to_owned();
+                self.profiles.notice=Some(message.clone());
+                self.report(Err(anyhow!(message)),"");
+                return;
+            }
             // Commit and verify the persistent preference BEFORE activating
             // the target. A failed save must not present a target window that
             // appears selected while the next startup goes back to Documents.
@@ -580,6 +667,11 @@ impl Workbench {
             };
             self.profiles.config = config;
             self.profiles.error = None;
+            // Same GPUI owner event as the clean preflight and committed
+            // preference. Retire only the checked clean tab, so stale
+            // InputState callbacks cannot create a new draft before the
+            // direct deferred window removal or the superseded view.
+            self.retire_clean_editable_text_for_relocation(cx);
             self.profiles.superseded = Some(root.clone());
             self.stop_browser_connector();
             self.stop_mcp();
@@ -650,7 +742,7 @@ impl Workbench {
         let mut panel = div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(muted(crate::i18n::format_text(
                 "dynamic.library.current",
                 &[("path", crate::path_display::visible_path(current))],
@@ -670,9 +762,10 @@ impl Workbench {
             .children(p.error.as_ref().map(|e| muted(e.clone())))
             .children(p.notice.as_ref().map(|e| muted(e.clone())))
             .children(p.last_report.as_ref().map(report_panel));
+        let footer;
         if let Some(review) = p.review.as_ref() {
             let partial = review.has_conflicts();
-            let mut box_ = div()
+            let box_ = div()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -703,35 +796,17 @@ impl Workbench {
                 } else {
                     "library.transfer.safe-review"
                 })));
-            if !busy {
-                box_ = box_.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            button(
-                                "library-transfer-approve",
-                                crate::i18n::action("library.transfer.confirm"),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Err(e) = this.apply_library_transfer(cx) {
-                                    this.report(Err(e), "");
-                                }
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            button(
-                                "library-transfer-cancel",
-                                crate::i18n::action("library.transfer.cancel"),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.profiles.cancel_transfer_review();
-                                cx.notify();
-                            })),
-                        ),
-                );
-            }
+            footer = div().w_full().flex_shrink_0().flex().items_center().justify_end().gap_2()
+                .children((!p.transfer_active()).then(|| ds::dialog_button("library-transfer-cancel", crate::i18n::action("library.transfer.dismiss"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.profiles.transfer_active(){
+                            this.profiles.cancel_transfer_review();
+                            this.profiles.show = false;
+                        }
+                        cx.notify();
+                    }))))
+                .children((!busy).then(|| ds::dialog_button("library-transfer-approve", crate::i18n::action("library.transfer.apply"))
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_library_merge(cx)))));
             panel = panel.child(box_);
         } else {
             let mut row = div().flex().gap_2().items_center().child(
@@ -743,11 +818,10 @@ impl Workbench {
             if !busy {
                 row = row
                     .child(
-                        ds::action(
+                        ds::dialog_field_icon(
                             "library-transfer-browse",
-                            "folder",
+                            "folder-open",
                             crate::i18n::action("library.transfer.browse"),
-                            false,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Err(e) = this.choose_library_transfer_path(window, cx) {
@@ -755,30 +829,49 @@ impl Workbench {
                             }
                             cx.notify();
                         })),
-                    )
-                    .child(
-                        button(
-                            "library-transfer-operation",
-                            crate::i18n::action("library.transfer.select"),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Err(e) = this.begin_library_transfer(window, cx) {
-                                this.report(Err(e), "");
-                            }
-                            cx.notify();
-                        })),
                     );
             }
-            panel = panel
-                .child(row)
-                .child(muted(crate::i18n::text("library.transfer.hint")));
+            panel = panel.child(row);
+            footer = div().w_full().flex_shrink_0().flex().items_center().justify_end().gap_2()
+                    .children((!p.transfer_active()).then(|| ds::dialog_button("library-transfer-dismiss", crate::i18n::action("library.transfer.dismiss"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.profiles.transfer_active(){this.profiles.show = false;}
+                            cx.notify();
+                        }))))
+                    .children((!busy).then(|| ds::dialog_button("library-transfer-apply", crate::i18n::action("library.transfer.apply"))
+                        .on_click(cx.listener(|this, _, window, cx| this.submit_library_location(window, cx)))));
+
         }
-        Some(panel)
+        Some(div().size_full().flex().flex_col().gap_2()
+            .child(div().id("library-location-body").flex_1().min_h_0().overflow_y_scroll()
+                .child(panel)
+                .children((!self.status.is_empty() || busy).then(|| self.render_operation_status(cx))))
+            .child(footer.flex_shrink_0().pt_2().border_t_1().border_color(rgb(BORDER))))
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_picker_path_is_used_only_until_visible_input_is_edited(){
+        // Literal Windows witnesses exercise the authority boundary on
+        // every test platform; path_display tests separately verify the
+        // actual DOS/UNC display transformation.
+        for (exact,shown) in [
+            (r"\\?\C:\Documents\litshop",r"C:\Documents\litshop"),
+            (r"\\?\UNC\server\share\litshop",r"\\server\share\litshop"),
+        ]{
+            let exact=PathBuf::from(exact);
+            let mut picked=Some(PickedLibraryPath{shown:shown.into(),exact:exact.clone()});
+            PickedLibraryPath::changed(&mut picked,shown);
+            assert_eq!(PickedLibraryPath::resolve(picked.as_ref(),shown),exact);
+            let different=format!("{shown}-manual");
+            assert_eq!(PickedLibraryPath::resolve(picked.as_ref(),&different),PathBuf::from(&different));
+            PickedLibraryPath::changed(&mut picked,&different);
+            assert!(picked.is_none());
+            assert_eq!(PickedLibraryPath::resolve(picked.as_ref(),shown),PathBuf::from(shown));
+        }
+    }
     #[test]
     fn preferred_is_saved_only_by_explicit_persistence_and_invalid_config_preserved() -> Result<()>
     {

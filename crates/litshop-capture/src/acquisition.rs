@@ -266,6 +266,8 @@ enum Key {
     Pmid(String),
     Pmcid(String),
     EuropePmc(String, String),
+    WebOfScience(String),
+    IeeeXplore(String),
 }
 fn arxiv_base(raw: &str) -> Option<String> {
     let id = normalize_arxiv(raw)?;
@@ -312,6 +314,8 @@ fn identity_key(identity: &LiteratureIdentity) -> Result<Key> {
         LiteratureIdentity::Pmid(v) => normalize_pmid(v).map(Key::Pmid),
         LiteratureIdentity::Pmcid(v) => pmcid(v).map(Key::Pmcid),
         LiteratureIdentity::EuropePmc { source, id } => europe(source, id),
+        LiteratureIdentity::WebOfScience(v) => crate::literature_search::wos_uid(v).map(Key::WebOfScience),
+        LiteratureIdentity::IeeeXplore(v) => crate::literature_search::ieee_number(v).map(Key::IeeeXplore),
     };
     key.ok_or_else(|| anyhow!("invalid verified acquisition identity"))
 }
@@ -350,6 +354,8 @@ fn metadata_keys(m: &Metadata) -> BTreeSet<Key> {
             keys.insert(key);
         }
     }
+    if let Some(v)=m.extra.get("wos_uid").and_then(|v|crate::literature_search::wos_uid(v)){keys.insert(Key::WebOfScience(v));}
+    if let Some(v)=m.extra.get("ieee_article_number").and_then(|v|crate::literature_search::ieee_number(v)){keys.insert(Key::IeeeXplore(v));}
     if let Some(url) = m.url.as_deref() {
         if url.starts_with("https://arxiv.org/") || url.starts_with("http://arxiv.org/") {
             if let Some(v) = arxiv_base(url) {
@@ -366,6 +372,7 @@ fn metadata_keys(m: &Metadata) -> BTreeSet<Key> {
         if let Some(v) = normalize_doi(url) {
             keys.insert(Key::Doi(v));
         }
+        if let Some(v)=crate::provider_identity(url).and_then(|v|v.strip_prefix("ieee:").and_then(crate::literature_search::ieee_number)) { keys.insert(Key::IeeeXplore(v)); }
     }
     keys
 }
@@ -398,7 +405,11 @@ fn early_duplicate_check(
         if let Some(c) = cancel {
             check_cancel(c)?;
         }
-        let unit = reader.load(&item.id)?;
+        // An index row is only a projection. A physically absent UUID
+        // may retain a stale row after a disconnected library restore.
+        // Skip only the direct, root/guard-checked absence; unavailable or
+        // corrupt units are still errors. Final publish scans actual units.
+        let Some(unit) = reader.reference_unit(&item.id)? else {continue};
         if !keys.is_disjoint(&metadata_keys(&unit.metadata)) {
             bail!("matching literature identity already exists; no new unit created");
         }
@@ -409,6 +420,7 @@ fn final_duplicate_check(
     library: &Library,
     keys: &BTreeSet<Key>,
     cancel: &AtomicBool,
+    pdf_sha256: Option<&str>,
 ) -> Result<()> {
     // Do not rely on a disposable SQLite projection to establish absence.
     let ids = library.list_authoritative_unit_ids_for_recovery()?;
@@ -419,8 +431,9 @@ fn final_duplicate_check(
     for id in ids {
         check_cancel(cancel)?;
         let unit = library.load(&id)?;
-        if !keys.is_disjoint(&metadata_keys(&unit.metadata)) {
-            bail!("matching literature identity already exists (including deleted units); no new unit created");
+        if !keys.is_disjoint(&metadata_keys(&unit.metadata))
+            || pdf_sha256.is_some_and(|sha|unit.attachments.iter().any(|a|a.sha256==sha)) {
+            bail!("matching literature identity or PDF digest already exists (including deleted units); no new unit created");
         }
     }
     Ok(())
@@ -851,10 +864,18 @@ impl AcquisitionFinalReview {
         approved: bool,
         cancel: &AtomicBool,
     ) -> Result<AcquisitionReceipt> {
+        self.publish_guarded(library,approved,cancel,&||true)
+    }
+    /// Shared sole-writer authority additionally checks its exact operation
+    /// fence right at the library publication, not only a polled cancel flag.
+    pub fn publish_guarded(
+        self,library:&mut Library,approved:bool,cancel:&AtomicBool,authority:&dyn Fn()->bool
+    )->Result<AcquisitionReceipt>{
         check_review(approved, self.deadline, cancel)?;
+        ensure!(authority(),"acquisition authority changed");
         self.binding.verify(library.root())?;
         verify_target(&library.organization()?, &self.target)?;
-        final_duplicate_check(library, &self.keys, cancel)?;
+        final_duplicate_check(library, &self.keys, cancel,self.preview.pdf.as_ref().map(|p|p.sha256.as_str()))?;
         let mut stage = library.begin_import_unit(&self.preview.record.title)?;
         let unit_id = stage.id().to_owned();
         if let Some(pdf) = self.staged_pdf.as_ref() {
@@ -891,7 +912,7 @@ impl AcquisitionFinalReview {
         }
         self.binding.verify(library.root())?;
         verify_target(&library.organization()?, &self.target)?;
-        let guard = || current(cancel) && Instant::now() < self.deadline;
+        let guard = || current(cancel) && Instant::now() < self.deadline && authority();
         // The sole destination writer guarantees no competing acquisition or
         // organization mutation during this operation. The core checks the
         // guard at the authority rename; after commit starts never claim a
@@ -934,6 +955,22 @@ mod tests {
     fn collection(lib: &mut Library) -> Result<(String, u64)> {
         let id = lib.create_collection(lib.organization()?.revision, "Papers", None)?;
         Ok((id, lib.organization()?.revision))
+    }
+    #[test]
+    fn acquisition_authenticated_metadata_provider_ids_and_no_pdf_authority()->Result<()> {
+        let temp=tempfile::tempdir()?;let mut lib=Library::open(temp.path())?;
+        let (id,revision)=collection(&mut lib)?;let reader=LibraryReader::open(lib.root())?;let cancel=AtomicBool::new(false);
+        for (provider,data,field,expected) in [
+            (SearchProvider::WebOfScience,br#"{"metadata":{"page":1,"total":1},"hits":[{"uid":"WOS:TEST123","title":"WOS metadata no DOI"}]}"#.as_slice(),"wos_uid","WOS:TEST123"),
+            (SearchProvider::IeeeXplore,br#"{"total_records":1,"articles":[{"article_number":7777,"title":"IEEE metadata no DOI","access_type":"Open Access"}]}"#.as_slice(),"ieee_article_number","7777"),
+        ]{
+            let query=LiteratureQuery::new(provider,"fixture",1)?;
+            let hit=parse_search_fixture(&query,data)?.hits.into_iter().next().unwrap();
+            assert!(hit.public_pdf().is_none());assert!(AcquisitionReview::prepare(&reader,hit.clone(),&id,revision,AcquisitionMode::PublicPdf).is_err());
+            let receipt=AcquisitionReview::prepare(&reader,hit.clone(),&id,revision,AcquisitionMode::MetadataOnly)?.stage(true,&cancel)?.publish(&mut lib,true,&cancel)?;
+            let stored=lib.load(&receipt.unit_id)?;assert!(stored.attachments.is_empty());assert_eq!(stored.metadata.extra[field],expected);assert_eq!(stored.metadata.collections,vec![collection_membership_key(&id)?]);
+            assert!(AcquisitionReview::prepare(&reader,hit,&id,revision,AcquisitionMode::MetadataOnly).is_err());
+        }Ok(())
     }
     #[test]
     fn acquisition_metadata_classification_and_duplicate_tombstone() -> Result<()> {
@@ -1041,6 +1078,25 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn physically_absent_stale_candidate_does_not_block_stage_but_reappearance_blocks_publish()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let mut library=Library::open(temp.path())?;
+        let original=library.create_with_metadata("Reviewed article",Metadata{doi:Some("10.1234/fixture".into()),..Default::default()})?;
+        let reader=LibraryReader::open(library.root())?;
+        let path=library.root().join("units").join(&original);
+        let parked=library.root().join("fixture-parked");
+        fs::rename(&path,&parked)?;
+        assert!(reader.list()?.iter().any(|x|x.id==original),"fixture must retain stale index row");
+        assert!(reader.reference_unit(&original)?.is_none());
+        let cancel=AtomicBool::new(false);
+        let r=AcquisitionReview::prepare_unclassified(&reader,hit(SearchProvider::Crossref)?,library.organization()?.revision,AcquisitionMode::MetadataOnly)?;
+        let stage=r.stage(true,&cancel)?;
+        fs::rename(&parked,&path)?;
+        assert!(stage.publish(&mut library,true,&cancel).is_err(),"source reappearance cannot duplicate the original");
+        assert_eq!(library.list_authoritative_unit_ids_for_recovery()?,vec![original]);
+        Ok(())
+    }
+    #[test]
     fn acquisition_public_pdf_digest_exact_and_reopen() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut lib = Library::open(temp.path())?;
@@ -1067,6 +1123,14 @@ mod tests {
             b"%PDF-1.4\nmodified\n%%EOF\n",
         )?;
         assert!(tampered.publish(&mut lib, true, &cancel).is_err());
+        let denied = prepare()?.stage_with(true,&cancel,|url,_,c|stream_pdf(PDF,None,url,c))?;
+        assert!(denied.publish_guarded(&mut lib,true,&cancel,&||false).is_err());
+        assert!(lib.list_authoritative_unit_ids_for_recovery()?.is_empty());
+        // Gate may change after entry, at the actual authoritative rename.
+        let stale = prepare()?.stage_with(true,&cancel,|url,_,c|stream_pdf(PDF,None,url,c))?;
+        let calls=std::sync::atomic::AtomicUsize::new(0);
+        assert!(stale.publish_guarded(&mut lib,true,&cancel,&||calls.fetch_add(1,Ordering::SeqCst)==0).is_err());
+        assert!(lib.list_authoritative_unit_ids_for_recovery()?.is_empty());
         let staged = prepare()?.stage_with(true, &cancel, |url, _, c| {
             stream_pdf(PDF, Some(PDF.len() as u64), url, c)
         })?;
@@ -1083,6 +1147,14 @@ mod tests {
         );
         let info: Value = serde_json::from_str(&m.metadata.extra[SOURCE_PDF])?;
         assert_eq!(info["sha256"], digest(PDF));
+        // The same PDF under a different provider ID is not a new literature
+        // unit. Final authoritative writer checks attachment digest too.
+        let mut lib=lib;
+        let other=std::str::from_utf8(ARXIV_FIXTURE)?.replace("2401.01234v2","2401.01235v2");
+        let another=parse_search_fixture(&LiteratureQuery::new(SearchProvider::Arxiv,"fixture",1)?,other.as_bytes())?.hits.remove(0);
+        let review=AcquisitionReview::prepare_unclassified(&LibraryReader::open(lib.root())?,another,lib.organization()?.revision,AcquisitionMode::PublicPdf)?;
+        let same=review.stage_with(true,&cancel,|url,_,c|stream_pdf(PDF,None,url,c))?;
+        assert!(same.publish(&mut lib,true,&cancel).is_err());
         assert_eq!(lib.list()?.len(), 1);
         Ok(())
     }

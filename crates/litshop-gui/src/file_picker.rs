@@ -423,51 +423,74 @@ struct ManualPrompt {
     error:Option<String>,
 }
 impl gpui::Render for ManualPrompt {
-    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl gpui::IntoElement {
-        use gpui::{div,prelude::*,px,rgb};
+    fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl gpui::IntoElement {
+        use gpui::{div,prelude::*,px};
+        use crate::native_theme::rgb;
         use gpui_component::input::Input;
-        use super::{button,heading,muted};
+        use super::muted;
+        use crate::design_system as ds;
         let prompt=if self.request.title.is_empty(){manual_label().to_owned()}else{self.request.title.clone()};
         let filter=self.request.filters.iter().flat_map(|(_,ext)|ext.iter().cloned()).collect::<Vec<_>>().join(", ");
-        div().size_full().p_4().flex().flex_col().gap_3().bg(rgb(0xffffff))
-            .child(heading(prompt))
-            .child(muted(self.explanation.clone()))
-            .child(muted(if self.request.mode==Mode::Files {localized("每行输入一个绝对路径","Enter one absolute path per line")} else {manual_label()}))
+        let body=div().id("file-picker-manual-body").flex_1().min_h_0().min_w_0()
+            .overflow_y_scroll().p_3().flex().flex_col().gap_2()
+            .children((!self.explanation.is_empty()).then(||muted(self.explanation.clone())))
+            .children((self.request.mode==Mode::Files).then(||muted(localized("每行输入一个绝对路径","Enter one absolute path per line"))))
             .children((!filter.is_empty()).then(||muted(filter)))
             .children((!self.request.name.is_empty()).then(||muted(self.request.name.clone())))
             .child(Input::new(&self.input))
             .children(self.error.as_ref().map(|e|div().text_sm().text_color(rgb(0xB42318)).child(e.clone())))
-            .child(div().flex().gap_2().child(button("file-picker-manual-confirm",crate::i18n::ActionText{
-                label:localized("确定","OK").into(),full:localized("使用输入的路径","Use entered path").into(),selected:true
-            }).on_click(cx.listener(|this,_,window,cx|{
-                match parse_manual_paths(this.input.read(cx).value().as_ref(),this.request.mode){
-                    Ok(paths)=>{
-                        if let Some(tx)=this.tx.take(){let _=tx.send(Some(paths));}
-                        window.remove_window();
+            ;
+        div().size_full().min_h_0().min_w_0().flex().flex_col().bg(rgb(ds::SURFACE))
+            .child(crate::window_chrome::standalone_header_with_icon(window,prompt,"folder-open",false,false))
+            .child(body)
+            .child(div().w_full().flex_shrink_0().flex().items_center().justify_end().gap_2()
+                .px_3().py_2().border_t_1().border_color(rgb(ds::LINE))
+                .child(ds::dialog_button("file-picker-manual-cancel",crate::i18n::action("package-path-cancel")).on_click(cx.listener(|this,_,window,_|{
+                    if let Some(tx)=this.tx.take(){let _=tx.send(None);}
+                    window.remove_window();
+                })))
+                .child(ds::dialog_button("file-picker-manual-confirm",crate::i18n::ActionText{
+                    label:localized("确定","OK").into(),full:localized("使用输入的路径","Use entered path").into(),selected:false
+                }).on_click(cx.listener(|this,_,window,cx|{
+                    match parse_manual_paths(this.input.read(cx).value().as_ref(),this.request.mode){
+                        Ok(paths)=>{
+                            if let Some(tx)=this.tx.take(){let _=tx.send(Some(paths));}
+                            window.remove_window();
+                        }
+                        Err(e)=>{this.error=Some(format!("{e:#}"));cx.notify();}
                     }
-                    Err(e)=>{this.error=Some(format!("{e:#}"));cx.notify();}
-                }
-            }))).child(button("file-picker-manual-cancel",crate::i18n::action("package-path-cancel")).on_click(cx.listener(|this,_,window,_|{
-                if let Some(tx)=this.tx.take(){let _=tx.send(None);}
-                window.remove_window();
-            }))))
+                }))))
     }
 }
-fn manual_prompt(request:Request,explanation:String,tx:mpsc::SyncSender<Selection>,cx:&mut gpui::App)->Result<gpui::AnyWindowHandle>{
-    use gpui::{Bounds,WindowBounds,WindowOptions,TitlebarOptions,px,size};
-    use gpui_component::{Root,input::InputState};
-    let bounds=Bounds::centered(None,size(px(620.),px(390.)),cx);
+fn manual_prompt(request:Request,explanation:String,tx:mpsc::SyncSender<Selection>,owner:&Window,cx:&mut gpui::App)->Result<gpui::AnyWindowHandle>{
+    use gpui::{Bounds,WindowBounds,WindowOptions,px,size};
+    use gpui_component::input::InputState;
+    let multi=request.mode==Mode::Files;
+    let (height,min_height)=if multi{(390.,330.)}else{(240.,190.)};
+    let title=if request.title.is_empty(){manual_label().to_owned()}else{request.title.clone()};
+    let display=owner.display(cx);
+    let display_id=display.as_ref().map(|d|d.id());
+    let mut bounds=Bounds::centered(display_id,size(px(620.),px(height)),cx);
+    if let Some(monitor)=display{
+        let host=owner.bounds();let screen=monitor.bounds();
+        bounds.origin.x=(host.center().x-bounds.size.width/2.).max(screen.origin.x)
+            .min((screen.origin.x+screen.size.width-bounds.size.width).max(screen.origin.x));
+        bounds.origin.y=(host.center().y-bounds.size.height/2.).max(screen.origin.y)
+            .min((screen.origin.y+screen.size.height-bounds.size.height).max(screen.origin.y));
+    }
     let handle=cx.open_window(WindowOptions{
         window_bounds:Some(WindowBounds::Windowed(bounds)),
-        window_min_size:Some(size(px(500.),px(330.))),
-        titlebar:Some(TitlebarOptions{title:Some(manual_label().into()),appears_transparent:false,traffic_light_position:None}),
+        window_min_size:Some(size(px(500.),px(min_height))),
+        display_id,
+        is_minimizable:false,
+        titlebar:Some(crate::window_chrome::titlebar(title)),
         ..Default::default()
     },move|window,cx|{
         let view=cx.new(|cx|{
             let input=cx.new(|cx|InputState::new(window,cx).multi_line(request.mode==Mode::Files).rows(if request.mode==Mode::Files{4}else{1}).placeholder(manual_label()));
             ManualPrompt{request,explanation,input,tx:Some(tx),error:None}
         });
-        cx.new(|cx|Root::new(view,window,cx))
+        cx.new(|cx|crate::native_theme::root(view,window,cx))
     })?;
     Ok(handle.into())
 }
@@ -508,7 +531,7 @@ pub(crate) fn request<T:'static>(
             // The same owner generation and operation guards remain active.
             ticket.token.use_manual();
             let (tx,rx)=mpsc::sync_channel(1);
-            match cx.update(|_,app|manual_prompt(manual_request,format!("{error:#}"),tx,app)){
+            match cx.update(|owner,app|manual_prompt(manual_request,format!("{error:#}"),tx,owner,app)){
                 Ok(Ok(handle))=>{
                     let deadline=Instant::now()+DIALOG_LIMIT;
                     result=loop{
