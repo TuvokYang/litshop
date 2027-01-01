@@ -65,6 +65,10 @@ impl NotifyLane{
             if let Some(j)=self.inflight.take(){j.live.store(false,Ordering::Release);}
         }
     }
+    pub(super) fn intent_pending(&self)->bool{
+        self.inflight.as_ref().is_some_and(|i|i.intent&&i.live.load(Ordering::Acquire)&&i.surface.current()&&Instant::now()<i.deadline)
+        ||self.queue.iter().any(|j|matches!(j.request,NativeNotifyRequest::Intent{..})&&j.current())
+    }
     fn offer(&mut self,body:Vec<u8>){
         if !self.active(){return}
         self.expire();
@@ -119,15 +123,15 @@ impl NotifyLane{
 
 /// Separate top-level event listener. Reuse EXACT menu source/frame and
 /// AdditionalObjects checks; no general Wry IPC callbacks or frame handlers.
-pub(super) fn install(view:&WebView,notify:Rc<RefCell<NotifyLane>>)->Result<()>{
+pub(super) fn install(view:&WebView,notify:Rc<RefCell<NotifyLane>>,reader_busy:Rc<std::cell::Cell<bool>>)->Result<()>{
  let web=view.webview();let mut token=0i64;
  unsafe{web.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
   let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
   let active={notify.borrow().active()};
-  if !active||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
+  if reader_busy.get()||!active||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
   let mut raw=PWSTR::null();let ok=args.WebMessageAsJson(&mut raw).is_ok();
   let body=bounded_text(raw,MAX_NOTIFY_BODY);
-  if ok{if let Some(body)=body{notify.borrow_mut().offer(body.into_bytes())}}
+  if ok&&!reader_busy.get(){if let Some(body)=body{notify.borrow_mut().offer(body.into_bytes())}}
   Ok(())
  })),&mut token)?;}Ok(())
 }

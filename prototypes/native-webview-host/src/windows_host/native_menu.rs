@@ -32,11 +32,12 @@ pub enum MenuReply{Capability(Vec<u8>),Intent(NativeMenuOutcome),Unavailable}
 pub(super) struct MenuLane{
     owner:Rc<OwnerState>, enabled:bool,visible:bool,closed:bool,document:u64,
     queue:VecDeque<MenuJob>,inflight:Option<Inflight>,projection:MenuProjectionGate,
+    admitted_action:Option<(Arc<()>,SurfacePermit,Instant)>,
 }
 impl MenuLane{
     pub(super) fn new(owner:Rc<OwnerState>)->Self{
         Self{owner,enabled:false,visible:false,closed:false,document:1,
-            queue:VecDeque::new(),inflight:None,projection:Default::default()}
+            queue:VecDeque::new(),inflight:None,projection:Default::default(),admitted_action:None}
     }
     fn active(&self)->bool{self.enabled&&self.visible&&!self.closed&&self.owner.read_current()&&self.owner.menu_surface_visible()}
     pub(super) fn enable(&mut self)->bool{
@@ -48,7 +49,7 @@ impl MenuLane{
         self.visible=shown;
     }
     pub(super) fn invalidate(&mut self){
-        self.projection.clear();
+        self.projection.clear();self.admitted_action=None;
         self.queue.drain(..).for_each(|j|j.live.store(false,Ordering::Release));
         if let Some(j)=self.inflight.take(){j.live.store(false,Ordering::Release);}
     }
@@ -62,6 +63,14 @@ impl MenuLane{
         if self.inflight.as_ref().is_some_and(|j|!j.live.load(Ordering::Acquire)||!j.surface.current()||Instant::now()>=j.deadline){
             if let Some(j)=self.inflight.take(){j.live.store(false,Ordering::Release);}
         }
+    }
+    pub(super) fn intent_pending(&self)->bool{
+        self.admitted_action.as_ref().is_some_and(|(_,surface,deadline)|surface.current()&&Instant::now()<*deadline)
+        ||self.inflight.as_ref().is_some_and(|i|i.intent&&i.live.load(Ordering::Acquire)&&i.surface.current()&&Instant::now()<i.deadline)
+        ||self.queue.iter().any(|j|matches!(j.request,NativeMenuRequest::Intent(_))&&j.current())
+    }
+    pub(super) fn settle_admitted(&mut self,job:&MenuJob){
+        if self.admitted_action.as_ref().is_some_and(|(ticket,_,_)|Arc::ptr_eq(ticket,&job.ticket)){self.admitted_action=None;}
     }
     fn offer(&mut self,body:Vec<u8>){
         if !self.active(){return}
@@ -103,7 +112,7 @@ impl MenuLane{
         // Consume the current presentation capability before any actual
         // native handler/intentional conceal. Further actions wait for a
         // new real owner projection, not the previously displayed button.
-        self.projection.clear();job.admitted=true;true
+        self.projection.clear();self.admitted_action=Some((job.ticket.clone(),job.surface.clone(),job.deadline));job.admitted=true;true
     }
     pub(super) fn reply_current(&self,job:&MenuJob)->bool{
         job.admitted&&self.active()&&job.document==self.document&&job.surface.current()&&Instant::now()<job.deadline
@@ -165,7 +174,7 @@ pub(super) fn no_additional_objects(args:&ICoreWebView2WebMessageReceivedEventAr
 /// event; frame events are separate CoreWebView2Frame2 handlers, never
 /// registered here. Check Source of actual sender and event independently;
 /// CSP already excludes arbitrary frames/workers/script/load/navigation.
-pub(super) fn install(view:&WebView,menu:Rc<RefCell<MenuLane>>)->Result<()>{
+pub(super) fn install(view:&WebView,menu:Rc<RefCell<MenuLane>>,reader_busy:Rc<std::cell::Cell<bool>>)->Result<()>{
     let web=view.webview();let mut token=0i64;
     unsafe{
         let settings=web.Settings()?;
@@ -173,10 +182,10 @@ pub(super) fn install(view:&WebView,menu:Rc<RefCell<MenuLane>>)->Result<()>{
         settings.SetIsWebMessageEnabled(true)?;
         web.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
             let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
-            if !menu.borrow().active()||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
+            if reader_busy.get()||!menu.borrow().active()||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
             let mut raw=PWSTR::null();let ok=args.WebMessageAsJson(&mut raw).is_ok();
             let body=bounded_text(raw,MAX_MENU_BODY);
-            if ok{if let Some(body)=body{menu.borrow_mut().offer(body.into_bytes());}}
+            if ok&&!reader_busy.get(){if let Some(body)=body{menu.borrow_mut().offer(body.into_bytes());}}
             Ok(())
         })),&mut token)?;
     }
