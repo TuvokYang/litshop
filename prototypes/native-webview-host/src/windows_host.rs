@@ -301,6 +301,13 @@ impl NativeWebViewHost {
     pub fn ready(&self)->bool{self.page_loaded.get()&&self.library_ready&&self.capabilities_ready}
     pub fn visible(&self)->bool{self.visible}
     pub fn admission_current(&self)->bool{self.owner.read_current()}
+    /// Fixed presentation edge only after the actual owner verifies its durable
+    /// initial chat receipt. No row ID, path, profile or action permission.
+    pub fn publish_independent_created(&self)->Result<bool>{
+        if !self.visible||!self.owner.live.get()||!self.owner.read_current()||!self.owner_pin.current(self.hwnd)||!self.container.as_ref().is_some_and(|c|c.current()){return Ok(false)}
+        let Some(view)=self.view.as_ref()else{return Ok(false)};let _call=self.owner.call(false)?;
+        native_menu::post(view,serde_json::json!({"version":1,"type":"workbench.independent.created"}))
+    }
     /// Warm the actual hidden document with the actual owner read facade;
     /// no native shell is replaced until its navigation and boot read succeed.
     pub fn warm_hidden(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,logical_rect:[f64;4],scale:f64)->Result<()>{

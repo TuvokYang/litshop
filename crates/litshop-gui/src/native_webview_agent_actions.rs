@@ -344,6 +344,14 @@ impl AgentWindow{
     /// Headless presentation of the same existing native actor: one UI-STA
     /// tick drives the ordinary catalog and pending navigation/composer.
     /// No extra scheduler, start, prompt, or generic permission release.
+    pub(crate) fn webview_can_create_independent(&self)->bool{
+        !self.config_open&&self.conversation_navigation_enabled()&&!self.webview_requires_native_attention()
+            &&(self.conversations.len()<MAX_CONVERSATIONS||self.conversations.get(&self.active).is_some_and(|c|!c.catalog_readonly&&!c.independent&&c.owner_project.is_none()&&c.local_history.is_none()&&c.profile_id.is_none()&&!c.busy&&c.messages.is_empty()))
+    }
+    pub(crate) fn webview_create_independent(&mut self,window:&mut Window,cx:&mut Context<Self>,guard:Arc<dyn Fn()->bool+Send+Sync>)->Result<String>{
+        anyhow::ensure!(self.webview_can_create_independent()&&guard(),"Native independent chat unavailable");
+        self.new_independent_conversation_guarded(window,cx,Some(guard))
+    }
     pub(crate) fn webview_prime_existing_catalog(&mut self){
         if !self.config_open&&!self.project_navigation_blocked(){self.ensure_project_catalog();}
     }

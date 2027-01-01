@@ -831,6 +831,7 @@ impl Workbench {
             A::Citations=>self.open_service_dialog(ServiceTab::Citations,window,cx),
             A::LiteratureSearch=>self.open_literature_search(window,cx),
             A::AgentSettings=>crate::agent_ui::open_agent_config_owned(self.root.clone(),window,cx),
+            A::NewIndependentChat=>anyhow::bail!("Native sidebar owner required"),
             A::ShowLibrary=>self.desktop_show_library(cx),
             A::ToggleInspector=>{self.toggle_inspector_visibility();Ok(())},
             A::ToggleColumns=>{self.desktop.extra_columns=!self.desktop.extra_columns;Ok(())},

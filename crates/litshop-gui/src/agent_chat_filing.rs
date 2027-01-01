@@ -6,6 +6,8 @@ use litshop_research::study_project::StudyProject;
 use std::{time::{Duration,Instant},rc::Rc};
 use sha2::{Digest,Sha256};
 
+pub(super) type NativeInitialChatGuard=Arc<dyn Fn()->bool+Send+Sync>;
+
 fn project(p:&project_review::ProjectBinding)->ChatProject{
     ChatProject{id:p.id.clone(),root:p.root.clone(),generation:p.generation}
 }
@@ -119,6 +121,7 @@ struct Flight{rx:mpsc::Receiver<Result<(SavedChat,Option<Arc<ChatPresence>>,Opti
 #[derive(Default)]
 pub(super) struct Filing {
     saved:BTreeMap<String,SavedChat>,
+    native_initial_guards:BTreeMap<String,NativeInitialChatGuard>,
     leases:BTreeMap<String,Arc<ChatPresence>>,
     inflight:BTreeMap<String,Flight>,
     snapshot:BTreeMap<String,Stamp>,
@@ -138,6 +141,10 @@ pub(super) struct Filing {
     closing_window:bool,
 }
 impl Filing {
+    pub(super) fn bind_native_initial_guard(&mut self,id:&str,guard:NativeInitialChatGuard)->Result<()>{
+        anyhow::ensure!(guard()&&!self.saved.contains_key(id)&&!self.inflight.contains_key(id)&&!self.leases.contains_key(id)&&!self.native_initial_guards.contains_key(id),"Native initial chat scope changed");
+        self.native_initial_guards.insert(id.to_owned(),guard);Ok(())
+    }
     fn pending_io(&self)->bool{self.open_worker||self.listing.is_some()||self.independent_listing.is_some()||!self.inflight.is_empty()||!self.dirty.is_empty()}
     fn frozen(&self,id:&str)->bool{self.failed.contains(id)||self.inflight.get(id).is_some_and(|f|f.destination.is_some())}
     fn start(&mut self,id:&str,stamp:Stamp,dest:Option<project_review::ProjectBinding>,f:impl FnOnce()->Result<(SavedChat,Option<Arc<ChatPresence>>,Option<PathBuf>)>+Send+'static)->Result<()>{
@@ -210,6 +217,7 @@ impl AgentWindow{
             let flight=self.chat_filing.inflight.remove(&id).unwrap();
             match result{
                 Ok((row,lease,workspace))=>{
+                    self.chat_filing.native_initial_guards.remove(&id);
                     if let Some(lease)=lease{self.chat_filing.leases.insert(id.clone(),lease);}if row.header.readonly{self.chat_filing.leases.remove(&id);}
                     if let Some(workspace)=workspace{if let Some(c)=self.conversations.get_mut(&id){c.independent=true;c.independent_workspace=Some(workspace);}}
                     if row.header.is_independent(){self.chat_filing.independent_rows.retain(|r|r.id!=row.header.id);self.chat_filing.independent_rows.insert(0,row.header.clone());self.chat_filing.independent_rows.truncate(128);}
@@ -290,6 +298,7 @@ impl AgentWindow{
         }
         self.chat_filing.leases.retain(|id,_|self.conversations.contains_key(id));
         self.chat_filing.saved.retain(|id,_|self.conversations.contains_key(id));
+        self.chat_filing.native_initial_guards.retain(|id,_|self.conversations.contains_key(id));
         self.chat_filing.snapshot.retain(|id,_|self.conversations.contains_key(id));
         self.chat_filing.dirty.retain(|id,_|self.conversations.contains_key(id));
         let now=Instant::now();
@@ -322,6 +331,7 @@ impl AgentWindow{
             let p=owner.map(project);
             let policy=Some(c.workspace_policy);let key=id.clone();let library=self.library_root.clone();
             let guard=self.manager.result_guard();
+            let native_initial_guard=self.chat_filing.native_initial_guards.get(id).cloned();
             let (title,draft)=match filing_metadata_for(c,&marker,&guard){
                 Ok(v)=>v,
                 Err(_)=>{if self.chat_filing.force_flush{self.chat_filing.failed.insert(id.clone());}else{self.chat_filing.dirty.insert(id.clone(),now);}continue;}
@@ -335,7 +345,10 @@ impl AgentWindow{
                 // at the storage boundary; no registration or policy change.
                 guard.check_bytes(title.as_bytes())?;guard.check_bytes(draft.as_bytes())?;
                 filing_safe_messages(&guard,&tail)?;
+                let current=||native_initial_guard.as_ref().is_none_or(|g|g());
+                anyhow::ensure!(current()&&native_initial_guard.as_ref().is_none_or(|_|cursor.is_none()&&existing.is_none()&&p.is_none()),"Native initial chat review changed");
                 let mut db=ChatCatalog::device()?;
+                anyhow::ensure!(current(),"Native initial chat review changed");
                 let lease=match existing{Some(lease)=>lease,None=>Arc::new(db.hold(&key)?)};
                 let row=if let Some((rev,count,previous,last_len))=cursor{
                     let receipt=db.append_held(&lease,rev,count,&title,&draft,policy,&tail)?;
@@ -346,15 +359,29 @@ impl AgentWindow{
                 }else{
                     // Only initial creation has no prior persisted prefix.
                     let payload=ChatBody{title,draft,messages:tail,workspace_policy:policy};
+                    anyhow::ensure!(current(),"Native initial chat review changed");
                     let row=if let Some(p)=p.as_ref(){db.insert(&key,p,&payload)?}else{db.insert_independent_in(&key,&payload,&library)?};
                     SavedChat::from_record(&row)
                 };
                 let workspace=if row.header.is_independent(){Some(db.independent_workspace(&key)?)}else{None};
+                // A root change after the actual commit is uncertain, never
+                // a positive create receipt or automatic replay.
+                anyhow::ensure!(current(),"Native initial chat storage outcome uncertain");
                 Ok((row,Some(lease),workspace))
             }){changed=true;self.chat_filing.failed.insert(id.clone());self.error=Some(format!("{e:#}"));}
         }
         self.chat_filing.force_flush=false;
         changed || was_pending!=self.chat_filing.pending_io()
+    }
+    /// Local original filing receipt, not a provider or a synthetic row.
+    /// None is genuinely pending; false is failed/lost, never a retry.
+    pub(crate) fn webview_initial_chat_settlement(&self,id:&str)->Option<bool>{
+        let Some(c)=self.conversations.get(id)else{return Some(false)};
+        if !c.independent||c.owner_project.is_some()||c.catalog_readonly||c.test_only||self.chat_filing.failed.contains(id){return Some(false)}
+        if self.chat_filing.saved.get(id).is_some_and(|r|r.header.id==id&&r.header.revision>0&&r.header.is_independent())
+            &&self.chat_filing.leases.get(id).is_some_and(|lease|lease.id()==id)
+            &&c.independent_workspace.is_some(){return Some(true)}
+        None
     }
     pub(super) fn dirty_chat_pending(&self,id:&str)->bool{
         self.chat_filing.inflight.contains_key(id)||self.chat_filing.dirty.contains_key(id)||self.chat_filing.failed.contains(id)

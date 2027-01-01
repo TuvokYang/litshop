@@ -131,6 +131,25 @@ impl NativeTaskLane{
         if !job.current(){control.fence_task_route();self.fail_selection();return false}
         true
     }
+    /// Same original embedded owner, explicitly admitted sidebar create.
+    /// No actor route, profile or provider startup is implied by this draft.
+    pub(super) fn create_independent(&mut self,w:&mut Workbench,window:&mut Window,cx:&mut Context<Workbench>,
+        control:&Rc<Control>,guard:Arc<dyn Fn()->bool+Send+Sync>)->Result<(gpui::WeakEntity<crate::agent_ui::AgentWindow>,String)>{
+        anyhow::ensure!(guard(),"Native independent chat root changed");
+        control.fence_task_route();self.fail_selection();
+        if w.embedded_agent.is_none(){w.show_workspace(WorkbenchMode::Chat,window,cx);}
+        else{w.show_existing_agent_presentation(window,cx);}
+        if self.owner.as_ref().is_none_or(|o|!o.owner_present(w,window)){
+            if let Some(mut old)=self.owner.take(){old.retire();}
+            self.presentation.retire();
+            self.owner=NativeWebviewTaskOwner::bind(w,window,uuid::Uuid::new_v4(),&w.root,&w.library_open_epoch,lifetime(control,&w.library_open_epoch));
+        }
+        anyhow::ensure!(self.owner.as_ref().is_some_and(|o|o.owner_present(w,window)),"Native independent chat owner unavailable");
+        self.presentation.begin();self.presentation.fail();
+        let agent=w.embedded_agent.clone().context("Native independent owner unavailable")?;
+        let id=agent.update(cx,|agent,cx|agent.webview_create_independent(window,cx,guard))?;
+        Ok((agent.downgrade(),id))
+    }
     fn fail_selection(&mut self){
         self.presentation.fail();self.pending=None;self.explicit_target=None;self.offered=None;
         if let Some(owner)=self.owner.as_mut(){owner.withdraw_selection();}

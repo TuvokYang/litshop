@@ -22,6 +22,8 @@ use litshop_rpc::native_webview_read::NativeWebviewTaskSelectionReceipt;
 use litshop_rpc::native_webview_library::NativeLibrarySelectionReceipt;
 use litshop_rpc::native_webview_read::NativeWebviewRootWitness;
 
+type NativeChatGuard=Arc<dyn Fn()->bool+Send+Sync>;
+struct PendingIndependentCreate{agent:gpui::WeakEntity<crate::agent_ui::AgentWindow>,id:String,guard:NativeChatGuard}
 #[derive(Default)]
 struct Control{
     binding:Rc<OwnerBinding>,
@@ -34,6 +36,8 @@ struct Control{
     close_requested:Cell<bool>,
     scope_live:RefCell<Option<Arc<AtomicBool>>>,
     bound_epoch:RefCell<Option<Arc<()>>>,
+    chat_root:RefCell<Option<(Arc<NativeWebviewRootWitness>,PathBuf)>>,
+    independent_create:RefCell<Option<PendingIndependentCreate>>,
     menu:RefCell<Option<NativeMenuOwner>>,
     notify:RefCell<Option<NativeNotifyOwnerLane>>,
     reader:RefCell<NativePresentedReaderLane>,
@@ -55,6 +59,7 @@ impl Control{
     }
     fn retire(&self){
         self.retiring.set(true);self.visible.set(false);
+        self.chat_root.borrow_mut().take();self.independent_create.borrow_mut().take();
         if let Some(mut menu)=self.menu.borrow_mut().take(){menu.retire();}
         if let Some(mut notify)=self.notify.borrow_mut().take(){notify.retire();}
         self.reader.borrow_mut().retire();self.fence_task_route();
@@ -197,12 +202,39 @@ impl Workbench{
             Err(_)=>NotifyReply::Unavailable,
         }
     }
+    /// Host-only witness from the same explicitly reviewed read config root.
+    /// No renderer path, generic owner RPC or user-supplied profile.
+    fn actual_chat_create_guard(&self,window:&Window,cx:&App)->Option<NativeChatGuard>{
+        if !self.actual_menu_available(window,cx){return None}
+        let control=&self.native_webview_owner.0;
+        if control.independent_create.borrow().is_some()||!control.bound_epoch.borrow().as_ref().is_some_and(|e|Arc::ptr_eq(e,&self.library_open_epoch))
+            ||self.embedded_agent.as_ref().is_some_and(|agent|!agent.read(cx).webview_can_create_independent()){return None}
+        let (witness,path)=control.chat_root.borrow().as_ref()?.clone();
+        let live=control.scope_live.borrow().as_ref()?.clone();
+        let guard:NativeChatGuard=Arc::new(move||{
+            let current=||live.load(Ordering::Acquire);
+            let actual=litshop_plugins::agent_profiles::default_registry_path().ok().and_then(|p|p.parent().map(Path::to_path_buf));
+            actual.is_some_and(|actual|witness.verify_native_chat_root(&path,&current).is_ok()
+                &&witness.verify_native_chat_root(&actual,&current).is_ok())
+        });
+        guard().then_some(guard)
+    }
+    fn poll_independent_created(&self,window:&Window,cx:&App)->Option<bool>{
+        let control=&self.native_webview_owner.0;
+        let held=control.independent_create.borrow();
+        let pending=held.as_ref()?;
+        let agent=match pending.agent.upgrade(){Some(agent)=>agent,None=>return Some(false)};
+        if !(pending.guard)()||!control.binding.owner_window_live()||control.binding.current_native_cookie(window).is_err()
+            ||!control.bound_epoch.borrow().as_ref().is_some_and(|e|Arc::ptr_eq(e,&self.library_open_epoch))
+            ||self.embedded_agent.as_ref().is_none_or(|a|a.entity_id()!=agent.entity_id()){return Some(false)}
+        agent.read(cx).webview_initial_chat_settlement(&pending.id)
+    }
     fn actual_menu_capability(&self,window:&Window,cx:&App,job:&MenuJob)->MenuReply{
         if !job.current()||!self.actual_menu_available(window,cx){return MenuReply::Unavailable;}
         let control=&self.native_webview_owner.0;
         let mut held=control.menu.borrow_mut();
         let gate=held.get_or_insert_with(||NativeMenuOwner::new(self,window,cx));
-        match gate.present_wired(self,window,cx,WIRED_MENU_ACTIONS).and_then(|v|serde_json::to_vec(&v).ok()){
+        match gate.present_wired(self,window,cx,WIRED_MENU_ACTIONS,self.actual_chat_create_guard(window,cx).is_some()).and_then(|v|serde_json::to_vec(&v).ok()){
             Some(bytes)=>MenuReply::Capability(bytes),None=>MenuReply::Unavailable,
         }
     }
@@ -211,8 +243,8 @@ impl Workbench{
         let request:NativeMenuIntent=serde_json::from_slice(job.body()).ok()?;
         let control=&self.native_webview_owner.0;
         let mut held=control.menu.borrow_mut();
-        let admission=held.as_mut()?.prepare_wired(self,window,cx,request)?;
-        WIRED_MENU_ACTIONS.contains(&admission.action()).then_some(admission)
+        let admission=held.as_mut()?.prepare_wired(self,window,cx,request,self.actual_chat_create_guard(window,cx).is_some())?;
+        (WIRED_MENU_ACTIONS.contains(&admission.action())||admission.action()==DesktopMenuAction::NewIndependentChat).then_some(admission)
     }
     fn actual_menu_dispatch(&mut self,window:&mut Window,cx:&mut Context<Self>,admission:NativeMenuAdmission)->NativeMenuOutcome{
         // Physical job admission was consumed outside the App borrow. Its
@@ -220,6 +252,18 @@ impl Workbench{
         // demand it again. Re-check the same actual native HWND owner/cookie,
         // root, active modal/picker and owner admission before intentional conceal.
         if !self.actual_menu_available(window,cx){return NativeMenuOutcome::Rejected;}
+        if admission.action()==DesktopMenuAction::NewIndependentChat{
+            let Some(guard)=self.actual_chat_create_guard(window,cx)else{return NativeMenuOutcome::Rejected};
+            if !admission.claim_independent(self,window,cx){return NativeMenuOutcome::Rejected}
+            let created=self.update_native_task(window,cx,|lane,this,window,cx,control|lane.create_independent(this,window,cx,control,guard.clone()));
+            match created{
+                Ok((agent,id))=>{
+                    *self.native_webview_owner.0.independent_create.borrow_mut()=Some(PendingIndependentCreate{agent,id,guard});
+                    cx.notify();return NativeMenuOutcome::HandlerReturned // request admission only, no durable row yet
+                }
+                Err(error)=>{self.report(Err(error),"");cx.notify();return NativeMenuOutcome::HandlerFailed}
+            }
+        }
         if admission.action()!=DesktopMenuAction::OpenLibraryFolder{
             // Hide actual HWND before invoking any existing modal/editor,
             // including modeless Agent settings which is not an owned_dialog.
@@ -334,6 +378,13 @@ impl Workbench{
                             &&control.binding.current_native_cookie(window).is_ok()&&this.library.as_ref().is_some_and(|lib|lib.root()==this.root.as_path())
                             &&this.profiles.superseded_target().is_none()&&!this.pending_native_review()&&this.job.is_none();
                         if witness.verify_current(&current).is_err(){return None}
+                        // This same actual reviewed chat root may authorize a
+                        // future explicit sidebar creation. No creation here.
+                        if let Some(path)=litshop_plugins::agent_profiles::default_registry_path().ok().and_then(|p|p.parent().map(Path::to_path_buf)){
+                            if witness.verify_native_chat_root(&path,&current).is_ok(){
+                                *control.chat_root.borrow_mut()=Some((witness.clone(),path));
+                            }
+                        }
                         let guard=crate::agent_ui::shared_reader_result_guard(cx);
                         witness.verify_current(&current).ok().map(|_|guard)
                     })).ok().and_then(|v|v.ok()).flatten();
@@ -408,6 +459,18 @@ impl Workbench{
                         // conceal may invalidate the old physical response.
                         // No response in that case, never fabricated success.
                         runtime.complete_menu(job,reply);
+                    }
+                }
+                // The initial conversation's original asynchronous SQLite
+                // filing is the only positive creation witness. The menu
+                // result is not a row and no old selected actor is restored.
+                if !control.retiring.get()&&control.independent_create.borrow().is_some(){
+                    runtime.clear_task(); // no old actor action or simultaneous new selection during filing
+                    let settled=cx.update(|window,app|weak.update(app,|this,cx|this.poll_independent_created(window,cx))).ok().and_then(|v|v.ok()).flatten();
+                    if settled==Some(true)&&runtime.publish_independent_created(){control.independent_create.borrow_mut().take();}
+                    else if settled==Some(false){
+                        control.independent_create.borrow_mut().take();
+                        let _=cx.update(|_,app|weak.update(app,|this,cx|{this.report(Err(anyhow!("Independent conversation creation not confirmed; inspect saved conversations before retrying")),"");cx.notify();}));
                     }
                 }
                 // Notify uses the actual Workbench.Notify, not the read
@@ -792,6 +855,7 @@ impl Runtime{
     fn complete_read(&mut self,job:ReadJob,reply:ReadReply,offer_id:Option<&str>)->bool{
         self.host.as_mut().is_some_and(|host|host.complete_read_with_task_offer(job,reply,offer_id))
     }
+    fn publish_independent_created(&self)->bool{self.host.as_ref().is_some_and(|host|host.publish_independent_created().unwrap_or(false))}
     fn take_menu(&mut self)->Option<MenuJob>{
         let host=self.host.as_mut()?;
         if !host.visible()||!host.enable_menu().ok()?{return None;}
@@ -844,7 +908,7 @@ impl Runtime{
     fn supply_settings_guard(&mut self,guard:Option<ResultGuard>){if let Some(worker)=self.worker.as_mut(){worker.supply_settings_guard(guard);}}
     fn update_task_enabled(&mut self,control:&Control){
         if self.task_clear_pending{self.clear_task();if self.task_clear_pending{return;}}
-        let enabled=!control.retiring.get()&&control.visible.get()&&self.host.as_mut().is_some_and(|host|host.visible()&&host.enable_task().unwrap_or(false));
+        let enabled=!control.retiring.get()&&control.visible.get()&&control.independent_create.borrow().is_none()&&self.host.as_mut().is_some_and(|host|host.visible()&&host.enable_task().unwrap_or(false));
         if !enabled{self.clear_task();return;}self.task_enabled=true;
     }
     fn offer_task_selection(&mut self,public:&[u8],serial:u64,offer_id:&str)->bool{

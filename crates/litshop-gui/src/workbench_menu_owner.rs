@@ -34,6 +34,8 @@ pub(crate) enum DesktopMenuAction {
     LiteratureSearch=18,
     ShowResearch=22,
     AgentSettings=19,
+    // Sidebar-only physical native action; never part of the desktop menu catalog.
+    NewIndependentChat=29,
     Settings=8,
     About=21,
 }
@@ -144,14 +146,19 @@ impl NativeMenuOwner {
     /// Actual canonical WebView top menu exposes only wired actions whose
     /// true target does not depend on an unrelated native table selection.
     /// Each explicit menu-open read receives a fresh one-use view.
-    pub(crate) fn present_wired(&mut self,workbench:&Workbench,window:&Window,cx:&App,wired:&[DesktopMenuAction])->Option<NativeMenuCapability>{
-        self.present_wired_scope(MenuScope::capture(workbench,window,cx),wired)
+    pub(crate) fn present_wired(&mut self,workbench:&Workbench,window:&Window,cx:&App,wired:&[DesktopMenuAction],new_chat:bool)->Option<NativeMenuCapability>{
+        self.present_wired_scope_with_chat(MenuScope::capture(workbench,window,cx),wired,new_chat)
     }
+    #[cfg(test)]
     fn present_wired_scope(&mut self,scope:MenuScope,wired:&[DesktopMenuAction])->Option<NativeMenuCapability>{
+        self.present_wired_scope_with_chat(scope,wired,false)
+    }
+    fn present_wired_scope_with_chat(&mut self,scope:MenuScope,wired:&[DesktopMenuAction],new_chat:bool)->Option<NativeMenuCapability>{
         if !self.checked_owner(&scope){return None;}
         if self.revision>=MAX_JS_INTEGER{self.retire();return None;}
         self.revision+=1;
-        let actions=scope.actions().into_iter().filter(|a|wired.contains(a)).collect::<Vec<_>>();
+        let mut actions=scope.actions().into_iter().filter(|a|wired.contains(a)).collect::<Vec<_>>();
+        if new_chat&&scope.can_request{actions.push(DesktopMenuAction::NewIndependentChat);}
         self.view=Some(Presented{scope,revision:self.revision,actions:actions.clone()});
         Some(NativeMenuCapability{version:1,binding:self.binding.clone(),revision:self.revision,actions})
     }
@@ -187,7 +194,8 @@ impl NativeMenuOwner {
     /// The native transport then independently admits its one-use job.
     /// Intentional HWND conceal before a native modal fences that surface
     /// permit; it does NOT fabricate a second owner action.
-    pub(crate) fn prepare_wired(&mut self,workbench:&Workbench,window:&Window,cx:&App,request:NativeMenuIntent)->Option<NativeMenuAdmission>{
+    pub(crate) fn prepare_wired(&mut self,workbench:&Workbench,window:&Window,cx:&App,request:NativeMenuIntent,new_chat:bool)->Option<NativeMenuAdmission>{
+        if request.action==DesktopMenuAction::NewIndependentChat&&!new_chat{return None}
         let scope=MenuScope::capture(workbench,window,cx);
         let action=self.consume(scope.clone(),request)?;
         Some(NativeMenuAdmission{scope,action,live:self.live.clone()})
@@ -213,8 +221,13 @@ impl Drop for NativeMenuOwner{fn drop(&mut self){self.retire();}}
 pub(crate) struct NativeMenuAdmission{scope:MenuScope,action:DesktopMenuAction,live:Arc<AtomicBool>}
 impl NativeMenuAdmission{
     pub(crate) fn action(&self)->DesktopMenuAction{self.action}
+    /// Consumed only by the actual private sidebar owner, never the generic desktop dispatcher.
+    pub(crate) fn claim_independent(self,owner:&Workbench,window:&Window,cx:&App)->bool{
+        self.action==DesktopMenuAction::NewIndependentChat&&self.live.load(Ordering::Acquire)
+            &&self.scope.can_request&&self.scope.same_view(&MenuScope::capture(owner,window,cx))
+    }
     pub(crate) fn dispatch(self,owner:&mut Workbench,window:&mut Window,cx:&mut Context<Workbench>)->NativeMenuDispatchOutcome{
-        if !self.live.load(Ordering::Acquire)||!self.scope.same_view(&MenuScope::capture(owner,window,cx))||!self.scope.can_request{
+        if self.action==DesktopMenuAction::NewIndependentChat||!self.live.load(Ordering::Acquire)||!self.scope.same_view(&MenuScope::capture(owner,window,cx))||!self.scope.can_request{
             return NativeMenuDispatchOutcome::Rejected;
         }
         let outcome=match owner.dispatch_desktop_menu_action(self.action,window,cx){
@@ -288,6 +301,17 @@ mod tests{
         assert!(second.revision>first.revision);
         assert!(owner.consume(actual.clone(),request(&first,1,DesktopMenuAction::About)).is_none());
         assert_eq!(owner.consume(actual,request(&second,1,DesktopMenuAction::About)),Some(DesktopMenuAction::About));
+    }
+    #[test]
+    fn sidebar_create_is_never_ordinary_menu_and_requires_explicit_wired_projection(){
+        let actual=scope(7);let mut owner=NativeMenuOwner::from_scope(actual.clone());
+        assert!(!owner.present_scope(actual.clone()).unwrap().actions.contains(&DesktopMenuAction::NewIndependentChat));
+        let view=owner.present_wired_scope(actual.clone(),&[DesktopMenuAction::NewIndependentChat]).unwrap();
+        assert!(!view.actions.contains(&DesktopMenuAction::NewIndependentChat));
+        let view=owner.present_wired_scope_with_chat(actual.clone(),&[],true).unwrap();
+        assert_eq!(view.actions,[DesktopMenuAction::NewIndependentChat]);
+        assert_eq!(owner.consume(actual.clone(),request(&view,1,DesktopMenuAction::NewIndependentChat)),Some(DesktopMenuAction::NewIndependentChat));
+        assert!(owner.consume(actual,request(&view,1,DesktopMenuAction::NewIndependentChat)).is_none());
     }
     #[test]
     fn exact_closed_wire_is_string_enum_not_numeric_or_generic_command(){

@@ -27,6 +27,7 @@ pub enum NativeMenuAction{
  LiteratureSearch,
  ShowResearch,
  AgentSettings,
+ NewIndependentChat,
  Settings,
  About
 }
@@ -54,6 +55,7 @@ impl NativeMenuAction{
  "literature-search"=>Self::LiteratureSearch,
  "show-research"=>Self::ShowResearch,
  "agent-settings"=>Self::AgentSettings,
+ "new-independent-chat"=>Self::NewIndependentChat,
  "settings"=>Self::Settings,
  "about"=>Self::About,
  _=>return None
@@ -81,6 +83,7 @@ impl NativeMenuAction{
  Self::LiteratureSearch=>"literature-search",
  Self::ShowResearch=>"show-research",
  Self::AgentSettings=>"agent-settings",
+ Self::NewIndependentChat=>"new-independent-chat",
  Self::Settings=>"settings",
  Self::About=>"about",
  }}
@@ -200,6 +203,19 @@ mod tests{
   assert_eq!(parse_native_menu_request(br#"{"type":"workbench.menu.read","version":1}"#),Some(NativeMenuRequest::Read));
   let NativeMenuRequest::Intent(i)=parse_native_menu_request(intent().as_bytes()).unwrap()else{panic!()};
   assert_eq!(i.action(),NativeMenuAction::OpenEditableText);assert_eq!(i.request_id(),2);
+ }
+ #[test]fn sidebar_create_is_one_closed_capability_not_a_generic_command(){
+  let wire=intent().replace("open-editable-text","new-independent-chat");
+  let NativeMenuRequest::Intent(request)=parse_native_menu_request(wire.as_bytes()).unwrap()else{panic!()};
+  let mut gate=MenuProjectionGate::default();
+  assert!(!gate.admit(&request));
+  assert!(gate.publish(NativeMenuCapability::new("a".repeat(64),1,vec![NativeMenuAction::AgentSettings]).unwrap()));
+  assert!(!gate.admit(&request));
+  assert!(parse_native_menu_request(wire.replace("\"requestId\":2","\"requestId\":2,\"profile\":\"raw\"").as_bytes()).is_none());
+  let wire=wire.replace("\"revision\":1","\"revision\":2");
+  let NativeMenuRequest::Intent(request)=parse_native_menu_request(wire.as_bytes()).unwrap()else{panic!()};
+  assert!(gate.publish(NativeMenuCapability::new("a".repeat(64),2,vec![NativeMenuAction::NewIndependentChat]).unwrap()));
+  assert!(gate.admit(&request));assert!(!gate.admit(&request));gate.clear();assert!(!gate.admit(&request));
  }
  #[test]fn rejects_foreign_values_duplicates_and_size(){
   for malformed in [
