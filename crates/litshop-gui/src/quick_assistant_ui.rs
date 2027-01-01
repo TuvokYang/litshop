@@ -82,6 +82,9 @@ impl OverlayAnchor{
 struct TitleHit{panel:Uuid,bounds:OwnerRect,clip:OwnerRect}
 impl TitleHit{fn contains(self,p:[f32;2])->bool{self.bounds.contains(p)&&self.clip.contains(p)}}
 #[derive(Clone,Copy,Debug,PartialEq)]
+struct OverlayHit{panel:Option<Uuid>,expanded:bool,bounds:OwnerRect,clip:OwnerRect}
+impl OverlayHit{fn contains(self,p:[f32;2])->bool{self.bounds.contains(p)&&self.clip.contains(p)}}
+#[derive(Clone,Copy,Debug,PartialEq)]
 struct OverlayDrag{panel:Uuid,viewport:OwnerViewport,origin:[f32;2],anchor:OverlayAnchor}
 impl OverlayDrag{
     fn begin(panel:Uuid,viewport:OwnerViewport,hit:TitleHit,point:[f32;2],anchor:OverlayAnchor)->Option<Self>{
@@ -201,7 +204,7 @@ impl OwnerStamp{
 #[derive(Default)]
 pub(super) struct QuickAssistantUi{
     owner:Option<OwnerStamp>,panel:Option<Entity<QuickAssistantView>>,expanded:bool,retiring:Option<Arc<QuickWorkerRetirement>>,
-    anchor:OverlayAnchor,drag:Option<OverlayDrag>,viewport:Rc<Cell<Option<OwnerViewport>>>,title_hit:Rc<Cell<Option<TitleHit>>>,
+    anchor:OverlayAnchor,drag:Option<OverlayDrag>,viewport:Rc<Cell<Option<OwnerViewport>>>,title_hit:Rc<Cell<Option<TitleHit>>>,overlay_hit:Rc<Cell<Option<OverlayHit>>>,
 }
 impl QuickAssistantUi{
     fn current(&self,root:&std::path::Path,epoch:&Arc<()>)->bool{
@@ -218,7 +221,7 @@ impl QuickAssistantUi{
             if let Some(watch)=watch{self.monitor(watch,cx);}
         }
         self.owner=None;self.expanded=false;self.anchor=OverlayAnchor::default();self.drag=None;
-        self.viewport.set(None);self.title_hit.set(None);
+        self.viewport.set(None);self.title_hit.set(None);self.overlay_hit.set(None);
     }
     fn monitor(&mut self,watch:Arc<QuickWorkerRetirement>,cx:&mut Context<Workbench>){
         self.retiring=Some(watch.clone());
@@ -255,7 +258,7 @@ impl QuickAssistantUi{
     }
     fn close_view(&mut self,id:Uuid,closed:bool,watch:Option<Arc<QuickWorkerRetirement>>,cx:&mut Context<Workbench>){
         if self.owner.as_ref().is_none_or(|s|s.panel!=id){return;}
-        self.expanded=false;self.drag=None;self.title_hit.set(None);
+        self.expanded=false;self.drag=None;self.title_hit.set(None);self.overlay_hit.set(None);
         if closed{self.anchor=OverlayAnchor::default();self.owner=None;self.panel=None;if let Some(watch)=watch{self.monitor(watch,cx);}}
     }
     pub(super) fn cancel_drag(&mut self){self.drag=None;}
@@ -304,7 +307,13 @@ impl QuickAssistantUi{
                         }
                     }
                     let armed=this.quick_assistant.drag.is_some();
-                    if armed{window.prevent_default();cx.stop_propagation();}
+                    if armed{
+                        // Retire a stale lower divider press from an earlier
+                        // lost release; the fresh title press is sole owner.
+                        this.desktop.split_drag=None;
+                        if let Some(id)=this.comparison.divider_press_id(){this.comparison.finish_divider_press(id);}
+                        window.prevent_default();cx.stop_propagation();
+                    }
                     if retired||armed{cx.notify();}
                 });
             });
@@ -340,6 +349,17 @@ impl QuickAssistantUi{
             });
         }).absolute().top_0().left_0().size_full()
     }
+    fn contains_overlay(&self,root:&std::path::Path,epoch:&Arc<()>,point:[f32;2])->bool{
+        let panel=self.owner.as_ref().filter(|o|o.current(root,epoch)).map(|o|o.panel);
+        let expanded=self.expanded&&self.current(root,epoch);
+        self.overlay_hit.get().is_some_and(|hit|hit.panel==panel&&hit.expanded==expanded&&hit.contains(point))
+    }
+    fn measure_overlay(&self,panel:Option<Uuid>,expanded:bool)->impl IntoElement{
+        let hit=self.overlay_hit.clone();
+        gpui::canvas(|_,_,_|(),move|bounds,(),window,_|{
+            hit.set(OwnerRect::actual(bounds).zip(OwnerRect::actual(window.content_mask().bounds)).map(|(bounds,clip)|OverlayHit{panel,expanded,bounds,clip}));
+        }).absolute().top_0().left_0().size_full()
+    }
     pub(super) fn overlay(&self,root:&std::path::Path,epoch:&Arc<()>,window:&Window,cx:&mut Context<Workbench>)->AnyElement{
         let fallback=window.viewport_size();
         let fw=(f32::from(fallback.width)-crate::library_split::NAV_RAIL).max(0.);
@@ -355,7 +375,7 @@ impl QuickAssistantUi{
                 return layer(div().id("quick-assistant-overlay").absolute().bottom(px(anchor.bottom)).right(px(anchor.right))
                     .w(px(size.width)).h(px(size.height)).max_w(gpui::relative(1.)).max_h(gpui::relative(1.))
                     .overflow_hidden().rounded(px(14.)).shadow_lg().occlude()
-                    .child(panel.clone()).into_any_element());
+                    .child(panel.clone()).child(self.measure_overlay(self.owner.as_ref().map(|o|o.panel),true)).into_any_element());
             }
         }
         let retiring=self.retiring.is_some();
@@ -365,12 +385,23 @@ impl QuickAssistantUi{
             .occlude().tab_index(0).flex().items_center().justify_center().cursor_pointer()
             .hover(|d|d.bg(rgb(ds::HOVER))).focus(|d|d.border_color(rgb(ds::MUTED)))
             .child(ds::icon("quick-assistant",ds::INK,34.))
+            .child(self.measure_overlay(self.owner.as_ref().filter(|o|o.current(root,epoch)).map(|o|o.panel),false))
             .when(retiring,|d|d.opacity(0.55))
             .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(if retiring{"quick-assistant.retiring"}else{"quick-assistant.open"})).build(window,cx))
             .on_click(cx.listener(|this,_,window,cx|{
                 if this.profiles.superseded_target().is_some(){return;}
                 this.quick_assistant.show(this.root.clone(),&this.library_open_epoch,window,cx);
             })).into_any_element())
+    }
+}
+
+impl Workbench{
+    /// These two pre-existing raw divider captures are outside normal
+    /// element hit testing. An overlaid panel/close/collapse click must not
+    /// become a divider press in the library or comparison beneath it.
+    pub(super) fn quick_assistant_blocks_divider(&self,point:[f32;2])->bool{
+        !self.notifications.open&&self.profiles.superseded_target().is_none()
+            &&self.quick_assistant.contains_overlay(&self.root,&self.library_open_epoch,point)
     }
 }
 
@@ -667,6 +698,9 @@ mod overlay_drag_tests{
         let hit=TitleHit{panel:id,bounds:rect(p.left+42.,p.top,280.,36.),clip:p};
         assert!(OverlayDrag::begin(id,v,hit,[p.left+18.,p.top+17.],OverlayAnchor::default()).is_none());
         assert!(OverlayDrag::begin(id,v,hit,[p.right-18.,p.top+17.],OverlayAnchor::default()).is_none());
+        let overlay=OverlayHit{panel:Some(id),expanded:true,bounds:p,clip:v.clip};
+        assert!(overlay.contains([p.left+18.,p.top+17.]));assert!(overlay.contains([p.right-18.,p.top+17.]));
+        assert!(!overlay.contains([p.left-1.,p.top+17.]));
         assert!(OverlayDrag::begin(Uuid::new_v4(),v,hit,[p.left+60.,p.top+17.],OverlayAnchor::default()).is_none());
         let start=[p.left+60.,p.top+17.];
         let drag=OverlayDrag::begin(id,v,hit,start,OverlayAnchor::default()).unwrap();

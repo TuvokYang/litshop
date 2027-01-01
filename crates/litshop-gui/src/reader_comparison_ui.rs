@@ -366,7 +366,8 @@ impl Workbench{
             window.on_mouse_event(move|event:&gpui::MouseDownEvent,phase,window,app|{
                 if !phase.capture()||event.button!=MouseButton::Left{return;}
                 let point=[f32::from(event.position.x),f32::from(event.position.y)];
-                let hit=compare::pointer_hits_horizontal_band(measured,clip,layout.left,layout.divider,point);
+                let covered=down.read_with(app,|this,_|this.quick_assistant_blocks_divider(point)).unwrap_or(false);
+                let hit=!covered&&compare::pointer_hits_horizontal_band(measured,clip,layout.left,layout.divider,point);
                 if !hit&&!down.read_with(app,|this,_|this.comparison.divider_pressed()).unwrap_or(false){return;}
                 let blocked=app.has_active_drag()||crate::owned_dialog::active(window,app);
                 let _=down.update(app,|this,cx|{
