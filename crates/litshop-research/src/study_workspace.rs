@@ -261,6 +261,22 @@ pub(crate) struct OuterPtcPackageRead {
     #[cfg(any(target_os="linux",windows))]
     reader:platform::OuterPtcPackageReader,
 }
+// Until a real compile admission and owner action are wired, this
+// diagnostic publication port is available only to controlled Linux tests.
+#[cfg(all(test,target_os="linux"))]
+pub(crate) struct OuterPtcDiagnosticTarget{target:platform::OuterPtcDiagnosticTarget}
+#[cfg(all(test,target_os="linux"))]
+#[derive(Debug,Eq,PartialEq)]
+pub(crate) enum OuterPtcDiagnosticPublication{
+    Published{sha256:String},
+    /// Link publication occurred, but durability/currentness/readback
+    /// could not all be confirmed. No retry or displacement is implied.
+    PublicationUnconfirmed,
+}
+#[cfg(all(test,target_os="linux"))]
+impl OuterPtcDiagnosticTarget{
+    pub(crate) fn stamp(&self)->&str{self.target.stamp()}
+}
 impl OuterPtcPackageRead {
     pub(crate) fn open(project:&crate::study_project::StudyProject,tool:&str)->Result<Self>{
         ensure!(litshop_plugins::ptc_wire::is_name(tool),"Invalid outer PTC package ID");
@@ -288,6 +304,20 @@ impl OuterPtcPackageRead {
         {self.reader.stamp()}
         #[cfg(not(any(target_os="linux",windows)))]
         {bail!("Secure outer PTC package access unavailable")}
+    }
+    #[cfg(all(test,target_os="linux"))]
+    pub(crate) fn prepare_diagnostic_target(&self,attempt:Uuid)->Result<OuterPtcDiagnosticTarget>{
+        self.revalidate()?;
+        let target=self.reader.prepare_diagnostic_target(attempt)?;
+        self.revalidate()?;Ok(OuterPtcDiagnosticTarget{target})
+    }
+    #[cfg(all(test,target_os="linux"))]
+    pub(crate) fn publish_diagnostic_target(&self,target:OuterPtcDiagnosticTarget,bytes:&[u8],current:&dyn Fn()->Result<()>)->Result<OuterPtcDiagnosticPublication>{
+        self.revalidate()?;
+        // Project/held package and actual owner/package proof are checked
+        // before the namespace-changing link, and again after publication.
+        let checked=||{self.revalidate()?;current()};
+        self.reader.publish_diagnostic_target(target.target,bytes,&checked)
     }
     pub(crate) fn read_member(&self,leaf:&str,limit:usize)->Result<Vec<u8>>{
         ensure!(match leaf{"manifest.json"=>limit>0&&limit<=16384,"index.ts"|"main.py"=>limit>0&&limit<=65536,_=>false},"Invalid outer PTC source member");
@@ -1239,6 +1269,14 @@ mod linux {
         };
         let first=observe()?;ensure!(observe()?==first,"Outer PTC destination changed during observation");Ok(first)
     }
+    #[cfg(test)]
+    pub(super) struct OuterPtcDiagnosticTarget{
+        package_stamp:String,expected_log:Option<Identity>,held_log:Option<File>,leaf:String,stamp:String,
+    }
+    #[cfg(test)]
+    impl OuterPtcDiagnosticTarget{
+        pub(super) fn stamp(&self)->&str{&self.stamp}
+    }
     pub(super) struct OuterPtcPackageReader {
         project_path:PathBuf,library_path:PathBuf,tool:String,
         project:File,agents:File,tools:File,package:File,library:File,mounts:(u64,u64),
@@ -1270,6 +1308,112 @@ mod linux {
                 self.library_path.as_os_str().as_encoded_bytes(),self.tool.as_str(),self.mounts,id(&private_dir(&self.project)?),
                 id(&self.library.metadata()?),id(&private_dir(&self.agents)?),id(&private_dir(&self.tools)?),id(&private_dir(&self.package)?)))?);
             self.verify()?;Ok(stamp)
+        }
+        // A fixed per-attempt diagnostic member is the only new outer write
+        // capability, and this complete port remains test-only.
+        #[cfg(test)]
+        fn observe_diagnostic_directory(&self)->Result<Option<File>>{
+            self.verify()?;
+            let entry=match entry_at(&self.package,"log"){
+                Ok(entry)=>entry,
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+                Err(e)=>return Err(e.into()),
+            };
+            let expected=id(&private_dir(&entry)?);
+            let current=dir_at(&self.package,"log")?;
+            ensure!(id(&private_dir(&current)?)==expected,"outer diagnostic directory changed");
+            self.verify()?;Ok(Some(current))
+        }
+        #[cfg(test)]
+        fn verify_diagnostic_capacity(log:&File,leaf:&str)->Result<()>{
+            const MAX_DIAGNOSTIC_ENTRIES:usize=256;
+            let visible=names(log,MAX_DIAGNOSTIC_ENTRIES)?;
+            ensure!(visible.len()<MAX_DIAGNOSTIC_ENTRIES&&!visible.iter().any(|name|name.eq_ignore_ascii_case(leaf)),
+                "outer diagnostic destination unavailable");
+            ensure_missing(log,leaf)
+        }
+        #[cfg(test)]
+        pub(super) fn prepare_diagnostic_target(&self,attempt:Uuid)->Result<OuterPtcDiagnosticTarget>{
+            ensure!(!attempt.is_nil()&&attempt.get_version_num()==4,"invalid diagnostic attempt");
+            let package_stamp=self.stamp()?;
+            let leaf=format!("compile-{attempt}.log");
+            let held_log=self.observe_diagnostic_directory()?;
+            let expected_log=if let Some(log)=held_log.as_ref(){
+                Self::verify_diagnostic_capacity(log,&leaf)?;Some(id(&private_dir(log)?))
+            }else{None};
+            let stamp=hash(&serde_json::to_vec(&("litshop-outer-ptc-log-review-v1",&package_stamp,expected_log,&leaf))?);
+            self.verify()?;Ok(OuterPtcDiagnosticTarget{package_stamp,expected_log,held_log,leaf,stamp})
+        }
+        #[cfg(test)]
+        pub(super) fn publish_diagnostic_target(&self,target:OuterPtcDiagnosticTarget,bytes:&[u8],current:&dyn Fn()->Result<()>)->Result<OuterPtcDiagnosticPublication>{
+            // The upper compiler fixture constructs a bounded fixed-code
+            // record. No raw stderr/source/body or arbitrary caller path.
+            ensure!(!bytes.is_empty()&&bytes.len()<=4096&&bytes.iter().all(|b|b.is_ascii_alphanumeric()||b" _-:\n.".contains(b)),
+                "invalid bounded compile diagnostic");
+            ensure!(self.stamp()?==target.package_stamp,"outer diagnostic package changed");
+            current()?;
+            let log=match (target.expected_log,target.held_log){
+                (Some(expected),Some(held))=>{
+                    let named=self.observe_diagnostic_directory()?.context("outer diagnostic directory missing")?;
+                    ensure!(id(&private_dir(&named)?)==expected&&id(&private_dir(&held)?)==expected,
+                        "outer diagnostic directory changed");
+                    held
+                },
+                (None,None)=>{
+                    ensure!(self.observe_diagnostic_directory()?.is_none(),"outer diagnostic directory appeared");
+                    self.verify()?;current()?;
+                    // Strict create: an unexpected competing directory is
+                    // never accepted as the owner's reviewed missing state.
+                    mkdir(&self.package,"log")?;
+                    let named=self.observe_diagnostic_directory()?.context("outer diagnostic directory missing")?;
+                    ensure!(names(&named,1)?.is_empty(),"new outer diagnostic directory was populated");
+                    self.package.sync_all()?;named
+                },
+                _=>bail!("invalid outer diagnostic review"),
+            };
+            let log_id=id(&private_dir(&log)?);
+            let verify_named=||->Result<()>{
+                self.verify()?;
+                let named=self.observe_diagnostic_directory()?.context("outer diagnostic directory missing")?;
+                ensure!(id(&private_dir(&named)?)==log_id&&id(&private_dir(&log)?)==log_id,
+                    "outer diagnostic directory changed");
+                Ok(())
+            };
+            verify_named()?;Self::verify_diagnostic_capacity(&log,&target.leaf)?;
+            // An unnamed inode on the destination filesystem provides
+            // all-or-nothing name publication without writing a named
+            // temporary file elsewhere or displacing any previous log.
+            let mut file=open_how(log.as_raw_fd(),b".",libc::O_TMPFILE|libc::O_RDWR|libc::O_CLOEXEC,0o600,REL_RESOLVE)
+                .context("atomic outer diagnostic publication unavailable")?;
+            let before=file.metadata()?;
+            ensure!(before.is_file()&&before.uid()==euid()&&before.nlink()==0&&before.mode()&0o777==0o600,
+                "unsafe unnamed outer diagnostic");
+            file.write_all(bytes)?;file.sync_all()?;
+            let prepared=file.metadata()?;
+            ensure!(id(&prepared)==id(&before)&&prepared.len()==bytes.len() as u64&&prepared.nlink()==0,
+                "outer diagnostic staging changed");
+            let source=CString::new(format!("/proc/self/fd/{}",file.as_raw_fd()))?;
+            let leaf=CString::new(target.leaf.as_str())?;
+            verify_named()?;Self::verify_diagnostic_capacity(&log,&target.leaf)?;current()?;
+            verify_named()?;Self::verify_diagnostic_capacity(&log,&target.leaf)?;
+            // linkat never replaces an existing name. The only followed
+            // link is the kernel's own reference to our still-held inode;
+            // the destination is the held reviewed log directory fd.
+            ensure!(unsafe{libc::linkat(libc::AT_FDCWD,source.as_ptr(),log.as_raw_fd(),leaf.as_ptr(),libc::AT_SYMLINK_FOLLOW)}==0,
+                "outer diagnostic publication unavailable");
+            // From this point onward a name was published. Never report
+            // plain pre-publication denial or attempt an automatic replay.
+            let confirmed=(||->Result<()>{
+                let mut named=file_at(&log,&target.leaf)?;
+                let first=ordinary_file(&named)?;
+                ensure!(id(&first)==id(&prepared)&&first.len()==bytes.len() as u64,"published outer diagnostic changed");
+                let mut observed=Vec::new();(&mut named).take(4097).read_to_end(&mut observed)?;
+                let after=ordinary_file(&named)?;let reopened=file_at(&log,&target.leaf)?;
+                ensure!(observed.as_slice()==bytes&&unchanged(&first,&after)&&unchanged(&after,&ordinary_file(&reopened)?),
+                    "published outer diagnostic changed");
+                log.sync_all()?;self.package.sync_all()?;verify_named()?;current()?;Ok(())
+            })();
+            Ok(if confirmed.is_ok(){OuterPtcDiagnosticPublication::Published{sha256:hash(bytes)}}else{OuterPtcDiagnosticPublication::PublicationUnconfirmed})
         }
         pub(super) fn read_member(&self,leaf:&str,limit:usize)->Result<Vec<u8>>{
             self.verify()?;

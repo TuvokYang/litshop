@@ -16,6 +16,8 @@ use std::{
 mod compiler_scratch;
 #[cfg(target_os="linux")]
 mod managed_compiler;
+#[cfg(all(test,target_os="linux"))]
+mod outer_diagnostic_log;
 mod public_contract;
 pub use public_contract::DeclaredPtcContract;
 mod owner_compile_preview;

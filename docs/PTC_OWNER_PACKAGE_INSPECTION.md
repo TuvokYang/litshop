@@ -178,9 +178,60 @@ Source acceptance:
   side-effect sentinel and TypeScript's top-level throw must never run.
   Late scratch replacement or pin tampering must deny before launch.
 
-These new source tests await actual acceptance. Do not install or
-substitute missing test tools; report the relevant fixture unavailable.
+The exact Alpha 85 feature merge
+`74a5027705b9f08340840d934dad7a8c6032bf1c` passed a locked Linux Research
+test build (2m16s), both ordinary managed compiler tests and the actual
+held-FD Python 3.13 fixed-driver check (3/3). Valid and invalid Python
+source was checked without executing module code; late scratch replacement
+was denied. An actual pinned TypeScript 5.7.3 fixture was unavailable,
+so no TypeScript execution/check acceptance is claimed at this checkpoint.
+Do not install or substitute missing test tools.
 The native owner action still requires the separate exact outer package
 review and immutable per-attempt diagnostic publication
 `research/.agents/tools/<id>/log/compile-<host nonce>.log`; do not
 overwrite historical diagnostics or expose unchecked compiler output.
+
+### Atomic immutable outer compile diagnostic fixture (source)
+
+The new Linux `outer_diagnostic_log` port is compiled only in tests.
+It independently retains the actual `OuterPtcPackageRead` and held
+workspace lease with matching scope, package/manifest/source digests and
+live disclosure policy. Preparation is read-only and records the exact
+private log directory identity or verified absence plus a host-generated
+UUID filename and a one-use approval digest. A synthetic test-only
+diagnostic is visibly marked FIXTURE, never presented as actual compiler
+success. The payload has a 4 KiB bound and fixed result/category/line/column
+fields, no source code, raw stderr, environment, device path, or arbitrary
+caller-supplied output.
+
+Explicit approval and current proof are rechecked before creating the
+fixed directory or publishing. Existing private log directories must retain
+their identity. The Linux port writes an unnamed `O_TMPFILE` inode in the
+destination filesystem, syncs it and then uses atomic no-replace `linkat`
+to the single reviewed `log/compile-<uuid>.log` filename, followed by
+exact ordinary-file identity/byte readback and log/package directory fsync.
+There is no named compiler scratch file in the outer package or fallback to
+a different filesystem, no overwrite/deletion of prior logs or unknown
+files, and no write to the inner workspace tools directory. A destination
+that cannot support the atomic operation is unavailable; no silent
+non-atomic fallback. An existing name collision or log directory beyond
+the bounded 256-member scan is denied, preserving all entries. A
+post-link durability/currentness/readback failure is explicitly
+PublicationUnconfirmed, not a rejection that can be automatically
+retried. Same-user changes after the last check remain outside the
+cooperating lease boundary.
+
+Source acceptance (Linux private-root fixture):
+
+`cargo test --locked --offline -p litshop-research --lib study_ptc_compiler::outer_diagnostic_log::tests:: -- --test-threads=1 --nocapture`
+
+Five actual filesystem fixture cases cover exact immutable bytes and
+multiple records, decline/stale source/disclosure denial and invalid code,
+symlink/replaced directory or package and name collision, post-publication
+unconfirmed with the record preserved, and bounded full directory without
+deletion. These tests are awaiting actual linking/run at this checkpoint.
+They use synthetic fixture diagnostics, not real compiler results.
+The production log/compile action requires the actual managed compiler
+outcome, exact package/owner review and a guarded native action instead
+of these test-only constructors. No executable permission, plugin runtime,
+new Agent grant, production compile UI or Windows claim is introduced.
