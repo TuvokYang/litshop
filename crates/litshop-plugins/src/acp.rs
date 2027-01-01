@@ -231,6 +231,7 @@ pub struct AcpSessionSetup {
     pub(crate) task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,
     pub(crate) project_launch:Option<crate::turn_transcript::TranscriptScope>,
     pub(crate) independent_workspace_id:Option<String>,
+    pub(crate) reader_history_actor:Option<String>,
     pub(crate) security_alerts:Option<crate::execution_security_signal::SecurityAlertChannel>,
     pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
     pub(crate) xml_lazy:Option<Arc<dyn LazyNativeView>>,
@@ -251,9 +252,17 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,xml_main_coordinator_id:None,expected_tool_transport:None,reviewed_compaction_digest:None,native_loop:None,project_launch:None,independent_workspace_id:None,task_attempt:None,security_alerts:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,xml_main_coordinator_id:None,expected_tool_transport:None,reviewed_compaction_digest:None,native_loop:None,project_launch:None,independent_workspace_id:None,reader_history_actor:None,task_attempt:None,security_alerts:None })
     }
 
+    /// Only a new, tool-free reading assistant may accept a separately
+    /// reviewed saved-history first turn. This is an identity label, never
+    /// a workspace, research task, MCP or native tool grant.
+    pub fn for_reviewed_reader_history(mut self,local:&str)->Result<Self>{
+        let id=uuid::Uuid::parse_str(local)?;
+        ensure!(!id.is_nil()&&id.get_version_num()==4&&id.to_string()==local&&self.reader_history_actor.is_none(),"Invalid reviewed reader actor");
+        self.reader_history_actor=Some(local.to_owned());self.validate_workload_catalog()?;Ok(self)
+    }
     /// Bind an app-launched research conversation before any process spawn.
     /// This labels ownership; it grants no library or workspace access.
     pub fn for_project(mut self,project_id:&str,project_revision:u64)->Result<Self>{
@@ -370,6 +379,11 @@ impl AcpSessionSetup {
     /// profile capability flag. Both raw and lazy native names are checked
     /// against the full immutable ceiling; XML checks its full reviewed list.
     pub(crate) fn validate_workload_catalog(&self)->Result<()> {
+        if self.reader_history_actor.is_some(){
+            ensure!(self.native.is_none()&&self.system_prompt.is_none()&&self.project_launch.is_none()&&self.task_attempt.is_none()
+                &&self.independent_workspace_id.is_none()&&self.security_alerts.is_none()&&self.native_loop.is_none()&&self.xml_lazy.is_none()
+                &&self.xml_catalog.is_none()&&self.lifecycle_renewal.is_none()&&self.reviewed_compaction_digest.is_none(),"Reader history requires exact tool-free native owner actor");
+        }
         let has_child=self.native.as_ref().is_some_and(|n|n.names.contains("run_subagent"))
             ||self.xml_catalog.as_ref().is_some_and(|(n,_)|n.contains("run_subagent"));
         ensure!(!has_child||(self.independent_workspace_id.is_some()&&self.project_launch.is_none()&&self.task_attempt.is_none()),
@@ -415,6 +429,7 @@ impl AcpSessionSetup {
         let workspace=self.native.as_ref().is_some_and(|n|n.names.iter().any(|v|crate::workspace_wire::is_workspace_tool(v)))
             ||self.xml_catalog.as_ref().is_some_and(|(names,_)|names.iter().any(|v|crate::workspace_wire::is_workspace_tool(v)));
         self.independent_workspace_id.as_deref().is_none_or(|id|id==local)
+            &&self.reader_history_actor.as_deref().is_none_or(|id|id==local)
             &&self.xml_main_coordinator_id.as_deref().is_none_or(|id|id==local)
             &&(!workspace||self.project_launch.is_some()||self.independent_workspace_id.is_some())
     }
@@ -2347,6 +2362,7 @@ impl AcpClient {
         choices: &[AcpConfigChoice],
         mut on_event: impl FnMut(AcpEvent),
     ) -> Result<Value> {
+        ensure!(self.session_setup.reader_history_actor.is_none(),"Reviewed reader history requires a new session, not load");
         if !self.capability("/loadSession"){return Err(AcpConnectFailure::LoadUnsupported.into());}
         check_session_id(id)?;
         ensure!(!self.sessions.contains(id), "ACP session already attached");
@@ -2392,6 +2408,7 @@ impl AcpClient {
         id: &str,
         choices: &[AcpConfigChoice],
     ) -> Result<Value> {
+        ensure!(self.session_setup.reader_history_actor.is_none(),"Reviewed reader history requires a new session, not resume");
         if !self.capability("/sessionCapabilities/resume"){return Err(AcpConnectFailure::ResumeUnsupported.into());}
         check_session_id(id)?;
         ensure!(!self.sessions.contains(id), "ACP session already attached");
@@ -2503,7 +2520,11 @@ impl AcpClient {
         if self.cancel.load(Ordering::Acquire){return self.finish_unsent_cancel();}
         ensure!(authorized,"Reviewed research session authority unavailable");
         let project=self.session_setup.project_launch.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
-        let projected=if self.session_setup.native_loop.is_some()||self.session_setup.xml_catalog.is_some(){
+        let projected=if self.session_setup.reader_history_actor.is_some()&&release.is_some(){
+            // Exact owner-reviewed history cannot be silently rewritten under a changed credential policy.
+            self.result_guard.check_bytes(text.as_bytes())?;
+            ensure!(self.result_guard.project_prompt_for_scope(text,project)?==text,"Reviewed reader history changed under disclosure policy");text.to_owned()
+        }else if self.session_setup.native_loop.is_some()||self.session_setup.xml_catalog.is_some(){
             self.result_guard.check_bytes(text.as_bytes())?;text.to_owned()
         }else{self.result_guard.project_prompt_for_scope(text,project)?};
         let prompt=crate::prompt_content::scoped_blocks(&projected,attachments,self.prompt_capabilities(),environment)?;
