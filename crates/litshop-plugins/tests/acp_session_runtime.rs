@@ -130,6 +130,7 @@ fn actual_session_config_idle_updates_exact_cas_and_provider_dependency_state() 
         changed.config_revision > a.config_revision
             && changed.runtime_revision > a.runtime_revision
     );
+    assert_eq!(changed.cache_reuse_warning_revision,Some(changed.config_revision));
     assert_eq!(current(&changed, "thought"), select("max"));
     assert_eq!(current(&changed, "context"), select("1m"));
     let effort = changed
@@ -175,6 +176,7 @@ fn actual_session_config_idle_updates_exact_cas_and_provider_dependency_state() 
         .unwrap();
     let rejected = wait(&manager, "a", |s| ready(s) && s.runtime_error.is_some());
     assert_eq!(current(&rejected, "context"), select("1m"));
+    assert_eq!(rejected.cache_reuse_warning_revision,fast.cache_reuse_warning_revision,"candidate-only refused change does not create a new warning");
     assert!(rejected.config_revision > fast.config_revision);
     assert!(manager.set_config_option("a", rejected.config_revision, "context", select("200k")).is_err());
     assert!(manager.set_config_option("a", fast.config_revision, "context", select("2m")).is_err());
@@ -428,4 +430,68 @@ fn actual_research_capacity_controls_are_exact_advertised_choices_not_token_esti
     let changed=wait(&manager,"capacity",|s|ready(s)&&current(s,"contextWindow")==select("200k"));
     assert!(changed.usage.context.is_none());
     manager.close("capacity").unwrap();wait(&manager,"capacity",|s|s.phase==SessionPhase::Closed);
+}
+
+#[test]
+fn actual_cache_reuse_advisory_waits_for_real_prompt_start_and_exact_changed_revision(){
+    use litshop_plugins::acp::{AcpConfigChoice,AcpSessionSetup};
+    use serde_json::json;
+    use std::sync::{Arc,Mutex,Condvar,mpsc,atomic::{AtomicBool,Ordering}};
+    let armed=Arc::new(AtomicBool::new(false));
+    let release=Arc::new((Mutex::new(false),Condvar::new()));
+    let (entered_tx,entered_rx)=mpsc::sync_channel::<()>(1);
+    let a=armed.clone();let r=release.clone();
+    let setup=AcpSessionSetup::default().with_session_authority_guard(move||{
+        // Same real pre-writer gate as the cancellation acceptance fixture;
+        // use a deterministic handshake, not a sleep or provider simulation.
+        if thread::current().name()==Some("lit-acp-conversation")&&a.swap(false,Ordering::AcqRel){
+            entered_tx.send(()).unwrap();
+            let state=r.0.lock().unwrap();
+            let (state,timeout)=r.1.wait_timeout_while(state,Duration::from_secs(8),|released|!*released).unwrap();
+            return *state&&!timeout.timed_out();
+        }
+        true
+    });
+    let mut profile=AgentProfile::new("Controlled cache warning fixture".into(),PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture"))).unwrap();
+    profile.args=vec!["--capacity-controls".into()];profile.timeout_seconds=10;
+    let choices=vec![
+        AcpConfigChoice{config_id:"contextWindow".into(),kind:None,value:json!("1m")},
+        AcpConfigChoice{config_id:"maxOutputTokens".into(),kind:None,value:json!("8192")},
+    ];
+    let id=uuid::Uuid::new_v4().to_string();let mut manager=SessionManager::new();
+    manager.open_new_with_setup(id.clone(),profile.review().unwrap(),choices,setup,true,|_|None).unwrap();
+    let ready=|s:&SessionStatus|s.phase==SessionPhase::Ready&&!s.config_pending;
+    let initial=wait(&manager,&id,ready);
+    assert_eq!(initial.cache_reuse_warning_revision,None,"initial reviewed defaults are not a model switch");
+    manager.set_config_option(&id,initial.config_revision,"maxOutputTokens",select("4096")).unwrap();
+    let changed=wait(&manager,&id,|s|ready(s)&&current(s,"maxOutputTokens")==select("4096"));
+    let original=changed.cache_reuse_warning_revision.unwrap();assert_eq!(original,changed.config_revision);
+    assert!(manager.send(&id,"owner denied".into(),false).is_err());
+    assert_eq!(manager.status(&id).unwrap().cache_reuse_warning_revision,Some(original));
+    // Real locally admitted turn cancelled before physical prompt dispatch.
+    armed.store(true,Ordering::Release);
+    let unsent=manager.send(&id,"never-dispatch-cache".into(),true).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    manager.cancel(&id,unsent).unwrap();*release.0.lock().unwrap()=true;release.1.notify_all();
+    let after_cancel=wait(&manager,&id,|s|ready(s)&&s.completed_turn==Some(unsent));
+    assert_eq!(manager.last_turn(&id).unwrap().result.stop_reason,"cancelled_before_dispatch");
+    assert_eq!(after_cancel.cache_reuse_warning_revision,Some(original));
+    let refuse=manager.send(&id,"refuse without starting".into(),true).unwrap();
+    let refused=wait(&manager,&id,|s|ready(s)&&s.completed_turn==Some(refuse));
+    assert_eq!(manager.last_turn(&id).unwrap().result.stop_reason,"refusal");
+    assert_eq!(refused.cache_reuse_warning_revision,Some(original));
+    // An actual new selection observed during the previous config's prompt
+    // must survive its normal provider completion; it has not yet been tried.
+    let in_flight=manager.send(&id,"change during active turn".into(),true).unwrap();
+    let newer=wait(&manager,&id,|s|ready(s)&&s.completed_turn==Some(in_flight));
+    assert_eq!(current(&newer,"contextWindow"),select("200k"));
+    let next=newer.cache_reuse_warning_revision.unwrap();assert!(next>original);
+    let completed=manager.send(&id,"finish reviewed configuration".into(),true).unwrap();
+    let after=wait(&manager,&id,|s|ready(s)&&s.completed_turn==Some(completed));
+    assert_eq!(after.cache_reuse_warning_revision,None);
+    assert!(after.config_revision>newer.config_revision,"actual label-only update was observed");
+    let candidates=manager.send(&id,"candidate-only update".into(),true).unwrap();
+    let after=wait(&manager,&id,|s|ready(s)&&s.completed_turn==Some(candidates));
+    assert_eq!(after.cache_reuse_warning_revision,None);
+    manager.close(&id).unwrap();wait(&manager,&id,|s|s.phase==SessionPhase::Closed);
 }
