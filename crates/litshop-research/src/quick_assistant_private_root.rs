@@ -147,6 +147,34 @@ impl PrivateRoot{
         Self::verify_member(&self.session,"workspace",&self.workspace)?;Self::verify_member(&self.workspace,"tmp",&self.tmp)?;
         ensure!(identity(&ordinary_dir(&self.path)?)?==identity(&self.workspace)?,"Quick Assistant workspace changed");Ok(())
     }
+    /// Exact selected regular file under the reaped workspace. O_PATH
+    /// pins the original inode before opening it for data, avoiding an
+    /// accidental open of a replaced FIFO/device. No symlinks or mounts.
+    pub(super) fn read_candidate(&self,path:&str,max_bytes:usize)->Result<super::quick_assistant_lifecycle::QuickArtifactCandidate>{
+        use super::quick_assistant_lifecycle::QuickArtifactCandidate;
+        ensure!((1..=16*1024*1024).contains(&max_bytes),"Quick Assistant artifact byte limit");
+        self.verify_current()?;
+        let mut members=path.split('/').collect::<Vec<_>>();
+        let name=members.pop().context("Empty Quick Assistant artifact path")?;
+        ensure!(members.len()<=32,"Quick Assistant artifact path too deep");
+        let mut parent=self.workspace.try_clone()?;
+        for component in members{
+            let next=open_at(&parent,&cstr(component)?,libc::O_PATH|libc::O_DIRECTORY,0)?;
+            let m=next.metadata()?;ensure!(m.is_dir()&&m.uid()==unsafe{libc::geteuid()},"Foreign Quick Assistant artifact directory");
+            parent=next;
+        }
+        let leaf=cstr(name)?;
+        let pinned=open_at(&parent,&leaf,libc::O_PATH,0)?;
+        let stamp=artifact_stamp(&pinned,max_bytes)?;
+        // /proc/self/fd addresses the already held regular inode, not an
+        // agent path. Absence of proc or inconsistent stat fails closed.
+        let mut file=File::open(format!("/proc/self/fd/{}",pinned.as_raw_fd()))?;
+        ensure!(artifact_stamp(&file,max_bytes)?==stamp,"Quick Assistant artifact identity changed");
+        let mut bytes=Vec::new();Read::by_ref(&mut file).take((max_bytes+1) as u64).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=max_bytes&&bytes.len() as u64==file.metadata()?.len()&&artifact_stamp(&file,max_bytes)?==stamp,"Quick Assistant artifact changed while read");
+        ensure!(artifact_stamp(&open_at(&parent,&leaf,libc::O_PATH,0)?,max_bytes)?==stamp,"Quick Assistant artifact name changed");
+        self.verify_current()?;Ok(QuickArtifactCandidate{bytes,identity:stamp})
+    }
     /// Refuse even a single unclassified entry, including a symlink,
     /// mount point, arbitrary empty directory, or partially archived file.
     /// Only the three actual host-created fixed dirs may be removed.
@@ -175,6 +203,11 @@ impl PrivateRoot{
         if !remove_dir(&self.base,&self.session_name)?{return Ok(false)}
         self.removed_session=true;self.base.sync_all()?;self.verify_base()?;Ok(true)
     }
+}
+fn artifact_stamp(file:&File,max_bytes:usize)->Result<String>{
+    let m=file.metadata()?;
+    ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.nlink()==1&&m.uid()==unsafe{libc::geteuid()}&&m.len()<=max_bytes as u64,"Invalid Quick Assistant artifact member");
+    Ok(format!("{:016x}:{:016x}:{}:{}:{}:{}:{}",m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()))
 }
 fn remove_dir(parent:&File,name:&str)->Result<bool>{
     let name=cstr(name)?;

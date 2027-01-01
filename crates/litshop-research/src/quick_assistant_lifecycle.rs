@@ -66,7 +66,7 @@ impl QuickAssistantReview{
     pub fn prepare(chat_id:Uuid,library:&Path,research_base:&Path)->Result<Self>{
         Self::prepare_at(chat_id,&device_base()?,library,research_base)
     }
-    fn prepare_at(chat_id:Uuid,base:&Path,library:&Path,research_base:&Path)->Result<Self>{
+    pub(crate) fn prepare_at(chat_id:Uuid,base:&Path,library:&Path,research_base:&Path)->Result<Self>{
         ensure!(chat_id.get_version_num()==4,"Invalid quick assistant conversation");
         #[cfg(target_os="linux")]{
             let state=QuickAssistantState::new(chat_id);
@@ -89,13 +89,14 @@ impl QuickAssistantReview{
         }
     }
 }
-/// Host/archive bridge: implement only with a concrete finalized ordinary
-/// QuickChatArchiveWitness and its exact ChatCatalog verification. No
-/// model/RPC bytes, arbitrary callback, success boolean or disk path can
-/// serve as a proof. This is crate-private; the actual writer owns the port.
-pub(crate) trait VerifiedQuickArchive{
-    fn verify_finalized(&self,chat:Uuid,epoch:Option<&str>)->Result<u64>;
+use crate::agent_chat_catalog::{ChatCatalog,QuickChatWriter,QuickChatArchiveWitness,QuickChatOutcome};
+use litshop_plugins::execution_result_guard::ResultGuard;
+fn verified_archive(proof:&QuickChatArchiveWitness,state:&QuickAssistantState)->Result<u64>{
+    ensure!(proof.chat_id()==state.chat_id.to_string()&&proof.session_epoch()==state.epoch.as_deref(),"Quick Assistant archive actor differs");
+    proof.verify_persisted()?;Ok(proof.revision())
 }
+/// Exact local physical file witness; opaque outside the host/archive ports.
+pub(crate) struct QuickArtifactCandidate{pub(crate) bytes:Vec<u8>,pub(crate) identity:String}
 /// Sole owner of one actual SessionManager and the private temporary root.
 /// Ordinary panel hide/show does not drop this owner. After Stop, keep it in
 /// a background owner/reaper until phase is ArchivePending/CleanupPending.
@@ -175,23 +176,15 @@ impl QuickAssistantHost{
         ensure!(self.state.epoch.as_ref()==Some(&status.session_epoch),"Quick Assistant actor changed");
         Ok(&mut self.sessions)
     }
-    /// Exact explicit single turn. The existing ACP owner admission receipt
+    /// Exact explicit next turn, only while no earlier turn is outstanding. The existing ACP owner admission receipt
     /// is a mailbox receipt, not final provider completion. The archive
     /// adapter must durably retain the corresponding user text and stop on
     /// any save uncertainty; no automatic retry or next turn is granted.
     pub(crate) fn send_reviewed_text(&mut self,epoch:&str,text:String,approved:bool)->Result<u64>{
-        ensure!(self.state.epoch.as_deref()==Some(epoch)&&approved&&self.turn_admitted.is_none(),"Quick Assistant requires one exact reviewed turn");
+        ensure!(self.state.epoch.as_deref()==Some(epoch)&&approved&&self.turn_admitted.is_none(),"Quick Assistant requires one exact reviewed outstanding turn");
         let id=self.state.chat_id.to_string();
         let sent=self.active_session()?.send(&id,text,true);
         match sent{Ok(turn)=>{self.turn_admitted=Some(turn);Ok(turn)},Err(e)=>{let _=self.request_stop();Err(e)}}
-    }
-    /// Call after the archive adapter has captured the actual terminal
-    /// event/history. A completed physical turn never admits another send.
-    pub(crate) fn close_after_observed_turn(&mut self)->Result<bool>{
-        let Some(turn)=self.turn_admitted else{return Ok(false)};
-        let Some(status)=self.actor_status()else{return Ok(false)};
-        if status.completed_turn==Some(turn)||matches!(status.phase,litshop_plugins::acp_sessions::SessionPhase::Failed|litshop_plugins::acp_sessions::SessionPhase::Closed){self.request_stop()?;return Ok(true)}
-        Ok(false)
     }
     pub(crate) fn drain_actual_updates(&self)->Result<Vec<litshop_plugins::acp_sessions::SessionUpdate>>{
         ensure!(self.sessions.owned_worker_count()==1,"Quick Assistant actor unavailable");
@@ -227,12 +220,21 @@ impl QuickAssistantHost{
         self.transition(QuickAssistantPhase::ArchivePending,self.state.epoch.clone(),None)?;
         Ok(true)
     }
+    /// Actual reaped private source observation. The archive worker's
+    /// selected path is a typed workspace-relative path, never a model
+    /// supplied absolute locator. No file mutation.
+    pub(crate) fn read_artifact_candidate(&self,path:&crate::study_workspace::RelativePath,max_bytes:usize)->Result<QuickArtifactCandidate>{
+        ensure!(matches!(self.state.phase,QuickAssistantPhase::ArchivePending|QuickAssistantPhase::CleanupPending)
+            &&self.sessions.owned_worker_count()==0&&!self.journal_fault,"Quick Assistant artifact actor not reaped");
+        #[cfg(target_os="linux")]{self.root.as_ref().context("No reviewed temporary root")?.read_candidate(path.as_str(),max_bytes)}
+        #[cfg(not(target_os="linux"))]{let _=(path,max_bytes);anyhow::bail!("Verified Quick Assistant artifact source unavailable")}
+    }
     /// Requires the archive adapter's actual durable typed receipt after
     /// the sole actor was joined. The current source intentionally has no
     /// general artifact persistence/temporary file deletion authority.
-    pub(crate) fn finalize_archive(&mut self,proof:&impl VerifiedQuickArchive)->Result<()>{
+    pub(crate) fn finalize_archive(&mut self,proof:&QuickChatArchiveWitness)->Result<()>{
         ensure!(self.state.phase==QuickAssistantPhase::ArchivePending&&self.sessions.owned_worker_count()==0,"Quick Assistant actor not reaped");
-        let revision=proof.verify_finalized(self.state.chat_id,self.state.epoch.as_deref())?;
+        let revision=verified_archive(proof,&self.state)?;
         ensure!(revision>0,"Quick Assistant archive receipt missing");
         self.transition(QuickAssistantPhase::CleanupPending,self.state.epoch.clone(),Some(revision))
     }
@@ -240,9 +242,9 @@ impl QuickAssistantHost{
     /// Only fixed owner-created, empty directory members are retired;
     /// every unknown file or directory blocks. A future committed artifact
     /// bridge must explicitly verify those bytes before admitting deletion.
-    pub(crate) fn cleanup(&mut self,proof:&impl VerifiedQuickArchive)->Result<bool>{
+    pub(crate) fn cleanup(&mut self,proof:&QuickChatArchiveWitness)->Result<bool>{
         ensure!(self.state.phase==QuickAssistantPhase::CleanupPending&&self.sessions.owned_worker_count()==0&&!self.journal_fault,"Quick Assistant cleanup not admitted");
-        let revision=proof.verify_finalized(self.state.chat_id,self.state.epoch.as_deref())?;
+        let revision=verified_archive(proof,&self.state)?;
         ensure!(self.state.archive_revision==Some(revision),"Quick Assistant archived revision changed");
         #[cfg(target_os="linux")]if let Some(root)=self.root.as_mut(){if !root.remove_empty_tree()?{return Ok(false)}}
         self.transition(QuickAssistantPhase::Cleaned,self.state.epoch.clone(),Some(revision))?;
@@ -272,6 +274,140 @@ impl Drop for QuickAssistantHost{
         });
     }
 }
+/// Complete actual interactive owner lane. Keep this entity on a host worker
+/// across view collapse/close. ChatCatalog is ordinary durable history, not
+/// the ephemeral artifact root. Neither a modal nor a model owns this lease.
+pub struct QuickAssistantConversation{
+    host:QuickAssistantHost,catalog:ChatCatalog,writer:Option<QuickChatWriter>,archive:Option<QuickChatArchiveWitness>,
+    guard:ResultGuard,outcome:QuickChatOutcome,archive_uncertain:bool,cleanup_attempted:bool,
+}
+pub struct QuickAssistantPoll{
+    pub state:QuickAssistantState,pub actual_status:Option<SessionStatus>,
+    pub actual_updates:Vec<litshop_plugins::acp_sessions::SessionUpdate>,
+    pub archive_uncertain:bool,pub cleanup_pending:bool,
+}
+impl QuickAssistantConversation{
+    pub fn create(host:QuickAssistantHost,title:&str,guard:ResultGuard)->Result<Self>{
+        Self::create_at(host,ChatCatalog::device()?,title,guard)
+    }
+    fn create_at(mut host:QuickAssistantHost,mut catalog:ChatCatalog,title:&str,guard:ResultGuard)->Result<Self>{
+        ensure!(host.state.phase==QuickAssistantPhase::Created&&host.owned_worker_count()==0,"Quick Assistant already open");
+        host.sessions.set_result_guard(guard.clone())?;
+        let writer=QuickChatWriter::create(&mut catalog,&host.state.chat_id.to_string(),title,&guard)?;
+        Ok(Self{host,catalog,writer:Some(writer),archive:None,guard,outcome:QuickChatOutcome::Closed,archive_uncertain:false,cleanup_attempted:false})
+    }
+    pub fn state(&self)->&QuickAssistantState{self.host.state()}
+    pub fn actor_status(&self)->Option<SessionStatus>{self.host.actor_status()}
+    pub fn archive(&self)->Option<&QuickChatArchiveWitness>{self.archive.as_ref()}
+    pub fn owned_worker_count(&self)->usize{self.host.owned_worker_count()}
+    pub fn can_send(&self)->bool{
+        self.host.state.phase==QuickAssistantPhase::Active&&!self.archive_uncertain&&self.host.turn_admitted.is_none()
+            &&self.actor_status().is_some_and(|s|s.phase==litshop_plugins::acp_sessions::SessionPhase::Ready&&s.active_turn.is_none())
+    }
+    /// Construct the actual launch review for an owner-selected Assistant
+    /// profile with an exact private CWD override. Never persist that override
+    /// to the saved profile or use a formal project/workspace as CWD.
+    pub fn review_launch(&self,profile:&litshop_plugins::agent_profiles::AgentProfile)->Result<litshop_plugins::agent_profiles::AgentLaunchReview>{
+        ensure!(self.state().phase==QuickAssistantPhase::Created&&profile.allows_role(litshop_plugins::agent_profiles::AgentRoleKind::Assistant),"Quick Assistant launch selection changed");
+        #[cfg(target_os="linux")]if let Some(root)=&self.host.root{root.verify_current()?;}
+        let mut reviewed=profile.clone();reviewed.cwd=self.host.temporary_workspace().map(Path::to_owned);
+        reviewed.review()
+    }
+    pub fn open_reviewed(&mut self,review:litshop_plugins::agent_profiles::AgentLaunchReview,approved:bool,
+        auth:impl FnOnce(&[litshop_plugins::acp::AcpAuthMethod])->Option<String>+Send+'static)->Result<()>{
+        let result=self.host.open_reviewed(review,approved,auth);
+        if result.is_err()&&self.state().phase!=QuickAssistantPhase::Created{self.outcome=QuickChatOutcome::Failed;}
+        result
+    }
+    pub fn send_text(&mut self,epoch:&str,text:String,approved:bool)->Result<u64>{
+        ensure!(self.can_send()&&self.writer.as_ref().is_some_and(|w|w.session_epoch()==Some(epoch)&&w.active_turn().is_none()),"Quick Assistant turn unavailable");
+        self.guard.check_bytes(text.as_bytes())?;
+        let turn=self.host.send_reviewed_text(epoch,text.clone(),approved)?;
+        if let Err(e)=self.writer.as_mut().unwrap().append_admitted_user(&mut self.catalog,epoch,turn,&text,&self.guard){
+            self.archive_uncertain=true;self.outcome=QuickChatOutcome::Interrupted;let _=self.host.request_stop();return Err(e)
+        }
+        self.outcome=QuickChatOutcome::Interrupted;Ok(turn)
+    }
+    pub fn request_stop(&mut self)->Result<()>{
+        if self.outcome!=QuickChatOutcome::Completed&&self.outcome!=QuickChatOutcome::Failed{
+            self.outcome=if self.host.turn_admitted.is_some(){QuickChatOutcome::Cancelled}else{QuickChatOutcome::Closed};
+        }
+        self.host.request_stop()
+    }
+    fn fail_archive(&mut self){self.archive_uncertain=true;self.outcome=QuickChatOutcome::Interrupted;let _=self.host.request_stop();}
+    /// Observe actual transport output and complete the archive before
+    /// an idle successful turn. No completion-card record, automatic next
+    /// prompt, task launch or silent replay is created.
+    pub fn poll(&mut self)->Result<QuickAssistantPoll>{
+        if self.state().phase==QuickAssistantPhase::Opening&&self.host.sessions.try_observed_status(&self.state().chat_id.to_string()).is_some(){
+            match self.host.bind_actual_actor(){
+                Ok(epoch)=>{
+                    if self.writer.as_mut().context("Quick Assistant archive writer missing")?.bind_actor(&mut self.catalog,&epoch).is_err(){self.fail_archive();}
+                },
+                Err(_)=>{self.fail_archive();}
+            }
+        }
+        let status=self.actor_status();
+        let updates=if self.host.owned_worker_count()==1{self.host.drain_actual_updates().unwrap_or_default()}else{vec![]};
+        if !self.archive_uncertain&&matches!(self.state().phase,QuickAssistantPhase::Active|QuickAssistantPhase::Stopping){
+            if let Some(status)=&status{
+                let terminal=self.writer.as_ref().and_then(|w|w.active_turn()).filter(|t|status.completed_turn==Some(*t)&&status.active_turn.is_none());
+                if let Some(turn)=terminal{
+                    let record=self.host.actual_history().ok().and_then(|h|h.turns.into_iter().find(|t|t.turn==turn));
+                    if let Some(saved)=record{
+                        let outcome=if saved.result.stop_reason=="end_turn"{QuickChatOutcome::Completed}else if self.state().phase==QuickAssistantPhase::Stopping{QuickChatOutcome::Cancelled}else{QuickChatOutcome::Interrupted};
+                        let epoch=status.session_epoch.as_str();
+                        match self.writer.as_mut().unwrap().complete_turn(&mut self.catalog,epoch,turn,outcome,&saved.result.text,&self.guard){
+                            Ok(())=>{
+                                self.outcome=outcome;
+                                if outcome==QuickChatOutcome::Completed&&self.state().phase==QuickAssistantPhase::Active{
+                                    // Real terminal result and durable exact archive append.
+                                    // Keep this same actor idle for the next explicit owner turn.
+                                    self.host.turn_admitted=None;
+                                }else{let _=self.host.request_stop();}
+                            },
+                            Err(_)=>self.fail_archive(),
+                        }
+                    }else{self.fail_archive();}
+                }
+                if matches!(status.phase,litshop_plugins::acp_sessions::SessionPhase::Failed|litshop_plugins::acp_sessions::SessionPhase::Closed)&&self.state().phase==QuickAssistantPhase::Active{
+                    self.outcome=QuickChatOutcome::Failed;let _=self.host.request_stop();
+                }
+            }
+        }
+        if self.state().phase==QuickAssistantPhase::Stopping{
+            // Always continue actual reaping even if archive/journal failed.
+            if let Err(_)=self.host.poll_reap(){self.archive_uncertain=true;}
+        }
+        if self.state().phase==QuickAssistantPhase::ArchivePending&&!self.archive_uncertain{
+            if let Some(writer)=self.writer.take(){
+                match writer.finish(&mut self.catalog,self.outcome){
+                    Ok(witness)=>{
+                        self.archive=Some(witness);
+                        if self.host.finalize_archive(self.archive.as_ref().unwrap()).is_err(){self.archive_uncertain=true;}
+                    },
+                    Err(_)=>{self.archive_uncertain=true;}
+                }
+            }
+        }
+        if self.state().phase==QuickAssistantPhase::CleanupPending&&!self.cleanup_attempted&&!self.archive_uncertain{
+            self.cleanup_attempted=true;
+            // Unknown files or archive/source errors remain pending: no auto
+            // retry, no deletion of unclassified outputs.
+            if let Some(proof)=&self.archive{let _=self.host.cleanup(proof);}
+        }
+        Ok(QuickAssistantPoll{state:self.state().clone(),actual_status:if self.host.owned_worker_count()==0{None}else{status},actual_updates:updates,archive_uncertain:self.archive_uncertain||self.host.cleanup_uncertain(),
+            cleanup_pending:self.state().phase==QuickAssistantPhase::CleanupPending})
+    }
+    /// Explicit owner action after inspecting a pending cleanup. Rechecks
+    /// actual finalized archive and exact held private directory identities.
+    pub fn retry_cleanup(&mut self,approved:bool)->Result<bool>{
+        ensure!(approved&&!self.archive_uncertain,"Quick Assistant cleanup not approved");
+        self.host.cleanup(self.archive.as_ref().context("Missing finalized Quick Assistant archive")?)
+    }
+    pub(crate) fn artifact_host(&self)->&QuickAssistantHost{&self.host}
+    pub(crate) fn artifact_catalog(&mut self)->&mut ChatCatalog{&mut self.catalog}
+}
 /// Read-only crash/restart inspection. No PID guess, archive replay, root
 /// recreation or automatic deletion. Unknown/truncated journal is an error,
 /// not evidence of success. UI should surface unresolved cleanup.
@@ -295,4 +431,79 @@ mod tests{
         assert!(!created.follows(&next));
         assert!(!execution_available()&&!network_tool_available());
     }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="controlled local Python ACP, isolated XDG_CONFIG_HOME/TMPDIR; not a provider sandbox attestation"]
+    fn actual_quick_assistant_two_turns_same_actor_explicit_stop_archive_and_cleanup()->Result<()>{
+        use std::{fs,os::unix::fs::PermissionsExt,time::Instant,thread};
+        use litshop_plugins::agent_profiles::AgentProfile;
+        let tmp=tempfile::tempdir()?;
+        let device=tmp.path().join("device");fs::create_dir(&device)?;
+        let library=tmp.path().join("library");let research=tmp.path().join("studies");
+        fs::create_dir(&library)?;fs::create_dir(&research)?;
+        fs::write(library.join("canary"),b"library")?;fs::write(research.join("canary"),b"research")?;
+        let base=device.join("quick-assistant-transient");
+        let id=Uuid::new_v4();
+        let host=QuickAssistantReview::prepare_at(id,&base,&library,&research)?.approve(true)?;
+        let workspace=host.temporary_workspace().unwrap().to_owned();
+        let journal_id=host.state().lease_id;
+        let db_path=tmp.path().join("chat.sqlite3");let db=ChatCatalog::open(&db_path)?;
+        let mut quick=QuickAssistantConversation::create_at(host,db,"Quick fixture",ResultGuard::default())?;
+        let exe=tmp.path().join("quick-peer");
+        fs::write(&exe,include_str!("../tests/fixtures/quick_assistant_peer.py"))?;
+        fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
+        let mut profile=AgentProfile::new("Controlled quick fixture".into(),exe)?;
+        profile.timeout_seconds=10;
+        let review=quick.review_launch(&profile)?;
+        assert_eq!(review.cwd(),Some(workspace.as_path()));
+        quick.open_reviewed(review,true,|_|None)?;
+        let deadline=Instant::now()+Duration::from_secs(16);
+        while !quick.can_send(){
+            ensure!(Instant::now()<deadline&&!quick.archive_uncertain,"Quick Assistant fixture startup failed");
+            quick.poll()?;thread::sleep(Duration::from_millis(10));
+        }
+        let epoch=quick.state().epoch.clone().unwrap();
+        // File source is not a read capability while the actual actor lives.
+        fs::write(workspace.join("tmp/owner-candidate"),b"selected artifact")?;
+        let path=crate::study_workspace::RelativePath::new("tmp/owner-candidate")?;
+        assert!(quick.artifact_host().read_artifact_candidate(&path,1024).is_err());
+        for index in 1..=2{
+            let text=format!("quick fixture {index}");
+            let turn=quick.send_text(&epoch,text.clone(),true)?;
+            assert_eq!(turn,index);
+            assert!(quick.send_text(&epoch,"No second outstanding turn".into(),true).is_err());
+            let deadline=Instant::now()+Duration::from_secs(16);
+            while !quick.can_send(){
+                ensure!(Instant::now()<deadline&&!quick.archive_uncertain,"Quick Assistant fixture terminal failed");
+                quick.poll()?;thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(quick.state().epoch.as_deref(),Some(epoch.as_str()));
+            assert_eq!(quick.owned_worker_count(),1);
+        }
+        quick.request_stop()?;
+        let deadline=Instant::now()+Duration::from_secs(16);
+        while quick.state().phase!=QuickAssistantPhase::CleanupPending{
+            ensure!(Instant::now()<deadline&&!quick.archive_uncertain,"Quick Assistant fixture reap/archive failed");
+            quick.poll()?;thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(quick.owned_worker_count(),0);
+        let witness=quick.archive().unwrap();witness.verify_persisted()?;
+        assert_eq!(witness.chat_id(),id.to_string());assert_eq!(witness.message_count(),4);
+        let file=quick.artifact_host().read_artifact_candidate(&path,1024)?;
+        assert_eq!(file.bytes,b"selected artifact");
+        // Unknown artifact blocks cleanup; only explicit owner fixture
+        // removal is allowed here, not automatic deletion from the host.
+        assert!(!quick.retry_cleanup(true)?);
+        fs::remove_file(workspace.join("tmp/owner-candidate"))?;
+        assert!(quick.retry_cleanup(true)?);
+        assert_eq!(quick.state().phase,QuickAssistantPhase::Cleaned);assert!(!workspace.exists());
+        assert_eq!(crate::quick_assistant_private_root::inspect(&base,journal_id)?.phase,QuickAssistantPhase::Cleaned);
+        let db=ChatCatalog::open_readonly(&db_path)?;
+        let row=db.get(&id.to_string())?.unwrap();assert!(row.readonly);assert_eq!(row.body.messages,vec![(true,"quick fixture 1".into()),(false,"answer 1".into()),(true,"quick fixture 2".into()),(false,"answer 2".into())]);
+        assert_eq!(fs::read_to_string(tmp.path().join("spawned"))?,"1\n");
+        assert_eq!(fs::read_to_string(tmp.path().join("prompted"))?,"1\n2\n");
+        assert_eq!(fs::read(library.join("canary"))?,b"library");assert_eq!(fs::read(research.join("canary"))?,b"research");
+        Ok(())
+    }
+
 }

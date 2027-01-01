@@ -25,7 +25,7 @@ It is synced before opening and before cleanup. An unresolved journal
 or truncated record after crash is not success. Inspect never reopens a
 writer, resumes a process, creates a root or deletes a file.
 
-Normal owner closure requests cancellation/close, polls the owned
+Actual text turns are explicit and sequential; after a normal terminal and durable chat append, the same actor remains idle. It never starts another prompt automatically. Explicit close/new requests cancellation/close, polls the owned
 SessionManager until its returned handles have actually been joined,
 then verifies the exact finalized ordinary chat archive. The existing
 ACP worker owns the direct native process and calls kill/wait at teardown;
@@ -55,3 +55,12 @@ replacement refusal, separate concurrent UUID root, durable inspect after
 restart. Source fixtures require actual platform acceptance. Native window
 attachment, ordinary chat writer and artifact store/reaper integration are
 separate owner bridge steps; no production automatic launch.
+
+Normal merge includes the actual QuickChatWriter and QuickChatArchiveWitness.
+QuickAssistantConversation owns them together with the sole SessionManager;
+completed actual turns append real text, and only durable exact append permits
+another owner prompt on the same epoch. No implicit turn, completion card,
+or new task. The real archive witness verifies full transcript digest and
+exact chat/epoch before cleanup. The controlled two-turn fixture uses the
+actual ACP protocol and verifies one actor spawn, explicit close/reap, four
+actual durable chat messages, unarchived-file retention and fixed root cleanup.

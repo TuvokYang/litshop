@@ -9,6 +9,9 @@ use std::{fs, path::{Path, PathBuf}, time::Duration};
 use uuid::Uuid;
 #[path="chat_message_storage.rs"]
 mod message_storage;
+#[path="quick_chat_archive.rs"]
+mod quick_chat_archive;
+pub use quick_chat_archive::{QuickChatArchiveWitness,QuickChatOutcome,QuickChatWriter};
 #[path="task_manual_chat_storage.rs"]
 mod manual_storage;
 // Inert owner journal foundation. No production caller until an independent
@@ -233,6 +236,9 @@ impl ChatCatalog {
             }
         }
         if schema<3{message_storage::migrate(&tx)?;}
+        // Additive owner-only quick origin ledger. Keep normalized v3
+        // transcript/association encoding and legacy read-only readers intact.
+        quick_chat_archive::ensure_schema(&tx)?;
         tx.commit()?;
         Ok(Self { db, path:fs::canonicalize(path)?, writable:true })
     }
@@ -397,7 +403,8 @@ impl ChatCatalog {
         let id=&p.id;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior=Self::read(&tx,id)?.context("Conversation no longer exists")?;
-        ensure!(prior.project.is_none()&&prior.readonly&&prior.revision==expected_revision,"Legacy conversation changed");
+        ensure!(prior.project.is_none()&&prior.readonly&&prior.revision==expected_revision
+            &&!quick_chat_archive::has_origin(&tx,id)?,"Legacy conversation changed or has a retained quick-assistant origin");
         let (workspace,identity)=crate::study_project::create_independent_chat_workspace(base,id,library)?;
         let root=workspace.to_str().context("Invalid independent workspace path")?;
         let mut next=prior.clone();
@@ -477,7 +484,8 @@ impl ChatCatalog {
         valid_project(target)?;valid_body(body)?;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior=Self::read(&tx,id)?.context("Chat no longer exists")?;
-        ensure!(prior.revision==expected_revision && prior.project.as_ref()==expected_project,"Chat ownership changed; reload");
+        ensure!(prior.revision==expected_revision && prior.project.as_ref()==expected_project
+            &&!quick_chat_archive::has_origin(&tx,id)?,"Chat ownership changed or is a retained quick-assistant conversation; reload");
         ensure!(!prior.project.as_ref().is_some_and(|p|p.id==target.id || p.root==target.root),"Same or conflicting project identity");
         ensure!(if prior.readonly { body==&prior.body } else { body.messages.starts_with(&prior.body.messages) },
             "A prior transcript cannot be replaced during association");
