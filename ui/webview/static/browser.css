@@ -16,44 +16,57 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .browser-nav .browser-nav-item.active>.browser-glyph{opacity:1}
 .browser-nav .browser-nav-item:hover{background:#E9E9E9}
 .browser-nav .browser-nav-item:focus-visible{outline:0;border-color:var(--accent);background:var(--accent-hover)}
-.browser-sidebar{min-width:0;min-height:0;display:flex;flex-direction:column;gap:4px;background:var(--sidebar);border-right:1px solid var(--line);padding:4px}
+.browser-sidebar{min-width:0;min-height:0;display:flex;flex-direction:column;gap:0;background:var(--sidebar);border-right:1px solid var(--line);padding:0}
 /* Research and library sidebars use a proportional system UI face; never
    apply this token to the conversation, code, usage, or document content. */
 .browser-sidebar{font-family:"Segoe UI","Microsoft YaHei UI",system-ui,"PingFang SC","Noto Sans CJK SC",sans-serif;font-weight:400;letter-spacing:normal}
-.browser-sidebar .browser-row-title{font-family:inherit;font-weight:400;font-size:14px;letter-spacing:normal}
-.browser-shell[data-mode=research] .browser-sidebar{background:#F7F7F8;border-color:#EAEAEA;padding:8px}
-.browser-tree{min-height:0;overflow:auto;display:flex;flex-direction:column;gap:4px;flex:1}
-.browser-research-heading{font-size:14px;font-weight:400;padding:0 4px;margin-bottom:4px;line-height:28px}
-.browser-project-row{display:flex;align-items:center;gap:4px;min-width:0;border-radius:5px;height:27px;flex:none}
-.browser-tree-toggle{width:24px;height:27px;padding:0;display:flex;align-items:center;justify-content:center;flex:none;border-radius:5px}
-.browser-tree-toggle .browser-glyph{width:14px;height:14px}
-/* The research disclosure glyph is part of its group row. The generic
-   plus button in the conversation header deliberately keeps its own style. */
-.browser-project-row:not(.selected):hover{background:var(--hover)}
-.browser-project-row>.browser-tree-toggle,.browser-project-row>.browser-tree-toggle:hover:not(:disabled),.browser-project-row>.browser-tree-toggle:active{background:transparent;border:0;box-shadow:none;border-radius:0}
-.browser-project-row>.browser-tree-row:hover:not(:disabled){background:transparent}
-.browser-project-row>.browser-tree-toggle:focus-visible{outline:1px solid var(--accent);outline-offset:-2px}
-.browser-tree-row{min-width:0;min-height:27px;height:27px;flex:1;display:flex;align-items:center;gap:4px;padding:0 4px;text-align:left;font-size:13px;cursor:pointer;border-radius:5px}
+.browser-sidebar .browser-row-title{font-family:inherit;font-weight:400;font-size:13px;letter-spacing:normal}
+.browser-shell[data-mode=research] .browser-sidebar{background:#F7F7F8;border-color:#EAEAEA;padding:0}
+/* Compact left-only explorer geometry. Section folds and scroll positions
+   are independent; no new global rail/reader/composer layout. */
+.browser-tree{min-width:0;min-height:0;overflow:hidden;display:flex;flex-direction:column;gap:0;flex:1}
+.browser-tree-section{display:flex;flex-direction:column;min-width:0;min-height:0;flex:0 0 auto}
+.browser-tree-section[data-expanded=true]{flex:1 1 0}
+.browser-tree-section+.browser-tree-section{border-top:1px solid var(--line)}
+.browser-tree-section-heading{display:flex;align-items:center;min-width:0;min-height:24px;height:24px;flex:none;background:var(--sidebar);padding:0;margin:0}
+.browser-tree-section-heading:hover{background:var(--hover)}
+.browser-tree-section-toggle{min-width:0;flex:1;height:24px;display:flex;align-items:center;gap:5px;padding:0 6px;border:0;border-radius:0;text-align:left;background:transparent}
+.browser-tree-section-toggle:hover:not(:disabled),.browser-tree-section-toggle:active{background:transparent;border:0;box-shadow:none}
+.browser-tree-section-toggle>.browser-glyph{width:14px;height:14px;flex:none}
+.browser-tree-section-toggle>.browser-row-title{font-weight:500;font-size:13px}
+.browser-tree-section-body{min-width:0;min-height:0;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;flex:1;gap:0}
+.browser-tree-section-body[hidden]{display:none}
+.browser-tree-node{position:relative;display:flex;align-items:center;min-width:0;width:100%;height:23px;min-height:23px;flex:none;gap:0;border-radius:0;padding-inline-start:calc(4px + var(--tree-depth,0)*12px);box-sizing:border-box}
+.browser-tree-guides{position:absolute;pointer-events:none;inset-block:0;inset-inline-start:4px;width:calc(var(--tree-depth,0)*12px);background:repeating-linear-gradient(to right,transparent 0 5px,var(--line) 5px 6px,transparent 6px 12px)}
+.browser-tree-node:not(.selected):hover,.browser-sidebar .browser-chat-row:not(.selected):hover,.browser-sidebar .browser-all-library:not(.selected):hover{background:var(--hover)}
+.browser-tree-node.selected,.browser-sidebar .browser-tree-row.selected,.browser-sidebar .browser-all-library.selected{background:var(--selected)}
+.browser-tree-toggle,.browser-tree-leaf{width:18px;height:23px;min-width:18px;padding:0;display:flex;align-items:center;justify-content:center;flex:none}
+.browser-tree-toggle .browser-glyph{width:13px;height:13px}
+.browser-tree-node>.browser-tree-toggle,.browser-tree-node>.browser-tree-toggle:hover:not(:disabled),.browser-tree-node>.browser-tree-toggle:active{background:transparent;border:0;box-shadow:none;border-radius:0}
+.browser-tree-node>.browser-tree-toggle:focus-visible,.browser-tree-section-toggle:focus-visible{outline:1px solid var(--accent);outline-offset:-2px}
+.browser-tree-row{min-width:0;min-height:23px;height:23px;flex:1;display:flex;align-items:center;gap:5px;padding:0 5px 0 0;text-align:left;font-size:13px;cursor:pointer;border-radius:0}
 .browser-tree-row.task{flex:none;width:100%}
+.browser-tree-node>.browser-tree-row,.browser-tree-node>.browser-tree-row.task{height:23px;min-height:23px;flex:1;min-width:0;width:auto;border:0}
+.browser-sidebar .browser-tree-node>.browser-tree-row,.browser-sidebar .browser-tree-node>.browser-tree-row:hover:not(:disabled),.browser-sidebar .browser-tree-node>.browser-tree-row.selected{background:transparent;box-shadow:none;border:0}
 .browser-tree-row.static{cursor:default}
 .browser-row-title{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.browser-count{white-space:nowrap;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-.browser-project-row.selected,.browser-tree-row.selected{background:#E6E7E9}
+.browser-count{white-space:nowrap;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
 .browser-tree-row .browser-glyph{width:16px;height:16px;flex:none}
-.browser-tree-row.task .browser-glyph{width:18px;height:18px}
+.browser-sidebar .browser-chat-row{padding-inline:22px 5px}
 .browser-task-status{width:9px;height:9px;border-radius:50%;background:var(--muted);flex:none}
 .browser-task-status.status-completed,.browser-task-status.status-running{background:#39805b}
 .browser-task-status.status-failed{background:var(--danger)}
 .browser-task-status.status-pending,.browser-task-status.status-claimed{background:var(--warn)}
-.browser-all-library{width:100%;height:28px;flex:none;text-align:left;padding:0 8px;border-radius:6px;font-size:13px;background:var(--selected)}
-.browser-truncated{color:var(--muted);padding-left:8px}
+.browser-all-library{width:100%;height:23px;min-height:23px;flex:none;display:flex;align-items:center;gap:5px;text-align:left;padding-inline:22px 5px;border-radius:0;border:0;font-size:13px;background:transparent}
+.browser-all-library>.browser-glyph{width:16px;height:16px;flex:none}
+.browser-truncated{color:var(--muted);padding:2px 8px 2px 22px}
 .browser-surface{min-width:0;min-height:0;display:flex;flex-direction:column;position:relative}
 .browser-content{display:flex;flex:1;min-height:0;min-width:0;width:100%;max-width:none;padding:0;margin:0;overflow:hidden}
 .browser-status{flex:none;padding:5px 10px;background:var(--sidebar);border-bottom:1px solid var(--line);color:var(--danger);font-size:12px;cursor:default}
 .browser-status[hidden]{display:none}
 :root[data-theme=dark] .browser-glyph{filter:invert(1)}
 :root[data-theme=dark] .browser-header,:root[data-theme=dark] .browser-shell[data-mode=research] .browser-sidebar{background:var(--sidebar);border-color:var(--line)}
-:root[data-theme=dark] .browser-nav .browser-nav-item.active,:root[data-theme=dark] .browser-project-row.selected,:root[data-theme=dark] .browser-tree-row.selected{background:var(--selected)}
+:root[data-theme=dark] .browser-nav .browser-nav-item.active{background:var(--selected)}
 @media(max-width:700px){.browser-workbench-body,.browser-shell[data-mode=research] .browser-workbench-body{grid-template-columns:64px 142px minmax(0,1fr)}}
 /* Native desktop_app_menu is composited immediately after the 64px brand
    slot, using the existing approved ghost/menu popup styles. */
@@ -155,8 +168,8 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 :root[data-theme=dark] .research-board-card.coordinator-card[data-checklist-complete=true] .research-board-ring text{fill:#83cba1}
 /* Standalone conversation: shared conversation/composer geometry, no task
    header, research timeline, DAG, progress or invented provider controls. */
-.browser-chat-heading{display:flex;align-items:center;justify-content:space-between;margin-top:8px}
-.browser-chat-heading .browser-tree-toggle{height:28px;width:28px}
+.browser-chat-heading{display:flex;align-items:center;justify-content:space-between;margin:0}
+.browser-chat-heading .browser-tree-toggle{height:24px;width:24px;min-width:24px;border-radius:0}
 .browser-more-chats{align-self:flex-start;text-align:left;padding:0 8px;color:var(--muted);font-size:12px}
 .independent-chat{align-items:center;overflow:hidden}
 .independent-chat-header{max-width:780px;width:calc(100% - 24px);box-sizing:border-box;min-height:44px;display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);flex:none}
