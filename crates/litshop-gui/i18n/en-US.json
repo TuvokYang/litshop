@@ -10577,6 +10577,10 @@
     "compact": "Unsaved",
     "full": "A research conversation could not be saved. Close without these unsaved changes?"
   },
+  "agent.chat.quick-origin": {
+    "compact": "Assistant chat",
+    "full": "Read-only conversation archived from the quick assistant"
+  },
   "agent.chat.file-readonly": {
     "compact": "File",
     "full": "File a read-only copy under the selected research project"

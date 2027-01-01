@@ -6,6 +6,7 @@
 use super::*;
 use litshop_plugins::execution_result_guard::ResultGuard;
 use rusqlite::OptionalExtension;
+use sha2::{Digest,Sha256};
 
 pub(super) fn ensure_schema(db:&Connection)->Result<()>{
     db.execute_batch("CREATE TABLE IF NOT EXISTS quick_chat_origin(
@@ -156,10 +157,15 @@ impl QuickChatWriter{
         ensure!(self.session_epoch()==Some(epoch)&&self.active_turn().is_none()&&turn>self.state.last_turn&&turn<=i64::MAX as u64
             &&!text.trim().is_empty(),"Quick conversation actor or admitted turn changed");
         guard.check_bytes(text.as_bytes())?;
-        // Do not truncate/transform a full source into a partial credential.
-        // A long first prompt keeps its explicit host-provided default title.
-        let title=if self.header.message_count==0&&text.trim()==text&&text.chars().count()<=48&&!text.chars().any(char::is_control){text.to_owned()}
-            else{self.header.title.clone()};
+        // The local display title comes from the full already-guarded user
+        // prompt, never from provider metadata or an unguarded raw prefix.
+        // Independently check the shortened title before local persistence.
+        let title=if self.header.message_count==0{
+            let one=text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut short=one.chars().take(48).collect::<String>();
+            if one.chars().nth(48).is_some(){short.push('…');}
+            if !short.is_empty()&&!short.chars().any(char::is_control)&&guard.check_bytes(short.as_bytes()).is_ok(){short}else{self.header.title.clone()}
+        }else{self.header.title.clone()};
         let mut next=self.state.clone();next.last_turn=turn;next.pending_turn=Some(turn);next.last_outcome=None;
         self.append(db,next,&title,&[(true,text.into())],guard)
     }
@@ -181,6 +187,7 @@ impl QuickChatWriter{
         db.require_presence(&self.presence)?;
         ensure!(self.active_turn().is_none()||matches!(outcome,QuickChatOutcome::Interrupted|QuickChatOutcome::Cancelled|QuickChatOutcome::Failed),
             "An outstanding turn must be observed or explicitly interrupted");
+        ensure!(outcome!=QuickChatOutcome::Completed||self.state.last_outcome==Some(QuickChatOutcome::Completed),"No actual completed quick turn");
         let tx=db.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.verify(&tx)?;
         let mut next=self.state.clone();
@@ -191,14 +198,15 @@ impl QuickChatWriter{
         // claiming archival durability. No lossy history reconstruction.
         let row=ChatCatalog::read(&tx,&self.header.id)?.context("Missing quick transcript")?;
         ensure!(ChatHeader::from_record(&row)==self.header,"Quick transcript changed");
+        let transcript_sha256: [u8;32]=Sha256::digest(encode(&row)?).into();
         tx.commit()?;
-        Ok(QuickChatArchiveWitness{catalog:self.presence.db.clone(),header:self.header,state:next})
+        Ok(QuickChatArchiveWitness{catalog:self.presence.db.clone(),header:self.header,state:next,transcript_sha256})
     }
 }
 
 /// Move-only receipt of the exact finalized SQLite row. No workspace path,
 /// provider credential, launch permission, artifact or reaping claim.
-pub struct QuickChatArchiveWitness{catalog:PathBuf,header:ChatHeader,state:State}
+pub struct QuickChatArchiveWitness{catalog:PathBuf,header:ChatHeader,state:State,transcript_sha256:[u8;32]}
 impl QuickChatArchiveWitness{
     pub fn chat_id(&self)->&str{&self.header.id}
     pub fn session_epoch(&self)->Option<&str>{self.state.epoch.as_deref()}
@@ -208,8 +216,9 @@ impl QuickChatArchiveWitness{
         ensure!(db.path==self.catalog&&self.state.final_outcome.is_some(),"Quick archive belongs to another catalog");
         let tx=db.db.unchecked_transaction()?;
         let row=ChatCatalog::read(&tx,&self.header.id)?.context("Missing quick transcript")?;
-        ensure!(ChatHeader::from_record(&row)==self.header&&state(&tx,&self.header.id)?.as_ref()==Some(&self.state),
-            "Finalized quick archive changed");
+        let digest:[u8;32]=Sha256::digest(encode(&row)?).into();
+        ensure!(ChatHeader::from_record(&row)==self.header&&digest==self.transcript_sha256
+            &&state(&tx,&self.header.id)?.as_ref()==Some(&self.state),"Finalized quick archive changed");
         check_header(&self.header)?;tx.commit()?;Ok(())
     }
     pub fn verify_persisted(&self)->Result<()>{self.verify(&ChatCatalog::open_readonly(&self.catalog)?)}
@@ -254,6 +263,27 @@ mod tests{
         receipt.verify(&db)?;
         let page=db.read_message_page(&id,row.revision,ChatMessageCursor::default(),16)?.unwrap();
         assert_eq!(page.chunks.len(),3);assert_eq!(page.chunks[1].text,"Answer");
+        Ok(())
+    }
+    #[test]fn archive_witness_rejects_rewritten_same_revision_normalized_prefix()->Result<()>{
+        let td=tempfile::tempdir()?;let mut db=ChatCatalog::open(&td.path().join("chat.sqlite3"))?;
+        let id=ChatCatalog::new_id();let epoch=ChatCatalog::new_id();let guard=ResultGuard::default();
+        let mut w=QuickChatWriter::create(&mut db,&id,"Quick conversation",&guard)?;
+        w.bind_actor(&mut db,&epoch)?;w.append_admitted_user(&mut db,&epoch,1,"Question",&guard)?;
+        w.complete_turn(&mut db,&epoch,1,QuickChatOutcome::Completed,"Answer",&guard)?;
+        let receipt=w.finish(&mut db,QuickChatOutcome::Closed)?;
+        receipt.verify(&db)?;
+        // Test-only external rewrite recomputes a consistent rolling chain
+        // at the very same visible revision/count/title. Read still works,
+        // but this is not the transcript the original writer finalized.
+        let head:Vec<u8>=db.db.query_row("SELECT chain FROM chat_message WHERE chat_id=?1 AND seq=0",[&id],|r|r.get(0))?;
+        let mut hash=Sha256::new();hash.update(b"litshop-chat-message-v3\0");hash.update(head);
+        hash.update(1u64.to_le_bytes());hash.update([0]);hash.update(6u64.to_le_bytes());hash.update(b"Forged");
+        let chain:[u8;32]=hash.finalize().into();
+        db.db.execute("UPDATE chat_message SET text=?1,chain=?2 WHERE chat_id=?3 AND seq=1",params!["Forged",chain.as_slice(),id])?;
+        db.db.execute("UPDATE chat SET message_head=?1 WHERE id=?2",params![chain.as_slice(),id])?;
+        assert_eq!(db.get(&id)?.unwrap().body.messages[1].1,"Forged");
+        assert!(receipt.verify(&db).is_err());
         Ok(())
     }
     #[test]fn interrupted_quick_actor_retains_admitted_question_without_invented_answer()->Result<()>{
