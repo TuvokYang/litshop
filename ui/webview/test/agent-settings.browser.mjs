@@ -58,6 +58,11 @@ try{
  assert.ok(condensed[0].some(g=>g.source==='ACP 报告'&&g.text.includes('音频'))&&condensed[0].some(g=>g.source==='目录参考'&&g.text.includes('推理'))&&!condensed[0].some(g=>g.text.includes('图像')||g.text.includes('PDF')||g.text.includes('搜索')));
  assert.ok(condensed[1].some(g=>g.source==='目录参考'&&g.text.includes('图像')&&g.text.includes('网页获取'))&&!condensed[1].some(g=>g.source==='ACP 报告'));
  assert.equal(condensed[2].length,0);
+ const compactLimits=await evaluate('[...document.querySelectorAll(".agent-profile-row")].slice(0,3).map(row=>{const el=row.querySelector(".agent-profile-subtitle");return {text:el.textContent,title:el.title}})');
+ assert.ok(compactLimits[0].text.includes('上下文 200.00k ACP')&&compactLimits[0].text.includes('最大输出 32.00k 参考'));
+ assert.ok(compactLimits[0].title.includes('200,000 tokens · ACP 报告')&&compactLimits[0].title.includes('32,000 tokens · 目录参考'));
+ assert.ok(compactLimits[1].text.includes('上下文 128.00k 参考')&&!compactLimits[1].text.includes('输出'));
+ assert.equal(compactLimits[2].title,'');assert.ok(!compactLimits[2].text.includes('上下文')&&!compactLimits[2].text.includes('输出'));
  let a=await alignment();assert.ok(a.controls&&a.padding&&a.lines&&a.border==='0px',JSON.stringify(a));
  const collapsedBackground=await evaluate('getComputedStyle(document.querySelector(".agent-profile-row")).backgroundColor');
  assert.notEqual(collapsedBackground,'rgba(0, 0, 0, 0)');

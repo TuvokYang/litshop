@@ -1,6 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {settingsModules,agentRoles,researchAgentRoles,modelCapabilityKeys,publicModelLabel,validAgentModelOverview,decodeAgentSettings,matchSettingsIntent} from '../dist/agent-settings-contract.js';
+import {settingsModules,agentRoles,researchAgentRoles,modelCapabilityKeys,compactModelLimits,publicModelLabel,validAgentModelOverview,decodeAgentSettings,matchSettingsIntent} from '../dist/agent-settings-contract.js';
+test('condensed model limits retain scalar provenance and exact normal output without guessing host budget',()=>{
+ const mixed={source:'acp_with_catalog_reference',contextWindow:200000,contextSource:'acp',maxOutputTokens:32000,maxOutputSource:'catalog_reference',capabilities:{},priceInfo:[]};
+ assert.deepEqual(compactModelLimits(mixed,'zh-CN'),[
+  {text:'上下文 200.00k ACP',detail:'上下文: 200,000 tokens · ACP 报告'},
+  {text:'最大输出 32.00k 参考',detail:'最大输出: 32,000 tokens · 目录参考'}
+ ]);
+ const gemini={...mixed,contextWindow:1048576,maxOutputTokens:65536,catalogLongDecode:{defaultMaxOutputTokens:65536,conditionalMaxOutputTokens:1048576,sharedContextTokens:1048576}};
+ const rows=compactModelLimits(gemini,'en-US');assert.equal(rows[0].text,'Context 1.05M ACP');assert.equal(rows[1].text,'Default output 65,536 Ref');assert.equal(rows[1].detail,'Default output: 65,536 tokens · Catalog reference');
+ assert.equal(compactModelLimits({...gemini,maxOutputSource:'acp',maxOutputTokens:8192},'en-US')[1].text,'Max output 8.19k ACP');
+ assert.deepEqual(compactModelLimits({source:'acp',contextBudget:128000,capabilities:{},priceInfo:[]},'en-US'),[]);
+ assert.deepEqual(compactModelLimits({...mixed,contextSource:undefined,maxOutputSource:'acp_with_catalog_reference'},'en-US'),[]);
+ assert.equal(compactModelLimits({...mixed,contextWindow:1e9,maxOutputTokens:NaN},'en-US')[0].text,'Context 1.00B ACP');
+ assert.equal(compactModelLimits({...gemini,maxOutputTokens:1048576},'en-US').length,1);
+ assert.deepEqual(compactModelLimits(undefined,'en-US'),[]);
+});
 const caps={editRoles:true,editWorkspacePolicy:true,editResource:true,reviewPending:false,addProfile:true,editProfile:true,deleteProfile:true};
 const snapshot=()=>({version:1,viewId:'owned-view',revision:5,locale:'zh-CN',scope:{projectId:'p',generation:4,workspaceId:'w',taskId:'t',taskRevision:7},capabilities:{...caps},profiles:[{id:'profile',revision:2,name:'Configured profile',enabled:true,roles:['coordinator','executor','verifier','writer','reviewer'],contextBudget:128000,transport:'native',toolCount:4,policies:{edit:'reviewer'}}],resources:[{id:'s-g',revision:1,name:'Evidence',module:'skills',level:'global',selected:true,effective:true,editable:true},{id:'s-w',revision:3,name:'Evidence',module:'skills',level:'workspace',selected:true,effective:false,editable:true},{id:'s-t',revision:7,name:'Evidence',module:'skills',level:'task',selected:false,effective:false,editable:true}],workspacePolicy:[{operation:'read',inside:true,outside:false,insideEditable:true,outsideEditable:false,effectiveInside:false},{operation:'edit',inside:true,outside:false,insideEditable:true,outsideEditable:false,mode:'scoped_auto',allowedModes:['manual','scoped_auto','reviewer'],reviewerAvailable:false},{operation:'execute',inside:true,outside:false,insideEditable:false,outsideEditable:false,effectiveInside:false},{operation:'delete',inside:false,outside:false,insideEditable:false,outsideEditable:false}]});
 const intent=(s,command)=>({version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,scope:s.scope,requestId:'r-1',command});

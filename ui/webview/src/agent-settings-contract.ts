@@ -47,6 +47,27 @@ export interface AgentModelOverview {
   acpPromptCapabilities?:{text:boolean;image:boolean;audio:boolean;embeddedContext:boolean};
   offerId?:{providerId:string;apiModelId:string};priceInfo:ModelPriceInfo[];catalogReference?:ModelCatalogReference;catalogLongDecode?:ModelLongDecodeReference;
 }
+/** Condensed owner model row uses only individually sourced model token
+ * limits, not the host budget, an arbitrary offer, or an unverified mode. */
+export function compactModelLimits(overview:AgentModelOverview|undefined,locale:'zh-CN'|'en-US'):{text:string;detail:string}[]{
+  if(!overview)return [];
+  const zh=locale==='zh-CN',rows:{text:string;detail:string}[]=[];
+  const append=(kind:'context'|'output',n:number|undefined,source:ModelInformationSource|undefined)=>{
+    if(n===undefined||!Number.isSafeInteger(n)||n<=0||(source!=='acp'&&source!=='catalog_reference'))return;
+    // The directory's conditional long-decode ceiling is not the ordinary
+    // maximum. Keep the verified default label and exact normal-mode value.
+    const ordinary=kind==='output'&&source==='catalog_reference'&&overview.catalogLongDecode!==undefined;
+    if(ordinary&&n!==overview.catalogLongDecode!.defaultMaxOutputTokens)return;
+    const label=kind==='context'?(zh?'上下文':'Context'):ordinary?(zh?'默认输出':'Default output'):(zh?'最大输出':'Max output');
+    const exact=n.toLocaleString(locale),formatted=ordinary?exact:n>=1e9?(n/1e9).toFixed(2)+'B':n>=1e6?(n/1e6).toFixed(2)+'M':n>=1e3?(n/1e3).toFixed(2)+'k':String(n);
+    const tag=source==='acp'?'ACP':(zh?'参考':'Ref');
+    const provenance=source==='acp'?(zh?'ACP 报告':'ACP reported'):(zh?'目录参考':'Catalog reference');
+    rows.push({text:label+' '+formatted+' '+tag,detail:label+': '+exact+' tokens · '+provenance});
+  };
+  append('context',overview.contextWindow,overview.contextSource);
+  append('output',overview.maxOutputTokens,overview.maxOutputSource);
+  return rows;
+}
 export interface AgentProfileRow {
   id:string;revision:number;name:string;enabled:boolean;roles:AgentRole[];
   provider?:string;model?:string;thinking?:string;contextBudget?:number;

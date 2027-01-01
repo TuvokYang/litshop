@@ -1,4 +1,4 @@
-import {agentRoles,settingsModules,modelCapabilityKeys,decodeAgentSettings,matchSettingsIntent,type AgentSettingsHost,type SettingsSnapshot,type SettingsIntent,type SettingsCommand,type AgentProfileRow,type AgentModelOverview,type ModelInformationSource,type ModelCapabilityKey,type ModelPriceInfo,type ResourceModule,type AgentRole,type PolicyOperation,type PolicyMode,type SettingsModule} from './agent-settings-contract.js';
+import {agentRoles,settingsModules,modelCapabilityKeys,compactModelLimits,decodeAgentSettings,matchSettingsIntent,type AgentSettingsHost,type SettingsSnapshot,type SettingsIntent,type SettingsCommand,type AgentProfileRow,type AgentModelOverview,type ModelInformationSource,type ModelCapabilityKey,type ModelPriceInfo,type ResourceModule,type AgentRole,type PolicyOperation,type PolicyMode,type SettingsModule} from './agent-settings-contract.js';
 
 type Lang='zh-CN'|'en-US';
 const profileTabs=['connection','capabilities','tools','prompt','advanced','network','logs'] as const;
@@ -189,11 +189,9 @@ export class AgentSettingsView {
     const roleLine=el('div','agent-profile-roles');for(const role of p.roles)roleLine.append(el('span','agent-role-tag',roleNames[lang][role]));
     if(roleLine.children.length)left.append(roleLine);
     const overview=p.modelOverview;
-    const defaultOutput=overview?.catalogLongDecode&&overview.maxOutputTokens!==undefined?
-      ((overview.maxOutputSource==='catalog_reference'?(lang==='zh-CN'?'默认输出 ':'Default output '):(lang==='zh-CN'?'ACP 输出 ':'ACP output '))+overview.maxOutputTokens.toLocaleString(lang)+(overview.maxOutputSource==='catalog_reference'?(lang==='zh-CN'?'（参考）':' (ref)'):''))
-      :undefined;
-    const parts=[p.provider,overview?.model??p.model??(p.modelConfigured?t.model+': '+t.configured:undefined),defaultOutput,p.thinking!==undefined?t.thinking+': '+p.thinking:p.thinkingConfigured?t.thinking+': '+t.configured:undefined].filter(Boolean);
-    if(parts.length)left.append(el('small','agent-profile-subtitle',parts.join(' · ')));
+    const limits=compactModelLimits(overview,lang);
+    const parts=[p.provider,overview?.model??p.model??(p.modelConfigured?t.model+': '+t.configured:undefined),...limits.map(limit=>limit.text),p.thinking!==undefined?t.thinking+': '+p.thinking:p.thinkingConfigured?t.thinking+': '+t.configured:undefined].filter(Boolean);
+    if(parts.length){const subtitle=el('small','agent-profile-subtitle',parts.join(' · '));if(limits.length)subtitle.title=limits.map(limit=>limit.detail).join('\n');left.append(subtitle);}
     const right=el('div','agent-profile-tags');
     for(const badge of p.capabilities??[])if(!(badge==='ACP'&&p.modelOverview?.acpPromptCapabilities))right.append(el('span','agent-cap-tag',badge));
     if(p.modelOverview)right.append(...modelBadges(p.modelOverview,lang));
