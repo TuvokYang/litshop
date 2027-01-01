@@ -3,9 +3,9 @@ import {NativeResearchAgentClient,canonicalNativeResearchLaunch,type NativeResea
 import {captureNativeOriginalEditor,deriveOriginalUtf8Selection} from '../src/native_resident_selection';
 import {pathToFileURL} from 'node:url';
 import {residentActorScope,residentReservationState} from '../src/native_resident_model';
-import {NativeResearchBridge} from '../src/native_research_bridge';
+import {NativeResearchBridge,type NativeResearchPort} from '../src/native_research_bridge';
 import {NativeResearchWorkflowSchema,ResearchRole,NativeGraphProposalState,NativeResidentPhase,NativeResidentDoiProvider,NativeResidentClaimState,NativeResidentClaimGrade,NativeResidentOriginalKind,ResearchEvidenceSelection} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
-import type {NativeResearchView} from '../../../ui/webview/src/native-research-contract';
+import type {NativeResearchStatus,NativeResearchView} from '../../../ui/webview/src/native-research-contract';
 async function fixture(mode='normal'){
  const dir=await mkdtemp(path.join(os.tmpdir(),'litshop-native-research-')),library=path.join(dir,'library'),researchBase=path.join(dir,'research'),projectRoot=path.join(researchBase,'exact-study'),configRoot=path.join(dir,'litshop'),executable=path.join(dir,'litshopd');
  await mkdir(library);await mkdir(projectRoot,{recursive:true});await mkdir(configRoot);await writeFile(path.join(configRoot,'fixture-mode'),mode);await writeFile(executable,'#!'+process.execPath+'\nrequire('+JSON.stringify(path.join(__dirname,'native_research_peer.js'))+')\n',{mode:0o700});
@@ -250,4 +250,22 @@ test('actual framed native original list/open has one-use aliases, exact copy re
    assert.equal(exact.selectedQuote,selection);assert(exact.source.locator?.case==='plaintext'&&exact.source.locator.value.byteOffset===BigInt(Buffer.byteLength(text.slice(0,start))));c.select(historical);assert(!c.canOpenOriginalSource);await assert.rejects(c.residentOriginalList(v,ref.referenceId));
   }finally{await c?.dispose();await rm(f.dir,{recursive:true,force:true})}
  }
+});
+
+
+test('native research click during actual bridge status poll is explicitly declined without replay',{timeout:5000},async()=>{
+ const ready:NativeResearchStatus={kind:'coordinator',role:'coordinator',title:'Research',messages:[],hasMore:false,state:{phase:'ready',canStart:false,canSend:true,canStop:false,canClose:true,canReclaim:false,workerReaped:false,archiveFailed:false}};
+ let reads=0,entered!:()=>void,release!:()=>void,published!:()=>void;
+ const polling=new Promise<void>(r=>entered=r),hold=new Promise<void>(r=>release=r),fresh=new Promise<void>(r=>published=r);
+ const controls:string[]=[],warnings:string[]=[],views:NativeResearchView[]=[];
+ const client:NativeResearchPort<{name:string}>={isClosed:false,choices:async()=>[],status:async()=>{if(++reads===2){entered();await hold}return ready},control:async(op,text)=>{controls.push(op+':'+text);return {applied:true,admittedTurn:1n,historyPersisted:true}}};
+ const bridge=new NativeResearchBridge(client,'zh-CN',async()=>undefined,async()=>undefined,v=>{views.push(v);if(v.revision===2&&!v.busy)published()},w=>warnings.push(w));
+ const send=(revision:number,text:string)=>bridge.receive({version:1,type:'nativeResearch.intent',revision,operation:'send',text});
+ try{
+  await bridge.receive({version:1,type:'nativeResearch.ready'});assert.equal(views.at(-1)?.revision,1);
+  await polling;await send(1,'retained draft');assert.deepEqual(controls,[]);assert.deepEqual(warnings,[]);
+  release();await fresh;assert.deepEqual(warnings,['stale']);assert.deepEqual(controls,[]);
+  assert.equal(views.at(-1)?.state.canSend,true);
+  await send(2,'retained draft');assert.deepEqual(controls,['send:retained draft']);assert.equal(views.at(-1)?.clearDraft,'retained draft');
+ }finally{release();bridge.dispose()}
 });
