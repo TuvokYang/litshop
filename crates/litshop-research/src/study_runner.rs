@@ -4427,6 +4427,212 @@ for line in sys.stdin:
         Ok(())
     }
 
+    /// Real production group admission; profile Reviewer preferences are
+    /// not a grant. Native sees actual denials; XML closes each denied
+    /// logical attempt without returning a tool result/continuation.
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_group_denies_unreviewed_effects_native_xml()->Result<()>{
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root=temp.path().canonicalize()?.join(format!("litshop-group-denial-{}",uuid::Uuid::new_v4()));
+        for x in ["config/litshop","home","cache","data","tmp"]{fs::create_dir_all(root.join(x))?;}
+        let result=std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact","study_runner::actual_child_runtime::isolated_group_effect_denial_worker","--ignored","--nocapture"])
+            .env_clear().env("PATH","/usr/bin:/bin").env("HOME",root.join("home"))
+            .env("XDG_CONFIG_HOME",root.join("config")).env("XDG_CACHE_HOME",root.join("cache"))
+            .env("XDG_DATA_HOME",root.join("data")).env("TMPDIR",root.join("tmp"))
+            .env("LITSHOP_GROUP_DENIAL_TEST",&root).output()?;
+        let stdout=String::from_utf8_lossy(&result.stdout);
+        ensure!(result.status.success()&&stdout.contains("test study_runner::actual_child_runtime::isolated_group_effect_denial_worker ... ok"),
+            "Actual group denial fixture failed:\n{}\n{}",stdout,String::from_utf8_lossy(&result.stderr));
+        Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="isolated actual native/XML production group denial worker"]
+    fn isolated_group_effect_denial_worker()->Result<()>{
+        use crate::{delegated_run_policy::DelegatedRoleSelection,native_research_owner::{NativeMainAction,NativeResearchNotice}};
+        use litshop_plugins::approval_policy::{ApprovalMode,ApprovalPolicies};
+        let base=PathBuf::from(std::env::var_os("LITSHOP_GROUP_DENIAL_TEST").context("Isolated fixture root required")?);
+        let suffix=base.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("litshop-group-denial-")).context("Invalid fixture root")?;
+        ensure!(uuid::Uuid::parse_str(suffix)?.get_version_num()==4&&base.canonicalize()?==base&&!base.join("library").exists(),"Refusing nonfresh fixture");
+        let library=base.join("library");drop(litshop_core::Library::open(&library)?);
+        let project=StudyProject::create(&base.join("studies"),&library,"Group denial fixture","No unreviewed effects")?;
+        fs::write(project.workspace().join("keep.txt"),b"fixture intact")?;
+        let root=project.root().join("schedule");fs::create_dir(&root)?;
+        let store=StudyStore::create(&root,"Group denial","Synthetic actual ACP")?;
+        let script=base.join("peer.py");fs::write(&script,include_str!("../tests/fixtures/owned_group_effect_denial.py"))?;
+        let trace=base.join("trace");
+        let python=PathBuf::from("/usr/bin/python3").canonicalize()?;
+        let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
+        ensure!(!registry_path.exists(),"Refusing nonfresh registry");
+        let mut registry=AgentRegistry::load(&registry_path)?;
+        let mut p=project.snapshot()?;
+        for (role,mode) in [(StudyAgentRole::Coordinator,"coordinator"),(StudyAgentRole::Executor,"native"),
+            (StudyAgentRole::Verifier,"xml"),(StudyAgentRole::Reviewer,"reviewer")]{
+            let mut profile=AgentProfile::new(format!("Synthetic group {mode}"),python.clone())?;
+            profile.args=vec![script.to_str().context("Fixture path")?.into(),mode.into(),trace.to_str().context("Fixture trace")?.into()];
+            profile.roles=exact_roles(role);profile.research_access=ResearchAccess::ReadWrite;
+            profile.research_transport=if mode=="xml"{ResearchTransport::Xml}else{ResearchTransport::Native};
+            profile.research_tools=Some(if mode=="coordinator"{BTreeSet::from([litshop_plugins::todo_wire::DELEGATE.into()])}
+                else{["write_workspace_file","delete_workspace_file","search_public_literature"].map(str::to_owned).into_iter().collect()});
+            profile.approval_policies=ApprovalPolicies{edit:ApprovalMode::Reviewer,delete:ApprovalMode::Reviewer,
+                execute:ApprovalMode::Reviewer,external:ApprovalMode::Reviewer};
+            profile.timeout_seconds=15;
+            registry.insert(profile.clone())?;
+            p=project.declare_agent(p.generation,role,&format!("{role:?}"),&profile.id,&profile.name)?;
+        }
+        registry.save(&registry_path)?;
+        let main=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).context("Fixture coordinator missing")?;
+        // Saved Reviewer preference + actual separate Reviewer role do not
+        // confer isolation, launch, inherited effect or requester authority.
+        assert!(p.agent_bindings.iter().any(|b|b.role==StudyAgentRole::Reviewer));
+        let roles=p.agent_bindings.iter().filter(|b|matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Verifier))
+            .map(|b|DelegatedRoleSelection{binding_id:b.id.clone(),allow_profile_auth:false}).collect::<Vec<_>>();
+        let mut runner=StudyRunner::new_with_result_guard(store,2,Default::default())?;
+        let launch=runner.prepare_native_coordinator(&project,&main.id,MainWorkflowSelection{metadata:true,checklist:false,delegate:true,result_proposal:false})?;
+        runner.start_native_coordinator(launch,true)?;
+        let deadline=Instant::now()+Duration::from_secs(20);
+        let ready=loop{
+            runner.poll()?;
+            if let Some(v)=runner.native_coordinator_status()?.filter(|v|v.can_send()){break v}
+            ensure!(Instant::now()<deadline,"Fixture coordinator not ready");thread::sleep(Duration::from_millis(10));
+        };
+        let turn=runner.native_coordinator_control(ready,NativeMainAction::Send("Check denied group effects".into()),true)?.context("Fixture main turn missing")?;
+        let deadline=Instant::now()+Duration::from_secs(20);
+        loop{
+            runner.poll()?;
+            if runner.native_coordinator_status()?.is_some_and(|s|s.completed_turn==Some(turn)&&s.can_send()){break;}
+            ensure!(Instant::now()<deadline,"Fixture delegation not finished");thread::sleep(Duration::from_millis(10));
+        }
+        let before=runner.snapshot()?;
+        assert_eq!(before.tasks.len(),9);
+        assert!(before.tasks.iter().all(|t|t.status==TaskStatus::Pending));
+        let review=runner.prepare_native_delegated_runs(&project,roles,2)?;
+        assert!(review.lifecycle_only());
+        let questions=Arc::new(std::sync::atomic::AtomicUsize::new(0));let observed=questions.clone();
+        let handler:crate::delegated_run_policy::DelegatedQuestionHandler=Arc::new(move|_,_|{
+            observed.fetch_add(1,Ordering::AcqRel);Ok(None)
+        });
+        runner.approve_native_delegated_runs(review,true,Some(handler))?;
+        let mut admitted=BTreeMap::new();let deadline=Instant::now()+Duration::from_secs(60);
+        loop{
+            runner.poll()?;
+            for notice in runner.native_owner_notices(){match notice{
+                NativeResearchNotice::DelegatedRunStarted{task_id,run_id}=>{assert!(admitted.insert(task_id,run_id).is_none());}
+                other=>anyhow::bail!("Unexpected group denial notice: {:?}",other),
+            }}
+            let snapshot=runner.snapshot()?;
+            if snapshot.tasks.iter().all(|t|t.status!=TaskStatus::Pending&&!t.status.is_active())&&runner.active_count()==0{break;}
+            ensure!(Instant::now()<deadline,"Group denial tasks did not terminate: {:?}",snapshot.tasks.iter().map(|t|(&t.title,t.status)).collect::<Vec<_>>());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(admitted.len(),9);
+        let after=runner.dashboard()?;
+        for t in &after.schedule.tasks{
+            // Native successfully reports the TEST after explicit tool
+            // denials; XML's denied attempt never yields dependency output.
+            if t.title=="native-cases"{
+                assert_eq!(t.status,TaskStatus::Succeeded,"{:?}",t.last_output);
+                assert_eq!(t.last_output.as_deref(),Some("GROUP_DENIALS_VERIFIED"));
+            }else{
+                assert_eq!(t.status,TaskStatus::Failed,"{}: {:?}",t.title,t.last_output);
+                assert!(!t.result_usable);
+            }
+            let timeline=&after.timelines[&t.id];
+            assert_eq!(timeline.attempt_count,1);
+            assert_eq!(timeline.last_run.as_ref(),admitted.get(&t.id));
+            assert!(timeline.ended_ms.is_some());
+        }
+        assert_eq!(questions.load(Ordering::Acquire),0);
+        assert_eq!(runner.state().sessions.owned_worker_count(),0);
+        for _ in 0..3{runner.poll()?;}
+        assert_eq!(runner.snapshot()?,after.schedule);
+        let logs=fs::read_to_string(&trace)?;
+        let count=|line:&str|logs.lines().filter(|l|*l==line).count();
+        assert_eq!(count("spawn:coordinator"),1);assert_eq!(count("spawn:native"),1);assert_eq!(count("spawn:xml"),8);assert_eq!(count("spawn:reviewer"),0);
+        assert_eq!(count("prompt:native-cases"),1);
+        for op in ["write_workspace_file","delete_workspace_file","run_program","search_public_literature"]{
+            assert_eq!(count(&format!("denied:{op}")),1);
+            assert_eq!(count(&format!("prompt:load-{op}")),1);
+            assert_eq!(count(&format!("prompt:direct-{op}")),1);
+        }
+        assert!(!logs.lines().any(|l|l.starts_with("unexpected:")));
+        assert!(!project.workspace().join("not-created.txt").exists());
+        assert_eq!(fs::read(project.workspace().join("keep.txt"))?,b"fixture intact");
+        runner.revoke_native_delegated_runs();
+        // Separate exact, owner-reviewed native workspace scope on the same
+        // project and role. Its prepared actions really reach the production
+        // deny-without-independent-peer callback, not just an absent catalog.
+        use crate::study_workspace_tools::StudyWorkspaceToolReview;
+        use crate::study_scheduler::{TaskAgentChoice,TaskSpec};
+        let executor=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Executor).context("Missing executor")?;
+        let xml=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Verifier).context("Missing XML verifier")?;
+        let profile=registry.profiles.iter().find(|v|v.id==executor.profile_id).context("Missing executor profile")?;
+        let xml_profile=registry.profiles.iter().find(|v|v.id==xml.profile_id).context("Missing XML profile")?;
+        let selected=runner.store_mut()?.add_task(TaskSpec{title:"Selected native effects".into(),prompt:"DENIAL_CASE:selected-effects".into(),
+            dependencies:vec![],parent_id:None,prompt_config:None})?;
+        let revision=runner.snapshot()?.tasks.iter().find(|t|t.id==selected).context("Missing selected task")?.revision;
+        runner.assign_agent(&selected,revision,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,
+            binding:Some((executor.id.clone(),executor.revision))})?;
+        let seen=Arc::new(std::sync::Mutex::new(Vec::<String>::new()));let observed=seen.clone();
+        let selected_tools= ["write_workspace_file","delete_workspace_file"].map(str::to_owned).into_iter().collect::<BTreeSet<_>>();
+        let label="Scheduled exact unavailable reviewer fixture";
+        let workspace=StudyWorkspaceToolReview::prepare(&project,label,&selected_tools)?;
+        // XML cannot even admit a selected scheduled write/delete catalog.
+        assert!(profile_allows_catalog(&xml_profile.review()?,workspace.tool_definitions()).is_err());
+        let workspace=workspace.approve(true,move|request|{
+            assert_eq!(request.session_label(),label);
+            let op=request.tool_name();
+            match op{
+                "write_workspace_file"=>{assert_eq!(request.receipt().target,"not-created.txt");assert_eq!(request.data(),Some(&b"fixture write"[..]));}
+                "delete_workspace_file"=>{assert_eq!(request.receipt().target,"keep.txt");assert!(request.receipt().before_sha256.is_some());assert!(request.data().is_none());}
+                _=>panic!("Unexpected selected operation"),
+            }
+            observed.lock().unwrap().push(op.to_owned());
+            crate::reviewer_policy::project_gate::deny_scheduled_workspace_without_reviewer(request)
+        })?;
+        let lease=ResearchSessionLease::with_workspace(None,Some(StudyToolReview::prepare_scope_only(&project,label)?.approve(true)?),Some(workspace))?;
+        let snapshot=project.snapshot()?;
+        let review=runner.review(&selected,profile.review()?)?.with_agent_role(project.clone(),executor.clone(),registry_path.clone())?
+            .with_lifecycle(project.clone(),vec![])?.with_attempt_descriptor(None)?;
+        let review=review.with_research(project.root().to_owned(),snapshot.id.clone(),snapshot.generation,
+            lease.tool_definitions().to_vec(),json!({"tools":lease.tool_names(),"library_scope":lease.literature_scope_details(),
+                "workspace_scope":lease.workspace_scope_details(),"todo_scope":lease.todo_scope_details()}),
+            Some(json!({"project_id":snapshot.id,"generation":snapshot.generation,"project_metadata":{"name":snapshot.name,
+                "description":snapshot.description},"retained_history":snapshot.references})))?;
+        let names=review.lifecycle_definitions().context("Selected task lifecycle missing")?.iter()
+            .map(|d|d["name"].as_str().context("Invalid lifecycle tool").map(str::to_owned)).collect::<Result<BTreeSet<_>>>()?;
+        let observed=questions.clone();
+        let run=runner.approve_with_lifecycle(review,Some(lease),true,move|binding|{
+            let observed=observed.clone();
+            LifecycleLease::new_task_descriptor(binding,&names,None,move|_,_|{observed.fetch_add(1,Ordering::AcqRel);Ok(None)})
+        })?;
+        let deadline=Instant::now()+Duration::from_secs(20);
+        while runner.active_count()>0{runner.poll()?;ensure!(Instant::now()<deadline,"Selected denial worker not reaped");thread::sleep(Duration::from_millis(10));}
+        let dashboard=runner.dashboard()?;
+        let selected_task=dashboard.schedule.tasks.iter().find(|t|t.id==selected).context("Selected task lost")?;
+        assert_eq!(selected_task.status,TaskStatus::Succeeded,"{:?}",selected_task.last_output);
+        assert_eq!(selected_task.last_output.as_deref(),Some("GROUP_DENIALS_VERIFIED"));
+        assert_eq!(dashboard.timelines[&selected].last_run.as_deref(),Some(run.as_str()));
+        assert_eq!(dashboard.timelines[&selected].attempt_count,1);
+        assert_eq!(*seen.lock().unwrap(),vec!["write_workspace_file".to_owned(),"delete_workspace_file".to_owned()]);
+        assert_eq!(questions.load(Ordering::Acquire),0);
+        assert!(!project.workspace().join("not-created.txt").exists());
+        assert_eq!(fs::read(project.workspace().join("keep.txt"))?,b"fixture intact");
+        let logs=fs::read_to_string(&trace)?;
+        for line in ["prompt:selected-effects","selected-denied:write_workspace_file","selected-denied:delete_workspace_file"]{
+            assert_eq!(logs.lines().filter(|l|*l==line).count(),1);
+        }
+        assert_eq!(logs.lines().filter(|l|*l=="spawn:native").count(),2);
+        assert!(!logs.lines().any(|l|l=="spawn:reviewer"||l.starts_with("unexpected:")));
+        assert_eq!(runner.state().sessions.owned_worker_count(),0);
+        runner.shutdown()?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        while runner.native_owner_live(){runner.poll()?;ensure!(Instant::now()<deadline,"Group denial owner not reaped");thread::sleep(Duration::from_millis(10));}
+        Ok(())
+    }
+
     #[cfg(target_os="linux")]
     #[test]
     fn actual_native_owner_reaps_before_releasing_faulted_scheduler()->Result<()>{

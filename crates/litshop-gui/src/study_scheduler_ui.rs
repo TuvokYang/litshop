@@ -1319,7 +1319,7 @@ impl AgentWindow {
             // The device has no attested isolated reviewer launcher yet.
             // The explicit project/launch consent stays intact; scoped reads
             // and the task lifecycle continue, unapproved effects are denied.
-            let reviewer:workspace_review_ui::WorkspaceReviewer=Arc::new(|_|Ok(false));
+            let reviewer:workspace_review_ui::WorkspaceReviewer=Arc::new(litshop_research::reviewer_policy::project_gate::deny_scheduled_workspace_without_reviewer);
             let todo_reviewer:Option<workspace_review_ui::ExternalReviewer>=grant.has_todo()
                 .then(||Arc::new(|_:&str,_:serde_json::Value,_:std::time::Instant|Ok(false)) as workspace_review_ui::ExternalReviewer);
             let lease=grant.approve_with_todo_reviewer(self.research_control.as_ref(),Some(reviewer),None,None,None,todo_reviewer)?;

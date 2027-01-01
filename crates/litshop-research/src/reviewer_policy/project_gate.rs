@@ -147,6 +147,14 @@ pub trait DecisionPeer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denial { OutsideScope, Unavailable, Stale, Invalid, Rejected, MoreReasonNeeded, ChangeRequired }
 
+/// Production scheduled workspace decision when no independently
+/// isolated Reviewer dispatcher is installed. A reviewed workspace lease
+/// and saved Reviewer preference are not permission for the effect. No
+/// human prompt, automatic retry, or positive grant is emitted here.
+pub fn deny_scheduled_workspace_without_reviewer(_review:crate::study_workspace_tools::WorkspaceMutationReview)->anyhow::Result<bool>{
+    Ok(false)
+}
+
 /// Never a grant. AP-2 must arbitrate/journal the sole exact call under its
 /// own admission gate AND recheck the actual resource before applying it.
 pub enum Recommendation { Standing, Candidate(Box<ReviewEvidence>) }
